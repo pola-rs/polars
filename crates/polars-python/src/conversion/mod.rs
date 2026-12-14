@@ -2165,6 +2165,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                             position: Some(IcebergPositionDeletes::DeletionVector {
                                 path: path.0,
                                 content_offset,
+                                data_file_path: None,
                             }),
                             equality: None,
                         },
@@ -2325,7 +2326,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DefaultFieldValues> {
 
             v => {
                 return Err(PyValueError::new_err(format!(
-                    "unknown deletion file type: {v}"
+                    "unknown default values type: {v}"
                 )));
             },
         }))

@@ -55,11 +55,17 @@ use crate::shared::{ArrowReader, finish_reader};
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct IpcScanOptions {
-    /// Read StatisticsFlags from the record batch custom metadata.
+    /// Read `StatisticsFlags` from the record batch custom metadata. Skipping record batches by
+    /// the footer statistics does not depend on this.
     #[cfg_attr(feature = "serde", serde(default))]
     pub record_batch_statistics: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub checked: UnsafeBool,
+    /// Skip record batches that the footer statistics of a file rule out for the predicate of
+    /// the scan. Off by default: only writers that are given statistics columns write footer
+    /// statistics.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub use_footer_statistics: bool,
 }
 
 #[expect(clippy::derivable_impls)]
@@ -68,6 +74,7 @@ impl Default for IpcScanOptions {
         Self {
             record_batch_statistics: false,
             checked: Default::default(),
+            use_footer_statistics: false,
         }
     }
 }

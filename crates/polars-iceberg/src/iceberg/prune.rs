@@ -676,8 +676,8 @@ fn datum_to_lit(d: &Datum, ty: &PrimitiveType) -> Option<Lit> {
         (Datum::Float(v), _) => Lit::Float(f64::from(*v)),
         (Datum::Double(v), _) => Lit::Float(*v),
         (Datum::String(s), P::String) => Lit::Str(s.clone()),
-        (Datum::Bytes(b), P::Decimal { .. }) => decode_bound(b, ty)?,
-        (Datum::Bytes(b), _) => Lit::Bytes(b.clone()),
+        (Datum::Bytes(b) | Datum::Fixed(b), P::Decimal { .. }) => decode_bound(b, ty)?,
+        (Datum::Bytes(b) | Datum::Fixed(b), _) => Lit::Bytes(b.clone()),
         // A UUID in an Avro `string` is in its text form.
         (Datum::String(s), P::Uuid) => Lit::Bytes(parse_uuid(s)?),
         (Datum::String(s), _) => Lit::Bytes(s.as_bytes().to_vec()),
@@ -973,6 +973,7 @@ mod tests {
                 lower_bound: Some(lower),
                 upper_bound: Some(upper),
             }],
+            first_row_id: None,
         }
     }
 

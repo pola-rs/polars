@@ -102,6 +102,11 @@ jobs:
           -p polars-time
           -p polars-utils
 
+      # Default features: `python` builds the extension module. The tests are platform-independent.
+      - name: Run polars-iceberg tests
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        run: cargo test --lib -p polars-iceberg
+
   integration-test:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}

@@ -61,7 +61,6 @@ timezones = [
 ]
 
 test = ["dtype-date", "dtype-datetime", "polars-core/fmt"]
-allow_unused = []
 
 default = []
 

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import IcebergPositionDeleteFiles
+    from polars._typing import EngineType, IcebergPositionDeleteFiles, RowLineage
     from tests.conftest import PlMonkeyPatch
 
 
@@ -587,6 +587,7 @@ def _scan_with_equality_deletes(
     extra_columns: Literal["ignore", "raise"] = "ignore",
     parallel: Literal["auto", "columns", "row_groups"] = "auto",
     file_row_position: str | None = None,
+    row_lineage: RowLineage | None = None,
 ) -> pl.LazyFrame:
     from polars.io.scan_options.cast_options import ScanCastOptions
 
@@ -605,6 +606,8 @@ def _scan_with_equality_deletes(
             (position_deletes or {}, {}, (groups, files)),
         ),
         _file_row_position=file_row_position,
+        _row_lineage=row_lineage,
+        _expand_paths=row_lineage is None,
     )
 
 
@@ -1683,16 +1686,29 @@ def test_scan_file_ids(
         _deletion_files=("iceberg", ({2: [str(deletes)]}, {})),
         _file_row_position="p",
         _file_ids=("f", [7, 8, 9]),
+        _row_lineage={
+            "row_id": "rid",
+            "last_updated_sequence_number": None,
+            "sources": [(100, None), (200, None), (300, None)],
+        },
     )
 
-    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
-    out = q.filter(pl.col("v") >= 10).collect()
-    assert "allows skipping 1 / 3 files" in capfd.readouterr().err
     expect = pl.DataFrame(
-        {"v": [10, 11, 12, 20, 22], "p": [0, 1, 2, 0, 2], "f": [8, 8, 8, 9, 9]},
-        schema={"v": pl.Int64, "p": idx, "f": pl.UInt32},
+        {
+            "v": [10, 11, 12, 20, 22],
+            "p": [0, 1, 2, 0, 2],
+            "f": [8, 8, 8, 9, 9],
+            "rid": [200, 201, 202, 300, 302],
+        },
+        schema={"v": pl.Int64, "p": idx, "f": pl.UInt32, "rid": pl.Int64},
     )
-    assert_frame_equal(out, expect)
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    engines: list[EngineType] = ["streaming", "in-memory"]
+    for engine in engines:
+        out = q.filter(pl.col("v") >= 10).collect(engine=engine)
+        assert "allows skipping 1 / 3 files" in capfd.readouterr().err
+        # The surviving files keep their own ids and lineage.
+        assert_frame_equal(out, expect)
     ids = pl.DataFrame({"f": [7, 7, 7, 8, 8, 8, 9, 9]}, schema={"f": pl.UInt32})
     assert_frame_equal(q.select("f").collect(), ids)
     assert_frame_equal(q.filter(pl.col("f") == 9).collect(), expect.tail(2))
@@ -1773,3 +1789,552 @@ def test_scan_file_row_position_equality_deletes(
     # The post stage attaches the position before the probe.
     plmonkeypatch.setenv("POLARS_FORCE_EMPTY_READER_CAPABILITIES", "1")
     assert_frame_equal(q.collect(), expect)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("empty_capabilities", [False, True])
+@pytest.mark.parametrize("position_delete", [False, True])
+def test_row_lineage_uses_physical_positions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    empty_capabilities: bool,
+    position_delete: bool,
+) -> None:
+    import pyarrow as pa
+
+    monkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", str(int(empty_capabilities))
+    )
+    id_field, version_field = 2147483540, 2147483539
+    first = _iceberg_parquet(
+        tmp_path / "first",
+        key=(1, [0, 1, 2, 3, 4]),
+        row_group_size=2,
+        old_id=(id_field, pa.array([None, 42, None, None, None], pa.int64())),
+        old_version=(version_field, pa.array([None, 1, None, 2, None], pa.int64())),
+    )
+    second = _iceberg_parquet(tmp_path / "second", key=(1, [5, 6]))
+    schema = _iceberg_schema(
+        key=(1, pa.int64()), rid=(id_field, pa.int64()), seq=(version_field, pa.int64())
+    )
+    mask = _iceberg_parquet(
+        tmp_path / "position_deletes",
+        file_path=(2147483546, [first]),
+        pos=(2147483545, [0]),
+    )
+    eq = _iceberg_parquet(tmp_path / "delete", key=(1, [2]))
+    lf = pl.scan_parquet(
+        [first, second],
+        _expand_paths=False,
+        schema={"key": pl.Int64, "rid": pl.Int64, "seq": pl.Int64},
+        missing_columns="insert",
+        extra_columns="ignore",
+        _column_mapping=("iceberg-column-mapping", schema, None),  # type: ignore[arg-type]
+        _deletion_files=(  # type: ignore[arg-type]
+            "iceberg",
+            (
+                {0: (first, [(mask, False)])} if position_delete else {},
+                {},
+                (
+                    [(_iceberg_schema(key=(1, pa.int64())), None, [(eq, 4)])],
+                    {0: (3, [0])},
+                ),
+            ),
+        ),
+        _row_lineage={
+            "row_id": "rid",
+            "last_updated_sequence_number": "seq",
+            "sources": [(100, 3), (200, 5)],
+        },
+    )
+    expect = pl.DataFrame(
+        {
+            "key": [1, 3, 4, 5, 6],
+            "rid": [42, 103, 104, 200, 201],
+            "seq": [1, 2, 3, 5, 5],
+        }
+    )
+    if not position_delete:
+        expect = pl.concat(
+            [pl.DataFrame({"key": [0], "rid": [100], "seq": [3]}), expect]
+        )
+    assert_frame_equal(lf.collect(), expect)
+    assert_frame_equal(lf.with_row_index().collect(), expect.with_row_index())
+    assert_frame_equal(lf.slice(-3, 2).collect(), expect.slice(-3, 2))
+    for col, value in [("key", 3), ("rid", 104), ("seq", 3)]:
+        pred = pl.col(col) >= value
+        assert_frame_equal(
+            lf.filter(pred).select("rid").collect(), expect.filter(pred).select("rid")
+        )
+    assert lf.select(pl.col("rid").max()).collect().item() == 201
+
+    def scan_first(
+        sources: list[tuple[int | None, int | None]], **kwargs: Any
+    ) -> pl.LazyFrame:
+        return pl.scan_parquet(
+            first,
+            _expand_paths=False,
+            schema={"rid": pl.Int64},
+            missing_columns="insert",
+            extra_columns="ignore",
+            _column_mapping=("iceberg-column-mapping", schema, None),  # type: ignore[arg-type]
+            _row_lineage={
+                "row_id": "rid",
+                "last_updated_sequence_number": None,
+                "sources": sources,
+            },
+            **kwargs,
+        )
+
+    with pytest.raises(pl.exceptions.ShapeError, match="metadata for 2 files"):
+        scan_first([(100, None), (200, None)]).collect()
+    old = scan_first([(None, None)])
+    assert old.collect()["rid"].to_list() == [None] * 5
+    # Stored bounds do not cover the filled values.
+    stats = pl.DataFrame(
+        {"len": [5], "rid_nc": [4], "rid_min": [42], "rid_max": [42]},
+        schema={
+            "len": pl.UInt32,
+            "rid_nc": pl.UInt32,
+            "rid_min": pl.Int64,
+            "rid_max": pl.Int64,
+        },
+    )
+    one = scan_first([(100, None)], _table_statistics=stats)
+    assert one.filter(pl.col("rid") == 104).collect()["rid"].to_list() == [104]
+    assert one.select(pl.col("rid").max()).collect().item() == 104
+    assert_frame_equal(
+        one.with_row_index().tail(2).collect(),
+        pl.DataFrame(
+            {"index": [3, 4], "rid": [103, 104]},
+            schema_overrides={"index": pl.get_index_type()},
+        ),
+    )
+    assert (
+        pl.concat([one, old]).collect()["rid"].to_list()
+        == [100, 42, 102, 103, 104] + [None] * 5
+    )
+
+
+def _lineage(
+    sources: list[tuple[int | None, int | None]],
+    row_id: str | None = "rid",
+    last_updated_sequence_number: str | None = "seq",
+) -> RowLineage:
+    return {
+        "row_id": row_id,
+        "last_updated_sequence_number": last_updated_sequence_number,
+        "sources": sources,
+    }
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"row_index_name": "rid"},
+        {"include_file_paths": "rid"},
+        {"_file_row_position": "rid"},
+        {"_file_ids": ("rid", [0])},
+        {"_hive_partitions": pl.DataFrame({"rid": [77]})},
+        {"_row_lineage": _lineage([(100, 3)], last_updated_sequence_number="rid")},
+    ],
+    ids=["row_index", "file_path", "file_row_position", "file_ids", "hive", "lineage"],
+)
+def test_row_lineage_name_conflict(tmp_path: Path, kwargs: dict[str, Any]) -> None:
+    path = tmp_path / "d.parquet"
+    pl.DataFrame({"v": [1, 2]}).write_parquet(path)
+    kwargs = {"_row_lineage": _lineage([(100, 3)]), **kwargs}
+
+    with pytest.raises(pl.exceptions.DuplicateError):
+        pl.scan_parquet(path, _expand_paths=False, **kwargs).collect()
+
+
+@pytest.mark.write_disk
+def test_row_lineage_hive_column_conflict(tmp_path: Path) -> None:
+    sources = []
+    for i in range(2):
+        path = tmp_path / f"rid={5 + i}" / "d.parquet"
+        path.parent.mkdir()
+        pl.DataFrame({"v": [i]}).write_parquet(path)
+        sources.append(path)
+
+    for schema in [None, {"v": pl.Int64}]:
+        q = pl.scan_parquet(
+            sources,
+            schema=schema,
+            hive_partitioning=True,
+            _expand_paths=False,
+            _row_lineage=_lineage(
+                [(100, 1), (200, 1)], last_updated_sequence_number=None
+            ),
+        )
+        with pytest.raises(pl.exceptions.DuplicateError):
+            q.collect()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("dtype", [pl.Int32, pl.String])
+def test_row_lineage_stored_field_dtype(tmp_path: Path, dtype: pl.DataType) -> None:
+    path = tmp_path / "d.parquet"
+    pl.DataFrame({"v": [1], "rid": pl.Series([1]).cast(dtype)}).write_parquet(path)
+
+    q = pl.scan_parquet(path, _expand_paths=False, _row_lineage=_lineage([(100, 3)]))
+    with pytest.raises(pl.exceptions.SchemaError, match="must be i64"):
+        q.collect()
+
+
+@pytest.mark.write_disk
+def test_row_lineage_checks(tmp_path: Path) -> None:
+    path = tmp_path / "d.parquet"
+    pl.DataFrame({"v": [1, 2, 3, 4, 5]}).write_parquet(path)
+
+    # Values per source need the given paths.
+    with pytest.raises(pl.exceptions.InvalidOperationError, match="path expansion"):
+        pl.scan_parquet(path, _row_lineage=_lineage([(100, 3)])).collect()
+    with pytest.raises(pl.exceptions.InvalidOperationError, match="output column"):
+        pl.scan_parquet(
+            path, _expand_paths=False, _row_lineage=_lineage([(100, 3)], None, None)
+        ).collect()
+
+    # The last row ID of the whole file must fit Int64.
+    q = pl.scan_parquet(
+        path, _expand_paths=False, _row_lineage=_lineage([(2**63 - 3, 3)])
+    )
+    with pytest.raises(pl.exceptions.ComputeError, match="exceeds Int64"):
+        q.collect()
+    with pytest.raises(pl.exceptions.ComputeError, match="exceeds Int64"):
+        q.select("rid").head(1).collect()
+    assert q.select("v", "seq").collect().rows() == [(i, 3) for i in range(1, 6)]
+
+
+@pytest.mark.filterwarnings("ignore:'json' serialization format")
+def test_row_lineage_unset_names_in_deserialized_plan() -> None:
+    import json
+
+    f = io.BytesIO()
+    pl.DataFrame({"v": [1]}).write_parquet(f)
+    q = pl.scan_parquet(
+        f.getvalue(), _expand_paths=False, _row_lineage=_lineage([(100, 3)], None)
+    )
+    plan = json.loads(q.serialize(format="json"))
+
+    def unset_names(node: Any) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("row_lineage"), dict):
+                node["row_lineage"]["row_id"] = None
+                node["row_lineage"]["last_updated_sequence_number"] = None
+            for value in node.values():
+                unset_names(value)
+        elif isinstance(node, list):
+            for value in node:
+                unset_names(value)
+
+    unset_names(plan)
+    q = pl.LazyFrame.deserialize(io.StringIO(json.dumps(plan)), format="json")
+    with pytest.raises(pl.exceptions.InvalidOperationError, match="output column"):
+        q.collect()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("empty_capabilities", [False, True])
+@pytest.mark.parametrize("missing_columns", ["insert", "raise"])
+def test_row_lineage_column_missing_from_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    empty_capabilities: bool,
+    missing_columns: Literal["insert", "raise"],
+) -> None:
+    import pyarrow as pa
+
+    monkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", str(int(empty_capabilities))
+    )
+    path = _iceberg_parquet(tmp_path / "d", key=(1, [5, 6, 7]))
+    q = pl.scan_parquet(
+        path,
+        _expand_paths=False,
+        schema={"key": pl.Int64},
+        missing_columns=missing_columns,
+        _column_mapping=(  # type: ignore[arg-type]
+            "iceberg-column-mapping",
+            _iceberg_schema(key=(1, pa.int64())),
+            None,
+        ),
+        _row_lineage=_lineage([(100, 3)]),
+    )
+
+    expect = pl.DataFrame({"key": [5, 6, 7], "rid": [100, 101, 102], "seq": [3] * 3})
+    assert_frame_equal(q.collect(), expect)
+    assert_frame_equal(q.select("rid").collect(), expect.select("rid"))
+    pred = pl.col("rid") >= 101
+    assert_frame_equal(q.filter(pred).collect(), expect.filter(pred))
+    pred = pl.col("key") == 6
+    assert_frame_equal(q.filter(pred).collect(), expect.filter(pred))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("empty_capabilities", [False, True])
+def test_row_lineage_missing_columns_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_capabilities: bool
+) -> None:
+    monkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", str(int(empty_capabilities))
+    )
+    stored = tmp_path / "stored.parquet"
+    pl.DataFrame({"v": [1, 2], "rid": [None, 7]}).write_parquet(stored)
+    plain = tmp_path / "plain.parquet"
+    pl.DataFrame({"v": [3, 4]}).write_parquet(plain)
+
+    Sources = list[tuple[int | None, int | None]]
+    cases: list[tuple[Sources, list[int | None], list[int | None]]] = [
+        # A file without a first row ID ignores what it stores.
+        ([(None, None), (None, None)], [None] * 4, [None] * 4),
+        ([(100, 1), (200, 2)], [100, 7, 200, 201], [1, 1, 2, 2]),
+        ([(100, 1), (None, None)], [100, 7, None, None], [1, 1, None, None]),
+    ]
+    for sources, expect_rid, expect_seq in cases:
+        # The default `missing_columns="raise"`: computed columns are never missing.
+        q = pl.scan_parquet(
+            [stored, plain], _expand_paths=False, _row_lineage=_lineage(sources)
+        )
+        expect = pl.DataFrame(
+            {"v": [1, 2, 3, 4], "rid": expect_rid, "seq": expect_seq},
+            schema={"v": pl.Int64, "rid": pl.Int64, "seq": pl.Int64},
+        )
+        assert_frame_equal(q.collect(), expect)
+        # No deletes, row index or filter: post still fills the stored nulls.
+        assert_frame_equal(
+            q.select("seq", "v", "rid").collect(), expect.select("seq", "v", "rid")
+        )
+        for pred in [pl.col("v") >= 2, pl.col("v") == 3, pl.col("rid").is_null()]:
+            assert_frame_equal(q.filter(pred).collect(), expect.filter(pred))
+            assert_frame_equal(
+                q.filter(pred).select("v").collect(), expect.filter(pred).select("v")
+            )
+
+    # Other fields stay strict.
+    q = pl.scan_parquet(
+        [stored, plain],
+        _expand_paths=False,
+        schema={"v": pl.Int64, "rid": pl.Int64, "w": pl.Int64},
+        _row_lineage=_lineage([(100, 1), (200, 2)]),
+    )
+    with pytest.raises(pl.exceptions.ColumnNotFoundError, match="column w"):
+        q.collect()
+    with pytest.raises(pl.exceptions.ColumnNotFoundError, match="column w"):
+        q.filter(pl.col("v") == 3).collect()
+
+
+@pytest.mark.write_disk
+def test_row_lineage_equality_key_is_stored_field(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    import pyarrow as pa
+
+    # The equality key has the field ID of the stored row ID. The first file has no
+    # first row ID: its `rid` is null, and the probe still reads the key.
+    sources = [
+        _iceberg_parquet(
+            tmp_path / f"d{i}",
+            row_group_size=2,
+            key=(1, pa.array(keys, pa.int64())),
+            v=(2, pa.array([10 * k for k in keys], pa.int64())),
+        )
+        for i, keys in enumerate([[0, 1, 2, 3, 4], [5, 2, 6]])
+    ]
+    schema = _iceberg_schema(rid=(1, pa.int64()), v=(2, pa.int64()))
+    delete = _iceberg_parquet(tmp_path / "e", rid=(1, pa.array([2], pa.int64())))
+    q = _scan_with_equality_deletes(
+        sources,
+        schema,
+        [(_iceberg_schema(rid=(1, pa.int64())), None, [(delete, 4)])],
+        {0: (3, [0]), 1: (3, [0])},
+        row_lineage=_lineage(
+            [(None, None), (200, None)], last_updated_sequence_number=None
+        ),
+    )
+
+    expect = pl.DataFrame(
+        {"rid": [None] * 4 + [5, 6], "v": [0, 10, 30, 40, 50, 60]},
+        schema={"rid": pl.Int64, "v": pl.Int64},
+    )
+    out, log = _collect_verbose(q, plmonkeypatch, capfd)
+    assert_frame_equal(out, expect)
+    assert _probe_lines(log) == {0: "single pass", 1: "single pass"}
+    for empty_capabilities in ["0", "1"]:
+        plmonkeypatch.setenv(
+            "POLARS_FORCE_EMPTY_READER_CAPABILITIES", empty_capabilities
+        )
+        assert_frame_equal(q.collect(), expect)
+        assert_frame_equal(q.select("rid").collect(), expect.select("rid"))
+        assert_frame_equal(q.select("v").collect(), expect.select("v"))
+        assert_frame_equal(q.head(99).collect(), expect)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("empty_capabilities", [False, True])
+@pytest.mark.parametrize("equality_delete", [False, True])
+def test_row_lineage_unread_field_of_other_type(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    empty_capabilities: bool,
+    equality_delete: bool,
+) -> None:
+    import pyarrow as pa
+
+    monkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", str(int(empty_capabilities))
+    )
+    id_field = 2147483540
+    sources = [
+        _iceberg_parquet(
+            tmp_path / "int",
+            key=(1, [1, 2]),
+            old_rid=(id_field, pa.array([None, 900], pa.int64())),
+        ),
+        _iceberg_parquet(
+            tmp_path / "text", key=(1, [3, 4]), old_rid=(id_field, ["a", "b"])
+        ),
+    ]
+    delete = _iceberg_parquet(tmp_path / "delete", key=(1, [4]))
+
+    def scan(lineage: list[tuple[int | None, int | None]]) -> pl.LazyFrame:
+        return _scan_with_equality_deletes(
+            sources,
+            _iceberg_schema(key=(1, pa.int64()), rid=(id_field, pa.int64())),
+            [(_iceberg_schema(key=(1, pa.int64())), None, [(delete, 4)])],
+            {1: (3, [0])} if equality_delete else {},
+            row_lineage=_lineage(lineage, last_updated_sequence_number=None),
+        )
+
+    # The second file has no first row ID and does not read its String field.
+    q = scan([(200, None), (None, None)])
+    expect = pl.DataFrame({"key": [1, 2, 3, 4], "rid": [200, 900, None, None]})
+    if equality_delete:
+        expect = expect.head(3)
+    assert_frame_equal(q.collect(), expect)
+    assert_frame_equal(q.select("key").collect(), expect.select("key"))
+    assert_frame_equal(q.select("rid").collect(), expect.select("rid"))
+    assert_frame_equal(q.head(99).collect(), expect)
+    pred = pl.col("rid").is_null()
+    assert_frame_equal(q.filter(pred).collect(), expect.filter(pred))
+
+    # With a first row ID it reads the field.
+    with pytest.raises(pl.exceptions.SchemaError, match="mismatch"):
+        scan([(200, None), (300, None)]).collect()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("empty_capabilities", [False, True])
+def test_row_lineage_mapping_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_capabilities: bool
+) -> None:
+    import pyarrow as pa
+
+    monkeypatch.setenv(
+        "POLARS_FORCE_EMPTY_READER_CAPABILITIES", str(int(empty_capabilities))
+    )
+    id_field = 2147483540
+    path = _iceberg_parquet(
+        tmp_path / "d",
+        key=(1, [5, 6]),
+        old_rid=(id_field, pa.array([None, 900], pa.int64())),
+    )
+
+    def scan(
+        extra_columns: Literal["ignore", "raise"] = "raise", **fields: tuple[int, Any]
+    ) -> pl.LazyFrame:
+        return pl.scan_parquet(
+            path,
+            _expand_paths=False,
+            schema={"key": pl.Int64},
+            missing_columns="insert",
+            extra_columns=extra_columns,
+            _column_mapping=(  # type: ignore[arg-type]
+                "iceberg-column-mapping",
+                _iceberg_schema(key=(1, pa.int64()), **fields),
+                None,
+            ),
+            _row_lineage=_lineage([(200, 3)], last_updated_sequence_number=None),
+        )
+
+    # Without a binding, the stored field is an extra file column.
+    with pytest.raises(pl.exceptions.SchemaError, match="extra column"):
+        scan().collect()
+    assert scan("ignore").collect()["rid"].to_list() == [200, 201]
+
+    # A binding under another name reads the stored values.
+    q = scan(rid=(id_field, pa.int64()))
+    assert q.collect_schema() == {"key": pl.Int64, "rid": pl.Int64}
+    assert q.collect()["rid"].to_list() == [200, 900]
+    assert q.select("rid").collect()["rid"].to_list() == [200, 900]
+
+    q = scan(rid=(id_field, pa.int32()))
+    with pytest.raises(pl.exceptions.SchemaError, match="must be i64"):
+        q.collect_schema()
+    with pytest.raises(pl.exceptions.SchemaError, match="must be i64"):
+        q.collect()
+
+
+@pytest.mark.write_disk
+@pytest.mark.filterwarnings("ignore:'json' serialization format")
+@pytest.mark.parametrize("int32_first", [False, True])
+def test_row_lineage_mapping_binds_name_twice(
+    tmp_path: Path, int32_first: bool
+) -> None:
+    import json
+
+    import pyarrow as pa
+
+    id_field = 2147483540
+    path = _iceberg_parquet(
+        tmp_path / "d",
+        key=(1, [5, 6]),
+        rid=(id_field, pa.array([None, 900], pa.int64())),
+    )
+    q = pl.scan_parquet(
+        path,
+        _expand_paths=False,
+        schema={"key": pl.Int64},
+        missing_columns="insert",
+        extra_columns="ignore",
+        _column_mapping=(  # type: ignore[arg-type]
+            "iceberg-column-mapping",
+            _iceberg_schema(key=(1, pa.int64()), rid=(id_field, pa.int64())),
+            None,
+        ),
+        _row_lineage=_lineage([(200, 3)], last_updated_sequence_number=None),
+    )
+    plan = json.loads(q.serialize(format="json"))
+
+    # The Python constructor refuses a second field of the same name.
+    def bind_twice(node: Any) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("column_mapping"), dict):
+                fields = node["column_mapping"]["Iceberg"]["schema"]
+                second = {
+                    "name": "rid",
+                    "physical_id": 3,
+                    "type_": {"Primitive": {"dtype": "Int32"}},
+                    "mapped_names": [],
+                }
+                if int32_first:
+                    fields = {"3": second, **fields}
+                else:
+                    fields["3"] = second
+                node["column_mapping"]["Iceberg"]["schema"] = fields
+            for value in node.values():
+                bind_twice(value)
+        elif isinstance(node, list):
+            for value in node:
+                bind_twice(value)
+
+    bind_twice(plan)
+    q = pl.LazyFrame.deserialize(io.StringIO(json.dumps(plan)), format="json")
+    with pytest.raises(pl.exceptions.DuplicateError, match="more than one field"):
+        q.collect_schema()
+    with pytest.raises(pl.exceptions.DuplicateError, match="more than one field"):
+        q.collect()

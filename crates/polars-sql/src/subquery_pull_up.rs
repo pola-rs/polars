@@ -39,6 +39,7 @@ use sqlparser::parser::Parser;
 use crate::context::{TableInfo, combine_conditions, flatten_and_conditions};
 use crate::dyn_visit::{visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
+use crate::group_context::ValueOverNoRows;
 use crate::sql_expr::{parse_sql_expr, to_sql_interface_err};
 use crate::sql_visitors::{
     expr_contains_scalar_subquery, expr_contains_subquery, expr_has_window_functions,
@@ -1509,34 +1510,14 @@ pub(crate) fn has_aggregate(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> b
     .is_some()
 }
 
-/// Whether `expr` is NULL when it aggregates no rows: an aggregate other than a count,
-/// possibly cast, negated or combined with a constant by arithmetic.
+/// Whether `expr` is NULL when it aggregates no rows: such an aggregate, possibly cast,
+/// negated or combined with a constant by arithmetic.
 fn null_over_no_rows(ctx: &SQLContext, expr: &SQLExpr) -> bool {
-    use PolarsSQLFunctions::*;
     match strip_nested(expr) {
-        SQLExpr::Function(function) if function.over.is_none() => matches!(
-            PolarsSQLFunctions::try_from_sql(function, ctx),
-            Ok(ArbitraryValue
-                | Avg
-                | BoolAnd
-                | BoolOr
-                | Corr
-                | CovarPop
-                | CovarSamp
-                | First
-                | FirstValue
-                | Last
-                | Max
-                | MaxBy
-                | Median
-                | Min
-                | MinBy
-                | QuantileCont
-                | QuantileDisc
-                | StdDev
-                | Sum
-                | Variance)
-        ),
+        SQLExpr::Function(function) if function.over.is_none() => {
+            PolarsSQLFunctions::try_from_sql(function, ctx)
+                .is_ok_and(|f| f.value_over_no_rows() == Some(ValueOverNoRows::Null))
+        },
         SQLExpr::Cast { expr, .. }
         | SQLExpr::UnaryOp {
             op: SQLUnaryOperator::Minus,

@@ -114,7 +114,7 @@ impl Series {
                 // Use the finest time unit(s), so that mixed-unit values can be
                 // represented without loss of precision (top-level datetimes and
                 // durations resolve this while building, avoiding a separate pass).
-                mut dt if dt.is_nested() && dt.contains_time_units() => {
+                mut dt if dt.is_nested() && dt.contains_time_unit(|_| true) => {
                     dt.merge_finest_time_units_from(
                         values.iter().filter(|v| !v.is_null()).map(|v| v.dtype()),
                     );
@@ -877,7 +877,7 @@ fn any_values_to_list(
                     AnyValue::List(b) => {
                         // (if strict, values that overflow a time unit raise, at any nesting level)
                         let rescaled;
-                        let b = if strict && inner_type.contains_time_units() {
+                        let b = if strict && inner_type.contains_time_unit(|_| true) {
                             rescaled = b.cast_time_units_like(inner_type, true)?;
                             &rescaled
                         } else {

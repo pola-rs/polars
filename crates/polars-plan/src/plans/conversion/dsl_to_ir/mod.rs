@@ -15,7 +15,7 @@ use polars_error::{ErrorAttachment, SqlLocation, feature_gated};
 use polars_io::ExternalCompression;
 use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
-use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use polars_utils::unique_id::UniqueId;
 use polars_utils::with_drop::WithDrop;
 
@@ -522,7 +522,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             slice,
             mut sort_options,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(select))?;
+            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(sort))?;
             polars_ensure!(
                 slice.is_none_or(|slice| slice.is_within_i64()),
                 OutOfBounds: "slice {slice:?} runs past row i64::MAX"
@@ -836,7 +836,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             per_column,
             extra_columns,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(unique))?;
+            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(match_to_schema))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
 
             assert_eq!(per_column.len(), match_schema.len());
@@ -1535,6 +1535,29 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 })
             }
 
+            // Writes to `hf://` are not supported: raise before the sink runs. A provider function
+            // may return a writable instead of a path under the base path.
+            let sink_path = match &payload {
+                SinkType::File(FileSinkOptions {
+                    target: SinkTarget::Path(path),
+                    ..
+                }) => Some(path),
+                SinkType::Partitioned(options)
+                    if !matches!(
+                        options.file_path_provider,
+                        Some(FileProviderType::Function(_))
+                    ) =>
+                {
+                    Some(&options.base_path)
+                },
+                _ => None,
+            };
+            if let Some(path) = sink_path
+                && matches!(path.scheme(), Some(CloudScheme::Hf))
+            {
+                polars_bail!(InvalidOperation: "writing to Hugging Face is not supported: {}", path);
+            }
+
             let input = to_alp_impl(owned(input), &mut ctxt).context(failed_here!(sink))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena).into_owned();
 
@@ -1710,7 +1733,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 .into_iter()
                 .map(|lp| to_alp_impl(lp, ctxt))
                 .collect::<PolarsResult<Vec<_>>>()
-                .context(failed_here!(vertical concat))?;
+                .context(failed_here!(sink_multiple))?;
             IR::SinkMultiple { inputs }
         },
         #[cfg(feature = "merge_sorted")]

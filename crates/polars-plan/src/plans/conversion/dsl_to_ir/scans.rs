@@ -197,14 +197,27 @@ pub(super) async fn dsl_to_ir(
             unified_scan_args.source_metadata.is_empty() || !unified_scan_args.expand_paths,
             InvalidOperation: "per-source values need path expansion disabled"
         );
-        if unified_scan_args.derived_columns().next().is_some() {
+        if unified_scan_args.derived_columns().next().is_some()
+            || !unified_scan_args.source_metadata.is_empty()
+        {
+            // Hive columns, given or parsed from the paths, hold other values.
+            let hive_schema = (hive_parts.as_ref().map(|h| h.schema().clone()))
+                .or_else(|| unified_scan_args.hive_options.schema.clone());
+            let hive_names: Vec<&str> = hive_schema
+                .iter()
+                .flat_map(|s| s.iter_names().map(|n| n.as_str()))
+                .collect();
             unified_scan_args.resolve_derived_columns(
                 is_parquet,
                 sources.len(),
                 Arc::make_mut(&mut file_info.schema),
                 false,
-                &[],
+                &hive_names,
             )?;
+            // Footer statistics under these names do not describe the computed values.
+            file_info
+                .stats
+                .exclude_columns(unified_scan_args.derived_columns().map(|(name, _, _)| name));
         }
 
         unified_scan_args.projection = if let Some(file_schema) = file_info.reader_schema.as_ref() {
@@ -673,7 +686,7 @@ pub(crate) async fn planning_footers(
     let mut columns =
         parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
     // A mapping can give a file column the name of a computed column.
-    for (name, _) in unified_scan_args.derived_columns() {
+    for (name, _, _) in unified_scan_args.derived_columns() {
         columns.remove(name);
     }
     (metadata_per_source, columns)
@@ -693,7 +706,7 @@ fn file_column_schema<'a>(
     let file_path = unified_scan_args.include_file_paths.as_ref();
     let mut derived = unified_scan_args
         .derived_columns()
-        .map(|(name, _)| name)
+        .map(|(name, _, _)| name)
         .peekable();
     if row_index.is_none() && file_path.is_none() && derived.peek().is_none() {
         return Cow::Borrowed(schema);

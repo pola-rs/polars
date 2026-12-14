@@ -34,7 +34,9 @@ use crate::context::{
 };
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
-use crate::group_context::{has_marked_aggregate, strip_aggregate_marks};
+use crate::group_context::{
+    ValueOverNoRows, has_marked_aggregate, marked_over_no_rows, strip_aggregate_marks,
+};
 use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
 use crate::sql_expr::{
     order_by_sort_options, parse_sql_expr, reduced_subquery, sql_in_membership, sql_is_in,
@@ -1647,8 +1649,8 @@ impl SQLContext {
     // the outer frame on those columns directly. Otherwise: inner-join the outer
     // keys × inner on the correlation predicates (`join_where` handles inequality),
     // aggregate per key, then left-join back (see `non_equi_correlated_aggregate`).
-    // Either way, `COUNT` over no matches is 0, every other aggregate
-    // is NULL. Returns `None` when uncorrelated or not a supported shape.
+    // Either way, an outer row without matches gets each aggregate's value over
+    // no rows. Returns `None` when uncorrelated or not a supported shape.
     // When `join_tree` describes the outer frame and the subquery repeats a part
     // of it, the aggregate is taken over the outer frame itself instead.
     fn try_decorrelate_scalar_subquery(
@@ -1704,21 +1706,21 @@ impl SQLContext {
             return Ok(None);
         };
         let prefix = format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}_", unique_column_name());
-        let has_aggregate = has_marked_aggregate(&proj_expr);
-        let proj_expr = strip_aggregate_marks(proj_expr);
+        let marked_proj = proj_expr;
+        let has_aggregate = has_marked_aggregate(&marked_proj);
+        let proj_expr = strip_aggregate_marks(marked_proj.clone());
         // The projection is either a scalar aggregate over the inner relation, or a
         // value per inner row. Without `LIMIT 1`, each outer row may match at most
         // one inner row. With it, the first row in the subquery's order is taken.
         let mut row_columns: Vec<Expr> = Vec::new();
-        let (agg_expr, single_row_check) =
-            if has_expr(&proj_expr, |e| matches!(e, Expr::Agg(_) | Expr::Len)) {
+        let (marked_agg, single_row_check) =
+            if has_aggregate || has_expr(&proj_expr, |e| matches!(e, Expr::Agg(_) | Expr::Len)) {
                 // An aggregate within a row-expanding function gives several rows.
                 if !is_scalar_over(&proj_expr, &inner_schema) {
                     return Ok(None);
                 }
-                (proj_expr, false)
-            } else if !has_aggregate
-                && !matches!(select.distinct, Some(Distinct::On(_)))
+                (marked_proj, false)
+            } else if !matches!(select.distinct, Some(Distinct::On(_)))
                 && !has_expr(&proj_expr, |e| matches!(e, Expr::SubPlan(_, _)))
             {
                 let value_name = format_pl_smallstr!("{prefix}val");
@@ -1754,6 +1756,7 @@ impl SQLContext {
             } else {
                 return Ok(None);
             };
+        let agg_expr = strip_aggregate_marks(marked_agg.clone());
 
         let Some((corr_preds, general, local_filters)) = ctx.split_correlation_conjuncts(
             selection,
@@ -1770,6 +1773,11 @@ impl SQLContext {
         if corr_preds.is_empty() && general.is_empty() {
             return Ok(None);
         }
+        // An outer row without inner rows needs each aggregate's value over no rows.
+        polars_ensure!(
+            !has_expr(&marked_agg, |e| marked_over_no_rows(e) == Some(ValueOverNoRows::Unknown)),
+            SQLInterface: "a correlated subquery does not support a user-defined aggregate, whose value over no rows is not known"
+        );
 
         let result_name = format_pl_smallstr!("{prefix}res");
         // Without a semi join to restrict the inner groups, a value per row is taken
@@ -1801,7 +1809,8 @@ impl SQLContext {
                 .all(|name| outer_schema.contains(&name))
             {
                 let outer = lf.cache();
-                let aggregate = ScalarAggregate::new(agg_expr, &result_name, &prefix, outer_schema);
+                let aggregate =
+                    ScalarAggregate::new(marked_agg, &result_name, &prefix, outer_schema);
                 let joined = equality_correlated_aggregate(
                     outer.clone(),
                     outer,
@@ -1837,7 +1846,7 @@ impl SQLContext {
             });
         inner_renamed.set_cached_arena(ctx.lp_arena, ctx.expr_arena);
 
-        let aggregate = ScalarAggregate::new(agg_expr, &result_name, &prefix, &inner_schema)
+        let aggregate = ScalarAggregate::new(marked_agg, &result_name, &prefix, &inner_schema)
             .map_inputs(|e| {
                 e.map_expr(|e| match e {
                     Expr::Column(name) if inner_schema.contains(name.as_str()) => {
@@ -4672,24 +4681,29 @@ struct ScalarAggregate {
 }
 
 impl ScalarAggregate {
-    // `schema` is the frame `agg` reads.
+    // `agg` is the projection with its aggregates marked; `schema` is the frame it reads.
     fn new(agg: Expr, result_name: &PlSmallStr, prefix: &str, schema: &Schema) -> Self {
+        let plain = strip_aggregate_marks(agg.clone());
         let whole = |fill: Vec<(PlSmallStr, Expr)>| Self {
-            aggs: vec![agg.clone().alias(result_name.clone())],
+            aggs: vec![plain.clone().alias(result_name.clone())],
             fill,
             combine: None,
         };
-        match agg_output_root(&agg) {
-            e if zero_over_no_rows(e) && widening_integer_casts(&agg, schema) => {
+        match unit_over_no_rows(agg_output_root(&agg)) {
+            Some(ValueOverNoRows::Zero) if widening_integer_casts(&plain, schema) => {
                 return whole(vec![(result_name.clone(), lit(0))]);
             },
             // A cast of NULL is NULL.
-            e @ Expr::Agg(_) if !zero_over_no_rows(e) => return whole(vec![]),
+            Some(ValueOverNoRows::Null) => return whole(vec![]),
             _ => {},
         }
 
-        let mut aggs = Vec::new();
-        let combine = split_aggregates(agg.clone(), prefix, &mut aggs);
+        let mut units = Vec::new();
+        let combine = split_aggregates(agg, prefix, &mut units);
+        let aggs: Vec<Expr> = units
+            .iter()
+            .map(|(name, unit, _)| unit.clone().alias(name.clone()))
+            .collect();
         let Ok(fields) = aggs
             .iter()
             .map(|e| e.to_field(schema))
@@ -4698,11 +4712,20 @@ impl ScalarAggregate {
             return whole(vec![]);
         };
         let agg_schema = Schema::from_iter(fields);
-        let fill: Vec<(PlSmallStr, Expr)> = aggs
+        let fill: Vec<(PlSmallStr, Expr)> = units
             .iter()
-            .zip(agg_schema.iter())
-            .filter(|(e, _)| zero_over_no_rows(agg_output_root(e)))
-            .map(|(_, (name, dtype))| (name.clone(), lit(0).cast(dtype.clone())))
+            .zip(agg_schema.iter_values())
+            .filter_map(|((name, unit, over_no_rows), dtype)| {
+                let value = match over_no_rows {
+                    ValueOverNoRows::Zero => lit(0).cast(dtype.clone()),
+                    // Reads no column (`TYPEOF` of an aggregate).
+                    ValueOverNoRows::Unchanged => unit.clone(),
+                    ValueOverNoRows::Null => return None,
+                    // Refused before lowering.
+                    ValueOverNoRows::Unknown => return None,
+                };
+                Some((name.clone(), value))
+            })
             .collect();
         if !is_elementwise_over(&combine, &agg_schema) {
             return whole(vec![]);
@@ -4748,26 +4771,33 @@ impl ScalarAggregate {
     }
 }
 
-// Whether an aggregate is 0 over no rows rather than NULL. A bare `sum` is: SQL
-// `SUM` puts its NULL over no rows around it.
-fn zero_over_no_rows(agg: &Expr) -> bool {
-    matches!(
-        agg,
-        Expr::Len | Expr::Agg(AggExpr::Count { .. } | AggExpr::NUnique(_) | AggExpr::Sum(_))
-    )
+// The value over no rows of an aggregate, from its mark or else its lowered form.
+fn unit_over_no_rows(agg: &Expr) -> Option<ValueOverNoRows> {
+    marked_over_no_rows(agg).or(match agg {
+        // A bare `sum` is 0: SQL `SUM` puts its NULL over no rows around it.
+        Expr::Len | Expr::Agg(AggExpr::Count { .. } | AggExpr::NUnique(_) | AggExpr::Sum(_)) => {
+            Some(ValueOverNoRows::Zero)
+        },
+        Expr::Agg(_) => Some(ValueOverNoRows::Null),
+        _ => None,
+    })
 }
 
-// Replace every aggregate in `expr` with a column named after it, pushing the
-// aliased aggregate onto `aggs`.
-fn split_aggregates(expr: Expr, prefix: &str, aggs: &mut Vec<Expr>) -> Expr {
-    match expr {
-        Expr::Len | Expr::Agg(_) => {
-            let name = format_pl_smallstr!("{prefix}agg{}", aggs.len());
-            aggs.push(expr.alias(name.clone()));
+// Replace every aggregate in `expr` with a column named after it, pushing the column
+// name, the unmarked aggregate and its value over no rows onto `units`.
+fn split_aggregates(
+    expr: Expr,
+    prefix: &str,
+    units: &mut Vec<(PlSmallStr, Expr, ValueOverNoRows)>,
+) -> Expr {
+    match unit_over_no_rows(&expr) {
+        Some(over_no_rows) => {
+            let name = format_pl_smallstr!("{prefix}agg{}", units.len());
+            units.push((name.clone(), strip_aggregate_marks(expr), over_no_rows));
             col(name)
         },
-        e => e
-            .map_children(&mut |c, _| Ok(split_aggregates(c, prefix, aggs)), &mut ())
+        None => expr
+            .map_children(&mut |c, _| Ok(split_aggregates(c, prefix, units)), &mut ())
             .unwrap(),
     }
 }

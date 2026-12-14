@@ -754,7 +754,9 @@ impl<'a> SelectionWalker<'a> {
         let pruned_dtype = selection.prune_dtype(dtype);
         // Not to a struct without fields (validity only), which a `struct.eval` would build.
         #[cfg(feature = "dtype-struct")]
-        if pruned_dtype.contains_dtype_recursive(&DataType::Struct(Default::default())) {
+        if pruned_dtype
+            .satisfies_recursive(|dt| matches!(dt, DataType::Struct(fields) if fields.is_empty()))
+        {
             return None;
         }
 

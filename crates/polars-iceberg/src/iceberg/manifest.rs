@@ -39,6 +39,7 @@ mod field_id {
     pub const SEQUENCE_NUMBER_LIST: i32 = 515;
     pub const MIN_SEQUENCE_NUMBER: i32 = 516;
     pub const MANIFEST_CONTENT: i32 = 517;
+    pub const FIRST_ROW_ID_LIST: i32 = 520;
     // field_summary
     pub const CONTAINS_NULL: i32 = 509;
     pub const LOWER_BOUND: i32 = 510;
@@ -67,9 +68,11 @@ mod field_id {
     pub const UPPER_BOUNDS: i32 = 128;
     pub const UPPER_BOUNDS_KV: (i32, i32) = (129, 130);
     pub const CONTENT: i32 = 134;
+    pub const EQUALITY_IDS: i32 = 135;
     pub const REFERENCED_DATA_FILE: i32 = 143;
     pub const CONTENT_OFFSET: i32 = 144;
     pub const CONTENT_SIZE_IN_BYTES: i32 = 145;
+    pub const FIRST_ROW_ID: i32 = 142;
 
     pub const MANIFEST_FILE_NAMES: &[(&str, i32)] = &[
         ("manifest_path", MANIFEST_PATH),
@@ -80,6 +83,7 @@ mod field_id {
         ("sequence_number", SEQUENCE_NUMBER_LIST),
         ("min_sequence_number", MIN_SEQUENCE_NUMBER),
         ("content", MANIFEST_CONTENT),
+        ("first_row_id", FIRST_ROW_ID_LIST),
     ];
     pub const FIELD_SUMMARY_NAMES: &[(&str, i32)] = &[
         ("contains_null", CONTAINS_NULL),
@@ -106,9 +110,11 @@ mod field_id {
         ("lower_bounds", LOWER_BOUNDS),
         ("upper_bounds", UPPER_BOUNDS),
         ("content", CONTENT),
+        ("equality_ids", EQUALITY_IDS),
         ("referenced_data_file", REFERENCED_DATA_FILE),
         ("content_offset", CONTENT_OFFSET),
         ("content_size_in_bytes", CONTENT_SIZE_IN_BYTES),
+        ("first_row_id", FIRST_ROW_ID),
     ];
 }
 
@@ -142,6 +148,8 @@ pub struct ManifestFile {
     pub min_sequence_number: i64,
     pub added_snapshot_id: Option<i64>,
     pub partitions: Vec<FieldSummary>,
+    /// The first row ID its data files without one start from (format v3).
+    pub first_row_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -171,6 +179,7 @@ pub fn parse_manifest_list(bytes: &[u8]) -> IcebergResult<Vec<ManifestFile>> {
             min_sequence_number: 0,
             added_snapshot_id: None,
             partitions: vec![],
+            first_row_id: None,
         };
 
         for (field, id) in record.fields.iter().zip(&ids) {
@@ -184,6 +193,7 @@ pub fn parse_manifest_list(bytes: &[u8]) -> IcebergResult<Vec<ManifestFile>> {
                 MIN_SEQUENCE_NUMBER => m.min_sequence_number = read_opt_long(s, buf)?.unwrap_or(0),
                 ADDED_SNAPSHOT_ID => m.added_snapshot_id = read_opt_long(s, buf)?,
                 PARTITIONS => m.partitions = read_field_summaries(s, buf)?,
+                FIRST_ROW_ID_LIST => m.first_row_id = read_opt_long(s, buf)?,
                 _ => skip(s, buf)?,
             }
         }
@@ -269,9 +279,13 @@ pub struct DataFile {
     pub lower_bounds: Vec<(i32, Vec<u8>)>,
     /// Only for the requested field IDs.
     pub upper_bounds: Vec<(i32, Vec<u8>)>,
+    /// Field IDs of an equality delete file; empty if absent.
+    pub equality_ids: Vec<i32>,
     pub referenced_data_file: Option<String>,
     pub content_offset: Option<i64>,
     pub content_size_in_bytes: Option<i64>,
+    /// As written, then after inheritance (`planner::assign_first_row_ids`).
+    pub first_row_id: Option<i64>,
 }
 
 impl DataFile {
@@ -466,17 +480,43 @@ impl DataFileDecoder<'_> {
                         f.upper_bounds = out;
                     }
                 },
+                EQUALITY_IDS => f.equality_ids = read_int_list(s, buf)?,
                 REFERENCED_DATA_FILE => {
                     f.referenced_data_file = read_opt_str(s, buf)?.map(str::to_owned)
                 },
                 CONTENT_OFFSET => f.content_offset = read_opt_long(s, buf)?,
                 CONTENT_SIZE_IN_BYTES => f.content_size_in_bytes = read_opt_long(s, buf)?,
+                FIRST_ROW_ID => f.first_row_id = read_opt_long(s, buf)?,
                 _ => skip(s, buf)?,
             }
         }
 
         Ok(f)
     }
+}
+
+/// Read an array of ints or longs (e.g. `equality_ids`, which some writers store as longs).
+fn read_int_list(schema: &Schema, buf: &mut &[u8]) -> IcebergResult<Vec<i32>> {
+    let items = match avro::resolve(schema, buf)? {
+        None => return Ok(vec![]),
+        Some(Schema::Array(items)) => items,
+        Some(other) => {
+            return Err(err_invalid_data(format!(
+                "manifest: expected an array, found {other:?}"
+            )));
+        },
+    };
+    let mut out = vec![];
+    for_each_item(buf, |buf| {
+        let v = read_opt_long(items, buf)?
+            .ok_or_else(|| err_invalid_data("manifest: null array element"))?;
+        out.push(
+            i32::try_from(v)
+                .map_err(|_| err_invalid_data(format!("manifest: field ID {v} out of range")))?,
+        );
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 /// Read an Iceberg int-keyed map, stored either as an array of `{key, value}` records (the key
