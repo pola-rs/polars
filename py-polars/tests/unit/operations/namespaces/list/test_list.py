@@ -1862,7 +1862,7 @@ def test_list_apply_single_non_empty_nested_values_not_copied() -> None:
             pl.List(pl.List(pl.Int64)),
             {("[]", "[]"): True},
         ),
-        # Two non-empty spans, separated by empty and null rows.
+        # Several non-empty spans, separated by empty and null rows.
         (
             [[[0], [10]], [[1], []], None, [[2], [None]], [[3], [11]]],
             pl.List(pl.List(pl.Int64)),
@@ -1881,6 +1881,12 @@ def test_list_apply_single_non_empty_nested_values_not_copied() -> None:
             [[[[0]], [[]]], [[[1]], [[], [10, 11]]]],
             pl.List(pl.List(pl.List(pl.Int64))),
             {("[]", "[]", "[]"): True},
+        ),
+        # A whole intermediate list, offsets included, with a null list in it.
+        (
+            [[[[0]], []], [[[1]], [[10, 11], None, [], [None, 12]]]],
+            pl.List(pl.List(pl.List(pl.Int64))),
+            {("[]", "[]"): True, ("[]", "[]", "[]"): True},
         ),
         # A list in a struct, next to a list field that has two non-empty spans.
         (
