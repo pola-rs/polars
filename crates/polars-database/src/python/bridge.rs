@@ -89,7 +89,8 @@ fn exiting() -> bool {
     EXITING.load(Ordering::Acquire)
 }
 
-/// Set by `_at_exit` to stop [`release_queued_objects`] from taking the GIL.
+/// Set by `_at_exit` to stop [`release_queued_objects`] from taking the GIL on a thread that
+/// doesn't hold it.
 pub(crate) static RELEASE_CLOSED: RwLock<bool> = RwLock::new(false);
 
 /// Releases the Python objects dropped without the GIL, which pyo3 queues until this module's
@@ -97,12 +98,21 @@ pub(crate) static RELEASE_CLOSED: RwLock<bool> = RwLock::new(false);
 /// doesn't know it holds. A scan's live connection (a DuckDB file kept open), connection
 /// factory or credential provider would stay referenced until the next scan.
 pub(crate) fn release_queued_objects() {
-    // (Fails only while `_at_exit` is writing to it. Never wait, as the caller may hold the GIL.)
+    // SAFETY: only reads whether the interpreter exists.
+    if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
+        return;
+    }
+    // SAFETY: may be called without the GIL; null if this thread doesn't hold it.
+    if !unsafe { pyo3::ffi::PyThreadState_GetDict() }.is_null() {
+        // (a thread that holds the GIL is never ended for taking it)
+        Python::attach(|_| {});
+        return;
+    }
+    // (fails while `_at_exit` waits for or holds the write lock)
     let Ok(closed) = RELEASE_CLOSED.try_read() else {
         return;
     };
-    // SAFETY: only reads whether the interpreter exists.
-    if !*closed && !exiting() && unsafe { pyo3::ffi::Py_IsInitialized() } != 0 {
+    if !*closed && !exiting() {
         Python::attach(|_| {});
     }
 }
