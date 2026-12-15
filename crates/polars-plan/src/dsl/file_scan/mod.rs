@@ -583,6 +583,10 @@ pub struct CastColumnsPolicy {
     #[cfg_attr(feature = "serde", serde(default))]
     pub datetime_microseconds_upcast: bool,
 
+    /// Allow date to be cast to datetime.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub datetime_date_upcast: bool,
+
     /// Allow casting to change time units.
     pub datetime_convert_timezone: bool,
 
@@ -609,6 +613,7 @@ impl CastColumnsPolicy {
         datetime_microseconds_downcast: false,
         datetime_milliseconds_upcast: false,
         datetime_microseconds_upcast: false,
+        datetime_date_upcast: false,
         datetime_convert_timezone: false,
         null_upcast: true,
         categorical_to_string: false,
