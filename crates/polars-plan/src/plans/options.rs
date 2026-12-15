@@ -192,7 +192,8 @@ impl Default for FunctionFlags {
 pub enum CastingRules {
     /// Whether information may be lost during cast. E.g. a float to int is considered lossy,
     /// whereas int to int is considered lossless.
-    /// Overflowing is not considered in this flag, that's handled in `strict` casting
+    /// Overflowing is not considered in this flag, that's handled in `strict` casting.
+    /// String operands of a Categorical or Enum target are left for the kernel to look up or cast.
     FirstArgLossless,
     /// Like `FirstArgLossless`, but falls back to the deprecated supertype casting.
     // @3.0: Replace by `FirstArgLossless`.

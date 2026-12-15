@@ -483,6 +483,19 @@ pub(super) fn index_of(s: &mut [Column]) -> PolarsResult<Column> {
         InvalidOperation: "needle of `index_of` can only contain a single value, found {} values",
         needle_s.len()
     );
+    // Look up a string needle, as a cast to a Categorical would add it to the categories.
+    #[cfg(feature = "dtype-categorical")]
+    let needle_s = match series.dtype() {
+        dt @ (DataType::Categorical(..) | DataType::Enum(..)) if needle_s.dtype().is_string() => {
+            let needle = polars_ops::series::to_known_categories(needle_s.str()?, dt)?;
+            // A string with no category can't be found.
+            if needle.null_count() > needle_s.null_count() {
+                return Ok(Column::full_null(series.name().clone(), 1, &IDX_DTYPE));
+            }
+            &needle.into_column()
+        },
+        _ => needle_s,
+    };
     let needle = Scalar::new(
         needle_s.dtype().clone(),
         needle_s.get(0).unwrap().into_static(),
@@ -598,45 +611,24 @@ pub(super) fn sign(s: &Column) -> PolarsResult<Column> {
 }
 
 pub(super) fn fill_null(s: &[Column]) -> PolarsResult<Column> {
-    match (s[0].len(), s[1].len()) {
-        (a, b) if a == b || b == 1 => {
-            let series = s[0].clone();
-
-            // Nothing to fill, so return early
-            // this is done after casting as the output type must be correct
-            if series.null_count() == 0 {
-                return Ok(series);
-            }
-
-            let fill_value = s[1].clone();
-
-            // Handle Null dtype columns: fill with the fill value (changes dtype)
-            if series.dtype() == &DataType::Null {
-                return Ok(fill_value.new_from_index(0, series.len()));
-            }
-
-            // default branch
-            fn default(series: Column, fill_value: Column) -> PolarsResult<Column> {
-                let mask = series.is_not_null();
-                series.zip_with_same_type(&mask, &fill_value)
-            }
-
-            let fill_value = if series.dtype().is_categorical() && fill_value.dtype().is_string() {
-                fill_value.cast(series.dtype()).unwrap()
-            } else {
-                fill_value
-            };
-            default(series, fill_value)
-        },
-        (1, other_len) => {
-            if s[0].has_nulls() {
-                Ok(s[1].clone())
-            } else {
-                Ok(s[0].new_from_index(0, other_len))
-            }
-        },
-        (self_len, other_len) => polars_bail!(length_mismatch = "fill_null", self_len, other_len),
+    let series = &s[0];
+    let mut fill = s[1].clone();
+    broadcast_len(s)
+        .map_err(|_| polars_err!(length_mismatch = "fill_null", series.len(), fill.len()))?;
+    let dtype = series.dtype();
+    if series.has_nulls() && (dtype.is_categorical() || dtype.is_enum()) && fill.dtype().is_string()
+    {
+        // Only the strings that fill a null are cast: the cast adds them to a Categorical's
+        // categories, and raises for those an Enum lacks. A scalar fills them all.
+        if fill.len() == series.len()
+            && fill.as_scalar_column().is_none()
+            && series.null_count() != series.len()
+        {
+            fill = fill.mask(series.is_null().rechunk().downcast_as_array().values());
+        }
+        fill = fill.strict_cast(dtype)?;
     }
+    polars_ops::series::coalesce_columns(&[series.clone(), fill])
 }
 
 pub(super) fn coalesce(s: &mut [Column]) -> PolarsResult<Column> {
