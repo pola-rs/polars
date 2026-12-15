@@ -268,34 +268,84 @@ fn struct_serializer<'a>(
     materialize_serializer(f, iter, offset, take)
 }
 
+/// The serialized values of a union variant: from `positions[0]` on if `contiguous`, else at the
+/// sorted, distinct `positions` its rows use.
+struct VariantBytes {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    positions: Vec<usize>,
+    contiguous: bool,
+}
+
+impl VariantBytes {
+    fn value(&self, position: usize) -> &[u8] {
+        let i = if self.contiguous {
+            position - self.positions[0]
+        } else {
+            self.positions.binary_search(&position).unwrap()
+        };
+        &self.bytes[self.ends[i]..self.ends[i + 1]]
+    }
+}
+
 /// Writes each row as `{"<variant>": value}`, as DuckDB does, and a null row as `null`.
 fn union_serializer<'a>(
     array: &'a UnionArray,
     offset: usize,
     take: usize,
 ) -> Box<dyn JsonSerializer<Item = [u8]> + 'a + Send + Sync> {
-    // Rows may point at their variant's values in any order, so serialize the span of values the
-    // rows use once and copy each row's bytes from it.
+    // Rows may point at their variant's values in any order and repeat them, so serialize each
+    // referenced value once, in runs of consecutive positions, and copy each row's bytes. Values
+    // no row references are skipped: they may be invalid.
     let rows = offset.min(array.len())..offset.saturating_add(take).min(array.len());
     let n_variants = array.fields().len();
-    let (mut lo, mut hi) = (vec![usize::MAX; n_variants], vec![0; n_variants]);
-    for i in rows.clone() {
+    let mut positions: Vec<Vec<usize>> = vec![vec![]; n_variants];
+    for i in rows {
         let (t, slot) = array.index(i);
-        lo[t] = lo[t].min(slot);
-        hi[t] = hi[t].max(slot + 1);
+        positions[t].push(slot);
     }
-    let children: Vec<(Vec<u8>, Vec<usize>)> = (0..n_variants)
-        .map(|t| {
+    let children: Vec<VariantBytes> = positions
+        .into_iter()
+        .zip(array.fields())
+        .map(|(mut positions, child)| {
+            if !positions.is_sorted() {
+                positions.sort_unstable();
+            }
+            positions.dedup();
+            // A gap of nulls is serialized with its neighbours, as a null is always valid.
+            let validity = child.validity();
+            let contiguous = positions
+                .windows(2)
+                .all(|w| (w[0] + 1..w[1]).all(|j| validity.is_some_and(|v| !v.get_bit(j))));
+            let mut runs = Vec::new();
+            if contiguous {
+                if let (Some(&first), Some(&last)) = (positions.first(), positions.last()) {
+                    runs.push((first, last + 1 - first));
+                }
+                positions.truncate(1);
+            } else {
+                let mut run_start = 0;
+                for i in 1..=positions.len() {
+                    if i == positions.len() || positions[i] != positions[i - 1] + 1 {
+                        runs.push((positions[run_start], i - run_start));
+                        run_start = i;
+                    }
+                }
+            }
             let (mut bytes, mut ends) = (vec![], vec![0]);
-            if lo[t] < hi[t] {
-                let mut serializer =
-                    new_serializer(array.fields()[t].as_ref(), lo[t], hi[t] - lo[t]);
+            for (start, len) in runs {
+                let mut serializer = new_serializer(child.as_ref(), start, len);
                 while let Some(value) = serializer.next() {
                     bytes.extend_from_slice(value);
                     ends.push(bytes.len());
                 }
             }
-            (bytes, ends)
+            VariantBytes {
+                bytes,
+                ends,
+                positions,
+                contiguous,
+            }
         })
         .collect();
 
@@ -309,9 +359,7 @@ fn union_serializer<'a>(
             return;
         }
         let (t, slot) = array.index(i);
-        let (bytes, ends) = &children[t];
-        let pos = slot - lo[t];
-        let value = &bytes[ends[pos]..ends[pos + 1]];
+        let value = children[t].value(slot);
         serialize_item(buf, std::iter::once((names[t], value)), true);
     };
     materialize_serializer(f, 0..array.len(), offset, take)

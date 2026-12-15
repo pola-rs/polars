@@ -2460,3 +2460,24 @@ def test_union_append_resets_nesting_flags() -> None:
     t.append(st)
     t.append(st)
     assert t.n_unique() == 1
+
+
+def test_union_json_skips_unreferenced_values() -> None:
+    # Slot 2 holds a date out of range of the formatter; no row references it.
+    dates = pa.array([0, 2**31 - 1, 1], pa.date32())
+    arr = dense([0, 0], [0, 2], [dates], ["d"])
+    df = pl.DataFrame({"u": pl.Series(arr)})
+    expected = ['{"u":{"d":"1970-01-01"}}', '{"u":{"d":"1970-01-02"}}']
+    assert df.write_ndjson().splitlines() == expected
+    assert df.select(pl.struct("u").struct.json_encode()).to_series().to_list() == [
+        '{"u":{"d":"1970-01-01"}}',
+        '{"u":{"d":"1970-01-02"}}',
+    ]
+
+    # A gap of nulls is written in one pass with its neighbours; the invalid date isn't.
+    dates = pa.array([0, None, 1, 2**31 - 1, 3], pa.date32())
+    df = pl.DataFrame({"u": pl.Series(dense([0, 0, 0], [0, 2, 4], [dates], ["d"]))})
+    days = ["01", "02", "04"]
+    assert df.write_ndjson().splitlines() == [
+        f'{{"u":{{"d":"1970-01-{d}"}}}}' for d in days
+    ]
