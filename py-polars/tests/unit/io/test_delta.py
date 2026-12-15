@@ -2331,7 +2331,23 @@ def test_check_add_actions_order_compares_file_names() -> None:
     check(["/r/p=1/a b.parquet"], ["p=1/a%20b.parquet"])
     check(["s3://r/p=1/a%20b.parquet"], ["p=1/a b.parquet"])
     check(["/r/100%.parquet"], ["100%25.parquet"])
-    check(["/r/a.parquet"], ["s3://other/x/a.parquet"])
+    check(["/r/a.parquet"], ["s3://other/r/a.parquet"])
+    # Partition folders are compared in raw or decoded form; the root never is.
+    check(["/Root #/p=a b/x.parquet"], ["p=a%20b/x.parquet"])
+    check(["s3://r%20/p=a%20b/x.parquet"], ["p=a%20b/x.parquet"])
+    check(["/r/Zé=New York/x.parquet"], ["Z%C3%A9=New%20York/x.parquet"])
+    check(["/r/Zé=New York/x.parquet"], ["Zé=New York/x.parquet"])
+    check(["/r/p=1/x.parquet", "/r/p=2/x.parquet"], ["p=1/x.parquet", "p=2/x.parquet"])
+    check(["\\\\srv\\share\\t\\p=1\\a.parquet"], ["p=1/a.parquet"])
+    check(["/r/p=1/a.parquet"], ["s3://other/r/p=1/a.parquet"])
+    with pytest.raises(ComputeError, match="file_uris"):
+        check(["/r/p=1/a.parquet"], ["s3://other/r/p=2/a.parquet"])
+    with pytest.raises(ComputeError, match="file_uris"):
+        check(
+            ["/r/p=1/x.parquet", "/r/p=2/x.parquet"], ["p=2/x.parquet", "p=1/x.parquet"]
+        )
+    with pytest.raises(ComputeError, match="file_uris"):
+        check(["\\\\srv\\share\\t\\p=1\\a.parquet"], ["p=2/a.parquet"])
     # Windows UNC file_uris() use backslashes.
     check(["\\\\srv\\share\\t\\a.parquet"], ["a.parquet"])
     # An encoded slash in the add path is a folder in file_uris().
@@ -2345,6 +2361,95 @@ def test_check_add_actions_order_compares_file_names() -> None:
         check(["/r/a.parquet"], [None])
     with pytest.raises(ComputeError, match="file_uris"):
         check(["/r/a.parquet"], ["a.parquet", "b.parquet"])
+
+
+def test_check_add_actions_order_accepts_what_endswith_accepts() -> None:
+    import unicodedata
+    from urllib.parse import quote, unquote
+
+    def main_accepts(uri: str, add: str) -> bool:
+        # The check of main: the URI ends with the decoded add path at a segment start.
+        tail = unquote(add)
+        return uri == tail or uri.endswith("/" + tail)
+
+    def check(uri: str, add: str) -> bool:
+        try:
+            _check_add_actions_order([uri], pl.DataFrame({"path": [add]}))
+        except ComputeError:
+            return False
+        return True
+
+    folders = [
+        "",
+        "p=1/",
+        "p=a b/",
+        "Zé=New York/",
+        unicodedata.normalize("NFD", "Zé=New York/"),
+        "q=a#b?c+d/",
+        "q=100%25/",
+        "p=1/q=x y/",
+    ]
+    roots = ["/r", "/Root #/a b", "C:/t", "s3://bkt/t", "s3://bkt/Root%20%23"]
+    pairs: list[tuple[str, str, str]] = []
+    for root in roots:
+        for folder in folders:
+            name = "part 0+1.parquet"
+            decoded = f"{root}/{folder}{name}"
+            encoded = f"{root}/{quote(folder, safe='/=')}{quote(name)}"
+            adds = [
+                f"{folder}{name}",
+                f"{quote(folder, safe='/=')}{quote(name)}",
+                f"{quote(folder, safe='/=+')}{quote(name, safe='+')}",
+                f"s3://bkt/t/{folder}{name}",
+                f"s3://bkt/t/{quote(folder, safe='/=')}{quote(name)}",
+                f"lakefs://bkt/t/{folder}{name}",
+                f"file://{root}/{quote(folder, safe='/=')}{quote(name)}",
+                f"{root}/{folder}{name}",
+            ]
+            pairs.extend(
+                (uri, add, folder) for uri in (decoded, encoded) for add in adds
+            )
+
+    assert sum(main_accepts(*pair[:2]) for pair in pairs) > 20
+    for uri, add, _ in pairs:
+        if main_accepts(uri, add):
+            assert check(uri, add), (uri, add)
+
+    # Every swap between different partition folders that main rejects is rejected.
+    accepted = [pair for pair in pairs if main_accepts(*pair[:2])]
+    sample = accepted[::6]
+    for uri_a, _, folder_a in sample:
+        for _, add_b, folder_b in sample:
+            if folder_a != folder_b and not main_accepts(uri_a, add_b):
+                assert not check(uri_a, add_b), (uri_a, add_b)
+
+
+@pytest.mark.write_disk
+def test_scan_delta_add_actions_swapped_between_partitions(tmp_path: Path) -> None:
+    from deltalake import Field, Schema, convert_to_deltalake
+    from deltalake.schema import PrimitiveType
+
+    # A converted table repeats the file name in every partition folder.
+    for p in [1, 2]:
+        (tmp_path / f"p={p}").mkdir()
+        pl.DataFrame({"a": [p]}).write_parquet(tmp_path / f"p={p}" / "part-0.parquet")
+    convert_to_deltalake(
+        tmp_path,
+        partition_by=Schema([Field("p", PrimitiveType("long"))]),
+        partition_strategy="hive",
+    )
+    table = DeltaTable(tmp_path)
+    assert len({Path(u).name for u in table.file_uris()}) == 1
+    assert pl.scan_delta(table).filter(pl.col("a") == 1).collect().height == 1
+
+    get_add_actions = table.get_add_actions
+
+    def reordered_add_actions(*args: Any, **kwargs: Any) -> Any:
+        return pl.DataFrame(get_add_actions(*args, **kwargs)).reverse().to_arrow()
+
+    table.get_add_actions = reordered_add_actions  # type: ignore[method-assign]
+    with pytest.raises(ComputeError, match="not in file_uris\\(\\) order"):
+        pl.scan_delta(table).filter(pl.col("a") == 1).collect()
 
 
 @pytest.mark.write_disk

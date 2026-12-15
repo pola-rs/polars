@@ -94,43 +94,81 @@ def _source_sizes(
     return out
 
 
+_ADD_SCHEME_AUTHORITY = r"^[A-Za-z][A-Za-z0-9+.\\-]*://[^/]*/?"
+
+
 def _check_add_actions_order(paths: list[str], add_actions: pl.DataFrame) -> None:
     """Raise unless the add actions are in the order of `paths` (`file_uris()`)."""
-    # Only the file name is compared, never the folders or the table root: their
-    # rendering differs per backend and deltalake version (the local root is encoded in
-    # `table_uri` but not in file paths, S3 re-encodes some characters, partition values
-    # such as `Café=New York` are encoded differently), and every such mismatch would
-    # reject a correct table. Names are not unique per table (tables converted from
-    # hive-partitioned Parquet repeat `part-0.parquet` in every partition folder), so
-    # a reorder between same-named files is not detected; most snapshot mixes are.
-    # The last segment splits on `/` and `\` (Windows UNC `file_uris()` use
-    # backslashes). `file_uris()` decodes a name once (local) or re-encodes some
-    # characters (S3), and an encoded `%2F` in an add path decodes to a folder, so the
-    # last segments of the raw and of the once-decoded strings are compared.
+    # The add path, without a `scheme://authority` (shallow clones, `s3://`, lakefs
+    # hold absolute paths), is compared segment by segment with the end of its
+    # `file_uris()` entry: the partition folders and the file name, so a swap of
+    # same-named files in different partition folders is caught. The table root is
+    # never compared: its rendering differs per backend and deltalake version (the
+    # local root is encoded in `table_uri` but not in file paths, roots may hold spaces,
+    # `#` or non-ASCII characters), and every such mismatch would reject a correct
+    # table. Each segment pair matches in its raw or once-decoded form, as
+    # `file_uris()` decodes once (local) or re-encodes some characters (S3, `Café=New
+    # York` partitions); segments split on `/` and `\` (Windows UNC `file_uris()` use
+    # backslashes), and an add path with an encoded `%2F` is also split after decoding.
+    # Whatever `uri.endswith(unquote(add_path))` accepts is accepted here too.
     if "path" not in add_actions.columns or add_actions.height != len(paths):
         msg = "delta add actions are not in file_uris() order"
         raise ComputeError(msg)
-    # Exact equality of the last segments (vectorized) covers almost every file.
-    uri_names = pl.Series("uri", paths, dtype=pl.String).str.extract(r"([^/\\]*)$")
-    add_names = add_actions["path"].cast(pl.String).str.extract(r"([^/\\]*)$")
+    add = pl.col("add").str.replace(_ADD_SCHEME_AUTHORITY, "")
+    uri = pl.col("uri")
+
+    def ends_with(path: pl.Expr) -> pl.Expr:
+        return uri.str.ends_with("/" + path) | (uri == path)
+
+    # Vectorized: an add path that is the exact end of its URI at a segment boundary,
+    # raw or with `%20` decoded (the usual difference for local URIs).
     differing = (
-        (uri_names.ne_missing(add_names) | add_names.is_null()).arg_true().to_list()
+        pl.DataFrame(
+            {
+                "uri": pl.Series(paths, dtype=pl.String),
+                "add": add_actions["path"].cast(pl.String),
+            }
+        )
+        .with_row_index()
+        .filter(
+            pl.col("add").is_null()
+            | ~(
+                ~add.str.contains("\\", literal=True)
+                & (
+                    ends_with(add)
+                    | ends_with(add.str.replace_all("%20", " ", literal=True))
+                )
+            )
+        )
+        .select("index", "uri", "add")
     )
-    if not differing:
+    if differing.height == 0:
         return
     import re
     from urllib.parse import unquote
 
-    def last(x: str) -> str:
-        return re.split(r"[/\\]", x)[-1]
+    def split(x: str) -> list[str]:
+        return re.split(r"[/\\]", x)
 
-    def candidates(x: str) -> set[str]:
-        return {last(x), last(unquote(x))}
+    def segments_match(u: str, a: str) -> bool:
+        return bool({u, unquote(u)} & {a, unquote(a)})
 
-    uri_list = pl.Series(paths, dtype=pl.String).gather(differing).to_list()
-    add_list = add_actions["path"].cast(pl.String).gather(differing).to_list()
-    for uri, add in zip(uri_list, add_list, strict=True):
-        if add is None or not candidates(uri) & candidates(add):
+    def matches(uri: str, add: str | None) -> bool:
+        if add is None:
+            return False
+        uri_segments = split(uri)
+        add = re.sub(_ADD_SCHEME_AUTHORITY, "", add)
+        for add_segments in (split(add), split(unquote(add))):
+            k = len(add_segments)
+            if k <= len(uri_segments) and all(
+                segments_match(u, a)
+                for u, a in zip(uri_segments[-k:], add_segments, strict=True)
+            ):
+                return True
+        return False
+
+    for uri_, add_ in zip(differing["uri"], differing["add"], strict=True):
+        if not matches(uri_, add_):
             msg = "delta add actions are not in file_uris() order"
             raise ComputeError(msg)
 
