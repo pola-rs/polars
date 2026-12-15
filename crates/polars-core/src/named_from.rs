@@ -19,6 +19,13 @@ pub trait NamedFrom<T, Phantom: ?Sized> {
     fn new(name: PlSmallStr, _: T) -> Self;
 }
 
+/// Fallible counterpart of [`NamedFrom`], for constructions that can fail
+/// (e.g. building a list from [`Series`] of different dtypes).
+pub trait FallibleNamedFrom<T, Phantom: ?Sized>: Sized {
+    /// Initialize by name and values, returning an error if they are incompatible.
+    fn try_new(name: PlSmallStr, _: T) -> PolarsResult<Self>;
+}
+
 pub trait NamedFromOwned<T> {
     /// Initialize by name and values.
     fn from_vec(name: PlSmallStr, _: T) -> Self;
@@ -138,13 +145,13 @@ impl_named_from_range!(std::ops::Range<i32>, Int32Type);
 impl_named_from_range!(std::ops::Range<u64>, UInt64Type);
 impl_named_from_range!(std::ops::Range<u32>, UInt32Type);
 
-impl<T: AsRef<[Series]>> NamedFrom<T, ListType> for Series {
-    fn new(name: PlSmallStr, s: T) -> Self {
+impl<T: AsRef<[Series]>> FallibleNamedFrom<T, ListType> for Series {
+    fn try_new(name: PlSmallStr, s: T) -> PolarsResult<Self> {
         let series_slice = s.as_ref();
         let list_cap = series_slice.len();
 
         if series_slice.is_empty() {
-            return Series::new_empty(name, &DataType::Null);
+            return Ok(Series::new_empty(name, &DataType::Null));
         }
 
         let dt = series_slice[0].dtype();
@@ -153,14 +160,20 @@ impl<T: AsRef<[Series]>> NamedFrom<T, ListType> for Series {
 
         let mut builder = get_list_builder(dt, values_cap, list_cap, name);
         for series in series_slice {
-            builder.append_series(series).unwrap();
+            builder.append_series(series)?;
         }
-        builder.finish().into_series()
+        Ok(builder.finish().into_series())
     }
 }
 
-impl<T: AsRef<[Option<Series>]>> NamedFrom<T, [Option<Series>]> for Series {
+impl<T: AsRef<[Series]>> NamedFrom<T, ListType> for Series {
     fn new(name: PlSmallStr, s: T) -> Self {
+        <Series as FallibleNamedFrom<T, ListType>>::try_new(name, s).unwrap()
+    }
+}
+
+impl<T: AsRef<[Option<Series>]>> FallibleNamedFrom<T, [Option<Series>]> for Series {
+    fn try_new(name: PlSmallStr, s: T) -> PolarsResult<Self> {
         let series_slice = s.as_ref();
         let values_cap = series_slice.iter().fold(0, |acc, opt_s| {
             acc + opt_s.as_ref().map(|s| s.len()).unwrap_or(0)
@@ -172,9 +185,15 @@ impl<T: AsRef<[Option<Series>]>> NamedFrom<T, [Option<Series>]> for Series {
 
         let mut builder = get_list_builder(dt, values_cap, series_slice.len(), name);
         for series in series_slice {
-            builder.append_opt_series(series.as_ref()).unwrap();
+            builder.append_opt_series(series.as_ref())?;
         }
-        builder.finish().into_series()
+        Ok(builder.finish().into_series())
+    }
+}
+
+impl<T: AsRef<[Option<Series>]>> NamedFrom<T, [Option<Series>]> for Series {
+    fn new(name: PlSmallStr, s: T) -> Self {
+        <Series as FallibleNamedFrom<T, [Option<Series>]>>::try_new(name, s).unwrap()
     }
 }
 impl<'a, T: AsRef<[&'a str]>> NamedFrom<T, [&'a str]> for Series {

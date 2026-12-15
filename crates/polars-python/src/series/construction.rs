@@ -377,7 +377,9 @@ impl PySeries {
                 ));
             }
         }
-        Ok(Series::new(name.into(), series).into())
+        let s = <Series as FallibleNamedFrom<_, [Option<Series>]>>::try_new(name.into(), series)
+            .map_err(PyPolarsErr::from)?;
+        Ok(s.into())
     }
 
     #[staticmethod]
