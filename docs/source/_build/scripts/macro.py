@@ -30,8 +30,10 @@ with open("docs/source/_build/API_REFERENCE_LINKS.yml", "r") as f:
 GEO_API_REFERENCE_LINKS = "docs/source/_build/API_REFERENCE_LINKS.geo.yml"
 if os.path.exists(GEO_API_REFERENCE_LINKS):
     with open(GEO_API_REFERENCE_LINKS, "r") as f:
-        for language, links in yaml.load(f, Loader=yaml.CLoader).items():
-            API_REFERENCE_LINKS.setdefault(language, {}).update(links)
+        for language, geo_links in yaml.load(f, Loader=yaml.CLoader).items():
+            # Polars links win on a name clash
+            polars_links = API_REFERENCE_LINKS.get(language, {})
+            API_REFERENCE_LINKS[language] = geo_links | polars_links
 
 
 def create_feature_flag_link(feature_name: str) -> str:
