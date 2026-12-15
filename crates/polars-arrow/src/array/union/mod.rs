@@ -106,7 +106,7 @@ impl UnionArray {
                 let id = hash[type_ as usize];
                 if id >= fields.len() {
                     polars_bail!(ComputeError:
-    "in a union, when the ids are set, each id must be smaller than the number of fields."
+                        "in a union, when the ids are set, every type must be one of the ids"
                     )
                 } else {
                     Ok(())
@@ -171,8 +171,13 @@ impl UnionArray {
                 Some((0..length as i32).collect::<Vec<_>>().into())
             };
 
-            // all from the same field
-            let types = vec![0i8; length].into();
+            // All from the first field, under its type id if the ids are set.
+            let first = u
+                .ids
+                .as_ref()
+                .and_then(|ids| ids.first())
+                .map_or(0, |&id| id as i8);
+            let types = vec![first; length].into();
 
             Self::new(dtype, types, fields, offsets)
         } else {
@@ -183,9 +188,10 @@ impl UnionArray {
     // example:
     // * types = [5, 7, 5, 7, 7, 7, 5, 7, 7, 5, 5]
     // * ids = [5, 7]
-    // => hash = [0, 0, 0, 0, 0, 0, 1, 0, ...]
+    // => hash = [MAX, MAX, MAX, MAX, MAX, 0, MAX, 1, MAX, ...]
+    // `usize::MAX` marks ids without a field, which `try_new` rejects in `types`.
     fn id_map(ids: &[i32]) -> PolarsResult<[usize; 128]> {
-        let mut hash = [0; 128];
+        let mut hash = [usize::MAX; 128];
         for (pos, &id) in ids.iter().enumerate() {
             if !(0..=127).contains(&id) {
                 polars_bail!(ComputeError:

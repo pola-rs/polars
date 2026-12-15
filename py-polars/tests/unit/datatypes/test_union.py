@@ -2395,3 +2395,16 @@ def test_union_concat_list_and_arr() -> None:
     assert out["to_array"].dtype == pl.Array(INT_STR, 2)
     assert_values(out["to_array"], expected)
     assert_values(out["reversed"], [r[::-1] for r in expected])
+
+
+@pytest.mark.parametrize("types", [[5, 6, 7], [5, -1, 7], [5, 8, 7]])
+def test_union_from_arrow_unknown_type_code(types: list[int]) -> None:
+    children = [pa.array([1, 2, 3], pa.int64()), pa.array(["a", "b", "c"])]
+    arr = dense(types, [0, 1, 0], children, ["i", "s"], [5, 7])
+    with pytest.raises(ComputeError, match="every type must be"):
+        pl.from_arrow(arr)
+    arr = pa.UnionArray.from_sparse(
+        pa.array(types, pa.int8()), children, ["i", "s"], [5, 7]
+    )
+    with pytest.raises(ComputeError, match="every type must be"):
+        pl.from_arrow(arr)
