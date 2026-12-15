@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import io
+import os
+import subprocess
+import sys
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -858,3 +861,25 @@ def test_explode_list_read_from_parquet_30175() -> None:
     df.write_parquet(f)
     f.seek(0)
     assert_frame_equal(pl.read_parquet(f).explode("a"), df.explode("a"))
+
+
+def test_explode_sliced_list_with_nulls_memory() -> None:
+    # Exploding a slice of a list with nulls used to reserve room for every value
+    # before the slice.
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            """\
+import polars as pl
+
+big = pl.repeat(None, 100_000_000, dtype=pl.Null, eager=True).implode()
+s = pl.concat([big, pl.Series([None, [None]], dtype=pl.List(pl.Null))], rechunk=True)
+assert s.slice(1).explode().to_list() == [None, None]
+print("OK", end="")
+""",
+        ],
+        env={**os.environ, "POLARS_OOMKILL_THRESHOLD_MB": "100"},
+    )
+
+    assert out == b"OK"

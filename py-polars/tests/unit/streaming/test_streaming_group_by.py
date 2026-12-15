@@ -1294,3 +1294,30 @@ def test_streaming_group_by_agg_of_explode() -> None:
     assert "in-memory-map" not in plan
     expected = expected.join(lf.select("g").collect(), on="g", how="right")
     assert_frame_equal(q.collect(), expected.select(q.collect_schema().names()))
+
+
+def test_streaming_group_by_n_unique_of_explode() -> None:
+    lf = pl.LazyFrame(
+        {
+            "g": [1, 3, 1, 2, 3, 1, 2, 3, 1, 3],
+            "x": [[1, 2], [3, None], None, [], [4], [5, 6, 1], [], [10, 4], [9], None],
+        },
+        schema={"g": pl.Int64, "x": pl.List(pl.Int64)},
+    )
+    x = pl.col("x").explode()
+    q = lf.group_by("g").agg(
+        x.n_unique().alias("n_unique"),
+        x.drop_nulls().n_unique().alias("non_null"),
+    )
+
+    # Reduced directly, not by deduplicating (key, value) pairs in another group-by.
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "n_unique()" in plan
+    expected = pl.DataFrame(
+        {"g": [1, 2, 3], "n_unique": [6, 0, 4], "non_null": [5, 0, 3]},
+        schema_overrides={
+            "n_unique": pl.get_index_type(),
+            "non_null": pl.get_index_type(),
+        },
+    )
+    assert_frame_equal(q.collect().sort("g"), expected)

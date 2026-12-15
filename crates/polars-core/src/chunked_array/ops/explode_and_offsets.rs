@@ -106,6 +106,7 @@ impl ChunkExplode for ListChunked {
                 listarr.null_count() > 0 || (options.empty_as_null && ca.has_empty_lists()),
                 "could have fast exploded"
             );
+            let values_span = (offsets[offsets.len() - 1] - offsets[0]) as usize;
             let (indices, new_offsets) = if listarr.null_count() == 0 {
                 // SPECIALIZED path.
                 let inner_phys = self.inner_dtype().to_physical();
@@ -114,8 +115,7 @@ impl ChunkExplode for ListChunked {
                     return Ok(self.explode_specialized(values, offsets, offsets_buf, options));
                 }
                 // Use gather
-                let mut indices =
-                    MutablePrimitiveArray::<IdxSize>::with_capacity(*offsets_buf.last() as usize);
+                let mut indices = MutablePrimitiveArray::<IdxSize>::with_capacity(values_span);
                 let mut new_offsets = Vec::with_capacity(listarr.len() + 1);
                 let mut current_offset = 0i64;
                 let mut iter = offsets.iter();
@@ -141,8 +141,9 @@ impl ChunkExplode for ListChunked {
                 // we have already ensured that validity is not none.
                 let validity = listarr.validity().unwrap();
 
-                let mut indices =
-                    MutablePrimitiveArray::<IdxSize>::with_capacity(*offsets_buf.last() as usize);
+                let mut indices = MutablePrimitiveArray::<IdxSize>::with_capacity(
+                    values_span + listarr.null_count(),
+                );
                 let mut new_offsets = Vec::with_capacity(listarr.len() + 1);
                 let mut current_offset = 0i64;
                 let mut iter = offsets.iter();

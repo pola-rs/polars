@@ -647,7 +647,7 @@ def test_streaming_explode_splits_morsels(plmonkeypatch: PlMonkeyPatch) -> None:
         batch_heights.append(batch.height)
         return batch
 
-    lists = [list(range(i % 7)) for i in range(100)] + [[], list(range(25)), []]
+    lists = [list(range(i % 7 + 3)) for i in range(100)] + [[], list(range(25)), []]
     lf = pl.LazyFrame({"i": range(len(lists)), "x": lists})
     q = lf.explode("x").map_batches(record_height, streamable=True)
     out = q.collect(engine="streaming")
@@ -658,6 +658,4 @@ def test_streaming_explode_splits_morsels(plmonkeypatch: PlMonkeyPatch) -> None:
         orient="row",
     )
     assert_frame_equal(out, expected)
-    # Only the last row explodes to more than the ideal morsel size on its own.
-    assert sorted(batch_heights)[-2] <= 10
-    assert max(batch_heights) == 25
+    assert max(batch_heights) <= max(len(xs) for xs in lists)

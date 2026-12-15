@@ -682,9 +682,11 @@ fn try_lower_elementwise_scalar_agg_expr(
                         } => (input[0].node(), false),
                         _ => (*uniq_input, true),
                     };
-                    if unique_reducible(uniq_input, expr_arena) {
+                    if input_dtype(uniq_input).is_some_and(|dt| supports_unique_reduction(&dt)) {
                         let uniq_input_id = canonical_exprs.resolve(uniq_input, expr_arena);
-                        let n_unique = if unique_input_ids.contains(&uniq_input_id) {
+                        let n_unique = if unique_reducible(uniq_input, expr_arena)
+                            && unique_input_ids.contains(&uniq_input_id)
+                        {
                             // Count the unique list that is already computed.
                             let unique = AExprBuilder::function(
                                 vec![ExprIR::from_node(uniq_input, expr_arena)],
