@@ -74,14 +74,16 @@ fn parse_hive_string_and_decode(part: &'_ str) -> Option<(&'_ str, std::borrow::
 /// Where hive parsing of `path` starts, and whether its segments are URL-encoded.
 ///
 /// A Hugging Face file URL encodes the repository's file path on top of the hive encoding, and its
-/// revision is never a hive part.
+/// revision is never a hive part. A bucket has no revision.
 fn hive_path_start(path: &PlRefPath, hive_start_idx: usize) -> (usize, bool) {
     let path = path.as_str();
     let file_path_start = path
         .strip_prefix("https://huggingface.co/")
         .and_then(|rest| {
-            let revision = rest.find("/resolve/")? + "/resolve/".len();
-            let file_path = revision + rest[revision..].find('/')? + 1;
+            let mut file_path = rest.find("/resolve/")? + "/resolve/".len();
+            if !rest.starts_with("buckets/") {
+                file_path += rest[file_path..].find('/')? + 1;
+            }
             Some(path.len() - rest.len() + file_path)
         });
     match file_path_start {
@@ -356,6 +358,11 @@ mod tests {
         assert_eq!(
             hive_names(&format!("{hf}/year%3D2025/b%3D1/f.parquet")),
             Some(vec!["b".to_owned()])
+        );
+        // A bucket URL has no revision.
+        assert_eq!(
+            hive_names("https://huggingface.co/buckets/ns/r/resolve/year%3D2025/f.parquet"),
+            Some(vec!["year".to_owned()])
         );
     }
 }
