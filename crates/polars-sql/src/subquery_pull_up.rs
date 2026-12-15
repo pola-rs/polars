@@ -28,10 +28,10 @@ use polars_core::utils::get_supertype;
 use polars_lazy::prelude::*;
 use sqlparser::ast::{
     BinaryOperator as SQLBinaryOperator, Distinct, ExcludeSelectItem, Expr as SQLExpr, Function,
-    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectName, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, TableAlias,
-    TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue, Visit,
-    Visitor, VisitorMut, WindowSpec, WindowType,
+    FunctionArg, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
+    JoinOperator, ObjectName, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr,
+    TableAlias, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue,
+    Visit, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -39,6 +39,7 @@ use sqlparser::parser::Parser;
 use crate::context::{TableInfo, combine_conditions, flatten_and_conditions};
 use crate::dyn_visit::{visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
+use crate::group_context::ValueOverNoRows;
 use crate::sql_expr::{parse_sql_expr, to_sql_interface_err};
 use crate::sql_visitors::{
     expr_contains_scalar_subquery, expr_contains_subquery, expr_has_window_functions,
@@ -492,6 +493,24 @@ pub(crate) fn select_values<S: Into<String>>(
         })
         .collect();
     Ok(*query)
+}
+
+/// The call `<name>(<args>)`.
+pub(crate) fn sql_function(name: &str, args: Vec<FunctionArg>) -> Function {
+    Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    }
 }
 
 /// `query` as a derived table named `name`.
@@ -1491,34 +1510,14 @@ pub(crate) fn has_aggregate(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> b
     .is_some()
 }
 
-/// Whether `expr` is NULL when it aggregates no rows: an aggregate other than a count,
-/// possibly cast, negated or combined with a constant by arithmetic.
+/// Whether `expr` is NULL when it aggregates no rows: such an aggregate, possibly cast,
+/// negated or combined with a constant by arithmetic.
 fn null_over_no_rows(ctx: &SQLContext, expr: &SQLExpr) -> bool {
-    use PolarsSQLFunctions::*;
     match strip_nested(expr) {
-        SQLExpr::Function(function) if function.over.is_none() => matches!(
-            PolarsSQLFunctions::try_from_sql(function, ctx),
-            Ok(ArbitraryValue
-                | Avg
-                | BoolAnd
-                | BoolOr
-                | Corr
-                | CovarPop
-                | CovarSamp
-                | First
-                | FirstValue
-                | Last
-                | Max
-                | MaxBy
-                | Median
-                | Min
-                | MinBy
-                | QuantileCont
-                | QuantileDisc
-                | StdDev
-                | Sum
-                | Variance)
-        ),
+        SQLExpr::Function(function) if function.over.is_none() => {
+            PolarsSQLFunctions::try_from_sql(function, ctx)
+                .is_ok_and(|f| f.value_over_no_rows() == Some(ValueOverNoRows::Null))
+        },
         SQLExpr::Cast { expr, .. }
         | SQLExpr::UnaryOp {
             op: SQLUnaryOperator::Minus,
@@ -1545,22 +1544,12 @@ fn null_over_no_rows(ctx: &SQLContext, expr: &SQLExpr) -> bool {
 /// `ROW_NUMBER() OVER (PARTITION BY .. ORDER BY ..)`.
 fn row_number(partition_by: Vec<SQLExpr>, order_by: Vec<OrderByExpr>) -> SQLExpr {
     SQLExpr::Function(Function {
-        name: ObjectName::from(vec![Ident::new("ROW_NUMBER")]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: vec![],
-            clauses: vec![],
-        }),
-        filter: None,
-        null_treatment: None,
         over: Some(WindowType::WindowSpec(WindowSpec {
             window_name: None,
             partition_by,
             order_by,
             window_frame: None,
         })),
-        within_group: vec![],
+        ..sql_function("ROW_NUMBER", vec![])
     })
 }

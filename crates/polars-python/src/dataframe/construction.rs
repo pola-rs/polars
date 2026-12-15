@@ -63,7 +63,7 @@ impl PyDataFrame {
         let capacity = data.len()?;
         let mut buffers: Vec<_> = schema
             .iter_values()
-            .map(|dtype| AnyValueBufferBatched::new(dtype, capacity))
+            .map(|dtype| AnyValueBufferBatched::new(dtype, capacity, strict))
             .collect();
         let temporal = temporal_dtypes(&schema);
         let read = |record: &Bound<PyAny>, i: usize| {
@@ -173,7 +173,7 @@ impl PyDataFrame {
         let capacity = data.len()?;
         let mut buffers: Vec<_> = schema
             .iter_values()
-            .map(|dtype| AnyValueBufferBatched::new(dtype, capacity))
+            .map(|dtype| AnyValueBufferBatched::new(dtype, capacity, strict))
             .collect();
         let temporal = temporal_dtypes(&schema);
         let mut height = leading.len();
@@ -232,7 +232,7 @@ impl PyDataFrame {
 fn temporal_dtypes(schema: &Schema) -> Vec<Option<&DataType>> {
     schema
         .iter_values()
-        .map(|dtype| dtype.contains_time_units().then_some(dtype))
+        .map(|dtype| dtype.contains_time_unit(|_| true).then_some(dtype))
         .collect()
 }
 

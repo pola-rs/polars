@@ -5,7 +5,8 @@ use polars_arrow::datatypes::{
     ArrowDataType, ArrowSchema, ExtensionType, Field, IntervalUnit, MAINTAIN_PL_TYPE, Metadata,
     PARQUET_EMPTY_STRUCT, PL_KEY, TimeUnit,
 };
-use polars_error::{PolarsResult, polars_bail};
+use polars_error::{PolarsResult, polars_bail, polars_ensure};
+use polars_utils::aliases::{InitHashMaps, PlHashSet};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
 
@@ -31,6 +32,7 @@ pub fn parquet_to_arrow_schema_with_options(
     options: &SchemaInferenceOptions,
     arrow_hints: Option<&ArrowSchema>,
 ) -> PolarsResult<ArrowSchema> {
+    ensure_unique_names(fields)?;
     let fields = fields
         .iter()
         .map(|f| {
@@ -42,11 +44,21 @@ pub fn parquet_to_arrow_schema_with_options(
         })
         .collect::<PolarsResult<Vec<Option<Field>>>>()?;
 
-    Ok(fields
-        .into_iter()
-        .flatten()
-        .map(|x| (x.name.clone(), x))
-        .collect())
+    ArrowSchema::try_from_iter_check_duplicates(
+        fields
+            .into_iter()
+            .flatten()
+            .map(|x| Ok((x.name.clone(), x))),
+    )
+}
+
+/// Errors if two of `fields` share a name, including fields without a physical column.
+pub(crate) fn ensure_unique_names(fields: &[ParquetType]) -> PolarsResult<()> {
+    let mut seen = PlHashSet::with_capacity(fields.len());
+    for f in fields {
+        polars_ensure!(seen.insert(f.name()), duplicate = f.name());
+    }
+    Ok(())
 }
 
 fn from_int32(
@@ -217,25 +229,22 @@ fn to_primitive_type_inner(
     primitive_type: &PrimitiveType,
     options: &SchemaInferenceOptions,
 ) -> ArrowDataType {
+    let (logical_type, converted_type) = match primitive_type.logical_type {
+        // a logical type this reader doesn't know leaves only the physical type
+        Some(PrimitiveLogicalType::Unrecognized) => (None, None),
+        logical_type => (logical_type, primitive_type.converted_type),
+    };
     match primitive_type.physical_type {
         PhysicalType::Boolean => ArrowDataType::Boolean,
-        PhysicalType::Int32 => {
-            from_int32(primitive_type.logical_type, primitive_type.converted_type)
-        },
-        PhysicalType::Int64 => {
-            from_int64(primitive_type.logical_type, primitive_type.converted_type)
-        },
+        PhysicalType::Int32 => from_int32(logical_type, converted_type),
+        PhysicalType::Int64 => from_int64(logical_type, converted_type),
         PhysicalType::Int96 => ArrowDataType::Timestamp(options.int96_coerce_to_timeunit, None),
         PhysicalType::Float => ArrowDataType::Float32,
         PhysicalType::Double => ArrowDataType::Float64,
-        PhysicalType::ByteArray => {
-            from_byte_array(&primitive_type.logical_type, &primitive_type.converted_type)
+        PhysicalType::ByteArray => from_byte_array(&logical_type, &converted_type),
+        PhysicalType::FixedLenByteArray(length) => {
+            from_fixed_len_byte_array(length, logical_type, converted_type)
         },
-        PhysicalType::FixedLenByteArray(length) => from_fixed_len_byte_array(
-            length,
-            primitive_type.logical_type,
-            primitive_type.converted_type,
-        ),
     }
 }
 
@@ -274,6 +283,13 @@ fn apply_leaf_arrow_hint(
                 inner,
                 ..(**ext).clone()
             }))
+        },
+        // A logical type this reader doesn't know leaves only the physical type (so an
+        // extension type, above, is kept only if its storage is that physical type)
+        (hint, _) if primitive_type.logical_type == Some(PrimitiveLogicalType::Unrecognized) => {
+            let is_physical = hint == dtype
+                || (is_byte_array && matches!(hint, D::Binary | D::LargeBinary | D::BinaryView));
+            return is_physical.then(|| dtype.clone());
         },
         (D::Dictionary(key, value, ordered), _) => match value.as_ref() {
             D::Utf8 | D::LargeUtf8 | D::Utf8View if is_byte_array => {

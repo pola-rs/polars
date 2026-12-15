@@ -975,7 +975,6 @@ def _df_many_types() -> pl.DataFrame:
     )
 
 
-# TODO: uncomment dtype when fixed
 @pytest.mark.parametrize(
     "expr",
     [

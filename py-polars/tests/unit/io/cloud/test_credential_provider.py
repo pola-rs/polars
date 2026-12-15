@@ -637,6 +637,14 @@ def test_credential_provider_python_builder_cache(
             lambda *a, **kw: provider_init(*a, **kw),
         )
 
+        # Other code in this process may also build AWS providers, so only count
+        # the profiles used here.
+        def init_count() -> int:
+            return sum(
+                c.kwargs.get("profile_name") in ("A", "B")
+                for c in provider_init.call_args_list
+            )
+
         cx.setattr(
             pl.CredentialProviderAWS,
             "retrieve_credentials_impl",
@@ -655,17 +663,17 @@ def test_credential_provider_python_builder_cache(
                 credential_provider="auto",
             )
 
-        assert provider_init.call_count == 0
+        assert init_count() == 0
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 1
+        assert init_count() == 1
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 1
+        assert init_count() == 1
 
         with pytest.raises(OSError):
             pl.scan_parquet(
@@ -678,12 +686,12 @@ def test_credential_provider_python_builder_cache(
                 credential_provider="auto",
             ).collect()
 
-        assert provider_init.call_count == 2
+        assert init_count() == 2
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 2
+        assert init_count() == 2
 
         cx.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
 
@@ -694,12 +702,12 @@ def test_credential_provider_python_builder_cache(
         # +0 due to Rust-side object store cache-hit on build
         # +1 due to Rust-side object store rebuilding on error
 
-        assert provider_init.call_count == 3
+        assert init_count() == 3
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 4
+        assert init_count() == 4
 
     with plmonkeypatch.context() as cx:
         cx.setenv("POLARS_VERBOSE", "1")

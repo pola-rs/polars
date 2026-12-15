@@ -16,7 +16,7 @@ pub(super) struct DslConversionContext<'a> {
     #[cfg(feature = "parquet")]
     pub(super) encryption_sharing: polars_io::parquet::encryption::EncryptionSharing,
     /// The `Recursive` nodes whose step is being converted, with their working table schema.
-    pub(super) recursions: Vec<(UniqueId, SchemaRef)>,
+    pub(super) recursions: Vec<(UniqueId, Arc<Schema>)>,
 }
 
 pub(super) fn expand_expressions(

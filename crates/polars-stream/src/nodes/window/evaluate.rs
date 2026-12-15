@@ -40,6 +40,7 @@ pub(super) fn evaluate(
     num_pipelines: usize,
     morsels: Vec<Vec<StoredMorsel>>,
     morsel_ctx: LeastRecentSpillContext,
+    partition_ctx: MostRecentSpillContext,
     state: &ExecutionState,
 ) -> PolarsResult<FlushState> {
     // Morsels can share a sequence number, so ties keep the order of pipelines and arrival.
@@ -51,7 +52,6 @@ pub(super) fn evaluate(
         first_rows.push(num_rows as IdxSize);
         num_rows += m.sf.height();
     }
-    let partition_ctx = MostRecentSpillContext::new("window-partitions".into(), None);
     if num_rows == 0 {
         return Ok(FlushState::new(
             Vec::new(),
@@ -194,13 +194,11 @@ pub(super) fn evaluate_sink_partitions(
     tuning: &WindowTuning,
     num_pipelines: usize,
     sink: SinkPartitions,
+    morsel_ctx: LeastRecentSpillContext,
     state: &ExecutionState,
 ) -> PolarsResult<FlushState> {
     let (partitions, bytes, partition_ctx) = sink.finish();
-    let spill_ctxs = (
-        LeastRecentSpillContext::new("window".into(), None),
-        partition_ctx,
-    );
+    let spill_ctxs = (morsel_ctx, partition_ctx);
     let num_rows: usize = partitions.iter().flatten().map(|sf| sf.height()).sum();
     if num_rows == 0 {
         return Ok(FlushState::new(Vec::new(), 0, spill_ctxs));

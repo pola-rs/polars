@@ -58,7 +58,7 @@ pub(super) fn extract_groups(
         unreachable!() // Implementation error if it isn't a struct.
     };
     let names = fields
-        .iter()
+        .iter_field_refs()
         .map(|fld| fld.name.as_str())
         .collect::<Vec<_>>();
 

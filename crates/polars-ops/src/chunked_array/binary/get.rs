@@ -13,7 +13,7 @@ fn get_byte(bytes: Option<&[u8]>, idx: Option<i64>, null_on_oob: bool) -> Polars
         if null_on_oob {
             Ok(None)
         } else {
-            polars_bail!(ComputeError: "get index is out of bounds")
+            polars_bail!(OutOfBounds: "get index is out of bounds")
         }
     } else {
         Ok(Some(bytes[idx as usize]))

@@ -403,7 +403,7 @@ pub(super) fn fb_to_schema(
 
     for field in fields {
         let (field, ipc_field) = deserialize_field(field?)?;
-        arrow_schema.insert(field.name.clone(), field);
+        arrow_schema.try_insert(field.name.clone(), field)?;
         ipc_fields.push(ipc_field);
     }
 

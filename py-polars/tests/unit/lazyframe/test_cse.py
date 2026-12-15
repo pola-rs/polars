@@ -1949,6 +1949,25 @@ def test_cspe_nested_user_caches_28945() -> None:
     )
 
 
+@pytest.mark.parametrize("with_columns", [False, True])
+def test_cspe_cache_at_root_31221(with_columns: bool) -> None:
+    lf = pl.LazyFrame({"key": [1, 2], "value": [3, 4]})
+    if with_columns:
+        lf = lf.with_columns(value=pl.col("value") + 1)
+    q = lf.join(lf, on="key").cache()
+
+    assert "CACHE[id:" in q.explain()
+    offset = int(with_columns)
+    expected = pl.DataFrame(
+        {
+            "key": [1, 2],
+            "value": [3 + offset, 4 + offset],
+            "value_right": [3 + offset, 4 + offset],
+        }
+    )
+    assert_frame_equal(q.collect(), expected, check_row_order=False)
+
+
 def test_cse_single_scalar_does_not_broadcast_28407() -> None:
     e = pl.lit(5).abs()
     q = pl.LazyFrame({"a": [1, 2, 3]}).select((e + e).alias("o"))

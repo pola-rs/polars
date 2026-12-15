@@ -64,7 +64,7 @@ impl DataFrame {
 
         let mut buffers: Vec<_> = schema
             .iter_values()
-            .map(|dtype| AnyValueBufferBatched::new(dtype, capacity))
+            .map(|dtype| AnyValueBufferBatched::new(dtype, capacity, false))
             .collect();
 
         let mut expected_len = 0;

@@ -150,8 +150,8 @@ pub(super) fn slice(args: &mut [Column]) -> PolarsResult<Column> {
     let offset_s = &args[1];
     let length_s = &args[2];
 
-    let target_len = offset_s.len().max(length_s.len());
-    if list_ca.len() == 1 && target_len > 1 {
+    let target_len = broadcast_len([offset_s, length_s])?;
+    if list_ca.len() == 1 && target_len != 1 {
         let single_list = list_ca.get_as_series(0);
         let length_ca = length_s.cast(&DataType::Int64)?;
         let length_ca = length_ca.i64().unwrap();
@@ -388,7 +388,7 @@ pub(super) fn join(s: &[Column], ignore_nulls: bool) -> PolarsResult<Column> {
 #[cfg(feature = "dtype-array")]
 pub(super) fn to_array(s: &Column, width: usize) -> PolarsResult<Column> {
     if let DataType::List(inner) = s.dtype() {
-        s.cast(&DataType::Array(inner.clone(), width))
+        s.cast_with_options(&DataType::Array(inner.clone(), width), CastOptions::Strict)
     } else {
         polars_bail!(ComputeError: "expected List dtype, got {}", s.dtype())
     }

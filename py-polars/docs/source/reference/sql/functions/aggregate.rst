@@ -1,6 +1,11 @@
 Aggregate
 =========
 
+An aggregate accepts an ``ORDER BY`` in its arguments, as in ``FIRST(x ORDER BY y)``. The
+aggregates that depend on the order of their values (``ANY_VALUE``, ``FIRST``, ``LAST``,
+``MAX_BY``, ``MIN_BY``, as well as ``ARRAY_AGG`` and ``STRING_AGG``) read them in that order;
+for the others, such as ``SUM``, it has no effect.
+
 .. list-table::
    :header-rows: 1
    :widths: 20 60

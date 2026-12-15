@@ -169,8 +169,8 @@ impl<'a> AnyValue<'a> {
         unsafe {
             arr.values()
                 .iter()
-                .zip(*flds)
-                .map(move |(arr, fld)| arr_to_any_value(&**arr, *idx, fld.dtype()))
+                .zip(flds.iter_values())
+                .map(move |(arr, dtype)| arr_to_any_value(&**arr, *idx, dtype))
         }
     }
 

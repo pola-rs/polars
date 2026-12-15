@@ -26,6 +26,8 @@ pub struct CsvReaderBuilder {
     pub prefetch_limit: RelaxedCell<usize>,
     pub prefetch_semaphore: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
+    /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
+    pub progressive_carry: Arc<std::sync::atomic::AtomicUsize>,
     /// Shared with every file in the scan. Only relevant for `DynByteSourceBuilder::FilePread`.
     pub file_read_context: std::sync::OnceLock<FileReadContext>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
@@ -132,6 +134,7 @@ impl FileReaderBuilder for CsvReaderBuilder {
                 prefetch_limit: self.prefetch_limit.load(),
                 prefetch_semaphore: Arc::clone(self.prefetch_semaphore.get().unwrap()),
                 shared_prefetch_wait_group_slot: Arc::clone(&self.shared_prefetch_wait_group_slot),
+                progressive_carry: Arc::clone(&self.progressive_carry),
                 prev_all_spawned: None,
                 current_all_spawned: None,
             },

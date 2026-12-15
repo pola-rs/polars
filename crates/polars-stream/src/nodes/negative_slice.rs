@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
 
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 use crate::nodes::in_memory_source::InMemorySourceNode;
 
 /// A node that will pass-through up to length rows, starting at start_offset.
@@ -31,17 +31,13 @@ pub struct NegativeSliceNode {
 }
 
 impl NegativeSliceNode {
-    pub fn new(
-        slice_offset: i64,
-        length: usize,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
-    ) -> Self {
+    pub fn new(slice_offset: i64, length: usize, metrics: &NodeMetricsRegistry) -> Self {
         assert!(slice_offset < 0);
         Self {
             state: NegativeSliceState::Buffering(Buffer::default()),
             slice_offset,
             length,
-            spill_ctx: MostRecentSpillContext::new("negative-slice".into(), task_metrics),
+            spill_ctx: metrics.spill_context("negative-slice".into(), MostRecentSpillContext::new),
         }
     }
 }

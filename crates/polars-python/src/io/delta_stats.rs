@@ -277,7 +277,9 @@ fn kind(primitive_type: &PrimitiveType) -> Kind {
                 | IntegerType::UInt64,
             ) => Kind::Unsigned,
             L::Integer(_) => Kind::Plain,
-            L::Time { .. } | L::Unknown | L::Bson | L::Uuid | L::Float16 => Kind::Unsupported,
+            L::Time { .. } | L::Unknown | L::Bson | L::Uuid | L::Float16 | L::Unrecognized => {
+                Kind::Unsupported
+            },
         };
     }
 

@@ -1,12 +1,10 @@
 use super::*;
 
-#[allow(clippy::all)]
-fn from_chunks_list_dtype(chunks: &mut Vec<ArrayRef>, dtype: DataType) -> DataType {
+fn from_chunks_list_dtype(chunks: &[ArrayRef], dtype: DataType) -> PolarsResult<DataType> {
     // ensure we don't get List<null>
-    if let Some(arr) = chunks.get(0) {
-        DataType::from_arrow_dtype(arr.dtype())
-    } else {
-        dtype
+    match chunks.first() {
+        Some(arr) => DataType::from_arrow_dtype(arr.dtype()),
+        None => Ok(dtype),
     }
 }
 
@@ -68,17 +66,17 @@ where
         }
     }
 
-    pub fn try_from_chunk_iter<I, A, E>(name: PlSmallStr, iter: I) -> Result<Self, E>
+    pub fn try_from_chunk_iter<I, A>(name: PlSmallStr, iter: I) -> PolarsResult<Self>
     where
-        I: IntoIterator<Item = Result<A, E>>,
+        I: IntoIterator<Item = PolarsResult<A>>,
         T: PolarsDataType<Array = A>,
         A: Array,
     {
-        let chunks: Result<_, _> = iter
+        let chunks = iter
             .into_iter()
             .map(|x| Ok(Box::new(x?) as Box<dyn Array>))
-            .collect();
-        unsafe { Ok(Self::from_chunks(name, chunks?)) }
+            .collect::<PolarsResult<_>>()?;
+        unsafe { Self::try_from_chunks(name, chunks) }
     }
 
     pub(crate) fn from_chunk_iter_and_field<I>(field: Arc<Field>, chunks: I) -> Self
@@ -110,16 +108,25 @@ where
     ///
     /// # Safety
     /// The Arrow datatype of all chunks must match the [`PolarsDataType`] `T`.
-    pub unsafe fn from_chunks(name: PlSmallStr, mut chunks: Vec<ArrayRef>) -> Self {
+    pub unsafe fn from_chunks(name: PlSmallStr, chunks: Vec<ArrayRef>) -> Self {
+        unsafe { Self::try_from_chunks(name, chunks) }
+            .expect("invalid arrow dtype for ChunkedArray")
+    }
+
+    /// Like [`Self::from_chunks`], but errors if the Arrow dtype has no valid Polars dtype.
+    ///
+    /// # Safety
+    /// The Arrow datatype of all chunks must match the [`PolarsDataType`] `T`.
+    pub unsafe fn try_from_chunks(name: PlSmallStr, chunks: Vec<ArrayRef>) -> PolarsResult<Self> {
         let dtype = match T::get_static_dtype() {
-            dtype @ DataType::List(_) => from_chunks_list_dtype(&mut chunks, dtype),
+            dtype @ DataType::List(_) => from_chunks_list_dtype(&chunks, dtype)?,
             #[cfg(feature = "dtype-array")]
-            dtype @ DataType::Array(_, _) => from_chunks_list_dtype(&mut chunks, dtype),
+            dtype @ DataType::Array(_, _) => from_chunks_list_dtype(&chunks, dtype)?,
             #[cfg(feature = "dtype-struct")]
-            dtype @ DataType::Struct(_) => from_chunks_list_dtype(&mut chunks, dtype),
+            dtype @ DataType::Struct(_) => from_chunks_list_dtype(&chunks, dtype)?,
             dt => dt,
         };
-        Self::from_chunks_and_dtype(name, chunks, dtype)
+        Ok(unsafe { Self::from_chunks_and_dtype(name, chunks, dtype) })
     }
 
     /// # Safety

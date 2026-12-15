@@ -1,4 +1,5 @@
 #![allow(unsafe_op_in_unsafe_fn)]
+use std::hash::{BuildHasher, Hash};
 use std::mem::MaybeUninit;
 
 use polars_arrow::array::{
@@ -9,9 +10,11 @@ use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and_many;
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::offset::Offsets;
+use polars_arrow::trusted_len::TrustedLen;
 use polars_arrow::types::{NativeType, Offset};
 use polars_compute::cast::binary_to_binview;
 use polars_dtype::categorical::CatNative;
+use polars_utils::aliases::PlFixedStateQuality;
 use polars_utils::float16::pf16;
 
 use crate::fixed::numeric::FixedLengthEncoding;
@@ -640,6 +643,29 @@ unsafe fn encode_bins<'a>(
     }
 }
 
+/// The hashes of a binary or string array, or `None` for other arrays. Strings are hashed like
+/// the categories of a `CategoricalMapping`, so a string and an equal category hash equally.
+fn hash_variable_width(array: &dyn Array) -> Option<PrimitiveArray<u64>> {
+    fn hash<'a, T: Hash + ?Sized + 'a>(
+        values: impl TrustedLen<Item = Option<&'a T>>,
+    ) -> PrimitiveArray<u64> {
+        let hasher = PlFixedStateQuality::default();
+        PrimitiveArray::from_trusted_len_iter(values.map(|v| v.map(|v| hasher.hash_one(v))))
+    }
+
+    use ArrowDataType as D;
+    let any = array.as_any();
+    Some(match array.dtype() {
+        D::Binary => hash(any.downcast_ref::<BinaryArray<i32>>().unwrap().iter()),
+        D::LargeBinary => hash(any.downcast_ref::<BinaryArray<i64>>().unwrap().iter()),
+        D::BinaryView => hash(any.downcast_ref::<BinaryViewArray>().unwrap().iter()),
+        D::Utf8 => hash(any.downcast_ref::<Utf8Array<i32>>().unwrap().iter()),
+        D::LargeUtf8 => hash(any.downcast_ref::<Utf8Array<i64>>().unwrap().iter()),
+        D::Utf8View => hash(any.downcast_ref::<Utf8ViewArray>().unwrap().iter()),
+        _ => return None,
+    })
+}
+
 unsafe fn encode_cat_array<T: NativeType + FixedLengthEncoding + CatNative>(
     buffer: &mut [MaybeUninit<u8>],
     keys: &PrimitiveArray<T>,
@@ -647,7 +673,13 @@ unsafe fn encode_cat_array<T: NativeType + FixedLengthEncoding + CatNative>(
     ctx: &RowEncodingCategoricalContext,
     offsets: &mut [usize],
 ) {
-    if ctx.is_enum || !opt.is_ordered() {
+    if opt.contains(RowEncodingOptions::HASH_ONLY) && !ctx.is_enum {
+        let hashes = PrimitiveArray::from_trusted_len_iter(
+            keys.iter()
+                .map(|k| k.map(|&cat| ctx.mapping.cat_to_hash_unchecked(cat.as_cat()))),
+        );
+        numeric::encode(buffer, &hashes, opt, offsets);
+    } else if ctx.is_enum || !opt.is_ordered() {
         numeric::encode(buffer, keys, opt, offsets);
     } else {
         utf8::encode_str(
@@ -691,6 +723,13 @@ unsafe fn encode_flat_array(
             },
             _ => unreachable!(),
         };
+        return;
+    }
+
+    if opt.contains(RowEncodingOptions::HASH_ONLY)
+        && let Some(hashes) = hash_variable_width(array)
+    {
+        numeric::encode(buffer, &hashes, opt, offsets);
         return;
     }
 
@@ -997,6 +1036,21 @@ pub fn fixed_size(
     dict: Option<&RowEncodingContext>,
 ) -> Option<usize> {
     use ArrowDataType as D;
+
+    if opt.contains(RowEncodingOptions::HASH_ONLY) {
+        let is_hashed = match dict {
+            Some(RowEncodingContext::Categorical(ctx)) => {
+                !ctx.is_enum && matches!(dtype, D::UInt8 | D::UInt16 | D::UInt32)
+            },
+            _ => matches!(
+                dtype,
+                D::Binary | D::LargeBinary | D::BinaryView | D::Utf8 | D::LargeUtf8 | D::Utf8View
+            ),
+        };
+        if is_hashed {
+            return Some(numeric::encoded_len::<u64>(opt));
+        }
+    }
 
     if let Some(RowEncodingContext::Categorical(ctx)) = dict {
         // If ordered categorical (non-enum) we encode strings, otherwise physical.

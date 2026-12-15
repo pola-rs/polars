@@ -367,7 +367,9 @@ impl PolarsObjectStoreBuilder {
                 #[cfg(not(feature = "http"))]
                 return err_missing_feature("http", &cloud_location.scheme);
             },
-            CloudType::Hf => panic!("impl error: unresolved hf:// path"),
+            CloudType::Hf => polars_bail!(
+                InvalidOperation: "unresolved Hugging Face path: {}", self.path
+            ),
             CloudType::Ext(scheme) => {
                 let prefix = &self.path.as_str()[..self.path.authority_end_position()];
 

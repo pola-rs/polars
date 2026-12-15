@@ -10,8 +10,13 @@ use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::Reader
 /// Encapsulates logic for determining which operations to push into the underlying reader.
 pub struct ReaderOperationPushdown<'a> {
     pub file_projection: Projection,
+    /// Physical positions in the file, from 0 and before deletes, in the reader's row-index slot.
+    /// A user row index then runs in post.
+    pub physical_position: Option<RowIndex>,
     pub reader_capabilities: ReaderCapabilities,
     pub external_filter_mask: Option<ExternalFilterMask>,
+    /// The predicate must run in post, after the probe or the position.
+    pub keep_predicate_in_post: bool,
     /// Operations will be `take()`en out when pushed.
     pub extra_ops_post: &'a mut ExtraOperations,
 }
@@ -29,8 +34,10 @@ impl ReaderOperationPushdown<'_> {
     ) {
         let Self {
             file_projection,
+            physical_position,
             reader_capabilities,
             external_filter_mask,
+            keep_predicate_in_post,
             extra_ops_post,
         } = self;
 
@@ -60,7 +67,9 @@ impl ReaderOperationPushdown<'_> {
 
         // If `unsupported_mapped_projection`, the file may contain a column sharing the name of
         // the row index column, but gets renamed by the column mapping.
-        let row_index = if reader_capabilities.contains(RC::ROW_INDEX)
+        let row_index = if physical_position.is_some() {
+            physical_position
+        } else if reader_capabilities.contains(RC::ROW_INDEX)
             && !(unsupported_resolved_mapped_projection || unsupported_external_filter_mask)
         {
             extra_ops_post.row_index.take()
@@ -86,6 +95,7 @@ impl ReaderOperationPushdown<'_> {
 
         let push_predicate = !(unsupported_resolved_mapped_projection
             || unsupported_external_filter_mask
+            || keep_predicate_in_post
             || extra_ops_post.predicate.is_none()
             || (extra_ops_post.row_index.is_some() || extra_ops_post.pre_slice.is_some())
             || !reader_capabilities.contains(RC::PARTIAL_FILTER));

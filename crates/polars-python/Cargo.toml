@@ -327,7 +327,6 @@ polars_cloud_server = ["polars/polars_cloud_server"]
 nightly = ["polars/nightly"]
 
 pymethods = []
-allow_unused = []
 
 numa = ["polars/numa"]
 fast_alloc = ["polars-ooc/fast_alloc"]

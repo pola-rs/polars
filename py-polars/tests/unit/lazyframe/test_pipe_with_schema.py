@@ -1,4 +1,5 @@
 import polars as pl
+from polars.testing import assert_frame_equal
 
 
 def test_pipe_with_schema() -> None:
@@ -28,3 +29,19 @@ def test_pipe_with_schema_rewrite() -> None:
 
     assert result.schema == {"x": pl.Int64}
     assert result.height == 3
+
+
+def test_pipe_with_schema_chained_calls_callback_once_31220() -> None:
+    calls = 0
+
+    def add_one(lf: pl.LazyFrame, schema: pl.Schema) -> pl.LazyFrame:
+        nonlocal calls
+        calls += 1
+        return lf.with_columns(pl.col("a") + 1)
+
+    lf = pl.LazyFrame({"a": [1, 2]})
+    for _ in range(20):
+        lf = lf.pipe_with_schema(add_one)
+
+    assert_frame_equal(lf.collect(), pl.DataFrame({"a": [21, 22]}))
+    assert calls == 20

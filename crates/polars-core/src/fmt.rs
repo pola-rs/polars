@@ -11,8 +11,6 @@ use chrono::NaiveDateTime;
 #[cfg(feature = "timezones")]
 use chrono::TimeZone;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
-use comfy_table::modifiers::*;
-#[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::presets::*;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::*;
@@ -604,7 +602,7 @@ impl Display for DataFrame {
 
             let table_style = std::env::var(FMT_TABLE_FORMATTING).unwrap_or("DEFAULT".to_string());
             let is_utf8 = !table_style.starts_with("ASCII");
-            let preset = match table_style.as_str() {
+            let mut style = match table_style.as_str() {
                 "ASCII_FULL" => ASCII_FULL,
                 "ASCII_FULL_CONDENSED" => ASCII_FULL_CONDENSED,
                 "ASCII_NO_BORDERS" => ASCII_NO_BORDERS,
@@ -653,14 +651,13 @@ impl Display for DataFrame {
                 name_lengths.push(l);
             }
 
+            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
+                style = style.with_rounded_corners();
+            }
             let mut table = Table::new();
             table
-                .load_preset(preset)
+                .load_style(style)
                 .set_content_arrangement(ContentArrangement::Dynamic);
-
-            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
-                table.apply_modifier(UTF8_ROUND_CORNERS);
-            }
             let mut constraints = Vec::with_capacity(n_tbl_cols);
             let mut max_elem_lengths: Vec<usize> = vec![0; n_tbl_cols];
 
