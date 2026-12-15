@@ -10779,6 +10779,40 @@ def test_call_rewrite_data_files(lake: CountingCatalog, statement: str) -> None:
 
 
 @pytest.mark.write_disk
+def test_call_rewrite_data_files_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    renewals = renewed_at_every_use(monkeypatch)
+    written_with: list[Any] = []
+    new_output = PyArrowFileIO.new_output
+
+    def recording_new_output(self: Any, location: str) -> Any:
+        if location.endswith(".avro"):
+            written_with.append(self)
+        return new_output(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "new_output", recording_new_output)
+
+    res = ctx.execute(
+        "CALL system.rewrite_data_files('lineitem', 'binpack', NULL, "
+        "map('rewrite-all', 'true'))",
+        eager=True,
+    )
+
+    assert res.rows()[0][:2] == (2, 1)
+    # Vended credentials may expire while the commit rewrites the manifests of the
+    # removed files: each manifest is written with renewed ones, and so is the
+    # manifest list after them.
+    assert len(written_with) > 1
+    assert {id(io) for io in written_with} <= {id(io) for io, _ in renewals}
+    assert len({id(io) for io in written_with}) == len(written_with)
+
+
+@pytest.mark.write_disk
 def test_call_rewrite_data_files_defaults(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
     ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
