@@ -1,20 +1,23 @@
 //! Iceberg plugin storage callbacks and plan dispatch.
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
 use object_store::ObjectStoreExt;
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
 use polars_io_ext_ffi::common::{FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiResult, FfiStr};
 use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
+use polars_io_ext_ffi::iceberg_v2::path_to_open;
 use polars_io_ext_host::{
     IoErrorKinds, guard_future, host_log, object_path, polars_to_ffi_err, ready, spawn_io, str_arg,
 };
 use polars_utils::pl_path::PlRefPath;
 
 use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
+use crate::name_mapping::{FieldNames, NameMapping, view_error};
 use crate::{HostError, HostResult};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
@@ -22,7 +25,14 @@ struct HostCtx {
     /// `storage_options` and credential provider of the scan.
     pub cloud_options: Option<CloudOptions>,
     pub metadata_cache: Option<ScopedMetadataCache>,
+    pub metadata_file: Option<Arc<MetadataFile>>,
     pub io_error_kinds: IoErrorKinds,
+}
+
+/// The table metadata file of a scan that needs its bytes, which are set when the plugin reads it.
+struct MetadataFile {
+    location: String,
+    bytes: OnceLock<Bytes>,
 }
 
 impl HostCtx {
@@ -61,6 +71,7 @@ unsafe extern "C" fn host_get_storage(
             let storage = Arc::new(HostStorage {
                 cloud_options: ctx.cloud_options.clone(),
                 metadata_cache: ctx.metadata_cache.clone(),
+                metadata_file: ctx.metadata_file.clone(),
                 io_error_kinds: ctx.io_error_kinds.clone(),
             });
             Ok(StorageHandle(Arc::into_raw(storage) as *const c_void))
@@ -71,6 +82,7 @@ unsafe extern "C" fn host_get_storage(
 struct HostStorage {
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
+    metadata_file: Option<Arc<MetadataFile>>,
     io_error_kinds: IoErrorKinds,
 }
 
@@ -133,6 +145,11 @@ unsafe extern "C" fn storage_get(
                 },
                 _ => fetch().await?,
             };
+            if let Some(file) = &storage.metadata_file
+                && path_to_open(&url) == path_to_open(&file.location)
+            {
+                let _ = file.bytes.set(bytes.clone());
+            }
 
             Ok(FfiBuf::from_owner(bytes))
         })
@@ -162,25 +179,40 @@ unsafe extern "C" fn storage_head(
     })
 }
 
-/// Call a plugin's `plan` with the host functions. Blocks.
+/// Call a plugin's `plan` with the host functions. Also returns the table's name mapping.
+/// Blocks.
 pub(crate) fn call_plugin<O>(
     plugin_name: &str,
+    metadata_location: &str,
     verbose: bool,
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
+    name_mapping: NameMapping,
     plan: impl FnOnce(&Host) -> FfiResult<O>,
-) -> HostResult<O> {
+) -> HostResult<(O, Option<FieldNames>)> {
     let ctx = HostCtx {
         cloud_options,
         metadata_cache,
+        metadata_file: matches!(name_mapping, NameMapping::FromMetadata).then(|| {
+            Arc::new(MetadataFile {
+                location: metadata_location.to_owned(),
+                bytes: OnceLock::new(),
+            })
+        }),
         io_error_kinds: Default::default(),
     };
     let host = ctx.host();
+    let metadata = || ctx.metadata_file.as_ref()?.bytes.get();
 
     let output = plan(&host).into_result().map_err(|e| {
+        // The plugin's error on a view does not say that it is one.
+        if let Some(e) = metadata().and_then(|bytes| view_error(metadata_location, bytes)) {
+            return e.into();
+        }
         let io_kind = ctx.io_error_kinds.kind_of(&e.message());
         ffi_to_host_err(e, plugin_name, io_kind)
     })?;
+    let name_mapping = name_mapping.resolve(metadata_location, metadata())?;
 
     if verbose && let Some(c) = &ctx.metadata_cache {
         // Same message as the PyIceberg planner.
@@ -193,7 +225,7 @@ pub(crate) fn call_plugin<O>(
         );
     }
 
-    Ok(output)
+    Ok((output, name_mapping))
 }
 
 fn ffi_to_host_err(e: FfiError, plugin: &str, io_kind: Option<std::io::ErrorKind>) -> HostError {
