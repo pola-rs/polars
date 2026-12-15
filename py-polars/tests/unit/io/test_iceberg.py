@@ -6664,11 +6664,11 @@ def test_sink_iceberg_commit_renews_file_io(
 
     # The table's FileIO is kept while its credentials are valid.
     file_io = tbl.io
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io is file_io
 
     # Unless the caller cannot renew them underway.
-    credentials.refresh_file_io(tbl, force=True)
+    credentials.renew_file_io(tbl, force=True)
     assert tbl.io is not file_io
     file_io = tbl.io
 
@@ -6676,28 +6676,28 @@ def test_sink_iceberg_commit_renews_file_io(
     clock.now = now + 3600
     load_table = catalog.load_table
     plmonkeypatch.setattr(catalog, "load_table", lambda identifier: 1 / 0)
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io is file_io
 
     # A table the caller loaded already is not loaded again.
     catalog.properties.update(_gcs_vended_properties("t2", now + 7200))
-    credentials.refresh_file_io(tbl, load_table(tbl.name()))
+    credentials.renew_file_io(tbl, load_table(tbl.name()))
     assert tbl.io.properties["gcs.oauth2.token"] == "t2"
 
     plmonkeypatch.setattr(catalog, "load_table", load_table)
     clock.now = now + 7200
     catalog.properties.update(_gcs_vended_properties("t3", now + 9000))
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io.properties["gcs.oauth2.token"] == "t3"
 
     # The sink does so before it commits: manifests are written with the FileIO.
-    refreshed: list[pyiceberg.table.Table] = []
-    plmonkeypatch.setattr(credentials, "refresh_file_io", refreshed.append)
+    renewed: list[pyiceberg.table.Table] = []
+    plmonkeypatch.setattr(credentials, "renew_file_io", renewed.append)
     tbl, _ = new_iceberg_table(
         tmp_path / "b", schema=IcebergSchema(NestedField(1, "a", LongType()))
     )
     pl.LazyFrame({"a": [1]}).sink_iceberg(tbl, mode="append")
-    assert [t is tbl for t in refreshed] == [True]
+    assert [t is tbl for t in renewed] == [True]
 
 
 @pytest.mark.write_disk

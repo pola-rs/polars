@@ -317,7 +317,7 @@ def _now() -> float:
     return time.time()
 
 
-def refresh_file_io(
+def renew_file_io(
     tbl: pyiceberg.table.Table,
     current: pyiceberg.table.Table | None = None,
     *,
@@ -356,7 +356,7 @@ def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
     A FileIO for `tbl` that renews its vended credentials before they expire.
 
     For PyIceberg work that may outlast them: reading and writing many manifests,
-    deleting many files. Every use is one of `tbl.io` as `refresh_file_io` leaves it.
+    deleting many files. Every use is one of `tbl.io` as `renew_file_io` leaves it.
     May be shared between threads.
     """
     from pyiceberg.io import FileIO
@@ -380,7 +380,7 @@ def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
             with self._lock:
                 now = _now()
                 if force or now - self._checked_at >= _FILE_IO_CHECK_SECONDS:
-                    refresh_file_io(tbl, force=force)
+                    renew_file_io(tbl, force=force)
                     self._checked_at = now
                 return tbl.io
 
