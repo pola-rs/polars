@@ -2363,65 +2363,144 @@ def test_check_add_actions_order_compares_file_names() -> None:
         check(["/r/a.parquet"], ["a.parquet", "b.parquet"])
 
 
-def test_check_add_actions_order_accepts_what_endswith_accepts() -> None:
-    import unicodedata
+def _delta_table_with_add_paths(
+    root: Path, add_paths: list[str], *, partitioned: bool = False
+) -> DeltaTable:
+    """Write a table and rewrite its log to hold one add action per given path."""
+    write_deltalake(
+        root,
+        pa.table({"a": [1], "p": [1]}),
+        partition_by=["p"] if partitioned else None,
+    )
+    log = next((root / "_delta_log").glob("*.json"))
+    lines: list[str] = []
+    for line in log.read_text().splitlines():
+        action = json.loads(line)
+        if "add" in action:
+            template = action["add"]
+            lines.extend(
+                json.dumps({"add": {**template, "path": add_path}})
+                for add_path in add_paths
+            )
+        else:
+            lines.append(line)
+    log.write_text("\n".join(lines) + "\n")
+    return DeltaTable(root)
+
+
+@pytest.mark.write_disk
+def test_scan_delta_add_paths_with_empty_segments(tmp_path: Path) -> None:
+    from polars.io.delta._dataset import _deltalake_scan_input
+
+    # deltalake builds file_uris() from object_store paths, which drop a leading and
+    # trailing `/` and empty segments: tables with such add paths are readable.
+    for partitioned in [False, True]:
+        for template in ["/{n}", "//{n}", "{n}/", "sub//{n}", "/sub/{n}"]:
+            root = tmp_path / f"{partitioned}{abs(hash(template))}"
+            write_deltalake(
+                root,
+                pa.table({"a": [1, 2], "p": [1, 2]}),
+                partition_by=["p"] if partitioned else None,
+            )
+            log = next((root / "_delta_log").glob("*.json"))
+            lines = []
+            for line in log.read_text().splitlines():
+                action = json.loads(line)
+                if "add" in action:
+                    name = action["add"]["path"]
+                    if template.startswith(("sub", "/sub")):
+                        # Keep the file reachable under its new path.
+                        new = template.format(n=name)
+                        (root / new.strip("/")).parent.mkdir(
+                            parents=True, exist_ok=True
+                        )
+                        (root / name).rename(root / new.strip("/"))
+                    action["add"]["path"] = template.format(n=name)
+                lines.append(json.dumps(action))
+            log.write_text("\n".join(lines) + "\n")
+            table = DeltaTable(root)
+            scan_input = _deltalake_scan_input(
+                table, table_uri=table.table_uri, load_statistics=True, verbose=False
+            )
+            assert scan_input.add_actions is not None
+            assert scan_input.add_actions.height == len(table.file_uris())
+
+
+@pytest.mark.write_disk
+def test_check_add_actions_order_on_real_deltalake_pairs(tmp_path: Path) -> None:
     from urllib.parse import quote, unquote
 
+    from polars.io.delta._dataset import _URL_PATH_SAFE
+
     def main_accepts(uri: str, add: str) -> bool:
-        # The check of main: the URI ends with the decoded add path at a segment start.
-        tail = unquote(add)
-        return uri == tail or uri.endswith("/" + tail)
+        return uri.endswith(unquote(add))
 
-    def check(uri: str, add: str) -> bool:
-        try:
-            _check_add_actions_order([uri], pl.DataFrame({"path": [add]}))
-        except ComputeError:
-            return False
-        return True
-
-    folders = [
-        "",
-        "p=1/",
-        "p=a b/",
-        "Zé=New York/",
-        unicodedata.normalize("NFD", "Zé=New York/"),
-        "q=a#b?c+d/",
-        "q=100%25/",
-        "p=1/q=x y/",
+    add_paths = [
+        "a b.parquet",
+        "a%20b.parquet",
+        "a+b.parquet",
+        "a%2Bb.parquet",
+        "a%25b.parquet",
+        "a#b.parquet",
+        "a%23b.parquet",
+        "a?b.parquet",
+        "x\u00e9.parquet",
+        "x%C3%A9.parquet",
+        "p=x%2Fy/f.parquet",
+        "p=x%5Cy/f.parquet",
+        "p=__HIVE_DEFAULT_PARTITION__/f.parquet",
+        "p=1/q=x y/f.parquet",
+        "p=1/q=x%20y/f.parquet",
+        "p=2/q=x y/f.parquet",
+        "Z\u00e9=New York/f.parquet",
+        "/p=1/f.parquet",
+        "//p=2/f.parquet",
+        "p=3//f.parquet",
+        "p=4/f.parquet/",
     ]
-    roots = ["/r", "/Root #/a b", "C:/t", "s3://bkt/t", "s3://bkt/Root%20%23"]
-    pairs: list[tuple[str, str, str]] = []
-    for root in roots:
-        for folder in folders:
-            name = "part 0+1.parquet"
-            decoded = f"{root}/{folder}{name}"
-            encoded = f"{root}/{quote(folder, safe='/=')}{quote(name)}"
-            adds = [
-                f"{folder}{name}",
-                f"{quote(folder, safe='/=')}{quote(name)}",
-                f"{quote(folder, safe='/=+')}{quote(name, safe='+')}",
-                f"s3://bkt/t/{folder}{name}",
-                f"s3://bkt/t/{quote(folder, safe='/=')}{quote(name)}",
-                f"lakefs://bkt/t/{folder}{name}",
-                f"file://{root}/{quote(folder, safe='/=')}{quote(name)}",
-                f"{root}/{folder}{name}",
-            ]
-            pairs.extend(
-                (uri, add, folder) for uri in (decoded, encoded) for add in adds
-            )
+    table = _delta_table_with_add_paths(tmp_path, add_paths)
+    uris = table.file_uris()
+    adds = pl.DataFrame(table.get_add_actions())["path"].to_list()
+    assert len(uris) == len(adds) == len(add_paths)
 
-    assert sum(main_accepts(*pair[:2]) for pair in pairs) > 20
-    for uri, add, _ in pairs:
-        if main_accepts(uri, add):
-            assert check(uri, add), (uri, add)
+    # Every pair main accepts is accepted (one call: any rejection raises).
+    accepted = [(u, a) for u, a in zip(uris, adds, strict=True) if main_accepts(u, a)]
+    assert len(accepted) >= 10
+    _check_add_actions_order(
+        [u for u, _ in accepted], pl.DataFrame({"path": [a for _, a in accepted]})
+    )
 
-    # Every swap between different partition folders that main rejects is rejected.
-    accepted = [pair for pair in pairs if main_accepts(*pair[:2])]
-    sample = accepted[::6]
-    for uri_a, _, folder_a in sample:
-        for _, add_b, folder_b in sample:
-            if folder_a != folder_b and not main_accepts(uri_a, add_b):
-                assert not check(uri_a, add_b), (uri_a, add_b)
+    # Rows that main rejects but that pair correctly still pass (names with an
+    # encoding that file_uris() renders differently): none may be a real mispairing.
+    # A swap across partition folders that main rejects is rejected.
+    def folder(path: str) -> list[str]:
+        # `/` and `\` are both separators for the check (UNC URIs), so a swap
+        # between `p=x%2Fy` and `p=x%5Cy` is not detectable.
+        return [s for s in unquote(path).replace("\\", "/").split("/") if s][:-1]
+
+    swaps = 0
+    not_rejected = []
+    for uri_a, add_a in accepted:
+        for _, add_b in accepted:
+            if folder(add_a) != folder(add_b) and not main_accepts(uri_a, add_b):
+                swaps += 1
+                try:
+                    _check_add_actions_order([uri_a], pl.DataFrame({"path": [add_b]}))
+                except ComputeError:
+                    continue
+                not_rejected.append((uri_a, add_b))
+    assert swaps > 10
+    assert not_rejected == [], not_rejected
+
+    # Modelled S3 rendering (not deltalake's): Url::join leaves `%` and `+` raw and
+    # encodes spaces and non-ASCII characters, so a name decodes once less than local.
+    for folder_, name in [
+        ("p=a b/", "x y+z.parquet"),
+        ("Z\u00e9=N Y/", "100%.parquet"),
+    ]:
+        uri = "s3://bkt/t/" + quote(folder_ + name, safe=_URL_PATH_SAFE)
+        for add in [folder_ + name, quote(folder_ + name, safe="/=")]:
+            _check_add_actions_order([uri], pl.DataFrame({"path": [add]}))
 
 
 @pytest.mark.write_disk

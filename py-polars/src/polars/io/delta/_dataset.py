@@ -110,7 +110,12 @@ def _check_add_actions_order(paths: list[str], add_actions: pl.DataFrame) -> Non
     # `file_uris()` decodes once (local) or re-encodes some characters (S3, `Café=New
     # York` partitions); segments split on `/` and `\` (Windows UNC `file_uris()` use
     # backslashes), and an add path with an encoded `%2F` is also split after decoding.
-    # Whatever `uri.endswith(unquote(add_path))` accepts is accepted here too.
+    # Empty segments are dropped (deltalake builds `file_uris()` through object_store
+    # paths, which drop a leading or trailing `/` and `//`). Whatever
+    # `uri.endswith(unquote(add_path))` accepts is accepted here too. The raw-or-decoded
+    # matching can also accept a swap that comparison rejects when a name holds a
+    # literal `%XX` (local `x%41.parquet` against add `xA.parquet`), as can the `%20`
+    # fast path.
     if "path" not in add_actions.columns or add_actions.height != len(paths):
         msg = "delta add actions are not in file_uris() order"
         raise ComputeError(msg)
@@ -148,7 +153,7 @@ def _check_add_actions_order(paths: list[str], add_actions: pl.DataFrame) -> Non
     from urllib.parse import unquote
 
     def split(x: str) -> list[str]:
-        return re.split(r"[/\\]", x)
+        return [segment for segment in re.split(r"[/\\]", x) if segment]
 
     def segments_match(u: str, a: str) -> bool:
         return bool({u, unquote(u)} & {a, unquote(a)})
@@ -160,7 +165,7 @@ def _check_add_actions_order(paths: list[str], add_actions: pl.DataFrame) -> Non
         add = re.sub(_ADD_SCHEME_AUTHORITY, "", add)
         for add_segments in (split(add), split(unquote(add))):
             k = len(add_segments)
-            if k <= len(uri_segments) and all(
+            if 0 < k <= len(uri_segments) and all(
                 segments_match(u, a)
                 for u, a in zip(uri_segments[-k:], add_segments, strict=True)
             ):
