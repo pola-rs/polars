@@ -12,10 +12,21 @@ use super::*;
 use crate::dispatch::GroupsUdf;
 use crate::expressions::{AggState, AggregationContext, PhysicalExpr, UpdateGroups};
 
+/// A function of columns that also needs the execution state of the expression calling it.
+pub(crate) trait StatefulUdf: Send + Sync {
+    fn call_udf_with_state(
+        &self,
+        inputs: &mut [Column],
+        state: &ExecutionState,
+    ) -> PolarsResult<Column>;
+}
+
 #[derive(Clone)]
 pub struct ApplyExpr {
     inputs: Vec<Arc<dyn PhysicalExpr>>,
     function: SpecialEq<Arc<dyn ColumnsUdf>>,
+    /// Called instead of `function` if set.
+    stateful_function: Option<Arc<dyn StatefulUdf>>,
     groups_function: Option<SpecialEq<Arc<dyn GroupsUdf>>>,
     expr: Expr,
     flags: FunctionFlags,
@@ -55,6 +66,7 @@ impl ApplyExpr {
         Self {
             inputs,
             function,
+            stateful_function: None,
             groups_function,
             expr,
             flags: options.flags,
@@ -66,6 +78,13 @@ impl ApplyExpr {
             is_fallible,
             row_wise_inputs,
         }
+    }
+
+    /// Calls `function` with the execution state, e.g. to run expressions under the query's
+    /// cancellation token.
+    pub(crate) fn with_stateful_function(mut self, function: Arc<dyn StatefulUdf>) -> Self {
+        self.stateful_function = Some(function);
+        self
     }
 
     #[allow(clippy::ptr_arg)]
@@ -114,13 +133,25 @@ impl ApplyExpr {
     }
 
     /// Evaluates and flattens `Option<Column>` to `Column`.
-    fn eval_and_flatten(&self, inputs: &mut [Column]) -> PolarsResult<Column> {
-        self.function.call_udf(inputs)
+    fn eval_and_flatten(
+        &self,
+        inputs: &mut [Column],
+        state: &ExecutionState,
+    ) -> PolarsResult<Column> {
+        self.call_udf(inputs, state)
+    }
+
+    fn call_udf(&self, inputs: &mut [Column], state: &ExecutionState) -> PolarsResult<Column> {
+        match &self.stateful_function {
+            Some(f) => f.call_udf_with_state(inputs, state),
+            None => self.function.call_udf(inputs),
+        }
     }
 
     fn apply_single_group_aware<'a>(
         &self,
         mut ac: AggregationContext<'a>,
+        state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
         // Fix up groups for AggregatedScalar, so that we can pretend they are just normal groups.
         ac.set_groups_for_undefined_agg_states();
@@ -133,8 +164,7 @@ impl ApplyExpr {
                     s.rename(name.clone());
                 }
                 Ok(Some(
-                    self.function
-                        .call_udf(&mut [Column::from(s)])?
+                    self.call_udf(&mut [Column::from(s)], state)?
                         .take_materialized_series(),
                 ))
             },
@@ -167,7 +197,7 @@ impl ApplyExpr {
             let input_dtype = agg.inner_dtype();
             let input = Column::full_null(name.clone(), 0, input_dtype);
 
-            let output = self.eval_and_flatten(&mut [input])?;
+            let output = self.eval_and_flatten(&mut [input], state)?;
             let ca = ListChunked::full(name, output.as_materialized_series(), 0);
             return self.finish_apply_groups(ac, ca);
         }
@@ -200,24 +230,27 @@ impl ApplyExpr {
     fn apply_single_elementwise<'a>(
         &self,
         mut ac: AggregationContext<'a>,
+        state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
         let (c, aggregated) = match ac.agg_state() {
             AggState::AggregatedList(c) => {
                 let ca = c.list().unwrap();
                 let out = ca.apply_to_inner(&|s| {
                     Ok(self
-                        .eval_and_flatten(&mut [s.into_column()])?
+                        .eval_and_flatten(&mut [s.into_column()], state)?
                         .take_materialized_series())
                 })?;
                 (out.into_column(), true)
             },
             AggState::NotAggregated(c) => {
-                let (out, aggregated) = (self.eval_and_flatten(&mut [c.clone()])?, false);
+                let (out, aggregated) = (self.eval_and_flatten(&mut [c.clone()], state)?, false);
                 check_map_output_len(c.len(), out.len(), &self.expr)?;
                 (out, aggregated)
             },
             agg_state => {
-                ac.with_agg_state(agg_state.try_map(|s| self.eval_and_flatten(&mut [s.clone()]))?);
+                ac.with_agg_state(
+                    agg_state.try_map(|s| self.eval_and_flatten(&mut [s.clone()], state))?,
+                );
                 return Ok(ac);
             },
         };
@@ -231,12 +264,13 @@ impl ApplyExpr {
     fn apply_all_literal_elementwise<'a>(
         &self,
         mut acs: Vec<AggregationContext<'a>>,
+        state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
         let mut cols = acs
             .iter()
             .map(|ac| ac.get_values().clone())
             .collect::<Vec<_>>();
-        let out = self.function.call_udf(&mut cols)?;
+        let out = self.call_udf(&mut cols, state)?;
         polars_ensure!(
             out.len() == 1,
             ComputeError: "elementwise expression {:?} must return exactly 1 value on literals, got {}",
@@ -251,6 +285,7 @@ impl ApplyExpr {
         &self,
         mut acs: Vec<AggregationContext<'a>>,
         must_aggregate: bool,
+        state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
         // At this stage, we either have (with or without LiteralScalars):
         // - one or more AggregatedList or NotAggregated ACs
@@ -295,8 +330,7 @@ impl ApplyExpr {
                         .map(|ac| ac.flat_naive().into_owned())
                         .collect::<Vec<_>>();
                     Ok(self
-                        .function
-                        .call_udf(&mut cols)?
+                        .call_udf(&mut cols, state)?
                         .as_materialized_series()
                         .clone())
                 })?;
@@ -326,7 +360,7 @@ impl ApplyExpr {
                     .collect::<Vec<_>>();
 
                 let input_len = cols[base_ac_idx].len();
-                let out = self.function.call_udf(&mut cols)?;
+                let out = self.call_udf(&mut cols, state)?;
                 if self.check_lengths {
                     check_map_output_len(input_len, out.len(), &self.expr)?;
                 }
@@ -348,6 +382,7 @@ impl ApplyExpr {
         &self,
         mut acs: Vec<AggregationContext<'a>>,
         df: &DataFrame,
+        state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
         let mut container = vec![Default::default(); acs.len()];
         let schema = self.get_input_schema(df);
@@ -378,8 +413,7 @@ impl ApplyExpr {
                     }
                 }
                 let out = self
-                    .function
-                    .call_udf(&mut container)
+                    .call_udf(&mut container, state)
                     .map(|c| c.take_materialized_series())?;
 
                 builder.append_series(&out)?
@@ -397,8 +431,7 @@ impl ApplyExpr {
                         }
                     }
                     Ok(Some(
-                        self.function
-                            .call_udf(&mut container)?
+                        self.call_udf(&mut container, state)?
                             .take_materialized_series(),
                     ))
                 })
@@ -426,6 +459,7 @@ impl ApplyExpr {
         &self,
         mut acs: Vec<AggregationContext<'a>>,
         df: &DataFrame,
+        state: &ExecutionState,
     ) -> PolarsResult<AggregationContext<'a>> {
         let is_values = |ac: &AggregationContext| !ac.is_literal() && !ac.agg_state().is_scalar();
         let values_inputs = (0..acs.len())
@@ -444,7 +478,7 @@ impl ApplyExpr {
             None
         };
         let Some(target) = target else {
-            return self.apply_multiple_group_aware(acs, df);
+            return self.apply_multiple_group_aware(acs, df, state);
         };
 
         let mut cols = acs
@@ -458,7 +492,7 @@ impl ApplyExpr {
                 _ => Ok(ac.get_values().clone()),
             })
             .collect::<PolarsResult<Vec<_>>>()?;
-        let out = self.function.call_udf(&mut cols)?;
+        let out = self.call_udf(&mut cols, state)?;
 
         let mut ac = acs.swap_remove(base);
         ac.finish_broadcast(target, out.with_name(self.output_field.name().clone()))?;
@@ -563,7 +597,7 @@ impl PhysicalExpr for ApplyExpr {
                     })
                     .collect::<Vec<_>>();
                 Ok(self
-                    .eval_and_flatten(&mut value_inputs)?
+                    .eval_and_flatten(&mut value_inputs, state)?
                     .take_materialized_series())
             })?;
             // A function that infers its output dtype from the values (e.g. `str.to_decimal`)
@@ -578,10 +612,11 @@ impl PhysicalExpr for ApplyExpr {
         }
 
         let out = if self.flags.contains(FunctionFlags::ALLOW_RENAME) {
-            self.eval_and_flatten(&mut inputs)?
+            self.eval_and_flatten(&mut inputs, state)?
         } else {
             let in_name = inputs[0].name().clone();
-            self.eval_and_flatten(&mut inputs)?.with_name(in_name)
+            self.eval_and_flatten(&mut inputs, state)?
+                .with_name(in_name)
         };
 
         Ok(match constant_len {
@@ -609,15 +644,15 @@ impl PhysicalExpr for ApplyExpr {
             let mut ac = self.inputs[0].evaluate_on_groups(df, groups, state)?;
 
             if self.flags.is_elementwise() && (!self.is_fallible || ac.groups_cover_all_values()) {
-                self.apply_single_elementwise(ac)
+                self.apply_single_elementwise(ac, state)
             } else {
-                self.apply_single_group_aware(ac)
+                self.apply_single_group_aware(ac, state)
             }
         } else {
             let mut acs = self.prepare_multiple_inputs(df, groups, state)?;
 
             match self.flags.is_elementwise() {
-                false => self.apply_multiple_group_aware(acs, df),
+                false => self.apply_multiple_group_aware(acs, df, state),
                 true => {
                     // Implementation dispatch:
                     // The current implementation of `apply_multiple_elementwise` requires the
@@ -730,24 +765,24 @@ impl PhysicalExpr for ApplyExpr {
 
                     if all_literal {
                         // Fast path
-                        self.apply_all_literal_elementwise(acs)
+                        self.apply_all_literal_elementwise(acs, state)
                     } else if may_broadcast_scalars
                         && (!self.is_fallible
                             || acs.iter_mut().all(|ac| ac.groups_cover_all_values()))
                     {
                         // A fallible function must not see values outside the groups.
-                        self.apply_multiple_scalar_broadcast(acs, df)
+                        self.apply_multiple_scalar_broadcast(acs, df, state)
                     } else if mixes_scalars_and_values {
                         // Not compatible
-                        self.apply_multiple_group_aware(acs, df)
+                        self.apply_multiple_group_aware(acs, df, state)
                     } else if elementwise_must_aggregate && has_not_agg_with_overlapping_groups {
                         // Compatible but calling aggregated() is too expensive
-                        self.apply_multiple_group_aware(acs, df)
+                        self.apply_multiple_group_aware(acs, df, state)
                     } else if self.is_fallible
                         && acs.iter_mut().any(|ac| !ac.groups_cover_all_values())
                     {
                         // Fallible expression and there are elements that are masked out.
-                        self.apply_multiple_group_aware(acs, df)
+                        self.apply_multiple_group_aware(acs, df, state)
                     } else {
                         // Broadcast in NotAgg or AggList requires group_aware
                         acs.iter_mut().filter(|ac| !ac.is_literal()).for_each(|ac| {
@@ -770,9 +805,9 @@ impl PhysicalExpr for ApplyExpr {
                             };
                         if has_broadcast {
                             //  Broadcast fall-back.
-                            self.apply_multiple_group_aware(acs, df)
+                            self.apply_multiple_group_aware(acs, df, state)
                         } else {
-                            self.apply_multiple_elementwise(acs, elementwise_must_aggregate)
+                            self.apply_multiple_elementwise(acs, elementwise_must_aggregate, state)
                         }
                     }
                 },

@@ -274,14 +274,27 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             names,
             arms,
             default,
-        } => Expr::UnionMatch {
-            expr: Arc::new(node_to_expr(expr, expr_arena)),
-            arms: names
-                .into_iter()
-                .zip(arms)
-                .map(|(name, arm)| (name, node_to_expr(arm, expr_arena)))
-                .collect(),
-            default: default.map(|d| Arc::new(node_to_expr(d, expr_arena))),
+            inputs,
+        } => {
+            // The arms and default read the inputs by their output names.
+            let branch = |node| {
+                node_to_expr(node, expr_arena).map_expr(|e| match e {
+                    Expr::Column(name) => match inputs.iter().find(|i| i.output_name() == &name) {
+                        Some(i) => i.to_expr(expr_arena),
+                        None => Expr::Column(name),
+                    },
+                    e => e,
+                })
+            };
+            Expr::UnionMatch {
+                expr: Arc::new(node_to_expr(expr, expr_arena)),
+                arms: names
+                    .into_iter()
+                    .zip(arms)
+                    .map(|(n, a)| (n, branch(a)))
+                    .collect(),
+                default: default.map(|d| Arc::new(branch(d))),
+            }
         },
         AExpr::Function {
             input,

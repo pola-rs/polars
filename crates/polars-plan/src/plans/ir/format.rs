@@ -806,6 +806,7 @@ impl Display for ExprIRDisplay<'_> {
                 names,
                 arms,
                 default,
+                inputs: _,
             } => {
                 let expr = self.with_root(expr).parenthesize_if_binexpr();
                 write!(f, "{expr}.union.match(")?;

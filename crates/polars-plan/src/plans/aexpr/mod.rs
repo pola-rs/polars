@@ -47,10 +47,10 @@ pub use properties::*;
 #[cfg(feature = "dtype-struct")]
 pub(crate) use schema::get_struct_numeric_dtype;
 #[cfg(feature = "dtype-union")]
-pub use schema::union_arm_schema;
-#[cfg(feature = "dtype-union")]
 pub(crate) use schema::union_match_dtype;
 pub use schema::{ToFieldContext, eval_schema};
+#[cfg(feature = "dtype-union")]
+pub use schema::{union_arm_schema, union_match_schema};
 
 use crate::constants::LEN;
 use crate::prelude::*;
@@ -269,8 +269,9 @@ pub enum AExpr {
     /// `union.match`: each arm runs on the rows of its variant, with `pl.element()` bound to the
     /// variant's value, and `default` on the other non-null rows.
     ///
-    /// The arms and `default` are inputs that may read other columns, so they are traversed like
-    /// those of `StructEval`; the arms need the schema extended with the variant as `pl.element()`.
+    /// Like the evaluation of an `Eval`, the arms and `default` are not inputs: they read the
+    /// values of `inputs` through `EvalColumn`s named by their output names, resolved against
+    /// [`union_match_schema`].
     #[cfg(feature = "dtype-union")]
     UnionMatch {
         expr: Node,
@@ -278,6 +279,8 @@ pub enum AExpr {
         names: Vec<PlSmallStr>,
         arms: Vec<Node>,
         default: Option<Node>,
+        /// The values of the enclosing scope that the arms and `default` read.
+        inputs: Vec<ExprIR>,
     },
     Function {
         /// Function arguments

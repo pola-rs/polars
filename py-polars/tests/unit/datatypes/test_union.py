@@ -1760,6 +1760,26 @@ def test_union_match_arm_only_sees_its_rows() -> None:
         lf.select(pl.col("st").struct.with_fields(r=w)).collect()
 
 
+def test_union_match_reads_outer_values() -> None:
+    lf = match_frame().lazy()
+    # `k2` is computed in the plan; the arm reads it, the default reads `k`.
+    q = lf.with_columns(k2=pl.col("k") * 2).select(
+        pl.col("u").union.match(i=pl.element() + pl.col("k2"), default=pl.col("k"))
+    )
+    assert_values(q.collect().to_series(), [11, 6, 17, None], pl.Int64)
+
+    # The default of the inner match reads the element of the outer arm.
+    inner = pl.Union({"a": pl.Int64, "b": pl.Int64})
+    arm = (
+        pl.when(pl.element() > 1)
+        .then(pl.union_value("b", pl.element() * 100, inner))
+        .otherwise(pl.union_value("a", pl.element(), inner))
+        .union.match(a=pl.element() * 2, default=pl.element() + 1)
+    )
+    out = lf.select(pl.col("u").union.match(i=arm, default=0)).collect()
+    assert_values(out.to_series(), [2, 0, 4, None], pl.Int64)
+
+
 def test_union_match_expr_meta() -> None:
     import polars.selectors as cs
 

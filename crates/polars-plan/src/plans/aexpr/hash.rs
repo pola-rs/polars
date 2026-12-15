@@ -119,9 +119,13 @@ impl Hash for AExpr {
                 names,
                 arms: _,
                 default,
+                inputs,
             } => {
                 names.hash(state);
                 default.is_some().hash(state);
+                for i in inputs {
+                    i.output_name().hash(state);
+                }
             },
             AExpr::Slice {
                 input: _,

@@ -222,10 +222,15 @@ impl ConversionOptimizer {
                 }
             }
 
-            // The arms of a `union.match` see their variant as `pl.element()`.
+            // The arms and default of a `union.match` read its inputs, and the arms also their
+            // variant as `pl.element()`.
             #[cfg(feature = "dtype-union")]
             if let AExpr::UnionMatch {
-                expr, names, arms, ..
+                expr,
+                names,
+                arms,
+                default,
+                inputs,
             } = expr
             {
                 let schema: Schema = if schema_idx == 0 {
@@ -240,10 +245,17 @@ impl ConversionOptimizer {
                 let DataType::Union(fields) = &dtype else {
                     unreachable!("checked when lowering `union.match`")
                 };
+                let match_schema = crate::plans::union_match_schema(inputs, &schema, expr_arena)
+                    .map_err(|e| add_context(e, expr_arena))?;
                 for (name, arm) in names.iter().zip(arms) {
                     self.schemas
-                        .push(crate::plans::union_arm_schema(&schema, fields, name)?);
+                        .push(crate::plans::union_arm_schema(&match_schema, fields, name)?);
                     self.scratch.push((*arm, root, self.schemas.len(), false));
+                }
+                if let Some(default) = default {
+                    self.schemas.push(match_schema);
+                    self.scratch
+                        .push((*default, root, self.schemas.len(), false));
                 }
             }
 

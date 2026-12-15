@@ -417,28 +417,25 @@ fn try_lower_elementwise_scalar_agg_expr(
             }))
         },
 
-        // The arms read their variant as `pl.element()`, and are evaluated after the union.
+        // The values that the arms read are not aggregated.
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { inputs, .. } if !inputs.is_empty() => None,
         #[cfg(feature = "dtype-union")]
         AExpr::UnionMatch {
             expr,
             names,
             arms,
             default,
+            inputs: _,
         } => {
-            if polars_plan::plans::union_arms_read_frame(arms, expr_arena) {
-                return None;
-            }
             let (expr, names, arms, default) = (*expr, names.clone(), arms.clone(), *default);
             let expr = lower_rec!(expr)?;
-            let default = match default {
-                Some(default) => Some(lower_rec!(default)?),
-                None => None,
-            };
             Some(expr_arena.add(AExpr::UnionMatch {
                 expr,
                 names,
                 arms,
                 default,
+                inputs: Vec::new(),
             }))
         },
 

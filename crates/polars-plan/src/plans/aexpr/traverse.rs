@@ -89,15 +89,9 @@ impl AExpr {
                 container.extend(evaluation.iter().map(|x| x.node()));
             },
             #[cfg(feature = "dtype-union")]
-            UnionMatch {
-                expr,
-                names: _,
-                arms,
-                default,
-            } => {
+            UnionMatch { expr, inputs, .. } => {
                 container.extend([*expr]);
-                container.extend(arms.iter().copied());
-                container.extend(*default);
+                container.extend(inputs.iter().map(ExprIR::node));
             },
             Slice {
                 input,
@@ -198,15 +192,8 @@ impl AExpr {
                 container.extend([*expr]);
             },
             #[cfg(feature = "dtype-union")]
-            UnionMatch {
-                expr,
-                names: _,
-                arms,
-                default,
-            } => {
-                // The arms are included. In case this is not allowed, use `inputs_rev_strict()`.
-                container.extend(*default);
-                container.extend(arms.iter().rev().copied());
+            UnionMatch { expr, inputs, .. } => {
+                container.extend(inputs.iter().rev().map(ExprIR::node));
                 container.extend([*expr]);
             },
             Slice {
@@ -244,15 +231,8 @@ impl AExpr {
                 container.extend([*expr]);
             },
             #[cfg(feature = "dtype-union")]
-            UnionMatch {
-                expr,
-                names: _,
-                arms,
-                default,
-            } => {
-                // The arms are explicitly excluded, as they need the variant as `pl.element()`.
-                _ = arms;
-                container.extend(*default);
+            UnionMatch { expr, inputs, .. } => {
+                container.extend(inputs.iter().rev().map(ExprIR::node));
                 container.extend([*expr]);
             },
             expr => expr.inputs_rev(container),
@@ -345,12 +325,14 @@ impl AExpr {
             #[cfg(feature = "dtype-union")]
             UnionMatch {
                 expr,
-                names: _,
                 arms,
                 default,
+                inputs,
+                ..
             } => {
                 container.extend(*default);
                 container.extend(arms.iter().rev().copied());
+                container.extend(inputs.iter().rev().map(ExprIR::node));
                 container.extend([*expr]);
             },
             Slice {
@@ -441,16 +423,13 @@ impl AExpr {
             #[cfg(feature = "dtype-union")]
             UnionMatch {
                 expr,
-                names: _,
-                arms,
-                default,
+                inputs: match_inputs,
+                ..
             } => {
-                assert_eq!(inputs.len(), 1 + arms.len() + default.is_some() as usize);
+                assert_eq!(inputs.len(), 1 + match_inputs.len());
                 *expr = inputs[0];
-                let n = arms.len();
-                arms.copy_from_slice(&inputs[1..1 + n]);
-                if let Some(default) = default {
-                    *default = *inputs.last().unwrap();
+                for (e, node) in match_inputs.iter_mut().zip(&inputs[1..]) {
+                    e.set_node(*node);
                 }
                 return self;
             },
@@ -577,14 +556,22 @@ impl AExpr {
             #[cfg(feature = "dtype-union")]
             UnionMatch {
                 expr,
-                names: _,
                 arms,
                 default,
+                inputs: match_inputs,
+                ..
             } => {
-                assert_eq!(inputs.len(), 1 + arms.len() + default.is_some() as usize);
+                let n_inputs = match_inputs.len();
+                let n_arms = arms.len();
+                assert_eq!(
+                    inputs.len(),
+                    1 + n_inputs + n_arms + default.is_some() as usize
+                );
                 *expr = inputs[0];
-                let n = arms.len();
-                arms.copy_from_slice(&inputs[1..1 + n]);
+                for (e, node) in match_inputs.iter_mut().zip(&inputs[1..]) {
+                    e.set_node(*node);
+                }
+                arms.copy_from_slice(&inputs[1 + n_inputs..1 + n_inputs + n_arms]);
                 if let Some(default) = default {
                     *default = *inputs.last().unwrap();
                 }

@@ -284,14 +284,16 @@ impl AExpr {
                 names,
                 arms,
                 default,
+                inputs,
             } => {
                 let field = ctx.arena.get(*expr).to_field_impl(ctx)?;
                 let DataType::Union(fields) = field.dtype() else {
                     polars_bail!(InvalidOperation: "`union.match` requires a Union dtype, got `{}`", field.dtype());
                 };
+                let match_schema = union_match_schema(inputs, ctx.schema, ctx.arena)?;
                 let mut dtypes = Vec::with_capacity(arms.len() + 1);
                 for (name, arm) in names.iter().zip(arms) {
-                    let arm_schema = union_arm_schema(ctx.schema, fields, name)?;
+                    let arm_schema = union_arm_schema(&match_schema, fields, name)?;
                     let dt = ctx
                         .arena
                         .get(*arm)
@@ -300,7 +302,11 @@ impl AExpr {
                     dtypes.push((format!("variant `{name}`"), dt));
                 }
                 if let Some(default) = default {
-                    let dt = ctx.arena.get(*default).to_field_impl(ctx)?.dtype;
+                    let dt = ctx
+                        .arena
+                        .get(*default)
+                        .to_field_impl(&ToFieldContext::new(ctx.arena, &match_schema))?
+                        .dtype;
                     dtypes.push(("`default`".to_string(), dt));
                 }
                 Ok(Field::new(field.name, union_match_dtype(&dtypes)?))
@@ -510,8 +516,23 @@ pub fn eval_schema(
     Ok(out)
 }
 
+/// The schema that the `default` of a `union.match` is resolved against: `schema` with the
+/// outputs of its `inputs`.
+#[cfg(feature = "dtype-union")]
+pub fn union_match_schema(
+    inputs: &[ExprIR],
+    schema: &Schema,
+    arena: &Arena<AExpr>,
+) -> PolarsResult<Schema> {
+    let mut out = schema.clone();
+    for field in func_args_to_fields(inputs, &ToFieldContext::new(arena, schema))? {
+        out.with_column(field.name, field.dtype);
+    }
+    Ok(out)
+}
+
 /// The schema that the arm for the variant `name` of a `union.match` is resolved against:
-/// `schema` with the variant as the element.
+/// `schema`, that of its `default`, with the variant as the element.
 #[cfg(feature = "dtype-union")]
 pub fn union_arm_schema(schema: &Schema, fields: &UnionFields, name: &str) -> PolarsResult<Schema> {
     let mut out = schema.clone();

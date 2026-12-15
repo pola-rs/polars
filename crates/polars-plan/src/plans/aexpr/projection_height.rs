@@ -182,11 +182,6 @@ impl<'a> NodeVisitor for ExprHeightVisitor<'a> {
             edges.outputs()[0] = height;
             return ControlFlow::Continue(SubtreeVisit::Skip);
         }
-        #[cfg(feature = "dtype-union")]
-        if let Some(height) = self.union_match_height(storage.get(key), storage) {
-            edges.outputs()[0] = height;
-            return ControlFlow::Continue(SubtreeVisit::Skip);
-        }
 
         ControlFlow::Continue(if let Some(height) = self.height(storage.get(key), None) {
             edges.outputs()[0] = height;
@@ -206,11 +201,6 @@ impl<'a> NodeVisitor for ExprHeightVisitor<'a> {
         // `StructField` override has to live in `height()` rather than in `pre_visit`.
         #[cfg(feature = "dtype-struct")]
         if matches!(storage.get(key), AExpr::StructEval { .. }) {
-            // Set by `pre_visit`.
-            return ControlFlow::Continue(());
-        }
-        #[cfg(feature = "dtype-union")]
-        if matches!(storage.get(key), AExpr::UnionMatch { .. }) {
             // Set by `pre_visit`.
             return ControlFlow::Continue(());
         }
@@ -260,43 +250,6 @@ impl ExprHeightVisitor<'_> {
             ))
         });
         Some(height)
-    }
-
-    /// The height of a `union.match`: that of its union, broadcast by its arms and default, in
-    /// whose arms `pl.element()` has the height of that union.
-    #[cfg(feature = "dtype-union")]
-    fn union_match_height(
-        &self,
-        aexpr: &AExpr,
-        arena: &Arena<AExpr>,
-    ) -> Option<ExprProjectionHeight> {
-        let AExpr::UnionMatch {
-            expr,
-            arms,
-            default,
-            ..
-        } = aexpr
-        else {
-            return None;
-        };
-
-        let mut stack = ScratchVec::default();
-        let mut edges_stack = ScratchVec::default();
-        let mut height_of = |node: Node, options| {
-            aexpr_projection_height_rec_with(node, arena, &mut stack, &mut edges_stack, options)
-        };
-        let input_height = height_of(*expr, self.options);
-        let arm_options = ExprHeightOptions {
-            element: input_height,
-            ..self.options
-        };
-        let height = arms.iter().fold(input_height, |acc, arm| {
-            acc.zip_with(height_of(*arm, arm_options))
-        });
-        Some(match default {
-            Some(default) => height.zip_with(height_of(*default, self.options)),
-            None => height,
-        })
     }
 
     fn height(
@@ -384,7 +337,7 @@ pub fn aexpr_projection_height(
         Eval { .. } => H::zipped_projection_height(input_heights?.iter().copied()),
         #[cfg(feature = "dtype-struct")]
         StructEval { .. } => input_heights?[0],
-        // `ExprHeightVisitor::union_match_height` is exact for a unit-length union.
+        // Elementwise in the union and its inputs; the arms and default only broadcast.
         #[cfg(feature = "dtype-union")]
         UnionMatch { .. } => H::zipped_projection_height(input_heights?.iter().copied()),
 

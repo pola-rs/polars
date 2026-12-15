@@ -248,16 +248,22 @@ impl ExprOrderSimplifier<'_> {
                     expr,
                     arms,
                     default,
+                    inputs,
                     ..
                 } = self.expr_arena.get(current_ae_node)
                 else {
                     unreachable!()
                 };
                 let (union, n_arms, default) = (*expr, arms.len(), *default);
+                let inputs: Vec<Node> = inputs.iter().map(|i| i.node()).collect();
 
                 let union_ordering = self.rec(union, RS::NO_DEORDER);
                 let mut acc = ExprOrderAcc::default();
                 acc.add(union_ordering, union);
+                // The arms and default read the inputs row by row, as `EvalColumn`s.
+                for node in inputs {
+                    acc.add(self.rec(node, RS::NO_DEORDER), node);
+                }
 
                 let prev_element_ordering = self.element_ordering.replace(union_ordering);
                 for i in 0..n_arms {
