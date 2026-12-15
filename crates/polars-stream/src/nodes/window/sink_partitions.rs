@@ -15,6 +15,7 @@ use polars_utils::hashing::HashPartitioner;
 use super::WindowParams;
 use super::tuning::WindowTuning;
 use crate::hash_shuffle::split::{NullRows, split};
+use crate::metrics::NodeMetricsRegistry;
 
 /// A partition merges its small frames once it has this many.
 const MAX_SMALL_FRAMES: usize = 16;
@@ -105,7 +106,7 @@ pub struct SinkPartitions {
 }
 
 impl SinkPartitions {
-    pub fn new(tuning: &WindowTuning) -> Self {
+    pub fn new(tuning: &WindowTuning, metrics: &NodeMetricsRegistry) -> Self {
         let (num_partitions, frame_bytes, min_frame_bytes) = tuning.sink_partitions();
         Self {
             whole_bytes: AtomicUsize::new(0),
@@ -116,7 +117,8 @@ impl SinkPartitions {
             random_state: PlRandomState::default(),
             frame_bytes,
             min_frame_bytes,
-            spill_ctx: MostRecentSpillContext::new("window-partitions".into(), None),
+            spill_ctx: metrics
+                .spill_context("window-partitions".into(), MostRecentSpillContext::new),
             freezing_all: AtomicBool::new(false),
         }
     }
@@ -222,7 +224,7 @@ mod tests {
 
     #[test]
     fn small_frames_stay_bounded() {
-        let spill_ctx = MostRecentSpillContext::new("test".into(), None);
+        let spill_ctx = MostRecentSpillContext::new("test".into(), None, None);
         let min_frame_bytes = 4096;
         let df = df!["a" => [1i64; 8]].unwrap();
         let mut buffer = PartitionBuffer::default();

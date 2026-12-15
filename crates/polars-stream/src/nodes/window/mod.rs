@@ -5,18 +5,21 @@ mod tuning;
 
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::prelude::*;
 use polars_core::schema::Schema;
 use polars_expr::hash_keys::KeyEncoder;
 use polars_expr::prelude::WindowExpr;
-use polars_ooc::{LeastRecentSpillContext, ParameterFreeSpillContext, SpillFrame, memory_manager};
+use polars_ooc::{
+    LeastRecentSpillContext, MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame,
+    memory_manager,
+};
 use polars_utils::pl_str::PlSmallStr;
 
 use self::flush::FlushState;
 use self::sink_partitions::SinkPartitions;
 use self::tuning::WindowTuning;
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 
 /// How the node outputs its rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,18 +146,18 @@ impl WindowNode {
     pub fn new(
         params: Arc<WindowParams>,
         num_pipelines: usize,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         let tuning = WindowTuning::from_env();
-        let partitions =
-            (params.output == WindowOutput::SinkPartitions).then(|| SinkPartitions::new(&tuning));
+        let partitions = (params.output == WindowOutput::SinkPartitions)
+            .then(|| SinkPartitions::new(&tuning, metrics));
         Self {
             params,
             tuning,
             num_pipelines,
             state: WindowState::Sink {
                 morsels: (0..num_pipelines).map(|_| Vec::new()).collect(),
-                spill_ctx: LeastRecentSpillContext::new("window".into(), task_metrics),
+                spill_ctx: metrics.spill_context("window".into(), LeastRecentSpillContext::new),
                 partitions,
             },
         }
@@ -197,6 +200,7 @@ impl ComputeNode for WindowNode {
                         &self.tuning,
                         self.num_pipelines,
                         partitions,
+                        spill_ctx,
                         &state.in_memory_exec_state,
                     )?
                 },
@@ -206,6 +210,7 @@ impl ComputeNode for WindowNode {
                     self.num_pipelines,
                     morsels,
                     spill_ctx,
+                    state.spill_context("window-partitions".into(), MostRecentSpillContext::new),
                     &state.in_memory_exec_state,
                 )?,
             });

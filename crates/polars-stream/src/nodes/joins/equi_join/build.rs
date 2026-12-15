@@ -238,7 +238,7 @@ impl BuildState {
         let table_bytes = stats.all_tables_bytes(null_rows_in_tables);
         let table_rows = stats.table_rows(null_rows_in_tables);
         let spill_ctx =
-            MostRecentSpillContext::new("equi-join-partition".into(), state.task_metrics.clone());
+            state.spill_context("equi-join-partition".into(), MostRecentSpillContext::new);
         let plan = BuildPlan::new(table_bytes, table_rows, unordered, spill_ctx, tuning, state);
         let num_partitions = plan.num_partitions;
         let partitioner = HashPartitioner::new(num_partitions, 0);

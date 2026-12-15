@@ -5358,6 +5358,31 @@ def test_scan_iceberg_table_name(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.write_disk
+def test_scan_iceberg_current_snapshot_missing(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    tbl.append(pa.table({"a": [1, 2, 3]}))
+    path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    metadata = json.loads(path.read_text())
+    metadata.pop("refs")
+
+    def scan(current_snapshot_id: int) -> pl.DataFrame:
+        metadata["current-snapshot-id"] = current_snapshot_id
+        # A new path: metadata files are cached.
+        location = path.with_name(f"{uuid.uuid4()}.metadata.json")
+        location.write_text(json.dumps(metadata))
+        return pl.scan_iceberg(str(location)).collect()
+
+    # `-1` means no current snapshot.
+    assert scan(-1).shape == (0, 1)
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="current snapshot 1234 not found"
+    ):
+        scan(1234)
+
+
 def test_scan_iceberg_rejects_snapshot_id_with_incremental_range() -> None:
     with pytest.raises(ValueError, match="cannot combine `snapshot_id`"):
         pl.scan_iceberg(
@@ -11802,11 +11827,11 @@ def _deletion_vector_blob(positions: list[int]) -> bytes:
 
     from pyroaring import BitMap  # type: ignore[import-not-found]
 
+    bitmap = BitMap(positions)
+    bitmap.run_optimize()
     # One 32-bit Roaring bitmap, of key 0 (the upper 32 bits of the positions).
     vector: bytes = (
-        (1).to_bytes(8, "little")
-        + (0).to_bytes(4, "little")
-        + BitMap(positions).serialize()
+        (1).to_bytes(8, "little") + (0).to_bytes(4, "little") + bitmap.serialize()
     )
     body = b"\xd1\xd3\x39\x64" + vector
     return len(body).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
