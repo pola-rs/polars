@@ -541,9 +541,11 @@ class IcebergScanResolver:
                 )
                 raise ComputeError(msg)
 
-            current_snapshot_id = (
-                v.snapshot_id if (v := tbl.current_snapshot()) is not None else None
-            )
+            # PyIceberg reads `-1` (no current snapshot) as None.
+            current_snapshot_id = tbl.metadata.current_snapshot_id
+            if current_snapshot_id is not None and tbl.current_snapshot() is None:
+                msg = f"iceberg: current snapshot {current_snapshot_id} not found"
+                raise ComputeError(msg)
             resolved_end_snapshot_id = (
                 self.to_snapshot_id_inclusive
                 if self.to_snapshot_id_inclusive is not None
