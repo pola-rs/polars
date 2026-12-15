@@ -539,7 +539,7 @@ mod tests {
         let schema = Arc::new(Schema::from_iter([Field::new("k".into(), DataType::Int64)]));
         let mut buf = SpillFrameSearchBuffer::empty_with_schema(
             schema,
-            RandomSpillContext::new("test".into(), None),
+            RandomSpillContext::new("test".into(), None, None),
         );
         for i in 0..frames {
             let start = (i * rows_per_frame) as i64;

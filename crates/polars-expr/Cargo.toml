@@ -167,7 +167,6 @@ bitwise = ["polars-core/bitwise", "polars-plan/bitwise", "polars-ops/bitwise"]
 round_series = ["polars-plan/round_series", "polars-ops/round_series"]
 dynamic_group_by = ["polars-plan/dynamic_group_by", "polars-time", "temporal", "chrono-tz"]
 propagate_nans = ["polars-plan/propagate_nans", "polars-ops/propagate_nans"]
-allow_unused = []
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use futures::StreamExt;
-use futures::future::LocalBoxFuture;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use polars_core::config;
 use polars_core::error::{PolarsResult, polars_bail, polars_ensure};
@@ -49,8 +49,7 @@ pub(super) fn expand_datasets(
     prune_hive_filters: bool,
     apply_scan_predicate_to_scan_ir: ApplyScanPredicateFn,
 ) -> PolarsResult<()> {
-    // Polled locally by block_in_place_on; the continuations do not need Send.
-    let mut expansion_tasks: FuturesUnordered<LocalBoxFuture<'static, (Node, PolarsResult<IR>)>> =
+    let mut expansion_tasks: FuturesUnordered<BoxFuture<'static, (Node, PolarsResult<IR>)>> =
         FuturesUnordered::new();
     let mut hive_filter_nodes = Vec::new();
 
@@ -282,11 +281,11 @@ fn expand_concurrently(
     scans: Vec<(Node, Option<Arc<[PlSmallStr]>>)>,
     ir_arena: &mut Arena<IR>,
     expr_arena: &Arena<AExpr>,
-    mut on_expanded: impl FnMut(&mut Arena<IR>, Node, PolarsResult<IR>) -> PolarsResult<()>,
+    mut on_expanded: impl FnMut(&mut Arena<IR>, Node, PolarsResult<IR>) -> PolarsResult<()> + Send,
 ) -> PolarsResult<()> {
     let py_scan_resolve_threadpool =
         Arc::new(PyScanResolveThreadPool::new_scan_resolve_thread_pool());
-    let mut expansion_tasks: FuturesUnordered<LocalBoxFuture<'static, (Node, PolarsResult<IR>)>> =
+    let mut expansion_tasks: FuturesUnordered<BoxFuture<'static, (Node, PolarsResult<IR>)>> =
         FuturesUnordered::new();
 
     for (node, columns) in scans {
@@ -490,7 +489,7 @@ fn spawn_expansion(
     ir: IR,
     args: DatasetScanArgs,
     py_scan_resolve_threadpool: Arc<PyScanResolveThreadPool>,
-) -> LocalBoxFuture<'static, (Node, PolarsResult<IR>)> {
+) -> BoxFuture<'static, (Node, PolarsResult<IR>)> {
     assert!(matches!(ir, IR::Scan { .. }));
 
     let handle = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
@@ -641,7 +640,7 @@ async fn resolve_planning_footers(_scan_ir: &mut IR, _statistics: bool) -> Polar
     Ok(())
 }
 
-/// Drops the computed columns not in `output_schema` and returns their names.
+/// Drops the computed columns not in `output_schema` and returns the names the file does not store.
 fn drop_unprojected_computed_columns(
     args: &mut UnifiedScanArgs,
     output_schema: &polars_core::schema::Schema,
@@ -649,9 +648,11 @@ fn drop_unprojected_computed_columns(
     let file_row_position = args
         .file_row_position
         .take_if(|name| !output_schema.contains(name));
-    let file_ids = (args.source_metadata.file_ids)
-        .take_if(|f| !output_schema.contains(&f.name))
-        .map(|f| f.name);
+    let file_ids = (args.source_metadata.file_ids.as_ref())
+        .map(|f| f.name.clone())
+        .filter(|name| !output_schema.contains(name));
+    // Files can store lineage columns: their names stay in the file schema.
+    (args.source_metadata).retain_columns(|name| output_schema.contains(name));
     file_row_position.into_iter().chain(file_ids).collect()
 }
 
@@ -889,8 +890,8 @@ fn rebuild_scan_from_expanded(
         )?;
         // The provider's request kept these names: the scan computes them.
         let derived: Vec<PlSmallStr> = unified_scan_args
-            .derived_columns()
-            .map(|(name, _)| name.clone())
+            .unread_derived_columns()
+            .cloned()
             .collect();
         if let Some(projection) = unified_scan_args.projection.as_mut() {
             *projection = projection

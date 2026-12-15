@@ -9,6 +9,7 @@ if TYPE_CHECKING:
         ColumnMapping,
         DefaultFieldValues,
         DeletionFiles,
+        RowLineage,
         SchemaDict,
         StorageOptionsDict,
     )
@@ -60,6 +61,7 @@ class ScanOptions:
 
     column_mapping: ColumnMapping | None = None
     default_values: DefaultFieldValues | None = None
+    row_lineage: RowLineage | None = None
     deletion_files: DeletionFiles | None = None
     table_statistics: DataFrame | None = None
     # Iceberg: integer, decimal, date, time and boolean bounds are values of their file

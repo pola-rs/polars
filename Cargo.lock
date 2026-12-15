@@ -3091,6 +3091,7 @@ dependencies = [
  "polars-error",
  "polars-utils",
  "rand",
+ "rayon",
  "slotmap",
  "tokio",
 ]
@@ -3392,6 +3393,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "crc32fast",
  "crossbeam-queue",
  "fast-float2",
  "fastrand",
@@ -4174,10 +4176,6 @@ dependencies = [
 name = "pyo3-polars-derive"
 version = "0.22.0"
 dependencies = [
- "polars-arrow",
- "polars-core",
- "polars-ffi",
- "polars-plan",
  "polars-python",
  "proc-macro2",
  "pyo3-polars",

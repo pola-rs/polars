@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::schema::Schema;
 use polars_plan::dsl::ColumnsUdf;
 use polars_plan::plans::FunctionArgMap;
@@ -10,6 +9,7 @@ use polars_utils::pl_str::PlSmallStr;
 use super::compute_node_prelude::*;
 use super::in_memory_sink::InMemorySinkNode;
 use super::in_memory_source::InMemorySourceNode;
+use crate::metrics::NodeMetricsRegistry;
 
 pub enum ColumnarFunctionNode {
     Sink {
@@ -28,12 +28,12 @@ impl ColumnarFunctionNode {
         func: Arc<dyn ColumnsUdf>,
         arg_map: Option<FunctionArgMap>,
         output_name: PlSmallStr,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         Self::Sink {
             sink_nodes: input_schemas
                 .into_iter()
-                .map(|schema| InMemorySinkNode::new(schema, task_metrics.clone()))
+                .map(|schema| InMemorySinkNode::new(schema, metrics))
                 .collect(),
             func,
             arg_map,

@@ -249,4 +249,31 @@ mod test {
         assert_eq!(out.len(), 7);
         assert_eq!(out.get(6).unwrap(), AnyValue::Null);
     }
+
+    #[test]
+    #[cfg(feature = "dtype-extension")]
+    fn test_list_builder_binary_offset_extension() {
+        let typ = crate::datatypes::extension::get_extension_type_or_generic(
+            "test.binary_offset",
+            &DataType::BinaryOffset,
+            None,
+        );
+        let s = BinaryChunked::from_slice("a".into(), &[b"x".as_slice(), b"yz".as_slice()])
+            .into_series()
+            .cast(&DataType::BinaryOffset)
+            .unwrap()
+            .into_extension(typ);
+        let list_dtype = DataType::List(Box::new(s.dtype().clone()));
+
+        let mut builder = get_list_builder(s.dtype(), 4, 2, "a".into());
+        assert_eq!(builder.finish().dtype(), &list_dtype);
+
+        let mut builder = get_list_builder(s.dtype(), 4, 2, "a".into());
+        builder.append_series(&s).unwrap();
+        builder.append_null();
+        let out = builder.finish();
+        assert_eq!(out.dtype(), &list_dtype);
+        assert!(out.get_as_series(0).unwrap().equals(&s));
+        assert!(out.get_as_series(1).is_none());
+    }
 }
