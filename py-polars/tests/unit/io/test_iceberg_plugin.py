@@ -64,6 +64,7 @@ from tests.unit.io.test_iceberg import (
     _add_equality_deletes,
     _add_position_deletes,
     _append_hand_built_data_file,
+    _deletion_vector_blob,
     _keys,
     _lineage_table,
     format_file_uri_iceberg,
@@ -584,7 +585,6 @@ def test_iceberg_plugin_position_deletes(
     assert_frame_equal(pl.scan_iceberg(tbl, snapshot_id=first).collect(), TEST_DF)
 
 
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("deletion_vectors", [False, True])
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 def test_iceberg_plugin_empty_position_deletes(
@@ -606,7 +606,6 @@ def test_iceberg_plugin_empty_position_deletes(
     )
 
 
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("planner", ["plugin", "pyiceberg"])
 def test_iceberg_plugin_deletion_vector_scoped_to_partition(
     tmp_path: Path, planner: str, plmonkeypatch: PlMonkeyPatch
@@ -649,6 +648,48 @@ def test_iceberg_plugin_deletion_vector_selected_by_offset(
     )
     expected = TEST_DF.filter(~pl.int_range(pl.len()).is_in(live))
 
+    lf = pl.scan_iceberg(tbl)
+    assert_frame_equal(lf.collect(), expected)
+    assert lf.select(pl.len()).collect().item() == expected.height
+
+
+def test_iceberg_plugin_deletion_vector_decoded_when_referenced(tmp_path: Path) -> None:
+    # A corrupt replaced vector is not read; a corrupt live one raises.
+    tbl = _new_table(tmp_path)
+    (path,) = _data_file_paths(tbl)
+    tbl = _add_position_deletes(
+        tbl, {path: [1]}, deletion_vectors=True, stale_deletion_vectors={path: [0]}
+    )
+    (puffin,) = tmp_path.rglob("*.puffin")
+    stale_end = 4 + len(_deletion_vector_blob([0]))
+    live_end = stale_end + len(_deletion_vector_blob([1]))
+
+    # The last byte of a vector is its CRC.
+    data = bytearray(puffin.read_bytes())
+    data[stale_end - 1] ^= 1
+    puffin.write_bytes(data)
+    assert_frame_equal(pl.scan_iceberg(tbl).collect(), TEST_DF.filter(pl.col("a") != 2))
+
+    data[live_end - 1] ^= 1
+    puffin.write_bytes(data)
+    with pytest.raises(
+        pl.exceptions.ComputeError, match=r"deletion vector file .*: .*CRC mismatch"
+    ):
+        pl.scan_iceberg(tbl).collect()
+
+
+def test_iceberg_plugin_deletion_vector_run_container(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    tbl.append(pl.DataFrame({"a": range(100)}).to_arrow())
+    (path,) = _data_file_paths(tbl)
+    deleted = [*range(10, 90), 95]
+    # The run cookie, after the length, magic, bucket count and key.
+    assert _deletion_vector_blob(deleted)[20:22] == (12347).to_bytes(2, "little")
+
+    tbl = _add_position_deletes(tbl, {path: deleted}, deletion_vectors=True)
+    expected = pl.DataFrame({"a": [*range(10), *range(90, 95), *range(96, 100)]})
     lf = pl.scan_iceberg(tbl)
     assert_frame_equal(lf.collect(), expected)
     assert lf.select(pl.len()).collect().item() == expected.height
@@ -1775,7 +1816,6 @@ def test_iceberg_plugin_unsupported_io_properties(
     _catalog_storage_options(properties, "file:///t.metadata.json")
 
 
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("deletion_vectors", [False, True])
 def test_iceberg_plugin_top_k_with_deletes(
     tmp_path: Path, deletion_vectors: bool
@@ -2737,7 +2777,6 @@ def _plugin_data_files(tbl: Any) -> list[Any]:
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("vector", [False, True])
 def test_iceberg_plugin_shared_position_deletes_listed_and_read(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch, vector: bool
@@ -2774,7 +2813,6 @@ def test_iceberg_plugin_shared_position_deletes_listed_and_read(
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize(
     ("data_dir", "other_dir"),
     [
@@ -2834,7 +2872,6 @@ def test_iceberg_plugin_paths_compared_as_written(
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("contract", [ID_V1, ID_V2])
 @pytest.mark.parametrize("case", ["partition", "spec", "older_vector"])
 def test_iceberg_plugin_single_target_deletes_refused_as_java_does(
@@ -2925,7 +2962,6 @@ def test_iceberg_pyiceberg_planner_opens_paths_as_the_plugin_host(path: str) -> 
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("file_format", ["AVRO", "ORC"])
 def test_iceberg_plugin_vector_supersedes_position_deletes_of_any_format(
     tmp_path: Path, file_format: str
@@ -3277,7 +3313,6 @@ def test_iceberg_plugin_uncertain_partition_of_a_delete_that_cannot_apply(
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 def test_iceberg_plugin_vector_names_its_data_file_by_manifest_path(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
