@@ -1,0 +1,89 @@
+name: Check polars-cli install
+
+# Installs the `polars` CLI through https://install.pola.rs, as users do. Daily: the Latest release of
+# pola-rs/polars-cli. The release workflow there calls this for a new version before making it Latest.
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to install through its own URL, such as 0.10.0. Empty for Latest.
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        type: string
+
+permissions: {}
+
+env:
+  INSTALL_URL: https://install.pola.rs/cli
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      path: ${{ steps.plan.outputs.path }}
+    steps:
+      - name: Plan
+        id: plan
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          path=${VERSION:+$VERSION/}
+          if [[ -z "$VERSION" ]]; then
+            latest=$(curl -sSf --retry 3 -o /dev/null -w '%{redirect_url}' https://github.com/pola-rs/polars-cli/releases/latest)
+            VERSION=${latest##*/}
+            if [[ "$VERSION" == 0.9.0 ]]; then
+              echo "::notice::Latest is 0.9.0, the last release without installers: nothing to check"
+              exit 0
+            fi
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$VERSION' is not a version"
+            exit 1
+          fi
+          echo "Expecting $VERSION from $INSTALL_URL/${path}install.sh"
+          printf 'version=%s\npath=%s\n' "$VERSION" "$path" >> "$GITHUB_OUTPUT"
+
+  install:
+    needs: [plan]
+    if: needs.plan.outputs.version != ''
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: ubuntu-latest
+            container: alpine:3.22
+          - os: macos-15
+          - os: windows-latest
+    container: ${{ matrix.container }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      URL_PATH: ${{ needs.plan.outputs.path }}
+    steps:
+      - name: Install
+        if: runner.os != 'Windows'
+        shell: sh
+        run: |
+          if ! command -v curl > /dev/null; then apk add --no-cache curl; fi
+          curl -LsSf "$INSTALL_URL/${URL_PATH}install.sh" | sh
+          "$HOME/.local/bin/polars" --version | grep "^polars $VERSION "
+          "$HOME/.local/bin/polars" -c 'SELECT 42 AS answer'
+
+      - name: Install (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          irm "$env:INSTALL_URL/$($env:URL_PATH)install.ps1" | iex
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\polars\polars.exe'
+          $reported = "$(& $exe --version)"
+          $reported
+          if (-not $reported.StartsWith("polars $env:VERSION ")) { exit 1 }
+          & $exe -c 'SELECT 42 AS answer'
