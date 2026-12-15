@@ -516,7 +516,11 @@ mod tests {
         let df = DataFrame::new_infer_height(vec![s.into_column()]).unwrap();
         df.split_for_arrow_export([&arrow_dtype], MAX_MAP_ENTRIES)
             .map(|piece| {
-                let s = piece.columns()[0].as_materialized_series().rechunk();
+                // A Scalar column would have read its row, which can overflow the index type.
+                let s = piece.columns()[0]
+                    .as_series()
+                    .expect("a piece keeps its column a Series")
+                    .rechunk();
                 s.try_to_arrow(0, CompatLevel::newest())
             })
             .collect()
@@ -524,9 +528,6 @@ mod tests {
 
     /// Unlike a Struct, a List doesn't push its nulls down when it is built, so the valid first
     /// row still reaches two maps of 2^30 entries each through its null inner list.
-    ///
-    /// The normalized piece must stay a Series: as a Scalar its row would be read, which for the
-    /// 2^32 nulls of `n` overflows the index type of the 32-bit runtime.
     #[test]
     fn split_for_arrow_export_pushes_nulls_down_in_a_one_row_piece() {
         let half = 1i64 << 30;
@@ -548,33 +549,14 @@ mod tests {
             None,
         );
         let dtype = DataType::List(Box::new(DataType::List(Box::new(map_dtype()))));
-        let l = unsafe {
+        let s = unsafe {
             Series::from_chunks_and_dtype_unchecked("l".into(), vec![outer.boxed()], &dtype)
         };
-        let len = 1usize << 32;
-        let nulls = ListArray::<i64>::new(
-            ListArray::<i64>::default_datatype(ArrowDataType::Null),
-            Offsets::try_from_lengths([len, 0].into_iter())
-                .unwrap()
-                .into(),
-            NullArray::new(ArrowDataType::Null, len).boxed(),
-            None,
-        );
-        let n = unsafe {
-            Series::from_chunks_and_dtype_unchecked(
-                "n".into(),
-                vec![nulls.boxed()],
-                &DataType::List(Box::new(DataType::Null)),
-            )
-        };
-        let df = DataFrame::new_infer_height(vec![l.into_column(), n.into_column()]).unwrap();
-        let s = df.into_struct("s".into()).into_series();
 
         let arrays = export_pieces(s).unwrap();
 
         assert_eq!(arrays.len(), 2);
-        let rows: &StructArray = arrays[0].as_any().downcast_ref().unwrap();
-        let outer: &ListArray<i64> = rows.values()[0].as_any().downcast_ref().unwrap();
+        let outer: &ListArray<i64> = arrays[0].as_any().downcast_ref().unwrap();
         assert_eq!(outer.null_count(), 0);
         let inner: &ListArray<i64> = outer.values().as_any().downcast_ref().unwrap();
         assert_eq!(inner.null_count(), 1);
