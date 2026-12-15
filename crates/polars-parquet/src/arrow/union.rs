@@ -39,19 +39,6 @@ pub fn dtype_unions_to_structs(dtype: &ArrowDataType) -> ArrowDataType {
     }
 }
 
-/// Whether `dtype` holds a union, looking through structs, lists and maps.
-pub fn contains_union(dtype: &ArrowDataType) -> bool {
-    use ArrowDataType as D;
-    match dtype {
-        D::Union(_) => true,
-        D::Struct(fields) => fields.iter().any(|f| contains_union(&f.dtype)),
-        D::List(f) | D::LargeList(f) | D::FixedSizeList(f, _) | D::Map(f, _) => {
-            contains_union(&f.dtype)
-        },
-        _ => false,
-    }
-}
-
 /// Whether slot `i` of `arr` holds a value; an Arrow union has no validity of its own, so a slot
 /// of one is null when the value it points at is.
 fn is_valid(arr: &dyn Array, i: usize) -> bool {

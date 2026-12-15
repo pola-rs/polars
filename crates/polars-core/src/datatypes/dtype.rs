@@ -586,7 +586,7 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             (D::Map(from_key, from_value), D::Map(to_key, to_value)) => {
                 // Same key rule as `MapChunked::cast_with_options`.
-                from_key.matches_schema_type(to_key).is_ok() && from_value.can_cast_to(to_value)?
+                from_key.matches_map_key_type(to_key).is_ok() && from_value.can_cast_to(to_value)?
             },
             #[cfg(feature = "dtype-map")]
             (from @ D::Map(_, _), D::List(to)) => {
@@ -965,6 +965,10 @@ impl DataType {
         // The storage of a Map is a list, so its offsets need the same
         // normalization a `List` needs.
         self.satisfies_recursive(|dt| dt.is_list() || dt.is_map())
+    }
+
+    pub fn contains_union(&self) -> bool {
+        self.satisfies_recursive(DataType::is_union)
     }
 
     pub fn contains_unknown(&self) -> bool {
@@ -1401,10 +1405,6 @@ impl DataType {
         }
     }
 
-    pub fn contains_union(&self) -> bool {
-        self.satisfies_recursive(DataType::is_union)
-    }
-
     /// The Arrow dtype of the arrays Polars holds in memory for this dtype: like
     /// `self.to_physical().to_arrow(..)`, but every union is an [`ArrowDataType::LargeUnion`].
     pub fn to_physical_arrow(&self, compat_level: CompatLevel) -> ArrowDataType {
@@ -1732,15 +1732,30 @@ impl DataType {
     /// error is returned if the types, container shapes, or Struct field names
     /// are incompatible.
     pub fn matches_schema_type(&self, schema_type: &DataType) -> PolarsResult<bool> {
+        self.matches_schema_type_impl(schema_type, false)
+    }
+
+    /// Like [`DataType::matches_schema_type`] for the key of a Map being cast to the key
+    /// `to_key`, where a union also matches a union that reorders and adds variants.
+    #[cfg(feature = "dtype-map")]
+    pub fn matches_map_key_type(&self, to_key: &DataType) -> PolarsResult<bool> {
+        self.matches_schema_type_impl(to_key, true)
+    }
+
+    fn matches_schema_type_impl(
+        &self,
+        schema_type: &DataType,
+        #[allow(unused_variables)] widen_unions: bool,
+    ) -> PolarsResult<bool> {
         match (self, schema_type) {
-            (DataType::List(l), DataType::List(r)) => l.matches_schema_type(r),
+            (DataType::List(l), DataType::List(r)) => l.matches_schema_type_impl(r, widen_unions),
             #[cfg(feature = "dtype-array")]
             (DataType::Array(l, sl), DataType::Array(r, sr)) => {
                 polars_ensure!(
                     sl == sr,
                     SchemaMismatch: "array widths differ: {sl} vs {sr}"
                 );
-                l.matches_schema_type(r)
+                l.matches_schema_type_impl(r, widen_unions)
             },
             #[cfg(feature = "dtype-struct")]
             (DataType::Struct(l), DataType::Struct(r)) => {
@@ -1754,9 +1769,17 @@ impl DataType {
                         SchemaMismatch: "struct field names differ: `{}` vs `{}`",
                         l.name(), r.name(),
                     );
-                    must_cast |= l.dtype.matches_schema_type(r.dtype)?;
+                    must_cast |= l.dtype.matches_schema_type_impl(r.dtype, widen_unions)?;
                 }
                 Ok(must_cast)
+            },
+            #[cfg(feature = "dtype-union")]
+            (DataType::Union(_), DataType::Union(_)) if widen_unions => {
+                polars_ensure!(
+                    self.widens_to(schema_type),
+                    SchemaMismatch: "union `{self}` does not widen to `{schema_type}`"
+                );
+                Ok(self != schema_type)
             },
             #[cfg(feature = "dtype-union")]
             (DataType::Union(l), DataType::Union(r)) => {
@@ -1770,7 +1793,7 @@ impl DataType {
                         SchemaMismatch: "union variant names differ: `{}` vs `{}`",
                         l.name(), r.name(),
                     );
-                    must_cast |= l.dtype.matches_schema_type(r.dtype)?;
+                    must_cast |= l.dtype.matches_schema_type_impl(r.dtype, widen_unions)?;
                     // A union cast only retypes nulls, so it must not change a variant's values.
                     polars_ensure!(
                         l.dtype.widens_to(r.dtype),
@@ -1782,8 +1805,8 @@ impl DataType {
             },
             #[cfg(feature = "dtype-map")]
             (DataType::Map(lk, lv), DataType::Map(rk, rv)) => {
-                let key_cast = lk.matches_schema_type(rk)?;
-                let value_cast = lv.matches_schema_type(rv)?;
+                let key_cast = lk.matches_schema_type_impl(rk, widen_unions)?;
+                let value_cast = lv.matches_schema_type_impl(rv, widen_unions)?;
                 Ok(key_cast || value_cast)
             },
             (DataType::Null, DataType::Null) => Ok(false),

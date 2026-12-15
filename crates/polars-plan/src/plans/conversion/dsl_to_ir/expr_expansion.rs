@@ -680,17 +680,14 @@ fn expand_expression_rec_inner(
                             let mut expanded = vec![union];
                             for (i, arm) in input[1..].iter().enumerate() {
                                 // In an arm, `element()` is the value of its variant.
-                                let variant = match (&dtype, names.get(i)) {
+                                // The default, and the arms of a non-union that lowering
+                                // rejects, see the outer schema.
+                                let arm_schema = match (&dtype, names.get(i)) {
                                     (DataType::Union(fields), Some(name)) => {
-                                        fields.iter().find(|f| f.name() == name)
+                                        Some(crate::plans::union_arm_schema(schema, fields, name)?)
                                     },
                                     _ => None,
                                 };
-                                let arm_schema = variant.map(|f| {
-                                    let mut s = schema.clone();
-                                    s.with_column(get_pl_element_name(), f.dtype().clone());
-                                    s
-                                });
                                 let mut arm_out = Vec::with_capacity(1);
                                 expand_expression_rec(
                                     arm,

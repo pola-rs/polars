@@ -323,6 +323,21 @@ impl LargeUnionArray {
         }
     }
 
+    /// Sets `ranges[t]` to the first and last positions of child `t` that the slots in
+    /// `types` and `offsets` point at and to the number of those slots, or to `(0, -1, 0)` if
+    /// none does. The offsets must increase within each child.
+    pub fn used_child_ranges(types: &[i8], offsets: &[i64], ranges: &mut [(i64, i64, i64)]) {
+        ranges.fill((0, -1, 0));
+        for (&t, &o) in types.iter().zip(offsets) {
+            let (first, last, count) = &mut ranges[t as usize];
+            if *count == 0 {
+                *first = o;
+            }
+            *last = o;
+            *count += 1;
+        }
+    }
+
     pub fn variant_fields(&self) -> &[Field] {
         Self::get_fields(&self.dtype)
     }

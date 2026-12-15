@@ -240,7 +240,7 @@ impl ColumnSelectorBuilder {
             };
 
             // Mirrors what `should_cast_column` does for non-streaming scans.
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
+            let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
 
@@ -666,7 +666,7 @@ impl ColumnSelectorBuilder {
                         let target_key_dtype = target_key.type_.to_polars_dtype()?;
 
                         let Ok(cast_key) =
-                            incoming_key_dtype.matches_schema_type(&target_key_dtype)
+                            incoming_key_dtype.matches_map_key_type(&target_key_dtype)
                         else {
                             return mismatch_err("Map key types are not castable");
                         };

@@ -258,14 +258,8 @@ impl StaticArrayBuilder for LargeUnionArrayBuilder {
         // Copy each child's referenced range as one subslice if no position in it is skipped.
         let n = other.fields().len();
         let mut ranges = std::mem::take(&mut self.ranges);
-        ranges.clear();
-        ranges.resize(n, (i64::MAX, -1, 0));
-        for (&t, &o) in types.iter().zip(offsets) {
-            let (first, last, count) = &mut ranges[t as usize];
-            *first = (*first).min(o);
-            *last = o;
-            *count += 1;
-        }
+        ranges.resize(n, (0, -1, 0));
+        LargeUnionArray::used_child_ranges(types, offsets, &mut ranges);
         let contiguous = ranges
             .iter()
             .all(|&(first, last, count)| count == 0 || last - first + 1 == count);

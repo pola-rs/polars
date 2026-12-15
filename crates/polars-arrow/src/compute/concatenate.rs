@@ -447,33 +447,21 @@ fn concatenate_large_union<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<La
     let mut offsets = Vec::with_capacity(total_len);
     let mut parts: Vec<Vec<Box<dyn Array>>> = (0..n).map(|_| Vec::new()).collect();
     let mut base = vec![0i64; n];
-    let mut first = vec![-1i64; n];
-    let mut last = vec![-1i64; n];
+    let mut ranges = vec![(0, -1, 0); n];
     for arr in arrays {
         let arr: &LargeUnionArray = arr.as_ref().as_any().downcast_ref().unwrap();
-        first.fill(-1);
-        for (&t, &o) in arr.types().iter().zip(arr.offsets().iter()) {
-            let t = t as usize;
-            if first[t] < 0 {
-                first[t] = o;
-            }
-            last[t] = o;
-        }
+        LargeUnionArray::used_child_ranges(arr.types(), arr.offsets(), &mut ranges);
         types.extend_from_slice(arr.types());
         offsets.extend(
             arr.types()
                 .iter()
                 .zip(arr.offsets().iter())
-                .map(|(&t, &o)| o - first[t as usize] + base[t as usize]),
+                .map(|(&t, &o)| o - ranges[t as usize].0 + base[t as usize]),
         );
-        for t in 0..n {
-            if first[t] >= 0 {
-                let len = last[t] - first[t] + 1;
-                parts[t].push(
-                    arr.fields()[t]
-                        .clone()
-                        .sliced(first[t] as usize, len as usize),
-                );
+        for (t, &(first, last, count)) in ranges.iter().enumerate() {
+            if count > 0 {
+                let len = last - first + 1;
+                parts[t].push(arr.fields()[t].clone().sliced(first as usize, len as usize));
                 base[t] += len;
             }
         }

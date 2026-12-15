@@ -388,14 +388,12 @@ impl MapChunked {
         to_value: &DataType,
         options: CastOptions,
     ) -> PolarsResult<Series> {
-        // `widens_to` also lets a union key reorder and add variants.
-        let cast_key = match self.key_dtype().matches_schema_type(to_key) {
-            Ok(cast_key) => cast_key,
-            Err(_) if self.key_dtype().widens_to(to_key) => true,
-            Err(_) => polars_bail!(
-                InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype()
-            ),
-        };
+        let cast_key = self
+            .key_dtype()
+            .matches_map_key_type(to_key)
+            .map_err(|_| {
+                polars_err!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
+            })?;
 
         let dtype = DataType::Map(Box::new(to_key.clone()), Box::new(to_value.clone()));
         dtype.ensure_valid_map_dtype()?;

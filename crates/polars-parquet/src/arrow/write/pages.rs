@@ -555,7 +555,7 @@ pub fn array_to_columns<A: AsRef<dyn Array> + Send + Sync>(
 ) -> PolarsResult<Vec<DynIter<'static, PolarsResult<Page>>>> {
     let array = array.as_ref();
     polars_ensure!(
-        !crate::arrow::union::contains_union(array.dtype()),
+        !array.dtype().contains_interchange_union(),
         InvalidOperation: "unions must be converted to their storage structs before writing to Parquet"
     );
 

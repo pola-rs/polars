@@ -9,26 +9,6 @@ use polars_compute::gather::gather_child;
 
 use crate::prelude::*;
 
-impl UnionFields {
-    /// The dtype of [`UnionChunked::tag`]: an `Enum` of the variant names, in variant order.
-    #[cfg(feature = "dtype-categorical")]
-    pub fn tag_dtype(&self) -> DataType {
-        let names = self.iter().map(|f| f.name().as_str());
-        // Unique by construction, and at most `MAX_UNION_VARIANTS` fit in `u8`.
-        DataType::from_frozen_categories(FrozenCategories::new(names).unwrap())
-    }
-
-    /// The index of the variant called `name`.
-    pub fn try_index_of(&self, name: &str) -> PolarsResult<usize> {
-        self.index_of(name).ok_or_else(|| {
-            polars_err!(
-                StructFieldNotFound: "union has no variant `{name}`; the variants are [{}]",
-                self.iter().map(|f| format!("`{}`", f.name())).collect::<Vec<_>>().join(", ")
-            )
-        })
-    }
-}
-
 impl UnionChunked {
     /// A union of `dtype` in which every row holds `values` as the variant at index `variant`;
     /// null values give null rows.

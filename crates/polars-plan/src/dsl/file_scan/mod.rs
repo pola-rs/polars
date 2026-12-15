@@ -1449,7 +1449,7 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             };
 
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
+            let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
             let cast_value = self.should_cast_column(column_name, target_value, incoming_value)?;

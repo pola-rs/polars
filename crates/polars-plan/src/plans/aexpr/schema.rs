@@ -291,9 +291,7 @@ impl AExpr {
                 };
                 let mut dtypes = Vec::with_capacity(arms.len() + 1);
                 for (name, arm) in names.iter().zip(arms) {
-                    let mut arm_schema = ctx.schema.clone();
-                    let variant = fields.variant(fields.try_index_of(name)?).dtype().clone();
-                    arm_schema.with_column(get_pl_element_name(), variant);
+                    let arm_schema = union_arm_schema(ctx.schema, fields, name)?;
                     let dt = ctx
                         .arena
                         .get(*arm)
@@ -509,6 +507,16 @@ pub fn eval_schema(
         out.with_column(field.name, field.dtype);
     }
     out.with_column(get_pl_element_name(), element_dtype.clone());
+    Ok(out)
+}
+
+/// The schema that the arm for the variant `name` of a `union.match` is resolved against:
+/// `schema` with the variant as the element.
+#[cfg(feature = "dtype-union")]
+pub fn union_arm_schema(schema: &Schema, fields: &UnionFields, name: &str) -> PolarsResult<Schema> {
+    let mut out = schema.clone();
+    let variant = fields.variant(fields.try_index_of(name)?).dtype().clone();
+    out.with_column(get_pl_element_name(), variant);
     Ok(out)
 }
 

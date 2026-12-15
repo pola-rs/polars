@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 
 use self::type_check::TypeCheckRule;
 use super::*;
-use crate::constants::{get_pl_element_name, get_pl_structfields_name};
+use crate::constants::get_pl_structfields_name;
 
 /// Applies expression simplification and type coercion during conversion to IR.
 pub struct ConversionOptimizer {
@@ -241,10 +241,8 @@ impl ConversionOptimizer {
                     unreachable!("checked when lowering `union.match`")
                 };
                 for (name, arm) in names.iter().zip(arms) {
-                    let mut schema = schema.clone();
-                    let variant = fields.variant(fields.try_index_of(name)?).dtype().clone();
-                    schema.with_column(get_pl_element_name(), variant);
-                    self.schemas.push(schema);
+                    self.schemas
+                        .push(crate::plans::union_arm_schema(&schema, fields, name)?);
                     self.scratch.push((*arm, root, self.schemas.len(), false));
                 }
             }

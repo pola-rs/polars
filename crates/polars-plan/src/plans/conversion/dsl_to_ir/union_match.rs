@@ -1,7 +1,7 @@
 //! Lowers `union.match` to [`AExpr::UnionMatch`].
 use super::expr_to_ir::{ExprToIRContext, to_aexpr_impl};
 use super::*;
-use crate::plans::{is_elementwise_rec, union_match_dtype};
+use crate::plans::{is_elementwise_rec, union_arm_schema, union_match_dtype};
 
 /// Lowers `input[0].union.match(...)`, where `input` holds the union, then one arm per name in
 /// `names`, then the default if there is one.
@@ -69,9 +69,7 @@ pub(super) fn lower_union_match(
         .iter()
         .zip(arms)
         .map(|(name, arm)| {
-            let mut schema = ctx.schema.clone();
-            let variant = fields.variant(fields.try_index_of(name)?).dtype().clone();
-            schema.with_column(get_pl_element_name(), variant);
+            let schema = union_arm_schema(ctx.schema, fields, name)?;
             lower(arm, format!("variant `{name}`"), &schema, ctx)
         })
         .collect::<PolarsResult<Vec<_>>>()?;

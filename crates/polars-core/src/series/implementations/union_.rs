@@ -1,5 +1,3 @@
-use std::ops::Not;
-
 use polars_arrow::bitmap::Bitmap;
 
 use super::*;
@@ -294,32 +292,15 @@ impl SeriesTrait for SeriesWrap<UnionChunked> {
     }
 
     fn is_null(&self) -> BooleanChunked {
-        let iter = self.downcast_iter().map(|arr| {
-            let bitmap = match arr.validity() {
-                Some(valid) => valid.not(),
-                None => Bitmap::new_with_value(false, arr.len()),
-            };
-            BooleanArray::from_data_default(bitmap, None)
-        });
-        BooleanChunked::from_chunk_iter(self.name().clone(), iter)
+        self.0.is_null()
     }
 
     fn is_not_null(&self) -> BooleanChunked {
-        let iter = self.downcast_iter().map(|arr| {
-            let bitmap = match arr.validity() {
-                Some(valid) => valid.clone(),
-                None => Bitmap::new_with_value(true, arr.len()),
-            };
-            BooleanArray::from_data_default(bitmap, None)
-        });
-        BooleanChunked::from_chunk_iter(self.name().clone(), iter)
+        self.0.is_not_null()
     }
 
     fn reverse(&self) -> Series {
-        let len = self.len() as IdxSize;
-        let idx: Vec<IdxSize> = (0..len).rev().collect();
-        // SAFETY: the indices are in bounds.
-        unsafe { self.0.take_unchecked(idx.as_slice()).into_series() }
+        ChunkReverse::reverse(&self.0).into_series()
     }
 
     fn shift(&self, periods: i64) -> Series {
