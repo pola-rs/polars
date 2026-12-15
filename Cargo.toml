@@ -29,6 +29,7 @@ default-members = [
   "crates/polars-error",
   "crates/polars-expr",
   "crates/polars-ffi",
+  "crates/polars-iceberg-host",
   "crates/polars-io",
   "crates/polars-io-ext-ffi",
   "crates/polars-json",
@@ -172,6 +173,7 @@ polars-dtype = { version = "0.55.1", path = "crates/polars-dtype", default-featu
 polars-error = { version = "0.55.1", path = "crates/polars-error", default-features = false }
 polars-expr = { version = "0.55.1", path = "crates/polars-expr", default-features = false }
 polars-ffi = { version = "0.55.1", path = "crates/polars-ffi", default-features = false }
+polars-iceberg-host = { version = "0.55.1", path = "crates/polars-iceberg-host", default-features = false }
 polars-io = { version = "0.55.1", path = "crates/polars-io", default-features = false }
 polars-io-ext-ffi = { version = "0.1.0", path = "crates/polars-io-ext-ffi" }
 polars-json = { version = "0.55.1", path = "crates/polars-json", default-features = false }

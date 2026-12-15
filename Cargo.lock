@@ -3373,6 +3373,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-iceberg-host"
+version = "0.55.1"
+dependencies = [
+ "bytes",
+ "object_store",
+ "parking_lot",
+ "polars-arrow",
+ "polars-buffer",
+ "polars-core",
+ "polars-error",
+ "polars-io",
+ "polars-io-ext-ffi",
+ "polars-plan",
+ "polars-utils",
+ "tokio",
+]
+
+[[package]]
 name = "polars-iceberg-python"
 version = "0.2.0"
 dependencies = [
@@ -3718,7 +3736,6 @@ dependencies = [
  "ndarray",
  "num-traits",
  "numpy",
- "object_store",
  "parking_lot",
  "parquet-key-management",
  "polars",
@@ -3733,6 +3750,7 @@ dependencies = [
  "polars-error",
  "polars-expr",
  "polars-ffi",
+ "polars-iceberg-host",
  "polars-io",
  "polars-io-ext-ffi",
  "polars-lazy",
@@ -3754,7 +3772,6 @@ dependencies = [
  "serde",
  "serde_json",
  "slotmap",
- "tokio",
  "uuid",
  "version_check",
 ]
