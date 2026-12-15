@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::ops::{Range, RangeBounds};
 
-use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::distributor_channel::{self, distributor_channel};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::builder::DataFrameBuilder;
@@ -17,6 +17,7 @@ use rayon::slice::ParallelSliceMut;
 use crate::DEFAULT_DISTRIBUTOR_BUFFER_SIZE;
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::nodes::in_memory_source::InMemorySourceNode;
 use crate::nodes::joins::utils::SpillFrameSearchBuffer;
@@ -121,7 +122,7 @@ impl MergeJoinNode {
         nulls_last: bool,
         keys_row_encoded: bool,
         args: JoinArgs,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> PolarsResult<Self> {
         let left_key_col = tmp_left_key_col.as_ref().unwrap_or(&left_on[0]);
         let right_key_col = tmp_right_key_col.as_ref().unwrap_or(&right_on[0]);
@@ -166,11 +167,11 @@ impl MergeJoinNode {
         };
         let build_unmerged = SpillFrameSearchBuffer::empty_with_schema(
             build_schema.clone(),
-            RandomSpillContext::new("merge-join-build-buffer".into(), task_metrics.clone()),
+            metrics.spill_context("merge-join-build-buffer".into(), RandomSpillContext::new),
         );
         let probe_unmerged = SpillFrameSearchBuffer::empty_with_schema(
             probe_schema.clone(),
-            RandomSpillContext::new("merge-join-probe-buffer".into(), task_metrics),
+            metrics.spill_context("merge-join-probe-buffer".into(), RandomSpillContext::new),
         );
         Ok(MergeJoinNode {
             state,
@@ -937,7 +938,7 @@ mod tests {
         let schema = Arc::new(Schema::from_iter([Field::new("k".into(), DataType::Int64)]));
         let mut buf = SpillFrameSearchBuffer::empty_with_schema(
             schema,
-            RandomSpillContext::new("test".into(), None),
+            RandomSpillContext::new("test".into(), None, None),
         );
         for chunk in keys.chunks(5) {
             let df = df!("k" => chunk).unwrap();
