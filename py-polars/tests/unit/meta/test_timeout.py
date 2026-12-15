@@ -6,7 +6,17 @@ import sys
 
 
 def test_timeout_prints_traceback_and_exits() -> None:
+    # this test deliberately aborts.
+    # This would go to a core dump by default on systemd-based linux,
+    # which can take minutes.
+    # CPython's own tests that crash on purpose surpress crash reports like this.
+    # https://github.com/python/cpython/blob/efba4d9ccd691511357cbc31d9ef95e15db541bd/Lib/test/support/__init__.py#L2121
     script = """\
+import sys
+if sys.platform != "win32":
+    import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
 import time
 import polars as pl
 
