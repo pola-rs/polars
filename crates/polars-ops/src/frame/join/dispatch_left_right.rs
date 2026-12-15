@@ -17,7 +17,12 @@ pub(super) fn left_join_from_series(
     let (df_left, df_right) = materialize_left_join_from_series(
         left, right, s_left, s_right, &args, verbose, drop_names,
     )?;
-    _finish_join(df_left, df_right, args.suffix)
+    _finish_join_with_suffixes(
+        df_left,
+        df_right,
+        args.lsuffix().map(|s| s.as_str()),
+        args.rsuffix().map(|s| s.as_str()),
+    )
 }
 
 pub(super) fn right_join_from_series(
@@ -34,7 +39,12 @@ pub(super) fn right_join_from_series(
     let (df_right, df_left) = materialize_left_join_from_series(
         right, left, s_right, s_left, &args, verbose, drop_names,
     )?;
-    _finish_join(df_left, df_right, args.suffix)
+    _finish_join_with_suffixes(
+        df_left,
+        df_right,
+        args.lsuffix().map(|s| s.as_str()),
+        args.rsuffix().map(|s| s.as_str()),
+    )
 }
 
 pub fn materialize_left_join_from_series(

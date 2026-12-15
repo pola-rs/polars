@@ -7,10 +7,23 @@ use polars_utils::arena::{Arena, Node};
 use polars_utils::pl_str::PlSmallStr;
 
 use super::{AExpr, aexpr_to_leaf_names_iter};
-use crate::plans::schema::join_right_output_names;
+use crate::plans::schema::{join_left_output_names, join_right_output_names};
 use crate::plans::visitor::{AexprNode, RewriteRecursion, RewritingVisitor, TreeWalker};
 use crate::plans::{ExprIR, JoinOptionsIR, JoinTypeOptionsIR, OutputName};
 use crate::prelude::{JoinArgs, JoinType, MaintainOrderJoin};
+
+pub(super) fn join_left_output_to_input(
+    schema_left: &Schema,
+    schema_right: &Schema,
+    options: &JoinOptionsIR,
+) -> PolarsResult<PlIndexMap<PlSmallStr, PlSmallStr>> {
+    let output_names = join_left_output_names(schema_left, schema_right, options)?;
+    Ok(schema_left
+        .iter_names()
+        .zip(output_names)
+        .filter_map(|(input, output)| Some((output?, input.clone())))
+        .collect())
+}
 
 pub(super) fn join_right_output_to_input(
     schema_left: &Schema,
@@ -76,7 +89,8 @@ impl ExprOrigin {
         expr_arena: &Arena<AExpr>,
         left_schema: &Schema,
         right_schema: &Schema,
-        suffix: &str,
+        lsuffix: Option<&str>,
+        rsuffix: Option<&str>,
         // On a coalescing right-join this needs to be passed to properly identify
         // the origin of right table columns.
         is_coalesced_to_right: Option<&dyn Fn(&str) -> bool>,
@@ -89,7 +103,8 @@ impl ExprOrigin {
                         column_name,
                         left_schema,
                         right_schema,
-                        suffix,
+                        lsuffix,
+                        rsuffix,
                         is_coalesced_to_right,
                     )?)
             },
@@ -105,18 +120,26 @@ impl ExprOrigin {
         column_name: &str,
         left_schema: &Schema,
         right_schema: &Schema,
-        suffix: &str,
+        lsuffix: Option<&str>,
+        rsuffix: Option<&str>,
         is_coalesced_to_right: Option<&dyn Fn(&str) -> bool>,
     ) -> PolarsResult<ExprOrigin> {
         Ok(
-            if left_schema.contains(column_name)
-                && !is_coalesced_to_right.is_some_and(|f| f(column_name))
+            if (left_schema.contains(column_name)
+                && !is_coalesced_to_right.is_some_and(|f| f(column_name)))
+                || lsuffix.is_some_and(|ls| {
+                    column_name.strip_suffix(ls).is_some_and(|x| {
+                        left_schema.contains(x) && !is_coalesced_to_right.is_some_and(|f| f(x))
+                    })
+                })
             {
                 ExprOrigin::Left
             } else if right_schema.contains(column_name)
-                || column_name
-                    .strip_suffix(suffix)
-                    .is_some_and(|x| right_schema.contains(x))
+                || rsuffix.is_some_and(|rs| {
+                    column_name
+                        .strip_suffix(rs)
+                        .is_some_and(|x| right_schema.contains(x))
+                })
             {
                 ExprOrigin::Right
             } else {
@@ -159,8 +182,11 @@ pub(super) fn remove_suffix<'a>(
     expr: &mut ExprIR,
     expr_arena: &mut Arena<AExpr>,
     schema_rhs: &'a Schema,
-    suffix: &'a str,
+    suffix: Option<&'a str>,
 ) {
+    let Some(suffix) = suffix else {
+        return;
+    };
     let schema = schema_rhs;
     // Using AexprNode::rewrite() ensures we do not mutate any nodes in-place. The nodes may be
     // used in other locations and mutating them will cause really confusing bugs, such as

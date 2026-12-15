@@ -117,49 +117,67 @@ pub(crate) fn det_join_schema(
         //
         // df(cols=[B, A, B_right])
         JoinType::Right if options.args.should_coalesce() => {
-            let join_on_left: PlIndexSet<_> = condition
-                .left_on()
-                .map(|e| e.output_name().clone())
-                .collect();
+            let left_output_names = join_left_output_names(schema_left, schema_right, options)?;
+            let right_output_names = join_right_output_names(schema_left, schema_right, options)?;
 
-            let output_names = join_right_output_names(schema_left, schema_right, options)?;
+            let mut new_schema = Schema::with_capacity(schema_left.len() + schema_right.len());
 
-            // For the error message
-            let mut suffixed = None;
+            // Columns from left, excluding those used as join keys.
+            for ((name, dtype), output_name) in schema_left.iter().zip(left_output_names) {
+                let Some(output_name) = output_name else {
+                    continue;
+                };
+                let suffixed = output_name != *name;
+                new_schema
+                    .try_insert(output_name.clone(), dtype.clone())
+                    .map_err(|e| {
+                        if suffixed {
+                            join_suffix_duplicate_help_msg(&output_name)
+                        } else {
+                            e
+                        }
+                    })?;
+            }
 
-            let new_schema = Schema::with_capacity(schema_left.len() + schema_right.len())
-                // Columns from left, excluding those used as join keys
-                .hstack(schema_left.iter().filter_map(|(name, dtype)| {
-                    if join_on_left.contains(name) {
-                        return None;
-                    }
-
-                    Some((name.clone(), dtype.clone()))
-                }))?
-                // Columns from right
-                .hstack(schema_right.iter().zip(output_names).map(
-                    |((name, dtype), output_name)| {
-                        let output_name = output_name.unwrap();
-                        suffixed = (output_name != *name).then(|| output_name.clone());
-                        (output_name, dtype.clone())
-                    },
-                ))
-                .map_err(|e| {
-                    if let Some(column) = suffixed {
-                        join_suffix_duplicate_help_msg(&column)
-                    } else {
-                        e
-                    }
-                })?;
+            // Columns from right.
+            for ((name, dtype), output_name) in schema_right.iter().zip(right_output_names) {
+                let output_name = output_name.unwrap();
+                let suffixed = output_name != *name;
+                new_schema
+                    .try_insert(output_name.clone(), dtype.clone())
+                    .map_err(|e| {
+                        if suffixed {
+                            join_suffix_duplicate_help_msg(&output_name)
+                        } else {
+                            e
+                        }
+                    })?;
+            }
 
             Ok(Arc::new(new_schema))
         },
         _ => {
-            let mut new_schema = Schema::with_capacity(schema_left.len() + schema_right.len())
-                .hstack(schema_left.iter_fields())?;
+            let left_output_names = join_left_output_names(schema_left, schema_right, options)?;
+            let right_output_names = join_right_output_names(schema_left, schema_right, options)?;
 
-            let output_names = join_right_output_names(schema_left, schema_right, options)?;
-            for ((name, dtype), output_name) in schema_right.iter().zip(output_names) {
+            let mut new_schema = Schema::with_capacity(schema_left.len() + schema_right.len());
+            for ((name, dtype), output_name) in schema_left.iter().zip(left_output_names) {
+                let Some(output_name) = output_name else {
+                    continue;
+                };
+                let suffixed = output_name != *name;
+                new_schema
+                    .try_insert(output_name.clone(), dtype.clone())
+                    .map_err(|e| {
+                        if suffixed {
+                            join_suffix_duplicate_help_msg(&output_name)
+                        } else {
+                            e
+                        }
+                    })?;
+            }
+
+            for ((name, dtype), output_name) in schema_right.iter().zip(right_output_names) {
                 let Some(output_name) = output_name else {
                     continue;
                 };
@@ -180,12 +198,68 @@ pub(crate) fn det_join_schema(
     }
 }
 
+/// The name each left column of a join comes out under, in the left schema's
+/// order; `None` for one coalesced into the right key column (in a coalescing right join).
+pub(crate) fn join_left_output_names(
+    schema_left: &Schema,
+    schema_right: &Schema,
+    options: &JoinOptionsIR,
+) -> PolarsResult<Vec<Option<PlSmallStr>>> {
+    if options.args.how.is_semi_anti() {
+        return Ok(schema_left
+            .iter_names()
+            .map(|name| Some(name.clone()))
+            .collect());
+    }
+
+    let lsuffix = options.args.lsuffix();
+    if options.args.should_coalesce() && matches!(options.args.how, JoinType::Right) {
+        let join_on_left: PlIndexSet<_> =
+            options.options.left_on().map(|e| e.output_name()).collect();
+        return Ok(schema_left
+            .iter_names()
+            .map(|name| {
+                if join_on_left.contains(name) {
+                    None
+                } else if let Some(ls) = lsuffix
+                    && schema_right.contains(name)
+                {
+                    Some(format_pl_smallstr!("{name}{ls}"))
+                } else {
+                    Some(name.clone())
+                }
+            })
+            .collect());
+    }
+
+    let Some(ls) = lsuffix else {
+        return Ok(schema_left
+            .iter_names()
+            .map(|name| Some(name.clone()))
+            .collect());
+    };
+
+    let right_output_names = join_right_output_names(schema_left, schema_right, options)?;
+    let kept_right_inputs: PlHashSet<&str> = schema_right
+        .iter_names()
+        .zip(right_output_names.iter())
+        .filter_map(|(name, out)| out.as_ref().map(|_| name.as_str()))
+        .collect();
+
+    Ok(schema_left
+        .iter_names()
+        .map(|name| {
+            Some(if kept_right_inputs.contains(name.as_str()) {
+                format_pl_smallstr!("{name}{ls}")
+            } else {
+                name.clone()
+            })
+        })
+        .collect())
+}
+
 /// The name each right column of a join comes out under, in the right schema's
 /// order; `None` for one coalesced into the left key column.
-///
-/// The left columns keep their names, so a right one that collides is suffixed. A
-/// coalescing right join drops the left key columns instead, so there a right column
-/// is only suffixed when it collides with a left column that is kept.
 pub(crate) fn join_right_output_names(
     schema_left: &Schema,
     schema_right: &Schema,
@@ -193,6 +267,7 @@ pub(crate) fn join_right_output_names(
 ) -> PolarsResult<Vec<Option<PlSmallStr>>> {
     let condition = &options.options;
     let is_coalesced = options.args.should_coalesce();
+    let rsuffix = options.args.rsuffix();
 
     if is_coalesced && matches!(options.args.how, JoinType::Right) {
         let join_on_left: PlIndexSet<_> = condition.left_on().map(|e| e.output_name()).collect();
@@ -200,8 +275,11 @@ pub(crate) fn join_right_output_names(
             .iter_names()
             .map(|name| {
                 Some(
-                    if schema_left.contains(name) && !join_on_left.contains(name) {
-                        format_pl_smallstr!("{}{}", name, options.args.suffix())
+                    if let Some(rs) = rsuffix
+                        && schema_left.contains(name)
+                        && !join_on_left.contains(name)
+                    {
+                        format_pl_smallstr!("{name}{rs}")
                     } else {
                         name.clone()
                     },
@@ -255,11 +333,15 @@ pub(crate) fn join_right_output_names(
             continue;
         }
 
-        output_names.push(Some(if schema_left.contains(name) {
-            format_pl_smallstr!("{}{}", name, options.args.suffix())
-        } else {
-            name.clone()
-        }));
+        output_names.push(Some(
+            if let Some(rs) = rsuffix
+                && schema_left.contains(name)
+            {
+                format_pl_smallstr!("{name}{rs}")
+            } else {
+                name.clone()
+            },
+        ));
     }
     Ok(output_names)
 }

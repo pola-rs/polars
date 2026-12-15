@@ -180,7 +180,10 @@ fn compute_payload_selector(
                     } else {
                         None
                     }
-                } else if !other.contains(c) || is_left {
+                } else if !other.contains(c)
+                    || (is_left && args.lsuffix().is_none())
+                    || (!is_left && args.rsuffix().is_none())
+                {
                     Some(c.clone())
                 } else {
                     break 'create_and_return_selector;
@@ -191,7 +194,12 @@ fn compute_payload_selector(
                 return Ok(selector);
             }
 
-            let suffixed = format_pl_smallstr!("{}{}", c, args.suffix());
+            let suffix = if is_left {
+                args.lsuffix().unwrap()
+            } else {
+                args.rsuffix().unwrap()
+            };
+            let suffixed = format_pl_smallstr!("{c}{suffix}");
             if other.contains(&suffixed) {
                 polars_bail!(
                     Duplicate:

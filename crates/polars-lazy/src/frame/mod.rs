@@ -1373,6 +1373,7 @@ impl LazyFrame {
             how,
             validation,
             suffix,
+            lsuffix,
             slice,
             nulls_equal,
             coalesce,
@@ -1398,6 +1399,9 @@ impl LazyFrame {
 
         if let Some(suffix) = suffix {
             builder = builder.suffix(suffix);
+        }
+        if let Some(lsuffix) = lsuffix {
+            builder = builder.lsuffix(lsuffix);
         }
 
         // Note: args.slice is set by the optimizer
@@ -2141,6 +2145,7 @@ pub struct JoinBuilder {
     allow_parallel: bool,
     force_parallel: bool,
     suffix: Option<PlSmallStr>,
+    lsuffix: Option<PlSmallStr>,
     validation: JoinValidation,
     nulls_equal: bool,
     coalesce: JoinCoalesce,
@@ -2159,6 +2164,7 @@ impl JoinBuilder {
             allow_parallel: true,
             force_parallel: false,
             suffix: None,
+            lsuffix: None,
             validation: Default::default(),
             nulls_equal: false,
             coalesce: Default::default(),
@@ -2232,13 +2238,22 @@ impl JoinBuilder {
         self
     }
 
-    /// Suffix to add duplicate column names in join.
-    /// Defaults to `"_right"` if this method is never called.
+    /// Suffix to add to duplicate column names from the right DataFrame in join.
+    /// Defaults to `"_right"` if neither `suffix` nor `lsuffix` is set.
     pub fn suffix<S>(mut self, suffix: S) -> Self
     where
         S: Into<PlSmallStr>,
     {
         self.suffix = Some(suffix.into());
+        self
+    }
+
+    /// Suffix to add to duplicate column names from the left DataFrame in join.
+    pub fn lsuffix<S>(mut self, lsuffix: S) -> Self
+    where
+        S: Into<PlSmallStr>,
+    {
+        self.lsuffix = Some(lsuffix.into());
         self
     }
 
@@ -2269,6 +2284,7 @@ impl JoinBuilder {
             how: self.how,
             validation: self.validation,
             suffix: self.suffix,
+            lsuffix: self.lsuffix,
             slice: None,
             nulls_equal: self.nulls_equal,
             coalesce: self.coalesce,
@@ -2361,6 +2377,7 @@ impl JoinBuilder {
             how: self.how,
             validation: self.validation,
             suffix: self.suffix,
+            lsuffix: self.lsuffix,
             slice: None,
             nulls_equal: self.nulls_equal,
             coalesce: self.coalesce,

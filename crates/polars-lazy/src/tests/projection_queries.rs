@@ -231,3 +231,212 @@ fn test_select_hconcat_pushdown_non_strict_25263() -> PolarsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_join_lsuffix_and_rsuffix() -> PolarsResult<()> {
+    let df_bob = df![
+        "Date" => [1, 2, 3],
+        "Score" => [8, 2, 4],
+    ]?;
+    let df_mike = df![
+        "Date" => [1, 2, 3],
+        "Score" => [2, 8, 6],
+    ]?;
+
+    // Both lsuffix and suffix (rsuffix) specified.
+    let out = df_bob
+        .clone()
+        .lazy()
+        .join_builder()
+        .with(df_mike.clone().lazy())
+        .left_on([col("Date")])
+        .right_on([col("Date")])
+        .lsuffix("_Bob")
+        .suffix("_Mike")
+        .finish()?
+        .collect()?;
+    assert_eq!(
+        out,
+        df![
+            "Date" => [1, 2, 3],
+            "Score_Bob" => [8, 2, 4],
+            "Score_Mike" => [2, 8, 6],
+        ]?
+    );
+
+    // Only lsuffix specified: right column keeps its original name.
+    let out = df_bob
+        .clone()
+        .lazy()
+        .join_builder()
+        .with(df_mike.clone().lazy())
+        .left_on([col("Date")])
+        .right_on([col("Date")])
+        .lsuffix("_Bob")
+        .finish()?
+        .collect()?;
+    assert_eq!(
+        out,
+        df![
+            "Date" => [1, 2, 3],
+            "Score_Bob" => [8, 2, 4],
+            "Score" => [2, 8, 6],
+        ]?
+    );
+
+    // Non-coalesced join suffixes colliding key columns on both sides.
+    let out = df_bob
+        .clone()
+        .lazy()
+        .join_builder()
+        .with(df_mike.clone().lazy())
+        .left_on([col("Date")])
+        .right_on([col("Date")])
+        .coalesce(JoinCoalesce::KeepColumns)
+        .lsuffix("_Bob")
+        .suffix("_Mike")
+        .finish()?
+        .collect()?;
+    assert_eq!(
+        out,
+        df![
+            "Date_Bob" => [1, 2, 3],
+            "Score_Bob" => [8, 2, 4],
+            "Date_Mike" => [1, 2, 3],
+            "Score_Mike" => [2, 8, 6],
+        ]?
+    );
+
+    // Right join coalesced + lsuffix.
+    let out = df_bob
+        .clone()
+        .lazy()
+        .join_builder()
+        .with(df_mike.clone().lazy())
+        .left_on([col("Date")])
+        .right_on([col("Date")])
+        .how(JoinType::Right)
+        .lsuffix("_Bob")
+        .suffix("_Mike")
+        .finish()?
+        .collect()?;
+    assert_eq!(
+        out,
+        df![
+            "Score_Bob" => [8, 2, 4],
+            "Date" => [1, 2, 3],
+            "Score_Mike" => [2, 8, 6],
+        ]?
+    );
+
+    // Full join coalesced + lsuffix.
+    let df_left_full = df![
+        "Date" => [1, 2],
+        "Score" => [8, 2],
+    ]?;
+    let df_right_full = df![
+        "Date" => [2, 3],
+        "Score" => [8, 6],
+    ]?;
+    let out = df_left_full
+        .lazy()
+        .join_builder()
+        .with(df_right_full.lazy())
+        .left_on([col("Date")])
+        .right_on([col("Date")])
+        .how(JoinType::Full)
+        .coalesce(JoinCoalesce::CoalesceColumns)
+        .lsuffix("_Bob")
+        .suffix("_Mike")
+        .finish()?
+        .sort(["Date"], Default::default())
+        .collect()?;
+    assert_eq!(
+        out,
+        df![
+            "Date" => [1, 2, 3],
+            "Score_Bob" => [Some(8), Some(2), None],
+            "Score_Mike" => [None, Some(8), Some(6)],
+        ]?
+    );
+
+    // Same non-empty suffix on both sides errors.
+    let err = df_bob
+        .clone()
+        .lazy()
+        .join_builder()
+        .with(df_mike.clone().lazy())
+        .left_on([col("Date")])
+        .right_on([col("Date")])
+        .lsuffix("_same")
+        .suffix("_same")
+        .finish()?
+        .collect()
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Score_same"),
+        "unexpected error: {err:?}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_join_lsuffix_optimizer_pushdown() -> PolarsResult<()> {
+    let left = df![
+        "k" => [1, 2, 3, 4],
+        "v" => [10, 20, 30, 40],
+        "extra_l" => [100, 200, 300, 400],
+    ]?;
+    let right = df![
+        "k" => [1, 2, 3, 4],
+        "v" => [1, 20, 3, 40],
+        "extra_r" => [5, 6, 7, 8],
+    ]?;
+
+    // Predicate pushdown on both left-suffixed and right-suffixed columns, plus projection pushdown.
+    let out = left
+        .clone()
+        .lazy()
+        .join_builder()
+        .with(right.clone().lazy())
+        .left_on([col("k")])
+        .right_on([col("k")])
+        .lsuffix("_l")
+        .suffix("_r")
+        .finish()?
+        .filter(col("v_l").gt(lit(15)).and(col("v_r").lt(lit(30))))
+        .select([col("k"), col("v_l"), col("extra_l")])
+        .collect()?;
+    assert_eq!(
+        out,
+        df![
+            "k" => [2, 3],
+            "v_l" => [20, 30],
+            "extra_l" => [200, 300],
+        ]?
+    );
+
+    // Projection pushdown drops right `v`, removing collision on left `v` so `v_l` is un-suffixed cleanly.
+    let out = left
+        .lazy()
+        .join_builder()
+        .with(right.lazy())
+        .left_on([col("k")])
+        .right_on([col("k")])
+        .lsuffix("_l")
+        .suffix("_r")
+        .finish()?
+        .select([col("k"), col("v_l"), col("extra_r")])
+        .collect()?;
+    assert_eq!(
+        out,
+        df![
+            "k" => [1, 2, 3, 4],
+            "v_l" => [10, 20, 30, 40],
+            "extra_r" => [5, 6, 7, 8],
+        ]?
+    );
+
+    Ok(())
+}

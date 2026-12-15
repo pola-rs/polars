@@ -25,7 +25,7 @@ use polars_utils::{UnitVec, format_pl_smallstr, unitvec};
 use crate::constants::get_len_name;
 use crate::dsl::{FieldSelection, FileScanIR, PredicateFileSkip, ScanFieldSelection, UnionOptions};
 use crate::plans::optimizer::ir_traversal::ir_graph_traversal;
-use crate::plans::optimizer::join_utils::join_right_output_to_input;
+use crate::plans::optimizer::join_utils::{join_left_output_to_input, join_right_output_to_input};
 use crate::plans::optimizer::projection_pushdown::edge::{
     GetParentKeyAndPort as _, GetProjectionState, ParentKeyAndPort, Projection, ProjectionState,
 };
@@ -1012,6 +1012,9 @@ impl ProjectionPushdownVisitor<'_, '_> {
                 project_left.reserve(input_schema_left.len());
                 project_right.reserve(input_schema_right.len());
 
+                let left_output_to_input =
+                    join_left_output_to_input(&input_schema_left, &input_schema_right, options)
+                        .unwrap();
                 let right_output_to_input =
                     join_right_output_to_input(&input_schema_left, &input_schema_right, options)
                         .unwrap();
@@ -1056,6 +1059,8 @@ impl ProjectionPushdownVisitor<'_, '_> {
                     let selection = output_selection_of(output_name);
                     if let Some(input_name) = right_output_to_input.get(output_name) {
                         project_right.insert_merged(input_name.clone(), selection);
+                    } else if let Some(input_name) = left_output_to_input.get(output_name) {
+                        project_left.insert_merged(input_name.clone(), selection);
                     } else {
                         debug_assert!(input_schema_left.contains(output_name));
                         project_left.insert_merged(output_name.clone(), selection);
@@ -1111,8 +1116,10 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                         // Coalescing drops the right key, so a predicate reading it counts
                         // as a use.
-                        let projected = if input_schema_left.contains(name.as_str()) {
-                            let name = format_pl_smallstr!("{}{}", name, options.args.suffix());
+                        let projected = if let Some(rs) = options.args.rsuffix()
+                            && input_schema_left.contains(name.as_str())
+                        {
+                            let name = format_pl_smallstr!("{name}{rs}");
                             is_projected_in_output(&name) || reads_in_predicate(&name)
                         } else {
                             is_projected_in_output(name) || reads_in_predicate(name)
@@ -1185,8 +1192,19 @@ impl ProjectionPushdownVisitor<'_, '_> {
                         if output_schema_arc.contains(name) {
                             continue;
                         }
-                        let Some(stripped) = name.strip_suffix(options.args.suffix().as_str())
-                        else {
+                        let stripped = options
+                            .args
+                            .rsuffix()
+                            .and_then(|rs| name.strip_suffix(rs.as_str()))
+                            .filter(|s| output_schema_arc.contains(s))
+                            .or_else(|| {
+                                options
+                                    .args
+                                    .lsuffix()
+                                    .and_then(|ls| name.strip_suffix(ls.as_str()))
+                                    .filter(|s| output_schema_arc.contains(s))
+                            });
+                        let Some(stripped) = stripped else {
                             continue;
                         };
                         renames.insert(name.clone(), PlSmallStr::from_str(stripped));
@@ -1215,9 +1233,20 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     for name in projected_names.keys() {
                         if !output_schema_arc.contains(name) {
-                            let new_output_name = PlSmallStr::from_str(
-                                name.strip_suffix(options.args.suffix().as_str()).unwrap(),
-                            );
+                            let stripped = options
+                                .args
+                                .rsuffix()
+                                .and_then(|rs| name.strip_suffix(rs.as_str()))
+                                .filter(|s| output_schema_arc.contains(s))
+                                .or_else(|| {
+                                    options
+                                        .args
+                                        .lsuffix()
+                                        .and_then(|ls| name.strip_suffix(ls.as_str()))
+                                        .filter(|s| output_schema_arc.contains(s))
+                                })
+                                .unwrap();
+                            let new_output_name = PlSmallStr::from_str(stripped);
 
                             orig_to_new_name_map.insert(name.clone(), new_output_name);
                         }

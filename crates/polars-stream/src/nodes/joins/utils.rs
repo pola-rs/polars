@@ -37,7 +37,8 @@ impl JoinPayload {
         left: &Schema,
         right: &Schema,
         output: &Schema,
-        suffix: &str,
+        lsuffix: Option<&str>,
+        rsuffix: Option<&str>,
         skip_left: impl Fn(&PlSmallStr) -> bool,
         skip_right: impl Fn(&PlSmallStr) -> bool,
     ) -> (Self, Self) {
@@ -51,8 +52,18 @@ impl JoinPayload {
         let left_payload = build(
             left.iter_names()
                 .enumerate()
-                .filter(|(_, name)| !skip_left(name) && output.contains(name))
-                .map(|(idx, name)| (idx, name.clone()))
+                .filter(|(_, name)| !skip_left(name))
+                .filter_map(|(idx, name)| {
+                    let output_name = if let Some(ls) = lsuffix
+                        && right.contains(name)
+                        && !skip_right(name)
+                    {
+                        polars_utils::format_pl_smallstr!("{name}{ls}")
+                    } else {
+                        name.clone()
+                    };
+                    output.contains(&output_name).then_some((idx, output_name))
+                })
                 .collect(),
         );
         let right_payload = build(
@@ -61,8 +72,11 @@ impl JoinPayload {
                 .enumerate()
                 .filter(|(_, name)| !skip_right(name))
                 .filter_map(|(idx, name)| {
-                    let output_name = if left.contains(name) && !skip_left(name) {
-                        polars_utils::format_pl_smallstr!("{name}{suffix}")
+                    let output_name = if let Some(rs) = rsuffix
+                        && left.contains(name)
+                        && !skip_left(name)
+                    {
+                        polars_utils::format_pl_smallstr!("{name}{rs}")
                     } else {
                         name.clone()
                     };

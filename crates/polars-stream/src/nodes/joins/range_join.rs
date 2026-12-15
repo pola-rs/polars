@@ -171,7 +171,8 @@ impl RangeJoinNode {
                     &point_schema,
                     &interval_schema,
                     output,
-                    args.suffix(),
+                    args.lsuffix().map(|s| s.as_str()),
+                    args.rsuffix().map(|s| s.as_str()),
                     point_is_tmp,
                     interval_is_tmp,
                 )
@@ -180,7 +181,8 @@ impl RangeJoinNode {
                     &interval_schema,
                     &point_schema,
                     output,
-                    args.suffix(),
+                    args.lsuffix().map(|s| s.as_str()),
+                    args.rsuffix().map(|s| s.as_str()),
                     interval_is_tmp,
                     point_is_tmp,
                 );

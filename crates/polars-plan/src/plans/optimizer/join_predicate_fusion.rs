@@ -98,7 +98,8 @@ fn try_fuse(
 
     let left_schema = ir_arena.get(input_left).schema(ir_arena).into_owned();
     let right_schema = ir_arena.get(input_right).schema(ir_arena).into_owned();
-    let suffix = options.args.suffix().clone();
+    let lsuffix = options.args.lsuffix().cloned();
+    let rsuffix = options.args.rsuffix().cloned();
 
     let right_names = right_output_to_input(&left_schema, &right_schema, &options, expr_arena)?;
 
@@ -123,7 +124,8 @@ fn try_fuse(
             expr_arena,
             &left_schema,
             &right_schema,
-            &suffix,
+            lsuffix.as_deref(),
+            rsuffix.as_deref(),
             None,
         )?;
 
@@ -247,11 +249,26 @@ fn as_key_pair(
         return Ok(None);
     }
 
-    let suffix = args.suffix();
-    let left_origin =
-        ExprOrigin::get_expr_origin(left, expr_arena, left_schema, right_schema, suffix, None)?;
-    let right_origin =
-        ExprOrigin::get_expr_origin(right, expr_arena, left_schema, right_schema, suffix, None)?;
+    let lsuffix = args.lsuffix().map(|s| s.as_str());
+    let rsuffix = args.rsuffix().map(|s| s.as_str());
+    let left_origin = ExprOrigin::get_expr_origin(
+        left,
+        expr_arena,
+        left_schema,
+        right_schema,
+        lsuffix,
+        rsuffix,
+        None,
+    )?;
+    let right_origin = ExprOrigin::get_expr_origin(
+        right,
+        expr_arena,
+        left_schema,
+        right_schema,
+        lsuffix,
+        rsuffix,
+        None,
+    )?;
     let (left_node, right_node) = match (left_origin, right_origin) {
         (ExprOrigin::Left, ExprOrigin::Right) => (left, right),
         (ExprOrigin::Right, ExprOrigin::Left) => (right, left),
@@ -336,14 +353,16 @@ fn right_output_to_input(
         }
     }
 
-    let suffix = options.args.suffix();
+    let rsuffix = options.args.rsuffix();
     let mut out = PlIndexMap::default();
     for name in right_schema.iter_names() {
         if coalesced.contains(name) {
             continue;
         }
-        let output_name = if left_schema.contains(name) {
-            format_pl_smallstr!("{}{}", name, suffix)
+        let output_name = if let Some(rs) = rsuffix
+            && left_schema.contains(name)
+        {
+            format_pl_smallstr!("{name}{rs}")
         } else {
             name.clone()
         };

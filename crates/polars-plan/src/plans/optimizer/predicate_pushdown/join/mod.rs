@@ -8,7 +8,9 @@ use hive::rewrite_hive;
 use predicate_pruning::*;
 
 use crate::plans::aexpr::or_factoring::or_implied_predicates;
-use crate::plans::optimizer::join_utils::{join_right_output_to_input, remove_suffix};
+use crate::plans::optimizer::join_utils::{
+    join_left_output_to_input, join_right_output_to_input, remove_suffix,
+};
 
 const IEJOIN_MAX_PREDICATES: usize = 2;
 
@@ -291,12 +293,18 @@ pub(super) fn process_join(
 
                 Cross => unreachable!(), // Cross left/right_on should be empty
             } {
-                // Note: `lhs_input_key` maintains its name in the output column for all cases except
-                // for a coalescing right-join.
-                output_key_to_right_input_map.insert(lhs_input_key.clone(), rhs_input_key.clone());
+                let lhs_output_key: PlSmallStr = if !options.args.should_coalesce()
+                    && !options.args.how.is_semi_anti()
+                    && let Some(ls) = options.args.lsuffix()
+                    && schema_right.contains(lhs_input_key.as_str())
+                {
+                    format_pl_smallstr!("{lhs_input_key}{ls}")
+                } else {
+                    lhs_input_key.clone()
+                };
+                output_key_to_right_input_map.insert(lhs_output_key.clone(), rhs_input_key.clone());
                 if dtypes_differ {
-                    output_key_to_right_input_casts
-                        .insert(lhs_input_key.clone(), lhs_dtype.clone());
+                    output_key_to_right_input_casts.insert(lhs_output_key, lhs_dtype.clone());
                 }
             }
 
@@ -308,10 +316,11 @@ pub(super) fn process_join(
                 JoinType::Inner => !options.args.should_coalesce(),
                 _ => false,
             } {
-                let rhs_output_key: PlSmallStr = if schema_left.contains(rhs_input_key.as_str())
+                let rhs_output_key: PlSmallStr = if let Some(rs) = options.args.rsuffix()
+                    && schema_left.contains(rhs_input_key.as_str())
                     && !coalesced_to_right.contains(rhs_input_key.as_str())
                 {
-                    format_pl_smallstr!("{}{}", rhs_input_key, options.args.suffix())
+                    format_pl_smallstr!("{rhs_input_key}{rs}")
                 } else {
                     rhs_input_key.clone()
                 };
@@ -326,6 +335,15 @@ pub(super) fn process_join(
             }
         }
     }
+
+    let mut output_to_left_input_map =
+        join_left_output_to_input(&schema_left, &schema_right, &options)?;
+    output_to_left_input_map.retain(|output, input| output != input);
+    output_to_left_input_map.extend(
+        output_key_to_left_input_map
+            .iter()
+            .map(|(output, input)| (output.clone(), input.clone())),
+    );
 
     let mut output_to_right_input_map =
         join_right_output_to_input(&schema_left, &schema_right, &options)?;
@@ -388,7 +406,8 @@ pub(super) fn process_join(
                 col_name.as_str(),
                 &schema_left,
                 &schema_right,
-                options.args.suffix(),
+                options.args.lsuffix().map(|s| s.as_str()),
+                options.args.rsuffix().map(|s| s.as_str()),
                 Some(&|name| coalesced_to_right.contains(name)),
             )
             .unwrap();
@@ -483,7 +502,7 @@ pub(super) fn process_join(
             map_column_references_with_casts(
                 &mut predicate,
                 expr_arena,
-                &output_key_to_left_input_map,
+                &output_to_left_input_map,
                 &output_key_to_left_input_casts,
             );
             insert_predicate_dedup(
@@ -707,7 +726,15 @@ fn downgradable_outer_join_below(
         }
         // Only the side whose rows the join keeps can take the predicate.
         node = match origin {
-            ExprOrigin::Left if !matches!(how, JoinType::Right | JoinType::Full) => *input_left,
+            ExprOrigin::Left if !matches!(how, JoinType::Right | JoinType::Full) => {
+                remove_suffix(
+                    &mut predicate,
+                    expr_arena,
+                    &schema_left,
+                    options.args.lsuffix().map(|s| s.as_str()),
+                );
+                *input_left
+            },
             ExprOrigin::Right
                 if match how {
                     JoinType::Left | JoinType::Full => false,
@@ -720,7 +747,7 @@ fn downgradable_outer_join_below(
                     &mut predicate,
                     expr_arena,
                     &schema_right,
-                    options.args.suffix(),
+                    options.args.rsuffix().map(|s| s.as_str()),
                 );
                 *input_right
             },

@@ -805,11 +805,15 @@ fn filter_to_anti(node: Node, ir_arena: &mut Arena<IR>, expr_arena: &mut Arena<A
             let AExpr::Column(name) = expr_arena.get(expr) else {
                 return None;
             };
-            Some(if a_schema.contains(name) {
-                polars_utils::format_pl_smallstr!("{}{}", name, args.suffix())
-            } else {
-                name.clone()
-            })
+            Some(
+                if let Some(rs) = args.rsuffix()
+                    && a_schema.contains(name)
+                {
+                    polars_utils::format_pl_smallstr!("{name}{rs}")
+                } else {
+                    name.clone()
+                },
+            )
         })
         .collect();
     let is_null_of_right_key = |conjunct: Node| match expr_arena.get(conjunct) {

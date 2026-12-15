@@ -432,8 +432,10 @@ impl CrossJoinNode {
             right_input_schema
                 .iter_names()
                 .map(|rname| {
-                    if left_input_schema.contains(rname) {
-                        Some(format_pl_smallstr!("{}{}", rname, args.suffix()))
+                    if let Some(rs) = args.rsuffix()
+                        && left_input_schema.contains(rname)
+                    {
+                        Some(format_pl_smallstr!("{rname}{rs}"))
                     } else {
                         None
                     }

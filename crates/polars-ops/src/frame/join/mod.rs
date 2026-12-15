@@ -25,7 +25,10 @@ pub use cross_join::CrossJoin;
 use either::Either;
 #[cfg(feature = "chunked_ids")]
 use general::create_chunked_index_mapping;
-pub use general::{_coalesce_full_join, _finish_join, _join_suffix_name};
+pub use general::{
+    _coalesce_full_join, _coalesce_full_join_with_suffixes, _finish_join,
+    _finish_join_with_suffixes, _join_suffix_name,
+};
 pub use hash_join::*;
 use hashbrown::hash_map::{Entry, RawEntryMut};
 #[cfg(feature = "merge_sorted")]
@@ -419,15 +422,17 @@ pub trait DataFrameJoinOps: IntoDf {
                     .map(|s| s.name().clone())
                     .collect::<Vec<_>>();
                 args.coalesce = JoinCoalesce::KeepColumns;
-                let suffix = args.suffix.clone();
+                let lsuffix = args.lsuffix().cloned();
+                let rsuffix = args.rsuffix().cloned();
                 let out = left_df._full_join_from_series(other, &lhs_keys, &rhs_keys, args);
 
                 if should_coalesce {
-                    Ok(_coalesce_full_join(
+                    Ok(_coalesce_full_join_with_suffixes(
                         out?,
                         names_left.as_slice(),
                         drop_names.as_slice(),
-                        suffix,
+                        lsuffix.as_deref(),
+                        rsuffix.as_deref(),
                         left_df,
                     ))
                 } else {
@@ -663,7 +668,12 @@ trait DataFrameJoinOpsPrivate: IntoDf {
             )
         };
 
-        _finish_join(df_left, df_right, args.suffix)
+        _finish_join_with_suffixes(
+            df_left,
+            df_right,
+            args.lsuffix().map(|s| s.as_str()),
+            args.rsuffix().map(|s| s.as_str()),
+        )
     }
 }
 

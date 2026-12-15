@@ -6098,7 +6098,9 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         *,
         left_on: str | Expr | Sequence[str | Expr] | None = None,
         right_on: str | Expr | Sequence[str | Expr] | None = None,
-        suffix: str = "_right",
+        suffix: str | None = None,
+        lsuffix: str | None = None,
+        rsuffix: str | None = None,
         validate: JoinValidation = "m:m",
         nulls_equal: bool = False,
         coalesce: bool | None = None,
@@ -6337,6 +6339,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         """
         require_same_type(self, other)
 
+        if suffix is not None and rsuffix is not None:
+            msg = "cannot specify both `suffix` and `rsuffix`"
+            raise ValueError(msg)
+        effective_rsuffix = rsuffix if rsuffix is not None else suffix
+
         if maintain_order is None:
             maintain_order = "none"
 
@@ -6370,7 +6377,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                     force_parallel,
                     nulls_equal,
                     how,
-                    suffix,
+                    effective_rsuffix,
+                    lsuffix,
                     validate,
                     maintain_order,
                     build_side=build_side,
@@ -6398,7 +6406,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                 force_parallel,
                 nulls_equal,
                 how,
-                suffix,
+                effective_rsuffix,
+                lsuffix,
                 validate,
                 maintain_order,
                 build_side,

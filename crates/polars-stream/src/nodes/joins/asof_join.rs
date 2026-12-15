@@ -142,7 +142,8 @@ impl AsOfJoinNode {
                 &left_input_schema,
                 &right_input_schema,
                 output,
-                args.suffix(),
+                args.lsuffix().map(|s| s.as_str()),
+                args.rsuffix().map(|s| s.as_str()),
                 |name| tmp_left_key_col.as_ref() == Some(name),
                 |name| {
                     tmp_right_key_col.as_ref() == Some(name)

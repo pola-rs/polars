@@ -207,20 +207,23 @@ pub trait JoinDispatch: IntoDf {
         };
 
         let coalesce = args.coalesce.coalesce(&JoinType::Full);
+        let lsuffix = args.lsuffix().map(|s| s.as_str());
+        let rsuffix = args.rsuffix().map(|s| s.as_str());
         if coalesce {
             let tmp_right_name = unique_column_name();
             let mut df_right = df_right;
             df_right.rename(s_right.name().as_str(), tmp_right_name.clone())?;
-            let out = _finish_join(df_left, df_right, args.suffix.clone())?;
-            Ok(_coalesce_full_join(
+            let out = _finish_join_with_suffixes(df_left, df_right, lsuffix, rsuffix)?;
+            Ok(_coalesce_full_join_with_suffixes(
                 out,
                 &[s_left.name().clone()],
                 &[tmp_right_name],
-                args.suffix,
+                lsuffix,
+                rsuffix,
                 df_self,
             ))
         } else {
-            _finish_join(df_left, df_right, args.suffix.clone())
+            _finish_join_with_suffixes(df_left, df_right, lsuffix, rsuffix)
         }
     }
 }

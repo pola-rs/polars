@@ -1188,7 +1188,7 @@ impl PyLazyFrame {
             .into())
     }
 
-    #[pyo3(signature = (other, left_on, right_on, allow_parallel, force_parallel, nulls_equal, how, suffix, validate, maintain_order, build_side, coalesce=None))]
+    #[pyo3(signature = (other, left_on, right_on, allow_parallel, force_parallel, nulls_equal, how, suffix, lsuffix, validate, maintain_order, build_side, coalesce=None))]
     fn join(
         &self,
         other: Self,
@@ -1198,7 +1198,8 @@ impl PyLazyFrame {
         force_parallel: bool,
         nulls_equal: bool,
         how: Wrap<JoinType>,
-        suffix: String,
+        suffix: Option<String>,
+        lsuffix: Option<String>,
         validate: Wrap<JoinValidation>,
         maintain_order: Wrap<MaintainOrderJoin>,
         build_side: Wrap<Option<JoinBuildSide>>,
@@ -1220,7 +1221,7 @@ impl PyLazyFrame {
             .map(|pyexpr| pyexpr.inner)
             .collect::<Vec<_>>();
 
-        Ok(ldf
+        let mut builder = ldf
             .join_builder()
             .with(other)
             .left_on(left_on)
@@ -1229,36 +1230,43 @@ impl PyLazyFrame {
             .force_parallel(force_parallel)
             .join_nulls(nulls_equal)
             .how(how.0)
-            .suffix(suffix)
             .validate(validate.0)
             .coalesce(coalesce)
             .maintain_order(maintain_order.0)
-            .build_side(build_side.0)
-            .finish()
-            .map_err(PyPolarsErr::from)?
-            .into())
+            .build_side(build_side.0);
+
+        if let Some(suffix) = suffix {
+            builder = builder.suffix(suffix);
+        }
+        if let Some(lsuffix) = lsuffix {
+            builder = builder.lsuffix(lsuffix);
+        }
+
+        Ok(builder.finish().map_err(PyPolarsErr::from)?.into())
     }
 
-    #[pyo3(signature = (other, predicates, how, suffix))]
+    #[pyo3(signature = (other, predicates, how, suffix, lsuffix=None))]
     fn join_where(
         &self,
         other: Self,
         predicates: Vec<PyExpr>,
         how: Wrap<JoinType>,
-        suffix: String,
+        suffix: Option<String>,
+        lsuffix: Option<String>,
     ) -> PyResult<Self> {
         let ldf = self.ldf.read().clone();
         let other = other.ldf.into_inner();
 
         let predicates = predicates.to_exprs();
 
-        Ok(ldf
-            .join_builder()
-            .with(other)
-            .how(how.0)
-            .suffix(suffix)
-            .join_where(predicates)
-            .into())
+        let mut builder = ldf.join_builder().with(other).how(how.0);
+        if let Some(suffix) = suffix {
+            builder = builder.suffix(suffix);
+        }
+        if let Some(lsuffix) = lsuffix {
+            builder = builder.lsuffix(lsuffix);
+        }
+        Ok(builder.join_where(predicates).into())
     }
 
     fn gather(&self, idxs: Self, null_on_oob: bool) -> Self {

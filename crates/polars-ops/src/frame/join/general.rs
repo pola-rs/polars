@@ -7,57 +7,91 @@ pub fn _join_suffix_name(name: &str, suffix: &str) -> PlSmallStr {
     format_pl_smallstr!("{name}{suffix}")
 }
 
-fn get_suffix(suffix: Option<PlSmallStr>) -> PlSmallStr {
-    suffix.unwrap_or_else(|| PlSmallStr::from_static("_right"))
-}
-
 /// Renames the columns on the right to not clash with the left using a specified or otherwise default suffix
 /// and then merges the right dataframe into the left
 #[doc(hidden)]
 pub fn _finish_join(
-    mut df_left: DataFrame,
-    mut df_right: DataFrame,
+    df_left: DataFrame,
+    df_right: DataFrame,
     suffix: Option<PlSmallStr>,
 ) -> PolarsResult<DataFrame> {
-    let mut left_names = PlHashSet::with_capacity(df_left.width());
+    let rsuffix = suffix
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(Some("_right"));
+    let rsuffix = match &suffix {
+        Some(s) if s.is_empty() => None,
+        Some(s) => Some(s.as_str()),
+        None => rsuffix,
+    };
+    _finish_join_with_suffixes(df_left, df_right, None, rsuffix)
+}
 
-    df_left.columns().iter().for_each(|series| {
-        left_names.insert(series.name());
-    });
+#[doc(hidden)]
+pub fn _finish_join_with_suffixes(
+    mut df_left: DataFrame,
+    mut df_right: DataFrame,
+    lsuffix: Option<&str>,
+    rsuffix: Option<&str>,
+) -> PolarsResult<DataFrame> {
+    let left_names: PlHashSet<PlSmallStr> = df_left.schema().iter_names().cloned().collect();
+    let right_names: PlHashSet<PlSmallStr> = df_right.schema().iter_names().cloned().collect();
 
-    let mut rename_strs = Vec::with_capacity(df_right.width());
-    let right_names = df_right.schema();
-
-    for name in right_names.iter_names() {
-        if left_names.contains(name) {
-            rename_strs.push(name.clone())
-        }
+    if let Some(ls) = lsuffix.filter(|s| !s.is_empty()) {
+        let rename_left: Vec<_> = df_left
+            .schema()
+            .iter_names()
+            .filter(|name| right_names.contains(*name))
+            .cloned()
+            .collect();
+        df_left = df_left.rename_many(
+            rename_left
+                .iter()
+                .map(|name| (name.as_str(), _join_suffix_name(name.as_str(), ls))),
+        )?;
     }
 
-    let suffix = get_suffix(suffix);
+    if let Some(rs) = rsuffix.filter(|s| !s.is_empty()) {
+        let rename_right: Vec<_> = df_right
+            .schema()
+            .iter_names()
+            .filter(|name| left_names.contains(*name))
+            .cloned()
+            .collect();
+        df_right = df_right.rename_many(
+            rename_right
+                .iter()
+                .map(|name| (name.as_str(), _join_suffix_name(name.as_str(), rs))),
+        )?;
+    }
 
-    df_right = df_right.rename_many(rename_strs.iter().map(|name| {
-        (
-            name.as_str(),
-            _join_suffix_name(name.as_str(), suffix.as_str()),
-        )
-    }))?;
-
-    drop(left_names);
     df_left.hstack_mut(df_right.columns())?;
     Ok(df_left)
 }
 
 pub fn _coalesce_full_join(
-    mut df: DataFrame,
+    df: DataFrame,
     keys_left: &[PlSmallStr],
     keys_right: &[PlSmallStr],
     suffix: Option<PlSmallStr>,
     df_left: &DataFrame,
 ) -> DataFrame {
-    // No need to allocate the schema because we already
-    // know for certain that the column name for left is `name`
-    // and for right is `name + suffix`
+    let rsuffix = match &suffix {
+        Some(s) if s.is_empty() => None,
+        Some(s) => Some(s.as_str()),
+        None => Some("_right"),
+    };
+    _coalesce_full_join_with_suffixes(df, keys_left, keys_right, None, rsuffix, df_left)
+}
+
+pub fn _coalesce_full_join_with_suffixes(
+    mut df: DataFrame,
+    keys_left: &[PlSmallStr],
+    keys_right: &[PlSmallStr],
+    lsuffix: Option<&str>,
+    rsuffix: Option<&str>,
+    df_left: &DataFrame,
+) -> DataFrame {
     let schema_left = if keys_left == keys_right {
         Arc::new(Schema::default())
     } else {
@@ -68,21 +102,32 @@ pub fn _coalesce_full_join(
     let mut to_remove = Vec::with_capacity(keys_right.len());
 
     let columns = unsafe { df.columns_mut() };
-    let suffix = get_suffix(suffix);
     for (l, r) in keys_left.iter().zip(keys_right.iter()) {
-        let pos_l = schema.get_full(l.as_str()).unwrap().0;
+        let l_col = if l == r
+            && let Some(ls) = lsuffix.filter(|s| !s.is_empty())
+        {
+            _join_suffix_name(l.as_str(), ls)
+        } else {
+            l.clone()
+        };
+        let pos_l = schema.get_full(l_col.as_str()).unwrap().0;
 
-        let r = if l == r || schema_left.contains(r.as_str()) {
-            _join_suffix_name(r.as_str(), suffix.as_str())
+        let r_col = if (l == r || schema_left.contains(r.as_str()))
+            && let Some(rs) = rsuffix.filter(|s| !s.is_empty())
+        {
+            _join_suffix_name(r.as_str(), rs)
         } else {
             r.clone()
         };
-        let pos_r = schema.get_full(&r).unwrap().0;
+        let pos_r = schema.get_full(r_col.as_str()).unwrap().0;
 
-        let l = columns[pos_l].clone();
-        let r = columns[pos_r].clone();
+        let left_col = columns[pos_l].clone();
+        let right_col = columns[pos_r].clone();
 
-        columns[pos_l] = coalesce_columns(&[l, r]).unwrap();
+        columns[pos_l] = coalesce_columns(&[left_col, right_col]).unwrap();
+        if l_col != *l {
+            columns[pos_l].rename(l.clone());
+        }
         to_remove.push(pos_r);
     }
     // sort in reverse order, so the indexes remain correct if we remove.

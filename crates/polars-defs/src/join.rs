@@ -39,6 +39,8 @@ pub struct JoinArgs {
     pub how: JoinType,
     pub validation: JoinValidation,
     pub suffix: Option<PlSmallStr>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub lsuffix: Option<PlSmallStr>,
     pub slice: Option<Slice>,
     pub nulls_equal: bool,
     pub coalesce: JoinCoalesce,
@@ -143,6 +145,7 @@ impl JoinArgs {
             how,
             validation: Default::default(),
             suffix: None,
+            lsuffix: None,
             slice: None,
             nulls_equal: false,
             coalesce: Default::default(),
@@ -166,6 +169,11 @@ impl JoinArgs {
         self
     }
 
+    pub fn with_lsuffix(mut self, lsuffix: Option<PlSmallStr>) -> Self {
+        self.lsuffix = lsuffix;
+        self
+    }
+
     pub fn with_build_side(mut self, build_side: Option<JoinBuildSide>) -> Self {
         self.build_side = build_side;
         self
@@ -174,6 +182,25 @@ impl JoinArgs {
     pub fn suffix(&self) -> &PlSmallStr {
         const DEFAULT: &PlSmallStr = &PlSmallStr::from_static("_right");
         self.suffix.as_ref().unwrap_or(DEFAULT)
+    }
+
+    /// Left-hand side suffix for colliding non-coalesced columns, if non-empty.
+    pub fn lsuffix(&self) -> Option<&PlSmallStr> {
+        self.lsuffix.as_ref().filter(|s| !s.is_empty())
+    }
+
+    /// Right-hand side suffix for colliding non-coalesced columns.
+    ///
+    /// Defaults to `"_right"` unless `suffix` is explicitly set or a non-empty `lsuffix` is
+    /// provided without `suffix`.
+    pub fn rsuffix(&self) -> Option<&PlSmallStr> {
+        const DEFAULT: &PlSmallStr = &PlSmallStr::from_static("_right");
+        match &self.suffix {
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(s),
+            None if self.lsuffix().is_some() => None,
+            None => Some(DEFAULT),
+        }
     }
 }
 

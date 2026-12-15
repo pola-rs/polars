@@ -36,12 +36,20 @@ pub(super) fn push_down_join_condition(
         return Ok(());
     }
 
-    let suffix = options.args.suffix();
+    let lsuffix = options.args.lsuffix().map(|s| s.as_str());
+    let rsuffix = options.args.rsuffix().map(|s| s.as_str());
     let mut local = Vec::new();
     let mut pushed = Vec::new();
     for node in MintermIter::new(predicate.node(), expr_arena) {
-        let origin =
-            ExprOrigin::get_expr_origin(node, expr_arena, schema_left, schema_right, suffix, None)?;
+        let origin = ExprOrigin::get_expr_origin(
+            node,
+            expr_arena,
+            schema_left,
+            schema_right,
+            lsuffix,
+            rsuffix,
+            None,
+        )?;
         let pushable = matches!(
             (&options.args.how, origin),
             (JoinType::Left, ExprOrigin::Right) | (JoinType::Right, ExprOrigin::Left)
@@ -59,10 +67,13 @@ pub(super) fn push_down_join_condition(
 
     let input = if options.args.how == JoinType::Left {
         for predicate in &mut pushed {
-            remove_suffix(predicate, expr_arena, schema_right, suffix);
+            remove_suffix(predicate, expr_arena, schema_right, rsuffix);
         }
         input_right
     } else {
+        for predicate in &mut pushed {
+            remove_suffix(predicate, expr_arena, schema_left, lsuffix);
+        }
         input_left
     };
     *input = lp_arena.add(IR::Filter {
@@ -199,7 +210,8 @@ pub fn take_iejoin_compatible_filters(
     schema_left: &Schema,
     schema_right: &Schema,
     output_schema: &Schema,
-    suffix: &str,
+    lsuffix: Option<&str>,
+    rsuffix: Option<&str>,
 ) -> PolarsResult<Vec<IEJoinCompatiblePredicate>> {
     let predicates = take_predicates_mut(acc_predicates, expr_arena, |ae, ae_node, expr_arena| {
         Ok(match ae {
@@ -213,7 +225,8 @@ pub fn take_iejoin_compatible_filters(
                     expr_arena,
                     schema_left,
                     schema_right,
-                    suffix,
+                    lsuffix,
+                    rsuffix,
                     None, // is_coalesced_to_right
                 )?;
 
@@ -222,7 +235,8 @@ pub fn take_iejoin_compatible_filters(
                     expr_arena,
                     schema_left,
                     schema_right,
-                    suffix,
+                    lsuffix,
+                    rsuffix,
                     None,
                 )?;
 
@@ -290,7 +304,8 @@ pub fn take_double_bounded_range_join_filter(
     schema_left: &Schema,
     schema_right: &Schema,
     output_schema: &Schema,
-    suffix: &str,
+    lsuffix: Option<&str>,
+    rsuffix: Option<&str>,
     dedup: &mut PredicateDedupState,
 ) -> PolarsResult<Option<(IEJoinCompatiblePredicate, IEJoinCompatiblePredicate, bool)>> {
     use InequalityOperator::*;
@@ -301,7 +316,8 @@ pub fn take_double_bounded_range_join_filter(
         schema_left,
         schema_right,
         output_schema,
-        suffix,
+        lsuffix,
+        rsuffix,
     )?;
 
     let (lower_idx, upper_idx, left_is_bounded_side) = 'bound_preds: {
@@ -379,7 +395,8 @@ pub fn take_nested_loop_join_compatible_filters(
     expr_arena: &mut Arena<AExpr>,
     schema_left: &Schema,
     schema_right: &Schema,
-    suffix: &str,
+    lsuffix: Option<&str>,
+    rsuffix: Option<&str>,
 ) -> PolarsResult<indexmap::map::IntoValues<Node, Node>> {
     take_predicates_mut(acc_predicates, expr_arena, |_ae, ae_node, expr_arena| {
         Ok(
@@ -388,7 +405,8 @@ pub fn take_nested_loop_join_compatible_filters(
                 expr_arena,
                 schema_left,
                 schema_right,
-                suffix,
+                lsuffix,
+                rsuffix,
                 None,
             )? {
                 // Leave single-origin exprs as they get pushed to the left/right tables individually.
@@ -494,7 +512,8 @@ pub(super) fn non_null_side_for_column(
             name,
             schema_left,
             schema_right,
-            options.args.suffix(),
+            options.args.lsuffix().map(|s| s.as_str()),
+            options.args.rsuffix().map(|s| s.as_str()),
             Some(&coalesced_key),
         )
         .unwrap(),
@@ -502,7 +521,8 @@ pub(super) fn non_null_side_for_column(
             name,
             schema_left,
             schema_right,
-            options.args.suffix(),
+            options.args.lsuffix().map(|s| s.as_str()),
+            options.args.rsuffix().map(|s| s.as_str()),
             None,
         )
         .unwrap(),
@@ -704,6 +724,9 @@ pub fn try_rewrite_join_type(
             return PolarsResult::Ok(());
         }
 
+        let lsuffix = options.args.lsuffix().cloned();
+        let rsuffix = options.args.rsuffix().cloned();
+
         if matches!(&options.options, JoinTypeOptionsIR::CrossAndFilter { .. }) {
             let JoinTypeOptionsIR::CrossAndFilter { predicate } =
                 std::mem::take(&mut Arc::make_mut(options).options)
@@ -724,7 +747,8 @@ pub fn try_rewrite_join_type(
                 schema_left,
                 schema_right,
                 output_schema,
-                &suffix,
+                lsuffix.as_deref(),
+                rsuffix.as_deref(),
                 key_op,
             )?;
 
@@ -736,8 +760,10 @@ pub fn try_rewrite_join_type(
                 push_equi_join_keys(
                     equality_conditions,
                     expr_arena,
+                    schema_left,
                     schema_right,
-                    &suffix,
+                    lsuffix.as_deref(),
+                    rsuffix.as_deref(),
                     left_on,
                     right_on,
                 );
@@ -755,13 +781,26 @@ pub fn try_rewrite_join_type(
                 schema_left,
                 schema_right,
                 output_schema,
-                &suffix,
+                lsuffix.as_deref(),
+                rsuffix.as_deref(),
                 dedup,
             )?;
             if let Some((bound_lower, bound_upper, left_is_point)) = range_predicate {
-                left_on.push(ExprIR::from_node(bound_lower.input_lhs, expr_arena));
+                let mut lexpr_lower = ExprIR::from_node(bound_lower.input_lhs, expr_arena);
+                remove_suffix(
+                    &mut lexpr_lower,
+                    expr_arena,
+                    schema_left,
+                    lsuffix.as_deref(),
+                );
+                left_on.push(lexpr_lower);
                 let mut rexpr_lower = ExprIR::from_node(bound_lower.input_rhs, expr_arena);
-                remove_suffix(&mut rexpr_lower, expr_arena, schema_right, &suffix);
+                remove_suffix(
+                    &mut rexpr_lower,
+                    expr_arena,
+                    schema_right,
+                    rsuffix.as_deref(),
+                );
                 right_on.push(rexpr_lower);
                 let expr_eq = |e1, e2| {
                     AExpr::is_expr_equal_to(expr_arena.get(e1), expr_arena.get(e2), expr_arena)
@@ -769,11 +808,23 @@ pub fn try_rewrite_join_type(
                 if left_is_point {
                     debug_assert!(expr_eq(bound_lower.input_lhs, bound_upper.input_lhs));
                     let mut rexpr_upper = ExprIR::from_node(bound_upper.input_rhs, expr_arena);
-                    remove_suffix(&mut rexpr_upper, expr_arena, schema_right, &suffix);
+                    remove_suffix(
+                        &mut rexpr_upper,
+                        expr_arena,
+                        schema_right,
+                        rsuffix.as_deref(),
+                    );
                     right_on.push(rexpr_upper);
                 } else {
                     debug_assert!(expr_eq(bound_lower.input_rhs, bound_upper.input_rhs));
-                    left_on.push(ExprIR::from_node(bound_upper.input_lhs, expr_arena));
+                    let mut lexpr_upper = ExprIR::from_node(bound_upper.input_lhs, expr_arena);
+                    remove_suffix(
+                        &mut lexpr_upper,
+                        expr_arena,
+                        schema_left,
+                        lsuffix.as_deref(),
+                    );
+                    left_on.push(lexpr_upper);
                 }
 
                 let join_options = Arc::make_mut(options);
@@ -799,15 +850,18 @@ pub fn try_rewrite_join_type(
                 schema_left,
                 schema_right,
                 output_schema,
-                &suffix,
+                lsuffix.as_deref(),
+                rsuffix.as_deref(),
             )?;
 
             // If there is only one predicate, prefer lowering to a single-bounded range-join
             if ie_conditions.len() == 1 && streaming {
                 let pred = ie_conditions.into_iter().next().unwrap();
-                left_on.push(ExprIR::from_node(pred.input_lhs, expr_arena));
+                let mut lexpr = ExprIR::from_node(pred.input_lhs, expr_arena);
+                remove_suffix(&mut lexpr, expr_arena, schema_left, lsuffix.as_deref());
+                left_on.push(lexpr);
                 let mut rexpr = ExprIR::from_node(pred.input_rhs, expr_arena);
-                remove_suffix(&mut rexpr, expr_arena, schema_right, &suffix);
+                remove_suffix(&mut rexpr, expr_arena, schema_right, rsuffix.as_deref());
                 right_on.push(rexpr);
 
                 let join_options = Arc::make_mut(options);
@@ -844,9 +898,11 @@ pub fn try_rewrite_join_type(
                         dedup,
                     );
                 } else {
-                    left_on.push(ExprIR::from_node(input_lhs, expr_arena));
+                    let mut lexpr = ExprIR::from_node(input_lhs, expr_arena);
+                    remove_suffix(&mut lexpr, expr_arena, schema_left, lsuffix.as_deref());
+                    left_on.push(lexpr);
                     let mut rexpr = ExprIR::from_node(input_rhs, expr_arena);
-                    remove_suffix(&mut rexpr, expr_arena, schema_right, &suffix);
+                    remove_suffix(&mut rexpr, expr_arena, schema_right, rsuffix.as_deref());
                     right_on.push(rexpr);
 
                     match left_on.len() {
@@ -883,7 +939,8 @@ pub fn try_rewrite_join_type(
             expr_arena,
             schema_left,
             schema_right,
-            &suffix,
+            lsuffix.as_deref(),
+            rsuffix.as_deref(),
         )?
         .reduce(|left, right| {
             expr_arena.add(AExpr::BinaryExpr {
@@ -1064,11 +1121,12 @@ pub fn try_rewrite_join_type(
                         unreachable!()
                     };
 
-                    let original_key_output_name: PlSmallStr = if schema_left
-                        .contains(rhs_input_key.as_str())
+                    let original_key_output_name: PlSmallStr = if let Some(rs) =
+                        options.args.rsuffix()
+                        && schema_left.contains(rhs_input_key.as_str())
                         && !coalesced_to_right.contains(rhs_input_key.as_str())
                     {
-                        format_pl_smallstr!("{}{}", rhs_input_key, options.args.suffix())
+                        format_pl_smallstr!("{rhs_input_key}{rs}")
                     } else {
                         rhs_input_key.clone()
                     };
@@ -1120,9 +1178,10 @@ pub fn try_rewrite_join_type(
                 for rhs_input_col in schema_right.iter_names() {
                     let expr = if let Some(expr) = join_output_key_selectors.get(rhs_input_col) {
                         expr.clone()
-                    } else if schema_left.contains(rhs_input_col) {
-                        let new_join_output_name =
-                            format_pl_smallstr!("{}{}", rhs_input_col, options.args.suffix());
+                    } else if let Some(rs) = options.args.rsuffix()
+                        && schema_left.contains(rhs_input_col)
+                    {
+                        let new_join_output_name = format_pl_smallstr!("{rhs_input_col}{rs}");
 
                         let node = expr_arena.add(AExpr::Column(new_join_output_name.clone()));
                         let mut expr = ExprIR::from_node(node, expr_arena);
@@ -1211,11 +1270,11 @@ pub fn try_rewrite_join_type(
                         unreachable!()
                     };
 
-                    let new_key_output_name: PlSmallStr = if schema_left
-                        .contains(rhs_input_key.as_str())
+                    let new_key_output_name: PlSmallStr = if let Some(rs) = options.args.rsuffix()
+                        && schema_left.contains(rhs_input_key.as_str())
                         && !coalesced_to_right.contains(rhs_input_key.as_str())
                     {
-                        format_pl_smallstr!("{}{}", rhs_input_key, options.args.suffix())
+                        format_pl_smallstr!("{rhs_input_key}{rs}")
                     } else {
                         rhs_input_key.clone()
                     };
@@ -1263,9 +1322,10 @@ pub fn try_rewrite_join_type(
 
                     let mut original_output_name: Option<PlSmallStr> = None;
 
-                    let new_join_output_name = if schema_left.contains(rhs_input_col) {
-                        let suffixed =
-                            format_pl_smallstr!("{}{}", rhs_input_col, options.args.suffix());
+                    let new_join_output_name = if let Some(rs) = options.args.rsuffix()
+                        && schema_left.contains(rhs_input_col)
+                    {
+                        let suffixed = format_pl_smallstr!("{rhs_input_col}{rs}");
 
                         if coalesced_to_right.contains(rhs_input_col) {
                             original_output_name = Some(suffixed);
@@ -1367,7 +1427,8 @@ fn try_rewrite_outer_equi_join(
     if !commutes_with_filter(predicate, expr_arena) {
         return Ok(false);
     }
-    let suffix = options.args.suffix().clone();
+    let lsuffix = options.args.lsuffix().cloned();
+    let rsuffix = options.args.rsuffix().cloned();
     let mut remaining = init_indexmap(None);
     let mut dedup = PredicateDedupState::default();
     insert_predicate_dedup(&mut remaining, predicate, expr_arena, &mut dedup);
@@ -1380,7 +1441,8 @@ fn try_rewrite_outer_equi_join(
             schema_left,
             schema_right,
             output_schema,
-            &suffix,
+            lsuffix.as_deref(),
+            rsuffix.as_deref(),
             key_op,
         )?;
         if !keys.is_empty() {
@@ -1413,7 +1475,8 @@ fn try_rewrite_outer_equi_join(
                 expr_arena,
                 schema_left,
                 schema_right,
-                &suffix,
+                lsuffix.as_deref(),
+                rsuffix.as_deref(),
                 None,
             )?;
             let mask = match origin {
@@ -1449,7 +1512,16 @@ fn try_rewrite_outer_equi_join(
             }
         }
     }
-    let on = push_equi_join_keys(keys, expr_arena, schema_right, &suffix, left_on, right_on);
+    let on = push_equi_join_keys(
+        keys,
+        expr_arena,
+        schema_left,
+        schema_right,
+        lsuffix.as_deref(),
+        rsuffix.as_deref(),
+        left_on,
+        right_on,
+    );
     let options = Arc::make_mut(options);
     options.args.nulls_equal = nulls_equal;
     options.options = JoinTypeOptionsIR::Equi {
@@ -1475,7 +1547,8 @@ fn try_rewrite_outer_iejoin(
     };
     let predicate = predicate.clone();
 
-    let suffix = options.args.suffix().clone();
+    let lsuffix = options.args.lsuffix().cloned();
+    let rsuffix = options.args.rsuffix().cloned();
 
     // IEJoin evaluates its keys per input, which is only valid for elementwise predicates.
     if matches!(options.args.maintain_order, MaintainOrderJoin::None)
@@ -1491,7 +1564,8 @@ fn try_rewrite_outer_iejoin(
             schema_left,
             schema_right,
             output_schema,
-            &suffix,
+            lsuffix.as_deref(),
+            rsuffix.as_deref(),
         )?;
 
         if on_local.is_empty()
@@ -1509,9 +1583,11 @@ fn try_rewrite_outer_iejoin(
                 },
             ) in ie_conditions.into_iter().enumerate()
             {
-                left_on.push(ExprIR::from_node(input_lhs, expr_arena));
+                let mut lexpr = ExprIR::from_node(input_lhs, expr_arena);
+                remove_suffix(&mut lexpr, expr_arena, schema_left, lsuffix.as_deref());
+                left_on.push(lexpr);
                 let mut rexpr = ExprIR::from_node(input_rhs, expr_arena);
-                remove_suffix(&mut rexpr, expr_arena, schema_right, &suffix);
+                remove_suffix(&mut rexpr, expr_arena, schema_right, rsuffix.as_deref());
                 right_on.push(rexpr);
 
                 match i {
@@ -1542,8 +1618,10 @@ struct EquiJoinKeys {
 fn push_equi_join_keys(
     keys: impl IntoIterator<Item = EquiJoinKeys>,
     expr_arena: &mut Arena<AExpr>,
+    schema_left: &Schema,
     schema_right: &Schema,
-    suffix: &str,
+    lsuffix: Option<&str>,
+    rsuffix: Option<&str>,
     left_on: &mut Vec<ExprIR>,
     right_on: &mut Vec<ExprIR>,
 ) -> Vec<(ExprIR, ExprIR)> {
@@ -1553,9 +1631,10 @@ fn push_equi_join_keys(
                  input_lhs,
                  input_rhs,
              }| {
-                let left = ExprIR::from_node(input_lhs, expr_arena);
+                let mut left = ExprIR::from_node(input_lhs, expr_arena);
                 let mut right = ExprIR::from_node(input_rhs, expr_arena);
-                remove_suffix(&mut right, expr_arena, schema_right, suffix);
+                remove_suffix(&mut left, expr_arena, schema_left, lsuffix);
+                remove_suffix(&mut right, expr_arena, schema_right, rsuffix);
                 left_on.push(left.clone());
                 right_on.push(right.clone());
                 (left, right)
@@ -1570,7 +1649,8 @@ fn take_equi_join_keys(
     schema_left: &Schema,
     schema_right: &Schema,
     output_schema: &Schema,
-    suffix: &str,
+    lsuffix: Option<&str>,
+    rsuffix: Option<&str>,
     key_op: Operator,
 ) -> PolarsResult<Vec<EquiJoinKeys>> {
     let keys = take_predicates_mut(acc_predicates, expr_arena, |ae, _ae_node, expr_arena| {
@@ -1581,7 +1661,8 @@ fn take_equi_join_keys(
                     expr_arena,
                     schema_left,
                     schema_right,
-                    suffix,
+                    lsuffix,
+                    rsuffix,
                     None, // is_coalesced_to_right
                 )?;
                 let right_origin = ExprOrigin::get_expr_origin(
@@ -1589,7 +1670,8 @@ fn take_equi_join_keys(
                     expr_arena,
                     schema_left,
                     schema_right,
-                    suffix,
+                    lsuffix,
+                    rsuffix,
                     None,
                 )?;
 

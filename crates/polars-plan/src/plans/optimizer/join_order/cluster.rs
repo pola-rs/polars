@@ -869,6 +869,7 @@ fn same_settings(a: &JoinOptionsIR, b: &JoinOptionsIR) -> bool {
         how,
         validation,
         suffix: _,
+        lsuffix: _,
         slice,
         nulls_equal,
         coalesce,
