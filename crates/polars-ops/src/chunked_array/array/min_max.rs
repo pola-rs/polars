@@ -89,7 +89,7 @@ fn array_dispatch_generic(ca: &ArrayChunked, agg_type: AggType) -> PolarsResult<
 pub(super) fn array_dispatch(ca: &ArrayChunked, agg_type: AggType) -> PolarsResult<Series> {
     let dtype = ca.inner_dtype();
     // Categoricals order lexically, not by their physical representation.
-    if dtype.is_categorical() || !dtype.to_physical().is_primitive_numeric() {
+    if dtype.to_storage().is_categorical() || !dtype.to_physical().is_primitive_numeric() {
         return array_dispatch_generic(ca, agg_type);
     }
 

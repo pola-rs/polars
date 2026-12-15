@@ -939,6 +939,28 @@ def test_arr_min_max_categorical_lexical_30760() -> None:
     assert s.arr.min().dtype == pl.Categorical
 
 
+def test_arr_min_max_categorical_extension_30760() -> None:
+    # An extension type over Categorical must also order lexically
+    dtype = pl.Extension(
+        name="testing.arr_min_max_categorical_extension", storage=pl.Categorical()
+    )
+    hi, lo = "arr_ext_30760_z", "arr_ext_30760_a"
+    s = (
+        pl.Series("a", [hi, lo, None, None, None, None], dtype=pl.Categorical)
+        .ext.to(dtype)
+        .reshape((2, 3))
+    )
+
+    lf = (
+        s.to_frame().lazy().select(min=pl.col("a").arr.min(), max=pl.col("a").arr.max())
+    )
+    assert lf.collect_schema() == pl.Schema({"min": dtype, "max": dtype})
+    out = lf.collect()
+    assert out.schema == lf.collect_schema()
+    assert out["min"].to_list() == [lo, None]
+    assert out["max"].to_list() == [hi, None]
+
+
 @pytest.mark.parametrize(
     ("values", "dtype", "expected", "out_dtype"),
     [
