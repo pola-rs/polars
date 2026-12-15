@@ -1048,15 +1048,28 @@ def test_auto_structify_env_var_removed_28776(plmonkeypatch: PlMonkeyPatch) -> N
     assert result.schema == pl.Schema({"v": pl.Int64, "v2": pl.Int64})
 
 
+def test_config_exit_restores_original_state_31558() -> None:
+    df = pl.DataFrame({"value": [42]})
+    config = pl.Config(tbl_hide_column_data_types=True)
+
+    # The value is shown before the settings apply, and again once the context exits.
+    assert "i64" in str(df)
+
+    with config:
+        assert "i64" not in str(df)
+    assert "i64" in str(df)
+
+
 def test_config_reenter_context_manager_31558() -> None:
     df = pl.DataFrame({"value": [42]})
     config = pl.Config(tbl_hide_column_data_types=True)
 
+    # The settings apply again on re-entry and are lifted again on its exit.
+    assert "i64" in str(df)
+
     with config:
         first = str(df)
     assert "i64" not in first
-    assert "i64" in str(df)
-
     assert "i64" in str(df)
 
     with config:
