@@ -3,7 +3,6 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::prelude::row_encode::{_get_rows_encoded, get_row_encoding_layout};
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
@@ -22,6 +21,7 @@ use slotmap::{SecondaryMap, SlotMap, new_key_type};
 
 use super::compute_node_prelude::*;
 use crate::expression::StreamExpr;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::get_ideal_morsel_size;
 use crate::nodes::in_memory_sink::InMemorySinkNode;
 use crate::nodes::in_memory_source::InMemorySourceNode;
@@ -819,14 +819,14 @@ impl TopKNode {
         key_schema: Arc<Schema>,
         key_selectors: Vec<StreamExpr>,
         dyn_pred: Option<DynamicPred>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         Self {
             reverse,
             nulls_last,
             key_schema,
             key_selectors,
-            state: TopKState::WaitingForK(InMemorySinkNode::new(k_schema, task_metrics)),
+            state: TopKState::WaitingForK(InMemorySinkNode::new(k_schema, metrics)),
             dyn_pred,
         }
     }

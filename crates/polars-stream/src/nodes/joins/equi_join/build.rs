@@ -287,7 +287,7 @@ impl BuildState {
         let num_batches = batches.len();
 
         let spill_ctx =
-            MostRecentSpillContext::new("equi-join-partition".into(), state.task_metrics.clone());
+            state.spill_context("equi-join-partition".into(), MostRecentSpillContext::new);
         // With `NullRows::Separate` the rows without a hash are stored after the last partition.
         let mut targets: Vec<BuildTarget> = (0..num_partitions + usize::from(null_frames))
             .map(|index| {
