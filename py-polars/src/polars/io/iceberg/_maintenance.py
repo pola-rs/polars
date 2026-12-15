@@ -704,7 +704,7 @@ def rewrite_data_files(
     from pyiceberg.expressions import AlwaysFalse
     from pyiceberg.table import Table
 
-    from polars.io.iceberg._credentials import refresh_file_io, renewing_file_io
+    from polars.io.iceberg._credentials import renewing_file_io
     from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
     from polars.io.iceberg._planning import plan_files
     from polars.io.iceberg._sink import (
@@ -783,8 +783,6 @@ def rewrite_data_files(
             _write_group(table, group, binpack, storage_options, sink_uuid)
             for group in groups
         )
-        # vended credentials may have expired while the groups were written
-        refresh_file_io(table)
         with _replace_transaction(wrapped, sink_uuid, replace, "main") as tx:
             _assert_replace_base(tx, replace)
             added = [
