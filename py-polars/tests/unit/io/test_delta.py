@@ -2388,6 +2388,36 @@ def test_scan_delta_schema_refreshed_between_reads(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+def test_scan_delta_schema_refreshed_away_and_back_around_read(
+    tmp_path: Path,
+) -> None:
+    pl.DataFrame({"a": [1], "b": [10]}).write_delta(tmp_path)
+    pl.DataFrame({"a": [2], "c": ["x"]}).write_delta(
+        tmp_path, mode="overwrite", delta_write_options={"schema_mode": "overwrite"}
+    )
+    table = DeltaTable(tmp_path, version=0)
+    original_schema = table.schema
+    calls = 0
+
+    def schema_of_version_1() -> Any:
+        nonlocal calls
+        if sys._getframe(1).f_code.co_name != "_deltalake_scan_input":
+            return original_schema()
+        calls += 1
+        if calls > 1:
+            return original_schema()
+        # Only the first read sees version 1; the version is 0 before and after.
+        table.load_as_version(1)
+        result = original_schema()
+        table.load_as_version(0)
+        return result
+
+    table.schema = schema_of_version_1  # type: ignore[method-assign]
+    with pytest.raises(ComputeError, match="changed while"):
+        pl.scan_delta(table).collect()
+
+
+@pytest.mark.write_disk
 def test_scan_delta_duplicate_file_uris_raise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

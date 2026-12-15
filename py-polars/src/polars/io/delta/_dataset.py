@@ -264,6 +264,22 @@ def _deltalake_scan_input(
     if add_actions is not None:
         _check_add_actions_order(paths, add_actions)
 
+    # Read the single-item metadata again: a refresh away and back around one of those
+    # reads leaves the files of one version with the schema, partition columns or
+    # protocol of another. A deliberate race from another thread (timed refreshes
+    # around both reads of one item, or around the deletion vector read) cannot be
+    # detected from repeated reads of a mutable DeltaTable: only an unshared table
+    # guarantees one snapshot.
+    protocol_again = table.protocol()
+    if (
+        set(table.metadata().partition_columns) != partition_columns
+        or Schema(table.schema()) != schema
+        or protocol_again.min_reader_version != protocol.min_reader_version
+        or protocol_again.reader_features != reader_features
+    ):
+        msg = "the delta table changed while its files were being listed"
+        raise ComputeError(msg)
+
     deletion_vector_callback = None
     if has_deletion_vectors:
 
