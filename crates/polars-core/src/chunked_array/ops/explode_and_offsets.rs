@@ -69,11 +69,11 @@ impl ChunkExplode for ListChunked {
         let offsets = listarr.offsets().as_slice();
         let mut values = listarr.values().clone();
 
-        // Without null rows the values between the first and last offset are exactly the
-        // exploded values, so the fast-explode flag is not needed to take them as they are.
-        let (mut s, offsets) = if (ca._can_fast_explode() || listarr.null_count() == 0)
-            && (!options.keep_nulls || !ca.has_nulls())
+        // Without null rows that cover values, the values between the first and last offset are
+        // exactly the exploded values. The fast-explode flag only says that no list is empty.
+        let (mut s, offsets) = if (!options.keep_nulls || !ca.has_nulls())
             && (!options.empty_as_null || !ca.has_empty_lists())
+            && null_rows_are_empty(listarr)
         {
             // ensure that the value array is sliced
             // as a list only slices its offsets on a slice operation
@@ -192,6 +192,17 @@ impl ChunkExplode for ListChunked {
 
         Ok((s, offsets))
     }
+}
+
+/// Whether no null row of `arr` covers values.
+fn null_rows_are_empty(arr: &LargeListArray) -> bool {
+    let Some(validity) = arr.validity().filter(|v| v.unset_bits() > 0) else {
+        return true;
+    };
+    let offsets = arr.offsets().as_slice();
+    (!validity)
+        .true_idx_iter()
+        .all(|i| offsets[i] == offsets[i + 1])
 }
 
 #[cfg(feature = "dtype-array")]

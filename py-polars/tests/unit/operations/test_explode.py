@@ -883,3 +883,27 @@ print("OK", end="")
     )
 
     assert out == b"OK"
+
+
+@pytest.mark.parametrize(
+    ("offsets", "values"),
+    [
+        ([0, 2, 2, 3, 5], [1, 2, 3, 4, 5]),
+        # The null row covers 99.
+        ([0, 2, 3, 4, 6], [1, 2, 99, 3, 4, 5]),
+    ],
+)
+def test_explode_drop_nulls_null_rows(offsets: list[int], values: list[int]) -> None:
+    arr = pa.LargeListArray.from_arrays(
+        pa.array(offsets, pa.int64()),
+        pa.array(values),
+        mask=pa.array([False, True, False, False]),
+    )
+    df = pl.DataFrame({"x": pl.Series(arr), "y": [10, 20, 30, 40]})
+    opts = {"keep_nulls": False, "empty_as_null": False}
+    assert df["x"].explode(**opts).to_list() == [1, 2, 3, 4, 5]
+    assert df["x"].slice(1).explode(**opts).to_list() == [3, 4, 5]
+    assert df.explode("x", **opts).to_dict(as_series=False) == {
+        "x": [1, 2, 3, 4, 5],
+        "y": [10, 10, 30, 40, 40],
+    }
