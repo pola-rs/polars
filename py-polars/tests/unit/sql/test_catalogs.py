@@ -9201,11 +9201,11 @@ def renewed_at_every_use(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, boo
     renewals: list[tuple[Any, bool]] = []
     monkeypatch.setattr(credentials, "_FILE_IO_CHECK_SECONDS", 0)
 
-    def refresh_file_io(tbl: Any, current: Any = None, *, force: bool = False) -> None:
+    def renew_file_io(tbl: Any, current: Any = None, *, force: bool = False) -> None:
         tbl.io = type(tbl.io)(tbl.io.properties)
         renewals.append((tbl.io, force))
 
-    monkeypatch.setattr(credentials, "refresh_file_io", refresh_file_io)
+    monkeypatch.setattr(credentials, "renew_file_io", renew_file_io)
     return renewals
 
 

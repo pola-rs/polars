@@ -2176,12 +2176,12 @@ class IcebergSinkState:
         if verbose:
             eprint(f"IcebergSinkState[commit]: mode: '{self.mode}'")
 
-        from polars.io.iceberg._credentials import refresh_file_io
+        from polars.io.iceberg._credentials import renew_file_io
 
         table = self.table()
         # The manifests are written with the table's FileIO, whose vended credentials
         # may have expired while the data was written.
-        refresh_file_io(table)
+        renew_file_io(table)
 
         try:
             self._commit(table, sinked_files, verbose=verbose)
@@ -2771,7 +2771,7 @@ class IcebergSinkState:
         location, own = self.written_files_dir()
         if not own:
             return location
-        from polars.io.iceberg._credentials import refresh_file_io
+        from polars.io.iceberg._credentials import renew_file_io
 
         table = self.table()
         try:
@@ -2779,7 +2779,7 @@ class IcebergSinkState:
             if _landed(current, table, self.sink_uuid_str):
                 return location
             # The files are deleted with the FileIO, as for the commit.
-            refresh_file_io(table, current)
+            renew_file_io(table, current)
         except NoSuchTableError:
             pass
         except Exception:
