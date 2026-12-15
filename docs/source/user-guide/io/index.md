@@ -6,6 +6,7 @@ more on how to read and write to different file formats that are supported by Po
 - [CSV](csv.md)
 - [Excel](excel.md)
 - [Parquet](parquet.md)
+- [Parquet encryption](parquet_encryption.md)
 - [Json](json.md)
 - [Multiple](multiple.md)
 - [Hive](hive.md)
