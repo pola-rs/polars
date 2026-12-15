@@ -1285,124 +1285,13 @@ impl DataType {
     /// `String` if all its variants do. Nested dtypes are checked the
     /// way `Series::cast` recurses into them, and any other cast that reaches a union is rejected,
     /// so the answer never depends on the data.
+    #[cfg_attr(not(feature = "dtype-union"), allow(unused_variables))]
     pub fn ensure_union_cast(&self, to: &DataType) -> PolarsResult<()> {
-        if !self.contains_union() && !to.contains_union() {
-            return Ok(());
-        }
-        self.ensure_union_cast_rec(to)
-    }
-
-    fn ensure_union_cast_rec(&self, to: &DataType) -> PolarsResult<()> {
-        use DataType as D;
         #[cfg(feature = "dtype-union")]
-        let err = |msg: &str| polars_err!(InvalidOperation: "cannot cast `{self}` to `{to}`{msg}");
-        let union_err = || {
-            polars_err!(
-                InvalidOperation: "cannot cast `{self}` to `{to}`: a union only casts to a union \
-                with all its variants or to `String`; use `union.field`, \
-                `union.match` or `pl.union_value` to convert values"
-            )
-        };
-        match (self, to) {
-            _ if self == to => Ok(()),
-            (D::Null, _) => Ok(()),
-            #[cfg(feature = "dtype-union")]
-            (D::Union(l), D::Union(r)) => {
-                for l in l.iter_field_refs() {
-                    let Some(r) = r.get(l.name()) else {
-                        return Err(err(&format!(
-                            ": variant `{}` is not in the target; use `union.match` to drop it",
-                            l.name()
-                        )));
-                    };
-                    if l.dtype().widens_to(r) {
-                        continue;
-                    }
-                    // `Series::cast` keeps the source's dtype where the target has a `Null`.
-                    if r.satisfies_recursive(DataType::is_null) {
-                        return Err(err(&format!(
-                            ": variant `{}` has dtype `{}`, which only casts to a dtype without \
-                             `null` or to one that equals it but for its nulls; use `union.match` \
-                             to convert it",
-                            l.name(),
-                            l.dtype()
-                        )));
-                    }
-                    l.dtype().ensure_union_cast_rec(r)?;
-                }
-                Ok(())
-            },
-            #[cfg(feature = "dtype-union")]
-            (D::Union(fields), D::String) => {
-                if let Some(f) = fields
-                    .iter_field_refs()
-                    .find(|f| !f.dtype().casts_to_string())
-                {
-                    return Err(err(&format!(
-                        ": variant `{}` of dtype `{}` cannot be cast to `{to}`",
-                        f.name(),
-                        f.dtype()
-                    )));
-                }
-                Ok(())
-            },
-            #[cfg(feature = "dtype-union")]
-            (D::Union(_), _) | (_, D::Union(_)) => Err(union_err()),
-            // `Series::cast` keeps the source's inner dtype for a `List(Null)` target.
-            (D::List(_), D::List(r)) if r.is_null() => Ok(()),
-            (D::List(l), D::List(r)) => l.ensure_union_cast_rec(r),
-            #[cfg(feature = "dtype-array")]
-            (D::Array(l, _), D::Array(r, _) | D::List(r)) | (D::List(l), D::Array(r, _)) => {
-                l.ensure_union_cast_rec(r)
-            },
-            #[cfg(feature = "dtype-struct")]
-            (D::Struct(l), D::Struct(r)) => {
-                for r in r.iter_field_refs() {
-                    if let Some(l) = l.get(r.name()) {
-                        l.ensure_union_cast_rec(r.dtype())?;
-                    }
-                }
-                Ok(())
-            },
-            // Formats each row.
-            #[cfg(feature = "dtype-struct")]
-            (D::Struct(_), D::String) => Ok(()),
-            // Casts every field to `to`.
-            #[cfg(feature = "dtype-struct")]
-            (D::Struct(l), _) => l
-                .iter_values()
-                .try_for_each(|l| l.ensure_union_cast_rec(to)),
-            // Map casts go through the `List(Struct {key, value})` storage, matching by name.
-            #[cfg(feature = "dtype-map")]
-            (D::Map(..), _) => self.map_storage_dtype().unwrap().ensure_union_cast_rec(to),
-            #[cfg(feature = "dtype-map")]
-            (_, D::Map(..)) => self.ensure_union_cast_rec(&to.map_storage_dtype().unwrap()),
-            #[cfg(feature = "dtype-extension")]
-            (_, D::Extension(_, storage)) => self.ensure_union_cast_rec(storage),
-            _ if self.contains_union() || to.contains_union() => Err(union_err()),
-            _ => Ok(()),
+        if self.contains_union() || to.contains_union() {
+            return self.ensure_union_cast_rec(to);
         }
-    }
-
-    /// Whether every value of this dtype can be cast to `String`.
-    #[cfg(feature = "dtype-union")]
-    fn casts_to_string(&self) -> bool {
-        use DataType as D;
-        match self {
-            D::List(_) | D::Unknown(_) => false,
-            #[cfg(feature = "dtype-array")]
-            D::Array(..) => false,
-            #[cfg(feature = "dtype-map")]
-            D::Map(..) => false,
-            #[cfg(feature = "object")]
-            D::Object(_) => false,
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(..) => false,
-            D::Union(fields) => fields
-                .iter_field_refs()
-                .all(|f| f.dtype().casts_to_string()),
-            _ => true,
-        }
+        Ok(())
     }
 
     /// The Arrow dtype of the arrays Polars holds in memory for this dtype: like

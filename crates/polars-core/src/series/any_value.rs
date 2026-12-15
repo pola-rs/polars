@@ -1267,10 +1267,10 @@ fn any_values_to_union(
             _ if av.is_null() => (0, AnyValue::Null),
             Some(_) if strict => return Err(invalid_value_error(dtype, av)),
             Some(_) => (0, AnyValue::Null),
-            None => match union_variant_of_kind(dtype, fields, av) {
-                Ok(tag) => (tag, av.clone()),
-                Err(e) if strict => return Err(e),
-                Err(_) => (0, AnyValue::Null),
+            None => match union_variant_of_kind(fields, &av.dtype()) {
+                Some(tag) => (tag, av.clone()),
+                None if strict => return Err(no_variant_of_kind_error(dtype, fields, av)),
+                None => (0, AnyValue::Null),
             },
         };
         types.push(tag as i8);
@@ -1318,40 +1318,46 @@ fn any_values_to_union(
     })
 }
 
-/// The variant that takes a value without a variant: the only one of the value's kind, so that
-/// integers go to the integer variant and strings to the string-like one.
+/// The variant of `fields` that takes a value of dtype `value` given without a variant: the only
+/// one of the value's kind, so that integers go to the integer variant and strings to the
+/// string-like one.
 #[cfg(feature = "dtype-union")]
-fn union_variant_of_kind(
-    dtype: &DataType,
-    fields: &UnionFields,
-    av: &AnyValue,
-) -> PolarsResult<usize> {
-    let value = av.dtype();
-    let mut matches = fields
+pub fn union_variant_of_kind(fields: &UnionFields, value: &DataType) -> Option<usize> {
+    let mut matches = variants_of_kind(fields, value);
+    match (matches.next(), matches.next()) {
+        (Some(tag), None) => Some(tag),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+fn variants_of_kind<'a>(
+    fields: &'a UnionFields,
+    value: &'a DataType,
+) -> impl Iterator<Item = usize> + 'a {
+    fields
         .iter()
         .enumerate()
-        .filter(|(_, f)| takes_kind_of(f.dtype(), &value));
-    match (matches.next(), matches.next()) {
-        (Some((tag, _)), None) => Ok(tag),
-        (first, second) => {
-            let names = first
-                .into_iter()
-                .chain(second)
-                .chain(matches)
-                .map(|(_, f)| format!("`{}`", f.name()))
-                .collect::<Vec<_>>();
-            let which = if names.is_empty() {
-                "none of its variants".to_string()
-            } else {
-                format!("more than one of its variants ({})", names.join(", "))
-            };
-            polars_bail!(
-                SchemaMismatch:
-                "cannot tell which variant of `{dtype}` the value {av} of type `{value}` belongs \
-                to: {which} take values of that kind; use `union_value` to pick one"
-            )
-        },
-    }
+        .filter(move |(_, f)| takes_kind_of(f.dtype(), value))
+        .map(|(tag, _)| tag)
+}
+
+#[cfg(feature = "dtype-union")]
+fn no_variant_of_kind_error(dtype: &DataType, fields: &UnionFields, av: &AnyValue) -> PolarsError {
+    let value = av.dtype();
+    let names = variants_of_kind(fields, &value)
+        .map(|tag| format!("`{}`", fields.variant(tag).name()))
+        .collect::<Vec<_>>();
+    let which = if names.is_empty() {
+        "none of its variants".to_string()
+    } else {
+        format!("more than one of its variants ({})", names.join(", "))
+    };
+    polars_err!(
+        SchemaMismatch:
+        "cannot tell which variant of `{dtype}` the value {av} of type `{value}` belongs \
+        to: {which} take values of that kind; use `union_value` to pick one"
+    )
 }
 
 /// Whether a variant of dtype `variant` takes values of dtype `value`; a nested union takes them
@@ -1361,11 +1367,7 @@ fn takes_kind_of(variant: &DataType, value: &DataType) -> bool {
     use DataType as D;
     match (variant, value) {
         (D::Union(fields), v) if !matches!(v, D::Union(_)) => {
-            fields
-                .iter()
-                .filter(|f| takes_kind_of(f.dtype(), v))
-                .count()
-                == 1
+            union_variant_of_kind(fields, v).is_some()
         },
         (_, v) if v.is_integer() => variant.is_integer(),
         (_, v) if v.is_float() => variant.is_float(),

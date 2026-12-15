@@ -526,3 +526,233 @@ impl ChunkZip<StructType> for StructChunked {
         Ok(out)
     }
 }
+
+#[cfg(feature = "dtype-union")]
+impl ChunkZip<UnionType> for UnionChunked {
+    fn zip_with(&self, mask: &BooleanChunked, other: &UnionChunked) -> PolarsResult<UnionChunked> {
+        polars_ensure!(
+            self.dtype() == other.dtype(),
+            SchemaMismatch: "cannot zip unions of dtypes {} and {}", self.dtype(), other.dtype()
+        );
+        let length = broadcast_len([self.len(), mask.len(), other.len()])
+            .context("shapes of `self`, `mask` and `other` are not suitable for `zip_with`")?;
+
+        // A null mask value selects `other`.
+        if mask.len() == 1 {
+            let src = if mask.get(0).unwrap_or(false) {
+                self
+            } else {
+                other
+            };
+            return Ok(if src.len() == length {
+                src.clone()
+            } else {
+                src.new_from_index(0, length)
+            });
+        }
+
+        let l_scalar = (self.len() == 1 && length != 1).then_some(self);
+        let r_scalar = (other.len() == 1 && length != 1).then_some(other);
+        let (mask, l, r) = match (l_scalar, r_scalar) {
+            (None, None) => {
+                let (m, l, r) = align_chunks_ternary(mask, self, other);
+                (m, Some(l), Some(r))
+            },
+            (None, Some(_)) => {
+                let (m, l) = align_chunks_binary(mask, self);
+                (m, Some(l), None)
+            },
+            (Some(_), None) => {
+                let (m, r) = align_chunks_binary(mask, other);
+                (m, None, Some(r))
+            },
+            (Some(_), Some(_)) => (Cow::Borrowed(mask), None, None),
+        };
+        fn side<'a>(
+            col: Option<&'a UnionChunked>,
+            scalar: Option<&'a UnionChunked>,
+            c: usize,
+        ) -> ZipSide<'a> {
+            match col {
+                Some(col) => ZipSide::Column(col.downcast_get(c).unwrap()),
+                None => {
+                    let scalar = scalar.unwrap();
+                    ZipSide::Scalar(scalar.downcast_iter().find(|a| !a.is_empty()).unwrap())
+                },
+            }
+        }
+        let arrow_dtype = self.dtype().to_physical_arrow(CompatLevel::newest());
+        let chunks = mask
+            .downcast_iter()
+            .enumerate()
+            .map(|(c, m)| {
+                let selected = match m.validity() {
+                    Some(v) => m.values() & v,
+                    None => m.values().clone(),
+                };
+                let sides = [
+                    side(l.as_deref(), l_scalar, c),
+                    side(r.as_deref(), r_scalar, c),
+                ];
+                // Copying runs beats bulk gathers once runs average 16 rows or more.
+                if selected.num_edges() * 16 <= selected.len() {
+                    zip_runs(&arrow_dtype, &selected, sides)
+                } else {
+                    zip_chunk(&arrow_dtype, &selected, sides)
+                }
+                .boxed()
+            })
+            .collect();
+        // SAFETY: the chunks have the physical dtype of `self`.
+        Ok(unsafe { self.copy_with_chunks(chunks) })
+    }
+}
+
+/// One input of [`zip_chunk`]: a chunk aligned with the mask, or a single row for every row.
+#[cfg(feature = "dtype-union")]
+#[derive(Clone, Copy)]
+enum ZipSide<'a> {
+    Column(&'a LargeUnionArray),
+    Scalar(&'a LargeUnionArray),
+}
+
+#[cfg(feature = "dtype-union")]
+impl<'a> ZipSide<'a> {
+    fn array(self) -> &'a LargeUnionArray {
+        match self {
+            Self::Column(a) | Self::Scalar(a) => a,
+        }
+    }
+}
+
+/// Takes each row from `sides[0]` where `selected` is set and from `sides[1]` elsewhere, copying
+/// one run of the mask at a time.
+#[cfg(feature = "dtype-union")]
+fn zip_runs(
+    dtype: &ArrowDataType,
+    selected: &polars_arrow::bitmap::Bitmap,
+    sides: [ZipSide<'_>; 2],
+) -> LargeUnionArray {
+    use polars_arrow::array::LargeUnionArrayBuilder;
+    use polars_arrow::array::builder::{ShareStrategy, StaticArrayBuilder};
+    use polars_arrow::bitmap::utils::SlicesIterator;
+
+    let mut builder = LargeUnionArrayBuilder::new(dtype.clone());
+    builder.reserve(selected.len());
+    let mut extend = |side: ZipSide<'_>, start: usize, len: usize| match side {
+        ZipSide::Column(a) => builder.subslice_extend(a, start, len, ShareStrategy::Always),
+        ZipSide::Scalar(a) => {
+            builder.subslice_extend_each_repeated(a, 0, 1, len, ShareStrategy::Always)
+        },
+    };
+    let mut end = 0;
+    for (start, len) in SlicesIterator::new(selected) {
+        if start != end {
+            extend(sides[1], end, start - end);
+        }
+        extend(sides[0], start, len);
+        end = start + len;
+    }
+    if end != selected.len() {
+        extend(sides[1], end, selected.len() - end);
+    }
+    builder.freeze()
+}
+
+/// Takes each row from `sides[0]` where `selected` is set and from `sides[1]` elsewhere.
+///
+/// Each output child is built from bulk gathers: the values each side contributes, then their
+/// interleaving in row order, which beats [`zip_runs`] when the mask has short runs.
+#[cfg(feature = "dtype-union")]
+fn zip_chunk(
+    dtype: &ArrowDataType,
+    selected: &polars_arrow::bitmap::Bitmap,
+    sides: [ZipSide<'_>; 2],
+) -> LargeUnionArray {
+    use polars_arrow::array::ChildPositions;
+    use polars_arrow::bitmap::BitmapBuilder;
+    use polars_compute::gather::gather_child;
+
+    let n = selected.len();
+    let n_fields = sides[0].array().fields().len();
+    let mut positions: [Vec<ChildPositions>; 2] = sides.map(|s| {
+        s.array()
+            .fields()
+            .iter()
+            .map(|c| ChildPositions::new(c.len()))
+            .collect()
+    });
+    // The side of every value of every output child, in row order.
+    let mut from_second: Vec<BitmapBuilder> = (0..n_fields).map(|_| BitmapBuilder::new()).collect();
+    let mut types = Vec::with_capacity(n);
+    let mut offsets = Vec::with_capacity(n);
+    let mut validity = BitmapBuilder::with_capacity(n);
+    for r in 0..n {
+        let s = usize::from(!unsafe { selected.get_bit_unchecked(r) });
+        let (arr, i) = match sides[s] {
+            ZipSide::Column(arr) => (arr, r),
+            ZipSide::Scalar(arr) => (arr, 0),
+        };
+        let (t, pos, valid) = if arr.is_valid(i) {
+            let (t, pos) = unsafe { arr.index_unchecked(i) };
+            (t, Some(pos), true)
+        } else {
+            // Null rows get a null placeholder in child 0.
+            (0, None, false)
+        };
+        positions[s][t].push(pos);
+        types.push(t as i8);
+        offsets.push(from_second[t].len() as i64);
+        from_second[t].push(s == 1);
+        validity.push(valid);
+    }
+
+    let children = (0..n_fields)
+        .map(|t| {
+            let from_second = std::mem::take(&mut from_second[t]).freeze();
+            let [first, second] = &mut positions;
+            let take = |side: ZipSide<'_>, positions: &mut ChildPositions| {
+                // SAFETY: the positions are those of valid rows of `side`, so in bounds.
+                unsafe {
+                    gather_child(
+                        side.array().fields()[t].as_ref(),
+                        std::mem::replace(positions, ChildPositions::new(0)),
+                    )
+                }
+            };
+            match from_second.set_bits() {
+                0 => take(sides[0], &mut first[t]),
+                k if k == from_second.len() => take(sides[1], &mut second[t]),
+                _ => {
+                    let a = take(sides[0], &mut first[t]);
+                    let b = take(sides[1], &mut second[t]);
+                    let both =
+                        polars_arrow::compute::concatenate::concatenate(&[a.as_ref(), b.as_ref()])
+                            .unwrap();
+                    let mut order = ChildPositions::new(both.len());
+                    let (mut next_a, mut next_b) = (0, a.len());
+                    for second in from_second.iter() {
+                        let next = if second { &mut next_b } else { &mut next_a };
+                        order.push(Some(*next));
+                        *next += 1;
+                    }
+                    // SAFETY: every position is below `a.len() + b.len()`.
+                    unsafe { gather_child(both.as_ref(), order) }
+                },
+            }
+        })
+        .collect();
+    let validity = validity.freeze();
+    let validity = (validity.unset_bits() > 0).then_some(validity);
+    // SAFETY: every row's slot points at its value, or a null for a null row, in its variant's
+    // child, and the slots of each child are increasing.
+    unsafe {
+        LargeUnionArray::new_unchecked(
+            dtype.clone(),
+            types.into(),
+            offsets.into(),
+            children,
+            validity,
+        )
+    }
+}

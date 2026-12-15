@@ -39,14 +39,9 @@ pub fn dtype_unions_to_structs(dtype: &ArrowDataType) -> ArrowDataType {
     }
 }
 
-/// Whether slot `i` of `arr` holds a value; an Arrow union has no validity of its own, so a slot
-/// of one is null when the value it points at is.
 fn is_valid(arr: &dyn Array, i: usize) -> bool {
     match arr.as_any().downcast_ref::<UnionArray>() {
-        Some(u) => {
-            let (field, offset) = u.index(i);
-            is_valid(u.fields()[field].as_ref(), offset)
-        },
+        Some(u) => u.is_slot_valid(i),
         None => arr.is_valid(i),
     }
 }

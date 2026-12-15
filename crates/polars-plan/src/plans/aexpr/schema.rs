@@ -520,6 +520,42 @@ pub fn union_arm_schema(schema: &Schema, fields: &UnionFields, name: &str) -> Po
     Ok(out)
 }
 
+/// The output dtype of `union.match`, from a label and the dtype of each arm and the default.
+///
+/// The dtypes must be equal, except that `Null` takes the common dtype and a dynamic literal one
+/// of its kind.
+#[cfg(feature = "dtype-union")]
+pub(crate) fn union_match_dtype(branches: &[(String, DataType)]) -> PolarsResult<DataType> {
+    let mismatch = |(a, a_dt): &(String, DataType), (b, b_dt): &(String, DataType)| {
+        polars_err!(
+            SchemaMismatch: "the arms of `union.match` must have the same dtype, \
+            but the arm for {a} gives `{a_dt}` and the arm for {b} gives `{b_dt}`"
+        )
+    };
+    if let Some(first) = branches
+        .iter()
+        .find(|(_, dt)| !dt.is_null() && !dt.is_unknown())
+    {
+        for b in branches {
+            let dt = &b.1;
+            if !(dt.is_null() || dt == &first.1 || union_literal_fits(dt, &first.1)) {
+                return Err(mismatch(first, b));
+            }
+        }
+        return Ok(first.1.clone());
+    }
+    let mut literals = branches.iter().filter(|(_, dt)| dt.is_unknown());
+    let Some(first) = literals.next() else {
+        return Ok(DataType::Null);
+    };
+    let mut dtype = first.1.clone();
+    for b in literals {
+        dtype =
+            polars_core::utils::try_get_supertype(&dtype, &b.1).map_err(|_| mismatch(first, b))?;
+    }
+    dtype.materialize_unknown(false)
+}
+
 fn func_args_to_fields(input: &[ExprIR], ctx: &ToFieldContext) -> PolarsResult<Vec<Field>> {
     input
         .iter()

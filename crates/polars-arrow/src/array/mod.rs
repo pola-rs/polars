@@ -731,7 +731,7 @@ pub use fmt::{get_display, get_value_display};
 pub(crate) use iterator::ArrayAccessor;
 pub use iterator::ArrayValuesIter;
 pub use large_union::{
-    ChildPositions, LargeUnionArray, LargeUnionArrayBuilder, MAX_UNION_VARIANTS,
+    ChildPositions, LargeUnionArray, LargeUnionArrayBuilder, MAX_UNION_VARIANTS, push_union_slots,
 };
 pub use list::{ListArray, ListArrayBuilder, ListValuesIter, MutableListArray};
 pub use map::MapArray;

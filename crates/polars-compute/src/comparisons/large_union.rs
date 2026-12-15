@@ -1,5 +1,4 @@
-use polars_arrow::array::builder::{ShareStrategy, StaticArrayBuilder};
-use polars_arrow::array::{Array, ChildPositions, LargeUnionArray, LargeUnionArrayBuilder};
+use polars_arrow::array::{Array, ChildPositions, LargeUnionArray};
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 
 use super::TotalEqKernel;
@@ -79,19 +78,12 @@ impl TotalEqKernel for LargeUnionArray {
         !&self.tot_eq_kernel(other)
     }
 
-    fn tot_eq_kernel_broadcast(&self, other: &Self::Scalar) -> Bitmap {
-        self.tot_eq_kernel(&repeat_scalar(other.as_ref(), self.len()))
+    // polars-core compares a union with a scalar through the scalar's variant only.
+    fn tot_eq_kernel_broadcast(&self, _other: &Self::Scalar) -> Bitmap {
+        unreachable!()
     }
 
-    fn tot_ne_kernel_broadcast(&self, other: &Self::Scalar) -> Bitmap {
-        self.tot_ne_kernel(&repeat_scalar(other.as_ref(), self.len()))
+    fn tot_ne_kernel_broadcast(&self, _other: &Self::Scalar) -> Bitmap {
+        unreachable!()
     }
-}
-
-fn repeat_scalar(scalar: &dyn Array, len: usize) -> LargeUnionArray {
-    let scalar: &LargeUnionArray = scalar.as_any().downcast_ref().unwrap();
-    assert_eq!(scalar.len(), 1);
-    let mut builder = LargeUnionArrayBuilder::new(scalar.dtype().clone());
-    builder.subslice_extend_each_repeated(scalar, 0, 1, len, ShareStrategy::Always);
-    builder.freeze()
 }

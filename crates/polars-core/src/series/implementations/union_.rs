@@ -10,7 +10,6 @@ use crate::prelude::*;
 #[cfg(feature = "algorithm_group_by")]
 use crate::runtime::RAYON;
 use crate::series::private::{PrivateSeries, PrivateSeriesNumeric};
-use crate::utils::align_chunks_binary_ca_series;
 
 impl PrivateSeriesNumeric for SeriesWrap<UnionChunked> {
     fn bit_repr(&self) -> Option<BitRepr> {
@@ -79,7 +78,9 @@ impl PrivateSeries for SeriesWrap<UnionChunked> {
     #[cfg(feature = "algorithm_group_by")]
     fn group_tuples(&self, multithreaded: bool, sorted: bool) -> PolarsResult<GroupsType> {
         self.0
-            .get_row_encoded(Default::default())?
+            .clone()
+            .into_series()
+            .row_encode_ordered(false, false)?
             .group_tuples(multithreaded, sorted)
     }
 
@@ -312,20 +313,7 @@ impl SeriesTrait for SeriesWrap<UnionChunked> {
     }
 
     fn find_validity_mismatch(&self, other: &Series, idxs: &mut Vec<IdxSize>) {
-        let (slf, other) = align_chunks_binary_ca_series(&self.0, other);
-        let mut offset: IdxSize = 0;
-        for (l, r) in slf.downcast_iter().zip(other.chunks()) {
-            let start_length = idxs.len();
-            polars_compute::find_validity_mismatch::find_validity_mismatch_shallow(
-                l.validity(),
-                r.validity(),
-                idxs,
-            );
-            for idx in idxs[start_length..].iter_mut() {
-                *idx += offset;
-            }
-            offset += l.len() as IdxSize;
-        }
+        self.0.find_validity_mismatch(other, idxs)
     }
 
     fn as_any(&self) -> &dyn Any {

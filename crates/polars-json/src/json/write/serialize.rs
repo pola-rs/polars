@@ -274,87 +274,45 @@ fn union_serializer<'a>(
     offset: usize,
     take: usize,
 ) -> Box<dyn JsonSerializer<Item = [u8]> + 'a + Send + Sync> {
-    // Serialize the values the rows written use; a row copies the bytes of its value. A null row
-    // points at a null value, written as `null`. A variant whose rows use most of the span of
-    // their values serializes that span in one pass, any other only the values in use.
+    // Rows may point at their variant's values in any order, so serialize the span of values the
+    // rows use once and copy each row's bytes from it.
     let rows = offset.min(array.len())..offset.saturating_add(take).min(array.len());
     let n_variants = array.fields().len();
-    let (mut lo, mut hi, mut count) = (
-        vec![usize::MAX; n_variants],
-        vec![0; n_variants],
-        vec![0; n_variants],
-    );
+    let (mut lo, mut hi) = (vec![usize::MAX; n_variants], vec![0; n_variants]);
     for i in rows.clone() {
         let (t, slot) = array.index(i);
         lo[t] = lo[t].min(slot);
         hi[t] = hi[t].max(slot + 1);
-        count[t] += 1;
     }
-    let dense: Vec<bool> = (0..n_variants)
-        .map(|t| count[t] == 0 || hi[t] - lo[t] <= 2 * count[t])
-        .collect();
-    // For a dense variant the bytes of its span, else those of its rows' values in row order.
-    let mut children: Vec<(Vec<u8>, Vec<usize>)> = vec![(vec![], vec![0]); n_variants];
-    let push = |(bytes, ends): &mut (Vec<u8>, Vec<usize>), child: &dyn Array, start, len| {
-        let mut serializer = new_serializer(child, start, len);
-        while let Some(value) = serializer.next() {
-            bytes.extend_from_slice(value);
-            ends.push(bytes.len());
-        }
-    };
-    for t in (0..n_variants).filter(|&t| dense[t] && count[t] > 0) {
-        push(
-            &mut children[t],
-            array.fields()[t].as_ref(),
-            lo[t],
-            hi[t] - lo[t],
-        );
-    }
-    if dense.iter().any(|d| !d) {
-        for i in rows.clone() {
-            let (t, slot) = array.index(i);
-            if !dense[t] {
-                push(&mut children[t], array.fields()[t].as_ref(), slot, 1);
+    let children: Vec<(Vec<u8>, Vec<usize>)> = (0..n_variants)
+        .map(|t| {
+            let (mut bytes, mut ends) = (vec![], vec![0]);
+            if lo[t] < hi[t] {
+                let mut serializer =
+                    new_serializer(array.fields()[t].as_ref(), lo[t], hi[t] - lo[t]);
+                while let Some(value) = serializer.next() {
+                    bytes.extend_from_slice(value);
+                    ends.push(bytes.len());
+                }
             }
-        }
-    }
-    let mut seen = vec![0usize; n_variants];
-    let positions: Vec<usize> = rows
-        .clone()
-        .map(|i| {
-            let (t, slot) = array.index(i);
-            if dense[t] {
-                slot - lo[t]
-            } else {
-                seen[t] += 1;
-                seen[t] - 1
-            }
+            (bytes, ends)
         })
         .collect();
 
-    let fields = UnionArray::get_fields(array.dtype());
-    let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
-    // A NaN or infinite float is written as `null` but is a value, so its row keeps its variant.
-    let is_float: Vec<bool> = fields
+    let names: Vec<&str> = UnionArray::get_fields(array.dtype())
         .iter()
-        .map(|f| {
-            matches!(
-                f.dtype().to_storage(),
-                ArrowDataType::Float16 | ArrowDataType::Float32 | ArrowDataType::Float64
-            )
-        })
+        .map(|f| f.name.as_str())
         .collect();
-    let start = rows.start;
     let f = move |i: usize, buf: &mut Vec<u8>| {
-        let (t, slot) = array.index(i);
-        let pos = positions[i - start];
-        let (bytes, ends) = &children[t];
-        let value = &bytes[ends[pos]..ends[pos + 1]];
-        if value == b"null" && !(is_float[t] && array.fields()[t].is_valid(slot)) {
-            buf.extend_from_slice(value);
-        } else {
-            serialize_item(buf, std::iter::once((names[t], value)), true);
+        if !array.is_slot_valid(i) {
+            buf.extend_from_slice(b"null");
+            return;
         }
+        let (t, slot) = array.index(i);
+        let (bytes, ends) = &children[t];
+        let pos = slot - lo[t];
+        let value = &bytes[ends[pos]..ends[pos + 1]];
+        serialize_item(buf, std::iter::once((names[t], value)), true);
     };
     materialize_serializer(f, 0..array.len(), offset, take)
 }

@@ -48,6 +48,8 @@ pub use properties::*;
 pub(crate) use schema::get_struct_numeric_dtype;
 #[cfg(feature = "dtype-union")]
 pub use schema::union_arm_schema;
+#[cfg(feature = "dtype-union")]
+pub(crate) use schema::union_match_dtype;
 pub use schema::{ToFieldContext, eval_schema};
 
 use crate::constants::LEN;

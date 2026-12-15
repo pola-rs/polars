@@ -327,6 +327,17 @@ impl UnionArray {
         (type_, index)
     }
 
+    /// Whether slot `index` holds a value: a union has no validity of its own, so a slot is null
+    /// iff the value it points at is.
+    pub fn is_slot_valid(&self, index: usize) -> bool {
+        let (field, slot) = self.index(index);
+        let child = self.fields()[field].as_ref();
+        match child.as_any().downcast_ref::<UnionArray>() {
+            Some(inner) => inner.is_slot_valid(slot),
+            None => child.is_valid(slot),
+        }
+    }
+
     /// Returns the slot `index` as a [`Scalar`].
     /// # Panics
     /// iff `index >= self.len()`

@@ -14,6 +14,8 @@ use polars::prelude::{AnyValue, PlSmallStr, Schema, Series, TimeZone};
 use polars_compute::decimal::{DEC128_MAX_PREC, DecimalFmtBuffer, dec128_fits};
 use polars_core::datatypes::time_unit::time_unit_conversion_error;
 use polars_core::prelude::{pack_map_entries, try_unpack_map_entries};
+#[cfg(feature = "dtype-union")]
+use polars_core::series::union_variant_of_kind;
 use polars_core::utils::any_values_to_supertype_and_n_dtypes;
 #[cfg(feature = "dtype-map")]
 use polars_core::utils::polars_arrow::array::{MAP_KEY_NAME, MAP_VALUE_NAME};
@@ -272,18 +274,16 @@ fn get_sequence_with_unions(
         DataType::List(inner) => Ok(Some(AnyValue::List(elements(inner)?))),
         #[cfg(feature = "dtype-array")]
         DataType::Array(inner, width) => Ok(Some(AnyValue::Array(elements(inner)?, *width))),
-        // As in `any_values_to_union`, a sequence goes to the only variant that takes one.
         DataType::Union(fields) => {
-            let mut seqs = fields.iter().filter(|f| takes_sequence(f.dtype()));
-            match (seqs.next(), seqs.next()) {
-                (Some(f), None) if f.dtype().contains_union() => {
-                    get_sequence_with_unions(ob, strict, allow_object, f.dtype())
-                },
+            let sequence = DataType::List(Box::new(DataType::Null));
+            let Some(tag) = union_variant_of_kind(fields, &sequence) else {
+                return Ok(None);
+            };
+            match fields.variant(tag).dtype() {
+                dt if dt.contains_union() => get_sequence_with_unions(ob, strict, allow_object, dt),
                 // A Map in the variant needs its dtype to tell it from a Struct.
                 #[cfg(feature = "dtype-map")]
-                (Some(f), None) if f.dtype().contains_map() => {
-                    get_container_of_map(ob, f.dtype(), strict).map(Some)
-                },
+                dt if dt.contains_map() => get_container_of_map(ob, dt, strict).map(Some),
                 _ => Ok(None),
             }
         },
@@ -297,24 +297,13 @@ fn get_sequence_with_unions(
 fn union_dict_variant(dtype: &DataType) -> Option<&DataType> {
     match dtype {
         DataType::Union(fields) => {
-            let mut dicts = fields.iter().filter_map(|f| union_dict_variant(f.dtype()));
-            match (dicts.next(), dicts.next()) {
-                (Some(dt), None) => Some(dt),
-                _ => None,
-            }
+            let tag = union_variant_of_kind(fields, &DataType::Struct(Default::default()))?;
+            union_dict_variant(fields.variant(tag).dtype())
         },
         #[cfg(feature = "dtype-map")]
         dt @ DataType::Map(..) => Some(dt),
         dt @ DataType::Struct(_) => Some(dt),
         _ => None,
-    }
-}
-
-#[cfg(feature = "dtype-union")]
-fn takes_sequence(dtype: &DataType) -> bool {
-    match dtype {
-        DataType::Union(fields) => fields.iter().filter(|f| takes_sequence(f.dtype())).count() == 1,
-        dt => dt.is_list() || dt.is_array(),
     }
 }
 

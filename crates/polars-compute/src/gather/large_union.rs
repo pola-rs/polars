@@ -1,5 +1,7 @@
 use polars_arrow::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
-use polars_arrow::array::{Array, ChildPositions, LargeUnionArray, new_null_array};
+use polars_arrow::array::{
+    Array, ChildPositions, LargeUnionArray, new_null_array, push_union_slots,
+};
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::compute::utils::combine_validities_and;
 use polars_arrow::datatypes::{ArrowDataType, IdxArr};
@@ -77,20 +79,25 @@ pub unsafe fn gather_union_slots(
         .iter()
         .map(|c| ChildPositions::new(c.len()))
         .collect();
-    let mut counts = vec![0i64; fields.len()];
-    for (j, i) in rows.enumerate() {
-        // Null slots get a null placeholder in child 0.
-        let (t, pos) = if validity.as_ref().is_none_or(|v| v.get_bit_unchecked(j)) {
-            let t = *types.get_unchecked(i) as usize;
-            (t, Some(*offsets.get_unchecked(i) as usize))
-        } else {
-            (0, None)
-        };
-        out_types.push(t as i8);
-        out_offsets.push(counts[t]);
-        counts[t] += 1;
-        positions[t].push(pos);
-    }
+    let mut next = vec![0i64; fields.len()];
+    let slots = rows.enumerate().map(|(j, i)| {
+        validity
+            .as_ref()
+            .is_none_or(|v| v.get_bit_unchecked(j))
+            .then(|| {
+                (
+                    *types.get_unchecked(i) as usize,
+                    *offsets.get_unchecked(i) as usize,
+                )
+            })
+    });
+    push_union_slots(
+        slots,
+        &mut out_types,
+        &mut out_offsets,
+        &mut next,
+        &mut positions,
+    );
 
     let fields = fields
         .iter()

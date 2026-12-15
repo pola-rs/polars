@@ -17,6 +17,8 @@ macro_rules! invalid_operation_panic {
 
 pub mod amortized_iter;
 mod any_value;
+#[cfg(feature = "dtype-union")]
+pub use any_value::union_variant_of_kind;
 pub mod arithmetic;
 pub mod arrow_export;
 pub mod builder;

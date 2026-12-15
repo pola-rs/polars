@@ -47,22 +47,11 @@ pub(crate) fn union_from_arrow(
         return Ok((chunks, DataType::Null));
     }
 
-    // Arrow type id -> `Some(new index)`, or `None` for a dropped variant.
-    let mut id_map: [Option<Option<usize>>; 128] = [None; 128];
-    for (pos, new) in new_index.iter().enumerate() {
-        let id = match &u.ids {
-            Some(ids) => ids[pos],
-            None => pos as i32,
-        };
-        polars_ensure!((0..128).contains(&id), ComputeError: "union type id {id} is out of range");
-        id_map[id as usize] = Some(*new);
-    }
     let any_dropped = new_index.iter().any(Option::is_none);
     let types_unchanged = !any_dropped
-        && id_map
-            .iter()
-            .enumerate()
-            .all(|(i, m)| m.is_none_or(|m| m == Some(i)));
+        && u.ids
+            .as_ref()
+            .is_none_or(|ids| ids.iter().enumerate().all(|(pos, &id)| id == pos as i32));
 
     let dtype = DataType::try_new_union(kept_fields)?;
     let arrow_dtype = dtype.to_physical_arrow(CompatLevel::newest());
@@ -76,7 +65,7 @@ pub(crate) fn union_from_arrow(
             import_chunk(
                 arr,
                 children,
-                &id_map,
+                &new_index,
                 types_unchanged,
                 any_dropped,
                 n,
@@ -90,7 +79,7 @@ pub(crate) fn union_from_arrow(
 fn import_chunk(
     arr: &UnionArray,
     children: Vec<ArrayRef>,
-    id_map: &[Option<Option<usize>>; 128],
+    new_index: &[Option<usize>],
     types_unchanged: bool,
     any_dropped: bool,
     n: usize,
@@ -101,10 +90,6 @@ fn import_chunk(
     // A sparse union holds row `i` at slot `i` of every child; compacting the children drops the
     // values of the other variants.
     let sparse = arr.offsets().is_none();
-    let offsets: Box<dyn Iterator<Item = usize>> = match arr.offsets() {
-        Some(offsets) => Box::new(offsets.iter().map(|&o| o as usize)),
-        None => Box::new((0..len).map(|i| arr.index(i).1)),
-    };
 
     let lift = any_dropped || children.iter().any(|c| c.has_nulls());
     let mut validity = lift.then(|| BitmapBuilder::with_capacity(len));
@@ -113,14 +98,10 @@ fn import_chunk(
     let mut next = vec![0i64; n];
     let mut rebuild = any_dropped || sparse;
 
-    for (&id, o) in types.iter().zip(offsets) {
-        let mapped = usize::try_from(id)
-            .ok()
-            .and_then(|id| id_map.get(id).copied().flatten());
-        let Some(mapped) = mapped else {
-            polars_bail!(ComputeError: "union type id {id} is out of range");
-        };
-        let (t, o, valid) = match mapped {
+    for i in 0..len {
+        // SAFETY: `i < len`. `UnionArray::try_new` rejected type ids that name no field.
+        let (pos, o) = unsafe { arr.index_unchecked(i) };
+        let (t, o, valid) = match new_index[pos] {
             Some(t) => {
                 let o = o as i64;
                 polars_ensure!(

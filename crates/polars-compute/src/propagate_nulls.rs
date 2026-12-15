@@ -279,11 +279,17 @@ pub fn propagate_nulls_struct(arr: &StructArray) -> Option<StructArray> {
 
 /// Propagate nulls inside the children of a union.
 pub fn propagate_nulls_union(arr: &LargeUnionArray) -> Option<LargeUnionArray> {
-    let changed: Vec<_> = arr
-        .fields()
-        .iter()
-        .map(|child| propagate_nulls(child.as_ref()))
-        .collect();
+    map_union_children(arr, propagate_nulls)
+}
+
+/// Applies `f` to every child of `arr`, or returns `None` if it changed none.
+///
+/// `f` must keep the length and the top-level validity of the child.
+pub(crate) fn map_union_children(
+    arr: &LargeUnionArray,
+    f: impl Fn(&dyn Array) -> Option<Box<dyn Array>>,
+) -> Option<LargeUnionArray> {
+    let changed: Vec<_> = arr.fields().iter().map(|c| f(c.as_ref())).collect();
     if changed.iter().all(Option::is_none) {
         return None;
     }
@@ -292,7 +298,7 @@ pub fn propagate_nulls_union(arr: &LargeUnionArray) -> Option<LargeUnionArray> {
         .zip(arr.fields())
         .map(|(new, old)| new.unwrap_or_else(|| old.clone()))
         .collect();
-    // SAFETY: only nested values changed; each child keeps its length and its own validity.
+    // SAFETY: each child keeps its length and its own validity.
     Some(unsafe {
         LargeUnionArray::new_unchecked(
             arr.dtype().clone(),

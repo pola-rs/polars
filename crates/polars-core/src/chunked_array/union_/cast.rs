@@ -2,7 +2,7 @@
 use polars_arrow::array::{ChildPositions, LargeUnionArray, new_empty_array};
 use polars_arrow::bitmap::Bitmap;
 use polars_buffer::Buffer;
-use polars_compute::gather::gather_child;
+use polars_compute::gather::{gather_child, gather_union_slots};
 
 use crate::chunked_array::cast::CastOptions;
 use crate::prelude::*;
@@ -176,36 +176,32 @@ impl UnionChunked {
         let fields = self.union_fields();
         let mut out = StringChunked::full_null(self.name().clone(), 0);
         for arr in self.downcast_iter() {
-            // Each variant's values in slot order, nulls for null slots, so a strict cast only
-            // sees values the union holds.
-            let mut positions: Vec<ChildPositions> = arr
-                .fields()
-                .iter()
-                .map(|c| ChildPositions::new(c.len()))
-                .collect();
-            let mut counts = vec![0 as IdxSize; fields.len()];
-            let mut ranks = Vec::with_capacity(arr.len());
-            for (i, (&t, &o)) in arr.types().iter().zip(arr.offsets().iter()).enumerate() {
-                let t = t as usize;
-                positions[t].push(arr.is_valid(i).then_some(o as usize));
-                ranks.push(counts[t]);
-                counts[t] += 1;
-            }
+            // Compacted, each child holds only the values its slots reference, so a strict cast
+            // never sees a value the union doesn't hold.
+            // SAFETY: the rows and the offsets of the union are in bounds.
+            let compact = unsafe {
+                gather_union_slots(
+                    arr.dtype(),
+                    arr.types(),
+                    arr.offsets(),
+                    arr.fields(),
+                    arr.validity().cloned(),
+                    0..arr.len(),
+                )
+            };
 
             let mut strings = StringChunked::full_null(PlSmallStr::EMPTY, 0);
             let mut bases = Vec::with_capacity(fields.len());
-            for (s, positions) in positions.into_iter().enumerate() {
+            for (s, child) in compact.fields().iter().enumerate() {
                 bases.push(strings.len() as IdxSize);
-                if counts[s] == 0 {
+                if child.is_empty() {
                     continue;
                 }
-                // SAFETY: the offsets of the union are in bounds.
-                let values = unsafe { gather_child(arr.fields()[s].as_ref(), positions) };
-                // SAFETY: the values have the physical dtype of the variant.
+                // SAFETY: the child has the physical dtype of the variant.
                 let values = unsafe {
                     Series::from_chunks_and_dtype_unchecked(
                         PlSmallStr::EMPTY,
-                        vec![values],
+                        vec![child.clone()],
                         fields.variant(s).dtype(),
                     )
                 };
@@ -216,16 +212,126 @@ impl UnionChunked {
                         .clone(),
                 )?;
             }
-            let idx: IdxCa = arr
+            let idx: IdxCa = compact
                 .types()
                 .iter()
-                .zip(&ranks)
-                .map(|(&t, &r)| bases[t as usize] + r)
+                .zip(compact.offsets().iter())
+                .map(|(&t, &o)| bases[t as usize] + o as IdxSize)
                 .collect_ca(PlSmallStr::EMPTY);
-            // SAFETY: every index is below the number of slots, which is `strings.len()`.
+            // SAFETY: every slot points into its child, whose strings start at `bases[t]`.
             out.append_owned(unsafe { strings.take_unchecked(&idx) })?;
         }
         Ok(out.into_series())
+    }
+}
+
+impl DataType {
+    pub(crate) fn ensure_union_cast_rec(&self, to: &DataType) -> PolarsResult<()> {
+        use DataType as D;
+        let err = |msg: &str| polars_err!(InvalidOperation: "cannot cast `{self}` to `{to}`{msg}");
+        let union_err = || {
+            polars_err!(
+                InvalidOperation: "cannot cast `{self}` to `{to}`: a union only casts to a union \
+                with all its variants or to `String`; use `union.field`, \
+                `union.match` or `pl.union_value` to convert values"
+            )
+        };
+        match (self, to) {
+            _ if self == to => Ok(()),
+            (D::Null, _) => Ok(()),
+            (D::Union(l), D::Union(r)) => {
+                for l in l.iter_field_refs() {
+                    let Some(r) = r.get(l.name()) else {
+                        return Err(err(&format!(
+                            ": variant `{}` is not in the target; use `union.match` to drop it",
+                            l.name()
+                        )));
+                    };
+                    if l.dtype().widens_to(r) {
+                        continue;
+                    }
+                    // `Series::cast` keeps the source's dtype where the target has a `Null`.
+                    if r.satisfies_recursive(DataType::is_null) {
+                        return Err(err(&format!(
+                            ": variant `{}` has dtype `{}`, which only casts to a dtype without \
+                             `null` or to one that equals it but for its nulls; use `union.match` \
+                             to convert it",
+                            l.name(),
+                            l.dtype()
+                        )));
+                    }
+                    l.dtype().ensure_union_cast_rec(r)?;
+                }
+                Ok(())
+            },
+            (D::Union(fields), D::String) => {
+                if let Some(f) = fields
+                    .iter_field_refs()
+                    .find(|f| !f.dtype().casts_to_string())
+                {
+                    return Err(err(&format!(
+                        ": variant `{}` of dtype `{}` cannot be cast to `{to}`",
+                        f.name(),
+                        f.dtype()
+                    )));
+                }
+                Ok(())
+            },
+            (D::Union(_), _) | (_, D::Union(_)) => Err(union_err()),
+            // `Series::cast` keeps the source's inner dtype for a `List(Null)` target.
+            (D::List(_), D::List(r)) if r.is_null() => Ok(()),
+            (D::List(l), D::List(r)) => l.ensure_union_cast_rec(r),
+            #[cfg(feature = "dtype-array")]
+            (D::Array(l, _), D::Array(r, _) | D::List(r)) | (D::List(l), D::Array(r, _)) => {
+                l.ensure_union_cast_rec(r)
+            },
+            #[cfg(feature = "dtype-struct")]
+            (D::Struct(l), D::Struct(r)) => {
+                for r in r.iter_field_refs() {
+                    if let Some(l) = l.get(r.name()) {
+                        l.ensure_union_cast_rec(r.dtype())?;
+                    }
+                }
+                Ok(())
+            },
+            // Formats each row.
+            #[cfg(feature = "dtype-struct")]
+            (D::Struct(_), D::String) => Ok(()),
+            // Casts every field to `to`.
+            #[cfg(feature = "dtype-struct")]
+            (D::Struct(l), _) => l
+                .iter_values()
+                .try_for_each(|l| l.ensure_union_cast_rec(to)),
+            // Map casts go through the `List(Struct {key, value})` storage, matching by name.
+            #[cfg(feature = "dtype-map")]
+            (D::Map(..), _) => self.map_storage_dtype().unwrap().ensure_union_cast_rec(to),
+            #[cfg(feature = "dtype-map")]
+            (_, D::Map(..)) => self.ensure_union_cast_rec(&to.map_storage_dtype().unwrap()),
+            #[cfg(feature = "dtype-extension")]
+            (_, D::Extension(_, storage)) => self.ensure_union_cast_rec(storage),
+            _ if self.contains_union() || to.contains_union() => Err(union_err()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether every value of this dtype can be cast to `String`.
+    fn casts_to_string(&self) -> bool {
+        use DataType as D;
+        match self {
+            D::List(_) | D::Unknown(_) => false,
+            #[cfg(feature = "dtype-array")]
+            D::Array(..) => false,
+            #[cfg(feature = "dtype-map")]
+            D::Map(..) => false,
+            #[cfg(feature = "object")]
+            D::Object(_) => false,
+            #[cfg(feature = "dtype-extension")]
+            D::Extension(..) => false,
+            D::Union(fields) => fields
+                .iter_field_refs()
+                .all(|f| f.dtype().casts_to_string()),
+            _ => true,
+        }
     }
 }
 

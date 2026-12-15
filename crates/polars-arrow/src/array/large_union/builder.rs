@@ -103,6 +103,30 @@ impl ChildPositions {
     }
 }
 
+/// Appends a slot per `Some((type, child position))`, or a null slot for `None`.
+///
+/// Offsets count on from `next[type]`, so they increase strictly within each child, and every
+/// position is queued in `positions[type]`. Null slots get a null placeholder in child 0.
+#[inline]
+pub fn push_union_slots(
+    slots: impl Iterator<Item = Option<(usize, usize)>>,
+    types: &mut Vec<i8>,
+    offsets: &mut Vec<i64>,
+    next: &mut [i64],
+    positions: &mut [ChildPositions],
+) {
+    for slot in slots {
+        let (t, pos) = match slot {
+            Some((t, pos)) => (t, Some(pos)),
+            None => (0, None),
+        };
+        types.push(t as i8);
+        offsets.push(next[t]);
+        next[t] += 1;
+        positions[t].push(pos);
+    }
+}
+
 pub struct LargeUnionArrayBuilder {
     dtype: ArrowDataType,
     types: Vec<i8>,
@@ -157,23 +181,21 @@ impl LargeUnionArrayBuilder {
         next.clear();
         next.extend(self.children.iter().map(|b| b.len() as i64));
         let validity = other.validity();
-
-        for row in rows {
-            let row = row.filter(|&i| validity.is_none_or(|v| unsafe { v.get_bit_unchecked(i) }));
-            // Null rows get a null placeholder in child 0.
-            let (t, pos) = match row {
-                Some(i) => {
-                    let (t, pos) = unsafe { other.index_unchecked(i) };
-                    (t, Some(pos))
-                },
-                None => (0, None),
-            };
-            pending[t].push(pos);
-            self.validity.extend_constant(1, pos.is_some());
-            self.types.push(t as i8);
-            self.offsets.push(next[t]);
-            next[t] += 1;
-        }
+        let out_validity = &mut self.validity;
+        let slots = rows.map(|row| {
+            let slot = row
+                .filter(|&i| validity.is_none_or(|v| unsafe { v.get_bit_unchecked(i) }))
+                .map(|i| unsafe { other.index_unchecked(i) });
+            out_validity.extend_constant(1, slot.is_some());
+            slot
+        });
+        push_union_slots(
+            slots,
+            &mut self.types,
+            &mut self.offsets,
+            &mut next,
+            &mut pending,
+        );
 
         for ((p, b), c) in pending
             .iter_mut()

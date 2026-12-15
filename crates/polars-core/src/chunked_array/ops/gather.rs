@@ -355,6 +355,29 @@ impl<I: AsRef<[IdxSize]> + ?Sized> ChunkTakeUnchecked<I> for StructChunked {
     }
 }
 
+#[cfg(feature = "dtype-union")]
+impl ChunkTakeUnchecked<IdxCa> for UnionChunked {
+    unsafe fn take_unchecked(&self, indices: &IdxCa) -> Self {
+        let a = self.rechunk();
+        let index = indices.rechunk();
+
+        let chunks = a
+            .downcast_iter()
+            .zip(index.downcast_iter())
+            .map(|(arr, idx)| unsafe { take_unchecked(arr, idx) })
+            .collect::<Vec<_>>();
+        unsafe { self.copy_with_chunks(chunks) }
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl<I: AsRef<[IdxSize]> + ?Sized> ChunkTakeUnchecked<I> for UnionChunked {
+    unsafe fn take_unchecked(&self, indices: &I) -> Self {
+        let idx = IdxCa::mmap_slice(PlSmallStr::EMPTY, indices.as_ref());
+        unsafe { self.take_unchecked(&idx) }
+    }
+}
+
 impl IdxCa {
     pub fn with_nullable_idx<T, F: FnOnce(&IdxCa) -> T>(idx: &[NullableIdxSize], f: F) -> T {
         let validity: Bitmap = idx.iter().map(|idx| !idx.is_null_idx()).collect_trusted();
