@@ -94,6 +94,39 @@ def _source_sizes(
     return out
 
 
+def _check_add_actions_order(paths: list[str], add_actions: pl.DataFrame) -> None:
+    """Raise unless the add actions are in the order of `paths` (`file_uris()`)."""
+    # Only the file name is compared, never the folders or the table root: their
+    # rendering differs per backend and deltalake version (the local root is encoded in
+    # `table_uri` but not in file paths, S3 re-encodes some characters, partition values
+    # such as `Café=New York` are encoded differently), and every such mismatch would
+    # reject a correct table. A file name is unique per file (UUID or counter) in
+    # practice, which is enough to detect an add action list from another snapshot.
+    # `file_uris()` decodes a name once (local) or re-encodes some characters (S3), so
+    # the raw and the once-decoded forms of both names are compared.
+    if "path" not in add_actions.columns or add_actions.height != len(paths):
+        msg = "delta add actions are not in file_uris() order"
+        raise ComputeError(msg)
+    # Exact equality of the last segments (vectorized) covers almost every file.
+    uri_names = pl.Series("uri", paths, dtype=pl.String).str.extract(r"([^/]*)$")
+    add_names = add_actions["path"].cast(pl.String).str.extract(r"([^/]*)$")
+    differing = (
+        (uri_names.ne_missing(add_names) | add_names.is_null()).arg_true().to_list()
+    )
+    if not differing:
+        return
+    from urllib.parse import unquote
+
+    uri_list = uri_names.gather(differing).to_list()
+    add_list = add_names.gather(differing).to_list()
+    for uri_name, add_name in zip(uri_list, add_list, strict=True):
+        if add_name is None or not (
+            {uri_name, unquote(uri_name)} & {add_name, unquote(add_name)}
+        ):
+            msg = "delta add actions are not in file_uris() order"
+            raise ComputeError(msg)
+
+
 _STATISTICS_COLUMNS = ("num_records", "partition", "min", "max", "null_count")
 
 
@@ -171,7 +204,8 @@ def _deltalake_scan_input(
     # file_uris(), the sizes and get_add_actions() are separate calls into delta-rs:
     # for one loaded snapshot they list the same active files in the same order (both
     # walk its materialized add batches), so a path and its add action pair by
-    # position.
+    # position. The version guard catches a refresh in between, but not one away and
+    # back, so the file names of the add actions are also checked against `paths`.
     paths = table.file_uris()
 
     if len(set(paths)) != len(paths):
@@ -203,12 +237,6 @@ def _deltalake_scan_input(
     reader_features = protocol.reader_features
     _check_reader_protocol(protocol.min_reader_version, reader_features)
 
-    if table.version() != version or (
-        add_actions is not None and add_actions.height != len(paths)
-    ):
-        msg = "the delta table changed while its files were being listed"
-        raise ComputeError(msg)
-
     if source_sizes is None and verbose:
         eprint(
             "DeltaDataset: to_dataset_scan(): "
@@ -219,21 +247,34 @@ def _deltalake_scan_input(
         reader_features is not None and "deletionVectors" in reader_features
     )
 
-    deletion_vector_callback = None
+    # The deletion vectors are read now, inside the guarded window, and the callback
+    # closes over them: the shared table may be refreshed before the scan is collected.
+    deletion_vectors = None
     if has_deletion_vectors:
         _check_deltalake_reads_deletion_vectors()
+        deletion_vectors = _fetch_deletion_vectors(table)
+        dv_table_root = _table_root(table.table_uri)
+
+    if table.version() != version or (
+        add_actions is not None and add_actions.height != len(paths)
+    ):
+        msg = "the delta table changed while its files were being listed"
+        raise ComputeError(msg)
+
+    if add_actions is not None:
+        _check_add_actions_order(paths, add_actions)
+
+    deletion_vector_callback = None
+    if has_deletion_vectors:
 
         def deletion_vector_callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
-            delta_deletion_vectors = _fetch_deletion_vectors(table)
-            if delta_deletion_vectors is None:
+            if deletion_vectors is None:
                 return pl.DataFrame(
                     {"selection_vector": [None] * len(requested_paths)},
                     schema={"selection_vector": pl.List(pl.Boolean)},
                 )
             return _extract_delta_deletion_vectors(
-                requested_paths,
-                delta_deletion_vectors,
-                table_root=_table_root(table.table_uri),
+                requested_paths, deletion_vectors, table_root=dv_table_root
             )
 
     return _DeltaScanInput(
@@ -396,7 +437,11 @@ class DeltaDataset:
             import polars.io.pyarrow_dataset.anonymous_scan
             from polars.lazyframe.frame import LazyFrame
 
+            version_before = table.version()
             dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+            if table.version() != version_before:
+                msg = "the delta table changed while its dataset was being built"
+                raise ComputeError(msg)
 
             pa_predicate_expr = None
             if pyarrow_predicate is not None:
@@ -446,6 +491,13 @@ class DeltaDataset:
             load_statistics=load_statistics,
             verbose=verbose,
         )
+
+        # The key is the version the scan input was read at, not the upfront read: the
+        # shared table may have been refreshed in between.
+        if self.version is not None:
+            version_key = str(self.version)
+        else:
+            version_key = str(scan_input.version)
 
         return _scan_delta_files(
             scan_input,

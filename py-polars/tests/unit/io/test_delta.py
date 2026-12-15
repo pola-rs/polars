@@ -29,6 +29,7 @@ from polars.io.cloud.credential_provider._builder import (
 )
 from polars.io.delta._dataset import (
     DeltaDataset,
+    _check_add_actions_order,
     _source_sizes,
     _table_root,
 )
@@ -2291,6 +2292,77 @@ def test_scan_delta_table_refreshed_between_reads(tmp_path: Path) -> None:
         # Pairing version 1's statistics with version 0's file would prune it.
         with pytest.raises(ComputeError, match="changed while"):
             pl.scan_delta(table).filter(pl.col("a") == 1).collect()
+
+
+@pytest.mark.write_disk
+def test_scan_delta_table_refreshed_away_and_back_between_reads(
+    tmp_path: Path,
+) -> None:
+    for partitioned in [False, True]:
+        root = tmp_path / str(partitioned)
+        options = {"partition_by": ["p"]} if partitioned else {}
+        pl.DataFrame({"a": [1], "p": [1]}).write_delta(
+            root, mode="append", delta_write_options=options
+        )
+        pl.DataFrame({"a": [3], "p": [3]}).write_delta(
+            root, mode="overwrite", delta_write_options=options
+        )
+        table = DeltaTable(root, version=0)
+        get_add_actions = table.get_add_actions
+
+        def refreshed_add_actions(*args: Any, **kwargs: Any) -> Any:
+            # The version is the same before and after, so only the file names of the
+            # add actions tell that they belong to another snapshot.
+            table.load_as_version(1)  # noqa: B023
+            result = get_add_actions(*args, **kwargs)  # noqa: B023
+            table.load_as_version(0)  # noqa: B023
+            return result
+
+        table.get_add_actions = refreshed_add_actions  # type: ignore[method-assign]
+        with pytest.raises(ComputeError, match="not in file_uris\\(\\) order"):
+            pl.scan_delta(table).filter(pl.col("a") == 1).collect()
+
+
+def test_check_add_actions_order_compares_file_names() -> None:
+    def check(paths: list[str], add_paths: list[str | None]) -> None:
+        _check_add_actions_order(paths, pl.DataFrame({"path": add_paths}))
+
+    # Folders and roots are not compared; the name may be encoded in either form.
+    check(["/r/p=1/a b.parquet"], ["p=1/a%20b.parquet"])
+    check(["s3://r/p=1/a%20b.parquet"], ["p=1/a b.parquet"])
+    check(["/r/100%.parquet"], ["100%25.parquet"])
+    check(["/r/a.parquet"], ["s3://other/x/a.parquet"])
+    with pytest.raises(ComputeError, match="file_uris"):
+        check(["/r/a.parquet", "/r/b.parquet"], ["b.parquet", "a.parquet"])
+    with pytest.raises(ComputeError, match="file_uris"):
+        check(["/r/a.parquet"], [None])
+    with pytest.raises(ComputeError, match="file_uris"):
+        check(["/r/a.parquet"], ["a.parquet", "b.parquet"])
+
+
+@pytest.mark.write_disk
+def test_scan_delta_version_key_is_the_scan_input_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for a in [1, 2]:
+        pl.DataFrame({"a": [a]}).write_delta(tmp_path, mode="append")
+    table = DeltaTable(tmp_path, version=0)
+    dataset = new_pl_delta_dataset(table)
+    dataset.version = None
+
+    import polars.io.delta._dataset as dataset_module
+
+    real = dataset_module._deltalake_scan_input
+
+    def refreshing_scan_input(table: DeltaTable, **kwargs: Any) -> Any:
+        # Refreshed after the upfront version read, before the scan input reads it.
+        table.load_as_version(1)
+        return real(table, **kwargs)
+
+    monkeypatch.setattr(dataset_module, "_deltalake_scan_input", refreshing_scan_input)
+    lf, version_key = dataset.to_dataset_scan()  # type: ignore[misc]
+    assert version_key == "1"
+    assert lf.collect().height == 2
 
 
 @pytest.mark.write_disk
