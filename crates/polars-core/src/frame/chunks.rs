@@ -151,30 +151,27 @@ impl DataFrame {
             .map(|(idx, (c, dtype))| PlannedMapColumn {
                 idx,
                 dtype: dtype.clone(),
-                row: c.as_scalar_column().and_then(scalar_column_row),
+                // Kept as a span, so that the row materialized to measure it is dropped here.
+                scalar_span: c.as_scalar_column().map(|sc| {
+                    scalar_column_row(sc).map_or(0, |row| max_map_span(row.as_ref(), 0..1, dtype))
+                }),
                 chunk: 0,
                 chunk_start: 0,
             })
             .collect();
 
         // The spans of all chunks added up bound every MAP of the frame.
-        let fits = map_columns.iter().all(|m| {
-            let c = &self.columns()[m.idx];
-            match (c.as_scalar_column(), &m.row) {
-                (Some(_), Some(row)) => {
-                    max_map_span(row.as_ref(), 0..1, &m.dtype).saturating_mul(height as u64)
-                        <= limit
-                },
-                (Some(_), None) => true,
-                (None, _) => {
-                    c.as_materialized_series()
-                        .chunks()
-                        .iter()
-                        .map(|arr| max_map_span(arr.as_ref(), 0..arr.len(), &m.dtype))
-                        .fold(0u64, u64::saturating_add)
-                        <= limit
-                },
-            }
+        let fits = map_columns.iter().all(|m| match m.scalar_span {
+            Some(span) => span.saturating_mul(height as u64) <= limit,
+            None => {
+                self.columns()[m.idx]
+                    .as_materialized_series()
+                    .chunks()
+                    .iter()
+                    .map(|arr| max_map_span(arr.as_ref(), 0..arr.len(), &m.dtype))
+                    .fold(0u64, u64::saturating_add)
+                    <= limit
+            },
         });
         if fits {
             return ArrowExportPieces::whole(self);
@@ -185,7 +182,7 @@ impl DataFrame {
         // chunked MAP column is then a slice of one of its chunks.
         let mut cuts = vec![height];
         for m in &map_columns {
-            if m.row.is_none() {
+            if m.scalar_span.is_none() {
                 let lengths = self.columns()[m.idx]
                     .as_materialized_series()
                     .chunk_lengths();
@@ -233,8 +230,9 @@ struct SplitPlan {
 struct PlannedMapColumn {
     idx: usize,
     dtype: ArrowDataType,
-    /// The one row a Scalar column repeats; `None` for a column with chunks of its own.
-    row: Option<ArrayRef>,
+    /// The largest MAP span of the one row a Scalar column repeats; `None` for a column with
+    /// chunks of its own.
+    scalar_span: Option<u64>,
     /// The chunk holding the next piece, and its first row.
     chunk: usize,
     chunk_start: usize,
@@ -266,10 +264,8 @@ impl SplitPlan {
     /// Whether `rows`, which lie in the current chunk of every MAP column, stay within the limit.
     fn fits(&self, df: &DataFrame, rows: Range<usize>) -> bool {
         self.map_columns.iter().all(|m| {
-            let span = match &m.row {
-                Some(row) => {
-                    max_map_span(row.as_ref(), 0..1, &m.dtype).saturating_mul(rows.len() as u64)
-                },
+            let span = match m.scalar_span {
+                Some(span) => span.saturating_mul(rows.len() as u64),
                 None => {
                     let chunks = df.columns()[m.idx].as_materialized_series().chunks();
                     let local = rows.start - m.chunk_start..rows.end - m.chunk_start;
@@ -296,7 +292,7 @@ impl Iterator for ArrowExportPieces {
             plan.cut += 1;
         }
         for m in &mut plan.map_columns {
-            if m.row.is_none() {
+            if m.scalar_span.is_none() {
                 let chunks = self.df.columns()[m.idx].as_materialized_series().chunks();
                 while m.chunk_start + chunks[m.chunk].len() <= start {
                     m.chunk_start += chunks[m.chunk].len();
