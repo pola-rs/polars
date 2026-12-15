@@ -1741,6 +1741,47 @@ def test_union_match_plan() -> None:
     )
 
 
+def test_union_match_arm_only_sees_its_rows() -> None:
+    # The `i` arm fails on the `s` row's text; `when/then` evaluates it there.
+    dtype = pl.Union({"i": pl.Int64, "s": pl.String})
+    lf = pl.LazyFrame(
+        {
+            "st": [{"text": "7"}, {"text": "bad"}],
+            "u": pl.Series([1, "x"], dtype=dtype),
+        }
+    )
+    parse = pl.field("text").cast(pl.Int64)
+    m = pl.col("u").union.match(i=parse, s=pl.lit(0))
+    out = lf.select(pl.col("st").struct.with_fields(r=m)).collect().unnest("st")
+    assert_values(out["r"], [7, 0], pl.Int64)
+    tag_is_i = pl.col("u").union.tag() == "i"
+    w = pl.when(tag_is_i).then(parse).otherwise(pl.lit(0))
+    with pytest.raises(InvalidOperationError, match="conversion from `str` to `i64`"):
+        lf.select(pl.col("st").struct.with_fields(r=w)).collect()
+
+
+def test_union_match_expr_meta() -> None:
+    import polars.selectors as cs
+
+    m = pl.col("u").union.match(
+        {"a b": pl.element() + pl.col("j") + cs.by_name("k")},
+        i=pl.element(),
+        default=pl.col("k"),
+    )
+    assert not m.meta.has_multiple_outputs()
+    assert cs.union().union.match(i=pl.element(), default=0).meta.has_multiple_outputs()
+    # The arms' reads of outer columns are roots; a selector is not a column yet.
+    assert sorted(m.meta.root_names()) == ["j", "k", "u"]
+    for fmt in ["binary", "json"]:
+        data = m.meta.serialize(format=fmt)  # type: ignore[call-overload]
+        source = io.BytesIO(data) if fmt == "binary" else io.StringIO(data)
+        assert pl.Expr.deserialize(source, format=fmt).meta.eq(m)  # type: ignore[arg-type]
+    assert str(m) == (
+        'col("u").union.match(a b=[([(element()) + (col("j"))]) + '
+        "(cs.by_name('k', require_all=true))], i=element(), default=col(\"k\"))"
+    )
+
+
 @pytest.mark.parametrize(
     ("context", "expected"),
     [

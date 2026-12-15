@@ -665,49 +665,6 @@ fn expand_expression_rec_inner(
                             );
                         }
                     },
-                    #[cfg(feature = "dtype-union")]
-                    FunctionExpr::UnionExpr(UnionFunction::Match { names, .. }) => {
-                        let mut unions = Vec::new();
-                        expand_expression_rec(
-                            &input[0],
-                            ignored_selector_columns,
-                            schema,
-                            &mut unions,
-                            opt_flags,
-                        )?;
-                        for union in unions {
-                            let dtype = union.to_field(schema)?.dtype;
-                            let mut expanded = vec![union];
-                            for (i, arm) in input[1..].iter().enumerate() {
-                                // In an arm, `element()` is the value of its variant.
-                                // The default, and the arms of a non-union that lowering
-                                // rejects, see the outer schema.
-                                let arm_schema = match (&dtype, names.get(i)) {
-                                    (DataType::Union(fields), Some(name)) => {
-                                        Some(crate::plans::union_arm_schema(schema, fields, name)?)
-                                    },
-                                    _ => None,
-                                };
-                                let mut arm_out = Vec::with_capacity(1);
-                                expand_expression_rec(
-                                    arm,
-                                    &Default::default(),
-                                    arm_schema.as_ref().unwrap_or(schema),
-                                    &mut arm_out,
-                                    opt_flags,
-                                )?;
-                                polars_ensure!(
-                                    arm_out.len() == 1,
-                                    InvalidOperation: "each arm of `union.match` must be a single expression"
-                                );
-                                expanded.extend(arm_out);
-                            }
-                            out.push(Expr::Function {
-                                input: expanded,
-                                function: function.clone(),
-                            });
-                        }
-                    },
                     _ => {
                         _ = expand_expression_by_combination(
                             input,
@@ -912,6 +869,58 @@ fn expand_expression_rec_inner(
                         variant: *variant,
                     };
                 }
+            }
+        },
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch {
+            expr,
+            arms,
+            default,
+        } => {
+            let mut unions = Vec::with_capacity(1);
+            expand_expression_rec(
+                expr,
+                ignored_selector_columns,
+                schema,
+                &mut unions,
+                opt_flags,
+            )?;
+            let mut single = |e: &Expr, schema: &Schema| {
+                let mut out = Vec::with_capacity(1);
+                expand_expression_rec(e, &Default::default(), schema, &mut out, opt_flags)?;
+                polars_ensure!(
+                    out.len() == 1,
+                    InvalidOperation: "each arm and the default of `union.match` must be a single expression"
+                );
+                Ok(out.pop().unwrap())
+            };
+            for union in unions {
+                let dtype = union.to_field(schema)?.dtype;
+                // Lowering rejects a non-union input; until then the arms see the outer schema.
+                let arms = arms
+                    .iter()
+                    .map(|(name, arm)| {
+                        let arm_schema = match &dtype {
+                            DataType::Union(fields) => {
+                                Some(crate::plans::union_arm_schema(schema, fields, name)?)
+                            },
+                            _ => None,
+                        };
+                        Ok((
+                            name.clone(),
+                            single(arm, arm_schema.as_ref().unwrap_or(schema))?,
+                        ))
+                    })
+                    .collect::<PolarsResult<Vec<_>>>()?;
+                let default = default
+                    .as_deref()
+                    .map(|d| single(d, schema).map(Arc::new))
+                    .transpose()?;
+                out.push(Expr::UnionMatch {
+                    expr: Arc::new(union),
+                    arms,
+                    default,
+                });
             }
         },
         #[cfg(feature = "dtype-struct")]

@@ -25,12 +25,10 @@ impl UnionNameSpace {
     ///
     /// Variants without an arm give `default`, which is required unless every variant has one.
     pub fn match_(self, arms: Vec<(PlSmallStr, Expr)>, default: Option<Expr>) -> Expr {
-        let (names, arms): (Vec<_>, Vec<_>) = arms.into_iter().unzip();
-        let has_default = default.is_some();
-        let input = std::iter::once(self.0).chain(arms).chain(default).collect();
-        Expr::Function {
-            input,
-            function: UnionFunction::Match { names, has_default }.into(),
+        Expr::UnionMatch {
+            expr: Arc::new(self.0),
+            arms,
+            default: default.map(Arc::new),
         }
     }
 }

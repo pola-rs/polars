@@ -494,6 +494,14 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 output_name,
             )
         },
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch {
+            expr,
+            arms,
+            default,
+        } => {
+            return super::union_match::lower_union_match(expr, arms, default.as_deref(), ctx);
+        },
         Expr::Eval {
             expr,
             evaluation,

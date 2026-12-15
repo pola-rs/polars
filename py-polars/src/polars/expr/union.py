@@ -113,7 +113,9 @@ class ExprUnionNameSpace(_NamespaceSuggestMixin):
         Evaluate an expression that depends on the variant of each row.
 
         Inside the arm of a variant, :func:`element` is the value of that variant.
-        Arms can also refer to other columns.
+        Arms can also refer to other columns. An arm is only evaluated on the rows
+        of its variant, so it may fail on the other rows' values, e.g. by parsing a
+        column that only holds numbers in those rows.
 
         .. engine-support:: in-memory, streaming
 

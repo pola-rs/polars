@@ -274,17 +274,14 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             names,
             arms,
             default,
-        } => {
-            let has_default = default.is_some();
-            let input = std::iter::once(expr)
-                .chain(arms)
-                .chain(default)
-                .map(|n| node_to_expr(n, expr_arena))
-                .collect();
-            Expr::Function {
-                input,
-                function: FunctionExpr::UnionExpr(UnionFunction::Match { names, has_default }),
-            }
+        } => Expr::UnionMatch {
+            expr: Arc::new(node_to_expr(expr, expr_arena)),
+            arms: names
+                .into_iter()
+                .zip(arms)
+                .map(|(name, arm)| (name, node_to_expr(arm, expr_arena)))
+                .collect(),
+            default: default.map(|d| Arc::new(node_to_expr(d, expr_arena))),
         },
         AExpr::Function {
             input,

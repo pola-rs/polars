@@ -3,31 +3,27 @@ use super::expr_to_ir::{ExprToIRContext, to_aexpr_impl};
 use super::*;
 use crate::plans::{is_elementwise_rec, union_arm_schema, union_match_dtype};
 
-/// Lowers `input[0].union.match(...)`, where `input` holds the union, then one arm per name in
-/// `names`, then the default if there is one.
+/// Lowers `expr.union.match(...)` with the named `arms` and the `default`.
 pub(super) fn lower_union_match(
-    input: &[Expr],
-    names: &[PlSmallStr],
-    has_default: bool,
+    expr: &Expr,
+    arms: &[(PlSmallStr, Expr)],
+    default: Option<&Expr>,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<(Node, PlSmallStr)> {
-    let arms = &input[1..1 + names.len()];
-    let default = has_default.then(|| &input[1 + names.len()]);
-
-    let (expr, output_name) = to_aexpr_impl(&input[0], ctx)?;
+    let (expr, output_name) = to_aexpr_impl(expr, ctx)?;
     let dtype = ctx.arena.get(expr).to_dtype(&ctx.to_field_ctx())?;
     let DataType::Union(fields) = &dtype else {
         polars_bail!(InvalidOperation: "`union.match` requires a Union dtype, got `{dtype}`");
     };
-    let mut seen = PlIndexSet::with_capacity(names.len());
-    for name in names {
+    let mut seen = PlIndexSet::with_capacity(arms.len());
+    for (name, _) in arms {
         polars_ensure!(
             seen.insert(name),
             Duplicate: "variant `{name}` has more than one arm in `union.match`"
         );
         fields.try_index_of(name)?;
     }
-    if !has_default {
+    if default.is_none() {
         let missing: Vec<_> = fields
             .iter()
             .filter(|f| !seen.contains(f.name()))
@@ -40,7 +36,7 @@ pub(super) fn lower_union_match(
         );
     }
 
-    let mut dtypes = Vec::with_capacity(input.len() - 1);
+    let mut dtypes = Vec::with_capacity(arms.len() + 1);
     let mut lower = |e: &Expr, what: String, schema: &Schema, ctx: &mut ExprToIRContext| {
         let mut branch_ctx = ExprToIRContext {
             with_fields: ctx.with_fields.clone(),
@@ -65,9 +61,9 @@ pub(super) fn lower_union_match(
         PolarsResult::Ok(node)
     };
 
-    let arms = names
+    let names = arms.iter().map(|(name, _)| name.clone()).collect();
+    let arms = arms
         .iter()
-        .zip(arms)
         .map(|(name, arm)| {
             let schema = union_arm_schema(ctx.schema, fields, name)?;
             lower(arm, format!("variant `{name}`"), &schema, ctx)
@@ -81,7 +77,7 @@ pub(super) fn lower_union_match(
 
     let node = ctx.arena.add(AExpr::UnionMatch {
         expr,
-        names: names.to_vec(),
+        names,
         arms,
         default,
     });
