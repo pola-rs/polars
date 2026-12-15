@@ -39,6 +39,7 @@ impl UnionChunked {
             .ok_or_else(|| polars_err!(ComputeError: LENGTH_LIMIT_MSG))?;
         self.null_count += other.null_count;
         self.set_sorted_flag(IsSorted::Not);
+        crate::chunked_array::ops::append::retain_nesting_flags(self, &other);
         new_chunks_owned(&mut self.chunks, std::mem::take(&mut other.chunks), len);
         Ok(())
     }

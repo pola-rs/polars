@@ -2443,3 +2443,20 @@ def test_union_zip_mask_runs(run: int) -> None:
     assert_values(
         out.to_series(), [x if m else "z" for m, x in zip(mv, av, strict=True)]
     )
+
+
+def test_union_append_resets_nesting_flags() -> None:
+    v = pl.Series("x", [[777], [2], [3], [999]]).slice(1, 2)
+    u = v.to_frame().select(pl.union_value("l", pl.col("x"))).to_series()
+    s = pl.Series([], dtype=u.dtype)
+    s.cast(s.dtype)  # Marks the empty column as already normalized.
+    s.append(u)
+    assert_values(s.sort(), [[2], [3]])
+    assert s.min() == [2]
+
+    st = pl.select(pl.union_value("s", pl.struct(a=pl.lit(None, pl.Int64)))).to_series()
+    t = pl.Series([], dtype=st.dtype)
+    t.cast(t.dtype)
+    t.append(st)
+    t.append(st)
+    assert t.n_unique() == 1
