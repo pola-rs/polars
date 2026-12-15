@@ -300,7 +300,7 @@ fn union_serializer<'a>(
     let rows = offset.min(array.len())..offset.saturating_add(take).min(array.len());
     let n_variants = array.fields().len();
     let mut positions: Vec<Vec<usize>> = vec![vec![]; n_variants];
-    for i in rows {
+    for i in rows.filter(|&i| array.is_slot_valid(i)) {
         let (t, slot) = array.index(i);
         positions[t].push(slot);
     }
@@ -312,11 +312,22 @@ fn union_serializer<'a>(
                 positions.sort_unstable();
             }
             positions.dedup();
-            // A gap of nulls is serialized with its neighbours, as a null is always valid.
+            // A gap of nulls is serialized with its neighbours if the child writes a null
+            // without formatting what it hides, which the serializers of containers still do.
             let validity = child.validity();
-            let contiguous = positions
-                .windows(2)
-                .all(|w| (w[0] + 1..w[1]).all(|j| validity.is_some_and(|v| !v.get_bit(j))));
+            let is_container = matches!(
+                child.dtype().to_storage(),
+                ArrowDataType::List(_)
+                    | ArrowDataType::LargeList(_)
+                    | ArrowDataType::FixedSizeList(..)
+                    | ArrowDataType::Struct(_)
+                    | ArrowDataType::Map(..)
+                    | ArrowDataType::Union(_)
+            );
+            let contiguous = !is_container
+                && positions
+                    .windows(2)
+                    .all(|w| (w[0] + 1..w[1]).all(|j| validity.is_some_and(|v| !v.get_bit(j))));
             let mut runs = Vec::new();
             if contiguous {
                 if let (Some(&first), Some(&last)) = (positions.first(), positions.last()) {

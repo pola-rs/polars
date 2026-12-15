@@ -2542,3 +2542,34 @@ def test_union_json_skips_unreferenced_values() -> None:
     assert df.write_ndjson().splitlines() == [
         f'{{"u":{{"d":"1970-01-{d}"}}}}' for d in days
     ]
+
+
+@pytest.mark.parametrize("container", ["struct", "list", "array"])
+def test_union_json_skips_values_under_null_containers(container: str) -> None:
+    # Slot 1 is a null container hiding a date out of range of the formatter.
+    dates = pa.array([0, 2**31 - 1, 1], pa.date32())
+    mask = pa.array([False, True, False])
+    child: pa.Array
+    if container == "struct":
+        child = pa.StructArray.from_arrays([dates], ["d"], mask=mask)
+        ok = ['{"d":"1970-01-01"}', '{"d":"1970-01-02"}']
+    elif container == "list":
+        offsets = pa.array([0, 1, 2, 3], pa.int64())
+        child = pa.LargeListArray.from_arrays(offsets, dates, mask=mask)
+        ok = ['["1970-01-01"]', '["1970-01-02"]']
+    else:
+        child = pa.FixedSizeListArray.from_arrays(dates, 1, mask=mask)
+        ok = ['["1970-01-01"]', '["1970-01-02"]']
+    cases: list[tuple[list[int], list[str | None]]] = [
+        ([0, 2], list(ok)),
+        ([0, 1, 2], [ok[0], None, ok[1]]),
+    ]
+    for offsets, values in cases:
+        arr = dense([0] * len(offsets), offsets, [child], ["v"])
+        df = pl.DataFrame({"u": pl.Series(arr)})
+        expected = [
+            '{"u":null}' if v is None else f'{{"u":{{"v":{v}}}}}' for v in values
+        ]
+        assert df.write_ndjson().splitlines() == expected
+        encoded = df.select(pl.struct("u").struct.json_encode()).to_series()
+        assert encoded.to_list() == expected
