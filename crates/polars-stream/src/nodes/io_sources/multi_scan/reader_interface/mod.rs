@@ -47,6 +47,11 @@ pub trait FileReader: Send + Sync {
         None
     }
 
+    /// No two String or Binary views overlap, so copying out filtered values never duplicates bytes.
+    fn disjoint_view_ranges(&self) -> bool {
+        false
+    }
+
     /// Begin reading the file into morsels.
     fn begin_read(
         &mut self,

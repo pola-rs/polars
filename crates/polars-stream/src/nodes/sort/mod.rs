@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use polars_arrow::array::builder::ShareStrategy;
-use polars_async::executor::{self, JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{self, JoinHandle, TaskPriority, TaskScope};
 use polars_core::chunked_array::ops::sort::options::SortMultipleOptions;
 use polars_core::datatypes::DataType;
 use polars_core::frame::DataFrame;
@@ -36,6 +36,7 @@ use super::in_memory_source::InMemorySourceNode;
 use super::{ComputeNode, NodeMemoryUsage};
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{Morsel, MorselSeq, get_ideal_morsel_size};
 use crate::pipe::{RecvPort, SendPort};
 use crate::utils::in_memory_linearize::linearize;
@@ -76,7 +77,7 @@ impl SortNode {
         projection: Option<Vec<PlSmallStr>>,
         slice: Option<Slice>,
         mut sort_options: SortMultipleOptions,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         assert_eq!(sort_options.descending.len(), 1);
         assert_eq!(sort_options.nulls_last.len(), 1);
@@ -91,7 +92,7 @@ impl SortNode {
                 morsels: Mutex::default(),
                 samples: Vec::new(),
                 bytes: AtomicU64::new(0),
-                spill_ctx: LeastRecentSpillContext::new("sort".into(), task_metrics),
+                spill_ctx: metrics.spill_context("sort".into(), LeastRecentSpillContext::new),
             }),
             key,
             key_dtype,
@@ -197,8 +198,7 @@ impl SortNode {
                 .flush_rows(total_bytes, total_rows, num_tasks * (num_buckets + 1));
         // The rows a builder receives if the keys are spread evenly.
         let reserve_rows = flush_rows.min(total_rows.div_ceil(num_tasks * num_buckets));
-        let spill_ctx =
-            MostRecentSpillContext::new("sort-partition".into(), state.task_metrics.clone());
+        let spill_ctx = state.spill_context("sort-partition".into(), MostRecentSpillContext::new);
 
         if polars_core::config::verbose() {
             eprintln!(

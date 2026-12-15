@@ -30,6 +30,7 @@ blake3 = { workspace = true, optional = true }
 bytes = { workspace = true }
 chrono = { workspace = true, optional = true }
 chrono-tz = { workspace = true, optional = true }
+crc32fast = { workspace = true }
 crossbeam-queue = { workspace = true }
 fast-float2 = { workspace = true, optional = true }
 fastrand = { workspace = true, optional = true }
@@ -102,6 +103,8 @@ dsl-schema = [
 ipc = ["polars-arrow/io_ipc", "polars-arrow/io_ipc_compression"]
 # support for arrows streaming ipc file parsing
 ipc_streaming = ["polars-arrow/io_ipc", "polars-arrow/io_ipc_compression"]
+# Puffin files and their deletion vectors
+iceberg = ["dep:serde", "serde_json"]
 # support for arrow avro parsing
 avro = ["polars-arrow/io_avro", "polars-arrow/io_avro_compression"]
 csv = ["atoi_simd", "polars-core/rows", "itoa", "zmij", "fast-float2", "simdutf8"]
