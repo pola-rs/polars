@@ -3225,6 +3225,10 @@ def test_scan_in_an_atexit_hook_registered_before_the_first_scan(
     assert f"rows {N_ROWS}" in out.stdout, out.stderr
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="before Python 3.12 a release can't tell whether its thread holds the GIL",
+)
 def test_scan_in_an_atexit_hook_releases_its_live_connection(tmp_path: Path) -> None:
     # Once `_at_exit` ran, the plans of later scans no longer released their Python
     # objects: the live connection stayed referenced after `del lf`

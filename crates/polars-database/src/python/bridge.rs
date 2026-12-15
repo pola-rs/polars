@@ -102,8 +102,7 @@ pub(crate) fn release_queued_objects() {
     if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
         return;
     }
-    // SAFETY: may be called without the GIL; null if this thread doesn't hold it.
-    if !unsafe { pyo3::ffi::PyThreadState_GetDict() }.is_null() {
+    if holds_gil() {
         // (a thread that holds the GIL is never ended for taking it)
         Python::attach(|_| {});
         return;
@@ -115,6 +114,17 @@ pub(crate) fn release_queued_objects() {
     if !*closed && !exiting() {
         Python::attach(|_| {});
     }
+}
+
+/// Set at module init: before Python 3.12 the current thread state is process-wide, and
+/// `PyThreadState_GetDict` returns the GIL holder's dict on any thread.
+pub(crate) static IS_TSTATE_THREAD_LOCAL: AtomicBool = AtomicBool::new(false);
+
+/// Whether this thread holds the GIL; `false` before Python 3.12, where it can't tell.
+fn holds_gil() -> bool {
+    IS_TSTATE_THREAD_LOCAL.load(Ordering::Acquire)
+        // SAFETY: may be called without the GIL; null if this thread doesn't hold it.
+        && !unsafe { pyo3::ffi::PyThreadState_GetDict() }.is_null()
 }
 
 fn exiting_err() -> polars_error::PolarsError {
