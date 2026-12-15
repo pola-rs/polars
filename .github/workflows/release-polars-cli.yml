@@ -1,10 +1,14 @@
 name: Release polars-cli
 
-# Releases the `polars` CLI (`crates/polars-cli`) for 8 targets: wheels of the PyPI package
-# `polars-cli` and archives on a draft GitHub release. Publishing the draft tags the commit; publish
-# it with `gh release edit polars-cli-<version> --draft=false --latest=false`, or it becomes the
-# repository's latest release. A dry run uploads the wheels to TestPyPI and nothing else; a second
-# dry run of the same version adds no files there.
+# Releases the `polars` CLI for 8 targets: wheels to PyPI, archives and installers to a draft GitHub
+# release.
+#
+# To publish the draft (without `--latest=false` it becomes the repository's latest release):
+#   gh release edit polars-cli-<version> --draft=false --latest=false
+# This tags the commit. Then copy the release to pola-rs/polars-cli, which serves the installers:
+#   gh workflow run release.yml --repo pola-rs/polars-cli -f tag=polars-cli-<version>
+#
+# A dry run only uploads the wheels to TestPyPI, once per version.
 
 on:
   workflow_dispatch:
@@ -200,16 +204,15 @@ jobs:
 
       - name: Make the archive
         env:
-          VERSION: ${{ needs.version.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
           python - <<'PY'
           import os, pathlib, shutil, zipfile
 
-          version, target, cli = os.environ["VERSION"], os.environ["TARGET"], os.environ["CLI_DIR"]
+          target, cli = os.environ["TARGET"], os.environ["CLI_DIR"]
           windows = target.endswith("-windows-msvc")
           exe = "polars.exe" if windows else "polars"
-          name = f"polars-cli-{version}-{target}"
+          name = f"polars-cli-{target}"
           out = pathlib.Path("archive", name)
           out.mkdir(parents=True)
 
@@ -287,6 +290,103 @@ jobs:
             archive/*.tar.gz
             archive/*.zip
 
+  # Everything the GitHub release holds: archives, version-stamped installers and checksums.
+  release-files:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          sparse-checkout: ${{ env.CLI_DIR }}/install
+
+      - name: Download archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          path: release
+          merge-multiple: true
+
+      - name: Stamp the installers
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for f in install.sh install.ps1; do
+            sed "s/@POLARS_CLI_VERSION@/$VERSION/" "$CLI_DIR/install/$f" > "release/$f"
+          done
+
+      - name: Write checksums
+        working-directory: release
+        run: |
+          sha256sum -- *.tar.gz *.zip install.sh install.ps1 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: release/*
+
+  # `build` smoke-tests the executables; this tests the installers.
+  test-installer:
+    needs: [version, release-files]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: ubuntu-latest
+            container: alpine:3.22
+          - os: ubuntu-24.04-arm
+          - os: macos-15-intel
+          - os: macos-15
+          - os: windows-latest
+          - os: windows-11-arm
+    container: ${{ matrix.container }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: release
+
+      - name: Install with install.sh
+        if: runner.os != 'Windows'
+        shell: sh
+        run: |
+          export POLARS_CLI_DOWNLOAD_URL="$PWD/release"
+          sh release/install.sh
+          # Again, as an update.
+          sh release/install.sh --quiet
+          "$HOME/.local/bin/polars" --version | grep "^polars $VERSION "
+          "$HOME/.local/bin/polars" -c 'SELECT 42 AS answer'
+
+      # The Windows Arm runner has no bash.
+      - name: Install with install.ps1 (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:POLARS_CLI_DOWNLOAD_URL = "$PWD\release"
+          Get-Content -Raw release\install.ps1 | Invoke-Expression
+          # Again, as an update.
+          & powershell -NoProfile -ExecutionPolicy Bypass -File release\install.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\polars\polars.exe'
+          if (-not "$(& $exe --version)".StartsWith("polars $env:VERSION ")) { exit 1 }
+          & $exe -c 'SELECT 42 AS answer'
+
+      - name: Install with install.ps1 (PowerShell 7)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $env:POLARS_CLI_DOWNLOAD_URL = "$PWD\release"
+          $env:POLARS_CLI_INSTALL_DIR = "$env:RUNNER_TEMP\pwsh-install"
+          & pwsh -NoProfile -File release\install.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
   # Last: a version on PyPI cannot be replaced.
   publish-to-pypi:
     needs: [version, build, github-release]
@@ -355,24 +455,17 @@ jobs:
           verbose: true
 
   github-release:
-    needs: [version, build]
+    needs: [version, test-installer]
     if: inputs.dry-run == false
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download archives
+      - name: Download release files
         uses: actions/download-artifact@v8
         with:
-          pattern: archive-*
-          path: archives
-          merge-multiple: true
-
-      - name: Write checksums
-        working-directory: archives
-        run: |
-          sha256sum -- *.tar.gz *.zip > SHA256SUMS
-          cat SHA256SUMS
+          name: release-files
+          path: release
 
       - name: Draft the GitHub release
         env:
@@ -389,9 +482,9 @@ jobs:
           fi
           if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null)" == true ]]; then
             gh release edit "$TAG" --target "$SHA"
-            gh release upload "$TAG" archives/* --clobber
+            gh release upload "$TAG" release/* --clobber
           else
-            gh release create "$TAG" archives/* --draft --target "$SHA" --latest=false \
+            gh release create "$TAG" release/* --draft --target "$SHA" --latest=false \
               --title "polars-cli $VERSION" \
-              --notes "Install with \`uv tool install polars-cli\` or \`pipx install polars-cli\`, or download the archive for your platform."
+              --notes "Install with \`curl -LsSf https://install.pola.rs/cli/$VERSION/install.sh | sh\`, \`irm https://install.pola.rs/cli/$VERSION/install.ps1 | iex\`, \`uv tool install polars-cli\` or \`pipx install polars-cli\`, or download the archive for your platform."
           fi

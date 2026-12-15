@@ -13,19 +13,74 @@ polars -f report.sql --format csv > report.csv
 
 ## Install
 
+Linux and macOS:
+
 ```shell
-uv tool install polars-cli    # or: pipx install polars-cli
+curl -LsSf https://install.pola.rs/cli/install.sh | sh
 ```
 
-Or take the archive for your platform from a `polars-cli` release on
-[GitHub](https://github.com/pola-rs/polars/releases?q=polars-cli) and put `polars` on your `PATH`.
-On Linux, the `-gnu` build needs glibc 2.17 or newer; the `-musl` build runs on any Linux, Alpine
-included. On macOS, remove the quarantine of a downloaded `polars` with
-`xattr -d com.apple.quarantine polars`. macOS needs version 10.14 on Intel and 11 on Apple silicon,
-Windows version 10.
+Windows, in PowerShell:
 
-HTTPS and cloud reads use the system's root certificates; a minimal container image may need the
-`ca-certificates` package.
+```powershell
+irm https://install.pola.rs/cli/install.ps1 | iex
+```
+
+Any platform, with [uv](https://docs.astral.sh/uv/) (or `pipx install polars-cli`):
+
+```shell
+uv tool install polars-cli
+```
+
+In a container image, with the static build, which runs even `FROM scratch`:
+
+```dockerfile
+FROM debian:bookworm-slim AS polars
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+ && curl -LsSf https://install.pola.rs/cli/0.10.0/install.sh \
+  | POLARS_CLI_BUILD=musl POLARS_CLI_INSTALL_DIR=/out sh
+
+FROM scratch
+COPY --from=polars /out/polars /polars
+COPY --from=polars /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+ENTRYPOINT ["/polars"]
+```
+
+The installer verifies the download and, if `polars` is not on your `PATH` yet, prints how to add
+it. Run it again to update.
+
+### Platform notes
+
+- **Linux:** installs to `~/.local/bin`. Runs on any distribution, Alpine included: the installer
+  picks the `gnu` build with glibc 2.17 or newer, and the static `musl` build otherwise.
+- **macOS:** installs to `~/.local/bin`. Needs macOS 10.14 on Intel, 11 on Apple silicon.
+- **Windows:** installs to `%LOCALAPPDATA%\Programs\polars`. Needs Windows 10.
+- **Containers:** HTTPS and cloud reads use the system's root certificates, so the image needs them,
+  as copied above or from its `ca-certificates` package.
+
+On x86-64, the processor needs AVX2; see [CPU](#cpu).
+
+### Pin a version or change settings
+
+Put the version in the URL:
+
+```shell
+curl -LsSf https://install.pola.rs/cli/0.10.0/install.sh | sh
+```
+
+Environment variables change the rest, such as the folder with `POLARS_CLI_INSTALL_DIR`. The top of
+each install script lists them.
+
+### Download by hand
+
+Take the archive for your platform from the
+[releases page](https://github.com/pola-rs/polars-cli/releases), check it against `SHA256SUMS`, and
+put `polars` on your `PATH`. On macOS, a binary downloaded with a browser is quarantined; release it
+with `xattr -d com.apple.quarantine polars`.
+
+### Proxies
+
+Set `HTTPS_PROXY`. If the proxy inspects TLS, add its certificate to the system's store; on Linux,
+`SSL_CERT_FILE` can name it instead. `uv` uses the system's store only with `UV_NATIVE_TLS=1`.
 
 ## What it reads
 
