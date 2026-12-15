@@ -25,6 +25,9 @@ on:
 
 env:
   RUSTFLAGS: -C debuginfo=0 # Do not produce debug symbols to keep memory usage down
+  # The GeoPolars release whose guides are used.
+  # Separate from `py-polars/pyproject.toml`,
+  # which is the minimum version supported for interop.
   GEOPOLARS_VERSION: 0.1.0
 jobs:
   markdown-link-check:
