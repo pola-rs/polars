@@ -1458,9 +1458,11 @@ impl CastColumnsPolicy {
 
         // A union only widens, which never turns a value null.
         if target_dtype.is_union() {
-            return incoming_dtype
-                .matches_schema_type(target_dtype)
-                .or_else(|_| mismatch_err("Union variants do not widen to the target's"));
+            return if incoming_dtype.widens_to(target_dtype) {
+                Ok(incoming_dtype != target_dtype)
+            } else {
+                mismatch_err("Union variants do not widen to the target's")
+            };
         }
 
         // Eq here should be cheap as we have intercepted all nested types above.

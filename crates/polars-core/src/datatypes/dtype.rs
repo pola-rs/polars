@@ -1759,13 +1759,26 @@ impl DataType {
                 Ok(must_cast)
             },
             #[cfg(feature = "dtype-union")]
-            // Not recursive: a union cast only retypes nulls, so variants must widen.
-            (DataType::Union(_), DataType::Union(_)) => {
-                polars_ensure!(
-                    self.widens_to(schema_type),
-                    SchemaMismatch: "union `{self}` does not widen to `{schema_type}`"
-                );
-                Ok(self != schema_type)
+            (DataType::Union(l), DataType::Union(r)) => {
+                if l.len() != r.len() {
+                    polars_bail!(SchemaMismatch: "unions have different number of variants: {} vs {}", l.len(), r.len());
+                }
+                let mut must_cast = false;
+                for (l, r) in l.iter_field_refs().zip(r.iter_field_refs()) {
+                    polars_ensure!(
+                        l.name() == r.name(),
+                        SchemaMismatch: "union variant names differ: `{}` vs `{}`",
+                        l.name(), r.name(),
+                    );
+                    must_cast |= l.dtype.matches_schema_type(r.dtype)?;
+                    // A union cast only retypes nulls, so it must not change a variant's values.
+                    polars_ensure!(
+                        l.dtype.widens_to(r.dtype),
+                        SchemaMismatch: "union variant `{}` has dtype `{}`, expected `{}`",
+                        l.name(), l.dtype, r.dtype,
+                    );
+                }
+                Ok(must_cast)
             },
             #[cfg(feature = "dtype-map")]
             (DataType::Map(lk, lv), DataType::Map(rk, rv)) => {

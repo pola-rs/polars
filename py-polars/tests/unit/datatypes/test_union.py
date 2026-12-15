@@ -1313,14 +1313,23 @@ def test_union_cast_map_key_widens() -> None:
     assert_series_equal(lazy.collect().to_series(), out)
 
 
-def test_union_append_widens() -> None:
-    small = pl.Series(dense([0], [0], [pa.array([1])], ["i"]))
+def test_union_append_needs_same_variants() -> None:
     big = pl.Series(int_str())
-    out = big.clone().append(small)
-    assert out.dtype == INT_STR
-    assert to_pylist(out) == INT_STR_VALUES + [1]
-    with pytest.raises(pl.exceptions.SchemaError, match="does not widen"):
-        small.clone().append(big)
+    narrower = pl.Series(dense([0], [0], [pa.array([1])], ["i"]))
+    reordered = big.cast(pl.Union({"s": pl.String, "i": pl.Int64}))
+    for left, right, msg in [
+        (big, narrower, "different number of variants"),
+        (narrower, big, "different number of variants"),
+        (big, reordered, "variant names differ"),
+    ]:
+        with pytest.raises(pl.exceptions.SchemaError, match=msg):
+            left.clone().append(right)
+        with pytest.raises(pl.exceptions.SchemaError, match=msg):
+            pl.concat([left.to_frame("u"), right.to_frame("u")])
+        out = pl.concat(
+            [left.to_frame("u"), right.to_frame("u")], how="vertical_relaxed"
+        )
+        assert to_pylist(out.to_series()) == to_pylist(left) + to_pylist(right)
 
 
 def test_union_cast_rejects_placeholders_and_lists() -> None:
@@ -1342,6 +1351,21 @@ def test_union_supertypes() -> None:
         assert out.dtype == big.dtype
         df = pl.concat([a.to_frame("u"), b.to_frame("u")], how="vertical_relaxed")
         assert df.schema["u"] == big.dtype
+
+    # Reordered unions take the variant order that sorts first, at any depth.
+    i_s = pl.Union({"i": pl.Int64, "s": pl.String})
+    s_i = pl.Union({"s": pl.String, "i": pl.Int64})
+    for first, second in [
+        (i_s, s_i),
+        (pl.List(i_s), pl.List(s_i)),
+        (pl.Union({"u": i_s, "x": pl.Int8}), pl.Union({"u": s_i, "x": pl.Int8})),
+        (pl.Union({"a": pl.Int8, "u": s_i}), pl.Union({"u": i_s, "a": pl.Int8})),
+    ]:
+        for left, right in [(first, second), (second, first)]:
+            schema = {"l": left, "r": right}
+            df = pl.DataFrame({"l": [None], "r": [None]}, schema=schema)
+            out = df.select(pl.when(True).then("l").otherwise("r")).to_series()
+            assert out.dtype == first
 
     out = pl.select(pl.when(True).then(pl.lit(small)).otherwise(None)).to_series()
     assert out.dtype == small.dtype

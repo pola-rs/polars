@@ -272,15 +272,17 @@ impl ColumnSelectorBuilder {
         // A union only widens, which never turns a value null.
         #[cfg(feature = "dtype-union")]
         if target_dtype.is_union() {
-            return match incoming_dtype.matches_schema_type(target_dtype) {
-                Ok(false) => Ok(input_selector),
-                Ok(true) => Ok(ColumnTransform::Cast {
+            return if incoming_dtype == target_dtype {
+                Ok(input_selector)
+            } else if incoming_dtype.widens_to(target_dtype) {
+                Ok(ColumnTransform::Cast {
                     dtype: target_dtype.clone(),
                     options: CastOptions::NonStrict,
                     preserves_null_count: true,
                 }
-                .into_selector(input_selector)),
-                Err(_) => mismatch_err("Union variants do not widen to the target's"),
+                .into_selector(input_selector))
+            } else {
+                mismatch_err("Union variants do not widen to the target's")
             };
         }
 
