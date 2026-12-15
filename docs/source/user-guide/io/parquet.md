@@ -32,3 +32,7 @@ When we scan a `Parquet` file stored in the cloud, we can also apply predicate a
 pushdowns. This can significantly reduce the amount of data that needs to be downloaded. For
 scanning a Parquet file in the cloud, see
 [Cloud storage](cloud-storage.md#scanning-from-cloud-storage-with-query-optimisation).
+
+## Encryption
+
+For reading and writing encrypted Parquet files, see [Parquet encryption](parquet_encryption.md).
