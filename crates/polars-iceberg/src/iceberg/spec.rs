@@ -179,10 +179,14 @@ impl Table {
         self.metadata.snapshots.iter().find(|s| s.snapshot_id == id)
     }
 
-    pub fn current_snapshot(&self) -> Option<&Snapshot> {
-        let id = self.metadata.current_snapshot_id?;
+    pub fn current_snapshot(&self) -> IcebergResult<Option<&Snapshot>> {
         // `-1` means no current snapshot in older writers.
+        let Some(id) = self.metadata.current_snapshot_id.filter(|id| *id != -1) else {
+            return Ok(None);
+        };
         self.snapshot_by_id(id)
+            .map(Some)
+            .ok_or_else(|| err_invalid_data(format!("current snapshot {id} not found")))
     }
 
     /// Ancestors of `snapshot` (including itself), newest first.
@@ -541,4 +545,20 @@ fn parse_primitive(s: &str) -> IcebergResult<PrimitiveType> {
             }
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_current_snapshot_is_an_error() {
+        let table = |id: &str| {
+            Table::parse(format!(r#"{{"format-version":2,"current-snapshot-id":{id}}}"#).as_bytes())
+                .unwrap()
+        };
+        assert!(table("null").current_snapshot().unwrap().is_none());
+        assert!(table("-1").current_snapshot().unwrap().is_none());
+        assert!(table("1234").current_snapshot().is_err());
+    }
 }
