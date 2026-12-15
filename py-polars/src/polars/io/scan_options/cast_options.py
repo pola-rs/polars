@@ -17,6 +17,7 @@ DatetimeCastOption: TypeAlias = Literal[
     "microsecond-downcast",
     "microsecond-upcast",
     "millisecond-upcast",
+    "date-upcast",
     "downcast",
     "upcast",
     "forbid",
@@ -86,6 +87,7 @@ class ScanCastOptions:
               upcasted to nanosecond precision.
             * `millisecond-upcast`: Allow millisecond precision datetime to be
               upcasted to microsecond or nanosecond precision.
+            * `date-upcast`: Allow date to be upcasted to datetime.
             * `downcast`: Allow downcasting to any lower precision (convenience
               aggregate of `nanosecond-downcast` and `microsecond-downcast`).
             * `upcast`: Allow upcasting to any higher precision (convenience
@@ -148,6 +150,7 @@ class ScanCastOptions:
                 datetime_cast=(
                     "nanosecond-downcast",
                     "millisecond-upcast",
+                    "date-upcast",
                     "convert-timezone",
                 ),
                 missing_struct_fields="insert",
