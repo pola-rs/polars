@@ -227,17 +227,6 @@ mod tests {
             .collect();
         let offsets: Vec<_> = maps.iter().map(|m| m.offsets().as_slice()).collect();
         assert_eq!(offsets, [&[0, 0, 0][..], &[0, 1]]);
-
-        // A one-row frame holds the row as a Scalar column.
-        let df = DataFrame::new_infer_height(vec![Column::from(s.slice(0..1))]).unwrap();
-        assert!(df.columns()[0].as_scalar_column().is_some());
-        let batches: Vec<_> = df
-            .try_iter_chunks(CompatLevel::newest(), false)
-            .collect::<PolarsResult<_>>()
-            .unwrap();
-        assert_eq!(batches.len(), 1);
-        let rows: &StructArray = batches[0].arrays()[0].as_any().downcast_ref().unwrap();
-        assert_eq!(rows.values()[0].null_count(), 1);
     }
 
     /// Two Array rows, the first null over two maps of 2^30 entries each.
@@ -277,6 +266,16 @@ mod tests {
         let offsets: Vec<_> = maps.iter().map(|m| m.offsets().as_slice()).collect();
         assert_eq!(offsets, [[0, 0, 0], [0, 1, 2]]);
         assert_eq!(arrays[0].null_count(), 1);
+
+        // A one-row frame holds the row as a Scalar column.
+        let df = DataFrame::new_infer_height(vec![Column::from(s.slice(0..1))]).unwrap();
+        assert!(df.columns()[0].as_scalar_column().is_some());
+        let batches: Vec<_> = df
+            .try_iter_chunks(CompatLevel::newest(), false)
+            .collect::<PolarsResult<_>>()
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].arrays()[0].null_count(), 1);
     }
 
     /// Python only hands `try_iter_chunks` frames it has aligned.
@@ -525,6 +524,9 @@ mod tests {
 
     /// Unlike a Struct, a List doesn't push its nulls down when it is built, so the valid first
     /// row still reaches two maps of 2^30 entries each through its null inner list.
+    ///
+    /// The normalized piece must stay a Series: as a Scalar its row would be read, which for the
+    /// 2^32 nulls of `n` overflows the index type of the 32-bit runtime.
     #[test]
     fn split_for_arrow_export_pushes_nulls_down_in_a_one_row_piece() {
         let half = 1i64 << 30;
@@ -546,14 +548,33 @@ mod tests {
             None,
         );
         let dtype = DataType::List(Box::new(DataType::List(Box::new(map_dtype()))));
-        let s = unsafe {
+        let l = unsafe {
             Series::from_chunks_and_dtype_unchecked("l".into(), vec![outer.boxed()], &dtype)
         };
+        let len = 1usize << 32;
+        let nulls = ListArray::<i64>::new(
+            ListArray::<i64>::default_datatype(ArrowDataType::Null),
+            Offsets::try_from_lengths([len, 0].into_iter())
+                .unwrap()
+                .into(),
+            NullArray::new(ArrowDataType::Null, len).boxed(),
+            None,
+        );
+        let n = unsafe {
+            Series::from_chunks_and_dtype_unchecked(
+                "n".into(),
+                vec![nulls.boxed()],
+                &DataType::List(Box::new(DataType::Null)),
+            )
+        };
+        let df = DataFrame::new_infer_height(vec![l.into_column(), n.into_column()]).unwrap();
+        let s = df.into_struct("s".into()).into_series();
 
         let arrays = export_pieces(s).unwrap();
 
         assert_eq!(arrays.len(), 2);
-        let outer: &ListArray<i64> = arrays[0].as_any().downcast_ref().unwrap();
+        let rows: &StructArray = arrays[0].as_any().downcast_ref().unwrap();
+        let outer: &ListArray<i64> = rows.values()[0].as_any().downcast_ref().unwrap();
         assert_eq!(outer.null_count(), 0);
         let inner: &ListArray<i64> = outer.values().as_any().downcast_ref().unwrap();
         assert_eq!(inner.null_count(), 1);
