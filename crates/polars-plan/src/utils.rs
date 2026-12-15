@@ -107,6 +107,8 @@ where
 pub(crate) fn is_column_independent_aexpr(expr: Node, arena: &Arena<AExpr>) -> bool {
     !has_aexpr(expr, arena, |e| match e {
         AExpr::Column(_) | AExpr::EvalColumn(_) | AExpr::Len => true,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => true,
         #[cfg(feature = "dtype-struct")]
         AExpr::Function {
             input: _,

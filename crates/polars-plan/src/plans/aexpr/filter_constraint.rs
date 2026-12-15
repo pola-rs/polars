@@ -937,7 +937,7 @@ fn classify_into_constraints(
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => Classification::Opaque,
         #[cfg(feature = "dtype-union")]
-        AExpr::UnionMatch { .. } => Classification::Opaque,
+        AExpr::UnionMatch { .. } | AExpr::UnionMatchInput(_) => Classification::Opaque,
         #[cfg(feature = "dynamic_group_by")]
         AExpr::Rolling { .. } => Classification::Opaque,
     }
@@ -1151,7 +1151,7 @@ fn classify_negation(
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => Classification::Opaque,
         #[cfg(feature = "dtype-union")]
-        AExpr::UnionMatch { .. } => Classification::Opaque,
+        AExpr::UnionMatch { .. } | AExpr::UnionMatchInput(_) => Classification::Opaque,
         #[cfg(feature = "dynamic_group_by")]
         AExpr::Rolling { .. } => Classification::Opaque,
     }

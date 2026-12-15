@@ -137,6 +137,18 @@ impl ExprIR {
                     out.output_name = OutputName::ColumnLhs(name.clone());
                     break;
                 },
+                #[cfg(feature = "dtype-union")]
+                AExpr::UnionMatchInput(input) => {
+                    out.output_name = match input {
+                        UnionMatchCapture::Column(name) => OutputName::ColumnLhs(name.clone()),
+                        #[cfg(feature = "dtype-struct")]
+                        UnionMatchCapture::Field(name) => OutputName::Field(name.clone()),
+                        #[cfg(not(feature = "dtype-struct"))]
+                        UnionMatchCapture::Field(_) => unreachable!(),
+                        UnionMatchCapture::Element => OutputName::ColumnLhs(get_pl_element_name()),
+                    };
+                    break;
+                },
                 #[cfg(feature = "dtype-struct")]
                 AExpr::StructField(name) => {
                     out.output_name = OutputName::Field(name.clone());

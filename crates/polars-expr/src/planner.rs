@@ -1,5 +1,5 @@
 use polars_core::prelude::*;
-use polars_plan::constants::{get_literal_name, get_pl_structfields_name};
+use polars_plan::constants::{get_literal_name, get_pl_element_name, get_pl_structfields_name};
 use polars_plan::prelude::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use recursive::recursive;
@@ -321,6 +321,8 @@ fn create_physical_expr_inner(
             node_to_expr(expression, expr_arena),
             schema.clone(),
         ))),
+        #[cfg(feature = "dtype-union")]
+        UnionMatchInput(_) => unreachable!("bound to a column when its `union.match` is planned"),
         EvalColumn(column) => Ok(Arc::new(EvalColumnExpr::new(
             column.clone(),
             node_to_expr(expression, expr_arena),
@@ -822,6 +824,81 @@ fn inputs_are_row_wise(function: &IRFunctionExpr) -> bool {
     }
 }
 
+/// Rebuilds the branch of a `union.match` at `node` as an expression on the columns of its frame
+/// ([`UnionMatchKernel`]), and records the inputs of the match that it reads in `reads`.
+///
+/// For an arm, `element` is whether it reads the values of its variant.
+#[cfg(feature = "dtype-union")]
+#[recursive]
+fn bind_union_match_branch(
+    node: Node,
+    inputs: &[(UnionMatchCapture, Node)],
+    reads: &mut PlIndexSet<usize>,
+    mut element: Option<&mut bool>,
+    expr_arena: &mut Arena<AExpr>,
+) -> Node {
+    let ae = expr_arena.get(node);
+    let capture = match ae {
+        AExpr::UnionMatchInput(capture) => {
+            reads.insert(inputs.iter().position(|(c, _)| c == capture).unwrap());
+            capture.clone()
+        },
+        AExpr::Element if element.is_some() => {
+            **element.as_mut().unwrap() = true;
+            UnionMatchCapture::Element
+        },
+        _ => {
+            // Nested evaluations and arms bind their own values; they read those of this branch
+            // through their inputs. `struct.with_fields` evaluates in the scope of the branch.
+            let scoped_children = match ae {
+                #[cfg(feature = "dtype-struct")]
+                AExpr::StructEval { .. } => true,
+                _ => false,
+            };
+            let mut nodes = polars_utils::UnitVec::new();
+            if scoped_children {
+                ae.children_rev(&mut nodes);
+            } else {
+                ae.inputs_rev(&mut nodes);
+            }
+            nodes.reverse();
+            let mut changed = false;
+            for n in nodes.iter_mut() {
+                let new =
+                    bind_union_match_branch(*n, inputs, reads, element.as_deref_mut(), expr_arena);
+                changed |= new != *n;
+                *n = new;
+            }
+            if !changed {
+                return node;
+            }
+            let ae = expr_arena.get(node).clone();
+            let ae = if scoped_children {
+                ae.replace_children(&nodes)
+            } else {
+                ae.replace_inputs(&nodes)
+            };
+            return expr_arena.add(ae);
+        },
+    };
+    match capture {
+        UnionMatchCapture::Column(name) => expr_arena.add(AExpr::Column(name)),
+        UnionMatchCapture::Element => expr_arena.add(AExpr::Column(get_pl_element_name())),
+        #[cfg(feature = "dtype-struct")]
+        UnionMatchCapture::Field(name) => {
+            let fields = expr_arena.add(AExpr::Column(get_pl_structfields_name()));
+            AExprBuilder::function(
+                vec![ExprIR::from_node(fields, expr_arena)],
+                IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(name)),
+                expr_arena,
+            )
+            .node()
+        },
+        #[cfg(not(feature = "dtype-struct"))]
+        UnionMatchCapture::Field(_) => unreachable!(),
+    }
+}
+
 /// Plans `union.match` as an elementwise function of the union and of the `inputs` its arms and
 /// default read.
 #[cfg(feature = "dtype-union")]
@@ -832,7 +909,7 @@ fn create_union_match(
     names: &[PlSmallStr],
     arms: &[Node],
     default: Option<Node>,
-    inputs: &[ExprIR],
+    inputs: &[(UnionMatchCapture, Node)],
     expr_arena: &mut Arena<AExpr>,
     schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
@@ -842,66 +919,38 @@ fn create_union_match(
     let DataType::Union(fields) = expr_arena.get(union).to_dtype(&ctx)? else {
         polars_bail!(InvalidOperation: "`union.match` requires a Union dtype");
     };
-    let match_schema = union_match_schema(inputs, schema, expr_arena)?;
 
-    let struct_fields: Vec<(usize, PlSmallStr)> = inputs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, input)| {
-            let field = polars_plan::constants::union_match_field_of(input.output_name())?;
-            Some((i, PlSmallStr::from_str(field)))
-        })
-        .collect();
-    // Whether `node` reads the `pl.element()` of its own scope, and the inputs it reads there;
-    // nested scopes rebind `pl.element()` and read inputs through their own inputs.
-    let scope_reads = |node: Node, arena: &Arena<AExpr>| {
-        let (mut element, mut read) = (false, PlIndexSet::new());
-        let mut stack = vec![node];
-        while let Some(node) = stack.pop() {
-            match arena.get(node) {
-                AExpr::Element => element = true,
-                AExpr::EvalColumn(name) => {
-                    read.extend(inputs.iter().position(|i| i.output_name() == name));
-                },
-                ae => ae.inputs_rev(&mut stack),
-            }
+    // A branch is planned as an ordinary expression on the frame that the kernel builds for it.
+    let mut branch = |node: Node, variant: Option<&PlSmallStr>, expr_arena: &mut Arena<AExpr>| {
+        let (mut reads, mut reads_element) = (PlIndexSet::new(), false);
+        let element = variant.is_some().then_some(&mut reads_element);
+        let node = bind_union_match_branch(node, inputs, &mut reads, element, expr_arena);
+        let mut reads: Vec<usize> = reads.into_iter().collect();
+        reads.sort_unstable();
+
+        let read_inputs: Vec<_> = reads.iter().map(|&i| inputs[i].clone()).collect();
+        let mut branch_schema = union_match_schema(&read_inputs, schema, expr_arena)?;
+        if let Some(name) = variant.filter(|_| reads_element) {
+            branch_schema = union_arm_schema(&branch_schema, &fields, name)?;
         }
-        // An `eval` in the branch reads the fields of the enclosing struct as `pl.field`.
-        #[cfg(feature = "dtype-struct")]
-        if arena
-            .iter(node)
-            .any(|(_, ae)| matches!(ae, AExpr::StructField(_)))
-        {
-            read.extend(struct_fields.iter().map(|(i, _)| *i));
-        }
-        let mut read: Vec<usize> = read.into_iter().collect();
-        read.sort_unstable();
-        (element, read)
-    };
-    let mut branch = |node: Node, schema: Schema, variant, expr_arena: &mut Arena<AExpr>| {
-        let (_, inputs) = scope_reads(node, expr_arena);
-        let expr = create_physical_expr_inner(node, expr_arena, &Arc::new(schema), state)?;
+        let expr = create_physical_expr_inner(node, expr_arena, &Arc::new(branch_schema), state)?;
+        let variant = variant
+            .map(|name| PolarsResult::Ok((fields.try_index_of(name)?, reads_element)))
+            .transpose()?;
         PolarsResult::Ok(MatchBranch {
             expr,
             variant,
-            inputs,
+            inputs: reads,
         })
     };
     let arm_branches = names
         .iter()
         .zip(arms)
-        .map(|(name, arm)| {
-            let t = fields.try_index_of(name)?;
-            let (reads_values, _) = scope_reads(*arm, expr_arena);
-            let schema = union_arm_schema(&match_schema, &fields, name)?;
-            branch(*arm, schema, Some((t, reads_values)), expr_arena)
-        })
+        .map(|(name, arm)| branch(*arm, Some(name), expr_arena))
         .collect::<PolarsResult<Vec<_>>>()?;
-    let default_branch = default
-        .map(|d| branch(d, match_schema.clone(), None, expr_arena))
-        .transpose()?;
+    let default_branch = default.map(|d| branch(d, None, expr_arena)).transpose()?;
 
-    let input_nodes = std::iter::once(union).chain(inputs.iter().map(ExprIR::node));
+    let input_nodes = std::iter::once(union).chain(inputs.iter().map(|(_, node)| *node));
     let physical_inputs = input_nodes
         .map(|n| create_physical_expr_inner(n, expr_arena, schema, state))
         .collect::<PolarsResult<Vec<_>>>()?;
@@ -914,8 +963,7 @@ fn create_union_match(
     let kernel = UnionMatchKernel {
         arms: arm_branches,
         default: default_branch,
-        inputs: inputs.iter().map(|i| i.output_name().clone()).collect(),
-        fields: struct_fields,
+        inputs: inputs.iter().map(|(capture, _)| capture.clone()).collect(),
         dtype: output_field.dtype().clone(),
         allow_threading: state.allow_threading,
     };

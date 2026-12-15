@@ -2796,6 +2796,8 @@ fn extract_len_nodes(
 
             // References the data of the input frame.
             AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => return false,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructField(_) => return false,
 

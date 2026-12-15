@@ -15,10 +15,12 @@ from hypothesis import strategies as st
 
 import polars as pl
 from polars.exceptions import (
+    ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
     PolarsError,
     SchemaError,
+    ShapeError,
 )
 from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import dtypes, series
@@ -1780,6 +1782,101 @@ def test_union_match_reads_outer_values() -> None:
     assert_values(out.to_series(), [2, 0, 4, None], pl.Int64)
 
 
+def test_union_match_field_and_column_inputs_stay_apart() -> None:
+    dtype = pl.Union({"i": pl.Int64})
+    lf = pl.LazyFrame(
+        {
+            "s": [{"k": 1, "u": 0}, {"k": 2, "u": 0}],
+            "k": [10, 20],
+            "__PL_STRUCTFIELDS.k": [100, 200],
+            "__PL_UNION_MATCH_ELEMENT": [1000, 2000],
+        }
+    ).with_columns(
+        pl.col("s").struct.with_fields(u=pl.union_value("i", pl.field("u"), dtype))
+    )
+    columns = pl.col("k") + pl.col("__PL_STRUCTFIELDS.k")
+    for arm in [pl.field("k") + columns, columns + pl.field("k")]:
+        match = pl.field("u").union.match(i=arm)
+        out = lf.select(pl.col("s").struct.with_fields(r=match)).collect()
+        assert_values(out.unnest("s")["r"], [111, 222], pl.Int64)
+
+    # The default reads the element of the `eval` around the match.
+    lf = pl.LazyFrame({"l": [[1, 2], [3]], "__PL_UNION_MATCH_ELEMENT": [10, 20]})
+    union = pl.union_value("i", pl.element(), dtype)
+    match = union.union.match(default=pl.element() + pl.col("__PL_UNION_MATCH_ELEMENT"))
+    lists = lf.select(pl.col("l").list.eval(match)).collect().to_series()
+    assert_values(lists, [[11, 12], [23]], pl.List(pl.Int64))
+
+
+def test_union_match_arm_must_stay_elementwise_after_type_coercion() -> None:
+    lf = pl.LazyFrame({"u": pl.Series([7, 3, 7, 9], dtype=pl.Union({"i": pl.Int64}))})
+    lf = lf.with_columns(k=pl.Series([3, 7, 0, 9]))
+    # Type coercion makes the column one list of its values, an aggregation.
+    for arm in [
+        pl.element().replace_strict(pl.col("k"), 99, default=-1),
+        pl.element().replace(pl.col("k"), 99),
+    ]:
+        q = lf.select(pl.col("u").union.match(i=arm))
+        with pytest.raises(InvalidOperationError, match="must be elementwise"):
+            q.collect_schema()
+        with pytest.raises(InvalidOperationError, match="must be elementwise"):
+            q.collect()
+
+    arm = pl.element().replace_strict([3, 7], [1, 2], default=-1)
+    out = lf.select(pl.col("u").union.match(i=arm)).collect().to_series()
+    assert_values(out, [2, 1, 2, -1], pl.Int64)
+
+    # An argument that must be a scalar cannot be a value per row of the arm.
+    lists = pl.Union({"l": pl.List(pl.Int64)})
+    lf = pl.LazyFrame({"u": pl.Series([[1, 2]], dtype=lists), "k": [1]})
+    arm = pl.element().list.count_matches(pl.col("k"))
+    with pytest.raises(ShapeError, match="must be a scalar value"):
+        lf.select(pl.col("u").union.match(l=arm)).collect_schema()
+
+
+def test_union_match_fallible_arm_keeps_its_filter() -> None:
+    dtype = pl.Union({"s": pl.String})
+    lf = pl.LazyFrame(
+        {"u": pl.Series(["7", "bad"], dtype=dtype), "keep": [True, False]}
+    )
+    arm = pl.element().cast(pl.Int64)
+    out = lf.filter("keep").filter(pl.col("u").union.match(s=arm) > 0).collect()
+    assert out["keep"].to_list() == [True]
+
+
+def test_union_match_guarded_when_in_arm() -> None:
+    dtype = pl.Union({"s": pl.String})
+    lf = pl.LazyFrame(
+        {
+            "u": pl.Series(["7", "bad", "8"], dtype=dtype),
+            "ok": [True, False, True],
+            "s": ["1", "bad", "3"],
+        }
+    )
+    is_ok = pl.when("ok")
+    for arm, expected in [
+        (is_ok.then(pl.col("s").cast(pl.Int64)).otherwise(0), [1, 0, 3]),
+        (is_ok.then(pl.element().cast(pl.Int64)).otherwise(0), [7, 0, 8]),
+    ]:
+        out = lf.select(pl.col("u").union.match(s=arm)).collect().to_series()
+        assert_values(out, expected, pl.Int64)
+
+    arm = pl.when(pl.field("ok")).then(pl.field("s").cast(pl.Int64)).otherwise(0)
+    match = pl.field("u").union.match(s=arm)
+    q = lf.select(s=pl.struct(pl.all())).select(
+        pl.col("s").struct.with_fields(r=match).struct.field("r")
+    )
+    assert_values(q.collect().to_series(), [1, 0, 3], pl.Int64)
+
+
+def test_union_match_missing_column_in_nested_eval() -> None:
+    dtype = pl.Union({"l": pl.List(pl.Int64)})
+    lf = pl.LazyFrame({"u": pl.Series([[1]], dtype=dtype)})
+    arm = pl.element().list.eval(pl.element() + pl.col("missing"))
+    with pytest.raises(ColumnNotFoundError, match="missing"):
+        lf.select(pl.col("u").union.match(l=arm)).collect_schema()
+
+
 def test_union_match_expr_meta() -> None:
     import polars.selectors as cs
 
@@ -1874,14 +1971,35 @@ def test_union_match_in_pivot_keeps_its_element() -> None:
 
 
 def test_union_match_arm_list_eval_reads_struct_field() -> None:
-    dtype = pl.Union({"i": pl.List(pl.Int64)})
-    lf = pl.LazyFrame({"s": [{"k": 3}, {"k": 6}]}).with_columns(
-        u=pl.union_value("i", pl.Series([[1], [1]]), dtype)
+    dtype = pl.Union({"l": pl.List(pl.Int64), "i": pl.Int64})
+    lf = pl.LazyFrame(
+        {
+            "u": pl.Series([[1, 2], 5, [3], None, [4, 5, 6]], dtype=dtype),
+            "k": [10, 20, 30, 40, 50],
+            # A column named like an internal name for a field must stay apart from it.
+            "__PL_STRUCTFIELDS.k": [1, 2, 3, 4, 5],
+        }
+    ).select("k", "__PL_STRUCTFIELDS.k", s=pl.struct(k=pl.col("k") * 100, u="u"))
+    read = pl.col("k") + pl.field("k") + pl.col("__PL_STRUCTFIELDS.k")
+    arm = pl.element().list.eval(pl.element() + read)
+    match = pl.field("u").union.match(l=arm, i=pl.concat_list(pl.element() + read))
+    out = lf.select(pl.col("s").struct.with_fields(r=match)).collect().unnest("s")
+    expected = [[1012, 1013], [2027], [3036], None, [5059, 5060, 5061]]
+    assert_values(out["r"], expected, pl.List(pl.Int64))
+
+    # A nested `eval` and a nested match read the field through the `eval` around them.
+    lists = pl.Union({"l": pl.List(pl.List(pl.Int64))})
+    inner = pl.Union({"a": pl.Int64})
+    value = pl.union_value("a", pl.element(), inner).union.match(
+        a=pl.element() + pl.field("k")
     )
-    arm = pl.element().list.eval(pl.element() + pl.field("k"))
-    expr = pl.col("s").struct.with_fields(r=pl.col("u").union.match(i=arm))
-    out = lf.select(expr).collect().unnest("s")
-    assert_values(out["r"], [[4], [7]], pl.List(pl.Int64))
+    arm = pl.element().list.eval(pl.element().list.eval(value).list.sum())
+    lf = pl.LazyFrame(
+        {"u": pl.Series([[[1, 2], [3]], [[4]]], dtype=lists), "k": [10, 30]}
+    ).select(s=pl.struct("k", "u"))
+    match = pl.field("u").union.match(l=arm)
+    out = lf.select(pl.col("s").struct.with_fields(r=match)).collect().unnest("s")
+    assert_values(out["r"], [[23, 13], [34]], pl.List(pl.Int64))
 
 
 def test_union_match_in_eval_reads_columns() -> None:

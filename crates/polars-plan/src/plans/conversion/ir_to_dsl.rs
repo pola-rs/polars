@@ -14,6 +14,8 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             options,
         },
         AExpr::Column(a) | AExpr::EvalColumn(a) => Expr::Column(a),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(input) => input.to_expr(),
         #[cfg(feature = "dtype-struct")]
         AExpr::StructField(a) => Expr::Field(Arc::new([a])),
         AExpr::Literal(s) => Expr::Literal(s),
@@ -274,27 +276,15 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             names,
             arms,
             default,
-            inputs,
-        } => {
-            // The arms and default read the inputs by their output names.
-            let branch = |node| {
-                node_to_expr(node, expr_arena).map_expr(|e| match e {
-                    Expr::Column(name) => match inputs.iter().find(|i| i.output_name() == &name) {
-                        Some(i) => i.to_expr(expr_arena),
-                        None => Expr::Column(name),
-                    },
-                    e => e,
-                })
-            };
-            Expr::UnionMatch {
-                expr: Arc::new(node_to_expr(expr, expr_arena)),
-                arms: names
-                    .into_iter()
-                    .zip(arms)
-                    .map(|(n, a)| (n, branch(a)))
-                    .collect(),
-                default: default.map(|d| Arc::new(branch(d))),
-            }
+            inputs: _,
+        } => Expr::UnionMatch {
+            expr: Arc::new(node_to_expr(expr, expr_arena)),
+            arms: names
+                .into_iter()
+                .zip(arms)
+                .map(|(n, a)| (n, node_to_expr(a, expr_arena)))
+                .collect(),
+            default: default.map(|d| Arc::new(node_to_expr(d, expr_arena))),
         },
         AExpr::Function {
             input,

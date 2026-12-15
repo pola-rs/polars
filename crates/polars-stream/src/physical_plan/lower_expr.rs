@@ -298,6 +298,8 @@ fn lower_exprs_with_ctx(
         match ctx.expr_arena.get(expr).clone() {
             // Handled separately in `Eval` expressions.
             AExpr::Element | AExpr::EvalColumn(_) => unreachable!(),
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => unreachable!(),
             // Mapped to `Column` in `StructEval`.
             AExpr::StructField(_) => unreachable!(),
 
@@ -1459,11 +1461,11 @@ fn lower_exprs_with_ctx(
                 mut inputs,
             } => {
                 let nodes: Vec<Node> = std::iter::once(inner)
-                    .chain(inputs.iter().map(|i| i.node()))
+                    .chain(inputs.iter().map(|i| i.1))
                     .collect();
                 let (trans_input, trans_exprs) = lower_exprs_with_ctx(input, &nodes, ctx)?;
                 for (i, node) in inputs.iter_mut().zip(&trans_exprs[1..]) {
-                    i.set_node(*node);
+                    i.1 = *node;
                 }
                 let union_match = AExpr::UnionMatch {
                     expr: trans_exprs[0],

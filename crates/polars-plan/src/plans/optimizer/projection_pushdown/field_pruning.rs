@@ -718,10 +718,10 @@ impl<'a> SelectionWalker<'a> {
                 };
                 let new_expr = walk(expr);
                 let mut changed = new_expr != expr;
-                for input in &mut inputs {
-                    let new_node = walk(input.node());
-                    changed |= new_node != input.node();
-                    input.set_node(new_node);
+                for (_, input) in &mut inputs {
+                    let new_node = walk(*input);
+                    changed |= new_node != *input;
+                    *input = new_node;
                 }
                 if !changed {
                     return node;

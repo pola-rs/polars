@@ -155,19 +155,23 @@ impl StackOptimizer {
                                 crate::plans::union_match_schema(inputs, schema, expr_arena)?;
                             let (expr, names, arms, default) =
                                 (*expr, names.clone(), arms.clone(), *default);
-                            let input_nodes: Vec<Node> = inputs.iter().map(ExprIR::node).collect();
+                            let input_nodes: Vec<Node> = inputs.iter().map(|i| i.1).collect();
                             let polars_core::prelude::DataType::Union(fields) = &dtype else {
                                 unreachable!("checked when lowering `union.match`")
                             };
                             exprs.push((expr, schema_idx, false));
                             exprs.extend(input_nodes.into_iter().map(|i| (i, schema_idx, false)));
+                            let arm_schemas = names
+                                .iter()
+                                .map(|name| {
+                                    crate::plans::union_arm_schema(&match_schema, fields, name)
+                                })
+                                .collect::<PolarsResult<Vec<_>>>()?;
                             if let Some(default) = default {
                                 exprs.push((default, schema_stack.len(), false));
-                                schema_stack.push(Arc::new(match_schema.clone()));
+                                schema_stack.push(Arc::new(match_schema));
                             }
-                            for (name, arm) in names.iter().zip(arms).rev() {
-                                let arm_schema =
-                                    crate::plans::union_arm_schema(&match_schema, fields, name)?;
+                            for (arm, arm_schema) in arms.into_iter().zip(arm_schemas).rev() {
                                 exprs.push((arm, schema_stack.len(), false));
                                 schema_stack.push(Arc::new(arm_schema));
                             }

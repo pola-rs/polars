@@ -173,6 +173,33 @@ impl From<IRAggExpr> for GroupByMethod {
     }
 }
 
+/// What an arm or the `default` of a `union.match` reads from the scope enclosing the match.
+#[cfg(feature = "dtype-union")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum UnionMatchCapture {
+    Column(PlSmallStr),
+    /// A field of the struct of an enclosing `struct.with_fields`.
+    Field(PlSmallStr),
+    /// The `pl.element()` of an enclosing `eval`, which only the `default` can read.
+    Element,
+}
+
+#[cfg(feature = "dtype-union")]
+impl UnionMatchCapture {
+    /// The expression that reads this value in the scope enclosing the match.
+    pub fn to_expr(&self) -> Expr {
+        match self {
+            Self::Column(name) => Expr::Column(name.clone()),
+            #[cfg(feature = "dtype-struct")]
+            Self::Field(name) => Expr::Field(Arc::new([name.clone()])),
+            #[cfg(not(feature = "dtype-struct"))]
+            Self::Field(_) => unreachable!("`pl.field` requires the `dtype-struct` feature"),
+            Self::Element => Expr::Element,
+        }
+    }
+}
+
 /// IR expression node that is allocated in an [`Arena`][polars_utils::arena::Arena].
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
@@ -184,6 +211,10 @@ pub enum AExpr {
     /// A column of the frame read in the `evaluation` of an `Eval`: the output of the one of its
     /// `columns` with this name, a single value per evaluated list.
     EvalColumn(PlSmallStr),
+    /// A value of the scope enclosing a `union.match`, read by one of its arms or its `default`
+    /// on the rows that it covers.
+    #[cfg(feature = "dtype-union")]
+    UnionMatchInput(UnionMatchCapture),
     Explode {
         expr: Node,
         options: ExplodeOptions,
@@ -270,8 +301,7 @@ pub enum AExpr {
     /// variant's value, and `default` on the other non-null rows.
     ///
     /// Like the evaluation of an `Eval`, the arms and `default` are not inputs: they read the
-    /// values of `inputs` through `EvalColumn`s named by their output names, resolved against
-    /// [`union_match_schema`].
+    /// `inputs` through [`AExpr::UnionMatchInput`], resolved against [`union_match_schema`].
     #[cfg(feature = "dtype-union")]
     UnionMatch {
         expr: Node,
@@ -279,8 +309,9 @@ pub enum AExpr {
         names: Vec<PlSmallStr>,
         arms: Vec<Node>,
         default: Option<Node>,
-        /// The values of the enclosing scope that the arms and `default` read.
-        inputs: Vec<ExprIR>,
+        /// The values of the enclosing scope that the arms and `default` read, each with the
+        /// expression that computes it there.
+        inputs: Vec<(UnionMatchCapture, Node)>,
     },
     Function {
         /// Function arguments

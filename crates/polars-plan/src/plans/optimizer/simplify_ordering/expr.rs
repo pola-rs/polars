@@ -239,6 +239,9 @@ impl ExprOrderSimplifier<'_> {
             },
             AExpr::Element => self.element_ordering.unwrap_or(O::INDEPENDENT),
             AExpr::EvalColumn(_) => O::INDEPENDENT,
+            // Read row by row from an input of the match, which has its ordering.
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => O::INDEPENDENT,
 
             #[cfg(feature = "dtype-union")]
             AExpr::UnionMatch { .. } => {
@@ -255,12 +258,12 @@ impl ExprOrderSimplifier<'_> {
                     unreachable!()
                 };
                 let (union, n_arms, default) = (*expr, arms.len(), *default);
-                let inputs: Vec<Node> = inputs.iter().map(|i| i.node()).collect();
+                let inputs: Vec<Node> = inputs.iter().map(|i| i.1).collect();
 
                 let union_ordering = self.rec(union, RS::NO_DEORDER);
                 let mut acc = ExprOrderAcc::default();
                 acc.add(union_ordering, union);
-                // The arms and default read the inputs row by row, as `EvalColumn`s.
+                // The arms and default read the inputs row by row.
                 for node in inputs {
                     acc.add(self.rec(node, RS::NO_DEORDER), node);
                 }

@@ -324,6 +324,8 @@ pub fn aexpr_projection_height(
 
         Element => H::Column,
         EvalColumn(_) => H::Scalar,
+        #[cfg(feature = "dtype-union")]
+        UnionMatchInput(_) => H::Column,
         #[cfg(feature = "dtype-struct")]
         StructField(_) => H::Unknown,
         Literal(lv) => {

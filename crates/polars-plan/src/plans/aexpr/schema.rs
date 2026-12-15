@@ -107,6 +107,18 @@ impl AExpr {
                 .schema
                 .get_field(name)
                 .ok_or_else(|| ctx.schema.column_not_found_err(name)),
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(input) => match input {
+                UnionMatchCapture::Column(name) => ctx
+                    .schema
+                    .get_field(name)
+                    .ok_or_else(|| ctx.schema.column_not_found_err(name)),
+                #[cfg(feature = "dtype-struct")]
+                UnionMatchCapture::Field(name) => StructField(name.clone()).to_field_impl(ctx),
+                #[cfg(not(feature = "dtype-struct"))]
+                UnionMatchCapture::Field(_) => Err(polars_err!(invalid_field_use)),
+                UnionMatchCapture::Element => Element.to_field_impl(ctx),
+            },
             #[cfg(feature = "dtype-struct")]
             StructField(name) => {
                 let struct_field = ctx
@@ -493,6 +505,11 @@ impl AExpr {
                 None => input[0].output_name().clone(),
             },
             Column(name) | EvalColumn(name) => name.clone(),
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(input) => match input {
+                UnionMatchCapture::Column(name) | UnionMatchCapture::Field(name) => name.clone(),
+                UnionMatchCapture::Element => PlSmallStr::EMPTY,
+            },
             #[cfg(feature = "dtype-struct")]
             StructField(name) => name.clone(),
             Literal(lv) => lv.output_column_name().clone(),
@@ -516,17 +533,32 @@ pub fn eval_schema(
     Ok(out)
 }
 
-/// The schema that the `default` of a `union.match` is resolved against: `schema` with the
-/// outputs of its `inputs`.
+/// The schema that the `default` of a `union.match` is resolved against, which holds its
+/// `inputs` only: a column under its name, the element as the element, and the fields as the
+/// fields of the struct of a `struct.with_fields`.
 #[cfg(feature = "dtype-union")]
 pub fn union_match_schema(
-    inputs: &[ExprIR],
+    inputs: &[(UnionMatchCapture, Node)],
     schema: &Schema,
     arena: &Arena<AExpr>,
 ) -> PolarsResult<Schema> {
-    let mut out = schema.clone();
-    for field in func_args_to_fields(inputs, &ToFieldContext::new(arena, schema))? {
-        out.with_column(field.name, field.dtype);
+    let ctx = ToFieldContext::new(arena, schema);
+    let mut out = Schema::with_capacity(inputs.len() + 1);
+    let mut fields = Schema::default();
+    for (capture, node) in inputs {
+        let dtype = arena.get(*node).to_dtype(&ctx)?;
+        match capture {
+            UnionMatchCapture::Column(name) => out.with_column(name.clone(), dtype),
+            UnionMatchCapture::Element => out.with_column(get_pl_element_name(), dtype),
+            UnionMatchCapture::Field(name) => fields.with_column(name.clone(), dtype),
+        };
+    }
+    #[cfg(feature = "dtype-struct")]
+    if !fields.is_empty() {
+        out.with_column(
+            get_pl_structfields_name(),
+            DataType::Struct(Arc::new(fields)),
+        );
     }
     Ok(out)
 }

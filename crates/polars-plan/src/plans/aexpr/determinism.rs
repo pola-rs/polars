@@ -43,7 +43,7 @@ pub fn is_inherently_nondeterministic_top_level(ae: &AExpr) -> bool {
         AExpr::StructField(_) | AExpr::StructEval { .. } => false,
 
         #[cfg(feature = "dtype-union")]
-        AExpr::UnionMatch { .. } => false,
+        AExpr::UnionMatch { .. } | AExpr::UnionMatchInput(_) => false,
 
         #[cfg(feature = "dynamic_group_by")]
         AExpr::Rolling { .. } => false,

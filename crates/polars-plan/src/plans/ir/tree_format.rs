@@ -39,6 +39,14 @@ impl fmt::Display for TreeFmtAExpr<'_> {
                 return f.write_char(')');
             },
             AExpr::Column(name) | AExpr::EvalColumn(name) => return write!(f, "col({name})"),
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(input) => {
+                return match input {
+                    UnionMatchCapture::Column(name) => write!(f, "col({name})"),
+                    UnionMatchCapture::Field(name) => write!(f, "field({name})"),
+                    UnionMatchCapture::Element => f.write_str("element()"),
+                };
+            },
             #[cfg(feature = "dtype-struct")]
             AExpr::StructField(name) => return write!(f, "field({name})"),
             AExpr::Literal(lv) => return write!(f, "lit({lv:?})"),

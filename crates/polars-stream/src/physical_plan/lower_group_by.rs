@@ -345,6 +345,8 @@ fn try_lower_elementwise_scalar_agg_expr(
     match expr_arena.get(expr) {
         // Should be handled separately in `Eval`.
         AExpr::Element | AExpr::EvalColumn(_) => unreachable!(),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => unreachable!(),
 
         AExpr::StructField(_) => {
             // Reflecting StructEval expr state is not yet supported.

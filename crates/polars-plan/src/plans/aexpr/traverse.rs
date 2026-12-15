@@ -16,6 +16,8 @@ impl AExpr {
 
         match self {
             Element | EvalColumn(_) | Column(_) | Literal(_) | Len => {},
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => {},
             #[cfg(feature = "dtype-struct")]
             StructField(_) => {},
             BinaryExpr { left, op: _, right } => {
@@ -91,7 +93,7 @@ impl AExpr {
             #[cfg(feature = "dtype-union")]
             UnionMatch { expr, inputs, .. } => {
                 container.extend([*expr]);
-                container.extend(inputs.iter().map(ExprIR::node));
+                container.extend(inputs.iter().map(|(_, node)| *node));
             },
             Slice {
                 input,
@@ -116,6 +118,8 @@ impl AExpr {
 
         match self {
             Element | EvalColumn(_) | Column(_) | Literal(_) | Len => {},
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => {},
             #[cfg(feature = "dtype-struct")]
             StructField(_) => {},
             BinaryExpr { left, op: _, right } => {
@@ -193,7 +197,7 @@ impl AExpr {
             },
             #[cfg(feature = "dtype-union")]
             UnionMatch { expr, inputs, .. } => {
-                container.extend(inputs.iter().rev().map(ExprIR::node));
+                container.extend(inputs.iter().rev().map(|(_, node)| *node));
                 container.extend([*expr]);
             },
             Slice {
@@ -232,7 +236,7 @@ impl AExpr {
             },
             #[cfg(feature = "dtype-union")]
             UnionMatch { expr, inputs, .. } => {
-                container.extend(inputs.iter().rev().map(ExprIR::node));
+                container.extend(inputs.iter().rev().map(|(_, node)| *node));
                 container.extend([*expr]);
             },
             expr => expr.inputs_rev(container),
@@ -249,6 +253,8 @@ impl AExpr {
 
         match self {
             Element | EvalColumn(_) | Column(_) | Literal(_) | Len => {},
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => {},
             #[cfg(feature = "dtype-struct")]
             StructField(_) => {},
             BinaryExpr { left, op: _, right } => {
@@ -332,7 +338,7 @@ impl AExpr {
             } => {
                 container.extend(*default);
                 container.extend(arms.iter().rev().copied());
-                container.extend(inputs.iter().rev().map(ExprIR::node));
+                container.extend(inputs.iter().rev().map(|(_, node)| *node));
                 container.extend([*expr]);
             },
             Slice {
@@ -349,6 +355,8 @@ impl AExpr {
         use AExpr::*;
         let input = match &mut self {
             Element | EvalColumn(_) | Column(_) | Literal(_) | Len => return self,
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => return self,
             #[cfg(feature = "dtype-struct")]
             StructField(_) => return self,
             Cast { expr, .. } => expr,
@@ -428,8 +436,8 @@ impl AExpr {
             } => {
                 assert_eq!(inputs.len(), 1 + match_inputs.len());
                 *expr = inputs[0];
-                for (e, node) in match_inputs.iter_mut().zip(&inputs[1..]) {
-                    e.set_node(*node);
+                for ((_, e), node) in match_inputs.iter_mut().zip(&inputs[1..]) {
+                    *e = *node;
                 }
                 return self;
             },
@@ -479,6 +487,8 @@ impl AExpr {
         use AExpr::*;
         let input = match &mut self {
             Element | EvalColumn(_) | Column(_) | Literal(_) | Len => return self,
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => return self,
             #[cfg(feature = "dtype-struct")]
             StructField(_) => return self,
             Cast { expr, .. } => expr,
@@ -568,8 +578,8 @@ impl AExpr {
                     1 + n_inputs + n_arms + default.is_some() as usize
                 );
                 *expr = inputs[0];
-                for (e, node) in match_inputs.iter_mut().zip(&inputs[1..]) {
-                    e.set_node(*node);
+                for ((_, e), node) in match_inputs.iter_mut().zip(&inputs[1..]) {
+                    *e = *node;
                 }
                 arms.copy_from_slice(&inputs[1 + n_inputs..1 + n_inputs + n_arms]);
                 if let Some(default) = default {

@@ -541,6 +541,12 @@ impl Display for ExprIRDisplay<'_> {
                 f.write_char(')')
             },
             Column(name) | EvalColumn(name) => write!(f, "col(\"{name}\")"),
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(input) => match input {
+                UnionMatchCapture::Column(name) => write!(f, "col(\"{name}\")"),
+                UnionMatchCapture::Field(name) => write!(f, "field(\"{name}\")"),
+                UnionMatchCapture::Element => f.write_str("element()"),
+            },
             #[cfg(feature = "dtype-struct")]
             StructField(name) => write!(f, "field(\"{name}\")"),
             Literal(v) => write!(f, "{v:?}"),
