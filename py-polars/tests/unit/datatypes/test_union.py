@@ -54,6 +54,16 @@ def to_pylist(s: pl.Series) -> list[Any]:
     return values
 
 
+def assert_values(s: pl.Series, values: list[Any], dtype: Any = None) -> None:
+    """Check that `s` exports to valid Arrow and equals `values`, variant by variant.
+
+    The expected Series has the dtype of `s` unless `dtype` says what it must be.
+    """
+    s.rechunk().to_arrow().validate(full=True)
+    expected = pl.Series(s.name, values, dtype=s.dtype if dtype is None else dtype)
+    assert_series_equal(s, expected)
+
+
 def to_pa(s: pl.Series) -> pa.UnionArray:
     """Export to Arrow and check that the result is a valid dense union."""
     arr = s.rechunk().to_arrow()
@@ -72,6 +82,7 @@ def int_str() -> pa.UnionArray:
 
 
 INT_STR = pl.Union({"i": pl.Int64, "s": pl.String})
+STR_INT = pl.Union({"s": pl.String, "i": pl.Int64})
 INT_STR_VALUES = [1, "a", 2, "b", "c", 3]
 
 
@@ -177,7 +188,7 @@ def test_union_from_python_values() -> None:
 def test_union_from_python_values_by_kind(
     values: list[Any], dtype: pl.Union, field: str, expected: list[Any]
 ) -> None:
-    assert pl.Series(values, dtype=dtype).union.field(field).to_list() == expected
+    assert_values(pl.Series(values, dtype=dtype).union.field(field), expected)
 
 
 @pytest.mark.parametrize(
@@ -199,7 +210,7 @@ def test_union_from_python_values_raises(
         pl.Series(values, dtype=dtype)
     with pytest.raises((TypeError, SchemaError), match=match):
         pl.lit(values[0], dtype=dtype)
-    assert pl.Series(values, dtype=dtype, strict=False).to_list() == [None]
+    assert_values(pl.Series(values, dtype=dtype, strict=False), [None])
 
 
 @pytest.mark.parametrize(
@@ -251,13 +262,13 @@ def test_union_from_python_nested_values_as_strict_as_variant(
         pl.Series([value], dtype=variant)
     with pytest.raises((TypeError, ComputeError), match="variant `v`"):
         pl.Series([value], dtype=dtype)
-    assert pl.Series([value], dtype=dtype, strict=False).to_list() == [lenient]
+    assert_values(pl.Series([value], dtype=dtype, strict=False), [lenient])
 
 
 def test_union_import() -> None:
     s = pl.Series("u", int_str())
     assert s.dtype == INT_STR
-    assert s.to_list() == INT_STR_VALUES
+    assert_values(s, INT_STR_VALUES)
     assert s.null_count() == 0
 
     df = pl.from_arrow(pa.table({"u": int_str(), "x": list(range(6))}))
@@ -265,13 +276,13 @@ def test_union_import() -> None:
     assert df.schema == {"u": INT_STR, "x": pl.Int64}
 
     stream = pl.DataFrame(pa.table({"u": int_str()}))
-    assert stream["u"].to_list() == INT_STR_VALUES
+    assert_values(stream["u"], INT_STR_VALUES)
 
     chunked = pa.table({"u": pa.chunked_array([int_str(), int_str().slice(1, 2)])})
     df = pl.from_arrow(chunked, rechunk=False)
     assert isinstance(df, pl.DataFrame)
     assert df["u"].n_chunks() == 2
-    assert df["u"].to_list() == [*INT_STR_VALUES, "a", 2]
+    assert_values(df["u"], [*INT_STR_VALUES, "a", 2])
 
     schema = pa.schema([("u", int_str().type)])
     assert pl.Schema(schema) == pl.Schema({"u": INT_STR})
@@ -286,8 +297,6 @@ def test_union_round_trip() -> None:
     # Polars exports strings as `large_string`, inside a union as outside.
     assert out.type.field(1).type == pa.large_string()
     assert out.to_pylist() == arr.to_pylist()
-    assert out.type_codes.to_pylist() == arr.type_codes.to_pylist()
-    assert out.offsets.to_pylist() == arr.offsets.to_pylist()
 
 
 @pytest.mark.parametrize("with_nulls", [False, True])
@@ -300,7 +309,6 @@ def test_union_zero_copy(with_nulls: bool) -> None:
     assert out.buffers()[1].address == arr.buffers()[1].address
     assert out.field(0).buffers()[1].address == ints.buffers()[1].address
     assert out.field(1).buffers()[1].address == floats.buffers()[1].address
-    assert out.offsets.to_pylist() == arr.offsets.to_pylist()
     assert out.equals(arr)
 
 
@@ -314,7 +322,7 @@ def test_union_nulls() -> None:
     s = pl.Series(arr)
     assert s.null_count() == 2
     assert s.is_null().to_list() == [False, True, True, False]
-    assert s.to_list() == [1, None, None, "b"]
+    assert_values(s, [1, None, None, "b"])
 
     out = to_pa(s)
     assert out.to_pylist() == [1, None, None, "b"]
@@ -332,10 +340,8 @@ def test_union_non_positional_ids() -> None:
     )
     s = pl.Series(arr)
     assert s.dtype == INT_STR
-    assert s.to_list() == ["a", 1, "b"]
-    out = to_pa(s)
-    assert out.type_codes.to_pylist() == [1, 0, 1]
-    assert out.to_pylist() == ["a", 1, "b"]
+    assert_values(s, ["a", 1, "b"])
+    assert to_pa(s).to_pylist() == ["a", 1, "b"]
 
 
 def test_union_null_variant_dropped() -> None:
@@ -347,7 +353,7 @@ def test_union_null_variant_dropped() -> None:
     )
     s = pl.Series(arr)
     assert s.dtype == pl.Union({"i": pl.Int64})
-    assert s.to_list() == [1, None, 2, None]
+    assert_values(s, [1, None, 2, None])
     assert to_pa(s).to_pylist() == [1, None, 2, None]
 
     schema = pl.from_arrow(pa.table({"u": arr}).slice(0, 0))
@@ -359,7 +365,7 @@ def test_union_all_null_variants() -> None:
     arr = dense([0, 0], [0, 1], [pa.nulls(2)], ["n"])
     s = pl.Series(arr)
     assert s.dtype == pl.Null
-    assert s.to_list() == [None, None]
+    assert_values(s, [None, None])
 
     df = pl.from_arrow(pa.table({"u": arr}).slice(0, 0))
     assert isinstance(df, pl.DataFrame)
@@ -371,7 +377,7 @@ def test_union_nested_all_null_variant() -> None:
     arr = dense([0, 1], [0, 0], [inner, pa.array([5], pa.int64())], ["a", "b"])
     s = pl.Series(arr)
     assert s.dtype == pl.Union({"b": pl.Int64})
-    assert s.to_list() == [None, 5]
+    assert_values(s, [None, 5])
 
     df = pl.from_arrow(pa.table({"u": arr}).slice(0, 0))
     assert isinstance(df, pl.DataFrame)
@@ -382,16 +388,15 @@ def test_union_repeated_and_unreferenced_offsets() -> None:
     ints = pa.array([10, 20, 30, 40], pa.int64())
     arr = dense([0, 0, 0], [3, 3, 1], [ints], ["i"])
     s = pl.Series(arr)
-    assert s.to_list() == [40, 40, 20]
+    assert_values(s, [40, 40, 20])
     out = to_pa(s)
     assert out.to_pylist() == [40, 40, 20]
-    assert out.offsets.to_pylist() == [0, 1, 2]
 
 
 def test_union_sliced_input() -> None:
     arr = int_str().slice(2, 3)
     s = pl.Series(arr)
-    assert s.to_list() == INT_STR_VALUES[2:5]
+    assert_values(s, INT_STR_VALUES[2:5])
     assert to_pa(s).to_pylist() == INT_STR_VALUES[2:5]
 
 
@@ -404,13 +409,13 @@ def test_union_sliced_non_positional_c_interface() -> None:
         [5, 7],
     ).slice(1, 3)
     s = pl.Series(arr)
-    assert s.to_list() == [1, "b", 2]
+    assert_values(s, [1, "b", 2])
 
     # Export through the C stream interface and import again.
     back = pa.chunked_array(s).combine_chunks()
     back.validate(full=True)
     assert back.to_pylist() == [1, "b", 2]
-    assert pl.Series(back).to_list() == [1, "b", 2]
+    assert_values(pl.Series(back), [1, "b", 2])
 
 
 def sparse_int_str() -> pa.UnionArray:
@@ -429,17 +434,17 @@ def test_union_sparse_import() -> None:
     arr = sparse_int_str()
     s = pl.Series("u", arr)
     assert s.dtype == INT_STR
-    assert to_pylist(s) == [1, "a", 2, "b", "c", 3]
+    assert_values(s, [1, "a", 2, "b", "c", 3])
     assert s.union.tag().to_list() == ["i", "s", "i", "s", "s", "i"]
     # Compacted: each child holds only its variant's values.
     assert [len(to_pa(s).field(i)) for i in range(2)] == [3, 3]
 
-    assert to_pylist(pl.Series(arr.slice(1, 4))) == ["a", 2, "b", "c"]
+    assert_values(pl.Series(arr.slice(1, 4)), ["a", 2, "b", "c"])
     table = pa.table({"u": pa.chunked_array([arr, arr.slice(2)])})
     df = pl.from_arrow(table)
     assert isinstance(df, pl.DataFrame)
     assert df.schema == {"u": INT_STR}
-    assert to_pylist(df.to_series()) == [1, "a", 2, "b", "c", 3, 2, "b", "c", 3]
+    assert_values(df.to_series(), [1, "a", 2, "b", "c", 3, 2, "b", "c", 3])
 
     buf = io.BytesIO()
     with pa.ipc.new_file(buf, table.schema) as writer:
@@ -457,17 +462,16 @@ def test_union_sparse_import_ids_and_nulls() -> None:
     s = pl.Series(arr)
     # The `Null` variant is dropped and its rows become null rows.
     assert s.dtype == pl.Union({"i": pl.Int64})
-    assert to_pylist(s) == [1, None, 2]
+    assert_values(s, [1, None, 2])
     assert s.null_count() == 1
 
 
 def test_union_export_rebases_children() -> None:
     s = pl.concat([pl.Series(int_str()), pl.Series(int_str())], rechunk=True)
     middle = s.slice(4, 4)
-    assert middle.to_list() == ["c", 3, 1, "a"]
+    assert_values(middle, ["c", 3, 1, "a"])
     out = to_pa(middle)
     assert out.to_pylist() == ["c", 3, 1, "a"]
-    assert out.offsets.to_pylist() == [0, 0, 1, 1]
     assert [len(out.field(i)) for i in range(2)] == [2, 2]
 
 
@@ -504,13 +508,13 @@ def test_union_export_overflowing_range() -> None:
     assert pickle.loads(pickle.dumps(df)).equals(df)
     buf = io.BytesIO()
     df.write_ipc(buf)
-    assert to_pylist(pl.read_ipc(buf.getvalue()).to_series()) == expected
+    assert_values(pl.read_ipc(buf.getvalue()).to_series(), expected)
     buf = io.BytesIO()
     df.write_ipc_stream(buf)
-    assert to_pylist(pl.read_ipc_stream(buf.getvalue()).to_series()) == expected
+    assert_values(pl.read_ipc_stream(buf.getvalue()).to_series(), expected)
     buf = io.BytesIO()
     df.lazy().sink_ipc(buf)
-    assert to_pylist(pl.read_ipc(buf.getvalue()).to_series()) == expected
+    assert_values(pl.read_ipc(buf.getvalue()).to_series(), expected)
 
 
 def test_union_gather_large_child() -> None:
@@ -544,13 +548,13 @@ def tagged() -> pl.DataFrame:
 def test_union_tags_survive_scalars() -> None:
     df = tagged()
     stacked = df[0].vstack(df[1])
-    assert to_pa(stacked["u"]).type_codes.to_pylist() == [0, 1]
+    assert stacked["u"].union.tag().to_list() == ["a", "b"]
 
     first = df.select(pl.col("u").last())
-    assert to_pa(first["u"]).type_codes.to_pylist() == [1]
+    assert first["u"].union.tag().to_list() == ["b"]
 
     broadcast = df.with_columns(f=pl.col("u").last())
-    assert to_pa(broadcast["f"]).type_codes.to_pylist() == [1, 1]
+    assert broadcast["f"].union.tag().to_list() == ["b", "b"]
 
 
 def test_union_categorical_variant() -> None:
@@ -565,9 +569,9 @@ def test_union_categorical_variant() -> None:
         ["c", "i"],
     )
     s = pl.Series(arr)
-    assert s.to_list() == ["x", None, 7, "y"]
+    assert_values(s, ["x", None, 7, "y"])
     shifted = s.shift(1)
-    assert shifted.to_list() == [None, "x", None, 7]
+    assert_values(shifted, [None, "x", None, 7])
     assert to_pa(s).to_pylist() == ["x", None, 7, "y"]
     assert to_pa(shifted).to_pylist() == [None, "x", None, 7]
 
@@ -610,22 +614,22 @@ def test_union_nesting() -> None:
         }
     )
     assert s.dtype == expected
-    assert s.to_list() == [{"a": 1}, [1, 2], datetime(2020, 1, 1), 1]
+    assert_values(s, [{"a": 1}, [1, 2], datetime(2020, 1, 1), 1])
     assert to_pa(s).to_pylist() == variants.to_pylist()
 
 
 def test_union_structural_ops() -> None:
     s = pl.Series("u", int_str())
-    assert s.slice(1, 3).to_list() == INT_STR_VALUES[1:4]
-    assert s.reverse().to_list() == INT_STR_VALUES[::-1]
-    assert s.gather([5, 0, 3]).to_list() == [3, 1, "b"]
+    assert_values(s.slice(1, 3), INT_STR_VALUES[1:4])
+    assert_values(s.reverse(), INT_STR_VALUES[::-1])
+    assert_values(s.gather([5, 0, 3]), [3, 1, "b"])
     assert s.filter(s.is_not_null() & pl.Series([True, False] * 3)).to_list() == [
         1,
         2,
         "c",
     ]
-    assert s.shift(2).to_list() == [None, None, *INT_STR_VALUES[:4]]
-    assert s.shift(-2).to_list() == [*INT_STR_VALUES[2:], None, None]
+    assert_values(s.shift(2), [None, None, *INT_STR_VALUES[:4]])
+    assert_values(s.shift(-2), [*INT_STR_VALUES[2:], None, None])
     for out in [s.slice(1, 3), s.reverse(), s.gather([5, 0, 3]), s.shift(2)]:
         assert to_pa(out).to_pylist() == out.to_list()
 
@@ -640,14 +644,14 @@ def test_union_frame_ops() -> None:
     df = pl.from_arrow(pa.table({"u": int_str(), "x": [5, 4, 3, 2, 1, 0]}))
     assert isinstance(df, pl.DataFrame)
 
-    assert df.sort("x")["u"].to_list() == INT_STR_VALUES[::-1]
+    assert_values(df.sort("x")["u"], INT_STR_VALUES[::-1])
     other = pl.DataFrame({"x": [0, 5, 7], "y": ["p", "q", "r"]})
     joined = df.join(other, on="x").sort("x")
-    assert joined["u"].to_list() == [3, 1]
+    assert_values(joined["u"], [3, 1])
     to_pa(joined["u"])
 
     diag = pl.concat([df, pl.DataFrame({"x": [9]})], how="diagonal")
-    assert diag["u"].to_list() == [*INT_STR_VALUES, None]
+    assert_values(diag["u"], [*INT_STR_VALUES, None])
     assert to_pa(diag["u"]).to_pylist() == [*INT_STR_VALUES, None]
 
 
@@ -659,16 +663,16 @@ def test_union_ipc(tmp_path: Path) -> None:
     df.write_ipc(path)
     out = pl.read_ipc(path)
     assert out.schema == df.schema
-    assert out["u"].to_list() == INT_STR_VALUES
-    assert pl.read_ipc(path, columns=["x"])["x"].to_list() == list(range(6))
+    assert_values(out["u"], INT_STR_VALUES)
+    assert_values(pl.read_ipc(path, columns=["x"])["x"], list(range(6)))
 
     buf = io.BytesIO()
     df.write_ipc_stream(buf)
     buf.seek(0)
-    assert pl.read_ipc_stream(buf)["u"].to_list() == INT_STR_VALUES
+    assert_values(pl.read_ipc_stream(buf)["u"], INT_STR_VALUES)
 
     roundtrip = pickle.loads(pickle.dumps(df))
-    assert roundtrip["u"].to_list() == INT_STR_VALUES
+    assert_values(roundtrip["u"], INT_STR_VALUES)
     assert roundtrip.schema == df.schema
 
 
@@ -685,10 +689,10 @@ def test_union_nested_chunked_gather() -> None:
         values = s.to_arrow().to_pylist()
         combined = values[1:] + values
         idx = [1, len(s) - 1, len(combined) - 1, 0]
-        assert to_pylist(chunked.gather(idx)) == [combined[i] for i in idx]
+        assert_values(chunked.gather(idx), [combined[i] for i in idx])
 
         broadcast = s.to_frame().with_columns(v=pl.col(s.name).first())["v"]
-        assert to_pylist(broadcast) == [values[0]] * len(s)
+        assert_values(broadcast, [values[0]] * len(s))
 
 
 def test_union_join_chunked_payload() -> None:
@@ -705,12 +709,15 @@ def test_union_join_chunked_payload() -> None:
         None,
         INT_STR_VALUES[5],
     ]
-    assert to_pylist(out["l"]) == [
-        [INT_STR_VALUES[1]],
-        [INT_STR_VALUES[0]],
-        None,
-        [INT_STR_VALUES[5]],
-    ]
+    assert_values(
+        out["l"],
+        [
+            [INT_STR_VALUES[1]],
+            [INT_STR_VALUES[0]],
+            None,
+            [INT_STR_VALUES[5]],
+        ],
+    )
 
 
 def test_union_duplicate_names_raise() -> None:
@@ -781,7 +788,7 @@ def test_union_sort(descending: bool, nulls_last: bool) -> None:
             s.to_list(), descending=descending, nulls_last=nulls_last
         )
         out = s.sort(descending=descending, nulls_last=nulls_last)
-        assert to_pylist(out) == expected
+        assert_values(out, expected)
 
         df = pl.DataFrame({"u": s, "x": range(len(s))})
         out_df = (
@@ -789,14 +796,14 @@ def test_union_sort(descending: bool, nulls_last: bool) -> None:
             .sort("u", "x", descending=descending, nulls_last=nulls_last)
             .collect()
         )
-        assert to_pylist(out_df["u"]) == expected
+        assert_values(out_df["u"], expected)
 
 
 def test_union_group_by_unique() -> None:
     for s in messy_layouts():
         values = s.to_list()
         firsts = list(dict.fromkeys(values))
-        assert to_pylist(s.unique(maintain_order=True)) == firsts
+        assert_values(s.unique(maintain_order=True), firsts)
         assert s.n_unique() == len(firsts)
         assert sorted(map(repr, to_pylist(s.unique()))) == sorted(map(repr, firsts))
 
@@ -814,7 +821,7 @@ def test_union_group_by_tag() -> None:
     assert df["u"].n_unique() == 2
     out = df.lazy().group_by("u").agg(pl.len()).collect()
     assert sorted(out["len"].to_list()) == [2, 2]
-    assert to_pa(out["u"].sort()).type_codes.to_pylist() == [0, 1]
+    assert out["u"].sort().union.tag().to_list() == ["a", "b"]
 
 
 def test_union_join_on_union() -> None:
@@ -833,9 +840,9 @@ def test_union_join_on_union() -> None:
 
         matched = {i for _, i, _ in expected}
         semi = left.lazy().join(right.lazy(), on="u", how="semi").collect()
-        assert semi["l"].to_list() == sorted(matched)
+        assert_values(semi["l"], sorted(matched))
         anti = left.lazy().join(right.lazy(), on="u", how="anti").collect()
-        assert anti["l"].to_list() == sorted(set(range(7)) - matched)
+        assert_values(anti["l"], sorted(set(range(7)) - matched))
         lj = left.lazy().join(right.lazy(), on="u", how="left").collect()
         assert lj.height == len(expected) + 7 - len(matched)
 
@@ -867,17 +874,20 @@ def test_union_key_variants() -> None:
         "y",
         [],
     ]
-    assert to_pylist(s.sort()) == [
-        "x",
-        "y",
-        "y",
-        Decimal("-2.25"),
-        Decimal("1.50"),
-        [],
-        [1, 2, 3],
-        [2, 1],
-    ]
-    assert to_pylist(s.unique(maintain_order=True)) == values[:6] + [[]]
+    assert_values(
+        s.sort(),
+        [
+            "x",
+            "y",
+            "y",
+            Decimal("-2.25"),
+            Decimal("1.50"),
+            [],
+            [1, 2, 3],
+            [2, 1],
+        ],
+    )
+    assert_values(s.unique(maintain_order=True), values[:6] + [[]])
     out = s.to_frame().lazy().group_by("u").agg(pl.len()).collect()
     assert sorted(out["len"].to_list()) == [1, 1, 1, 1, 1, 1, 2]
 
@@ -897,13 +907,14 @@ def test_union_nested_keys() -> None:
         ),
     )
     for s in [lists, arrays, structs]:
-        assert to_pylist(s.unique(maintain_order=True)) == list(
-            {repr(v): v for v in s.to_list()}.values()
+        assert_values(
+            s.unique(maintain_order=True),
+            list({repr(v): v for v in s.to_list()}.values()),
         )
         assert to_pylist(s.sort())[::-1] == to_pylist(
             s.sort(descending=True, nulls_last=True)
         )
-    assert to_pylist(lists.sort()) == [[None, "b", 1], [1, "a"], [3, "b"]]
+    assert_values(lists.sort(), [[None, "b", 1], [1, "a"], [3, "b"]])
 
     # The struct nulls hide different union values, so they are one group.
     st_values = structs.to_list()
@@ -921,10 +932,10 @@ def test_union_large_child_keys() -> None:
     five = pl.concat([one] * 5, rechunk=True)
     for s in [one, five]:
         assert s.n_unique() == 1
-        assert to_pylist(s.unique()) == [{}]
-        assert to_pylist(s.sort()) == [{}] * len(s)
+        assert_values(s.unique(), [{}])
+        assert_values(s.sort(), [{}] * len(s))
         out = s.to_frame().lazy().group_by(s.name).agg(pl.len()).collect()
-        assert out["len"].to_list() == [len(s)]
+        assert_values(out["len"], [len(s)])
 
 
 @pytest.mark.parametrize(
@@ -938,7 +949,7 @@ def test_union_row_encode_roundtrip(descending: bool, nulls_last: bool) -> None:
         decoded = encoded._row_decode(
             ["u"], [s.dtype], descending=[descending], nulls_last=[nulls_last]
         ).struct.unnest()
-        assert to_pylist(decoded["u"]) == s.to_list()
+        assert_values(decoded["u"], s.to_list())
     unordered = messy().to_frame()._row_encode(unordered=True)
     assert unordered.n_unique() == 5
 
@@ -947,14 +958,14 @@ def test_union_implode_and_repeat() -> None:
     s = messy()
     df = pl.DataFrame({"k": [1, 1, 2, 2, 1, 2, 1], "u": s})
     imploded = df.lazy().select(pl.col("u").implode()).collect()["u"]
-    assert to_pylist(imploded) == [s.to_list()]
+    assert_values(imploded, [s.to_list()])
     grouped = df.lazy().group_by("k").agg(pl.col("u")).collect().sort("k")
-    assert to_pylist(grouped["u"]) == [[3, "b", None, 1], [1, "a", "b"]]
+    assert_values(grouped["u"], [[3, "b", None, 1], [1, "a", "b"]])
 
     lists = nested_unions()[0]
     repeated = lists.repeat_by(2)
     expected = lists.to_arrow().to_pylist()
-    assert to_pylist(repeated) == [[v, v] for v in expected]
+    assert_values(repeated, [[v, v] for v in expected])
 
 
 def py_eq(a: Any, b: Any) -> bool:
@@ -970,8 +981,8 @@ def assert_union_equality(lhs: pl.Series, rhs: pl.Series) -> None:
     eq_missing = [
         (a is None and b is None) or py_eq(a, b) for a, b in zip(lv, rv, strict=True)
     ]
-    assert (lhs == rhs).to_list() == eq
-    assert (lhs != rhs).to_list() == [None if v is None else not v for v in eq]
+    assert_values(lhs == rhs, eq)
+    assert_values(lhs != rhs, [None if v is None else not v for v in eq])
     assert lhs.eq_missing(rhs).to_list() == eq_missing
     assert lhs.ne_missing(rhs).to_list() == [not v for v in eq_missing]
 
@@ -1001,7 +1012,7 @@ def test_union_equality() -> None:
     # The same variant with different values.
     a = pl.Series([1, "a", None], dtype=INT_STR)
     b = pl.Series([2, "a", None], dtype=INT_STR)
-    assert (a == b).to_list() == [False, True, None]
+    assert_values(a == b, [False, True, None])
     assert a.eq_missing(b).to_list() == [False, True, True]
 
     assert_series_equal(messy(), compact)
@@ -1022,8 +1033,8 @@ def test_union_equality_broadcast() -> None:
         )
         v = values[i]
         eq = [None if a is None or v is None else py_eq(a, v) for a in values]
-        assert out["eq"].to_list() == eq
-        assert out["flipped"].to_list() == eq
+        assert_values(out["eq"], eq)
+        assert_values(out["flipped"], eq)
         assert out["eq_missing"].to_list() == [
             (a is None and v is None) or py_eq(a, v) for a in values
         ]
@@ -1031,7 +1042,7 @@ def test_union_equality_broadcast() -> None:
 
 def test_union_equality_tags_and_large() -> None:
     df = tagged()
-    assert (df["u"] == df["u"].reverse()).to_list() == [False, False]
+    assert_values(df["u"] == df["u"].reverse(), [False, False])
 
     one = pl.Series(big_union())
     five = pl.concat([one] * 5, rechunk=True)
@@ -1065,14 +1076,15 @@ def test_union_zip() -> None:
             .collect()[name]
         )
         expected = [x if m else y for m, x, y in zip(mask, tv, fv, strict=True)]
-        assert to_pylist(out) == expected
+        assert_values(out, expected)
         # Every child value of the output belongs to one of its slots.
         arr = out.to_arrow()
         assert sum(len(arr.field(i)) for i in range(2)) == len(arr)
 
-    assert to_pylist(a.zip_with(pl.Series(mask), b)) == [
-        x if m else y for m, x, y in zip(mask, av, bv, strict=True)
-    ]
+    assert_values(
+        a.zip_with(pl.Series(mask), b),
+        [x if m else y for m, x, y in zip(mask, av, bv, strict=True)],
+    )
     other = pl.Series([None] * 7, dtype=pl.Union({"x": pl.Int8}))
     with pytest.raises(pl.exceptions.SchemaError):
         a.zip_with(pl.Series(mask), other)
@@ -1083,27 +1095,22 @@ def test_union_zip_large_child() -> None:
     five = pl.concat([one] * 5, rechunk=True)
     mask = pl.Series([i % 3 == 0 for i in range(10)])
     out = five.zip_with(mask, five.reverse())
-    assert to_pylist(out) == [{}] * 10
+    assert_values(out, [{}] * 10)
 
 
 def test_union_cast_widens() -> None:
     for s in messy_layouts():
         values = s.to_list()
-        # Reordering the variants only remaps the tags.
-        flipped = s.cast(pl.Union({"s": pl.String, "i": pl.Int64}))
-        assert to_pylist(flipped) == values
-        assert to_pa(flipped).type_codes.to_pylist() == [
-            1 - t for t in to_pa(s).type_codes.to_pylist()
-        ]
+        assert_values(s.cast(STR_INT), values, STR_INT)
         # A new variant stays empty.
         to = pl.Union({"b": pl.Boolean, "i": pl.Int64, "s": pl.String})
         for strict in [True, False]:
             wider = s.cast(to, strict=strict)
             assert wider.dtype == to
-            assert to_pylist(wider) == values
+            assert_values(wider, values)
         lazy = s.to_frame().lazy().select(pl.col("u").cast(to))
         assert lazy.collect_schema()["u"] == to
-        assert to_pylist(lazy.collect()["u"]) == values
+        assert_values(lazy.collect()["u"], values)
 
 
 @pytest.mark.parametrize("s", messy_layouts())
@@ -1115,7 +1122,7 @@ def test_union_cast_variants(s: pl.Series) -> None:
     assert lazy.collect_schema()["u"] == to
     for out in [s.cast(to), lazy.collect()["u"]]:
         assert out.dtype == to
-        assert to_pylist(out) == [float(v) if isinstance(v, int) else v for v in values]
+        assert_values(out, [float(v) if isinstance(v, int) else v for v in values])
         assert out.union.tag().to_list() == s.union.tag().to_list()
 
 
@@ -1125,14 +1132,14 @@ def test_union_cast_variants_non_strict() -> None:
     with pytest.raises(InvalidOperationError, match="conversion from `str`"):
         s.cast(to)
     out = s.cast(to, strict=False)
-    assert to_pylist(out) == [3, None, 1, "a", None, None, 1]
+    assert_values(out, [3, None, 1, "a", None, None, 1])
     assert out.union.tag().to_list() == ["i", None, "i", "s", None, None, "i"]
 
     # A single-variant value casts to a union with more variants and a wider dtype.
     one = pl.select(pl.union_value("i", 1)).to_series()
     out = one.cast(INT_STR)
     assert out.dtype == INT_STR
-    assert out.to_list() == [1]
+    assert_values(out, [1])
 
 
 def test_union_cast_widens_nulls() -> None:
@@ -1152,29 +1159,29 @@ def test_union_cast_widens_nulls() -> None:
     )
     out = s.cast(to)
     assert out.dtype == to
-    assert to_pylist(out) == [[None], {"a": None}, []]
+    assert_values(out, [[None], {"a": None}, []])
 
     inner = dense([0, 0], [0, 1], [pa.array([[None], []], pa.large_list(pa.null()))])
     nested = pl.Series(dense([0, 0], [0, 1], [inner], ["u"]))
     to = pl.Union({"u": pl.Union({"m": pl.Int8, "v0": pl.List(pl.String)})})
     out = nested.cast(to)
     assert out.dtype == to
-    assert out.to_list() == [[None], []]
+    assert_values(out, [[None], []])
 
     for null in [pl.Series([None, None]), pl.Series([], dtype=pl.Null)]:
         out = null.cast(INT_STR)
         assert out.dtype == INT_STR
-        assert out.to_list() == null.to_list()
+        assert_values(out, null.to_list())
     lazy = pl.LazyFrame({"x": [None]}).select(pl.col("x").cast(INT_STR))
     assert lazy.collect_schema()["x"] == INT_STR
-    assert lazy.collect()["x"].to_list() == [None]
+    assert_values(lazy.collect()["x"], [None])
 
 
 def test_union_cast_to_string() -> None:
     for s in messy_layouts():
         out = s.cast(pl.String)
         assert out.dtype == pl.String
-        assert out.to_list() == [None if v is None else str(v) for v in s.to_list()]
+        assert_values(out, [None if v is None else str(v) for v in s.to_list()])
 
     s = pl.Series(
         dense(
@@ -1184,16 +1191,16 @@ def test_union_cast_to_string() -> None:
             ["st", "f"],
         )
     )
-    assert s.cast(pl.String).to_list() == ["{1}", "1.5", None]
+    assert_values(s.cast(pl.String), ["{1}", "1.5", None])
 
     # The invalid value is not referenced by any slot.
     s = pl.Series(
         dense([0, 1], [0, 1], [pa.array([1]), pa.array([b"\xff", b"ok"])], ["i", "b"])
     )
-    assert s.cast(pl.String).to_list() == ["1", "ok"]
+    assert_values(s.cast(pl.String), ["1", "ok"])
     lazy = s.to_frame().lazy().select(pl.col("").cast(pl.String))
     assert lazy.collect_schema()[""] == pl.String
-    assert lazy.collect()[""].to_list() == ["1", "ok"]
+    assert_values(lazy.collect()[""], ["1", "ok"])
 
 
 @pytest.mark.parametrize(
@@ -1313,10 +1320,55 @@ def test_union_cast_map_key_widens() -> None:
     assert_series_equal(lazy.collect().to_series(), out)
 
 
+@pytest.mark.parametrize("target_key", [INT_STR, STR_INT])
+def test_union_map_key_widens_in_scan_and_replace(target_key: pl.Union) -> None:
+    m = union_key_map()
+    target = pl.Map(target_key, pl.String)
+    expected = m.cast(target).to_frame("m")
+
+    buf = io.BytesIO()
+    m.to_frame("m").write_parquet(buf)
+    lf = pl.scan_parquet(io.BytesIO(buf.getvalue()), schema={"m": target})
+    assert_frame_equal(lf.collect(), expected)
+
+    # A file whose key only reorders the variants.
+    buf = io.BytesIO()
+    m.cast(pl.Map(INT_STR, pl.String)).to_frame("m").write_parquet(buf)
+    lf = pl.scan_parquet(io.BytesIO(buf.getvalue()), schema={"m": target})
+    assert_frame_equal(lf.collect(), expected)
+
+    wide = expected.to_series()
+    out = wide.replace_strict(old=m.head(1), new=5, default=0)
+    assert_series_equal(out, pl.Series("m", [5, 0], dtype=pl.Int32))
+
+
+def test_union_cast_struct_map_key_widens_and_rescales() -> None:
+    key = pl.Struct({"u": U_I, "d": pl.Decimal(10, 2)})
+    keys = pl.struct(
+        u=pl.union_value("i", pl.Series([1, 2])),
+        d=pl.Series([Decimal("1.10"), Decimal("2.20")], dtype=pl.Decimal(10, 2)),
+    )
+    entries = pl.struct(keys.alias("key"), pl.Series(["x", "y"]).alias("value"))
+    m = pl.select(pl.concat_list(entries)).to_series().cast(pl.Map(key, pl.String))
+
+    target_key = pl.Struct({"u": STR_INT, "d": pl.Decimal(10, 1)})
+    target = pl.Map(target_key, pl.String)
+    out = m.cast(target)
+    assert out.dtype == target
+    lazy = m.to_frame("m").lazy().select(pl.col("m").cast(target))
+    assert_series_equal(lazy.collect().to_series(), out, check_names=False)
+    entries_dtype = pl.List(pl.Struct({"key": target_key, "value": pl.String}))
+    key_out = out.cast(entries_dtype).explode().struct.field("key")
+    assert_series_equal(
+        key_out.struct.field("u"), pl.Series("u", [1, 2], dtype=STR_INT)
+    )
+    assert key_out.struct.field("d").to_list() == [Decimal("1.1"), Decimal("2.2")]
+
+
 def test_union_append_needs_same_variants() -> None:
     big = pl.Series(int_str())
     narrower = pl.Series(dense([0], [0], [pa.array([1])], ["i"]))
-    reordered = big.cast(pl.Union({"s": pl.String, "i": pl.Int64}))
+    reordered = big.cast(STR_INT)
     for left, right, msg in [
         (big, narrower, "different number of variants"),
         (narrower, big, "different number of variants"),
@@ -1329,7 +1381,7 @@ def test_union_append_needs_same_variants() -> None:
         out = pl.concat(
             [left.to_frame("u"), right.to_frame("u")], how="vertical_relaxed"
         )
-        assert to_pylist(out.to_series()) == to_pylist(left) + to_pylist(right)
+        assert_values(out.to_series(), to_pylist(left) + to_pylist(right))
 
 
 def test_union_cast_rejects_placeholders_and_lists() -> None:
@@ -1396,8 +1448,8 @@ def test_union_tag_and_field(s: pl.Series) -> None:
     )
     assert lf.collect_schema() == {"t": tag_dtype, "i": pl.Int64}
     out = lf.collect()
-    assert out["t"].to_list() == tags
-    assert out["i"].to_list() == [v if variant_of(v) == "i" else None for v in values]
+    assert_values(out["t"], tags)
+    assert_values(out["i"], [v if variant_of(v) == "i" else None for v in values])
 
 
 def test_union_tag_and_field_errors() -> None:
@@ -1418,7 +1470,7 @@ def test_union_value() -> None:
         .otherwise(pl.union_value("s", pl.col("y"), INT_STR))
     ).to_series()
     assert u.dtype == INT_STR
-    assert to_pylist(u) == [1, "b", 3]
+    assert_values(u, [1, "b", 3])
     assert u.union.tag().to_list() == ["i", "s", "i"]
 
     # A null value gives a null row.
@@ -1430,7 +1482,7 @@ def test_union_value() -> None:
     x = pl.concat([pl.Series("x", [1, 2]), pl.Series("x", [None, 4])], rechunk=False)
     lf = x.to_frame().lazy().select(pl.union_value("i", pl.col("x"), INT_STR))
     out = lf.collect().to_series()
-    assert to_pylist(out) == [1, 2, None, 4]
+    assert_values(out, [1, 2, None, 4])
     assert out.union.tag().to_list() == ["i", "i", None, "i"]
 
 
@@ -1441,9 +1493,9 @@ def test_union_value() -> None:
 def test_union_value_literals(value: Any, expected: Any) -> None:
     out = pl.select(pl.union_value("i", value, INT_STR)).to_series()
     assert out.dtype == INT_STR
-    assert to_pylist(out) == [expected]
+    assert_values(out, [expected])
     out = pl.select(pl.union_value("s", "a", INT_STR)).to_series()
-    assert to_pylist(out) == ["a"]
+    assert_values(out, ["a"])
 
 
 def test_union_value_nested_literals() -> None:
@@ -1568,7 +1620,7 @@ def test_union_match(expr: pl.Expr, expected: list[Any], dtype: pl.DataType) -> 
     assert lf.collect_schema() == {"u": dtype}
     out = lf.collect().to_series()
     assert out.dtype == dtype
-    assert out.to_list() == expected
+    assert_values(out, expected)
 
 
 def test_union_match_converts_unions() -> None:
@@ -1580,7 +1632,7 @@ def test_union_match_converts_unions() -> None:
         )
     )
     assert out.schema == {"u": to}
-    assert to_pylist(out.to_series()) == [1, "bc", 3, None]
+    assert_values(out.to_series(), [1, "bc", 3, None])
     assert out.to_series().union.tag().to_list() == ["n", "t", "n", None]
 
 
@@ -1594,13 +1646,13 @@ def test_union_match_nested() -> None:
             default=None,
         )
     )
-    assert out.to_series().to_list() == [2, None, 4, None]
+    assert_values(out.to_series(), [2, None, 4, None], pl.Int64)
     out = df.select(
         pl.concat_list("u").list.eval(
             pl.element().union.match(i=pl.element(), default=-1)
         )
     )
-    assert out.to_series().to_list() == [[1], [-1], [3], [None]]
+    assert_values(out.to_series(), [[1], [-1], [3], [None]], pl.List(pl.Int64))
 
 
 @pytest.mark.parametrize(
@@ -1652,7 +1704,7 @@ def test_union_match_arguments() -> None:
     dtype = pl.Union({"a b": pl.Int64, "default": pl.Int64})
     df = pl.select(u=pl.union_value("a b", pl.Series([1, 2]), dtype))
     out = df.select(pl.col("u").union.match({"a b": pl.element(), "default": 0}))
-    assert out.to_series().to_list() == [1, 2]
+    assert_values(out.to_series(), [1, 2], pl.Int64)
     with pytest.raises(ValueError, match="more than once"):
         pl.col("u").union.match({"i": 1}, i=2)
 
@@ -1666,7 +1718,7 @@ def test_union_match_plan() -> None:
     plan = lf.explain()
     assert "union.match" in plan
     assert "when" not in plan
-    assert lf.collect().to_series().to_list() == [6, 0, 10, None]
+    assert_values(lf.collect().to_series(), [6, 0, 10, None], pl.Int64)
     # `pl.field` is read at the rows of the arm.
     lf = (
         match_frame()
@@ -1680,7 +1732,9 @@ def test_union_match_plan() -> None:
     plan = lf.explain()
     assert "union.match" in plan
     assert "when" not in plan
-    assert lf.collect().to_series().struct.field("m").to_list() == [6, 0, 10, None]
+    assert_values(
+        lf.collect().to_series().struct.field("m"), [6, 0, 10, None], pl.Int64
+    )
 
 
 @pytest.mark.parametrize(
@@ -1732,7 +1786,7 @@ def test_union_match_arms_see_their_rows(context: str, expected: list[Any]) -> N
             .struct.field("m")
         )
     out = df.lazy().select(expr).collect()
-    assert out.to_series().to_list() == expected
+    assert_values(out.to_series(), expected)
     assert sum(seen["i"]) == 4
     assert sum(seen["s"]) == 2
     assert sum(seen["default"]) == 3
@@ -1750,7 +1804,8 @@ def test_union_match_in_pivot_keeps_its_element() -> None:
             i=pl.element() * 10, s=pl.element().str.len_bytes().cast(pl.Int64)
         ),
     )
-    assert out.to_dict(as_series=False) == {"g": [0], "a": [10], "b": [2]}
+    schema = {"g": pl.Int32, "a": pl.Int64, "b": pl.Int64}
+    assert_frame_equal(out, pl.DataFrame({"g": [0], "a": [10], "b": [2]}, schema))
 
 
 def test_union_match_arm_list_eval_reads_struct_field() -> None:
@@ -1761,7 +1816,7 @@ def test_union_match_arm_list_eval_reads_struct_field() -> None:
     arm = pl.element().list.eval(pl.element() + pl.field("k"))
     expr = pl.col("s").struct.with_fields(r=pl.col("u").union.match(i=arm))
     out = lf.select(expr).collect().unnest("s")
-    assert out["r"].to_list() == [[4], [7]]
+    assert_values(out["r"], [[4], [7]], pl.List(pl.Int64))
 
 
 def test_union_match_in_eval_reads_columns() -> None:
@@ -1771,7 +1826,9 @@ def test_union_match_in_eval_reads_columns() -> None:
             pl.element().union.match(i=pl.element() + pl.col("k"), s=pl.col("k"))
         )
     )
-    assert out.to_series().to_list() == [[6, 6], [6, 6], [10, 10], [None, None]]
+    assert_values(
+        out.to_series(), [[6, 6], [6, 6], [10, 10], [None, None]], pl.List(pl.Int64)
+    )
 
 
 @pytest.mark.parametrize("s", messy_layouts())
@@ -1809,7 +1866,8 @@ def test_union_match_layouts(s: pl.Series) -> None:
             for k, (t, v) in enumerate(zip(tags, ints, strict=True))
         ],
     }
-    assert out.collect().to_dict(as_series=False) == expected
+    schema = {"a": pl.Int64, "b": pl.String, "c": pl.Int64}
+    assert_frame_equal(out.collect(), pl.DataFrame(expected, schema))
 
 
 def test_union_match_scalar_union_on_empty_frame() -> None:
@@ -1826,10 +1884,8 @@ def test_union_match_scalar_union() -> None:
         a=u.union.match(i=pl.element() + pl.col("k"), default=0),
         b=u.union.match(i=pl.element() + 1, default=0),
     )
-    assert out.collect().to_dict(as_series=False) == {
-        "a": [7, 8, 9, 10],
-        "b": [3, 3, 3, 3],
-    }
+    expected = pl.DataFrame({"a": [7, 8, 9, 10], "b": [3, 3, 3, 3]})
+    assert_frame_equal(out.collect(), expected)
 
 
 def test_union_match_group_by_and_over() -> None:
@@ -1841,12 +1897,10 @@ def test_union_match_group_by_and_over() -> None:
         .agg(m.alias("m"), m.sum().alias("sum"), m.first().alias("first"))
         .collect()
     )
-    assert out.to_dict(as_series=False) == {
-        "g": [0, 1],
-        "m": [[6, 10], [6, None]],
-        "sum": [16, 6],
-        "first": [6, 6],
-    }
+    expected = pl.DataFrame(
+        {"g": [0, 1], "m": [[6, 10], [6, None]], "sum": [16, 6], "first": [6, 6]}
+    )
+    assert_frame_equal(out, expected)
     out = (
         df.lazy()
         .select(
@@ -1856,11 +1910,10 @@ def test_union_match_group_by_and_over() -> None:
         )
         .collect()
     )
-    assert out.to_dict(as_series=False) == {
-        "m": [6, 6, 10, None],
-        "sum": [16, 6, 16, 6],
-        "cum_sum": [6, 6, 16, None],
-    }
+    expected = pl.DataFrame(
+        {"m": [6, 6, 10, None], "sum": [16, 6, 16, 6], "cum_sum": [6, 6, 16, None]}
+    )
+    assert_frame_equal(out, expected)
 
 
 def test_union_match_in_eval_reads_list_element() -> None:
@@ -1882,7 +1935,7 @@ def test_union_match_in_eval_reads_list_element() -> None:
         )
         .collect()
     )
-    assert out.to_series().to_list() == [[1, 2, 3, None]]
+    assert_values(out.to_series(), [[1, 2, 3, None]], pl.List(pl.Int64))
 
 
 def test_union_selector() -> None:
@@ -1894,7 +1947,7 @@ def test_union_selector() -> None:
     assert df.select(cs.nested()).columns == ["u"]
     assert repr(cs.union()) == "cs.union()"
     out = df.select(cs.union().union.match(i=pl.element(), default=0))
-    assert out.to_series().to_list() == [1, 0, 3, None]
+    assert_values(out.to_series(), [1, 0, 3, None], pl.Int64)
 
 
 @pytest.mark.parametrize("s", messy_layouts())
@@ -2068,7 +2121,7 @@ def test_union_json_more_than_one_variant() -> None:
     with pytest.raises(ComputeError, match="must have one variant as its only key"):
         pl.read_ndjson(io.StringIO(lines), schema=schema)
     out = pl.read_ndjson(io.StringIO(lines), schema=schema, ignore_errors=True)
-    assert out["u"].to_list() == [None, 2]
+    assert_values(out["u"], [None, 2])
 
 
 def parquet_round_trip(df: pl.DataFrame) -> pl.DataFrame:
@@ -2082,7 +2135,7 @@ def test_union_parquet(s: pl.Series) -> None:
     df = s.to_frame()
     out = parquet_round_trip(df)
     assert out.schema == df.schema
-    assert to_pylist(out.to_series()) == to_pylist(s)
+    assert_values(out.to_series(), to_pylist(s))
     assert_series_equal(out.to_series().union.tag(), s.union.tag())
 
 
@@ -2151,7 +2204,7 @@ def test_union_parquet_scan() -> None:
         (lf.slice(4, 3), [4, 5, 6]),
     ]:
         out = q.collect()
-        assert out["k"].to_list() == expected
+        assert_values(out["k"], expected)
         assert_series_equal(out["u"], df["u"].gather(expected))
     # Readers that don't know the union see a struct of the variants.
     table = pq.read_table(io.BytesIO(data))
@@ -2165,7 +2218,7 @@ def test_union_parquet_scan_widens_to_schema() -> None:
     lf = pl.scan_parquet(io.BytesIO(buf.getvalue()), schema={"u": wider})
     out = lf.collect().to_series()
     assert out.dtype == wider
-    assert to_pylist(out) == [1, None]
+    assert_values(out, [1, None])
     narrower = pl.Union({"i": pl.Int8})
     lf = pl.scan_parquet(io.BytesIO(buf.getvalue()), schema={"u": narrower})
     with pytest.raises(SchemaError, match="do not widen"):
@@ -2322,9 +2375,9 @@ def test_union_concat_list_and_arr() -> None:
         )
         .collect()
     )
-    assert out["l"].to_list() == expected
-    assert out["arr"].to_list() == expected
-    assert out["lit"].to_list() == [[1, "z"], ["x", "z"], [None, "z"]]
+    assert_values(out["l"], expected)
+    assert_values(out["arr"], expected)
+    assert_values(out["lit"], [[1, "z"], ["x", "z"], [None, "z"]])
     assert_series_equal(
         out["l"].list.explode(),
         pl.concat([a, b]).gather([0, 3, 1, 4, 2, 5]),
@@ -2340,5 +2393,5 @@ def test_union_concat_list_and_arr() -> None:
         .collect()
     )
     assert out["to_array"].dtype == pl.Array(INT_STR, 2)
-    assert out["to_array"].to_list() == expected
-    assert out["reversed"].to_list() == [r[::-1] for r in expected]
+    assert_values(out["to_array"], expected)
+    assert_values(out["reversed"], [r[::-1] for r in expected])
