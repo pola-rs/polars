@@ -182,7 +182,7 @@ fn to_graph_rec<'a>(
         Reverse { input } => {
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.add_node_with_metrics(
-                |registry| nodes::reverse::ReverseNode::new(registry.task_metrics()),
+                |registry| nodes::reverse::ReverseNode::new(&registry),
                 [(input_key, input.port)],
             )
         },
@@ -198,7 +198,7 @@ fn to_graph_rec<'a>(
                     nodes::negative_slice::NegativeSliceNode::new(
                         Slice::tail(*offset_from_end).to_signed_offset_len().0,
                         *length,
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [(input_key, input.port)],
@@ -220,7 +220,7 @@ fn to_graph_rec<'a>(
                     nodes::dynamic_slice::DynamicSliceNode::new(
                         offset_schema,
                         length_schema,
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [
@@ -244,12 +244,7 @@ fn to_graph_rec<'a>(
                 let fill_key = to_graph_rec(fill.node, ctx)?;
                 ctx.add_node_with_metrics(
                     |registry| {
-                        nodes::shift::ShiftNode::new(
-                            input_schema,
-                            offset_schema,
-                            true,
-                            registry.task_metrics(),
-                        )
+                        nodes::shift::ShiftNode::new(input_schema, offset_schema, true, &registry)
                     },
                     [
                         (input_key, input.port),
@@ -260,12 +255,7 @@ fn to_graph_rec<'a>(
             } else {
                 ctx.add_node_with_metrics(
                     |registry| {
-                        nodes::shift::ShiftNode::new(
-                            input_schema,
-                            offset_schema,
-                            false,
-                            registry.task_metrics(),
-                        )
+                        nodes::shift::ShiftNode::new(input_schema, offset_schema, false, &registry)
                     },
                     [(input_key, input.port), (offset_key, offset.port)],
                 )
@@ -384,12 +374,7 @@ fn to_graph_rec<'a>(
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::in_memory_sink::InMemorySinkNode::new(
-                        input_schema,
-                        registry.task_metrics(),
-                    )
-                },
+                |registry| nodes::in_memory_sink::InMemorySinkNode::new(input_schema, &registry),
                 [(input_key, input.port)],
             )
         },
@@ -591,11 +576,7 @@ fn to_graph_rec<'a>(
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.add_node_with_metrics(
                 |registry| {
-                    nodes::in_memory_map::InMemoryMapNode::new(
-                        input_schema,
-                        map.clone(),
-                        registry.task_metrics(),
-                    )
+                    nodes::in_memory_map::InMemoryMapNode::new(input_schema, map.clone(), &registry)
                 },
                 [(input_key, input.port)],
             )
@@ -627,7 +608,7 @@ fn to_graph_rec<'a>(
                         nodes::scalar_window::ScalarWindowNode::new(
                             Arc::new(params),
                             num_pipelines,
-                            registry.task_metrics(),
+                            &registry,
                         )
                     },
                     [(input_key, input.port)],
@@ -668,11 +649,7 @@ fn to_graph_rec<'a>(
                 let num_pipelines = ctx.num_pipelines;
                 ctx.add_node_with_metrics(
                     |registry| {
-                        nodes::window::WindowNode::new(
-                            Arc::new(params),
-                            num_pipelines,
-                            registry.task_metrics(),
-                        )
+                        nodes::window::WindowNode::new(Arc::new(params), num_pipelines, &registry)
                     },
                     [(input_key, input.port)],
                 )
@@ -713,7 +690,7 @@ fn to_graph_rec<'a>(
                         func.clone(),
                         arg_map.clone(),
                         output_name.clone(),
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 input_keys,
@@ -814,7 +791,7 @@ fn to_graph_rec<'a>(
                         projection,
                         *slice,
                         sort_options.clone(),
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [(input_key, input.port)],
@@ -858,7 +835,7 @@ fn to_graph_rec<'a>(
                         key_schema,
                         key_selectors,
                         dyn_pred.clone(),
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [(input_key, input.port), (k_key, k.port)],
@@ -871,13 +848,7 @@ fn to_graph_rec<'a>(
             let value_schema = value.output_schema(ctx.phys_sm).clone();
             let repeats_schema = repeats.output_schema(ctx.phys_sm).clone();
             ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::repeat::RepeatNode::new(
-                        value_schema,
-                        repeats_schema,
-                        registry.task_metrics(),
-                    )
-                },
+                |registry| nodes::repeat::RepeatNode::new(value_schema, repeats_schema, &registry),
                 [(value_key, value.port), (repeats_key, repeats.port)],
             )
         },
@@ -1022,7 +993,7 @@ fn to_graph_rec<'a>(
                         anchor_schema,
                         external_schemas,
                         step.clone(),
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 input_keys,
@@ -1064,9 +1035,7 @@ fn to_graph_rec<'a>(
                 .map(|i| PolarsResult::Ok((to_graph_rec(i.node, ctx)?, i.port)))
                 .try_collect_vec()?;
             ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::zip::ZipNode::new(*zip_behavior, input_schemas, registry.task_metrics())
-                },
+                |registry| nodes::zip::ZipNode::new(*zip_behavior, input_schemas, &registry),
                 input_keys,
             )
         },
@@ -1517,7 +1486,7 @@ fn to_graph_rec<'a>(
                             let mut state = ExecutionState::new();
                             executor.lock().execute(&mut state)
                         }),
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [
@@ -1628,7 +1597,7 @@ fn to_graph_rec<'a>(
                             args,
                             output_bool,
                             num_pipelines,
-                            registry.task_metrics(),
+                            &registry,
                         )
                     },
                     [
@@ -1688,7 +1657,7 @@ fn to_graph_rec<'a>(
                                 estimated_rows,
                                 args,
                                 num_pipelines,
-                                registry.task_metrics(),
+                                &registry,
                             )
                         },
                         [
@@ -1734,7 +1703,7 @@ fn to_graph_rec<'a>(
                         *nulls_last,
                         *keys_row_encoded,
                         args,
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [
@@ -1761,7 +1730,7 @@ fn to_graph_rec<'a>(
                         left_input_schema,
                         right_input_schema,
                         &args,
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [
@@ -1802,7 +1771,7 @@ fn to_graph_rec<'a>(
                             by_descending.clone(),
                             by_nulls_last.clone(),
                             args,
-                            registry.task_metrics(),
+                            &registry,
                         )
                     },
                     [
@@ -1847,7 +1816,7 @@ fn to_graph_rec<'a>(
                         *descending,
                         args,
                         options,
-                        registry.task_metrics(),
+                        &registry,
                     )
                 },
                 [
@@ -1883,13 +1852,7 @@ fn to_graph_rec<'a>(
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let idxs_key = to_graph_rec(idxs.node, ctx)?;
             ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::gather::GatherNode::new(
-                        input_schema,
-                        *null_on_oob,
-                        registry.task_metrics(),
-                    )
-                },
+                |registry| nodes::gather::GatherNode::new(input_schema, *null_on_oob, &registry),
                 [(input_key, input.port), (idxs_key, idxs.port)],
             )
         },

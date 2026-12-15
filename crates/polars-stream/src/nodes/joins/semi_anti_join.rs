@@ -3,7 +3,7 @@ use std::sync::Arc;
 use polars_arrow::array::BooleanArray;
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::bitmap::{BitmapBuilder, MutableBitmap};
-use polars_async::executor::{self, TaskMetricAggregator};
+use polars_async::executor;
 use polars_core::config;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
@@ -29,6 +29,7 @@ use super::{
     emit_morsel_size, sample_sink, select_key_columns, send_frames,
 };
 use crate::expression::StreamExpr;
+use crate::metrics::NodeMetricsRegistry;
 use crate::nodes::compute_node_prelude::*;
 
 fn hash_keys(
@@ -125,7 +126,7 @@ impl SemiAntiJoinNode {
         args: JoinArgs,
         return_bool: bool,
         num_pipelines: usize,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> PolarsResult<Self> {
         let sample_limit: usize = polars_config::config()
             .join_sample_limit()
@@ -185,7 +186,7 @@ impl SemiAntiJoinNode {
                 params.planned_build_left()
             };
             let spill_ctx =
-                MostRecentSpillContext::new("semi-anti-join-sample".into(), task_metrics.clone());
+                metrics.spill_context("semi-anti-join-sample".into(), MostRecentSpillContext::new);
             SemiAntiJoinState::Sample(SampleState::new(only_side, spill_ctx))
         };
 
@@ -193,7 +194,7 @@ impl SemiAntiJoinNode {
             state,
             params,
             grouper,
-            spill_ctx: MostRecentSpillContext::new("semi-anti-join".into(), task_metrics),
+            spill_ctx: metrics.spill_context("semi-anti-join".into(), MostRecentSpillContext::new),
         })
     }
 }
@@ -504,13 +505,13 @@ impl SampleState {
             "semi-anti-join-left-sample".into(),
             core::mem::take(&mut self.left),
             MorselSeq::default(),
-            state.task_metrics.clone(),
+            state,
         );
         let mut sampled_probe_morsels = BufferedStream::new(
             "semi-anti-join-right-sample".into(),
             core::mem::take(&mut self.right),
             MorselSeq::default(),
-            state.task_metrics.clone(),
+            state,
         );
         if !left_is_build {
             core::mem::swap(&mut sampled_build_morsels, &mut sampled_probe_morsels);

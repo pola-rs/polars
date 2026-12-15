@@ -9,7 +9,9 @@ use polars_core::frame::DataFrame;
 use polars_core::runtime::ASYNC;
 use polars_error::PolarsResult;
 use polars_expr::state::ExecutionState;
+use polars_ooc::SpillMetricAggregator;
 use polars_utils::aliases::PlHashSet;
+use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
 use polars_utils::vec::reuse_vec;
 use slotmap::{SecondaryMap, SparseSecondaryMap};
@@ -33,6 +35,10 @@ pub struct StreamingExecutionState {
     /// belongs to.
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
 
+    /// The aggregator for the metrics of the spill contexts of the node this
+    /// state belongs to.
+    pub spill_metrics: Option<Arc<SpillMetricAggregator>>,
+
     query_tasks_send: Sender<JoinHandle<PolarsResult<()>>>,
     subphase_tasks_send: Sender<JoinHandle<PolarsResult<()>>>,
 }
@@ -40,6 +46,24 @@ pub struct StreamingExecutionState {
 impl StreamingExecutionState {
     pub fn task_metrics(&self) -> Option<&TaskMetricAggregator> {
         self.task_metrics.as_deref()
+    }
+
+    /// Creates a spill context with `new` that reports to the metrics of this
+    /// state's node.
+    pub fn spill_context<C>(
+        &self,
+        name: PlSmallStr,
+        new: impl FnOnce(
+            PlSmallStr,
+            Option<Arc<TaskMetricAggregator>>,
+            Option<&SpillMetricAggregator>,
+        ) -> C,
+    ) -> C {
+        new(
+            name,
+            self.task_metrics.clone(),
+            self.spill_metrics.as_deref(),
+        )
     }
 
     /// Spawns a task which is awaited at the end of the query. Spawned once the query has ended
@@ -300,13 +324,18 @@ pub fn execute_graph(
         query_tasks_send,
         subphase_tasks_send,
         task_metrics: None,
+        spill_metrics: None,
     };
     let node_states: SecondaryMap<GraphNodeKey, StreamingExecutionState> = graph
         .nodes
         .keys()
         .map(|key| {
             let mut node_state = state.clone();
-            node_state.task_metrics = metrics.as_ref().map(|m| m.lock().node_task_metrics(key));
+            if let Some(metrics) = &metrics {
+                let mut metrics = metrics.lock();
+                node_state.task_metrics = Some(metrics.node_task_metrics(key));
+                node_state.spill_metrics = Some(metrics.node_spill_metrics(key));
+            }
             (key, node_state)
         })
         .collect();

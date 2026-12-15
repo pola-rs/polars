@@ -4,7 +4,7 @@ mod probe;
 
 use std::sync::Arc;
 
-use polars_async::executor::{self, TaskMetricAggregator};
+use polars_async::executor;
 use polars_core::config;
 use polars_core::prelude::*;
 use polars_core::runtime::ASYNC;
@@ -33,6 +33,7 @@ use super::{
 };
 use crate::expression::StreamExpr;
 use crate::hash_shuffle::store::StoredPartition;
+use crate::metrics::NodeMetricsRegistry;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::in_memory_source::InMemorySourceNode;
 
@@ -537,13 +538,13 @@ impl SampleState {
             "equi-join-left-sample".into(),
             core::mem::take(&mut self.left),
             MorselSeq::default(),
-            state.task_metrics.clone(),
+            state,
         );
         let mut sampled_probe_morsels = BufferedStream::new(
             "equi-join-right-sample".into(),
             core::mem::take(&mut self.right),
             MorselSeq::default(),
-            state.task_metrics.clone(),
+            state,
         );
         if !left_is_build {
             core::mem::swap(&mut sampled_build_morsels, &mut sampled_probe_morsels);
@@ -615,7 +616,7 @@ impl EquiJoinNode {
         estimated_rows: Option<[u64; 2]>,
         args: JoinArgs,
         num_pipelines: usize,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> PolarsResult<Self> {
         let sample_limit: usize = polars_config::config()
             .join_sample_limit()
@@ -765,7 +766,7 @@ impl EquiJoinNode {
                 params.planned_build_left()
             };
             let spill_ctx =
-                MostRecentSpillContext::new("equi-join-sample".into(), task_metrics.clone());
+                metrics.spill_context("equi-join-sample".into(), MostRecentSpillContext::new);
             EquiJoinState::Sample(SampleState::new(only_side, spill_ctx))
         };
 
@@ -773,7 +774,7 @@ impl EquiJoinNode {
             state,
             params,
             table,
-            spill_ctx: MostRecentSpillContext::new("equi-join".into(), task_metrics),
+            spill_ctx: metrics.spill_context("equi-join".into(), MostRecentSpillContext::new),
             tuning: JoinTuning::from_env(),
         })
     }
