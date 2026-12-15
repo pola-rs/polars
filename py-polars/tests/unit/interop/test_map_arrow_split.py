@@ -286,6 +286,32 @@ def test_sink_ipc_exports_a_one_row_piece(df: pl.DataFrame) -> None:
     assert pc.list_value_length(table.column("l")).to_pylist() == [0, 0, 0, n]
 
 
+def test_sink_ipc_exports_a_normalized_one_row_piece() -> None:
+    # Two rows of 2^30 map entries under the first, null Array row: that row is cut
+    # off on its own and has its nulls pushed down. Reading it as a value would
+    # also build a Series of the 2^32 nulls in `l`, which overflows the index type
+    # of the 32-bit runtime.
+    half = 1 << 30
+    chunks = [map_chunk([half]), map_chunk([half]), map_chunk([1]), map_chunk([1])]
+    maps = pl.Series("m", pa.chunked_array(chunks)).rechunk().reshape((2, 2))
+    a = pl.select(pl.when(pl.Series([False, True])).then(maps)).to_series()
+    n = 2**32
+    offsets = pa.array([0, n, n], pa.int64())
+    lists = pl.Series("l", pa.LargeListArray.from_arrays(offsets, pa.nulls(n)))
+    df = pl.DataFrame({"a": a, "l": lists}).select(s=pl.struct("a", "l"))
+
+    f = io.BytesIO()
+    df.lazy().sink_ipc(f)
+    f.seek(0)
+    table = pa.ipc.open_file(f).read_all()
+
+    assert batch_rows(table) == [1, 1]
+    s = table.column("s")
+    assert s.combine_chunks().field("a").is_null().to_pylist() == [True, False]
+    lengths = pc.list_value_length(s.combine_chunks().field("l"))
+    assert lengths.to_pylist() == [n, 0]
+
+
 def test_sink_ipc_splits_a_map_column_with_several_chunks() -> None:
     chunk = map_chunk([ROW, ROW])
     table = pa.table({"m": pa.chunked_array([chunk, chunk, chunk])})

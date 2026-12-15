@@ -323,7 +323,8 @@ impl Iterator for ArrowExportPieces {
             for m in &plan.map_columns {
                 let s = columns[m.idx].as_materialized_series();
                 if let Some(s) = s.normalize_overflowing_row(&m.dtype) {
-                    columns[m.idx] = s.into_column();
+                    // Not `into_column`, which would read the row into a Scalar.
+                    columns[m.idx] = Column::Series(s.into());
                 }
             }
         }
