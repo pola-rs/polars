@@ -1049,8 +1049,26 @@ impl OptimizationRule for TypeCoercionRule {
                 let function = function.clone();
                 let mut input = input.clone();
                 let mut changed = false;
-                for (i, is_list) in [(1, old_is_list), (2, new_is_list)] {
+                use crate::plans::projection_height::{
+                    ExprProjectionHeight, aexpr_projection_height_rec,
+                };
+                let mut deprecated = Vec::new();
+                for (i, arg, is_list) in [(1, "old", old_is_list), (2, "new", new_is_list)] {
                     if !is_list {
+                        // A single value or a literal is a list of values either way; a value per
+                        // row of the frame could also be a list per row.
+                        let height = aexpr_projection_height_rec(
+                            input[i].node(),
+                            expr_arena,
+                            &mut Default::default(),
+                            &mut Default::default(),
+                        );
+                        if matches!(
+                            height,
+                            ExprProjectionHeight::Column | ExprProjectionHeight::Unknown
+                        ) {
+                            deprecated.push(format!("`{arg}`"));
+                        }
                         let imploded = expr_arena.add(AExpr::Agg(IRAggExpr::Implode {
                             input: input[i].node(),
                             maintain_order: true,
@@ -1058,6 +1076,18 @@ impl OptimizationRule for TypeCoercionRule {
                         input[i].set_node(imploded);
                         changed = true;
                     }
+                }
+                // @HACK. This needs to happen until 3.0 because we support
+                // `pl.col.a.replace(pl.col.b, pl.col.c)`.
+                if !deprecated.is_empty() {
+                    polars_warn!(
+                        Deprecation,
+                        "`{function}` with a flat expression as {} uses all of its values, which is deprecated.
+Please use `implode` to return to previous behavior.
+
+See https://github.com/pola-rs/polars/issues/31645 for more information.",
+                        deprecated.join(" and ")
+                    );
                 }
                 changed.then_some(AExpr::Function {
                     function,
