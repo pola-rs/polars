@@ -352,3 +352,77 @@ def test_replace_strict_list_input_infers_dtype_from_new() -> None:
     expected = pl.DataFrame({"a": [10, 20, 10], "b": [10, 10, 10]})
     assert out.collect_schema() == expected.schema
     assert_frame_equal(out.collect(), expected)
+
+
+def test_replace_float_old_on_int_column_31194() -> None:
+    s = pl.Series("a", [1, 2, 3])
+    assert_series_equal(s.replace(2.5, 100), pl.Series("a", [1, 2, 3]))
+    assert_series_equal(
+        pl.Series("a", [0, 1]).replace(-0.5, 9),
+        pl.Series("a", [0, 1]),
+    )
+    assert_series_equal(s.replace({2.0: 200, 2.5: 250}), pl.Series("a", [1, 200, 3]))
+    assert_series_equal(
+        pl.Series("a", [2, 2]).replace({2.0: 200, 2.5: 250}),
+        pl.Series("a", [200, 200]),
+    )
+    assert_series_equal(s.replace([2.0, 2.5], 99), pl.Series("a", [1, 99, 3]))
+    assert_series_equal(
+        pl.Series("a", [1, 2, None]).replace([None, 2.5], [0, 100]),
+        pl.Series("a", [1, 2, 0]),
+    )
+    assert_series_equal(
+        pl.Series("a", [0, 1]).replace(-0.0, 9),
+        pl.Series("a", [9, 1]),
+    )
+    assert_series_equal(
+        s.replace(
+            {
+                float("nan"): 10,
+                float("inf"): 20,
+                float("-inf"): 30,
+                1e20: 40,
+                2.0: 200,
+            }
+        ),
+        pl.Series("a", [1, 200, 3]),
+    )
+    assert_series_equal(
+        pl.Series("a", [0, 1, 255], dtype=pl.UInt8).replace(
+            {-1.5: 9, -1.0: 10, -0.5: 11, 255.5: 12, 256.0: 13, 256.5: 14}
+        ),
+        pl.Series("a", [0, 1, 255], dtype=pl.UInt8),
+    )
+    assert_series_equal(
+        pl.Series("a", [1, 2, None]).replace(float("nan"), 99),
+        pl.Series("a", [1, 2, None]),
+    )
+    assert_series_equal(
+        pl.Series("a", [1, 2, None]).replace({float("nan"): 99, None: 0}),
+        pl.Series("a", [1, 2, 0]),
+    )
+    assert_series_equal(
+        pl.Series("a", [1.1, 2.2], dtype=pl.Float32).replace(1.1, 9.0),
+        pl.Series("a", [9.0, 2.2], dtype=pl.Float32),
+    )
+    with pytest.raises(
+        InvalidOperationError,
+        match="`old` input for `replace` must not contain duplicates",
+    ):
+        pl.Series("a", [1.0, 1.0, 2.0], dtype=pl.Float32).replace(
+            {1.0: 10.0, 1.00000001: 20.0}
+        )
+    with pytest.raises(
+        InvalidOperationError,
+        match="`old` input for `replace` must not contain duplicates",
+    ):
+        s.replace({"1": 10, "01": 20})
+    p53 = 1 << 53
+    assert_series_equal(
+        pl.Series("a", [float(p53), float(p53)]).replace({p53: 1.0, p53 + 1: 2.0}),
+        pl.Series("a", [1.0, 1.0]),
+    )
+    with pytest.raises(
+        InvalidOperationError, match="conversion from `str` to `i64` failed"
+    ):
+        s.replace({2.5: "bad1", 3.5: "bad2"})
