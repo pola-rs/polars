@@ -723,7 +723,7 @@ def rewrite_data_files(
     from pyiceberg.table import Table
 
     from polars.io.iceberg._cache import commit_file_io, release_commit_file_io
-    from polars.io.iceberg._credentials import refresh_file_io
+    from polars.io.iceberg._credentials import refresh_file_io, renewing_file_io
     from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
     from polars.io.iceberg._planning import plan_files
     from polars.io.iceberg._sink import (
@@ -782,19 +782,21 @@ def rewrite_data_files(
     state = IcebergSinkState.new(table, storage_options=storage_options)
     sink_uuid = state.sink_uuid_str
     catalog = _SinkCatalog(table.catalog, sink_uuid, verbose=False)
+    # Vended credentials may expire while the groups are written, and while the
+    # commit rewrites the manifests of the removed files.
+    commit_io = commit_file_io(renewing_file_io(table))
     # the commit's base: the snapshot planned on, also if `table` is refreshed
     wrapped = Table(
         table.name(),
         table.metadata,
         table.metadata_location,
-        table.io,
+        commit_io,
         catalog,  # type: ignore[arg-type]
         table.config,
     )
     written: list[tuple[list[_IcebergSinkedFile], int | None]] = []
     producers: list[Any] = []
     landed = False
-    commit_io = table.io
     try:
         # one by one: a failed group keeps the earlier ones' files for the cleanup
         written.extend(
@@ -803,8 +805,6 @@ def rewrite_data_files(
         )
         # vended credentials may have expired while the groups were written
         refresh_file_io(table)
-        commit_io = commit_file_io(table.io)
-        wrapped.io = commit_io
         with _replace_transaction(wrapped, sink_uuid, replace, "main") as tx:
             _assert_replace_base(tx, replace)
             added = [
