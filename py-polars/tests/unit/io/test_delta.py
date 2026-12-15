@@ -2332,12 +2332,40 @@ def test_check_add_actions_order_compares_file_names() -> None:
     check(["s3://r/p=1/a%20b.parquet"], ["p=1/a b.parquet"])
     check(["/r/100%.parquet"], ["100%25.parquet"])
     check(["/r/a.parquet"], ["s3://other/x/a.parquet"])
+    # Windows UNC file_uris() use backslashes.
+    check(["\\\\srv\\share\\t\\a.parquet"], ["a.parquet"])
+    # An encoded slash in the add path is a folder in file_uris().
+    check(["/r/p=1/part-0.parquet"], ["p=1%2Fpart-0.parquet"])
+    # A literal backslash in a POSIX name: both sides reduce to `b.parquet`.
+    check(["/r/a\\b.parquet"], ["a%5Cb.parquet"])
+    check(["/r/a\\b.parquet"], ["a\\b.parquet"])
     with pytest.raises(ComputeError, match="file_uris"):
         check(["/r/a.parquet", "/r/b.parquet"], ["b.parquet", "a.parquet"])
     with pytest.raises(ComputeError, match="file_uris"):
         check(["/r/a.parquet"], [None])
     with pytest.raises(ComputeError, match="file_uris"):
         check(["/r/a.parquet"], ["a.parquet", "b.parquet"])
+
+
+@pytest.mark.write_disk
+def test_scan_delta_pyarrow_version_guard(tmp_path: Path) -> None:
+    for a in [1, 2]:
+        pl.DataFrame({"a": [a]}).write_delta(tmp_path, mode="append")
+    table = DeltaTable(tmp_path, version=1)
+    dataset = new_pl_delta_dataset(table)
+    dataset.use_pyarrow = True
+    _, version_key = dataset.to_dataset_scan()  # type: ignore[misc]
+    assert version_key == "1"
+
+    to_pyarrow_dataset = table.to_pyarrow_dataset
+
+    def refreshing(*args: Any, **kwargs: Any) -> Any:
+        table.load_as_version(0)
+        return to_pyarrow_dataset(*args, **kwargs)
+
+    table.to_pyarrow_dataset = refreshing  # type: ignore[method-assign]
+    with pytest.raises(ComputeError, match="changed while"):
+        dataset.to_dataset_scan()
 
 
 @pytest.mark.write_disk

@@ -100,29 +100,37 @@ def _check_add_actions_order(paths: list[str], add_actions: pl.DataFrame) -> Non
     # rendering differs per backend and deltalake version (the local root is encoded in
     # `table_uri` but not in file paths, S3 re-encodes some characters, partition values
     # such as `Café=New York` are encoded differently), and every such mismatch would
-    # reject a correct table. A file name is unique per file (UUID or counter) in
-    # practice, which is enough to detect an add action list from another snapshot.
-    # `file_uris()` decodes a name once (local) or re-encodes some characters (S3), so
-    # the raw and the once-decoded forms of both names are compared.
+    # reject a correct table. Names are not unique per table (tables converted from
+    # hive-partitioned Parquet repeat `part-0.parquet` in every partition folder), so
+    # a reorder between same-named files is not detected; most snapshot mixes are.
+    # The last segment splits on `/` and `\` (Windows UNC `file_uris()` use
+    # backslashes). `file_uris()` decodes a name once (local) or re-encodes some
+    # characters (S3), and an encoded `%2F` in an add path decodes to a folder, so the
+    # last segments of the raw and of the once-decoded strings are compared.
     if "path" not in add_actions.columns or add_actions.height != len(paths):
         msg = "delta add actions are not in file_uris() order"
         raise ComputeError(msg)
     # Exact equality of the last segments (vectorized) covers almost every file.
-    uri_names = pl.Series("uri", paths, dtype=pl.String).str.extract(r"([^/]*)$")
-    add_names = add_actions["path"].cast(pl.String).str.extract(r"([^/]*)$")
+    uri_names = pl.Series("uri", paths, dtype=pl.String).str.extract(r"([^/\\]*)$")
+    add_names = add_actions["path"].cast(pl.String).str.extract(r"([^/\\]*)$")
     differing = (
         (uri_names.ne_missing(add_names) | add_names.is_null()).arg_true().to_list()
     )
     if not differing:
         return
+    import re
     from urllib.parse import unquote
 
-    uri_list = uri_names.gather(differing).to_list()
-    add_list = add_names.gather(differing).to_list()
-    for uri_name, add_name in zip(uri_list, add_list, strict=True):
-        if add_name is None or not (
-            {uri_name, unquote(uri_name)} & {add_name, unquote(add_name)}
-        ):
+    def last(x: str) -> str:
+        return re.split(r"[/\\]", x)[-1]
+
+    def candidates(x: str) -> set[str]:
+        return {last(x), last(unquote(x))}
+
+    uri_list = pl.Series(paths, dtype=pl.String).gather(differing).to_list()
+    add_list = add_actions["path"].cast(pl.String).gather(differing).to_list()
+    for uri, add in zip(uri_list, add_list, strict=True):
+        if add is None or not candidates(uri) & candidates(add):
             msg = "delta add actions are not in file_uris() order"
             raise ComputeError(msg)
 
@@ -458,6 +466,8 @@ class DeltaDataset:
             if table.version() != version_before:
                 msg = "the delta table changed while its dataset was being built"
                 raise ComputeError(msg)
+            if self.version is None:
+                version_key = str(version_before)
 
             pa_predicate_expr = None
             if pyarrow_predicate is not None:
