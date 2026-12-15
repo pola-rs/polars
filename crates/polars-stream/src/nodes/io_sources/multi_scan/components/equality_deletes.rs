@@ -514,6 +514,7 @@ impl EqualityDeletes {
                         external_filter_mask: None,
                         equality_probe: None,
                         output_schema_after_predicate: None,
+                        disjoint_view_ranges: false,
                     }
                     .initialize(df.schema())?,
                 ),

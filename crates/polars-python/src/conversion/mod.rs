@@ -2326,7 +2326,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DefaultFieldValues> {
 
             v => {
                 return Err(PyValueError::new_err(format!(
-                    "unknown deletion file type: {v}"
+                    "unknown default values type: {v}"
                 )));
             },
         }))

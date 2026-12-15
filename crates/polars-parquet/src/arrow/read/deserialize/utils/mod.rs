@@ -9,11 +9,11 @@ use polars_arrow::array::{Array, IntoBoxedArray, Splitable};
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::pushable::Pushable;
-use polars_compute::filter::filter_boolean_kernel;
 use polars_error::PolarsResult;
 use polars_utils::pl_str::PlSmallStr;
 
 use self::filter::Filter;
+use super::dictionary_encoded::append_validity;
 use super::{BasicDecompressor, InitNested, NestedState, PredicateFilter};
 use crate::parquet::encoding::hybrid_rle::{self, HybridRleChunk, HybridRleDecoder};
 use crate::parquet::error::{ParquetError, ParquetResult};
@@ -112,7 +112,33 @@ pub fn not_implemented(page: &DataPage) -> ParquetError {
     ))
 }
 
+/// A filter mask has a bit for each row of a column chunk.
+#[cold]
+pub(super) fn more_rows_than_mask(iter: &BasicDecompressor) -> ParquetError {
+    let message = format!(
+        "column '{}' has more rows than the filter mask",
+        iter.column_path()
+    );
+    ParquetError::oos(message)
+}
+
+/// Errors unless the column chunk of `iter`, of `num_rows` rows, has the `mask_len` of its mask.
+pub(super) fn check_mask_rows(
+    iter: &BasicDecompressor,
+    num_rows: usize,
+    mask_len: usize,
+) -> ParquetResult<()> {
+    if num_rows != mask_len {
+        let column = iter.column_path();
+        let message =
+            format!("column '{column}' has {num_rows} rows where {mask_len} were expected");
+        return Err(ParquetError::oos(message));
+    }
+    Ok(())
+}
+
 pub(crate) type PageValidity<'a> = HybridRleDecoder<'a>;
+
 pub(crate) fn page_validity_decoder(page: &DataPage) -> ParquetResult<PageValidity<'_>> {
     let validity = split_buffer(page)?.def;
     let decoder = hybrid_rle::HybridRleDecoder::new(validity, 1, page.num_values());
@@ -132,67 +158,49 @@ pub(crate) fn unspecialized_decode<T: Default>(
     validity: &mut BitmapBuilder,
     target: &mut impl Pushable<T>,
 ) -> ParquetResult<()> {
-    match &mut filter {
-        None => {},
+    let selection = match &mut filter {
+        None => None,
         Some(Filter::Range(range)) => {
-            match page_validity.as_mut() {
-                None => {
-                    for _ in 0..range.start {
-                        decode_one()?;
-                    }
-                },
-                Some(pv) => {
-                    let c;
-                    (c, *pv) = pv.split_at(range.start);
-                    for _ in 0..c.set_bits() {
-                        decode_one()?;
-                    }
-                    *pv = std::mem::take(pv).sliced(0, range.len());
-                },
-            }
-
-            num_rows = range.len();
+            let selection = Some((range.start, range.len()));
             filter = None;
+            selection
         },
         Some(Filter::Mask(mask)) => {
-            let leading_zeros = mask.take_leading_zeros();
+            let start = mask.take_leading_zeros();
             mask.take_trailing_zeros();
-
-            match page_validity.as_mut() {
-                None => {
-                    for _ in 0..leading_zeros {
-                        decode_one()?;
-                    }
-                },
-                Some(pv) => {
-                    let c;
-                    (c, *pv) = pv.split_at(leading_zeros);
-                    for _ in 0..c.set_bits() {
-                        decode_one()?;
-                    }
-                    *pv = std::mem::take(pv).sliced(0, mask.len());
-                },
-            }
-
-            num_rows = mask.len();
+            let selection = Some((start, mask.len()));
             if mask.unset_bits() == 0 {
                 filter = None;
             }
+            selection
         },
         Some(Filter::Predicate(_)) => todo!(),
     };
+    if let Some((start, len)) = selection {
+        let physical_skip = match page_validity.as_mut() {
+            None => start,
+            Some(pv) => {
+                let (prefix, suffix) = pv.split_at(start);
+                *pv = suffix.sliced(0, len);
+                prefix.set_bits()
+            },
+        };
+        for _ in 0..physical_skip {
+            decode_one()?;
+        }
+        num_rows = len;
+    }
 
     page_validity = page_validity.filter(|pv| pv.unset_bits() > 0);
+    if is_optional {
+        append_validity(page_validity.as_ref(), filter.as_ref(), validity, num_rows);
+    }
 
     match (filter, page_validity) {
         (None, None) => {
             target.reserve(num_rows);
             for _ in 0..num_rows {
                 target.push(decode_one()?);
-            }
-
-            if is_optional {
-                validity.extend_constant(num_rows, true);
             }
         },
         (None, Some(page_validity)) => {
@@ -205,8 +213,6 @@ pub(crate) fn unspecialized_decode<T: Default>(
                 };
                 target.push(v);
             }
-
-            validity.extend_from_bitmap(&page_validity);
         },
         (Some(Filter::Range(_)), _) => unreachable!(),
         (Some(Filter::Mask(mut mask)), None) => {
@@ -223,10 +229,6 @@ pub(crate) fn unspecialized_decode<T: Default>(
                 for _ in 0..num_zeros {
                     decode_one()?;
                 }
-            }
-
-            if is_optional {
-                validity.extend_constant(num_rows, true);
             }
         },
         (Some(Filter::Mask(mask)), Some(page_validity)) => {
@@ -274,8 +276,6 @@ pub(crate) fn unspecialized_decode<T: Default>(
             assert_eq!(fl, vl);
 
             iter(f, v)?;
-
-            validity.extend_from_bitmap(&filter_boolean_kernel(&page_validity, &mask));
         },
         (Some(Filter::Predicate(_)), _) => todo!(),
     }
@@ -675,6 +675,7 @@ impl<D: Decoder> PageDecoder<D> {
 
             let state = State::new(&self.decoder, &page, self.dict.as_ref())?;
 
+            let mask_len = pred_true_mask.len();
             let (result, time) = option_time(self.metrics.is_some(), || {
                 // Handle the case where column is held equal to Null. This can be the same for all
                 // non-nested columns.
@@ -714,7 +715,9 @@ impl<D: Decoder> PageDecoder<D> {
                         return Ok(());
                     }
 
-                    let page_ptm = page_ptm.freeze().sliced(0, page.num_values());
+                    // A page with fewer values than rows is caught below.
+                    let num_rows = page.num_values().min(page_ptm.len());
+                    let page_ptm = page_ptm.freeze().sliced(0, num_rows);
                     pred_true_mask.extend_from_bitmap(&page_ptm);
                     let num_filtered_values = page_ptm.set_bits();
 
@@ -779,7 +782,16 @@ impl<D: Decoder> PageDecoder<D> {
 
                 ParquetResult::Ok(())
             });
-            result?;
+            result.map_err(|e| self.iter.in_column(e))?;
+            // Each row of the page has a bit in the mask.
+            let num_rows = pred_true_mask.len() - mask_len;
+            if num_rows != page.num_values() {
+                let message = format!(
+                    "a page holds {num_rows} of its {} values",
+                    page.num_values()
+                );
+                return Err(self.iter.in_column(ParquetError::oos(message)));
+            }
 
             if let Some(time) = time {
                 let metrics = self.metrics.as_deref_mut().unwrap();
@@ -810,6 +822,11 @@ impl<D: Decoder> PageDecoder<D> {
 
     pub fn collect_flat(mut self, mut filter: Option<Filter>) -> ParquetResult<Vec<D::Output>> {
         let mut num_rows_remaining = Filter::opt_num_rows(&filter, self.iter.total_num_values());
+        // A mask has a bit for each row, so all pages are read to check that they have as many.
+        let mask_len = match &filter {
+            Some(Filter::Mask(mask)) => Some(mask.len()),
+            _ => None,
+        };
 
         let mut target =
             self.decoder
@@ -831,13 +848,18 @@ impl<D: Decoder> PageDecoder<D> {
         }
 
         let mut chunks = Vec::new();
-        while num_rows_remaining > 0 {
+        while num_rows_remaining > 0 || mask_len.is_some() {
             let Some(page) = self.iter.next() else {
                 break;
             };
             let page = page?;
 
             let page_num_values = page.num_values();
+            if let Some(Filter::Mask(mask)) = &filter
+                && page_num_values > mask.len()
+            {
+                return Err(more_rows_than_mask(&self.iter));
+            }
 
             let mut state_filter;
             (state_filter, filter) = Filter::opt_split_at(&filter, page_num_values);
@@ -874,11 +896,9 @@ impl<D: Decoder> PageDecoder<D> {
 
             let start_length = target.len();
             let (result, time) = option_time(self.metrics.is_some(), || {
-                state.decode(&mut self.decoder, &mut target, state_filter, &mut chunks)?;
-
-                ParquetResult::Ok(())
+                state.decode(&mut self.decoder, &mut target, state_filter, &mut chunks)
             });
-            result?;
+            result.map_err(|e| self.iter.in_column(e))?;
 
             if let Some(time) = time {
                 let metrics = self.metrics.as_deref_mut().unwrap();
@@ -903,6 +923,10 @@ impl<D: Decoder> PageDecoder<D> {
                 metrics.num_decompressed_pages,
                 metrics.decode_type,
             );
+        }
+
+        if let (Some(mask_len), Some(Filter::Mask(mask))) = (mask_len, &filter) {
+            check_mask_rows(&self.iter, mask_len - mask.len(), mask_len)?;
         }
 
         if target.len() > 0 || chunks.is_empty() {

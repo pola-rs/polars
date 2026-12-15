@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::*;
 use polars_core::scalar::Scalar;
@@ -11,6 +10,7 @@ use polars_utils::pl_str::PlSmallStr;
 use super::compute_node_prelude::*;
 use super::in_memory_sink::InMemorySinkNode;
 use super::in_memory_source::in_memory_morsel_size;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::SourceToken;
 
 /// Generates `int_range(start, end, step)` from single-value `start` and `end` inputs.
@@ -43,15 +43,15 @@ impl IntRangeNode {
         step: i64,
         start_schema: Arc<Schema>,
         end_schema: Arc<Schema>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         Self {
             name,
             dtype,
             step,
             state: IntRangeState::GatheringBounds {
-                start: InMemorySinkNode::new(start_schema, task_metrics.clone()),
-                end: InMemorySinkNode::new(end_schema, task_metrics),
+                start: InMemorySinkNode::new(start_schema, metrics),
+                end: InMemorySinkNode::new(end_schema, metrics),
             },
         }
     }

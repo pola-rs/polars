@@ -89,6 +89,10 @@ impl FileReader for CsvFileReader {
         self.init_data.as_ref()?.local_read_size()
     }
 
+    fn disjoint_view_ranges(&self) -> bool {
+        true
+    }
+
     fn begin_read(
         &mut self,
         args: BeginReadArgs,

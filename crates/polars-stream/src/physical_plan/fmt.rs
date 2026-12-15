@@ -715,6 +715,16 @@ fn visualize_plan_rec(
                 write!(f, "\nfile id column: {}", file_ids.name).unwrap();
             }
 
+            if let Some(lineage) = &source_metadata.row_lineage {
+                let columns: Vec<_> = lineage
+                    .column_names()
+                    .filter(|name| output_schema.contains(name))
+                    .collect();
+                if !columns.is_empty() {
+                    write!(f, "\nrow lineage: {columns:?}").unwrap();
+                }
+            }
+
             if let Some(pre_slice) = pre_slice {
                 write!(f, "\nslice: {pre_slice}").unwrap();
             }

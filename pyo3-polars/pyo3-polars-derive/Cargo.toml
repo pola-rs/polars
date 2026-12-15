@@ -17,10 +17,6 @@ name = "tests"
 path = "tests/run.rs"
 
 [dependencies]
-polars-arrow = { workspace = true }
-polars-core = { workspace = true, features = ["allow_unused"] }
-polars-ffi = { workspace = true }
-polars-plan = { workspace = true, features = ["allow_unused"] }
 proc-macro2 = "1.0"
 quote = "1.0"
 syn = { version = "3", features = ["full", "extra-traits"] }

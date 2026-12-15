@@ -1134,8 +1134,8 @@ fn lower_ir_inner(
                     let file_schema = file_info.schema;
 
                     let derived_columns: Vec<&str> = unified_scan_args
-                        .derived_columns()
-                        .map(|(name, _)| name.as_str())
+                        .unread_derived_columns()
+                        .map(|name| name.as_str())
                         .collect();
                     let (projected_schema, file_schema) =
                         multi_scan::functions::resolve_projections::resolve_projections(

@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use AsofStrategy::*;
-use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::distributor_channel as dc;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::row_encode::_get_rows_encoded_ca;
@@ -22,6 +22,7 @@ use polars_utils::sort::reorder_cmp;
 use crate::DEFAULT_DISTRIBUTOR_BUFFER_SIZE;
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{Morsel, MorselSeq, SourceToken};
 use crate::nodes::ComputeNode;
 use crate::nodes::joins::utils::{
@@ -114,7 +115,7 @@ impl AsOfJoinNode {
         by_descending: Option<Vec<bool>>,
         by_nulls_last: Option<Vec<bool>>,
         args: JoinArgs,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         let JoinType::AsOf(ref options) = args.how else {
             unreachable!();
@@ -176,7 +177,7 @@ impl AsOfJoinNode {
             left_buffer: Default::default(),
             right_buffer: SpillFrameSearchBuffer::empty_with_schema(
                 right_input_schema,
-                RandomSpillContext::new("asof-join-search-buffer".into(), task_metrics),
+                metrics.spill_context("asof-join-search-buffer".into(), RandomSpillContext::new),
             ),
             output_seq: Default::default(),
             last_non_null_row_left: None,

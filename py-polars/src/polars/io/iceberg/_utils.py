@@ -286,8 +286,13 @@ def _is_null_pushdown_safe(
 
 
 def try_convert_pyarrow_predicate(
-    pyarrow_predicate: str, schema: pyiceberg.schema.Schema | None = None
+    pyarrow_predicate: str,
+    schema: pyiceberg.schema.Schema | None = None,
+    *,
+    require_table_fields: bool = False,
 ) -> Any | None:
+    from pyiceberg.expressions.visitors import bind
+
     try:
         expr_ast = _to_ast(pyarrow_predicate)
     except Exception:
@@ -301,9 +306,12 @@ def try_convert_pyarrow_predicate(
 
     for conjunct in _split_conjuncts(expr_ast):
         with contextlib.suppress(Exception):
-            converted.append(
-                _ensure_boolean_expression(_convert_predicate(conjunct, schema))
-            )
+            expr = _ensure_boolean_expression(_convert_predicate(conjunct, schema))
+            if require_table_fields:
+                # Lineage columns are not table fields.
+                assert schema is not None
+                bind(schema, expr, case_sensitive=True)
+            converted.append(expr)
 
     if not converted:
         return None
@@ -531,41 +539,6 @@ def name_mapping_by_field_id(tbl: Table) -> dict[int, list[str]] | None:
             visit(field.fields)
 
     visit(mapping)
-    return out
-
-
-def load_puffin_deletion_file(
-    puffin_bytes: bytes,
-) -> list[tuple[int, str, pl.Series]]:
-    """The deletion vectors of a Puffin file: `(blob offset, data file, positions)`."""
-    import pyiceberg.table.puffin
-    from pyiceberg.table.deletion_vector import (
-        DeletionVector,
-        _extract_vector_payload,
-    )
-
-    import polars as pl
-
-    puffin = pyiceberg.table.puffin.PuffinFile(puffin_bytes)
-
-    out = []
-    for blob in puffin.footer.blobs:
-        if blob.type != "deletion-vector-v1":
-            continue
-        positions = DeletionVector(
-            blob.properties["referenced-data-file"],
-            DeletionVector._deserialize_bitmap(
-                _extract_vector_payload(puffin.get_blob_payload(blob))
-            ),
-        ).to_vector()
-        out.append(
-            (
-                blob.offset,
-                blob.properties["referenced-data-file"],
-                pl.Series(positions, dtype=pl.Int64).reinterpret(dtype=pl.UInt64),
-            )
-        )
-
     return out
 
 

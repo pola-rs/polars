@@ -2708,14 +2708,16 @@ fn set_scan_projection(
         Arc::make_mut(&mut file_info.schema).shift_remove(&name);
     }
 
-    if let Some(file_ids) = unified_scan_args
-        .source_metadata
-        .file_ids
-        .take_if(|f| !projection_schema.contains(&f.name))
+    if let Some(file_ids) = (unified_scan_args.source_metadata.file_ids.as_ref())
+        .filter(|f| !projection_schema.contains(&f.name))
     {
         Arc::make_mut(&mut file_info.schema).shift_remove(&file_ids.name);
     }
 
+    // Unread lineage names stay in the schema: they can name file columns.
+    (unified_scan_args.source_metadata).retain_columns(|name| projection_schema.contains(name));
+
+    let unread: Vec<&PlSmallStr> = unified_scan_args.unread_derived_columns().collect();
     unified_scan_args.projection = Some(
         projection_schema
             .iter_names()
@@ -2732,7 +2734,7 @@ fn set_scan_projection(
                     return false;
                 }
 
-                !unified_scan_args.derived_columns().any(|(n, _)| n == name)
+                !unread.contains(name)
             })
             .cloned()
             .collect(),
