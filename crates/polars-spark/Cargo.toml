@@ -1,0 +1,22 @@
+[package]
+name = "polars-spark"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+description = "Translate Spark Connect logical plans into Polars LazyFrames"
+
+[dependencies]
+polars-core = { workspace = true }
+polars-error = { workspace = true }
+polars-lazy = { workspace = true, features = ["abs", "bitwise", "concat_str", "dtype-array", "index_of", "is_in", "list_drop_nulls", "log", "month_end", "parquet", "propagate_nans", "range", "regex", "repeat_by", "round_series", "sign", "streaming", "string_pad", "strings", "temporal", "timezones", "trigonometry"] }
+polars-plan = { workspace = true }
+polars-utils = { workspace = true }
+
+apache-spark-connect-proto = { workspace = true }
+prost = { workspace = true }
+
+[lints]
+workspace = true

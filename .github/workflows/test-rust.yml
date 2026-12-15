@@ -185,6 +185,9 @@ jobs:
           env-vars: ImageVersion
           save-if: ${{ github.event_name == 'push' }}
 
+      - name: Install protoc for Spark Connect
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
       - name: Build DSL schema check
         run: cargo build --all-features
 

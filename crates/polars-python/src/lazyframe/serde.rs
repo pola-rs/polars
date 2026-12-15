@@ -37,6 +37,14 @@ impl PyLazyFrame {
         })
     }
 
+    /// Translate a serialized Spark Connect plan into a LazyFrame.
+    #[cfg(feature = "spark")]
+    #[staticmethod]
+    fn from_spark_plan(py: Python<'_>, plan: &[u8]) -> PyResult<Self> {
+        py.enter_polars(|| polars_spark::from_spark_plan(plan))
+            .map(Into::into)
+    }
+
     /// Deserialize a file-like object containing binary data into a LazyFrame.
     #[staticmethod]
     fn deserialize_binary(py: Python<'_>, py_f: Py<PyAny>) -> PyResult<Self> {

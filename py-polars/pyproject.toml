@@ -118,6 +118,7 @@ ignore-missing-imports = [
   "polars_iceberg",
   "psycopg",
   "pyiceberg.*",
+  "pyspark.*",
 ]
 # pyrefly equivalent of mypy's `follow_imports = "skip"`
 replace-imports-with-any = [
@@ -188,6 +189,7 @@ module = [
   "pyarrow.*",
   "pydantic",
   "pyiceberg.*",
+  "pyspark.*",
   "pytz.*",
   "sqlalchemy.*",
   "torch.*",

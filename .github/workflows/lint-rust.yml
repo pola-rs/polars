@@ -59,6 +59,9 @@ jobs:
           env-vars: ImageVersion
           save-if: ${{ github.event_name == 'push' }}
 
+      - name: Install protoc for Spark Connect
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
       - name: Run cargo clippy with all features enabled
         run: python3 tools/cargo-fail-warning.py clippy --workspace --all-targets --all-features --locked -- -W clippy::dbg_macro
 

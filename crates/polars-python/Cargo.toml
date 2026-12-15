@@ -30,6 +30,7 @@ polars-ops = { workspace = true, features = ["bitwise"] }
 polars-parquet = { workspace = true, optional = true }
 polars-plan = { workspace = true }
 polars-row = { workspace = true }
+polars-spark = { workspace = true, optional = true }
 polars-stream = { workspace = true, optional = true }
 polars-testing = { workspace = true }
 polars-time = { workspace = true }
@@ -198,6 +199,7 @@ extract_jsonpath = ["polars/extract_jsonpath"]
 pivot = ["polars/pivot"]
 top_k = ["polars/top_k"]
 propagate_nans = ["polars/propagate_nans"]
+spark = ["dep:polars-spark"]
 sql = ["polars/sql"]
 performant = ["polars/performant"]
 timezones = ["polars/timezones"]

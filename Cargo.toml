@@ -59,6 +59,7 @@ repository = "https://github.com/pola-rs/polars"
 
 [workspace.dependencies]
 aho-corasick = "1.1"
+apache-spark-connect-proto = "4.2.0"
 arboard = { version = "3.4.0", default-features = false }
 argminmax = { version = "0.7.0", default-features = false, features = ["float", "half"] }
 async-channel = { version = "2.3.1" }
@@ -122,6 +123,7 @@ parquet-key-management = { version = "0.8", default-features = false, features =
 percent-encoding = "2.3"
 pin-project-lite = "0.2"
 proptest = { version = "1.6", default-features = false, features = ["std"] }
+prost = "0.14"
 pyo3 = "0.30"
 rand = "0.10"
 rand_distr = "0.6"
@@ -185,6 +187,7 @@ polars-plan = { version = "0.55.1", path = "crates/polars-plan", default-feature
 polars-python = { version = "0.55.1", path = "crates/polars-python", default-features = false }
 polars-row = { version = "0.55.1", path = "crates/polars-row", default-features = false }
 polars-schema = { version = "0.55.1", path = "crates/polars-schema", default-features = false }
+polars-spark = { version = "0.55.1", path = "crates/polars-spark", default-features = false }
 polars-sql = { version = "0.55.1", path = "crates/polars-sql", default-features = false }
 polars-stream = { version = "0.55.1", path = "crates/polars-stream", default-features = false }
 polars-testing = { version = "0.55.1", path = "crates/polars-testing", default-features = false }
