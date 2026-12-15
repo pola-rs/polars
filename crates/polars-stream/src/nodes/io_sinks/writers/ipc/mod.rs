@@ -5,6 +5,7 @@ use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_buffer::Buffer;
+use polars_core::prelude::ArrowDataType;
 use polars_core::runtime::ASYNC;
 use polars_core::schema::Schema;
 use polars_core::utils::polars_arrow::io::ipc::write::WriteOptions;
@@ -21,7 +22,9 @@ use crate::nodes::io_sinks::components::size::{SplitMode, TargetSinkMorselSize};
 use crate::nodes::io_sinks::writers::interface::{
     FileOpenTaskHandle, FileWriterStarter, ideal_sink_morsel_size_env,
 };
-use crate::nodes::io_sinks::writers::ipc::initialization::build_ipc_write_components;
+use crate::nodes::io_sinks::writers::ipc::initialization::{
+    build_ipc_write_components, ipc_arrow_field,
+};
 use crate::utils::tokio_handle_ext;
 
 mod initialization;
@@ -119,6 +122,16 @@ impl FileWriterStarter for IpcWriterStarter {
                 target_num_rows_mode: SplitMode::Approximate,
             }
         }
+    }
+
+    fn arrow_dtypes(&self) -> Option<Arc<[ArrowDataType]>> {
+        let compat_level = self.options.compat_level;
+        Some(
+            self.schema
+                .iter_values()
+                .map(|dtype| ipc_arrow_field(dtype, compat_level).dtype)
+                .collect(),
+        )
     }
 
     fn start_file_writer(

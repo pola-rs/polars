@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use polars_arrow::record_batch::RecordBatch;
-use polars_utils::{UnitVec, unitvec};
 use rayon::prelude::*;
 
 use crate::frame::column::ScalarColumn;
@@ -9,7 +8,7 @@ use crate::prelude::*;
 use crate::runtime::RAYON;
 use crate::series::arrow_dtypes_compatible;
 use crate::series::arrow_export::{
-    MAX_MAP_ENTRIES, arrow_export_cut, contains_arrow_map, map_spans_fit, max_map_span,
+    MAX_MAP_ENTRIES, arrow_export_cut, contains_arrow_map, max_map_span,
 };
 use crate::utils::{_split_offsets, accumulate_dataframes_vertical_unchecked, split_df_as_ref};
 
@@ -120,13 +119,13 @@ pub(crate) fn scalar_column_row(sc: &ScalarColumn) -> Option<ArrayRef> {
 }
 
 impl DataFrame {
-    /// Slices of this frame that each export to `arrow_dtypes`, one per column, without
-    /// overflowing the `i32` offsets of an arrow MAP; just the frame unless one would.
-    ///
-    /// The columns may be chunked differently, and nothing is rechunked: a frame that may
-    /// overflow is first cut at the chunk boundaries of its MAP columns, which can give more
-    /// slices than needed.
-    pub fn split_for_arrow_export<'a, I>(self, arrow_dtypes: I) -> UnitVec<DataFrame>
+    /// The pieces of this frame that each export to `arrow_dtypes`, one per column, with at most
+    /// `max_map_entries` entries in any arrow MAP; just the frame unless that would be exceeded.
+    pub fn split_for_arrow_export<'a, I>(
+        self,
+        arrow_dtypes: I,
+        max_map_entries: u64,
+    ) -> ArrowExportPieces
     where
         I: IntoIterator<Item = &'a ArrowDataType>,
         I::IntoIter: Clone,
@@ -135,109 +134,201 @@ impl DataFrame {
         let height = self.height();
         // Before any row is read, as an empty Scalar column has none.
         if height == 0 || !arrow_dtypes.clone().any(contains_arrow_map) {
-            return unitvec![self];
+            return ArrowExportPieces::whole(self);
         }
         assert_eq!(
             arrow_dtypes.clone().count(),
             self.width(),
             "one arrow dtype per column"
         );
-        // Each MAP column, with the one row it repeats if it is a Scalar column.
-        let map_columns: Vec<_> = self
+        let limit = max_map_entries.min(MAX_MAP_ENTRIES);
+        let map_columns: Vec<PlannedMapColumn> = self
             .columns()
             .iter()
             .zip(arrow_dtypes)
-            .filter(|(_, dtype)| contains_arrow_map(dtype))
-            .map(|(c, dtype)| (c, dtype, c.as_scalar_column().and_then(scalar_column_row)))
+            .enumerate()
+            .filter(|(_, (_, dtype))| contains_arrow_map(dtype))
+            .map(|(idx, (c, dtype))| PlannedMapColumn {
+                idx,
+                dtype: dtype.clone(),
+                row: c.as_scalar_column().and_then(scalar_column_row),
+                chunk: 0,
+                chunk_start: 0,
+            })
             .collect();
 
         // The spans of all chunks added up bound every MAP of the frame.
-        let fits = map_columns
-            .iter()
-            .all(|(c, dtype, row)| match (c.as_scalar_column(), row) {
-                (Some(_), Some(row)) => map_spans_fit(row.as_ref(), dtype, 0..1, height),
+        let fits = map_columns.iter().all(|m| {
+            let c = &self.columns()[m.idx];
+            match (c.as_scalar_column(), &m.row) {
+                (Some(_), Some(row)) => {
+                    max_map_span(row.as_ref(), 0..1, &m.dtype).saturating_mul(height as u64)
+                        <= limit
+                },
                 (Some(_), None) => true,
                 (None, _) => {
                     c.as_materialized_series()
                         .chunks()
                         .iter()
-                        .map(|arr| max_map_span(arr.as_ref(), 0..arr.len(), dtype))
+                        .map(|arr| max_map_span(arr.as_ref(), 0..arr.len(), &m.dtype))
                         .fold(0u64, u64::saturating_add)
-                        <= MAX_MAP_ENTRIES
+                        <= limit
                 },
-            });
+            }
+        });
         if fits {
-            return unitvec![self];
+            return ArrowExportPieces::whole(self);
         }
 
-        // Within a candidate, each chunked MAP column is a slice of one of its chunks.
-        let mut cuts = vec![0, height];
-        for (c, _, _) in &map_columns {
-            if c.as_scalar_column().is_none() {
-                let lengths = c.as_materialized_series().chunk_lengths();
+        // Nothing is rechunked, so a frame over the limit is first cut at the chunk boundaries of
+        // its MAP columns, which can give more pieces than needed. Within a candidate, each
+        // chunked MAP column is then a slice of one of its chunks.
+        let mut cuts = vec![height];
+        for m in &map_columns {
+            if m.row.is_none() {
+                let lengths = self.columns()[m.idx]
+                    .as_materialized_series()
+                    .chunk_lengths();
                 cuts.extend(lengths.scan(0, |end, len| {
                     *end += len;
                     Some(*end)
                 }));
             }
         }
+        cuts.retain(|&end| end > 0);
         cuts.sort_unstable();
         cuts.dedup();
 
-        let mut cursors = vec![(0, 0); map_columns.len()];
-        let mut ranges = Vec::new();
-        for candidate in cuts.windows(2).map(|w| w[0]..w[1]) {
-            let arrays: Vec<(ArrayRef, &ArrowDataType, bool)> = map_columns
-                .iter()
-                .zip(&mut cursors)
-                .filter_map(|((c, dtype, row), (idx, start))| {
-                    if c.as_scalar_column().is_some() {
-                        return row.as_ref().map(|row| (row.clone(), *dtype, true));
-                    }
-                    let chunks = c.as_materialized_series().chunks();
-                    while *start + chunks[*idx].len() <= candidate.start {
-                        *start += chunks[*idx].len();
-                        *idx += 1;
-                    }
-                    let arr = chunks[*idx].sliced(candidate.start - *start, candidate.len());
-                    Some((arr, *dtype, false))
-                })
-                .collect();
-            let fits = |r: Range<usize>| {
-                arrays.iter().all(|(arr, dtype, repeated)| {
-                    if *repeated {
-                        map_spans_fit(arr.as_ref(), dtype, 0..1, r.len())
-                    } else {
-                        map_spans_fit(arr.as_ref(), dtype, r.clone(), 1)
-                    }
-                })
+        ArrowExportPieces {
+            df: self,
+            start: Some(0),
+            plan: Some(SplitPlan {
+                limit,
+                map_columns,
+                cuts,
+                cut: 0,
+            }),
+        }
+    }
+}
+
+/// The pieces [`DataFrame::split_for_arrow_export`] cuts a frame into, sliced as they are taken.
+pub struct ArrowExportPieces {
+    df: DataFrame,
+    /// The first row of the next piece; `None` once every piece was taken.
+    start: Option<usize>,
+    /// `None` if the frame is one piece.
+    plan: Option<SplitPlan>,
+}
+
+struct SplitPlan {
+    limit: u64,
+    map_columns: Vec<PlannedMapColumn>,
+    /// The ends of the candidate ranges, ascending: the chunk boundaries of the MAP columns.
+    cuts: Vec<usize>,
+    /// The candidate holding the next piece.
+    cut: usize,
+}
+
+struct PlannedMapColumn {
+    idx: usize,
+    dtype: ArrowDataType,
+    /// The one row a Scalar column repeats; `None` for a column with chunks of its own.
+    row: Option<ArrayRef>,
+    /// The chunk holding the next piece, and its first row.
+    chunk: usize,
+    chunk_start: usize,
+}
+
+impl From<DataFrame> for ArrowExportPieces {
+    /// The frame as its only piece.
+    fn from(df: DataFrame) -> Self {
+        Self::whole(df)
+    }
+}
+
+impl ArrowExportPieces {
+    fn whole(df: DataFrame) -> Self {
+        Self {
+            df,
+            start: Some(0),
+            plan: None,
+        }
+    }
+
+    /// Whether a piece is left, without slicing it.
+    pub fn has_next(&self) -> bool {
+        self.start.is_some()
+    }
+}
+
+impl SplitPlan {
+    /// Whether `rows`, which lie in the current chunk of every MAP column, stay within the limit.
+    fn fits(&self, df: &DataFrame, rows: Range<usize>) -> bool {
+        self.map_columns.iter().all(|m| {
+            let span = match &m.row {
+                Some(row) => {
+                    max_map_span(row.as_ref(), 0..1, &m.dtype).saturating_mul(rows.len() as u64)
+                },
+                None => {
+                    let chunks = df.columns()[m.idx].as_materialized_series().chunks();
+                    let local = rows.start - m.chunk_start..rows.end - m.chunk_start;
+                    max_map_span(chunks[m.chunk].as_ref(), local, &m.dtype)
+                },
             };
-            let mut start = 0;
-            while start < candidate.len() {
-                let end = arrow_export_cut(start..candidate.len(), fits);
-                ranges.push(candidate.start + start..candidate.start + end);
-                start = end;
+            span <= self.limit
+        })
+    }
+}
+
+impl Iterator for ArrowExportPieces {
+    type Item = DataFrame;
+
+    fn next(&mut self) -> Option<DataFrame> {
+        let start = self.start?;
+        let Some(plan) = &mut self.plan else {
+            self.start = None;
+            return Some(std::mem::take(&mut self.df));
+        };
+
+        let height = self.df.height();
+        while plan.cuts[plan.cut] <= start {
+            plan.cut += 1;
+        }
+        for m in &mut plan.map_columns {
+            if m.row.is_none() {
+                let chunks = self.df.columns()[m.idx].as_materialized_series().chunks();
+                while m.chunk_start + chunks[m.chunk].len() <= start {
+                    m.chunk_start += chunks[m.chunk].len();
+                    m.chunk += 1;
+                }
             }
         }
+        let end = arrow_export_cut(start..plan.cuts[plan.cut], |r| plan.fits(&self.df, r));
+        self.start = (end < height).then_some(end);
 
-        ranges
-            .into_iter()
-            .map(|r| {
-                let columns = self
-                    .columns()
-                    .iter()
-                    .map(|c| match c {
-                        // `Column::slice` makes a one-row Series a Scalar by reading its row,
-                        // which can panic where the export of that row would return an error.
-                        Column::Series(s) => Column::Series(s.slice(r.clone()).into()),
-                        _ => c.slice(r.clone()),
-                    })
-                    .collect();
-                // SAFETY: every column is sliced to the `r.len()` rows of `r`, and keeps its
-                // name and dtype.
-                unsafe { DataFrame::new_unchecked(r.len(), columns).with_schema_from(&self) }
+        let rows = start..end;
+        let mut columns: Vec<Column> = self
+            .df
+            .columns()
+            .iter()
+            .map(|c| match c {
+                // `Column::slice` makes a one-row Series a Scalar by reading its row, which can
+                // panic where the export of that row would return an error.
+                Column::Series(s) => Column::Series(s.slice(rows.clone()).into()),
+                _ => c.slice(rows.clone()),
             })
-            .collect()
+            .collect();
+        if rows.len() == 1 {
+            for m in &plan.map_columns {
+                let s = columns[m.idx].as_materialized_series();
+                if let Some(s) = s.normalize_overflowing_row(&m.dtype) {
+                    columns[m.idx] = s.into_column();
+                }
+            }
+        }
+        // SAFETY: every column is sliced to the rows of `rows`, and keeps its name and dtype.
+        Some(unsafe { DataFrame::new_unchecked(rows.len(), columns).with_schema_from(&self.df) })
     }
 }
 

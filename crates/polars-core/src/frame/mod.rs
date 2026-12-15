@@ -23,7 +23,7 @@ use crate::{HEAD_DEFAULT_LENGTH, TAIL_DEFAULT_LENGTH};
 mod arithmetic;
 pub mod builder;
 mod chunks;
-pub use chunks::chunk_df_for_writing;
+pub use chunks::{ArrowExportPieces, chunk_df_for_writing};
 pub mod column;
 mod dataframe;
 mod filter;

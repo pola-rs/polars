@@ -4,10 +4,10 @@ use polars_arrow::array::{Array, FixedSizeListArray, ListArray, StructArray};
 use polars_arrow::datatypes::ArrowDataType;
 
 /// The most entries an arrow MAP array can hold, as its offsets are `i32`.
-pub(crate) const MAX_MAP_ENTRIES: u64 = i32::MAX as u64;
+pub const MAX_MAP_ENTRIES: u64 = i32::MAX as u64;
 
 /// Whether exporting to `dtype` builds an arrow MAP, whose offsets are `i32`.
-pub(crate) fn contains_arrow_map(dtype: &ArrowDataType) -> bool {
+pub fn contains_arrow_map(dtype: &ArrowDataType) -> bool {
     match dtype {
         ArrowDataType::Map(_, _) => true,
         ArrowDataType::LargeList(field) | ArrowDataType::FixedSizeList(field, _) => {
@@ -112,7 +112,7 @@ mod tests {
     use polars_arrow::bitmap::Bitmap;
     use polars_arrow::offset::Offsets;
 
-    use super::arrow_export_cut;
+    use super::{MAX_MAP_ENTRIES, arrow_export_cut};
     use crate::frame::RecordBatchIter;
     use crate::frame::column::ScalarColumn;
     use crate::prelude::*;
@@ -240,9 +240,9 @@ mod tests {
         assert_eq!(rows.values()[0].null_count(), 1);
     }
 
+    /// Two Array rows, the first null over two maps of 2^30 entries each.
     #[cfg(feature = "dtype-array")]
-    #[test]
-    fn a_null_array_row_over_too_many_map_entries_exports() {
+    fn array_with_a_null_row_over_too_many_map_entries() -> Series {
         let half = 1i64 << 30;
         let array_dtype = DataType::Array(Box::new(map_dtype()), 2);
         let fsl = FixedSizeListArray::new(
@@ -251,9 +251,15 @@ mod tests {
             map_chunk(&[half, half, 1, 1], None),
             Some(Bitmap::from([false, true])),
         );
-        let s = unsafe {
+        unsafe {
             Series::from_chunks_and_dtype_unchecked("a".into(), vec![fsl.boxed()], &array_dtype)
-        };
+        }
+    }
+
+    #[cfg(feature = "dtype-array")]
+    #[test]
+    fn a_null_array_row_over_too_many_map_entries_exports() {
+        let s = array_with_a_null_row_over_too_many_map_entries();
 
         let arrays: Vec<_> = s
             .try_to_arrow_split(0, CompatLevel::newest())
@@ -440,7 +446,9 @@ mod tests {
         let df = DataFrame::new_infer_height(vec![s.into_column()]).unwrap();
         let arrow_dtype = map_dtype().to_arrow(CompatLevel::newest());
 
-        let pieces = df.split_for_arrow_export([&arrow_dtype]);
+        let pieces = df
+            .split_for_arrow_export([&arrow_dtype], MAX_MAP_ENTRIES)
+            .collect::<Vec<_>>();
 
         // Each chunk fits on its own, so the pieces are the chunks themselves.
         let heights: Vec<_> = pieces.iter().map(|p| p.height()).collect();
@@ -473,7 +481,9 @@ mod tests {
         let df = DataFrame::new_infer_height(vec![s.into_column()]).unwrap();
         let arrow_dtype = map_dtype().to_arrow(CompatLevel::newest());
 
-        let pieces = df.split_for_arrow_export([&arrow_dtype]);
+        let pieces = df
+            .split_for_arrow_export([&arrow_dtype], MAX_MAP_ENTRIES)
+            .collect::<Vec<_>>();
 
         let heights: Vec<_> = pieces.iter().map(|p| p.height()).collect();
         assert_eq!(heights, [1, 1]);
@@ -486,11 +496,75 @@ mod tests {
         let df = DataFrame::new_infer_height(vec![scalar]).unwrap();
         let arrow_dtype = df.columns()[0].dtype().to_arrow(CompatLevel::newest());
 
-        let pieces = df.split_for_arrow_export([&arrow_dtype]);
+        let pieces = df
+            .split_for_arrow_export([&arrow_dtype], MAX_MAP_ENTRIES)
+            .collect::<Vec<_>>();
 
         let heights: Vec<_> = pieces.iter().map(|p| p.height()).collect();
         assert_eq!(heights, [2047, 2047, 2]);
         let empty = DataFrame::new_infer_height(vec![scalar_map_column(vec![1], 0)]).unwrap();
-        assert_eq!(empty.split_for_arrow_export([&arrow_dtype]).len(), 1);
+        assert_eq!(
+            empty
+                .split_for_arrow_export([&arrow_dtype], MAX_MAP_ENTRIES)
+                .count(),
+            1
+        );
+    }
+
+    /// The pieces of a one-column frame of `s`, each converted as the sinks convert a morsel.
+    fn export_pieces(s: Series) -> PolarsResult<Vec<ArrayRef>> {
+        let arrow_dtype = s.dtype().to_arrow(CompatLevel::newest());
+        let df = DataFrame::new_infer_height(vec![s.into_column()]).unwrap();
+        df.split_for_arrow_export([&arrow_dtype], MAX_MAP_ENTRIES)
+            .map(|piece| {
+                let s = piece.columns()[0].as_materialized_series().rechunk();
+                s.try_to_arrow(0, CompatLevel::newest())
+            })
+            .collect()
+    }
+
+    /// Unlike a Struct, a List doesn't push its nulls down when it is built, so the valid first
+    /// row still reaches two maps of 2^30 entries each through its null inner list.
+    #[test]
+    fn split_for_arrow_export_pushes_nulls_down_in_a_one_row_piece() {
+        let half = 1i64 << 30;
+        let maps = map_chunk(&[half, half, 1], None);
+        let inner = ListArray::<i64>::new(
+            ListArray::<i64>::default_datatype(maps.dtype().clone()),
+            Offsets::try_from_lengths([2, 1].into_iter())
+                .unwrap()
+                .into(),
+            maps,
+            Some(Bitmap::from([false, true])),
+        );
+        let outer = ListArray::<i64>::new(
+            ListArray::<i64>::default_datatype(inner.dtype().clone()),
+            Offsets::try_from_lengths([1, 1].into_iter())
+                .unwrap()
+                .into(),
+            inner.boxed(),
+            None,
+        );
+        let dtype = DataType::List(Box::new(DataType::List(Box::new(map_dtype()))));
+        let s = unsafe {
+            Series::from_chunks_and_dtype_unchecked("l".into(), vec![outer.boxed()], &dtype)
+        };
+
+        let arrays = export_pieces(s).unwrap();
+
+        assert_eq!(arrays.len(), 2);
+        let outer: &ListArray<i64> = arrays[0].as_any().downcast_ref().unwrap();
+        assert_eq!(outer.null_count(), 0);
+        let inner: &ListArray<i64> = outer.values().as_any().downcast_ref().unwrap();
+        assert_eq!(inner.null_count(), 1);
+    }
+
+    #[cfg(feature = "dtype-array")]
+    #[test]
+    fn split_for_arrow_export_drops_the_entries_of_a_null_one_row_piece() {
+        let arrays = export_pieces(array_with_a_null_row_over_too_many_map_entries()).unwrap();
+
+        assert_eq!(arrays.len(), 2);
+        assert_eq!(arrays[0].null_count(), 1);
     }
 }
