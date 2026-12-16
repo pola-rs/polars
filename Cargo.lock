@@ -3305,6 +3305,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-ffi-common"
+version = "0.55.1"
+
+[[package]]
 name = "polars-iceberg"
 version = "0.2.0"
 dependencies = [
