@@ -1,62 +1,123 @@
 use std::sync::Arc;
 
-use polars_arrow::bitmap::MutableBitmap;
+use polars_arrow::array::ChildPositions;
+use polars_arrow::bitmap::iterator::ExactTrueIdxIter;
+use polars_compute::gather::gather_child;
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
-use polars_plan::constants::{get_pl_element_name, get_pl_structfields_name};
-use polars_plan::dsl::ColumnsUdf;
+use polars_plan::constants::get_pl_element_name;
+#[cfg(feature = "dtype-struct")]
+use polars_plan::constants::get_pl_structfields_name;
 use polars_plan::plans::UnionMatchCapture;
 use rayon::prelude::*;
 
-use crate::expressions::{PhysicalExpr, StatefulUdf};
+use crate::expressions::PhysicalExpr;
 use crate::state::ExecutionState;
 
 /// An arm or the default of `union.match`, evaluated on a frame of the rows it covers.
 pub struct MatchBranch {
     pub expr: Arc<dyn PhysicalExpr>,
-    /// For an arm, its variant, and whether it reads the variant's values.
-    pub variant: Option<(usize, bool)>,
-    /// The indices of the inputs of the kernel that it reads.
+    /// The tag of the arm's variant if the arm reads its values.
+    pub element: Option<usize>,
     pub inputs: Vec<usize>,
 }
 
-/// The kernel of `union.match`, a function of the union, then of the values that the arms and
-/// default read.
-///
-/// Every arm runs on the rows of its variant only, and the default on the non-null rows whose
-/// variant has no arm. A branch runs on a frame of the inputs it reads, under their
-/// [`UnionMatchCapture::local_name`], and of the values of an arm's variant as the element.
 pub struct UnionMatchKernel {
-    pub arms: Vec<MatchBranch>,
-    pub default: Option<MatchBranch>,
+    pub branches: Vec<MatchBranch>,
+    /// Every tag has a branch; only the default can cover several tags.
+    pub branch_of: Vec<u8>,
     /// What each input after the union is in the scope of the match.
     pub inputs: Vec<UnionMatchCapture>,
     pub dtype: DataType,
     pub allow_threading: bool,
 }
 
+struct BranchWork<'a> {
+    branch: &'a MatchBranch,
+    rows: Vec<IdxSize>,
+    element: Option<ElementChunks>,
+}
+
+#[derive(Default)]
+struct ElementChunks {
+    tag: usize,
+    chunks: Vec<ArrayRef>,
+    // Child offsets start over in each chunk, unlike the row indices.
+    prefix: usize,
+    positions: Option<ChildPositions>,
+}
+
 impl UnionMatchKernel {
-    fn branches(&self) -> impl Iterator<Item = &MatchBranch> {
-        self.arms.iter().chain(&self.default)
+    fn split(&self, ca: &UnionChunked) -> Vec<BranchWork<'_>> {
+        let mut work: Vec<_> = self
+            .branches
+            .iter()
+            .map(|branch| BranchWork {
+                branch,
+                rows: Vec::new(),
+                element: branch.element.map(|tag| ElementChunks {
+                    tag,
+                    ..Default::default()
+                }),
+            })
+            .collect();
+        let mut base: IdxSize = 0;
+        for arr in ca.downcast_iter() {
+            ExactTrueIdxIter::from_validity(arr.len(), arr.validity()).for_each(|i| {
+                let tag = arr.types()[i] as usize;
+                let w = &mut work[self.branch_of[tag] as usize];
+                w.rows.push(base + i as IdxSize);
+                let Some(e) = &mut w.element else { return };
+                debug_assert_eq!(tag, e.tag);
+                let offset = arr.offsets()[i] as usize;
+                // Offsets increase strictly, so after the first gap none can extend the prefix.
+                if offset == e.prefix {
+                    e.prefix += 1;
+                } else {
+                    let positions = e.positions.get_or_insert_with(|| {
+                        let mut p = ChildPositions::new(arr.fields()[tag].len());
+                        (0..e.prefix).for_each(|j| p.push(Some(j)));
+                        p
+                    });
+                    positions.push(Some(offset));
+                }
+            });
+            for e in work.iter_mut().filter_map(|w| w.element.as_mut()) {
+                let child = arr.fields()[e.tag].as_ref();
+                let prefix = std::mem::take(&mut e.prefix);
+                e.chunks.push(match e.positions.take() {
+                    // SAFETY: only this child's tag routes here, with in-bounds union offsets.
+                    Some(p) => unsafe { gather_child(child, p) },
+                    None if prefix == 0 => continue,
+                    None if prefix == child.len() => child.to_boxed(),
+                    None => child.sliced(0, prefix),
+                });
+            }
+            base += arr.len() as IdxSize;
+        }
+        work.retain(|w| !w.rows.is_empty());
+        work
     }
 
-    /// Evaluates `branch` on `rows` of the `inputs` after the union, where the variant has
-    /// `values` if the branch reads them.
     fn evaluate_branch(
         &self,
-        branch: &MatchBranch,
-        rows: &[IdxSize],
-        values: Option<&Series>,
+        work: BranchWork<'_>,
+        union_fields: &UnionFields,
         inputs: &[Column],
         state: &ExecutionState,
-    ) -> PolarsResult<Column> {
+    ) -> PolarsResult<(Vec<IdxSize>, Column)> {
         state.should_stop()?;
+        let BranchWork {
+            branch,
+            rows,
+            element,
+        } = work;
         let height = rows.len();
         let gather = |c: &Column| {
             if c.len() == 1 {
                 Ok(c.new_from_index(0, height))
             } else {
-                c.take_slice(rows)
+                c.take_slice(&rows)
             }
         };
         let mut columns = Vec::with_capacity(branch.inputs.len() + 1);
@@ -73,115 +134,66 @@ impl UnionMatchKernel {
             let fields = StructChunked::from_columns(get_pl_structfields_name(), height, &fields)?;
             columns.push(fields.into_column());
         }
-        columns.extend(values.map(|v| v.clone().with_name(get_pl_element_name()).into_column()));
+        if let Some(e) = element {
+            let field = union_fields.variant(e.tag);
+            // SAFETY: the chunks contain only values of this variant, in its physical dtype.
+            let values = unsafe {
+                Series::from_chunks_and_dtype_unchecked(
+                    get_pl_element_name(),
+                    e.chunks,
+                    field.dtype(),
+                )
+            };
+            columns.push(values.into_column());
+        }
         let frame = DataFrame::new_with_broadcast(height, columns)?;
 
-        let out = branch.expr.evaluate(&frame, state)?;
+        let mut out = branch.expr.evaluate(&frame, state)?;
         polars_ensure!(
             out.len() == height || out.len() == 1,
             ShapeMismatch: "an arm of `union.match` returned {} rows for {} rows of its variant",
             out.len(), height
         );
         if out.dtype() != &self.dtype {
-            out.strict_cast(&self.dtype)
-        } else {
-            Ok(out)
+            out = out.strict_cast(&self.dtype)?;
         }
+        Ok((rows, out))
     }
-}
 
-impl ColumnsUdf for UnionMatchKernel {
-    fn call_udf(&self, inputs: &mut [Column]) -> PolarsResult<Column> {
-        self.call_udf_with_state(inputs, &ExecutionState::new())
-    }
-}
-
-impl StatefulUdf for UnionMatchKernel {
-    fn call_udf_with_state(
-        &self,
-        inputs: &mut [Column],
-        state: &ExecutionState,
-    ) -> PolarsResult<Column> {
+    pub(super) fn call(&self, inputs: &[Column], state: &ExecutionState) -> PolarsResult<Column> {
         let len = polars_utils::broadcast::broadcast_len(inputs.iter())?;
-        let union = &inputs[0];
-        let union = if union.len() == len {
-            union.clone()
+        let union = inputs[0].broadcast_to(len)?;
+        let ca = union.as_materialized_series().union()?;
+        let work = self.split(ca);
+        let evaluate = |w| self.evaluate_branch(w, ca.union_fields(), &inputs[1..], state);
+        let outputs: PolarsResult<Vec<_>> = if self.allow_threading && work.len() > 1 {
+            RAYON.install(|| work.into_par_iter().map(evaluate).collect())
         } else {
-            union.new_from_index(0, len)
+            work.into_iter().map(evaluate).collect()
         };
-        let union = union.as_materialized_series();
-        let ca = union.union()?;
-        let n_variants = ca.union_fields().len();
 
-        let n_groups = self.arms.len() + self.default.is_some() as usize;
-        let mut group_of = vec![self.default.as_ref().map(|_| self.arms.len()); n_variants];
-        let mut values_of = vec![false; n_variants];
-        for (g, arm) in self.arms.iter().enumerate() {
-            let (t, reads_values) = arm.variant.unwrap();
-            group_of[t] = Some(g);
-            values_of[t] = reads_values;
-        }
-        let (rows, values) = ca.split_by_variant(&group_of, n_groups, &values_of);
-
-        let inputs = &inputs[1..];
-        let evaluate = |(g, branch): (usize, &MatchBranch)| -> PolarsResult<Option<Column>> {
-            if rows[g].is_empty() {
-                return Ok(None);
-            }
-            let values = branch.variant.and_then(|(t, _)| values[t].as_ref());
-            self.evaluate_branch(branch, &rows[g], values, inputs, state)
-                .map(Some)
-        };
-        let branches: Vec<_> = self.branches().enumerate().collect();
-        let outputs: Vec<Option<Column>> = if self.allow_threading && n_groups > 1 {
-            RAYON.install(|| {
-                branches
-                    .into_par_iter()
-                    .map(evaluate)
-                    .collect::<PolarsResult<_>>()
-            })
-        } else {
-            branches
-                .into_iter()
-                .map(evaluate)
-                .collect::<PolarsResult<_>>()
-        }?;
-
-        let name = union.name().clone();
-
-        // One branch that covers every row in order is the output.
-        if let Some(g) = rows.iter().position(|r| r.len() == len) {
-            if let Some(out) = &outputs[g] {
-                if out.len() == len {
-                    return Ok(out.clone().with_name(name));
-                }
-            }
-        }
-
-        // Gather every row from the output of its branch; null rows and rows without a branch
-        // stay null.
-        let mut idx = vec![0 as IdxSize; len];
-        let mut validity = MutableBitmap::from_len_zeroed(len);
-        let mut concatenated: Option<Column> = None;
-        for (rows, out) in rows.iter().zip(outputs) {
-            let Some(out) = out else { continue };
-            let base = concatenated.as_ref().map_or(0, |c| c.len()) as IdxSize;
-            let broadcast = out.len() != rows.len();
-            for (rank, &row) in rows.iter().enumerate() {
-                idx[row as usize] = base + if broadcast { 0 } else { rank as IdxSize };
-                validity.set(row as usize, true);
-            }
-            match &mut concatenated {
-                None => concatenated = Some(out),
-                Some(c) => {
-                    c.append_owned(out)?;
-                },
-            }
-        }
-        let Some(concatenated) = concatenated else {
+        let name = ca.name().clone();
+        let mut outputs = outputs?.into_iter();
+        let Some((rows, mut concatenated)) = outputs.next() else {
             return Ok(Column::full_null(name, len, &self.dtype));
         };
-        let idx = IdxCa::from_vec_validity(PlSmallStr::EMPTY, idx, Some(validity.freeze()));
+        if rows.len() == len {
+            return concatenated.with_name(name).broadcast_owned_to(len);
+        }
+
+        let mut idx = vec![0; len];
+        let mut scatter = |rows: Vec<IdxSize>, base: usize, n: usize| {
+            for (rank, row) in rows.into_iter().enumerate() {
+                idx[row as usize] = (base + if n == 1 { 0 } else { rank }) as IdxSize;
+            }
+        };
+        scatter(rows, 0, concatenated.len());
+        for (rows, out) in outputs {
+            scatter(rows, concatenated.len(), out.len());
+            concatenated.append_owned(out)?;
+        }
+        // Every valid input has a branch. Its output can still be null.
+        let idx = IdxCa::from_vec_validity(PlSmallStr::EMPTY, idx, ca.rechunk_validity());
         Ok(concatenated.take(&idx)?.with_name(name))
     }
 }

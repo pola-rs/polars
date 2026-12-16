@@ -12,21 +12,17 @@ use super::*;
 use crate::dispatch::GroupsUdf;
 use crate::expressions::{AggState, AggregationContext, PhysicalExpr, UpdateGroups};
 
-/// A function of columns that also needs the execution state of the expression calling it.
-pub(crate) trait StatefulUdf: Send + Sync {
-    fn call_udf_with_state(
-        &self,
-        inputs: &mut [Column],
-        state: &ExecutionState,
-    ) -> PolarsResult<Column>;
+#[derive(Clone)]
+pub(crate) enum ApplyFunction {
+    Columns(Arc<dyn ColumnsUdf>),
+    #[cfg(feature = "dtype-union")]
+    UnionMatch(Arc<UnionMatchKernel>),
 }
 
 #[derive(Clone)]
 pub struct ApplyExpr {
     inputs: Vec<Arc<dyn PhysicalExpr>>,
-    function: SpecialEq<Arc<dyn ColumnsUdf>>,
-    /// Called instead of `function` if set.
-    stateful_function: Option<Arc<dyn StatefulUdf>>,
+    function: ApplyFunction,
     groups_function: Option<SpecialEq<Arc<dyn GroupsUdf>>>,
     expr: Expr,
     flags: FunctionFlags,
@@ -48,7 +44,7 @@ impl ApplyExpr {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         inputs: Vec<Arc<dyn PhysicalExpr>>,
-        function: SpecialEq<Arc<dyn ColumnsUdf>>,
+        function: ApplyFunction,
         groups_function: Option<SpecialEq<Arc<dyn GroupsUdf>>>,
         expr: Expr,
         options: FunctionOptions,
@@ -69,7 +65,6 @@ impl ApplyExpr {
         Self {
             inputs,
             function,
-            stateful_function: None,
             groups_function,
             expr,
             flags: options.flags,
@@ -84,11 +79,12 @@ impl ApplyExpr {
         }
     }
 
-    /// Calls `function` with the execution state, e.g. to run expressions under the query's
-    /// cancellation token.
-    pub(crate) fn with_stateful_function(mut self, function: Arc<dyn StatefulUdf>) -> Self {
-        self.stateful_function = Some(function);
-        self
+    fn call_udf(&self, inputs: &mut [Column], _state: &ExecutionState) -> PolarsResult<Column> {
+        match &self.function {
+            ApplyFunction::Columns(f) => f.call_udf(inputs),
+            #[cfg(feature = "dtype-union")]
+            ApplyFunction::UnionMatch(kernel) => kernel.call(inputs, _state),
+        }
     }
 
     #[allow(clippy::ptr_arg)]
@@ -134,22 +130,6 @@ impl ApplyExpr {
 
     fn get_input_schema(&self, _df: &DataFrame) -> Cow<'_, Schema> {
         Cow::Borrowed(self.input_schema.as_ref())
-    }
-
-    /// Evaluates and flattens `Option<Column>` to `Column`.
-    fn eval_and_flatten(
-        &self,
-        inputs: &mut [Column],
-        state: &ExecutionState,
-    ) -> PolarsResult<Column> {
-        self.call_udf(inputs, state)
-    }
-
-    fn call_udf(&self, inputs: &mut [Column], state: &ExecutionState) -> PolarsResult<Column> {
-        match &self.stateful_function {
-            Some(f) => f.call_udf_with_state(inputs, state),
-            None => self.function.call_udf(inputs),
-        }
     }
 
     fn apply_single_group_aware<'a>(
@@ -201,7 +181,7 @@ impl ApplyExpr {
             let input_dtype = agg.inner_dtype();
             let input = Column::full_null(name.clone(), 0, input_dtype);
 
-            let output = self.eval_and_flatten(&mut [input], state)?;
+            let output = self.call_udf(&mut [input], state)?;
             let ca = ListChunked::full(name, output.as_materialized_series(), 0);
             return self.finish_apply_groups(ac, ca);
         }
@@ -241,20 +221,18 @@ impl ApplyExpr {
                 let ca = c.list().unwrap();
                 let out = ca.apply_to_inner(&|s| {
                     Ok(self
-                        .eval_and_flatten(&mut [s.into_column()], state)?
+                        .call_udf(&mut [s.into_column()], state)?
                         .take_materialized_series())
                 })?;
                 (out.into_column(), true)
             },
             AggState::NotAggregated(c) => {
-                let (out, aggregated) = (self.eval_and_flatten(&mut [c.clone()], state)?, false);
+                let out = self.call_udf(&mut [c.clone()], state)?;
                 check_map_output_len(c.len(), out.len(), &self.expr)?;
-                (out, aggregated)
+                (out, false)
             },
             agg_state => {
-                ac.with_agg_state(
-                    agg_state.try_map(|s| self.eval_and_flatten(&mut [s.clone()], state))?,
-                );
+                ac.with_agg_state(agg_state.try_map(|s| self.call_udf(&mut [s.clone()], state))?);
                 return Ok(ac);
             },
         };
@@ -601,7 +579,7 @@ impl PhysicalExpr for ApplyExpr {
                     })
                     .collect::<Vec<_>>();
                 Ok(self
-                    .eval_and_flatten(&mut value_inputs, state)?
+                    .call_udf(&mut value_inputs, state)?
                     .take_materialized_series())
             })?;
             // A function that infers its output dtype from the values (e.g. `str.to_decimal`)
@@ -616,11 +594,10 @@ impl PhysicalExpr for ApplyExpr {
         }
 
         let out = if self.flags.contains(FunctionFlags::ALLOW_RENAME) {
-            self.eval_and_flatten(&mut inputs, state)?
+            self.call_udf(&mut inputs, state)?
         } else {
             let in_name = inputs[0].name().clone();
-            self.eval_and_flatten(&mut inputs, state)?
-                .with_name(in_name)
+            self.call_udf(&mut inputs, state)?.with_name(in_name)
         };
 
         Ok(match constant_len {

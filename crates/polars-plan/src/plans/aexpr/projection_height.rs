@@ -88,7 +88,7 @@ pub fn aexpr_projection_height_rec_with(
 
 /// Controls how [`ExprHeightVisitor`] resolves the nodes whose height cannot be derived from the
 /// expression alone.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct ExprHeightOptions {
     /// The height reported for a `StructField` reference.
     ///
@@ -97,10 +97,6 @@ pub struct ExprHeightOptions {
     /// `evaluation` of an `AExpr::StructEval` that struct *is* the reference height, so there it
     /// is [`ExprProjectionHeight::Column`].
     pub struct_field: ExprProjectionHeight,
-
-    /// The height reported for `pl.element()`, which in an arm of a `union.match` is that of the
-    /// union.
-    pub element: ExprProjectionHeight,
 
     /// If set, only the nodes that change the height *structurally* report
     /// [`ExprProjectionHeight::Unknown`]; every other node that cannot be resolved reports the
@@ -117,17 +113,6 @@ pub struct ExprHeightOptions {
     /// [`ExprProjectionHeight::Unknown`]: zipped with a column of one row, a range broadcasts it
     /// to the range's length, which a `Column` height would hide.
     pub range_is_unknown: bool,
-}
-
-impl Default for ExprHeightOptions {
-    fn default() -> Self {
-        Self {
-            struct_field: ExprProjectionHeight::Unknown,
-            element: ExprProjectionHeight::Column,
-            structural_unknowns_only: false,
-            range_is_unknown: false,
-        }
-    }
 }
 
 /// Returns whether `aexpr` produces a number of rows that is unrelated to the number of rows of
@@ -272,9 +257,6 @@ impl ExprHeightVisitor<'_> {
         #[cfg(feature = "dtype-struct")]
         if matches!(aexpr, AExpr::StructField(_)) {
             return Some(self.options.struct_field);
-        }
-        if matches!(aexpr, AExpr::Element) {
-            return Some(self.options.element);
         }
 
         if !self.options.structural_unknowns_only {

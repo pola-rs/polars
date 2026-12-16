@@ -597,7 +597,7 @@ fn create_physical_expr_inner(
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
-                SpecialEq::new(function),
+                ApplyFunction::Columns(function),
                 None,
                 node_to_expr(expression, expr_arena),
                 options,
@@ -735,7 +735,7 @@ fn create_physical_expr_inner(
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
-                udf,
+                ApplyFunction::Columns(udf.into_inner()),
                 function_expr_to_groups_udf(&function),
                 node_to_expr(expression, expr_arena),
                 options,
@@ -766,9 +766,9 @@ fn create_physical_expr_inner(
         },
         Explode { expr, options } => {
             let input = create_physical_expr_inner(expr, expr_arena, schema, state)?;
-            let function = SpecialEq::new(Arc::new(
+            let function = ApplyFunction::Columns(Arc::new(
                 move |c: &mut [polars_core::frame::column::Column]| c[0].explode(options),
-            ) as Arc<dyn ColumnsUdf>);
+            ));
 
             let output_field = expr_arena
                 .get(expression)
@@ -841,44 +841,30 @@ fn varies_per_row(function: &IRFunctionExpr) -> bool {
     }
 }
 
-/// Rebuilds the branch of a `union.match` at `node` as an expression on the columns of its frame
-/// ([`UnionMatchKernel`]), and records the inputs of the match that it reads in `reads`.
-///
-/// For an arm, `element` is whether it reads the values of its variant.
+/// Binds a branch to its frame, recording which captures and variant values it reads.
 #[cfg(feature = "dtype-union")]
 #[recursive]
 fn bind_union_match_branch(
     node: Node,
     inputs: &[(UnionMatchCapture, Node)],
     reads: &mut PlIndexSet<usize>,
-    mut element: Option<&mut bool>,
+    element: Option<&mut bool>,
     expr_arena: &mut Arena<AExpr>,
 ) -> Node {
     let ae = expr_arena.get(node);
-    let capture = match ae {
-        AExpr::UnionMatchInput(capture) => {
+    let capture = match (ae, element) {
+        (AExpr::UnionMatchInput(capture), _) => {
             reads.insert(inputs.iter().position(|(c, _)| c == capture).unwrap());
             capture.clone()
         },
-        AExpr::Element if element.is_some() => {
-            **element.as_mut().unwrap() = true;
+        (AExpr::Element, Some(reads_element)) => {
+            *reads_element = true;
             UnionMatchCapture::Element
         },
-        _ => {
-            // Nested evaluations and arms bind their own values; they read those of this branch
-            // through their inputs. `struct.with_fields` evaluates in the scope of the branch.
-            let scoped_children = match ae {
-                #[cfg(feature = "dtype-struct")]
-                AExpr::StructEval { .. } => true,
-                _ => false,
-            };
+        (_, mut element) => {
+            // `inputs` includes `struct.with_fields` evaluations but not nested eval bodies or arms.
             let mut nodes = polars_utils::UnitVec::new();
-            if scoped_children {
-                ae.children_rev(&mut nodes);
-            } else {
-                ae.inputs_rev(&mut nodes);
-            }
-            nodes.reverse();
+            ae.inputs(&mut nodes);
             let mut changed = false;
             for n in nodes.iter_mut() {
                 let new =
@@ -889,11 +875,10 @@ fn bind_union_match_branch(
             if !changed {
                 return node;
             }
-            let ae = expr_arena.get(node).clone();
-            let ae = if scoped_children {
-                ae.replace_children(&nodes)
-            } else {
-                ae.replace_inputs(&nodes)
+            let ae = match expr_arena.get(node).clone() {
+                #[cfg(feature = "dtype-struct")]
+                ae @ AExpr::StructEval { .. } => ae.replace_children(&nodes),
+                ae => ae.replace_inputs(&nodes),
             };
             return expr_arena.add(ae);
         },
@@ -913,8 +898,7 @@ fn bind_union_match_branch(
     }
 }
 
-/// Plans `union.match` as an elementwise function of the union and of the `inputs` its arms and
-/// default read.
+/// Plans `union.match` as an elementwise function of the union and its captures.
 #[cfg(feature = "dtype-union")]
 #[allow(clippy::too_many_arguments)]
 fn create_union_match(
@@ -934,74 +918,74 @@ fn create_union_match(
         polars_bail!(InvalidOperation: "`union.match` requires a Union dtype");
     };
 
-    // A branch is planned as an ordinary expression on the frame that the kernel builds for it.
-    let mut branch = |node: Node, variant: Option<&PlSmallStr>, expr_arena: &mut Arena<AExpr>| {
+    // Lowering checks that the arms are unique and exhaustive unless there is a default.
+    assert_eq!(names.len(), arms.len());
+    assert!(arms.len() <= fields.len());
+    let default_branch = arms.len() as u8;
+    let mut branch_of = vec![default_branch; fields.len()];
+    let mut branches = Vec::with_capacity(arms.len() + usize::from(default.is_some()));
+    for (i, &node) in arms.iter().chain(&default).enumerate() {
+        let variant = names.get(i);
         let (mut reads, mut reads_element) = (PlIndexSet::new(), false);
-        let element = variant.is_some().then_some(&mut reads_element);
+        let element = variant.map(|_| &mut reads_element);
         let node = bind_union_match_branch(node, inputs, &mut reads, element, expr_arena);
         let mut reads: Vec<usize> = reads.into_iter().collect();
         reads.sort_unstable();
 
         let read_inputs: Vec<_> = reads.iter().map(|&i| inputs[i].clone()).collect();
         let mut branch_schema = union_match_schema(&read_inputs, schema, expr_arena)?;
-        if let Some(name) = variant.filter(|_| reads_element) {
-            branch_schema = union_arm_schema(&branch_schema, &fields, name)?;
+        let mut element = None;
+        if let Some(name) = variant {
+            let tag = fields.try_index_of(name)?;
+            assert_eq!(branch_of[tag], default_branch);
+            branch_of[tag] = i as u8;
+            if reads_element {
+                branch_schema = union_arm_schema(&branch_schema, &fields, name)?;
+                element = Some(tag);
+            }
         }
         let expr = create_physical_expr_inner(node, expr_arena, &Arc::new(branch_schema), state)?;
-        let variant = variant
-            .map(|name| PolarsResult::Ok((fields.try_index_of(name)?, reads_element)))
-            .transpose()?;
-        PolarsResult::Ok(MatchBranch {
+        branches.push(MatchBranch {
             expr,
-            variant,
+            element,
             inputs: reads,
-        })
-    };
-    let arm_branches = names
-        .iter()
-        .zip(arms)
-        .map(|(name, arm)| branch(*arm, Some(name), expr_arena))
-        .collect::<PolarsResult<Vec<_>>>()?;
-    let default_branch = default.map(|d| branch(d, None, expr_arena)).transpose()?;
+        });
+    }
+    assert!(branch_of.iter().all(|&i| (i as usize) < branches.len()));
 
     let input_nodes = std::iter::once(union).chain(inputs.iter().map(|(_, node)| *node));
     let physical_inputs = input_nodes
         .map(|n| create_physical_expr_inner(n, expr_arena, schema, state))
         .collect::<PolarsResult<Vec<_>>>()?;
 
-    let is_fallible = arms.iter().chain(&default).any(|node| {
-        expr_arena
-            .iter(*node)
-            .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
-    });
+    let is_fallible = arms
+        .iter()
+        .chain(&default)
+        .any(|&node| is_fallible_rec(node, expr_arena));
     let varies_per_row = arms.iter().chain(&default).any(|node| {
         expr_arena.iter(*node).any(
             |(_, ae)| matches!(ae, AExpr::Function { function, .. } if varies_per_row(function)),
         )
     });
     let kernel = UnionMatchKernel {
-        arms: arm_branches,
-        default: default_branch,
+        branches,
+        branch_of,
         inputs: inputs.iter().map(|(capture, _)| capture.clone()).collect(),
         dtype: output_field.dtype().clone(),
         allow_threading: state.allow_threading,
     };
-    let kernel = Arc::new(kernel);
-    Ok(Arc::new(
-        ApplyExpr::new(
-            physical_inputs,
-            SpecialEq::new(kernel.clone() as Arc<dyn ColumnsUdf>),
-            None,
-            node_to_expr(expression, expr_arena),
-            FunctionOptions::elementwise(),
-            state.allow_threading,
-            schema.clone(),
-            output_field,
-            is_scalar_ae(expression, expr_arena),
-            is_fallible,
-            false,
-            varies_per_row,
-        )
-        .with_stateful_function(kernel),
-    ))
+    Ok(Arc::new(ApplyExpr::new(
+        physical_inputs,
+        ApplyFunction::UnionMatch(Arc::new(kernel)),
+        None,
+        node_to_expr(expression, expr_arena),
+        FunctionOptions::elementwise(),
+        state.allow_threading,
+        schema.clone(),
+        output_field,
+        is_scalar_ae(expression, expr_arena),
+        is_fallible,
+        false,
+        varies_per_row,
+    )))
 }
