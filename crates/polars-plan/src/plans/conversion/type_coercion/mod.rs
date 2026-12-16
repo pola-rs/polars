@@ -1077,7 +1077,7 @@ impl OptimizationRule for TypeCoercionRule {
                         changed = true;
                     }
                 }
-                // @HACK. This needs to happen until 3.0 because we support
+                // @3.0: This needs to happen until 3.0 because we support
                 // `pl.col.a.replace(pl.col.b, pl.col.c)`.
                 if !deprecated.is_empty() {
                     polars_warn!(
