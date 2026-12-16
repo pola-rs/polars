@@ -49,6 +49,9 @@ pub struct ExprToIRContext<'a> {
     pub(super) with_fields: Option<Arc<Schema>>,
     pub arena: &'a mut Arena<AExpr>,
     pub schema: &'a Schema,
+    /// In a `union.match`, where `schema` holds the values that the arms read under internal
+    /// names: the schema that column names and `pl.dtype_of` are resolved against.
+    pub(super) user_schema: Option<&'a Schema>,
 
     pub allow_unknown: bool,
     /// Check whether mentioned column names exist in the schema.
@@ -67,6 +70,7 @@ impl<'a> ExprToIRContext<'a> {
             with_fields: None,
             arena,
             schema,
+            user_schema: None,
             allow_unknown: false,
             check_column_names: true,
             eval_columns: None,
@@ -93,6 +97,7 @@ impl<'a> ExprToIRContext<'a> {
             with_fields,
             arena,
             schema,
+            user_schema: None,
             allow_unknown: false,
             check_column_names: true,
             eval_columns: None,
@@ -120,6 +125,11 @@ impl<'a> ExprToIRContext<'a> {
 
     pub fn to_field_ctx<'b>(&'b self) -> ToFieldContext<'b> {
         ToFieldContext::new(self.arena, self.schema)
+    }
+
+    /// The schema that the column names and dtype expressions of the user are resolved against.
+    pub(super) fn user_schema(&self) -> &'a Schema {
+        self.user_schema.unwrap_or(self.schema)
     }
 }
 
@@ -169,25 +179,27 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             (AExpr::Literal(lv.clone()), output_name)
         },
         Expr::Column(name) => {
-            #[cfg(feature = "dtype-union")]
-            if let Some(inputs) = &ctx.union_match_inputs {
-                polars_ensure!(
-                    !inputs.is_eval_field(name),
-                    ColumnNotFound: "unable to find column {name:?}"
-                );
-            }
             if ctx.check_column_names {
-                ctx.schema.try_index_of(name)?;
+                ctx.user_schema().try_index_of(name)?;
             }
             #[cfg(feature = "dtype-union")]
             if let Some(input) = ctx.union_match_inputs.as_mut().and_then(|i| i.column(name)) {
                 return Ok((ctx.arena.add(input), name.clone()));
             }
             if let Some(eval_columns) = &mut ctx.eval_columns {
+                // In an arm of a `union.match` the `eval` holds the column under its internal
+                // name, which the element does not shadow.
+                #[cfg(feature = "dtype-union")]
+                let column = match &ctx.union_match_inputs {
+                    Some(_) => UnionMatchCapture::Column(name.clone()).local_name(),
+                    None => name.clone(),
+                };
+                #[cfg(not(feature = "dtype-union"))]
+                let column = name.clone();
                 eval_columns
-                    .entry(name.clone())
+                    .entry(column.clone())
                     .or_insert_with(|| expr.clone());
-                (AExpr::EvalColumn(name.clone()), name.clone())
+                (AExpr::EvalColumn(column), name.clone())
             } else {
                 (AExpr::Column(name.clone()), name.clone())
             }
@@ -210,7 +222,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             options,
         } => {
             let (expr, output_name) = recurse!(expr)?;
-            let dtype = dtype.clone().into_datatype(ctx.schema)?;
+            let dtype = dtype.clone().into_datatype(ctx.user_schema())?;
 
             // Casting to `Unknown(Any)` carries no information and
             // the engine treats it as a no-op (see `Series::cast_with_options`), so
@@ -540,6 +552,11 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
 
             let mut evaluation_schema = ctx.schema.clone();
             evaluation_schema.with_column(get_pl_element_name(), element_dtype.clone());
+            let evaluation_user_schema = ctx.user_schema.map(|schema| {
+                let mut schema = schema.clone();
+                schema.with_column(get_pl_element_name(), element_dtype.clone());
+                schema
+            });
             #[cfg(feature = "dtype-union")]
             let mut union_match_inputs = ctx.union_match_inputs.take();
             #[cfg(feature = "dtype-union")]
@@ -549,6 +566,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             let mut evaluation_ctx = ExprToIRContext {
                 with_fields: ctx.with_fields.clone(),
                 schema: &evaluation_schema,
+                user_schema: evaluation_user_schema.as_ref(),
                 arena: ctx.arena,
                 allow_unknown: ctx.allow_unknown,
                 check_column_names: ctx.check_column_names,
@@ -622,6 +640,11 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             let struct_fields = fields.clone();
             let mut eval_schema = ctx.schema.clone();
             eval_schema.with_column(get_pl_structfields_name(), expr_dtype.clone());
+            let eval_user_schema = ctx.user_schema.map(|schema| {
+                let mut schema = schema.clone();
+                schema.with_column(get_pl_structfields_name(), expr_dtype.clone());
+                schema
+            });
 
             let mut eval_ir = Vec::with_capacity(evaluation.len());
 
@@ -637,6 +660,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                     with_fields: Some(struct_fields.clone()),
                     arena: ctx.arena,
                     schema: &eval_schema,
+                    user_schema: eval_user_schema.as_ref(),
                     allow_unknown: ctx.allow_unknown,
                     check_column_names: ctx.check_column_names,
                     eval_columns: ctx.eval_columns.take(),

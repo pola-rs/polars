@@ -124,7 +124,7 @@ pub(super) fn convert_functions(
                 B::Size => IB::Size,
                 #[cfg(feature = "binary_encoding")]
                 B::Reinterpret(dtype_expr, v) => {
-                    let dtype = dtype_expr.into_datatype(ctx.schema)?;
+                    let dtype = dtype_expr.into_datatype(ctx.user_schema())?;
                     let can_reinterpret_to =
                         |dt: &DataType| dt.is_primitive_numeric() || dt.is_temporal();
                     polars_ensure!(
@@ -158,7 +158,7 @@ pub(super) fn convert_functions(
                 C::EndsWith(v) => IC::EndsWith(v),
                 #[cfg(feature = "strings")]
                 C::Slice(s, e) => IC::Slice(s, e),
-                C::To(dt, strict) => IC::To(dt.into_datatype(ctx.schema)?, strict),
+                C::To(dt, strict) => IC::To(dt.into_datatype(ctx.user_schema())?, strict),
                 C::Physical => IC::Physical,
             })
         },
@@ -183,7 +183,7 @@ pub(super) fn convert_functions(
                 variant,
                 dtype: Some(dtype),
             } => {
-                let dtype = dtype.into_datatype(ctx.schema)?;
+                let dtype = dtype.into_datatype(ctx.user_schema())?;
                 let DataType::Union(fields) = &dtype else {
                     polars_bail!(InvalidOperation: "`pl.union_value` requires a Union dtype, got `{dtype}`");
                 };
@@ -214,7 +214,7 @@ pub(super) fn convert_functions(
             use IRExtensionFunction as IE;
             I::Extension(match extension_function {
                 E::To(dtype) => {
-                    let concrete_dtype = dtype.into_datatype(ctx.schema)?;
+                    let concrete_dtype = dtype.into_datatype(ctx.user_schema())?;
                     polars_ensure!(matches!(concrete_dtype, DataType::Extension(_, _)),
                         InvalidOperation: "ext.to() requires an Extension dtype, got {concrete_dtype:?}"
                     );
@@ -344,7 +344,7 @@ pub(super) fn convert_functions(
                 S::ToCodePoint => IS::ToCodePoint,
                 S::Lowercase => IS::Lowercase,
                 #[cfg(feature = "extract_jsonpath")]
-                S::JsonDecode(dtype) => IS::JsonDecode(dtype.into_datatype(ctx.schema)?),
+                S::JsonDecode(dtype) => IS::JsonDecode(dtype.into_datatype(ctx.user_schema())?),
                 #[cfg(feature = "extract_jsonpath")]
                 S::JsonPathMatch => IS::JsonPathMatch,
                 #[cfg(feature = "regex")]
@@ -384,7 +384,7 @@ pub(super) fn convert_functions(
                 S::Strptime(data_type, strptime_options) => {
                     let is_column_independent = is_column_independent_aexpr(e[0].node(), ctx.arena);
                     set_elementwise = is_column_independent;
-                    let dtype = data_type.into_datatype(ctx.schema)?;
+                    let dtype = data_type.into_datatype(ctx.user_schema())?;
                     polars_ensure!(
                         matches!(dtype,
                             DataType::Date |
@@ -701,12 +701,12 @@ pub(super) fn convert_functions(
         #[cfg(feature = "range")]
         F::Range(range_function) => I::Range(match range_function {
             RangeFunction::IntRange { step, dtype } => {
-                let dtype = dtype.into_datatype(ctx.schema)?;
+                let dtype = dtype.into_datatype(ctx.user_schema())?;
                 polars_ensure!(dtype.is_integer(), SchemaMismatch: "non-integer `dtype` passed to `int_range`: '{dtype}'");
                 IRRangeFunction::IntRange { step, dtype }
             },
             RangeFunction::IntRanges { dtype } => {
-                let dtype = dtype.into_datatype(ctx.schema)?;
+                let dtype = dtype.into_datatype(ctx.user_schema())?;
                 polars_ensure!(dtype.is_integer(), SchemaMismatch: "non-integer `dtype` passed to `int_ranges`: '{dtype}'");
                 IRRangeFunction::IntRanges { dtype }
             },
@@ -1237,7 +1237,7 @@ pub(super) fn convert_functions(
         } => I::FoldHorizontal {
             callback,
             returns_scalar,
-            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.schema))?,
+            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.user_schema()))?,
         },
         F::ReduceHorizontal {
             callback,
@@ -1246,7 +1246,7 @@ pub(super) fn convert_functions(
         } => I::ReduceHorizontal {
             callback,
             returns_scalar,
-            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.schema))?,
+            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.user_schema()))?,
         },
         #[cfg(feature = "dtype-struct")]
         F::CumReduceHorizontal {
@@ -1256,7 +1256,7 @@ pub(super) fn convert_functions(
         } => I::CumReduceHorizontal {
             callback,
             returns_scalar,
-            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.schema))?,
+            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.user_schema()))?,
         },
         #[cfg(feature = "dtype-struct")]
         F::CumFoldHorizontal {
@@ -1267,7 +1267,7 @@ pub(super) fn convert_functions(
         } => I::CumFoldHorizontal {
             callback,
             returns_scalar,
-            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.schema))?,
+            return_dtype: return_dtype.try_map(|dtype| dtype.into_datatype(ctx.user_schema()))?,
             include_init,
         },
         #[cfg(feature = "dtype-struct")]
@@ -1323,7 +1323,7 @@ pub(super) fn convert_functions(
         #[cfg(feature = "replace")]
         F::ReplaceStrict { return_dtype } => I::ReplaceStrict {
             return_dtype: match return_dtype {
-                Some(dtype) => Some(dtype.into_datatype(ctx.schema)?),
+                Some(dtype) => Some(dtype.into_datatype(ctx.user_schema())?),
                 None => None,
             },
         },
@@ -1438,7 +1438,9 @@ pub(super) fn convert_functions(
         } => I::RowDecode {
             fields: fields
                 .into_iter()
-                .map(|(name, dt_expr)| Ok(Field::new(name, dt_expr.into_datatype(ctx.schema)?)))
+                .map(|(name, dt_expr)| {
+                    Ok(Field::new(name, dt_expr.into_datatype(ctx.user_schema())?))
+                })
                 .collect::<PolarsResult<Vec<_>>>()?,
             variant,
             output,

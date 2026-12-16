@@ -190,19 +190,15 @@ impl UnionMatchCapture {
     /// The name of this value in [`union_match_schema`] and in the frame that an arm runs on; a
     /// field is a field of the struct with this name.
     ///
-    /// No two captures share a name: a column named like the element, the fields or such a
-    /// renamed column is renamed.
+    /// No two captures share a name, and none has a name that the match or an `eval` in it
+    /// binds: those have the internal prefix, and a column whose own name has it is renamed.
     pub fn local_name(&self) -> PlSmallStr {
         use crate::constants::{
-            POLARS_ELEMENT, POLARS_STRUCTFIELDS, POLARS_UNION_MATCH_COLUMN, get_pl_element_name,
+            POLARS_INTERNAL_PREFIX, POLARS_UNION_MATCH_COLUMN, get_pl_element_name,
             get_pl_structfields_name,
         };
         match self {
-            Self::Column(name)
-                if name == POLARS_ELEMENT
-                    || name == POLARS_STRUCTFIELDS
-                    || name.starts_with(POLARS_UNION_MATCH_COLUMN) =>
-            {
+            Self::Column(name) if name.starts_with(POLARS_INTERNAL_PREFIX) => {
                 polars_utils::format_pl_smallstr!("{POLARS_UNION_MATCH_COLUMN}{name}")
             },
             Self::Column(name) => name.clone(),

@@ -594,7 +594,8 @@ pub(crate) fn union_match_dtype(branches: &[(String, DataType)]) -> PolarsResult
                 return Err(mismatch(first, b));
             }
         }
-        return Ok(first.1.clone());
+        // A nested dtype can still hold a dynamic literal.
+        return first.1.clone().materialize_unknown(false);
     }
     let mut literals = branches.iter().filter(|(_, dt)| dt.is_unknown());
     let Some(first) = literals.next() else {
