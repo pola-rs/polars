@@ -28,10 +28,21 @@ pub fn contains_i32_offsets(dtype: &ArrowDataType) -> bool {
 ///
 /// A span bounds what export keeps, which can be less: a MAP drops the entries of its null rows
 /// (`normalize_map_entries`). An array that `dtype` doesn't describe spans nothing, which leaves
-/// the mismatch for conversion to report. A Union's rows bound the values of each of its variants,
-/// and its variants are followed only where their whole array could overflow, as that scans the
-/// Union's types.
+/// the mismatch for conversion to report. A Union's rows bound the values of each of its variants.
 pub(crate) fn max_i32_span(array: &dyn Array, rows: Range<usize>, dtype: &ArrowDataType) -> u64 {
+    i32_span(array, rows, dtype, false)
+}
+
+/// [`max_i32_span`], where `skip_fitting` gives no span to a variant of a Union whose whole array
+/// fits in `i32` offsets, as following a variant scans the Union's types.
+///
+/// Such a span is only an answer to whether `rows` alone fit: it can't be added up or multiplied.
+fn i32_span(
+    array: &dyn Array,
+    rows: Range<usize>,
+    dtype: &ArrowDataType,
+    skip_fitting: bool,
+) -> u64 {
     match dtype {
         ArrowDataType::Map(entries, _) | ArrowDataType::LargeList(entries) => {
             let Some(arr) = array.as_any().downcast_ref::<ListArray<i64>>() else {
@@ -43,10 +54,11 @@ pub(crate) fn max_i32_span(array: &dyn Array, rows: Range<usize>, dtype: &ArrowD
                 ArrowDataType::Map(_, _) => child_rows.len() as u64,
                 _ => 0,
             };
-            own.max(max_i32_span(
+            own.max(i32_span(
                 arr.values().as_ref(),
                 child_rows,
                 entries.dtype(),
+                skip_fitting,
             ))
         },
         ArrowDataType::FixedSizeList(item, width) => {
@@ -58,7 +70,12 @@ pub(crate) fn max_i32_span(array: &dyn Array, rows: Range<usize>, dtype: &ArrowD
                 return 0;
             };
             let child_rows = rows.start * width..rows.end * width;
-            max_i32_span(arr.values().as_ref(), child_rows, item.dtype())
+            i32_span(
+                arr.values().as_ref(),
+                child_rows,
+                item.dtype(),
+                skip_fitting,
+            )
         },
         ArrowDataType::Struct(fields) => {
             let Some(arr) = array.as_any().downcast_ref::<StructArray>() else {
@@ -67,11 +84,11 @@ pub(crate) fn max_i32_span(array: &dyn Array, rows: Range<usize>, dtype: &ArrowD
             arr.values()
                 .iter()
                 .zip(fields)
-                .map(|(values, f)| max_i32_span(values.as_ref(), rows.clone(), f.dtype()))
+                .map(|(values, f)| i32_span(values.as_ref(), rows.clone(), f.dtype(), skip_fitting))
                 .max()
                 .unwrap_or(0)
         },
-        ArrowDataType::Extension(ext) => max_i32_span(array, rows, &ext.inner),
+        ArrowDataType::Extension(ext) => i32_span(array, rows, &ext.inner, skip_fitting),
         ArrowDataType::Union(u) if u.mode.is_dense() => {
             let own = rows.len() as u64;
             let Some(arr) = array.as_any().downcast_ref::<LargeUnionArray>() else {
@@ -85,7 +102,8 @@ pub(crate) fn max_i32_span(array: &dyn Array, rows: Range<usize>, dtype: &ArrowD
                 .enumerate()
                 .filter(|(_, (child, f))| {
                     contains_i32_offsets(f.dtype())
-                        && !i32_spans_fit(child.as_ref(), f.dtype(), 0..child.len(), 1)
+                        && !(skip_fitting
+                            && i32_spans_fit(child.as_ref(), f.dtype(), 0..child.len(), 1))
                 })
                 .map(|(t, (child, f))| {
                     // A child's offsets increase, so its rows here span it from the first to the
@@ -95,7 +113,7 @@ pub(crate) fn max_i32_span(array: &dyn Array, rows: Range<usize>, dtype: &ArrowD
                     };
                     let last = types.iter().rposition(|&x| x as usize == t).unwrap();
                     let child_rows = offsets[first] as usize..offsets[last] as usize + 1;
-                    max_i32_span(child.as_ref(), child_rows, f.dtype())
+                    i32_span(child.as_ref(), child_rows, f.dtype(), skip_fitting)
                 })
                 .fold(own, u64::max)
         },
@@ -111,7 +129,7 @@ pub(crate) fn i32_spans_fit(
     rows: Range<usize>,
     repeat: usize,
 ) -> bool {
-    max_i32_span(array, rows, dtype).saturating_mul(repeat as u64) <= MAX_I32_SPAN
+    i32_span(array, rows, dtype, repeat == 1).saturating_mul(repeat as u64) <= MAX_I32_SPAN
 }
 
 /// The end of the longest range from `rows.start` within `rows` that `fits`, or the single row

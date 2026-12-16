@@ -2216,6 +2216,28 @@ def test_union_sinks_cut_morsels_at_the_arrow_offset_limit(
     assert_frame_equal(pl.read_parquet(f), df)
 
 
+def test_union_sink_cuts_maps_in_a_union_of_several_chunks(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_SINK_MAX_ARROW_MAP_ENTRIES", "6")
+    maps = pl.Map(pl.String, pl.Int64)
+    dtype = pl.Union({"m": maps})
+    chunk = pl.DataFrame({"m": pl.Series([{"a": 1, "b": 2, "c": 3}] * 2, dtype=maps)})
+    df = pl.concat([chunk, chunk], rechunk=False).select(
+        u=pl.union_value("m", pl.col("m"), dtype)
+    )
+    assert df.n_chunks() == 2
+
+    f = io.BytesIO()
+    df.lazy().sink_ipc(f)
+    f.seek(0)
+    with pa.ipc.open_file(f) as reader:
+        batches = [reader.get_batch(i) for i in range(reader.num_record_batches)]
+    assert [batch.num_rows for batch in batches] == [2, 2]
+    f.seek(0)
+    assert_frame_equal(pl.read_ipc(f), df)
+
+
 def test_union_match_scalar_union_draws_per_row() -> None:
     dtype = pl.Union({"l": pl.List(pl.Int64)})
     u = pl.union_value("l", pl.lit(list(range(1000))), dtype)
