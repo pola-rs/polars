@@ -1470,3 +1470,12 @@ def test_union_open_ended_slice() -> None:
     lf = pl.LazyFrame({"a": [1]})
     [node] = _collect_nodes(pl.concat([lf, lf]).slice(1), _ir_nodes.Union)
     assert node.slice == (1, None)
+
+
+def test_get_dtype_binary_offset_raises() -> None:
+    visitor = pl.LazyFrame(schema={"a": pl.Int64})._ldf.visit()
+    [node], _ = visitor.add_expressions(
+        [_row_encode(["a"], output="binary_offset")._pyexpr]
+    )
+    with pytest.raises(NotImplementedError, match="'BinaryOffset'"):
+        visitor.get_dtype(node)
