@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use polars_row::{
     RowEncodingContext, RowEncodingField, RowEncodingLayout, RowEncodingOptions, RowEncodingOutput,
     convert_columns,
@@ -181,12 +179,11 @@ fn encode_columns(
             ComputeError: "row encoding: column '{}' contains nulls, but its nulls are not encoded", by.name()
         );
 
-        let by = by
-            .trim_lists_to_normalized_offsets()
-            .map_or(Cow::Borrowed(by), Cow::Owned);
-        let by = by.propagate_nulls().map_or(by, Cow::Owned);
-        let by = by.as_materialized_series();
-        cols.push(by.to_physical_repr().rechunk().chunks()[0].to_boxed());
+        // Rechunking a Union can slice a List child, leaving its offsets starting above zero.
+        let by = by.as_materialized_series().rechunk();
+        let by = by.trim_lists_to_normalized_offsets().unwrap_or(by);
+        let by = by.propagate_nulls().unwrap_or(by);
+        cols.push(by.to_physical_repr().chunks()[0].to_boxed());
     }
     Ok(convert_columns(num_rows, &cols, layout, propagate_nulls))
 }

@@ -926,6 +926,20 @@ def test_union_key_variants() -> None:
     assert sorted(out["len"].to_list()) == [1, 1, 1, 1, 1, 1, 2]
 
 
+def test_union_sliced_list_keys_across_chunks() -> None:
+    dtype = pl.Union({"i": pl.Int64, "l": pl.List(pl.Int64)})
+    lists = pl.Series("u", [[7], [1], [2], [2]], dtype=dtype).slice(1)
+    ints = pl.Series("u", [5], dtype=dtype)
+    s = pl.concat([lists, ints], rechunk=False)
+
+    assert s.n_unique() == 3
+    assert_values(s.unique(maintain_order=True), [[1], [2], 5])
+    assert_values(s.is_duplicated(), [False, True, True, False])
+    assert_values(s.sort(), [5, [1], [2], [2]])
+    groups = s.to_frame().lazy().group_by("u").len().collect().sort("u")
+    assert groups.rows() == [(5, 1), ([1], 1), ([2], 2)]
+
+
 def test_union_nested_keys() -> None:
     u = messy()
     lists = pl.Series(
