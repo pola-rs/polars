@@ -248,7 +248,11 @@ fn test_series_from_any_values_finest_map_time_units() -> PolarsResult<()> {
 }
 
 #[test]
-#[cfg(all(feature = "dtype-struct", feature = "dtype-array"))]
+#[cfg(all(
+    feature = "dtype-datetime",
+    feature = "dtype-struct",
+    feature = "dtype-array"
+))]
 fn test_any_value_cast_time_units_like_array_field_with_list_target() -> PolarsResult<()> {
     // an array value adopts the time unit of a list target, as its field dtype does
     let us = DataType::Datetime(TimeUnit::Microseconds, None);
