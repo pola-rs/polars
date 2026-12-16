@@ -328,27 +328,22 @@ fn union_serializer<'a>(
                 && positions
                     .windows(2)
                     .all(|w| (w[0] + 1..w[1]).all(|j| validity.is_some_and(|v| !v.get_bit(j))));
-            let mut runs = Vec::new();
-            if contiguous {
-                if let (Some(&first), Some(&last)) = (positions.first(), positions.last()) {
-                    runs.push((first, last + 1 - first));
-                }
-                positions.truncate(1);
-            } else {
-                let mut run_start = 0;
-                for i in 1..=positions.len() {
-                    if i == positions.len() || positions[i] != positions[i - 1] + 1 {
-                        runs.push((positions[run_start], i - run_start));
-                        run_start = i;
-                    }
-                }
-            }
             let (mut bytes, mut ends) = (vec![], vec![0]);
-            for (start, len) in runs {
+            let mut serialize_run = |start, len| {
                 let mut serializer = new_serializer(child.as_ref(), start, len);
                 while let Some(value) = serializer.next() {
                     bytes.extend_from_slice(value);
                     ends.push(bytes.len());
+                }
+            };
+            if contiguous {
+                if let (Some(&first), Some(&last)) = (positions.first(), positions.last()) {
+                    serialize_run(first, last + 1 - first);
+                }
+                positions.truncate(1);
+            } else {
+                for run in positions.chunk_by(|&a, &b| a + 1 == b) {
+                    serialize_run(run[0], run.len());
                 }
             }
             VariantBytes {

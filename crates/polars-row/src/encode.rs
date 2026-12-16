@@ -8,6 +8,7 @@ use polars_arrow::array::{
     Utf8Array, Utf8ViewArray,
 };
 use polars_arrow::bitmap::Bitmap;
+use polars_arrow::bitmap::iterator::ExactTrueIdxIter;
 use polars_arrow::compute::utils::combine_validities_and_many;
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::offset::Offsets;
@@ -618,26 +619,14 @@ pub(crate) fn union_variant_ctx(
     }
 }
 
-/// Calls `f(slot, variant)` for every valid slot of `array`, in order.
-fn for_each_valid_slot(array: &LargeUnionArray, mut f: impl FnMut(usize, usize)) {
-    let types = array.types();
-    match array.validity() {
-        None => types
-            .iter()
-            .enumerate()
-            .for_each(|(i, &t)| f(i, t as usize)),
-        Some(validity) => validity
-            .true_idx_iter()
-            .for_each(|i| f(i, types[i] as usize)),
-    }
-}
-
 /// The children of `array` reduced to the values valid slots reference, in slot order. The
 /// `k`-th valid slot of a variant then refers to value `k` of its child.
 fn referenced_union_children(array: &LargeUnionArray) -> Vec<Box<dyn Array>> {
     let fields = array.fields();
+    let types = array.types();
+    let valid = ExactTrueIdxIter::from_validity(array.len(), array.validity());
     let mut counts = vec![0usize; fields.len()];
-    for_each_valid_slot(array, |_, t| counts[t] += 1);
+    valid.clone().for_each(|i| counts[types[i] as usize] += 1);
 
     // Offsets increase strictly per child, so a child is fully referenced iff the counts match.
     let mut positions: Vec<Option<ChildPositions>> = fields
@@ -649,8 +638,8 @@ fn referenced_union_children(array: &LargeUnionArray) -> Vec<Box<dyn Array>> {
         return fields.to_vec();
     }
     let offsets = array.offsets();
-    for_each_valid_slot(array, |i, t| {
-        if let Some(p) = &mut positions[t] {
+    valid.for_each(|i| {
+        if let Some(p) = &mut positions[types[i] as usize] {
             p.push(Some(offsets[i] as usize));
         }
     });

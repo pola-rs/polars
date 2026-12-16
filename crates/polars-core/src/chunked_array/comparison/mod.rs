@@ -889,7 +889,7 @@ impl ChunkCompareEq<&StructChunked> for StructChunked {
 
 #[cfg(feature = "dtype-union")]
 fn union_helper(a: &UnionChunked, b: &UnionChunked, missing: bool, is_ne: bool) -> BooleanChunked {
-    use std::borrow::Cow;
+    use polars_arrow::array::LargeUnionArray;
 
     // The kernels read the variants of `b` with the dtypes of `a`.
     assert!(
@@ -899,33 +899,27 @@ fn union_helper(a: &UnionChunked, b: &UnionChunked, missing: bool, is_ne: bool) 
         b.dtype()
     );
 
-    use polars_arrow::compute::utils::combine_validities_and;
-
-    use crate::utils::align_chunks_binary;
-
-    let (a, b) = match (a.len(), b.len()) {
-        (l, r) if l == r => (Cow::Borrowed(a), Cow::Borrowed(b)),
+    match (a.len(), b.len()) {
+        (l, r) if l == r => {},
         (1, _) => return union_scalar_helper(b, a, missing, is_ne),
         (_, 1) => return union_scalar_helper(a, b, missing, is_ne),
         (l, r) => panic!("cannot compare unions of lengths {l} and {r}"),
+    }
+
+    let op = |l: &LargeUnionArray, r: &LargeUnionArray| {
+        match (missing, is_ne) {
+            (true, false) => l.tot_eq_missing_kernel(r),
+            (true, true) => l.tot_ne_missing_kernel(r),
+            (false, false) => l.tot_eq_kernel(r),
+            (false, true) => l.tot_ne_kernel(r),
+        }
+        .into()
     };
-    let (a, b) = align_chunks_binary(a.as_ref(), b.as_ref());
-    let chunks = a.downcast_iter().zip(b.downcast_iter()).map(|(l, r)| {
-        let (values, validity) = match (missing, is_ne) {
-            (true, false) => (l.tot_eq_missing_kernel(r), None),
-            (true, true) => (l.tot_ne_missing_kernel(r), None),
-            (false, false) => (
-                l.tot_eq_kernel(r),
-                combine_validities_and(l.validity(), r.validity()),
-            ),
-            (false, true) => (
-                l.tot_ne_kernel(r),
-                combine_validities_and(l.validity(), r.validity()),
-            ),
-        };
-        BooleanArray::from_data_default(values, validity)
-    });
-    BooleanChunked::from_chunk_iter(PlSmallStr::EMPTY, chunks)
+    if missing {
+        arity::binary_mut_with_options(a, b, op, PlSmallStr::EMPTY)
+    } else {
+        arity::binary_mut_values(a, b, op, PlSmallStr::EMPTY)
+    }
 }
 
 /// Compares every row of `a` with the single row of `scalar`: a row is equal when it has the
