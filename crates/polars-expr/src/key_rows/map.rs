@@ -501,9 +501,11 @@ mod tests {
 
     #[test]
     fn reserve_split_sizes_table_and_storage_apart() {
-        let df =
-            df!("a" => (0..100i64).collect::<Vec<_>>(), "b" => (0..100i64).collect::<Vec<_>>())
-                .unwrap();
+        let df = df!(
+            "a" => (0..100i64).collect::<Vec<_>>(),
+            "b" => (0..100i64).collect::<Vec<_>>()
+        )
+        .unwrap();
         let layout = Arc::new(KeyRowLayout::new(df.columns().iter().map(|c| c.dtype())).unwrap());
         let keys = KeyRowKeys::from_columns(
             df.columns(),
@@ -512,20 +514,25 @@ mod tests {
             true,
             true,
         );
-        let mut map = KeyRowIndexMap::<IdxSize>::new(layout);
         let insert = |map: &mut KeyRowIndexMap<IdxSize>, rows: std::ops::Range<IdxSize>| {
             let rows: Vec<IdxSize> = rows.collect();
             unsafe { map.get_or_insert_batch(&keys, &rows, |r| r as IdxSize, &mut Vec::new()) };
         };
-        insert(&mut map, 0..3);
-        map.reserve_split(10, 100);
-        assert!((13..103).contains(&map.table.capacity()));
-        let capacities = (map.entries.capacity(), map.values.capacity());
-        assert!(capacities.0 >= 103 * map.entry_words());
-        assert!(capacities.1 >= 103);
+        for start in [0, 3] {
+            let mut map = KeyRowIndexMap::<IdxSize>::new(layout.clone());
+            let mut reference = KeyRowIndexMap::<IdxSize>::new(layout.clone());
+            insert(&mut map, 0..start);
+            insert(&mut reference, 0..start);
+            map.reserve_split(10, 100);
+            reference.reserve(10);
+            assert_eq!(map.table.capacity(), reference.table.capacity());
+            let capacities = (map.entries.capacity(), map.values.capacity());
+            assert!(capacities.0 >= (start as usize + 100) * map.entry_words());
+            assert!(capacities.1 >= start as usize + 100);
 
-        insert(&mut map, 3..100);
-        assert!(map.table.capacity() >= 100);
-        assert_eq!((map.entries.capacity(), map.values.capacity()), capacities);
+            insert(&mut map, start..100);
+            assert_eq!(map.len(), 100);
+            assert_eq!((map.entries.capacity(), map.values.capacity()), capacities);
+        }
     }
 }

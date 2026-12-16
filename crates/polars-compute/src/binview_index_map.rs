@@ -398,15 +398,19 @@ mod tests {
 
     #[test]
     fn reserve_split_sizes_table_and_tuples_apart() {
-        let mut map = BinaryViewIndexMap::new();
-        insert(&mut map, 0..3);
-        map.reserve_split(10, 100);
-        assert!((13..103).contains(&map.table.capacity()));
-        let tuples_capacity = map.tuples.capacity();
-        assert!(tuples_capacity >= 103);
+        for start in [0, 3] {
+            let (mut map, mut reference) = (BinaryViewIndexMap::new(), BinaryViewIndexMap::new());
+            insert(&mut map, 0..start);
+            insert(&mut reference, 0..start);
+            map.reserve_split(10, 100);
+            reference.reserve(10);
+            assert_eq!(map.table.capacity(), reference.table.capacity());
+            let tuples_capacity = map.tuples.capacity();
+            assert!(tuples_capacity >= start as usize + 100);
 
-        insert(&mut map, 3..100);
-        assert!(map.table.capacity() >= 100);
-        assert_eq!(map.tuples.capacity(), tuples_capacity);
+            insert(&mut map, start..100);
+            assert_eq!(map.len(), 100);
+            assert_eq!(map.tuples.capacity(), tuples_capacity);
+        }
     }
 }

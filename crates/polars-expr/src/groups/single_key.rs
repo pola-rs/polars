@@ -577,23 +577,32 @@ where
 mod tests {
     use super::*;
 
+    fn insert(
+        store: &mut DenseKeys<i128>,
+        keys: std::ops::Range<i128>,
+        random_state: &PlRandomState,
+    ) {
+        for k in keys {
+            store.get_or_insert(random_state.tot_hash_one(k), k, random_state);
+        }
+    }
+
     #[test]
     fn dense_keys_reserve_split_sizes_table_and_keys_apart() {
         let random_state = PlRandomState::default();
-        let mut store = DenseKeys::<i128>::new();
-        let mut insert = |store: &mut DenseKeys<i128>, keys: std::ops::Range<i128>| {
-            for k in keys {
-                store.get_or_insert(random_state.tot_hash_one(k), k, &random_state);
-            }
-        };
-        insert(&mut store, 0..3);
-        store.reserve_split(10, 100, &random_state);
-        assert!((13..103).contains(&store.table.capacity()));
-        let keys_capacity = store.keys.capacity();
-        assert!(keys_capacity >= 103);
+        for start in [0, 3] {
+            let (mut store, mut reference) = (DenseKeys::<i128>::new(), DenseKeys::<i128>::new());
+            insert(&mut store, 0..start, &random_state);
+            insert(&mut reference, 0..start, &random_state);
+            store.reserve_split(10, 100, &random_state);
+            reference.reserve(10, &random_state);
+            assert_eq!(store.table.capacity(), reference.table.capacity());
+            let keys_capacity = store.keys.capacity();
+            assert!(keys_capacity >= start as usize + 100);
 
-        insert(&mut store, 3..100);
-        assert!(store.table.capacity() >= 100);
-        assert_eq!(store.keys.capacity(), keys_capacity);
+            insert(&mut store, start..100, &random_state);
+            assert_eq!(store.num_groups(), 100);
+            assert_eq!(store.keys.capacity(), keys_capacity);
+        }
     }
 }
