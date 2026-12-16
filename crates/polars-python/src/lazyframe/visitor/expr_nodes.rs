@@ -5,7 +5,7 @@ use polars_compute::rolling::{QuantileMethod, RollingFnParams};
 use polars_core::chunked_array::ops::FillNullStrategy;
 #[cfg(feature = "string_normalize")]
 use polars_defs::expr::UnicodeForm;
-use polars_defs::expr::{ClosedInterval, InterpolationMethod, RankMethod};
+use polars_defs::expr::{ClosedInterval, InterpolationMethod, RankMethod, Roll};
 use polars_defs::time::duration::Duration;
 use polars_defs::time::group_by::{ClosedWindow, DynamicGroupOptionsIR, RollingGroupOptionsIR};
 #[cfg(feature = "search_sorted")]
@@ -14,10 +14,12 @@ use polars_plan::dsl::{DateRangeArgs, StructEvalVariant};
 #[cfg(feature = "ffi_plugin")]
 use polars_plan::plans::plugin::{PluginLib, plugin_lib_path};
 use polars_plan::plans::{
-    DynListLiteralValue, DynLiteralValue, FusedOperator, IRArrayFunction, IRBitwiseFunction,
-    IRBooleanFunction, IRCorrelationMethod, IRFunctionExpr, IRListFunction, IRPowFunction,
-    IRRandomMethod, IRRangeFunction, IRRollingFunction, IRRollingFunctionBy, IRStringFunction,
-    IRStructFunction, IRTemporalFunction, MinMaxByOrder, RowEncodingOutputType, RowEncodingVariant,
+    DynListLiteralValue, DynLiteralValue, FusedOperator, IRArrayFunction, IRBinaryFunction,
+    IRBitwiseFunction, IRBooleanFunction, IRBusinessFunction, IRCategoricalFunction,
+    IRCorrelationMethod, IRExtensionFunction, IRFunctionExpr, IRListFunction, IRMapFunction,
+    IRPowFunction, IRRandomMethod, IRRangeFunction, IRRollingFunction, IRRollingFunctionBy,
+    IRStringFunction, IRStructFunction, IRTemporalFunction, MinMaxByOrder, RowEncodingOutputType,
+    RowEncodingVariant,
 };
 #[cfg(feature = "cutqcut")]
 use polars_plan::plans::{FractionSpec, IRBinMethod, IntervalSpec};
@@ -518,6 +520,99 @@ impl PyRangeFunction {
     }
 }
 
+#[pyclass(name = "BinaryFunction", eq, frozen)]
+#[derive(Copy, Clone, PartialEq)]
+pub enum PyBinaryFunction {
+    Contains,
+    StartsWith,
+    EndsWith,
+    Find,
+    FindMany,
+    HexDecode,
+    HexEncode,
+    Base64Decode,
+    Base64Encode,
+    Size,
+    Reinterpret,
+    Slice,
+    Head,
+    Tail,
+    Get,
+}
+
+#[pymethods]
+impl PyBinaryFunction {
+    fn __hash__(&self) -> isize {
+        *self as isize
+    }
+}
+
+#[pyclass(name = "CategoricalFunction", eq, frozen)]
+#[derive(Copy, Clone, PartialEq)]
+pub enum PyCategoricalFunction {
+    LenBytes,
+    LenChars,
+    StartsWith,
+    EndsWith,
+    Slice,
+    To,
+    Physical,
+}
+
+#[pymethods]
+impl PyCategoricalFunction {
+    fn __hash__(&self) -> isize {
+        *self as isize
+    }
+}
+
+#[pyclass(name = "MapFunction", eq, frozen)]
+#[derive(Copy, Clone, PartialEq)]
+pub enum PyMapFunction {
+    Entries,
+    Keys,
+    Values,
+    Length,
+    ContainsKey,
+    Get,
+}
+
+#[pymethods]
+impl PyMapFunction {
+    fn __hash__(&self) -> isize {
+        *self as isize
+    }
+}
+
+#[pyclass(name = "ExtensionFunction", eq, frozen)]
+#[derive(Copy, Clone, PartialEq)]
+pub enum PyExtensionFunction {
+    To,
+    Storage,
+}
+
+#[pymethods]
+impl PyExtensionFunction {
+    fn __hash__(&self) -> isize {
+        *self as isize
+    }
+}
+
+#[pyclass(name = "BusinessFunction", eq, frozen)]
+#[derive(Copy, Clone, PartialEq)]
+pub enum PyBusinessFunction {
+    BusinessDayCount,
+    AddBusinessDay,
+    IsBusinessDay,
+}
+
+#[pymethods]
+impl PyBusinessFunction {
+    fn __hash__(&self) -> isize {
+        *self as isize
+    }
+}
+
 #[pyclass(frozen)]
 pub struct BinaryExpr {
     #[pyo3(get)]
@@ -860,6 +955,20 @@ fn closed_interval_into_py(closed: &ClosedInterval) -> &'static str {
     }
 }
 
+// PyO3 converts `[bool; 7]` to a list, so build the tuple explicitly.
+fn week_mask_into_py(week_mask: &[bool; 7]) -> (bool, bool, bool, bool, bool, bool, bool) {
+    let [mon, tue, wed, thu, fri, sat, sun] = *week_mask;
+    (mon, tue, wed, thu, fri, sat, sun)
+}
+
+fn roll_into_py(roll: &Roll) -> &'static str {
+    match roll {
+        Roll::Forward => "forward",
+        Roll::Backward => "backward",
+        Roll::Raise => "raise",
+    }
+}
+
 fn date_range_args_into_py(arg_type: &DateRangeArgs) -> &'static str {
     match arg_type {
         DateRangeArgs::StartEndInterval => "start_end_interval",
@@ -1175,17 +1284,94 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     )
                         .tuple_into_py(py),
                 },
-                IRFunctionExpr::BinaryExpr(_) => {
-                    return Err(PyNotImplementedError::new_err("binary expr"));
+                IRFunctionExpr::BinaryExpr(f) => match f {
+                    IRBinaryFunction::Contains => (PyBinaryFunction::Contains,).tuple_into_py(py),
+                    IRBinaryFunction::StartsWith => {
+                        (PyBinaryFunction::StartsWith,).tuple_into_py(py)
+                    },
+                    IRBinaryFunction::EndsWith => (PyBinaryFunction::EndsWith,).tuple_into_py(py),
+                    IRBinaryFunction::Find => (PyBinaryFunction::Find,).tuple_into_py(py),
+                    #[cfg(feature = "find_many")]
+                    IRBinaryFunction::FindMany {
+                        ascii_case_insensitive,
+                        overlapping,
+                        leftmost,
+                    } => (
+                        PyBinaryFunction::FindMany,
+                        *ascii_case_insensitive,
+                        *overlapping,
+                        *leftmost,
+                    )
+                        .tuple_into_py(py),
+                    #[cfg(feature = "binary_encoding")]
+                    IRBinaryFunction::HexDecode(strict) => {
+                        (PyBinaryFunction::HexDecode, *strict).tuple_into_py(py)
+                    },
+                    #[cfg(feature = "binary_encoding")]
+                    IRBinaryFunction::HexEncode => (PyBinaryFunction::HexEncode,).tuple_into_py(py),
+                    #[cfg(feature = "binary_encoding")]
+                    IRBinaryFunction::Base64Decode(strict) => {
+                        (PyBinaryFunction::Base64Decode, *strict).tuple_into_py(py)
+                    },
+                    #[cfg(feature = "binary_encoding")]
+                    IRBinaryFunction::Base64Encode => {
+                        (PyBinaryFunction::Base64Encode,).tuple_into_py(py)
+                    },
+                    IRBinaryFunction::Size => (PyBinaryFunction::Size,).tuple_into_py(py),
+                    #[cfg(feature = "binary_encoding")]
+                    IRBinaryFunction::Reinterpret(dtype, is_little_endian) => (
+                        PyBinaryFunction::Reinterpret,
+                        &Wrap(dtype.clone()),
+                        *is_little_endian,
+                    )
+                        .tuple_into_py(py),
+                    IRBinaryFunction::Slice => (PyBinaryFunction::Slice,).tuple_into_py(py),
+                    IRBinaryFunction::Head => (PyBinaryFunction::Head,).tuple_into_py(py),
+                    IRBinaryFunction::Tail => (PyBinaryFunction::Tail,).tuple_into_py(py),
+                    IRBinaryFunction::Get(null_on_oob) => {
+                        (PyBinaryFunction::Get, *null_on_oob).tuple_into_py(py)
+                    },
                 },
-                IRFunctionExpr::Categorical(_) => {
-                    return Err(PyNotImplementedError::new_err("categorical expr"));
+                IRFunctionExpr::Categorical(f) => match f {
+                    IRCategoricalFunction::LenBytes => {
+                        (PyCategoricalFunction::LenBytes,).tuple_into_py(py)
+                    },
+                    IRCategoricalFunction::LenChars => {
+                        (PyCategoricalFunction::LenChars,).tuple_into_py(py)
+                    },
+                    IRCategoricalFunction::StartsWith(prefix) => {
+                        (PyCategoricalFunction::StartsWith, prefix.as_str()).tuple_into_py(py)
+                    },
+                    IRCategoricalFunction::EndsWith(suffix) => {
+                        (PyCategoricalFunction::EndsWith, suffix.as_str()).tuple_into_py(py)
+                    },
+                    IRCategoricalFunction::Slice(offset, length) => {
+                        (PyCategoricalFunction::Slice, *offset, *length).tuple_into_py(py)
+                    },
+                    IRCategoricalFunction::To(dtype, strict) => {
+                        (PyCategoricalFunction::To, &Wrap(dtype.clone()), *strict).tuple_into_py(py)
+                    },
+                    IRCategoricalFunction::Physical => {
+                        (PyCategoricalFunction::Physical,).tuple_into_py(py)
+                    },
                 },
-                IRFunctionExpr::Extension(_) => {
-                    return Err(PyNotImplementedError::new_err("extension expr"));
+                IRFunctionExpr::Extension(f) => match f {
+                    IRExtensionFunction::To(dtype) => {
+                        (PyExtensionFunction::To, &Wrap(dtype.clone())).tuple_into_py(py)
+                    },
+                    IRExtensionFunction::Storage => {
+                        (PyExtensionFunction::Storage,).tuple_into_py(py)
+                    },
                 },
-                IRFunctionExpr::MapExpr(f) => {
-                    return Err(PyNotImplementedError::new_err(format!("{f}")));
+                IRFunctionExpr::MapExpr(f) => match f {
+                    IRMapFunction::Entries => (PyMapFunction::Entries,).tuple_into_py(py),
+                    IRMapFunction::Keys => (PyMapFunction::Keys,).tuple_into_py(py),
+                    IRMapFunction::Values => (PyMapFunction::Values,).tuple_into_py(py),
+                    IRMapFunction::Length => (PyMapFunction::Length,).tuple_into_py(py),
+                    IRMapFunction::ContainsKey { .. } => {
+                        (PyMapFunction::ContainsKey,).tuple_into_py(py)
+                    },
+                    IRMapFunction::Get { .. } => (PyMapFunction::Get,).tuple_into_py(py),
                 },
                 IRFunctionExpr::ListExpr(listfun) => match listfun {
                     IRListFunction::Concat => (PyListFunction::Concat,).tuple_into_py(py),
@@ -2289,8 +2475,23 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     ("reinterpret", &Wrap(dtype.clone())).tuple_into_py(py)
                 },
                 IRFunctionExpr::ExtendConstant => ("extend_constant",).tuple_into_py(py),
-                IRFunctionExpr::Business(_) => {
-                    return Err(PyNotImplementedError::new_err("business"));
+                IRFunctionExpr::Business(f) => match f {
+                    IRBusinessFunction::BusinessDayCount { week_mask } => (
+                        PyBusinessFunction::BusinessDayCount,
+                        week_mask_into_py(week_mask),
+                    )
+                        .tuple_into_py(py),
+                    IRBusinessFunction::AddBusinessDay { week_mask, roll } => (
+                        PyBusinessFunction::AddBusinessDay,
+                        week_mask_into_py(week_mask),
+                        roll_into_py(roll),
+                    )
+                        .tuple_into_py(py),
+                    IRBusinessFunction::IsBusinessDay { week_mask } => (
+                        PyBusinessFunction::IsBusinessDay,
+                        week_mask_into_py(week_mask),
+                    )
+                        .tuple_into_py(py),
                 },
                 #[cfg(feature = "top_k")]
                 IRFunctionExpr::TopKBy { descending } => ("top_k_by", descending).tuple_into_py(py),

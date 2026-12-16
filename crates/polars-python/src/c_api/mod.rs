@@ -107,6 +107,11 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyEwmFunction>().unwrap();
     m.add_class::<PyBitwiseFunction>().unwrap();
     m.add_class::<PyRangeFunction>().unwrap();
+    m.add_class::<PyBinaryFunction>().unwrap();
+    m.add_class::<PyCategoricalFunction>().unwrap();
+    m.add_class::<PyMapFunction>().unwrap();
+    m.add_class::<PyExtensionFunction>().unwrap();
+    m.add_class::<PyBusinessFunction>().unwrap();
     // Options
     m.add_class::<PyWindowMapping>().unwrap();
     m.add_class::<PyRollingGroupOptions>().unwrap();
