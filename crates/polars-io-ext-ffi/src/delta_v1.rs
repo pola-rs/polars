@@ -6,8 +6,8 @@
 //! host (Polars) calls [`Plugin::plan`] from a blocking thread without holding the GIL. The
 //! plugin reads the table's log and checkpoints through [`Host`], whose futures run on the
 //! host's IO runtime and may be awaited from any executor. `Host` and everything borrowed from
-//! it are valid only until `plan` returns, except what a snapshot handle keeps alive (below).
-//! The plugin keeps no state between calls beyond the snapshot handles the host holds.
+//! it are valid only until the call returns, except storage objects (below). The plugin keeps no
+//! table state between calls.
 //!
 //! **Resolve once.** A host calls [`Plugin::plan`] once per table, when it first opens it: the
 //! plugin opens the snapshot (at [`Request::version`], or at the latest version as of
@@ -16,18 +16,14 @@
 //! query from it: no later call reads the log. The only later call is [`Plugin::dv_masks`], which
 //! decodes deletion vectors from descriptors the host got from `plan`.
 //!
-//! **Snapshot handle.** Every `plan` returns [`Output::snapshot`], an opaque handle to the table
-//! snapshot it planned (Kernel's snapshot, its engine and its host storage), owned by the host
-//! until it calls [`Plugin::snapshot_release`] on it (any thread, once, and only after every
-//! call it passed the handle to has returned). [`Plugin::dv_masks`] reads through it. Handles
-//! are `Send + Sync` and may be used by concurrent calls. Threading: a release drops the
-//! plugin's reference, on the calling thread, and does not block: the plugin's engines share
-//! one background executor of the process, which no release joins. Whoever drops the last
-//! reference also drops the snapshot, its engine and its storage objects
-//! (`Host::storage_release`), so the host may release from any thread, an async runtime's
-//! included. A handle keeps the host's storage objects alive: [`Host::get_storage`]'s object and
-//! the storage functions of [`Host`] (`storage_*`) stay valid for as long as any handle does;
-//! [`Host::ctx`] and [`Host::log`] are valid only for their own call.
+//! **Stateless.** [`Plugin::dv_masks`] takes the table's URI and asks the host for storage again
+//! ([`Host::get_storage`]). The host may keep the storage it made for `plan` and return it, so that
+//! its connections are reused. Calls may run concurrently, for one table too.
+//!
+//! **Storage objects.** The plugin releases each [`StorageHandle`] it got once, from any thread.
+//! Until then the object and the storage functions of [`Host`] (`storage_*`) stay valid, also
+//! after the call returned: Kernel's background tasks may drop their reference a little later.
+//! [`Host::ctx`], [`Host::get_storage`] and [`Host::log`] are valid only during their own call.
 //!
 //! **Object names.** An object's key is exact: `a b` and `a%20b` name two objects. A URL in
 //! [`Request::table_uri`] or passed to a function of [`Host`] has a percent-encoded path, which
@@ -101,16 +97,6 @@ pub struct StorageHandle(pub *const c_void);
 unsafe impl Send for StorageHandle {}
 unsafe impl Sync for StorageHandle {}
 
-/// Opaque plugin-owned reference to a planned table snapshot, released with
-/// [`Plugin::snapshot_release`].
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SnapshotHandle(pub *const c_void);
-
-// The plugin's snapshots are thread-safe.
-unsafe impl Send for SnapshotHandle {}
-unsafe impl Sync for SnapshotHandle {}
-
 /// The result of [`Host::storage_get_range`]: the bytes, and the size of the whole object as
 /// `ObjectMeta::size` (from the same response, not the end of the range).
 #[repr(C)]
@@ -129,7 +115,7 @@ pub struct ListEntry {
     pub last_modified_ms: i64,
 }
 
-/// Functions the host provides for the duration of one [`Plugin::plan`] call. URL and slice
+/// Functions the host provides for the duration of one call of a [`Plugin`] function. URL and slice
 /// arguments are borrowed only for the call; the host copies them before returning the future.
 /// `storage_get`, `storage_get_range` and `storage_head` behave as the `ObjectStore` methods of
 /// the same name; a missing object errors with kind `NOT_FOUND`. URLs are absolute.
@@ -138,7 +124,8 @@ pub struct ListEntry {
 pub struct Host {
     pub ctx: *const c_void,
     /// Storage for URLs with the scheme of `url`, using the cloud options and credentials the
-    /// host has for the table, as in `iceberg.v1`. The plugin never sees them.
+    /// host has for the table, as in `iceberg.v1`. The plugin never sees them. The host may return
+    /// one object several times: each handle returned is released once.
     pub get_storage: unsafe extern "C" fn(
         ctx: *const c_void,
         url: FfiStr,
@@ -183,8 +170,6 @@ pub struct Output {
     pub header: FfiOutputHeader,
     pub schema: ArrowSchema,
     pub files: ArrowArrayStream,
-    /// An owned reference to the planned snapshot, to release with [`Plugin::snapshot_release`].
-    pub snapshot: SnapshotHandle,
 }
 
 /// The contract's entry point, pointed to by the capsule named [`ID`].
@@ -205,20 +190,19 @@ pub struct Plugin {
     /// then differ from `schema`, and the output does not say how.
     pub plan:
         unsafe extern "C" fn(host: *const Host, request: *const FfiRequest) -> FfiResult<Output>,
-    /// Release one reference to a snapshot (see the module docs).
-    pub snapshot_release: unsafe extern "C" fn(snapshot: SnapshotHandle),
-    /// Decode deletion vectors: the keep masks of `descriptors` (taken from `plan`'s `files`),
-    /// read through `snapshot`'s storage. The output is a stream of struct arrays with one
+    /// Decode deletion vectors: the keep masks of `descriptors` (taken from `plan`'s `files`) of
+    /// the table at `table_uri` (the [`Request::table_uri`] of that `plan`). The log is not read.
+    /// The output is a stream of struct arrays with one
     /// column, `selection_vector: large_list<bool>`, one row per descriptor in the order given,
     /// each a keep mask over the file's physical rows (`true` keeps the row) as long as
-    /// the descriptor's `num_records`. `host` is the same as for `plan`, valid for the call. Errors
+    /// the descriptor's `num_records`. `host` is valid for the call. Errors
     /// as `plan`'s (an unreadable deletion vector file is `IO` or `NOT_FOUND`). A descriptor that
     /// does not fit its file (`num_records` negative or above [`MAX_DV_MASK_ROWS`], a deleted row
     /// at or past `num_records`, a number of deleted rows other than `cardinality`) is
     /// `INVALID_ARGUMENT`: a bad table, no other route to take.
     pub dv_masks: unsafe extern "C" fn(
         host: *const Host,
-        snapshot: SnapshotHandle,
+        table_uri: FfiStr,
         descriptors: FfiSlice<FfiDvDescriptor>,
     ) -> FfiResult<ArrowArrayStream>,
 }
@@ -405,8 +389,7 @@ const _: () = {
     let ptr = size_of::<*const c_void>();
     assert!(size_of::<StorageHandle>() == ptr);
     assert!(size_of::<Host>() == 8 * ptr);
-    assert!(size_of::<Plugin>() == 3 * ptr);
-    assert!(size_of::<SnapshotHandle>() == ptr);
+    assert!(size_of::<Plugin>() == 2 * ptr);
     assert!(size_of::<FfiBuf>() == 4 * ptr);
     assert!(size_of::<ArrowSchema>() == 9 * 8);
     assert!(size_of::<ArrowArrayStream>() == 5 * 8);
@@ -422,7 +405,7 @@ const _: () = {
     assert!(size_of::<FfiDvDescriptor>() == 4 * ptr + 32);
     assert!(size_of::<FfiRequest>() == 2 * ptr + 16 + 16 + 8);
     assert!(size_of::<FfiOutputHeader>() == 4 * ptr + 16 + 5 * ptr + 4 * ptr);
-    assert!(size_of::<Output>() == size_of::<FfiOutputHeader>() + 9 * 8 + 5 * 8 + ptr);
+    assert!(size_of::<Output>() == size_of::<FfiOutputHeader>() + 9 * 8 + 5 * 8);
 };
 
 #[cfg(test)]
