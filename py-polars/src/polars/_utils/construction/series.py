@@ -12,6 +12,7 @@ from typing import (
 
 import polars._reexport as pl
 import polars._utils.construction as plc
+from polars.exceptions import SchemaError
 from polars._dependencies import _PYARROW_AVAILABLE, _check_for_numpy
 from polars._dependencies import numpy as np
 from polars._dependencies import pyarrow as pa
@@ -231,6 +232,11 @@ def sequence_to_pyseries(
                 invalid.append(i)
                 data.append(empty)
             else:
+                if strict and struct_schema is not None and isinstance(v, Mapping):
+                    for k in v:
+                        if k not in struct_schema:
+                            msg = f"unexpected struct field {k!r} for target schema {struct_schema}"
+                            raise SchemaError(msg)
                 data.append(v)
 
         return plc.sequence_to_pydf(
