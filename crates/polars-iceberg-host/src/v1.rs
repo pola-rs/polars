@@ -5,7 +5,7 @@ use polars_plan::dsl::DslPlan;
 use crate::host::call_plugin;
 use crate::{HostResult, PLUGIN_NAME, ScanOptions, convert};
 
-/// Plan the scan with the plugin. Blocks.
+/// Plan the scan with the plugin.
 pub(crate) fn scan(
     plugin: &Plugin,
     request: &Request,

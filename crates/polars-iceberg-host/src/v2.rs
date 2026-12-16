@@ -37,7 +37,7 @@ use crate::{HostError, HostResult, LineageColumns, PLUGIN_NAME, ScanOptions};
 const ROW_ID_FIELD_ID: &str = "2147483540";
 const LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID: &str = "2147483539";
 
-/// Plan the scan with the plugin. Blocks.
+/// Plan the scan with the plugin.
 pub(crate) fn scan(
     plugin: &Plugin,
     request: &Request,

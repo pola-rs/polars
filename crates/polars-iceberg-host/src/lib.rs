@@ -74,7 +74,8 @@ pub struct ScanOptions {
     pub row_lineage: Option<LineageColumns>,
 }
 
-/// Plan the scan with the plugin. Blocks; Python callers must release the GIL.
+/// Plan the scan with the plugin. Blocking: it reads the table metadata. Python callers must
+/// release the GIL.
 pub fn scan(
     planner: Planner,
     request: &iceberg_v2::Request,
