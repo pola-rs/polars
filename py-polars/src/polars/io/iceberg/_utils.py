@@ -795,41 +795,66 @@ def filter_for_required_is_null(
     return None if isinstance(out, AlwaysTrue) else out
 
 
-def filter_with_nan_ordering(
+def to_pruning_filter(
     expr: pyiceberg.expressions.BooleanExpression,
     schema: pyiceberg.schema.Schema,
 ) -> pyiceberg.expressions.BooleanExpression:
     """
-    Adapt a filter to Polars' NaN ordering.
+    Widen a filter, so that PyIceberg skips no file with rows that Polars selects.
 
     In Polars, NaN is greater than all other values, whereas Iceberg comparisons
     are false for NaN. `>` / `>=` on a float column therefore also select NaN.
+
+    The upper bound of a timestamp column can be truncated to milliseconds, see
+    `widen_truncated_timestamp_max`. Values are therefore compared to it less 999 us.
     """
     from pyiceberg.expressions import (
         And,
+        EqualTo,
         GreaterThan,
         GreaterThanOrEqual,
+        In,
         IsNaN,
+        LessThanOrEqual,
         Or,
         Reference,
     )
+    from pyiceberg.expressions.literals import TimestampLiteral
     from pyiceberg.expressions.visitors import rewrite_not
-    from pyiceberg.types import DoubleType, FloatType
+    from pyiceberg.types import (
+        DoubleType,
+        FloatType,
+        TimestampType,
+        TimestamptzType,
+    )
 
     def visit(
         e: pyiceberg.expressions.BooleanExpression,
     ) -> pyiceberg.expressions.BooleanExpression:
         if isinstance(e, (And, Or)):
             return type(e)(visit(e.left), visit(e.right))
-        if isinstance(e, (GreaterThan, GreaterThanOrEqual)) and isinstance(
+        if isinstance(e, (GreaterThan, GreaterThanOrEqual, EqualTo, In)) and isinstance(
             e.term, Reference
         ):
             try:
                 field = schema.find_field(e.term.name, case_sensitive=True)
             except ValueError:
                 return e
-            if isinstance(field.field_type, (FloatType, DoubleType)):
+            if isinstance(field.field_type, (FloatType, DoubleType)) and isinstance(
+                e, (GreaterThan, GreaterThanOrEqual)
+            ):
                 return Or(e, IsNaN(e.term))  # type: ignore[call-arg]
+            if isinstance(field.field_type, (TimestampType, TimestamptzType)):
+                literals = e.literals if isinstance(e, In) else [e.literal]
+                values = [x.to(field.field_type).value for x in literals]
+                lower = TimestampLiteral(min(values) - 999)
+                upper = TimestampLiteral(max(values))
+                if isinstance(e, (GreaterThan, GreaterThanOrEqual)):
+                    return type(e)(e.term, lower)  # type: ignore[call-arg, arg-type]
+                return And(
+                    GreaterThanOrEqual(e.term, lower),  # type: ignore[call-arg, arg-type]
+                    LessThanOrEqual(e.term, upper),  # type: ignore[call-arg, arg-type]
+                )
         return e
 
     # Negations are pushed down first, as `~(x < v)` also selects NaN.
@@ -1249,6 +1274,8 @@ class IcebergColumnStatisticsLoader:
 
         min_values = self.load_from_bytes_impl.load_from_bytes(self.min_values)
         max_values = self.load_from_bytes_impl.load_from_bytes(self.max_values)
+        if isinstance(max_values.dtype, pl.Datetime):
+            max_values = widen_truncated_timestamp_max(max_values)
 
         if identity_transformed_values is not None:
             assert identity_transformed_values.dtype == self.column_dtype
@@ -1263,6 +1290,23 @@ class IcebergColumnStatisticsLoader:
         return out.with_columns(
             min_values.alias(f"{c}_min"), max_values.alias(f"{c}_max")
         )
+
+
+def widen_truncated_timestamp_max(s: pl.Series) -> pl.Series:
+    """Raise the timestamps (us) on a whole millisecond to the end of it."""
+    # TODO: remove once Microsoft Fabric OneLake stops truncating the upper bounds in
+    # its Iceberg metadata of Delta tables to milliseconds (#31660).
+    # `scan_delta` widens the statistics of the Delta log, which are truncated too.
+    import polars as pl
+
+    us = s.to_physical()
+    return pl.select(
+        pl.when(us % 1000 == 0)
+        .then(us.clip(upper_bound=2**63 - 1 - 999) + 999)
+        .otherwise(us)
+        .cast(s.dtype)
+        .alias(s.name)
+    ).to_series()
 
 
 # Lazy init instead of global const as PyIceberg is an optional dependency

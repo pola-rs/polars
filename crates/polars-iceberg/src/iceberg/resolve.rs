@@ -27,7 +27,7 @@ use crate::iceberg::request::{Request, selection};
 use crate::iceberg::spec::{NestedField, PrimitiveType, Schema, Transform, Type};
 use crate::iceberg::values::{
     bounds_array, bounds_supported, initial_default_array, partition_type_change_allowed,
-    partition_values_array,
+    partition_values_array, skipping_upper_bound,
 };
 
 /// The plugin contract of the output.
@@ -884,19 +884,20 @@ fn column_statistics(
             })
             .collect();
         let bounds = |lower: bool| -> IcebergResult<Box<dyn Array>> {
-            let values: Vec<Option<&[u8]>> = tasks
+            let values: Vec<Option<Cow<[u8]>>> = tasks
                 .iter()
                 .zip(&constant_bytes)
                 .map(|(t, c)| {
-                    c.as_deref().or_else(|| {
-                        if lower {
-                            t.file.lower_bound(field.id)
-                        } else {
-                            t.file.upper_bound(field.id)
-                        }
-                    })
+                    if let Some(c) = c {
+                        Some(Cow::Borrowed(c.as_slice()))
+                    } else if lower {
+                        t.file.lower_bound(field.id).map(Cow::Borrowed)
+                    } else {
+                        skipping_upper_bound(&t.file, field.id, ty.as_primitive()?)
+                    }
                 })
                 .collect();
+            let values: Vec<Option<&[u8]>> = values.iter().map(|v| v.as_deref()).collect();
             bounds_array(ty, &values)
         };
         (bounds(true)?, bounds(false)?)
