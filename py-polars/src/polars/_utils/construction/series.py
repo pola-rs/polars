@@ -117,16 +117,16 @@ def sequence_to_pyseries(
         pyseries = PySeries.new_from_any_values(
             name, values, strict, time_unit=getattr(dtype, "time_unit", None)
         )
-        if (
-            dtype is None
-            and not strict
-            and pyseries.dtype() == Null
-            and any(v is not None and not np.isnat(v) for v in values)
-        ):
+        if dtype is None and not strict and pyseries.dtype() == Null:
             # (all values were out of range, with `strict=False`; use the dtype that
-            # their NumPy unit maps to, as NaT values alone are just nulls)
-            zero = np.zeros(1, dtype=value.dtype)[0]
-            dtype = PySeries.new_from_any_values(name, [zero], True).dtype()
+            # their NumPy units map to, as NaT values alone are just nulls)
+            units = dict.fromkeys(
+                v.dtype
+                for v in values
+                if isinstance(v, (np.datetime64, np.timedelta64)) and not np.isnat(v)
+            )
+            zeros = [np.zeros(1, dtype=unit)[0] for unit in units]
+            dtype = PySeries.new_from_any_values(name, zeros, strict).dtype()
         if dtype is not None and pyseries.dtype() != dtype:
             pyseries = pyseries.cast(dtype, strict=strict, wrap_numerical=False)
         return pyseries

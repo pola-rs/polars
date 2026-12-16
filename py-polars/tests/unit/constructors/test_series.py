@@ -798,6 +798,26 @@ def test_series_from_numpy_temporal_scalars_out_of_range(
         assert pl.Series([nat], strict=strict).dtype == pl.Null
 
 
+@pytest.mark.parametrize(
+    ("values", "dtype"),
+    [
+        ([np.datetime64("NaT", "D"), np.datetime64(2**62, "ms")], pl.Datetime("ms")),
+        ([np.datetime64("NaT", "M"), np.datetime64(2**62, "ms")], pl.Datetime("ms")),
+        (
+            [np.datetime64(2**62, "ms"), np.datetime64(2**63 - 1, "us")],
+            pl.Datetime("us"),
+        ),
+    ],
+)
+def test_series_from_numpy_temporal_scalars_out_of_range_mixed_units(
+    values: list[np.datetime64], dtype: PolarsDataType
+) -> None:
+    # (non-strict, the dtype comes from all the non-NaT units, in either order)
+    for vals in (values, values[::-1]):
+        result = pl.Series(vals, strict=False)
+        assert_series_equal(result, pl.Series([None, None], dtype=dtype))
+
+
 # Newer NumPy versions deprecate values without a unit.
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
 def test_series_from_numpy_temporal_scalars_generic_unit() -> None:
