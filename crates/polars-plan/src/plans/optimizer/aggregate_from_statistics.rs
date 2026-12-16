@@ -10,8 +10,7 @@ use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
 
 use super::expand_datasets::expand_dataset_scans_with_statistics;
-use crate::dsl::python_dataset::PythonDatasetProvider;
-use crate::dsl::{FileScanIR, StatisticsBounds};
+use crate::dsl::{DatasetProvider, FileScanIR, StatisticsBounds};
 use crate::plans::iterator::ArenaLpIter;
 use crate::plans::stats::{counts, sum_if_all_known};
 use crate::plans::{AExpr, IR, IRAggExpr, IRFunctionExpr, LiteralValue};
@@ -136,7 +135,7 @@ pub(super) fn aggregate_from_statistics(
 
 /// The provider and schema of `ir`, if it scans every row of a dataset: no filter, slice or
 /// row index.
-fn whole_dataset_scan(ir: &IR) -> Option<(&PythonDatasetProvider, &Schema)> {
+fn whole_dataset_scan(ir: &IR) -> Option<(&DatasetProvider, &Schema)> {
     let IR::Scan {
         scan_type,
         file_info,
@@ -147,14 +146,14 @@ fn whole_dataset_scan(ir: &IR) -> Option<(&PythonDatasetProvider, &Schema)> {
     else {
         return None;
     };
-    let FileScanIR::PythonDataset { dataset_object, .. } = scan_type.as_ref() else {
+    let FileScanIR::Dataset { provider, .. } = scan_type.as_ref() else {
         return None;
     };
     (args.row_index.is_none()
         && args.pre_slice.is_none()
         && args.include_file_paths.is_none()
         && args.derived_columns().next().is_none())
-    .then_some((dataset_object.as_ref(), file_info.schema.as_ref()))
+    .then_some((provider, file_info.schema.as_ref()))
 }
 
 /// Collects the aggregates under `node`. Anything besides literals, casts and arithmetic
@@ -255,9 +254,7 @@ fn statistic_values(scan: &IR, aggregates: &[Aggregate]) -> Option<Vec<Scalar>> 
         return None;
     };
     // Filters, slices and row indices were refused before expansion.
-    if matches!(scan_type.as_ref(), FileScanIR::PythonDataset { .. })
-        || args.deletion_files.is_some()
-    {
+    if matches!(scan_type.as_ref(), FileScanIR::Dataset { .. }) || args.deletion_files.is_some() {
         return None;
     }
     let statistics = args

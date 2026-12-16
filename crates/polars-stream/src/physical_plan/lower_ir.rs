@@ -1064,8 +1064,8 @@ fn lower_ir_inner(
                         },
                     ) as _,
                     #[cfg(feature = "python")]
-                    FileScanIR::PythonDataset {
-                        dataset_object: _,
+                    FileScanIR::Dataset {
+                        provider: _,
                         cached_ir,
                     } => {
                         use crate::physical_plan::io::python_dataset::python_dataset_scan_to_reader_builder;
@@ -1078,6 +1078,10 @@ fn lower_ir_inner(
                             .expect("should be python scan");
 
                         python_dataset_scan_to_reader_builder(expanded_scan)
+                    },
+                    #[cfg(not(feature = "python"))]
+                    FileScanIR::Dataset { .. } => {
+                        polars_bail!(ComputeError: "dataset scan was not expanded")
                     },
 
                     #[cfg(feature = "scan_lines")]

@@ -30,6 +30,8 @@ pub mod deletion;
 mod field_selection;
 pub(crate) use field_selection::insert_merged;
 pub use field_selection::{FieldSelection, ScanFieldSelection};
+mod dataset_provider;
+pub use dataset_provider::DatasetProvider;
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -345,9 +347,9 @@ pub enum FileScanIR {
         metadata: Option<Arc<polars_arrow::io::ipc::read::FileMetadata>>,
     },
 
-    #[cfg(feature = "python")]
-    PythonDataset {
-        dataset_object: Arc<python_dataset::PythonDatasetProvider>,
+    #[strum(serialize = "PythonDataset")]
+    Dataset {
+        provider: DatasetProvider,
         cached_ir: Arc<Mutex<Option<ExpandedDataset>>>,
     },
 
@@ -492,7 +494,7 @@ impl FileScanIR {
     {
         // Parquet: gather per-source state by surviving indices so entry `i`
         // still matches sources[i].
-        // Ipc / PythonDataset: file-0-keyed state cleared when file 0 dropped.
+        // Ipc / Dataset: file-0-keyed state cleared when file 0 dropped.
         match self {
             #[cfg(feature = "parquet")]
             Self::Parquet {
@@ -519,9 +521,8 @@ impl FileScanIR {
             Self::Csv { options: _ } => {},
             #[cfg(feature = "json")]
             Self::NDJson { options: _ } => {},
-            #[cfg(feature = "python")]
-            Self::PythonDataset {
-                dataset_object: _,
+            Self::Dataset {
+                provider: _,
                 cached_ir,
             } => {
                 if first_file_dropped {
@@ -1224,9 +1225,8 @@ mod _file_scan_eq_hash {
             metadata: Option<usize>,
         },
 
-        #[cfg(feature = "python")]
-        PythonDataset {
-            dataset_object: usize,
+        Dataset {
+            provider: usize,
             cached_ir: usize,
         },
 
@@ -1281,12 +1281,11 @@ mod _file_scan_eq_hash {
                     metadata: metadata.as_ref().map(arc_as_ptr),
                 },
 
-                #[cfg(feature = "python")]
-                FileScanIR::PythonDataset {
-                    dataset_object,
+                FileScanIR::Dataset {
+                    provider,
                     cached_ir,
-                } => FileScanEqHashWrap::PythonDataset {
-                    dataset_object: arc_as_ptr(dataset_object),
+                } => FileScanEqHashWrap::Dataset {
+                    provider: provider.as_ptr(),
                     cached_ir: arc_as_ptr(cached_ir),
                 },
 

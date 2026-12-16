@@ -92,9 +92,7 @@ fn scan_type_to_pyobject(
             ExternalReaderBuilder::Ffi(_) => Err(PyNotImplementedError::new_err("I/O plugin scan")),
             ExternalReaderBuilder::Rust(()) => unreachable!(),
         },
-        FileScanIR::PythonDataset { .. } => {
-            Err(PyNotImplementedError::new_err("python dataset scan"))
-        },
+        FileScanIR::Dataset { .. } => Err(PyNotImplementedError::new_err("python dataset scan")),
         FileScanIR::Anonymous { .. } => Err(PyNotImplementedError::new_err("anonymous scan")),
     }
 }
