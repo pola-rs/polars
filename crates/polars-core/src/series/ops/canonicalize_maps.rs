@@ -24,7 +24,7 @@ fn canonicalize_maps_rec(series: &Series) -> PolarsResult<Option<Series>> {
     }
 
     match series.dtype() {
-        DataType::Map(_, _) => {
+        DataType::Map(_) => {
             let map = series.map().unwrap();
 
             // Visit children first so canonicalization row-encodes normalized keys.
@@ -35,8 +35,7 @@ fn canonicalize_maps_rec(series: &Series) -> PolarsResult<Option<Series>> {
             match changed.or(nested) {
                 None => Ok(None),
                 Some(storage) => Ok(Some(
-                    unsafe { MapChunked::from_storage_unchecked(map.dtype().clone(), storage) }
-                        .into_series(),
+                    unsafe { map.with_storage_unchecked(storage) }.into_series(),
                 )),
             }
         },

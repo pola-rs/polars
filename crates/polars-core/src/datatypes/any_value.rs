@@ -202,10 +202,7 @@ impl AnyValue<'static> {
                 fields.clone(),
             ))),
             #[cfg(feature = "dtype-map")]
-            DT::Map(_, _) => AV::Map(Series::new_empty(
-                PlSmallStr::EMPTY,
-                &dtype.map_entries_dtype().unwrap(),
-            )),
+            DT::Map(map) => AV::Map(Series::new_empty(PlSmallStr::EMPTY, &map.entries_dtype())),
             #[cfg(feature = "dtype-extension")]
             DT::Extension(_typ, storage) => {
                 AnyValue::default_value(storage, numeric_to_one, num_list_values)
@@ -301,6 +298,24 @@ impl AnyValue<'static> {
 }
 
 impl<'a> AnyValue<'a> {
+    /// [`Self::dtype`], raising if the value does not hold its dtype.
+    pub fn try_dtype(&self) -> PolarsResult<DataType> {
+        match self {
+            #[cfg(feature = "dtype-categorical")]
+            AnyValue::Categorical(..)
+            | AnyValue::CategoricalOwned(..)
+            | AnyValue::Enum(..)
+            | AnyValue::EnumOwned(..) => {
+                polars_bail!(InvalidOperation: "cannot get the dtype of a Categorical or Enum AnyValue")
+            },
+            #[cfg(feature = "dtype-map")]
+            AnyValue::Map(entries) => {
+                MapDtype::try_from_named_entries(entries.dtype()).map(DataType::Map)
+            },
+            av => Ok(av.dtype()),
+        }
+    }
+
     /// Get the matching [`DataType`] for this [`AnyValue`]`.
     ///
     /// Note: For `Categorical` and `Enum` values, the exact mapping information
@@ -345,15 +360,9 @@ impl<'a> AnyValue<'a> {
             Enum(_, _) | EnumOwned(_, _) => unimplemented!("can not get dtype of Enum AnyValue"),
             List(s) => DataType::List(Box::new(s.dtype().clone())),
             #[cfg(feature = "dtype-map")]
-            Map(s) => {
-                let DataType::Struct(fields) = s.dtype() else {
-                    unimplemented!("Map AnyValue payload must be a Struct")
-                };
-                DataType::Map(
-                    Box::new(fields.field_at(0).unwrap().dtype().clone()),
-                    Box::new(fields.field_at(1).unwrap().dtype().clone()),
-                )
-            },
+            Map(_) => self
+                .try_dtype()
+                .expect("Map AnyValue entries come from a valid Map"),
             #[cfg(feature = "dtype-array")]
             Array(s, size) => DataType::Array(Box::new(s.dtype().clone()), *size),
             #[cfg(feature = "dtype-struct")]
@@ -420,11 +429,15 @@ impl<'a> AnyValue<'a> {
 
     #[inline]
     pub fn try_extract<T: NumCast + IsFloat>(&self) -> PolarsResult<T> {
-        self.extract().ok_or_else(|| {
-            polars_err!(
+        self.extract().ok_or_else(|| match self.try_dtype() {
+            Ok(dtype) => polars_err!(
                 ComputeError: "could not extract number from any-value of dtype: '{:?}'",
-                self.dtype(),
-            )
+                dtype,
+            ),
+            Err(_) => polars_err!(
+                ComputeError: "could not extract number from any-value {:?}",
+                self,
+            ),
         })
     }
 
@@ -707,7 +720,7 @@ impl<'a> AnyValue<'a> {
             },
 
             // to self
-            (av, dtype) if av.dtype() == *dtype => self.clone(),
+            (av, dtype) if av.try_dtype().is_ok_and(|from| from == *dtype) => self.clone(),
 
             _ => return None,
         };

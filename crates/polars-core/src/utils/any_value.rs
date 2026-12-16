@@ -8,7 +8,7 @@ pub fn any_values_to_supertype<'a, I>(values: I) -> PolarsResult<DataType>
 where
     I: IntoIterator<Item = &'a AnyValue<'a>>,
 {
-    let dtypes = any_values_to_dtype_set(values);
+    let dtypes = any_values_to_dtype_set(values)?;
     values_dtypes_to_supertype(&dtypes)
 }
 
@@ -19,7 +19,7 @@ pub fn any_values_to_supertype_and_n_dtypes<'a, I>(values: I) -> PolarsResult<(D
 where
     I: IntoIterator<Item = &'a AnyValue<'a>>,
 {
-    let dtypes = any_values_to_dtype_set(values);
+    let dtypes = any_values_to_dtype_set(values)?;
     let supertype = values_dtypes_to_supertype(&dtypes)?;
     let n_dtypes = dtypes.len();
     Ok((supertype, n_dtypes))
@@ -37,9 +37,9 @@ pub(crate) fn values_dtypes_to_supertype(dtypes: &PlIndexSet<DataType>) -> Polar
 ///
 /// Retaining the order is important if the set is used to determine a supertype,
 /// as this can influence how Struct fields are constructed.
-fn any_values_to_dtype_set<'a, I>(values: I) -> PlIndexSet<DataType>
+fn any_values_to_dtype_set<'a, I>(values: I) -> PolarsResult<PlIndexSet<DataType>>
 where
     I: IntoIterator<Item = &'a AnyValue<'a>>,
 {
-    values.into_iter().map(|av| av.into()).collect()
+    values.into_iter().map(|av| av.try_dtype()).collect()
 }

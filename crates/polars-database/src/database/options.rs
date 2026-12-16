@@ -276,9 +276,9 @@ pub fn hash_dtype<H: Hasher>(dtype: &DataType, h: &mut H) {
                 hash_dtype(f.dtype(), h);
             }
         },
-        DataType::Map(k, v) => {
-            hash_dtype(k, h);
-            hash_dtype(v, h);
+        DataType::Map(map) => {
+            hash_dtype(map.key(), h);
+            hash_dtype(map.value(), h);
         },
         DataType::Enum(cats, _) => {
             for c in cats.categories().values_iter() {

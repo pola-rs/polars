@@ -238,12 +238,13 @@ mod tests {
     /// Two rows of 2^30 `Map(Boolean, Null)` entries, which only fit an arrow MAP one at a time;
     /// the zeroed keys are allocated lazily, so the entries cost no memory.
     fn oversized_map_frame() -> DataFrame {
-        let dtype = DataType::Map(Box::new(DataType::Boolean), Box::new(DataType::Null));
+        let dtype = DataType::new_map(DataType::Boolean, DataType::Null);
         let n = 1usize << 31;
         let entries = StructArray::new(
             dtype
-                .map_entries_dtype()
+                .as_map()
                 .unwrap()
+                .entries_dtype()
                 .to_physical()
                 .to_arrow(CompatLevel::newest()),
             n,
