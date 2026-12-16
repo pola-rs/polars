@@ -1400,3 +1400,73 @@ def test_ndjson_scan_type_has_cloud_options(tmp_path: Path) -> None:
     name, _, cloud_options = q._ldf.visit().view_current_node().scan_type
     assert name == "ndjson"
     assert json.loads(cloud_options)["file_cache_ttl"] == 7
+
+
+def _collect_nodes(query: pl.LazyFrame, kind: type) -> list[Any]:
+    """Return the nodes of the optimized plan that are instances of ``kind``."""
+    nodes: list[Any] = []
+
+    def callback(node_traverser: Any) -> None:
+        current = node_traverser.get_node()
+        node = node_traverser.view_current_node()
+        if isinstance(node, kind):
+            nodes.append(node)
+        for inp in node_traverser.get_inputs():
+            node_traverser.set_node(inp)
+            callback(node_traverser)
+        node_traverser.set_node(current)
+
+    query.collect(  # pyrefly: ignore[no-matching-overload]
+        post_opt_callback=callback  # type: ignore[call-overload]
+    )
+    return nodes
+
+
+@pytest.mark.parametrize(("length", "expected"), [(None, (1, None)), (1, (1, 1))])
+def test_slice_node_length(
+    length: int | None, expected: tuple[int, int | None]
+) -> None:
+    q = pl.LazyFrame({"a": [1]}).with_columns(pl.col("a").cum_sum()).slice(1, length)
+    [node] = _collect_nodes(q, _ir_nodes.Slice)
+    assert (node.offset, node.len) == expected
+
+
+@pytest.mark.parametrize(("length", "expected"), [(None, (1, None)), (1, (1, 1))])
+def test_scan_n_rows_length(
+    tmp_path: Path, length: int | None, expected: tuple[int, int | None]
+) -> None:
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"a": [1]}).write_parquet(path)
+    q = pl.scan_parquet(path).slice(1, length)
+    [node] = _collect_nodes(q, _ir_nodes.Scan)
+    assert node.file_options.n_rows == expected
+
+
+def test_join_open_ended_slice() -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    [node] = _collect_nodes(lf.join(lf, on="a").slice(1), _ir_nodes.Join)
+    assert node.options[2] == (1, None)
+
+
+def test_group_by_open_ended_slice() -> None:
+    q = pl.LazyFrame({"a": [1]}).group_by("a").agg(pl.len()).slice(1)
+    [node] = _collect_nodes(q, _ir_nodes.GroupBy)
+    assert node.options.slice == (1, None)
+
+
+def test_sort_open_ended_slice() -> None:
+    q = pl.LazyFrame({"a": [2, 1]}).sort("a").slice(1)
+    [node] = _collect_nodes(q, _ir_nodes.Sort)
+    assert node.slice[:2] == (1, None)
+
+
+def test_distinct_open_ended_slice() -> None:
+    q = pl.LazyFrame({"a": [1]}).unique(maintain_order=True).slice(1)
+    [node] = _collect_nodes(q, _ir_nodes.Distinct)
+    assert node.options[3] == (1, None)
+
+
+def test_union_open_ended_slice() -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    [node] = _collect_nodes(pl.concat([lf, lf]).slice(1), _ir_nodes.Union)
+    assert node.slice == (1, None)

@@ -32,7 +32,7 @@ use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyInt, PyList, PyTuple};
 
-use super::nodes::legacy_slice;
+use super::nodes::signed_offset_len;
 use crate::Wrap;
 #[cfg(feature = "ffi_plugin")]
 use crate::error::PyPolarsErr;
@@ -910,8 +910,8 @@ impl PyGroupbyOptions {
 #[pymethods]
 impl PyGroupbyOptions {
     #[getter]
-    fn slice(&self) -> Option<(i64, usize)> {
-        legacy_slice(self.inner.slice)
+    fn slice(&self) -> Option<(i64, Option<usize>)> {
+        signed_offset_len(self.inner.slice)
     }
 
     #[getter]
