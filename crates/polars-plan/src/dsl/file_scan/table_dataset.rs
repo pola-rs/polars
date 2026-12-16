@@ -19,7 +19,7 @@ pub enum TableFormat {
     Iceberg,
 }
 
-/// One immutable state of a table.
+/// One immutable state of a table, of which nothing is loaded yet.
 // TODO: decide who looks up the version of a Delta table if a catalog returns only its location
 // (e.g. Unity): the Delta code or the catalog.
 #[derive(Clone, Debug)]
@@ -62,7 +62,7 @@ pub struct ScanRequest<'a> {
 }
 
 pub struct ScanResponse {
-    /// A [`DslPlan::Scan`] with the schema of the table.
+    /// A [`DslPlan::Scan`] with at least the columns of the projection.
     pub scan: DslPlan,
 }
 
@@ -132,7 +132,7 @@ impl TableDataset {
     }
 
     /// Opens the table, unless it is open. Calls that wait for another one share its error; the
-    /// next call tries again.
+    /// next call tries again. Blocking.
     pub fn open(&self) -> PolarsResult<Arc<dyn TableScanProvider>> {
         let Opened { attempts, last } = &self.opened;
         let attempts_before = attempts.load(Ordering::Acquire);
