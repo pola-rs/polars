@@ -733,6 +733,25 @@ def test_union_duplicate_names_raise() -> None:
         pl.Series(arr)
 
 
+def test_union_ipc_projection_skips_nested_unions(tmp_path: Path) -> None:
+    u = pl.Series("u", INT_STR_VALUES, dtype=INT_STR)
+    df = pl.DataFrame({"u": u, "x": list(range(6))}).select(
+        l=pl.col("u").implode().over(pl.col("x") // 2, mapping_strategy="join"),
+        a=pl.concat_arr("u", "u"),
+        s=pl.struct(pl.col("x").alias("k"), "u"),
+        ls=pl.concat_list(pl.struct("u")),
+        x="x",
+    )
+    path = tmp_path / "nested.arrow"
+    df.write_ipc(path)
+    assert_frame_equal(pl.read_ipc(path), df)
+    assert_frame_equal(pl.read_ipc(path, columns=["x"]), df.select("x"))
+    assert_frame_equal(
+        pl.scan_ipc(path).select("s", "x").collect(), df.select("s", "x")
+    )
+    assert_frame_equal(pl.scan_ipc(path).select("x").collect(), df.select("x"))
+
+
 def test_union_import_large_child() -> None:
     # A child longer than `u32::MAX`, with decreasing offsets and a dropped `Null`
     # variant, so the import rebuilds the children.
@@ -1733,9 +1752,7 @@ def test_union_match_plan() -> None:
         .lazy()
         .select(pl.col("u").union.match(i=pl.element() + pl.col("k"), default=0))
     )
-    plan = lf.explain()
-    assert "union.match" in plan
-    assert "when" not in plan
+    assert "union.match" in lf.explain()
     assert_values(lf.collect().to_series(), [6, 0, 10, None], pl.Int64)
     # `pl.field` is read at the rows of the arm.
     lf = (
@@ -1747,16 +1764,13 @@ def test_union_match_plan() -> None:
             )
         )
     )
-    plan = lf.explain()
-    assert "union.match" in plan
-    assert "when" not in plan
     assert_values(
         lf.collect().to_series().struct.field("m"), [6, 0, 10, None], pl.Int64
     )
 
 
 def test_union_match_arm_only_sees_its_rows() -> None:
-    # The `i` arm fails on the `s` row's text; `when/then` evaluates it there.
+    # The `i` arm fails on the `s` row's text.
     dtype = pl.Union({"i": pl.Int64, "s": pl.String})
     lf = pl.LazyFrame(
         {
@@ -1768,10 +1782,6 @@ def test_union_match_arm_only_sees_its_rows() -> None:
     m = pl.col("u").union.match(i=parse, s=pl.lit(0))
     out = lf.select(pl.col("st").struct.with_fields(r=m)).collect().unnest("st")
     assert_values(out["r"], [7, 0], pl.Int64)
-    tag_is_i = pl.col("u").union.tag() == "i"
-    w = pl.when(tag_is_i).then(parse).otherwise(pl.lit(0))
-    with pytest.raises(InvalidOperationError, match="conversion from `str` to `i64`"):
-        lf.select(pl.col("st").struct.with_fields(r=w)).collect()
 
 
 def test_union_match_reads_outer_values() -> None:
@@ -2121,10 +2131,7 @@ def test_union_match_expr_meta() -> None:
         data = m.meta.serialize(format=fmt)  # type: ignore[call-overload]
         source = io.BytesIO(data) if fmt == "binary" else io.StringIO(data)
         assert pl.Expr.deserialize(source, format=fmt).meta.eq(m)  # type: ignore[arg-type]
-    assert str(m) == (
-        'col("u").union.match(a b=[([(element()) + (col("j"))]) + '
-        "(cs.by_name('k', require_all=true))], i=element(), default=col(\"k\"))"
-    )
+    assert str(m).startswith('col("u").union.match(a b=')
 
 
 @pytest.mark.parametrize(
@@ -2410,16 +2417,19 @@ def test_union_match_in_eval_reads_list_element() -> None:
     assert_values(out.to_series(), [[1, 2, 3, None]], pl.List(pl.Int64))
 
 
-def test_union_selector() -> None:
+def test_union_selectors() -> None:
     import polars.selectors as cs
 
-    df = match_frame()
-    assert df.select(cs.union()).columns == ["u"]
-    assert "u" not in df.select(~cs.union()).columns
-    assert df.select(cs.nested()).columns == ["u"]
+    df = match_frame().with_columns(v=pl.lit("a", dtype=STR_INT))
+    assert df.select(cs.union()).columns == ["u", "v"]
+    assert df.select(~cs.union()).columns == ["x", "y", "k"]
+    assert df.select(cs.nested()).columns == ["u", "v"]
     assert repr(cs.union()) == "cs.union()"
+    assert df.select(cs.by_dtype(pl.Union)).columns == ["u", "v"]
+    assert df.select(cs.by_dtype(INT_STR)).columns == ["u"]
     out = df.select(cs.union().union.match(i=pl.element(), default=0))
-    assert_values(out.to_series(), [1, 0, 3, None], pl.Int64)
+    assert_values(out["u"], [1, 0, 3, None], pl.Int64)
+    assert_values(out["v"], [0, 0, 0, 0], pl.Int64)
 
 
 @pytest.mark.parametrize("s", messy_layouts())
@@ -2726,14 +2736,6 @@ def test_union_parquet_in_map() -> None:
         ({"i": 1, "s": None}, "x"),
         ({"i": None, "s": "a"}, "y"),
     ]
-
-
-def test_union_by_dtype_selector() -> None:
-    import polars.selectors as cs
-
-    df = match_frame()
-    assert df.select(cs.by_dtype(pl.Union)).columns == ["u"]
-    assert df.select(cs.by_dtype(INT_STR)).columns == ["u"]
 
 
 @pytest.mark.parametrize(

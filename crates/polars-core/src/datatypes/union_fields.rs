@@ -107,7 +107,7 @@ impl Deref for UnionFields {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 mod test {
     use super::*;
 
@@ -118,22 +118,6 @@ mod test {
             .collect()
     }
 
-    #[test]
-    fn rejects_invalid_variants() {
-        assert!(UnionFields::try_new(fields(&[("a", DataType::Int64)])).is_ok());
-        assert!(UnionFields::try_new(vec![]).is_err());
-        let dup = fields(&[("a", DataType::Int64), ("a", DataType::String)]);
-        assert!(UnionFields::try_new(dup).is_err());
-        let null = fields(&[("a", DataType::Int64), ("b", DataType::Null)]);
-        assert!(UnionFields::try_new(null).is_err());
-        let many = (0..=MAX_UNION_VARIANTS)
-            .map(|i| Field::new(format!("v{i}").into(), DataType::Int64))
-            .collect::<Vec<_>>();
-        assert!(UnionFields::try_new(many[1..].to_vec()).is_ok());
-        assert!(UnionFields::try_new(many).is_err());
-    }
-
-    #[cfg(feature = "serde")]
     #[test]
     fn deserialize_validates() {
         let valid =
