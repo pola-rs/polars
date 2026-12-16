@@ -63,7 +63,7 @@ impl From<IRUnionFunction> for IRFunctionExpr {
 }
 
 /// Whether a dynamic literal of dtype `input` can take the dtype `to` without changing kind.
-pub(crate) fn literal_fits(input: &DataType, to: &DataType) -> bool {
+fn literal_fits(input: &DataType, to: &DataType) -> bool {
     match input {
         DataType::Unknown(UnknownKind::Int(_)) => to.is_primitive_numeric() || to.is_decimal(),
         DataType::Unknown(UnknownKind::Float) => to.is_float() || to.is_decimal(),
@@ -74,22 +74,78 @@ pub(crate) fn literal_fits(input: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// Whether a value of dtype `input` can become a variant of dtype `to`: it has that dtype, is
-/// `Null`, or is a dynamic literal, or a list, array or struct of them, of `to`'s kind.
+/// A `union_value` can resolve literals in the input, but never change the variant's dtype.
 pub(crate) fn value_fits(input: &DataType, to: &DataType) -> bool {
-    match (input, to) {
-        _ if input == to || input.is_null() || literal_fits(input, to) => true,
-        (DataType::List(input), DataType::List(to)) => value_fits(input, to),
-        #[cfg(feature = "dtype-array")]
-        (DataType::Array(input, iw), DataType::Array(to, tw)) => iw == tw && value_fits(input, to),
-        #[cfg(feature = "dtype-struct")]
-        (DataType::Struct(input), DataType::Struct(to)) => {
-            input.len() == to.len()
-                && input
-                    .iter_field_refs()
-                    .zip(to.iter_field_refs())
-                    .all(|(i, t)| i.name() == t.name() && value_fits(i.dtype(), t.dtype()))
-        },
-        _ => false,
+    input == to || input.is_null() || common_dtype(input, to).as_ref() == Some(to)
+}
+
+/// Resolve the named arms and optional trailing default before materializing any literal.
+pub(crate) fn union_match_dtype(
+    names: &[PlSmallStr],
+    dtypes: &[DataType],
+) -> PolarsResult<DataType> {
+    let mut dtype = DataType::Null;
+    for (i, dt) in dtypes.iter().enumerate() {
+        // Equality ignores dynamic integer magnitudes, even inside containers.
+        if dt.is_null() || (*dt == dtype && dt.is_known()) {
+            continue;
+        }
+        let Some(common) = common_dtype(&dtype, dt) else {
+            let label = |i: usize| match names.get(i) {
+                Some(name) => format!("variant `{name}`"),
+                None => "`default`".to_string(),
+            };
+            let other = dtypes[..i]
+                .iter()
+                .position(|other| common_dtype(other, dt).is_none())
+                .unwrap_or(0);
+            polars_bail!(
+                SchemaMismatch: "the arms of `union.match` must have the same dtype, \
+                but the arm for {} gives `{}` and the arm for {} gives `{dt}`",
+                label(other), dtypes[other], label(i)
+            );
+        };
+        dtype = common;
     }
+    if dtype.is_known() {
+        Ok(dtype)
+    } else {
+        dtype.materialize_unknown(false)
+    }
+}
+
+/// Concrete dtypes must agree; only nulls and dynamic literals may adapt to their peer.
+fn common_dtype(left: &DataType, right: &DataType) -> Option<DataType> {
+    use DataType as D;
+    Some(match (left, right) {
+        (D::Null, dt) | (dt, D::Null) => dt.clone(),
+        (D::Unknown(_), D::Unknown(_)) => polars_core::utils::get_supertype(left, right)?,
+        (lit @ D::Unknown(_), dt) | (dt, lit @ D::Unknown(_)) => {
+            literal_fits(lit, dt).then(|| dt.clone())?
+        },
+        (D::List(a), D::List(b)) => common_dtype(a, b)?.implode(),
+        #[cfg(feature = "dtype-array")]
+        (D::Array(a, aw), D::Array(b, bw)) if aw == bw => {
+            D::Array(Box::new(common_dtype(a, b)?), *aw)
+        },
+        #[cfg(feature = "dtype-map")]
+        (D::Map(ak, a), D::Map(bk, b)) => {
+            if ak != bk || !ak.is_known() {
+                return None;
+            }
+            D::Map(ak.clone(), Box::new(common_dtype(a, b)?))
+        },
+        #[cfg(feature = "dtype-struct")]
+        (D::Struct(a), D::Struct(b)) if a.len() == b.len() => {
+            let mut fields = Schema::with_capacity(a.len());
+            for ((name, lhs), (other, rhs)) in a.iter().zip(b.iter()) {
+                if name != other {
+                    return None;
+                }
+                fields.with_column(name.clone(), common_dtype(lhs, rhs)?);
+            }
+            D::Struct(Arc::new(fields))
+        },
+        _ => (left == right).then(|| left.clone())?,
+    })
 }

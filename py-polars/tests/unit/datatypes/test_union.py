@@ -1597,6 +1597,9 @@ def test_union_value_without_dtype() -> None:
         "s": pl.union_value("s", "a"),
         "l": pl.union_value("l", pl.concat_list(pl.lit(1), pl.lit(2))),
         "st": pl.union_value("st", pl.struct(a=1)),
+        "m": pl.union_value(
+            "m", pl.concat_list(pl.struct(key=pl.lit("x"), value=1)).list.to_map()
+        ),
     }
     out = df.select(**exprs)
     assert df.lazy().select(**exprs).collect_schema() == out.schema
@@ -1608,6 +1611,7 @@ def test_union_value_without_dtype() -> None:
             "s": ["a", "a"],
             "l": [[1, 2], [1, 2]],
             "st": [{"a": 1}, {"a": 1}],
+            "m": [{"x": 1}, {"x": 1}],
         },
         schema={
             "c": pl.Union({"c": pl.UInt8}),
@@ -1616,6 +1620,7 @@ def test_union_value_without_dtype() -> None:
             "s": pl.Union({"s": pl.String}),
             "l": pl.Union({"l": pl.List(pl.Int32)}),
             "st": pl.Union({"st": pl.Struct({"a": pl.Int32})}),
+            "m": pl.Union({"m": pl.Map(pl.String, pl.Int32)}),
         },
     )
     assert_frame_equal(out, expected)
@@ -2001,6 +2006,12 @@ def test_union_match_arms_of_nested_literals_in_any_order() -> None:
             pl.struct(a=pl.lit(2**40)),
             pl.Struct({"a": pl.Int64}),
             [{"a": 1}, {"a": 2**40}, None],
+        ),
+        (
+            pl.concat_list(pl.struct(key=pl.lit("x"), value=1)).list.to_map(),
+            pl.concat_list(pl.struct(key=pl.lit("x"), value=2**40)).list.to_map(),
+            pl.Map(pl.String, pl.Int64),
+            [{"x": 1}, {"x": 2**40}, None],
         ),
         # A nested literal takes the dtype of its kind that another arm gives.
         (
