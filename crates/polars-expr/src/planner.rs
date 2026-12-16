@@ -1,5 +1,5 @@
 use polars_core::prelude::*;
-use polars_plan::constants::{get_literal_name, get_pl_element_name, get_pl_structfields_name};
+use polars_plan::constants::{get_literal_name, get_pl_structfields_name};
 use polars_plan::prelude::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use recursive::recursive;
@@ -881,19 +881,16 @@ fn bind_union_match_branch(
             return expr_arena.add(ae);
         },
     };
+    let column = expr_arena.add(AExpr::Column(capture.local_name()));
     match capture {
-        UnionMatchCapture::Column(name) => expr_arena.add(AExpr::Column(name)),
-        UnionMatchCapture::Element => expr_arena.add(AExpr::Column(get_pl_element_name())),
+        UnionMatchCapture::Column(_) | UnionMatchCapture::Element => column,
         #[cfg(feature = "dtype-struct")]
-        UnionMatchCapture::Field(name) => {
-            let fields = expr_arena.add(AExpr::Column(get_pl_structfields_name()));
-            AExprBuilder::function(
-                vec![ExprIR::from_node(fields, expr_arena)],
-                IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(name)),
-                expr_arena,
-            )
-            .node()
-        },
+        UnionMatchCapture::Field(name) => AExprBuilder::function(
+            vec![ExprIR::from_node(column, expr_arena)],
+            IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(name)),
+            expr_arena,
+        )
+        .node(),
         #[cfg(not(feature = "dtype-struct"))]
         UnionMatchCapture::Field(_) => unreachable!(),
     }

@@ -169,6 +169,13 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             (AExpr::Literal(lv.clone()), output_name)
         },
         Expr::Column(name) => {
+            #[cfg(feature = "dtype-union")]
+            if let Some(inputs) = &ctx.union_match_inputs {
+                polars_ensure!(
+                    !inputs.is_eval_field(name),
+                    ColumnNotFound: "unable to find column {name:?}"
+                );
+            }
             if ctx.check_column_names {
                 ctx.schema.try_index_of(name)?;
             }

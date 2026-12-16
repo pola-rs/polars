@@ -254,9 +254,19 @@ pub fn ensure_union_match_elementwise(
         .map(|name| format!("variant `{name}`"))
         .zip(arms)
         .chain(default.iter().map(|d| ("`default`".to_string(), d)));
+    // An `implode` of a value that does not depend on the frame is a literal list.
+    let arm_is_elementwise = |node: Node| {
+        property_rec(node, expr_arena, |stack, ae, expr_arena| match ae {
+            AExpr::Agg(IRAggExpr::Implode { input, .. }) => {
+                matches!(expr_arena.get(*input), AExpr::Literal(_))
+                    || is_input_independent_scalar_rec(*input, expr_arena)
+            },
+            ae => is_elementwise(stack, ae, expr_arena),
+        })
+    };
     for (what, node) in branches {
         polars_ensure!(
-            is_elementwise_rec(*node, expr_arena),
+            arm_is_elementwise(*node),
             InvalidOperation: "the arm for {what} in `union.match` must be elementwise"
         );
     }

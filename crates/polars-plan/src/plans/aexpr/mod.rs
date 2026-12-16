@@ -187,6 +187,30 @@ pub enum UnionMatchCapture {
 
 #[cfg(feature = "dtype-union")]
 impl UnionMatchCapture {
+    /// The name of this value in [`union_match_schema`] and in the frame that an arm runs on; a
+    /// field is a field of the struct with this name.
+    ///
+    /// No two captures share a name: a column named like the element, the fields or such a
+    /// renamed column is renamed.
+    pub fn local_name(&self) -> PlSmallStr {
+        use crate::constants::{
+            POLARS_ELEMENT, POLARS_STRUCTFIELDS, POLARS_UNION_MATCH_COLUMN, get_pl_element_name,
+            get_pl_structfields_name,
+        };
+        match self {
+            Self::Column(name)
+                if name == POLARS_ELEMENT
+                    || name == POLARS_STRUCTFIELDS
+                    || name.starts_with(POLARS_UNION_MATCH_COLUMN) =>
+            {
+                polars_utils::format_pl_smallstr!("{POLARS_UNION_MATCH_COLUMN}{name}")
+            },
+            Self::Column(name) => name.clone(),
+            Self::Field(_) => get_pl_structfields_name(),
+            Self::Element => get_pl_element_name(),
+        }
+    }
+
     /// The expression that reads this value in the scope enclosing the match.
     pub fn to_expr(&self) -> Expr {
         match self {

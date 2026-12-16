@@ -26,3 +26,8 @@ pub fn get_pl_element_name() -> PlSmallStr {
 pub fn get_pl_structfields_name() -> PlSmallStr {
     PL_STRUCTFIELDS_NAME.clone()
 }
+
+/// The prefix of the name under which a `union.match` holds a column whose own name is that of
+/// the element or of the struct fields.
+#[cfg(feature = "dtype-union")]
+pub(crate) const POLARS_UNION_MATCH_COLUMN: &str = "__PL_COLUMN.";

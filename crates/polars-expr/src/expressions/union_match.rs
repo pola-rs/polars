@@ -24,9 +24,8 @@ pub struct MatchBranch {
 /// default read.
 ///
 /// Every arm runs on the rows of its variant only, and the default on the non-null rows whose
-/// variant has no arm. A branch runs on a frame of the inputs it reads, named as in the schema
-/// that the match is resolved against: a column by its name, the element and the values of an
-/// arm's variant as the element, and the fields as one struct.
+/// variant has no arm. A branch runs on a frame of the inputs it reads, under their
+/// [`UnionMatchCapture::local_name`], and of the values of an arm's variant as the element.
 pub struct UnionMatchKernel {
     pub arms: Vec<MatchBranch>,
     pub default: Option<MatchBranch>,
@@ -66,9 +65,8 @@ impl UnionMatchKernel {
         for &i in &branch.inputs {
             let column = gather(&inputs[i])?;
             match &self.inputs[i] {
-                UnionMatchCapture::Column(name) => columns.push(column.with_name(name.clone())),
-                UnionMatchCapture::Element => columns.push(column.with_name(get_pl_element_name())),
                 UnionMatchCapture::Field(name) => fields.push(column.with_name(name.clone())),
+                capture => columns.push(column.with_name(capture.local_name())),
             }
         }
         #[cfg(feature = "dtype-struct")]

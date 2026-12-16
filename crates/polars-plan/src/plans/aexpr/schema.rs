@@ -111,7 +111,8 @@ impl AExpr {
             UnionMatchInput(input) => match input {
                 UnionMatchCapture::Column(name) => ctx
                     .schema
-                    .get_field(name)
+                    .get(&input.local_name())
+                    .map(|dtype| Field::new(name.clone(), dtype.clone()))
                     .ok_or_else(|| ctx.schema.column_not_found_err(name)),
                 #[cfg(feature = "dtype-struct")]
                 UnionMatchCapture::Field(name) => StructField(name.clone()).to_field_impl(ctx),
@@ -534,8 +535,7 @@ pub fn eval_schema(
 }
 
 /// The schema that the `default` of a `union.match` is resolved against, which holds its
-/// `inputs` only: a column under its name, the element as the element, and the fields as the
-/// fields of the struct of a `struct.with_fields`.
+/// `inputs` only, under their [`UnionMatchCapture::local_name`].
 #[cfg(feature = "dtype-union")]
 pub fn union_match_schema(
     inputs: &[(UnionMatchCapture, Node)],
@@ -548,9 +548,8 @@ pub fn union_match_schema(
     for (capture, node) in inputs {
         let dtype = arena.get(*node).to_dtype(&ctx)?;
         match capture {
-            UnionMatchCapture::Column(name) => out.with_column(name.clone(), dtype),
-            UnionMatchCapture::Element => out.with_column(get_pl_element_name(), dtype),
             UnionMatchCapture::Field(name) => fields.with_column(name.clone(), dtype),
+            capture => out.with_column(capture.local_name(), dtype),
         };
     }
     #[cfg(feature = "dtype-struct")]

@@ -21,18 +21,20 @@ pub(super) struct MatchScope {
     fields: FieldScope,
     /// Whether `pl.element()` is that of the enclosing scope, as in the default.
     element: bool,
+    /// In a nested `eval`: the prefix of the columns that hold the fields of the enclosing
+    /// struct, which no column of the frame starts with.
+    eval_field_prefix: Option<PlSmallStr>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 enum FieldScope {
     /// A field of a struct nested in the arm.
     #[default]
     Nested,
     /// A field of the enclosing struct.
     Enclosing,
-    /// A field of the enclosing struct in a nested `eval`, which reads it as its column with this
-    /// prefix and the name of the field.
-    EnclosingInEval(PlSmallStr),
+    /// A field of the enclosing struct in a nested `eval`, which reads it as one of its columns.
+    EnclosingInEval,
 }
 
 impl UnionMatchInputs {
@@ -50,17 +52,23 @@ impl UnionMatchInputs {
 
     #[cfg(feature = "dtype-struct")]
     pub(super) fn field(&mut self, name: &PlSmallStr) -> Option<AExpr> {
-        matches!(self.scope.fields, FieldScope::Enclosing)
+        (self.scope.fields == FieldScope::Enclosing)
             .then(|| self.capture(UnionMatchCapture::Field(name.clone())))
     }
 
     /// The column of the `eval` being lowered that reads field `name` of the enclosing struct.
     #[cfg(feature = "dtype-struct")]
     pub(super) fn eval_field(&self, name: &PlSmallStr) -> Option<PlSmallStr> {
-        match &self.scope.fields {
-            FieldScope::EnclosingInEval(prefix) => Some(format_pl_smallstr!("{prefix}{name}")),
-            _ => None,
-        }
+        let prefix = self.scope.eval_field_prefix.as_ref()?;
+        (self.scope.fields == FieldScope::EnclosingInEval)
+            .then(|| format_pl_smallstr!("{prefix}{name}"))
+    }
+
+    /// Whether `name` is taken by a column that holds a field in a nested `eval`, so that it is
+    /// not a column of the frame.
+    pub(super) fn is_eval_field(&self, name: &str) -> bool {
+        let prefix = self.scope.eval_field_prefix.as_ref();
+        prefix.is_some_and(|prefix| name.starts_with(prefix.as_str()))
     }
 
     fn capture(&mut self, capture: UnionMatchCapture) -> AExpr {
@@ -78,10 +86,9 @@ impl UnionMatchInputs {
         let saved = self.scope.clone();
         self.scope.columns = false;
         self.scope.element = false;
-        if let (Some(with_fields), FieldScope::Enclosing | FieldScope::EnclosingInEval(_)) =
-            (with_fields, &saved.fields)
+        if let (Some(with_fields), FieldScope::Enclosing | FieldScope::EnclosingInEval) =
+            (with_fields, saved.fields)
         {
-            // No column of the schema may be mistaken for a field.
             let mut prefix = format_pl_smallstr!("{POLARS_STRUCTFIELDS}.");
             while schema.iter_names().any(|n| n.starts_with(prefix.as_str())) {
                 prefix = format_pl_smallstr!("{prefix}.");
@@ -89,7 +96,8 @@ impl UnionMatchInputs {
             for (name, dtype) in with_fields.iter() {
                 schema.with_column(format_pl_smallstr!("{prefix}{name}"), dtype.clone());
             }
-            self.scope.fields = FieldScope::EnclosingInEval(prefix);
+            self.scope.fields = FieldScope::EnclosingInEval;
+            self.scope.eval_field_prefix = Some(prefix);
         }
         saved
     }
@@ -140,7 +148,16 @@ pub(super) fn lower_union_match(
         );
     }
 
-    let match_schema = ctx.schema;
+    // The schema of the enclosing scope, with its columns also under the names that the arms
+    // and default read them by.
+    let mut match_schema = ctx.schema.clone();
+    for (name, dtype) in ctx.schema.iter() {
+        let local_name = UnionMatchCapture::Column(name.clone()).local_name();
+        if local_name != *name {
+            match_schema.with_column(local_name, dtype.clone());
+        }
+    }
+    let match_schema = &match_schema;
     let mut inputs = UnionMatchInputs::default();
     let mut dtypes = Vec::with_capacity(arms.len() + 1);
     let mut lower = |e: &Expr,
@@ -154,6 +171,7 @@ pub(super) fn lower_union_match(
             columns: true,
             fields: FieldScope::Enclosing,
             element,
+            eval_field_prefix: None,
         };
         let mut branch_ctx = ExprToIRContext {
             with_fields: ctx.with_fields.clone(),
@@ -193,7 +211,7 @@ pub(super) fn lower_union_match(
     let default = default
         .map(|d| {
             // The default reads the `pl.element()` of an enclosing `eval`.
-            let element = match_schema.contains(&get_pl_element_name());
+            let element = ctx.schema.contains(&get_pl_element_name());
             lower(
                 d,
                 "`default`".to_string(),

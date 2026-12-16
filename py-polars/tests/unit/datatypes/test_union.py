@@ -1808,6 +1808,57 @@ def test_union_match_field_and_column_inputs_stay_apart() -> None:
     assert_values(lists, [[11, 12], [23]], pl.List(pl.Int64))
 
 
+def test_union_match_inputs_named_like_internal_columns() -> None:
+    dtype = pl.Union({"i": pl.Int64})
+    u = pl.Series([7, 3], dtype=dtype)
+    # A column with the name of the element is not the element, whatever its dtype.
+    for values, arm, expected in [
+        ([10, 20], pl.element() + pl.col("__PL_ELEMENT"), [17, 23]),
+        (
+            ["a", "b"],
+            pl.element().cast(pl.String) + pl.col("__PL_ELEMENT"),
+            ["7a", "3b"],
+        ),
+    ]:
+        lf = pl.LazyFrame({"u": u, "__PL_ELEMENT": values})
+        out = lf.select(pl.col("u").union.match(i=arm)).collect().to_series()
+        assert out.to_list() == expected
+
+    lf = pl.LazyFrame(
+        {"u": u, "__PL_ELEMENT": [10, 20], "__PL_COLUMN.__PL_ELEMENT": [100, 200]}
+    )
+    arm = pl.element() + pl.col("__PL_ELEMENT") + pl.col("__PL_COLUMN.__PL_ELEMENT")
+    out = lf.select(pl.col("u").union.match(i=arm)).collect().to_series()
+    assert_values(out, [117, 223], pl.Int64)
+    with pytest.raises(ColumnNotFoundError, match="__PL_COLUMN"):
+        lf.drop("__PL_COLUMN.__PL_ELEMENT").select(
+            pl.col("u").union.match(i=arm)
+        ).collect_schema()
+
+    # A struct column with the name of the fields is not the fields an arm reads.
+    lf = pl.LazyFrame(
+        {"u": u, "a": [1, 2], "__PL_STRUCTFIELDS": [{"a": 10}, {"a": 20}]}
+    )
+    arm = pl.field("a") + pl.col("__PL_STRUCTFIELDS").struct.field("a") + pl.element()
+    match = pl.field("u").union.match(i=arm)
+    q = lf.select("__PL_STRUCTFIELDS", s=pl.struct("a", "u")).select(
+        pl.col("s").struct.with_fields(r=match).struct.field("r")
+    )
+    assert_values(q.collect().to_series(), [18, 25], pl.Int64)
+
+
+def test_union_match_nested_eval_field_is_not_a_column() -> None:
+    dtype = pl.Union({"l": pl.List(pl.Int64)})
+    lf = pl.LazyFrame({"a": [1, 2], "u": pl.Series([[0], [0, 0]], dtype=dtype)})
+    lf = lf.select(s=pl.struct("a", "u"))
+    field, column = pl.field("a"), pl.col("__PL_STRUCTFIELDS.a")
+    for read in [field + column, column + field]:
+        arm = pl.element().list.eval(pl.element() + read)
+        match = pl.field("u").union.match(l=arm)
+        with pytest.raises(ColumnNotFoundError, match=r"__PL_STRUCTFIELDS\.a"):
+            lf.select(pl.col("s").struct.with_fields(r=match)).collect_schema()
+
+
 def test_union_match_arm_must_stay_elementwise_after_type_coercion() -> None:
     lf = pl.LazyFrame({"u": pl.Series([7, 3, 7, 9], dtype=pl.Union({"i": pl.Int64}))})
     lf = lf.with_columns(k=pl.Series([3, 7, 0, 9]))
@@ -1825,6 +1876,21 @@ def test_union_match_arm_must_stay_elementwise_after_type_coercion() -> None:
     arm = pl.element().replace_strict([3, 7], [1, 2], default=-1)
     out = lf.select(pl.col("u").union.match(i=arm)).collect().to_series()
     assert_values(out, [2, 1, 2, -1], pl.Int64)
+
+    # A set that does not depend on the frame is a list of values.
+    for values in [
+        pl.lit(4) + 3,
+        pl.lit(-7).abs(),
+        pl.lit(7).implode(),
+        pl.lit(pl.Series([7, 8])).implode(),
+    ]:
+        arm = pl.element().replace_strict(values, 99, default=-1)
+        out = lf.select(pl.col("u").union.match(i=arm)).collect().to_series()
+        assert out.to_list() == [99, -1, 99, -1]
+    with pytest.raises(InvalidOperationError, match="must be elementwise"):
+        lf.select(
+            pl.col("u").union.match(i=pl.element().is_in(pl.col("k").max().implode()))
+        ).collect_schema()
 
     # An argument that must be a scalar cannot be a value per row of the arm.
     lists = pl.Union({"l": pl.List(pl.Int64)})
