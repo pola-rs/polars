@@ -67,6 +67,11 @@ impl DataFrame {
         let mut df = self.clone();
         if self.shape_has_zero() {
             for s in &columns {
+                polars_ensure!(
+                    s.dtype().is_list() || s.dtype().is_array(),
+                    opq = explode,
+                    s.dtype()
+                );
                 df.with_column(s.as_materialized_series().explode(options)?.into_column())?;
             }
             return Ok(df);
@@ -363,6 +368,19 @@ mod test {
             .collect::<Vec<_>>();
         assert_eq!(out, &[1i32, 2, 3, 1, 1, 1]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_explode_non_list_raises() -> PolarsResult<()> {
+        let options = ExplodeOptions {
+            empty_as_null: true,
+            keep_nulls: true,
+        };
+        for height in [0, 2] {
+            let df = df!["a" => vec![1i64; height], "b" => vec![1i64; height]]?;
+            assert!(df.explode(["a"], options).is_err());
+        }
         Ok(())
     }
 }
