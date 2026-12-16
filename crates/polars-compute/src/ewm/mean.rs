@@ -65,9 +65,16 @@ impl EwmKernel for EwmMeanState {
 
                 if let Some(new_v) = opt_v {
                     let new_weight = self.weight + new_value_weight;
-
-                    self.weighted_mean = self.weighted_mean
-                        + (new_v - self.weighted_mean) * (new_value_weight / new_weight);
+                    let frac = new_value_weight / new_weight;
+                    let mean = self.weighted_mean + (new_v - self.weighted_mean) * frac;
+                    self.weighted_mean =
+                        if !mean.is_finite() && new_v.is_finite() && self.weighted_mean.is_finite()
+                        {
+                            // The difference overflowed, but the weighted mean is in range.
+                            self.weighted_mean * (self.weight / new_weight) + new_v * frac
+                        } else {
+                            mean
+                        };
 
                     self.weight = if self.adjust { new_weight } else { 1.0 };
 
