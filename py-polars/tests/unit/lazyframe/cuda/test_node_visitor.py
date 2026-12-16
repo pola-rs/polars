@@ -1402,22 +1402,24 @@ def test_ndjson_scan_type_has_cloud_options(tmp_path: Path) -> None:
     assert json.loads(cloud_options)["file_cache_ttl"] == 7
 
 
+def _append_nodes(node_traverser: Any, kind: type, nodes: list[Any]) -> None:
+    current = node_traverser.get_node()
+    node = node_traverser.view_current_node()
+    if isinstance(node, kind):
+        nodes.append(node)
+    for inp in node_traverser.get_inputs():
+        node_traverser.set_node(inp)
+        _append_nodes(node_traverser, kind, nodes)
+    node_traverser.set_node(current)
+
+
 def _collect_nodes(query: pl.LazyFrame, kind: type) -> list[Any]:
     """Return the nodes of the optimized plan that are instances of ``kind``."""
     nodes: list[Any] = []
-
-    def callback(node_traverser: Any) -> None:
-        current = node_traverser.get_node()
-        node = node_traverser.view_current_node()
-        if isinstance(node, kind):
-            nodes.append(node)
-        for inp in node_traverser.get_inputs():
-            node_traverser.set_node(inp)
-            callback(node_traverser)
-        node_traverser.set_node(current)
-
     query.collect(  # pyrefly: ignore[no-matching-overload]
-        post_opt_callback=callback  # type: ignore[call-overload]
+        post_opt_callback=partial(  # type: ignore[call-overload]
+            _append_nodes, kind=kind, nodes=nodes
+        )
     )
     return nodes
 
