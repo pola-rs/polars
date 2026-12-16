@@ -2,14 +2,13 @@ use num_traits::{AsPrimitive, Float};
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
-use super::EwmKernel;
+use super::{EWMOptions, EwmKernel};
 
 pub struct EwmCovState {
     weight: f64,
     mean_x: f64,
     mean_y: f64,
     cov: f64,
-    weight_sum: f64,
     /// Sum of `w_i * w_j` over all pairs `i < j` of observation weights.
     weight_pair_sum: f64,
     alpha: f64,
@@ -21,26 +20,20 @@ pub struct EwmCovState {
 }
 
 impl EwmCovState {
-    pub fn new(
-        alpha: f64,
-        adjust: bool,
-        bias: bool,
-        min_samples: usize,
-        ignore_nulls: bool,
-    ) -> Self {
+    pub fn new(options: EWMOptions) -> Self {
+        assert!((0.0..=1.0).contains(&options.alpha));
         Self {
             mean_x: 0.0,
             mean_y: 0.0,
             weight: 0.0,
             cov: 0.0,
-            weight_sum: 0.0,
             weight_pair_sum: 0.0,
-            alpha,
+            alpha: options.alpha,
             non_null_count: 0,
-            adjust,
-            bias,
-            min_samples: min_samples.max(1),
-            ignore_nulls,
+            adjust: options.adjust,
+            bias: options.bias,
+            min_samples: options.min_samples.max(1),
+            ignore_nulls: options.ignore_nulls,
         }
     }
 
@@ -60,11 +53,9 @@ impl EwmCovState {
                 self.mean_x = x;
                 self.mean_y = y;
                 self.weight = 1.0;
-                self.weight_sum = 1.0;
                 self.weight_pair_sum = 0.0;
             } else {
                 if opt_xy.is_some() || !self.ignore_nulls {
-                    self.weight_sum *= decay;
                     self.weight_pair_sum *= decay * decay;
                     self.weight *= decay;
                 }
@@ -86,15 +77,13 @@ impl EwmCovState {
                         / new_weight;
 
                     self.cov = cov;
-                    self.weight = new_weight;
                     self.mean_x = new_mean_x;
                     self.mean_y = new_mean_y;
 
-                    self.weight_pair_sum += self.weight_sum * other_weight;
-                    self.weight_sum += other_weight;
-
-                    if !self.adjust {
-                        self.weight_sum /= new_weight;
+                    self.weight_pair_sum += self.weight * other_weight;
+                    if self.adjust {
+                        self.weight = new_weight;
+                    } else {
                         self.weight_pair_sum /= new_weight * new_weight;
                         self.weight = 1.0;
                     }
@@ -107,7 +96,7 @@ impl EwmCovState {
                     if self.bias {
                         Some(cov)
                     } else {
-                        let numerator = self.weight_sum * self.weight_sum;
+                        let numerator = self.weight * self.weight;
                         // Equal to `numerator - sum(w_i^2)`, without the cancellation.
                         let denominator = self.weight_pair_sum + self.weight_pair_sum;
                         if denominator > 0.0 {
@@ -124,8 +113,8 @@ impl EwmCovState {
 pub struct EwmVarState(EwmCovState);
 
 impl EwmVarState {
-    pub fn new(cov_state: EwmCovState) -> Self {
-        Self(cov_state)
+    pub fn new(options: EWMOptions) -> Self {
+        Self(EwmCovState::new(options))
     }
 }
 
@@ -141,8 +130,8 @@ impl EwmKernel for EwmVarState {
 pub struct EwmStdState(EwmVarState);
 
 impl EwmStdState {
-    pub fn new(cov_state: EwmCovState) -> Self {
-        Self(EwmVarState::new(cov_state))
+    pub fn new(options: EWMOptions) -> Self {
+        Self(EwmVarState::new(options))
     }
 }
 
@@ -155,45 +144,28 @@ impl EwmKernel for EwmStdState {
     }
 }
 
-pub fn ewm_var<I, T>(
-    xs: I,
-    alpha: f64,
-    adjust: bool,
-    bias: bool,
-    min_samples: usize,
-    ignore_nulls: bool,
-) -> PrimitiveArray<T>
+pub fn ewm_var<I, T>(xs: I, options: EWMOptions) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
     T: NativeType + Float + Into<f64>,
     f64: AsPrimitive<T>,
 {
-    let state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
-    EwmVarState::new(state).apply(xs)
+    EwmVarState::new(options).apply(xs)
 }
 
-pub fn ewm_std<I, T>(
-    xs: I,
-    alpha: f64,
-    adjust: bool,
-    bias: bool,
-    min_samples: usize,
-    ignore_nulls: bool,
-) -> PrimitiveArray<T>
+pub fn ewm_std<I, T>(xs: I, options: EWMOptions) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
     T: NativeType + Float + Into<f64>,
     f64: AsPrimitive<T>,
 {
-    let state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
-    EwmStdState::new(state).apply(xs)
+    EwmStdState::new(options).apply(xs)
 }
 
 #[cfg(test)]
 mod test {
     use super::super::assert_allclose;
     use super::*;
-    const ALPHA: f64 = 0.5;
     const EPS: f64 = 1e-14;
     use std::f64::consts::SQRT_2;
 
@@ -208,19 +180,21 @@ mod test {
     ];
     const YS: [Option<f64>; 7] = [None, Some(5.0), Some(7.0), None, None, Some(1.0), Some(4.0)];
 
-    fn ewm_cov<I>(
-        xs: I,
-        ys: I,
-        alpha: f64,
-        adjust: bool,
-        bias: bool,
-        min_samples: usize,
-        ignore_nulls: bool,
-    ) -> PrimitiveArray<f64>
+    fn options(adjust: bool, bias: bool, ignore_nulls: bool) -> EWMOptions {
+        EWMOptions {
+            alpha: 0.5,
+            adjust,
+            bias,
+            min_samples: 0,
+            ignore_nulls,
+        }
+    }
+
+    fn ewm_cov<I>(xs: I, ys: I, options: EWMOptions) -> PrimitiveArray<f64>
     where
         I: IntoIterator<Item = Option<f64>>,
     {
-        let mut state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
+        let mut state = EwmCovState::new(options);
         let iter = state.update_iter(xs.into_iter().zip(ys).map(|(x, y)| x.zip(y)));
 
         iter.collect()
@@ -229,7 +203,7 @@ mod test {
     #[test]
     fn test_ewm_var() {
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, true, true, 0, true),
+            ewm_var(XS, options(true, true, true)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(3.555_555_555_555_556),
@@ -242,7 +216,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, true, true, 0, false),
+            ewm_var(XS, options(true, true, false)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(3.555_555_555_555_556),
@@ -255,7 +229,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, true, false, 0, true),
+            ewm_var(XS, options(true, false, true)),
             PrimitiveArray::from([
                 None,
                 Some(8.0),
@@ -268,7 +242,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, true, false, 0, false),
+            ewm_var(XS, options(true, false, false)),
             PrimitiveArray::from([
                 None,
                 Some(8.0),
@@ -281,7 +255,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, false, true, 0, true),
+            ewm_var(XS, options(false, true, true)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(4.0),
@@ -294,7 +268,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, false, true, 0, false),
+            ewm_var(XS, options(false, true, false)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(4.0),
@@ -307,20 +281,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, false, true, 0, false),
-            PrimitiveArray::from([
-                Some(0.0),
-                Some(4.0),
-                Some(6.0),
-                Some(7.0),
-                Some(3.75),
-                Some(2.437_5),
-                Some(2.484_375),
-            ]),
-            EPS
-        );
-        assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, false, false, 0, true),
+            ewm_var(XS, options(false, false, true)),
             PrimitiveArray::from([
                 None,
                 Some(8.0),
@@ -333,7 +294,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(XS.to_vec(), ALPHA, false, false, 0, false),
+            ewm_var(XS, options(false, false, false)),
             PrimitiveArray::from([
                 None,
                 Some(8.0),
@@ -346,7 +307,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, true, true, 0, true),
+            ewm_var(YS, options(true, true, true)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -359,7 +320,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, true, true, 0, false),
+            ewm_var(YS, options(true, true, false)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -372,7 +333,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, true, false, 0, true),
+            ewm_var(YS, options(true, false, true)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -385,7 +346,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, true, false, 0, false),
+            ewm_var(YS, options(true, false, false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -398,7 +359,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, false, true, 0, true),
+            ewm_var(YS, options(false, true, true)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -411,12 +372,12 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, false, true, 0, false),
+            ewm_var(YS, options(false, true, false)),
             PrimitiveArray::from([None, Some(0.0), Some(1.0), None, None, Some(4.2), Some(3.1)]),
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, false, false, 0, true),
+            ewm_var(YS, options(false, false, true)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -429,7 +390,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, false, false, 0, false),
+            ewm_var(YS, options(false, false, false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -446,7 +407,7 @@ mod test {
     #[test]
     fn test_ewm_cov() {
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, true, true, 0, true),
+            ewm_cov(XS, YS, options(true, true, true)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -459,7 +420,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, true, true, 0, false),
+            ewm_cov(XS, YS, options(true, true, false)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -472,7 +433,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, true, false, 0, true),
+            ewm_cov(XS, YS, options(true, false, true)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -485,7 +446,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, true, false, 0, false),
+            ewm_cov(XS, YS, options(true, false, false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -498,7 +459,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, false, true, 0, true),
+            ewm_cov(XS, YS, options(false, true, true)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -511,12 +472,12 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, false, true, 0, false),
+            ewm_cov(XS, YS, options(false, true, false)),
             PrimitiveArray::from([None, Some(0.0), Some(1.0), None, None, Some(4.2), Some(3.1)]),
             EPS
         );
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, false, false, 0, true),
+            ewm_cov(XS, YS, options(false, false, true)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -529,7 +490,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_cov(XS.to_vec(), YS.to_vec(), ALPHA, false, false, 0, false),
+            ewm_cov(XS, YS, options(false, false, false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -546,7 +507,7 @@ mod test {
     #[test]
     fn test_ewm_std() {
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, true, true, 0, true),
+            ewm_std(XS, options(true, true, true)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(1.885_618_083_164_126_7),
@@ -559,7 +520,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, true, true, 0, false),
+            ewm_std(XS, options(true, true, false)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(1.885_618_083_164_126_7),
@@ -572,7 +533,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, true, false, 0, true),
+            ewm_std(XS, options(true, false, true)),
             PrimitiveArray::from([
                 None,
                 Some(2.828_427_124_746_190_3),
@@ -585,7 +546,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, true, false, 0, false),
+            ewm_std(XS, options(true, false, false)),
             PrimitiveArray::from([
                 None,
                 Some(2.828_427_124_746_190_3),
@@ -598,7 +559,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, false, true, 0, true),
+            ewm_std(XS, options(false, true, true)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(2.0),
@@ -611,7 +572,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, false, true, 0, false),
+            ewm_std(XS, options(false, true, false)),
             PrimitiveArray::from([
                 Some(0.0),
                 Some(2.0),
@@ -624,7 +585,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, false, false, 0, true),
+            ewm_std(XS, options(false, false, true)),
             PrimitiveArray::from([
                 None,
                 Some(2.828_427_124_746_190_3),
@@ -637,7 +598,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(XS.to_vec(), ALPHA, false, false, 0, false),
+            ewm_std(XS, options(false, false, false)),
             PrimitiveArray::from([
                 None,
                 Some(2.828_427_124_746_190_3),
@@ -650,7 +611,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, true, true, 0, true),
+            ewm_std(YS, options(true, true, true)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -663,7 +624,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, true, true, 0, false),
+            ewm_std(YS, options(true, true, false)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -676,7 +637,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, true, false, 0, true),
+            ewm_std(YS, options(true, false, true)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -689,7 +650,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, true, false, 0, false),
+            ewm_std(YS, options(true, false, false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -702,7 +663,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, false, true, 0, true),
+            ewm_std(YS, options(false, true, true)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -715,7 +676,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, false, true, 0, false),
+            ewm_std(YS, options(false, true, false)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -728,7 +689,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, false, false, 0, true),
+            ewm_std(YS, options(false, false, true)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -741,7 +702,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_std(YS.to_vec(), ALPHA, false, false, 0, false),
+            ewm_std(YS, options(false, false, false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -757,8 +718,9 @@ mod test {
 
     #[test]
     fn test_ewm_min_samples() {
+        let opts = options(true, true, false);
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, true, true, 0, false),
+            ewm_var(YS, opts),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -771,7 +733,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, true, true, 1, false),
+            ewm_var(YS, opts.and_min_samples(1)),
             PrimitiveArray::from([
                 None,
                 Some(0.0),
@@ -784,7 +746,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_var(YS.to_vec(), ALPHA, true, true, 2, false),
+            ewm_var(YS, opts.and_min_samples(2)),
             PrimitiveArray::from([
                 None,
                 None,
