@@ -6264,6 +6264,11 @@ def test_sink_iceberg_commit_renews_file_io(
     credentials.refresh_file_io(tbl)
     assert tbl.io is file_io
 
+    # Unless the caller cannot renew them underway.
+    credentials.refresh_file_io(tbl, force=True)
+    assert tbl.io is not file_io
+    file_io = tbl.io
+
     # A catalog that cannot be reached leaves it as it is.
     clock.now = now + 3600
     load_table = catalog.load_table

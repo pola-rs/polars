@@ -314,21 +314,24 @@ def _now() -> float:
 
 
 def refresh_file_io(
-    tbl: pyiceberg.table.Table, current: pyiceberg.table.Table | None = None
+    tbl: pyiceberg.table.Table,
+    current: pyiceberg.table.Table | None = None,
+    *,
+    force: bool = False,
 ) -> None:
     """
     Give `tbl` a FileIO with newly vended credentials, if its own are expiring.
 
     For the PyIceberg side of a sink (manifests, cleanup), which may run long after
     the table was loaded. Best effort: on failure, the FileIO is left as it is.
-    `current` is the table as loaded just now, if the caller has it.
+    `current` is the table as loaded just now, if the caller has it. With `force`,
+    credentials that expire are renewed also if they are not expiring yet: before a
+    step that cannot renew them underway.
     """
     expires_at = _expires_at(tbl.io.properties, _table_location(tbl))
-    if (
-        not _reloadable(tbl)
-        or expires_at is None
-        or expires_at - _RENEW_BEFORE_EXPIRY_SECONDS > _now()
-    ):
+    if not _reloadable(tbl) or expires_at is None:
+        return
+    if not force and expires_at - _RENEW_BEFORE_EXPIRY_SECONDS > _now():
         return
     if current is None:
         try:
