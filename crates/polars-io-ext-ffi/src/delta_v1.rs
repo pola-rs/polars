@@ -192,9 +192,11 @@ pub struct Output {
 pub struct Plugin {
     /// Errors with kind `INVALID_INPUT` are invalid user parameters (e.g. a version that does
     /// not exist) and are reported with their message unchanged; `NOT_FOUND`: no Delta table at
-    /// the path. `INVALID_OPERATION`: Kernel cannot read this table (no snapshot or scan can be
-    /// built, for a protocol feature or a log it finds malformed): the caller falls back to the
-    /// deltalake route, which reads the table or raises. Other errors propagate.
+    /// the path. `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature
+    /// or a data type), or may not: the caller falls back to the deltalake route.
+    /// `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
+    /// a deletion vector without the reader feature), which the caller raises and does not take to
+    /// another route. Other errors propagate.
     ///
     /// The plugin applies no protocol gate of its own: the host must check the header's reader
     /// version and features, and refuse a table that needs one it does not implement. It must
