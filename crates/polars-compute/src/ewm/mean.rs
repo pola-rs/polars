@@ -1,41 +1,39 @@
-use polars_arrow::array::{Array, PrimitiveArray};
+use num_traits::{AsPrimitive, Float};
+use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
-use crate::ewm::EwmStateUpdate;
+use super::EwmKernel;
 
 pub fn ewm_mean<I, T>(
     xs: I,
-    alpha: T,
+    alpha: f64,
     adjust: bool,
     min_samples: usize,
     ignore_nulls: bool,
 ) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
-    T: num_traits::Float + NativeType + std::ops::MulAssign,
+    T: NativeType + Float + Into<f64>,
+    f64: AsPrimitive<T>,
 {
-    let mut state: EwmMeanState<T> = EwmMeanState::new(alpha, adjust, min_samples, ignore_nulls);
-    state.update_iter(xs).collect()
+    EwmMeanState::new(alpha, adjust, min_samples, ignore_nulls).apply(xs)
 }
 
-pub struct EwmMeanState<T> {
-    weighted_mean: T,
-    weight: T,
-    alpha: T,
+pub struct EwmMeanState {
+    weighted_mean: f64,
+    weight: f64,
+    alpha: f64,
     non_null_count: usize,
     adjust: bool,
     min_samples: usize,
     ignore_nulls: bool,
 }
 
-impl<T> EwmMeanState<T>
-where
-    T: NativeType + num_traits::Float + std::ops::MulAssign,
-{
-    pub fn new(alpha: T, adjust: bool, min_samples: usize, ignore_nulls: bool) -> Self {
+impl EwmMeanState {
+    pub fn new(alpha: f64, adjust: bool, min_samples: usize, ignore_nulls: bool) -> Self {
         Self {
-            weighted_mean: T::zero(),
-            weight: T::zero(),
+            weighted_mean: 0.0,
+            weight: 0.0,
             alpha,
             non_null_count: 0,
             adjust,
@@ -43,29 +41,26 @@ where
             ignore_nulls,
         }
     }
+}
 
-    pub fn update(&mut self, values: &PrimitiveArray<T>) -> PrimitiveArray<T> {
-        self.update_iter(values.iter().map(|x| x.copied()))
-            .collect()
-    }
+impl EwmKernel for EwmMeanState {
+    fn update_iter(
+        &mut self,
+        values: impl Iterator<Item = Option<f64>>,
+    ) -> impl Iterator<Item = Option<f64>> {
+        let new_value_weight = if self.adjust { 1.0 } else { self.alpha };
 
-    pub fn update_iter<I>(&mut self, values: I) -> impl Iterator<Item = Option<T>>
-    where
-        I: IntoIterator<Item = Option<T>>,
-    {
-        let new_value_weight = if self.adjust { T::one() } else { self.alpha };
-
-        values.into_iter().map(move |opt_v| {
+        values.map(move |opt_v| {
             if self.non_null_count == 0
                 && let Some(v) = opt_v
             {
                 // Initialize
                 self.non_null_count = 1;
                 self.weighted_mean = v;
-                self.weight = T::one();
+                self.weight = 1.0;
             } else {
                 if opt_v.is_some() || !self.ignore_nulls {
-                    self.weight *= T::one() - self.alpha;
+                    self.weight *= 1.0 - self.alpha;
                 }
 
                 if let Some(new_v) = opt_v {
@@ -74,11 +69,7 @@ where
                     self.weighted_mean = self.weighted_mean
                         + (new_v - self.weighted_mean) * (new_value_weight / new_weight);
 
-                    self.weight = if self.adjust {
-                        self.weight + T::one()
-                    } else {
-                        T::one()
-                    };
+                    self.weight = if self.adjust { new_weight } else { 1.0 };
 
                     self.non_null_count += 1;
                 }
@@ -87,19 +78,6 @@ where
             (opt_v.is_some() && self.non_null_count >= self.min_samples)
                 .then_some(self.weighted_mean)
         })
-    }
-}
-
-impl<T> EwmStateUpdate for EwmMeanState<T>
-where
-    T: NativeType + num_traits::Float + std::ops::MulAssign,
-{
-    fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array> {
-        let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
-
-        let out: PrimitiveArray<T> = self.update(values);
-
-        out.boxed()
     }
 }
 

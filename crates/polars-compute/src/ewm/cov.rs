@@ -1,21 +1,18 @@
-use std::ops::{AddAssign, DivAssign, MulAssign};
-
-use num_traits::Float;
-use polars_arrow::array::{Array, PrimitiveArray};
-use polars_arrow::trusted_len::TrustedLen;
+use num_traits::{AsPrimitive, Float};
+use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
-use crate::ewm::EwmStateUpdate;
+use super::EwmKernel;
 
-pub struct EwmCovState<T> {
-    weight: T,
-    mean_x: T,
-    mean_y: T,
-    cov: T,
-    weight_sum: T,
+pub struct EwmCovState {
+    weight: f64,
+    mean_x: f64,
+    mean_y: f64,
+    cov: f64,
+    weight_sum: f64,
     /// Sum of `w_i * w_j` over all pairs `i < j` of observation weights.
-    weight_pair_sum: T,
-    alpha: T,
+    weight_pair_sum: f64,
+    alpha: f64,
     non_null_count: usize,
     adjust: bool,
     bias: bool,
@@ -23,18 +20,21 @@ pub struct EwmCovState<T> {
     ignore_nulls: bool,
 }
 
-impl<T> EwmCovState<T>
-where
-    T: num_traits::Float,
-{
-    pub fn new(alpha: T, adjust: bool, bias: bool, min_samples: usize, ignore_nulls: bool) -> Self {
+impl EwmCovState {
+    pub fn new(
+        alpha: f64,
+        adjust: bool,
+        bias: bool,
+        min_samples: usize,
+        ignore_nulls: bool,
+    ) -> Self {
         Self {
-            mean_x: T::zero(),
-            mean_y: T::zero(),
-            weight: T::zero(),
-            cov: T::zero(),
-            weight_sum: T::zero(),
-            weight_pair_sum: T::zero(),
+            mean_x: 0.0,
+            mean_y: 0.0,
+            weight: 0.0,
+            cov: 0.0,
+            weight_sum: 0.0,
+            weight_pair_sum: 0.0,
             alpha,
             non_null_count: 0,
             adjust,
@@ -43,23 +43,15 @@ where
             ignore_nulls,
         }
     }
-}
 
-impl<T> EwmCovState<T>
-where
-    T: NativeType
-        + num_traits::Float
-        + std::ops::AddAssign
-        + std::ops::DivAssign
-        + std::ops::MulAssign,
-{
-    pub fn update_iter<I>(&mut self, values: I) -> impl Iterator<Item = Option<T>>
-    where
-        I: IntoIterator<Item = Option<(T, T)>>,
-    {
-        let other_weight = if self.adjust { T::one() } else { self.alpha };
+    pub fn update_iter(
+        &mut self,
+        values: impl Iterator<Item = Option<(f64, f64)>>,
+    ) -> impl Iterator<Item = Option<f64>> {
+        let other_weight = if self.adjust { 1.0 } else { self.alpha };
+        let decay = 1.0 - self.alpha;
 
-        values.into_iter().map(move |opt_xy| {
+        values.map(move |opt_xy| {
             if self.non_null_count == 0
                 && let Some((x, y)) = opt_xy
             {
@@ -67,14 +59,14 @@ where
                 self.non_null_count = 1;
                 self.mean_x = x;
                 self.mean_y = y;
-                self.weight = T::one();
-                self.weight_sum = T::one();
-                self.weight_pair_sum = T::zero();
+                self.weight = 1.0;
+                self.weight_sum = 1.0;
+                self.weight_pair_sum = 0.0;
             } else {
                 if opt_xy.is_some() || !self.ignore_nulls {
-                    self.weight_sum *= T::one() - self.alpha;
-                    self.weight_pair_sum *= (T::one() - self.alpha) * (T::one() - self.alpha);
-                    self.weight *= T::one() - self.alpha;
+                    self.weight_sum *= decay;
+                    self.weight_pair_sum *= decay * decay;
+                    self.weight *= decay;
                 }
 
                 if let Some((other_x, other_y)) = opt_xy {
@@ -104,7 +96,7 @@ where
                     if !self.adjust {
                         self.weight_sum /= new_weight;
                         self.weight_pair_sum /= new_weight * new_weight;
-                        self.weight = T::one();
+                        self.weight = 1.0;
                     }
                 }
             }
@@ -118,7 +110,7 @@ where
                         let numerator = self.weight_sum * self.weight_sum;
                         // Equal to `numerator - sum(w_i^2)`, without the cancellation.
                         let denominator = self.weight_pair_sum + self.weight_pair_sum;
-                        if denominator > T::zero() {
+                        if denominator > 0.0 {
                             Some((numerator / denominator) * cov)
                         } else {
                             None
@@ -129,66 +121,43 @@ where
     }
 }
 
-pub struct EwmVarState<T>(EwmCovState<T>);
+pub struct EwmVarState(EwmCovState);
 
-impl<T> EwmVarState<T> {
-    pub fn new(cov_state: EwmCovState<T>) -> Self {
+impl EwmVarState {
+    pub fn new(cov_state: EwmCovState) -> Self {
         Self(cov_state)
     }
 }
 
-impl<T> EwmStateUpdate for EwmVarState<T>
-where
-    T: NativeType
-        + num_traits::Float
-        + std::ops::AddAssign
-        + std::ops::DivAssign
-        + std::ops::MulAssign,
-{
-    fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array> {
-        let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
-
-        let out: PrimitiveArray<T> = self
-            .0
-            .update_iter(values.iter().map(|x| x.map(|x| (*x, *x))))
-            .collect();
-
-        out.boxed()
+impl EwmKernel for EwmVarState {
+    fn update_iter(
+        &mut self,
+        values: impl Iterator<Item = Option<f64>>,
+    ) -> impl Iterator<Item = Option<f64>> {
+        self.0.update_iter(values.map(|x| x.map(|x| (x, x))))
     }
 }
 
-pub struct EwmStdState<T>(EwmCovState<T>);
+pub struct EwmStdState(EwmVarState);
 
-impl<T> EwmStdState<T> {
-    pub fn new(cov_state: EwmCovState<T>) -> Self {
-        Self(cov_state)
+impl EwmStdState {
+    pub fn new(cov_state: EwmCovState) -> Self {
+        Self(EwmVarState::new(cov_state))
     }
 }
 
-impl<T> EwmStateUpdate for EwmStdState<T>
-where
-    T: NativeType
-        + num_traits::Float
-        + std::ops::AddAssign
-        + std::ops::DivAssign
-        + std::ops::MulAssign,
-{
-    fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array> {
-        let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
-
-        let out: PrimitiveArray<T> = self
-            .0
-            .update_iter(values.iter().map(|x| x.map(|x| (*x, *x))))
-            .map(|x| x.map(|x| x.sqrt()))
-            .collect();
-
-        out.boxed()
+impl EwmKernel for EwmStdState {
+    fn update_iter(
+        &mut self,
+        values: impl Iterator<Item = Option<f64>>,
+    ) -> impl Iterator<Item = Option<f64>> {
+        self.0.update_iter(values).map(|x| x.map(f64::sqrt))
     }
 }
 
 pub fn ewm_var<I, T>(
     xs: I,
-    alpha: T,
+    alpha: f64,
     adjust: bool,
     bias: bool,
     min_samples: usize,
@@ -196,18 +165,16 @@ pub fn ewm_var<I, T>(
 ) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
-    I::IntoIter: TrustedLen,
-    T: Float + NativeType + AddAssign + MulAssign + DivAssign,
+    T: NativeType + Float + Into<f64>,
+    f64: AsPrimitive<T>,
 {
-    let mut state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
-    let iter = state.update_iter(xs.into_iter().map(|x| x.map(|x| (x, x))));
-
-    iter.collect()
+    let state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
+    EwmVarState::new(state).apply(xs)
 }
 
 pub fn ewm_std<I, T>(
     xs: I,
-    alpha: T,
+    alpha: f64,
     adjust: bool,
     bias: bool,
     min_samples: usize,
@@ -215,16 +182,11 @@ pub fn ewm_std<I, T>(
 ) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
-    T: NativeType
-        + num_traits::Float
-        + std::ops::AddAssign
-        + std::ops::DivAssign
-        + std::ops::MulAssign,
+    T: NativeType + Float + Into<f64>,
+    f64: AsPrimitive<T>,
 {
-    let mut state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
-    let iter = state.update_iter(xs.into_iter().map(|x| x.map(|x| (x, x))));
-
-    iter.map(|opt_x| opt_x.map(|x| x.sqrt())).collect()
+    let state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
+    EwmStdState::new(state).apply(xs)
 }
 
 #[cfg(test)]
@@ -246,19 +208,17 @@ mod test {
     ];
     const YS: [Option<f64>; 7] = [None, Some(5.0), Some(7.0), None, None, Some(1.0), Some(4.0)];
 
-    fn ewm_cov<I, T>(
+    fn ewm_cov<I>(
         xs: I,
         ys: I,
-        alpha: T,
+        alpha: f64,
         adjust: bool,
         bias: bool,
         min_samples: usize,
         ignore_nulls: bool,
-    ) -> PrimitiveArray<T>
+    ) -> PrimitiveArray<f64>
     where
-        I: IntoIterator<Item = Option<T>>,
-        I::IntoIter: TrustedLen,
-        T: Float + NativeType + AddAssign + MulAssign + DivAssign,
+        I: IntoIterator<Item = Option<f64>>,
     {
         let mut state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
         let iter = state.update_iter(xs.into_iter().zip(ys).map(|(x, y)| x.zip(y)));

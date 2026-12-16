@@ -1,74 +1,58 @@
-use polars_arrow::array::{Array, PrimitiveArray};
+use num_traits::{AsPrimitive, Float};
+use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
-use crate::ewm::EwmStateUpdate;
+use super::EwmKernel;
 
-pub fn ewm_sum<I, T>(xs: I, alpha: T, min_samples: usize, ignore_nulls: bool) -> PrimitiveArray<T>
+pub fn ewm_sum<I, T>(xs: I, alpha: f64, min_samples: usize, ignore_nulls: bool) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
-    T: num_traits::Float + NativeType + std::ops::MulAssign,
+    T: NativeType + Float + Into<f64>,
+    f64: AsPrimitive<T>,
 {
-    let mut state: EwmSumState<T> = EwmSumState::new(alpha, min_samples, ignore_nulls);
-    state.update_iter(xs).collect()
+    EwmSumState::new(alpha, min_samples, ignore_nulls).apply(xs)
 }
 
-pub struct EwmSumState<T> {
-    sum: T,
-    alpha: T,
+pub struct EwmSumState {
+    sum: f64,
+    alpha: f64,
     non_null_count: usize,
     min_samples: usize,
     ignore_nulls: bool,
 }
 
-impl<T> EwmSumState<T>
-where
-    T: NativeType + num_traits::Float + std::ops::MulAssign,
-{
-    pub fn new(alpha: T, min_samples: usize, ignore_nulls: bool) -> Self {
+impl EwmSumState {
+    pub fn new(alpha: f64, min_samples: usize, ignore_nulls: bool) -> Self {
         Self {
-            sum: T::zero(),
+            sum: 0.0,
             alpha,
             non_null_count: 0,
             min_samples: min_samples.max(1),
             ignore_nulls,
         }
     }
+}
 
-    pub fn update(&mut self, values: &PrimitiveArray<T>) -> PrimitiveArray<T> {
-        self.update_iter(values.iter().map(|x| x.copied()))
-            .collect()
-    }
-
-    pub fn update_iter<I>(&mut self, values: I) -> impl Iterator<Item = Option<T>>
-    where
-        I: IntoIterator<Item = Option<T>>,
-    {
-        values.into_iter().map(move |opt_v| {
+impl EwmKernel for EwmSumState {
+    fn update_iter(
+        &mut self,
+        values: impl Iterator<Item = Option<f64>>,
+    ) -> impl Iterator<Item = Option<f64>> {
+        values.map(move |opt_v| {
             if let Some(v) = opt_v {
                 if self.non_null_count == 0 {
                     self.sum = v;
                 } else {
-                    self.sum *= T::one() - self.alpha;
-                    self.sum = self.sum + v;
+                    self.sum *= 1.0 - self.alpha;
+                    self.sum += v;
                 }
                 self.non_null_count += 1;
             } else if self.non_null_count > 0 && !self.ignore_nulls {
-                self.sum *= T::one() - self.alpha;
+                self.sum *= 1.0 - self.alpha;
             }
 
             (opt_v.is_some() && self.non_null_count >= self.min_samples).then_some(self.sum)
         })
-    }
-}
-
-impl<T> EwmStateUpdate for EwmSumState<T>
-where
-    T: NativeType + num_traits::Float + std::ops::MulAssign,
-{
-    fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array> {
-        let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
-        let out: PrimitiveArray<T> = self.update(values);
-        out.boxed()
     }
 }
 

@@ -9,8 +9,23 @@ from hypothesis import given
 
 import polars as pl
 from polars.expr.expr import _prepare_alpha
-from polars.testing import assert_series_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import series
+
+
+@pytest.mark.parametrize("dtype", [pl.Float16, pl.Float32])
+def test_ewm_float64_accumulator(dtype: type[pl.DataType]) -> None:
+    # The last variance overflows Float16, but its square root fits.
+    lf = pl.LazyFrame({"x": [10, 12, None, 5, 1, -2, 1, 1024]}, schema={"x": dtype})
+    x = pl.col("x")
+    exprs = [
+        x.ewm_sum(alpha=0.1).alias("sum"),
+        x.ewm_mean(alpha=0.1).alias("mean"),
+        x.ewm_var(alpha=0.1).alias("var"),
+        x.ewm_std(alpha=0.1).alias("std"),
+    ]
+    expected = lf.cast(pl.Float64).select(exprs).cast(dtype).collect()
+    assert_frame_equal(lf.select(exprs).collect(), expected, check_exact=True)
 
 
 def test_ewm_mean() -> None:
