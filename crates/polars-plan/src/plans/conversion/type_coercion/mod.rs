@@ -1718,6 +1718,8 @@ pub(crate) fn fill_supertype(
 /// Can we cast the `from` dtype to the `to` dtype without losing information?
 fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
     let can_cast = match (to, from) {
+        #[cfg(feature = "dtype-union")]
+        (DataType::Union(_), DataType::Union(_)) => from.widens_to(to),
         (a, b) if a == b => true,
         (_, DataType::Null) => true,
         // Here we know the exact value, so we can report it to the user if it

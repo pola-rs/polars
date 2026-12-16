@@ -1480,6 +1480,27 @@ def test_union_supertypes() -> None:
             pl.select(pl.when(True).then(pl.lit(small)).otherwise(o))
 
 
+def test_union_fill_null_keeps_variant_order() -> None:
+    df = pl.DataFrame(
+        {"u": ["x", 2, None], "fill": [None, None, 3]},
+        schema={"u": STR_INT, "fill": INT_STR},
+    )
+    out = df.select(pl.col("u").fill_null(pl.col("fill"))).to_series()
+    assert_values(out, ["x", 2, 3], STR_INT)
+
+
+def test_union_index_of_narrower_union() -> None:
+    df = pl.DataFrame({"u": ["x", 2]}, schema={"u": STR_INT})
+    needle = pl.lit(2, dtype=pl.Union({"i": pl.Int64}))
+    assert df.select(pl.col("u").index_of(needle)).item() == 1
+
+
+def test_union_shift_with_fill() -> None:
+    df = pl.DataFrame({"u": ["x", None, 2]}, schema={"u": INT_STR})
+    out = df.select(pl.col("u").shift(1, fill_value=pl.lit(1, dtype=INT_STR)))
+    assert_values(out.to_series(), [1, "x", None], INT_STR)
+
+
 def variant_of(v: Any) -> str | None:
     return None if v is None else "s" if isinstance(v, str) else "i"
 
