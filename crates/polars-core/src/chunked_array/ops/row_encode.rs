@@ -179,7 +179,7 @@ fn encode_columns(
             ComputeError: "row encoding: column '{}' contains nulls, but its nulls are not encoded", by.name()
         );
 
-        // Rechunking a Union can slice a List child, leaving its offsets starting above zero.
+        // Rechunking can introduce nonzero offsets in previously normalized nested Lists.
         let by = by.as_materialized_series().rechunk();
         let by = by.trim_lists_to_normalized_offsets().unwrap_or(by);
         let by = by.propagate_nulls().unwrap_or(by);
