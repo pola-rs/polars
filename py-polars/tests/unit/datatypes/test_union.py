@@ -1121,6 +1121,14 @@ def test_union_zip() -> None:
         a.zip_with(pl.Series(mask), other)
 
 
+@pytest.mark.parametrize("value", [False, None])
+def test_union_zip_scalar_mask(value: bool | None) -> None:
+    a = pl.Series("a", [1, 2], dtype=INT_STR)
+    b = pl.Series("b", ["x"], dtype=INT_STR)
+    out = a.zip_with(pl.Series([value], dtype=pl.Boolean), b)
+    assert_series_equal(out, pl.Series("a", ["x", "x"], dtype=INT_STR))
+
+
 def test_union_zip_large_child() -> None:
     one = pl.Series(big_union())
     five = pl.concat([one] * 5, rechunk=True)
