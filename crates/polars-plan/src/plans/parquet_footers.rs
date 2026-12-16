@@ -6,9 +6,12 @@
 //!   `row_counts` reads the remaining row counts without retaining their footers;
 //!   `sampled` prioritizes requested heavy sources and samples the rest;
 //!   `full` reads every footer.
-//! - Splitting resolution for schema-provided scans and expanded datasets reads
-//!   source 0 and heavy sources under `sampled` or `full`. Under `none` or
-//!   `row_counts` it reads nothing. It does not infer statistics.
+//! - Planning resolution for schema-provided scans and expanded datasets reads
+//!   source 0 and heavy sources under `sampled` or `full`, to split them by row
+//!   group. When Polars keeps the statistics of sampled row groups
+//!   (`POLARS_SCAN_CHUNK_STATISTICS`), it also reads an evenly spaced sample of the
+//!   other sources, up to the footer budget, under both modes. Under `none` or
+//!   `row_counts` it reads nothing.
 //!
 //! Both passes respect the footer budget when sampling or selecting heavy sources.
 
@@ -170,10 +173,13 @@ pub(crate) async fn read_footers(
 }
 
 /// Read source 0 and heavy-source footers for splitting under `sampled` or `full`.
-pub(crate) async fn resolve_for_splitting(
+/// With `statistics`, also read a sample of the other footers up to the footer
+/// budget, for the column statistics they hold.
+pub(crate) async fn resolve_for_planning(
     sources: &ScanSources,
     bytes: &[u64],
     n_parts: NonZeroU32,
+    statistics: bool,
     cloud_options: Option<&polars_io::cloud::CloudOptions>,
     decryption: Option<&ParquetDecryption>,
 ) -> MetadataPerSource {
@@ -199,7 +205,7 @@ pub(crate) async fn resolve_for_splitting(
             n_sources,
             Some(bytes),
             Some(n_parts),
-            false,
+            statistics,
         ))
         .collect();
 

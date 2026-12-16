@@ -919,6 +919,8 @@ Indexing
      - Access a struct field (or a JSON string value) by path, returning the native type or a string.
    * - :ref:`[n] <op_subscript>`
      - Access an array element by index (1-indexed), or a map value by key.
+   * - :ref:`[m:n] <op_slice>`
+     - Take a slice of an array (1-indexed, both bounds included).
 
 
 .. _op_arrow:
@@ -1031,3 +1033,27 @@ gives the value of key ``k``, or ``NULL`` if the map does not have it.
     # │ 10    ┆ 30   │
     # │ 40    ┆ 60   │
     # └───────┴──────┘
+
+
+.. _op_slice:
+
+``[m:n]``: Take the elements of an array from position ``m`` to position ``n``, both included.
+Positions are 1-based, and a negative position counts from the end (``-1`` is the last
+element). Without ``m`` the slice starts at the first element, without ``n`` it ends at the
+last.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"arr": [[10, 20, 30, 40], [50, 60]]})
+    df.sql("SELECT arr[2:3] AS middle, arr[:2] AS head, arr[-2:] AS tail FROM self")
+    # shape: (2, 3)
+    # ┌───────────┬───────────┬───────────┐
+    # │ middle    ┆ head      ┆ tail      │
+    # │ ---       ┆ ---       ┆ ---       │
+    # │ list[i64] ┆ list[i64] ┆ list[i64] │
+    # ╞═══════════╪═══════════╪═══════════╡
+    # │ [20, 30]  ┆ [10, 20]  ┆ [30, 40]  │
+    # │ [60]      ┆ [50, 60]  ┆ [50, 60]  │
+    # └───────────┴───────────┴───────────┘

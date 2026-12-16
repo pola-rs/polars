@@ -1,14 +1,23 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 import polars as pl
-from polars.exceptions import SQLInterfaceError, SQLSyntaxError
+from polars.exceptions import (
+    ComputeError,
+    InvalidOperationError,
+    SQLInterfaceError,
+    SQLSyntaxError,
+)
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 
 @pytest.fixture
@@ -231,3 +240,318 @@ def test_conditional_temporal_strings(expr: str) -> None:
         check_row_order=False,
         engines=["in-memory", "streaming"],
     )
+
+
+def _temporal_frame() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "i": [0, 1, 2],
+            "d": [date(2020, 1, 1), date(2020, 1, 2), None],
+            "ts": [datetime(2020, 1, 1, 12), datetime(2020, 1, 2), None],
+            "tm": [time(12), time(13), None],
+            "s": ["2020-01-01", "x", None],
+        }
+    )
+
+
+DT = pl.Datetime("us")
+
+
+# expected values as in PostgreSQL, up to the rows that keep the branches as they are
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        (
+            "CASE WHEN ts IS NULL THEN '2021-01-01' ELSE ts END",
+            pl.Series(
+                [datetime(2020, 1, 1, 12), datetime(2020, 1, 2), datetime(2021, 1, 1)],
+                dtype=DT,
+            ),
+        ),
+        (
+            "CASE i WHEN 2 THEN '2021-01-01' ELSE ts END",
+            pl.Series(
+                [datetime(2020, 1, 1, 12), datetime(2020, 1, 2), datetime(2021, 1, 1)],
+                dtype=DT,
+            ),
+        ),
+        (
+            "IF(ts IS NULL, '2021-01-01 10:30:00', ts)",
+            pl.Series(
+                [
+                    datetime(2020, 1, 1, 12),
+                    datetime(2020, 1, 2),
+                    datetime(2021, 1, 1, 10, 30),
+                ],
+                dtype=DT,
+            ),
+        ),
+        (
+            "CASE WHEN d IS NULL THEN '2021-01-01' ELSE d END",
+            pl.Series([date(2020, 1, 1), date(2020, 1, 2), date(2021, 1, 1)]),
+        ),
+        (
+            "CASE WHEN tm IS NULL THEN '10:30' ELSE tm END",
+            pl.Series([time(12), time(13), time(10, 30)]),
+        ),
+        (
+            "CASE WHEN i = 0 THEN d WHEN i = 1 THEN ts ELSE '2021-01-01' END",
+            pl.Series(
+                [datetime(2020, 1, 1), datetime(2020, 1, 2), datetime(2021, 1, 1)],
+                dtype=DT,
+            ),
+        ),
+        (
+            "CASE WHEN i = 0 THEN '2021-01-01' WHEN i = 1 THEN ts END",
+            pl.Series([datetime(2021, 1, 1), datetime(2020, 1, 2), None], dtype=DT),
+        ),
+        (
+            "CASE WHEN i = 0 THEN NULL::timestamp ELSE '2021-01-01' END",
+            pl.Series([None, datetime(2021, 1, 1), datetime(2021, 1, 1)], dtype=DT),
+        ),
+        (
+            "CASE WHEN i = 0 THEN (SELECT MAX(ts) FROM t) ELSE '2021-01-01' END",
+            pl.Series(
+                [datetime(2020, 1, 2), datetime(2021, 1, 1), datetime(2021, 1, 1)],
+                dtype=DT,
+            ),
+        ),
+        (
+            "CASE WHEN i = 0 THEN (CASE WHEN ts IS NULL THEN '2021-01-01' ELSE ts END) "
+            "ELSE '2022-01-01' END",
+            pl.Series(
+                [datetime(2020, 1, 1, 12), datetime(2022, 1, 1), datetime(2022, 1, 1)],
+                dtype=DT,
+            ),
+        ),
+        (
+            "CASE ts WHEN '2020-01-02' THEN '2000-01-01' ELSE ts END",
+            pl.Series([datetime(2020, 1, 1, 12), datetime(2000, 1, 1), None], dtype=DT),
+        ),
+        (
+            "CASE ts WHEN '2020-01-02' THEN 'hit' ELSE 'miss' END",
+            pl.Series(["miss", "hit", "miss"]),
+        ),
+        (
+            "CASE WHEN i = 0 THEN (SELECT MAX(ts) FROM t WHERE i > 5) "
+            "WHEN i = 1 THEN ts ELSE '2021-01-01' END",
+            pl.Series([None, datetime(2020, 1, 2), datetime(2021, 1, 1)], dtype=DT),
+        ),
+        (
+            "CASE WHEN ts IS NULL THEN '2021-01-01' ELSE CAST(d AS TIMESTAMP) END",
+            pl.Series(
+                [datetime(2020, 1, 1), datetime(2020, 1, 2), datetime(2021, 1, 1)],
+                dtype=DT,
+            ),
+        ),
+        (
+            "COALESCE((SELECT MAX(ts) FROM t WHERE i > 5), '2021-01-01')",
+            pl.Series([datetime(2021, 1, 1)] * 3, dtype=DT),
+        ),
+        # a branch that is not a date/time, or a literal that does not read as one,
+        # leaves every branch as it is
+        (
+            "CASE WHEN ts IS NULL THEN 'n/a' ELSE ts END",
+            pl.Series(
+                ["2020-01-01 12:00:00.000000", "2020-01-02 00:00:00.000000", "n/a"]
+            ),
+        ),
+        (
+            "CASE WHEN ts IS NULL THEN '2021-01-01' WHEN i = 0 THEN s ELSE ts END",
+            pl.Series(["2020-01-01", "2020-01-02 00:00:00.000000", "2021-01-01"]),
+        ),
+        (
+            "CASE WHEN ts IS NULL THEN '2021-01-01'::text ELSE ts END",
+            pl.Series(
+                [
+                    "2020-01-01 12:00:00.000000",
+                    "2020-01-02 00:00:00.000000",
+                    "2021-01-01",
+                ]
+            ),
+        ),
+        (
+            "COALESCE(NULLIF(ts, ts), '2021-01-01', 'n/a')",
+            pl.Series(["2021-01-01"] * 3),
+        ),
+        (
+            "CASE WHEN i >= 0 THEN 'n/a' WHEN i < 0 THEN NULL::timestamp(9) "
+            "ELSE '3000-01-01' END",
+            pl.Series(["n/a"] * 3),
+        ),
+        (
+            "COALESCE(NULLIF(i, i), NULLIF(ts, ts), '2021-01-01')",
+            pl.Series(["2021-01-01"] * 3),
+        ),
+    ],
+)
+def test_case_temporal_strings(expr: str, expected: pl.Series) -> None:
+    assert_sql_matches(
+        frames={"t": _temporal_frame()},
+        query=f"SELECT {expr} AS x FROM t ORDER BY i",
+        compare_with=None,
+        expected=expected.alias("x").to_frame(),
+        check_dtypes=True,
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "CASE WHEN ts IS NULL THEN '2021-01-01' ELSE ts END = '2020-01-02'",
+        "IF(ts IS NULL, '2021-01-01', ts) = '2020-01-02'",
+        "CASE ts WHEN '2020-01-02' THEN true ELSE false END",
+        "CASE WHEN ts IS NULL THEN '2021-01-01' ELSE ts END IN ('2020-01-02', '2022-01-01')",
+        "'2020-01-02' IN (CASE WHEN d IS NULL THEN '2021-01-01' ELSE d END)",
+        "(d + 1) IN ('2020-01-03')",
+        "COALESCE((SELECT MAX(d) FROM t WHERE i > 5), d) IN ('2020-01-02')",
+        "CASE WHEN i = 0 THEN (SELECT NULL::date) ELSE d END = '2020-01-02'",
+        "(SELECT MAX(ts) FROM t) = '2020-01-02' AND i = 1",
+        "CASE WHEN i = 0 THEN (SELECT NULL::date) ELSE d END "
+        "BETWEEN '2020-01-02' AND '2020-01-03'",
+    ],
+)
+def test_case_temporal_strings_filter(predicate: str) -> None:
+    assert_sql_matches(
+        frames={"t": _temporal_frame()},
+        query=f"SELECT i FROM t WHERE {predicate}",
+        compare_with=None,
+        expected={"i": [1]},
+        engines=["in-memory", "streaming"],
+    )
+
+
+def test_case_temporal_strings_null_branch() -> None:
+    df = _temporal_frame().with_columns(n=pl.lit(None))
+    res = df.sql(
+        "SELECT COALESCE(n, ts, '2021-01-01') AS a, GREATEST(n, ts, '2020-01-01 18:00:00') AS b"
+        " FROM self ORDER BY i"
+    )
+    assert res.schema == {"a": DT, "b": DT}
+    assert res["a"].to_list() == [
+        datetime(2020, 1, 1, 12),
+        datetime(2020, 1, 2),
+        datetime(2021, 1, 1),
+    ]
+    assert res["b"].to_list() == [
+        datetime(2020, 1, 1, 18),
+        datetime(2020, 1, 2),
+        datetime(2020, 1, 1, 18),
+    ]
+
+
+def test_case_temporal_strings_without_schema() -> None:
+    # without a schema, the typed branches still read the literal
+    df = _temporal_frame()
+    res = df.select(
+        a=pl.sql_expr("COALESCE(d, DATE '2020-05-05', '2021-01-01')"),
+        b=pl.sql_expr(
+            "CASE WHEN d IS NULL THEN '2021-01-01' ELSE DATE '2020-05-05' END"
+        ),
+    )
+    assert res.schema == {"a": pl.Date, "b": pl.Date}
+    assert res["a"].to_list() == [date(2020, 1, 1), date(2020, 1, 2), date(2020, 5, 5)]
+    assert res["b"].to_list() == [date(2020, 5, 5), date(2020, 5, 5), date(2021, 1, 1)]
+
+
+def test_case_temporal_strings_mixed_branch_types() -> None:
+    # a numeric branch keeps the literal as text, which the engine cannot compare
+    with pytest.raises(InvalidOperationError, match="invalid or ambiguous dtypes"):
+        _temporal_frame().sql("SELECT GREATEST(i, ts, '2021-01-01') AS x FROM self")
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "ts IN ('2020-01-02', 'unknown')",
+        "CASE WHEN ts IS NULL THEN '2021-01-01' ELSE ts END NOT IN ('2020-01-02', 'unknown')",
+    ],
+)
+def test_temporal_in_list_unreadable_string(predicate: str) -> None:
+    # as with `=`, rather than an element that is silently NULL
+    with pytest.raises(InvalidOperationError, match="cannot compare"):
+        _temporal_frame().sql(f"SELECT i FROM self WHERE {predicate}")
+
+
+def test_case_temporal_string_invalid_date() -> None:
+    df = _temporal_frame()
+    with pytest.raises(ComputeError):
+        df.sql(
+            "SELECT CASE WHEN ts IS NULL THEN '2021-02-30' ELSE ts END AS x FROM self"
+        )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_error_function(engine: EngineType) -> None:
+    lf = pl.LazyFrame({"g": [1, 1, 2], "a": [1, 2, 3]})
+
+    def run(query: str) -> pl.DataFrame:
+        return lf.sql(query).collect(engine=engine)
+
+    # Only rows that reach ERROR raise.
+    for msg in ["'boom'", "'boom ' || a"]:
+        query = (
+            f"SELECT CASE WHEN a > {{n}} THEN ERROR({msg}) ELSE a END AS r FROM self"
+        )
+        assert run(query.format(n=5))["r"].to_list() == [1, 2, 3]
+        with pytest.raises(ComputeError, match=r"^boom"):
+            run(query.format(n=2))
+    with pytest.raises(ComputeError, match=r"(?m)^boom 3$"):
+        run("SELECT CASE WHEN a > 2 THEN ERROR('boom ' || a) END FROM self")
+
+    # The same ERROR in several places, in WHERE, and in an aggregate.
+    res = run(
+        """
+        SELECT
+          g,
+          SUM(CASE WHEN a > 5 THEN ERROR('x') ELSE a END) AS s,
+          MAX(CASE WHEN a < 0 THEN ERROR('x') WHEN a > 9 THEN ERROR('x') ELSE a END) AS m
+        FROM self
+        WHERE CASE WHEN a > 5 THEN ERROR('x') ELSE TRUE END
+        GROUP BY g
+        ORDER BY g
+        """
+    )
+    assert res.rows() == [(1, 3, 2), (2, 3, 3)]
+    guarded = lf.with_columns(msg=pl.lit("unused"), flag=pl.lit(False)).sql(
+        "SELECT g, SUM(CASE WHEN flag THEN ERROR(msg) ELSE 3 END) AS s FROM self GROUP BY g ORDER BY g"
+    )
+    assert guarded.collect(engine=engine).rows() == [(1, 6), (2, 3)]
+    res = run(
+        """
+        SELECT g, CASE WHEN SUM(a) > 0 THEN 1 ELSE ERROR('x') END AS c, FACTORIAL(COUNT(*)) AS f
+        FROM self GROUP BY g ORDER BY g
+        """
+    )
+    assert res.rows() == [(1, 1, 2), (2, 1, 1)]
+    res = run(
+        "SELECT CASE WHEN COUNT(*) > 0 THEN 42 ELSE ERROR('x') + MAX(a) END AS c FROM self"
+    )
+    assert res.rows() == [(42,)]
+    res = run(
+        "SELECT CASE WHEN a > 0 THEN a ELSE ERROR('x') END AS c FROM self WHERE FALSE"
+    )
+    assert res.schema == {"c": pl.Int64}
+    assert res.height == 0
+    res = run(
+        "SELECT CASE WHEN a > 0 THEN a + ERROR('x') ELSE 0 END AS c FROM self WHERE FALSE"
+    )
+    assert res.height == 0
+    res = run(
+        """
+        SELECT
+          CASE WHEN a > 5 THEN ERROR('x' || a) ELSE a END AS r1,
+          CASE WHEN a > 6 THEN ERROR('x' || a) ELSE a END + 1 AS r2
+        FROM self
+        """
+    )
+    assert res.rows() == [(1, 2), (2, 3), (3, 4)]
+
+    # A NULL message gives NULL, and ERROR takes the type of the other branches.
+    res = run(
+        "SELECT ERROR(NULL) AS e, CASE WHEN a > 5 THEN ERROR('x') ELSE a END AS r FROM self"
+    )
+    assert res.schema == {"e": pl.Null, "r": pl.Int64}
+    with pytest.raises(ComputeError, match=r"(?m)^unconditional$"):
+        run("SELECT a, ERROR('unconditional') FROM self")

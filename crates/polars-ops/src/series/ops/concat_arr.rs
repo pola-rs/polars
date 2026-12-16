@@ -96,8 +96,14 @@ pub fn concat_arr(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
             outer_validity,
         );
 
-        let mut out = ArrayChunked::with_chunk(args[0].name().clone(), arr);
-        unsafe { out.to_logical(inner_dtype.clone()) };
+        // SAFETY: the values are the flattened values of the inputs, all of `inner_dtype`.
+        let out = unsafe {
+            ArrayChunked::from_chunks_and_dtype(
+                args[0].name().clone(),
+                vec![arr.boxed()],
+                dtype.clone(),
+            )
+        };
 
         return Ok(out.into_column().new_from_index(0, output_height));
     } else {
@@ -118,8 +124,14 @@ pub fn concat_arr(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
             outer_validity,
         );
 
-        let mut out = ArrayChunked::with_chunk(args[0].name().clone(), arr);
-        unsafe { out.to_logical(inner_dtype.clone()) };
+        // SAFETY: the values are the flattened values of the inputs, all of `inner_dtype`.
+        let out = unsafe {
+            ArrayChunked::from_chunks_and_dtype(
+                args[0].name().clone(),
+                vec![arr.boxed()],
+                dtype.clone(),
+            )
+        };
 
         out.into_column()
     };

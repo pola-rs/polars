@@ -81,14 +81,41 @@ pub trait Grouper: Any + Send + Sync {
     /// that group's partition. A null key whose nulls are not valid marks
     /// nothing.
     /// # Safety
-    /// All groupers must have the same schema, the schema of `keys`, and marks[p]
-    /// must have a bit for every group of groupers[p].
+    /// All groupers must be of the type of this grouper and made for the key
+    /// encoding of `keys`, and marks[p] must have a bit for every group of
+    /// groupers[p].
     unsafe fn mark_groups_partitioned_groupers(
         &self,
         groupers: &[Box<dyn Grouper>],
         keys: &HashKeys,
         partitioner: &HashPartitioner,
         marks: &mut [MutableBitmap],
+    );
+
+    /// Pushes the indices in `subset` of the keys found in this grouper, or of
+    /// those not found if `invert`. A null key whose nulls are not valid is
+    /// never found.
+    /// # Safety
+    /// The subset indices must be in-bounds, and `keys` must have the schema of
+    /// this grouper.
+    unsafe fn probe_subset(
+        &self,
+        keys: &HashKeys,
+        subset: &[IdxSize],
+        invert: bool,
+        probe_matches: &mut Vec<IdxSize>,
+    );
+
+    /// Marks the group of each key in `subset` found in this grouper. A null
+    /// key whose nulls are not valid marks nothing.
+    /// # Safety
+    /// The subset indices must be in-bounds, `keys` must have the schema of
+    /// this grouper, and `marks` must have a bit for every group.
+    unsafe fn mark_groups_subset(
+        &self,
+        keys: &HashKeys,
+        subset: &[IdxSize],
+        marks: &mut MutableBitmap,
     );
 
     fn as_any(&self) -> &dyn Any;

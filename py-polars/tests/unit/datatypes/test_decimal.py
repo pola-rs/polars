@@ -303,6 +303,7 @@ def test_decimal_eq_number() -> None:
     assert_series_equal(a == 1, pl.Series([False, False, False]))
     assert_series_equal(a == 1.5, pl.Series([True, False, False]))
     assert_series_equal(a == D("1.5"), pl.Series([True, False, False]))
+    assert_series_equal(a == D("1E+1"), pl.Series([False, False, True]))
     assert_series_equal(a == pl.Series([D("1.5")]), pl.Series([True, False, False]))
 
 

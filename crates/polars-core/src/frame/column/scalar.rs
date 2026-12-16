@@ -403,12 +403,12 @@ fn estimated_repeated_size(dtype: &DataType, value: &AnyValue, length: usize) ->
             AnyValue::StructOwned(payload) => payload
                 .0
                 .iter()
-                .zip(fields)
-                .map(|(value, field)| estimated_repeated_size(field.dtype(), value, length))
+                .zip(fields.iter_values())
+                .map(|(value, dtype)| estimated_repeated_size(dtype, value, length))
                 .sum::<Option<usize>>()?,
             _ if is_null => {
                 fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|field| estimated_repeated_size(field.dtype(), &AnyValue::Null, length))
                     .sum::<Option<usize>>()?
                     + validity_size

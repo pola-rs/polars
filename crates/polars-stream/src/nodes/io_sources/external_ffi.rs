@@ -15,7 +15,7 @@ use polars_arrow::ffi::ArrowArrayStreamReader;
 use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority};
 use polars_async::{ASYNC, executor};
 use polars_core::frame::DataFrame;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io::io_plugin_ffi::{ffi_err_to_polars, import_struct_schema};
@@ -128,7 +128,7 @@ impl Reader {
         ffi_err_to_polars(e, &self.scan.package)
     }
 
-    fn schema(&self) -> PolarsResult<SchemaRef> {
+    fn schema(&self) -> PolarsResult<Arc<Schema>> {
         let schema = unsafe { (self.plugin().reader_schema)(self.handle) }
             .into_result()
             .map_err(|e| self.err(e))?;
@@ -374,7 +374,7 @@ impl FileReaderBuilder for FfiFileReaderBuilder {
 
 pub struct FfiFileReader {
     reader: Arc<Reader>,
-    schema: Option<SchemaRef>,
+    schema: Option<Arc<Schema>>,
     n_rows: Option<u64>,
     task_metrics: Option<Arc<TaskMetricAggregator>>,
     query_tasks: QueryTasks,
@@ -396,7 +396,7 @@ impl FfiFileReader {
         Ok(n)
     }
 
-    async fn schema(&mut self) -> PolarsResult<SchemaRef> {
+    async fn schema(&mut self) -> PolarsResult<Arc<Schema>> {
         if let Some(s) = &self.schema {
             return Ok(s.clone());
         }
@@ -445,7 +445,7 @@ impl FileReader for FfiFileReader {
         Ok(())
     }
 
-    async fn file_schema(&mut self) -> PolarsResult<SchemaRef> {
+    async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         self.schema().await
     }
 
@@ -622,7 +622,7 @@ impl FileReader for FfiFileReader {
 
 /// Plugins return exactly the requested columns, with the requested dtypes: the multi-scan plans
 /// its casts from the reader's schema, not from the batches.
-fn check_columns(df: &DataFrame, projected: &SchemaRef) -> PolarsResult<()> {
+fn check_columns(df: &DataFrame, projected: &Arc<Schema>) -> PolarsResult<()> {
     polars_ensure!(
         df.width() == projected.len()
             && df

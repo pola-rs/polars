@@ -216,6 +216,7 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { .. } => false,
         F::TruncArith(_) => false,
+        F::RaiseError => false,
         #[cfg(feature = "fused")]
         F::Fused(_) => false,
         F::ConcatExpr { .. } => false,

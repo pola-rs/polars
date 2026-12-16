@@ -263,7 +263,7 @@ pub fn partition_values_array(
                 .iter()
                 .map(|v| {
                     v.map(|d| match d {
-                        Datum::Bytes(b) => Ok(Cow::Borrowed(b.as_slice())),
+                        Datum::Bytes(b) | Datum::Fixed(b) => Ok(Cow::Borrowed(b.as_slice())),
                         // A UUID in an Avro `string` is in its text form.
                         Datum::String(s) if matches!(p, P::Uuid) => {
                             parse_uuid(s).map(Cow::Owned).ok_or_else(|| mismatch(d))
@@ -281,7 +281,7 @@ pub fn partition_values_array(
                 .iter()
                 .map(|v| {
                     v.map(|d| match d {
-                        Datum::Bytes(b) => {
+                        Datum::Bytes(b) | Datum::Fixed(b) => {
                             decimal_from_be_bytes(b, *precision).map_err(|e| e.message())
                         },
                         Datum::Int(i) => Ok(i128::from(*i)),

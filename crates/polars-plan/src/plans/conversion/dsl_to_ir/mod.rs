@@ -15,7 +15,7 @@ use polars_error::{ErrorAttachment, SqlLocation, feature_gated};
 use polars_io::ExternalCompression;
 use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
-use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use polars_utils::unique_id::UniqueId;
 use polars_utils::with_drop::WithDrop;
 
@@ -43,6 +43,8 @@ pub(crate) use expr_expansion::needs_expansion;
 pub use expr_expansion::{expand_expression, is_regex_projection, prepare_projection};
 pub use expr_to_ir::{ExprToIRContext, to_expr_ir};
 use expr_to_ir::{to_expr_ir_materialized_lit, to_expr_irs};
+#[cfg(feature = "parquet")]
+pub(crate) use scans::planning_footers;
 use sinks::validate_sinks;
 use utils::DslConversionContext;
 
@@ -140,9 +142,10 @@ async fn fetch_metadata(
 
     // A resolver's schema may call a plugin on a blocking thread, which can't be aborted: it is
     // waited for when anything fails, so that it doesn't keep running after the query returned.
-    let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
+    let mut futures =
+        FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>> + Send>>>::new();
     let mut resolver_futures =
-        FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
+        FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>> + Send>>>::new();
 
     for dsl in lp.into_iter() {
         match dsl {
@@ -209,7 +212,7 @@ async fn fetch_metadata(
 
 /// Runs the futures until the first error.
 async fn run_all(
-    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>,
+    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>> + Send>>>,
 ) -> PolarsResult<()> {
     use futures::stream::StreamExt;
     while let Some(result) = futures.next().await {
@@ -520,7 +523,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             slice,
             mut sort_options,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(select))?;
+            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(sort))?;
             polars_ensure!(
                 slice.is_none_or(|slice| slice.is_within_i64()),
                 OutOfBounds: "slice {slice:?} runs past row i64::MAX"
@@ -834,7 +837,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             per_column,
             extra_columns,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(unique))?;
+            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(match_to_schema))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
 
             assert_eq!(per_column.len(), match_schema.len());
@@ -977,28 +980,39 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 },
             });
         },
-        DslPlan::PipeWithSchema { input, callback } => {
-            // Derive the schema from the input
-            let mut inputs = Vec::with_capacity(input.len());
-            let mut input_schemas = Vec::with_capacity(input.len());
+        DslPlan::PipeWithSchema {
+            input,
+            callback,
+            cached_output,
+        } => {
+            let cached = cached_output.lock().unwrap().clone();
+            let output = match cached {
+                Some(output) => output,
+                None => {
+                    // Derive the schema from the input
+                    let mut inputs = Vec::with_capacity(input.len());
+                    let mut input_schemas = Vec::with_capacity(input.len());
 
-            for plan in input.as_ref() {
-                let ir = to_alp_impl(plan.clone(), ctxt)?;
-                let schema = ctxt.lp_arena.get(ir).schema(ctxt.lp_arena).into_owned();
+                    for plan in input.as_ref() {
+                        let ir = to_alp_impl(plan.clone(), ctxt)?;
+                        let schema = ctxt.lp_arena.get(ir).schema(ctxt.lp_arena).into_owned();
 
-                let dsl = DslPlan::IR {
-                    dsl: Arc::new(plan.clone()),
-                    version: ctxt.lp_arena.version(),
-                    node: Some(ir),
-                    opt_flags: Some(*ctxt.opt_flags),
-                };
-                inputs.push(dsl);
-                input_schemas.push(schema);
-            }
+                        let dsl = DslPlan::IR {
+                            dsl: Arc::new(plan.clone()),
+                            version: ctxt.lp_arena.version(),
+                            node: Some(ir),
+                            opt_flags: Some(*ctxt.opt_flags),
+                        };
+                        inputs.push(dsl);
+                        input_schemas.push(schema);
+                    }
 
-            // Adjust the input and start conversion again
-            let input_adjusted = callback.call((inputs, input_schemas))?;
-            return to_alp_impl(input_adjusted, ctxt);
+                    let output = callback.call((inputs, input_schemas))?;
+                    *cached_output.lock().unwrap() = Some(output.clone());
+                    output
+                },
+            };
+            return to_alp_impl(output, ctxt);
         },
         #[cfg(feature = "pivot")]
         DslPlan::Pivot {
@@ -1037,7 +1051,12 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             polars_ensure!(!values.is_empty(), InvalidOperation: "`pivot` called without `values` columns.");
 
             let on_titles = if on_columns.width() == 1 {
-                on_columns.columns()[0].cast(&DataType::String)?
+                let on = &on_columns.columns()[0];
+                if on.dtype() == &DataType::Binary {
+                    on.strict_cast(&DataType::String)?
+                } else {
+                    on.cast(&DataType::String)?
+                }
             } else {
                 on_columns
                     .as_ref()
@@ -1054,7 +1073,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             for value in values.iter() {
                 out.clear();
                 let value_dtype = input_schema.try_get(value)?;
-                expr_schema.insert(get_pl_element_name(), value_dtype.clone());
+                expr_schema.with_column(get_pl_element_name(), value_dtype.clone());
                 expand_expression(
                     &agg,
                     &Default::default(),
@@ -1517,6 +1536,29 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 })
             }
 
+            // Writes to `hf://` are not supported: raise before the sink runs. A provider function
+            // may return a writable instead of a path under the base path.
+            let sink_path = match &payload {
+                SinkType::File(FileSinkOptions {
+                    target: SinkTarget::Path(path),
+                    ..
+                }) => Some(path),
+                SinkType::Partitioned(options)
+                    if !matches!(
+                        options.file_path_provider,
+                        Some(FileProviderType::Function(_))
+                    ) =>
+                {
+                    Some(&options.base_path)
+                },
+                _ => None,
+            };
+            if let Some(path) = sink_path
+                && matches!(path.scheme(), Some(CloudScheme::Hf))
+            {
+                polars_bail!(InvalidOperation: "writing to Hugging Face is not supported: {}", path);
+            }
+
             let input = to_alp_impl(owned(input), &mut ctxt).context(failed_here!(sink))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena).into_owned();
 
@@ -1692,7 +1734,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 .into_iter()
                 .map(|lp| to_alp_impl(lp, ctxt))
                 .collect::<PolarsResult<Vec<_>>>()
-                .context(failed_here!(vertical concat))?;
+                .context(failed_here!(sink_multiple))?;
             IR::SinkMultiple { inputs }
         },
         #[cfg(feature = "merge_sorted")]
@@ -1812,7 +1854,7 @@ fn resolve_with_columns(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let mut output_schema = (**input_schema).clone();
     let exprs = rewrite_projections(exprs, &PlIndexSet::new(), &input_schema, opt_flags)?;
@@ -1849,7 +1891,7 @@ fn resolve_group_by(
     lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &mut OptFlags,
-) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, SchemaRef)> {
+) -> PolarsResult<(Vec<ExprIR>, Vec<ExprIR>, Arc<Schema>)> {
     let input_schema = lp_arena.get(input).schema(lp_arena);
     let input_schema = input_schema.as_ref();
     let mut keys = rewrite_projections(keys, &PlIndexSet::default(), input_schema, opt_flags)?;
@@ -1907,16 +1949,6 @@ fn resolve_group_by(
 
     let mut aggs_schema = expr_irs_to_schema(&aggs, input_schema, expr_arena)?;
 
-    // Make sure aggregation columns do not contain duplicates
-    if aggs_schema.len() < aggs.len() {
-        let mut names = PlIndexSet::with_capacity(aggs.len());
-        for agg in aggs.iter() {
-            let name = agg.output_name();
-            polars_ensure!(names.insert(name.clone()), duplicate = name)
-        }
-    }
-
-    assert!(aggs_schema.len() == aggs.len());
     for ((_name, dtype), expr) in aggs_schema.iter_mut().zip(aggs.iter_mut()) {
         if !expr.is_scalar(expr_arena) {
             polars_ensure!(
@@ -1964,8 +1996,8 @@ where
 }
 
 pub(crate) fn maybe_init_projection_excluding_hive(
-    reader_schema: &Either<ArrowSchemaRef, SchemaRef>,
-    hive_parts: Option<&SchemaRef>,
+    reader_schema: &Either<ArrowSchemaRef, Arc<Schema>>,
+    hive_parts: Option<&Arc<Schema>>,
 ) -> Option<Arc<[PlSmallStr]>> {
     // Update `with_columns` with a projection so that hive columns aren't loaded from the
     // file

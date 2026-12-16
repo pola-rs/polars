@@ -652,6 +652,23 @@ def test_map_arrow_import_matches_entries_positionally() -> None:
     assert s.cast(ENTRIES).to_list() == [[{"key": "a", "value": 1}]]
 
 
+def test_map_arrow_import_same_named_key_and_value() -> None:
+    pa = pytest.importorskip("pyarrow")
+    map_type = pa.map_(
+        pa.field("x", pa.string(), nullable=False), pa.field("x", pa.int64())
+    )
+    tbl = pa.table({"m": pa.array([[("a", 1)]], type=map_type)})
+    expected = pl.Schema({"m": pl.Map(pl.String, pl.Int64)})
+    assert pl.Schema(tbl.schema) == expected
+    assert pl.from_arrow(tbl)["m"].to_list() == [{"a": 1}]  # type: ignore[index]
+
+    buf = io.BytesIO()
+    with pa.ipc.new_file(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    assert pl.scan_ipc(buf.getvalue()).collect_schema() == expected
+    assert pl.read_ipc(buf.getvalue())["m"].to_list() == [{"a": 1}]
+
+
 def test_map_arrow_import_keeps_duplicate_keys() -> None:
     pa = pytest.importorskip("pyarrow")
     # Key uniqueness is not validated on Arrow import, we just trust it blindly
@@ -665,6 +682,16 @@ def test_map_arrow_import_keeps_duplicate_keys() -> None:
     ]
     # Eventually, we build a Python dict, which keeps only the last value
     assert s.to_list() == [{"a": 2}]
+
+
+def test_map_arrow_import_unsupported_value_raises() -> None:
+    pa = pytest.importorskip("pyarrow")
+    union = pa.UnionArray.from_sparse(pa.array([0], pa.int8()), [pa.array([1])])
+    arr = pa.MapArray.from_arrays(
+        pa.array([0, 1], pa.int32()), pa.array([1], pa.int32()), union
+    )
+    with pytest.raises(ComputeError, match="not supported by Polars"):
+        pl.from_arrow(arr)
 
 
 def test_map_scalar_materialization_keeps_entries() -> None:
@@ -1545,7 +1572,7 @@ def test_map_json_read_extension_of_map(path: str) -> None:
     assert s.to_list() == [{"b": 1, "a": 2}, None]
 
 
-@pytest.mark.parametrize("path", ["read_ndjson", "scan_ndjson"])
+@pytest.mark.parametrize("path", JSON_READ_PATHS)
 def test_map_json_read_array_values(path: str) -> None:
     dtype = pl.Map(pl.String, pl.Array(pl.Int64, 2))
     s = read_json_column(path, ['{"a":[1,2],"b":null}', "null"], dtype)

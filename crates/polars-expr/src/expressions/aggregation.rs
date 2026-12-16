@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use polars_arrow::bitmap::Bitmap;
-use polars_compute::nan::first_nan_idx;
+use polars_compute::nonfinite::first_nan_idx;
 use polars_core::frame::group_by::aggregations::{_use_rolling_kernels, rolling_numeric_minmax_by};
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;

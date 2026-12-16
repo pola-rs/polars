@@ -1,7 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use polars_core::prelude::{DataType, Schema, SchemaRef};
+use polars_core::prelude::{DataType, Schema};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_str::PlSmallStr;
 use serde::{Deserialize, Serialize};
@@ -79,7 +79,7 @@ pub struct DatabaseScanConfig {
     pub dialect: DialectName,
     pub backend: BackendChoice,
     /// The planned schema. Every partition is cast to it.
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     /// Inferred Google BigQuery JSON dtypes for validation before casting. A Null leaf
     /// marks an unobserved JSON kind with a String fallback.
     pub bigquery_sampled_schema: Schema,

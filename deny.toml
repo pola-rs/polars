@@ -9,17 +9,18 @@ ignore = [
   # error[unmaintained]: Bincode is unmaintained
   "RUSTSEC-2025-0141",
 
-  # crypto-bigint 0.5 comes via aws-sigv4 -> p256 -> elliptic-curve 0.13.
-  # Fix is only in 0.7.6 (semver-incompatible); nothing we depend on
-  # supports it yet. Only reached through polars-doc-examples.
-  # Remove once aws-sigv4 / p256 move to crypto-bigint >= 0.7.
-  "RUSTSEC-2026-0387",
-
-  # chrono, chrono-tz and humantime are unmaintained (chronotope/chrono#1768)
-  # and have no replacement release. humantime comes via object_store.
-  "RUSTSEC-2026-0542",
+  # chrono and chrono-tz are unmaintained (chronotope/chrono#1768)
+  # and have no replacement release.
   "RUSTSEC-2026-0543",
   "RUSTSEC-2026-0555",
+
+  # serde 1.0.229 was yanked for a compatibility problem, not a security one
+  # (https://github.com/serde-rs/serde/issues/3088): serde_core 1.0.229 declares
+  # rust-version 1.56 but pins serde_derive 1.0.229, which needs Rust 1.71 (syn 3).
+  # This does not matter because we expect our source-users to use recent Rust version.
+  { crate = "serde@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
+  { crate = "serde_core@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
+  { crate = "serde_derive@1.0.229", reason = "yanked for MSRV mismatch, serde-rs/serde#3088" },
 ]
 
 [licenses]

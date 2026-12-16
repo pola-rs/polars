@@ -170,7 +170,8 @@ impl OptimizationRule for TypeCoercionRule {
                             Ok(false) => {
                                 return Ok(Some(expr_arena.get(input_expr).clone()));
                             },
-                            Ok(true) => {
+                            // The policy accepts any unknown dtype, so the cast may be lossy.
+                            Ok(true) if !cast_from.contains_unknown() => {
                                 let options = if cast_from.is_primitive_numeric()
                                     && cast_to.is_primitive_numeric()
                                 {
@@ -191,7 +192,7 @@ impl OptimizationRule for TypeCoercionRule {
                                 );
                             },
 
-                            Err(_) => {},
+                            Ok(true) | Err(_) => {},
                         }
                     }
                 }
@@ -822,7 +823,7 @@ impl OptimizationRule for TypeCoercionRule {
                 CastOptions::Strict,
                 |i, dtype| match dtype {
                     DataType::Int64 | DataType::Float64 => Ok(None),
-                    dt if dt.is_integer() => Ok(Some(DataType::Int64)),
+                    dt if dt.is_integer() || dt.is_null() => Ok(Some(DataType::Int64)),
                     dt if dt.is_float() => Ok(Some(DataType::Float64)),
                     dt => polars_bail!(
                         InvalidOperation: "expected integer or float dtype, (got {dt}) in input {i} of duration"
@@ -1048,8 +1049,26 @@ impl OptimizationRule for TypeCoercionRule {
                 let function = function.clone();
                 let mut input = input.clone();
                 let mut changed = false;
-                for (i, is_list) in [(1, old_is_list), (2, new_is_list)] {
+                use crate::plans::projection_height::{
+                    ExprProjectionHeight, aexpr_projection_height_rec,
+                };
+                let mut deprecated = Vec::new();
+                for (i, arg, is_list) in [(1, "old", old_is_list), (2, "new", new_is_list)] {
                     if !is_list {
+                        // A single value or a literal is a list of values either way; a value per
+                        // row of the frame could also be a list per row.
+                        let height = aexpr_projection_height_rec(
+                            input[i].node(),
+                            expr_arena,
+                            &mut Default::default(),
+                            &mut Default::default(),
+                        );
+                        if matches!(
+                            height,
+                            ExprProjectionHeight::Column | ExprProjectionHeight::Unknown
+                        ) {
+                            deprecated.push(format!("`{arg}`"));
+                        }
                         let imploded = expr_arena.add(AExpr::Agg(IRAggExpr::Implode {
                             input: input[i].node(),
                             maintain_order: true,
@@ -1057,6 +1076,18 @@ impl OptimizationRule for TypeCoercionRule {
                         input[i].set_node(imploded);
                         changed = true;
                     }
+                }
+                // @3.0: This needs to happen until 3.0 because we support
+                // `pl.col.a.replace(pl.col.b, pl.col.c)`.
+                if !deprecated.is_empty() {
+                    polars_warn!(
+                        Deprecation,
+                        "`{function}` with a flat expression as {} uses all of its values, which is deprecated.
+Please use `implode` to return to previous behavior.
+
+See https://github.com/pola-rs/polars/issues/31645 for more information.",
+                        deprecated.join(" and ")
+                    );
                 }
                 changed.then_some(AExpr::Function {
                     function,
@@ -1752,8 +1783,10 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             if to_fields.len() != from_fields.len() {
                 false
             } else {
-                return to_fields.iter().zip(from_fields.iter()).try_for_each(
-                    |(to_field, from_field)| {
+                return to_fields
+                    .iter_field_refs()
+                    .zip(from_fields.iter_field_refs())
+                    .try_for_each(|(to_field, from_field)| {
                         polars_ensure!(
                             to_field.name == from_field.name,
                             InvalidOperation:
@@ -1761,9 +1794,8 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
                             from,
                             to
                         );
-                        can_cast_to_lossless(&to_field.dtype, &from_field.dtype)
-                    },
-                );
+                        can_cast_to_lossless(to_field.dtype, from_field.dtype)
+                    });
             }
         },
         _ => false,

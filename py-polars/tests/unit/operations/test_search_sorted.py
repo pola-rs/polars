@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 import polars as pl
-from polars.testing import assert_series_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import SearchSortedSide
 
 
@@ -167,3 +169,129 @@ def test_search_sorted_needle_blocks(
     result = haystack.search_sorted(needles, side=side, descending=descending)
     expected = split.search_sorted(needles, side=side, descending=descending)
     assert_series_equal(result, expected)
+
+
+def test_search_sorted_scalar_needle_is_scalar() -> None:
+    # `u` is sorted within each group, `s` over the whole frame.
+    lf = pl.LazyFrame(
+        {"g": [1, 1, 1, 2, 2, 2], "u": [1, 3, 5, 2, 4, 6], "s": [1, 2, 3, 4, 5, 6]}
+    )
+    u = pl.col("u")
+    idx = pl.get_index_type()
+
+    q = lf.group_by("g", maintain_order=True).agg(
+        lit=u.search_sorted(4), agg=u.search_sorted(u.max())
+    )
+    expected = pl.DataFrame(
+        {"g": [1, 2], "lit": [2, 1], "agg": [2, 2]},
+        schema_overrides={"lit": idx, "agg": idx},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.select(
+        over=u.search_sorted(4).over("g"), broadcast=pl.col("s").search_sorted(4)
+    )
+    expected = pl.DataFrame(
+        {"over": [2, 2, 2, 1, 1, 1], "broadcast": [3] * 6},
+        schema={"over": idx, "broadcast": idx},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
+def test_search_sorted_non_scalar_needle_per_group() -> None:
+    lf = pl.LazyFrame(
+        {"g": [1, 1, 1, 2, 2, 2], "u": [1, 3, 5, 2, 4, 6], "v": [0, 3, 9, 9, 0, 4]}
+    )
+    u = pl.col("u")
+    idx = pl.get_index_type()
+
+    q = lf.group_by("g", maintain_order=True).agg(
+        column=u.search_sorted(pl.col("v")),
+        series=u.search_sorted(pl.Series([2, 4])),
+        one_row=u.search_sorted(pl.Series([4])),
+    )
+    expected = pl.DataFrame(
+        {
+            "g": [1, 2],
+            "column": [[0, 1, 3], [3, 0, 1]],
+            "series": [[1, 2], [0, 1]],
+            "one_row": [[2], [1]],
+        },
+        schema_overrides={c: pl.List(idx) for c in ["column", "series", "one_row"]},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected)
+
+
+pl.register_extension_type("testing.search_sorted", pl.Extension)
+
+
+@pytest.mark.parametrize(
+    ("storage", "values"),
+    [
+        (pl.String, ["a", "a", "b", "b"]),
+        (pl.Boolean, [False, False, True, True]),
+        (pl.Binary, [b"a", b"a", b"b", b"b"]),
+        (pl.Int8, [1, 1, 2, 2]),
+        (pl.List(pl.Int8), [[1], [1], [2], [2]]),
+    ],
+)
+def test_search_sorted_extension(storage: pl.DataType, values: list[Any]) -> None:
+    dtype = pl.Extension("testing.search_sorted", storage)
+    s = pl.Series("a", values, dtype=storage).ext.to(dtype)
+    assert s.search_sorted(s.tail(1)).to_list() == [2]
+    assert s.search_sorted(s.head(1), side="right").to_list() == [2]
+
+    # The streaming group-by on a sorted key searches the key column.
+    q = pl.LazyFrame({"a": s, "b": [0, 1, 2, 3]}).set_sorted("a")
+    out = q.group_by("a", maintain_order=True).agg(pl.col.b.last()).collect()
+    assert_frame_equal(out, pl.DataFrame({"a": s.gather([1, 3]), "b": [1, 3]}))
+
+
+@pytest.mark.parametrize(
+    ("wrap", "row"),
+    [
+        (pl.List, lambda v: [v]),
+        (lambda dt: pl.Array(dt, 1), lambda v: [v]),
+        (lambda dt: pl.Struct({"x": dt}), lambda v: {"x": v}),
+        (lambda dt: pl.List(pl.List(dt)), lambda v: [[v]]),
+        (lambda dt: pl.List(pl.Struct({"x": dt})), lambda v: [{"x": v}]),
+        (lambda dt: pl.Extension("testing.search_sorted", dt), lambda v: v),
+        (
+            lambda dt: pl.Extension("testing.search_sorted", pl.List(dt)),
+            lambda v: [v],
+        ),
+        (
+            lambda dt: pl.List(pl.Extension("testing.search_sorted", dt)),
+            lambda v: [v],
+        ),
+    ],
+    ids=[
+        "list",
+        "array",
+        "struct",
+        "list_list",
+        "list_struct",
+        "ext",
+        "ext_list",
+        "list_ext",
+    ],
+)
+@pytest.mark.parametrize("descending", [False, True])
+def test_search_sorted_wrapped_categorical_31552(
+    wrap: Callable[[pl.DataType], pl.DataType],
+    row: Callable[[str], Any],
+    descending: bool,
+) -> None:
+    cat = pl.Categorical(pl.Categories.random())
+    # Assign the physical codes in reverse string order.
+    codes = pl.Series(["c", "b", "a"], dtype=cat)
+    assert codes.to_physical().to_list() == [0, 1, 2]
+
+    values = sorted(["a", "b", "b", "c"], reverse=descending)
+    s = pl.Series([row(v) for v in values], dtype=wrap(cat))
+    assert s.is_sorted(descending=descending)
+    out = s.search_sorted(s.reverse(), side="left", descending=descending)
+    assert out.to_list() == [3, 1, 1, 0]

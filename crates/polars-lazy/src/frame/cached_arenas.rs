@@ -18,7 +18,7 @@ impl LazyFrame {
         &mut self,
         lp_arena: &mut Arena<IR>,
         expr_arena: &mut Arena<AExpr>,
-    ) -> PolarsResult<SchemaRef> {
+    ) -> PolarsResult<Arc<Schema>> {
         let node = to_alp(
             self.logical_plan.clone(),
             expr_arena,
@@ -42,7 +42,7 @@ impl LazyFrame {
     ///
     /// Returns an `Err` if the logical plan has already encountered an error (i.e., if
     /// `self.collect()` would fail), `Ok` otherwise.
-    pub fn collect_schema(&mut self) -> PolarsResult<SchemaRef> {
+    pub fn collect_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         let mut cached_arenas = self.cached_arena.lock().unwrap();
 
         match &mut *cached_arenas {

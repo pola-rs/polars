@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 from typing import Any
 
 import pytest
@@ -339,7 +340,49 @@ def test_replace_list_input_with_column_values() -> None:
         {"r": [[10], [2], [10]], "s": [[10], None, [10]]},
         schema={"r": pl.List(pl.Int64), "s": pl.List(pl.Int64)},
     )
-    assert_frame_equal(out.collect(), expected)
+    with pytest.warns(DeprecationWarning, match="flat expression"):
+        assert_frame_equal(out.collect(), expected)
+
+
+def test_replace_flat_expression_deprecated() -> None:
+    df = pl.DataFrame({"a": [1, 2, 3], "k": [3, 1, 0], "v": [30, 10, 0]})
+    a = pl.col("a")
+
+    with pytest.warns(
+        DeprecationWarning,
+        match="`replace` with a flat expression as `old` and `new`",
+    ):
+        out = df.select(a.replace(pl.col("k"), pl.col("v")))
+    assert out.to_series().to_list() == [10, 2, 30]
+
+    with pytest.warns(
+        DeprecationWarning,
+        match="`replace_strict` with a flat expression as `old` uses",
+    ):
+        out = df.select(a.replace_strict(pl.col("k").head(2), 99, default=-1))
+    assert out.to_series().to_list() == [99, -1, 99]
+
+    with pytest.warns(
+        DeprecationWarning, match="`replace` with a flat expression as `new` uses"
+    ):
+        out = df.select(a.replace([3, 1, 0], pl.col("v")))
+    assert out.to_series().to_list() == [10, 2, 30]
+
+    # A list of values, a literal and a single value are not ambiguous.
+    old, new = pl.col("k").implode(), pl.col("v").implode()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for expr in [
+            a.replace(old, new),
+            a.replace_strict(old, new, default=-1),
+            a.replace(pl.Series([3, 1, 0]), pl.Series([30, 10, 0])),
+            a.replace([3, 1, 0], [30, 10, 0]),
+            a.replace({3: 30, 1: 10}),
+            a.replace(3, 30),
+            a.replace(pl.col("k").max(), pl.col("v").max()),
+        ]:
+            assert df.select(expr).to_series().item(2) == 30
+    assert not caught
 
 
 def test_replace_strict_list_input_infers_dtype_from_new() -> None:

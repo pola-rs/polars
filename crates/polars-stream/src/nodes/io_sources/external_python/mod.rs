@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority};
 use polars_async::{ASYNC, executor};
 use polars_core::frame::DataFrame;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_io::RowIndex;
 use polars_io::cloud::CloudOptions;
@@ -41,7 +41,7 @@ fn py_external_reader_vtable() -> &'static PyExternalReaderVTable {
 }
 
 pub struct PyExternalReaderVTable {
-    pub extract_schema: fn(py: Python<'_>, schema: Py<PyAny>) -> PolarsResult<SchemaRef>,
+    pub extract_schema: fn(py: Python<'_>, schema: Py<PyAny>) -> PolarsResult<Arc<Schema>>,
     /// Returns: false if send failed.
     pub enter_polars_send_df:
         fn(py: Python<'_>, df: DataFrame, tx: &ExternalPythonReaderDataFrameTx) -> bool,
@@ -305,7 +305,7 @@ impl FileReader for PythonFileReader {
         })
     }
 
-    async fn file_schema(&mut self) -> PolarsResult<SchemaRef> {
+    async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         ASYNC.block_in_place(|| {
             Python::attach(|py| {
                 (py_external_reader_vtable().extract_schema)(
@@ -346,6 +346,7 @@ impl FileReader for PythonFileReader {
             disable_morsel_split: _,
             maintain_order: _,
             last_morsel_pipelines: _,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     mut file_schema_tx,

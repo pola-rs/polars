@@ -17,11 +17,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use either::Either;
-use polars_arrow::array::new_null_array;
 use polars_compute::cast::cast_unchecked;
 use polars_compute::rebuild_list::rebuild_list_shallow;
 use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
-pub(crate) use split::{arrow_export_cut, contains_arrow_map, map_spans_fit};
+pub use split::{MAX_MAP_ENTRIES, contains_arrow_map};
+pub(crate) use split::{arrow_export_cut, map_spans_fit, max_map_span};
 
 use crate::prelude::{
     Array, ArrayRef, ArrowDataType, ArrowField, BinaryViewArray, CompatLevel, DataType, ListArray,
@@ -147,24 +147,32 @@ impl Series {
     }
 
     /// Export this single-chunk Series, a piece cut by [`arrow_export_cut`], as `arrow_dtype`.
-    ///
-    /// A one-row piece can still span more map entries than an arrow MAP holds. A null row is
-    /// then exported without its entries; otherwise its nulls are pushed down to its maps, which
-    /// drop the entries of their null rows.
     pub(crate) fn try_piece_to_arrow(
         &self,
         arrow_dtype: &ArrowDataType,
         compat_level: CompatLevel,
     ) -> PolarsResult<ArrayRef> {
-        if self.len() == 1 && !map_spans_fit(self.chunks()[0].as_ref(), arrow_dtype, 0..1, 1) {
-            if self.null_count() == 1 {
-                return Ok(new_null_array(arrow_dtype.clone(), 1));
-            }
-            if let Some(s) = self.propagate_nulls() {
-                return s.try_to_arrow(0, compat_level);
-            }
+        match self.normalize_overflowing_row(arrow_dtype) {
+            Some(s) => s.try_to_arrow(0, compat_level),
+            None => self.try_to_arrow(0, compat_level),
         }
-        self.try_to_arrow(0, compat_level)
+    }
+
+    /// The Series a one-row piece exports as when it spans more map entries than an arrow MAP
+    /// holds, `None` if it fits: a null row is exported without its entries; otherwise its nulls
+    /// are pushed down to its maps, which drop the entries of their null rows.
+    pub(crate) fn normalize_overflowing_row(&self, arrow_dtype: &ArrowDataType) -> Option<Series> {
+        if self.len() != 1 {
+            return None;
+        }
+        let row = self.chunks().iter().find(|arr| !arr.is_empty())?;
+        if map_spans_fit(row.as_ref(), arrow_dtype, 0..1, 1) {
+            return None;
+        }
+        if self.null_count() == 1 {
+            return Some(Series::full_null(self.name().clone(), 1, self.dtype()));
+        }
+        self.propagate_nulls()
     }
 
     /// Export this Series to an arrow array. The dtype of the returned array will match the
@@ -263,7 +271,7 @@ impl ToArrowConverter {
 
                 self.attach_pl_field_metadata(
                     struct_fields
-                        .iter()
+                        .iter_field_refs()
                         .map(|x| x.dtype())
                         .zip(arrow_struct_fields.iter_mut()),
                 );
@@ -271,7 +279,7 @@ impl ToArrowConverter {
                 let values: Vec<ArrayRef> = arr
                     .values()
                     .iter()
-                    .zip(struct_fields.iter())
+                    .zip(struct_fields.iter_field_refs())
                     .zip(arrow_struct_fields.iter())
                     .map(|((values, pl_field), arrow_field)| {
                         self.array_to_arrow(

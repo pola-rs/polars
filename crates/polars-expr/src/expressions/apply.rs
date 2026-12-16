@@ -20,12 +20,14 @@ pub struct ApplyExpr {
     expr: Expr,
     flags: FunctionFlags,
     function_operates_on_scalar: bool,
-    input_schema: SchemaRef,
+    input_schema: Arc<Schema>,
     allow_threading: bool,
     check_lengths: bool,
     is_fallible: bool,
     /// Per-group scalar inputs may be broadcast, see `inputs_are_row_wise` in the planner.
     row_wise_inputs: bool,
+    /// Equal rows may get different results in one call, so constant inputs are not evaluated once.
+    varies_per_row: bool,
 
     /// Output field of the expression excluding potential aggregation.
     output_field: Field,
@@ -40,11 +42,12 @@ impl ApplyExpr {
         expr: Expr,
         options: FunctionOptions,
         allow_threading: bool,
-        input_schema: SchemaRef,
+        input_schema: Arc<Schema>,
         non_aggregated_output_field: Field,
         function_operates_on_scalar: bool,
         is_fallible: bool,
         row_wise_inputs: bool,
+        varies_per_row: bool,
     ) -> Self {
         debug_assert!(
             !options.is_length_preserving()
@@ -65,6 +68,7 @@ impl ApplyExpr {
             output_field: non_aggregated_output_field,
             is_fallible,
             row_wise_inputs,
+            varies_per_row,
         }
     }
 
@@ -523,7 +527,7 @@ impl PhysicalExpr for ApplyExpr {
 
         // If the function is elementwise and all columns are scalar
         // we can only evaluate once and then broadcast.
-        let constant_len = if self.flags.is_elementwise() {
+        let constant_len = if self.flags.is_elementwise() && !self.varies_per_row {
             constant_broadcast_len(&inputs)
         } else {
             None
@@ -843,7 +847,7 @@ mod tests {
                 function: FunctionExpr::FfiPlugin {
                     flags: FunctionOptions::elementwise(),
                     is_deterministic,
-                    lib: "test-plugin".into(),
+                    lib: polars_plan::plans::plugin::PluginLib::Path("test-plugin".into()),
                     symbol: "test-function".into(),
                     kwargs: Arc::default(),
                 },

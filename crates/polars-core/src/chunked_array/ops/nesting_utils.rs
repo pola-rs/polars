@@ -239,7 +239,12 @@ impl ChunkNestingUtils for super::StructChunked {
             return None;
         }
 
-        if self.struct_fields().iter().all(|f| !f.dtype().is_nested()) && !self.has_nulls() {
+        if self
+            .struct_fields()
+            .iter_field_refs()
+            .all(|f| !f.dtype().is_nested())
+            && !self.has_nulls()
+        {
             self.flags
                 .set(flags | StatisticsFlags::HAS_PROPAGATED_NULLS);
             return None;
@@ -282,7 +287,7 @@ impl ChunkNestingUtils for super::StructChunked {
         if flags.has_trimmed_lists_to_normalized_offsets()
             || !self
                 .struct_fields()
-                .iter()
+                .iter_field_refs()
                 .any(|f| f.dtype().contains_list_recursive())
         {
             return None;

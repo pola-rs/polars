@@ -1,6 +1,7 @@
 //! Polars SQL
 //! This crate provides a SQL interface for Polars DataFrames
 #![deny(missing_docs)]
+mod action;
 mod catalog;
 mod context;
 mod copy;
@@ -24,6 +25,7 @@ mod params;
 mod pivot;
 mod positional_join;
 mod resolver;
+mod show;
 mod sql_expr;
 mod sql_visitors;
 mod subquery;
@@ -42,15 +44,17 @@ mod time_travel;
 mod types;
 mod window_frames;
 
+pub use action::{CatalogAction, ContextChange, SqlAction, TableContents};
 pub use catalog::{
     CallArg, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead, CatalogRefKind,
-    CatalogRefMode, CatalogSortField, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan,
-    MergeSourcePlan,
+    CatalogRefMode, CatalogRefSuffix, CatalogSortField, CatalogStatement, CatalogTable,
+    MergeClausePlan, MergePlan, MergeSourcePlan,
 };
 pub use context::{SQLContext, extract_table_identifiers};
 pub use copy::CopyToStdout;
 pub use params::QueryParams;
 pub use resolver::register_sql_resolver;
+pub use show::ShowPattern;
 pub use sql_expr::sql_expr;
 pub use time_travel::VersionSpec;
 

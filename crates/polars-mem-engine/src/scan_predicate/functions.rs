@@ -16,7 +16,7 @@ use polars_io::predicates::{
     ColumnIoExpr, DynamicPredicateSource, RuntimeRangeHint, ScanIOPredicate,
 };
 use polars_plan::dsl::default_values::{DefaultFieldValues, IcebergDefaultFieldValues};
-use polars_plan::dsl::deletion::DeletionFilesList;
+use polars_plan::dsl::deletion::{DeletionFilesList, IcebergDeletionFiles};
 use polars_plan::dsl::{
     Operator, PredicateFileSkip, ScanSources, TableStatistics, UnifiedScanArgs,
 };
@@ -164,15 +164,16 @@ pub fn create_scan_predicate(
 
             let mut skip_batch_schema = Schema::with_capacity(1 + live_columns.len());
 
-            skip_batch_schema.insert(PlSmallStr::from_static("len"), IDX_DTYPE);
+            skip_batch_schema.with_column(PlSmallStr::from_static("len"), IDX_DTYPE);
             for (col, dtype) in schema.iter() {
                 if !live_columns.contains(col) {
                     continue;
                 }
 
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_min"), dtype.clone());
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_max"), dtype.clone());
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_nc"), null_count_dtype(dtype));
+                skip_batch_schema.with_column(format_pl_smallstr!("{col}_min"), dtype.clone());
+                skip_batch_schema.with_column(format_pl_smallstr!("{col}_max"), dtype.clone());
+                skip_batch_schema
+                    .with_column(format_pl_smallstr!("{col}_nc"), null_count_dtype(dtype));
             }
 
             skip_batch_predicate = Some(create_physical_expr(
@@ -301,6 +302,7 @@ fn create_staged_predicate(
                     PhysicalColumnPredicate {
                         predicate,
                         specialized: p.specialized,
+                        fallible: p.fallible,
                         dynamic,
                     },
                 ))
@@ -717,6 +719,8 @@ where
         missing_columns_policy: _,
         extra_columns_policy: _,
         include_file_paths: _,
+        file_row_position: _,
+        source_metadata,
         deletion_files,
         table_statistics,
         hive_partitions: _,
@@ -751,12 +755,14 @@ where
             .collect::<Vec<_>>()
     });
 
+    source_metadata.select_sources(selected_path_indices.clone());
+
     *deletion_files = deletion_files.take().and_then(|x| match x {
         DeletionFilesList::Iceberg(deletions) => {
             let mut out = None;
 
             for (out_idx, source_idx) in selected_path_indices.clone().enumerate() {
-                if let Some(v) = deletions.get(&source_idx) {
+                if let Some(v) = deletions.by_source.get(&source_idx) {
                     out.get_or_insert_with(|| {
                         PlIndexMap::with_capacity(
                             selected_path_indices.size_hint().0.saturating_sub(out_idx),
@@ -766,7 +772,13 @@ where
                 }
             }
 
-            out.map(|x| DeletionFilesList::Iceberg(Arc::new(x)))
+            // Group indices stay valid: the groups are kept as they are.
+            out.map(|by_source| {
+                DeletionFilesList::Iceberg(Arc::new(IcebergDeletionFiles {
+                    by_source,
+                    equality_groups: deletions.equality_groups.clone(),
+                }))
+            })
         },
         // No-op - Delta takes scan paths at the execution stage.
         #[cfg(feature = "python")]
@@ -786,13 +798,9 @@ where
 
     let original_sources_len = sources.len();
     *sources = sources.gather(selected_path_indices.clone()).unwrap();
-    stats.rows = stats
-        .rows
-        .map(|rows| {
-            rows.div_ceil(original_sources_len as u64)
-                .saturating_mul(sources.len() as u64)
-        })
-        .demote_default();
+    // The statistics of the dropped sources would otherwise count rows the predicate
+    // already removed.
+    stats.gather_sources(original_sources_len, selected_path_indices.clone());
 
     *hive_parts = hive_parts.as_ref().map(|hp| {
         let df = hp.df();
@@ -866,4 +874,71 @@ where
             }))
         },
     });
+}
+
+#[cfg(all(test, feature = "parquet"))]
+mod tests {
+    use polars_buffer::Buffer;
+    use polars_core::prelude::{DataType, Field};
+    use polars_io::prelude::ParquetOptions;
+    use polars_plan::dsl::{FileScanIR, MetadataPerSource};
+    use polars_plan::plans::{RowGroupStats, ScanColumnStats, ScanStats, ValueWidth};
+    use polars_utils::pl_path::PlRefPath;
+
+    use super::*;
+
+    /// Dropping the first of two sources drops the statistics of its row group, and those
+    /// of the second source become those of source 0.
+    #[test]
+    fn filter_scan_ir_gathers_row_groups() {
+        let row_group = |source, rows| RowGroupStats {
+            source,
+            rows,
+            null_count: Some(0),
+            distinct_count: None,
+            value_width: ValueWidth::Fixed(8),
+            uncompressed_size: 8 * rows,
+            dictionary_page_size: None,
+            dictionary_fallback: None,
+            unencoded_byte_array_size: None,
+            bounds: None,
+        };
+        let x = ScanColumnStats {
+            sampled_row_groups: Some([row_group(0, 10), row_group(1, 30)].into()),
+            ..Default::default()
+        };
+        let schema = Arc::new(Schema::from_iter([Field::new("x".into(), DataType::Int64)]));
+        let paths = ["a.parquet", "b.parquet"].map(PlRefPath::new);
+        let mut ir = IR::Scan {
+            sources: ScanSources::Paths(Buffer::from_owner(paths.to_vec())),
+            file_info: FileInfo::new(
+                schema,
+                None,
+                ScanStats::exact_rows(40).with_columns([("x".into(), x)].into_iter().collect()),
+            ),
+            hive_parts: None,
+            predicate: None,
+            predicate_file_skip_applied: None,
+            output_schema: None,
+            scan_type: Box::new(FileScanIR::Parquet {
+                options: ParquetOptions::default(),
+                metadata_per_source: MetadataPerSource::Unresolved,
+                bytes_per_source: None,
+            }),
+            unified_scan_args: Box::default(),
+            maintain_order: true,
+        };
+
+        filter_scan_ir(&mut ir, [1].into_iter(), false);
+        let IR::Scan { file_info, .. } = &ir else {
+            unreachable!()
+        };
+        let row_groups = file_info
+            .stats
+            .column("x")
+            .unwrap()
+            .sampled_row_groups
+            .as_deref();
+        assert_eq!(row_groups.unwrap(), [row_group(0, 30)]);
+    }
 }

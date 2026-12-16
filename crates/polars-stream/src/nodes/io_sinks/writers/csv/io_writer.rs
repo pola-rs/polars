@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use polars_async::executor;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::prelude::{CsvWriterOptions, ExternalCompression, UTF8_BOM, csv_header};
 
@@ -16,7 +16,7 @@ pub struct IOWriter {
         SinkMorselPermit,
     )>,
     pub reuse_serializer_tx: tokio::sync::mpsc::Sender<MorselSerializer>,
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     pub options: Arc<CsvWriterOptions>,
 }
 

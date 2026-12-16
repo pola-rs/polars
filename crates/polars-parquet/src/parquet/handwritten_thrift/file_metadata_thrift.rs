@@ -47,38 +47,63 @@ fn bool_field(f: &FieldIdentifier, name: &str) -> ParquetResult<bool> {
         .ok_or_else(|| ParquetError::oos(format!("{name} is not a boolean field")))
 }
 
-/// Decode a Thrift list by reading the prefix and invoking `read_one` for
-/// each element. Pre-sizes the `Vec` from the list header.
+/// Decode a Thrift list, calling `read_one` per element. Every element takes
+/// at least one byte, so the count can't exceed the remaining input.
 #[inline]
 fn read_list<T>(
     prot: &mut ThriftSliceInputProtocol<'_>,
     mut read_one: impl FnMut(&mut ThriftSliceInputProtocol<'_>) -> ParquetResult<T>,
 ) -> ParquetResult<Vec<T>> {
-    let list = prot.read_list_begin()?;
-    let mut v = Vec::with_capacity(list.size.max(0) as usize);
-    for _ in 0..list.size {
+    let size = prot.read_list_begin()?.size as usize;
+    let remaining = prot.as_slice().len();
+    if size > remaining {
+        return Err(ParquetError::oos(format!(
+            "list count {size} exceeds remaining input of {remaining} bytes"
+        )));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(size)?;
+    for _ in 0..size {
         v.push(read_one(prot)?);
     }
     Ok(v)
 }
 
+/// Read a Thrift `binary` as an uncopied [`ByteRange`] relative to `origin_ptr`.
+#[inline]
+fn read_byte_range(
+    prot: &mut ThriftSliceInputProtocol<'_>,
+    origin_ptr: *const u8,
+) -> ParquetResult<ByteRange> {
+    let len = prot.read_vlq()?;
+    let len = u32::try_from(len)
+        .map_err(|_| ParquetError::oos(format!("binary length {len} exceeds u32::MAX")))?;
+    let offset = prot.offset_from(origin_ptr);
+    prot.skip_bytes(len as usize)?;
+    Ok(ByteRange { offset, len })
+}
+
 /// Walk a Thrift struct's fields, dispatching on id; unmatched ids skip.
 /// `$f` exposes `f.id`, `f.field_type`, `f.bool_val` inside each arm.
+/// Evaluates to whether the struct had any field (for a union: a variant).
 macro_rules! read_struct_fields {
-    ($prot:ident, |$f:ident| { $($id:literal => $arm:expr),* $(,)? }) => {
+    ($prot:ident, |$f:ident| { $($id:literal => $arm:expr),* $(,)? }) => {{
         let mut last_field_id = 0i16;
+        let mut has_fields = false;
         loop {
             let $f = $prot.read_field_begin(last_field_id)?;
             if $f.field_type == FieldType::Stop {
                 break;
             }
+            has_fields = true;
             match $f.id {
                 $($id => { $arm; },)*
                 _ => $prot.skip($f.field_type)?,
             }
             last_field_id = $f.id;
         }
-    };
+        has_fields
+    }};
 }
 
 /// Decode a Parquet `FileMetaData` footer into [`CompactFileMetaData`].
@@ -139,10 +164,23 @@ fn read_file_metadata(
     let mut column_orders: Option<Vec<ColumnOrderTag>> = None;
     let mut encryption_algorithm: Option<EncryptionAlgorithm> = None;
     let mut footer_signing_key_metadata: Option<Vec<u8>> = None;
+    let mut unrecognized: Vec<usize> = Vec::new();
 
     read_struct_fields!(prot, |f| {
         1 => version = Some(prot.read_i32()?),
-        2 => schema = Some(read_list(prot, read_schema_element)?),
+        2 => {
+            // a repeated `schema` replaces the earlier one, and so do its unrecognized indices
+            unrecognized.clear();
+            let mut index = 0;
+            schema = Some(read_list(prot, |p| {
+                let (element, is_unrecognized) = read_schema_element(p)?;
+                if is_unrecognized {
+                    unrecognized.push(index);
+                }
+                index += 1;
+                Ok(element)
+            })?);
+        },
         3 => num_rows = Some(prot.read_i64()?),
         4 => row_groups = Some(read_list(prot, |p| read_row_group(p, origin_ptr))?),
         5 => key_value_metadata = Some(read_list(prot, read_key_value)?),
@@ -155,6 +193,7 @@ fn read_file_metadata(
     Ok(CompactFileMetaData {
         version: version.require("FileMetaData.version")?,
         schema: schema.require("FileMetaData.schema")?,
+        unrecognized,
         num_rows: num_rows.require("FileMetaData.num_rows")?,
         row_groups: row_groups.require("FileMetaData.row_groups")?,
         key_value_metadata,
@@ -228,12 +267,15 @@ fn read_aes_gcm_v1(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<Aes
     })
 }
 
-/// Decode a `SchemaElement`.
+/// Decode a `SchemaElement`, and whether its `logical_type` holds a variant this
+/// reader doesn't know (which `polars_parquet_format::LogicalType` can't hold).
 ///
 /// Same shape as `polars_parquet_format::SchemaElement`. We keep the format
 /// type because polars's `SchemaDescriptor::try_from_thrift` consumes it
 /// directly and refactoring that crosses the format-crate boundary.
-fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<SchemaElement> {
+fn read_schema_element(
+    prot: &mut ThriftSliceInputProtocol<'_>,
+) -> ParquetResult<(SchemaElement, bool)> {
     use polars_parquet_format::{ConvertedType, FieldRepetitionType, LogicalType, Type};
 
     let mut type_: Option<Type> = None;
@@ -246,6 +288,7 @@ fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult
     let mut precision: Option<i32> = None;
     let mut field_id: Option<i32> = None;
     let mut logical_type: Option<LogicalType> = None;
+    let mut unrecognized_logical_type = false;
 
     read_struct_fields!(prot, |f| {
         1 => type_ = Some(Type(prot.read_i32()?)),
@@ -257,10 +300,13 @@ fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult
         7 => scale = Some(prot.read_i32()?),
         8 => precision = Some(prot.read_i32()?),
         9 => field_id = Some(prot.read_i32()?),
-        10 => logical_type = Some(read_logical_type(prot)?),
+        10 => {
+            logical_type = read_logical_type(prot)?;
+            unrecognized_logical_type = logical_type.is_none();
+        },
     });
 
-    Ok(SchemaElement {
+    let element = SchemaElement {
         type_,
         type_length,
         repetition_type,
@@ -271,7 +317,8 @@ fn read_schema_element(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult
         precision,
         field_id,
         logical_type,
-    })
+    };
+    Ok((element, unrecognized_logical_type))
 }
 
 /// Decode a `RowGroup` into a [`CompactRowGroup`].
@@ -334,12 +381,7 @@ fn read_column_chunk(
         6 => column_index_offset = Some(prot.read_i64()?),
         7 => column_index_length = Some(prot.read_i32()?),
         8 => crypto_metadata = Some(read_column_crypto_metadata(prot)?),
-        9 => {
-            let len = prot.read_vlq()? as u32;
-            let offset = prot.offset_from(origin_ptr);
-            prot.skip_bytes(len as usize)?;
-            encrypted_column_metadata = Some(ByteRange { offset, len });
-        },
+        9 => encrypted_column_metadata = Some(read_byte_range(prot, origin_ptr)?),
     });
 
     // Encrypted column metadata without crypto metadata is out of spec, and is ignored.
@@ -540,25 +582,13 @@ fn read_statistics(
     let mut is_min_value_exact: Option<bool> = None;
 
     // Ids 1/2 (deprecated max/min from pre-2019 writers): skip without alloc.
-    // Ids 5/6 (max_value/min_value): record (offset, len) into the shared
-    // footer; skip the bytes themselves.
     read_struct_fields!(prot, |f| {
         1 => prot.skip_binary()?,
         2 => prot.skip_binary()?,
         3 => null_count = Some(prot.read_i64()?),
         4 => distinct_count = Some(prot.read_i64()?),
-        5 => {
-            let len = prot.read_vlq()? as u32;
-            let offset = prot.offset_from(origin_ptr);
-            prot.skip_bytes(len as usize)?;
-            max_value = Some(ByteRange { offset, len });
-        },
-        6 => {
-            let len = prot.read_vlq()? as u32;
-            let offset = prot.offset_from(origin_ptr);
-            prot.skip_bytes(len as usize)?;
-            min_value = Some(ByteRange { offset, len });
-        },
+        5 => max_value = Some(read_byte_range(prot, origin_ptr)?),
+        6 => min_value = Some(read_byte_range(prot, origin_ptr)?),
         7 => is_max_value_exact = Some(bool_field(&f, "is_max_value_exact")?),
         8 => is_min_value_exact = Some(bool_field(&f, "is_min_value_exact")?),
     });
@@ -643,17 +673,18 @@ fn read_column_order(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<C
 ///
 /// Kept as `polars_parquet_format::LogicalType` so polars's `SchemaElement`
 /// consumer (`SchemaDescriptor::try_from_thrift`) sees the same shape it
-/// always has.
+/// always has. A variant this reader does not know is skipped and decodes as
+/// `None`; a field annotated with it gets an `Unrecognized` logical type.
 fn read_logical_type(
     prot: &mut ThriftSliceInputProtocol<'_>,
-) -> ParquetResult<polars_parquet_format::LogicalType> {
+) -> ParquetResult<Option<polars_parquet_format::LogicalType>> {
     use polars_parquet_format::{
         BsonType, DateType, EnumType, Float16Type, JsonType, ListType, LogicalType, MapType,
         NullType, StringType, UUIDType,
     };
 
     let mut ret: Option<LogicalType> = None;
-    read_struct_fields!(prot, |f| {
+    let has_variant = read_struct_fields!(prot, |f| {
         1 => {
             read_empty_struct(prot)?;
             ret.get_or_insert(LogicalType::STRING(StringType {}));
@@ -711,7 +742,10 @@ fn read_logical_type(
             ret.get_or_insert(LogicalType::FLOAT16(Float16Type {}));
         },
     });
-    ret.ok_or_else(|| ParquetError::oos("LogicalType union has no variant set"))
+    if !has_variant {
+        return Err(ParquetError::oos("LogicalType union has no variant set"));
+    }
+    Ok(ret)
 }
 
 fn read_empty_struct(prot: &mut ThriftSliceInputProtocol<'_>) -> ParquetResult<()> {

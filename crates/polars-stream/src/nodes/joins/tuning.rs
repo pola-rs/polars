@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
 use super::utils::table_bytes;
+use crate::hash_shuffle::frame_with_keys::FrameWithKeys;
+use crate::hash_shuffle::split::unhashed_validity;
 
 /// The largest share of the memory grant pool held by one join. Tables up to this size are kept
 /// in memory.
@@ -40,6 +42,14 @@ pub struct BuildStats {
 }
 
 impl BuildStats {
+    /// Adds the rows and bytes of a build frame.
+    pub fn add_frame(&mut self, frame: &FrameWithKeys) {
+        self.rows += frame.keys.len() as u64;
+        self.null_rows += unhashed_validity(&frame.keys).map_or(0, |v| v.unset_bits()) as u64;
+        self.bytes += frame.estimated_size() as u64;
+        self.key_bytes += frame.keys.estimated_size() as u64;
+    }
+
     /// Adds the row and byte counts of `other`.
     pub fn add(&mut self, other: &BuildStats) {
         self.rows += other.rows;
@@ -59,6 +69,13 @@ impl BuildStats {
         let key_width = self.key_bytes as f64 / self.rows.max(1) as f64;
         let row_width = bytes as f64 / rows.max(1) as f64;
         table_bytes(self.keys_in(rows) as f64, key_width, rows as f64, row_width) as u64
+    }
+
+    /// The estimated memory of a table of the distinct keys of `rows` rows, without the rows, in
+    /// bytes.
+    pub fn key_table_bytes(&self, rows: u64) -> u64 {
+        let key_width = self.key_bytes as f64 / self.rows.max(1) as f64;
+        table_bytes(self.keys_in(rows) as f64, key_width, 0.0, 0.0) as u64
     }
 
     /// The estimated memory of all tables, in bytes. The rows with a null key are in a table only

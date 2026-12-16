@@ -9,7 +9,7 @@ use super::*;
 #[derive(Clone)]
 pub struct OpaquePythonUdf {
     pub function: PythonFunction,
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     ///  allow predicate pushdown optimizations
     pub predicate_pd: bool,
     ///  allow projection pushdown optimizations

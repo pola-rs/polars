@@ -1,5 +1,6 @@
-//! JSON support for `Map`. A Map is a JSON object, so its keys must be strings. Readers decode
-//! a Map as `List(Struct {key: String, value})` in source order and rebuild it with
+//! JSON support for dtypes the JSON deserializer can't build directly. A Map is a JSON object,
+//! so its keys must be strings. Readers decode a Map as `List(Struct {key: String, value})` in
+//! source order, an Array as a List and an Extension as its storage, and rebuild them with
 //! [`Series::from_json_decoded`].
 #[cfg(feature = "dtype-map")]
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
@@ -30,9 +31,8 @@ impl DataType {
 
     /// The dtype a JSON reader decodes into before [`Series::from_json_decoded`].
     ///
-    /// Maps become `List(Struct {key: String, value})`, Arrays containing a Map become Lists,
-    /// Extensions containing a Map become their storage and Enum/Categorical leaves become
-    /// String.
+    /// Maps become `List(Struct {key: String, value})`, Arrays become Lists, Extensions become
+    /// their storage and Enum/Categorical leaves become String.
     pub fn json_decode_dtype(&self) -> DataType {
         use DataType as D;
         match self {
@@ -42,24 +42,13 @@ impl DataType {
                 .unwrap(),
             D::List(inner) => D::List(Box::new(inner.json_decode_dtype())),
             #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) if inner.contains_map() => {
-                D::List(Box::new(inner.json_decode_dtype()))
-            },
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, width) => D::Array(Box::new(inner.json_decode_dtype()), *width),
+            D::Array(inner, _) => D::List(Box::new(inner.json_decode_dtype())),
             #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => D::Struct(
-                fields
-                    .iter()
-                    .map(|f| Field::new(f.name.clone(), f.dtype.json_decode_dtype()))
-                    .collect(),
-            ),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) if storage.contains_map() => storage.json_decode_dtype(),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(ext, storage) => {
-                D::Extension(ext.clone(), Box::new(storage.json_decode_dtype()))
+            D::Struct(fields) => {
+                D::Struct(fields.map_values(|f| f.dtype.json_decode_dtype()).into())
             },
+            #[cfg(feature = "dtype-extension")]
+            D::Extension(_, storage) => storage.json_decode_dtype(),
             #[cfg(feature = "dtype-categorical")]
             D::Enum(..) | D::Categorical(..) => D::String,
             dt => dt.clone(),
@@ -84,12 +73,8 @@ impl Series {
     /// semantics. With `ignore_errors`, rows with an unknown Enum key or a wrong Array width
     /// become null.
     pub fn from_json_decoded(self, target: &DataType, ignore_errors: bool) -> PolarsResult<Series> {
-        #[cfg(feature = "dtype-map")]
-        if target.contains_map() {
-            target.ensure_json_map_keys()?;
-            return from_json_decoded_rec(&self, target, ignore_errors);
-        }
-        cast_leaf(self, target, ignore_errors)
+        target.ensure_json_map_keys()?;
+        from_json_decoded_rec(&self, target, ignore_errors)
     }
 }
 
@@ -105,13 +90,16 @@ fn cast_leaf(s: Series, target: &DataType, ignore_errors: bool) -> PolarsResult<
     s.cast_with_options(target, options)
 }
 
-#[cfg(feature = "dtype-map")]
 fn from_json_decoded_rec(
     series: &Series,
     target: &DataType,
     ignore_errors: bool,
 ) -> PolarsResult<Series> {
+    if series.dtype() == target {
+        return Ok(series.clone());
+    }
     match target {
+        #[cfg(feature = "dtype-map")]
         DataType::Map(key_dtype, value_dtype) => {
             let mut ok_keys: Option<Bitmap> = None;
             let storage = try_apply_map_entries(series.list()?, |key, value| {
@@ -141,34 +129,39 @@ fn from_json_decoded_rec(
             };
             Ok(MapChunked::try_from_storage(target.clone(), storage)?.into_series())
         },
-        DataType::List(inner) if inner.contains_map() => {
+        DataType::List(inner) => {
             let ca = series.list()?;
             let values = from_json_decoded_rec(&ca.get_inner(), inner, ignore_errors)?;
             Ok(ca.with_inner_values(&values).into_series())
         },
         #[cfg(feature = "dtype-array")]
-        DataType::Array(inner, width) if inner.contains_map() => {
+        DataType::Array(inner, _) => {
             let ca = series.list()?;
             let values = from_json_decoded_rec(&ca.get_inner(), inner, ignore_errors)?;
-            let mut list = ca.with_inner_values(&values).into_series();
-            if ignore_errors {
-                list = null_rows_where(&list, |_, len| len != *width);
-            }
-            list.cast_with_options(target, CastOptions::Strict)
+            cast_leaf(
+                ca.with_inner_values(&values).into_series(),
+                target,
+                ignore_errors,
+            )
         },
-        DataType::Struct(fields) if target.contains_map() => {
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(fields) => {
             let ca = series.struct_()?;
+            // The decode dtype keeps the target's fields in order.
+            let mut fields = fields.iter_field_refs();
             let out = ca.try_apply_fields(|field| {
-                let f = fields
-                    .iter()
-                    .find(|f| f.name() == field.name())
-                    .expect("the decode dtype keeps the target's struct fields");
+                let f = fields.next().unwrap();
+                debug_assert_eq!(f.name(), field.name());
                 from_json_decoded_rec(field, f.dtype(), ignore_errors)
             })?;
             Ok(out.into_series())
         },
         #[cfg(feature = "dtype-extension")]
-        DataType::Extension(typ, storage) if storage.contains_map() => {
+        DataType::Extension(typ, storage) => {
+            polars_ensure!(
+                !storage.is_extension(),
+                InvalidOperation: "cannot decode JSON into `{target}`: extension types cannot be nested directly"
+            );
             Ok(from_json_decoded_rec(series, storage, ignore_errors)?.into_extension(typ.clone()))
         },
         _ => cast_leaf(series.clone(), target, ignore_errors),
