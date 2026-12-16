@@ -830,7 +830,7 @@ def test_array_to_struct_default_is_exposed() -> None:
     assert len(data) == 1
     name, fields = data[0]
     assert name == _expr_nodes.ArrayFunction.ToStruct
-    assert fields == [f"field_{i}" for i in range(3)]
+    assert fields == ("field_0", "field_1", "field_2")
 
 
 def _collect_row_encode(query: pl.LazyFrame) -> list[tuple[Any, list[str]]]:
@@ -976,6 +976,8 @@ def _view_expression_tree(node_traverser: Any, node: int) -> list[Any]:
         children = [view.left, view.right]
     elif isinstance(view, _expr_nodes.Cast):
         children = [view.expr]
+    elif isinstance(view, _expr_nodes.SortBy):
+        children = [view.expr, *view.by]
     elif isinstance(view, _expr_nodes.StructEval):
         children = [view.expr, *(expr_ir.node for expr_ir in view.evaluation)]
     elif isinstance(
@@ -1341,4 +1343,51 @@ def test_membership_without_needle_cast_exposes_none(
     expr: pl.Expr, haystack_dtype: pl.DataType, expected: tuple[Any, ...]
 ) -> None:
     q = pl.LazyFrame(schema={"n": pl.Int32, "h": haystack_dtype}).select(expr)
+    assert _view_root_expressions(q)[0].function_data == expected
+
+
+def test_sort_by_sort_options_are_tuples() -> None:
+    q = pl.LazyFrame(schema={"a": pl.Int64, "b": pl.Int64}).select(
+        pl.col("a").sort_by(
+            "b", "a", descending=[True, False], nulls_last=[False, True]
+        )
+    )
+    view = _view_root_expressions(q)[0]
+    assert view.sort_options == (False, (False, True), (True, False))
+
+
+@pytest.mark.parametrize(
+    ("expr", "dtype", "expected"),
+    [
+        (
+            pl.col("a").struct.rename_fields(["y"]),
+            pl.Struct({"x": pl.Int64}),
+            (_expr_nodes.StructFunction.RenameFields, ("y",)),
+        ),
+        (
+            pl.col("a").struct.drop(["x"], strict=False),
+            pl.Struct({"x": pl.Int64, "y": pl.Int64}),
+            (_expr_nodes.StructFunction.DropFields, ("x",), False),
+        ),
+        (
+            pl.col("a").list.to_struct(fields=["p", "q"]),
+            pl.List(pl.Int64),
+            (_expr_nodes.ListFunction.ToStruct, ("p", "q")),
+        ),
+        (
+            pl.col("a").arr.to_struct(fields=["p", "q"]),
+            pl.Array(pl.Int64, 2),
+            (_expr_nodes.ArrayFunction.ToStruct, ("p", "q")),
+        ),
+        (
+            pl.col("a").top_k_by(["a", pl.col("a").abs()], k=1, reverse=[True, False]),
+            pl.Int64,
+            ("top_k_by", (True, False)),
+        ),
+    ],
+)
+def test_function_data_sequence_options_are_tuples(
+    expr: pl.Expr, dtype: pl.DataType, expected: tuple[Any, ...]
+) -> None:
+    q = pl.LazyFrame(schema={"a": dtype}).select(expr)
     assert _view_root_expressions(q)[0].function_data == expected

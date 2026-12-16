@@ -27,7 +27,6 @@ use polars_plan::plans::{FractionSpec, IRBinMethod, IntervalSpec};
 use polars_plan::prelude::{
     AExpr, GroupbyOptionsIR, IRAggExpr, LiteralValue, Operator, PlanCallback, WindowMapping,
 };
-use polars_utils::itertools::Itertools;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyNotImplementedError;
 use pyo3::prelude::*;
@@ -678,7 +677,7 @@ pub struct SortBy {
     by: Vec<usize>,
     #[pyo3(get)]
     /// maintain_order, nulls_last, descending
-    sort_options: (bool, Vec<bool>, Vec<bool>),
+    sort_options: (bool, Py<PyTuple>, Py<PyTuple>),
 }
 
 #[pyclass(frozen)]
@@ -1112,8 +1111,8 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
             by: by.iter().map(|n| n.0).collect(),
             sort_options: (
                 sort_options.maintain_order,
-                sort_options.nulls_last.clone(),
-                sort_options.descending.clone(),
+                PyTuple::new(py, &sort_options.nulls_last)?.unbind(),
+                PyTuple::new(py, &sort_options.descending)?.unbind(),
             ),
         }
         .into_py_any(py),
@@ -1299,7 +1298,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     // cannot be represented in the typed view.
                     IRArrayFunction::ToStruct { fields } => (
                         PyArrayFunction::ToStruct,
-                        fields.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                        PyTuple::new(py, fields.iter().map(|s| s.as_str()))?,
                     )
                         .tuple_into_py(py),
                 },
@@ -1478,7 +1477,7 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     },
                     IRListFunction::ToStruct(names) => (
                         PyListFunction::ToStruct,
-                        names.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                        PyTuple::new(py, names.iter().map(|s| s.as_str()))?,
                     )
                         .tuple_into_py(py),
                     IRListFunction::ToMap => {
@@ -1713,12 +1712,12 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     },
                     IRStructFunction::RenameFields(names) => (
                         PyStructFunction::RenameFields,
-                        names.iter().map(|s| s.as_str()).collect_vec(),
+                        PyTuple::new(py, names.iter().map(|s| s.as_str()))?,
                     )
                         .tuple_into_py(py),
                     IRStructFunction::DropFields(names, strict) => (
                         PyStructFunction::DropFields,
-                        names.iter().map(|s| s.as_str()).collect_vec(),
+                        PyTuple::new(py, names.iter().map(|s| s.as_str()))?,
                         strict,
                     )
                         .tuple_into_py(py),
@@ -2530,7 +2529,9 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         .tuple_into_py(py),
                 },
                 #[cfg(feature = "top_k")]
-                IRFunctionExpr::TopKBy { descending } => ("top_k_by", descending).tuple_into_py(py),
+                IRFunctionExpr::TopKBy { descending } => {
+                    ("top_k_by", PyTuple::new(py, descending)?).tuple_into_py(py)
+                },
                 IRFunctionExpr::EwmMeanBy { half_life } => {
                     (PyEwmFunction::MeanBy, Wrap(*half_life)).tuple_into_py(py)
                 },
