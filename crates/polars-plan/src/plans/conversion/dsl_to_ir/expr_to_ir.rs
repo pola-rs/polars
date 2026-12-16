@@ -443,7 +443,7 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 .collect::<PolarsResult<Vec<_>>>()?;
 
             let function = function.clone().materialize()?;
-            let mut output_field = function.get_field(ctx.schema, &fields)?;
+            let mut output_field = function.get_field(ctx.user_schema(), &fields)?;
             output_field.dtype = output_field.dtype.materialize_unknown(true)?;
             polars_ensure!(
                 output_field.dtype().is_known(),
@@ -719,7 +719,14 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
         Expr::Len => (AExpr::Len, get_len_name()),
         Expr::KeepName(expr) => {
             let (expr, _) = to_aexpr_impl(expr, ctx)?;
+            #[cfg(feature = "dtype-union")]
+            let in_union_match = ctx.union_match_inputs.is_some();
             let name = ArenaExprIter::iter(ctx.arena, expr).find_map(|e| match e.1 {
+                // An `eval` in an arm of a `union.match` holds its columns under internal names.
+                #[cfg(feature = "dtype-union")]
+                AExpr::EvalColumn(name) if in_union_match => {
+                    UnionMatchCapture::column_of_local_name(name).map(PlSmallStr::from_str)
+                },
                 AExpr::Column(name) | AExpr::EvalColumn(name) => Some(name.clone()),
                 #[cfg(feature = "dtype-union")]
                 AExpr::UnionMatchInput(UnionMatchCapture::Column(name)) => Some(name.clone()),

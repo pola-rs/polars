@@ -207,6 +207,15 @@ impl UnionMatchCapture {
         }
     }
 
+    /// The column whose [`Self::local_name`] is `local_name`, if it is that of a column.
+    pub fn column_of_local_name(local_name: &str) -> Option<&str> {
+        use crate::constants::{POLARS_INTERNAL_PREFIX, POLARS_UNION_MATCH_COLUMN};
+        match local_name.strip_prefix(POLARS_UNION_MATCH_COLUMN) {
+            Some(name) => Some(name),
+            None => (!local_name.starts_with(POLARS_INTERNAL_PREFIX)).then_some(local_name),
+        }
+    }
+
     /// The expression that reads this value in the scope enclosing the match.
     pub fn to_expr(&self) -> Expr {
         match self {

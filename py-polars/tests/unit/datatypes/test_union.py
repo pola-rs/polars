@@ -1897,6 +1897,39 @@ def test_union_match_internal_names_are_not_columns() -> None:
     assert_values(out, [12.5, 27.25], pl.Float64)
 
 
+def test_union_match_user_names_of_internally_named_columns() -> None:
+    column = pl.col("__PL_VALUE")
+    lf = pl.LazyFrame({"__PL_VALUE": [1.5, 2.25]})
+
+    # The return dtype of a function is resolved against the frame.
+    dtype = pl.Union({"i": pl.Int64})
+    arm = column.map_batches(
+        lambda s: s, return_dtype=pl.dtype_of(column), is_elementwise=True
+    )
+    q = lf.select(pl.lit(pl.Series([7, 3], dtype=dtype)).union.match(i=arm))
+    assert_values(q.collect().to_series(), [1.5, 2.25], pl.Float64)
+
+    # A kept name is the name of the column, not the one an `eval` holds it under.
+    dtype = pl.Union({"l": pl.List(pl.Int64)})
+    union = pl.lit(pl.Series([[1], [2]], dtype=dtype))
+    arm = pl.element().list.eval(pl.struct(column.name.keep()))
+    q = lf.select(union.union.match(l=arm))
+    fields = pl.Struct({"__PL_VALUE": pl.Float64})
+    assert q.collect_schema().dtypes() == [pl.List(fields)]
+    assert q.collect().to_series().to_list() == [
+        [{"__PL_VALUE": 1.5}],
+        [{"__PL_VALUE": 2.25}],
+    ]
+
+    # A field is not a column, in an `eval` of an arm as outside of one.
+    arm = pl.element().list.eval(pl.struct(pl.field("a").name.keep()))
+    q = lf.select(s=pl.struct(a="__PL_VALUE", u=union)).select(
+        pl.col("s").struct.with_fields(r=pl.field("u").union.match(l=arm))
+    )
+    with pytest.raises(InvalidOperationError, match="expected at least one column"):
+        q.collect_schema()
+
+
 def test_union_match_arm_of_nested_literals() -> None:
     dtype = pl.Union({"i": pl.Int64})
     arms: list[tuple[pl.Expr, pl.DataType, Any]] = [
