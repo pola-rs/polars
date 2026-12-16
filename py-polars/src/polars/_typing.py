@@ -319,7 +319,7 @@ QuantileMethod: TypeAlias = Literal[
 ]
 ApproxQuantileMethod: TypeAlias = Literal["auto", "kll", "req_lo", "req_hi", "req_both"]
 ApproxQuantileErrorBound: TypeAlias = Literal["empirical", "formal"]
-RankMethod: TypeAlias = Literal["average", "min", "max", "dense", "ordinal", "random"]
+RankMethod: TypeAlias = Literal["average", "min", "max", "dense", "random"]
 Roll: TypeAlias = Literal["raise", "forward", "backward"]
 RoundMode: TypeAlias = Literal["half_to_even", "half_away_from_zero", "to_zero"]
 SerializationFormat: TypeAlias = Literal["binary", "json"]
