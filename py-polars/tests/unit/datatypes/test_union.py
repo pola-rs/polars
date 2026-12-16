@@ -2868,6 +2868,13 @@ def test_union_parametric_round_trip(data: st.DataObject) -> None:
     assert (s == s).fill_null(True).all()
 
 
+@pytest.mark.parametrize("values", [[], [None]])
+def test_union_concat_arr_empty_or_null(values: list[None]) -> None:
+    df = pl.DataFrame({"a": values}, schema={"a": pl.Array(INT_STR, 1)})
+    out = df.select(pl.concat_arr("a", "a")).to_series()
+    assert_values(out, values, pl.Array(INT_STR, 2))
+
+
 def test_union_concat_list_and_arr() -> None:
     a = pl.Series("a", [1, "x", None], dtype=INT_STR)
     b = pl.Series("b", ["y", 2, 3], dtype=INT_STR)
