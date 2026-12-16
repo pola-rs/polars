@@ -28,6 +28,13 @@ def test_ewm_float64_accumulator(dtype: type[pl.DataType]) -> None:
     assert_frame_equal(lf.select(exprs).collect(), expected, check_exact=True)
 
 
+def test_ewm_mean_difference_overflow() -> None:
+    x = 1.1e308
+    lf = pl.LazyFrame({"x": [x, -x, 0.0]})
+    result = lf.select(pl.col("x").ewm_mean(alpha=0.5)).collect()
+    assert_series_equal(result["x"], pl.Series("x", [x, -x / 3, -x / 7]))
+
+
 def test_ewm_mean() -> None:
     s = pl.Series([2, 5, 3])
 
