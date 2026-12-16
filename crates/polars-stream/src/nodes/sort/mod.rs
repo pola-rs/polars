@@ -142,14 +142,21 @@ impl SortNode {
             .collect();
 
         let total_bytes = bytes.load(Ordering::Relaxed);
-        let threshold = self.tuning.partition_threshold();
+        let total_rows: usize = frames.iter().map(SpillFrame::height).sum();
+        let num_columns = self.input_schema.len();
         if polars_core::config::verbose() {
-            eprintln!("sort: buffered {total_bytes} bytes, partition threshold {threshold} bytes");
+            eprintln!(
+                "sort: buffered {total_bytes} bytes, {total_rows} rows, {num_columns} columns"
+            );
         }
 
-        if total_bytes > threshold && !frames.is_empty() {
+        if !frames.is_empty()
+            && self
+                .tuning
+                .should_partition(total_bytes, total_rows, num_columns)
+        {
             let start = std::time::Instant::now();
-            let flush = self.partition(frames, samples, total_bytes, state)?;
+            let flush = self.partition(frames, samples, total_bytes, total_rows, state)?;
             if polars_core::config::verbose() {
                 eprintln!("sort: partitioned in {:.3}s", start.elapsed().as_secs_f64());
             }
@@ -176,9 +183,9 @@ impl SortNode {
         frames: Vec<SpillFrame>,
         samples: Vec<KeySample>,
         total_bytes: u64,
+        total_rows: usize,
         state: &StreamingExecutionState,
     ) -> PolarsResult<FlushState> {
-        let total_rows: usize = frames.iter().map(SpillFrame::height).sum();
         let descending = self.sort_options.descending[0];
         let maintain_order = self.sort_options.maintain_order;
 

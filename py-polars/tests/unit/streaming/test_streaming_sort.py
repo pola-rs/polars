@@ -190,6 +190,7 @@ N_ROWS = 517
 
 PARTITION_ENV = {
     "POLARS_SORT_PARTITION_THRESHOLD_BYTES": "1",
+    "POLARS_SORT_PARTITION_MIN_ROWS_PER_COLUMN": "0",
     "POLARS_SORT_TARGET_BUCKET_BYTES": "1024",
     "POLARS_SORT_BUILDER_MEMORY_BYTES": "65536",
     "POLARS_SORT_SAMPLE_ROWS": "8",
@@ -608,6 +609,37 @@ def test_sort_bucket_counts(
     plmonkeypatch.setenv("POLARS_SORT_SAMPLE_ROWS", "512")
     lf = _payload(DIRECT_KEYS["i32"]).lazy()
     assert_sort_matches_in_memory(lf.sort("k", maintain_order=True), ["k"], exact=True)
+
+
+@pytest.mark.may_fail_cloud  # reason: inspects logs
+@pytest.mark.parametrize(
+    ("num_columns", "memory_budget_mb", "partitioned"),
+    [
+        (5, "1000", True),
+        (6, "1000", False),
+        (6, "0", True),
+    ],
+)
+def test_sort_partitions_by_rows_per_column_30938(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    num_columns: int,
+    memory_budget_mb: str,
+    partitioned: bool,
+) -> None:
+    _apply_sort_mode("partitioned", plmonkeypatch, tmp_path)
+    plmonkeypatch.setenv("POLARS_SORT_PARTITION_MIN_ROWS_PER_COLUMN", "100")
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", memory_budget_mb)
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    keys = DIRECT_KEYS["i32"]
+    df = pl.DataFrame({"k": keys, **{f"c{i}": keys for i in range(1, num_columns)}})
+    capfd.readouterr()
+    assert_sort_matches_in_memory(
+        df.lazy().sort("k", maintain_order=True), ["k"], exact=True
+    )
+    assert ("sort: partitioning" in capfd.readouterr().err) == partitioned
 
 
 def test_sort_key_only_frame(sort_mode: str) -> None:
