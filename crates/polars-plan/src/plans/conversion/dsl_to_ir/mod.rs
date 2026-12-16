@@ -1266,6 +1266,10 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     if columns.is_empty() {
                         return Ok(input);
                     }
+                    for name in &columns {
+                        let dtype = input_schema.try_get(name)?;
+                        polars_ensure!(dtype.is_list() || dtype.is_array(), opq = explode, dtype);
+                    }
                     let function = FunctionIR::Explode {
                         columns: columns.into_iter().collect(),
                         options,

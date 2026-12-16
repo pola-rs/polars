@@ -907,3 +907,13 @@ def test_explode_drop_nulls_null_rows(offsets: list[int], values: list[int]) -> 
         "x": [1, 2, 3, 4, 5],
         "y": [10, 10, 30, 40, 40],
     }
+
+
+@pytest.mark.parametrize("height", [0, 2])
+@pytest.mark.parametrize("dtype", [pl.Null, pl.Int64])
+def test_explode_non_list_raises(height: int, dtype: pl.DataType) -> None:
+    lf = pl.LazyFrame(
+        {"a": [None] * height, "b": [1] * height}, schema_overrides={"a": dtype}
+    )
+    with pytest.raises(pl.exceptions.InvalidOperationError, match="explode"):
+        lf.explode("a").collect()
