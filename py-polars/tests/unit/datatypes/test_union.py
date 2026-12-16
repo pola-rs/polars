@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from polars._typing import PolarsDataType
+    from tests.conftest import PlMonkeyPatch
 
 
 def dense(
@@ -2117,6 +2118,45 @@ def test_union_match_layouts(s: pl.Series) -> None:
     }
     schema = {"a": pl.Int64, "b": pl.String, "c": pl.Int64}
     assert_frame_equal(out.collect(), pl.DataFrame(expected, schema))
+
+
+def test_union_sinks_cut_morsels_at_the_arrow_offset_limit(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    # Tests lower the limit of `i32::MAX` to cut a frame of a few rows.
+    plmonkeypatch.setenv("POLARS_SINK_MAX_ARROW_MAP_ENTRIES", "2")
+    dtype = pl.Union({"m": pl.Map(pl.String, pl.Int64), "i": pl.Int64})
+    df = pl.DataFrame(
+        {"u": pl.Series([{"k": 1}, 2, {"k": 3}, 4, 5, None], dtype=dtype)}
+    )
+
+    f = io.BytesIO()
+    df.lazy().sink_ipc(f)
+    f.seek(0)
+    with pa.ipc.open_file(f) as reader:
+        batches = [reader.get_batch(i) for i in range(reader.num_record_batches)]
+    assert [batch.num_rows for batch in batches] == [2, 2, 2]
+    f.seek(0)
+    assert_frame_equal(pl.read_ipc(f), df)
+
+    f = io.BytesIO()
+    df.lazy().sink_parquet(f)
+    f.seek(0)
+    metadata = pq.ParquetFile(f).metadata
+    row_groups = [metadata.row_group(i) for i in range(metadata.num_row_groups)]
+    assert [row_group.num_rows for row_group in row_groups] == [2, 2, 2]
+    f.seek(0)
+    assert_frame_equal(pl.read_parquet(f), df)
+
+
+def test_union_match_scalar_union_draws_per_row() -> None:
+    dtype = pl.Union({"l": pl.List(pl.Int64)})
+    u = pl.union_value("l", pl.lit(list(range(1000))), dtype)
+    df = pl.DataFrame({"a": range(500)}).with_columns(u=u)
+    arm = pl.element().list.sample(n=1).list.first()
+    draws = pl.col("u").union.match(l=arm).n_unique()
+    assert df.select(draws).item() > 100
+    assert df.lazy().select(draws).collect().item() > 100
 
 
 def test_union_match_scalar_union_on_empty_frame() -> None:

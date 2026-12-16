@@ -23,7 +23,7 @@ use crate::{HEAD_DEFAULT_LENGTH, TAIL_DEFAULT_LENGTH};
 mod arithmetic;
 pub mod builder;
 mod chunks;
-pub use chunks::chunk_df_for_writing;
+pub use chunks::{ArrowExportPieces, chunk_df_for_writing};
 pub mod column;
 mod dataframe;
 mod filter;
@@ -2827,13 +2827,9 @@ impl<'a> RecordBatchIter<'a> {
                 let Some(sc) = c.as_scalar_column() else {
                     return Some(SplitColumn { idx, row: None });
                 };
-                let row = sc.as_single_value_series().rechunk();
                 // An empty Scalar column has no row, and the frame then has none either.
-                let row = row.chunks().first().filter(|row| row.len() == 1)?.clone();
-                Some(SplitColumn {
-                    idx,
-                    row: Some(row),
-                })
+                let row = Some(chunks::scalar_column_row(sc)?);
+                Some(SplitColumn { idx, row })
             })
             .collect();
 

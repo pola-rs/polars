@@ -607,6 +607,7 @@ fn create_physical_expr_inner(
                 is_scalar,
                 true,
                 false,
+                false,
             )))
         },
         Eval {
@@ -744,6 +745,7 @@ fn create_physical_expr_inner(
                 is_scalar,
                 is_fallible,
                 inputs_are_row_wise(&function),
+                varies_per_row(&function),
             )))
         },
 
@@ -784,6 +786,7 @@ fn create_physical_expr_inner(
                 false,
                 false,
                 false,
+                false,
             )))
         },
     }
@@ -820,6 +823,20 @@ fn inputs_are_row_wise(function: &IRFunctionExpr) -> bool {
         F::Boolean(IRBooleanFunction::IsClose { .. }) => true,
         #[cfg(feature = "concat_str")]
         F::StringExpr(IRStringFunction::ConcatHorizontal { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Whether the function can give equal rows different results within one call, which a result
+/// that only changes between calls (`DynamicPred`) doesn't.
+fn varies_per_row(function: &IRFunctionExpr) -> bool {
+    match function {
+        #[cfg(feature = "list_sample")]
+        IRFunctionExpr::ListExpr(IRListFunction::Sample { seed: None, .. }) => true,
+        #[cfg(feature = "ffi_plugin")]
+        IRFunctionExpr::FfiPlugin {
+            is_deterministic, ..
+        } => !is_deterministic,
         _ => false,
     }
 }
@@ -957,6 +974,11 @@ fn create_union_match(
             .iter(*node)
             .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
     });
+    let varies_per_row = arms.iter().chain(&default).any(|node| {
+        expr_arena.iter(*node).any(
+            |(_, ae)| matches!(ae, AExpr::Function { function, .. } if varies_per_row(function)),
+        )
+    });
     let kernel = UnionMatchKernel {
         arms: arm_branches,
         default: default_branch,
@@ -978,6 +1000,7 @@ fn create_union_match(
             is_scalar_ae(expression, expr_arena),
             is_fallible,
             false,
+            varies_per_row,
         )
         .with_stateful_function(kernel),
     ))

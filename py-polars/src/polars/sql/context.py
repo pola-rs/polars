@@ -784,6 +784,23 @@ class SQLContext(Generic[FrameType]):
                 tables[key] = wrap
         return _scan_catalog_table(wrap, version)
 
+    def _resolved_rows(
+        self,
+        query: str,
+        probes: _RefProbes,
+        target: tuple[list[str], pyiceberg.table.Table] | None,
+    ) -> LazyFrame:
+        """
+        The rows that `query`, a catalog `INSERT` or `CREATE TABLE ... AS`, writes.
+
+        Reads of `target`, the table that the statement writes, scan its load.
+        """
+        kind, action = self._ctxt.resolve(
+            query, self._catalog_scans(query, probes, target)
+        )
+        assert kind == "catalog"
+        return wrap_ldf(action["rows"])
+
     def _execute_catalog_statement(
         self, stmt: dict[str, Any], query: str, probes: _RefProbes
     ) -> LazyFrame:
@@ -828,13 +845,8 @@ class SQLContext(Generic[FrameType]):
                 response = _create_catalog_table(
                     catalog,
                     stmt,
-                    lambda query, table=None: wrap_ldf(
-                        self._execute_with_catalogs(
-                            query,
-                            None,
-                            probes,
-                            None if table is None else (full_name, table),
-                        )
+                    lambda table=None: self._resolved_rows(
+                        query, probes, None if table is None else (full_name, table)
                     ),
                     storage_options,
                 )
@@ -851,9 +863,7 @@ class SQLContext(Generic[FrameType]):
             response = _insert_catalog_table(
                 catalog,
                 stmt,
-                lambda query, target: wrap_ldf(
-                    self._execute_with_catalogs(query, None, probes, target)
-                ),
+                lambda target: self._resolved_rows(query, probes, target),
                 storage_options,
                 ref,
             )
@@ -3188,8 +3198,8 @@ def _create_catalog_table(
     """
     Create the catalog table of a `CREATE TABLE`, returning the response.
 
-    `query_frame(query, table)` plans `query`, reading `table` (the table to replace)
-    as loaded.
+    `query_frame(table)` plans the statement's query, reading `table` (the table to
+    replace) as loaded.
     """
     from pyiceberg.exceptions import (
         CommitStateUnknownException,
@@ -3214,7 +3224,7 @@ def _create_catalog_table(
             _replace_catalog_table(table, ddl, query_frame, storage_options)
             return response
     # a query is planned, but not run, when the table exists
-    lf = None if ddl["query"] is None else query_frame(ddl["query"])
+    lf = None if ddl["query"] is None else query_frame()
     schema, casts = _create_table_schema(
         Schema(ddl["schema"]) if lf is None else lf.collect_schema(),
         required=ddl["required"],
@@ -3330,7 +3340,7 @@ def _replace_catalog_table(
         f"'{_display_name(ddl['identifier'])}'"
     )
     # the query reads the table as loaded: a commit meanwhile fails the replace
-    lf = None if ddl["query"] is None else query_frame(ddl["query"], table)
+    lf = None if ddl["query"] is None else query_frame(table)
     schema, casts = _create_table_schema(
         Schema(ddl["schema"]) if lf is None else lf.collect_schema(),
         required=ddl["required"],
@@ -3529,7 +3539,7 @@ def _fill_created_table(
 def _insert_catalog_table(
     catalog: pyiceberg.catalog.Catalog,
     stmt: dict[str, Any],
-    query_frame: Callable[[str, tuple[list[str], pyiceberg.table.Table]], LazyFrame],
+    query_frame: Callable[[tuple[list[str], pyiceberg.table.Table]], LazyFrame],
     storage_options: StorageOptionsDict | None,
     ref: _CatalogRef | None = None,
 ) -> str:
@@ -3560,7 +3570,7 @@ def _insert_catalog_table(
     )
 
     # Reads of the table see the state the write is based on.
-    lf = query_frame(stmt["query"], ([stmt["catalog"], *identifier], table))
+    lf = query_frame(([stmt["catalog"], *identifier], table))
     source = lf.collect_schema()
     target = scan_iceberg(table).collect_schema()
     required = {f.name for f in table.schema().fields if f.required}

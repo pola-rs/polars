@@ -57,9 +57,14 @@ pub(crate) fn complete_location(error: PolarsError, sql: &str) -> PolarsError {
     without_positions(error).with_attachment(ErrorAttachment::SqlLocation(location))
 }
 
+/// `locate_in_statement` for a statement that `expanded` says had macros expanded into it.
+pub(crate) fn locate_in_expanded(error: PolarsError, expanded: bool, sql: &str) -> PolarsError {
+    locate_in_statement(without_macro_positions(error, expanded), sql)
+}
+
 /// `error` without the positions of macro bodies, if `expanded` put any into the statement:
 /// they are in the text that created the macro.
-pub(crate) fn without_macro_positions(error: PolarsError, expanded: bool) -> PolarsError {
+fn without_macro_positions(error: PolarsError, expanded: bool) -> PolarsError {
     match expanded {
         true => without_positions(error),
         false => error,

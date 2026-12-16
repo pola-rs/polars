@@ -33,7 +33,7 @@ pub(super) fn call_dsl_resolvers(
     opt_flags: OptFlags,
     hooks: ExecutionHooks,
 ) -> PolarsResult<()> {
-    let mut resolve_tasks: FuturesUnordered<Pin<Box<dyn Future<Output = _>>>> =
+    let mut resolve_tasks: FuturesUnordered<Pin<Box<dyn Future<Output = _> + Send>>> =
         FuturesUnordered::new();
     // We can have same args pointing to same cache. This means the same resolver was referenced
     // multiple times in the plan, but were not CSE'd, so we must split the caches.
@@ -376,7 +376,9 @@ pub(super) fn call_dsl_resolvers(
 /// when another one failed. A resolver may call a plugin on a blocking thread, which can't be
 /// aborted: it should not keep running after the query has returned its error, but one that never
 /// returns must not hang the error.
-fn drain_resolve_tasks<T>(resolve_tasks: &mut FuturesUnordered<Pin<Box<dyn Future<Output = T>>>>) {
+fn drain_resolve_tasks<T>(
+    resolve_tasks: &mut FuturesUnordered<Pin<Box<dyn Future<Output = T> + Send>>>,
+) {
     if !resolve_tasks.is_empty()
         && ASYNC.block_in_place_on(crate::utils::drain_bounded(resolve_tasks))
         && verbose()

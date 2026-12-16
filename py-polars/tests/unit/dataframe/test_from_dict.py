@@ -354,6 +354,17 @@ def test_from_dicts_nested_cast_across_batches() -> None:
             {"x": {"y": 1000}},
             {"x": {"y": None}},
         ),
+        # A list or array of nested values (#31544).
+        (pl.List(pl.List(pl.Int8)), [[1000]], [[None]]),
+        (pl.List(pl.Array(pl.Int8, 1)), [[1000]], [[None]]),
+        (pl.List(pl.Struct({"x": pl.Int8})), [{"x": 1000}], [{"x": None}]),
+        (pl.List(pl.List(pl.List(pl.Int8))), [[[1000]]], [[[None]]]),
+        (pl.Array(pl.List(pl.Int8), 1), [[1000]], [[None]]),
+        (pl.Array(pl.Struct({"x": pl.Int8}), 1), [{"x": 1000}], [{"x": None}]),
+        (pl.Struct({"x": pl.List(pl.List(pl.Int8))}), {"x": [[1000]]}, {"x": [[None]]}),
+        (pl.List(pl.List(pl.Enum(["a"]))), [["b"]], [[None]]),
+        (pl.List(pl.Struct({"x": pl.Int8})), [{"x": "1.5"}], [{"x": None}]),
+        (pl.Array(pl.Struct({"x": pl.Int8}), 1), [{"x": "1.5"}], [{"x": None}]),
     ],
 )
 @pytest.mark.parametrize("n_valid", [0, 1024])
@@ -388,6 +399,46 @@ def test_from_rows_strict_nested_converts_like_nonstrict() -> None:
     result = pl.from_dicts([{"a": {"x": 1.5}}], schema=schema)
     expected = pl.DataFrame({"a": [{"x": 1.5, "y": None}]}, schema=schema)
     assert_frame_equal(result, expected)
+
+    # Structs in a list may miss fields, as at the top level.
+    rows = [{"a": [{"x": 1}]}, {"a": [{"x": 2, "y": "b"}]}]
+    list_schema = {"a": pl.List(pl.Struct({"x": pl.Int64, "y": pl.String}))}
+    expected = pl.DataFrame(
+        {"a": [[{"x": 1, "y": None}], [{"x": 2, "y": "b"}]]}, schema=list_schema
+    )
+    assert_frame_equal(pl.from_dicts(rows), expected)
+    assert_frame_equal(pl.from_dicts(rows, schema=list_schema), expected)
+
+    # A missing or extra field doesn't change how the other fields convert.
+    for dtype in (pl.List, lambda inner: pl.Array(inner, 1)):
+        nested_schema = {"a": dtype(pl.Struct({"x": pl.String, "y": pl.Int64}))}
+        expected = pl.DataFrame(
+            {"a": [[{"x": "abc", "y": None}]]}, schema=nested_schema
+        )
+        for struct in ({"x": b"abc"}, {"x": b"abc", "y": None}, {"x": b"abc", "z": 1}):
+            result = pl.from_dicts([{"a": [struct]}], schema=nested_schema)
+            assert_frame_equal(result, expected)
+
+
+def test_from_rows_strict_map_value_struct_fields() -> None:
+    wide = pl.Map(pl.String, pl.Struct({"x": pl.Int8, "y": pl.String}))
+    narrow = pl.Map(pl.String, pl.Struct({"x": pl.Int64}))
+    wide_row = {"a": pl.Series([{"k": {"x": 1, "y": "a"}}], dtype=wide)}
+    narrow_row = {"a": pl.Series([{"k": {"x": 2}}], dtype=narrow)}
+    wide_value = [{"k": {"x": 1, "y": "a"}}]
+
+    # A field missing from a map value is null.
+    expected = [wide_value, [{"k": {"x": 2, "y": None}}]]
+    assert pl.from_dicts([wide_row, narrow_row])["a"].to_list() == expected
+    assert pl.from_dicts([narrow_row, wide_row])["a"].to_list() == expected[::-1]
+
+    # A value that doesn't fit a matched field still raises.
+    rows = [wide_row, {"a": pl.Series([{"k": {"x": 1000}}], dtype=narrow)}]
+    with pytest.raises(SchemaError, match="unexpected value"):
+        pl.from_dicts(rows, infer_schema_length=1)
+    result = pl.from_dicts(rows, infer_schema_length=1, strict=False)
+    assert result.schema == {"a": pl.List(wide)}
+    assert result["a"].to_list() == [wide_value, [{"k": {"x": None, "y": None}}]]
 
 
 @pytest.mark.parametrize(

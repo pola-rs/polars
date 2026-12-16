@@ -1040,7 +1040,7 @@ impl<'a> FieldsMapper<'a> {
                 let new = &self.fields[2];
                 let default = self.fields.get(3);
 
-                // @HACK: Related to implicit implode see #22149.
+                // @3.0: Related to implicit implode see #22149.
                 let inner_dtype = new.dtype().inner_dtype().unwrap_or(new.dtype());
 
                 match default {

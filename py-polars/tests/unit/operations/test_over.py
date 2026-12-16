@@ -101,17 +101,15 @@ def test_over_replace_strict_22870() -> None:
         out.get_column("val"), out.get_column("val_over"), check_names=False
     )
 
-    out = (
-        df.lazy()
-        .select(
-            pl.col("cat").replace_strict(pl.col.a, pl.col.b, default=-1).alias("val"),
-            pl.col("cat")
-            .replace_strict(pl.col.a, pl.col.b, default=-1)
-            .over("cat")
-            .alias("val_over"),
-        )
-        .collect()
+    q = df.lazy().select(
+        pl.col("cat").replace_strict(pl.col.a, pl.col.b, default=-1).alias("val"),
+        pl.col("cat")
+        .replace_strict(pl.col.a, pl.col.b, default=-1)
+        .over("cat")
+        .alias("val_over"),
     )
+    with pytest.warns(DeprecationWarning, match="flat expression"):
+        out = q.collect()
     assert_series_equal(
         out.get_column("val"), out.get_column("val_over"), check_names=False
     )
