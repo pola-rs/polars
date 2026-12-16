@@ -3,6 +3,7 @@ use polars::prelude::InequalityOperator;
 use polars::series::ops::NullBehavior;
 use polars_compute::rolling::{QuantileMethod, RollingFnParams};
 use polars_core::chunked_array::ops::FillNullStrategy;
+use polars_core::datatypes::DataType;
 #[cfg(feature = "string_normalize")]
 use polars_defs::expr::UnicodeForm;
 use polars_defs::expr::{ClosedInterval, InterpolationMethod, RankMethod, Roll};
@@ -961,6 +962,13 @@ fn closed_interval_into_py(closed: &ClosedInterval) -> &'static str {
     }
 }
 
+fn needle_cast_into_py(py: Python<'_>, needle_cast: &Option<DataType>) -> PyResult<Py<PyAny>> {
+    needle_cast.as_ref().map_or_else(
+        || Ok(py.None()),
+        |dtype| Wrap(dtype.clone()).into_py_any(py),
+    )
+}
+
 // PyO3 converts `[bool; 7]` to a list, so build the tuple explicitly.
 fn week_mask_into_py(week_mask: &[bool; 7]) -> (bool, bool, bool, bool, bool, bool, bool) {
     let [mon, tue, wed, thu, fri, sat, sun] = *week_mask;
@@ -1229,10 +1237,6 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
         AExpr::AnonymousAgg { .. } => {
             Err(PyNotImplementedError::new_err("anonymous_streaming_agg"))
         },
-        AExpr::Function { function, .. } if function.membership_needle_cast().is_some() => {
-            // The visitor has no field for a needle that is cast as the function runs.
-            Err(PyNotImplementedError::new_err(format!("{function}")))
-        },
         AExpr::Function {
             input,
             function,
@@ -1267,9 +1271,15 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         (PyArrayFunction::Join, *ignore_nulls).tuple_into_py(py)
                     },
                     #[cfg(feature = "is_in")]
-                    IRArrayFunction::Contains { nulls_equal, .. } => {
-                        (PyArrayFunction::Contains, *nulls_equal).tuple_into_py(py)
-                    },
+                    IRArrayFunction::Contains {
+                        nulls_equal,
+                        needle_cast,
+                    } => (
+                        PyArrayFunction::Contains,
+                        *nulls_equal,
+                        needle_cast_into_py(py, needle_cast)?,
+                    )
+                        .tuple_into_py(py),
                     #[cfg(feature = "array_count")]
                     IRArrayFunction::CountMatches => {
                         (PyArrayFunction::CountMatches,).tuple_into_py(py)
@@ -1377,17 +1387,28 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     IRMapFunction::Keys => (PyMapFunction::Keys,).tuple_into_py(py),
                     IRMapFunction::Values => (PyMapFunction::Values,).tuple_into_py(py),
                     IRMapFunction::Length => (PyMapFunction::Length,).tuple_into_py(py),
-                    IRMapFunction::ContainsKey { .. } => {
-                        (PyMapFunction::ContainsKey,).tuple_into_py(py)
+                    IRMapFunction::ContainsKey { needle_cast } => (
+                        PyMapFunction::ContainsKey,
+                        needle_cast_into_py(py, needle_cast)?,
+                    )
+                        .tuple_into_py(py),
+                    IRMapFunction::Get { needle_cast } => {
+                        (PyMapFunction::Get, needle_cast_into_py(py, needle_cast)?)
+                            .tuple_into_py(py)
                     },
-                    IRMapFunction::Get { .. } => (PyMapFunction::Get,).tuple_into_py(py),
                 },
                 IRFunctionExpr::ListExpr(listfun) => match listfun {
                     IRListFunction::Concat => (PyListFunction::Concat,).tuple_into_py(py),
                     #[cfg(feature = "is_in")]
-                    IRListFunction::Contains { nulls_equal, .. } => {
-                        (PyListFunction::Contains, nulls_equal).tuple_into_py(py)
-                    },
+                    IRListFunction::Contains {
+                        nulls_equal,
+                        needle_cast,
+                    } => (
+                        PyListFunction::Contains,
+                        nulls_equal,
+                        needle_cast_into_py(py, needle_cast)?,
+                    )
+                        .tuple_into_py(py),
                     #[cfg(feature = "list_drop_nulls")]
                     IRListFunction::DropNulls => (PyListFunction::DropNulls,).tuple_into_py(py),
                     IRListFunction::Get(null_on_oob) => {
@@ -1875,9 +1896,15 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                         (PyBooleanFunction::IsBetween, Into::<&str>::into(closed)).tuple_into_py(py)
                     },
                     #[cfg(feature = "is_in")]
-                    IRBooleanFunction::IsIn { nulls_equal, .. } => {
-                        (PyBooleanFunction::IsIn, nulls_equal).tuple_into_py(py)
-                    },
+                    IRBooleanFunction::IsIn {
+                        nulls_equal,
+                        needle_cast,
+                    } => (
+                        PyBooleanFunction::IsIn,
+                        nulls_equal,
+                        needle_cast_into_py(py, needle_cast)?,
+                    )
+                        .tuple_into_py(py),
                     IRBooleanFunction::IsClose {
                         abs_tol,
                         rel_tol,

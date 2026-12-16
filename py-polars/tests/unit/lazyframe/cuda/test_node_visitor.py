@@ -795,12 +795,12 @@ def test_array_sort_exposes_sort_options() -> None:
 
 
 def test_array_contains_exposes_nulls_equal() -> None:
-    """arr.contains carries its ``nulls_equal`` flag as a trailing option."""
+    """arr.contains carries its ``nulls_equal`` flag before the needle cast."""
     q = pl.LazyFrame(schema={"x": pl.Array(pl.Int64, 3)}).with_columns(
         pl.col("x").arr.contains(1, nulls_equal=False).alias("out"),
     )
     data = _collect_named_function_data(q, _expr_nodes.ArrayFunction)
-    assert data == [(_expr_nodes.ArrayFunction.Contains, False)]
+    assert data == [(_expr_nodes.ArrayFunction.Contains, False, None)]
 
 
 def test_array_explode_exposes_options() -> None:
@@ -1165,8 +1165,11 @@ def test_categorical_function_data(
         (pl.col("a").map.keys(), (_expr_nodes.MapFunction.Keys,)),
         (pl.col("a").map.values(), (_expr_nodes.MapFunction.Values,)),
         (pl.col("a").map.len(), (_expr_nodes.MapFunction.Length,)),
-        (pl.col("a").map.contains_key("k"), (_expr_nodes.MapFunction.ContainsKey,)),
-        (pl.col("a").map.get("k"), (_expr_nodes.MapFunction.Get,)),
+        (
+            pl.col("a").map.contains_key("k"),
+            (_expr_nodes.MapFunction.ContainsKey, None),
+        ),
+        (pl.col("a").map.get("k"), (_expr_nodes.MapFunction.Get, None)),
     ],
 )
 def test_map_function_data(expr: pl.Expr, expected: tuple[Any, ...]) -> None:
@@ -1265,3 +1268,77 @@ def test_struct_field_in_struct_eval(expr: pl.Expr, variant: str) -> None:
     assert [
         view.name for view in views if isinstance(view, _expr_nodes.StructField)
     ] == ["x"]
+
+
+@pytest.mark.parametrize(
+    ("expr", "haystack_dtype", "expected"),
+    [
+        (
+            pl.col("n").is_in(pl.col("h")),
+            pl.List(pl.Int32),
+            (_expr_nodes.BooleanFunction.IsIn, False, pl.Int32),
+        ),
+        (
+            pl.col("h").list.contains(pl.col("n")),
+            pl.List(pl.Int32),
+            (_expr_nodes.ListFunction.Contains, True, pl.Int32),
+        ),
+        (
+            pl.col("h").arr.contains(pl.col("n")),
+            pl.Array(pl.Int32, 2),
+            (_expr_nodes.ArrayFunction.Contains, True, pl.Int32),
+        ),
+        (
+            pl.col("h").map.contains_key(pl.col("n")),
+            pl.Map(pl.Int32, pl.Int64),
+            (_expr_nodes.MapFunction.ContainsKey, pl.Int32),
+        ),
+        (
+            pl.col("h").map.get(pl.col("n")),
+            pl.Map(pl.Int32, pl.Int64),
+            (_expr_nodes.MapFunction.Get, pl.Int32),
+        ),
+    ],
+)
+def test_membership_exposes_needle_cast(
+    expr: pl.Expr, haystack_dtype: pl.DataType, expected: tuple[Any, ...]
+) -> None:
+    q = pl.LazyFrame(schema={"n": pl.Int64, "h": haystack_dtype}).select(expr)
+    assert _view_root_expressions(q)[0].function_data == expected
+
+
+@pytest.mark.parametrize(
+    ("expr", "haystack_dtype", "expected"),
+    [
+        (
+            pl.col("n").is_in(pl.col("h")),
+            pl.List(pl.Int64),
+            (_expr_nodes.BooleanFunction.IsIn, False, None),
+        ),
+        (
+            pl.col("h").list.contains(pl.col("n")),
+            pl.List(pl.Int64),
+            (_expr_nodes.ListFunction.Contains, True, None),
+        ),
+        (
+            pl.col("h").arr.contains(pl.col("n")),
+            pl.Array(pl.Int64, 2),
+            (_expr_nodes.ArrayFunction.Contains, True, None),
+        ),
+        (
+            pl.col("h").map.contains_key(pl.col("n")),
+            pl.Map(pl.Int64, pl.Int64),
+            (_expr_nodes.MapFunction.ContainsKey, None),
+        ),
+        (
+            pl.col("h").map.get(pl.col("n")),
+            pl.Map(pl.Int64, pl.Int64),
+            (_expr_nodes.MapFunction.Get, None),
+        ),
+    ],
+)
+def test_membership_without_needle_cast_exposes_none(
+    expr: pl.Expr, haystack_dtype: pl.DataType, expected: tuple[Any, ...]
+) -> None:
+    q = pl.LazyFrame(schema={"n": pl.Int32, "h": haystack_dtype}).select(expr)
+    assert _view_root_expressions(q)[0].function_data == expected
