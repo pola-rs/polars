@@ -46,13 +46,19 @@ impl EwmCovState {
         let decay = 1.0 - self.alpha;
 
         values.map(move |opt_xy| {
-            if self.non_null_count == 0
-                && let Some((x, y)) = opt_xy
+            if let Some((x, y)) = opt_xy
+                && (self.non_null_count == 0
+                    || (self.alpha == 1.0
+                        && self.mean_x.is_finite()
+                        && self.mean_y.is_finite()
+                        && x.is_finite()
+                        && y.is_finite()))
             {
-                // Initialize
-                self.non_null_count = 1;
+                // Only the current pair has weight, but min_samples counts all observations.
+                self.non_null_count += 1;
                 self.mean_x = x;
                 self.mean_y = y;
+                self.cov = 0.0;
                 self.weight = 1.0;
                 self.weight_pair_sum = 0.0;
             } else {
