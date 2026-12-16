@@ -340,6 +340,7 @@ impl Request {
 /// Output metadata, owned by the plugin. See [`OutputHeader`] for the fields.
 #[repr(C)]
 pub struct FfiOutputHeader {
+    pub table_id: FfiBuf,
     pub version: i64,
     pub min_reader_version: i64,
     pub reader_features: FfiOption<FfiVec<FfiBuf>>,
@@ -349,6 +350,9 @@ pub struct FfiOutputHeader {
 /// Owned form of [`FfiOutputHeader`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OutputHeader {
+    /// The log's `metaData.id`, as written. It tells apart tables recreated at one path, whose
+    /// versions start over; a copy of a table has the id of the original.
+    pub table_id: String,
     /// The table version the output is at (the requested one, or the latest).
     pub version: i64,
     /// `minReaderVersion` of the protocol.
@@ -371,6 +375,7 @@ fn strings_from_ffi(v: &FfiVec<FfiBuf>) -> Vec<String> {
 impl OutputHeader {
     pub fn into_ffi(self) -> FfiOutputHeader {
         FfiOutputHeader {
+            table_id: FfiBuf::from_string(self.table_id),
             version: self.version,
             min_reader_version: self.min_reader_version,
             reader_features: self.reader_features.map(strings_into_ffi).into(),
@@ -381,6 +386,7 @@ impl OutputHeader {
     /// Copy the plugin's header; invalid UTF-8 is replaced.
     pub fn from_ffi(h: &FfiOutputHeader) -> Self {
         Self {
+            table_id: h.table_id.to_string_lossy(),
             version: h.version,
             min_reader_version: h.min_reader_version,
             reader_features: match &h.reader_features {
@@ -413,7 +419,7 @@ const _: () = {
     assert!(size_of::<FfiOption<i32>>() == 8);
     assert!(size_of::<FfiDvDescriptor>() == 4 * ptr + 32);
     assert!(size_of::<FfiRequest>() == 2 * ptr + 16 + 16 + 8);
-    assert!(size_of::<FfiOutputHeader>() == 16 + 5 * ptr + 4 * ptr);
+    assert!(size_of::<FfiOutputHeader>() == 4 * ptr + 16 + 5 * ptr + 4 * ptr);
     assert!(size_of::<Output>() == size_of::<FfiOutputHeader>() + 9 * 8 + 5 * 8 + ptr);
 };
 
@@ -453,5 +459,23 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(back, descriptors);
+    }
+
+    #[test]
+    fn output_headers_round_trip() {
+        let header = OutputHeader {
+            table_id: "5fba94ed-9794-4965-ba6e-6ee3c0d22af9".into(),
+            version: 7,
+            min_reader_version: 3,
+            reader_features: Some(vec!["deletionVectors".into()]),
+            partition_columns: vec!["a".into(), "b".into()],
+        };
+        for reader_features in [header.reader_features.clone(), Some(vec![]), None] {
+            let header = OutputHeader {
+                reader_features,
+                ..header.clone()
+            };
+            assert_eq!(OutputHeader::from_ffi(&header.clone().into_ffi()), header);
+        }
     }
 }
