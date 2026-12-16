@@ -1,6 +1,8 @@
 use std::fmt::Write;
 
 use polars_compute::gather::sublist::list::{index_is_oob, sublist_get};
+#[cfg(feature = "list_sample")]
+use polars_core::chunked_array::builder::get_list_builder;
 #[cfg(feature = "diff")]
 use polars_core::series::ops::NullBehavior;
 use polars_core::utils::{CustomIterTools, try_get_supertype};
@@ -412,37 +414,31 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "list_sample")]
     fn lst_sample_n(
         &self,
-        n: &Series,
+        n: &Column,
         with_replacement: bool,
         shuffle: Option<bool>,
         seed: Option<u64>,
     ) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
 
-        let n_s = n.strict_cast(&IDX_DTYPE)?;
+        // A scalar `n` stays one value for all `len` rows.
+        let len = n.len();
+        let n_s = n
+            .as_materialized_series_maintain_scalar()
+            .strict_cast(&IDX_DTYPE)?;
         let n = n_s.idx()?;
 
         polars_ensure!(
-            ca.len() == n.len() || ca.len() == 1 || n.len() == 1,
+            ca.len() == len || ca.len() == 1 || len == 1,
             length_mismatch = "list.sample(n)",
             ca.len(),
-            n.len()
+            len
         );
 
-        let target_len = n.len();
-        if ca.len() == 1 && target_len > 1 {
-            let single_list = ca.get_as_series(0);
-            let out = sample_n_broadcast_list(
-                single_list,
-                n,
-                with_replacement,
-                shuffle,
-                seed,
-                target_len,
-                ca.name().clone(),
-                ca.inner_dtype(),
-            )?;
-            return Ok(self.same_type(out));
+        if ca.len() == 1 && len > 1 {
+            return sample_broadcast_list(ca, n, len, |list, n| {
+                list.sample_n(n as usize, with_replacement, shuffle, seed)
+            });
         }
 
         let out = match n.len() {
@@ -477,14 +473,18 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "list_sample")]
     fn lst_sample_fraction(
         &self,
-        fraction: &Series,
+        fraction: &Column,
         with_replacement: bool,
         shuffle: Option<bool>,
         seed: Option<u64>,
     ) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
 
-        let fraction_s = fraction.cast(&DataType::Float64)?;
+        // A scalar `fraction` stays one value for all `len` rows.
+        let len = fraction.len();
+        let fraction_s = fraction
+            .as_materialized_series_maintain_scalar()
+            .cast(&DataType::Float64)?;
         let fraction = fraction_s.f64()?;
 
         if !with_replacement {
@@ -497,26 +497,16 @@ pub trait ListNameSpaceImpl: AsList {
         }
 
         polars_ensure!(
-            ca.len() == fraction.len() || ca.len() == 1 || fraction.len() == 1,
+            ca.len() == len || ca.len() == 1 || len == 1,
             length_mismatch = "list.sample(fraction)",
             ca.len(),
-            fraction.len()
+            len
         );
 
-        let target_len = fraction.len();
-        if ca.len() == 1 && target_len > 1 {
-            let single_list = ca.get_as_series(0);
-            let out = sample_frac_broadcast_list(
-                single_list,
-                fraction,
-                with_replacement,
-                shuffle,
-                seed,
-                target_len,
-                ca.name().clone(),
-                ca.inner_dtype(),
-            )?;
-            return Ok(self.same_type(out));
+        if ca.len() == 1 && len > 1 {
+            return sample_broadcast_list(ca, fraction, len, |list, fraction| {
+                list.sample_frac(fraction, with_replacement, shuffle, seed)
+            });
         }
 
         let out = match fraction.len() {
@@ -644,76 +634,38 @@ fn shift_broadcast_list(
     out
 }
 
+/// Samples the one list of `ca` for `len` rows, with one value of `args` for all rows or one
+/// for each.
 #[cfg(feature = "list_sample")]
-#[allow(clippy::too_many_arguments)]
-fn sample_n_broadcast_list(
-    single_list: Option<Series>,
-    n: &IdxCa,
-    with_replacement: bool,
-    shuffle: Option<bool>,
-    seed: Option<u64>,
-    target_len: usize,
-    name: PlSmallStr,
-    inner_dtype: &DataType,
-) -> PolarsResult<ListChunked> {
-    debug_assert!(target_len == n.len());
-
-    let Some(single_list) = single_list else {
+fn sample_broadcast_list<'a, T: PolarsDataType>(
+    ca: &ListChunked,
+    args: &'a ChunkedArray<T>,
+    len: usize,
+    sample: impl Fn(&Series, T::Physical<'a>) -> PolarsResult<Series>,
+) -> PolarsResult<ListChunked>
+where
+    T::Physical<'a>: Copy,
+{
+    debug_assert!(args.len() == 1 || args.len() == len);
+    let Some(single_list) = ca.get_as_series(0) else {
         return Ok(ListChunked::full_null_with_dtype(
-            name,
-            target_len,
-            inner_dtype,
+            ca.name().clone(),
+            len,
+            ca.inner_dtype(),
         ));
     };
 
-    let mut out: ListChunked = (0..target_len)
-        .map(|index| -> PolarsResult<Option<Series>> {
-            match n.get(index) {
-                Some(n_val) => single_list
-                    .sample_n(n_val as usize, with_replacement, shuffle, seed)
-                    .map(Some),
-                None => Ok(None),
-            }
-        })
-        .collect::<PolarsResult<_>>()?;
-
-    out.rename(name);
-    Ok(out)
-}
-
-#[cfg(feature = "list_sample")]
-#[allow(clippy::too_many_arguments)]
-fn sample_frac_broadcast_list(
-    single_list: Option<Series>,
-    fraction: &Float64Chunked,
-    with_replacement: bool,
-    shuffle: Option<bool>,
-    seed: Option<u64>,
-    target_len: usize,
-    name: PlSmallStr,
-    inner_dtype: &DataType,
-) -> PolarsResult<ListChunked> {
-    debug_assert!(target_len == fraction.len());
-
-    let Some(single_list) = single_list else {
-        return Ok(ListChunked::full_null_with_dtype(
-            name,
-            target_len,
-            inner_dtype,
-        ));
-    };
-
-    let mut out: ListChunked = (0..target_len)
-        .map(|index| -> PolarsResult<Option<Series>> {
-            match fraction.get(index) {
-                Some(frac_val) => single_list
-                    .sample_frac(frac_val, with_replacement, shuffle, seed)
-                    .map(Some),
-                None => Ok(None),
-            }
-        })
-        .collect::<PolarsResult<_>>()?;
-
-    out.rename(name);
+    let mut builder = get_list_builder(single_list.dtype(), len, len, ca.name().clone());
+    let constant = (args.len() == 1).then(|| args.get(0));
+    let mut args = args.iter();
+    for _ in 0..len {
+        match constant.unwrap_or_else(|| args.next().unwrap()) {
+            Some(arg) => builder.append_series(&sample(&single_list, arg)?)?,
+            None => builder.append_null(),
+        }
+    }
+    let mut out = builder.finish();
+    // SAFETY: the samples have the physical dtype of the list's inner dtype.
+    unsafe { out.to_logical(ca.inner_dtype().clone()) };
     Ok(out)
 }

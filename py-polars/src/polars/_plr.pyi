@@ -5,7 +5,7 @@ from typing import Any, Literal, TypeAlias, overload
 
 from numpy.typing import NDArray
 
-from polars._typing import ArrowSchemaExportable
+from polars._typing import ArrowSchemaExportable, RowLineageColumns
 from polars.io.delta._sink import DeltaSinkState
 from polars.io.iceberg._sink import IcebergSinkState
 from polars.io.scan_options._options import ScanOptions
@@ -2549,6 +2549,7 @@ def _iceberg_plugin_scan(
     metadata_cache: PyIcebergMetadataFileCache | None,
     metadata_cache_scope: str | None,
     schema_id: int | None = None,
+    row_lineage: RowLineageColumns | None = None,
 ) -> PyLazyFrame: ...
 
 # Testing only: the `files` rows of an `iceberg.v2` plan.
@@ -2826,6 +2827,12 @@ class PySQLContext:
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
         params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
+    def resolve(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> tuple[str, Any]: ...
     def catalog_delete_predicate(
         self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
     ) -> PyExpr: ...

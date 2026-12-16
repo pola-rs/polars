@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::prelude::*;
 use polars_ops::frame::gather::GatherDf;
 
 use super::compute_node_prelude::*;
 use super::in_memory_sink::InMemorySinkNode;
+use crate::metrics::NodeMetricsRegistry;
 
 pub struct GatherNode {
     state: GatherState,
@@ -22,10 +22,10 @@ impl GatherNode {
     pub fn new(
         input_schema: Arc<Schema>,
         null_on_oob: bool,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         Self {
-            state: GatherState::Sink(InMemorySinkNode::new(input_schema, task_metrics)),
+            state: GatherState::Sink(InMemorySinkNode::new(input_schema, metrics)),
             null_on_oob,
         }
     }

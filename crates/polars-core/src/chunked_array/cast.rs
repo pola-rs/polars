@@ -10,7 +10,9 @@ use super::flags::StatisticsFlags;
 #[cfg(feature = "dtype-datetime")]
 use crate::prelude::DataType::Datetime;
 use crate::prelude::*;
-use crate::utils::{handle_array_casting_failures, handle_casting_failures};
+use crate::utils::{
+    get_numeric_upcast_supertype_lossless, handle_array_casting_failures, handle_casting_failures,
+};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Hash, Eq)]
 #[cfg_attr(feature = "serde-lazy", derive(Serialize, Deserialize))]
@@ -197,11 +199,15 @@ where
                 // maintain sorted if data types
                 // - remain signed
                 // - unsigned -> signed
-                // this may still fail with overflow?
+                // - nothing wraps: other overflow raises or becomes null (caught by the null
+                //   count) but a wrapping cast reorders values unless the target holds them all
                 let to_signed = dtype.is_signed_integer();
                 let unsigned2unsigned =
                     self.dtype().is_unsigned_integer() && dtype.is_unsigned_integer();
-                let allowed = to_signed || unsigned2unsigned;
+                let allowed = (to_signed || unsigned2unsigned)
+                    && (options != CastOptions::Overflowing
+                        || get_numeric_upcast_supertype_lossless(self.dtype(), dtype).as_ref()
+                            == Some(dtype));
 
                 if (allowed)
                     && (s.null_count() == self.null_count())

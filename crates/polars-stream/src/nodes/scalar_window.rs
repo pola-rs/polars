@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
@@ -19,6 +18,7 @@ use polars_utils::pl_str::PlSmallStr;
 use rayon::prelude::*;
 
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{MorselSeq, SourceToken};
 
 /// The number of hash partitions per pipeline.
@@ -161,7 +161,7 @@ impl ScalarWindowNode {
     pub fn new(
         params: Arc<ScalarWindowParams>,
         num_pipelines: usize,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         let num_partitions = num_pipelines * PARTITIONS_PER_PIPELINE;
         let budget = polars_config::config().ooc_memory_budget_bytes();
@@ -176,7 +176,7 @@ impl ScalarWindowNode {
         Self {
             params,
             max_block_bytes,
-            spill_ctx: MostRecentSpillContext::new("scalar-window".into(), task_metrics),
+            spill_ctx: metrics.spill_context("scalar-window".into(), MostRecentSpillContext::new),
             state: ScalarWindowState::Sink {
                 builders,
                 partitioner: HashPartitioner::new(num_partitions, 0),

@@ -42,6 +42,7 @@ def scan_iceberg(
     use_metadata_statistics: bool = True,
     fast_deletion_count: bool | None = None,
     use_pyiceberg_filter: bool = True,
+    row_lineage: bool = False,
 ) -> LazyFrame:
     """
     Lazily read from an Apache Iceberg table.
@@ -131,6 +132,18 @@ def scan_iceberg(
             at any point without it being considered a breaking change.
     use_pyiceberg_filter
         Convert and push the filter to PyIceberg where possible.
+    row_lineage
+        Include the Iceberg v3 metadata columns `_row_id` and
+        `_last_updated_sequence_number` in the scan. Row IDs identify rows
+        across rewrites. The sequence number identifies their last update.
+        Both columns are nullable Int64. Files without an assigned first row
+        ID, such as those of snapshots from before the upgrade to v3, read
+        null. Raises for a v1 or v2 table. Requires the `polars_iceberg`
+        plugin planner (`polars_iceberg>=0.2.0`): the PyIceberg planner raises.
+
+        .. warning::
+            This functionality is considered **unstable**. It may be changed
+            at any point without it being considered a breaking change.
 
     Returns
     -------
@@ -299,6 +312,7 @@ def scan_iceberg(
         use_metadata_statistics=use_metadata_statistics,
         fast_deletion_count=fast_deletion_count,
         use_pyiceberg_filter=use_pyiceberg_filter,
+        row_lineage=row_lineage,
     )
 
     return wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))

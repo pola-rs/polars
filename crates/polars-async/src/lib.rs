@@ -1,7 +1,12 @@
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use polars_error::polars_warn;
 use polars_utils::relaxed_cell::RelaxedCell;
+use polars_utils::with_drop::WithDrop;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::executor::{THREAD_SPAWNED_BY_POLARS_EXECUTOR, is_scheduling_polars_executor_thread};
@@ -74,12 +79,86 @@ impl RuntimeManager {
     /// simultaneously a deadlock may occur.
     pub fn block_in_place_on<F>(&self, future: F) -> F::Output
     where
-        F: Future,
+        F: Future + Send,
+        F::Output: Send,
     {
         if THREAD_SPAWNED_BY_POLARS_EXECUTOR.get() {
             executor::block_in_place(|| self.rt.block_on(future))
+        } else if rayon::current_thread_index().is_some() {
+            self.block_on_rayon_worker(future)
         } else {
             tokio::task::block_in_place(|| self.rt.block_on(future))
+        }
+    }
+
+    /// Evaluates the future on this rayon worker. If the future has to wait, it continues as a
+    /// task on the async runtime while this worker runs other rayon jobs, so that rayon jobs the
+    /// future waits on can still make progress.
+    fn block_on_rayon_worker<F>(&self, future: F) -> F::Output
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let mut out = None;
+        let join_result = {
+            let done = AtomicBool::new(false);
+            let waiter = std::thread::current();
+            let mut task = std::pin::pin!(async {
+                out = Some(future.await);
+                done.store(true, Ordering::Release);
+                waiter.unpark();
+            });
+
+            // Many calls finish without waiting, which needs no task.
+            let ready = {
+                let _guard = self.rt.enter();
+                task.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_ready()
+            };
+            if ready {
+                Ok(())
+            } else {
+                let task: Pin<&mut (dyn Future<Output = ()> + Send + '_)> = task;
+
+                // SAFETY: we wait until the task has finished before returning from here,
+                // after which the runtime no longer accesses it. If for whatever reason we
+                // unwind we abort.
+                let abort = WithDrop::new((), |()| std::process::abort());
+                let task: Pin<&'static mut (dyn Future<Output = ()> + Send)> =
+                    unsafe { std::mem::transmute(task) };
+                let mut handle = self.rt.spawn(task);
+
+                while !handle.is_finished() {
+                    match rayon::yield_now() {
+                        Some(rayon::Yield::Executed) => {},
+                        // Sleep until the task is done, but wake up now and then to run new
+                        // rayon jobs.
+                        Some(rayon::Yield::Idle) if !done.load(Ordering::Acquire) => {
+                            std::thread::park_timeout(Duration::from_millis(1))
+                        },
+                        Some(rayon::Yield::Idle) => std::thread::yield_now(),
+                        None => unreachable!(),
+                    }
+                }
+
+                WithDrop::dismiss(abort);
+                // Unconstrained, as the coop budget could make it return Pending even though
+                // the task has finished.
+                let Poll::Ready(join_result) =
+                    std::pin::pin!(tokio::task::unconstrained(&mut handle))
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                else {
+                    unreachable!()
+                };
+                join_result
+            }
+        };
+
+        match join_result {
+            Ok(()) => out.unwrap(),
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => panic!("{e}"),
         }
     }
 

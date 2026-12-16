@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     import pyiceberg.table
 
     from polars import LazyFrame
-    from polars._typing import StorageOptionsDict
+    from polars._typing import RowLineageColumns, StorageOptionsDict
 
 # Python distribution name of the plugin, as used with pip.
 PLUGIN_PACKAGE_NAME = "polars_iceberg"
@@ -131,6 +131,7 @@ def plugin_scan(
     user_storage_options: StorageOptionsDict | None,
     catalog_name: str | None = None,
     schema_id: int | None = None,
+    row_lineage: RowLineageColumns | None = None,
 ) -> LazyFrame:
     """
     Plan the scan of `tbl` with the plugin; returns the native parquet scan.
@@ -217,6 +218,7 @@ def plugin_scan(
                 metadata_cache_scope=metadata_cache_scope,
                 name_mapping=name_mapping_by_field_id(tbl),
                 schema_id=schema_id,
+                row_lineage=row_lineage,
             )
         )
     except NotImplementedError as e:

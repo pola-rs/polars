@@ -633,7 +633,8 @@ pub fn resolve_scan(
         {
             polars_bail!(
                 InvalidOperation:
-                "this query can't be partitioned: its ORDER BY would only order the rows                 within each partition; pass partition_on=None, or sort after the scan"
+                "this query can't be partitioned: its ORDER BY would only order the rows \
+                 within each partition; pass partition_on=None, or sort after the scan"
             );
         }
         // `SELECT …; -- done`: the trailing `;` and comments can't go inside `(...)`.
@@ -4001,14 +4002,12 @@ pub(crate) fn check_mssql_text_size(limit: i64, config: &DatabaseScanConfig) -> 
 /// What [`check_mssql_text_size`] refuses: the columns read, and the SQL that reads them.
 fn mssql_text_size_cuts(read: &[&ColumnMeta], sqls: &[&str]) -> Vec<String> {
     fn text_or_bytes(d: &DataType) -> bool {
-        match d {
-            DataType::List(inner) | DataType::Array(inner, _) => text_or_bytes(inner),
-            DataType::Struct(fields) => fields.iter_field_refs().any(|f| text_or_bytes(f.dtype())),
+        d.satisfies_recursive(|d| match d {
             DataType::String | DataType::Binary | DataType::BinaryOffset | DataType::Unknown(_) => {
                 true
             },
             d => d.is_categorical() || d.is_enum() || d.is_object(),
-        }
+        })
     }
     let long_type = |t: &str| {
         let t = t.trim().to_ascii_lowercase();
@@ -4521,7 +4520,8 @@ fn source_volatility(
             None => {
                 // can't tell: as for the other lookups that fail
                 out.volatile = Some(
-                    "a macro the database couldn't list (one of an operator's or a built-in's                     name may be volatile)"
+                    "a macro the database couldn't list (one of an operator's or a built-in's \
+                     name may be volatile)"
                         .into(),
                 );
                 out.all_columns = true;
@@ -5184,6 +5184,29 @@ mod tests {
         assert!(mssql_text_size_cuts(&[&money], &plain).is_empty());
         let converted = ["SELECT CAST(CAST([m] AS DECIMAL(19, 4)) AS NVARCHAR(MAX)) FROM [t]"];
         assert_eq!(mssql_text_size_cuts(&[&money], &converted).len(), 1);
+    }
+
+    #[test]
+    fn mssql_text_size_refuses_text_in_extension_dtypes() {
+        use polars_core::datatypes::extension::get_extension_type_or_generic;
+
+        // `schema=` leaves the database type unknown
+        let ext = DataType::Extension(
+            get_extension_type_or_generic("test.text", &DataType::String, None),
+            Box::new(DataType::String),
+        );
+        let c = ColumnMeta {
+            name: "e".into(),
+            dtype: ext,
+            db_type: None,
+            strings: crate::database::dialect::StringSemantics::UNKNOWN,
+            is_key: false,
+            comparable: true,
+        };
+        assert_eq!(
+            mssql_text_size_cuts(&[&c], &["SELECT [e] FROM [t]"]),
+            ["'e'"]
+        );
     }
 
     #[test]

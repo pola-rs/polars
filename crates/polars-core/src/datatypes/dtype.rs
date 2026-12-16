@@ -829,66 +829,30 @@ impl DataType {
     }
 
     pub fn contains_views(&self) -> bool {
-        use DataType::*;
-        match self {
-            Binary | String => true,
-            List(inner) => inner.contains_views(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_views(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_views()),
-            #[cfg(feature = "dtype-map")]
-            Map(map) => map.key().contains_views() || map.value().contains_views(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_views(),
-            _ => false,
-        }
+        self.satisfies_recursive(|dt| matches!(dt, DataType::Binary | DataType::String))
     }
 
     pub fn contains_categoricals(&self) -> bool {
-        use DataType::*;
-        match self {
-            #[cfg(feature = "dtype-categorical")]
-            Categorical(_, _) => true,
-            List(inner) => inner.contains_categoricals(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_categoricals(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_categoricals()),
-            #[cfg(feature = "dtype-map")]
-            Map(map) => map.key().contains_categoricals() || map.value().contains_categoricals(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_categoricals(),
-            _ => false,
-        }
-    }
-
-    /// Check if this [`DataType`] is, or contains, a type with a [`TimeUnit`].
-    pub fn contains_time_units(&self) -> bool {
-        self.any_time_unit(|_| true)
+        self.satisfies_recursive(DataType::is_categorical)
     }
 
     /// Check if any (possibly nested) [`TimeUnit`] in this [`DataType`] satisfies `f`.
-    fn any_time_unit(&self, f: impl Fn(TimeUnit) -> bool + Copy) -> bool {
+    pub fn contains_time_unit(&self, f: impl Fn(TimeUnit) -> bool + Copy) -> bool {
         use DataType::*;
         match self {
             #[cfg(feature = "dtype-datetime")]
             Datetime(tu, _) => f(*tu),
             #[cfg(feature = "dtype-duration")]
             Duration(tu) => f(*tu),
-            List(inner) => inner.any_time_unit(f),
+            List(inner) => inner.contains_time_unit(f),
             #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.any_time_unit(f),
+            Array(inner, _) => inner.contains_time_unit(f),
             #[cfg(feature = "dtype-struct")]
             Struct(fields) => fields
                 .iter_field_refs()
-                .any(|field| field.dtype.any_time_unit(f)),
+                .any(|field| field.dtype.contains_time_unit(f)),
             #[cfg(feature = "dtype-map")]
-            Map(map) => map.key().any_time_unit(f) || map.value().any_time_unit(f),
+            Map(map) => map.key().contains_time_unit(f) || map.value().contains_time_unit(f),
             _ => false,
         }
     }
@@ -900,7 +864,7 @@ impl DataType {
         others: impl IntoIterator<Item = impl Borrow<DataType>>,
     ) {
         let mut others = others.into_iter();
-        while self.any_time_unit(|tu| tu != TimeUnit::Nanoseconds)
+        while self.contains_time_unit(|tu| tu != TimeUnit::Nanoseconds)
             && let Some(other) = others.next()
         {
             self.merge_time_units(other.borrow(), |tu, other_tu| tu.min(other_tu));
@@ -931,7 +895,7 @@ impl DataType {
             #[cfg(feature = "dtype-struct")]
             (Struct(fields), Struct(other_fields)) => {
                 for (name, dtype) in Arc::make_mut(fields).iter_mut() {
-                    if !dtype.contains_time_units() {
+                    if !dtype.contains_time_unit(|_| true) {
                         continue;
                     }
                     if let Some(other) = other_fields.get(name) {
@@ -946,123 +910,53 @@ impl DataType {
     }
 
     pub fn contains_enums(&self) -> bool {
-        use DataType::*;
-        match self {
-            #[cfg(feature = "dtype-categorical")]
-            Enum(_, _) => true,
-            List(inner) => inner.contains_enums(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_enums(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_enums()),
-            #[cfg(feature = "dtype-map")]
-            Map(map) => map.key().contains_enums() || map.value().contains_enums(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_enums(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_enum)
     }
 
     pub fn contains_objects(&self) -> bool {
-        use DataType::*;
-        match self {
-            #[cfg(feature = "object")]
-            Object(_) => true,
-            List(inner) => inner.contains_objects(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_objects(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_objects()),
-            #[cfg(feature = "dtype-map")]
-            Map(map) => map.key().contains_objects() || map.value().contains_objects(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_objects(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_object)
     }
 
     pub fn contains_map(&self) -> bool {
-        use DataType as D;
-        match self {
-            #[cfg(feature = "dtype-map")]
-            D::Map(_) => true,
-            D::List(inner) => inner.contains_map(),
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_map(),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_map()),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_map(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_map)
     }
 
     pub fn contains_list_recursive(&self) -> bool {
-        use DataType as D;
-        match self {
-            D::List(_) => true,
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_list_recursive(),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_list_recursive()),
-            // The storage of a Map is a list, so its offsets need the same
-            // normalization a `List` needs.
-            #[cfg(feature = "dtype-map")]
-            D::Map(_) => true,
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_list_recursive(),
-            _ => false,
-        }
+        // The storage of a Map is a list, so its offsets need the same
+        // normalization a `List` needs.
+        self.satisfies_recursive(|dt| dt.is_list() || dt.is_map())
     }
 
     pub fn contains_unknown(&self) -> bool {
-        use DataType as D;
-        match self {
-            D::Unknown(_) => true,
-            D::List(inner) => inner.contains_unknown(),
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_unknown(),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_unknown()),
-            #[cfg(feature = "dtype-map")]
-            D::Map(map) => map.key().contains_unknown() || map.value().contains_unknown(),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_unknown(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_unknown)
     }
 
-    pub fn contains_dtype_recursive(&self, dtype: &DataType) -> bool {
-        if self == dtype {
-            return true;
-        }
-        use DataType as D;
-        match self {
-            D::List(inner) => inner.contains_dtype_recursive(dtype),
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_dtype_recursive(dtype),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_dtype_recursive(dtype)),
-            #[cfg(feature = "dtype-map")]
-            D::Map(map) => {
-                map.key().contains_dtype_recursive(dtype)
-                    || map.value().contains_dtype_recursive(dtype)
-            },
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_dtype_recursive(dtype),
-            _ => false,
+    /// Return whether `predicate` holds for this dtype or any dtype nested within it.
+    pub fn satisfies_recursive(&self, predicate: impl Fn(&DataType) -> bool) -> bool {
+        return satisfies_recursive(self, &predicate);
+
+        fn satisfies_recursive<F: Fn(&DataType) -> bool>(dtype: &DataType, predicate: &F) -> bool {
+            if predicate(dtype) {
+                return true;
+            }
+            use DataType as D;
+            match dtype {
+                D::List(inner) => satisfies_recursive(inner, predicate),
+                #[cfg(feature = "dtype-array")]
+                D::Array(inner, _) => satisfies_recursive(inner, predicate),
+                #[cfg(feature = "dtype-struct")]
+                D::Struct(fields) => fields
+                    .iter_field_refs()
+                    .any(|field| satisfies_recursive(field.dtype, predicate)),
+                #[cfg(feature = "dtype-map")]
+                D::Map(map) => {
+                    satisfies_recursive(map.key(), predicate)
+                        || satisfies_recursive(map.value(), predicate)
+                },
+                #[cfg(feature = "dtype-extension")]
+                D::Extension(_, storage) => satisfies_recursive(storage, predicate),
+                _ => false,
+            }
         }
     }
 

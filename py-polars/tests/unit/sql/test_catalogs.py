@@ -4633,6 +4633,36 @@ def test_insert_catalog_table(lake: CountingCatalog, name: str) -> None:
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("VALUES (5, 'a''''b')", (5, "a''b")),
+        (
+            "SELECT array_sum(list_transform([1, 2], lambda x: x + 1)) AS k, 'l' AS v",
+            (5, "l"),
+        ),
+        (
+            "WITH s AS (SELECT k, v FROM lineitem WHERE k = 1) "
+            "SELECT k + 100 AS k, tag(v) AS v FROM s",
+            (101, "a!"),
+        ),
+    ],
+)
+def test_catalog_write_rows_as_query(
+    lake: CountingCatalog, query: str, expected: tuple[Any, ...]
+) -> None:
+    # a catalog write writes the rows its query gives when read directly
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE MACRO tag(x) AS x || '!'")
+    direct = ctx.execute(query, eager=True)
+    assert direct.rows() == [expected]
+    ctx.execute(f"INSERT INTO lineitem {query}")
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), expected]
+    ctx.execute(f"CREATE TABLE t AS {query}")
+    assert_frame_equal(ctx.execute("SELECT * FROM t", eager=True), direct)
+
+
+@pytest.mark.write_disk
 def test_insert_catalog_table_columns(lake: CountingCatalog) -> None:
     from polars.exceptions import ColumnNotFoundError, DuplicateError
 

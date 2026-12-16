@@ -83,6 +83,7 @@ chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 color-backtrace = { version = "0.7.2", default-features = false, features = ["use-btparse-crate"] }
 compact_str = { version = "0.10.0", features = ["serde"] }
+crc32fast = "1.5"
 crossbeam-channel = "0.5.15"
 crossbeam-deque = "0.8.5"
 crossbeam-queue = "0.3"
@@ -95,6 +96,7 @@ fast-float2 = { version = "^0.2.2" }
 fastrand = "2.3.0"
 flate2 = { version = "1", default-features = false }
 foldhash = "0.2.0"
+fs4 = { version = "1.1", default-features = false }
 futures = "0.3.25"
 getrandom = "0.4"
 half = { version = "2.7.1", features = ["num-traits"] }
@@ -106,6 +108,7 @@ itoa = "1.0.6"
 libc = "0.2"
 libloading = "0.9.0"
 libm = "0.2"
+lz4_flex = "0.14"
 memchr = "2.6"
 memmap = { package = "memmap2", version = "0.9" }
 murmur3 = "0.5.2"
