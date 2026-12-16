@@ -518,6 +518,33 @@ def test_series_init_pandas_timestamp_out_of_datetime_range() -> None:
 
 
 @pytest.mark.parametrize(
+    ("value", "dtype", "expected"),
+    [
+        (pd.Timestamp(np.datetime64(2**62, "ms")), None, pl.Datetime("ms")),
+        (
+            pd.Timestamp(np.datetime64(2**62, "ms"), tz="UTC"),
+            None,
+            pl.Datetime("ms", "UTC"),
+        ),
+        (
+            pd.Timestamp(np.datetime64(2**62, "ms"), tz="UTC"),
+            pl.Datetime("ms"),
+            pl.Datetime("ms", "UTC"),
+        ),
+        (pd.Timedelta(np.timedelta64(2**62, "s")), None, pl.Duration("ms")),
+    ],
+)
+def test_series_init_pandas_temporal_out_of_range_non_strict(
+    value: pd.Timestamp | pd.Timedelta,
+    dtype: PolarsDataType | None,
+    expected: PolarsDataType,
+) -> None:
+    # (nulls, with the unit and zone of in-range values like them)
+    result = pl.Series([None, value], dtype=dtype, strict=False)
+    assert_series_equal(result, pl.Series([None, None], dtype=expected))
+
+
+@pytest.mark.parametrize(
     ("values", "dtype"),
     [
         ([time(1)], pl.Datetime("ns")),

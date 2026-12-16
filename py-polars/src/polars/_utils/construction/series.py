@@ -12,8 +12,13 @@ from typing import (
 
 import polars._reexport as pl
 import polars._utils.construction as plc
-from polars._dependencies import _PYARROW_AVAILABLE, _check_for_numpy
+from polars._dependencies import (
+    _PYARROW_AVAILABLE,
+    _check_for_numpy,
+    _check_for_pandas,
+)
 from polars._dependencies import numpy as np
+from polars._dependencies import pandas as pd
 from polars._dependencies import pyarrow as pa
 from polars._utils.construction.dataframe import _sequence_of_dict_to_pydf
 from polars._utils.construction.utils import (
@@ -66,7 +71,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from polars import DataFrame, Series
-    from polars._dependencies import pandas as pd
     from polars._typing import PolarsDataType
 
 
@@ -290,7 +294,24 @@ def sequence_to_pyseries(
             s = s.str.strptime(dtype, strict=strict)  # type: ignore[arg-type]
         elif s.dtype == Null:
             # (all values were null, or overflowed `time_unit` with `strict=False`)
-            if (
+            if _check_for_pandas(value):
+                # pandas values carry their own unit and zone, so take the dtype of
+                # in-range values like them.
+                kinds = {
+                    (type(v), v.unit, getattr(v, "tz", None)): v
+                    for v in values
+                    if isinstance(v, (pd.Timestamp, pd.Timedelta))
+                }
+                like = [
+                    pd.Timestamp(0, tz=v.tz).as_unit(v.unit)
+                    if isinstance(v, pd.Timestamp)
+                    else pd.Timedelta(0).as_unit(v.unit)
+                    for v in kinds.values()
+                ]
+                dtype = PySeries.new_from_any_values(
+                    name, like, strict, time_unit=time_unit
+                ).dtype()
+            elif (
                 isinstance(dtype, Datetime)
                 and time_zone is None
                 and isinstance(value, datetime)
