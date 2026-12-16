@@ -23,7 +23,7 @@ use polars_utils::python_function::PythonObject;
 use crate::dsl::MetadataPerSource::Unresolved;
 #[cfg(feature = "python")]
 use crate::dsl::python_dsl::PythonScanSource;
-use crate::dsl::{DatasetProvider, DslPlan, FileScanDsl, FileScanIR, UnifiedScanArgs};
+use crate::dsl::{Dataset, DslPlan, FileScanDsl, FileScanIR, UnifiedScanArgs};
 use crate::plans::hive::HivePartitionsDf;
 use crate::plans::iterator::ArenaLpIter;
 use crate::plans::optimizer::ApplyScanPredicateFn;
@@ -806,7 +806,7 @@ fn rebuild_scan_from_expanded(
 
         #[cfg(feature = "python")]
         FileScanDsl::PythonDataset { dataset_object } => FileScanIR::Dataset {
-            provider: DatasetProvider::Python(dataset_object),
+            dataset: Dataset::Python(dataset_object),
             cached_ir: Default::default(),
         },
 
@@ -888,18 +888,18 @@ fn rebuild_scan_from_expanded(
     Ok(())
 }
 
-/// Asks the provider for the scan that answers `request`. `None` if the expansion with the
+/// Asks `dataset` for the scan that answers `request`. `None` if the expansion with the
 /// given version is still current.
 #[cfg_attr(not(feature = "python"), expect(unused_variables))]
 fn to_dataset_scan(
-    provider: &DatasetProvider,
+    dataset: &Dataset,
     existing_resolved_version_key: Option<&str>,
     request: &DatasetScanRequest,
     context: &ExpansionContext,
 ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
-    match *provider {
+    match *dataset {
         #[cfg(feature = "python")]
-        DatasetProvider::Python(ref provider) => provider.to_dataset_scan(
+        Dataset::Python(ref provider) => provider.to_dataset_scan(
             existing_resolved_version_key,
             request.limit,
             request.projection.as_deref(),
@@ -926,11 +926,7 @@ fn expand_dataset(
         unreachable!()
     };
 
-    let FileScanIR::Dataset {
-        provider,
-        cached_ir,
-    } = scan_type.as_mut()
-    else {
+    let FileScanIR::Dataset { dataset, cached_ir } = scan_type.as_mut() else {
         unreachable!()
     };
 
@@ -940,7 +936,7 @@ fn expand_dataset(
     if config::verbose() {
         eprintln!(
             "expand_datasets(): python[{}]: limit: {:?}, project: {}",
-            provider.name(),
+            dataset.name(),
             request.limit,
             request.projection.as_ref().map_or(
                 PlSmallStr::from_static("all"),
@@ -955,7 +951,7 @@ fn expand_dataset(
         .map(|resolved| resolved.version.as_str());
 
     if let Some((expanded_dsl, version)) =
-        to_dataset_scan(provider, existing_resolved_version_key, &request, context)?
+        to_dataset_scan(dataset, existing_resolved_version_key, &request, context)?
     {
         *guard = Some(ExpandedDataset {
             version,
@@ -966,9 +962,9 @@ fn expand_dataset(
         })
     }
 
-    // The `provider` borrow of `scan_ir` must end before the rebuild below.
+    // The `dataset` borrow of `scan_ir` must end before the rebuild below.
     #[cfg(feature = "python")]
-    let dataset_name = provider.name();
+    let dataset_name = dataset.name();
 
     let ExpandedDataset {
         version: _,

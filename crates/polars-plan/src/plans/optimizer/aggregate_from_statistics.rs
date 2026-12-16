@@ -10,7 +10,7 @@ use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
 
 use super::expand_datasets::expand_dataset_scans_with_statistics;
-use crate::dsl::{DatasetProvider, FileScanIR, StatisticsBounds};
+use crate::dsl::{Dataset, FileScanIR, StatisticsBounds};
 use crate::plans::iterator::ArenaLpIter;
 use crate::plans::stats::{counts, sum_if_all_known};
 use crate::plans::{AExpr, IR, IRAggExpr, IRFunctionExpr, LiteralValue};
@@ -44,7 +44,7 @@ pub(super) fn aggregate_from_statistics(
     expr_arena: &mut Arena<AExpr>,
 ) -> PolarsResult<()> {
     let mut candidates = vec![];
-    // The columns each scan's provider is asked statistics for.
+    // The columns each scan's dataset is asked statistics for.
     let mut scans: PlIndexMap<Node, Vec<PlSmallStr>> = PlIndexMap::new();
     // A select under a duplicated subplan is reached once per parent.
     let mut seen = PlIndexSet::new();
@@ -55,7 +55,7 @@ pub(super) fn aggregate_from_statistics(
         if !seen.insert(select) {
             continue;
         }
-        let Some((provider, schema)) = whole_dataset_scan(ir_arena.get(*input)) else {
+        let Some((dataset, schema)) = whole_dataset_scan(ir_arena.get(*input)) else {
             continue;
         };
         let mut aggregates = vec![];
@@ -73,7 +73,7 @@ pub(super) fn aggregate_from_statistics(
             }
         }
         // A lone `len()` is already answered from the row count at lowering.
-        if columns.is_empty() || !provider.has_tight_statistics()? {
+        if columns.is_empty() || !dataset.has_tight_statistics()? {
             continue;
         }
         let scan_columns = scans.entry(*input).or_default();
@@ -133,9 +133,9 @@ pub(super) fn aggregate_from_statistics(
     Ok(())
 }
 
-/// The provider and schema of `ir`, if it scans every row of a dataset: no filter, slice or
+/// The dataset and schema of `ir`, if it scans every row of a dataset: no filter, slice or
 /// row index.
-fn whole_dataset_scan(ir: &IR) -> Option<(&DatasetProvider, &Schema)> {
+fn whole_dataset_scan(ir: &IR) -> Option<(&Dataset, &Schema)> {
     let IR::Scan {
         scan_type,
         file_info,
@@ -146,14 +146,14 @@ fn whole_dataset_scan(ir: &IR) -> Option<(&DatasetProvider, &Schema)> {
     else {
         return None;
     };
-    let FileScanIR::Dataset { provider, .. } = scan_type.as_ref() else {
+    let FileScanIR::Dataset { dataset, .. } = scan_type.as_ref() else {
         return None;
     };
     (args.row_index.is_none()
         && args.pre_slice.is_none()
         && args.include_file_paths.is_none()
         && args.derived_columns().next().is_none())
-    .then_some((provider, file_info.schema.as_ref()))
+    .then_some((dataset, file_info.schema.as_ref()))
 }
 
 /// Collects the aggregates under `node`. Anything besides literals, casts and arithmetic

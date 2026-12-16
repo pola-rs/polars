@@ -2355,7 +2355,7 @@ impl SourcesToFileInfo {
                             .map_or_else(ScanStats::unknown, ScanStats::exact_rows),
                     },
                     FileScanIR::Dataset {
-                        provider: DatasetProvider::Python(dataset_object),
+                        dataset: Dataset::Python(dataset_object),
                         cached_ir: Default::default(),
                     },
                 ))

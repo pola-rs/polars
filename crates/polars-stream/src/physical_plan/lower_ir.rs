@@ -1065,7 +1065,7 @@ fn lower_ir_inner(
                     ) as _,
                     #[cfg(feature = "python")]
                     FileScanIR::Dataset {
-                        provider: _,
+                        dataset: _,
                         cached_ir,
                     } => {
                         use crate::physical_plan::io::python_dataset::python_dataset_scan_to_reader_builder;

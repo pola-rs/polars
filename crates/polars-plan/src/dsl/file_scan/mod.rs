@@ -30,8 +30,8 @@ pub mod deletion;
 mod field_selection;
 pub(crate) use field_selection::insert_merged;
 pub use field_selection::{FieldSelection, ScanFieldSelection};
-mod dataset_provider;
-pub use dataset_provider::DatasetProvider;
+mod dataset;
+pub use dataset::Dataset;
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -349,7 +349,7 @@ pub enum FileScanIR {
 
     #[strum(serialize = "PythonDataset")]
     Dataset {
-        provider: DatasetProvider,
+        dataset: Dataset,
         cached_ir: Arc<Mutex<Option<ExpandedDataset>>>,
     },
 
@@ -522,7 +522,7 @@ impl FileScanIR {
             #[cfg(feature = "json")]
             Self::NDJson { options: _ } => {},
             Self::Dataset {
-                provider: _,
+                dataset: _,
                 cached_ir,
             } => {
                 if first_file_dropped {
@@ -1226,7 +1226,7 @@ mod _file_scan_eq_hash {
         },
 
         Dataset {
-            provider: usize,
+            dataset: usize,
             cached_ir: usize,
         },
 
@@ -1281,11 +1281,8 @@ mod _file_scan_eq_hash {
                     metadata: metadata.as_ref().map(arc_as_ptr),
                 },
 
-                FileScanIR::Dataset {
-                    provider,
-                    cached_ir,
-                } => FileScanEqHashWrap::Dataset {
-                    provider: provider.as_ptr(),
+                FileScanIR::Dataset { dataset, cached_ir } => FileScanEqHashWrap::Dataset {
+                    dataset: dataset.as_ptr(),
                     cached_ir: arc_as_ptr(cached_ir),
                 },
 
