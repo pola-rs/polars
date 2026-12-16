@@ -70,7 +70,7 @@ pub(crate) fn scan(
     )?)
 }
 
-/// The schema of the table. Reads no manifest.
+/// The schema of the table. Reads no manifest, unless its partition spec is unknown.
 pub(crate) fn schema(
     plugin: &Plugin,
     mut request: Request,

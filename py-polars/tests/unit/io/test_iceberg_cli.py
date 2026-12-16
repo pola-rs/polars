@@ -393,21 +393,15 @@ def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
         assert query(f"SELECT k FROM read_iceberg('{uri}')").rows() == [(k,)]
 
 
-class Files(NamedTuple):
-    """A table with the data file of each append."""
-
-    tbl: Any
-    paths: list[Path]
-
-
-def append_each(tbl: Any, tables: list[pa.Table]) -> Files:
+def append_each(tbl: Any, tables: list[pa.Table]) -> list[Path]:
+    """Append each table, and return its data file."""
     paths: list[Path] = []
     for table in tables:
         tbl.append(table)
         added = {path_of(task.file.file_path) for task in tbl.scan().plan_files()}
         (path,) = added.difference(paths)
         paths.append(path)
-    return Files(tbl, paths)
+    return paths
 
 
 def test_cli_read_iceberg_skips_files(tmp_path: Path) -> None:
@@ -429,7 +423,7 @@ def test_cli_read_iceberg_skips_files(tmp_path: Path) -> None:
         pl.DataFrame(row, schema={"k": pl.Int64, "p": pl.Int32, "x": pl.Float64})
         for row in rows
     ]
-    tbl, paths = append_each(tbl, [df.to_arrow() for df in frames])
+    paths = append_each(tbl, [df.to_arrow() for df in frames])
     with tbl.update_schema() as update:
         update.update_column("p", LongType())
     tbl = catalog.load_table(tbl.name())

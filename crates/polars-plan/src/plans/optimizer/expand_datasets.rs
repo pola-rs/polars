@@ -707,7 +707,7 @@ fn rebuild_scan_from_expanded(
     } = resolved_unified_scan_args.as_ref()
     else {
         panic!(
-            "invalid scan args from python dataset resolve: {:?}",
+            "invalid scan args from dataset expansion: {:?}",
             resolved_unified_scan_args
         )
     };
