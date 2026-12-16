@@ -132,7 +132,7 @@ impl EwmSummary {
 }
 
 /// An exclusive prefix from which the ordinary row kernels can resume.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmPrefix {
     pub(super) options: EWMOptions,
@@ -146,7 +146,9 @@ impl EwmPrefix {
         assert!((0.0..=1.0).contains(&options.alpha));
         Self {
             options,
-            ..Self::default()
+            count: 0,
+            trailing: 0,
+            moments: Moments::default(),
         }
     }
 
