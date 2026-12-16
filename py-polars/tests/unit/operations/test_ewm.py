@@ -35,6 +35,16 @@ def test_ewm_mean_difference_overflow() -> None:
     assert_series_equal(result["x"], pl.Series("x", [x, -x / 3, -x / 7]))
 
 
+def test_ewm_alpha_one() -> None:
+    lf = pl.LazyFrame({"x": [1e36, None, 1e18, 1.0]})
+    x = pl.col("x")
+    result = lf.select(
+        mean=x.ewm_mean(alpha=1, min_samples=2),
+        var=x.ewm_var(alpha=1, min_samples=2, bias=True),
+    ).collect()
+    assert result.rows() == [(None, None), (None, None), (1e18, 0.0), (1.0, 0.0)]
+
+
 def test_ewm_mean() -> None:
     s = pl.Series([2, 5, 3])
 

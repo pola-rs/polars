@@ -46,11 +46,12 @@ impl EwmKernel for EwmMeanState {
         let new_value_weight = if self.adjust { 1.0 } else { self.alpha };
 
         values.map(move |opt_v| {
-            if self.non_null_count == 0
-                && let Some(v) = opt_v
+            if let Some(v) = opt_v
+                && (self.non_null_count == 0
+                    || (self.alpha == 1.0 && self.weighted_mean.is_finite() && v.is_finite()))
             {
-                // Initialize
-                self.non_null_count = 1;
+                // With zero decay, `mean + (v - mean)` can lose v to cancellation.
+                self.non_null_count += 1;
                 self.weighted_mean = v;
                 self.weight = 1.0;
             } else {
