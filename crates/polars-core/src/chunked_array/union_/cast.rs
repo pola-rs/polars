@@ -40,7 +40,7 @@ impl UnionChunked {
         // `ensure_union_cast` checked that every source variant is in the target.
         let target: Vec<usize> = from_fields
             .iter()
-            .map(|f| to_fields.iter().position(|g| g.name() == f.name()).unwrap())
+            .map(|f| to_fields.index_of(f.name()).unwrap())
             .collect();
         let identity = target.iter().enumerate().all(|(s, &t)| s == t);
         let recast: Vec<bool> = from_fields

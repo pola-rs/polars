@@ -52,12 +52,11 @@ impl UnionMatchKernel {
     ) -> PolarsResult<Column> {
         state.should_stop()?;
         let height = rows.len();
-        let idx = IdxCa::from_slice(PlSmallStr::EMPTY, rows);
         let gather = |c: &Column| {
             if c.len() == 1 {
                 Ok(c.new_from_index(0, height))
             } else {
-                c.take(&idx)
+                c.take_slice(rows)
             }
         };
         let mut columns = Vec::with_capacity(branch.inputs.len() + 1);
