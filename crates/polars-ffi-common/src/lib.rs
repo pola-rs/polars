@@ -12,6 +12,10 @@ mod unwind;
 mod vec;
 mod waker;
 
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::num::NonZero;
+use std::ptr::NonNull;
+
 pub use future::FfiFuture;
 pub use option::FfiOption;
 pub use result::FfiResult;
@@ -29,8 +33,10 @@ pub use vec::FfiVec;
 /// created it.
 pub unsafe trait FfiSafe {}
 
+// Primitives.
 unsafe impl FfiSafe for () {}
 unsafe impl FfiSafe for bool {}
+unsafe impl FfiSafe for char {}
 unsafe impl FfiSafe for u8 {}
 unsafe impl FfiSafe for u16 {}
 unsafe impl FfiSafe for u32 {}
@@ -43,6 +49,26 @@ unsafe impl FfiSafe for i64 {}
 unsafe impl FfiSafe for i128 {}
 unsafe impl FfiSafe for f32 {}
 unsafe impl FfiSafe for f64 {}
+unsafe impl FfiSafe for NonZero<u8> {}
+unsafe impl FfiSafe for NonZero<u16> {}
+unsafe impl FfiSafe for NonZero<u32> {}
+unsafe impl FfiSafe for NonZero<u64> {}
+unsafe impl FfiSafe for NonZero<u128> {}
+unsafe impl FfiSafe for NonZero<i8> {}
+unsafe impl FfiSafe for NonZero<i16> {}
+unsafe impl FfiSafe for NonZero<i32> {}
+unsafe impl FfiSafe for NonZero<i64> {}
+unsafe impl FfiSafe for NonZero<i128> {}
+
+// Types that are FFI-safe if `T` is.
 unsafe impl<T: FfiSafe, const N: usize> FfiSafe for [T; N] {}
 unsafe impl<T: FfiSafe> FfiSafe for &T {}
 unsafe impl<T: FfiSafe> FfiSafe for &mut T {}
+unsafe impl<T: FfiSafe> FfiSafe for Option<&T> {}
+unsafe impl<T: FfiSafe> FfiSafe for Option<&mut T> {}
+unsafe impl<T: FfiSafe> FfiSafe for *const T {}
+unsafe impl<T: FfiSafe> FfiSafe for *mut T {}
+unsafe impl<T: FfiSafe> FfiSafe for NonNull<T> {}
+unsafe impl<T: FfiSafe> FfiSafe for Option<NonNull<T>> {}
+unsafe impl<T: FfiSafe> FfiSafe for MaybeUninit<T> {}
+unsafe impl<T: FfiSafe> FfiSafe for ManuallyDrop<T> {}
