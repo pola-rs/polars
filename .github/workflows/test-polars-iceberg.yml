@@ -1,11 +1,11 @@
 name: Test polars-iceberg compatibility
 
 # Pairs of Polars and the polars-iceberg plugin that users can install:
-# * `released-polars`: the plugin of this checkout with released Polars versions, 2.1.0 (the first
-#   with the plugin) and the latest. They must negotiate the newest plugin ID they share and plan
-#   scans as PyIceberg does. The release of polars-iceberg runs this on the wheel it publishes.
-# * `released-plugin`: this Polars with polars-iceberg 0.1.1, which provides only `iceberg.v1`.
-#   Kept while Polars supports `iceberg.v1`.
+# * `released-polars`: the plugin of this checkout with the first Polars release that supports the
+#   plugin, and with the latest. They must negotiate the newest plugin ID they share and plan scans
+#   as PyIceberg does. The release of polars-iceberg runs this on the wheel it publishes.
+# * `released-plugin`: this Polars with the last polars-iceberg release that provides only
+#   `iceberg.v1`. Kept while Polars supports `iceberg.v1`.
 # * `cli`: the `polars` command of this checkout, which has the plugin linked in, in a container
 #   without Python. It must read the tables of `test_iceberg_cli.py` as this Polars does.
 
@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Empty: the latest release.
+        # The first release that supports the plugin, and the latest (empty).
         polars-version: ['2.1.0', '']
 
     steps:
@@ -143,7 +143,7 @@ jobs:
           pip install --no-deps -e .
           maturin develop --manifest-path runtime/polars-runtime-32/Cargo.toml --features numa
 
-      - name: Install polars-iceberg 0.1.1
+      - name: Install the released polars-iceberg
         run: |
           uv pip install --no-deps "polars-iceberg==0.1.1"
           python -c 'import polars_iceberg'

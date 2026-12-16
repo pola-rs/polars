@@ -44,7 +44,7 @@ static METADATA_CACHE: LazyLock<Result<Arc<MetadataFileCache>, String>> = LazyLo
 
 /// Plan a scan of the current snapshot of the table with its metadata file at
 /// `metadata_location`, an absolute path or a URL. Cloud credentials come from the environment.
-/// Blocks.
+/// Blocking.
 pub fn scan_metadata_file(planner: Planner, metadata_location: &str) -> PolarsResult<DslPlan> {
     let metadata_cache = METADATA_CACHE
         .as_ref()

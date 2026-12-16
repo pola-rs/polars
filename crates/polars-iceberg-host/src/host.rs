@@ -180,7 +180,6 @@ unsafe extern "C" fn storage_head(
 }
 
 /// Call a plugin's `plan` with the host functions. Also returns the table's name mapping.
-/// Blocks.
 pub(crate) fn call_plugin<O>(
     plugin_name: &str,
     metadata_location: &str,
