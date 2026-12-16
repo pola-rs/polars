@@ -1849,3 +1849,74 @@ def test_concat_list_all_null_list_eval_scalar_31086() -> None:
         pl.concat_list("a", pl.col("b").list.eval(pl.element()))
     ).to_series()
     assert_series_equal(out, pl.Series("a", [None, None], dtype=pl.List(pl.Int64)))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        (pl.Int8, [1, -2, 3]),
+        (pl.Int64, [1, -2, 3]),
+        (pl.UInt32, [1, 2, 3]),
+        (pl.Int128, [1, -(2**100), 3]),
+        (pl.Float32, [1.5, -2.5, 3.5]),
+        (pl.Float64, [1.5, float("nan"), 3.5]),
+        (pl.Boolean, [True, False, True]),
+        (pl.Decimal(10, 2), [Decimal("1.23"), Decimal("-4.56"), Decimal("7.89")]),
+        (pl.Date, [date(2020, 1, 1), date(1970, 1, 2), date(2030, 12, 31)]),
+        (pl.Datetime("us", "UTC"), [datetime(2020, 1, 1, tzinfo=UTC)] * 3),
+        (pl.Duration("ms"), [timedelta(seconds=1), timedelta(0), timedelta(days=-1)]),
+        (pl.Time, [time(1), time(2, 30), time(23, 59)]),
+        (pl.Categorical, ["a", "b", "a"]),
+        (pl.Enum(["x", "y", "z"]), ["z", "x", "y"]),
+    ],
+)
+def test_list_apply_numeric_children(dtype: PolarsDataType, values: list[Any]) -> None:
+    a, b, c = values
+    # Null and empty rows before, between and after the first two non-empty lists.
+    rows: list[list[Any] | None] = [None, [], [a, None, b], [], None, [c], None]
+    s = pl.Series("x", rows, dtype=pl.List(dtype))
+
+    assert_series_equal(s.list.gather_every(1), s)
+    assert_series_equal(s.list.shift(0), s)
+    expected = pl.Series(
+        "x", [None, [], [a, b], [], None, [c], None], dtype=pl.List(dtype)
+    )
+    assert_series_equal(s.list.gather_every(2), expected)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [None, None],
+        [[], None, []],
+        [None, [], [1, 2], [], None],
+        [[1], [2, 3], [4, 5, 6]],
+        [],
+    ],
+)
+def test_list_apply_numeric_children_edge_cases(rows: list[list[int] | None]) -> None:
+    s = pl.Series("x", rows, dtype=pl.List(pl.Int64))
+    assert_series_equal(s.list.gather_every(1), s)
+    assert_series_equal(s.list.shift(0), s)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"), [(pl.Int64, [1, 2, 3]), (pl.Boolean, [True, False, True])]
+)
+def test_list_apply_single_non_empty_child_is_not_copied(
+    dtype: PolarsDataType, values: list[Any]
+) -> None:
+    s = pl.Series([None, [], values, [], None], dtype=pl.List(dtype))
+    out = s.list.shift(0)
+    assert_series_equal(out, s)
+
+    def values_address(s: pl.Series) -> int:
+        return int(s.to_arrow().values.buffers()[1].address)  # type: ignore[attr-defined]
+
+    assert values_address(out) == values_address(s)
+
+
+def test_list_sample_error_in_later_row() -> None:
+    s = pl.Series([[1, 2, 3], [4, 5, 6], [7]])
+    with pytest.raises(ShapeError, match="cannot take a larger sample"):
+        s.list.sample(n=2)
