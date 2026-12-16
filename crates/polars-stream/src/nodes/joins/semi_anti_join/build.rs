@@ -22,6 +22,7 @@ use crate::nodes::joins::flush::{BuildPlan, BuildTarget, JoinPartition};
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
 use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
 use crate::nodes::joins::{BufferedStream, select_key_columns};
+use crate::utils::table_reserve::TableReserve;
 
 #[derive(Default)]
 pub struct LocalBuilder {
@@ -50,8 +51,7 @@ pub struct GroupTableBuilder {
 }
 
 impl GroupTableBuilder {
-    /// Reserves room for a quarter more keys than `estimated_keys`. The rows are kept if `schema`
-    /// is given.
+    /// Reserves room for `estimated_keys` keys. The rows are kept if `schema` is given.
     pub fn new(
         index: usize,
         grouper: &dyn Grouper,
@@ -59,7 +59,8 @@ impl GroupTableBuilder {
         estimated_keys: usize,
     ) -> Self {
         let mut grouper = grouper.new_empty();
-        grouper.reserve(estimated_keys * 5 / 4);
+        let reserve = TableReserve::for_estimate(estimated_keys);
+        grouper.reserve_split(reserve.table, reserve.storage);
         Self {
             index,
             grouper,

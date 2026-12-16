@@ -19,7 +19,13 @@ pub trait KeyStore<K>: Send + Sync + 'static {
 
     fn num_buckets(&self) -> usize;
 
-    fn reserve(&mut self, additional: usize, random_state: &PlRandomState);
+    fn reserve(&mut self, additional: usize, random_state: &PlRandomState) {
+        self.reserve_split(additional, additional, random_state);
+    }
+
+    /// Reserves room for `table` more keys in the hash table and `storage` more keys in the key
+    /// storage, if the keys are stored outside the table.
+    fn reserve_split(&mut self, table: usize, storage: usize, random_state: &PlRandomState);
 
     fn prefetch_insert(&self, hash: u64);
 
@@ -81,9 +87,9 @@ impl<K: GroupKey> KeyStore<K> for InlineKeys<K> {
     }
 
     #[inline(always)]
-    fn reserve(&mut self, additional: usize, random_state: &PlRandomState) {
+    fn reserve_split(&mut self, table: usize, _storage: usize, random_state: &PlRandomState) {
         self.table
-            .reserve(additional, |(k, _)| random_state.tot_hash_one(*k));
+            .reserve(table, |(k, _)| random_state.tot_hash_one(*k));
     }
 
     #[inline(always)]
@@ -162,12 +168,12 @@ impl<K: GroupKey> KeyStore<K> for DenseKeys<K> {
     }
 
     #[inline(always)]
-    fn reserve(&mut self, additional: usize, random_state: &PlRandomState) {
+    fn reserve_split(&mut self, table: usize, storage: usize, random_state: &PlRandomState) {
         let keys = &self.keys;
-        self.table.reserve(additional, |g| unsafe {
+        self.table.reserve(table, |g| unsafe {
             random_state.tot_hash_one(*keys.get_unchecked(*g as usize))
         });
-        self.keys.reserve(additional);
+        self.keys.reserve(storage);
     }
 
     #[inline(always)]
@@ -443,8 +449,8 @@ where
         Box::new(Self::new())
     }
 
-    fn reserve(&mut self, additional: usize) {
-        self.keys.reserve(additional, &self.random_state);
+    fn reserve_split(&mut self, table: usize, storage: usize) {
+        self.keys.reserve_split(table, storage, &self.random_state);
     }
 
     fn num_groups(&self) -> IdxSize {
@@ -564,5 +570,30 @@ where
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_keys_reserve_split_sizes_table_and_keys_apart() {
+        let random_state = PlRandomState::default();
+        let mut store = DenseKeys::<i128>::new();
+        let mut insert = |store: &mut DenseKeys<i128>, keys: std::ops::Range<i128>| {
+            for k in keys {
+                store.get_or_insert(random_state.tot_hash_one(k), k, &random_state);
+            }
+        };
+        insert(&mut store, 0..3);
+        store.reserve_split(10, 100, &random_state);
+        assert!((13..103).contains(&store.table.capacity()));
+        let keys_capacity = store.keys.capacity();
+        assert!(keys_capacity >= 103);
+
+        insert(&mut store, 3..100);
+        assert!(store.table.capacity() >= 100);
+        assert_eq!(store.keys.capacity(), keys_capacity);
     }
 }

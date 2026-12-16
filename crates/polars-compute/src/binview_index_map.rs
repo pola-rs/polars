@@ -40,11 +40,17 @@ impl<V> BinaryViewIndexMap<V> {
     }
 
     pub fn reserve(&mut self, additional: usize) {
-        self.table.reserve(additional, |i| unsafe {
+        self.reserve_split(additional, additional);
+    }
+
+    /// Reserves room for `table` more keys in the hash table and `storage` more keys in the key
+    /// storage.
+    pub fn reserve_split(&mut self, table: usize, storage: usize) {
+        self.table.reserve(table, |i| unsafe {
             let tuple = self.tuples.get_unchecked(*i as usize);
             tuple.0.hash.wrapping_mul(self.seed)
         });
-        self.tuples.reserve(additional);
+        self.tuples.reserve(storage);
     }
 
     pub fn len(&self) -> IdxSize {
@@ -375,5 +381,32 @@ impl<'a, 'k, V> VacantEntry<'a, 'k, V> {
             self.entry.insert(tuple_idx);
             &mut self.tuples.last_mut().unwrap_unchecked().1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insert(map: &mut BinaryViewIndexMap<u64>, keys: std::ops::Range<u64>) {
+        for k in keys {
+            if let Entry::Vacant(v) = map.entry(k, &k.to_le_bytes()) {
+                v.insert(k);
+            }
+        }
+    }
+
+    #[test]
+    fn reserve_split_sizes_table_and_tuples_apart() {
+        let mut map = BinaryViewIndexMap::new();
+        insert(&mut map, 0..3);
+        map.reserve_split(10, 100);
+        assert!((13..103).contains(&map.table.capacity()));
+        let tuples_capacity = map.tuples.capacity();
+        assert!(tuples_capacity >= 103);
+
+        insert(&mut map, 3..100);
+        assert!(map.table.capacity() >= 100);
+        assert_eq!(map.tuples.capacity(), tuples_capacity);
     }
 }

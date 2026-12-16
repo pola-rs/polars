@@ -25,6 +25,7 @@ use crate::nodes::joins::BufferedStream;
 use crate::nodes::joins::flush::{BuildPlan, BuildTarget, JoinPartition};
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
 use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
+use crate::utils::table_reserve::TableReserve;
 
 #[derive(Default)]
 pub struct LocalBuilder {
@@ -52,7 +53,7 @@ pub struct PartitionBuilder {
 }
 
 impl PartitionBuilder {
-    /// Reserves room for a quarter more keys than `estimated_keys`.
+    /// Reserves room for `estimated_keys` keys.
     pub fn new(
         index: usize,
         table: &dyn IdxTable,
@@ -60,7 +61,8 @@ impl PartitionBuilder {
         estimated_keys: usize,
     ) -> Self {
         let mut table = table.new_empty();
-        table.reserve(estimated_keys * 5 / 4);
+        let reserve = TableReserve::for_estimate(estimated_keys);
+        table.reserve_split(reserve.table, reserve.storage);
         Self {
             index,
             table,

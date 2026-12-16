@@ -21,7 +21,13 @@ pub trait Grouper: Any + Send + Sync {
     fn new_empty(&self) -> Box<dyn Grouper>;
 
     /// Reserves space for the given number additional groups.
-    fn reserve(&mut self, additional: usize);
+    fn reserve(&mut self, additional: usize) {
+        self.reserve_split(additional, additional);
+    }
+
+    /// Reserves room for `table` more groups in the hash table and `storage` more groups in the
+    /// storage next to it, if there is any.
+    fn reserve_split(&mut self, table: usize, storage: usize);
 
     /// Returns the number of groups in this Grouper.
     fn num_groups(&self) -> IdxSize;

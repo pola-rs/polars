@@ -230,8 +230,8 @@ impl IdxTable for BinviewKeyIdxTable {
         Box::new(Self::new())
     }
 
-    fn reserve(&mut self, additional: usize) {
-        self.idx_map.reserve(additional);
+    fn reserve_split(&mut self, table: usize, storage: usize) {
+        self.idx_map.reserve_split(table, storage);
     }
 
     fn num_keys(&self) -> IdxSize {

@@ -107,8 +107,8 @@ impl Grouper for KeyRowHashGrouper {
         Box::new(Self::new(self.idx_map.layout().clone()))
     }
 
-    fn reserve(&mut self, additional: usize) {
-        self.idx_map.reserve(additional);
+    fn reserve_split(&mut self, table: usize, storage: usize) {
+        self.idx_map.reserve_split(table, storage);
     }
 
     #[inline]

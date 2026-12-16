@@ -48,6 +48,7 @@ use crate::hash_shuffle::split::NullRows;
 use crate::hash_shuffle::store::StoredPartition;
 use crate::metrics::{Metric, MetricUnit, NodeMetricsRegistry, kind};
 use crate::pipe::{RecvPort, SendPort};
+use crate::utils::table_reserve::TableReserve;
 
 /// Which columns of an input's morsels are kept (and spilled), and how the reductions of
 /// that input read them.
@@ -250,7 +251,7 @@ impl GroupByNode {
         let pre_aggs = SplitPreAggs::new(pre_aggs, &partitioner, state)?;
         let num_frames = frames.len();
         let batches = make_batches(frames, self.tuning.batch_bytes());
-        let reserve_groups = (stats.estimated_groups * 5 / 4 / num_partitions as u64) as usize;
+        let reserve = TableReserve::per_partition(stats.estimated_groups, num_partitions);
         let build_at_once = num_partitions <= self.num_pipelines;
         if polars_config::config().verbose() {
             let how = if build_at_once {
@@ -272,8 +273,7 @@ impl GroupByNode {
         let actual_groups = self.actual_groups.reporter();
 
         let (outputs, stored, pre_aggs) = if build_at_once {
-            let outputs =
-                self.build_partitions(pre_aggs, batches, &partitioner, reserve_groups, state)?;
+            let outputs = self.build_partitions(pre_aggs, batches, &partitioner, reserve, state)?;
             actual_groups.add(outputs.iter().map(|(out, _)| out.height() as i64).sum());
             (outputs, Vec::new(), SplitPreAggs::default())
         } else {
@@ -286,7 +286,7 @@ impl GroupByNode {
             pre_aggs,
             self.num_pipelines,
             self.params.clone(),
-            reserve_groups,
+            reserve,
             actual_groups,
             grant,
             stats.partition_grant_bytes(num_partitions),
@@ -301,7 +301,7 @@ impl GroupByNode {
         pre_aggs: SplitPreAggs,
         batches: Vec<Vec<BatchFrame>>,
         partitioner: &HashPartitioner,
-        reserve_groups: usize,
+        reserve: TableReserve,
         state: &StreamingExecutionState,
     ) -> PolarsResult<Vec<(DataFrame, u64)>> {
         // The partition index, its table, and the result and its size once finished.
@@ -310,7 +310,7 @@ impl GroupByNode {
         let num_partitions = partitioner.num_partitions();
         let mut partitions: Vec<Partition> = (0..num_partitions)
             .map(|p| {
-                let table = PartitionTable::new(self.params.clone(), reserve_groups);
+                let table = PartitionTable::new(self.params.clone(), reserve);
                 (p, table, (DataFrame::empty(), 0))
             })
             .collect();

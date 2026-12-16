@@ -180,14 +180,20 @@ impl<V> KeyRowIndexMap<V> {
     }
 
     pub(crate) fn reserve(&mut self, additional: usize) {
+        self.reserve_split(additional, additional);
+    }
+
+    /// Reserves room for `table` more keys in the hash table and `storage` more keys in the key
+    /// rows and values.
+    pub(crate) fn reserve_split(&mut self, table: usize, storage: usize) {
         let (entries, entry_words, seed) = (&self.entries, self.entry_words(), self.seed);
-        self.table.reserve(additional, |i| unsafe {
+        self.table.reserve(table, |i| unsafe {
             entries
                 .get_unchecked(*i as usize * entry_words)
                 .wrapping_mul(seed)
         });
-        self.entries.reserve(additional * entry_words);
-        self.values.reserve(additional);
+        self.entries.reserve(storage * entry_words);
+        self.values.reserve(storage);
     }
 
     pub(crate) fn len(&self) -> IdxSize {
@@ -486,5 +492,40 @@ impl<V> KeyRowIndexMap<V> {
             self.values.len(),
             &buffers,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_split_sizes_table_and_storage_apart() {
+        let df =
+            df!("a" => (0..100i64).collect::<Vec<_>>(), "b" => (0..100i64).collect::<Vec<_>>())
+                .unwrap();
+        let layout = Arc::new(KeyRowLayout::new(df.columns().iter().map(|c| c.dtype())).unwrap());
+        let keys = KeyRowKeys::from_columns(
+            df.columns(),
+            layout.clone(),
+            &Default::default(),
+            true,
+            true,
+        );
+        let mut map = KeyRowIndexMap::<IdxSize>::new(layout);
+        let insert = |map: &mut KeyRowIndexMap<IdxSize>, rows: std::ops::Range<IdxSize>| {
+            let rows: Vec<IdxSize> = rows.collect();
+            unsafe { map.get_or_insert_batch(&keys, &rows, |r| r as IdxSize, &mut Vec::new()) };
+        };
+        insert(&mut map, 0..3);
+        map.reserve_split(10, 100);
+        assert!((13..103).contains(&map.table.capacity()));
+        let capacities = (map.entries.capacity(), map.values.capacity());
+        assert!(capacities.0 >= 103 * map.entry_words());
+        assert!(capacities.1 >= 103);
+
+        insert(&mut map, 3..100);
+        assert!(map.table.capacity() >= 100);
+        assert_eq!((map.entries.capacity(), map.values.capacity()), capacities);
     }
 }

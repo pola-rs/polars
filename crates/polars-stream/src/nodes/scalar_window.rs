@@ -20,6 +20,7 @@ use rayon::prelude::*;
 
 use super::compute_node_prelude::*;
 use crate::morsel::{MorselSeq, SourceToken};
+use crate::utils::table_reserve::TableReserve;
 
 /// The number of hash partitions per pipeline.
 const PARTITIONS_PER_PIPELINE: usize = 16;
@@ -442,15 +443,15 @@ struct Reducer {
 }
 
 impl Reducer {
-    fn new(params: &ScalarWindowParams, estimated_groups: usize) -> Self {
+    fn new(params: &ScalarWindowParams, reserve: TableReserve) -> Self {
         let mut grouper = new_hash_grouper(&params.key_encoder);
-        grouper.reserve(estimated_groups);
+        grouper.reserve_split(reserve.table, reserve.storage);
         let reductions = params
             .windows
             .iter()
             .map(|window| {
                 let mut reduction = window.reduction.new_empty();
-                reduction.reserve(estimated_groups);
+                reduction.reserve(reserve.storage);
                 reduction
             })
             .collect();
@@ -542,7 +543,7 @@ fn reduce_partitions(
             .par_iter()
             .enumerate()
             .map(|(p, estimated_groups)| Partition {
-                reducer: Reducer::new(params, estimated_groups * 5 / 4),
+                reducer: Reducer::new(params, TableReserve::for_estimate(*estimated_groups)),
                 group_ids: builders
                     .iter()
                     .map(|builder| Vec::with_capacity(builder.input.idxs_per_p[p].len()))
@@ -691,7 +692,7 @@ fn reduce_locally(
         builders
             .par_iter()
             .map(|builder| {
-                let mut reducer = Reducer::new(params, 0);
+                let mut reducer = Reducer::new(params, TableReserve::exact(0));
                 let mut groups = Vec::with_capacity(builder.input.morsels.len());
                 let mut all_rows = Vec::new();
                 for ((seq, sf), hash_keys) in builder.input.morsels.iter().zip(&builder.hash_keys) {
@@ -711,7 +712,7 @@ fn reduce_locally(
             .collect::<PolarsResult<Vec<_>>>()
     })?;
 
-    let mut merged = Reducer::new(params, estimated_groups);
+    let mut merged = Reducer::new(params, TableReserve::exact(estimated_groups));
     let mut groups = Vec::with_capacity(locals.len());
     for (local, local_morsel_groups) in locals {
         let keys = params.key_encoder.get_keys_in_group_order(&*local.grouper);

@@ -16,6 +16,7 @@ use crate::hash_shuffle::store::StoredPartition;
 use crate::metrics::{MetricReporter, kind};
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::pipe::PortSender;
+use crate::utils::table_reserve::TableReserve;
 
 /// The work of one output task, kept across execution phases.
 enum TaskState {
@@ -43,8 +44,8 @@ struct Shared {
     /// The pre-aggregates the stored partitions are built from.
     pre_aggs: SplitPreAggs,
     params: Arc<GroupByParams>,
-    /// The number of groups to reserve in each partition table.
-    reserve_groups: usize,
+    /// The groups to reserve in each partition table.
+    reserve: TableReserve,
     next_seq: AtomicU64,
     /// Set when a task failed, so that the others stop.
     failed: AtomicBool,
@@ -76,7 +77,7 @@ impl FlushState {
         pre_aggs: SplitPreAggs,
         num_tasks: usize,
         params: Arc<GroupByParams>,
-        reserve_groups: usize,
+        reserve: TableReserve,
         actual_groups: MetricReporter<kind::Sum>,
         grant: MemoryGrant,
         partition_bytes: u64,
@@ -98,7 +99,7 @@ impl FlushState {
             partitions: ArrayQueue::new(partitions.len().max(1)),
             pre_aggs,
             params,
-            reserve_groups,
+            reserve,
             next_seq: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             actual_groups,
@@ -196,8 +197,7 @@ impl Shared {
                     } else if task_idx < self.num_builders
                         && let Some(stored) = self.partitions.pop()
                     {
-                        let mut table =
-                            PartitionTable::new(self.params.clone(), self.reserve_groups);
+                        let mut table = PartitionTable::new(self.params.clone(), self.reserve);
                         for (pre_agg, groups) in self.pre_aggs.in_partition(stored.index()) {
                             table.add_pre_agg(pre_agg, groups)?;
                         }

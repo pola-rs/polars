@@ -15,6 +15,7 @@ use super::pre_agg::PreAgg;
 use crate::execute::StreamingExecutionState;
 use crate::hash_shuffle::frame_with_keys::FrameWithKeys;
 use crate::hash_shuffle::split::rows_or_all;
+use crate::utils::table_reserve::TableReserve;
 
 /// What the sink and every partition table read.
 pub struct GroupByParams {
@@ -44,15 +45,17 @@ pub struct PartitionTable {
 }
 
 impl PartitionTable {
-    pub fn new(params: Arc<GroupByParams>, reserve_groups: usize) -> Self {
+    /// Reserves `reserve.table` groups in the hash table, and `reserve.storage` groups next to it
+    /// and in each reduction.
+    pub fn new(params: Arc<GroupByParams>, reserve: TableReserve) -> Self {
         let mut grouper = params.grouper.new_empty();
-        grouper.reserve(reserve_groups);
+        grouper.reserve_split(reserve.table, reserve.storage);
         let reductions = params
             .grouped_reductions
             .iter()
             .map(|r| {
                 let mut r = r.new_empty();
-                r.reserve(reserve_groups);
+                r.reserve(reserve.storage);
                 r
             })
             .collect();

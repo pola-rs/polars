@@ -200,10 +200,10 @@ where
         Box::new(Self::new())
     }
 
-    fn reserve(&mut self, additional: usize) {
+    fn reserve_split(&mut self, table: usize, _storage: usize) {
         let random_state = &self.random_state;
         self.table
-            .reserve(additional, |s| random_state.tot_hash_one(s.key));
+            .reserve(table, |s| random_state.tot_hash_one(s.key));
     }
 
     fn num_keys(&self) -> IdxSize {
