@@ -3,6 +3,7 @@ use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
 use super::EwmKernel;
+use super::partition::EwmPrefix;
 
 pub fn ewm_mean<I, T>(
     xs: I,
@@ -78,6 +79,19 @@ impl EwmKernel for EwmMeanState {
             (opt_v.is_some() && self.non_null_count >= self.min_samples)
                 .then_some(self.weighted_mean)
         })
+    }
+}
+
+impl EwmPrefix {
+    pub fn mean_state(&self) -> EwmMeanState {
+        let o = self.options;
+        let m = self.decayed_moments();
+        EwmMeanState {
+            weighted_mean: m.mean,
+            weight: m.weight,
+            non_null_count: self.count,
+            ..EwmMeanState::new(o.alpha, o.adjust, o.min_samples, o.ignore_nulls)
+        }
     }
 }
 

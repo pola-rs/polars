@@ -1,8 +1,8 @@
 use num_traits::{AsPrimitive, Float};
-use polars_arrow::array::PrimitiveArray;
+use polars_arrow::array::{Array, PrimitiveArray};
 use polars_arrow::types::NativeType;
 
-use super::EwmKernel;
+use super::{EWMOptions, EwmKernel};
 
 pub fn ewm_sum<I, T>(xs: I, alpha: f64, min_samples: usize, ignore_nulls: bool) -> PrimitiveArray<T>
 where
@@ -13,6 +13,8 @@ where
     EwmSumState::new(alpha, min_samples, ignore_nulls).apply(xs)
 }
 
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmSumState {
     sum: f64,
     alpha: f64,
@@ -53,6 +55,50 @@ impl EwmKernel for EwmSumState {
 
             (opt_v.is_some() && self.non_null_count >= self.min_samples).then_some(self.sum)
         })
+    }
+}
+
+/// A sum partition maps an incoming sum `S` to `(1 - alpha)^ticks * S + local_sum`.
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EwmSumSummary {
+    ticks: usize,
+    state: EwmSumState,
+}
+
+impl EwmSumSummary {
+    pub fn new(options: EWMOptions) -> Self {
+        assert!((0.0..=1.0).contains(&options.alpha));
+        Self {
+            ticks: 0,
+            state: EwmSumState::new(options.alpha, options.min_samples, options.ignore_nulls),
+        }
+    }
+
+    /// Append a chunk of this partition without materializing its outputs.
+    pub fn extend<T: NativeType + Float + Into<f64>>(&mut self, values: &PrimitiveArray<T>) {
+        self.ticks += if self.state.ignore_nulls {
+            values.len() - values.null_count()
+        } else {
+            values.len()
+        };
+        self.state
+            .update_iter(values.iter().map(|v| v.copied().map(Into::into)))
+            .for_each(drop);
+    }
+
+    /// Advance the prefix past the next partition with the same decay rules.
+    pub fn apply(&mut self, part: &Self) {
+        let (left, right) = (&mut self.state, &part.state);
+        assert_eq!(left.alpha, right.alpha);
+        assert_eq!(left.ignore_nulls, right.ignore_nulls);
+        left.sum = (1.0 - left.alpha).powf(part.ticks as f64) * left.sum + right.sum;
+        left.non_null_count += right.non_null_count;
+        self.ticks += part.ticks;
+    }
+
+    pub fn sum_state(&self) -> EwmSumState {
+        self.state.clone()
     }
 }
 

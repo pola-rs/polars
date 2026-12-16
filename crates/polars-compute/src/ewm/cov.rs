@@ -3,6 +3,7 @@ use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
 use super::EwmKernel;
+use super::partition::EwmPrefix;
 
 pub struct EwmCovState {
     weight: f64,
@@ -187,6 +188,31 @@ where
 {
     let state = EwmCovState::new(alpha, adjust, bias, min_samples, ignore_nulls);
     EwmStdState::new(state).apply(xs)
+}
+
+impl EwmPrefix {
+    fn variance_kernel(&self) -> EwmCovState {
+        let o = self.options;
+        let m = self.decayed_moments();
+        EwmCovState {
+            mean_x: m.mean,
+            mean_y: m.mean,
+            cov: m.variance,
+            weight: m.weight,
+            weight_sum: m.weight,
+            weight_pair_sum: m.pairs,
+            non_null_count: self.count,
+            ..EwmCovState::new(o.alpha, o.adjust, o.bias, o.min_samples, o.ignore_nulls)
+        }
+    }
+
+    pub fn var_state(&self) -> EwmVarState {
+        EwmVarState::new(self.variance_kernel())
+    }
+
+    pub fn std_state(&self) -> EwmStdState {
+        EwmStdState::new(self.variance_kernel())
+    }
 }
 
 #[cfg(test)]
