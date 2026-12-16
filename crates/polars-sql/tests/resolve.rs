@@ -243,12 +243,11 @@ fn resolve_catalog_write_reads_catalog() {
         written_rows(resolve_reading(&mut ctx, query, &x_rows())),
         df! { "x" => [2i64] }.unwrap()
     );
+    // The query of a catalog write is planned when it is resolved.
     let query = "INSERT INTO lake.sales.big SELECT * FROM missing";
-    let CatalogAction::Write { rows, .. } = catalog(resolve(&mut ctx, query)) else {
-        panic!("expected a write")
-    };
-    let err = (*rows).collect().unwrap_err().to_string();
+    let err = resolve_error(&mut ctx, query, &no_params());
     assert!(err.contains("'missing' was not found"), "{err}");
+    assert!(err.contains("LINE 1: INSERT INTO lake.sales.big"), "{err}");
 }
 
 #[test]
@@ -519,4 +518,232 @@ fn create_existing_view_skips_macros() {
     let query = "CREATE VIEW IF NOT EXISTS v AS SELECT m(DISTINCT a) FROM df";
     let out = ctx.execute(query).unwrap().collect().unwrap();
     assert_eq!(out, df! { "Response" => ["CREATE VIEW v"] }.unwrap());
+}
+
+/// A frame that runs `on_schema` the first time its schema is resolved.
+fn with_schema_hook(lf: LazyFrame, on_schema: impl Fn() + Send + Sync + 'static) -> LazyFrame {
+    let called = std::sync::atomic::AtomicBool::new(false);
+    lf.map(
+        Ok,
+        AllowedOptimizations::empty(),
+        Some(Arc::new(move |schema: &Schema| {
+            if !called.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                on_schema();
+            }
+            Ok(Arc::new(schema.clone()))
+        })),
+        None,
+    )
+}
+
+/// Planning a statement that reads its own target leaves the shared tables alone: another
+/// handle that replaces the target meanwhile keeps its table, also when the change is dropped.
+#[test]
+fn resolve_leaves_shared_tables() {
+    let mut ctx = context();
+    for (query, resolves) in [
+        ("INSERT INTO df SELECT a FROM src", true),
+        ("DELETE FROM df WHERE a IN (SELECT a FROM src)", true),
+        ("INSERT INTO df SELECT b FROM src", false),
+        ("DELETE FROM df WHERE a IN (SELECT b FROM src)", false),
+    ] {
+        let other = ctx.clone();
+        let source = with_schema_hook(df! { "a" => [5i64] }.unwrap().lazy(), move || {
+            other.register("df", df! { "a" => [99i64] }.unwrap().lazy())
+        });
+        ctx.register("src", source);
+        ctx.register("df", df! { "a" => [1i64] }.unwrap().lazy());
+        match resolves {
+            true => drop(context_change(&mut ctx, query, &no_params())),
+            false => drop(resolve_error(&mut ctx, query, &no_params())),
+        }
+        let df = ctx.execute("SELECT a FROM df").unwrap().collect().unwrap();
+        assert_eq!(df, df! { "a" => [99i64] }.unwrap(), "{query}");
+    }
+}
+
+/// A target read through a view shares one plan with the target, so each self-insert doubles
+/// the rows and the table stays in memory.
+#[test]
+fn self_insert_through_view() {
+    let mut ctx = context();
+    ctx.execute("CREATE VIEW v AS SELECT a FROM df")
+        .unwrap()
+        .collect()
+        .unwrap();
+    for height in [6, 12, 24] {
+        let table = ctx.execute("INSERT INTO df SELECT a FROM v").unwrap();
+        assert!(matches!(table.logical_plan, DslPlan::DataFrameScan { .. }));
+        assert_eq!(table.collect().unwrap().height(), height);
+    }
+    let query = "DELETE FROM df WHERE a IN (SELECT a FROM v WHERE a > 1)";
+    let table = ctx.execute(query).unwrap().collect().unwrap();
+    assert_eq!(table.height(), 8);
+}
+
+/// An `INSERT` whose target is dropped while its rows are computed fails, and leaves the
+/// target dropped.
+#[test]
+fn insert_target_dropped_while_computing() {
+    let mut ctx = SQLContext::new();
+    let other = ctx.clone();
+    let table = df! { "a" => [1i64, 2, 3] }.unwrap().lazy().map(
+        move |df| {
+            other.unregister("t");
+            Ok(df)
+        },
+        AllowedOptimizations::empty(),
+        None,
+        Some("drop_target"),
+    );
+    ctx.register("t", table);
+    let err = execute_error(&mut ctx, "INSERT INTO t SELECT * FROM t");
+    assert!(err.contains("requires a registered table"), "{err}");
+    assert!(ctx.get_tables().is_empty());
+}
+
+/// An error of making a change is located at the statement, which changes nothing.
+#[test]
+fn change_error_located() {
+    let mut ctx = SQLContext::new();
+    ctx.register("t", df! { "a" => [1i32] }.unwrap().lazy());
+    for sql in ["INSERT INTO t VALUES (2147483648)", "BEGIN"] {
+        let err = ctx.execute(sql).err().expect(sql);
+        let line = err.sql_location().map(|location| location.line.as_str());
+        assert_eq!(line, Some(sql), "{err}");
+    }
+    let t = ctx.execute("SELECT a FROM t").unwrap().collect().unwrap();
+    assert_eq!(t, df! { "a" => [1i32] }.unwrap());
+}
+
+/// A catalog write writes the rows of its query as written, also where printing the query as
+/// SQL would change it.
+#[test]
+fn catalog_write_rows_as_query() {
+    let mut ctx = lake_context();
+    ctx.execute("CREATE MACRO plus_one(x) AS x + 1")
+        .unwrap()
+        .collect()
+        .unwrap();
+    for (query, expected) in [
+        ("VALUES ('a''''b')", df! { "column_0" => ["a''b"] }.unwrap()),
+        (
+            "SELECT list_transform([1, 2], lambda x: x + 1) AS b",
+            df! { "b" => [Series::new("".into(), [2i64, 3])] }.unwrap(),
+        ),
+        (
+            "WITH n AS (SELECT a FROM df WHERE a > 1) SELECT plus_one(a) AS a FROM n",
+            df! { "a" => [3i64, 4] }.unwrap(),
+        ),
+    ] {
+        let direct = ctx.execute(query).unwrap().collect().unwrap();
+        assert_eq!(direct, expected, "{query}");
+        let insert = format!("INSERT INTO lake.sales.orders {query}");
+        let CatalogAction::Write { rows, .. } = catalog(resolve(&mut ctx, &insert)) else {
+            panic!("{insert}: expected a write")
+        };
+        // No SQL text that a serialized plan would parse again.
+        let deferred = (&rows.logical_plan)
+            .into_iter()
+            .any(|plan| matches!(plan, DslPlan::SQL { .. }));
+        assert!(!deferred, "{insert}");
+        assert_eq!((*rows).collect().unwrap(), expected, "{insert}");
+        let create = format!("CREATE TABLE lake.sales.big AS {query}");
+        let CatalogAction::Create {
+            contents: TableContents::Filled(rows),
+            ..
+        } = catalog(resolve(&mut ctx, &create))
+        else {
+            panic!("{create}: expected a filled create")
+        };
+        assert_eq!((*rows).collect().unwrap(), expected, "{create}");
+    }
+    // A write that reads its own table reads the scan it is given.
+    let query = "WITH o AS (SELECT x FROM lake.sales.orders) \
+                 INSERT INTO lake.sales.orders SELECT x + 10 AS x FROM o";
+    assert_eq!(
+        written_rows(resolve_reading(&mut ctx, query, &x_rows())),
+        df! { "x" => [11i64, 12] }.unwrap()
+    );
+}
+
+/// `CREATE <first> x` with option `option`, while another handle creates `<second> x` as the
+/// query of the first is planned.
+fn create_while_planning(first: &str, second: &'static str, option: &str) {
+    let mut ctx = SQLContext::new();
+    let other = ctx.clone();
+    let source = with_schema_hook(df! { "a" => [1i64] }.unwrap().lazy(), move || {
+        let query = format!("CREATE {second} x AS SELECT 99 AS a");
+        other.clone().execute(&query).unwrap().collect().unwrap();
+    });
+    ctx.register("src", source);
+    let query = match option {
+        "OR REPLACE" => format!("CREATE OR REPLACE {first} x AS SELECT a FROM src"),
+        _ => format!("CREATE {first} {option} x AS SELECT a FROM src"),
+    };
+    let created = ctx.execute(&query);
+    assert_eq!(created.is_ok(), option == "IF NOT EXISTS", "{query}");
+    assert_eq!(ctx.get_tables(), ["src", "x"], "{query}");
+    let x = ctx.execute("SELECT a FROM x").unwrap().collect().unwrap();
+    assert_eq!(x, df! { "a" => [99i32] }.unwrap(), "{query}");
+}
+
+/// A table and a view never share a name, also when both are created at once: the second fails,
+/// unless `IF NOT EXISTS`.
+#[test]
+fn create_table_and_view_of_one_name() {
+    for option in ["", "IF NOT EXISTS", "OR REPLACE"] {
+        create_while_planning("TABLE", "VIEW", option);
+        create_while_planning("VIEW", "TABLE", option);
+    }
+}
+
+/// An `INSERT` into `t` while another handle registers and drops `t` beside `T` writes to the
+/// table whose rows it read, or fails. Depends on thread scheduling.
+#[test]
+fn insert_while_name_case_changes() {
+    let mut ctx = SQLContext::new();
+    let other = ctx.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let writer = std::thread::spawn(move || {
+        while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            other.register("t", df! { "a" => [99i64] }.unwrap().lazy());
+            other.unregister("t");
+        }
+    });
+    for _ in 0..300 {
+        ctx.register("T", df! { "a" => [1i64] }.unwrap().lazy());
+        let _ = ctx.execute("INSERT INTO t VALUES (0)");
+        let upper = ctx.execute("SELECT a FROM T").unwrap().collect().unwrap();
+        let values = upper.column("a").unwrap().i64().unwrap().to_vec();
+        assert!(
+            values == [Some(1)] || values == [Some(1), Some(0)],
+            "T holds {values:?}"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.join().unwrap();
+}
+
+#[test]
+fn caught_panic_keeps_tables_shared() -> PolarsResult<()> {
+    let mut ctx = SQLContext::new();
+    let other = ctx.clone();
+    let src = df! {"a" => [1i64]}?.lazy().map(
+        Ok,
+        AllowedOptimizations::empty(),
+        Some(Arc::new(|_: &Schema| -> PolarsResult<Arc<Schema>> {
+            panic!("schema callback")
+        })),
+        None,
+    );
+    ctx.register("src", src);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = ctx.execute("CREATE VIEW v AS SELECT a FROM src");
+    }));
+    assert!(result.is_err());
+    other.register("later", df! {"a" => [2i64]}?.lazy());
+    assert_eq!(ctx.get_tables(), other.get_tables());
+    Ok(())
 }

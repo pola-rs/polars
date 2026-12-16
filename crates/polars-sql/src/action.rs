@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use polars_core::prelude::*;
 use polars_lazy::frame::LazyFrame;
-use sqlparser::ast::Ident;
+use sqlparser::ast::{Ident, ObjectName};
 
 use crate::catalog::{CatalogPartitionField, CatalogStatement, CatalogTable};
 use crate::context::View;
@@ -69,20 +69,39 @@ pub(crate) enum Change {
 /// A change to one registered table. `key` is spelled as the context holds it.
 #[derive(Clone)]
 pub(crate) enum TableEdit {
-    /// Register `plan` as table `key`, replacing a table of that name. With `compute`, its rows
-    /// are computed first.
+    /// Register `plan` as table `key`. With `compute`, its rows are computed first.
     Set {
         key: String,
         plan: Box<LazyFrame>,
         compute: bool,
+        target: Target,
     },
-    /// Add `rows` to registered table `key`, whose frame is `table` (see `SQLContext::add_rows`).
+    /// Add `rows` to registered table `key`, whose frame is `table` at `revision` (see
+    /// `SQLContext::add_rows`).
     AddRows {
+        statement: &'static str,
         key: String,
         table: Box<LazyFrame>,
+        revision: u64,
         rows: Box<LazyFrame>,
         compute: bool,
         overwrite: bool,
+    },
+}
+
+/// What a table edit needs of the table it sets when it's made.
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    /// A new table: `CREATE TABLE`, which replaces a table of the name only with `or_replace`,
+    /// and leaves it with `if_not_exists`.
+    New {
+        or_replace: bool,
+        if_not_exists: bool,
+    },
+    /// The table that `statement` changes, as registered at `revision`.
+    Existing {
+        statement: &'static str,
+        revision: u64,
     },
 }
 
@@ -91,20 +110,30 @@ pub(crate) enum TableEdit {
 #[derive(Clone)]
 pub(crate) enum ContextEdit {
     Table(TableEdit),
-    RemoveTables(Vec<String>),
+    RemoveTables {
+        names: Vec<ObjectName>,
+        if_exists: bool,
+    },
     SetView {
         key: String,
         view: Arc<View>,
+        or_replace: bool,
+        if_not_exists: bool,
     },
-    RemoveViews(Vec<String>),
+    RemoveViews {
+        names: Vec<ObjectName>,
+        if_exists: bool,
+    },
     SetMacro {
         name: Ident,
         table: bool,
+        or_replace: bool,
         overloads: Vec<MacroOverload>,
     },
     RemoveMacro {
         name: Ident,
         table: bool,
+        if_exists: bool,
     },
     /// No change, e.g. for `CREATE TABLE IF NOT EXISTS` of a table that exists.
     Nothing,
@@ -275,6 +304,149 @@ mod tests {
             assert_eq!(a, df! { "a" => [1i32] }.unwrap(), "{query}");
         }
         let _ = std::fs::remove_file(&file);
+    }
+
+    fn apply(ctx: &mut SQLContext, change: ContextChange) {
+        ctx.apply(change).unwrap().collect().unwrap();
+    }
+
+    fn apply_error(ctx: &mut SQLContext, change: ContextChange) -> String {
+        match ctx.apply(change) {
+            Ok(_) => panic!("applied"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn macro_value(ctx: &mut SQLContext) -> DataFrame {
+        ctx.execute("SELECT m() AS v").unwrap().collect().unwrap()
+    }
+
+    /// Of two changes resolved against the same macros, the second sees the first.
+    #[test]
+    fn apply_conflicting_macro_changes() {
+        let mut ctx = context();
+        let first = context_change(&mut ctx, "CREATE MACRO m() AS 1", &no_params());
+        let second = context_change(&mut ctx, "CREATE MACRO M() AS 2", &no_params());
+        let replace = context_change(&mut ctx, "CREATE OR REPLACE MACRO m() AS 3", &no_params());
+        apply(&mut ctx, first);
+        let err = apply_error(&mut ctx, second);
+        assert!(err.contains("macro 'M' already exists"), "{err}");
+        assert_eq!(macro_value(&mut ctx), df! { "v" => [1i32] }.unwrap());
+        apply(&mut ctx, replace);
+        assert_eq!(macro_value(&mut ctx), df! { "v" => [3i32] }.unwrap());
+
+        let first = context_change(&mut ctx, "DROP MACRO m", &no_params());
+        let second = context_change(&mut ctx, "DROP MACRO m", &no_params());
+        let if_exists = context_change(&mut ctx, "DROP MACRO IF EXISTS m", &no_params());
+        apply(&mut ctx, first);
+        let err = apply_error(&mut ctx, second);
+        assert!(err.contains("macro 'm' does not exist"), "{err}");
+        apply(&mut ctx, if_exists);
+    }
+
+    /// A drop removes all of its names or none.
+    #[test]
+    fn apply_conflicting_drops() {
+        let mut ctx = context();
+        ctx.register("t", df! { "a" => [1i64] }.unwrap().lazy());
+        let both = context_change(&mut ctx, "DROP TABLE df, t", &no_params());
+        let one = context_change(&mut ctx, "DROP TABLE T", &no_params());
+        apply(&mut ctx, one);
+        let err = apply_error(&mut ctx, both);
+        assert!(err.contains("table 't' does not exist"), "{err}");
+        assert_eq!(ctx.get_tables(), ["df"]);
+
+        ctx.execute("CREATE VIEW v AS SELECT a FROM df")
+            .unwrap()
+            .collect()
+            .unwrap();
+        let first = context_change(&mut ctx, "DROP VIEW v", &no_params());
+        let second = context_change(&mut ctx, "DROP VIEW v", &no_params());
+        let if_exists = context_change(&mut ctx, "DROP VIEW IF EXISTS v", &no_params());
+        apply(&mut ctx, first);
+        let err = apply_error(&mut ctx, second);
+        assert!(err.contains("view 'v' does not exist"), "{err}");
+        apply(&mut ctx, if_exists);
+    }
+
+    /// A table or view created between resolving and applying a `CREATE` of the same name
+    /// is kept, unless the `CREATE` replaces it.
+    #[test]
+    fn apply_conflicting_creates() {
+        let mut ctx = context();
+        let first = context_change(
+            &mut ctx,
+            "CREATE TABLE t AS SELECT a + 0 AS a FROM df WHERE a = 1",
+            &no_params(),
+        );
+        let second = context_change(
+            &mut ctx,
+            "CREATE TABLE T AS SELECT a + 1 AS a FROM df WHERE a = 1",
+            &no_params(),
+        );
+        let if_not_exists = context_change(
+            &mut ctx,
+            "CREATE TABLE IF NOT EXISTS t AS SELECT a + 2 AS a FROM df WHERE a = 1",
+            &no_params(),
+        );
+        let replace = context_change(
+            &mut ctx,
+            "CREATE OR REPLACE TABLE T AS SELECT a + 3 AS a FROM df WHERE a = 1",
+            &no_params(),
+        );
+        apply(&mut ctx, first);
+        let err = apply_error(&mut ctx, second);
+        assert!(err.contains("table 't' already exists"), "{err}");
+        apply(&mut ctx, if_not_exists);
+        assert_eq!(table_a(&mut ctx, "t"), [Some(1)]);
+        apply(&mut ctx, replace);
+        assert_eq!(table_a(&mut ctx, "t"), [Some(4)]);
+        assert_eq!(ctx.get_tables(), ["df", "t"]);
+
+        let first = context_change(
+            &mut ctx,
+            "CREATE VIEW v AS SELECT a + 0 AS a FROM df WHERE a = 1",
+            &no_params(),
+        );
+        let second = context_change(
+            &mut ctx,
+            "CREATE VIEW v AS SELECT a + 1 AS a FROM df WHERE a = 1",
+            &no_params(),
+        );
+        apply(&mut ctx, first);
+        let err = apply_error(&mut ctx, second);
+        assert!(err.contains("view 'v' already exists"), "{err}");
+        assert_eq!(table_a(&mut ctx, "v"), [Some(1)]);
+    }
+
+    /// A change to a table that was replaced, or dropped and registered again, after the change
+    /// was resolved fails, and leaves the table that took its place.
+    #[test]
+    fn apply_after_replacement() {
+        for query in [
+            "INSERT INTO df VALUES (4)",
+            "INSERT INTO df SELECT a + 1 AS a FROM df",
+            "DELETE FROM df WHERE a = 1",
+            "DELETE FROM df WHERE a IN (SELECT MIN(a) FROM df)",
+            "UPDATE df SET a = 0",
+            "TRUNCATE df",
+        ] {
+            let mut ctx = context();
+            let change = context_change(&mut ctx, query, &no_params());
+            ctx.register("df", df! { "a" => [7i64] }.unwrap().lazy());
+            let err = apply_error(&mut ctx, change);
+            assert!(err.contains("the table was replaced"), "{query}: {err}");
+            assert_eq!(table_a(&mut ctx, "df"), [Some(7)], "{query}");
+
+            let change = context_change(&mut ctx, query, &no_params());
+            ctx.unregister("df");
+            let err = apply_error(&mut ctx, change);
+            assert!(
+                err.contains("requires a registered table"),
+                "{query}: {err}"
+            );
+            assert!(ctx.get_tables().is_empty(), "{query}");
+        }
     }
 
     fn table_a(ctx: &mut SQLContext, table: &str) -> Vec<Option<i64>> {

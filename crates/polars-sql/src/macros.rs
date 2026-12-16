@@ -118,31 +118,52 @@ impl Macros {
         Ok(())
     }
 
-    /// Whether macro `name` exists for `DROP MACRO` to remove. A missing macro is an error
-    /// unless `if_exists`.
+    /// An error if `DROP MACRO` can't remove macro `name`: it is missing, and `if_exists` is
+    /// false.
     pub(crate) fn check_drop(
         &self,
         name: &Ident,
         table: bool,
         if_exists: bool,
-    ) -> PolarsResult<bool> {
-        let exists = self.contains(name, table);
+    ) -> PolarsResult<()> {
         polars_ensure!(
-            exists || if_exists,
+            if_exists || self.contains(name, table),
             SQLInterface: "{}macro '{}' does not exist", if table { "table " } else { "" }, name.value
         );
-        Ok(exists)
+        Ok(())
     }
 
-    /// Define macro `name` with `overloads`, replacing a macro of that name.
-    pub(crate) fn set(&self, name: &Ident, table: bool, overloads: Vec<MacroOverload>) {
+    /// Define macro `name` with `overloads`. An existing macro of that name is an error, unless
+    /// `or_replace`, which replaces it.
+    pub(crate) fn create(
+        &self,
+        name: &Ident,
+        table: bool,
+        or_replace: bool,
+        overloads: Vec<MacroOverload>,
+    ) -> PolarsResult<()> {
         let mut map = self.map(table).write().unwrap();
-        map.insert(name.value.to_lowercase(), overloads.into());
+        let key = name.value.to_lowercase();
+        polars_ensure!(
+            or_replace || !map.contains_key(&key),
+            SQLInterface: "macro '{}' already exists", name.value
+        );
+        map.insert(key, overloads.into());
+        Ok(())
     }
 
-    pub(crate) fn remove(&self, name: &Ident, table: bool) {
-        let mut map = self.map(table).write().unwrap();
-        map.remove(&name.value.to_lowercase());
+    /// Remove macro `name`. A missing macro is an error unless `if_exists`.
+    pub(crate) fn drop(&self, name: &Ident, table: bool, if_exists: bool) -> PolarsResult<()> {
+        let removed = self
+            .map(table)
+            .write()
+            .unwrap()
+            .remove(&name.value.to_lowercase());
+        polars_ensure!(
+            removed.is_some() || if_exists,
+            SQLInterface: "{}macro '{}' does not exist", if table { "table " } else { "" }, name.value
+        );
+        Ok(())
     }
 
     fn get(&self, name: &ObjectName, table: bool) -> Option<(String, Arc<[MacroOverload]>)> {
