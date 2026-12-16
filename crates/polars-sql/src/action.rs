@@ -76,17 +76,20 @@ pub(crate) enum TableEdit {
         compute: bool,
         target: Target,
     },
-    /// Add `rows` to registered table `key`, whose frame is `table` at `revision` (see
-    /// `SQLContext::add_rows`).
-    AddRows {
-        statement: &'static str,
-        key: String,
-        table: Box<LazyFrame>,
-        revision: u64,
-        rows: Box<LazyFrame>,
-        compute: bool,
-        overwrite: bool,
-    },
+    AddRows(AddRows),
+}
+
+/// Add `rows` to registered table `key`, whose frame is `table` at `revision` (see
+/// `SQLContext::add_rows`).
+#[derive(Clone)]
+pub(crate) struct AddRows {
+    pub(crate) statement: &'static str,
+    pub(crate) key: String,
+    pub(crate) table: Box<LazyFrame>,
+    pub(crate) revision: u64,
+    pub(crate) rows: Box<LazyFrame>,
+    pub(crate) compute: bool,
+    pub(crate) overwrite: bool,
 }
 
 /// What a table edit needs of the table it sets when it's made.

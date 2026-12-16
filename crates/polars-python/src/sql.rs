@@ -7,7 +7,7 @@ use polars::sql::{
 };
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{IntoPyDict, PyDict, PyList, PyTuple};
 
 use crate::conversion::Wrap;
 use crate::conversion::any_value::py_object_to_any_value;
@@ -462,11 +462,7 @@ fn catalog_statement_dict<'py>(
             dict.set_item("catalog", namespace.catalog)?;
             dict.set_item("namespace", namespace.namespace)?;
             dict.set_item("if_not_exists", if_not_exists)?;
-            let props = PyDict::new(py);
-            for (key, value) in properties {
-                props.set_item(key, value)?;
-            }
-            dict.set_item("properties", props)?;
+            dict.set_item("properties", properties.into_py_dict(py)?)?;
         },
         CatalogStatement::DropSchema {
             name,
@@ -609,11 +605,7 @@ fn catalog_statement_dict<'py>(
                 },
                 CatalogAlter::SetProperties { properties } => {
                     op.set_item("op", "set_properties")?;
-                    let props = PyDict::new(py);
-                    for (key, value) in properties {
-                        props.set_item(key, value)?;
-                    }
-                    op.set_item("properties", props)?;
+                    op.set_item("properties", properties.into_py_dict(py)?)?;
                 },
                 CatalogAlter::SetPartitioning { fields } => {
                     op.set_item("op", "set_partitioning")?;
@@ -689,13 +681,7 @@ fn catalog_statement_dict<'py>(
                     CallArg::Array(values) => py_args.set_item(arg, values)?,
                     CallArg::IntArray(values) => py_args.set_item(arg, values)?,
                     CallArg::Timestamp(us) => py_args.set_item(arg, us)?,
-                    CallArg::Map(pairs) => {
-                        let map = PyDict::new(py);
-                        for (k, v) in pairs {
-                            map.set_item(k, v)?;
-                        }
-                        py_args.set_item(arg, map)?
-                    },
+                    CallArg::Map(pairs) => py_args.set_item(arg, pairs.into_py_dict(py)?)?,
                 }
             }
             dict.set_item("args", py_args)?;
@@ -711,11 +697,7 @@ fn set_table_options(
     properties: Vec<(String, String)>,
     partition_by: Vec<CatalogPartitionField>,
 ) -> PyResult<()> {
-    let props = PyDict::new(py);
-    for (key, value) in properties {
-        props.set_item(key, value)?;
-    }
-    dict.set_item("properties", props)?;
+    dict.set_item("properties", properties.into_py_dict(py)?)?;
     let partition_by: Vec<(Vec<String>, String)> = partition_by
         .into_iter()
         .map(|field| (field.path, field.transform))
