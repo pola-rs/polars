@@ -1391,3 +1391,12 @@ def test_function_data_sequence_options_are_tuples(
 ) -> None:
     q = pl.LazyFrame(schema={"a": dtype}).select(expr)
     assert _view_root_expressions(q)[0].function_data == expected
+
+
+def test_ndjson_scan_type_has_cloud_options(tmp_path: Path) -> None:
+    path = tmp_path / "data.ndjson"
+    pl.DataFrame({"x": [1]}).write_ndjson(path)
+    q = pl.scan_ndjson(path, storage_options={"file_cache_ttl": 7})
+    name, _, cloud_options = q._ldf.visit().view_current_node().scan_type
+    assert name == "ndjson"
+    assert json.loads(cloud_options)["file_cache_ttl"] == 7
