@@ -1321,3 +1321,19 @@ def test_streaming_group_by_n_unique_of_explode() -> None:
         },
     )
     assert_frame_equal(q.collect().sort("g"), expected)
+
+
+def test_streaming_group_by_agg_of_explode_non_list() -> None:
+    lf = pl.LazyFrame({"g": [1, 1, 2], "a": [1, 2, 3], "x": [[1, 2], [3], [4]]})
+    q = lf.group_by("g").agg(
+        pl.col("a").explode().sum().alias("sum"),
+        pl.col("a").explode().n_unique().alias("n_unique"),
+        pl.col("x").explode().explode().min().alias("min"),
+    )
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in plan
+    expected = pl.DataFrame(
+        {"g": [1, 2], "sum": [3, 3], "n_unique": [2, 1], "min": [1, 4]},
+        schema_overrides={"n_unique": pl.get_index_type()},
+    )
+    assert_frame_equal(q.collect().sort("g"), expected)

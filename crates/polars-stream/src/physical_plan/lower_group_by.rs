@@ -880,7 +880,7 @@ fn try_lower_agg_input_expr(
             options,
         } => {
             let options = *options;
-            let Some((stream, list, _)) = try_lower_agg_input_expr(
+            let Some((stream, list, all_keys_included)) = try_lower_agg_input_expr(
                 input_stream,
                 keys,
                 *list,
@@ -892,6 +892,15 @@ fn try_lower_agg_input_expr(
             else {
                 return Ok(None);
             };
+
+            let dtype = expr_arena.get(list).to_dtype(&ToFieldContext::new(
+                expr_arena,
+                stream.output_schema(phys_sm),
+            ))?;
+            // `explode` only changes List and Array columns.
+            if !dtype.is_list() && !dtype.is_array() {
+                return Ok(Some((stream, list, all_keys_included)));
+            }
 
             let output_name = unique_column_name();
             let mut select_exprs = keys.to_vec();
