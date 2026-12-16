@@ -573,40 +573,56 @@ pub fn union_arm_schema(schema: &Schema, fields: &UnionFields, name: &str) -> Po
 }
 
 /// The output dtype of `union.match`, from a label and the dtype of each arm and the default.
-///
-/// The dtypes must be equal, except that `Null` takes the common dtype and a dynamic literal one
-/// of its kind.
 #[cfg(feature = "dtype-union")]
-pub(crate) fn union_match_dtype(branches: &[(String, DataType)]) -> PolarsResult<DataType> {
-    let mismatch = |(a, a_dt): &(String, DataType), (b, b_dt): &(String, DataType)| {
-        polars_err!(
-            SchemaMismatch: "the arms of `union.match` must have the same dtype, \
-            but the arm for {a} gives `{a_dt}` and the arm for {b} gives `{b_dt}`"
-        )
-    };
-    if let Some(first) = branches
-        .iter()
-        .find(|(_, dt)| !dt.is_null() && !dt.is_unknown())
-    {
-        for b in branches {
-            let dt = &b.1;
-            if !(dt.is_null() || dt == &first.1 || union_literal_fits(dt, &first.1)) {
-                return Err(mismatch(first, b));
-            }
-        }
-        // A nested dtype can still hold a dynamic literal.
-        return first.1.clone().materialize_unknown(false);
-    }
-    let mut literals = branches.iter().filter(|(_, dt)| dt.is_unknown());
-    let Some(first) = literals.next() else {
-        return Ok(DataType::Null);
-    };
-    let mut dtype = first.1.clone();
-    for b in literals {
-        dtype =
-            polars_core::utils::try_get_supertype(&dtype, &b.1).map_err(|_| mismatch(first, b))?;
+fn union_match_dtype(branches: &[(String, DataType)]) -> PolarsResult<DataType> {
+    let mut dtype = DataType::Null;
+    for (i, b) in branches.iter().enumerate() {
+        let Some(common) = union_match_common_dtype(&dtype, &b.1) else {
+            let earlier = &branches[..i];
+            let (a, a_dt) = earlier
+                .iter()
+                .find(|a| union_match_common_dtype(&a.1, &b.1).is_none())
+                .unwrap_or(&earlier[0]);
+            polars_bail!(
+                SchemaMismatch: "the arms of `union.match` must have the same dtype, \
+                but the arm for {a} gives `{a_dt}` and the arm for {} gives `{}`", b.0, b.1
+            );
+        };
+        dtype = common;
     }
     dtype.materialize_unknown(false)
+}
+
+/// The dtype that two arms of `union.match` both take: they must be equal, except that `Null`
+/// takes the other dtype and a dynamic literal one of its kind, also in a list, array or struct.
+#[cfg(feature = "dtype-union")]
+fn union_match_common_dtype(a: &DataType, b: &DataType) -> Option<DataType> {
+    use DataType as D;
+    Some(match (a, b) {
+        (D::Null, dt) | (dt, D::Null) => dt.clone(),
+        (D::Unknown(_), D::Unknown(_)) => polars_core::utils::get_supertype(a, b)?,
+        (lit @ D::Unknown(_), dt) | (dt, lit @ D::Unknown(_)) => {
+            union_literal_fits(lit, dt).then(|| dt.clone())?
+        },
+        (D::List(a), D::List(b)) => D::List(Box::new(union_match_common_dtype(a, b)?)),
+        #[cfg(feature = "dtype-array")]
+        (D::Array(a, a_width), D::Array(b, b_width)) if a_width == b_width => {
+            D::Array(Box::new(union_match_common_dtype(a, b)?), *a_width)
+        },
+        #[cfg(feature = "dtype-struct")]
+        (D::Struct(a), D::Struct(b)) if a.len() == b.len() => {
+            let fields = a
+                .iter()
+                .zip(b.iter())
+                .map(|((a_name, a), (b_name, b))| {
+                    let dtype = (a_name == b_name).then(|| union_match_common_dtype(a, b))??;
+                    Some(Field::new(a_name.clone(), dtype))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            D::Struct(Arc::new(Schema::from_iter(fields)))
+        },
+        _ => (a == b).then(|| a.clone())?,
+    })
 }
 
 fn func_args_to_fields(input: &[ExprIR], ctx: &ToFieldContext) -> PolarsResult<Vec<Field>> {

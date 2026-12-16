@@ -1946,6 +1946,56 @@ def test_union_match_arm_of_nested_literals() -> None:
             assert_values(q.collect().to_series(), expected, expected_dtype)
 
 
+def test_union_match_arms_of_nested_literals_in_any_order() -> None:
+    lf = pl.LazyFrame({"u": pl.Series([7, "abc", None], dtype=INT_STR)})
+    cases: list[tuple[pl.Expr, pl.Expr, pl.DataType, list[Any]]] = [
+        (
+            pl.concat_list(pl.lit(1)),
+            pl.concat_list(pl.lit(2**40)),
+            pl.List(pl.Int64),
+            [[1], [2**40], None],
+        ),
+        (
+            pl.struct(a=pl.lit(1)),
+            pl.struct(a=pl.lit(2**40)),
+            pl.Struct({"a": pl.Int64}),
+            [{"a": 1}, {"a": 2**40}, None],
+        ),
+        # A nested literal takes the dtype of its kind that another arm gives.
+        (
+            pl.concat_list(pl.lit(1)),
+            pl.concat_list(pl.lit(2, dtype=pl.Int16)),
+            pl.List(pl.Int16),
+            [[1], [2], None],
+        ),
+        (
+            pl.concat_list(pl.lit(None)),
+            pl.concat_list(pl.lit(2.5)),
+            pl.List(pl.Float64),
+            [[None], [2.5], None],
+        ),
+    ]
+    for i, s, dtype, expected in cases:
+        for arms in [{"i": i, "s": s}, {"s": s, "i": i}]:
+            q = lf.select(pl.col("u").union.match(arms))
+            assert q.collect_schema() == {"u": dtype}
+            assert_values(q.collect().to_series(), expected, dtype)
+        q = lf.select(pl.col("u").union.match(s=s, default=i))
+        assert q.collect_schema() == {"u": dtype}
+        assert_values(q.collect().to_series(), expected, dtype)
+
+    # Different concrete dtypes still don't combine.
+    arms = {
+        "i": pl.concat_list(pl.lit(1, dtype=pl.Int32)),
+        "s": pl.concat_list(pl.lit(2, dtype=pl.Int64)),
+    }
+    with pytest.raises(SchemaError, match="must have the same dtype"):
+        lf.select(pl.col("u").union.match(arms)).collect_schema()
+    arms = {"i": pl.concat_list(pl.lit(1)), "s": pl.concat_list(pl.lit("a"))}
+    with pytest.raises(SchemaError, match="must have the same dtype"):
+        lf.select(pl.col("u").union.match(arms)).collect_schema()
+
+
 def test_union_match_nested_eval_field_is_not_a_column() -> None:
     dtype = pl.Union({"l": pl.List(pl.Int64)})
     lf = pl.LazyFrame({"a": [1, 2], "u": pl.Series([[0], [0, 0]], dtype=dtype)})

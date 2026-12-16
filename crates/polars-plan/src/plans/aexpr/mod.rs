@@ -46,8 +46,6 @@ pub use evaluate::{constant_evaluate, into_column};
 pub use properties::*;
 #[cfg(feature = "dtype-struct")]
 pub(crate) use schema::get_struct_numeric_dtype;
-#[cfg(feature = "dtype-union")]
-pub(crate) use schema::union_match_dtype;
 pub use schema::{ToFieldContext, eval_schema};
 #[cfg(feature = "dtype-union")]
 pub use schema::{union_arm_schema, union_match_schema};

@@ -2,9 +2,7 @@
 use super::expr_to_ir::{ExprToIRContext, to_aexpr_impl};
 use super::*;
 use crate::constants::{POLARS_UNION_MATCH_FIELD, get_pl_structfields_name};
-use crate::plans::{
-    UnionMatchCapture, ensure_union_match_elementwise, union_arm_schema, union_match_dtype,
-};
+use crate::plans::{UnionMatchCapture, ensure_union_match_elementwise, union_arm_schema};
 
 /// What the arms and default of a `union.match` read from its enclosing scope.
 #[derive(Default)]
@@ -158,14 +156,12 @@ pub(super) fn lower_union_match(
     let outer_element = ctx.schema.contains(&get_pl_element_name());
 
     let mut inputs = UnionMatchInputs::default();
-    let mut dtypes = Vec::with_capacity(arms.len() + 1);
-    let mut lower = |e: &Expr,
-                     what: String,
-                     schema: &Schema,
-                     user_schema: &Schema,
-                     element: bool,
-                     inputs: &mut UnionMatchInputs,
-                     ctx: &mut ExprToIRContext| {
+    let lower = |e: &Expr,
+                 schema: &Schema,
+                 user_schema: &Schema,
+                 element: bool,
+                 inputs: &mut UnionMatchInputs,
+                 ctx: &mut ExprToIRContext| {
         let mut branch_inputs = std::mem::take(inputs);
         branch_inputs.scope = MatchScope {
             columns: true,
@@ -184,13 +180,7 @@ pub(super) fn lower_union_match(
         };
         let node = to_aexpr_impl(e, &mut branch_ctx);
         *inputs = branch_ctx.union_match_inputs.take().unwrap();
-        let (node, _) = node?;
-        let dt = ctx
-            .arena
-            .get(node)
-            .to_dtype(&ToFieldContext::new(ctx.arena, schema))?;
-        dtypes.push((what, dt));
-        PolarsResult::Ok(node)
+        PolarsResult::Ok(node?.0)
     };
 
     let names: Vec<PlSmallStr> = arms.iter().map(|(name, _)| name.clone()).collect();
@@ -199,26 +189,13 @@ pub(super) fn lower_union_match(
         .map(|(name, arm)| {
             let schema = union_arm_schema(&bindings, fields, name)?;
             let user_schema = union_arm_schema(user_schema, fields, name)?;
-            let what = format!("variant `{name}`");
-            lower(arm, what, &schema, &user_schema, false, &mut inputs, ctx)
+            lower(arm, &schema, &user_schema, false, &mut inputs, ctx)
         })
         .collect::<PolarsResult<Vec<_>>>()?;
     let default = default
-        .map(|d| {
-            let what = "`default`".to_string();
-            lower(
-                d,
-                what,
-                &bindings,
-                user_schema,
-                outer_element,
-                &mut inputs,
-                ctx,
-            )
-        })
+        .map(|d| lower(d, &bindings, user_schema, outer_element, &mut inputs, ctx))
         .transpose()?;
     ensure_union_match_elementwise(&names, &arms, default, ctx.arena)?;
-    union_match_dtype(&dtypes)?;
 
     // The inputs are read in the enclosing scope, which may itself be an `eval` or an arm.
     let inputs = inputs
@@ -237,5 +214,7 @@ pub(super) fn lower_union_match(
         default,
         inputs,
     });
+    // The arms must agree on a dtype.
+    ctx.arena.get(node).to_dtype(&ctx.to_field_ctx())?;
     Ok((node, output_name))
 }
