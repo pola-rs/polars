@@ -493,9 +493,7 @@ where
             let clone_spill_start = Instant::now();
             let spilled_value = (&*lock_guard.spilled_value.get()).as_ref().unwrap().clone();
             let (spill_time_ns, spilled_start) = if let Some(strong) = spill_ctx.upgrade() {
-                strong
-                    .stats()
-                    .add_successful_spill(n_bytes, clone_spill_start)
+                strong.stats().add_cloned_spill(n_bytes, clone_spill_start)
             } else {
                 // Dummy, context is already dead.
                 (0, Instant::now())
@@ -1038,7 +1036,7 @@ mod tests {
     #[test]
     fn prefetch_hits_and_waste() {
         let _guard = crate::test_lock();
-        let ctx = MostRecentSpillContext::new("test".into(), None);
+        let ctx = MostRecentSpillContext::new("test".into(), None, None);
         let prefetch = |token: &SpillToken<Value>| {
             ASYNC.block_in_place_on(token.upcast().prefetch());
         };
@@ -1079,7 +1077,7 @@ mod tests {
     #[test]
     fn activity_follows_spilled_tokens() {
         let _guard = crate::test_lock();
-        let ctx = MostRecentSpillContext::new("test".into(), None);
+        let ctx = MostRecentSpillContext::new("test".into(), None, None);
         let start = activity();
 
         // Spill, then unspill.
@@ -1133,7 +1131,7 @@ mod tests {
     #[test]
     fn activity_with_drop_during_spill_and_prefetch() {
         let _guard = crate::test_lock();
-        let ctx = MostRecentSpillContext::new("test".into(), None);
+        let ctx = MostRecentSpillContext::new("test".into(), None, None);
         let start = activity();
 
         // Dropped while being spilled.

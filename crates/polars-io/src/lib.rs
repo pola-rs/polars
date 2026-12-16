@@ -11,9 +11,12 @@ pub mod catalog;
 pub mod cloud;
 #[cfg(any(feature = "csv", feature = "json"))]
 pub mod csv;
+pub mod deletion_vector;
 pub mod external_reader;
 #[cfg(feature = "file_cache")]
 pub mod file_cache;
+#[cfg(feature = "iceberg")]
+pub mod iceberg;
 #[cfg(feature = "io_plugin_ffi")]
 pub mod io_plugin_ffi;
 #[cfg(any(feature = "ipc", feature = "ipc_streaming"))]

@@ -976,6 +976,7 @@ async fn start_reader_impl(
         callbacks,
     };
 
+    let disjoint_view_ranges = reader.disjoint_view_ranges();
     let (mut reader_output_port, reader_handle) = reader.begin_read(begin_read_args)?;
 
     let reader_handle = AbortOnDropHandle::new(reader_handle);
@@ -1022,6 +1023,7 @@ async fn start_reader_impl(
             hive_parts,
             external_filter_mask,
             equality_probe,
+            disjoint_view_ranges,
         }
         .initialize(first_morsel.df().await.schema())?
     } else {

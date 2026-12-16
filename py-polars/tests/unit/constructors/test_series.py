@@ -756,6 +756,22 @@ def test_series_from_numpy_temporal_scalars_generic_unit() -> None:
         pl.Series([np.timedelta64(1)])
 
 
+@pytest.mark.parametrize(
+    ("values", "nonstrict_dtype"),
+    [
+        ([[{"a": 1}], [{"a": "x"}]], pl.List(pl.Struct({"a": pl.String}))),
+        ([[{"a": None}], [{"a": "x"}]], pl.List(pl.Struct({"a": pl.String}))),
+    ],
+)
+def test_series_strict_list_of_structs_31544(
+    values: list[Any], nonstrict_dtype: pl.DataType
+) -> None:
+    # as for `pl.Series([{"a": 1}, {"a": "x"}])`
+    with pytest.raises(TypeError, match="unexpected value"):
+        pl.Series(values)
+    assert pl.Series(values, strict=False).dtype == nonstrict_dtype
+
+
 def test_series_null_dtype_strict() -> None:
     with pytest.raises(TypeError, match="type Null"):
         pl.Series([None, "ALICE"], dtype=pl.Null)

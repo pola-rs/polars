@@ -99,6 +99,43 @@ impl Macros {
         if table { &self.table } else { &self.scalar }
     }
 
+    fn contains(&self, name: &Ident, table: bool) -> bool {
+        let map = self.map(table).read().unwrap();
+        map.contains_key(&name.value.to_lowercase())
+    }
+
+    /// An error if `CREATE MACRO` can't create macro `name`: it exists, and `or_replace` is
+    /// false.
+    pub(crate) fn check_create(
+        &self,
+        name: &Ident,
+        table: bool,
+        or_replace: bool,
+    ) -> PolarsResult<()> {
+        polars_ensure!(
+            or_replace || !self.contains(name, table),
+            SQLInterface: "macro '{}' already exists", name.value
+        );
+        Ok(())
+    }
+
+    /// An error if `DROP MACRO` can't remove macro `name`: it is missing, and `if_exists` is
+    /// false.
+    pub(crate) fn check_drop(
+        &self,
+        name: &Ident,
+        table: bool,
+        if_exists: bool,
+    ) -> PolarsResult<()> {
+        polars_ensure!(
+            if_exists || self.contains(name, table),
+            SQLInterface: "{}macro '{}' does not exist", if table { "table " } else { "" }, name.value
+        );
+        Ok(())
+    }
+
+    /// Define macro `name` with `overloads`. An existing macro of that name is an error, unless
+    /// `or_replace`, which replaces it.
     pub(crate) fn create(
         &self,
         name: &Ident,
@@ -130,6 +167,7 @@ impl Macros {
         Ok(())
     }
 
+    /// Remove macro `name`. A missing macro is an error unless `if_exists`.
     pub(crate) fn drop(&self, name: &Ident, table: bool, if_exists: bool) -> PolarsResult<()> {
         let removed = self
             .map(table)

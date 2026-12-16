@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::ops::{ControlFlow, Deref};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use chrono::{NaiveDateTime, SubsecRound};
@@ -41,6 +42,10 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::Token;
 
+use crate::action::{
+    AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
+    TableEdit, Target,
+};
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
@@ -69,7 +74,7 @@ use crate::iceberg_alter::{self, IcebergAlter, IcebergAlterOp, OtherStatement};
 use crate::join_keys::{distinct_key_names, sql_join_key_pair, sql_join_where_predicate};
 use crate::lateral::series_call;
 use crate::location::{
-    complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
+    complete_location, locate, locate_in_expanded, locate_in_statement, without_positions,
 };
 use crate::macros::{
     MacroStatement, Macros, check_macro, is_callable_name, mark_key_values,
@@ -356,10 +361,98 @@ pub(crate) enum FilterMode {
     RemoveTrue,
 }
 
+/// The registered tables of a context, by name, each with the revision it was registered at.
+/// A copy shares the maps until either is changed.
+#[derive(Clone, Default)]
+pub(crate) struct Tables {
+    frames: Arc<PlHashMap<String, LazyFrame>>,
+    revisions: Arc<PlHashMap<String, u64>>,
+    /// A frame that reads of table `.0` give in place of its plan.
+    cached: Option<(String, LazyFrame)>,
+}
+
+impl Tables {
+    fn new(frames: PlHashMap<String, LazyFrame>) -> Self {
+        let revisions = frames
+            .keys()
+            .map(|key| (key.clone(), next_revision()))
+            .collect();
+        Self {
+            frames: Arc::new(frames),
+            revisions: Arc::new(revisions),
+            cached: None,
+        }
+    }
+
+    /// Register `lf` as table `key`, at a new revision.
+    pub(crate) fn insert(&mut self, key: String, lf: LazyFrame) {
+        self.forget_cached(&key);
+        Arc::make_mut(&mut self.revisions).insert(key.clone(), next_revision());
+        Arc::make_mut(&mut self.frames).insert(key, lf);
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<LazyFrame> {
+        self.forget_cached(key);
+        Arc::make_mut(&mut self.revisions).remove(key);
+        Arc::make_mut(&mut self.frames).remove(key)
+    }
+
+    fn forget_cached(&mut self, key: &str) {
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == key)
+        {
+            self.cached = None;
+        }
+    }
+
+    /// The key of the table `name` refers to (see `key_ignoring_case`).
+    fn key(&self, name: &str) -> PolarsResult<Option<&String>> {
+        key_ignoring_case(&self.frames, name)
+    }
+
+    fn get(&self, key: &str) -> Option<&LazyFrame> {
+        match &self.cached {
+            Some((cached, lf)) if cached == key => Some(lf),
+            _ => self.frames.get(key),
+        }
+    }
+
+    fn get_ignoring_case(&self, name: &str) -> PolarsResult<Option<&LazyFrame>> {
+        Ok(self.key(name)?.and_then(|key| self.get(key)))
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.frames.keys()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &LazyFrame)> {
+        self.frames.iter().map(|(key, lf)| match &self.cached {
+            Some((cached, cached_lf)) if cached == key => (key, cached_lf),
+            _ => (key, lf),
+        })
+    }
+
+    fn values(&self) -> impl Iterator<Item = &LazyFrame> {
+        self.iter().map(|(_, lf)| lf)
+    }
+
+    /// The revision of table `key`: a table registered again under the same name gets a new one.
+    fn revision(&self, key: &str) -> Option<u64> {
+        self.revisions.get(key).copied()
+    }
+}
+
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The SQLContext is the main entry point for executing SQL queries.
 #[derive(Clone)]
 pub struct SQLContext {
-    pub(crate) table_map: Arc<RwLock<PlHashMap<String, LazyFrame>>>,
+    pub(crate) table_map: Arc<RwLock<Tables>>,
     /// The views, by name. A view is planned again by each statement that reads it.
     views: Arc<RwLock<PlHashMap<String, Arc<View>>>>,
     /// The plans of the views the current statement reads, shared by all its contexts.
@@ -431,7 +524,7 @@ pub struct SQLContext {
 }
 
 /// The query of a view and the names it gives the query's columns.
-struct View {
+pub(crate) struct View {
     query: Query,
     alias: TableAlias,
 }
@@ -554,11 +647,11 @@ impl SQLContext {
     /// # }
     ///```
     pub fn register(&self, name: &str, lf: LazyFrame) {
-        self.views
-            .write()
-            .unwrap()
-            .retain(|key, _| !key.eq_ignore_ascii_case(name));
-        self.table_map.write().unwrap().insert(name.to_owned(), lf);
+        // Tables are locked before views, everywhere both are.
+        let mut table_map = self.table_map.write().unwrap();
+        let mut views = self.views.write().unwrap();
+        views.retain(|key, _| !key.eq_ignore_ascii_case(name));
+        table_map.insert(name.to_owned(), lf);
     }
 
     /// Unregister a [`LazyFrame`] table or a view from the [`SQLContext`].
@@ -655,31 +748,57 @@ impl SQLContext {
     }
 
     fn catalog_statement_impl(&self, query: &str) -> PolarsResult<Option<CatalogStatement>> {
-        let mut stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
+        Ok(match self.parse_statement(query)? {
+            Parsed::Catalog(statement, _) => Some(statement),
+            Parsed::Macro(_) | Parsed::Context(_) => None,
+        })
+    }
+
+    /// Parse `query`, and tell whether a catalog performs it. A statement for the context is
+    /// returned as parsed.
+    fn parse_statement(&self, query: &str) -> PolarsResult<Parsed> {
+        let stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => {
-                return self.catalog_iceberg_alter(&alter).map(Some);
+                return Ok(Parsed::Catalog(self.catalog_iceberg_alter(&alter)?, None));
             },
-            Err(OtherStatement::Macro(_)) => return Ok(None),
+            Err(OtherStatement::Macro(stmt)) => return Ok(Parsed::Macro(stmt)),
         };
-        check_show_keywords(query, &stmt)?;
-        let expanded = self
-            .macros
-            .expand(&mut stmt)
-            .map_err(|e| locate_in_statement(e, query))?;
-        take_write_version(&mut stmt)
+        // A query that only reads changes no catalog, also with its macros expanded.
+        if is_read_only_query(&stmt) {
+            return Ok(Parsed::Context(stmt));
+        }
+        let mut described = stmt.clone();
+        check_show_keywords(query, &described)?;
+        // A view expands its macros when it is read, and no view is in a catalog.
+        let expanded = !matches!(described, Statement::CreateView(_))
+            && self
+                .macros
+                .expand(&mut described)
+                .map_err(|e| locate_in_statement(e, query))?;
+        let statement = take_write_version(&mut described)
             .and_then(|branch| {
-                let described = self.describe_catalog_statement(stmt)?;
-                with_write_branch(described, branch)
+                let statement = self.describe_catalog_statement(&described)?;
+                with_write_branch(statement, branch)
             })
-            .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), query))
+            .map_err(|e| locate_in_expanded(e, expanded, query))?;
+        let Some(statement) = statement else {
+            return Ok(Parsed::Context(stmt));
+        };
+        let source = match statement {
+            CatalogStatement::Insert { .. } | CatalogStatement::CreateTable { .. } => {
+                catalog_source(&described)?.map(|query| CatalogSource { query, expanded })
+            },
+            _ => None,
+        };
+        Ok(Parsed::Catalog(statement, source))
     }
 
     fn describe_catalog_statement(
         &self,
-        stmt: Statement,
+        stmt: &Statement,
     ) -> PolarsResult<Option<CatalogStatement>> {
-        match &stmt {
+        match stmt {
             Statement::Drop {
                 object_type: ObjectType::Table,
                 ..
@@ -694,8 +813,8 @@ impl SQLContext {
             Statement::Update(update) => return self.catalog_update(update),
             Statement::Merge(merge) => return self.catalog_merge(merge),
             Statement::Call(function) => return self.catalog_call(function).map(Some),
-            Statement::ShowTables { .. } => return self.catalog_show_tables(&stmt),
-            Statement::ShowSchemas { .. } => return self.catalog_show_schemas(&stmt),
+            Statement::ShowTables { .. } => return self.catalog_show_tables(stmt),
+            Statement::ShowSchemas { .. } => return self.catalog_show_schemas(stmt),
             Statement::Query(query) => {
                 let insert = match query.body.as_ref() {
                     SetExpr::Insert(Statement::Insert(insert)) => insert,
@@ -713,7 +832,7 @@ impl SQLContext {
                 return self.catalog_insert(insert, Some(query));
             },
             Statement::CreateSchema { .. } => {
-                let (name, if_not_exists, options) = create_schema_parts(&stmt)?;
+                let (name, if_not_exists, options) = create_schema_parts(stmt)?;
                 let Some((name, namespace)) = self.catalog_schema_target(name)? else {
                     return Ok(None);
                 };
@@ -728,7 +847,7 @@ impl SQLContext {
                 object_type: ObjectType::Schema,
                 ..
             } => {
-                let (name, if_exists) = drop_schema_parts(&stmt)?;
+                let (name, if_exists) = drop_schema_parts(stmt)?;
                 return Ok(self.catalog_schema_target(name)?.map(|(name, namespace)| {
                     CatalogStatement::DropSchema {
                         name,
@@ -739,7 +858,7 @@ impl SQLContext {
             },
             _ => return Ok(None),
         }
-        let (names, if_exists, purge) = drop_table_parts(&stmt)?;
+        let (names, if_exists, purge) = drop_table_parts(stmt)?;
         Ok(self
             .catalog_drop_target(names, purge)?
             .map(|(name, table)| CatalogStatement::DropTable {
@@ -922,15 +1041,294 @@ impl SQLContext {
         tables: Vec<(Vec<String>, LazyFrame)>,
         params: &QueryParams,
     ) -> PolarsResult<LazyFrame> {
+        self.with_catalog_tables(tables, |ctx| ctx.execute_with_params(query, params))
+    }
+
+    /// What `f` gives with `tables`, the scans of catalog tables by full name, as the catalog
+    /// tables of the statement.
+    fn with_catalog_tables<T>(
+        &mut self,
+        tables: Vec<(Vec<String>, LazyFrame)>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         self.catalog_tables = tables
             .into_iter()
             .map(|(full_name, lf)| (full_name.join("."), lf))
             .collect();
-        let res = self.execute_with_params(query, params);
+        let res = f(self);
         self.catalog_tables.clear();
         self.catalog_names.clear();
         self.catalog_spellings.clear();
         res
+    }
+
+    /// Resolve `query` into a description of what it does, without running anything.
+    ///
+    /// It computes no rows, changes no catalog and leaves the context unchanged. The caller
+    /// performs the action; [`SQLContext::execute`] does so for a change to the context. The plans
+    /// in the action are the ones that `execute` builds. A query that only reads is planned when
+    /// the plan is converted to IR, so an error such as an unknown table shows then.
+    ///
+    /// `catalog_tables` holds a scan for each catalog table that `query` reads, under the key of
+    /// that read (see [`SQLContext::catalog_tables`]). `params` holds the values of the
+    /// parameters, as for [`SQLContext::execute_with_params`]. It must be empty for a statement
+    /// that changes a catalog, and for `CREATE MACRO` and `DROP MACRO`.
+    pub fn resolve(
+        &mut self,
+        query: &str,
+        catalog_tables: Vec<(Vec<String>, LazyFrame)>,
+        params: &QueryParams,
+    ) -> PolarsResult<SqlAction> {
+        self.with_catalog_tables(catalog_tables, |ctx| {
+            with_query_stack(|| ctx.resolve_impl(query, params))
+        })
+    }
+
+    fn resolve_impl(&mut self, query: &str, params: &QueryParams) -> PolarsResult<SqlAction> {
+        match self.parse_statement(query)? {
+            Parsed::Catalog(statement, source) => {
+                polars_ensure!(
+                    params.is_empty(),
+                    SQLInterface: "query parameters are not supported in a statement that changes a catalog"
+                );
+                let action = self.catalog_action(statement, source, query)?;
+                Ok(SqlAction::Catalog(Box::new(action)))
+            },
+            Parsed::Macro(stmt) => Ok(SqlAction::Context(Box::new(
+                self.describe_macro_statement(stmt, params)?,
+            ))),
+            Parsed::Context(stmt) => Ok(self.resolve_in_context(stmt, query, params)?.0),
+        }
+    }
+
+    /// Resolve `stmt`, a statement that changes no catalog, whose SQL is `query`. Also returns
+    /// whether a macro was expanded into it.
+    fn resolve_in_context(
+        &mut self,
+        mut stmt: Statement,
+        query: &str,
+        params: &QueryParams,
+    ) -> PolarsResult<(SqlAction, bool)> {
+        let kind = self
+            .statement_kind(&stmt)
+            .map_err(|e| locate_in_statement(e, query))?;
+        let (bound, expanded) = self.prepare_statement(&mut stmt, query, params)?;
+        let action = match kind {
+            StatementKind::Rows => {
+                SqlAction::Rows(self.plan_or_defer(stmt, query, bound, expanded)?)
+            },
+            StatementKind::WriteFile => {
+                SqlAction::WriteFile(self.plan_or_defer(stmt, query, bound, expanded)?)
+            },
+            StatementKind::Context => {
+                // One state of the tables: the frame, key and revision of a target agree.
+                let tables = self.table_map.read().unwrap().clone();
+                let (change, ..) = self
+                    .with_tables(tables, |ctx| {
+                        ctx.run_statement(stmt, bound, Self::describe_change)
+                    })
+                    .map_err(|e| locate_in_expanded(e, expanded, query))?;
+                SqlAction::Context(Box::new(change))
+            },
+        };
+        Ok((action, expanded))
+    }
+
+    /// Make `change`, which `resolve` gave for this context. Returns what [`SQLContext::execute`]
+    /// returns for the statement: the table that the change sets, or a response such as
+    /// `CREATE VIEW v`.
+    pub(crate) fn apply(&mut self, change: ContextChange) -> PolarsResult<LazyFrame> {
+        match change.into_change() {
+            Change::Table(edit) => self.apply_table_edit(edit),
+            Change::Responding { edit, response } => {
+                self.apply_edit(edit)?;
+                Ok(*response)
+            },
+        }
+    }
+
+    /// Make `edit`, returning the table after it. Its rows are computed first, then the table
+    /// is checked and set under one lock.
+    fn apply_table_edit(&mut self, edit: TableEdit) -> PolarsResult<LazyFrame> {
+        match edit {
+            TableEdit::Set {
+                key,
+                plan,
+                compute,
+                target,
+            } => {
+                let plan = if compute {
+                    plan.collect()?.lazy()
+                } else {
+                    *plan
+                };
+                let mut table_map = self.table_map.write().unwrap();
+                let key = match target {
+                    Target::New {
+                        or_replace,
+                        if_not_exists,
+                    } => match table_map.key(&key)?.cloned() {
+                        None if key_ignoring_case(&self.views.read().unwrap(), &key)?.is_some() => {
+                            polars_ensure!(if_not_exists, SQLInterface: "'{}' is a view, not a table", key);
+                            return Ok(plan);
+                        },
+                        Some(existing) if if_not_exists => {
+                            return Ok(table_map.get(&existing).unwrap().clone());
+                        },
+                        Some(existing) => {
+                            polars_ensure!(
+                                or_replace,
+                                SQLInterface: "table '{}' already exists; use `CREATE OR REPLACE TABLE`, or `DROP TABLE` first", existing
+                            );
+                            existing
+                        },
+                        None => key,
+                    },
+                    Target::Existing {
+                        statement,
+                        revision,
+                    } => {
+                        check_revision(&table_map, &key, revision, statement)?;
+                        key
+                    },
+                };
+                table_map.insert(key, plan.clone());
+                Ok(plan)
+            },
+            TableEdit::AddRows(edit) => self.add_rows(edit),
+        }
+    }
+
+    fn apply_edit(&mut self, edit: ContextEdit) -> PolarsResult<()> {
+        match edit {
+            // The response takes the place of the table.
+            ContextEdit::Table(edit) => {
+                let _table = self.apply_table_edit(edit)?;
+            },
+            ContextEdit::RemoveTables { names, if_exists } => {
+                let mut table_map = self.table_map.write().unwrap();
+                for key in names_to_drop(&table_map.frames, &names, if_exists, "table")? {
+                    table_map.remove(&key);
+                }
+            },
+            ContextEdit::SetView {
+                key,
+                view,
+                or_replace,
+                if_not_exists,
+            } => {
+                let table_map = self.table_map.read().unwrap();
+                if let Some(table) = table_map.key(&key)? {
+                    polars_ensure!(if_not_exists, SQLInterface: "'{}' is a table, not a view", table);
+                    return Ok(());
+                }
+                let mut views = self.views.write().unwrap();
+                let key = match key_ignoring_case(&views, &key)?.cloned() {
+                    Some(_) if if_not_exists => return Ok(()),
+                    Some(existing) => {
+                        polars_ensure!(
+                            or_replace,
+                            SQLInterface: "view '{}' already exists; use `CREATE OR REPLACE VIEW`, or `IF NOT EXISTS`",
+                            existing
+                        );
+                        existing
+                    },
+                    None => key,
+                };
+                views.insert(key, view);
+            },
+            ContextEdit::RemoveViews { names, if_exists } => {
+                let mut views = self.views.write().unwrap();
+                for key in names_to_drop(&views, &names, if_exists, "view")? {
+                    views.remove(&key);
+                }
+            },
+            ContextEdit::SetMacro {
+                name,
+                table,
+                or_replace,
+                overloads,
+            } => self.macros.create(&name, table, or_replace, overloads)?,
+            ContextEdit::RemoveMacro {
+                name,
+                table,
+                if_exists,
+            } => self.macros.drop(&name, table, if_exists)?,
+            ContextEdit::Nothing => {},
+        }
+        Ok(())
+    }
+
+    /// The action of a catalog statement, with the queries in it resolved.
+    /// `source` is the query of an `INSERT` or `CREATE TABLE ... AS`, and `sql` the SQL of the
+    /// statement.
+    fn catalog_action(
+        &mut self,
+        statement: CatalogStatement,
+        source: Option<CatalogSource>,
+        sql: &str,
+    ) -> PolarsResult<CatalogAction> {
+        Ok(match statement {
+            CatalogStatement::Insert {
+                name,
+                table,
+                columns,
+                query: _,
+                overwrite,
+            } => CatalogAction::Write {
+                name,
+                table,
+                columns,
+                rows: Box::new(self.plan_catalog_source(source, sql)?),
+                overwrite,
+            },
+            CatalogStatement::CreateTable {
+                name,
+                table,
+                or_replace,
+                if_not_exists,
+                schema,
+                query,
+                required,
+                location,
+                properties,
+                partition_by,
+            } => CatalogAction::Create {
+                name,
+                table,
+                or_replace,
+                if_not_exists,
+                contents: match query {
+                    Some(_) => {
+                        TableContents::Filled(Box::new(self.plan_catalog_source(source, sql)?))
+                    },
+                    None => TableContents::Empty(schema),
+                },
+                required,
+                location,
+                properties,
+                partition_by,
+            },
+            statement => CatalogAction::Statement(statement),
+        })
+    }
+
+    /// The rows of `source`, the query of a catalog write, planned now. Its rows are computed
+    /// when the plan runs. The SQL that the catalog statement holds is printed from the parsed
+    /// query, and doesn't always read back as the same query.
+    fn plan_catalog_source(
+        &mut self,
+        source: Option<CatalogSource>,
+        sql: &str,
+    ) -> PolarsResult<LazyFrame> {
+        let CatalogSource { query, expanded } =
+            source.expect("a catalog write that holds a query has its source");
+        self.plan_statement(
+            Statement::Query(Box::new(query)),
+            None,
+            Self::execute_statement,
+        )
+        .map_err(|e| locate_in_expanded(e, expanded, sql))
     }
 
     /// The predicate of the rows a `DELETE` of a catalog table removes (see
@@ -941,12 +1339,9 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<Expr> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.delete_predicate(query).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.delete_predicate(query)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         // the predicate is DSL: the plans built for it hold the table's scan
         self.lp_arena = Default::default();
@@ -963,12 +1358,9 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<(Expr, Vec<(String, Expr)>)> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.update_plan(query).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.update_plan(query)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         self.lp_arena = Default::default();
         self.expr_arena = Default::default();
@@ -998,12 +1390,9 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<MergeSourcePlan> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.merge_source(query).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.merge_source(query)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         self.lp_arena = Default::default();
         self.expr_arena = Default::default();
@@ -1020,12 +1409,9 @@ impl SQLContext {
         tables: Vec<(Vec<String>, LazyFrame)>,
         source: LazyFrame,
     ) -> PolarsResult<MergePlan> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.merge_plan(query, source).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.merge_plan(query, source)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         self.lp_arena = Default::default();
         self.expr_arena = Default::default();
@@ -1518,7 +1904,7 @@ impl SQLContext {
         let views = self.views.read().unwrap();
         // A name matching several tables ignoring case is left for the lookup to report.
         let is_local = |name: &str| {
-            !matches!(key_ignoring_case(&table_map, name), Ok(None))
+            !matches!(table_map.key(name), Ok(None))
                 || !matches!(key_ignoring_case(&views, name), Ok(None))
         };
         if self.catalogs.is_empty() {
@@ -1607,27 +1993,33 @@ impl SQLContext {
         query: &str,
         params: &QueryParams,
     ) -> PolarsResult<LazyFrame> {
-        let mut stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
-            Ok(stmt) => stmt,
-            Err(OtherStatement::Alter(alter)) => return Err(self.alter_table_error(&alter.name)),
-            Err(OtherStatement::Macro(mut stmt)) => {
-                refuse_write_versions(&mut stmt)?;
-                return self.execute_macro_statement(stmt, params);
+        let stmt = match self.parse_statement(query)? {
+            Parsed::Catalog(statement, _) => return Err(catalog_statement_error(&statement)),
+            Parsed::Macro(stmt) => {
+                let change = self.describe_macro_statement(stmt, params)?;
+                return self.apply(change);
             },
+            Parsed::Context(stmt) => stmt,
         };
-        check_show_keywords(query, &stmt)?;
-        if let Some(version) = take_write_version(&mut stmt)? {
-            polars_bail!(SQLInterface: "only INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a catalog table can be written as of a version (`{}`)", version);
+        match self.resolve_in_context(stmt, query, params)? {
+            (SqlAction::Rows(plan) | SqlAction::WriteFile(plan), _) => Ok(plan),
+            (SqlAction::Context(change), expanded) => self
+                .apply(*change)
+                .map_err(|e| locate_in_expanded(e, expanded, query)),
+            (SqlAction::Catalog(_), _) => unreachable!("`resolve_in_context` changes no catalog"),
         }
-        let bound = bind_params(&mut stmt, params).map_err(|e| locate_in_statement(e, query))?;
-        copy_table_as_query(&mut stmt)?;
-        // A view expands its macros when it is read.
-        let expanded = !matches!(stmt, Statement::CreateView(_))
-            && self
-                .macros
-                .expand(&mut stmt)
-                .map_err(|e| locate_in_statement(e, query))?;
+    }
 
+    /// The plan of `stmt`, whose SQL is `query`. A query that only reads is deferred to the
+    /// DSL -> IR conversion when it can be, and any other statement is planned now. `bound` holds
+    /// the values of the parameters, and `expanded` says whether a macro was expanded.
+    fn plan_or_defer(
+        &mut self,
+        stmt: Statement,
+        query: &str,
+        bound: Option<PlHashMap<PlSmallStr, Scalar>>,
+        expanded: bool,
+    ) -> PolarsResult<LazyFrame> {
         // The deferred plan holds the query text, which has the placeholders.
         if bound.is_none() && !expanded && self.can_defer(&stmt) {
             // The plan keeps the statement as written: translating it rewrites the names of its
@@ -1644,34 +2036,68 @@ impl SQLContext {
         }
 
         self.plan_statement(stmt, bound, Self::execute_statement)
-            .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), query))
+            .map_err(|e| locate_in_expanded(e, expanded, query))
     }
 
-    /// The plan that `plan` makes of `stmt`, with the values `bound` of its parameters,
+    /// Bind the parameters of `stmt` and expand its macros, ready to plan. `query` is the SQL of
+    /// `stmt`, for error locations, and `params` holds the values of its parameters. Returns the
+    /// bound values, and whether a macro was expanded.
+    fn prepare_statement(
+        &self,
+        stmt: &mut Statement,
+        query: &str,
+        params: &QueryParams,
+    ) -> PolarsResult<(Option<PlHashMap<PlSmallStr, Scalar>>, bool)> {
+        check_show_keywords(query, stmt)?;
+        if let Some(version) = take_write_version(stmt)? {
+            polars_bail!(SQLInterface: "only INSERT, UPDATE, DELETE, MERGE and TRUNCATE of a catalog table can be written as of a version (`{}`)", version);
+        }
+        let bound = bind_params(stmt, params).map_err(|e| locate_in_statement(e, query))?;
+        copy_table_as_query(stmt)?;
+        // A view expands its macros when it is read.
+        let expanded = !matches!(stmt, Statement::CreateView(_))
+            && self
+                .macros
+                .expand(stmt)
+                .map_err(|e| locate_in_statement(e, query))?;
+        Ok((bound, expanded))
+    }
+
+    /// The plan that `planner` makes of `stmt`, with the values `bound` of its parameters,
     /// resolved against the context now.
     fn plan_statement(
         &mut self,
+        stmt: Statement,
+        bound: Option<PlHashMap<PlSmallStr, Scalar>>,
+        planner: impl FnOnce(&mut Self, &Statement) -> PolarsResult<LazyFrame>,
+    ) -> PolarsResult<LazyFrame> {
+        let (res, lp_arena, expr_arena) = self.run_statement(stmt, bound, planner)?;
+        // Ensure the result uses the proper arenas.
+        res.set_cached_arena(lp_arena, expr_arena);
+        Ok(res)
+    }
+
+    /// What `run` makes of `stmt`, with the values `bound` of its parameters, resolved against
+    /// the context now. Also returns the arenas that the plans in the result use; the context
+    /// gets new ones.
+    fn run_statement<T>(
+        &mut self,
         mut stmt: Statement,
         bound: Option<PlHashMap<PlSmallStr, Scalar>>,
-        plan: impl FnOnce(&mut Self, &Statement) -> PolarsResult<LazyFrame>,
-    ) -> PolarsResult<LazyFrame> {
+        run: impl FnOnce(&mut Self, &Statement) -> PolarsResult<T>,
+    ) -> PolarsResult<(T, Arena<IR>, Arena<AExpr>)> {
         let (_, catalog_spellings) = self.rewrite_catalog_names(&mut stmt)?;
         desugar_quantified_subqueries(&mut stmt);
         self.catalog_spellings = catalog_spellings;
         self.params = Arc::new(bound.unwrap_or_default());
         self.start_statement();
-        let res = plan(self, &stmt).inspect_err(|_| {
+        let res = run(self, &stmt).inspect_err(|_| {
             self.clear_statement_state();
         })?;
-
-        // Ensure the result uses the proper arenas.
-        // This will instantiate new arenas with a new version.
         let lp_arena = std::mem::take(&mut self.lp_arena);
         let expr_arena = std::mem::take(&mut self.expr_arena);
-        res.set_cached_arena(lp_arena, expr_arena);
-
         self.clear_statement_state();
-        Ok(res)
+        Ok((res, lp_arena, expr_arena))
     }
 
     /// The `COPY ... TO STDOUT` statement of `query`, if it is one, for the caller to write to
@@ -1756,7 +2182,7 @@ impl SQLContext {
         let relations = statement_table_identifiers(&stmt, true, true)
             .into_iter()
             .flat_map(|name| {
-                if let Ok(Some(lf)) = get_ignoring_case(&table_map, &name) {
+                if let Ok(Some(lf)) = table_map.get_ignoring_case(&name) {
                     return vec![(PlSmallStr::from_string(name), lf.logical_plan.clone())];
                 }
                 // Tables matching only ignoring case are all kept, so resolving reports them.
@@ -1955,17 +2381,93 @@ impl SQLContext {
     }
 
     pub(crate) fn execute_statement(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+        // A deferred `DslPlan::SQL` reaches this without `resolve`, with SQL that may be anything.
+        polars_ensure!(
+            self.statement_kind(stmt)? != StatementKind::Context,
+            SQLInterface: "a statement that changes the tables, views or macros of the context can't be planned as a query; run it with `SQLContext::execute`"
+        );
         let ast = stmt;
         Ok(match ast {
-            Statement::Query(query) => match query.body.as_ref() {
-                SetExpr::Insert(Statement::Insert(insert)) => {
-                    self.execute_insert(insert, Some(query))?
-                },
-                _ => self.execute_query(query)?,
-            },
+            Statement::Query(query) => self.execute_query(query)?,
             stmt @ Statement::ShowTables { .. } => self.execute_show_tables(stmt)?,
             Statement::ShowFunctions { filter } => self.execute_show_functions(filter.as_ref())?,
             stmt @ Statement::ShowSchemas { .. } => self.execute_show_schemas(stmt)?,
+            Statement::ExplainTable {
+                table_name,
+                hive_format: None,
+                ..
+            } => self.execute_describe(table_name)?,
+            Statement::Explain {
+                describe_alias:
+                    sqlparser::ast::DescribeAlias::Describe | sqlparser::ast::DescribeAlias::Desc,
+                statement,
+                ..
+            } => self.execute_describe_query(statement)?,
+            stmt @ Statement::Explain { .. } => self.execute_explain(stmt)?,
+            stmt @ Statement::Copy { to: true, .. } => self.execute_copy(stmt)?,
+            _ => unreachable!("`statement_kind` makes every other statement a context change"),
+        })
+    }
+
+    /// The change that `stmt` makes to the context, which `statement_kind` gives as a context
+    /// change.
+    fn describe_change(&mut self, stmt: &Statement) -> PolarsResult<ContextChange> {
+        match stmt {
+            Statement::Query(query) => match query.body.as_ref() {
+                SetExpr::Insert(Statement::Insert(insert)) => {
+                    self.describe_insert(insert, Some(query))
+                },
+                _ => unreachable!("`statement_kind` gives only an INSERT body a context change"),
+            },
+            Statement::Insert(insert) => self.describe_insert(insert, None),
+            stmt @ Statement::CreateTable { .. } => self.describe_create_table(stmt),
+            stmt @ Statement::Drop {
+                object_type: ObjectType::Table,
+                ..
+            } => self.describe_drop_table(stmt),
+            Statement::CreateView(create_view) => self.describe_create_view(create_view),
+            stmt @ Statement::Drop {
+                object_type: ObjectType::View,
+                ..
+            } => self.describe_drop_view(stmt),
+            Statement::Truncate(truncate) => self.describe_truncate_table(truncate),
+            stmt @ Statement::Delete { .. } => self.describe_delete_from_table(stmt),
+            Statement::Update(update) => self.describe_update(update),
+            Statement::Copy {
+                source,
+                target,
+                options,
+                legacy_options,
+                ..
+            } => self.describe_copy_from(source, target, options, legacy_options),
+            _ => unreachable!("`statement_kind` gives no other statement a context change"),
+        }
+    }
+
+    /// What `stmt` does, or the error for a statement that the context never performs.
+    /// `execute` and `resolve` both go through this, so they reject the same statements.
+    fn statement_kind(&self, stmt: &Statement) -> PolarsResult<StatementKind> {
+        Ok(match stmt {
+            Statement::Query(query) => match query.body.as_ref() {
+                SetExpr::Insert(_) => StatementKind::Context,
+                SetExpr::Update(_) => {
+                    polars_bail!(SQLInterface: "UPDATE does not support a WITH clause")
+                },
+                SetExpr::Delete(_) => {
+                    polars_bail!(SQLInterface: "DELETE does not support a WITH clause")
+                },
+                SetExpr::Merge(_) => polars_bail!(
+                    SQLInterface: "WITH before MERGE is not yet supported; put the WITH clause inside a subquery in USING"
+                ),
+                _ => StatementKind::Rows,
+            },
+            Statement::ShowTables { .. }
+            | Statement::ShowFunctions { .. }
+            | Statement::ShowSchemas { .. }
+            | Statement::Explain { .. }
+            | Statement::ExplainTable {
+                hive_format: None, ..
+            } => StatementKind::Rows,
             Statement::ShowDatabases { .. } => polars_bail!(
                 SQLInterface: "`SHOW DATABASES` is not supported; `SHOW SCHEMAS` lists the schemas of attached catalogs"
             ),
@@ -1978,58 +2480,44 @@ impl SQLContext {
                     SQLInterface: "`SHOW NAMESPACES` is not supported; `SHOW SCHEMAS` lists the schemas of attached catalogs"
                 )
             },
-            stmt @ Statement::CreateTable { .. } => self.execute_create_table(stmt)?,
-            stmt @ Statement::Drop {
-                object_type: ObjectType::Table,
-                ..
-            } => self.execute_drop_table(stmt)?,
-            Statement::CreateView(create_view) => self.execute_create_view(create_view)?,
-            stmt @ Statement::Drop {
-                object_type: ObjectType::View,
-                ..
-            } => self.execute_drop_view(stmt)?,
-            Statement::ExplainTable {
-                table_name,
-                hive_format: None,
-                ..
-            } => self.execute_describe(table_name)?,
-            stmt @ Statement::CreateSchema { .. } => {
-                let (name, ..) = create_schema_parts(stmt)?;
-                self.execute_schema_ddl("CREATE SCHEMA", name)?
+            Statement::Copy { to: true, .. } => StatementKind::WriteFile,
+            Statement::Copy { source, target, .. } => {
+                self.copy_from_target(source, target)?;
+                StatementKind::Context
             },
-            stmt @ Statement::Drop {
+            Statement::CreateTable { .. }
+            | Statement::CreateView(_)
+            | Statement::Insert(_)
+            | Statement::Delete { .. }
+            | Statement::Update(_)
+            | Statement::Truncate(_)
+            | Statement::Drop {
+                object_type: ObjectType::Table | ObjectType::View,
+                ..
+            } => StatementKind::Context,
+            Statement::CreateSchema { .. } => {
+                let (name, ..) = create_schema_parts(stmt)?;
+                return Err(self.schema_ddl_error("CREATE SCHEMA", name));
+            },
+            Statement::Drop {
                 object_type: ObjectType::Schema,
                 ..
             } => {
                 let (name, _) = drop_schema_parts(stmt)?;
-                self.execute_schema_ddl("DROP SCHEMA", name)?
+                return Err(self.schema_ddl_error("DROP SCHEMA", name));
             },
             Statement::AlterTable(alter) => return Err(self.alter_table_error(&alter.name)),
-            Statement::Insert(insert) => self.execute_insert(insert, None)?,
-            Statement::Explain {
-                describe_alias:
-                    sqlparser::ast::DescribeAlias::Describe | sqlparser::ast::DescribeAlias::Desc,
-                statement,
-                ..
-            } => self.execute_describe_query(statement)?,
-            stmt @ Statement::Explain { .. } => self.execute_explain(stmt)?,
-            Statement::Truncate(truncate) => self.execute_truncate_table(truncate)?,
-            stmt @ Statement::Delete { .. } => self.execute_delete_from_table(stmt)?,
-            Statement::Update(update) => self.execute_update(update)?,
-            Statement::Merge(merge) => self.execute_merge(merge)?,
-            stmt @ Statement::Copy { .. } => self.execute_copy(stmt)?,
-            stmt @ (Statement::StartTransaction { .. }
+            Statement::Merge(merge) => return Err(self.merge_error(merge)),
+            Statement::StartTransaction { .. }
             | Statement::Commit { .. }
             | Statement::Rollback { .. }
             | Statement::Savepoint { .. }
             | Statement::ReleaseSavepoint { .. }
-            | Statement::Set(sqlparser::ast::Set::SetTransaction { .. })) => polars_bail!(
+            | Statement::Set(sqlparser::ast::Set::SetTransaction { .. }) => polars_bail!(
                 SQLInterface: "`{}` is not supported: there are no transactions, and each statement applies as it runs",
                 transaction_keywords(stmt)
             ),
-            _ => polars_bail!(
-                SQLInterface: "`{}` statements are not supported", kind_of(ast)
-            ),
+            _ => polars_bail!(SQLInterface: "`{}` statements are not supported", kind_of(stmt)),
         })
     }
 
@@ -2165,7 +2653,7 @@ impl SQLContext {
         if let Some(lf) = get_ignoring_case(&self.cte_map, name)? {
             return Ok(Some(lf.clone()));
         }
-        if let Some(lf) = get_ignoring_case(&self.table_map.read().unwrap(), name)? {
+        if let Some(lf) = self.table_map.read().unwrap().get_ignoring_case(name)? {
             return Ok(Some(lf.clone()));
         }
         if let Some(lf) = self.get_view(name)? {
@@ -2397,7 +2885,7 @@ impl SQLContext {
 
     /// The registered table or view `name` refers to (ignoring case, as in `FROM`).
     fn registered_table_key(&self, name: &str) -> PolarsResult<Option<String>> {
-        if let Some(key) = key_ignoring_case(&self.table_map.read().unwrap(), name)? {
+        if let Some(key) = self.table_map.read().unwrap().key(name)? {
             return Ok(Some(key.clone()));
         }
         Ok(self.find_view(name)?.map(|(key, _)| key))
@@ -3163,32 +3651,40 @@ impl SQLContext {
     }
 
     // DROP TABLE <tbl>
-    fn execute_drop_table(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
-        let (names, if_exists, purge) = drop_table_parts(stmt)?;
-        if let Some((name, table)) = self.catalog_drop_target(names, purge)? {
-            polars_bail!(
-                SQLInterface: "DROP TABLE of catalog table '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
-                name, display_name(&table.full_name())
-            );
-        }
-
-        drop_names(
-            &mut self.table_map.write().unwrap(),
+    fn describe_drop_table(&mut self, stmt: &Statement) -> PolarsResult<ContextChange> {
+        // `catalog_statement_impl` took a DROP of catalog tables.
+        let (names, if_exists, _) = drop_table_parts(stmt)?;
+        names_to_drop(
+            &self.table_map.read().unwrap().frames,
             names,
             if_exists,
             "table",
-        )
+        )?;
+        Ok(ContextChange::responding(
+            ContextEdit::RemoveTables {
+                names: names.to_vec(),
+                if_exists,
+            },
+            DataFrame::empty().lazy(),
+        ))
     }
 
     // DROP VIEW <view>
-    fn execute_drop_view(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+    fn describe_drop_view(&mut self, stmt: &Statement) -> PolarsResult<ContextChange> {
         let (names, if_exists, purge) = drop_table_parts(stmt)?;
         polars_ensure!(!purge, SQLInterface: "`DROP VIEW ... PURGE` is not supported");
-        drop_names(&mut self.views.write().unwrap(), names, if_exists, "view")
+        names_to_drop(&self.views.read().unwrap(), names, if_exists, "view")?;
+        Ok(ContextChange::responding(
+            ContextEdit::RemoveViews {
+                names: names.to_vec(),
+                if_exists,
+            },
+            DataFrame::empty().lazy(),
+        ))
     }
 
     // CREATE [OR REPLACE] [TEMPORARY] VIEW [IF NOT EXISTS] <name> [(<columns>)] AS <query>
-    fn execute_create_view(&mut self, create_view: &CreateView) -> PolarsResult<LazyFrame> {
+    fn describe_create_view(&mut self, create_view: &CreateView) -> PolarsResult<ContextChange> {
         // Destructure exhaustively so new sqlparser fields surface as compile errors.
         let CreateView {
             or_replace,
@@ -3234,18 +3730,25 @@ impl SQLContext {
             polars_bail!(SQLInterface: "views cannot be created in catalog '{}'", catalog);
         }
         let view_name = object_name_to_string(name);
-        let response =
-            |name: &str| Ok(df! { "Response" => [format!("CREATE VIEW {name}")] }?.lazy());
-        if let Some(table) = key_ignoring_case(&self.table_map.read().unwrap(), &view_name)? {
+        let response = |name: &str| -> PolarsResult<LazyFrame> {
+            Ok(df! { "Response" => [format!("CREATE VIEW {name}")] }?.lazy())
+        };
+        if let Some(table) = self.table_map.read().unwrap().key(&view_name)? {
             if *if_not_exists {
-                return response(table);
+                return Ok(ContextChange::responding(
+                    ContextEdit::Nothing,
+                    response(table)?,
+                ));
             }
             polars_bail!(SQLInterface: "'{}' is a table, not a view", table);
         }
         let existing = self.find_view(&view_name)?.map(|(key, _)| key);
         if let Some(existing) = &existing {
             if *if_not_exists {
-                return response(existing);
+                return Ok(ContextChange::responding(
+                    ContextEdit::Nothing,
+                    response(existing)?,
+                ));
             }
             polars_ensure!(
                 *or_replace,
@@ -3277,11 +3780,16 @@ impl SQLContext {
         // Plan the query once, so that a view that cannot be read is not created.
         let mut lf = self.plan_view(&key, &view)?;
         self.get_frame_schema(&mut lf)?;
-        self.views
-            .write()
-            .unwrap()
-            .insert(key.clone(), Arc::new(view));
-        response(&key)
+        let response = response(&key)?;
+        Ok(ContextChange::responding(
+            ContextEdit::SetView {
+                key,
+                view: Arc::new(view),
+                or_replace: *or_replace,
+                if_not_exists: *if_not_exists,
+            },
+            response,
+        ))
     }
 
     /// `COPY (<query>) TO '<file>'`: the plan that writes the file once it is collected.
@@ -3301,7 +3809,7 @@ impl SQLContext {
             CopyTarget::Program { .. } => {
                 polars_bail!(SQLInterface: "COPY with PROGRAM is not supported")
             },
-            _ if !*to => return self.execute_copy_from(source, target, options, legacy_options),
+            _ if !*to => unreachable!("COPY ... FROM is a context change"),
             CopyTarget::File { filename } => filename,
             _ => polars_bail!(
                 SQLInterface: "COPY TO STDOUT is not supported; use COPY ... TO '<file>'"
@@ -3442,19 +3950,20 @@ impl SQLContext {
             .map(|namespace| (schema, namespace)))
     }
 
-    // CREATE SCHEMA / DROP SCHEMA, which only a catalog has
-    fn execute_schema_ddl(&self, statement: &str, name: &ObjectName) -> PolarsResult<LazyFrame> {
-        if let Some((name, namespace)) = self.catalog_schema_target(name)? {
-            polars_bail!(
+    /// The error for a `CREATE SCHEMA` or `DROP SCHEMA` of `name`. A catalog performs it, and
+    /// the context has no schemas of its own.
+    fn schema_ddl_error(&self, statement: &str, name: &ObjectName) -> PolarsError {
+        match self.catalog_schema_target(name) {
+            Err(e) => e,
+            Ok(Some((name, namespace))) => polars_err!(
                 SQLInterface: "{} of catalog schema '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
                 statement, name, display_name(&namespace.full_name())
-            );
+            ),
+            Ok(None) if self.catalogs.is_empty() => polars_err!(
+                SQLInterface: "`{}` is supported only for attached catalogs", statement
+            ),
+            Ok(None) => no_catalog_error(name),
         }
-        polars_ensure!(
-            !self.catalogs.is_empty(),
-            SQLInterface: "`{}` is supported only for attached catalogs", statement
-        );
-        Err(no_catalog_error(name))
     }
 
     /// The catalog table an `ALTER TABLE` or `INSERT` of `name` changes, with its name as written.
@@ -3532,12 +4041,13 @@ impl SQLContext {
         })
     }
 
-    fn execute_macro_statement(
+    fn describe_macro_statement(
         &mut self,
-        stmt: MacroStatement,
+        mut stmt: MacroStatement,
         params: &QueryParams,
-    ) -> PolarsResult<LazyFrame> {
-        let response = match stmt {
+    ) -> PolarsResult<ContextChange> {
+        refuse_write_versions(&mut stmt)?;
+        let (edit, response) = match stmt {
             MacroStatement::Create {
                 or_replace,
                 name,
@@ -3557,8 +4067,15 @@ impl SQLContext {
                 );
                 check_macro(&name, &overloads)?;
                 check_no_params(params)?;
-                self.macros.create(&name, table, or_replace, overloads)?;
-                format!("CREATE MACRO {}", name.value)
+                self.macros.check_create(&name, table, or_replace)?;
+                let response = format!("CREATE MACRO {}", name.value);
+                let edit = ContextEdit::SetMacro {
+                    name,
+                    table,
+                    or_replace,
+                    overloads,
+                };
+                (edit, response)
             },
             MacroStatement::Drop {
                 table,
@@ -3566,11 +4083,20 @@ impl SQLContext {
                 name,
             } => {
                 check_no_params(params)?;
-                self.macros.drop(&name, table, if_exists)?;
-                format!("DROP MACRO {}", name.value)
+                let response = format!("DROP MACRO {}", name.value);
+                self.macros.check_drop(&name, table, if_exists)?;
+                let edit = ContextEdit::RemoveMacro {
+                    name,
+                    table,
+                    if_exists,
+                };
+                (edit, response)
             },
         };
-        Ok(df! { "Response" => [response] }?.lazy())
+        Ok(ContextChange::responding(
+            edit,
+            df! { "Response" => [response] }?.lazy(),
+        ))
     }
 
     /// The error of executing an `ALTER TABLE` of `name`, which only a catalog performs.
@@ -3633,11 +4159,11 @@ impl SQLContext {
 
     // INSERT INTO | OVERWRITE <tbl> [(<column>, ...)] <query>; `outer` is a query around it
     // (`WITH ... INSERT ...`). A catalog table is written by `SQLContext::catalog_statement`.
-    fn execute_insert(
+    fn describe_insert(
         &mut self,
         insert: &Insert,
         outer: Option<&Query>,
-    ) -> PolarsResult<LazyFrame> {
+    ) -> PolarsResult<ContextChange> {
         let statement = if insert.overwrite {
             "INSERT OVERWRITE"
         } else {
@@ -3646,11 +4172,11 @@ impl SQLContext {
         let TableObject::TableName(name) = &insert.table else {
             polars_bail!(SQLInterface: "`INSERT` into a table function is not supported")
         };
-        let (tbl, table) = self.registered_target(name, statement)?;
+        let target = self.registered_target(name, statement)?;
         let Some(query) = insert_source(insert, outer)? else {
             polars_bail!(SQLInterface: "`INSERT ... DEFAULT VALUES` is not supported")
         };
-        // A VALUES list reads no table, so its rows are computed now.
+        // A VALUES list reads no table, so its rows are computed when the change is applied.
         let reads_no_table = match query.body.as_ref() {
             SetExpr::Values(values) => !values
                 .rows
@@ -3659,13 +4185,13 @@ impl SQLContext {
             _ => false,
         };
         let columns = insert_columns(insert)?;
-        // A query that reads the table itself, also through a view, is computed now too, as in
+        // A query that reads the table itself, also through a view, is computed then too, as in
         // Postgres: its rows join the table as data, so that the table's plan never holds itself,
         // which would double it with each such INSERT. Its reads of the table share one plan,
         // computed once. The query is planned with the table in a cache, which tells.
         let (rows, reads_target) = match reads_no_table {
             true => (self.execute_query(&query)?, false),
-            false => self.plan_sharing_target(&tbl, |ctx| ctx.execute_query(&query))?,
+            false => self.plan_sharing_target(&target.key, |ctx| ctx.execute_query(&query))?,
         };
         let added = Added {
             statement,
@@ -3673,7 +4199,7 @@ impl SQLContext {
             now: reads_no_table || reads_target,
             overwrite: insert.overwrite,
         };
-        self.add_rows(&tbl, table, rows, &columns, added)
+        self.describe_add_rows(target, rows, &columns, added)
     }
 
     /// The registered table that `statement` changes, by its name as written; a catalog table
@@ -3682,71 +4208,110 @@ impl SQLContext {
         &self,
         name: &ObjectName,
         statement: &str,
-    ) -> PolarsResult<(String, LazyFrame)> {
+    ) -> PolarsResult<RegisteredTarget> {
         if let Some((tbl, table)) = self.catalog_change_target(name)? {
             polars_bail!(
                 SQLInterface: "{} of catalog table '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
                 statement, tbl, display_name(&table.full_name())
             );
         }
-        let (_, table) = self.get_named_table(name)?;
         let tbl = object_name_to_string(name);
-        polars_ensure!(
-            key_ignoring_case(&self.table_map.read().unwrap(), &tbl)?.is_some(),
-            SQLInterface: "{} requires a registered table; '{}' is not one", statement, tbl
-        );
-        Ok((tbl, table))
+        let registered = self.registered_revision(&tbl)?;
+        let (_, table) = self.get_named_table(name)?;
+        let (key, revision) = registered.ok_or_else(|| not_registered(statement, &tbl))?;
+        Ok(RegisteredTarget {
+            tbl,
+            key,
+            revision,
+            table,
+        })
     }
 
-    /// Add `rows` to registered table `tbl`, whose frame is `table`: they go by position into
+    /// The key and revision of registered table `tbl` (ignoring case), if it is one.
+    fn registered_revision(&self, tbl: &str) -> PolarsResult<Option<(String, u64)>> {
+        let table_map = self.table_map.read().unwrap();
+        Ok(table_map
+            .key(tbl)?
+            .map(|key| (key.clone(), table_map.revision(key).unwrap())))
+    }
+
+    /// The change that adds `rows` to registered table `target`: they go by position into
     /// `columns` (every column if empty), converted to the column types. Later statements see
     /// them, as after DELETE.
-    fn add_rows(
+    fn describe_add_rows(
         &mut self,
-        tbl: &str,
-        mut table: LazyFrame,
+        target: RegisteredTarget,
         mut rows: LazyFrame,
         columns: &[String],
         added: Added<'_>,
-    ) -> PolarsResult<LazyFrame> {
+    ) -> PolarsResult<ContextChange> {
+        let RegisteredTarget {
+            tbl,
+            key,
+            revision,
+            table,
+        } = target;
+        // From a copy: the schema turns the plan of a copy into IR, and `add_rows` needs to see an
+        // in-memory table as one.
+        let target = self.get_frame_schema(&mut table.clone())?;
+        let source = self.get_frame_schema(&mut rows)?;
+        let rows = rows_to_insert(rows, &source, &target, columns, &tbl, &added)?;
+        Ok(ContextChange::table(TableEdit::AddRows(AddRows {
+            statement: added.statement,
+            key,
+            table: Box::new(table),
+            revision,
+            rows: Box::new(rows),
+            compute: added.now,
+            overwrite: added.overwrite,
+        })))
+    }
+
+    /// Add `rows` to registered table `key`, whose frame is `table` at `revision`, or replace
+    /// its rows with them. Returns the table.
+    ///
+    /// With `compute`, the rows are computed first, and fail here when a value doesn't fit. A
+    /// table held in memory then takes them in memory, so that its plan doesn't grow with each
+    /// statement. The table must still be at `revision` once the rows are computed.
+    fn add_rows(&mut self, edit: AddRows) -> PolarsResult<LazyFrame> {
+        let AddRows {
+            statement,
+            key,
+            table,
+            revision,
+            rows,
+            compute,
+            overwrite,
+        } = edit;
+        let (table, mut rows) = (*table, *rows);
         let held = match &table.logical_plan {
             DslPlan::DataFrameScan { df, .. } => Some(df.clone()),
             _ => None,
         };
-        let target = self.get_frame_schema(&mut table)?;
-        let source = self.get_frame_schema(&mut rows)?;
-        let mut rows = rows_to_insert(rows, &source, &target, columns, tbl, &added)?;
-        // Rows computed now fail here when a value does not fit. A table held in memory takes
-        // them in memory, so that its plan does not grow with each statement.
         let mut computed = None;
-        if added.now {
+        if compute {
             let df = rows.collect()?;
             rows = df.clone().lazy();
             computed = Some(df);
         }
-        let table = match (added.overwrite, held, computed) {
+        let table = match (overwrite, held, computed) {
             (true, ..) => rows,
             (false, Some(held), Some(new)) => held.vstack(&new)?.lazy(),
             (false, ..) => concat([table, rows], UnionArgs::default())?,
         };
-        // Locked only now: planning the rows reads the table map.
         let mut table_map = self.table_map.write().unwrap();
-        let Some(key) = key_ignoring_case(&table_map, tbl)?.cloned() else {
-            polars_bail!(SQLInterface: "{} requires a registered table; '{}' is not one", added.statement, tbl)
-        };
+        check_revision(&table_map, &key, revision, statement)?;
         table_map.insert(key, table.clone());
         Ok(table)
     }
 
-    // COPY <tbl> [(<column>, ...)] FROM '<file>' [(<option>, ...)]: the rows of the file are
-    // read now, as Postgres does, and added as by INSERT.
-    fn execute_copy_from(
-        &mut self,
-        source: &CopySource,
-        target: &CopyTarget,
-        options: &[CopyOption],
-        legacy_options: &[CopyLegacyOption],
-    ) -> PolarsResult<LazyFrame> {
+    /// The table, columns and file of a `COPY ... FROM`, or the error if the context can't
+    /// perform it.
+    fn copy_from_target<'a>(
+        &self,
+        source: &'a CopySource,
+        target: &'a CopyTarget,
+    ) -> PolarsResult<(&'a ObjectName, &'a [Ident], &'a String)> {
         let CopySource::Table {
             table_name,
             columns,
@@ -3773,7 +4338,21 @@ impl SQLContext {
                 tbl, display_name(&table.full_name()), tbl
             );
         }
-        let (tbl, mut table) = self.registered_target(table_name, "COPY FROM")?;
+        Ok((table_name, columns, path))
+    }
+
+    // COPY <tbl> [(<column>, ...)] FROM '<file>' [(<option>, ...)]: the rows of the file are
+    // read when the change is applied, as Postgres does, and added as by INSERT.
+    fn describe_copy_from(
+        &mut self,
+        source: &CopySource,
+        target: &CopyTarget,
+        options: &[CopyOption],
+        legacy_options: &[CopyLegacyOption],
+    ) -> PolarsResult<ContextChange> {
+        let (table_name, columns, path) = self.copy_from_target(source, target)?;
+        let mut registered = self.registered_target(table_name, "COPY FROM")?;
+        let tbl = registered.tbl.clone();
         // One file, as in Postgres: a directory would be read as all of its files.
         let local = expand_home_dir(PlRefPath::new(path))?;
         polars_ensure!(
@@ -3783,7 +4362,7 @@ impl SQLContext {
         let columns: Vec<String> = columns.iter().map(|c| c.value.clone()).collect();
         // The types of the columns that the file fills, in order: a CSV field is read as the
         // type of its column.
-        let target = self.get_frame_schema(&mut table)?;
+        let target = self.get_frame_schema(&mut registered.table)?;
         let schema: Schema = listed_columns(&target, &columns, &tbl, "COPY FROM")?
             .into_iter()
             .map(|name| {
@@ -3802,47 +4381,32 @@ impl SQLContext {
             now: true,
             overwrite: false,
         };
-        self.add_rows(&tbl, table, rows, &columns, added)
+        self.describe_add_rows(registered, rows, &columns, added)
     }
 
-    /// The frame that `plan` gives, planned with the plan of registered table `tbl` in a cache,
+    /// The frame that `plan` gives, planned with the plan of registered table `key` in a cache,
     /// for a statement that changes the table and may also read it; and whether the frame
     /// reads the table, through the cache. All its reads share one plan, computed once.
+    ///
+    /// Its views and subqueries read the cache too.
     fn plan_sharing_target(
         &mut self,
-        tbl: &str,
+        key: &str,
         plan: impl FnOnce(&mut Self) -> PolarsResult<LazyFrame>,
     ) -> PolarsResult<(LazyFrame, bool)> {
-        let shared = {
-            let mut table_map = self.table_map.write().unwrap();
-            match key_ignoring_case(&table_map, tbl)?.cloned() {
-                Some(key) => {
-                    let original = table_map[&key].clone();
-                    let cached = match original.logical_plan {
-                        DslPlan::Cache { .. } => original.clone(),
-                        _ => original.clone().cache(),
-                    };
-                    let DslPlan::Cache { id, .. } = cached.logical_plan else {
-                        unreachable!()
-                    };
-                    table_map.insert(key, cached);
-                    Some((id, original))
-                },
-                // Not registered: left for the statement to report.
-                None => None,
-            }
+        let mut tables = self.table_map.read().unwrap().clone();
+        let Some(original) = tables.get(key) else {
+            return Ok((plan(self)?, false));
         };
-        let lf = plan(self);
-        let Some((id, original)) = shared else {
-            return Ok((lf?, false));
+        let cached = match original.logical_plan {
+            DslPlan::Cache { .. } => original.clone(),
+            _ => original.clone().cache(),
         };
-        // Looked up again: planning may have changed the table map.
-        let mut table_map = self.table_map.write().unwrap();
-        if let Some(key) = key_ignoring_case(&table_map, tbl)?.cloned() {
-            table_map.insert(key, original);
-        }
-        drop(table_map);
-        let lf = lf?;
+        let DslPlan::Cache { id, .. } = cached.logical_plan else {
+            unreachable!()
+        };
+        tables.cached = Some((key.to_owned(), cached));
+        let lf = self.with_tables(tables, plan)?;
         let reads_target = lf
             .logical_plan
             .into_iter()
@@ -3850,8 +4414,29 @@ impl SQLContext {
         Ok((lf, reads_target))
     }
 
+    /// What `f` gives with `tables` in place of the tables of the context. The tables of the
+    /// context, which other handles share, are left as they are, and are back in place after
+    /// `f`, also if it panics.
+    fn with_tables<T>(&mut self, tables: Tables, f: impl FnOnce(&mut Self) -> T) -> T {
+        struct Restore<'a> {
+            ctx: &'a mut SQLContext,
+            shared: Option<Arc<RwLock<Tables>>>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.ctx.table_map = self.shared.take().unwrap();
+            }
+        }
+        let shared = std::mem::replace(&mut self.table_map, Arc::new(RwLock::new(tables)));
+        let restore = Restore {
+            ctx: self,
+            shared: Some(shared),
+        };
+        f(&mut *restore.ctx)
+    }
+
     // DELETE FROM <tbl> [WHERE ...]
-    fn execute_delete_from_table(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+    fn describe_delete_from_table(&mut self, stmt: &Statement) -> PolarsResult<ContextChange> {
         let Statement::Delete(delete) = stmt else {
             polars_bail!(SQLInterface: "unexpected statement type; expected DELETE")
         };
@@ -3859,36 +4444,28 @@ impl SQLContext {
         let TableFactor::Table { name, .. } = &from.relation else {
             polars_bail!(SQLInterface: "DELETE requires a registered table")
         };
-        if let Some((tbl, table)) = self.catalog_change_target(name)? {
-            polars_bail!(
-                SQLInterface: "DELETE of catalog table '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
-                tbl, display_name(&table.full_name())
-            );
-        }
         let tbl = object_name_to_string(name);
+        let registered = self.registered_revision(&tbl)?;
         let lf = self.delete_target(from, "DELETE")?;
-        polars_ensure!(
-            key_ignoring_case(&self.table_map.read().unwrap(), &tbl)?.is_some(),
-            SQLInterface: "DELETE requires a registered table; '{}' is not one", tbl
-        );
-        // A condition whose subquery reads the table itself, also through a view, is computed now,
-        // as in Postgres (see `execute_insert`). The subquery is planned with the table in a
-        // cache, which tells; the rows it filters are `lf`, taken before.
-        let (mut remaining, reads_target) = match selection.is_some_and(expr_contains_subquery) {
-            true => self.plan_sharing_target(&tbl, |ctx| ctx.delete_remaining(lf, selection))?,
+        let (key, revision) = registered.ok_or_else(|| not_registered("DELETE", &tbl))?;
+        // A condition whose subquery reads the table itself, also through a view, is computed when
+        // the change is applied, as in Postgres (see `describe_insert`). The subquery is planned
+        // with the table in a cache, which tells; the rows it filters are `lf`, taken before.
+        let (remaining, reads_target) = match selection.is_some_and(expr_contains_subquery) {
+            true => self.plan_sharing_target(&key, |ctx| ctx.delete_remaining(lf, selection))?,
             false => (self.delete_remaining(lf, selection)?, false),
         };
-        if reads_target {
-            remaining = remaining.collect()?.lazy();
-        }
-        // Later statements see the remaining rows, as after TRUNCATE. Locked only now:
-        // resolving the table and its WHERE read the table map.
-        let mut table_map = self.table_map.write().unwrap();
-        let Some(key) = key_ignoring_case(&table_map, &tbl)?.cloned() else {
-            polars_bail!(SQLInterface: "DELETE requires a registered table; '{}' is not one", tbl)
-        };
-        table_map.insert(key, remaining.clone());
-        Ok(remaining)
+        // The change replaces the table: later statements see the remaining rows, as after
+        // TRUNCATE.
+        Ok(ContextChange::table(TableEdit::Set {
+            key,
+            plan: Box::new(remaining),
+            compute: reads_target,
+            target: Target::Existing {
+                statement: "DELETE",
+                revision,
+            },
+        }))
     }
 
     /// The rows of `lf`, the table that a `DELETE` changes, that its condition leaves.
@@ -3972,23 +4549,15 @@ impl SQLContext {
 
     // UPDATE <tbl> SET ... [WHERE ...]. A catalog table is written by
     // `SQLContext::catalog_statement`.
-    fn execute_update(&mut self, update: &Update) -> PolarsResult<LazyFrame> {
+    fn describe_update(&mut self, update: &Update) -> PolarsResult<ContextChange> {
         let (target, assignments, selection) = update_parts(update)?;
         let TableFactor::Table { name, .. } = &target.relation else {
             polars_bail!(SQLInterface: "UPDATE of `{}` is not supported", target.relation)
         };
-        if let Some((tbl, table)) = self.catalog_change_target(name)? {
-            polars_bail!(
-                SQLInterface: "UPDATE of catalog table '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
-                tbl, display_name(&table.full_name())
-            );
-        }
-        let mut lf = self.delete_target(target, "UPDATE")?;
         let tbl = object_name_to_string(name);
-        polars_ensure!(
-            key_ignoring_case(&self.table_map.read().unwrap(), &tbl)?.is_some(),
-            SQLInterface: "UPDATE requires a registered table; '{}' is not one", tbl
-        );
+        let registered = self.registered_revision(&tbl)?;
+        let mut lf = self.delete_target(target, "UPDATE")?;
+        let (key, revision) = registered.ok_or_else(|| not_registered("UPDATE", &tbl))?;
         polars_ensure!(
             !selection.is_some_and(expr_contains_subquery),
             SQLInterface: "subqueries are not supported in the WHERE of an UPDATE"
@@ -4037,13 +4606,16 @@ impl SQLContext {
             .with_column(predicate.alias(match_name.as_str()))
             .with_columns(updated)
             .drop(cols([match_name.as_str()]));
-        // Later statements see the new values, as after DELETE.
-        let mut table_map = self.table_map.write().unwrap();
-        let Some(key) = key_ignoring_case(&table_map, &tbl)?.cloned() else {
-            polars_bail!(SQLInterface: "UPDATE requires a registered table; '{}' is not one", tbl)
-        };
-        table_map.insert(key, table.clone());
-        Ok(table)
+        // The change replaces the table: later statements see the new values, as after DELETE.
+        Ok(ContextChange::table(TableEdit::Set {
+            key,
+            plan: Box::new(table),
+            compute: false,
+            target: Target::Existing {
+                statement: "UPDATE",
+                revision,
+            },
+        }))
     }
 
     /// The catalog statement of a `MERGE`, if its target resolves to a catalog table.
@@ -4059,39 +4631,46 @@ impl SQLContext {
         Ok(Some(CatalogStatement::Merge { name: tbl, table }))
     }
 
-    // MERGE INTO <tbl> ...: only for catalog tables
-    fn execute_merge(&self, merge: &Merge) -> PolarsResult<LazyFrame> {
+    /// The error for a `MERGE`. A catalog performs it, and the context can't merge into a
+    /// registered table.
+    fn merge_error(&self, merge: &Merge) -> PolarsError {
         let TableFactor::Table { name, .. } = &merge.table else {
-            polars_bail!(SQLInterface: "MERGE requires a named catalog table as its target")
+            return polars_err!(SQLInterface: "MERGE requires a named catalog table as its target");
         };
-        if let Some((tbl, table)) = self.catalog_change_target(name)? {
-            polars_bail!(
+        match self.catalog_change_target(name) {
+            Err(e) => e,
+            Ok(Some((tbl, table))) => polars_err!(
                 SQLInterface: "MERGE into catalog table '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
                 tbl, display_name(&table.full_name())
-            );
+            ),
+            Ok(None) => self.catalog_tables_only("MERGE", name),
         }
-        Err(self.catalog_tables_only("MERGE", name))
     }
 
     // TRUNCATE <tbl>
-    fn execute_truncate_table(&mut self, truncate: &Truncate) -> PolarsResult<LazyFrame> {
+    fn describe_truncate_table(&mut self, truncate: &Truncate) -> PolarsResult<ContextChange> {
         let (name, if_exists) = truncate_parts(truncate)?;
-        if let Some((tbl, table)) = self.catalog_change_target(name)? {
-            polars_bail!(
-                SQLInterface: "TRUNCATE of catalog table '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
-                tbl, display_name(&table.full_name())
-            );
-        }
         let tbl = object_name_to_string(name);
-        let mut table_map = self.table_map.write().unwrap();
-        match key_ignoring_case(&table_map, &tbl)?.cloned() {
+        let table_map = self.table_map.read().unwrap();
+        match table_map.key(&tbl)?.cloned() {
             Some(key) => {
-                let lf = table_map.get_mut(&key).unwrap();
-                *lf = lf.clone().clear();
-                Ok(lf.clone())
+                let plan = Box::new(table_map.get(&key).unwrap().clone().clear());
+                let revision = table_map.revision(&key).unwrap();
+                Ok(ContextChange::table(TableEdit::Set {
+                    key,
+                    plan,
+                    compute: false,
+                    target: Target::Existing {
+                        statement: "TRUNCATE",
+                        revision,
+                    },
+                }))
             },
             // `TRUNCATE TABLE IF EXISTS <tbl>` is a no-op on a missing table.
-            None if if_exists => Ok(DataFrame::empty().lazy()),
+            None if if_exists => Ok(ContextChange::responding(
+                ContextEdit::Nothing,
+                DataFrame::empty().lazy(),
+            )),
             None => polars_bail!(SQLInterface: "table '{}' does not exist", tbl),
         }
     }
@@ -4891,7 +5470,7 @@ impl SQLContext {
         // Destructure exhaustively; that way if/when new fields are added in future
         // sqlparser versions, we'll get a compilation error and can handle them
         let CreateTable {
-            // Supported/handled in `execute_create_table`
+            // Supported/handled in `describe_create_table`
             name: _,
             columns: _,
             query: _,
@@ -7647,7 +8226,7 @@ impl SQLContext {
         }
     }
 
-    fn execute_create_table(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+    fn describe_create_table(&mut self, stmt: &Statement) -> PolarsResult<ContextChange> {
         if let Statement::CreateTable(create_table) = stmt {
             self.validate_create_table(create_table, false)?;
             let CreateTable {
@@ -7677,7 +8256,10 @@ impl SQLContext {
             if let Some(existing) = &existing {
                 if *if_not_exists {
                     // `IF NOT EXISTS` leaves the existing table as it is.
-                    return Ok(df! { "Response" => [format!("CREATE TABLE {existing}")] }?.lazy());
+                    return Ok(ContextChange::responding(
+                        ContextEdit::Nothing,
+                        df! { "Response" => [format!("CREATE TABLE {existing}")] }?.lazy(),
+                    ));
                 }
                 polars_ensure!(
                     !self.views.read().unwrap().contains_key(existing),
@@ -7720,7 +8302,12 @@ impl SQLContext {
                         | CreateTableLikeKind::Parenthesized(like) => &like.name,
                     };
                     let like_table = object_name_to_string(like_name);
-                    match get_ignoring_case(&self.table_map.read().unwrap(), &like_table)? {
+                    match self
+                        .table_map
+                        .read()
+                        .unwrap()
+                        .get_ignoring_case(&like_table)?
+                    {
                         Some(table) => table.clone().clear(),
                         None => {
                             let catalog_table = name_parts(like_name)
@@ -7744,10 +8331,19 @@ impl SQLContext {
                     )
                 },
             };
-            self.register(tbl_name, lf);
-
-            let df_created = df! { "Response" => [format!("CREATE TABLE {tbl_name}")] };
-            Ok(df_created.unwrap().lazy())
+            let response = df! { "Response" => [format!("CREATE TABLE {tbl_name}")] }?.lazy();
+            Ok(ContextChange::responding(
+                ContextEdit::Table(TableEdit::Set {
+                    key: tbl_name.to_owned(),
+                    plan: Box::new(lf),
+                    compute: false,
+                    target: Target::New {
+                        or_replace: *or_replace,
+                        if_not_exists: *if_not_exists,
+                    },
+                }),
+                response,
+            ))
         } else {
             unreachable!()
         }
@@ -9198,7 +9794,7 @@ impl SQLContext {
     /// Create a new SQLContext from a table map. For internal use only
     pub fn new_from_table_map(table_map: PlHashMap<String, LazyFrame>) -> Self {
         Self {
-            table_map: Arc::new(RwLock::new(table_map)),
+            table_map: Arc::new(RwLock::new(Tables::new(table_map))),
             ..Default::default()
         }
     }
@@ -10688,7 +11284,7 @@ fn statement_table_identifiers(
 
 /// Strictly cast column `name` of type `dtype` to `to`, aligning struct fields by name first.
 fn cast_matching_struct_fields(name: &PlSmallStr, dtype: &DataType, to: &DataType) -> Expr {
-    let shape = match_struct_fields(dtype, to);
+    let shape = match_struct_fields(dtype, to, false);
     let expr = col(name.clone());
     let expr = if shape != *dtype {
         expr.cast(shape)
@@ -10742,24 +11338,49 @@ fn transaction_keywords(statement: &Statement) -> String {
     }
 }
 
-/// Whether `stmt` is a query that only reads; `INSERT`/`UPDATE` bodies write to the context.
+/// Whether `stmt` is a query that only reads.
+///
+/// Any other statement is not, and neither is a query whose body writes, such as `WITH ... INSERT`.
 fn is_read_only_query(stmt: &Statement) -> bool {
     match stmt {
-        Statement::Query(query) => {
-            !matches!(query.body.as_ref(), SetExpr::Insert(_) | SetExpr::Update(_))
-        },
+        Statement::Query(query) => !matches!(
+            query.body.as_ref(),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_)
+        ),
         _ => false,
     }
 }
 
-/// Remove the entries of `map` that `names` refer to (ignoring case, as in `FROM`). A missing
-/// name is an error unless `if_exists`; an error removes nothing.
-fn drop_names<V>(
-    map: &mut PlHashMap<String, V>,
+/// An error unless registered table `key` is still at `revision`: it was dropped, or replaced,
+/// after `statement` was resolved against it.
+fn check_revision(
+    table_map: &Tables,
+    key: &str,
+    revision: u64,
+    statement: &str,
+) -> PolarsResult<()> {
+    match table_map.revision(key) {
+        Some(current) if current == revision => Ok(()),
+        Some(_) => polars_bail!(
+            SQLInterface: "{} of table '{}' failed: the table was replaced while the statement ran", statement, key
+        ),
+        None => Err(not_registered(statement, key)),
+    }
+}
+
+fn not_registered(statement: &str, tbl: &str) -> PolarsError {
+    polars_err!(SQLInterface: "{} requires a registered table; '{}' is not one", statement, tbl)
+}
+
+/// The keys of the entries of `map` that `names` refer to (ignoring case, as in `FROM`), for a
+/// `DROP` to remove. `kind` names the entries in errors, e.g. "table". A missing name is an
+/// error, unless `if_exists`, which skips it.
+fn names_to_drop<V>(
+    map: &PlHashMap<String, V>,
     names: &[ObjectName],
     if_exists: bool,
     kind: &str,
-) -> PolarsResult<LazyFrame> {
+) -> PolarsResult<Vec<String>> {
     let mut keys = Vec::with_capacity(names.len());
     for name in names {
         let name = object_name_to_string(name);
@@ -10769,10 +11390,7 @@ fn drop_names<V>(
             None => polars_bail!(SQLInterface: "{} '{}' does not exist", kind, name),
         }
     }
-    for key in keys {
-        map.remove(&key);
-    }
-    Ok(DataFrame::empty().lazy())
+    Ok(keys)
 }
 
 /// The names, `IF EXISTS` and `PURGE` of a `DROP` statement, rejecting unsupported modifiers.
@@ -11868,12 +12486,23 @@ fn insert_columns(insert: &Insert) -> PolarsResult<Vec<String>> {
 }
 
 /// How a statement adds rows to a registered table (see `SQLContext::add_rows`).
+/// The registered table that a statement adds rows to.
+struct RegisteredTarget {
+    /// The name as written.
+    tbl: String,
+    /// The name as the context holds it.
+    key: String,
+    /// The revision of the table when it was read (see `SQLContext::registered_revision`).
+    revision: u64,
+    table: LazyFrame,
+}
+
 struct Added<'a> {
     /// The statement, for errors.
-    statement: &'a str,
+    statement: &'static str,
     /// Where its rows come from, for errors: "the query", "the file".
     from: &'a str,
-    /// Whether the rows are computed now, not when the table is read.
+    /// Whether the rows are computed when the change is applied, not when the table is read.
     now: bool,
     /// Whether the rows replace those of the table.
     overwrite: bool,
@@ -12032,6 +12661,113 @@ fn with_write_branch(
     };
     table.branch = Some(branch);
     Ok(Some(described))
+}
+
+/// A parsed statement, by who performs it.
+#[allow(clippy::large_enum_variant)]
+enum Parsed {
+    /// A statement that the caller performs on a catalog, with the query of an `INSERT` or
+    /// `CREATE TABLE ... AS`.
+    Catalog(CatalogStatement, Option<CatalogSource>),
+    /// `CREATE MACRO` or `DROP MACRO`.
+    Macro(MacroStatement),
+    /// Any other statement, as parsed.
+    Context(Statement),
+}
+
+/// The query whose rows a catalog write writes, with its macros expanded.
+struct CatalogSource {
+    query: Query,
+    /// Whether a macro was expanded into the statement.
+    expanded: bool,
+}
+
+/// The query of `stmt`, an `INSERT` or `CREATE TABLE ... AS`, with the `WITH` of a query
+/// around an `INSERT`.
+fn catalog_source(stmt: &Statement) -> PolarsResult<Option<Query>> {
+    match stmt {
+        Statement::Insert(insert) => insert_source(insert, None),
+        Statement::Query(query) => match query.body.as_ref() {
+            SetExpr::Insert(Statement::Insert(insert)) => insert_source(insert, Some(query)),
+            _ => Ok(None),
+        },
+        Statement::CreateTable(create_table) => Ok(create_table.query.as_deref().cloned()),
+        _ => Ok(None),
+    }
+}
+
+/// What a statement does. `SQLContext::execute_statement` plans `Rows` and `WriteFile`, and
+/// `SQLContext::describe_change` resolves `Context`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementKind {
+    /// It returns rows: a query, `DESCRIBE`, `SHOW` or `EXPLAIN`.
+    Rows,
+    /// `COPY ... TO`: it writes rows to a file.
+    WriteFile,
+    /// It changes the tables, views or macros of the context.
+    Context,
+}
+
+/// The error that [`SQLContext::execute`] gives for `statement`, which the caller performs on
+/// the catalog (see [`SQLContext::catalog_statement`]).
+fn catalog_statement_error(statement: &CatalogStatement) -> PolarsError {
+    let (what, name, full_name) = match statement {
+        CatalogStatement::ShowSchemas { .. } => {
+            return polars_err!(
+                SQLInterface: "SHOW SCHEMAS of attached catalogs must be performed on the catalogs (see `SQLContext::catalog_statement`)"
+            );
+        },
+        CatalogStatement::ShowTables {
+            name, namespace, ..
+        } => ("SHOW TABLES of catalog schema", name, namespace.full_name()),
+        CatalogStatement::CreateSchema {
+            name, namespace, ..
+        } => (
+            "CREATE SCHEMA of catalog schema",
+            name,
+            namespace.full_name(),
+        ),
+        CatalogStatement::DropSchema {
+            name, namespace, ..
+        } => ("DROP SCHEMA of catalog schema", name, namespace.full_name()),
+        CatalogStatement::DropTable { name, table, .. } => {
+            ("DROP TABLE of catalog table", name, table.full_name())
+        },
+        CatalogStatement::CreateTable { name, table, .. } => {
+            ("CREATE TABLE of catalog table", name, table.full_name())
+        },
+        CatalogStatement::Insert {
+            name,
+            table,
+            overwrite,
+            ..
+        } => match overwrite {
+            true => ("INSERT OVERWRITE of catalog table", name, table.full_name()),
+            false => ("INSERT of catalog table", name, table.full_name()),
+        },
+        CatalogStatement::Delete { name, table, .. } => {
+            ("DELETE of catalog table", name, table.full_name())
+        },
+        CatalogStatement::Update { name, table, .. } => {
+            ("UPDATE of catalog table", name, table.full_name())
+        },
+        CatalogStatement::Merge { name, table } => {
+            ("MERGE into catalog table", name, table.full_name())
+        },
+        CatalogStatement::Truncate { name, table, .. } => {
+            ("TRUNCATE of catalog table", name, table.full_name())
+        },
+        CatalogStatement::AlterTable { name, table, .. } => {
+            ("ALTER TABLE of catalog table", name, table.full_name())
+        },
+        CatalogStatement::Call { name, table, .. } => {
+            ("CALL on catalog table", name, table.full_name())
+        },
+    };
+    polars_err!(
+        SQLInterface: "{} '{}' ('{}') must be performed on the catalog (see `SQLContext::catalog_statement`)",
+        what, name, display_name(&full_name)
+    )
 }
 
 /// `COPY <table> [(<columns>)] TO` as `COPY (SELECT <columns> FROM <table>) TO`, so that the
