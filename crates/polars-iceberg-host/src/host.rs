@@ -17,7 +17,7 @@ use polars_io_ext_host::{
 use polars_utils::pl_path::PlRefPath;
 
 use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
-use crate::name_mapping::{FieldNames, NameMapping, view_error};
+use crate::name_mapping::view_error;
 use crate::{HostError, HostResult};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
@@ -29,10 +29,27 @@ struct HostCtx {
     pub io_error_kinds: IoErrorKinds,
 }
 
-/// The table metadata file of a scan that needs its bytes, which are set when the plugin reads it.
-struct MetadataFile {
+/// A table metadata file. Its bytes are kept from the first read.
+pub struct MetadataFile {
     location: String,
     bytes: OnceLock<Bytes>,
+}
+
+impl MetadataFile {
+    pub fn new(location: String) -> Self {
+        Self {
+            location,
+            bytes: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn location(&self) -> &str {
+        &self.location
+    }
+
+    pub(crate) fn bytes(&self) -> Option<&Bytes> {
+        self.bytes.get()
+    }
 }
 
 impl HostCtx {
@@ -125,6 +142,13 @@ unsafe extern "C" fn storage_get(
 
         spawn_io(async move {
             let url = url?;
+            let metadata_file = storage
+                .metadata_file
+                .as_ref()
+                .filter(|file| path_to_open(&url) == path_to_open(&file.location));
+            if let Some(bytes) = metadata_file.and_then(|file| file.bytes()) {
+                return Ok(FfiBuf::from_owner(bytes.clone()));
+            }
             let fetch = || async {
                 let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
                 let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
@@ -145,9 +169,7 @@ unsafe extern "C" fn storage_get(
                 },
                 _ => fetch().await?,
             };
-            if let Some(file) = &storage.metadata_file
-                && path_to_open(&url) == path_to_open(&file.location)
-            {
+            if let Some(file) = metadata_file {
                 let _ = file.bytes.set(bytes.clone());
             }
 
@@ -179,39 +201,31 @@ unsafe extern "C" fn storage_head(
     })
 }
 
-/// Call a plugin's `plan` with the host functions. Also returns the table's name mapping.
+/// Call a plugin's `plan` with the host functions.
 pub(crate) fn call_plugin<O>(
     plugin_name: &str,
-    metadata_location: &str,
     verbose: bool,
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
-    name_mapping: NameMapping,
+    metadata_file: Option<Arc<MetadataFile>>,
     plan: impl FnOnce(&Host) -> FfiResult<O>,
-) -> HostResult<(O, Option<FieldNames>)> {
+) -> HostResult<O> {
     let ctx = HostCtx {
         cloud_options,
         metadata_cache,
-        metadata_file: matches!(name_mapping, NameMapping::FromMetadata).then(|| {
-            Arc::new(MetadataFile {
-                location: metadata_location.to_owned(),
-                bytes: OnceLock::new(),
-            })
-        }),
+        metadata_file,
         io_error_kinds: Default::default(),
     };
     let host = ctx.host();
-    let metadata = || ctx.metadata_file.as_ref()?.bytes.get();
 
     let output = plan(&host).into_result().map_err(|e| {
         // The plugin's error on a view does not say that it is one.
-        if let Some(e) = metadata().and_then(|bytes| view_error(metadata_location, bytes)) {
+        if let Some(e) = ctx.metadata_file.as_deref().and_then(view_error) {
             return e.into();
         }
         let io_kind = ctx.io_error_kinds.kind_of(&e.message());
         ffi_to_host_err(e, plugin_name, io_kind)
     })?;
-    let name_mapping = name_mapping.resolve(metadata_location, metadata())?;
 
     if verbose && let Some(c) = &ctx.metadata_cache {
         // Same message as the PyIceberg planner.
@@ -224,7 +238,7 @@ pub(crate) fn call_plugin<O>(
         );
     }
 
-    Ok((output, name_mapping))
+    Ok(output)
 }
 
 fn ffi_to_host_err(e: FfiError, plugin: &str, io_kind: Option<std::io::ErrorKind>) -> HostError {
