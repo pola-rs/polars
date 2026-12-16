@@ -43,7 +43,8 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Token;
 
 use crate::action::{
-    CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents, TableEdit, Target,
+    AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
+    TableEdit, Target,
 };
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
@@ -73,7 +74,7 @@ use crate::iceberg_alter::{self, IcebergAlter, IcebergAlterOp, OtherStatement};
 use crate::join_keys::{distinct_key_names, sql_join_key_pair, sql_join_where_predicate};
 use crate::lateral::series_call;
 use crate::location::{
-    complete_location, locate, locate_in_statement, without_macro_positions, without_positions,
+    complete_location, locate, locate_in_expanded, locate_in_statement, without_positions,
 };
 use crate::macros::{
     MacroStatement, Macros, check_macro, is_callable_name, mark_key_values,
@@ -427,7 +428,10 @@ impl Tables {
     }
 
     fn iter(&self) -> impl Iterator<Item = (&String, &LazyFrame)> {
-        self.frames.keys().map(|key| (key, self.get(key).unwrap()))
+        self.frames.iter().map(|(key, lf)| match &self.cached {
+            Some((cached, cached_lf)) if cached == key => (key, cached_lf),
+            _ => (key, lf),
+        })
     }
 
     fn values(&self) -> impl Iterator<Item = &LazyFrame> {
@@ -777,7 +781,7 @@ impl SQLContext {
                 let statement = self.describe_catalog_statement(&described)?;
                 with_write_branch(statement, branch)
             })
-            .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), query))?;
+            .map_err(|e| locate_in_expanded(e, expanded, query))?;
         let Some(statement) = statement else {
             return Ok(Parsed::Context(stmt));
         };
@@ -1037,11 +1041,21 @@ impl SQLContext {
         tables: Vec<(Vec<String>, LazyFrame)>,
         params: &QueryParams,
     ) -> PolarsResult<LazyFrame> {
+        self.with_catalog_tables(tables, |ctx| ctx.execute_with_params(query, params))
+    }
+
+    /// What `f` gives with `tables`, the scans of catalog tables by full name, as the catalog
+    /// tables of the statement.
+    fn with_catalog_tables<T>(
+        &mut self,
+        tables: Vec<(Vec<String>, LazyFrame)>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         self.catalog_tables = tables
             .into_iter()
             .map(|(full_name, lf)| (full_name.join("."), lf))
             .collect();
-        let res = self.execute_with_params(query, params);
+        let res = f(self);
         self.catalog_tables.clear();
         self.catalog_names.clear();
         self.catalog_spellings.clear();
@@ -1065,15 +1079,9 @@ impl SQLContext {
         catalog_tables: Vec<(Vec<String>, LazyFrame)>,
         params: &QueryParams,
     ) -> PolarsResult<SqlAction> {
-        self.catalog_tables = catalog_tables
-            .into_iter()
-            .map(|(key, lf)| (key.join("."), lf))
-            .collect();
-        let res = with_query_stack(|| self.resolve_impl(query, params));
-        self.catalog_tables.clear();
-        self.catalog_names.clear();
-        self.catalog_spellings.clear();
-        res
+        self.with_catalog_tables(catalog_tables, |ctx| {
+            with_query_stack(|| ctx.resolve_impl(query, params))
+        })
     }
 
     fn resolve_impl(&mut self, query: &str, params: &QueryParams) -> PolarsResult<SqlAction> {
@@ -1086,11 +1094,9 @@ impl SQLContext {
                 let action = self.catalog_action(statement, source, query)?;
                 Ok(SqlAction::Catalog(Box::new(action)))
             },
-            Parsed::Macro(mut stmt) => {
-                refuse_write_versions(&mut stmt)?;
-                let change = self.describe_macro_statement(stmt, params)?;
-                Ok(SqlAction::Context(Box::new(change)))
-            },
+            Parsed::Macro(stmt) => Ok(SqlAction::Context(Box::new(
+                self.describe_macro_statement(stmt, params)?,
+            ))),
             Parsed::Context(stmt) => Ok(self.resolve_in_context(stmt, query, params)?.0),
         }
     }
@@ -1121,9 +1127,7 @@ impl SQLContext {
                     .with_tables(tables, |ctx| {
                         ctx.run_statement(stmt, bound, Self::describe_change)
                     })
-                    .map_err(|e| {
-                        locate_in_statement(without_macro_positions(e, expanded), query)
-                    })?;
+                    .map_err(|e| locate_in_expanded(e, expanded, query))?;
                 SqlAction::Context(Box::new(change))
             },
         };
@@ -1191,15 +1195,7 @@ impl SQLContext {
                 table_map.insert(key, plan.clone());
                 Ok(plan)
             },
-            TableEdit::AddRows {
-                statement,
-                key,
-                table,
-                revision,
-                rows,
-                compute,
-                overwrite,
-            } => self.add_rows(statement, key, *table, revision, *rows, compute, overwrite),
+            TableEdit::AddRows(edit) => self.add_rows(edit),
         }
     }
 
@@ -1332,7 +1328,7 @@ impl SQLContext {
             None,
             Self::execute_statement,
         )
-        .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), sql))
+        .map_err(|e| locate_in_expanded(e, expanded, sql))
     }
 
     /// The predicate of the rows a `DELETE` of a catalog table removes (see
@@ -1343,12 +1339,9 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<Expr> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.delete_predicate(query).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.delete_predicate(query)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         // the predicate is DSL: the plans built for it hold the table's scan
         self.lp_arena = Default::default();
@@ -1365,12 +1358,9 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<(Expr, Vec<(String, Expr)>)> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.update_plan(query).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.update_plan(query)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         self.lp_arena = Default::default();
         self.expr_arena = Default::default();
@@ -1400,12 +1390,9 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<MergeSourcePlan> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.merge_source(query).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.merge_source(query)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         self.lp_arena = Default::default();
         self.expr_arena = Default::default();
@@ -1422,12 +1409,9 @@ impl SQLContext {
         tables: Vec<(Vec<String>, LazyFrame)>,
         source: LazyFrame,
     ) -> PolarsResult<MergePlan> {
-        self.catalog_tables = tables
-            .into_iter()
-            .map(|(full_name, lf)| (full_name.join("."), lf))
-            .collect();
-        let res = self.merge_plan(query, source).map_err(|e| {
-            locate_in_statement(without_macro_positions(e, self.expanded_macros), query)
+        let res = self.with_catalog_tables(tables, |ctx| {
+            ctx.merge_plan(query, source)
+                .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
         self.lp_arena = Default::default();
         self.expr_arena = Default::default();
@@ -2011,8 +1995,7 @@ impl SQLContext {
     ) -> PolarsResult<LazyFrame> {
         let stmt = match self.parse_statement(query)? {
             Parsed::Catalog(statement, _) => return Err(catalog_statement_error(&statement)),
-            Parsed::Macro(mut stmt) => {
-                refuse_write_versions(&mut stmt)?;
+            Parsed::Macro(stmt) => {
                 let change = self.describe_macro_statement(stmt, params)?;
                 return self.apply(change);
             },
@@ -2022,7 +2005,7 @@ impl SQLContext {
             (SqlAction::Rows(plan) | SqlAction::WriteFile(plan), _) => Ok(plan),
             (SqlAction::Context(change), expanded) => self
                 .apply(*change)
-                .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), query)),
+                .map_err(|e| locate_in_expanded(e, expanded, query)),
             (SqlAction::Catalog(_), _) => unreachable!("`resolve_in_context` changes no catalog"),
         }
     }
@@ -2053,7 +2036,7 @@ impl SQLContext {
         }
 
         self.plan_statement(stmt, bound, Self::execute_statement)
-            .map_err(|e| locate_in_statement(without_macro_positions(e, expanded), query))
+            .map_err(|e| locate_in_expanded(e, expanded, query))
     }
 
     /// Bind the parameters of `stmt` and expand its macros, ready to plan. `query` is the SQL of
@@ -4060,9 +4043,10 @@ impl SQLContext {
 
     fn describe_macro_statement(
         &mut self,
-        stmt: MacroStatement,
+        mut stmt: MacroStatement,
         params: &QueryParams,
     ) -> PolarsResult<ContextChange> {
+        refuse_write_versions(&mut stmt)?;
         let (edit, response) = match stmt {
             MacroStatement::Create {
                 or_replace,
@@ -4234,9 +4218,7 @@ impl SQLContext {
         let tbl = object_name_to_string(name);
         let registered = self.registered_revision(&tbl)?;
         let (_, table) = self.get_named_table(name)?;
-        let Some((key, revision)) = registered else {
-            polars_bail!(SQLInterface: "{} requires a registered table; '{}' is not one", statement, tbl)
-        };
+        let (key, revision) = registered.ok_or_else(|| not_registered(statement, &tbl))?;
         Ok(RegisteredTarget {
             tbl,
             key,
@@ -4274,7 +4256,7 @@ impl SQLContext {
         let target = self.get_frame_schema(&mut table.clone())?;
         let source = self.get_frame_schema(&mut rows)?;
         let rows = rows_to_insert(rows, &source, &target, columns, &tbl, &added)?;
-        Ok(ContextChange::table(TableEdit::AddRows {
+        Ok(ContextChange::table(TableEdit::AddRows(AddRows {
             statement: added.statement,
             key,
             table: Box::new(table),
@@ -4282,7 +4264,7 @@ impl SQLContext {
             rows: Box::new(rows),
             compute: added.now,
             overwrite: added.overwrite,
-        }))
+        })))
     }
 
     /// Add `rows` to registered table `key`, whose frame is `table` at `revision`, or replace
@@ -4291,17 +4273,17 @@ impl SQLContext {
     /// With `compute`, the rows are computed first, and fail here when a value doesn't fit. A
     /// table held in memory then takes them in memory, so that its plan doesn't grow with each
     /// statement. The table must still be at `revision` once the rows are computed.
-    #[allow(clippy::too_many_arguments)]
-    fn add_rows(
-        &mut self,
-        statement: &str,
-        key: String,
-        table: LazyFrame,
-        revision: u64,
-        mut rows: LazyFrame,
-        compute: bool,
-        overwrite: bool,
-    ) -> PolarsResult<LazyFrame> {
+    fn add_rows(&mut self, edit: AddRows) -> PolarsResult<LazyFrame> {
+        let AddRows {
+            statement,
+            key,
+            table,
+            revision,
+            rows,
+            compute,
+            overwrite,
+        } = edit;
+        let (table, mut rows) = (*table, *rows);
         let held = match &table.logical_plan {
             DslPlan::DataFrameScan { df, .. } => Some(df.clone()),
             _ => None,
@@ -4465,9 +4447,7 @@ impl SQLContext {
         let tbl = object_name_to_string(name);
         let registered = self.registered_revision(&tbl)?;
         let lf = self.delete_target(from, "DELETE")?;
-        let Some((key, revision)) = registered else {
-            polars_bail!(SQLInterface: "DELETE requires a registered table; '{}' is not one", tbl)
-        };
+        let (key, revision) = registered.ok_or_else(|| not_registered("DELETE", &tbl))?;
         // A condition whose subquery reads the table itself, also through a view, is computed when
         // the change is applied, as in Postgres (see `describe_insert`). The subquery is planned
         // with the table in a cache, which tells; the rows it filters are `lf`, taken before.
@@ -4577,9 +4557,7 @@ impl SQLContext {
         let tbl = object_name_to_string(name);
         let registered = self.registered_revision(&tbl)?;
         let mut lf = self.delete_target(target, "UPDATE")?;
-        let Some((key, revision)) = registered else {
-            polars_bail!(SQLInterface: "UPDATE requires a registered table; '{}' is not one", tbl)
-        };
+        let (key, revision) = registered.ok_or_else(|| not_registered("UPDATE", &tbl))?;
         polars_ensure!(
             !selection.is_some_and(expr_contains_subquery),
             SQLInterface: "subqueries are not supported in the WHERE of an UPDATE"
@@ -11386,10 +11364,12 @@ fn check_revision(
         Some(_) => polars_bail!(
             SQLInterface: "{} of table '{}' failed: the table was replaced while the statement ran", statement, key
         ),
-        None => polars_bail!(
-            SQLInterface: "{} requires a registered table; '{}' is not one", statement, key
-        ),
+        None => Err(not_registered(statement, key)),
     }
+}
+
+fn not_registered(statement: &str, tbl: &str) -> PolarsError {
+    polars_err!(SQLInterface: "{} requires a registered table; '{}' is not one", statement, tbl)
 }
 
 /// The keys of the entries of `map` that `names` refer to (ignoring case, as in `FROM`), for a
