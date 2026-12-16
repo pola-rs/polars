@@ -2128,39 +2128,15 @@ fn to_graph_rec<'a>(
         | ewm_variant @ EwmStd { input, options } => {
             use nodes::ewm::EwmNode;
             use polars_compute::ewm::{
-                EwmCovState, EwmMeanState, EwmStateUpdate, EwmStdState, EwmSumState, EwmVarState,
+                EwmMeanState, EwmStateUpdate, EwmStdState, EwmSumState, EwmVarState,
             };
 
             let input_key = to_graph_rec(input.node, ctx)?;
-            let covariance = || {
-                EwmCovState::new(
-                    options.alpha,
-                    options.adjust,
-                    options.bias,
-                    options.min_samples,
-                    options.ignore_nulls,
-                )
-            };
             let (name, state): (_, Box<dyn EwmStateUpdate + Send>) = match ewm_variant {
-                EwmMean { .. } => (
-                    "ewm-mean",
-                    Box::new(EwmMeanState::new(
-                        options.alpha,
-                        options.adjust,
-                        options.min_samples,
-                        options.ignore_nulls,
-                    )),
-                ),
-                EwmSum { .. } => (
-                    "ewm-sum",
-                    Box::new(EwmSumState::new(
-                        options.alpha,
-                        options.min_samples,
-                        options.ignore_nulls,
-                    )),
-                ),
-                EwmVar { .. } => ("ewm-var", Box::new(EwmVarState::new(covariance()))),
-                EwmStd { .. } => ("ewm-std", Box::new(EwmStdState::new(covariance()))),
+                EwmMean { .. } => ("ewm-mean", Box::new(EwmMeanState::new(*options))),
+                EwmSum { .. } => ("ewm-sum", Box::new(EwmSumState::new(*options))),
+                EwmVar { .. } => ("ewm-var", Box::new(EwmVarState::new(*options))),
+                EwmStd { .. } => ("ewm-std", Box::new(EwmStdState::new(*options))),
                 _ => unreachable!(),
             };
 

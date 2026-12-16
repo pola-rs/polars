@@ -1,16 +1,16 @@
 use num_traits::{AsPrimitive, Float};
-use polars_arrow::array::{Array, PrimitiveArray};
+use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
 use super::{EWMOptions, EwmKernel};
 
-pub fn ewm_sum<I, T>(xs: I, alpha: f64, min_samples: usize, ignore_nulls: bool) -> PrimitiveArray<T>
+pub fn ewm_sum<I, T>(xs: I, options: EWMOptions) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
     T: NativeType + Float + Into<f64>,
     f64: AsPrimitive<T>,
 {
-    EwmSumState::new(alpha, min_samples, ignore_nulls).apply(xs)
+    EwmSumState::new(options).apply(xs)
 }
 
 #[derive(Clone)]
@@ -24,13 +24,14 @@ pub struct EwmSumState {
 }
 
 impl EwmSumState {
-    pub fn new(alpha: f64, min_samples: usize, ignore_nulls: bool) -> Self {
+    pub fn new(options: EWMOptions) -> Self {
+        assert!((0.0..=1.0).contains(&options.alpha));
         Self {
             sum: 0.0,
-            alpha,
+            alpha: options.alpha,
             non_null_count: 0,
-            min_samples: min_samples.max(1),
-            ignore_nulls,
+            min_samples: options.min_samples.max(1),
+            ignore_nulls: options.ignore_nulls,
         }
     }
 }
@@ -62,26 +63,21 @@ impl EwmKernel for EwmSumState {
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmSumSummary {
-    ticks: usize,
+    rows: usize,
     state: EwmSumState,
 }
 
 impl EwmSumSummary {
     pub fn new(options: EWMOptions) -> Self {
-        assert!((0.0..=1.0).contains(&options.alpha));
         Self {
-            ticks: 0,
-            state: EwmSumState::new(options.alpha, options.min_samples, options.ignore_nulls),
+            rows: 0,
+            state: EwmSumState::new(options),
         }
     }
 
     /// Append a chunk of this partition without materializing its outputs.
     pub fn extend<T: NativeType + Float + Into<f64>>(&mut self, values: &PrimitiveArray<T>) {
-        self.ticks += if self.state.ignore_nulls {
-            values.len() - values.null_count()
-        } else {
-            values.len()
-        };
+        self.rows += values.len();
         self.state
             .update_iter(values.iter().map(|v| v.copied().map(Into::into)))
             .for_each(drop);
@@ -92,9 +88,14 @@ impl EwmSumSummary {
         let (left, right) = (&mut self.state, &part.state);
         assert_eq!(left.alpha, right.alpha);
         assert_eq!(left.ignore_nulls, right.ignore_nulls);
-        left.sum = (1.0 - left.alpha).powf(part.ticks as f64) * left.sum + right.sum;
+        let ticks = if right.ignore_nulls {
+            right.non_null_count
+        } else {
+            part.rows
+        };
+        left.sum = (1.0 - left.alpha).powf(ticks as f64) * left.sum + right.sum;
         left.non_null_count += right.non_null_count;
-        self.ticks += part.ticks;
+        self.rows += part.rows;
     }
 
     pub fn sum_state(&self) -> EwmSumState {
@@ -115,14 +116,19 @@ mod test {
         let xs: Vec<Option<f64>> = vec![Some(1.0), Some(2.0), Some(3.0)];
 
         for ignore_nulls in [false, true] {
+            let options = EWMOptions {
+                alpha: ALPHA,
+                ignore_nulls,
+                ..Default::default()
+            };
             for min_samples in [0, 1] {
-                let result = ewm_sum(xs.clone(), ALPHA, min_samples, ignore_nulls);
+                let result = ewm_sum(xs.clone(), options.and_min_samples(min_samples));
                 let expected =
                     PrimitiveArray::from(vec![Some(1.0f64), Some(2.5f64), Some(4.25f64)]);
                 assert_allclose!(result, expected, EPS);
             }
 
-            let result = ewm_sum(xs.clone(), ALPHA, 2, ignore_nulls);
+            let result = ewm_sum(xs.clone(), options.and_min_samples(2));
             let expected = PrimitiveArray::from(vec![None, Some(2.5f64), Some(4.25f64)]);
             assert_allclose!(result, expected, EPS);
         }
@@ -130,6 +136,11 @@ mod test {
 
     #[test]
     fn test_ewm_sum_with_null() {
+        let options = EWMOptions {
+            alpha: ALPHA,
+            min_samples: 0,
+            ..Default::default()
+        };
         let xs1 = vec![
             None,
             None,
@@ -142,7 +153,7 @@ mod test {
         ];
 
         assert_allclose!(
-            ewm_sum(xs1.clone(), ALPHA, 0, true),
+            ewm_sum(xs1.clone(), options),
             PrimitiveArray::from(vec![
                 None,
                 None,
@@ -157,7 +168,7 @@ mod test {
         );
 
         assert_allclose!(
-            ewm_sum(xs1.clone(), ALPHA, 0, false),
+            ewm_sum(xs1, options.and_ignore_nulls(false)),
             PrimitiveArray::from(vec![
                 None,
                 None,

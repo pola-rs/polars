@@ -16,7 +16,7 @@ from polars.testing.parametric import series
 @pytest.mark.parametrize("dtype", [pl.Float16, pl.Float32])
 def test_ewm_float64_accumulator(dtype: type[pl.DataType]) -> None:
     # The last variance overflows Float16, but its square root fits.
-    lf = pl.LazyFrame({"x": [10, 12, None, 5, 1, -2, 1, 1024]}, schema={"x": dtype})
+    lf = pl.LazyFrame({"x": [10, 12, None, -17, 1, -2, 1, 1024]}, schema={"x": dtype})
     x = pl.col("x")
     exprs = [
         x.ewm_sum(alpha=0.1).alias("sum"),

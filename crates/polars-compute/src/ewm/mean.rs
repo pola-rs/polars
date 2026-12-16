@@ -2,22 +2,16 @@ use num_traits::{AsPrimitive, Float};
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
-use super::EwmKernel;
 use super::partition::EwmPrefix;
+use super::{EWMOptions, EwmKernel};
 
-pub fn ewm_mean<I, T>(
-    xs: I,
-    alpha: f64,
-    adjust: bool,
-    min_samples: usize,
-    ignore_nulls: bool,
-) -> PrimitiveArray<T>
+pub fn ewm_mean<I, T>(xs: I, options: EWMOptions) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
     T: NativeType + Float + Into<f64>,
     f64: AsPrimitive<T>,
 {
-    EwmMeanState::new(alpha, adjust, min_samples, ignore_nulls).apply(xs)
+    EwmMeanState::new(options).apply(xs)
 }
 
 pub struct EwmMeanState {
@@ -31,15 +25,16 @@ pub struct EwmMeanState {
 }
 
 impl EwmMeanState {
-    pub fn new(alpha: f64, adjust: bool, min_samples: usize, ignore_nulls: bool) -> Self {
+    pub fn new(options: EWMOptions) -> Self {
+        assert!((0.0..=1.0).contains(&options.alpha));
         Self {
             weighted_mean: 0.0,
             weight: 0.0,
-            alpha,
+            alpha: options.alpha,
             non_null_count: 0,
-            adjust,
-            min_samples: min_samples.max(1),
-            ignore_nulls,
+            adjust: options.adjust,
+            min_samples: options.min_samples.max(1),
+            ignore_nulls: options.ignore_nulls,
         }
     }
 }
@@ -91,13 +86,12 @@ impl EwmKernel for EwmMeanState {
 
 impl EwmPrefix {
     pub fn mean_state(&self) -> EwmMeanState {
-        let o = self.options;
         let m = self.decayed_moments();
         EwmMeanState {
             weighted_mean: m.mean,
             weight: m.weight,
             non_null_count: self.count,
-            ..EwmMeanState::new(o.alpha, o.adjust, o.min_samples, o.ignore_nulls)
+            ..EwmMeanState::new(self.options)
         }
     }
 }
@@ -114,8 +108,14 @@ mod test {
         let xs: Vec<Option<f64>> = vec![Some(1.0), Some(2.0), Some(3.0)];
         for adjust in [false, true] {
             for ignore_nulls in [false, true] {
+                let options = EWMOptions {
+                    alpha: ALPHA,
+                    adjust,
+                    ignore_nulls,
+                    ..Default::default()
+                };
                 for min_samples in [0, 1] {
-                    let result = ewm_mean(xs.clone(), ALPHA, adjust, min_samples, ignore_nulls);
+                    let result = ewm_mean(xs.clone(), options.and_min_samples(min_samples));
                     let expected = match adjust {
                         false => PrimitiveArray::from([Some(1.0f64), Some(1.5f64), Some(2.25f64)]),
                         true => PrimitiveArray::from([
@@ -126,7 +126,7 @@ mod test {
                     };
                     assert_allclose!(result, expected, 1e-15);
                 }
-                let result = ewm_mean(xs.clone(), ALPHA, adjust, 2, ignore_nulls);
+                let result = ewm_mean(xs.clone(), options.and_min_samples(2));
                 let expected = match adjust {
                     false => PrimitiveArray::from([None, Some(1.5f64), Some(2.25f64)]),
                     true => PrimitiveArray::from([
@@ -142,6 +142,11 @@ mod test {
 
     #[test]
     fn test_ewm_mean_with_null() {
+        let options = EWMOptions {
+            alpha: ALPHA,
+            min_samples: 0,
+            ..Default::default()
+        };
         let xs1 = vec![
             None,
             None,
@@ -153,7 +158,7 @@ mod test {
             Some(4.0f64),
         ];
         assert_allclose!(
-            ewm_mean(xs1.clone(), 0.5, true, 0, true),
+            ewm_mean(xs1.clone(), options),
             PrimitiveArray::from([
                 None,
                 None,
@@ -167,7 +172,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_mean(xs1.clone(), 0.5, true, 0, false),
+            ewm_mean(xs1.clone(), options.and_ignore_nulls(false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -181,7 +186,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_mean(xs1.clone(), 0.5, false, 0, true),
+            ewm_mean(xs1.clone(), options.and_adjust(false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -195,7 +200,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_mean(xs1, 0.5, false, 0, false),
+            ewm_mean(xs1, options.and_adjust(false).and_ignore_nulls(false)),
             PrimitiveArray::from([
                 None,
                 None,

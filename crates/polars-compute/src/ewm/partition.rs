@@ -60,6 +60,7 @@ impl Moments {
     }
 
     /// Returns the fraction of the incoming history retained by this step.
+    #[inline]
     fn observe(&mut self, x: f64, nulls: usize, options: EWMOptions) -> f64 {
         let r = 1.0 - options.alpha;
         let decay = if nulls == 0 {

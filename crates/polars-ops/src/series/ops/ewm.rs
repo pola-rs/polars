@@ -9,13 +9,13 @@ fn check_alpha(alpha: f64) -> PolarsResult<()> {
 }
 
 macro_rules! dispatch_ewm_kernel {
-    ($s:expr, $kernel:ident, $($arg:expr),+ $(,)?) => {{
+    ($s:expr, $kernel:ident, $options:expr) => {{
         use polars_compute::ewm::$kernel as kernel;
         let result = match $s.dtype() {
             #[cfg(feature = "dtype-f16")]
-            DataType::Float16 => kernel($s.f16()?.iter(), $($arg),+).boxed(),
-            DataType::Float32 => kernel($s.f32()?.iter(), $($arg),+).boxed(),
-            DataType::Float64 => kernel($s.f64()?.iter(), $($arg),+).boxed(),
+            DataType::Float16 => kernel($s.f16()?.iter(), $options).boxed(),
+            DataType::Float32 => kernel($s.f32()?.iter(), $options).boxed(),
+            DataType::Float64 => kernel($s.f64()?.iter(), $options).boxed(),
             dt => polars_bail!(opq = $kernel, dt),
         };
         Series::try_from(($s.name().clone(), result))
@@ -24,59 +24,31 @@ macro_rules! dispatch_ewm_kernel {
 
 pub fn ewm_mean(s: &Series, options: EWMOptions) -> PolarsResult<Series> {
     check_alpha(options.alpha)?;
-    dispatch_ewm_kernel!(
-        s,
-        ewm_mean,
-        options.alpha,
-        options.adjust,
-        options.min_samples,
-        options.ignore_nulls,
-    )
+    dispatch_ewm_kernel!(s, ewm_mean, options)
 }
 
 pub fn ewm_sum(s: &Series, options: EWMOptions) -> PolarsResult<Series> {
     check_alpha(options.alpha)?;
-    dispatch_ewm_kernel!(
-        s,
-        ewm_sum,
-        options.alpha,
-        options.min_samples,
-        options.ignore_nulls,
-    )
+    dispatch_ewm_kernel!(s, ewm_sum, options)
 }
 
 fn variance_input(s: &Series) -> PolarsResult<Cow<'_, Series>> {
-    if s.dtype().is_float() {
-        Ok(Cow::Borrowed(s))
-    } else {
-        Ok(Cow::Owned(s.cast(&DataType::Float64)?))
+    match s.dtype() {
+        #[cfg(feature = "dtype-f16")]
+        DataType::Float16 => Ok(Cow::Borrowed(s)),
+        DataType::Float32 | DataType::Float64 => Ok(Cow::Borrowed(s)),
+        _ => Ok(Cow::Owned(s.cast(&DataType::Float64)?)),
     }
 }
 
 pub fn ewm_std(s: &Series, options: EWMOptions) -> PolarsResult<Series> {
     check_alpha(options.alpha)?;
     let s = variance_input(s)?;
-    dispatch_ewm_kernel!(
-        s,
-        ewm_std,
-        options.alpha,
-        options.adjust,
-        options.bias,
-        options.min_samples,
-        options.ignore_nulls,
-    )
+    dispatch_ewm_kernel!(s, ewm_std, options)
 }
 
 pub fn ewm_var(s: &Series, options: EWMOptions) -> PolarsResult<Series> {
     check_alpha(options.alpha)?;
     let s = variance_input(s)?;
-    dispatch_ewm_kernel!(
-        s,
-        ewm_var,
-        options.alpha,
-        options.adjust,
-        options.bias,
-        options.min_samples,
-        options.ignore_nulls,
-    )
+    dispatch_ewm_kernel!(s, ewm_var, options)
 }
