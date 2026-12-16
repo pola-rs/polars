@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
 import polars as pl
+from polars.testing.parametric import series
 from polars.testing.parametric.strategies.dtype import dtypes
-
-if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
 
 
 @given(dtype=dtypes())
@@ -70,25 +66,15 @@ def test_dtypes_allowed_uninstantiated_nested(dtype: pl.DataType) -> None:
     assert dtype in (pl.List, pl.Int64)
 
 
-def _union_kind(dt: PolarsDataType) -> object:
-    if dt.is_integer():
-        return "int"
-    if dt.is_float():
-        return "float"
-    if dt in (pl.String, pl.Enum):
-        return "str"
-    return dt.base_type()
-
-
-@given(
-    dtype=dtypes(
-        allowed_dtypes=[pl.Union, pl.Int8, pl.Float32, pl.String, pl.Enum, pl.List],
-        nesting_level=2,
+@given(st.data())
+def test_dtypes_union(data: st.DataObject) -> None:
+    allowed = [pl.Union, pl.Int8, pl.Int64, pl.Float32, pl.String, pl.Enum, pl.List]
+    dtype = data.draw(
+        dtypes(allowed_dtypes=allowed, nesting_level=2).filter(
+            lambda dt: isinstance(dt, pl.Union)
+        )
     )
-)
-def test_dtypes_union(dtype: pl.DataType) -> None:
-    if isinstance(dtype, pl.Union):
-        # A Python value must pick one variant, so the variants have distinct kinds.
-        kinds = [_union_kind(f.dtype) for f in dtype.fields]
-        assert 1 <= len(kinds) <= 3
-        assert len(set(kinds)) == len(kinds)
+    assert isinstance(dtype, pl.Union)
+    assert 1 <= len(dtype.fields) <= 3
+    # A Python value picks the variant of its kind, so the kinds must be distinct.
+    assert data.draw(series(dtype=dtype, min_size=1)).dtype == dtype

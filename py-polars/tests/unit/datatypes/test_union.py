@@ -110,12 +110,23 @@ def test_union_dtype() -> None:
         {},
         {"a": pl.Null},
         {"a": pl.Object},
-        [pl.Field("a", pl.Int64), pl.Field("a", pl.String)],
+        {f"v{i}": pl.Int64 for i in range(128)},
     ],
 )
 def test_union_dtype_invalid(fields: Any) -> None:
-    with pytest.raises((InvalidOperationError, pl.exceptions.DuplicateError)):
+    with pytest.raises(InvalidOperationError):
         pl.Series([], dtype=pl.Union(fields))
+
+
+def test_union_dtype_of_127_variants() -> None:
+    dtype = pl.Union({f"v{i}": pl.Int64 for i in range(127)})
+    assert pl.Series([], dtype=dtype).dtype == dtype
+
+
+def test_union_dtype_duplicate_names() -> None:
+    fields = [pl.Field("x", pl.Int64), pl.Field("x", pl.String)]
+    with pytest.raises(pl.exceptions.DuplicateError, match="name 'x'"):
+        pl.Union(fields)
 
 
 def test_union_from_python_values() -> None:
@@ -2797,6 +2808,19 @@ UNION_PARAMETRIC_DTYPES = [
     pl.List,
     pl.Struct,
 ]
+
+
+def test_union_parametric_rejects_variants_of_one_kind() -> None:
+    from hypothesis.errors import InvalidArgument
+
+    from polars.testing.parametric.strategies.data import data
+
+    for dtype in [
+        pl.Union({"a": pl.Int64, "b": pl.Int8}),
+        pl.Union({"a": pl.List(pl.Int64), "b": pl.Array(pl.Int8, 2)}),
+    ]:
+        with pytest.raises(InvalidArgument, match="distinct kinds"):
+            data(dtype)
 
 
 @given(st.data())

@@ -68,6 +68,7 @@ from polars.testing.parametric.strategies.dtype import (
     _DEFAULT_ARRAY_WIDTH_LIMIT,
     _DEFAULT_ENUM_CATEGORIES_LIMIT,
     _DEFAULT_MAP_SIZE_LIMIT,
+    _union_kind,
 )
 
 if TYPE_CHECKING:
@@ -517,9 +518,13 @@ def data(
         fields = getattr(dtype, "fields", None) or [Field("f0", Null())]
         strategy = structs(fields, allow_null=allow_null, **kwargs)
     elif dtype == Union:
-        # A Python value picks the variant of its kind, so the variants must be of
-        # distinct kinds, as the `dtypes` strategy draws them.
         fields = getattr(dtype, "fields", None) or []
+        if len({_union_kind(f.dtype) for f in fields}) < len(fields):
+            msg = (
+                f"cannot generate data for {dtype}: a Python value picks the variant"
+                " of its kind, so the variants must be of distinct kinds"
+            )
+            raise InvalidArgument(msg)
         strategy = (
             st.one_of([data(f.dtype, allow_null=allow_null, **kwargs) for f in fields])
             if fields

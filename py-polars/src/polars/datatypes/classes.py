@@ -1335,6 +1335,20 @@ class Field:
         return f"{class_name}({self.name!r}, {self.dtype})"
 
 
+def _parse_fields(fields: Sequence[Field] | SchemaDict) -> list[Field]:
+    """The uniquely named fields of a Struct or the variants of a Union."""
+    if isinstance(fields, Mapping):
+        return [Field(name, dtype) for name, dtype in fields.items()]
+    fields = list(fields)
+    names = set()
+    for fld in fields:
+        if fld.name in names:
+            msg = f"multiple fields with name '{fld.name}' found"
+            raise DuplicateError(msg)
+        names.add(fld.name)
+    return fields
+
+
 class Struct(NestedType):
     """
     Struct composite type.
@@ -1376,16 +1390,7 @@ class Struct(NestedType):
     fields: list[Field]
 
     def __init__(self, fields: Sequence[Field] | SchemaDict) -> None:
-        if isinstance(fields, Mapping):
-            self.fields = [Field(name, dtype) for name, dtype in fields.items()]
-        else:
-            self.fields = list(fields)
-            names = set()
-            for fld in self.fields:
-                if fld.name in names:
-                    msg = f"multiple fields with name '{fld.name}' found"
-                    raise DuplicateError(msg)
-                names.add(fld.name)
+        self.fields = _parse_fields(fields)
 
     def __eq__(self, other: PolarsDataType) -> bool:  # type: ignore[override]
         # The comparison allows comparing objects to classes, and specific
@@ -1462,10 +1467,7 @@ class Union(NestedType):
     fields: list[Field]
 
     def __init__(self, fields: Sequence[Field] | SchemaDict) -> None:
-        if isinstance(fields, Mapping):
-            self.fields = [Field(name, dtype) for name, dtype in fields.items()]
-        else:
-            self.fields = list(fields)
+        self.fields = _parse_fields(fields)
 
     def __eq__(self, other: PolarsDataType) -> bool:  # type: ignore[override]
         if isclass(other) and issubclass(other, Union):
