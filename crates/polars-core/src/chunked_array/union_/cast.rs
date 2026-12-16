@@ -212,12 +212,13 @@ impl UnionChunked {
                         .clone(),
                 )?;
             }
-            let idx: IdxCa = compact
+            let idx = compact
                 .types()
                 .iter()
                 .zip(compact.offsets().iter())
                 .map(|(&t, &o)| bases[t as usize] + o as IdxSize)
-                .collect_ca(PlSmallStr::EMPTY);
+                .collect();
+            let idx = IdxCa::from_vec_validity(PlSmallStr::EMPTY, idx, compact.validity().cloned());
             // SAFETY: every slot points into its child, whose strings start at `bases[t]`.
             out.append_owned(unsafe { strings.take_unchecked(&idx) })?;
         }

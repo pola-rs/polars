@@ -1234,6 +1234,9 @@ def test_union_cast_to_string() -> None:
     )
     assert_values(s.cast(pl.String), ["{1}", "1.5", None])
 
+    s = pl.Series([{}, None], dtype=pl.Union({"st": pl.Struct({})}))
+    assert_series_equal(s.cast(pl.String, strict=False).is_null(), s.is_null())
+
     # The invalid value is not referenced by any slot.
     s = pl.Series(
         dense([0, 1], [0, 1], [pa.array([1]), pa.array([b"\xff", b"ok"])], ["i", "b"])
