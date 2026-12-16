@@ -79,6 +79,7 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyExprIR>().unwrap();
     m.add_class::<Alias>().unwrap();
     m.add_class::<Column>().unwrap();
+    m.add_class::<StructField>().unwrap();
     m.add_class::<Literal>().unwrap();
     m.add_class::<BinaryExpr>().unwrap();
     m.add_class::<Cast>().unwrap();

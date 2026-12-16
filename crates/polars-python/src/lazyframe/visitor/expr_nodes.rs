@@ -80,6 +80,12 @@ pub struct Column {
 }
 
 #[pyclass(frozen)]
+pub struct StructField {
+    #[pyo3(get)]
+    name: Py<PyAny>,
+}
+
+#[pyclass(frozen)]
 pub struct Literal {
     #[pyo3(get)]
     value: Py<PyAny>,
@@ -1014,7 +1020,10 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
             name: name.into_py_any(py)?,
         }
         .into_py_any(py),
-        AExpr::StructField(_) => Err(PyNotImplementedError::new_err("field")),
+        AExpr::StructField(name) => StructField {
+            name: name.into_py_any(py)?,
+        }
+        .into_py_any(py),
         AExpr::Literal(lit) => {
             use polars_core::prelude::AnyValue;
             let dtype: Py<PyAny> = Wrap(lit.get_datatype()).into_py_any(py)?;

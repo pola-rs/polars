@@ -978,7 +978,9 @@ def _view_expression_tree(node_traverser: Any, node: int) -> list[Any]:
         children = [view.expr]
     elif isinstance(view, _expr_nodes.StructEval):
         children = [view.expr, *(expr_ir.node for expr_ir in view.evaluation)]
-    elif isinstance(view, (_expr_nodes.Column, _expr_nodes.Literal)):
+    elif isinstance(
+        view, (_expr_nodes.Column, _expr_nodes.Literal, _expr_nodes.StructField)
+    ):
         children = []
     else:
         msg = f"cannot find the inputs of a {type(view).__name__} node"
@@ -1247,3 +1249,19 @@ def test_business_function_data(expr: pl.Expr, expected: tuple[Any, ...]) -> Non
     q = pl.LazyFrame(schema={"a": pl.Date, "b": pl.Date}).select(expr)
     views = _view_root_expressions(q)
     assert _function_data(views, _expr_nodes.BusinessFunction) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("expr", "variant"),
+    [
+        (pl.col("a").struct.eval(pl.field("x") + 1), "select"),
+        (pl.col("a").struct.with_fields(pl.field("x") + 1), "with_fields"),
+    ],
+)
+def test_struct_field_in_struct_eval(expr: pl.Expr, variant: str) -> None:
+    q = pl.LazyFrame(schema={"a": pl.Struct({"x": pl.Int64})}).select(expr)
+    views = _view_root_expressions(q)
+    assert views[0].variant == variant
+    assert [
+        view.name for view in views if isinstance(view, _expr_nodes.StructField)
+    ] == ["x"]
