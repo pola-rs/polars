@@ -23,7 +23,10 @@
 //! **Storage objects.** The plugin releases each [`StorageHandle`] it got once, from any thread.
 //! Until then the object and the storage functions of [`Host`] (`storage_*`) stay valid, also
 //! after the call returned: Kernel's background tasks may drop their reference a little later.
-//! [`Host::ctx`], [`Host::get_storage`] and [`Host::log`] are valid only during their own call.
+//! The [`Host`] struct itself is gone by then, so the plugin copies the function pointers it
+//! needs. [`Host::ctx`], [`Host::get_storage`] and [`Host::log`] are valid only during their own
+//! call. Bytes and listings returned by a storage function own their memory and may outlive the
+//! storage object.
 //!
 //! **Object names.** An object's key is exact: `a b` and `a%20b` name two objects. A URL in
 //! [`Request::table_uri`] or passed to a function of [`Host`] has a percent-encoded path, which
@@ -38,7 +41,8 @@
 //!   below (and no others).
 //!
 //! The stream follows the Arrow C stream interface: `get_next` signals the end with a released
-//! array, and an error by a non-zero return with the message from `get_last_error`.
+//! array, and an error by a non-zero return with the message from `get_last_error`. Such an error
+//! has no kind, so every error about the table is returned by the call itself, not by its stream.
 //!
 //! `files` columns:
 //! * `path: utf8view`: absolute path, in the exact form to give to a Parquet scan:
@@ -175,13 +179,18 @@ pub struct Output {
 /// The contract's entry point, pointed to by the capsule named [`ID`].
 #[repr(C)]
 pub struct Plugin {
-    /// Errors with kind `INVALID_INPUT` are invalid user parameters (e.g. a version that does
-    /// not exist) and are reported with their message unchanged; `NOT_FOUND`: no Delta table at
-    /// the path. `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature
-    /// or a data type), or may not: the caller falls back to the deltalake route.
-    /// `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
-    /// a deletion vector without the reader feature), which the caller raises and does not take to
-    /// another route. Other errors propagate.
+    /// Error kinds say what went wrong:
+    /// * `INVALID_INPUT`: an invalid user parameter, e.g. a version that does not exist.
+    /// * `NOT_FOUND`: no Delta table at the path, or a missing file.
+    /// * `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature or a data
+    ///   type), or may not.
+    /// * `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
+    ///   a deletion vector without the reader feature). Only that: a call that breaks this
+    ///   contract (a null pointer, invalid UTF-8) is `OTHER`.
+    /// * `IO`: the host's storage failed. Any other kind: no more is known.
+    ///
+    /// The host may plan the table by another route after any error but `INVALID_ARGUMENT`, which
+    /// it raises.
     ///
     /// The plugin applies no protocol gate of its own: the host must check the header's reader
     /// version and features, and refuse a table that needs one it does not implement. It must
@@ -195,11 +204,12 @@ pub struct Plugin {
     /// The output is a stream of struct arrays with one
     /// column, `selection_vector: large_list<bool>`, one row per descriptor in the order given,
     /// each a keep mask over the file's physical rows (`true` keeps the row) as long as
-    /// the descriptor's `num_records`. `host` is valid for the call. Errors
-    /// as `plan`'s (an unreadable deletion vector file is `IO` or `NOT_FOUND`). A descriptor that
+    /// the descriptor's `num_records`. `host` is valid for the call. Error kinds
+    /// are `plan`'s (an unreadable deletion vector file is `IO` or `NOT_FOUND`), and the host raises
+    /// all of them: the scan has started, so there is no other route. A descriptor that
     /// does not fit its file (`num_records` negative or above [`MAX_DV_MASK_ROWS`], a deleted row
     /// at or past `num_records`, a number of deleted rows other than `cardinality`) is
-    /// `INVALID_ARGUMENT`: a bad table, no other route to take.
+    /// `INVALID_ARGUMENT`.
     pub dv_masks: unsafe extern "C" fn(
         host: *const Host,
         table_uri: FfiStr,
@@ -293,7 +303,7 @@ pub struct Request {
     /// predecessor's adjusted time counts as 1 ms after that. Tied commits are then 1 ms apart,
     /// so their shared time resolves to the first of them, or to an earlier version if a tie
     /// before them moved it later too. (deltalake before 1.7 searches the raw times.) Not
-    /// together with `version` (`INVALID_ARGUMENT`). A time before the first commit, and a table
+    /// together with `version` (`OTHER`). A time before the first commit, and a table
     /// whose commit times are in-commit timestamps, are `INVALID_OPERATION`: the host's other
     /// route resolves them.
     pub timestamp_ms: Option<i64>,
