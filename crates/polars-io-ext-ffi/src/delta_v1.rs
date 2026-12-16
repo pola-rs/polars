@@ -76,8 +76,10 @@
 //!   size_in_bytes: i32, cardinality: i64}`: present only if the table has the `deletionVectors`
 //!   reader feature (`header.reader_features`), else the column is omitted, and
 //!   a file with a deletion vector is an error (`INVALID_ARGUMENT`). Null if the file has no
-//!   deletion vector, else the log's descriptor as it is (`offset` null if absent, which
-//!   [`Plugin::dv_masks`] reads as 1, after the file's version byte). Only
+//!   deletion vector. For a stored vector (`u`), `offset` is the byte offset in the vector file.
+//!   An absent log offset is returned as 1 (after the version byte). Explicit offsets, including
+//!   zero, are preserved. For an inline vector (`i`), `offset` is null and an explicit log offset
+//!   is an error (`INVALID_ARGUMENT`). Only
 //!   descriptors [`Plugin::dv_masks`] reads are returned (`storage_type` `u` or `i`, a `u`
 //!   prefix that stays inside the table root, the file's `num_records` known and at most
 //!   [`MAX_DV_MASK_ROWS`]); a table with
