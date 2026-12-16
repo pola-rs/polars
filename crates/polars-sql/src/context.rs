@@ -34,11 +34,11 @@ use sqlparser::ast::{
     MergeClause, MergeClauseKind, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr,
     MergeUpdateKind, NamedWindowDefinition, NamedWindowExpr, ObjectName, ObjectNamePart,
     ObjectType, OrderBy, OrderByKind, OutputClause, Query, RenameSelectItem, SchemaName, Select,
-    SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
-    Spanned, SqlOption, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableObject,
-    TableWithJoins, Truncate, TruncateTableTarget, UnaryOperator as SQLUnaryOperator, Update,
-    Value as SQLValue, ValueWithSpan, Values, Visitor, VisitorMut, WildcardAdditionalOptions,
-    WindowSpec, WindowType, With,
+    SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, Set, SetExpr, SetOperator,
+    SetQuantifier, Spanned, SqlOption, Statement, TableAlias, TableAliasColumnDef, TableFactor,
+    TableObject, TableWithJoins, Truncate, TruncateTableTarget, UnaryOperator as SQLUnaryOperator,
+    Update, Value as SQLValue, ValueWithSpan, Values, Visitor, VisitorMut,
+    WildcardAdditionalOptions, WindowSpec, WindowType, With,
 };
 use sqlparser::tokenizer::Token;
 
@@ -49,10 +49,10 @@ use crate::action::{
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
-    RewrittenName, alter_table_column, alter_table_properties, call_parts, create_schema_options,
-    create_table_columns, create_table_options, create_table_partitioning, display_name,
-    hint_unsupported_part, name_parts, name_position, refuse_at_alias, refuse_at_name,
-    rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
+    PartitionOverwrite, RewrittenName, alter_table_column, alter_table_properties, call_parts,
+    create_schema_options, create_table_columns, create_table_options, create_table_partitioning,
+    display_name, hint_unsupported_part, name_parts, name_position, refuse_at_alias,
+    refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
@@ -521,6 +521,10 @@ pub struct SQLContext {
     /// Whether the current statement has macro bodies expanded into it, whose positions are in
     /// the text that created the macro.
     expanded_macros: bool,
+    /// What `INSERT OVERWRITE` of a catalog table replaces (`SET partition_overwrite`).
+    partition_overwrite: PartitionOverwrite,
+    /// Whether the context runs one statement, which a `SET` would not outlive.
+    single_statement: bool,
 }
 
 /// The query of a view and the names it gives the query's columns.
@@ -606,6 +610,8 @@ impl Default for SQLContext {
             select_aliases: Default::default(),
             params: Default::default(),
             lambda_depth: 0,
+            partition_overwrite: Default::default(),
+            single_statement: false,
         }
     }
 }
@@ -1254,6 +1260,7 @@ impl SQLContext {
                 table,
                 if_exists,
             } => self.macros.drop(&name, table, if_exists)?,
+            ContextEdit::SetPartitionOverwrite(mode) => self.partition_overwrite = mode,
             ContextEdit::Nothing => {},
         }
         Ok(())
@@ -2336,6 +2343,11 @@ impl SQLContext {
         self
     }
 
+    /// Refuse a `SET`, as the context runs one statement.
+    pub fn set_single_statement(&mut self) {
+        self.single_statement = true;
+    }
+
     /// Get the function registry of the SQLContext
     pub fn registry(&self) -> &Arc<dyn FunctionRegistry> {
         &self.function_registry
@@ -2440,6 +2452,10 @@ impl SQLContext {
                 legacy_options,
                 ..
             } => self.describe_copy_from(source, target, options, legacy_options),
+            Statement::Set(set) => Ok(ContextChange::responding(
+                ContextEdit::SetPartitionOverwrite(partition_overwrite_of(set)?),
+                df! { "Response" => [set.to_string()] }?.lazy(),
+            )),
             _ => unreachable!("`statement_kind` gives no other statement a context change"),
         }
     }
@@ -2513,10 +2529,18 @@ impl SQLContext {
             | Statement::Rollback { .. }
             | Statement::Savepoint { .. }
             | Statement::ReleaseSavepoint { .. }
-            | Statement::Set(sqlparser::ast::Set::SetTransaction { .. }) => polars_bail!(
+            | Statement::Set(Set::SetTransaction { .. }) => polars_bail!(
                 SQLInterface: "`{}` is not supported: there are no transactions, and each statement applies as it runs",
                 transaction_keywords(stmt)
             ),
+            Statement::Set(set) => {
+                partition_overwrite_of(set)?;
+                polars_ensure!(
+                    !self.single_statement,
+                    SQLInterface: "`SET` has no effect here, as the context runs one statement; use it with `SQLContext.execute`"
+                );
+                StatementKind::Context
+            },
             _ => polars_bail!(SQLInterface: "`{}` statements are not supported", kind_of(stmt)),
         })
     }
@@ -4153,7 +4177,7 @@ impl SQLContext {
             table,
             columns: insert_columns(insert)?,
             query: catalog_query_sql(&source)?,
-            overwrite: insert.overwrite,
+            overwrite: insert.overwrite.then_some(self.partition_overwrite),
         }))
     }
 
@@ -11312,6 +11336,39 @@ pub(crate) fn kind_of(node: &impl std::fmt::Debug) -> String {
     kind
 }
 
+/// The mode that `SET partition_overwrite` gives; any other `SET` is refused.
+fn partition_overwrite_of(set: &Set) -> PolarsResult<PartitionOverwrite> {
+    if let Set::SingleAssignment {
+        scope: None,
+        hivevar: false,
+        variable: ObjectName(variable),
+        values,
+    } = set
+        && let ([ObjectNamePart::Identifier(name)], [value]) =
+            (variable.as_slice(), values.as_slice())
+        && name.value.eq_ignore_ascii_case("partition_overwrite")
+    {
+        let mode = match value {
+            SQLExpr::Identifier(mode) if mode.quote_style.is_none() => mode.value.as_str(),
+            SQLExpr::Value(ValueWithSpan {
+                value: SQLValue::SingleQuotedString(mode),
+                ..
+            }) => mode.as_str(),
+            _ => "",
+        };
+        if mode.eq_ignore_ascii_case("static") {
+            return Ok(PartitionOverwrite::Static);
+        }
+        if mode.eq_ignore_ascii_case("dynamic") {
+            return Ok(PartitionOverwrite::Dynamic);
+        }
+    }
+    polars_bail!(
+        SQLInterface: "`{}` is not supported; the one setting is `SET partition_overwrite = 'dynamic'` (or 'static', the default)",
+        set
+    )
+}
+
 /// The leading keywords of transaction statement `statement`: `BEGIN`, `SET TRANSACTION`.
 fn transaction_keywords(statement: &Statement) -> String {
     const WORDS: &[&str] = &[
@@ -12426,7 +12483,7 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
     if insert.partitioned.is_some() {
         let hint = match insert.overwrite {
             true => {
-                "; `sink_iceberg(..., partition_overwrite=\"dynamic\")` replaces only the partitions written"
+                "; on a catalog table, `SET partition_overwrite = 'dynamic'` makes `INSERT OVERWRITE` replace only the partitions written"
             },
             false => "",
         };
@@ -12742,8 +12799,8 @@ fn catalog_statement_error(statement: &CatalogStatement) -> PolarsError {
             overwrite,
             ..
         } => match overwrite {
-            true => ("INSERT OVERWRITE of catalog table", name, table.full_name()),
-            false => ("INSERT of catalog table", name, table.full_name()),
+            Some(_) => ("INSERT OVERWRITE of catalog table", name, table.full_name()),
+            None => ("INSERT of catalog table", name, table.full_name()),
         },
         CatalogStatement::Delete { name, table, .. } => {
             ("DELETE of catalog table", name, table.full_name())

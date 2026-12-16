@@ -1772,6 +1772,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             "`sql` is considered **unstable** (although it is close to being considered stable)."
         )
         with SQLContext(register_globals=False, eager=False) as ctx:
+            ctx._ctxt.set_single_statement()
             name = table_name if table_name else "self"
             ctx.register(name=name, frame=self)
             return ctx.execute(query, params=params)
@@ -3139,12 +3140,12 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                 at any point without it being considered a breaking change.
         partition_overwrite : {'dynamic'}
             With ``mode='overwrite'``, only delete the existing rows of the
-            partitions that the incoming data is written to. Requires a table
-            whose partition spec uses only identity transforms, on source columns
-            that are not floating-point, nanosecond timestamps, or nested within a
-            nullable struct. If there is no incoming data, nothing is deleted. Data
-            files written under an earlier partition spec lose exactly the rows of
-            those partitions.
+            partitions that the incoming data is written to. An unpartitioned table
+            is one partition. The partition spec can use only identity transforms,
+            on source columns that are not floating-point, nanosecond timestamps, or
+            nested within a nullable struct. If there is no incoming data, nothing is
+            deleted. Data files written under an earlier partition spec lose exactly
+            the rows of those partitions.
 
             .. warning::
                 This functionality is considered **unstable**. It may be changed

@@ -1073,20 +1073,35 @@ def _data_files_for_commit(
 def _written_partitions(
     table_metadata: TableMetadata, sinked_files: list[_IcebergSinkedFile]
 ) -> set[Record]:
-    """The partitions of the default spec that `sinked_files` are written to."""
+    """The partitions of the default spec that the rows of `sinked_files` are in."""
     spec = table_metadata.spec()
     schema = table_metadata.schema()
     _check_dynamic_overwrite_spec(spec, schema)
-    return {_partition_record(keys, spec, schema) for *_, keys in sinked_files}
+    return {
+        _partition_record(keys, spec, schema)
+        for _, rows, *_, keys in sinked_files
+        if rows > 0
+    }
 
 
 def _dynamic_overwrite_filter(
     table_metadata: TableMetadata, partitions: set[Record]
 ) -> BooleanExpression:
     """Match the rows of `partitions` (of the default spec)."""
-    from pyiceberg.expressions import AlwaysFalse, And, EqualTo, IsNull, Or, Reference
+    from pyiceberg.expressions import (
+        AlwaysFalse,
+        AlwaysTrue,
+        And,
+        EqualTo,
+        IsNull,
+        Or,
+        Reference,
+    )
 
     spec = table_metadata.spec()
+    if not spec.fields:
+        # An unpartitioned table is one partition.
+        return AlwaysTrue() if partitions else AlwaysFalse()
     schema = table_metadata.schema()
     names = [schema.find_column_name(field.source_id) for field in spec.fields]
 
@@ -1115,9 +1130,6 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
     from pyiceberg.transforms import IdentityTransform
     from pyiceberg.types import DoubleType, FloatType
 
-    if spec.is_unpartitioned():
-        msg = "partition_overwrite='dynamic' requires a partitioned Iceberg table"
-        raise ValueError(msg)
     for field in spec.fields:
         if not isinstance(field.transform, IdentityTransform):
             msg = (
