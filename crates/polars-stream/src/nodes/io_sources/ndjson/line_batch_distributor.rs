@@ -188,7 +188,7 @@ impl LineBatchProducer {
     }
 
     fn next_batch(&mut self) -> PolarsResult<Option<LineBatch>> {
-        if self.finished {
+        if self.finished || self.row_skipper.limit_reached() {
             return Ok(None);
         }
 
@@ -317,32 +317,69 @@ fn process_chunk(
     (batch, unconsumed_offset)
 }
 
+/// Applies a pre-slice to line batches: skips rows before the slice offset and tracks when the
+/// slice limit is reached.
 pub(super) struct RowSkipper {
     /// Configured number of rows to skip. This MUST NOT be mutated during runtime.
     pub(super) cfg_n_rows_to_skip: usize,
     /// Number of rows skipped so far.
     pub(super) n_rows_skipped: usize,
+    /// Configured number of rows to distribute. This MUST NOT be mutated during runtime.
+    pub(super) cfg_n_rows_limit: Option<usize>,
+    /// Number of rows taken so far, counted up to `cfg_n_rows_limit`.
+    pub(super) n_rows_taken: usize,
     pub(super) reverse: bool,
     /// Empty / whitespace lines are not counted for ndjson, but are counted for scan_lines.
     pub(super) is_line: fn(&[u8]) -> bool,
 }
 
 impl RowSkipper {
+    /// Whether enough rows were taken for the row limit, so reading can stop.
+    fn limit_reached(&self) -> bool {
+        self.cfg_n_rows_limit
+            .is_some_and(|limit| self.n_rows_taken >= limit)
+    }
+
     /// Takes `chunk` which contains N lines and consumes min(N, M) lines, where M is the number of
     /// lines that have not yet been skipped.
     ///
     /// `chunk` is expected in the form "line_a\nline_b\nline_c(\n)?" regardless of `reverse`. The
     /// returned bytes are the remaining whole lines.
     fn skip_rows(&mut self, chunk: Buffer<u8>) -> Buffer<u8> {
-        if self.n_rows_skipped >= self.cfg_n_rows_to_skip || chunk.is_empty() {
+        if chunk.is_empty() {
             return chunk;
         }
 
-        if self.reverse {
+        let out = if self.n_rows_skipped >= self.cfg_n_rows_to_skip {
+            chunk
+        } else if self.reverse {
             self._skip_rows_backward(chunk)
         } else {
             self._skip_rows_forward(chunk)
+        };
+
+        self.count_rows(&out);
+        out
+    }
+
+    /// Counts the rows of an emitted chunk towards `cfg_n_rows_limit`.
+    fn count_rows(&mut self, chunk: &[u8]) {
+        let Some(limit) = self.cfg_n_rows_limit else {
+            return;
+        };
+        let remaining = limit.saturating_sub(self.n_rows_taken);
+        if remaining == 0 || chunk.is_empty() {
+            return;
         }
+
+        // A trailing `\n` ends the last line instead of starting an empty one.
+        let chunk = chunk.strip_suffix(&[LF]).unwrap_or(chunk);
+        let n_rows = chunk
+            .split(|&b| b == LF)
+            .filter(|line| (self.is_line)(line))
+            .take(remaining)
+            .count();
+        self.n_rows_taken += n_rows;
     }
 
     fn _skip_rows_forward(&mut self, chunk: Buffer<u8>) -> Buffer<u8> {
@@ -384,5 +421,53 @@ impl RowSkipper {
         }
 
         Buffer::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_skipper(
+        n_rows_to_skip: usize,
+        n_rows_limit: Option<usize>,
+        is_line: fn(&[u8]) -> bool,
+    ) -> RowSkipper {
+        RowSkipper {
+            cfg_n_rows_to_skip: n_rows_to_skip,
+            n_rows_skipped: 0,
+            cfg_n_rows_limit: n_rows_limit,
+            n_rows_taken: 0,
+            reverse: false,
+            is_line,
+        }
+    }
+
+    #[test]
+    fn test_row_skipper_stops_counting_at_row_limit() {
+        let mut skipper = row_skipper(1, Some(2), |line| !line.is_empty());
+
+        // The blank line is not a row and does not count towards the limit.
+        let out = skipper.skip_rows(Buffer::from_static(b"a\n\nb\n"));
+        assert_eq!(&out[..], b"\nb\n");
+        assert!(!skipper.limit_reached());
+
+        // The last batch is passed on whole; trimming is left to `ApplyRowIndexOrLimit`.
+        let out = skipper.skip_rows(Buffer::from_static(b"c\nd\n"));
+        assert_eq!(&out[..], b"c\nd\n");
+        assert!(skipper.limit_reached());
+    }
+
+    #[test]
+    fn test_row_skipper_does_not_count_an_entirely_skipped_chunk() {
+        // As for `scan_lines`, where every line is a row.
+        let mut skipper = row_skipper(2, Some(1), |_| true);
+
+        assert!(skipper.skip_rows(Buffer::from_static(b"a\nb\n")).is_empty());
+        assert!(!skipper.limit_reached());
+
+        let out = skipper.skip_rows(Buffer::from_static(b"c\n"));
+        assert_eq!(&out[..], b"c\n");
+        assert!(skipper.limit_reached());
     }
 }
