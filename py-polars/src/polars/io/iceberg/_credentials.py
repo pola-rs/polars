@@ -23,7 +23,9 @@ from polars.io.iceberg._dataset import (
     _reusable_catalog,
 )
 from polars.io.iceberg._plugin import (
+    _ADLS_SAS_TOKEN,
     _PROPERTY_SCHEMES,
+    _S3_CLIENT_PROPERTIES,
     _account_sas_properties,
     _catalog_storage_options,
     _is_credential_key,
@@ -48,7 +50,8 @@ _RENEW_BEFORE_EXPIRY_SECONDS = 60
 # expired credentials.
 _RETRY_SECONDS = 10
 # A renewing FileIO looks at most this often whether its credentials are expiring:
-# a catalog that cannot renew them is not asked at every use.
+# a catalog that cannot renew them is not asked at every use. Sooner if they expire
+# before that.
 _FILE_IO_CHECK_SECONDS = 10
 
 # Vended credentials that the catalog renews, by FileIO property prefix: object
@@ -331,6 +334,10 @@ def renew_file_io(
     `current` is the table as loaded just now, if the caller has it. With `force`,
     credentials that expire are renewed also if they are not expiring yet: before a
     step that cannot renew them underway.
+
+    Only the credentials change: the FileIO is also left as it is if the new one is
+    of another type or reaches another object store. Files listed with the one may
+    be deleted with the other.
     """
     expires_at = _expires_at(tbl.io.properties, _table_location(tbl))
     if not _reloadable(tbl) or expires_at is None:
@@ -347,8 +354,51 @@ def renew_file_io(
                 )
             return
     # Not those of a table dropped and created again.
-    if current.metadata.table_uuid == tbl.metadata.table_uuid:
-        tbl.io = current.io
+    if current.metadata.table_uuid != tbl.metadata.table_uuid:
+        return
+    if not _same_store(tbl.io, current.io, _table_location(tbl)):
+        if verbose():
+            eprint(
+                "iceberg: the table's storage credentials are not renewed: the "
+                "catalog now gives another FileIO or object store"
+            )
+        return
+    tbl.io = current.io
+
+
+def _same_store(old: Any, new: Any, location: str) -> bool:
+    """Whether FileIO `new` reaches the object store of `old`, at `location`."""
+    return type(new) is type(old) and _store_properties(
+        old.properties, location
+    ) == _store_properties(new.properties, location)
+
+
+def _store_properties(properties: Mapping[str, Any], location: str) -> dict[str, Any]:
+    """
+    The FileIO properties of `location`'s cloud, without those the catalog renews.
+
+    That is all that tells where a path of the table is: the endpoint, the storage
+    account. Not the properties of the catalog itself (e.g. its own token).
+    """
+    from polars.io.iceberg._dataset import ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP
+
+    scheme = _url_scheme(location)
+    prefixes = tuple(p for p, schemes in _PROPERTY_SCHEMES.items() if scheme in schemes)
+    renewable = _RENEWABLE_CREDENTIAL_KEYS.get(_credential_prefix(location), {})
+
+    def renewed(key: str) -> bool:
+        # Per-account SAS tokens and expiries are named after the account's host.
+        if key.startswith(f"{_ADLS_SAS_TOKEN}.") or "expires-at" in key:
+            return True
+        key = _S3_CLIENT_PROPERTIES.get(key, key)
+        return ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP.get(key) in renewable
+
+    # Empty values are unset, as in PyIceberg.
+    return {
+        k: v
+        for k, v in properties.items()
+        if k.startswith(prefixes) and v not in ("", None) and not renewed(k)
+    }
 
 
 def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
@@ -356,7 +406,8 @@ def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
     A FileIO for `tbl` that renews its vended credentials before they expire.
 
     For PyIceberg work that may outlast them: reading and writing many manifests,
-    deleting many files. Every use is one of `tbl.io` as `renew_file_io` leaves it.
+    deleting many files. Every use is one of `tbl.io` as `renew_file_io` leaves it:
+    it is not to be set as `tbl.io` itself, where it would use itself without end.
     May be shared between threads.
     """
     from pyiceberg.io import FileIO
@@ -364,7 +415,7 @@ def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
     class _RenewingFileIO(FileIO):  # type: ignore[misc]
         def __init__(self) -> None:
             self._lock = threading.Lock()
-            self._checked_at = float("-inf")
+            self._check_at = float("-inf")
 
         @property
         def properties(self) -> Any:  # type: ignore[override]
@@ -378,10 +429,17 @@ def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
             step that cannot renew them underway.
             """
             with self._lock:
-                now = _now()
-                if force or now - self._checked_at >= _FILE_IO_CHECK_SECONDS:
+                if force or _now() >= self._check_at:
                     renew_file_io(tbl, force=force)
-                    self._checked_at = now
+                    # By the clock after the attempt: one that fails slowly is not
+                    # repeated at every use, by each thread in turn.
+                    now = _now()
+                    self._check_at = now + _FILE_IO_CHECK_SECONDS
+                    # Not renewed, and expiring before that: asked again by then,
+                    # rather than used expired while the catalog may be back.
+                    expires_at = _expires_at(tbl.io.properties, _table_location(tbl))
+                    if expires_at is not None and now < expires_at:
+                        self._check_at = min(self._check_at, expires_at)
                 return tbl.io
 
         def new_input(self, location: str) -> Any:

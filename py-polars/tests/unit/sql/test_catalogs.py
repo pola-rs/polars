@@ -9209,6 +9209,22 @@ def renewed_at_every_use(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, boo
     return renewals
 
 
+def recorded_avro_reads(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The FileIOs that manifest lists and manifests are read with, at each read."""
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    read_with: list[Any] = []
+    new_input = PyArrowFileIO.new_input
+
+    def recording_new_input(self: Any, location: str) -> Any:
+        if location.endswith(".avro"):
+            read_with.append(self)
+        return new_input(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "new_input", recording_new_input)
+    return read_with
+
+
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     "statement",
@@ -9403,6 +9419,7 @@ def test_call_expire_snapshots_renews_storage_credentials(
     ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
     ctx.execute("DELETE FROM lineitem WHERE k = 1")
     renewals = renewed_at_every_use(monkeypatch)
+    read_with = recorded_avro_reads(monkeypatch)
     deleted_with: list[Any] = []
     delete = PyArrowFileIO.delete
 
@@ -9425,6 +9442,10 @@ def test_call_expire_snapshots_renews_storage_credentials(
     assert len(deleted_with) == 4
     assert len({id(io) for io in deleted_with}) == 4
     assert {id(io) for io in deleted_with} <= renewed
+    # So does each read of a manifest list or manifest before them.
+    assert read_with
+    assert len({id(io) for io in read_with}) == len(read_with)
+    assert {id(io) for io in read_with} <= renewed
 
 
 @pytest.mark.write_disk
@@ -10190,6 +10211,7 @@ def test_call_remove_orphan_files_renews_storage_credentials(
         stray.write_bytes(b"x")
     aged(*strays)
     renewals = renewed_at_every_use(monkeypatch)
+    read_with = recorded_avro_reads(monkeypatch)
     listed_with: list[Any] = []
     deleted_with: list[Any] = []
     list_files = maintenance._list_files
@@ -10220,6 +10242,10 @@ def test_call_remove_orphan_files_renews_storage_credentials(
     # Each delete uses the table's FileIO as renewed by then.
     assert len({id(io) for io in deleted_with}) == 2
     assert {id(io) for io in deleted_with} <= {id(io) for io, _ in renewals}
+    # So does each read of a manifest list or manifest, for the referenced files.
+    assert read_with
+    assert len({id(io) for io in read_with}) == len(read_with)
+    assert {id(io) for io in read_with} <= {id(io) for io, _ in renewals}
 
 
 @pytest.mark.write_disk

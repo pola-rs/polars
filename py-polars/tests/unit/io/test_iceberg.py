@@ -6262,6 +6262,27 @@ def test_sink_iceberg_commit_renews_file_io(
     credentials.renew_file_io(tbl)
     assert tbl.io.properties["gcs.oauth2.token"] == "t3"
 
+    # Only the credentials are renewed: a FileIO of another object store or type
+    # is not taken over. Files listed with the one may be deleted with the other.
+    file_io = tbl.io
+    clock.now = now + 9000
+    catalog.properties.update(_gcs_vended_properties("t4", now + 9900))
+    for key, value in (
+        ("gcs.service.host", "http://other:4443"),
+        ("py-io-impl", "pyiceberg.io.fsspec.FsspecFileIO"),
+    ):
+        catalog.properties[key] = value
+        assert load_table(tbl.name()).io.properties["gcs.oauth2.token"] == "t4"
+        credentials.renew_file_io(tbl)
+        assert tbl.io is file_io
+        del catalog.properties[key]
+    # Properties of the catalog itself may change.
+    catalog.properties.update(
+        {**_gcs_vended_properties("t5", now + 9900), "token": "new"}
+    )
+    credentials.renew_file_io(tbl)
+    assert tbl.io.properties["gcs.oauth2.token"] == "t5"
+
     # The sink does so before it commits: manifests are written with the FileIO.
     renewed: list[pyiceberg.table.Table] = []
     plmonkeypatch.setattr(credentials, "renew_file_io", renewed.append)
@@ -6313,6 +6334,30 @@ def test_renewing_file_io(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
     clock.now += 10
     assert token() == "t2"
     assert len(loads) == 2
+
+    # But again once the credentials expire, if that is sooner: the catalog may be
+    # back by then.
+    clock.now = now + 7200 - 4
+    assert token() == "t2"
+    assert len(loads) == 3
+    clock.now = now + 7200 - 1
+    assert token() == "t2"
+    assert len(loads) == 3
+    clock.now = now + 7200
+    assert token() == "t2"
+    assert len(loads) == 4
+
+    # A failure that takes long is not repeated at every use: the wait starts after
+    # the attempt.
+    def slow(identifier: Any) -> Any:
+        clock.now += 30
+        return unreachable(identifier)
+
+    plmonkeypatch.setattr(catalog, "load_table", slow)
+    clock.now += 10
+    assert token() == "t2"
+    assert token() == "t2"
+    assert len(loads) == 5
 
     # A step that cannot renew them underway starts with new ones.
     plmonkeypatch.setattr(catalog, "load_table", load_table)
