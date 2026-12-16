@@ -965,3 +965,59 @@ def test_ffi_plugin_expr_visitor(
         kwargs,
         expected_is_elementwise,
     )
+
+
+def _view_root_expressions(query: pl.LazyFrame) -> list[Any]:
+    """Return views of the expressions of the root node of the optimized plan."""
+    views: list[Any] = []
+
+    def callback(node_traverser: Any) -> None:
+        views.extend(
+            node_traverser.view_expression(expr_ir.node)
+            for expr_ir in node_traverser.get_exprs()
+        )
+
+    query.collect(  # pyrefly: ignore[no-matching-overload]
+        post_opt_callback=callback  # type: ignore[call-overload]
+    )
+    return views
+
+
+def test_bitwise_function_is_registered() -> None:
+    q = pl.LazyFrame({"x": [1]}).select(pl.col("x").bitwise_count_ones())
+    data = _collect_named_function_data(q, _expr_nodes.BitwiseFunction)
+    assert data == [(_expr_nodes.BitwiseFunction.CountOnes,)]
+
+
+def test_range_function_is_registered() -> None:
+    q = pl.LazyFrame({"x": [1]}).select(pl.int_ranges(0, "x"))
+    data = _collect_named_function_data(q, _expr_nodes.RangeFunction)
+    assert data == [(_expr_nodes.RangeFunction.IntRanges, pl.Int64)]
+
+
+def test_struct_eval_is_registered() -> None:
+    q = pl.LazyFrame({"s": [{"a": 1}]}).select(
+        pl.col("s").struct.with_fields(b=pl.lit(1))
+    )
+    [view] = _view_root_expressions(q)
+    assert isinstance(view, _expr_nodes.StructEval)
+    assert view.variant == "with_fields"
+
+
+def test_dynamic_group_options_is_registered() -> None:
+    q = (
+        pl.LazyFrame({"t": [1, 2], "x": [1, 2]})
+        .group_by_dynamic("t", every="2i")
+        .agg(pl.col("x").sum())
+    )
+    dynamic_options = []
+
+    def callback(node_traverser: Any) -> None:
+        dynamic_options.append(node_traverser.view_current_node().options.dynamic)
+
+    q.collect(  # pyrefly: ignore[no-matching-overload]
+        post_opt_callback=callback  # type: ignore[call-overload]
+    )
+    [options] = dynamic_options
+    assert isinstance(options, _expr_nodes.DynamicGroupOptions)
+    assert options.index_column == "t"
