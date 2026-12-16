@@ -1305,12 +1305,12 @@ fn any_values_to_union(
         .collect::<PolarsResult<Vec<_>>>()?;
 
     // A slot is valid iff its child value is: that covers nulls and failed non-strict casts.
-    let validity: Bitmap = types
-        .iter()
-        .zip(&offsets)
-        .map(|(&t, &o)| children[t as usize].is_valid(o as usize))
-        .collect();
-    let validity = (validity.unset_bits() > 0).then_some(validity);
+    let validity = Bitmap::opt_from_iter(
+        types
+            .iter()
+            .zip(&offsets)
+            .map(|(&t, &o)| children[t as usize].is_valid(o as usize)),
+    );
 
     let arr = LargeUnionArray::try_new(
         dtype.to_physical_arrow(CompatLevel::newest()),

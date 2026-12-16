@@ -1427,6 +1427,13 @@ def test_union_append_needs_same_variants() -> None:
         assert_values(out.to_series(), to_pylist(left) + to_pylist(right))
 
 
+def test_union_extend_appends_chunks() -> None:
+    s = pl.Series([1], dtype=INT_STR)
+    s.extend(pl.Series(["x", None], dtype=INT_STR))
+    assert s.n_chunks() == 2
+    assert_values(s, [1, "x", None])
+
+
 def test_union_cast_rejects_placeholders_and_lists() -> None:
     s = pl.Series(dense([0], [0], [pa.array([[1]], pa.large_list(pa.int64()))], ["l"]))
     # `pl.List` is `List(Null)`, a list of nulls.

@@ -642,22 +642,7 @@ impl DataType {
             Array(dt, width) => Array(Box::new(dt.to_physical()), *width),
             List(dt) => List(Box::new(dt.to_physical())),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => {
-                let first_changed = fields.iter_values().enumerate().find_map(|(i, dt)| {
-                    let physical = dt.to_physical();
-                    (physical != *dt).then_some((i, physical))
-                });
-                let Some((i, physical)) = first_changed else {
-                    return self.clone();
-                };
-                let mut fields = fields.clone();
-                let mut dtypes = Arc::make_mut(&mut fields).iter_values_mut().skip(i);
-                *dtypes.next().unwrap() = physical;
-                for dt in dtypes {
-                    *dt = dt.to_physical();
-                }
-                Struct(fields)
-            },
+            Struct(fields) => Struct(physical_fields(fields)),
             #[cfg(feature = "dtype-map")]
             Map(_, _) => self.map_storage_dtype().unwrap().to_physical(),
             #[cfg(feature = "dtype-union")]
@@ -1948,6 +1933,23 @@ impl std::fmt::Debug for DataType {
     }
 }
 
+#[cfg(any(feature = "dtype-struct", feature = "dtype-union"))]
+pub(super) fn physical_fields(fields: &Arc<Schema>) -> Arc<Schema> {
+    let first_changed = fields.iter_values().enumerate().find_map(|(i, dt)| {
+        let physical = dt.to_physical();
+        (physical != *dt).then_some((i, physical))
+    });
+    let mut fields = fields.clone();
+    if let Some((i, physical)) = first_changed {
+        let mut dtypes = Arc::make_mut(&mut fields).iter_values_mut().skip(i);
+        *dtypes.next().unwrap() = physical;
+        for dt in dtypes {
+            *dt = dt.to_physical();
+        }
+    }
+    fields
+}
+
 pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType> {
     use DataType::*;
     if left == right {
@@ -1977,16 +1979,6 @@ pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType>
                 Ok(Field::new(l.name().clone(), merged))
             }).collect::<PolarsResult<Vec<_>>>()?;
             DataType::try_new_struct(fields)?
-        },
-        #[cfg(feature = "dtype-union")]
-        (Union(inner_l), Union(inner_r)) => {
-            polars_ensure!(inner_l.len() == inner_r.len(), ComputeError: "cannot combine unions with differing amounts of variants ({} != {})", inner_l.len(), inner_r.len());
-            let fields = inner_l.iter_field_refs().zip(inner_r.iter_field_refs()).map(|(l, r)| {
-                polars_ensure!(l.name() == r.name(), ComputeError: "cannot combine unions with different variants ({} != {})", l.name(), r.name());
-                let merged = merge_dtypes(l.dtype(), r.dtype())?;
-                Ok(Field::new(l.name().clone(), merged))
-            }).collect::<PolarsResult<Vec<_>>>()?;
-            DataType::try_new_union(fields)?
         },
         #[cfg(feature = "dtype-map")]
         (Map(key_l, value_l), Map(key_r, value_r)) => {

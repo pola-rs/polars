@@ -45,8 +45,6 @@ impl UnionChunked {
     }
 
     pub fn extend(&mut self, other: &Self) -> PolarsResult<()> {
-        self.append(other)?;
-        self.rechunk_mut();
-        Ok(())
+        self.append(other)
     }
 }

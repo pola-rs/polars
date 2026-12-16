@@ -51,7 +51,7 @@ impl UnionFields {
 
     /// The variants with their physical dtypes, which are valid variant dtypes.
     pub(crate) fn to_physical(&self) -> Self {
-        Self(Arc::new(self.map_values(|fld| fld.dtype().to_physical())))
+        Self(physical_fields(&self.0))
     }
 
     pub fn schema(&self) -> &Arc<Schema> {
