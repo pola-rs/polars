@@ -119,7 +119,7 @@ impl<T: FfiSafe> FfiUnwind<T> {
                 let len = usize::try_from((*self.panic).len).unwrap();
                 let bytes = std::slice::from_raw_parts(self.panic.add(1).cast::<u8>(), len);
                 let message = std::str::from_utf8_unchecked(bytes);
-                Err(Some((message, (*self.panic).flags & NEW_PANIC != 0)))
+                Err(Some((message, ((*self.panic).flags & NEW_PANIC) != 0)))
             }
         }
     }

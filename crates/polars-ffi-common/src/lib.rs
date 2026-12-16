@@ -3,6 +3,7 @@
 //! The layout and meaning of a released type never change: a different layout is a new type.
 //! Contracts that use these types rely on this.
 
+mod arc;
 mod future;
 mod option;
 mod result;
@@ -20,6 +21,7 @@ use std::sync::atomic::{
     AtomicU32, AtomicU64,
 };
 
+pub use arc::{FfiArc, FfiWeak};
 pub use future::FfiFuture;
 pub use option::FfiOption;
 pub use result::FfiResult;
