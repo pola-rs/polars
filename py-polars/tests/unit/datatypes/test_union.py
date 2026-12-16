@@ -110,6 +110,8 @@ def test_union_dtype() -> None:
         {},
         {"a": pl.Null},
         {"a": pl.Object},
+        {"a": pl.List(pl.Object)},
+        {"a": pl.List(pl.Unknown)},
         {f"v{i}": pl.Int64 for i in range(128)},
     ],
 )

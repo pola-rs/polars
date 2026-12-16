@@ -7,7 +7,7 @@ use super::*;
 /// The variants of a [`DataType::Union`].
 ///
 /// The kernels rely on every value of this type having between 1 and [`MAX_UNION_VARIANTS`]
-/// uniquely named variants, none of which is stored as `Null`, `Object` or `Unknown`.
+/// uniquely named variants, none stored as `Null` or containing `Object` or `Unknown`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UnionFields(Arc<Schema>);
 
@@ -34,7 +34,7 @@ impl UnionFields {
                 storage = inner;
             }
             polars_ensure!(
-                !(storage.is_null() || storage.is_object() || storage.is_unknown()),
+                !(storage.is_null() || storage.contains_objects() || storage.contains_unknown()),
                 InvalidOperation: "`{dtype}` cannot be used as a Union variant dtype"
             );
         }

@@ -378,8 +378,6 @@ impl DataType {
             DataType::Struct(fields) => fields.iter_field_refs().all(|fld| fld.dtype.is_known()),
             #[cfg(feature = "dtype-map")]
             DataType::Map(key, value) => key.is_known() && value.is_known(),
-            #[cfg(feature = "dtype-union")]
-            DataType::Union(fields) => fields.iter_field_refs().all(|fld| fld.dtype.is_known()),
             DataType::Unknown(_) => false,
             _ => true,
         }
@@ -420,12 +418,6 @@ impl DataType {
                 Box::new(key.materialize_unknown(allow_unknown)?),
                 Box::new(value.materialize_unknown(allow_unknown)?),
             )),
-            #[cfg(feature = "dtype-union")]
-            DataType::Union(fields) => {
-                Ok(DataType::Union(fields.try_map_dtypes(|dt| {
-                    dt.clone().materialize_unknown(allow_unknown)
-                })?))
-            },
             _ => Ok(self),
         }
     }
