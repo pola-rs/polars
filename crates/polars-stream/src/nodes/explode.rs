@@ -149,7 +149,7 @@ fn exploded_len_upper_bound(s: &Series, options: ExplodeOptions) -> PolarsResult
         },
         #[cfg(feature = "dtype-array")]
         DataType::Array(_, width) => bound = s.len() * usize::max(*width, 1),
-        dt => unreachable!("explode() on a non-explodable data type: {dt}"),
+        dt => unreachable!("unexpected non-explodable dtype: {dt}"),
     }
     Ok(bound)
 }

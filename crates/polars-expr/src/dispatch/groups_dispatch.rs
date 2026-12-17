@@ -527,9 +527,10 @@ pub fn explode<'a>(
     assert_eq!(inputs.len(), 1);
     let mut ac = inputs[0].evaluate_on_groups(df, groups, state)?;
     ac.set_groups_for_undefined_agg_states();
+    let dtype = ac.agg_state().flat_dtype();
+    assert!(is_nested(dtype), "non-explodable dtype: {dtype}");
 
     if matches!(ac.agg_state(), AggState::NotAggregated(_))
-        && is_nested(ac.agg_state().flat_dtype())
         && explode_slice_groups(&mut ac, options)?
     {
         return Ok(ac);

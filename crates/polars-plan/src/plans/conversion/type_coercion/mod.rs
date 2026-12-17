@@ -208,7 +208,12 @@ impl OptimizationRule for TypeCoercionRule {
                 options: _,
             } => {
                 let (_, dtype) = unpack!(get_aexpr_and_type(expr_arena, input, schema));
-                if dtype.is_list() || dtype.is_array() || dtype.is_unknown() {
+                polars_ensure!(
+                    !matches!(dtype, DataType::Unknown(UnknownKind::Any)),
+                    opq = explode,
+                    dtype
+                );
+                if dtype.is_list() || dtype.is_array() {
                     return Ok(None);
                 }
                 // @3.0: Raise on columns that are neither List nor Array instead of noop.
