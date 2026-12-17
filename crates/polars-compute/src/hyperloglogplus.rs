@@ -76,14 +76,14 @@ where
         }
     }
 
-    #[inline]
-    fn hash_value(&self, obj: &T) -> u64 {
-        SEED.hash_one(obj)
-    }
-
     /// Adds an element to the HyperLogLog.
     pub fn add(&mut self, obj: &T) {
-        let hash = self.hash_value(obj);
+        self.add_hash(SEED.hash_one(obj));
+    }
+
+    /// Adds a precomputed hash to the HyperLogLog.
+    #[inline]
+    pub fn add_hash(&mut self, hash: u64) {
         let index = (hash & HLL_P_MASK) as usize;
         let p = ((hash >> HLL_P) | (1_u64 << HLL_Q)).trailing_zeros() + 1;
         self.registers[index] = self.registers[index].max(p as u8);

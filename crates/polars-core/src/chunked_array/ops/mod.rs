@@ -9,7 +9,7 @@ pub(crate) mod any_value;
 pub(crate) mod append;
 mod apply;
 #[cfg(feature = "approx_unique")]
-mod approx_n_unique;
+pub mod approx_n_unique;
 pub mod arity;
 pub mod binning;
 mod bit_repr;
