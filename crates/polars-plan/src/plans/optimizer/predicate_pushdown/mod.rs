@@ -5,6 +5,8 @@ mod join;
 mod keys;
 pub(super) mod utils;
 
+use std::mem::DropGuard;
+
 pub use dynamic::{
     DynamicPred, DynamicPredWeakRef, PredicateExpr, TrivialPredicateExpr, new_dynamic_pred,
 };
@@ -12,7 +14,6 @@ use polars_buffer::Buffer;
 use polars_io::predicates::ReadOrder;
 use polars_utils::idx_vec::UnitVec;
 use polars_utils::scratch_vec::ScratchUnitVec;
-use polars_utils::with_drop::WithDrop;
 use recursive::recursive;
 pub(crate) use utils::combine_predicates;
 use utils::*;
@@ -645,7 +646,7 @@ impl PredicatePushDown {
                 let orig_streaming = self.streaming;
                 self.streaming = true;
 
-                WithDrop::new(self, |slf| slf.streaming = orig_streaming).pushdown_and_continue(
+                DropGuard::new(self, |slf| slf.streaming = orig_streaming).pushdown_and_continue(
                     lp,
                     acc_predicates,
                     lp_arena,
