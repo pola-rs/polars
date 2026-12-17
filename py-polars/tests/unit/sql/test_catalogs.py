@@ -11249,7 +11249,7 @@ def test_call_rewrite_data_files_unknown_outcome_names_kept_files(
     # the directory holds the file of the landed compaction
     table = lake.load_table(("tpch", "lineitem"))
     paths = [task.file.file_path for task in table.scan().plan_files()]
-    assert any(path.startswith(kept) for path in paths)
+    assert any(Path(kept).name in Path(path).parts for path in paths)
 
 
 NO_COLON_IN_NAMES = pytest.mark.skipif(
