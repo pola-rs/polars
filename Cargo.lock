@@ -3605,7 +3605,6 @@ dependencies = [
 name = "polars-parquet"
 version = "0.55.1"
 dependencies = [
- "async-stream",
  "aws-lc-rs",
  "base64 0.23.1",
  "brotli",
@@ -3613,7 +3612,6 @@ dependencies = [
  "ethnum",
  "fallible-streaming-iterator",
  "flate2",
- "futures",
  "hashbrown 0.17.1",
  "lz4",
  "lz4_flex",

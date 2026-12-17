@@ -147,7 +147,6 @@ async = [
   "async-trait",
   "futures",
   "polars-error/regex",
-  "polars-parquet?/async",
   "polars-utils/async-utils",
 ]
 cloud = [

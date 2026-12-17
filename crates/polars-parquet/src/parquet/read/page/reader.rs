@@ -2,7 +2,7 @@ use std::io::{Cursor, Seek};
 use std::sync::OnceLock;
 
 use polars_buffer::Buffer;
-use polars_parquet_format::thrift::protocol::TCompactInputProtocol;
+use polars_parquet_format::thrift::protocol::{TCompactInputProtocol, TSerializable};
 
 use super::PageIterator;
 use crate::parquet::CowBuffer;

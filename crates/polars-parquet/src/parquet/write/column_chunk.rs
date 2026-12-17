@@ -1,18 +1,11 @@
 use std::io::Write;
 
-#[cfg(feature = "async")]
-use futures::AsyncWrite;
-use polars_parquet_format::thrift::protocol::TCompactOutputProtocol;
-#[cfg(feature = "async")]
-use polars_parquet_format::thrift::protocol::TCompactOutputStreamProtocol;
 use polars_parquet_format::{ColumnChunk, ColumnMetaData, SizeStatistics, Type};
 use polars_utils::aliases::PlHashSet;
 
-use super::DynStreamingIterator;
-#[cfg(feature = "async")]
-use super::page::write_page_async;
 use super::page::{PageWriteSpec, is_dict_page, write_page};
 use super::statistics::reduce;
+use super::{DynStreamingIterator, WriteThrift};
 use crate::parquet::FallibleStreamingIterator;
 use crate::parquet::compression::Compression;
 use crate::parquet::encoding::Encoding;
@@ -71,50 +64,10 @@ where
     // write metadata, unless the column is encrypted, in which case the metadata is only
     // written to the footer.
     if page_encryptor.is_none() {
-        let mut protocol = TCompactOutputProtocol::new(writer);
-        bytes_written += column_chunk
-            .meta_data
-            .as_ref()
-            .unwrap()
-            .write_to_out_protocol(&mut protocol)? as u64;
+        let buf = column_chunk.meta_data.as_ref().unwrap().to_thrift_bytes()?;
+        writer.write_all(&buf)?;
+        bytes_written += buf.len() as u64;
     }
-
-    Ok((column_chunk, specs, bytes_written))
-}
-
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub async fn write_column_chunk_async<W, E>(
-    writer: &mut W,
-    mut offset: u64,
-    descriptor: &ColumnDescriptor,
-    mut compressed_pages: DynStreamingIterator<'_, CompressedPage, E>,
-) -> ParquetResult<(ColumnChunk, Vec<PageWriteSpec>, u64)>
-where
-    W: AsyncWrite + Unpin + Send,
-    ParquetError: From<E>,
-    E: std::error::Error,
-{
-    let initial = offset;
-    // write every page
-    let mut specs = vec![];
-    while let Some(compressed_page) = compressed_pages.next()? {
-        let spec = write_page_async(writer, offset, compressed_page).await?;
-        offset += spec.bytes_written;
-        specs.push(spec);
-    }
-    let mut bytes_written = offset - initial;
-
-    let column_chunk = build_column_chunk(&specs, descriptor)?;
-
-    // write metadata
-    let mut protocol = TCompactOutputStreamProtocol::new(writer);
-    bytes_written += column_chunk
-        .meta_data
-        .as_ref()
-        .unwrap()
-        .write_to_out_stream_protocol(&mut protocol)
-        .await? as u64;
 
     Ok((column_chunk, specs, bytes_written))
 }
