@@ -7,11 +7,14 @@ use polars_arrow::array::{Array, PrimitiveArray};
 use polars_arrow::bitmap::BitmapBuilder;
 use polars_arrow::types::NativeType;
 use polars_buffer::{Buffer, SharedStorage};
+use polars_core::utils::any_values_to_supertype;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::PySeries;
-use crate::conversion::any_value::py_object_to_any_value;
+use crate::conversion::any_value::{
+    apply_temporal_hint, merge_temporal_hint, py_object_to_any_value_with_hint,
+};
 use crate::conversion::{Wrap, py_int_to_u128};
 use crate::error::PyPolarsErr;
 use crate::interop::arrow::to_rust::array_to_rust;
@@ -245,15 +248,39 @@ fn convert_to_avs(
     allow_object: bool,
     dtype: Option<&DataType>,
     time_unit: Option<TimeUnit>,
+    hints: &mut Option<DataType>,
 ) -> PyResult<Vec<AnyValue<'static>>> {
     // (pre-sized, as collecting `PyResult`s would discard the size hint)
     let mut avs = Vec::with_capacity(values.len().unwrap_or(0));
-    for v in values.try_iter()? {
-        let av = py_object_to_any_value(&(v?).as_borrowed(), strict, allow_object, dtype)?;
-        avs.push(match time_unit {
+    for value in values.try_iter()? {
+        let mut hint = None;
+        let av = py_object_to_any_value_with_hint(&value?, strict, allow_object, dtype, &mut hint)?;
+        let av = match time_unit {
+            Some(tu) if !strict => {
+                let source = match &av {
+                    AnyValue::Datetime(..)
+                    | AnyValue::DatetimeOwned(..)
+                    | AnyValue::Duration(..) => Some(av.dtype()),
+                    _ => None,
+                };
+                let cast = av.cast_time_unit(tu, false).map_err(PyPolarsErr::from)?;
+                if cast.is_null() {
+                    hint = hint.or(source);
+                    if let Some(DataType::Datetime(unit, _) | DataType::Duration(unit)) =
+                        hint.as_mut()
+                    {
+                        *unit = tu;
+                    }
+                }
+                cast
+            },
             Some(tu) => av.cast_time_unit(tu, strict).map_err(PyPolarsErr::from)?,
             None => av,
-        });
+        };
+        if dtype.is_none() {
+            merge_temporal_hint(hints, hint);
+        }
+        avs.push(av);
     }
     Ok(avs)
 }
@@ -283,12 +310,26 @@ impl PySeries {
         strict: bool,
         time_unit: Option<Wrap<TimeUnit>>,
     ) -> PyResult<Self> {
-        let any_values_result =
-            convert_to_avs(values, strict, true, None, time_unit.map(|tu| tu.0));
+        let mut hint = None;
+        let any_values_result = convert_to_avs(
+            values,
+            strict,
+            true,
+            None,
+            time_unit.map(|tu| tu.0),
+            &mut hint,
+        );
 
         let result = any_values_result.and_then(|avs| {
-            let s = Series::from_any_values(name.into(), avs.as_slice(), strict)
-                .map_err(construction_error)?;
+            let name = name.into();
+            let s = if hint.is_some() {
+                let mut dtype = any_values_to_supertype(&avs).map_err(construction_error)?;
+                apply_temporal_hint(&mut dtype, hint.as_ref(), &avs, true);
+                Series::from_any_values_and_dtype(name, &avs, &dtype, strict)
+            } else {
+                Series::from_any_values(name, &avs, strict)
+            }
+            .map_err(construction_error)?;
             Ok(s.into())
         });
 
@@ -313,7 +354,7 @@ impl PySeries {
         dtype: Wrap<DataType>,
         strict: bool,
     ) -> PyResult<Self> {
-        let avs = convert_to_avs(values, strict, false, Some(&dtype.0), None)?;
+        let avs = convert_to_avs(values, strict, false, Some(&dtype.0), None, &mut None)?;
         let s = Series::from_any_values_and_dtype(name.into(), avs.as_slice(), &dtype.0, strict)
             .map_err(construction_error)?;
         Ok(s.into())

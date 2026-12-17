@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use polars::frame::row::{
     AnyValueBufferBatched, Row, check_row_width, rows_to_schema_supertypes, rows_to_supertypes,
 };
@@ -8,10 +10,15 @@ use pyo3::types::{PyDict, PyMapping, PySequence, PyString};
 
 use super::PyDataFrame;
 use crate::conversion::Wrap;
-use crate::conversion::any_value::py_object_to_any_value;
+use crate::conversion::any_value::{
+    apply_temporal_hint, merge_temporal_hint, py_object_to_any_value,
+    py_object_to_any_value_with_hint,
+};
 use crate::error::PyPolarsErr;
 use crate::interop;
 use crate::utils::EnterPolarsExt;
+
+type ColumnHints = HashMap<usize, Option<DataType>>;
 
 #[pymethods]
 impl PyDataFrame {
@@ -26,12 +33,19 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         let data = data.cast::<PySequence>()?;
         let schema = schema.map(|wrap| wrap.0);
-        let extract = |record: &Bound<PyAny>| {
+        let extract = |record: &Bound<PyAny>, mut hints: Option<&mut ColumnHints>| {
             let values = record.extract::<Vec<Bound<PyAny>>>()?;
             // (pre-sized, as collecting `PyResult`s would discard the size hint)
             let mut row = Vec::with_capacity(values.len());
-            for v in &values {
-                row.push(py_object_to_any_value(v, strict, true, None)?);
+            for (i, value) in values.iter().enumerate() {
+                let mut hint = None;
+                let av = py_object_to_any_value_with_hint(value, strict, true, None, &mut hint)?;
+                if hint.is_some()
+                    && let Some(hints) = hints.as_deref_mut()
+                {
+                    merge_temporal_hint(hints.entry(i).or_default(), hint);
+                }
+                row.push(av);
             }
             PyResult::Ok(Row(row))
         };
@@ -50,19 +64,40 @@ impl PyDataFrame {
             .by_ref()
             .take(n_infer)
             .collect::<PyResult<Vec<_>>>()?;
-        let rows = leading.iter().map(extract).collect::<PyResult<Vec<_>>>()?;
+        let capacity = data.len()?;
+        let complete_sample = leading.len() == capacity;
+        let mut hints = ColumnHints::new();
+        let rows = leading
+            .iter()
+            .map(|record| {
+                extract(
+                    record,
+                    (infer_schema_length != Some(0)).then_some(&mut hints),
+                )
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         let schema = match schema {
             Some(mut schema) => {
-                update_schema_from_rows(&mut schema, &rows, infer_schema_length)?;
+                update_schema_from_rows(
+                    &mut schema,
+                    &rows,
+                    infer_schema_length,
+                    &hints,
+                    complete_sample,
+                )?;
                 schema
             },
             None => {
-                rows_to_schema_supertypes(&rows, infer_schema_length).map_err(PyPolarsErr::from)?
+                let mut schema = rows_to_schema_supertypes(&rows, infer_schema_length)
+                    .map_err(PyPolarsErr::from)?;
+                for (i, dtype) in schema.iter_values_mut().enumerate() {
+                    apply_column_hint(dtype, i, &rows, &hints, complete_sample);
+                }
+                schema
             },
         };
 
         // values move into the buffers; a rejected value is read again, for the error
-        let capacity = data.len()?;
         let mut buffers: Vec<_> = schema
             .iter_values()
             .map(|dtype| AnyValueBufferBatched::new(dtype, capacity, strict))
@@ -86,7 +121,7 @@ impl PyDataFrame {
         }
         for record in records {
             let record = record?;
-            push_row(&record, extract(&record)?)?;
+            push_row(&record, extract(&record, None)?)?;
         }
 
         py.enter_polars_df(move || {
@@ -137,6 +172,8 @@ impl PyDataFrame {
             .map(|record| Record::new(record?))
             .collect::<PyResult<Vec<_>>>()?;
 
+        let capacity = data.len()?;
+        let complete_sample = leading.len() == capacity;
         let names: Vec<String> = match &schema {
             Some(schema) => schema.iter_names().map(|name| name.to_string()).collect(),
             None => {
@@ -156,11 +193,21 @@ impl PyDataFrame {
         let read = |record: &Record, i: usize| {
             to_any_value(record.get(&keys[i])?, hints[i].as_ref(), strict)
         };
+        let mut temporal_hints = ColumnHints::new();
         let rows = leading
             .iter()
             .map(|record| {
                 (0..names.len())
-                    .map(|i| read(record, i))
+                    .map(|i| {
+                        let value = record.get(&keys[i])?;
+                        let mut hint = None;
+                        let av =
+                            to_any_value_with_hint(value, hints[i].as_ref(), strict, &mut hint)?;
+                        if infer_schema_length != Some(0) && hint.is_some() {
+                            merge_temporal_hint(temporal_hints.entry(i).or_default(), hint);
+                        }
+                        Ok(av)
+                    })
                     .collect::<PyResult<_>>()
                     .map(Row)
             })
@@ -169,10 +216,15 @@ impl PyDataFrame {
         let mut schema = schema
             .unwrap_or_else(|| columns_names_to_empty_schema(names.iter().map(String::as_str)));
         resolve_schema_overrides(&mut schema, schema_overrides);
-        update_schema_from_rows(&mut schema, &rows, infer_schema_length)?;
+        update_schema_from_rows(
+            &mut schema,
+            &rows,
+            infer_schema_length,
+            &temporal_hints,
+            complete_sample,
+        )?;
 
         // values move into the buffers; a rejected value is read again, for the error
-        let capacity = data.len()?;
         let mut buffers: Vec<_> = schema
             .iter_values()
             .map(|dtype| AnyValueBufferBatched::new(dtype, capacity, strict))
@@ -265,10 +317,29 @@ fn push(
     Ok(())
 }
 
+fn apply_column_hint(
+    dtype: &mut DataType,
+    i: usize,
+    rows: &[Row<'static>],
+    hints: &ColumnHints,
+    complete_sample: bool,
+) {
+    if let Some(hint) = hints.get(&i).and_then(Option::as_ref) {
+        apply_temporal_hint(
+            dtype,
+            Some(hint),
+            rows.iter().filter_map(|row| row.0.get(i)),
+            complete_sample,
+        );
+    }
+}
+
 fn update_schema_from_rows(
     schema: &mut Schema,
-    rows: &[Row],
+    rows: &[Row<'static>],
     infer_schema_length: Option<usize>,
+    hints: &ColumnHints,
+    complete_sample: bool,
 ) -> PyResult<()> {
     let schema_is_complete = schema.iter_values().all(|dtype| dtype.is_known());
     if schema_is_complete {
@@ -287,6 +358,7 @@ fn update_schema_from_rows(
             })
             .map_err(PyPolarsErr::from)?
             .clone();
+            apply_column_hint(dtype, i, rows, hints, complete_sample);
         }
     }
     Ok(())
@@ -374,8 +446,20 @@ fn to_any_value(
     dtype: Option<&DataType>,
     strict: bool,
 ) -> PyResult<AnyValue<'static>> {
+    to_any_value_with_hint(value, dtype, strict, &mut None)
+}
+
+#[inline]
+fn to_any_value_with_hint(
+    value: Option<Bound<'_, PyAny>>,
+    dtype: Option<&DataType>,
+    strict: bool,
+    hint: &mut Option<DataType>,
+) -> PyResult<AnyValue<'static>> {
     match value {
-        Some(value) if !value.is_none() => py_object_to_any_value(&value, strict, true, dtype),
+        Some(value) if !value.is_none() => {
+            py_object_to_any_value_with_hint(&value, strict, true, dtype, hint)
+        },
         _ => Ok(AnyValue::Null),
     }
 }

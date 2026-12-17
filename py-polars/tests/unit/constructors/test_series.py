@@ -532,6 +532,18 @@ def test_series_init_pandas_timestamp_out_of_datetime_range() -> None:
             pl.Datetime("ms", "UTC"),
         ),
         (pd.Timedelta(np.timedelta64(2**62, "s")), None, pl.Duration("ms")),
+        (
+            pd.Timestamp(np.datetime64("3000-01-01", "ms"), tz=dateutil.tz.tzutc()),
+            pl.Datetime("ns"),
+            pl.Datetime("ns", "UTC"),
+        ),
+        (
+            pd.Timestamp(
+                np.datetime64("3000-01-01", "ms"), tz=dateutil.tz.tzoffset(None, 3600)
+            ),
+            pl.Datetime("ns"),
+            pl.Datetime("ns", "UTC"),
+        ),
     ],
 )
 def test_series_init_pandas_temporal_out_of_range_non_strict(
@@ -542,6 +554,22 @@ def test_series_init_pandas_temporal_out_of_range_non_strict(
     # (nulls, with the unit and zone of in-range values like them)
     result = pl.Series([None, value], dtype=dtype, strict=False)
     assert_series_equal(result, pl.Series([None, None], dtype=expected))
+
+
+def test_series_init_pandas_out_of_range_mixed_with_numpy_nat() -> None:
+    values = [np.datetime64("NaT", "D"), pd.Timestamp(np.datetime64(2**62, "ms"))]
+    expected = pl.Series([None, None], dtype=pl.Datetime("ms"))
+    for ordered in (values, values[::-1]):
+        assert_series_equal(pl.Series(ordered, strict=False), expected)
+
+
+def test_series_init_pandas_out_of_range_time_zone_with_numpy_nat() -> None:
+    values = [np.datetime64("NaT", "D"), pd.Timestamp("3000-01-01", tz="UTC")]
+    for ordered in (values, values[::-1]):
+        for target, zone in ((None, "UTC"), ("Europe/Paris", "Europe/Paris")):
+            result = pl.Series(ordered, dtype=pl.Datetime("ns", target), strict=False)
+            expected = pl.Series([None, None], dtype=pl.Datetime("ns", zone))
+            assert_series_equal(result, expected)
 
 
 @pytest.mark.parametrize(
@@ -830,6 +858,7 @@ def test_series_from_numpy_temporal_scalars_out_of_range(
     [
         ([np.datetime64("NaT", "D"), np.datetime64(2**62, "ms")], pl.Datetime("ms")),
         ([np.datetime64("NaT", "M"), np.datetime64(2**62, "ms")], pl.Datetime("ms")),
+        ([np.datetime64(2**30, "D"), np.datetime64(2**62, "ms")], pl.Datetime("ms")),
         (
             [np.datetime64(2**62, "ms"), np.datetime64(2**63 - 1, "us")],
             pl.Datetime("us"),
@@ -843,6 +872,100 @@ def test_series_from_numpy_temporal_scalars_out_of_range_mixed_units(
     for vals in (values, values[::-1]):
         result = pl.Series(vals, strict=False)
         assert_series_equal(result, pl.Series([None, None], dtype=dtype))
+
+
+def test_numpy_datetime_overflow_in_nested_and_row_constructors() -> None:
+    overflow = np.datetime64(2**63 - 1, "us")
+    dtype = pl.Datetime("us")
+    result = pl.Series([[overflow]], strict=False)
+    assert_series_equal(result, pl.Series([[None]], dtype=pl.List(dtype)))
+
+    expected = pl.DataFrame({"t": pl.Series([None], dtype=dtype)})
+    assert_frame_equal(pl.from_dicts([{"t": overflow}], strict=False), expected)
+    assert_frame_equal(
+        pl.DataFrame([(overflow,)], schema=["t"], orient="row", strict=False),
+        expected,
+    )
+
+
+@pytest.mark.parametrize(
+    ("overflow", "unit"),
+    [(np.datetime64(2**63 - 1, "us"), "us"), (np.datetime64(2**62, ("ns", 2)), "ms")],
+)
+def test_numpy_datetime_overflow_with_valid_milliseconds(
+    overflow: np.datetime64, unit: TimeUnit
+) -> None:
+    valid = np.datetime64("3000-01-01", "ms")
+    values = [valid, overflow]
+    ticks = [int(valid.astype(f"datetime64[{unit}]").astype("int64")), None]
+    dtype = pl.Datetime(unit)
+    for ordered, expected in ((values, ticks), (values[::-1], ticks[::-1])):
+        flat = pl.Series(ordered, strict=False)
+        assert flat.dtype == dtype
+        assert flat.to_physical().to_list() == expected
+
+        nested = pl.Series([[value] for value in ordered], strict=False)
+        assert nested.dtype == pl.List(dtype)
+        assert nested.to_physical().to_list() == [[tick] for tick in expected]
+
+        rows = pl.from_dicts(
+            [{"t": value} for value in ordered], infer_schema_length=2, strict=False
+        )
+        sequence_rows = pl.DataFrame(
+            [(value,) for value in ordered],
+            schema=["t"],
+            orient="row",
+            infer_schema_length=2,
+            strict=False,
+        )
+        for frame in (rows, sequence_rows):
+            assert frame["t"].dtype == dtype
+            assert frame["t"].to_physical().to_list() == expected
+
+
+def test_numpy_datetime_overflow_preserves_valid_unsampled_rows() -> None:
+    late = np.datetime64("3000-01-01", "ms")
+    values = [np.datetime64(0, "ms"), np.datetime64(2**62, ("ns", 2)), late]
+    dict_rows = pl.from_dicts(
+        [{"t": value} for value in values], infer_schema_length=2, strict=False
+    )
+    sequence_rows = pl.DataFrame(
+        [(value,) for value in values],
+        schema=["t"],
+        orient="row",
+        infer_schema_length=2,
+        strict=False,
+    )
+    for frame in (dict_rows, sequence_rows):
+        assert frame["t"].dtype == pl.Datetime("ms")
+        assert frame["t"].to_physical().to_list() == [
+            0,
+            None,
+            int(late.astype("int64")),
+        ]
+
+
+def test_numpy_datetime_overflow_preserves_valid_date() -> None:
+    date = np.datetime64("3000-01-01", "D")
+    values = [date, np.datetime64(0, "ms"), np.datetime64(2**62, ("ns", 2))]
+    result = pl.Series(values, strict=False)
+    assert result.dtype == pl.Datetime("ms")
+    assert result.to_physical().to_list() == [
+        int(date.astype("datetime64[ms]").astype("int64")),
+        0,
+        None,
+    ]
+
+
+def test_numpy_datetime_unsafe_refinement_keeps_other_struct_fields() -> None:
+    values = [
+        {"a": np.datetime64("3000-01-01", "ms"), "b": np.datetime64(2**63 - 1, "us")},
+        {"a": np.datetime64(2**62, ("ns", 2)), "b": None},
+    ]
+    result = pl.Series(values, strict=False)
+    assert result.dtype == pl.Struct({"a": pl.Datetime("ms"), "b": pl.Datetime("us")})
+    assert result.struct.field("a").is_not_null().to_list() == [True, False]
+    assert result.struct.field("b").null_count() == 2
 
 
 # Newer NumPy versions deprecate values without a unit.

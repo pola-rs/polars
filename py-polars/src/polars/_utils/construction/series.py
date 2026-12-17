@@ -12,13 +12,8 @@ from typing import (
 
 import polars._reexport as pl
 import polars._utils.construction as plc
-from polars._dependencies import (
-    _PYARROW_AVAILABLE,
-    _check_for_numpy,
-    _check_for_pandas,
-)
+from polars._dependencies import _PYARROW_AVAILABLE, _check_for_numpy
 from polars._dependencies import numpy as np
-from polars._dependencies import pandas as pd
 from polars._dependencies import pyarrow as pa
 from polars._utils.construction.dataframe import _sequence_of_dict_to_pydf
 from polars._utils.construction.utils import (
@@ -71,6 +66,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
     from polars import DataFrame, Series
+    from polars._dependencies import pandas as pd
     from polars._typing import PolarsDataType
 
 
@@ -121,17 +117,11 @@ def sequence_to_pyseries(
         pyseries = PySeries.new_from_any_values(
             name, values, strict, time_unit=getattr(dtype, "time_unit", None)
         )
-        if dtype is None and not strict and pyseries.dtype() == Null:
-            # (all values were out of range, with `strict=False`; use the dtype that
-            # their NumPy units map to, as NaT values alone are just nulls)
-            units = dict.fromkeys(
-                v.dtype
-                for v in values
-                if isinstance(v, (np.datetime64, np.timedelta64)) and not np.isnat(v)
-            )
-            zeros = [np.zeros(1, dtype=unit)[0] for unit in units]
-            dtype = PySeries.new_from_any_values(name, zeros, strict).dtype()
-        if dtype is not None and pyseries.dtype() != dtype:
+        source_dtype = pyseries.dtype()
+        if isinstance(dtype, Datetime) and isinstance(source_dtype, Datetime):
+            if dtype.time_zone is None and source_dtype.time_zone is not None:
+                dtype = Datetime(dtype.time_unit, source_dtype.time_zone)
+        if dtype is not None and source_dtype != dtype:
             pyseries = pyseries.cast(dtype, strict=strict, wrap_numerical=False)
         return pyseries
 
@@ -293,37 +283,6 @@ def sequence_to_pyseries(
         if dtype.is_temporal() and values_dtype == String and dtype != Duration:
             s = s.str.strptime(dtype, strict=strict)  # type: ignore[arg-type]
         elif s.dtype == Null:
-            # (all values were null, or overflowed `time_unit` with `strict=False`)
-            if _check_for_pandas(value):
-                # pandas values carry their own unit and zone, so take the dtype of
-                # in-range values like them.
-                kinds = {
-                    (type(v), v.unit, getattr(v, "tz", None)): v
-                    for v in values
-                    if isinstance(v, (pd.Timestamp, pd.Timedelta))
-                }
-                like = [
-                    pd.Timestamp(0, tz=v.tz).as_unit(v.unit)
-                    if isinstance(v, pd.Timestamp)
-                    else pd.Timedelta(0).as_unit(v.unit)
-                    for v in kinds.values()
-                ]
-                dtype = PySeries.new_from_any_values(
-                    name, like, strict, time_unit=time_unit
-                ).dtype()
-            elif (
-                isinstance(dtype, Datetime)
-                and time_zone is None
-                and isinstance(value, datetime)
-                and value.tzinfo is not None
-            ):
-                # Infer the common zone using the widest timestamp range.
-                source = PySeries.new_from_any_values(
-                    name, values, strict=False, time_unit="ms"
-                )
-                dtype = Datetime(
-                    dtype.time_unit, getattr(source.dtype(), "time_zone", None)
-                )
             s = s.cast(dtype)
         elif (
             time_unit is not None
