@@ -1,7 +1,8 @@
 use polars_arrow::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray, PrimitiveArray,
-    Utf8Array, Utf8ViewArray,
+    StaticArray, Utf8Array, Utf8ViewArray,
 };
+use polars_arrow::bitmap::utils::{BitmapIter, ZipValidity};
 use polars_arrow::datatypes::PhysicalType;
 use polars_arrow::with_match_primitive_type_full;
 use polars_utils::total_ord::TotalHash;
@@ -43,7 +44,7 @@ pub fn estimate_cardinality(array: &dyn Array) -> usize {
 
         PT::Primitive(primitive_type) => with_match_primitive_type_full!(primitive_type, |$T| {
             let array = any.downcast_ref::<PrimitiveArray<$T>>().unwrap();
-            estimate(array.iter().map(|v| v.copied()))
+            estimate(StaticArray::iter(array))
         }),
         PT::FixedSizeBinary => estimate(any.downcast_ref::<FixedSizeBinaryArray>().unwrap().iter()),
         PT::Binary => estimate(any.downcast_ref::<BinaryArray<i32>>().unwrap().iter()),
@@ -77,8 +78,13 @@ pub fn estimate_cardinality(array: &dyn Array) -> usize {
     }
 }
 
-fn estimate<T: TotalHash + Default>(values: impl Iterator<Item = Option<T>>) -> usize {
+fn estimate<T: TotalHash + Default>(
+    values: ZipValidity<T, impl Iterator<Item = T>, BitmapIter<'_>>,
+) -> usize {
     let mut hll = HyperLogLog::new();
-    hll.extend(values.map(Option::unwrap_or_default));
+    match values {
+        ZipValidity::Required(values) => hll.extend(values),
+        ZipValidity::Optional(values) => hll.extend(values.map(Option::unwrap_or_default)),
+    }
     hll.count()
 }

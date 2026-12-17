@@ -148,8 +148,9 @@ impl AsRef<[u8]> for HyperLogLog {
 
 impl<T: TotalHash> Extend<T> for HyperLogLog {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        // `for_each` lets ZipValidity dispatch on the presence of nulls outside the loop.
-        iter.into_iter().for_each(|value| self.add(value));
+        for value in iter {
+            self.add(value);
+        }
     }
 }
 
