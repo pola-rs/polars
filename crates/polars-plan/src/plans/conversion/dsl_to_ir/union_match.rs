@@ -1,7 +1,7 @@
 //! Lowers `union.match` to [`AExpr::UnionMatch`].
 use super::expr_to_ir::{ExprToIRContext, to_aexpr_impl};
 use super::*;
-use crate::constants::{POLARS_UNION_MATCH_FIELD, get_pl_structfields_name};
+use crate::constants::POLARS_UNION_MATCH_FIELD;
 use crate::plans::{UnionMatchCapture, ensure_union_match_elementwise, union_arm_schema};
 
 /// What the arms and default of a `union.match` read from its enclosing scope.
@@ -131,39 +131,10 @@ pub(super) fn lower_union_match(
         );
     }
 
-    // The arms resolve the names of the user against the schema of the enclosing scope, and the
-    // values they read against `bindings`, which holds them under their internal names.
-    let user_schema = ctx.user_schema();
-    let bindings = match ctx.user_schema {
-        Some(_) => ctx.schema.clone(),
-        None => {
-            let mut bindings = Schema::with_capacity(ctx.schema.len() + 2);
-            for (name, dtype) in ctx.schema.iter() {
-                let local_name = UnionMatchCapture::Column(name.clone()).local_name();
-                bindings.with_column(local_name, dtype.clone());
-            }
-            // The element of an enclosing `eval` and the struct of an enclosing
-            // `struct.with_fields` keep their names.
-            for name in [get_pl_element_name(), get_pl_structfields_name()] {
-                if let Some(dtype) = ctx.schema.get(&name) {
-                    bindings.with_column(name, dtype.clone());
-                }
-            }
-            bindings
-        },
-    };
-    // The default reads the `pl.element()` of an enclosing `eval`.
-    let outer_element = ctx.schema.contains(&get_pl_element_name());
-
+    let schema = ctx.schema;
     let mut inputs = UnionMatchInputs::default();
-    let lower = |e: &Expr,
-                 schema: &Schema,
-                 user_schema: &Schema,
-                 element: bool,
-                 inputs: &mut UnionMatchInputs,
-                 ctx: &mut ExprToIRContext| {
-        let mut branch_inputs = std::mem::take(inputs);
-        branch_inputs.scope = MatchScope {
+    let mut lower = |e: &Expr, schema: &Schema, element: bool| {
+        inputs.scope = MatchScope {
             columns: true,
             fields: FieldScope::Enclosing,
             element,
@@ -171,29 +142,25 @@ pub(super) fn lower_union_match(
         let mut branch_ctx = ExprToIRContext {
             with_fields: ctx.with_fields.clone(),
             schema,
-            user_schema: Some(user_schema),
             arena: ctx.arena,
             allow_unknown: ctx.allow_unknown,
             check_column_names: ctx.check_column_names,
             eval_columns: None,
-            union_match_inputs: Some(branch_inputs),
+            union_match_inputs: Some(std::mem::take(&mut inputs)),
         };
-        let node = to_aexpr_impl(e, &mut branch_ctx);
-        *inputs = branch_ctx.union_match_inputs.take().unwrap();
-        PolarsResult::Ok(node?.0)
+        let (node, _) = to_aexpr_impl(e, &mut branch_ctx)?;
+        inputs = branch_ctx.union_match_inputs.unwrap();
+        PolarsResult::Ok(node)
     };
 
     let names: Vec<PlSmallStr> = arms.iter().map(|(name, _)| name.clone()).collect();
     let arms = arms
         .iter()
-        .map(|(name, arm)| {
-            let schema = union_arm_schema(&bindings, fields, name)?;
-            let user_schema = union_arm_schema(user_schema, fields, name)?;
-            lower(arm, &schema, &user_schema, false, &mut inputs, ctx)
-        })
+        .map(|(name, arm)| lower(arm, &union_arm_schema(schema, fields, name)?, false))
         .collect::<PolarsResult<Vec<_>>>()?;
+    // Only the default can read the element of the enclosing scope.
     let default = default
-        .map(|d| lower(d, &bindings, user_schema, outer_element, &mut inputs, ctx))
+        .map(|d| lower(d, schema, schema.contains(&get_pl_element_name())))
         .transpose()?;
     ensure_union_match_elementwise(&names, &arms, default, ctx.arena)?;
 

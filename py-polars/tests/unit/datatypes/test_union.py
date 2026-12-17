@@ -1870,117 +1870,63 @@ def test_union_match_field_and_column_inputs_stay_apart() -> None:
         {
             "s": [{"k": 1, "u": 0}, {"k": 2, "u": 0}],
             "k": [10, 20],
-            "__PL_STRUCTFIELDS.k": [100, 200],
-            "__PL_UNION_MATCH_ELEMENT": [1000, 2000],
         }
     ).with_columns(
         pl.col("s").struct.with_fields(u=pl.union_value("i", pl.field("u"), dtype))
     )
-    columns = pl.col("k") + pl.col("__PL_STRUCTFIELDS.k")
-    for arm in [pl.field("k") + columns, columns + pl.field("k")]:
+    for arm in [pl.field("k") + pl.col("k"), pl.col("k") + pl.field("k")]:
         match = pl.field("u").union.match(i=arm)
         out = lf.select(pl.col("s").struct.with_fields(r=match)).collect()
-        assert_values(out.unnest("s")["r"], [111, 222], pl.Int64)
+        assert_values(out.unnest("s")["r"], [11, 22], pl.Int64)
 
     # The default reads the element of the `eval` around the match.
-    lf = pl.LazyFrame({"l": [[1, 2], [3]], "__PL_UNION_MATCH_ELEMENT": [10, 20]})
+    lf = pl.LazyFrame({"l": [[1, 2], [3]], "k": [10, 20]})
     union = pl.union_value("i", pl.element(), dtype)
-    match = union.union.match(default=pl.element() + pl.col("__PL_UNION_MATCH_ELEMENT"))
+    match = union.union.match(default=pl.element() + pl.col("k"))
     lists = lf.select(pl.col("l").list.eval(match)).collect().to_series()
     assert_values(lists, [[11, 12], [23]], pl.List(pl.Int64))
 
 
-def test_union_match_inputs_named_like_internal_columns() -> None:
-    dtype = pl.Union({"i": pl.Int64})
-    u = pl.Series([7, 3], dtype=dtype)
-    # A column with the name of the element is not the element, whatever its dtype.
-    for values, arm, expected in [
-        ([10, 20], pl.element() + pl.col("__PL_ELEMENT"), [17, 23]),
-        (
-            ["a", "b"],
-            pl.element().cast(pl.String) + pl.col("__PL_ELEMENT"),
-            ["7a", "3b"],
-        ),
-    ]:
-        lf = pl.LazyFrame({"u": u, "__PL_ELEMENT": values})
-        out = lf.select(pl.col("u").union.match(i=arm)).collect().to_series()
-        assert out.to_list() == expected
-
-    lf = pl.LazyFrame(
-        {"u": u, "__PL_ELEMENT": [10, 20], "__PL_COLUMN.__PL_ELEMENT": [100, 200]}
-    )
-    arm = pl.element() + pl.col("__PL_ELEMENT") + pl.col("__PL_COLUMN.__PL_ELEMENT")
-    out = lf.select(pl.col("u").union.match(i=arm)).collect().to_series()
-    assert_values(out, [117, 223], pl.Int64)
-    with pytest.raises(ColumnNotFoundError, match="__PL_COLUMN"):
-        lf.drop("__PL_COLUMN.__PL_ELEMENT").select(
-            pl.col("u").union.match(i=arm)
-        ).collect_schema()
-
-    # A struct column with the name of the fields is not the fields an arm reads.
-    lf = pl.LazyFrame(
-        {"u": u, "a": [1, 2], "__PL_STRUCTFIELDS": [{"a": 10}, {"a": 20}]}
-    )
-    arm = pl.field("a") + pl.col("__PL_STRUCTFIELDS").struct.field("a") + pl.element()
-    match = pl.field("u").union.match(i=arm)
-    q = lf.select("__PL_STRUCTFIELDS", s=pl.struct("a", "u")).select(
-        pl.col("s").struct.with_fields(r=match).struct.field("r")
-    )
-    assert_values(q.collect().to_series(), [18, 25], pl.Int64)
-
-
-def test_union_match_nested_eval_reads_column_named_like_the_element() -> None:
+def test_union_match_nested_eval_reads_column() -> None:
     dtype = pl.Union({"l": pl.List(pl.Int64)})
     u = pl.Series([[1, 2], [3]], dtype=dtype)
     for values, read, expected in [
-        ([1.5, 2.25], pl.element() + pl.col("__PL_ELEMENT"), [[2.5, 3.5], [5.25]]),
-        (["010", "020"], pl.col("__PL_ELEMENT"), [["010"], ["020"]]),
+        ([1.5, 2.25], pl.element() + pl.col("v"), [[2.5, 3.5], [5.25]]),
+        (["010", "020"], pl.col("v"), [["010"], ["020"]]),
     ]:
-        lf = pl.LazyFrame({"u": u, "__PL_ELEMENT": values})
+        lf = pl.LazyFrame({"u": u, "v": values})
         arm = pl.element().list.eval(read)
         out = lf.select(pl.col("u").union.match(l=arm)).collect().to_series()
         assert out.to_list() == expected
 
-    # A column named like the column that holds a field in the `eval` is still a column.
-    lf = pl.LazyFrame({"u": u, "a": [10, 20], "__PL_FIELD.a": [100, 200]})
-    read = pl.element() + pl.field("a") + pl.col("__PL_FIELD.a")
-    match = pl.field("u").union.match(l=pl.element().list.eval(read))
-    q = lf.select("__PL_FIELD.a", s=pl.struct("a", "u")).select(
-        pl.col("s").struct.with_fields(r=match).struct.field("r")
-    )
-    assert_values(q.collect().to_series(), [[111, 112], [223]], pl.List(pl.Int64))
 
-
-def test_union_match_internal_names_are_not_columns() -> None:
+def test_union_match_outer_column_dtype() -> None:
     dtype = pl.Union({"f": pl.Float64})
     lf = pl.LazyFrame(
         {
             "u": pl.Series([1.5, 2.25], dtype=dtype),
-            "__PL_ELEMENT": [10, 20],
-            "__PL_COLUMN.__PL_ELEMENT": [[1.0], [2.0, 3.0]],
+            "k": [10, 20],
+            "values": [[1.0], [2.0, 3.0]],
         }
     )
-    column = pl.col("__PL_COLUMN.__PL_ELEMENT")
-    # The dtype of a column is that of the frame, whatever name an arm holds it under.
+    column = pl.col("values")
     arm = pl.element().cast(pl.dtype_of(column.list.first()))
     out = lf.select(pl.col("u").union.match(f=arm)).collect().to_series()
     assert_values(out, [1.5, 2.25], pl.Float64)
-    with pytest.raises(ColumnNotFoundError, match="__PL_COLUMN"):
-        lf.drop("__PL_COLUMN.__PL_ELEMENT").select(
-            pl.col("u").union.match(f=arm)
-        ).collect_schema()
+    with pytest.raises(ColumnNotFoundError, match="values"):
+        lf.drop("values").select(pl.col("u").union.match(f=arm)).collect_schema()
 
     inner = pl.Union({"a": pl.Float64})
     arm = pl.union_value("a", pl.element(), inner).union.match(
-        a=column.list.sum() + pl.col("__PL_ELEMENT") + pl.element()
+        a=column.list.sum() + pl.col("k") + pl.element()
     )
     out = lf.select(pl.col("u").union.match(f=arm)).collect().to_series()
     assert_values(out, [12.5, 27.25], pl.Float64)
 
 
-def test_union_match_user_names_of_internally_named_columns() -> None:
-    column = pl.col("__PL_VALUE")
-    lf = pl.LazyFrame({"__PL_VALUE": [1.5, 2.25]})
+def test_union_match_outer_column_name() -> None:
+    column = pl.col("value")
+    lf = pl.LazyFrame({"value": [1.5, 2.25]})
 
     # The return dtype of a function is resolved against the frame.
     dtype = pl.Union({"i": pl.Int64})
@@ -1990,21 +1936,20 @@ def test_union_match_user_names_of_internally_named_columns() -> None:
     q = lf.select(pl.lit(pl.Series([7, 3], dtype=dtype)).union.match(i=arm))
     assert_values(q.collect().to_series(), [1.5, 2.25], pl.Float64)
 
-    # A kept name is the name of the column, not the one an `eval` holds it under.
     dtype = pl.Union({"l": pl.List(pl.Int64)})
     union = pl.lit(pl.Series([[1], [2]], dtype=dtype))
     arm = pl.element().list.eval(pl.struct(column.name.keep()))
     q = lf.select(union.union.match(l=arm))
-    fields = pl.Struct({"__PL_VALUE": pl.Float64})
+    fields = pl.Struct({"value": pl.Float64})
     assert q.collect_schema().dtypes() == [pl.List(fields)]
     assert q.collect().to_series().to_list() == [
-        [{"__PL_VALUE": 1.5}],
-        [{"__PL_VALUE": 2.25}],
+        [{"value": 1.5}],
+        [{"value": 2.25}],
     ]
 
     # A field is not a column, in an `eval` of an arm as outside of one.
     arm = pl.element().list.eval(pl.struct(pl.field("a").name.keep()))
-    q = lf.select(s=pl.struct(a="__PL_VALUE", u=union)).select(
+    q = lf.select(s=pl.struct(a="value", u=union)).select(
         pl.col("s").struct.with_fields(r=pl.field("u").union.match(l=arm))
     )
     with pytest.raises(InvalidOperationError, match="expected at least one column"):
@@ -2088,13 +2033,12 @@ def test_union_match_nested_eval_field_is_not_a_column() -> None:
     lf = pl.LazyFrame({"a": [1, 2], "u": pl.Series([[0], [0, 0]], dtype=dtype)})
     lf = lf.select(s=pl.struct("a", "u"))
     field = pl.field("a")
-    for name in ["__PL_FIELD.a", "__PL_STRUCTFIELDS.a"]:
-        column = pl.col(name)
-        for read in [field + column, column + field]:
-            arm = pl.element().list.eval(pl.element() + read)
-            match = pl.field("u").union.match(l=arm)
-            with pytest.raises(ColumnNotFoundError, match=name):
-                lf.select(pl.col("s").struct.with_fields(r=match)).collect_schema()
+    column = pl.col("a")
+    for read in [field + column, column + field]:
+        arm = pl.element().list.eval(pl.element() + read)
+        match = pl.field("u").union.match(l=arm)
+        with pytest.raises(ColumnNotFoundError, match="a"):
+            lf.select(pl.col("s").struct.with_fields(r=match)).collect_schema()
 
 
 def test_union_match_arm_must_stay_elementwise_after_type_coercion() -> None:
@@ -2277,11 +2221,10 @@ def test_union_match_arm_list_eval_reads_struct_field() -> None:
         {
             "u": pl.Series([[1, 2], 5, [3], None, [4, 5, 6]], dtype=dtype),
             "k": [10, 20, 30, 40, 50],
-            # A column named like an internal name for a field must stay apart from it.
-            "__PL_STRUCTFIELDS.k": [1, 2, 3, 4, 5],
+            "x": [1, 2, 3, 4, 5],
         }
-    ).select("k", "__PL_STRUCTFIELDS.k", s=pl.struct(k=pl.col("k") * 100, u="u"))
-    read = pl.col("k") + pl.field("k") + pl.col("__PL_STRUCTFIELDS.k")
+    ).select("k", "x", s=pl.struct(k=pl.col("k") * 100, u="u"))
+    read = pl.col("k") + pl.field("k") + pl.col("x")
     arm = pl.element().list.eval(pl.element() + read)
     match = pl.field("u").union.match(l=arm, i=pl.concat_list(pl.element() + read))
     out = lf.select(pl.col("s").struct.with_fields(r=match)).collect().unnest("s")

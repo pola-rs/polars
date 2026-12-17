@@ -27,15 +27,6 @@ pub fn get_pl_structfields_name() -> PlSmallStr {
     PL_STRUCTFIELDS_NAME.clone()
 }
 
-/// The prefix of every name that is not a column's own in the schema of a `union.match`.
-#[cfg(feature = "dtype-union")]
-pub(crate) const POLARS_INTERNAL_PREFIX: &str = "__PL_";
-
-/// The prefix of the name under which a `union.match` holds a column whose own name has the
-/// internal prefix.
-#[cfg(feature = "dtype-union")]
-pub(crate) const POLARS_UNION_MATCH_COLUMN: &str = "__PL_COLUMN.";
-
 /// The prefix of the name under which an `eval` in an arm of a `union.match` holds a field of
 /// the enclosing struct.
 #[cfg(feature = "dtype-union")]

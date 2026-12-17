@@ -18,18 +18,18 @@ pub fn datatype_fn_to_aexpr(
     Ok(match f {
         DTF::Display(dt) => (
             AExpr::Literal(LiteralValue::Scalar(Scalar::from(PlSmallStr::from_string(
-                dt.into_datatype(ctx.user_schema())?.to_string(),
+                dt.into_datatype(ctx.schema)?.to_string(),
             )))),
             get_literal_name(),
         ),
         DTF::Eq(l, r) => (
             AExpr::Literal(LiteralValue::Scalar(Scalar::from(
-                l.into_datatype(ctx.user_schema())? == r.into_datatype(ctx.user_schema())?,
+                l.into_datatype(ctx.schema)? == r.into_datatype(ctx.schema)?,
             ))),
             get_literal_name(),
         ),
         DTF::Matches(dt, selector) => {
-            let dt = dt.into_datatype(ctx.user_schema())?;
+            let dt = dt.into_datatype(ctx.schema)?;
             (
                 AExpr::Literal(LiteralValue::Scalar(Scalar::from(selector.matches(&dt)))),
                 get_literal_name(),
@@ -41,7 +41,7 @@ pub fn datatype_fn_to_aexpr(
             numeric_to_one,
             num_list_values,
         } => {
-            let dt = dt_expr.into_datatype(ctx.user_schema())?;
+            let dt = dt_expr.into_datatype(ctx.schema)?;
             let value = AnyValue::default_value(&dt, numeric_to_one, num_list_values);
 
             let mut expr = AExpr::Literal(LiteralValue::Scalar(Scalar::new(dt, value)));
@@ -68,12 +68,11 @@ pub fn datatype_fn_to_aexpr(
             (expr, get_literal_name())
         },
         DTF::Array(dt_expr, f) => {
-            let (inner, width): (DataType, usize) =
-                match dt_expr.into_datatype(ctx.user_schema())? {
-                    #[cfg(feature = "dtype-array")]
-                    DataType::Array(inner, width) => (*inner, width),
-                    dt => polars_bail!(InvalidOperation: "`{dt}` is not an Array"),
-                };
+            let (inner, width): (DataType, usize) = match dt_expr.into_datatype(ctx.schema)? {
+                #[cfg(feature = "dtype-array")]
+                DataType::Array(inner, width) => (*inner, width),
+                dt => polars_bail!(InvalidOperation: "`{dt}` is not an Array"),
+            };
 
             feature_gated!("dtype-array", {
                 use crate::dsl::ArrayDataTypeFunction;
@@ -96,7 +95,7 @@ pub fn datatype_fn_to_aexpr(
             })
         },
         DTF::Struct(dt_expr, f) => {
-            let fields: Vec<Field> = match dt_expr.into_datatype(ctx.user_schema())? {
+            let fields: Vec<Field> = match dt_expr.into_datatype(ctx.schema)? {
                 #[cfg(feature = "dtype-struct")]
                 DataType::Struct(fields) => fields
                     .iter()

@@ -185,32 +185,13 @@ pub enum UnionMatchCapture {
 
 #[cfg(feature = "dtype-union")]
 impl UnionMatchCapture {
-    /// The name of this value in [`union_match_schema`] and in the frame that an arm runs on; a
-    /// field is a field of the struct with this name.
-    ///
-    /// No two captures share a name, and none has a name that the match or an `eval` in it
-    /// binds: those have the internal prefix, and a column whose own name has it is renamed.
+    /// The column holding this capture in the arm, with all fields sharing one struct.
     pub fn local_name(&self) -> PlSmallStr {
-        use crate::constants::{
-            POLARS_INTERNAL_PREFIX, POLARS_UNION_MATCH_COLUMN, get_pl_element_name,
-            get_pl_structfields_name,
-        };
+        use crate::constants::{get_pl_element_name, get_pl_structfields_name};
         match self {
-            Self::Column(name) if name.starts_with(POLARS_INTERNAL_PREFIX) => {
-                polars_utils::format_pl_smallstr!("{POLARS_UNION_MATCH_COLUMN}{name}")
-            },
             Self::Column(name) => name.clone(),
             Self::Field(_) => get_pl_structfields_name(),
             Self::Element => get_pl_element_name(),
-        }
-    }
-
-    /// The column whose [`Self::local_name`] is `local_name`, if it is that of a column.
-    pub fn column_of_local_name(local_name: &str) -> Option<&str> {
-        use crate::constants::{POLARS_INTERNAL_PREFIX, POLARS_UNION_MATCH_COLUMN};
-        match local_name.strip_prefix(POLARS_UNION_MATCH_COLUMN) {
-            Some(name) => Some(name),
-            None => (!local_name.starts_with(POLARS_INTERNAL_PREFIX)).then_some(local_name),
         }
     }
 

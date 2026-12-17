@@ -109,11 +109,7 @@ impl AExpr {
                 .ok_or_else(|| ctx.schema.column_not_found_err(name)),
             #[cfg(feature = "dtype-union")]
             UnionMatchInput(input) => match input {
-                UnionMatchCapture::Column(name) => ctx
-                    .schema
-                    .get(&input.local_name())
-                    .map(|dtype| Field::new(name.clone(), dtype.clone()))
-                    .ok_or_else(|| ctx.schema.column_not_found_err(name)),
+                UnionMatchCapture::Column(name) => Column(name.clone()).to_field_impl(ctx),
                 #[cfg(feature = "dtype-struct")]
                 UnionMatchCapture::Field(name) => StructField(name.clone()).to_field_impl(ctx),
                 #[cfg(not(feature = "dtype-struct"))]
