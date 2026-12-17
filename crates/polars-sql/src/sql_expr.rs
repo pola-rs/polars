@@ -2769,9 +2769,7 @@ impl SQLExprVisitor<'_> {
                 },
                 Some(dtype @ DataType::Struct(_)) => {
                     polars_ensure!(
-                        !dtype.contains_dtype_recursive(&DataType::Binary)
-                            && !dtype.contains_dtype_recursive(&DataType::BinaryOffset)
-                            && !dtype.contains_objects(),
+                        !dtype.satisfies_recursive(|dt| dt.is_binary() || dt.is_object()),
                         SQLInterface: "cannot cast {} to JSON", sql_type_name(&dtype)
                     );
                     when(expr.clone().is_not_null())

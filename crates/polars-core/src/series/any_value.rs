@@ -14,7 +14,7 @@ use crate::datatypes::time_unit::time_unit_conversion_error;
 #[cfg(feature = "dtype-struct")]
 use crate::prelude::any_value::arr_to_any_value;
 use crate::prelude::*;
-use crate::utils::any_values_to_supertype;
+use crate::utils::{any_values_to_supertype, match_struct_fields};
 
 /// How values that do not match the target dtype are converted.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,7 +114,7 @@ impl Series {
                 // Use the finest time unit(s), so that mixed-unit values can be
                 // represented without loss of precision (top-level datetimes and
                 // durations resolve this while building, avoiding a separate pass).
-                mut dt if dt.is_nested() && dt.contains_time_units() => {
+                mut dt if dt.is_nested() && dt.contains_time_unit(|_| true) => {
                     dt.merge_finest_time_units_from(
                         values.iter().filter(|v| !v.is_null()).map(|v| v.dtype()),
                     );
@@ -822,6 +822,21 @@ fn any_values_to_decimal(
     builder.finish().into_decimal(precision, scale)
 }
 
+/// Casts the values of one list to `dtype`, raising if `strict` and a non-null value, at any
+/// nesting level, becomes null.
+fn cast_list_values(values: &Series, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
+    if !strict {
+        return values.cast(dtype);
+    }
+    // A strict cast rejects structs with other fields, which building from values accepts.
+    let shape = match_struct_fields(values.dtype(), dtype, true);
+    if &shape == values.dtype() {
+        values.strict_cast(dtype)
+    } else {
+        values.cast(&shape)?.strict_cast(dtype)
+    }
+}
+
 fn any_values_to_list(
     avs: &[AnyValue],
     inner_type: &DataType,
@@ -877,19 +892,14 @@ fn any_values_to_list(
                     AnyValue::List(b) => {
                         // (if strict, values that overflow a time unit raise, at any nesting level)
                         let rescaled;
-                        let b = if strict && inner_type.contains_time_units() {
+                        let b = if strict && inner_type.contains_time_unit(|_| true) {
                             rescaled = b.cast_time_units_like(inner_type, true)?;
                             &rescaled
                         } else {
                             b
                         };
-                        match b.cast(inner_type) {
-                            Ok(casted) => {
-                                if casted.null_count() != b.null_count() {
-                                    valid = !strict;
-                                }
-                                builder.append_series(&casted)?;
-                            },
+                        match cast_list_values(b, inner_type, strict) {
+                            Ok(casted) => builder.append_series(&casted)?,
                             Err(_) => {
                                 valid = false;
                                 for _ in 0..b.len() {
@@ -968,11 +978,8 @@ fn any_values_to_array(
                     if b.dtype() == inner_type {
                         to_arr(b)
                     } else {
-                        let s = match b.cast(inner_type) {
-                            Ok(out) => {
-                                valid &= out.null_count() == b.null_count();
-                                out
-                            },
+                        let s = match cast_list_values(b, inner_type, strict) {
+                            Ok(out) => out,
                             Err(_) => {
                                 valid = false;
                                 Series::full_null(b.name().clone(), b.len(), inner_type)

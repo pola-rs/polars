@@ -49,6 +49,11 @@ def read_delta(
 
         Note: For Local filesystem, absolute and relative paths are supported but
         for the supported object storages - GCS, Azure and S3 full URI must be provided.
+
+        Note: When passing a DeltaTable, do not refresh it or load another version of
+        it from another thread while the scan is planned (its schema and files are read
+        when the query is resolved or collected); reading the data afterwards does not
+        touch the table.
     version
         Numerical version or timestamp version of the Delta lake table.
 
@@ -192,6 +197,11 @@ def scan_delta(
 
         Note: For Local filesystem, absolute and relative paths are supported but
         for the supported object storages - GCS, Azure and S3 full URI must be provided.
+
+        Note: When passing a DeltaTable, do not refresh it or load another version of
+        it from another thread while the scan is planned (its schema and files are read
+        when the query is resolved or collected); reading the data afterwards does not
+        touch the table.
     version
         Numerical version or timestamp version of the Delta lake table.
 

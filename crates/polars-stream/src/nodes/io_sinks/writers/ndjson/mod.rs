@@ -4,6 +4,7 @@ use std::sync::Arc;
 use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_core::config;
+use polars_core::prelude::{ArrowDataType, CompatLevel};
 use polars_core::runtime::ASYNC;
 use polars_core::schema::Schema;
 use polars_error::PolarsResult;
@@ -88,6 +89,15 @@ impl FileWriterStarter for NDJsonWriterStarter {
             target_num_bytes_min_rows: const { NonZeroIdxSize::new(256).unwrap() },
             target_num_rows_mode: SplitMode::Approximate,
         }
+    }
+
+    fn arrow_dtypes(&self) -> Option<Arc<[ArrowDataType]>> {
+        Some(
+            self.schema
+                .iter_values()
+                .map(|dtype| dtype.to_arrow(CompatLevel::newest()))
+                .collect(),
+        )
     }
 
     fn start_file_writer(

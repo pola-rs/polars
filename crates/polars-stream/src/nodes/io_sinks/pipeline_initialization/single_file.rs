@@ -12,6 +12,7 @@ use polars_utils::pl_str::PlSmallStr;
 
 use crate::execute::StreamingExecutionState;
 use crate::morsel::Morsel;
+use crate::nodes::io_sinks::components::arrow_map_split::ArrowMapSplit;
 use crate::nodes::io_sinks::components::morsel_resize_pipeline::MorselResizePipeline;
 use crate::nodes::io_sinks::components::sinked_path_info_list::{
     SinkedPathInfoEntry, SinkedPathInfoList, call_sinked_paths_callback,
@@ -40,6 +41,7 @@ pub fn start_single_file_sink_pipeline(
     let upload_chunk_size = config.cloud_upload_chunk_size();
     let upload_max_concurrency = config.upload_concurrency();
     let bytes_bufferer_config = config.bytes_bufferer_config();
+    let max_arrow_map_entries = config.max_arrow_map_entries();
 
     let IOSinkNodeConfig {
         file_format,
@@ -147,6 +149,10 @@ pub fn start_single_file_sink_pipeline(
         schema,
         target_sink_morsel_size,
         inflight_morsel_semaphore,
+        arrow_map_split: ArrowMapSplit::new(
+            file_writer_starter.arrow_dtypes(),
+            max_arrow_map_entries,
+        ),
         morsel_rx,
         morsel_tx: writer_tx,
     };

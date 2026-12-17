@@ -36,13 +36,26 @@ pub enum DerivedKind {
     Position,
     /// The file's id, the same for every row.
     FileId(u32),
+    /// Iceberg `_row_id`: the stored value, else the first row ID plus the position. All null
+    /// without a first row ID. `reads_stored`: the file has a first row ID and holds the column.
+    RowId {
+        first_row_id: Option<i64>,
+        reads_stored: bool,
+    },
+    /// Iceberg `_last_updated_sequence_number`: the stored value, else the inherited data
+    /// sequence number. All null if `inherited` is `None`. `reads_stored` as for `RowId`.
+    LastUpdatedSequenceNumber {
+        inherited: Option<i64>,
+        reads_stored: bool,
+    },
 }
 
 impl DerivedKind {
     pub fn needs_position(&self) -> bool {
         match self {
             Self::Position => true,
-            Self::FileId(_) => false,
+            Self::FileId(_) | Self::LastUpdatedSequenceNumber { .. } => false,
+            Self::RowId { first_row_id, .. } => first_row_id.is_some(),
         }
     }
 
@@ -50,8 +63,25 @@ impl DerivedKind {
     pub fn reads_stored(&self) -> bool {
         match self {
             Self::Position | Self::FileId(_) => false,
+            Self::RowId { reads_stored, .. }
+            | Self::LastUpdatedSequenceNumber { reads_stored, .. } => *reads_stored,
         }
     }
+}
+
+/// Checks that the row IDs of a file with `n_rows` rows from `first_row_id` fit Int64.
+pub fn validate_row_ids(first_row_id: i64, n_rows: IdxSize) -> PolarsResult<()> {
+    let Some(last) = n_rows.checked_sub(1) else {
+        return Ok(());
+    };
+    // IdxSize is u64 with bigidx.
+    #[allow(clippy::useless_conversion)]
+    let last = u64::from(last);
+    polars_ensure!(
+        i64::try_from(last).ok().and_then(|pos| first_row_id.checked_add(pos)).is_some(),
+        ComputeError: "inherited row ID exceeds Int64"
+    );
+    Ok(())
 }
 
 impl DerivedColumn {
@@ -116,7 +146,7 @@ impl OutputSelector {
                     stored,
                     position_index,
                 } = derived.as_ref();
-                let _stored = stored
+                let stored = stored
                     .as_ref()
                     .map(|s| s.select_from_columns(columns, output_height))
                     .transpose()?;
@@ -128,9 +158,55 @@ impl OutputSelector {
                         Scalar::from(*id),
                         output_height,
                     )),
+                    DerivedKind::RowId {
+                        first_row_id: None, ..
+                    }
+                    | DerivedKind::LastUpdatedSequenceNumber {
+                        inherited: None, ..
+                    } => Ok(Column::full_null(
+                        name.clone(),
+                        output_height,
+                        &DataType::Int64,
+                    )),
+                    DerivedKind::RowId {
+                        first_row_id: Some(first),
+                        ..
+                    } => stored_or(stored, || {
+                        let positions = position.unwrap().idx()?;
+                        Ok(Int64Chunked::from_iter_values(
+                            name.clone(),
+                            positions.into_no_null_iter().map(|p| first + p as i64),
+                        )
+                        .into_column())
+                    }),
+                    DerivedKind::LastUpdatedSequenceNumber {
+                        inherited: Some(sequence),
+                        ..
+                    } => stored_or(stored, || {
+                        Ok(Column::new_scalar(
+                            name.clone(),
+                            Scalar::from(*sequence),
+                            output_height,
+                        ))
+                    }),
                 }
             },
         }
+    }
+}
+
+/// `stored` where it is not null, else `default`.
+fn stored_or(
+    stored: Option<Column>,
+    default: impl FnOnce() -> PolarsResult<Column>,
+) -> PolarsResult<Column> {
+    let Some(stored) = stored else {
+        return default();
+    };
+    match stored.null_count() {
+        0 => Ok(stored),
+        n if n == stored.len() => default(),
+        _ => stored.zip_with_same_type(&stored.is_not_null(), &default()?),
     }
 }
 

@@ -451,6 +451,7 @@ impl DslPlan {
 
         // Wrapper so we get DslPlan in the $defs.
         #[derive(schemars::JsonSchema)]
+        #[allow(dead_code)]
         struct DslPlanWrapper(DslPlan);
 
         let mut schema = SchemaSettings::default()

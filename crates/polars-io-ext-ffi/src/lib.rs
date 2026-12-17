@@ -42,6 +42,8 @@ pub mod delta_v1;
 pub mod file_reader_v1;
 #[cfg(feature = "iceberg")]
 pub mod iceberg_v1;
+#[cfg(feature = "iceberg")]
+pub mod iceberg_v2;
 #[cfg(feature = "lazyframe_resolver")]
 pub mod lazyframe_resolver_v1;
 pub mod registry;
@@ -60,6 +62,8 @@ pub const ID_PREFIX: &str = "polars.io_plugin.";
 pub enum PluginId {
     #[cfg(feature = "iceberg")]
     IcebergV1,
+    #[cfg(feature = "iceberg")]
+    IcebergV2,
 }
 
 impl PluginId {
@@ -67,6 +71,8 @@ impl PluginId {
     pub const ALL: &[Self] = &[
         #[cfg(feature = "iceberg")]
         Self::IcebergV1,
+        #[cfg(feature = "iceberg")]
+        Self::IcebergV2,
     ];
 
     /// The ID string, used as capsule name.
@@ -74,6 +80,8 @@ impl PluginId {
         match self {
             #[cfg(feature = "iceberg")]
             Self::IcebergV1 => iceberg_v1::ID,
+            #[cfg(feature = "iceberg")]
+            Self::IcebergV2 => iceberg_v2::ID,
         }
     }
 

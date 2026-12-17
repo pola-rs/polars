@@ -1121,6 +1121,10 @@ fn fuse_drops(
 
             let input_schema = input_node.output_schema_mut(0);
             *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
+        } else if let PhysNodeKind::InMemorySource { df, .. } = input_node.kind_mut() {
+            *df = Arc::new(df.select(columns.keys().cloned()).unwrap());
+            let input_schema = input_node.output_schema_mut(0);
+            *input_schema = Arc::new(input_schema.try_project(columns.keys()).unwrap());
         } else if let PhysNodeKind::MultiScan {
             predicate: Some(_),
             output_schema_after_predicate,
@@ -1226,6 +1230,48 @@ fn fuse_cross_join_filter(
     phys_to_ir.insert(key, phys_to_ir[join.node]);
 }
 
+/// Disables morsel splitting for sources feeding inputs that are collected in memory.
+fn disable_morsel_split_for_in_memory_input(
+    roots: Vec<PhysNodeKey>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+) {
+    let mut input_nodes = Vec::new();
+    visit_nodes_mut(roots, phys_sm, |key, phys_sm| {
+        input_nodes.clear();
+        match phys_sm[key].kind() {
+            PhysNodeKind::ColumnarFunction { inputs, .. } => {
+                input_nodes.extend(inputs.iter().map(|i| i.node))
+            },
+            PhysNodeKind::InMemoryMap { input, .. } | PhysNodeKind::Gather { input, .. } => {
+                input_nodes.push(input.node)
+            },
+            PhysNodeKind::InMemoryJoin {
+                input_left,
+                input_right,
+                ..
+            } => input_nodes.extend([input_left.node, input_right.node]),
+            _ => return,
+        }
+
+        for mut node in input_nodes.iter().copied() {
+            while let PhysNodeKind::SimpleProjection { input, .. } = phys_sm[node].kind() {
+                node = input.node;
+            }
+            if let PhysNodeKind::InMemorySource {
+                disable_morsel_split,
+                ..
+            }
+            | PhysNodeKind::MultiScan {
+                disable_morsel_split,
+                ..
+            } = phys_sm[node].kind_mut()
+            {
+                *disable_morsel_split = true;
+            }
+        }
+    });
+}
+
 /// Sets `rechunk_input` on any `Select` node directly feeding into a `GroupBy`.
 ///
 /// The group-by consumes the selected key/aggregation columns in bulk, so it is
@@ -1283,6 +1329,7 @@ pub fn build_physical_plan(
         expr_arena,
         &mut expr_props,
     );
+    disable_morsel_split_for_in_memory_input(vec![phys_root.node], phys_sm);
 
     // TODO: remove this after fusing pre-select into group-by node.
     rechunk_group_by_inputs(vec![phys_root.node], phys_sm);

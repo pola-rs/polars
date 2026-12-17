@@ -16,7 +16,6 @@ pub mod fixed_size_list;
 pub mod list;
 pub mod null;
 pub mod slice;
-pub mod utf8;
 
 pub use slice::*;
 
