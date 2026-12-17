@@ -60,20 +60,8 @@ impl ComputeNode for ExplodeNode {
                 let mut ranges = ScratchVec::default();
                 while let Ok(morsel) = recv.recv().await {
                     let df = morsel.df().await;
-                    // `explode` leaves columns that are neither List nor Array as they are.
-                    let list = slf.columns.iter().find_map(|name| {
-                        let c = df.column(name).ok()?;
-                        (c.dtype().is_list() || c.dtype().is_array())
-                            .then(|| c.as_materialized_series())
-                    });
-                    let Some(list) = list else {
-                        drop(df);
-                        if send.send(morsel).await.is_err() {
-                            return Ok(());
-                        }
-                        continue;
-                    };
-                    let ranges = split_rows(list, slf.options, ideal_morsel_size, &mut ranges)?;
+                    let first = df.column(&slf.columns[0])?.as_materialized_series();
+                    let ranges = split_rows(first, slf.options, ideal_morsel_size, &mut ranges)?;
                     for rows in ranges {
                         let exploded = df
                             .slice(rows.clone())

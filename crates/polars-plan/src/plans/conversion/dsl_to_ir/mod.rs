@@ -1261,8 +1261,14 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     options,
                     allow_empty,
                 } => {
-                    let columns = columns.into_columns(&input_schema, &Default::default())?;
+                    let mut columns = columns.into_columns(&input_schema, &Default::default())?;
                     polars_ensure!(!columns.is_empty() || allow_empty, InvalidOperation: "no columns provided in explode");
+                    // @3.0: Raise on columns that are neither List nor Array instead of noop.
+                    columns.retain(|name| {
+                        input_schema
+                            .get(name)
+                            .is_some_and(|dt| dt.is_list() || dt.is_array())
+                    });
                     if columns.is_empty() {
                         return Ok(input);
                     }

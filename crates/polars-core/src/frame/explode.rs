@@ -64,12 +64,7 @@ impl DataFrame {
         options: ExplodeOptions,
     ) -> PolarsResult<DataFrame> {
         polars_ensure!(!columns.is_empty(), InvalidOperation: "no columns provided in explode");
-        // @3.0: Raise on columns that are neither List nor Array instead of noop.
-        columns.retain(|c| c.dtype().is_list() || c.dtype().is_array());
         let mut df = self.clone();
-        if columns.is_empty() {
-            return Ok(df);
-        }
         if self.shape_has_zero() {
             for s in &columns {
                 df.with_column(s.as_materialized_series().explode(options)?.into_column())?;
