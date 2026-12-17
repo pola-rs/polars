@@ -124,6 +124,7 @@ pub(super) fn prune_parquet_metadata(
         // (leaf count) avoids allocating a new inner Arc when nothing changed.
         let prune_one = |m: &FileMetadataRef| -> FileMetadataRef {
             let pruned = match &field_ids {
+                None if keeps_every_field(&m.schema_descr, &projection) => return m.clone(),
                 None => m.pruned(&projection, &predicate_cols),
                 Some((keep_ids, predicate_ids)) => {
                     // No field IDs (e.g. `add_files`): leave unpruned.
@@ -132,6 +133,9 @@ pub(super) fn prune_parquet_metadata(
                     else {
                         return m.clone();
                     };
+                    if keeps_every_field(&m.schema_descr, &keep) {
+                        return m.clone();
+                    }
                     m.pruned(&keep, &predicate_names)
                 },
             };
@@ -144,6 +148,21 @@ pub(super) fn prune_parquet_metadata(
         };
 
         *metadata_per_source = metadata_per_source.map_footers(prune_one);
+    }
+}
+
+/// Whether `names` holds every top-level field, so pruning would keep all columns.
+#[cfg(feature = "parquet")]
+fn keeps_every_field(
+    schema_descr: &polars_parquet::parquet::metadata::SchemaDescriptor,
+    names: &[PlSmallStr],
+) -> bool {
+    let fields = schema_descr.fields();
+    names.len() >= fields.len() && {
+        let names: PlIndexSet<&str> = names.iter().map(|n| n.as_str()).collect();
+        fields
+            .iter()
+            .all(|f| names.contains(f.get_field_info().name.as_str()))
     }
 }
 
