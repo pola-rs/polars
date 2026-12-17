@@ -3,7 +3,8 @@
 //! **Frozen once released**: any change requires a new module and ID (see the crate docs).
 //!
 //! Modelled on `iceberg_v1` (feature `iceberg`), whose conventions apply unless stated here. The
-//! host (Polars) calls [`Plugin::plan`] from a blocking thread without holding the GIL. The
+//! host (Polars) calls both [`Plugin::plan`] and [`Plugin::dv_masks`] from a blocking thread
+//! with the Python GIL released, since host storage may need Python to obtain credentials. The
 //! plugin reads the table's log and checkpoints through [`Host`], whose futures run on the
 //! host's IO runtime and may be awaited from any executor. `Host` and everything borrowed from
 //! it are valid only until the call returns, except storage objects (below). The plugin keeps no
@@ -179,6 +180,8 @@ pub struct Output {
 }
 
 /// The contract's entry point, pointed to by the capsule named [`ID`].
+/// Nonempty borrowed strings and slices must have valid, aligned backing memory throughout
+/// the call, including strings inside a slice's elements.
 #[repr(C)]
 pub struct Plugin {
     /// Error kinds say what went wrong:
@@ -187,8 +190,9 @@ pub struct Plugin {
     /// * `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature or a data
     ///   type), or may not.
     /// * `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
-    ///   a deletion vector without the reader feature). Only that: a call that breaks this
-    ///   contract (a null pointer, invalid UTF-8) is `OTHER`.
+    ///   a deletion vector without the reader feature).
+    /// * `OTHER`: an unclassified failure or a detectable contract violation, such as a null
+    ///   top-level host or request pointer, or invalid UTF-8 in otherwise valid memory.
     /// * `IO`: the host's storage failed. Any other kind: no more is known.
     ///
     /// The host may plan the table by another route after any error but `INVALID_ARGUMENT`, which
@@ -298,16 +302,17 @@ pub struct Request {
     pub table_uri: String,
     /// Version to read; the latest if neither this nor `timestamp_ms` is set.
     pub version: Option<i64>,
-    /// Read the latest version committed at or before this time (milliseconds since the Unix
-    /// epoch, by the commit files' modification times), as Kernel's `latest_version_as_of`. At or
-    /// after the latest commit's time that is the latest version, also if earlier commits share
-    /// that time. Before it, Kernel first makes the times strictly increasing: one not after its
-    /// predecessor's adjusted time counts as 1 ms after that. Tied commits are then 1 ms apart,
-    /// so their shared time resolves to the first of them, or to an earlier version if a tie
-    /// before them moved it later too. (deltalake before 1.7 searches the raw times.) Not
-    /// together with `version` (`OTHER`). A time before the first commit, and a table
-    /// whose commit times are in-commit timestamps, are `INVALID_OPERATION`: the host's other
-    /// route resolves them.
+    /// Resolve a time in milliseconds since the Unix epoch. Supplying both `timestamp_ms` and
+    /// `version` is `OTHER`. A timestamp request on a table using in-commit timestamps is
+    /// `INVALID_OPERATION`: the host's other route resolves it.
+    ///
+    /// For other tables, use Kernel's `latest_version_as_of` and commit file modification times.
+    /// At or after the latest commit's raw time, return the latest version even if an earlier
+    /// commit has the same or a later modification time. Otherwise, search the visible contiguous
+    /// history for the last commit at or before this time after making the times strictly
+    /// increasing: a time at or before its predecessor's adjusted time counts as 1 ms after that
+    /// predecessor. (deltalake before 1.7 searches the raw times.) If that search finds no such
+    /// commit, return `INVALID_OPERATION`.
     pub timestamp_ms: Option<i64>,
     pub verbose: bool,
 }
