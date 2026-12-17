@@ -1,4 +1,7 @@
-//! HyperLogLog cardinality estimation from values or precomputed hashes.
+//! # HyperLogLogPlus
+//!
+//! Implements the HyperLogLogPlus algorithm for cardinality estimation
+//! from values or precomputed hashes, used by `approx_n_unique`.
 //!
 //! This module borrows code from [arrow-datafusion](https://github.com/apache/arrow-datafusion/blob/93771052c5ac31f2cf22b8c25bf938656afe1047/datafusion/physical-expr/src/aggregate/hyperloglog.rs).
 //!
