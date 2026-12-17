@@ -3640,13 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "polars-parquet-format"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c025243dcfe8dbc57e94d9f82eb3bef10b565ab180d5b99bed87fd8aea319ce1"
-dependencies = [
- "async-trait",
- "futures",
-]
+version = "0.2.0"
 
 [[package]]
 name = "polars-plan"

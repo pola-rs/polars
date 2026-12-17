@@ -26,7 +26,8 @@ polars-buffer = { workspace = true }
 polars-compute = { workspace = true, features = ["approx_unique", "cast"] }
 polars-config = { workspace = true }
 polars-error = { workspace = true }
-polars-parquet-format = "0.1"
+# shortcut: local path until polars-parquet-format 0.2 is published, then switch to "0.2"
+polars-parquet-format = { path = "/home/aida/repos/parquet-format" }
 polars-utils = { workspace = true, features = ["mmap"] }
 regex = { workspace = true }
 serde_json = { workspace = true }
@@ -70,7 +71,7 @@ lz4 = ["dep:lz4"]
 lz4_flex = ["dep:lz4_flex"]
 zstd = ["polars-utils/zstd"]
 
-async = ["async-stream", "futures", "polars-parquet-format/async"]
+async = ["async-stream", "futures"]
 bloom_filter = ["xxhash-rust"]
 serde = ["dep:serde", "polars-buffer/serde", "polars-utils/serde"]
 dsl-schema = ["dep:schemars"]
