@@ -30,7 +30,6 @@ from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from polars._dependencies import hashlib
-from polars._utils.logging import eprint, verbose
 from polars._utils.various import qualified_type_name
 
 if TYPE_CHECKING:
@@ -637,10 +636,7 @@ def commit_file_io(inner: FileIO) -> FileIO:
 def release_commit_file_io(file_io: FileIO) -> None:
     """Drop what the commit `file_io` keeps, also while its producers live on."""
     if isinstance(file_io, _CommitCachingFileIO):
-        summary = describe_metadata_file_cache(file_io)
         file_io.cache.close()
-        if verbose():
-            eprint(f"Iceberg commit: metadata file cache: {summary}")
 
 
 def uncached_file_io(file_io: FileIO) -> FileIO:

@@ -10836,9 +10836,7 @@ def test_call_rewrite_data_files_older_spec(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_replace_commit_reads_each_manifest_once(
-    lake: CountingCatalog,
-    monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pyiceberg.io import FileIO
 
@@ -10878,12 +10876,9 @@ def test_replace_commit_reads_each_manifest_once(
     ctx.execute("UPDATE p SET k = 10 WHERE k = 0")
     ctx.execute(rewrite_all("p"))
     table = lake.load_table(("tpch", "p"))
-    capfd.readouterr()
-    monkeypatch.setenv("POLARS_VERBOSE", "1")
     pl.LazyFrame({"k": [7]}, schema={"k": pl.Int32}).sink_iceberg(
         table, mode="overwrite"
     )
-    assert "Iceberg commit: metadata file cache: hits: " in capfd.readouterr().err
     assert len(ios) == 3
     for commit_io in ios:
         commit_cache = commit_io.cache
