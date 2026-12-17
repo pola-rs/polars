@@ -500,6 +500,10 @@ class CachedInputFile:
         return io.BytesIO(self._bytes())
 
 
+# Set in `__init__`, never forwarded.
+_CACHING_FILE_IO_FIELDS = frozenset(("_inner", "_cache", "_scope"))
+
+
 class CachingFileIO:
     """FileIO wrapper that caches immutable metadata files.
 
@@ -524,6 +528,13 @@ class CachingFileIO:
     def cache(self) -> IcebergMetadataFileCache:
         return self._cache
 
+    @property
+    def _read_cached(self) -> Any:
+        # PyIceberg's own cache, used only when this one is bypassed.
+        return (
+            getattr(self._inner, "_read_cached", None) if self._scope is None else None
+        )
+
     def new_input(self, location: str) -> InputFile:
         if (scope := self._scope) is not None and _is_cacheable_metadata_file(location):
             return CachedInputFile(  # type: ignore[return-value]
@@ -532,7 +543,8 @@ class CachingFileIO:
         return self._inner.new_input(location)
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("_"):
+        # The rest of the FileIO, private attributes included.
+        if name.startswith("__") or name in _CACHING_FILE_IO_FIELDS:
             raise AttributeError(name)
         return getattr(self._inner, name)
 
