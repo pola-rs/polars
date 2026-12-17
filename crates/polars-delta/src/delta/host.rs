@@ -17,7 +17,7 @@ impl<'a> Host<'a> {
     /// `vtable` must be the pointer passed to the current call, and the returned `Host` must not
     /// be used after that call returns. A [`Storage`] obtained from it may be: it keeps a copy
     /// of the storage callbacks (`storage_*`), which stay valid until the storage is released
-    /// (when its last clone drops); `ctx` and `log` are not kept.
+    /// (when its last clone drops); `ctx` and `log` are copied with it but never used after the call.
     pub unsafe fn from_raw(vtable: *const delta_v1::Host) -> PluginResult<Host<'a>> {
         if vtable.is_null() {
             return Err(FfiError::new(

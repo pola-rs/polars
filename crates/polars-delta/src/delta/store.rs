@@ -1,13 +1,14 @@
 //! An `object_store::ObjectStore` over the host storage of `delta.v1`, for Kernel's default
-//! engine. The only plugin code that does IO: each call maps 1:1 to a host storage function, and
-//! the host applies `object_store`'s own semantics. Everything that writes is not supported.
+//! engine. The only plugin code that does IO: each call goes to the host's storage functions (a
+//! read from an offset or the end takes a `head` first), and the host applies `object_store`'s own
+//! semantics. Everything that writes is not supported.
 //!
 //! A [`Path`] here is the *decoded* URL path (what `Path::from_url_path` gives, as Kernel builds
-//! it), so the adapter percent-encodes its segments once to make the URL and decodes a listed URL
-//! once. (`Path::from(str)` would encode a name again: build paths with `from_url_path`.)
+//! it), so the adapter percent-encodes its segments once to make the URL. A listed key is not
+//! encoded, and the host never decodes it. (`Path::from(str)` would encode a name again: build
+//! paths with `from_url_path`.)
 use std::collections::BTreeSet;
 use std::fmt;
-use std::ops::Range;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -175,13 +176,18 @@ impl ObjectStore for HostStore {
                     store: "host",
                     source: Box::new(e),
                 })?;
-            let buf = self
-                .storage
-                .get_range(&url, r.start, r.end - r.start)
-                .await
-                .map_err(err)?
-                .0;
-            (size, r, bytes_of(buf))
+            // An empty range is no host read.
+            let bytes = if r.is_empty() {
+                Bytes::new()
+            } else {
+                let buf = (self.storage)
+                    .get_range(&url, r.start, r.end - r.start)
+                    .await
+                    .map_err(err)?
+                    .0;
+                bytes_of(buf)
+            };
+            (size, r, bytes)
         } else {
             let bytes = bytes_of(self.storage.get(&url).await.map_err(err)?);
             let n = bytes.len() as u64;
@@ -194,23 +200,6 @@ impl ObjectStore for HostStore {
             attributes: Default::default(),
             extensions: Default::default(),
         })
-    }
-
-    async fn get_ranges(
-        &self,
-        location: &Path,
-        ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<Bytes>> {
-        let url = self.url(location);
-        futures::future::try_join_all(ranges.iter().map(|r| async {
-            let (buf, _) = (self
-                .storage
-                .get_range(&url, r.start, r.end.saturating_sub(r.start))
-                .await)
-                .map_err(|e| map_err(location, e))?;
-            Ok(bytes_of(buf))
-        }))
-        .await
     }
 
     fn delete_stream(
@@ -274,7 +263,8 @@ impl HostStore {
     /// `list_with_offset`, the only listing it makes. It puts a listed path into a URL as it is
     /// (`Url::set_path`, which leaves a `%` alone) and decodes that URL's path when it reads
     /// the object, so a `%` of a key must be listed as `%25`: else `t%20x` comes back as the
-    /// sibling `t x`. Nothing else uses these paths.
+    /// sibling `t x`. For `file:` URLs `set_path` also turns `\` into `/`, so a `\` is listed as
+    /// `%5C`: else `a\b` reads `a/b`. Nothing else uses these paths.
     fn list_inner(
         &self,
         prefix: Path,
@@ -292,13 +282,16 @@ impl HostStore {
             let mut metas = (entries.into_iter())
                 .map(|e| this.meta(e))
                 .collect::<object_store::Result<Vec<_>>>()?;
-            // The host lists in any order; Kernel trusts the order of a listing (a commit's
-            // version is read off its place), so it is the key order.
+            // The host lists in any order. Kernel parses versions from the file names but relies
+            // on the order: it stops at the end version, groups checkpoint parts and rejects
+            // unsorted commits. So the order is the key order.
             metas.sort_by(|a, b| a.location.cmp(&b.location));
             if kernel_urls {
                 for m in &mut metas {
-                    if m.location.as_ref().contains('%') {
-                        m.location = Path::parse(m.location.as_ref().replace('%', "%25"))?;
+                    let key = m.location.as_ref();
+                    if key.contains(['%', '\\']) {
+                        let key = key.replace('%', "%25").replace('\\', "%5C");
+                        m.location = Path::parse(key)?;
                     }
                 }
             }
@@ -440,7 +433,7 @@ mod tests {
     fn listings_are_in_key_order() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        for name in ["c", "a", "b", "a2", "A"] {
+        for name in ["c", "a", "b", "a2", "B2"] {
             std::fs::write(root.join(name), name).unwrap();
         }
         let host = TestHost::reversed_listings();
@@ -457,7 +450,31 @@ mod tests {
                 .try_collect::<Vec<_>>(),
         )
         .unwrap();
-        assert_eq!(names, ["A", "a", "a2", "b", "c"]);
+        assert_eq!(names, ["B2", "a", "a2", "b", "c"]);
+    }
+
+    /// Lists `root` as Kernel's engine does, reads the listed object that `pick` selects through
+    /// a URL built with `Url::set_path`, and returns its size.
+    fn kernel_read(root: &std::path::Path, pick: &str) -> u64 {
+        let host = TestHost::new();
+        let url = Url::from_directory_path(root).unwrap();
+        let storage = block_on(host.host().get_storage(url.as_str())).unwrap();
+        let store = HostStore::new(storage, &url);
+        let b = Path::from_filesystem_path(root).unwrap();
+        let listed: Vec<_> = block_on(
+            store
+                .list_with_offset(Some(&b), &b.clone().join("a"))
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let picked = listed
+            .iter()
+            .find(|m| m.location.as_ref().contains(pick))
+            .unwrap();
+        let mut kernel_url = url.clone();
+        kernel_url.set_path(&format!("/{}", picked.location));
+        let path = Path::from_url_path(kernel_url.path()).unwrap();
+        block_on(store.get(&path)).unwrap().meta.size
     }
 
     #[test]
@@ -466,28 +483,55 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("t%20x"), "percent").unwrap();
         std::fs::write(root.join("t x"), "space").unwrap();
+        assert_eq!(kernel_read(&root, "%"), 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_urls_of_a_backslash_key_read_that_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("a\\b")).unwrap();
+        std::fs::write(root.join("a\\b").join("f"), "backslash").unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f"), "slash").unwrap();
+        // Listed after the offset `a`: `a/b/f` and `a\b/f`.
+        assert_eq!(kernel_read(&root, "%5C"), 9);
+    }
+
+    #[test]
+    fn nearby_ranges_are_one_host_read() {
+        let (dir, store, host) = fixture();
+        let x = base(&dir).join("a").join("x.txt");
+        let got = block_on(store.get_ranges(&x, &[0..2, 4..6, 8..10])).unwrap();
+        let got: Vec<_> = got.iter().map(|b| b.as_ref()).collect();
+        assert_eq!(got, [&b"01"[..], b"45", b"89"]);
+        assert_eq!(host.range_reads(), 1);
+    }
+
+    #[test]
+    fn empty_resolved_ranges_are_no_host_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("empty"), "").unwrap();
+        std::fs::write(root.join("x"), "0123").unwrap();
         let host = TestHost::new();
         let url = Url::from_directory_path(&root).unwrap();
         let storage = block_on(host.host().get_storage(url.as_str())).unwrap();
         let store = HostStore::new(storage, &url);
-        let b = base(&dir);
-
-        let listed: Vec<_> = block_on(
-            store
-                .list_with_offset(Some(&b), &b.clone().join("a"))
-                .try_collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert_eq!(listed.len(), 2);
-        let percent = listed
-            .iter()
-            .find(|m| m.location.as_ref().contains('%'))
-            .unwrap();
-        // As Kernel does: the listed path into a URL as it is, then decoded once.
-        let mut kernel_url = url.clone();
-        kernel_url.set_path(&format!("/{}", percent.location));
-        let path = Path::from_url_path(kernel_url.path()).unwrap();
-        assert_eq!(block_on(store.get(&path)).unwrap().meta.size, 7);
+        let b = Path::from_filesystem_path(&root).unwrap();
+        let empty = b.clone().join("empty");
+        let opts = GetOptions::new().with_range(Some(GetRange::Suffix(3)));
+        let got = block_on(store.get_opts(&empty, opts)).unwrap();
+        assert!(block_on(got.bytes()).unwrap().is_empty());
+        let x = b.join("x");
+        let opts = GetOptions::new().with_range(Some(GetRange::Suffix(0)));
+        let got = block_on(store.get_opts(&x, opts)).unwrap();
+        assert!(block_on(got.bytes()).unwrap().is_empty());
+        assert_eq!(host.range_reads(), 0);
+        // A start at or past the end is an error.
+        let opts = GetOptions::new().with_range(Some(GetRange::Offset(4)));
+        assert!(block_on(store.get_opts(&x, opts)).is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! A `delta.v1` host for tests: storage over a local `object_store`, with futures run on the
 //! test's own runtime, like the real host's IO runtime. Only `file://` URLs.
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use object_store::local::LocalFileSystem;
@@ -46,6 +47,8 @@ struct State {
     reverse_listings: bool,
     /// `(given, released)`.
     handles: Mutex<(usize, usize)>,
+    /// How many `storage_get_range` calls were made.
+    range_reads: AtomicUsize,
 }
 
 pub type Store = Arc<dyn ObjectStore>;
@@ -130,6 +133,10 @@ unsafe extern "C" fn storage_get_range(
     length: u64,
 ) -> FfiFuture<FfiResult<RangeRead>> {
     let (store, url) = (store_of(s), url.as_str().unwrap().to_owned());
+    storage_of(s)
+        .state
+        .range_reads
+        .fetch_add(1, Ordering::Relaxed);
     spawn(async move {
         let r = async {
             let opts = GetOptions::new().with_range(Some(offset..offset + length));
@@ -227,6 +234,7 @@ impl TestHost {
             messages: Mutex::new(vec![]),
             reverse_listings,
             handles: Mutex::new((0, 0)),
+            range_reads: AtomicUsize::new(0),
         });
         let vtable = delta_v1::Host {
             ctx: Arc::as_ptr(&state) as *const c_void,
@@ -244,6 +252,11 @@ impl TestHost {
     /// The host as the plugin sees it; valid while `self` lives.
     pub fn host(&self) -> Host<'_> {
         unsafe { Host::from_raw(&self.vtable).unwrap() }
+    }
+
+    /// The range reads made so far.
+    pub fn range_reads(&self) -> usize {
+        self.state.range_reads.load(Ordering::Relaxed)
     }
 
     /// The storage handles `(given, released)` so far.
