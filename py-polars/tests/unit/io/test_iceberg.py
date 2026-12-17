@@ -13882,3 +13882,45 @@ def test_scan_iceberg_row_lineage_equality_deletes_without_first_row_id(
     assert q.select("k").collect().rows() == [(1,), (3,)]
     assert q.select(lineage_column).collect().rows() == [(None,), (None,)]
     assert q.head(99).collect().rows() == expect
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("promoted_type", "expected_dtype"),
+    [
+        ("timestamp", pl.Datetime("us")),
+        ("timestamp_ns", pl.Datetime("ns")),
+    ],
+)
+def test_scan_iceberg_v3_date_promoted_to_timestamp(
+    tmp_path: Path, promoted_type: str, expected_dtype: pl.DataType
+) -> None:
+    from datetime import date, datetime
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(NestedField(1, "d", DateType())),
+    )
+    tbl.append(pa.table({"d": [date(2024, 1, 2)]}))
+
+    path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    meta = json.loads(path.read_text())
+    meta["format-version"] = 3
+    meta["next-row-id"] = 0
+    old = meta["schemas"][0]
+    new = {
+        **old,
+        "schema-id": 1,
+        "fields": [{**old["fields"][0], "type": promoted_type}],
+    }
+    meta["schemas"].append(new)
+    meta["current-schema-id"] = 1
+
+    v3_path = tmp_path / "v3.metadata.json"
+    v3_path.write_text(json.dumps(meta))
+
+    df = pl.scan_iceberg(str(v3_path), reader_override="native").collect()
+    assert_frame_equal(
+        df,
+        pl.DataFrame({"d": [datetime(2024, 1, 2)]}, schema={"d": expected_dtype}),
+    )

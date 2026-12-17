@@ -445,6 +445,24 @@ impl ColumnSelectorBuilder {
             return attach_cast(cast_options, true);
         }
 
+        if let (DataType::Datetime(_target_unit, target_zone), DataType::Date) =
+            (target_dtype, incoming_dtype)
+        {
+            if !self.cast_columns_policy.datetime_convert_timezone && target_zone.is_some() {
+                return mismatch_err(
+                    "hint: pass cast_options=pl.ScanCastOptions(datetime_cast='convert-timezone')",
+                );
+            }
+
+            if !self.cast_columns_policy.datetime_date_upcast {
+                return mismatch_err(
+                    "hint: pass cast_options=pl.ScanCastOptions(datetime_cast='date-upcast')",
+                );
+            }
+
+            return attach_cast(CastOptions::Strict, true);
+        }
+
         if target_dtype.is_string() && incoming_dtype.is_categorical() {
             return if self.cast_columns_policy.categorical_to_string {
                 attach_cast(CastOptions::NonStrict, true)

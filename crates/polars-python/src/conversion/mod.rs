@@ -1590,6 +1590,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<CastColumnsPolicy> {
         let mut datetime_microseconds_downcast = false;
         let mut datetime_milliseconds_upcast = false;
         let mut datetime_microseconds_upcast = false;
+        let mut datetime_date_upcast = false;
         let mut datetime_convert_timezone = false;
 
         let datetime_cast_object = ob.getattr(intern!(py, "datetime_cast"))?;
@@ -1601,6 +1602,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<CastColumnsPolicy> {
                 "microsecond-downcast" => datetime_microseconds_downcast = true,
                 "millisecond-upcast" => datetime_milliseconds_upcast = true,
                 "microsecond-upcast" => datetime_microseconds_upcast = true,
+                "date-upcast" => datetime_date_upcast = true,
                 "downcast" => {
                     datetime_nanoseconds_downcast = true;
                     datetime_microseconds_downcast = true;
@@ -1668,6 +1670,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<CastColumnsPolicy> {
             datetime_microseconds_downcast,
             datetime_milliseconds_upcast,
             datetime_microseconds_upcast,
+            datetime_date_upcast,
             datetime_convert_timezone,
             null_upcast: true,
             categorical_to_string,
@@ -1712,6 +1715,7 @@ impl<'py> IntoPyObject<'py> for Wrap<CastColumnsPolicy> {
             datetime_microseconds_downcast,
             datetime_milliseconds_upcast,
             datetime_microseconds_upcast,
+            datetime_date_upcast,
             datetime_convert_timezone,
             null_upcast,
             categorical_to_string,
@@ -1734,6 +1738,7 @@ impl<'py> IntoPyObject<'py> for Wrap<CastColumnsPolicy> {
         )?;
         out.set_item("datetime_milliseconds_upcast", datetime_milliseconds_upcast)?;
         out.set_item("datetime_microseconds_upcast", datetime_microseconds_upcast)?;
+        out.set_item("datetime_date_upcast", datetime_date_upcast)?;
         out.set_item("datetime_convert_timezone", datetime_convert_timezone)?;
         out.set_item("null_upcast", null_upcast)?;
         out.set_item("categorical_to_string", categorical_to_string)?;
