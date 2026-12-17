@@ -58,6 +58,9 @@ unsafe impl<T: FfiSafe> FfiSafe for FfiArc<T> {}
 unsafe impl<T: FfiSafe + Send + Sync> Send for FfiWeak<T> {}
 unsafe impl<T: FfiSafe + Send + Sync> Sync for FfiWeak<T> {}
 unsafe impl<T: FfiSafe> FfiSafe for FfiWeak<T> {}
+// `None` is a null pointer, as for `Option<NonNull<T>>`.
+unsafe impl<T: FfiSafe> FfiSafe for Option<FfiArc<T>> {}
+unsafe impl<T: FfiSafe> FfiSafe for Option<FfiWeak<T>> {}
 
 /// The layout of the allocation, and the offset of the value in it.
 fn allocation_layout<T>() -> (Layout, usize) {
