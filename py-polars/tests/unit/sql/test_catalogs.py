@@ -4725,6 +4725,11 @@ def test_insert_overwrite_catalog_table_dynamic(lake: CountingCatalog) -> None:
     assert ids() == [1, 4, 5]
     ctx.execute("INSERT OVERWRITE e SELECT * FROM e WHERE false")
     assert ids() == [1, 4, 5]
+    # A partition source column needs a value, NULL if meant.
+    with pytest.raises(InvalidOperationError, match="is a partition source"):
+        ctx.execute("INSERT OVERWRITE e (id) VALUES (8)")
+    ctx.execute("INSERT OVERWRITE e (id, d) VALUES (8, NULL)")
+    assert ids() == [1, 4, 5, 8]
 
     # An unpartitioned table is one partition.
     ctx.execute("INSERT OVERWRITE lineitem VALUES (7, 'g')")

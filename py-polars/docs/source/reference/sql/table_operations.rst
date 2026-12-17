@@ -953,8 +953,9 @@ Choose what :ref:`INSERT OVERWRITE <insert>` of a catalog table replaces, until 
 * ``SET partition_overwrite = 'static'``, the default, replaces all rows of the table;
 * ``SET partition_overwrite = 'dynamic'`` replaces the rows of the partitions that the new
   rows go to, and keeps the other partitions. If the query gives no rows, nothing changes.
-  An unpartitioned table counts as one partition. Rows that another writer adds to other
-  partitions at the same time do not make it fail.
+  An unpartitioned table counts as one partition. A column list must name every column the
+  partitions are built from (write ``NULL`` for the null partition). Rows that another writer
+  adds to other partitions at the same time do not make it fail.
 
 ``'dynamic'`` does not support a table partitioned by a transform, such as ``day(ts)``, nor by
 a floating-point column, a nanosecond timestamp, or a field of a nullable struct. Registered

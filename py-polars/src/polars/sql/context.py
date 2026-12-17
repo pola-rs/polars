@@ -3593,6 +3593,22 @@ def _insert_catalog_table(
     if omitted := [c for c in target if c in required and c not in columns]:
         msg = f"column '{omitted[0]}' of table '{name}' is NOT NULL and has no value"
         raise InvalidOperationError(msg)
+    if stmt["overwrite"] == "dynamic" and stmt["columns"]:
+        from pyiceberg.transforms import VoidTransform
+
+        # A filled NULL would pick the partition that is replaced.
+        schema = table.schema()
+        sources = [
+            schema.fields[schema.accessor_for_field(f.source_id).position].name
+            for f in table.spec().fields
+            if not isinstance(f.transform, VoidTransform)
+        ]
+        if omitted := [c for c in sources if c not in columns]:
+            msg = (
+                f"column '{omitted[0]}' of table '{name}' is a partition source and "
+                "has no value; a dynamic INSERT OVERWRITE needs it, write NULL if meant"
+            )
+            raise InvalidOperationError(msg)
     # by position: a column name such as "*" is a pattern to `col`
     values = {
         c: (i, dtype)
