@@ -26,6 +26,7 @@ from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import dtypes, series
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from polars._typing import PolarsDataType
@@ -1804,6 +1805,36 @@ def test_union_match_arguments() -> None:
     assert_values(out.to_series(), [1, 2], pl.Int64)
     with pytest.raises(ValueError, match="more than once"):
         pl.col("u").union.match({"i": 1}, i=2)
+
+
+def test_union_match_shared_plan_renamed_predicates() -> None:
+    base = pl.LazyFrame(
+        {"u": pl.Series([5, 5, 5], dtype=INT_STR), "x": [1, 9, 1], "z": [9, 1, 9]}
+    ).with_row_index()
+    pred = pl.col("u").union.match(i=pl.element() > pl.col("y"), default=False)
+    a = base.select("index", "u", y="x").filter(pred)
+    b = base.select("index", "u", y="z").filter(pred)
+    assert pl.concat([a, b]).collect()["index"].to_list() == [0, 2, 1]
+
+
+def test_union_match_io_plugin_renamed_predicate() -> None:
+    from polars.io.plugins import register_io_source
+
+    df = pl.DataFrame({"u": pl.Series([5, "a"], dtype=INT_STR), "x": [1, 9]})
+
+    def read(
+        with_columns: list[str] | None,
+        predicate: pl.Expr | None,
+        n_rows: int | None,
+        batch_size: int | None,
+    ) -> Iterator[pl.DataFrame]:
+        assert predicate is not None
+        yield df.filter(predicate).select(with_columns or df.columns)
+
+    lf = register_io_source(read, schema=df.schema).rename({"x": "y"})
+    y = pl.struct("y").struct.field("y")
+    pred = pl.col("u").union.match(i=pl.element() > y, default=y < 5)
+    assert lf.filter(pred).collect().rows() == [(5, 1)]
 
 
 def test_union_match_plan() -> None:

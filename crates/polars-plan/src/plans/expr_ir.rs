@@ -248,7 +248,15 @@ impl ExprIR {
     }
 
     pub fn to_expr(&self, expr_arena: &Arena<AExpr>) -> Expr {
-        let out = node_to_expr(self.node, expr_arena);
+        self.to_expr_with(expr_arena, |n| node_to_expr(n, expr_arena))
+    }
+
+    pub(super) fn to_expr_with(
+        &self,
+        expr_arena: &Arena<AExpr>,
+        convert: impl FnOnce(Node) -> Expr,
+    ) -> Expr {
+        let out = convert(self.node);
 
         match &self.output_name {
             OutputName::Alias(name) if expr_arena.get(self.node).to_name(expr_arena) != name => {
