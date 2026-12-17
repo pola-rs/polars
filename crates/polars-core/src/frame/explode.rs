@@ -64,14 +64,14 @@ impl DataFrame {
         options: ExplodeOptions,
     ) -> PolarsResult<DataFrame> {
         polars_ensure!(!columns.is_empty(), InvalidOperation: "no columns provided in explode");
+        // @3.0: Raise on columns that are neither List nor Array instead of noop.
+        columns.retain(|c| c.dtype().is_list() || c.dtype().is_array());
         let mut df = self.clone();
+        if columns.is_empty() {
+            return Ok(df);
+        }
         if self.shape_has_zero() {
             for s in &columns {
-                polars_ensure!(
-                    s.dtype().is_list() || s.dtype().is_array(),
-                    opq = explode,
-                    s.dtype()
-                );
                 df.with_column(s.as_materialized_series().explode(options)?.into_column())?;
             }
             return Ok(df);
@@ -368,19 +368,6 @@ mod test {
             .collect::<Vec<_>>();
         assert_eq!(out, &[1i32, 2, 3, 1, 1, 1]);
 
-        Ok(())
-    }
-
-    #[test]
-    fn test_explode_non_list_raises() -> PolarsResult<()> {
-        let options = ExplodeOptions {
-            empty_as_null: true,
-            keep_nulls: true,
-        };
-        for height in [0, 2] {
-            let df = df!["a" => vec![1i64; height], "b" => vec![1i64; height]]?;
-            assert!(df.explode(["a"], options).is_err());
-        }
         Ok(())
     }
 }

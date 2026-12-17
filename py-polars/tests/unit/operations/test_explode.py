@@ -6,7 +6,7 @@ import subprocess
 import sys
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
@@ -17,6 +17,9 @@ import polars.selectors as cs
 from polars.exceptions import ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import series
+
+if TYPE_CHECKING:
+    from tests.conftest import PlMonkeyPatch
 
 
 def test_explode_multiple() -> None:
@@ -911,9 +914,13 @@ def test_explode_drop_nulls_null_rows(offsets: list[int], values: list[int]) -> 
 
 @pytest.mark.parametrize("height", [0, 2])
 @pytest.mark.parametrize("dtype", [pl.Null, pl.Int64])
-def test_explode_non_list_raises(height: int, dtype: pl.DataType) -> None:
+def test_explode_non_list_is_noop(
+    plmonkeypatch: PlMonkeyPatch, height: int, dtype: pl.DataType
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "1")
     lf = pl.LazyFrame(
-        {"a": [None] * height, "b": [1] * height}, schema_overrides={"a": dtype}
+        {"a": [None] * height, "b": [1] * height, "x": [[1, 2]] * height},
+        schema_overrides={"a": dtype, "x": pl.List(pl.Int64)},
     )
-    with pytest.raises(pl.exceptions.InvalidOperationError, match="explode"):
-        lf.explode("a").collect()
+    assert_frame_equal(lf.explode("a").collect(), lf.collect())
+    assert_frame_equal(lf.explode("a", "x").collect(), lf.explode("x").collect())
