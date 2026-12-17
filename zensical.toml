@@ -116,7 +116,7 @@ nav = [
       ] },
       "user-guide/gpu-support.md",
     ] },
-    { Geo = "geo/" },
+    { Geo = "user-guide/geo/" },
     { API = [
       "api/reference.md",
     ] },
