@@ -11775,6 +11775,22 @@ def test_scan_iceberg_pruned_metadata_without_field_ids(
 
 
 @pytest.mark.write_disk
+def test_scan_iceberg_pruned_metadata_keeps_equality_delete_keys(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # The delete key `k` is read even though only `v` is selected.
+    tbl = _equality_table(tmp_path)
+    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+    tbl = _add_equality_deletes(tbl, _keys(1), [1])
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    q = scan_resolved_heavy(tbl).select("v")
+    assert_frame_equal(q.collect(), pl.DataFrame({"v": ["b"]}))
+    assert q._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(("extra_columns", "n_columns"), [("raise", 2), ("ignore", 1)])
 def test_scan_parquet_pruned_metadata_mapped_extra_columns(
     tmp_path: Path,

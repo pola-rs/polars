@@ -22,6 +22,7 @@ use polars_utils::pl_str::PlSmallStr;
 use polars_utils::unitvec;
 
 #[cfg(feature = "parquet")]
+use crate::dsl::deletion::DeletionFilesList;
 use crate::dsl::{ColumnMapping, ExtraColumnsPolicy, FileScanIR};
 #[cfg(feature = "parquet")]
 use crate::plans::AExpr;
@@ -102,7 +103,18 @@ pub(super) fn prune_parquet_metadata(
                         .filter_map(|n| name_to_id.get(n.as_str()).copied())
                         .collect()
                 };
-                Some((resolve(&projection), resolve(&predicate_cols)))
+                let mut keep_ids = resolve(&projection);
+                // The reader also reads the equality delete keys.
+                if let Some(DeletionFilesList::Iceberg(deletes)) = &unified_scan_args.deletion_files
+                {
+                    keep_ids.extend(
+                        deletes
+                            .equality_groups
+                            .iter()
+                            .flat_map(|g| g.key_schema.iter().map(|(id, _)| *id)),
+                    );
+                }
+                Some((keep_ids, resolve(&predicate_cols)))
             },
         };
 
