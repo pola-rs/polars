@@ -43,32 +43,19 @@ fn new_reduction(dtype: DataType, output: Output) -> PolarsResult<Box<dyn Groupe
         #[cfg(feature = "dtype-decimal")]
         Decimal(_, _) => Box::new(VGR::new(dtype, R::<Int128Type>::new(output))),
         #[cfg(feature = "dtype-categorical")]
-        Categorical(..) | Enum(..) => {
-            let physical = dtype.cat_physical()?;
-            // `cast_series` materializes the physical codes as a Series.
-            #[cfg(not(feature = "dtype-u8"))]
-            polars_ensure!(
-                physical != CategoricalPhysical::U8,
-                InvalidOperation: "`approx_n_unique` on {dtype} requires feature `dtype-u8`"
-            );
-            #[cfg(not(feature = "dtype-u16"))]
-            polars_ensure!(
-                physical != CategoricalPhysical::U16,
-                InvalidOperation: "`approx_n_unique` on {dtype} requires feature `dtype-u16`"
-            );
-            with_match_categorical_physical_type!(physical, |$C| {
-                type Physical = <$C as PolarsCategoricalType>::PolarsPhysical;
-                if let Categorical(_, mapping) = &dtype {
-                    let reducer = R::<Physical, _> {
-                        hasher: mapping.clone(),
-                        output,
-                        marker: PhantomData,
-                    };
-                    Box::new(VGR::new(dtype, reducer))
-                } else {
-                    Box::new(VGR::new(dtype, R::<Physical>::new(output)))
-                }
-            })
+        Categorical(cats, mapping) => with_match_categorical_physical_type!(cats.physical(), |$C| {
+            let reducer = R::<<$C as PolarsCategoricalType>::PolarsPhysical, _> {
+                hasher: mapping.clone(),
+                output,
+                marker: PhantomData,
+            };
+            Box::new(VGR::new(dtype, reducer))
+        }),
+        #[cfg(feature = "dtype-categorical")]
+        Enum(cats, _) => match cats.physical() {
+            CategoricalPhysical::U8 => Box::new(VGR::new(dtype, R::<UInt8Type>::new(output))),
+            CategoricalPhysical::U16 => Box::new(VGR::new(dtype, R::<UInt16Type>::new(output))),
+            CategoricalPhysical::U32 => Box::new(VGR::new(dtype, R::<UInt32Type>::new(output))),
         },
         _ => {
             polars_bail!(InvalidOperation: "`approx_n_unique` operation not supported for dtype `{dtype}`")
