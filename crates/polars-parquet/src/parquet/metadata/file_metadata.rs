@@ -1,14 +1,19 @@
 use std::cell::LazyCell;
 use std::sync::Arc;
 
+use polars_arrow::datatypes::{ArrowSchema, Metadata};
 use polars_buffer::Buffer;
 use polars_parquet_format::SortingColumn;
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
+use polars_utils::pl_str::PlSmallStr;
 
 use super::RowGroupMetadata;
 use super::column_order::{ColumnOrder, ColumnOrderTag};
 use super::compact::{CompactColumnChunk, CompactFileMetaData, CompactRowGroup};
 use super::schema_descriptor::SchemaDescriptor;
+use crate::arrow::ARROW_SCHEMA_META_KEY;
+use crate::arrow::read::schema::read_schema_from_metadata;
+use crate::arrow::write::schema_to_metadata_key;
 use crate::parquet::encryption::decrypt::{FileDecryptor, decrypt_column_metadata};
 use crate::parquet::error::ParquetResult;
 use crate::parquet::metadata::get_sort_order;
@@ -98,7 +103,8 @@ impl FileMetadata {
     /// `predicate_top_level_names` is treated as a subset of
     /// `keep_top_level_names`; pass `&[]` to drop all stats. `created_by` and
     /// `key_value_metadata` are also dropped (not needed by the read hot
-    /// path); `column_orders` is kept for the remaining leaves. Sorting columns
+    /// path), except the `ARROW:schema` type hints of the remaining fields;
+    /// `column_orders` is kept for the remaining leaves. Sorting columns
     /// are renumbered to the remaining leaves and cut at the first pruned one.
     ///
     /// Metadata for encrypted files is returned unpruned, as decrypting column
@@ -226,12 +232,30 @@ impl FileMetadata {
             max_row_group_height,
             created_by: None,
             row_groups,
-            key_value_metadata: None,
+            key_value_metadata: self.pruned_arrow_schema_hint(&keep),
             schema_descr: pruned_schema,
             column_orders,
             footer_buf: self.footer_buf.clone(),
             decryptor: self.decryptor.clone(),
         })
+    }
+
+    /// The `ARROW:schema` entry, cut to the top-level fields in `keep`. Kept whole if it
+    /// does not decode.
+    fn pruned_arrow_schema_hint(&self, keep: &PlHashMap<&str, bool>) -> Option<Vec<KeyValue>> {
+        let entry = (self.key_value_metadata.as_ref()?.iter())
+            .find(|kv| kv.key == ARROW_SCHEMA_META_KEY)?;
+        let mut metadata = Metadata::from([(
+            PlSmallStr::from_static(ARROW_SCHEMA_META_KEY),
+            PlSmallStr::from(entry.value.as_deref()?),
+        )]);
+        let Ok(Some(schema)) = read_schema_from_metadata(&mut metadata) else {
+            return Some(vec![entry.clone()]);
+        };
+        let schema: ArrowSchema = (schema.into_iter())
+            .filter(|(name, _)| keep.contains_key(name.as_str()))
+            .collect();
+        Some(vec![schema_to_metadata_key(&schema)])
     }
 
     /// Build a `FileMetadata` from a [`CompactFileMetaData`], the output of

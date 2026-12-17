@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import polars as pl
 from polars._plr import _parquet_metadata_pruned_json
+from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from tests.conftest import PlMonkeyPatch
 
 
 @pytest.mark.write_disk
@@ -54,3 +60,49 @@ def test_pruned_metadata_keeps_column_orders(tmp_path: Path) -> None:
     stats = meta["row_groups"][0]["columns"][2]["statistics"]
     assert stats["is_min_value_exact"] is None
     assert stats["is_max_value_exact"] is None
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("mapped", [False, True])
+def test_pruned_metadata_keeps_arrow_schema_hints(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, mapped: bool
+) -> None:
+    # `Array` and the time zone are only in the `ARROW:schema` hint.
+    def field(name: str, dtype: pa.DataType, id: int) -> pa.Field:
+        return pa.field(name, dtype, metadata={"PARQUET:field_id": str(id)})
+
+    schema = pa.schema(
+        [
+            field("arr", pa.list_(field("element", pa.int64(), 10), 2), 1),
+            field("ts", pa.timestamp("us", "Europe/Amsterdam"), 2),
+            field("b", pa.int64(), 3),
+        ]
+    )
+    path = tmp_path / "t.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "arr": [[1, 2]],
+                "ts": [datetime(2025, 1, 1, tzinfo=UTC)],
+                "b": [1],
+            },
+            schema=schema,
+        ),
+        path,
+    )
+
+    lf = pl.scan_parquet(
+        path,
+        _column_mapping=("iceberg-column-mapping", schema) if mapped else None,
+        extra_columns="ignore",
+    ).select("arr", "ts")
+    expected = lf.collect()
+    assert expected.schema == {
+        "arr": pl.Array(pl.Int64, 2),
+        "ts": pl.Datetime("us", "Europe/Amsterdam"),
+    }
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    assert_frame_equal(lf.collect(), expected)
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
