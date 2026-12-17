@@ -95,102 +95,106 @@ impl PredicatePushDown {
         Ok(())
     }
 
-    /// Filter will be pushed down.
-    fn pushdown_and_continue(
+    fn pushdown_through_expressions(
         &mut self,
         lp: IR,
         mut acc_predicates: PlIndexMap<PlSmallStr, ExprIR>,
         lp_arena: &mut Arena<IR>,
         expr_arena: &mut Arena<AExpr>,
-        has_projections: bool,
     ) -> PolarsResult<IR> {
-        if has_projections {
-            let input = {
-                let mut inputs = lp.inputs();
-                let input = inputs.next().unwrap();
-                // projections should only have a single input.
-                assert!(inputs.next().is_none());
-                input
-            };
+        let (input, boundary) = match &lp {
+            IR::Select { input, expr, .. }
+            | IR::HStack {
+                input, exprs: expr, ..
+            } => (*input, PushdownBoundary::Projection(expr)),
+            IR::SimpleProjection { input, .. } => (*input, PushdownBoundary::Projection(&[])),
+            IR::Sort {
+                input, by_column, ..
+            } => (*input, PushdownBoundary::Sort(by_column)),
+            _ => unreachable!(),
+        };
+        let maintain_errors = self.maintain_errors;
+        let (eligibility, projection_map) = pushdown_eligibility(
+            boundary,
+            &acc_predicates,
+            expr_arena,
+            self.nodes_scratch.get(),
+            maintain_errors,
+            input,
+            lp_arena,
+        )?;
 
-            let maintain_errors = self.maintain_errors;
-            let (eligibility, projection_map) = pushdown_eligibility(
-                &lp.exprs().cloned().collect::<Vec<_>>(),
-                matches!(lp, IR::Select { .. } | IR::HStack { .. }),
-                &[],
-                &acc_predicates,
-                expr_arena,
-                self.nodes_scratch.get(),
-                maintain_errors,
-                input,
-                lp_arena,
-            )?;
-
-            let local_predicates = match eligibility {
-                PushdownEligibility::Full => vec![],
-                PushdownEligibility::Partial { to_local } => {
-                    let mut out = Vec::with_capacity(to_local.len());
-                    for key in to_local {
-                        out.push(acc_predicates.swap_remove(&key).unwrap());
-                    }
-                    out
-                },
-                PushdownEligibility::NoPushdown => {
-                    return self.no_pushdown_restart_opt(lp, acc_predicates, lp_arena, expr_arena);
-                },
-            };
-
-            if !projection_map.renames.is_empty() || !projection_map.substitutions.is_empty() {
-                for (_, expr_ir) in acc_predicates.iter_mut() {
-                    projection_map.map_to_input(expr_ir, expr_arena);
+        let local_predicates = match eligibility {
+            PushdownEligibility::Full => vec![],
+            PushdownEligibility::Partial { to_local } => {
+                let mut out = Vec::with_capacity(to_local.len());
+                for key in to_local {
+                    out.push(acc_predicates.swap_remove(&key).unwrap());
                 }
+                out
+            },
+            PushdownEligibility::NoPushdown => {
+                return self.no_pushdown_restart_opt(lp, acc_predicates, lp_arena, expr_arena);
+            },
+        };
+
+        if !projection_map.renames.is_empty() || !projection_map.substitutions.is_empty() {
+            for (_, expr_ir) in acc_predicates.iter_mut() {
+                projection_map.map_to_input(expr_ir, expr_arena);
             }
-
-            let alp = lp_arena.take(input);
-            let alp = self.push_down(alp, acc_predicates, lp_arena, expr_arena)?;
-            lp_arena.replace(input, alp);
-
-            Ok(self.optional_apply_predicate(lp, local_predicates, lp_arena, expr_arena))
-        } else {
-            let mut local_predicates = Vec::with_capacity(acc_predicates.len());
-
-            let inputs = lp.get_inputs();
-
-            // determine new inputs by pushing down predicates
-            let new_inputs = inputs
-                .into_iter()
-                .map(|node| {
-                    // first we check if we are able to push down the predicate past this node
-                    // it could be that this node just added the column where we base the predicate on
-                    let input_schema = lp_arena.get(node).schema(lp_arena);
-                    let mut pushdown_predicates =
-                        optimizer::init_indexmap(Some(acc_predicates.len()));
-                    for (_, predicate) in acc_predicates.iter() {
-                        // we can pushdown the predicate
-                        if check_input_node(predicate.node(), &input_schema, expr_arena) {
-                            insert_predicate_dedup(
-                                &mut pushdown_predicates,
-                                predicate,
-                                expr_arena,
-                                &mut self.dedup_state,
-                            )
-                        }
-                        // we cannot pushdown the predicate we do it here
-                        else {
-                            local_predicates.push(predicate.clone());
-                        }
-                    }
-
-                    let alp = lp_arena.take(node);
-                    let alp = self.push_down(alp, pushdown_predicates, lp_arena, expr_arena)?;
-                    lp_arena.replace(node, alp);
-                    Ok(node)
-                })
-                .collect::<PolarsResult<UnitVec<_>>>()?;
-
-            let lp = lp.with_inputs(new_inputs);
-            Ok(self.optional_apply_predicate(lp, local_predicates, lp_arena, expr_arena))
         }
+
+        let alp = lp_arena.take(input);
+        let alp = self.push_down(alp, acc_predicates, lp_arena, expr_arena)?;
+        lp_arena.replace(input, alp);
+
+        Ok(self.optional_apply_predicate(lp, local_predicates, lp_arena, expr_arena))
+    }
+
+    fn pushdown_and_continue(
+        &mut self,
+        lp: IR,
+        acc_predicates: PlIndexMap<PlSmallStr, ExprIR>,
+        lp_arena: &mut Arena<IR>,
+        expr_arena: &mut Arena<AExpr>,
+    ) -> PolarsResult<IR> {
+        let mut local_predicates = Vec::with_capacity(acc_predicates.len());
+
+        let inputs = lp.get_inputs();
+
+        // determine new inputs by pushing down predicates
+        let new_inputs = inputs
+            .into_iter()
+            .map(|node| {
+                // first we check if we are able to push down the predicate past this node
+                // it could be that this node just added the column where we base the predicate on
+                let input_schema = lp_arena.get(node).schema(lp_arena);
+                let mut pushdown_predicates = optimizer::init_indexmap(Some(acc_predicates.len()));
+                for (_, predicate) in acc_predicates.iter() {
+                    // we can pushdown the predicate
+                    if check_input_node(predicate.node(), &input_schema, expr_arena) {
+                        insert_predicate_dedup(
+                            &mut pushdown_predicates,
+                            predicate,
+                            expr_arena,
+                            &mut self.dedup_state,
+                        )
+                    }
+                    // we cannot pushdown the predicate we do it here
+                    else {
+                        local_predicates.push(predicate.clone());
+                    }
+                }
+
+                let alp = lp_arena.take(node);
+                let alp = self.push_down(alp, pushdown_predicates, lp_arena, expr_arena)?;
+                lp_arena.replace(node, alp);
+                Ok(node)
+            })
+            .collect::<PolarsResult<UnitVec<_>>>()?;
+
+        let lp = lp.with_inputs(new_inputs);
+        Ok(self.optional_apply_predicate(lp, local_predicates, lp_arena, expr_arena))
     }
 
     /// Filter will be done at this node, but we continue optimization
@@ -284,9 +288,7 @@ impl PredicatePushDown {
                 let maintain_errors = self.maintain_errors;
 
                 let local_predicates = match pushdown_eligibility(
-                    &[],
-                    false,
-                    &[(&tmp_key, predicate.clone())],
+                    PushdownBoundary::Filter(&tmp_key, predicate),
                     &acc_predicates,
                     expr_arena,
                     self.nodes_scratch.get(),
@@ -493,7 +495,6 @@ impl PredicatePushDown {
                                 acc_predicates,
                                 lp_arena,
                                 expr_arena,
-                                false,
                             )?;
                             Ok(self.optional_apply_predicate(
                                 lp,
@@ -519,7 +520,6 @@ impl PredicatePushDown {
                                 acc_predicates,
                                 lp_arena,
                                 expr_arena,
-                                false,
                             )?;
                             Ok(self.optional_apply_predicate(
                                 lp,
@@ -544,7 +544,6 @@ impl PredicatePushDown {
                                 acc_predicates,
                                 lp_arena,
                                 expr_arena,
-                                false,
                             )?;
                             Ok(self.optional_apply_predicate(
                                 lp,
@@ -553,13 +552,7 @@ impl PredicatePushDown {
                                 expr_arena,
                             ))
                         },
-                        _ => self.pushdown_and_continue(
-                            lp,
-                            acc_predicates,
-                            lp_arena,
-                            expr_arena,
-                            false,
-                        ),
+                        _ => self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena),
                     }
                 } else {
                     self.no_pushdown_restart_opt(lp, acc_predicates, lp_arena, expr_arena)
@@ -592,7 +585,7 @@ impl PredicatePushDown {
                     self.no_pushdown_restart_opt(lp, acc_predicates, lp_arena, expr_arena)
                 } else {
                     let lp = Union { inputs, options };
-                    self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, false)
+                    self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena)
                 }
             },
             Sort {
@@ -638,7 +631,7 @@ impl PredicatePushDown {
                     sort_options,
                 };
                 let lp =
-                    self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, true)?;
+                    self.pushdown_through_expressions(lp, acc_predicates, lp_arena, expr_arena)?;
                 Ok(self.optional_apply_predicate(lp, local_predicates, lp_arena, expr_arena))
             },
             lp @ Sink { .. } => {
@@ -650,11 +643,10 @@ impl PredicatePushDown {
                     acc_predicates,
                     lp_arena,
                     expr_arena,
-                    false,
                 )
             },
             lp @ SinkMultiple { .. } => {
-                self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, false)
+                self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena)
             },
             // Without a length preserving expression the height does not follow the input: a
             // select of only scalars gives one row, also on an empty input.
@@ -663,7 +655,7 @@ impl PredicatePushDown {
             },
             // Pushed down past these nodes
             lp @ HStack { .. } | lp @ Select { .. } | lp @ SimpleProjection { .. } => {
-                self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, true)
+                self.pushdown_through_expressions(lp, acc_predicates, lp_arena, expr_arena)
             },
             // NOT Pushed down past these nodes
             // predicates influence slice sizes / indices
@@ -680,7 +672,7 @@ impl PredicatePushDown {
                     self.no_pushdown(lp, acc_predicates, lp_arena, expr_arena)
                 } else {
                     self.caches_pass_allowance = self.caches_pass_allowance.saturating_sub(1);
-                    self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, false)
+                    self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena)
                 }
             },
             #[cfg(feature = "python")]
@@ -721,7 +713,7 @@ impl PredicatePushDown {
             },
             #[cfg(feature = "merge_sorted")]
             lp @ MergeSorted { .. } => {
-                self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, false)
+                self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena)
             },
             // Each round reads the rows of the round before, so filters can't move into or out
             // of a recursive query.
@@ -739,7 +731,7 @@ impl PredicatePushDown {
             lp @ Resolver {
                 resolved_ir: Some(_),
                 ..
-            } => self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, false),
+            } => self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena),
             // Not resolved, but a slice was already pushed into this node. Predicates
             // influence slice sizes / indices, so absorbing them here would evaluate them
             // before the slice (see the `Slice` arm above). The resolver is only given a
