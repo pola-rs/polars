@@ -29,6 +29,12 @@
 //! call. Bytes and listings returned by a storage function own their memory and may outlive the
 //! storage object.
 //!
+//! **Object versions.** All range reads ([`Host::storage_get_range`]) of one object through one
+//! storage object see one version of it: if the object changed since the first, the read fails with
+//! `IO`. The host checks this, by the ETag for instance, as far as the store identifies versions;
+//! the plugin need not. A whole read ([`Host::storage_get`]) sees one version by itself, but a
+//! later one may see a newer version, as `_last_checkpoint` is overwritten in place.
+//!
 //! **Object names.** An object's key is exact: `a b` and `a%20b` name two objects. A URL in
 //! [`Request::table_uri`] or passed to a function of [`Host`] has a percent-encoded path, which
 //! its receiver decodes exactly once to get the key. A key ([`ListEntry::path`], `after` of
@@ -81,11 +87,11 @@
 //!   An absent log offset is returned as 1 (after the version byte). Explicit offsets, including
 //!   zero, are preserved. For an inline vector (`i`), `offset` is null and an explicit log offset
 //!   is an error (`INVALID_ARGUMENT`). Only
-//!   descriptors [`Plugin::dv_masks`] reads are returned (`storage_type` `u` or `i`, a `u`
-//!   prefix that stays inside the table root, the file's `num_records` known and at most
-//!   [`MAX_DV_MASK_ROWS`]); a table with
-//!   another kind errors with `INVALID_OPERATION` (the host's other route reads it). Nothing is
-//!   decoded by `plan`.
+//!   descriptors [`Plugin::dv_masks`] reads are returned, each with the file's `num_records`
+//!   known and at most [`MAX_DV_MASK_ROWS`], and a `u` prefix that stays inside the table root; a
+//!   table with any other errors with `INVALID_OPERATION` (the host's other route reads it). Which
+//!   `storage_type`s are read is up to the plugin: the host passes descriptors back without
+//!   interpreting them. Nothing is decoded by `plan`.
 use std::ffi::{CStr, c_void};
 
 use crate::common::{
@@ -142,7 +148,8 @@ pub struct Host {
         unsafe extern "C" fn(storage: StorageHandle, url: FfiStr) -> FfiFuture<FfiResult<FfiBuf>>,
     /// Same as `ObjectStore::get_range` (`offset..offset + length`), including out-of-range
     /// behaviour: the host adds no clamping of its own. One request: the object's size comes
-    /// with the response (`GetResult::meta.size`).
+    /// with the response (`GetResult::meta.size`). Errors with `IO` if the object changed since
+    /// an earlier range read (see "Object versions" in the module docs).
     pub storage_get_range: unsafe extern "C" fn(
         storage: StorageHandle,
         url: FfiStr,
@@ -195,8 +202,8 @@ pub struct Plugin {
     ///   top-level host or request pointer, or invalid UTF-8 in otherwise valid memory.
     /// * `IO`: the host's storage failed. Any other kind: no more is known.
     ///
-    /// The host may plan the table by another route after any error but `INVALID_ARGUMENT`, which
-    /// it raises.
+    /// The host may plan the table by another route after any error but `INVALID_ARGUMENT` and
+    /// `INVALID_INPUT`, which it raises (the latter as a Python `ValueError`, message unchanged).
     ///
     /// The plugin applies no protocol gate of its own: the host must check the header's reader
     /// version and features, and refuse a table that needs one it does not implement. It must
@@ -303,8 +310,9 @@ pub struct Request {
     /// Version to read; the latest if neither this nor `timestamp_ms` is set.
     pub version: Option<i64>,
     /// Resolve a time in milliseconds since the Unix epoch. Supplying both `timestamp_ms` and
-    /// `version` is `OTHER`. A timestamp request on a table using in-commit timestamps is
-    /// `INVALID_OPERATION`: the host's other route resolves it.
+    /// `version` is `OTHER`. A timestamp request on a table using in-commit timestamps may
+    /// return `INVALID_OPERATION` (the host's other route resolves it); a plugin that supports it
+    /// resolves the time by those timestamps, as Kernel does.
     ///
     /// For other tables, use Kernel's `latest_version_as_of` and commit file modification times.
     /// At or after the latest commit's raw time, return the latest version even if an earlier
