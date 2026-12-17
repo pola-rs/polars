@@ -23,22 +23,24 @@ pub struct FfiWeak<T: FfiSafe> {
     ptr: NonNull<T>,
 }
 
-/// Stored immediately before the value. Both sides update the counts directly, as `Arc` does:
-/// `weak` counts the `FfiWeak`s plus one for all `FfiArc`s together, and `u64::MAX` in `weak` is
-/// reserved for locking out new `FfiWeak`s. `strong` is split in three:
+/// Stored immediately before the value. Both sides update the counts directly, as `Arc` does.
+/// `strong` is split in three:
 /// - Bits 0 to 47 count the `FfiArc`s. Either side aborts if this count exceeds 2^47.
 /// - Bits 48 to 61 are reserved for counting unique references to parts of the value. An `FfiWeak`
 ///   cannot upgrade while any is set.
 /// - Bits 62 and 63 are reserved for flags, which may only carry information that is safe to
 ///   ignore. Updating the counts never changes them.
+///
+/// Whoever brings bits 0 to 61 of `strong` to zero drops the value. `weak` counts the `FfiWeak`s,
+/// plus one that is released after the value is dropped, and `u64::MAX` in `weak` is reserved for
+/// locking out new `FfiWeak`s.
 #[repr(C)]
 struct ArcHeader {
     strong: AtomicU64,
     weak: AtomicU64,
-    /// Frees the allocation once the weak count reaches 0, after the side that dropped the last
-    /// `FfiArc` dropped the value. It only deallocates: it never reads or drops the value, which may
-    /// also have been moved out or never initialized. Defined by the library that created the
-    /// value, and may be called from any thread.
+    /// Frees the allocation once the weak count reaches 0. It only deallocates: it never reads or
+    /// drops the value, which may also have been moved out or never initialized. Defined by the
+    /// library that created the value, and may be called from any thread.
     free: unsafe extern "C" fn(value: *mut ()),
 }
 
@@ -127,6 +129,7 @@ impl<T: FfiSafe> FfiWeak<T> {
         (self.ptr.addr() != NonZero::<usize>::MAX).then(|| header(&self.ptr))
     }
 
+    /// Returns `None` if there is no value, or while parts of it are uniquely referenced.
     pub fn upgrade(&self) -> Option<FfiArc<T>> {
         let strong = &self.header()?.strong;
         let mut count = strong.load(Relaxed);
