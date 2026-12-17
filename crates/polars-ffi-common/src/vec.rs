@@ -1,6 +1,6 @@
 use std::alloc::Layout;
 use std::fmt;
-use std::mem::ManuallyDrop;
+use std::mem::{DropGuard, ManuallyDrop};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
@@ -99,10 +99,11 @@ impl<T: FfiSafe> Drop for FfiVec<T> {
     fn drop(&mut self) {
         let elements: *mut [T] = &mut **self;
         self.len = 0;
-        unsafe {
-            elements.drop_in_place();
-            (self.realloc)(self, 0);
-        }
+        // Frees the buffer, also if dropping an element panics.
+        let _free = DropGuard::new(self, |this| unsafe {
+            (this.realloc)(this, 0);
+        });
+        unsafe { elements.drop_in_place() }
     }
 }
 
