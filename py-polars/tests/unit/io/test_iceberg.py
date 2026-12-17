@@ -111,7 +111,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from pyiceberg.table.snapshots import Snapshot
-    from pyiceberg.transforms import TimeTransform
+    from pyiceberg.transforms import TimeTransform, Transform
+    from pyiceberg.types import IcebergType
 
     from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
@@ -1634,6 +1635,158 @@ def test_sink_iceberg_dynamic_partition_overwrite_date_out_of_range(
     assert pl.scan_iceberg(tbl).collect()["d"].to_list() == [None]
 
 
+def _dynamic_overwrite_check(
+    tbl: pyiceberg.table.Table,
+    df: pl.DataFrame,
+    new: pl.DataFrame,
+    key: Callable[[tuple[Any, ...]], Any],
+) -> None:
+    """Overwrite `tbl`, which holds `df`, with `new`: the rows of its keys go."""
+    new.lazy().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    written = {key(row) for row in new.rows()}
+    kept = [row for row in df.rows() if key(row) not in written]
+    expected = pl.DataFrame(kept + new.rows(), schema=df.schema, orient="row")
+    assert_frame_equal(
+        _scan_sorted(tbl), expected.sort(pl.all(), nulls_last=True), check_dtypes=False
+    )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("evolved", [False, True])
+@pytest.mark.parametrize(
+    ("source", "values", "new"),
+    [
+        # Truncating the minimum wraps, as other writers do.
+        (IntegerType(), [-(2**31), -(2**31) + 7, -(2**31) + 8, -5, 5], -(2**31) + 3),
+        (LongType(), [-(2**63), -(2**63) + 8, 2**63 - 1, -1], -(2**63) + 1),
+        (StringType(), ["ab", "abc", "a", "ac", "é漢x", "é漢", "é"], "é漢q"),
+        (StringType(), ["ab", "abc", "a", "ac"], "a"),
+        (BinaryType(), [b"ab", b"abc", b"a", b"\xff\x00"], b"abq"),
+    ],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_truncate(
+    tmp_path: Path, source: IcebergType, values: list[Any], new: Any, evolved: bool
+) -> None:
+    width = 10 if isinstance(source, (IntegerType, LongType)) else 2
+    spec = PartitionSpec(PartitionField(1, 1000, TruncateTransform(width), "t"))
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", source), NestedField(2, "v", LongType())
+        ),
+        partition_spec=None if evolved else spec,
+    )
+    dtype = pl.Schema(tbl.schema().as_arrow())["a"]
+    df = pl.DataFrame({"a": [*values, None], "v": range(len(values) + 1)})
+    df = df.cast({"a": dtype})
+    df.lazy().sink_iceberg(tbl, mode="append")
+    if evolved:
+        with tbl.update_spec() as update:
+            update.add_field("a", TruncateTransform(width), "t")
+
+    def key(row: tuple[Any, ...]) -> Any:
+        a = row[0]
+        if a is None:
+            return None
+        return a - a % width if isinstance(a, int) else a[:width]
+
+    new_df = pl.DataFrame({"a": [new], "v": [9]}).cast({"a": dtype})
+    _dynamic_overwrite_check(tbl, df, new_df, key)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("first", "then"),
+    [
+        ([("b", BucketTransform(4))], []),
+        ([("d", IdentityTransform()), ("b", BucketTransform(4))], []),
+        # Older files hold rows of every bucket, or of every day.
+        ([("d", IdentityTransform())], [("b", BucketTransform(4))]),
+        ([("b", BucketTransform(4))], [("d", IdentityTransform())]),
+        # A bucket of 4 holds rows of 4 buckets of 16.
+        ([("b", BucketTransform(4))], [("-b", None), ("b16", BucketTransform(16))]),
+    ],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_bucket(
+    tmp_path: Path,
+    first: list[tuple[str, Transform[Any, Any]]],
+    then: list[tuple[str, Transform[Any, Any] | None]],
+) -> None:
+    source = {"b": 1, "b16": 1, "d": 2}
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "id", LongType()),
+            NestedField(2, "d", DateType()),
+            NestedField(3, "v", LongType()),
+        ),
+        partition_spec=PartitionSpec(
+            *(
+                PartitionField(source[name], 1000 + i, transform, name)
+                for i, (name, transform) in enumerate(first)
+            )
+        ),
+    )
+    d1, d2 = date(2026, 1, 1), date(2026, 1, 2)
+    df = pl.DataFrame(
+        {
+            "id": [*range(16), None, None, 5],
+            "d": [d1, d2] * 8 + [d1, d2, None],
+            "v": range(19),
+        }
+    )
+    df.lazy().sink_iceberg(tbl, mode="append")
+    for name, transform in then:
+        with tbl.update_spec() as update:
+            if transform is None:
+                update.remove_field(name[1:])
+            else:
+                update.add_field(("id", "d")[source[name] - 1], transform, name)
+
+    def key(row: tuple[Any, ...]) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for field in tbl.spec().fields:
+            value = row[field.source_id - 1]
+            out.append(
+                field.transform.transform(tbl.schema().find_type(field.source_id))(
+                    value
+                )
+            )
+        return tuple(out)
+
+    new = pl.DataFrame({"id": [1, 3, None], "d": [d1, d2, d2], "v": [90, 91, 92]})
+    _dynamic_overwrite_check(tbl, df, new, key)
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_truncate_promoted(
+    tmp_path: Path,
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", IntegerType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(1, 1000, TruncateTransform(10), "a_trunc")
+        ),
+    )
+    df = pl.DataFrame(
+        {"a": [-(2**31)], "v": [1]}, schema={"a": pl.Int32, "v": pl.Int64}
+    )
+    df.lazy().sink_iceberg(tbl, mode="append")
+    with tbl.update_schema() as update:
+        update.update_column("a", LongType())
+
+    # The key of the old file wrapped at 32 bits.
+    df.with_columns(
+        pl.col("a").cast(pl.Int64), v=pl.lit(2, pl.Int64)
+    ).lazy().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert pl.scan_iceberg(tbl).collect()["v"].to_list() == [2]
+    df.lazy().sink_iceberg(tbl, mode="append", schema_mode="merge")
+    assert [t.file.partition[0] for t in tbl.scan().plan_files()] == [-2147483650] * 2
+
+
 @pytest.mark.write_disk
 def test_sink_iceberg_dynamic_partition_overwrite_dotted_name(tmp_path: Path) -> None:
     tbl, _ = new_iceberg_table(
@@ -2019,12 +2172,6 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
 @pytest.mark.parametrize(
     ("schema", "partition_spec", "error", "match"),
     [
-        (
-            IcebergSchema(NestedField(1, "a", DateType())),
-            PartitionSpec(PartitionField(1, 1000, BucketTransform(4), "a_bucket")),
-            NotImplementedError,
-            "only supports identity and time",
-        ),
         (
             IcebergSchema(NestedField(1, "a", DoubleType())),
             PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "a")),

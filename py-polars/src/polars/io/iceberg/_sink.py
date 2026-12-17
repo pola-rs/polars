@@ -1105,24 +1105,85 @@ def _written_partitions(
 def _dynamic_overwrite_filter(
     table_metadata: TableMetadata, partitions: set[Record]
 ) -> BooleanExpression:
-    """Match the rows of `partitions` (of the default spec)."""
+    """Match the rows of `partitions` (of the default spec), or more with a bucket."""
+    from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, Or
+
+    if not table_metadata.spec().fields:
+        # An unpartitioned table is one partition.
+        return AlwaysTrue() if partitions else AlwaysFalse()
+    filters = list(_partition_filters(table_metadata, partitions).values())
+    if not filters:
+        return AlwaysFalse()
+    if len(filters) == 1:
+        return filters[0]
+    return Or(*filters)
+
+
+def _dynamic_overwrite_predicate(
+    table_metadata: TableMetadata, partitions: set[Record]
+) -> pl.Expr | None:
+    """
+    The rows of `partitions` (of the default spec), or None if the filter is exact.
+
+    Iceberg filters cannot express a bucket: the predicate adds its hash.
+    """
+    from pyiceberg.transforms import BucketTransform
+
+    import polars as pl
+    from polars.io.iceberg._delete import _exact_filter, _filter_predicate
+
+    spec = table_metadata.spec()
+    schema = table_metadata.schema()
+    buckets = [
+        (i, field)
+        for i, field in enumerate(spec.fields)
+        if isinstance(field.transform, BucketTransform)
+    ]
+    if not any(p[i] is not None for p in partitions for i, _ in buckets):
+        return None
+
+    # Partitions by bucket values, so that each hash is computed once per value.
+    by_buckets: dict[tuple[Any, ...], list[BooleanExpression]] = {}
+    for partition, row_filter in _partition_filters(table_metadata, partitions).items():
+        key = tuple(partition[i] for i, _ in buckets)
+        by_buckets.setdefault(key, []).append(row_filter)
+    predicates = []
+    for key, row_filters in by_buckets.items():
+        conditions = [
+            pl.any_horizontal(
+                _filter_predicate(schema, _exact_filter(schema, f)) for f in row_filters
+            )
+        ]
+        for (_, field), value in zip(buckets, key, strict=True):
+            if value is not None:
+                source = schema.find_field(field.source_id).field_type
+                bucket = _bucket_transform_expr(
+                    _iceberg_source_expr(schema, field.source_id),
+                    source,
+                    field.transform.num_buckets,  # type: ignore[attr-defined]
+                )
+                assert bucket is not None
+                conditions.append(bucket == value)
+        predicates.append(pl.all_horizontal(conditions))
+    return pl.any_horizontal(predicates)
+
+
+def _partition_filters(
+    table_metadata: TableMetadata, partitions: set[Record]
+) -> dict[Record, BooleanExpression]:
+    """Per partition, a filter on its source columns: wider for a non-null bucket."""
     from pyiceberg.expressions import (
-        AlwaysFalse,
         AlwaysTrue,
         And,
         EqualTo,
         GreaterThanOrEqual,
         IsNull,
         LessThanOrEqual,
-        Or,
         Reference,
     )
-    from pyiceberg.transforms import TimeTransform
+    from pyiceberg.transforms import BucketTransform, TimeTransform, TruncateTransform
 
     spec = table_metadata.spec()
-    if not spec.fields:
-        # An unpartitioned table is one partition.
-        return AlwaysTrue() if partitions else AlwaysFalse()
     schema = table_metadata.schema()
     sources = [
         (
@@ -1133,7 +1194,7 @@ def _dynamic_overwrite_filter(
         for field in spec.fields
     ]
 
-    partition_filters: list[BooleanExpression] = []
+    filters: dict[Record, BooleanExpression] = {}
     for partition in partitions:
         predicates: list[BooleanExpression] = []
         for i, (name, source_type, transform) in enumerate(sources):
@@ -1141,23 +1202,129 @@ def _dynamic_overwrite_filter(
             value = partition[i]
             if value is None:
                 predicates.append(IsNull(Reference(name)))  # type: ignore[call-arg]
+            elif isinstance(transform, BucketTransform):
+                # The predicate of `_dynamic_overwrite_predicate` has the hash.
+                pass
             elif isinstance(transform, TimeTransform):
                 first, last = _time_partition_range(transform, source_type, value)
                 predicates += [
                     GreaterThanOrEqual(Reference(name), first),  # type: ignore[arg-type, call-arg]
                     LessThanOrEqual(Reference(name), last),  # type: ignore[arg-type, call-arg]
                 ]
+            elif isinstance(transform, TruncateTransform):
+                predicates += _truncate_partition_filter(
+                    name, source_type, transform.width, value
+                )
             else:
                 predicates.append(EqualTo(Reference(name), value))  # type: ignore[call-arg]
-        partition_filters.append(
-            And(*predicates) if len(predicates) > 1 else predicates[0]
+        filters[partition] = (
+            AlwaysTrue()
+            if not predicates
+            else And(*predicates)
+            if len(predicates) > 1
+            else predicates[0]
+        )
+    return filters
+
+
+def _truncate_partition_filter(
+    name: str, source_type: IcebergType, width: int, value: Any
+) -> list[BooleanExpression]:
+    """The source values of a truncate partition."""
+    from pyiceberg.expressions import (
+        EqualTo,
+        GreaterThanOrEqual,
+        LessThanOrEqual,
+        Reference,
+        StartsWith,
+    )
+    from pyiceberg.types import IntegerType, LongType
+
+    if isinstance(source_type, (IntegerType, LongType)):
+        bits = 32 if isinstance(source_type, IntegerType) else 64
+        # Writers wrap the values just above the minimum into a key that is no
+        # multiple of the width.
+        first = value if value % width == 0 else value - 2**bits
+        return [
+            GreaterThanOrEqual(Reference(name), max(first, -(2 ** (bits - 1)))),  # type: ignore[arg-type, call-arg]
+            LessThanOrEqual(
+                Reference(name), min(first + width - 1, 2 ** (bits - 1) - 1)
+            ),  # type: ignore[arg-type, call-arg]
+        ]
+    # A string or binary value shorter than the width is its own partition.
+    if len(value) < width:
+        return [EqualTo(Reference(name), value)]  # type: ignore[call-arg]
+    return [StartsWith(Reference(name), value)]  # type: ignore[call-arg]
+
+
+def _may_hold_partitions(
+    table_metadata: TableMetadata, partitions: set[Record]
+) -> Callable[[DataFile], bool]:
+    """Whether a data file may hold rows of `partitions`, from its partition value.
+
+    A file of the default spec is in its partition, unless a truncate key wrapped at the
+    minimum (its width can change with type promotion). Such a file, and a file of an
+    older spec with the same bucket fields, is in their buckets.
+    """
+    from uuid import UUID
+
+    from pyiceberg.transforms import BucketTransform, TruncateTransform
+    from pyiceberg.types import IntegerType, LongType
+
+    spec = table_metadata.spec()
+    schema = table_metadata.schema()
+
+    def plain(value: Any) -> Any:
+        # Manifests give UUID values, the sink bytes.
+        return value.bytes if isinstance(value, UUID) else value
+
+    def key_of(record: Record) -> tuple[Any, ...]:
+        return tuple(plain(record[i]) for i in range(len(record)))
+
+    written = {key_of(p) for p in partitions}
+    widths = [
+        field.transform.width
+        if isinstance(field.transform, TruncateTransform)
+        and isinstance(schema.find_type(field.source_id), (IntegerType, LongType))
+        else None
+        for field in spec.fields
+    ]
+    buckets = [
+        (i, field.source_id, field.transform.num_buckets)  # type: ignore[attr-defined]
+        for i, field in enumerate(spec.fields)
+        if isinstance(field.transform, BucketTransform)
+    ]
+    # Spec id -> positions of the same bucket fields, and their written values.
+    known: dict[int, tuple[list[int], set[tuple[Any, ...]]]] = {}
+
+    def may_hold(data_file: DataFile) -> bool:
+        spec_id = data_file.spec_id
+        if spec_id == table_metadata.default_spec_id:
+            key = key_of(data_file.partition)
+            wrapped = any(
+                w is not None and v is not None and v % w != 0
+                for v, w in zip(key, widths, strict=True)
+            )
+            if not wrapped:
+                return key in written
+        if spec_id not in known:
+            fields = table_metadata.specs()[spec_id].fields
+            pairs = [
+                (i, j)
+                for j, field in enumerate(fields)
+                for i, source_id, n in buckets
+                if isinstance(field.transform, BucketTransform)
+                and field.source_id == source_id
+                and field.transform.num_buckets == n
+            ]
+            values = {tuple(p[i] for i, _ in pairs) for p in partitions}
+            known[spec_id] = ([j for _, j in pairs], values)
+        positions, values = known[spec_id]
+        return not positions or (
+            tuple(data_file.partition[j] for j in positions) in values
         )
 
-    if not partition_filters:
-        return AlwaysFalse()
-    if len(partition_filters) == 1:
-        return partition_filters[0]
-    return Or(*partition_filters)
+    return may_hold
 
 
 def _time_partition_range(
@@ -1199,19 +1366,26 @@ def _time_partition_range(
 
 
 def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
-    from pyiceberg.transforms import IdentityTransform, TimeTransform
+    from pyiceberg.transforms import (
+        BucketTransform,
+        IdentityTransform,
+        TimeTransform,
+        TruncateTransform,
+    )
     from pyiceberg.types import DoubleType, FloatType, UUIDType
 
     from polars.io.iceberg._delete import _under_optional_struct
 
+    # The sink refuses the transforms and source types it cannot write.
+    supported = (IdentityTransform, TimeTransform, BucketTransform, TruncateTransform)
     for field in spec.fields:
-        if not isinstance(field.transform, (IdentityTransform, TimeTransform)):
+        source_type = schema.find_field(field.source_id).field_type
+        if not isinstance(field.transform, supported):
             msg = (
-                "partition_overwrite='dynamic' only supports identity and time partition "
-                f"transforms, got {field.transform} for partition field '{field.name}'"
+                "partition_overwrite='dynamic' does not support the partition "
+                f"transform {field.transform} (partition field '{field.name}')"
             )
             raise NotImplementedError(msg)
-        source_type = schema.find_field(field.source_id).field_type
         # NaN partition values cannot be matched with `EqualTo`.
         if isinstance(source_type, (FloatType, DoubleType)):
             msg = (
@@ -1219,8 +1393,10 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
                 f"partition source columns (partition field '{field.name}')"
             )
             raise NotImplementedError(msg)
-        # PyIceberg 0.12 never matches uuid partition values (#31695).
-        if isinstance(source_type, UUIDType):
+        # PyIceberg 0.12 never matches uuid partition values (#31695). Buckets are integers.
+        if isinstance(source_type, UUIDType) and not isinstance(
+            field.transform, BucketTransform
+        ):
             msg = (
                 "partition_overwrite='dynamic' does not support uuid partition "
                 f"source columns (partition field '{field.name}')"
@@ -1362,6 +1538,10 @@ def _partition_key_exprs(
             expr = _temporal_transform_expr(expr, source_type, transform)
         elif isinstance(transform, TruncateTransform):
             if isinstance(source_type, (IntegerType, LongType)):
+                # The key wraps at the width of the source type.
+                expr = expr.cast(
+                    pl.Int64 if isinstance(source_type, LongType) else pl.Int32
+                )
                 expr = expr - expr % transform.width
             elif isinstance(source_type, StringType):
                 expr = expr.str.slice(0, transform.width)
@@ -2506,9 +2686,13 @@ class IcebergSinkState:
         ):
             raise ValidationException(_SPEC_CHANGED)
         partitions: set[Record] = set()
+        exact: pl.Expr | None = None
+        may_hold = None
         if self.dynamic_partition_overwrite:
             partitions = _written_partitions(table.metadata, sinked_files)
             delete_filter = _dynamic_overwrite_filter(table.metadata, partitions)
+            exact = _dynamic_overwrite_predicate(table.metadata, partitions)
+            may_hold = _may_hold_partitions(table.metadata, partitions)
         elif self.overwrite_filter is not None:
             # Converted from a `pl.Expr` when the sink was resolved.
             delete_filter = self.overwrite_filter  # type: ignore[assignment]
@@ -2529,15 +2713,22 @@ class IcebergSinkState:
         removed: list[DataFile] = []
         rewritten: list[_IcebergSinkedFile] = []
         rewritten_sort_order_id = None
-        if delete_filter == AlwaysTrue():
+        if delete_filter == AlwaysTrue() and exact is None:
             removed = _live_data_files(base)
         elif delete_filter != AlwaysFalse():
             schema = table.schema()
             delete_filter = _exact_filter(schema, delete_filter)
-            predicate = _filter_predicate(schema, delete_filter)
+            predicate = (
+                _filter_predicate(schema, delete_filter) if exact is None else exact
+            )
             # files proven whole from metadata are not read
             removed, may_match = _classify_files(
-                base, delete_filter, whole_partitions=partitions
+                base,
+                delete_filter,
+                whole_partitions=partitions,
+                may_hold=may_hold,
+                # A filter wider than the partitions proves nothing whole.
+                prove_whole=exact is None,
             )
             try:
                 candidates = _candidate_tasks(base, delete_filter) if may_match else []

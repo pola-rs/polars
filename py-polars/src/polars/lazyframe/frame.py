@@ -3141,10 +3141,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         partition_overwrite : {'dynamic'}
             With ``mode='overwrite'``, only delete the existing rows of the
             partitions that the incoming data is written to. An unpartitioned table
-            is one partition. The partition spec can use only identity and time
-            (year, month, day, hour) transforms, on source columns that are not
-            floating-point, uuid, nanosecond timestamps, or nested within a nullable
-            struct. Dates of time transforms must be in the years 1 to 9999.
+            is one partition. The partition spec can use identity, time (year, month,
+            day, hour), truncate and bucket transforms, on source columns that are not
+            floating-point, uuid (except for bucket), nanosecond timestamps, or nested
+            within a nullable struct. Dates of time transforms must be in the years 1
+            to 9999.
             If there is no incoming data, nothing is deleted. Data files written under
             an earlier partition spec lose exactly the rows of those partitions.
 

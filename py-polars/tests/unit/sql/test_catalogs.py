@@ -4776,6 +4776,25 @@ def test_insert_overwrite_catalog_table_dynamic(lake: CountingCatalog) -> None:
     assert ids() == [7]
 
 
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_dynamic_bucket(lake: CountingCatalog) -> None:
+    from pyiceberg.transforms import BucketTransform
+    from pyiceberg.types import IntegerType
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, ts TIMESTAMP) PARTITION BY (day(ts))")
+    rows = ", ".join(f"({i}, TIMESTAMP '2026-01-01 10:00:00')" for i in range(1, 9))
+    ctx.execute(f"INSERT INTO e VALUES {rows}")
+    ctx.execute("ALTER TABLE e SET PARTITIONED BY (day(ts), bucket(4, id))")
+    ctx.execute("SET partition_overwrite = 'dynamic'")
+    ctx.execute("INSERT OVERWRITE e VALUES (1, TIMESTAMP '2026-01-01 12:00:00')")
+
+    # Only the rows of the bucket of id 1 on that day are replaced.
+    bucket = BucketTransform(4).transform(IntegerType())
+    kept = [i for i in range(2, 9) if bucket(i) != bucket(1)]
+    assert [row[0] for row in table_rows(lake, "tpch", "e")] == sorted([1, *kept])
+
+
 @pytest.mark.parametrize(
     "query",
     [
