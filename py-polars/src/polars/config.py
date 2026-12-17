@@ -249,6 +249,7 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
     _original_runtime_state: dict[str, Any] | None = None
     _apply_on_context_enter: bool = False
     _restore_defaults_on_enter: bool = False
+    _nesting_depth: int = 0
 
     def __init__(
         self,
@@ -353,6 +354,7 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
                 self.restore_defaults()
         elif self._original_runtime_state is None:
             self._original_runtime_state = _snapshot_runtime_vars()
+        self._nesting_depth += 1
         if self._context_options and (reentering or self._apply_on_context_enter):
             self._set_config_params(**self._context_options)
         return self
@@ -364,6 +366,11 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
         exc_tb: TracebackType | None,
     ) -> None:
         """Reset any Config options that were set within the scope."""
+        self._nesting_depth = max(self._nesting_depth - 1, 0)
+        if self._nesting_depth > 0:
+            # This is an inner scope of nested entries; the saved state belongs
+            # to the outermost entry, so only its exit restores it.
+            return
         self.restore_defaults().load(self._original_state)
         if self._original_runtime_state is not None:
             _restore_runtime_vars(self._original_runtime_state)

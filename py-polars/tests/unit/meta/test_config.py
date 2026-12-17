@@ -1050,7 +1050,9 @@ def test_auto_structify_env_var_removed_28776(plmonkeypatch: PlMonkeyPatch) -> N
 
 def test_config_exit_restores_original_state_31558() -> None:
     df = pl.DataFrame({"value": [42]})
-    config = pl.Config(tbl_hide_column_data_types=True)
+    # `apply_on_context_enter=True` defers the settings so that the baseline is
+    # observable before the context is entered.
+    config = pl.Config(tbl_hide_column_data_types=True, apply_on_context_enter=True)
 
     # The value is shown before the settings apply, and again once the context exits.
     assert "i64" in str(df)
@@ -1062,7 +1064,7 @@ def test_config_exit_restores_original_state_31558() -> None:
 
 def test_config_reenter_context_manager_31558() -> None:
     df = pl.DataFrame({"value": [42]})
-    config = pl.Config(tbl_hide_column_data_types=True)
+    config = pl.Config(tbl_hide_column_data_types=True, apply_on_context_enter=True)
 
     # The settings apply again on re-entry and are lifted again on its exit.
     assert "i64" in str(df)
