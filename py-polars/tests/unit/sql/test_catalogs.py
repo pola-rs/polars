@@ -11205,8 +11205,9 @@ def test_call_rewrite_data_files_fails_after_commit(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_rewrite_data_files_unknown_outcome_names_kept_files(
-    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
     from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
@@ -11217,8 +11218,11 @@ def test_call_rewrite_data_files_unknown_outcome_names_kept_files(
     def fail(self: Any) -> None:
         # after the commit: the catalog is gone
         monkeypatch.setattr(lake, "load_table", unavailable)
-        msg = "could not refresh"
-        raise CommitStateUnknownException(msg)
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
+        raise OSError
 
     ctx = lake_ctx(lake)
     ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
@@ -11236,7 +11240,16 @@ def test_call_rewrite_data_files_unknown_outcome_names_kept_files(
     monkeypatch.setattr(lake, "commit_table", append_first)
     with pytest.raises(CommitStateUnknownException) as exc:
         ctx.execute(rewrite_all("lineitem"))
-    assert any("data files kept under" in n for n in exc.value.__notes__)
+    [kept] = [
+        m.group(1)
+        for n in exc.value.__notes__
+        if (m := re.search(r"data files kept under '(.+)'", n))
+    ]
+    monkeypatch.undo()
+    # the directory holds the file of the landed compaction
+    table = lake.load_table(("tpch", "lineitem"))
+    paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert any(path.startswith(kept) for path in paths)
 
 
 NO_COLON_IN_NAMES = pytest.mark.skipif(
@@ -11688,8 +11701,12 @@ def test_call_add_files_concurrent_change(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_add_files_landed_reads_table_once(
-    lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unknown: bool,
 ) -> None:
     from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
@@ -11699,8 +11716,10 @@ def test_call_add_files_landed_reads_table_once(
     def fail(self: Any) -> None:
         # after the commit: one more read succeeds
         monkeypatch.setattr(lake, "load_table", load_once)
-        msg = "could not refresh"
-        raise CommitStateUnknownException(msg)
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
+        raise OSError
 
     write_files(
         tmp_path / "landing", {"a.parquet": pl.DataFrame({"k": [7], "v": ["g"]})}
@@ -11728,6 +11747,8 @@ def test_call_add_files_landed_reads_table_once(
     out = add_files(table, f"file://{tmp_path / 'landing'}", check_duplicate_files=True)
     assert out[0] == 1
     monkeypatch.setattr(lake, "load_table", load_table)
+    # the table is the one that landed
+    assert table.metadata_location == load_table(table.name()).metadata_location
     assert len(table_rows(lake, "tpch", "lineitem")) == 4
 
 
