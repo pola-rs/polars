@@ -4,6 +4,7 @@ use std::sync::Arc;
 use polars_arrow::array::Array;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::{DataType, ExplodeOptions, Series, exploded_row_offsets};
+use polars_error::polars_bail;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::scratch_vec::ScratchVec;
 
@@ -149,7 +150,7 @@ fn exploded_len_upper_bound(s: &Series, options: ExplodeOptions) -> PolarsResult
         },
         #[cfg(feature = "dtype-array")]
         DataType::Array(_, width) => bound = s.len() * usize::max(*width, 1),
-        dt => unreachable!("unexpected non-explodable dtype: {dt}"),
+        dt => polars_bail!(SchemaMismatch: "unexpected non-explodable dtype: {dt}"),
     }
     Ok(bound)
 }
