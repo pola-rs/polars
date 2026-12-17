@@ -1,3 +1,4 @@
+use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::LazyLock;
 
@@ -17,7 +18,6 @@ use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use polars_utils::unique_id::UniqueId;
-use polars_utils::with_drop::WithDrop;
 
 use super::convert_utils::{SplitPredicates, simplify_predicate};
 use super::stack_opt::ConversionOptimizer;
@@ -1472,7 +1472,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             let orig_opt_flags = *ctxt.opt_flags;
             *ctxt.opt_flags |= OptFlags::STREAMING;
 
-            let mut ctxt = WithDrop::new(ctxt, |ctxt| {
+            let mut ctxt = DropGuard::new(ctxt, |ctxt| {
                 *ctxt.opt_flags = orig_opt_flags;
             });
 
