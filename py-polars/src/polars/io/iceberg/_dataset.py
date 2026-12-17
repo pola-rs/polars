@@ -49,8 +49,8 @@ from polars.io.iceberg._utils import (
     filter_for_required_is_null,
     filter_for_scan_schema,
     filter_for_truncate_overflow,
-    filter_with_nan_ordering,
     name_mapping_by_field_id,
+    to_pruning_filter,
     try_convert_pyarrow_predicate,
 )
 from polars.io.scan_options.cast_options import ScanCastOptions
@@ -905,9 +905,7 @@ class IcebergScanResolver:
                 try:
                     file_infos = plan_files(
                         scan.filter(
-                            filter_with_nan_ordering(
-                                iceberg_table_filter, iceberg_schema
-                            )
+                            to_pruning_filter(iceberg_table_filter, iceberg_schema)
                         ),
                         load_manifests,
                     )

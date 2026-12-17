@@ -7630,10 +7630,11 @@ def test_scan_iceberg_min_max_statistics_filter(
                 ("TimeType_max", "11:30:00"),
                 ("TimestampType_nc", "0"),
                 ("TimestampType_min", "2025-01-01 00:00:00.000000"),
-                ("TimestampType_max", "2025-01-01 00:00:00.000000"),
+                # Raised to the end of the millisecond.
+                ("TimestampType_max", "2025-01-01 00:00:00.000999"),
                 ("TimestamptzType_nc", "0"),
                 ("TimestamptzType_min", "2025-01-01 00:00:00.000000+00:00"),
-                ("TimestamptzType_max", "2025-01-01 00:00:00.000000+00:00"),
+                ("TimestamptzType_max", "2025-01-01 00:00:00.000999+00:00"),
                 ("StringType_nc", "0"),
                 ("StringType_min", "A"),
                 ("StringType_max", "A"),
@@ -7686,6 +7687,7 @@ def test_scan_iceberg_min_max_statistics_filter(
     ).filter(pl.first() != pl.last())
 
     # Float statistics are available after coalescing from an identity partition field.
+    # Partition values are exact, so their timestamps are not raised.
     assert_frame_equal(
         coalesced_ne_non_coalesced,
         pl.DataFrame(
@@ -7705,6 +7707,26 @@ def test_scan_iceberg_min_max_statistics_filter(
                 (
                     {"column": "DoubleType_max", "column_0": None},
                     {"column": "DoubleType_max", "column_0": "1.0"},
+                ),
+                (
+                    {
+                        "column": "TimestampType_max",
+                        "column_0": "2025-01-01 00:00:00.000999",
+                    },
+                    {
+                        "column": "TimestampType_max",
+                        "column_0": "2025-01-01 00:00:00.000000",
+                    },
+                ),
+                (
+                    {
+                        "column": "TimestamptzType_max",
+                        "column_0": "2025-01-01 00:00:00.000999+00:00",
+                    },
+                    {
+                        "column": "TimestamptzType_max",
+                        "column_0": "2025-01-01 00:00:00.000000+00:00",
+                    },
                 ),
             ],
             orient="row",

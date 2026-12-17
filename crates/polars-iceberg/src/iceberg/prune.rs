@@ -21,7 +21,7 @@ use crate::iceberg::manifest::{DataFile, FieldSummary, ManifestFile};
 #[cfg(test)]
 use crate::iceberg::spec::PartitionField;
 use crate::iceberg::spec::{PartitionSpec, PrimitiveType, Schema, Transform, Type};
-use crate::iceberg::values::parse_uuid;
+use crate::iceberg::values::{parse_uuid, skipping_upper_bound};
 
 const MICROS_PER_HOUR: i64 = 3_600_000_000;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -621,7 +621,7 @@ fn predicate_metrics_might_match(p: &Predicate, file: &DataFile) -> bool {
                 return matches!(p.op, Op::Gt | Op::GtEq);
             }
             let lower = file.lower_bound(id).and_then(|b| decode_bound(b, &p.ty));
-            let upper = file.upper_bound(id).and_then(|b| decode_bound(b, &p.ty));
+            let upper = skipping_upper_bound(file, id, &p.ty).and_then(|b| decode_bound(&b, &p.ty));
             bounds_might_match(p, lower.as_ref(), upper.as_ref(), may_have_nan)
         },
     }

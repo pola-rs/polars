@@ -22,6 +22,7 @@ import sys
 import uuid
 import warnings
 from collections import Counter
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -57,6 +58,8 @@ from pyiceberg.types import (
     LongType,
     NestedField,
     StringType,
+    TimestampType,
+    TimestamptzType,
 )
 
 from tests.unit.io.test_iceberg import (
@@ -555,6 +558,63 @@ def test_iceberg_plugin_fast_deletion_count_duplicate_deletes(
     assert lf.collect(engine=engine).height == 0
     # The count is not exact with duplicate deletes, but does not fail.
     assert lf.select(pl.len()).collect(engine=engine).item() == 0
+
+
+@requires_plugin_0_2
+@pytest.mark.parametrize("planner", ["plugin", "pyiceberg"])
+@pytest.mark.parametrize("tz", [None, "UTC"])
+def test_iceberg_plugin_truncated_timestamp_upper_bound(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, planner: str, tz: str | None
+) -> None:
+    # OneLake truncates the upper bounds of timestamps to milliseconds.
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", planner)
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "ts", TimestampType() if tz is None else TimestamptzType())
+        ),
+    )
+    field = pa.field("ts", pa.timestamp("us", tz), metadata={b"PARQUET:field_id": b"1"})
+    ms = 1_700_000_000_123_000
+    # The second file has a valid bound.
+    for lower, upper, bound in [
+        (ms, ms + 900, ms),
+        (ms - 900, ms + 1, ms + 1),
+    ]:
+        data = pa.table({"ts": pa.array([lower, upper], field.type)})
+        tbl = _append_hand_built_data_file(
+            tbl,
+            data.cast(pa.schema([field])),
+            lower_bounds={1: struct.pack("<q", lower)},
+            upper_bounds={1: struct.pack("<q", bound)},
+        )
+
+    ts = pl.col("ts")
+    value = pl.Series([ms + 900]).cast(pl.Datetime("us", tz)).item()
+    below = value - timedelta(microseconds=400)
+    predicates = [
+        ts > below,
+        ts >= value,
+        ts == value,
+        ts.is_in([value, value + timedelta(days=1)]),
+        ts.is_between(below, value),
+    ]
+    lf = pl.scan_iceberg(tbl)
+    appended = pl.scan_iceberg(
+        tbl, to_snapshot_id_inclusive=tbl.metadata.current_snapshot_id
+    )
+    for predicate in predicates:
+        assert lf.filter(predicate).collect().height == 1
+        assert appended.filter(predicate).collect().height == 1
+
+    # It is still skipped.
+    exact = next(
+        f.file_path
+        for f in _plugin_data_files(tbl)
+        if struct.unpack("<q", f.upper_bounds[1])[0] == ms + 1
+    )
+    Path(_local_path(exact)).unlink()
+    assert lf.filter(ts >= value).collect().height == 1
 
 
 @pytest.mark.parametrize("fast_deletion_count", [False, True])
