@@ -1508,6 +1508,24 @@ def test_sink_iceberg_dynamic_partition_overwrite_earlier_spec(
 
 
 @pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_dotted_name(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "s.f", LongType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(1, 1000, IdentityTransform(), "s.f")
+        ),
+    )
+    pl.LazyFrame({"s.f": [1, 2], "v": [1, 2]}).sink_iceberg(tbl, mode="append")
+    pl.LazyFrame({"s.f": [1], "v": [3]}).sink_iceberg(
+        tbl, mode="overwrite", partition_overwrite="dynamic"
+    )
+    assert sorted(pl.scan_iceberg(tbl).collect()["v"]) == [2, 3]
+
+
+@pytest.mark.write_disk
 def test_sink_iceberg_dynamic_partition_overwrite_nested_source(
     tmp_path: Path,
 ) -> None:

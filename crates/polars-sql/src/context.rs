@@ -2534,7 +2534,11 @@ impl SQLContext {
                 transaction_keywords(stmt)
             ),
             Statement::Set(set) => {
-                partition_overwrite_of(set)?;
+                // The value is checked after binding.
+                polars_ensure!(
+                    sets_partition_overwrite(set),
+                    SQLInterface: "{}", unsupported_set(set)
+                );
                 polars_ensure!(
                     !self.single_statement,
                     SQLInterface: "`SET` has no effect here, as the context runs one statement; use it with `SQLContext.execute`"
@@ -11337,16 +11341,31 @@ pub(crate) fn kind_of(node: &impl std::fmt::Debug) -> String {
 }
 
 /// The mode that `SET partition_overwrite` gives; any other `SET` is refused.
+/// Whether `set` assigns one value to `partition_overwrite`.
+fn sets_partition_overwrite(set: &Set) -> bool {
+    matches!(
+        set,
+        Set::SingleAssignment {
+            scope: None,
+            hivevar: false,
+            variable: ObjectName(variable),
+            values,
+        } if values.len() == 1
+            && matches!(variable.as_slice(), [ObjectNamePart::Identifier(name)]
+                if name.value.eq_ignore_ascii_case("partition_overwrite"))
+    )
+}
+
+fn unsupported_set(set: &Set) -> String {
+    format!(
+        "`{set}` is not supported; the one setting is `SET partition_overwrite = 'dynamic'` (or 'static', the default)"
+    )
+}
+
 fn partition_overwrite_of(set: &Set) -> PolarsResult<PartitionOverwrite> {
-    if let Set::SingleAssignment {
-        scope: None,
-        hivevar: false,
-        variable: ObjectName(variable),
-        values,
-    } = set
-        && let ([ObjectNamePart::Identifier(name)], [value]) =
-            (variable.as_slice(), values.as_slice())
-        && name.value.eq_ignore_ascii_case("partition_overwrite")
+    if sets_partition_overwrite(set)
+        && let Set::SingleAssignment { values, .. } = set
+        && let [value] = values.as_slice()
     {
         let mode = match value {
             SQLExpr::Identifier(mode) if mode.quote_style.is_none() => mode.value.as_str(),
@@ -11363,10 +11382,7 @@ fn partition_overwrite_of(set: &Set) -> PolarsResult<PartitionOverwrite> {
             return Ok(PartitionOverwrite::Dynamic);
         }
     }
-    polars_bail!(
-        SQLInterface: "`{}` is not supported; the one setting is `SET partition_overwrite = 'dynamic'` (or 'static', the default)",
-        set
-    )
+    polars_bail!(SQLInterface: "{}", unsupported_set(set))
 }
 
 /// The leading keywords of transaction statement `statement`: `BEGIN`, `SET TRANSACTION`.

@@ -22,7 +22,6 @@ from polars.io.iceberg._utils import (
     _cast_columns,
     _exact_col,
     _exact_field,
-    _is_null_pushdown_safe,
     _normalize_windows_iceberg_file_uri,
     predicate_to_pyiceberg_delete_filter,
 )
@@ -1130,6 +1129,8 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
     from pyiceberg.transforms import IdentityTransform
     from pyiceberg.types import DoubleType, FloatType
 
+    from polars.io.iceberg._delete import _under_optional_struct
+
     for field in spec.fields:
         if not isinstance(field.transform, IdentityTransform):
             msg = (
@@ -1154,9 +1155,7 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
             raise NotImplementedError(msg)
         # A null optional ancestor makes the source column null, which
         # `IsNull` does not match.
-        source_name = schema.find_column_name(field.source_id)
-        assert source_name is not None
-        if not _is_null_pushdown_safe(source_name.split("."), schema):
+        if _under_optional_struct(schema, field.source_id):
             msg = (
                 "partition_overwrite='dynamic' does not support partition source "
                 f"columns nested within an optional struct (partition field "

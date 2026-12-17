@@ -869,8 +869,10 @@ registered again. A query that reads the table itself, as in an incremental load
 
 On a table of a catalog attached with :meth:`SQLContext.register_catalog`, it writes the
 rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
-``INSERT OVERWRITE`` fails if that writer added rows, unless the table's
-``write.delete.isolation-level`` is ``snapshot``.
+``INSERT OVERWRITE`` fails if that writer added rows that it may replace: any rows, or after
+``SET partition_overwrite = 'dynamic'`` rows that may be in its partitions (see
+:ref:`SET <set>`). It does not fail if the table's ``write.delete.isolation-level`` is
+``snapshot``.
 
 ``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, and
 ``INSERT OVERWRITE`` replaces its rows, with the table's current schema. The ``main`` branch
@@ -955,19 +957,21 @@ Choose what :ref:`INSERT OVERWRITE <insert>` of a catalog table replaces, until 
   rows go to, and keeps the other partitions. If the query gives no rows, nothing changes.
   An unpartitioned table counts as one partition. A column list must name every column the
   partitions are built from (write ``NULL`` for the null partition). Rows that another writer
-  adds to other partitions at the same time do not make it fail.
+  adds to other partitions at the same time do not make it fail, if the column statistics of
+  the new files show that they are in other partitions.
 
 ``'dynamic'`` does not support a table partitioned by a transform, such as ``day(ts)``, nor by
-a floating-point column, a nanosecond timestamp, or a field of a nullable struct. Registered
-tables ignore the setting: ``INSERT OVERWRITE`` replaces all their rows. There are no other
-settings.
+a floating-point column, a nanosecond timestamp, or a field of a nullable struct. Nor does it
+support a partition field that was removed from a format version 1 table, which stays as a
+``void`` field. Registered tables ignore the setting: ``INSERT OVERWRITE`` replaces all their
+rows. There are no other settings.
 
 **Example:**
 
-.. code-block:: sql
+.. code-block:: python
 
-    SET partition_overwrite = 'dynamic'
-    INSERT OVERWRITE lake.sales.orders SELECT * FROM orders_of_today
+    ctx.execute("SET partition_overwrite = 'dynamic'")
+    ctx.execute("INSERT OVERWRITE lake.sales.orders SELECT * FROM orders_of_today")
 
 .. _show_functions:
 

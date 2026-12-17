@@ -4742,7 +4742,7 @@ def test_insert_overwrite_catalog_table_dynamic(lake: CountingCatalog) -> None:
     # Another context has the default.
     lake_ctx(lake).execute("INSERT OVERWRITE e VALUES (6, DATE '2026-01-01')")
     assert ids() == [6]
-    ctx.execute("SET PARTITION_OVERWRITE TO static")
+    ctx.execute("SET PARTITION_OVERWRITE TO ?", params=["static"])
     ctx.execute("INSERT OVERWRITE e VALUES (7, DATE '2026-01-02')")
     assert ids() == [7]
 
