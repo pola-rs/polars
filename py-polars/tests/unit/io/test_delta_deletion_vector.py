@@ -18,7 +18,10 @@ from deltalake import DeltaTable
 from pyroaring import BitMap  # type: ignore[import-not-found]
 
 import polars as pl
-from polars.io.delta._dataset import _extract_delta_deletion_vectors
+from polars.io.delta._dataset import (
+    _deltalake_scan_input,
+    _extract_delta_deletion_vectors,
+)
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
@@ -639,6 +642,27 @@ def test_scan_delta_dv_single(
             f"[PostApplyExtraOps]: rows_before: {rows_before}, rows_after: {rows_after}"
         )
         assert expected_msg in capture
+
+
+@pytest.mark.write_disk
+def test_scan_delta_dv_read_at_plan_time(tmp_path: Path) -> None:
+    path = tmp_path / "delta_table"
+    create_dv_table(path, pl.DataFrame({"a": range(5)}).to_arrow(), [1, 3])
+    table = DeltaTable(path)
+    scan_input = _deltalake_scan_input(
+        table, table_uri=table.table_uri, load_statistics=False, verbose=False
+    )
+    callback = scan_input.deletion_vector_callback
+    assert callback is not None
+
+    # The shared table changes before the scan is collected.
+    table.deletion_vectors = lambda: pa.table(  # type: ignore[method-assign]
+        {"filepath": pa.array([], pa.string())}
+    )
+    requested = pl.DataFrame({"path": table.file_uris()})
+    selection_vector = callback(requested)["selection_vector"]
+    assert selection_vector[0] is not None
+    assert selection_vector[0].to_list()[:4] == [True, False, True, False]
 
 
 @pytest.mark.slow

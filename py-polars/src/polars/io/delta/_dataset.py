@@ -63,8 +63,15 @@ def _table_root(table_uri: str) -> str:
     """Return the table prefix used by native scan paths."""
     # Match file_uris() for local paths and our lakefs-to-s3 rewrite.
     root = table_uri.removeprefix("file://").replace("lakefs://", "s3://", 1)
-    # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t".
-    if len(root) > 2 and root[0] == "/" and root[2] == ":" and root[1].isalpha():
+    # Windows: "file:///C:/t" -> "/C:/t", but file_uris() gives "C:/t". Elsewhere
+    # "/C:/t" is a directory named `C:` below the root.
+    if (
+        sys.platform == "win32"
+        and len(root) > 2
+        and root[0] == "/"
+        and root[2] == ":"
+        and root[1].isalpha()
+    ):
         root = root[1:]
     return root if root.endswith("/") else root + "/"
 
@@ -85,6 +92,90 @@ def _source_sizes(
             return None
         out.append(size)
     return out
+
+
+_ADD_SCHEME_AUTHORITY = r"^[A-Za-z][A-Za-z0-9+.\\-]*://[^/]*/?"
+
+
+def _check_add_actions_order(paths: list[str], add_actions: pl.DataFrame) -> None:
+    """Raise unless the add actions are in the order of `paths` (`file_uris()`)."""
+    # The add path, without a `scheme://authority` (shallow clones, `s3://`, lakefs
+    # hold absolute paths), is compared segment by segment with the end of its
+    # `file_uris()` entry: the partition folders and the file name, so a swap of
+    # same-named files in different partition folders is caught. The table root is
+    # never compared: its rendering differs per backend and deltalake version (the
+    # local root is encoded in `table_uri` but not in file paths, roots may hold spaces,
+    # `#` or non-ASCII characters), and every such mismatch would reject a correct
+    # table. Each segment pair matches in its raw or once-decoded form, as
+    # `file_uris()` decodes once (local) or re-encodes some characters (S3, `Café=New
+    # York` partitions); segments split on `/` and `\` (Windows UNC `file_uris()` use
+    # backslashes), and an add path with an encoded `%2F` is also split after decoding.
+    # Empty segments are dropped (deltalake builds `file_uris()` through object_store
+    # paths, which drop a leading or trailing `/` and `//`). Whatever
+    # `uri.endswith(unquote(add_path))` accepts is accepted here too. The raw-or-decoded
+    # matching can also accept a swap that comparison rejects when a name holds a
+    # literal `%XX` (local `x%41.parquet` against add `xA.parquet`), as can the `%20`
+    # fast path.
+    if "path" not in add_actions.columns or add_actions.height != len(paths):
+        msg = "delta add actions are not in file_uris() order"
+        raise ComputeError(msg)
+    add = pl.col("add").str.replace(_ADD_SCHEME_AUTHORITY, "")
+    uri = pl.col("uri")
+
+    def ends_with(path: pl.Expr) -> pl.Expr:
+        return uri.str.ends_with("/" + path) | (uri == path)
+
+    # Vectorized: an add path that is the exact end of its URI at a segment boundary,
+    # raw or with `%20` decoded (the usual difference for local URIs).
+    differing = (
+        pl.DataFrame(
+            {
+                "uri": pl.Series(paths, dtype=pl.String),
+                "add": add_actions["path"].cast(pl.String),
+            }
+        )
+        .with_row_index()
+        .filter(
+            pl.col("add").is_null()
+            | ~(
+                ~add.str.contains("\\", literal=True)
+                & (
+                    ends_with(add)
+                    | ends_with(add.str.replace_all("%20", " ", literal=True))
+                )
+            )
+        )
+        .select("index", "uri", "add")
+    )
+    if differing.height == 0:
+        return
+    import re
+    from urllib.parse import unquote
+
+    def split(x: str) -> list[str]:
+        return [segment for segment in re.split(r"[/\\]", x) if segment]
+
+    def segments_match(u: str, a: str) -> bool:
+        return bool({u, unquote(u)} & {a, unquote(a)})
+
+    def matches(uri: str, add: str | None) -> bool:
+        if add is None:
+            return False
+        uri_segments = split(uri)
+        add = re.sub(_ADD_SCHEME_AUTHORITY, "", add)
+        for add_segments in (split(add), split(unquote(add))):
+            k = len(add_segments)
+            if 0 < k <= len(uri_segments) and all(
+                segments_match(u, a)
+                for u, a in zip(uri_segments[-k:], add_segments, strict=True)
+            ):
+                return True
+        return False
+
+    for uri_, add_ in zip(differing["uri"], differing["add"], strict=True):
+        if not matches(uri_, add_):
+            msg = "delta add actions are not in file_uris() order"
+            raise ComputeError(msg)
 
 
 _STATISTICS_COLUMNS = ("num_records", "partition", "min", "max", "null_count")
@@ -149,6 +240,10 @@ def _deltalake_scan_input(
     table: DeltaTable, *, table_uri: str, load_statistics: bool, verbose: bool
 ) -> _DeltaScanInput:
     """Pair deltalake's file list, sizes and add actions into one file table."""
+    # Everything below is read from one snapshot: the version is read first and checked
+    # last, and a shared table refreshed in between raises (the schema, partition
+    # columns or files may belong to another version).
+    version = table.version()
     partition_columns = set(table.metadata().partition_columns)
     schema = Schema(table.schema())
 
@@ -157,7 +252,16 @@ def _deltalake_scan_input(
     if verbose:
         eprint("DeltaDataset: to_dataset_scan(): begin path expansion")
 
+    # file_uris(), the sizes and get_add_actions() are separate calls into delta-rs:
+    # for one loaded snapshot they list the same active files in the same order (both
+    # walk its materialized add batches), so a path and its add action pair by
+    # position. The version guard catches a refresh in between, but not one away and
+    # back, so the file names of the add actions are also checked against `paths`.
     paths = table.file_uris()
+
+    if len(set(paths)) != len(paths):
+        msg = "deltalake listed two files of the table under the same path"
+        raise ComputeError(msg)
 
     if table_uri.startswith("lakefs://"):
         paths = [path.replace("lakefs://", "s3://") for path in paths]
@@ -176,54 +280,74 @@ def _deltalake_scan_input(
         paths, _table_root(table.table_uri), table._table.get_add_file_sizes()
     )
 
+    add_actions = None
+    if load_statistics or partition_columns:
+        add_actions = pl.DataFrame(table.get_add_actions())
+
+    protocol = table.protocol()
+    reader_features = protocol.reader_features
+    _check_reader_protocol(protocol.min_reader_version, reader_features)
+
     if source_sizes is None and verbose:
         eprint(
             "DeltaDataset: to_dataset_scan(): "
             "cannot pair add file sizes with file_uris(), skipping sizes"
         )
 
-    # Partition values come from the log, as paths need not be hive-style, so
-    # partitioned tables load the add actions even when statistics are not needed.
-    add_actions = None
-    if load_statistics or partition_columns:
-        add_actions = pl.DataFrame(table.get_add_actions())
-        if partition_columns:
-            from urllib.parse import unquote
-
-            if not all(
-                path.endswith(unquote(add_path))
-                for path, add_path in zip(paths, add_actions["path"], strict=True)
-            ):
-                msg = "delta add actions are not in file_uris() order"
-                raise ComputeError(msg)
-
-    protocol = table.protocol()
-    reader_features = protocol.reader_features
     has_deletion_vectors = (
         reader_features is not None and "deletionVectors" in reader_features
     )
 
-    deletion_vector_callback = None
+    # The deletion vectors are read now, inside the guarded window, and the callback
+    # closes over them: the shared table may be refreshed before the scan is collected.
+    deletion_vectors = None
     if has_deletion_vectors:
         _check_deltalake_reads_deletion_vectors()
+        deletion_vectors = _fetch_deletion_vectors(table)
+        dv_table_root = _table_root(table.table_uri)
+
+    if table.version() != version or (
+        add_actions is not None and add_actions.height != len(paths)
+    ):
+        msg = "the delta table changed while its files were being listed"
+        raise ComputeError(msg)
+
+    if add_actions is not None:
+        _check_add_actions_order(paths, add_actions)
+
+    # Read the single-item metadata again: a refresh away and back around one of those
+    # reads leaves the files of one version with the schema, partition columns or
+    # protocol of another. A deliberate race from another thread (timed refreshes
+    # around both reads of one item, or around the deletion vector read) cannot be
+    # detected from repeated reads of a mutable DeltaTable: only an unshared table
+    # guarantees one snapshot.
+    protocol_again = table.protocol()
+    if (
+        set(table.metadata().partition_columns) != partition_columns
+        or Schema(table.schema()) != schema
+        or protocol_again.min_reader_version != protocol.min_reader_version
+        or protocol_again.reader_features != reader_features
+    ):
+        msg = "the delta table changed while its files were being listed"
+        raise ComputeError(msg)
+
+    deletion_vector_callback = None
+    if has_deletion_vectors:
 
         def deletion_vector_callback(requested_paths: pl.DataFrame) -> pl.DataFrame:
-            delta_deletion_vectors = _fetch_deletion_vectors(table)
-            if delta_deletion_vectors is None:
+            if deletion_vectors is None:
                 return pl.DataFrame(
                     {"selection_vector": [None] * len(requested_paths)},
                     schema={"selection_vector": pl.List(pl.Boolean)},
                 )
             return _extract_delta_deletion_vectors(
-                requested_paths,
-                delta_deletion_vectors,
-                table_root=_table_root(table.table_uri),
+                requested_paths, deletion_vectors, table_root=dv_table_root
             )
 
     return _DeltaScanInput(
         schema=schema,
         partition_columns=partition_columns,
-        version=table.version(),
+        version=version,
         min_reader_version=protocol.min_reader_version,
         reader_features=reader_features,
         deletion_vector_callback=deletion_vector_callback,
@@ -243,6 +367,9 @@ def _scan_delta_files(
     verbose: bool,
 ) -> LazyFrame:
     """Build the `scan_parquet` of a file table, whichever planner produced it."""
+    # The protocol is read from the table in the same step as its files, so it is
+    # checked here: the table can be refreshed after `table()` checked it.
+    _check_reader_protocol(scan_input.min_reader_version, scan_input.reader_features)
     # The add actions where deltalake's route has them (as before the file table), else
     # the file table: the statistics and partition columns are the same.
     files = (
@@ -377,7 +504,13 @@ class DeltaDataset:
             import polars.io.pyarrow_dataset.anonymous_scan
             from polars.lazyframe.frame import LazyFrame
 
+            version_before = table.version()
             dataset = table.to_pyarrow_dataset(**(self.pyarrow_options or {}))
+            if table.version() != version_before:
+                msg = "the delta table changed while its dataset was being built"
+                raise ComputeError(msg)
+            if self.version is None:
+                version_key = str(version_before)
 
             pa_predicate_expr = None
             if pyarrow_predicate is not None:
@@ -427,6 +560,13 @@ class DeltaDataset:
             load_statistics=load_statistics,
             verbose=verbose,
         )
+
+        # The key is the version the scan input was read at, not the upfront read: the
+        # shared table may have been refreshed in between.
+        if self.version is not None:
+            version_key = str(self.version)
+        else:
+            version_key = str(scan_input.version)
 
         return _scan_delta_files(
             scan_input,
