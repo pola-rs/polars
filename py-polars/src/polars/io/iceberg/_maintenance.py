@@ -702,6 +702,7 @@ def rewrite_data_files(
     from pyiceberg.expressions import AlwaysFalse
     from pyiceberg.table import Table
 
+    from polars.io.iceberg._cache import commit_file_io, release_commit_file_io
     from polars.io.iceberg._credentials import refresh_file_io
     from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
     from polars.io.iceberg._planning import plan_files
@@ -773,6 +774,7 @@ def rewrite_data_files(
     written: list[tuple[list[_IcebergSinkedFile], int | None]] = []
     producers: list[Any] = []
     landed = False
+    commit_io = table.io
     try:
         # one by one: a failed group keeps the earlier ones' files for the cleanup
         written.extend(
@@ -781,7 +783,8 @@ def rewrite_data_files(
         )
         # vended credentials may have expired while the groups were written
         refresh_file_io(table)
-        wrapped.io = table.io
+        commit_io = commit_file_io(table.io)
+        wrapped.io = commit_io
         with _replace_transaction(wrapped, sink_uuid, replace, "main") as tx:
             _assert_replace_base(tx, replace)
             added = [
@@ -826,6 +829,8 @@ def rewrite_data_files(
                 [file[0] for files, _ in written for file in files],
             )
             raise
+    finally:
+        release_commit_file_io(commit_io)
     return counts
 
 
