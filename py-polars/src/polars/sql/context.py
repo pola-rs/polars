@@ -375,6 +375,7 @@ class SQLContext(Generic[FrameType]):
         # get compatible objects from the globals, constraining by possible names
         named_frames = _get_frame_locals(all_compatible=True, named=table_names)
         with cls(frames=named_frames, register_globals=False) as ctx:
+            ctx._ctxt.set_single_statement()
             return ctx.execute(query=query, eager=eager, params=params)
 
     def __enter__(self) -> SQLContext[FrameType]:
@@ -1034,8 +1035,9 @@ class SQLContext(Generic[FrameType]):
           :ref:`ALTER TABLE <alter_table>`.
         * `INSERT INTO <name> [(<column>, ...)] <query>` appends the rows of a
           `VALUES` list or a query in one commit, and `INSERT OVERWRITE` replaces
-          all of the table's rows. Values convert to the column types as described
-          in :ref:`INSERT <insert>`.
+          all of the table's rows, or after `SET partition_overwrite = 'dynamic'`,
+          those of the partitions written. Values convert to the column types as
+          described in :ref:`INSERT <insert>`.
         * `TRUNCATE [TABLE] [IF EXISTS] <name>` deletes all of a catalog table's
           rows in one commit, without writing data files.
         * `DELETE FROM <name> [WHERE <condition>]` deletes the matching rows in one
@@ -3577,6 +3579,22 @@ def _insert_catalog_table(
     if omitted := [c for c in target if c in required and c not in columns]:
         msg = f"column '{omitted[0]}' of table '{name}' is NOT NULL and has no value"
         raise InvalidOperationError(msg)
+    if stmt["overwrite"] == "dynamic" and stmt["columns"]:
+        from pyiceberg.transforms import VoidTransform
+
+        # A filled NULL would pick the partition that is replaced.
+        schema = table.schema()
+        sources = [
+            schema.fields[schema.accessor_for_field(f.source_id).position].name
+            for f in table.spec().fields
+            if not isinstance(f.transform, VoidTransform)
+        ]
+        if omitted := [c for c in sources if c not in columns]:
+            msg = (
+                f"column '{omitted[0]}' of table '{name}' is a partition source and "
+                "has no value; a dynamic INSERT OVERWRITE needs it, write NULL if meant"
+            )
+            raise InvalidOperationError(msg)
     # by position: a column name such as "*" is a pattern to `col`
     values = {
         c: (i, dtype)
@@ -3607,6 +3625,7 @@ def _insert_catalog_table(
             rows.select(exprs),
             "overwrite" if stmt["overwrite"] else "append",
             storage_options,
+            partition_overwrite=("dynamic" if stmt["overwrite"] == "dynamic" else None),
         )
     except CommitStateUnknownException as error:
         error.add_note(

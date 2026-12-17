@@ -4708,6 +4708,66 @@ def test_insert_catalog_table_overwrite(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_dynamic(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, d DATE) PARTITION BY (d)")
+    ctx.execute(
+        "INSERT INTO e VALUES (1, DATE '2026-01-01'), (2, DATE '2026-01-02'), "
+        "(3, DATE '2026-01-02'), (4, DATE '2026-01-03')"
+    )
+
+    def ids() -> list[int]:
+        return [row[0] for row in table_rows(lake, "tpch", "e")]
+
+    res = ctx.execute("SET partition_overwrite = 'dynamic'", eager=True)
+    assert res.item() == "SET partition_overwrite = 'dynamic'"
+    ctx.execute("INSERT OVERWRITE e VALUES (5, DATE '2026-01-02')")
+    assert ids() == [1, 4, 5]
+    ctx.execute("INSERT OVERWRITE e SELECT * FROM e WHERE false")
+    assert ids() == [1, 4, 5]
+    # A partition source column needs a value, NULL if meant.
+    with pytest.raises(InvalidOperationError, match="is a partition source"):
+        ctx.execute("INSERT OVERWRITE e (id) VALUES (8)")
+    ctx.execute("INSERT OVERWRITE e (id, d) VALUES (8, NULL)")
+    assert ids() == [1, 4, 5, 8]
+
+    # An unpartitioned table is one partition.
+    ctx.execute("INSERT OVERWRITE lineitem VALUES (7, 'g')")
+    assert table_rows(lake, "tpch", "lineitem") == [(7, "g")]
+    # A registered table ignores the setting.
+    ctx.register("frame", pl.LazyFrame({"a": [1]}))
+    ctx.execute("INSERT OVERWRITE frame SELECT a FROM frame WHERE false")
+    assert ctx.execute("SELECT * FROM frame", eager=True).height == 0
+
+    # Another context has the default.
+    lake_ctx(lake).execute("INSERT OVERWRITE e VALUES (6, DATE '2026-01-01')")
+    assert ids() == [6]
+    ctx.execute("SET PARTITION_OVERWRITE TO ?", params=["static"])
+    ctx.execute("INSERT OVERWRITE e VALUES (7, DATE '2026-01-02')")
+    assert ids() == [7]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SET other = 'dynamic'",
+        "SET partition_overwrite = 'x'",
+        "SET LOCAL partition_overwrite = 'dynamic'",
+    ],
+)
+def test_set_unsupported(query: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="the one setting is"):
+        pl.SQLContext().execute(query)
+
+
+def test_set_one_statement_context() -> None:
+    query = "SET partition_overwrite = 'dynamic'"
+    for run in (pl.sql, pl.DataFrame().sql, pl.LazyFrame().sql):
+        with pytest.raises(SQLInterfaceError, match="has no effect"):
+            run(query)
+
+
+@pytest.mark.write_disk
 @pytest.mark.usefixtures("planner")
 def test_insert_catalog_table_partitioned(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)

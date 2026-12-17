@@ -6,7 +6,7 @@ use polars_core::prelude::*;
 use polars_lazy::frame::LazyFrame;
 use sqlparser::ast::{Ident, ObjectName};
 
-use crate::catalog::{CatalogPartitionField, CatalogStatement, CatalogTable};
+use crate::catalog::{CatalogPartitionField, CatalogStatement, CatalogTable, PartitionOverwrite};
 use crate::context::View;
 use crate::macros::MacroOverload;
 
@@ -108,7 +108,7 @@ pub(crate) enum Target {
     },
 }
 
-/// A change to the tables, views or macros of a context. Keys are spelled as the context holds
+/// A change to the tables, views, macros or settings of a context. Keys are spelled as the context holds
 /// them.
 #[derive(Clone)]
 pub(crate) enum ContextEdit {
@@ -138,6 +138,7 @@ pub(crate) enum ContextEdit {
         table: bool,
         if_exists: bool,
     },
+    SetPartitionOverwrite(PartitionOverwrite),
     /// No change, e.g. for `CREATE TABLE IF NOT EXISTS` of a table that exists.
     Nothing,
 }
@@ -157,8 +158,8 @@ pub enum CatalogAction {
         /// The rows, with the types that the query gives them. Converting them to the column
         /// types is up to the caller.
         rows: Box<LazyFrame>,
-        /// Replace the table's rows, rather than add to them.
-        overwrite: bool,
+        /// For `INSERT OVERWRITE`, which rows of the table `rows` replace.
+        overwrite: Option<PartitionOverwrite>,
     },
     /// `CREATE TABLE`, empty or filled by a query.
     Create {

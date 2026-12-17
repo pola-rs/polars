@@ -1462,6 +1462,21 @@ def test_sink_iceberg_dynamic_partition_overwrite(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_unpartitioned(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    pl.LazyFrame({"a": [1, 2]}).sink_iceberg(tbl, mode="append")
+
+    # The table is one partition: no rows replace nothing.
+    lf = pl.LazyFrame({"a": [3]})
+    lf.clear().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert _scan_sorted(tbl)["a"].to_list() == [1, 2]
+    lf.sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert _scan_sorted(tbl)["a"].to_list() == [3]
+
+
+@pytest.mark.write_disk
 def test_sink_iceberg_dynamic_partition_overwrite_earlier_spec(
     tmp_path: Path,
 ) -> None:
@@ -1490,6 +1505,24 @@ def test_sink_iceberg_dynamic_partition_overwrite_earlier_spec(
 
     # exactly the rows of (a, null) and (b, 1) go, and the deleted row stays deleted
     assert _scan_sorted(tbl)["id"].to_list() == [3, 10, 11]
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_dotted_name(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "s.f", LongType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(1, 1000, IdentityTransform(), "s.f")
+        ),
+    )
+    pl.LazyFrame({"s.f": [1, 2], "v": [1, 2]}).sink_iceberg(tbl, mode="append")
+    pl.LazyFrame({"s.f": [1], "v": [3]}).sink_iceberg(
+        tbl, mode="overwrite", partition_overwrite="dynamic"
+    )
+    assert sorted(pl.scan_iceberg(tbl).collect()["v"]) == [2, 3]
 
 
 @pytest.mark.write_disk
@@ -1835,12 +1868,6 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
     ("schema", "partition_spec", "error", "match"),
     [
         (
-            IcebergSchema(NestedField(1, "a", LongType())),
-            None,
-            ValueError,
-            "requires a partitioned",
-        ),
-        (
             IcebergSchema(NestedField(1, "a", DateType())),
             PartitionSpec(PartitionField(1, 1000, DayTransform(), "a_day")),
             NotImplementedError,
@@ -1870,7 +1897,7 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
 def test_sink_iceberg_dynamic_partition_overwrite_unsupported(
     tmp_path: Path,
     schema: IcebergSchema,
-    partition_spec: PartitionSpec | None,
+    partition_spec: PartitionSpec,
     error: type[Exception],
     match: str,
 ) -> None:
