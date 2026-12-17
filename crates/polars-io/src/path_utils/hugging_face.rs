@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use polars_error::{PolarsResult, polars_bail, to_compute_err};
 use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_str::PlSmallStr;
 
 use crate::cloud::{
     CloudConfig, CloudOptions, Matcher, USER_AGENT, extract_prefix_expansion,
@@ -259,8 +260,16 @@ impl GetPages<'_> {
     }
 }
 
+/// The download URL of an `hf://` file path.
+pub(super) fn hf_file_uri(path: &str) -> Option<String> {
+    let parts = HFPathParts::try_from_uri(path).ok()?;
+    let location = HFRepoLocation::new(parts.repo_type, &parts.repository, &parts.revision);
+    Some(location.get_file_uri(&parts.path))
+}
+
 pub(super) async fn expand_paths_hf(
     paths: &[PlRefPath],
+    hidden_file_prefix: &[PlSmallStr],
     check_directory_level: bool,
     cloud_options: &Option<CloudOptions>,
     glob: bool,
@@ -285,6 +294,14 @@ pub(super) async fn expand_paths_hf(
     };
 
     let client = &client.build().unwrap();
+
+    // Matches the repository's own file name, before URL encoding.
+    let is_hidden = |rel_path: &str| {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        hidden_file_prefix
+            .iter()
+            .any(|p| name.starts_with(p.as_str()))
+    };
 
     let mut out_paths = vec![];
     let mut hive_idx_tracker = HiveIdxTracker {
@@ -328,12 +345,20 @@ pub(super) async fn expand_paths_hf(
                 == 200
             {
                 hive_idx_tracker.update(0, path_idx)?;
-                out_paths.push(PlRefPath::new(file_uri));
+                if !is_hidden(rel_path) {
+                    out_paths.push(PlRefPath::new(file_uri));
+                }
                 continue;
             }
         }
 
-        hive_idx_tracker.update(file_uri.len(), path_idx)?;
+        // A glob parses hive parts from the whole path, as for other sources.
+        let hive_idx = if expansion.is_some() {
+            0
+        } else {
+            file_uri.len()
+        };
+        hive_idx_tracker.update(hive_idx, path_idx)?;
 
         let uri = format!("{}?recursive=true", repo_location.get_api_uri(&prefix));
         let mut gp = GetPages {
@@ -369,7 +394,7 @@ pub(super) async fn expand_paths_hf(
                         true
                     };
 
-                    if matches {
+                    if matches && !is_hidden(&entry.path) {
                         out_paths.push(PlRefPath::new(repo_location.get_file_uri(&entry.path)));
                     }
                 }

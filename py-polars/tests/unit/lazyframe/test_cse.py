@@ -903,10 +903,11 @@ def test_eager_cse_during_struct_expansion_18411() -> None:
     classes = vc.struct[0]
     counts = vc.struct[1]
     # Check if output is stable
-    assert (
-        df.select(pl.col("foo").replace(classes, counts))
-        == df.select(pl.col("foo").replace(classes, counts))
-    )["foo"].all()
+    with pytest.warns(DeprecationWarning, match="flat expression"):
+        assert (
+            df.select(pl.col("foo").replace(classes, counts))
+            == df.select(pl.col("foo").replace(classes, counts))
+        )["foo"].all()
 
 
 def test_cse_as_struct_19253() -> None:
