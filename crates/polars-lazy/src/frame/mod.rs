@@ -949,7 +949,9 @@ impl LazyFrame {
     /// }
     /// ```
     pub fn remove(self, predicate: Expr) -> Self {
-        self.filter(predicate.neq_missing(lit(true)))
+        let opt_state = self.get_opt_state();
+        let lp = self.get_plan_builder().remove(predicate).build();
+        Self::from_logical_plan(lp, opt_state)
     }
 
     /// Select (and optionally rename, with [`alias`](crate::dsl::Expr::alias)) columns from the query.

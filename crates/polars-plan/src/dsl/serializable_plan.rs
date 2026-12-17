@@ -47,6 +47,7 @@ pub(crate) enum SerializableDslPlanNode {
     Filter {
         input: DslPlanKey,
         predicate: Expr,
+        remove: bool,
     },
     Cache {
         input: DslPlanKey,
@@ -214,9 +215,14 @@ fn convert_dsl_plan_to_serializable_plan(
         DP::PythonScan { options } => SP::PythonScan {
             options: options.clone(),
         },
-        DP::Filter { input, predicate } => SP::Filter {
+        DP::Filter {
+            input,
+            predicate,
+            remove,
+        } => SP::Filter {
             input: dsl_plan_key(input, arenas),
             predicate: predicate.clone(),
+            remove: *remove,
         },
         DP::Cache { input, id } => SP::Cache {
             input: dsl_plan_key(input, arenas),
@@ -506,9 +512,14 @@ fn try_convert_serializable_plan_to_dsl_plan(
         SP::PythonScan { options } => Ok(DP::PythonScan {
             options: options.clone(),
         }),
-        SP::Filter { input, predicate } => Ok(DP::Filter {
+        SP::Filter {
+            input,
+            predicate,
+            remove,
+        } => Ok(DP::Filter {
             input: get_dsl_plan(*input, ser_dsl_plan, arenas)?,
             predicate: predicate.clone(),
+            remove: *remove,
         }),
         SP::Cache { input, id } => Ok(DP::Cache {
             input: get_dsl_plan(*input, ser_dsl_plan, arenas)?,

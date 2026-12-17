@@ -39,6 +39,9 @@ pub enum DslPlan {
     Filter {
         input: Arc<DslPlan>,
         predicate: Expr,
+        /// Keep the rows where `predicate` is *not* `true` instead of the rows
+        /// where it is `true` (rows where it is `null` are kept either way).
+        remove: bool,
     },
     /// Cache the input at this point in the LP
     Cache {
@@ -227,7 +230,7 @@ impl Clone for DslPlan {
         match self {
             #[cfg(feature = "python")]
             Self::PythonScan { options } => Self::PythonScan { options: options.clone() },
-            Self::Filter { input, predicate } => Self::Filter { input: input.clone(), predicate: predicate.clone() },
+            Self::Filter { input, predicate, remove } => Self::Filter { input: input.clone(), predicate: predicate.clone(), remove: *remove },
             Self::Cache { input, id } => Self::Cache { input: input.clone(), id: *id },
             Self::Scan { sources,  unified_scan_args, scan_type, cached_ir } => Self::Scan { sources: sources.clone(), unified_scan_args: unified_scan_args.clone(), scan_type: scan_type.clone(), cached_ir: cached_ir.clone() },
             Self::DataFrameScan { df, schema, } => Self::DataFrameScan { df: df.clone(), schema: schema.clone(),  },

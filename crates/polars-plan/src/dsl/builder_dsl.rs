@@ -14,7 +14,6 @@ use polars_utils::slice_enum::Slice;
 use polars_utils::unique_id::UniqueId;
 
 use crate::dsl::dsl_resolver::DslResolver;
-use crate::dsl::functions::lit;
 #[cfg(feature = "python")]
 use crate::dsl::python_dsl::PythonFunction;
 use crate::plans::conversion::needs_expansion;
@@ -279,6 +278,7 @@ impl DslBuilder {
         DslPlan::Filter {
             predicate,
             input: Arc::new(self.0),
+            remove: false,
         }
         .into()
     }
@@ -287,8 +287,9 @@ impl DslBuilder {
     /// where the predicate resolves to `null` are *not* removed).
     pub fn remove(self, predicate: Expr) -> Self {
         DslPlan::Filter {
-            predicate: predicate.neq_missing(lit(true)),
+            predicate,
             input: Arc::new(self.0),
+            remove: true,
         }
         .into()
     }

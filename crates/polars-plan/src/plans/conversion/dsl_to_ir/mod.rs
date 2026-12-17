@@ -121,11 +121,71 @@ pub fn to_alp(
 
 fn run_conversion(lp: IR, ctxt: &mut DslConversionContext, name: &str) -> PolarsResult<Node> {
     let lp_node = ctxt.lp_arena.add(lp);
-    ctxt.conversion_optimizer
-        .optimize_exprs(ctxt.expr_arena, ctxt.lp_arena, lp_node, false)
-        .with_context(|| format!("'{name}' failed"))?;
+    optimize_node_exprs(lp_node, ctxt, name)?;
 
     Ok(lp_node)
+}
+
+fn optimize_node_exprs(
+    lp_node: Node,
+    ctxt: &mut DslConversionContext,
+    name: &str,
+) -> PolarsResult<()> {
+    ctxt.conversion_optimizer
+        .optimize_exprs(ctxt.expr_arena, ctxt.lp_arena, lp_node, false)
+        .with_context(|| format!("'{name}' failed"))
+}
+
+/// Converts `remove(predicate)` into `filter(predicate != true)`, where `null` compares as a
+/// value so that the rows where the predicate is `null` are kept.
+///
+/// The bare predicate is converted to a `Filter` first, so that it gets the same type check as
+/// a `filter` predicate. The comparison with `true` is itself always `Boolean`: checking only
+/// that would let a non-Boolean predicate be coerced and compared with `true` instead of raising.
+fn convert_remove(
+    input: Node,
+    predicate: ExprIR,
+    ctxt: &mut DslConversionContext,
+) -> PolarsResult<Node> {
+    ctxt.conversion_optimizer
+        .push_scratch(predicate.node(), ctxt.expr_arena);
+    let node = run_conversion(IR::Filter { input, predicate }, ctxt, "filter")?;
+
+    let IR::Filter { predicate, .. } = ctxt.lp_arena.get(node) else {
+        unreachable!()
+    };
+
+    // A `filter` with an AND chain of predicates is split into one `Filter` per conjunct, so
+    // each conjunct gets type checked on its own. Do the same here: the chain as a whole is
+    // `Boolean`, as the logical AND casts its inputs to `Boolean` when it is evaluated.
+    let input_schema = get_input_schema(ctxt.lp_arena, node);
+    let ctx = ToFieldContext::new(ctxt.expr_arena, &input_schema);
+    for conjunct in MintermIter::new(predicate.node(), ctxt.expr_arena) {
+        let dtype = ctxt.expr_arena.get(conjunct).to_dtype(&ctx)?;
+        if !matches!(dtype, DataType::Boolean | DataType::Unknown(_)) {
+            return Err(polars_err!(
+                InvalidOperation: "filter predicate must be of type `Boolean`, got `{dtype:?}`"
+            )
+            .context("'filter' failed".into()));
+        }
+    }
+
+    let lit_true = ctxt
+        .expr_arena
+        .add(AExpr::Literal(Scalar::from(true).into()));
+    let negated = ctxt.expr_arena.add(AExpr::BinaryExpr {
+        left: predicate.node(),
+        op: Operator::NotEqValidity,
+        right: lit_true,
+    });
+    let predicate = ExprIR::from_node(negated, ctxt.expr_arena);
+
+    ctxt.conversion_optimizer
+        .push_scratch(predicate.node(), ctxt.expr_arena);
+    ctxt.lp_arena.replace(node, IR::Filter { input, predicate });
+    optimize_node_exprs(node, ctxt, "filter")?;
+
+    Ok(node)
 }
 
 async fn fetch_metadata(
@@ -345,7 +405,11 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 options,
             }
         },
-        DslPlan::Filter { input, predicate } => {
+        DslPlan::Filter {
+            input,
+            predicate,
+            remove,
+        } => {
             let mut input = to_alp_impl(owned(input), ctxt).context(failed_here!(filter))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
 
@@ -402,6 +466,10 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             // differential testing and debugging.
             if ctxt.opt_flags.simplify_expr() {
                 simplify_predicate(predicate_ae.node(), ctxt.expr_arena);
+            }
+
+            if remove {
+                return convert_remove(input, predicate_ae, ctxt);
             }
 
             if ctxt.opt_flags.predicate_pushdown() {

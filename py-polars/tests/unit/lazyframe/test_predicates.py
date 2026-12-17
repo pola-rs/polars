@@ -326,6 +326,35 @@ def test_fast_path_boolean_filter_predicates() -> None:
     assert_frame_equal(df.remove(False), df)
 
 
+@pytest.mark.parametrize(
+    ("values", "dtype"),
+    [
+        ([0, 1, 2], "Int64"),
+        ([0.0, 1.0, 2.0], "Float64"),
+        (["true", "false", "x"], "String"),
+        ([date(2020, 1, 1), date(2020, 1, 2), None], "Date"),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_remove_non_boolean_predicate_31673(
+    values: list[Any], dtype: str, engine: EngineType
+) -> None:
+    # `remove` must refuse a non-Boolean predicate like `filter` does, rather
+    # than comparing it with `True` and silently removing the rows equal to it
+    lf = pl.LazyFrame({"x": values})
+    msg = f"filter predicate must be of type `Boolean`, got `{dtype}`"
+
+    with pytest.raises(InvalidOperationError, match=msg):
+        lf.remove(pl.col("x")).collect(engine=engine)
+    with pytest.raises(InvalidOperationError, match=msg):
+        lf.collect().remove(pl.col("x"))
+
+    # several predicates are combined with a logical AND, which casts its
+    # inputs to Boolean when evaluated; each predicate is checked on its own
+    with pytest.raises(InvalidOperationError, match=msg):
+        lf.remove(pl.col("x"), pl.col("x")).collect(engine=engine)
+
+
 def test_predicate_pushdown_boundary_12102() -> None:
     df = pl.DataFrame({"x": [1, 2, 4], "y": [1, 2, 4]})
 
