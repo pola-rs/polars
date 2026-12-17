@@ -1133,7 +1133,7 @@ def _dynamic_overwrite_filter(
 
 def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
     from pyiceberg.transforms import IdentityTransform
-    from pyiceberg.types import DoubleType, FloatType
+    from pyiceberg.types import DoubleType, FloatType, UUIDType
 
     from polars.io.iceberg._delete import _under_optional_struct
 
@@ -1150,6 +1150,13 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
             msg = (
                 "partition_overwrite='dynamic' does not support floating-point "
                 f"partition source columns (partition field '{field.name}')"
+            )
+            raise NotImplementedError(msg)
+        # PyIceberg 0.12 never matches uuid partition values (#31695).
+        if isinstance(source_type, UUIDType):
+            msg = (
+                "partition_overwrite='dynamic' does not support uuid partition "
+                f"source columns (partition field '{field.name}')"
             )
             raise NotImplementedError(msg)
         # PyIceberg has no nanosecond literals.
