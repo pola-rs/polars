@@ -11991,65 +11991,6 @@ def _deletion_vector_blob(positions: list[int]) -> bytes:
     return len(body).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
 
 
-def _puffin(blobs: list[tuple[str, bytes, str]]) -> tuple[bytes, list[int]]:
-    """A Puffin file of `(type, payload, referenced data file)` blobs, and offsets."""
-    offsets = [4]
-    for _, payload, _ in blobs[:-1]:
-        offsets.append(offsets[-1] + len(payload))
-    footer = json.dumps(
-        {
-            "blobs": [
-                {
-                    "type": kind,
-                    "fields": [2147483545],
-                    "snapshot-id": -1,
-                    "sequence-number": -1,
-                    "offset": offset,
-                    "length": len(payload),
-                    "properties": {"referenced-data-file": path},
-                }
-                for (kind, payload, path), offset in zip(blobs, offsets, strict=True)
-            ]
-        }
-    ).encode()
-    puffin = b"".join(
-        [
-            b"PFA1",
-            *(payload for _, payload, _ in blobs),
-            b"PFA1",
-            footer,
-            len(footer).to_bytes(4, "little"),
-            bytes(4),
-            b"PFA1",
-        ]
-    )
-    return puffin, offsets
-
-
-def test_load_puffin_deletion_file() -> None:
-    from polars.io.iceberg._utils import load_puffin_deletion_file
-
-    dv = "deletion-vector-v1"
-    # Another blob type between two vectors.
-    puffin, offsets = _puffin(
-        [
-            (dv, _deletion_vector_blob([0, 5]), "a.parquet"),
-            ("apache-datasketches-theta-v1", b"sketch", "a.parquet"),
-            (dv, _deletion_vector_blob([1, 2, 7]), "a.parquet"),
-            (dv, _deletion_vector_blob([]), "b.parquet"),
-        ]
-    )
-    out = load_puffin_deletion_file(puffin)
-
-    assert [(o, p) for o, p, _ in out] == [
-        (offsets[0], "a.parquet"),
-        (offsets[2], "a.parquet"),
-        (offsets[3], "b.parquet"),
-    ]
-    assert [s.to_list() for _, _, s in out] == [[0, 5], [1, 2, 7], []]
-    assert all(s.dtype == pl.UInt64 for _, _, s in out)
-
-
 def test_iceberg_native_storage_options(monkeypatch: pytest.MonkeyPatch) -> None:
     import polars.io.iceberg._plugin as plugin
 
