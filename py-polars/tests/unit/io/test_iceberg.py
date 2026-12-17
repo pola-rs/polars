@@ -11697,9 +11697,6 @@ def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
-
-
-@pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("query", "n_columns"),
     [
