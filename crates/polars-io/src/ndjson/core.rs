@@ -208,6 +208,7 @@ impl<'a> CoreJsonReader<'a> {
 #[inline(always)]
 fn parse_impl(
     bytes: &[u8],
+    schema: &Schema,
     buffers: &mut PlIndexMap<BufferKey, Buffer>,
     scratch: &mut Scratch,
     guide: Option<&TapeGuide>,
@@ -234,7 +235,13 @@ fn parse_impl(
                 match s.0.map_lookup(&value) {
                     Some(v) => {
                         n_found += 1;
-                        inner.add(v)?
+                        inner.add(v).map_err(|e| {
+                            let name = s.0.key();
+                            match schema.get(name) {
+                                Some(dt) => dt.json_union_context(e, name),
+                                None => e,
+                            }
+                        })?
                     },
                     None => inner.add_null(),
                 }
@@ -286,6 +293,7 @@ pub fn is_json_line(bytes: &[u8]) -> bool {
 /// Returns the number of records.
 fn parse_lines(
     bytes: &[u8],
+    schema: &Schema,
     buffers: &mut PlIndexMap<BufferKey, Buffer>,
     guide: Option<&TapeGuide>,
     ignore_errors: bool,
@@ -297,6 +305,7 @@ fn parse_lines(
     for bytes in json_lines(bytes) {
         parse_impl(
             bytes,
+            schema,
             buffers,
             &mut scratch,
             guide,
@@ -317,16 +326,18 @@ pub fn parse_ndjson(
 ) -> PolarsResult<DataFrame> {
     let capacity = n_rows_hint.unwrap_or_else(|| estimate_n_lines_in_chunk(bytes));
 
-    // Map columns are parsed in source order and decoded after deserialization.
+    // Map and Union columns are decoded as other dtypes and rebuilt after deserialization; Map
+    // columns are parsed in source order.
+    let decoded = |dt: &DataType| dt.contains_map() || dt.contains_union();
     let has_map = schema.iter_values().any(|dt| dt.contains_map());
     let guide_dtype =
         has_map.then(|| DataType::Struct(schema.clone().into()).to_arrow(CompatLevel::newest()));
     let guide = guide_dtype.as_ref().map(TapeGuide::new);
-    let decode_schema: Option<Schema> = has_map.then(|| {
+    let decode_schema: Option<Schema> = schema.iter_values().any(decoded).then(|| {
         schema
             .iter()
             .map(|(name, dt)| {
-                let dt = if dt.contains_map() {
+                let dt = if decoded(dt) {
                     dt.json_decode_dtype()
                 } else {
                     dt.clone()
@@ -344,6 +355,7 @@ pub fn parse_ndjson(
     )?;
     let height = parse_lines(
         bytes,
+        schema,
         &mut buffers,
         guide.as_ref(),
         ignore_errors,
@@ -354,15 +366,16 @@ pub fn parse_ndjson(
         height,
         buffers
             .into_values()
-            .zip(schema.iter_values())
-            .map(|(buf, dt)| {
-                let s = buf.into_series()?;
-                let s = if dt.contains_map() {
-                    s.from_json_decoded(dt, ignore_errors)?
-                } else {
-                    s
-                };
-                Ok(s.into_column())
+            .zip(schema.iter())
+            .map(|(buf, (name, dt))| {
+                let s = buf.into_series().and_then(|s| {
+                    if decoded(dt) {
+                        s.from_json_decoded(dt, ignore_errors)
+                    } else {
+                        Ok(s)
+                    }
+                });
+                Ok(s.map_err(|e| dt.json_union_context(e, name))?.into_column())
             })
             .collect::<PolarsResult<_>>()
             .map_err(|e| match e {

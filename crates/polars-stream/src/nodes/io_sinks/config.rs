@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use polars_core::schema::Schema;
-use polars_core::series::arrow_export::MAX_MAP_ENTRIES;
+use polars_core::series::arrow_export::MAX_I32_SPAN;
 use polars_io::utils::bytes_bufferer::BytesBuffererConfig;
 use polars_plan::dsl::file_provider::FileProviderType;
 use polars_plan::dsl::{FileWriteFormat, SinkTarget, UnifiedSinkArgs};
@@ -32,12 +32,12 @@ impl IOSinkNodeConfig {
     /// The most entries the sink puts in one arrow MAP of a record batch or row group; tests
     /// lower it to cut morsels of a few rows.
     pub fn max_arrow_map_entries(&self) -> u64 {
-        std::env::var("POLARS_SINK_MAX_ARROW_MAP_ENTRIES").map_or(MAX_MAP_ENTRIES, |x| {
+        std::env::var("POLARS_SINK_MAX_ARROW_MAP_ENTRIES").map_or(MAX_I32_SPAN, |x| {
             x.parse::<u64>()
                 .unwrap_or_else(|_| {
                     panic!("invalid value for POLARS_SINK_MAX_ARROW_MAP_ENTRIES: {x}")
                 })
-                .min(MAX_MAP_ENTRIES)
+                .min(MAX_I32_SPAN)
         })
     }
 

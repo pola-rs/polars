@@ -686,11 +686,11 @@ def test_map_arrow_import_keeps_duplicate_keys() -> None:
 
 def test_map_arrow_import_unsupported_value_raises() -> None:
     pa = pytest.importorskip("pyarrow")
-    union = pa.UnionArray.from_sparse(pa.array([0], pa.int8()), [pa.array([1])])
+    interval = pa.array([pa.MonthDayNano([1, 2, 3])], pa.month_day_nano_interval())
     arr = pa.MapArray.from_arrays(
-        pa.array([0, 1], pa.int32()), pa.array([1], pa.int32()), union
+        pa.array([0, 1], pa.int32()), pa.array([1], pa.int32()), interval
     )
-    with pytest.raises(ComputeError, match="not supported by Polars"):
+    with pytest.raises(ComputeError, match="could not import"):
         pl.from_arrow(arr)
 
 

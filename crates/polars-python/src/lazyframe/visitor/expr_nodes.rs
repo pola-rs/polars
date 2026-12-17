@@ -896,6 +896,8 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
     match expr {
         AExpr::Element => Err(PyNotImplementedError::new_err("element")),
         AExpr::EvalColumn(_) => Err(PyNotImplementedError::new_err("eval column")),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => Err(PyNotImplementedError::new_err("union.match input")),
         AExpr::Explode { expr, options } => Explode {
             expr: expr.0,
             options: (options.empty_as_null, options.keep_nulls),
@@ -1185,6 +1187,9 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     return Err(PyNotImplementedError::new_err("extension expr"));
                 },
                 IRFunctionExpr::MapExpr(f) => {
+                    return Err(PyNotImplementedError::new_err(format!("{f}")));
+                },
+                IRFunctionExpr::UnionExpr(f) => {
                     return Err(PyNotImplementedError::new_err(format!("{f}")));
                 },
                 IRFunctionExpr::ListExpr(listfun) => match listfun {
@@ -2409,6 +2414,8 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
         .into_py_any(py),
         AExpr::Len => Len {}.into_py_any(py),
         AExpr::Eval { .. } => Err(PyNotImplementedError::new_err("list.eval")),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { .. } => Err(PyNotImplementedError::new_err("union.match")),
         AExpr::StructEval {
             expr,
             evaluation,

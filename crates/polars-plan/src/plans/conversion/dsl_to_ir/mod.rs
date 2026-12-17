@@ -38,6 +38,8 @@ mod join;
 mod scans;
 mod sinks;
 mod sql;
+#[cfg(feature = "dtype-union")]
+mod union_match;
 mod utils;
 pub(crate) use expr_expansion::needs_expansion;
 pub use expr_expansion::{expand_expression, is_regex_projection, prepare_projection};
@@ -2058,7 +2060,7 @@ fn validate_encrypted_partition_keys<'a>(
 }
 
 /// Replaces `pl.element()` and `pl.len()` in a pivot aggregation with the pivoted values, except
-/// in an `eval`, where they refer to the evaluated values.
+/// in an `eval` and the arms of a `union.match`, which bind `pl.element()` themselves.
 fn replace_pivot_values(expr: Expr, values: &Expr) -> Expr {
     use crate::plans::visitor::TreeWalker;
 
@@ -2073,6 +2075,17 @@ fn replace_pivot_values(expr: Expr, values: &Expr) -> Expr {
             expr: Arc::new(replace_pivot_values(Arc::unwrap_or_clone(expr), values)),
             evaluation,
             variant,
+        },
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch {
+            expr,
+            arms,
+            default,
+        } => Expr::UnionMatch {
+            expr: Arc::new(replace_pivot_values(Arc::unwrap_or_clone(expr), values)),
+            arms,
+            default: default
+                .map(|d| Arc::new(replace_pivot_values(Arc::unwrap_or_clone(d), values))),
         },
         e => e
             .map_children(&mut |c, _| Ok(replace_pivot_values(c, values)), &mut ())

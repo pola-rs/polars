@@ -95,20 +95,7 @@ impl UnionArray {
                 )
             }
 
-            // example:
-            // * types = [5, 7, 5, 7, 7, 7, 5, 7, 7, 5, 5]
-            // * ids = [5, 7]
-            // => hash = [0, 0, 0, 0, 0, 0, 1, 0, ...]
-            let mut hash = [0; 128];
-
-            for (pos, &id) in ids.iter().enumerate() {
-                if !(0..=127).contains(&id) {
-                    polars_bail!(ComputeError:
-                        "in a union, when the ids are set, every id must belong to [0, 128[",
-                    )
-                }
-                hash[id as usize] = pos;
-            }
+            let hash = Self::id_map(ids)?;
 
             types.iter().try_for_each(|&type_| {
                 if type_ < 0 {
@@ -119,7 +106,7 @@ impl UnionArray {
                 let id = hash[type_ as usize];
                 if id >= fields.len() {
                     polars_bail!(ComputeError:
-    "in a union, when the ids are set, each id must be smaller than the number of fields."
+                        "in a union, when the ids are set, every type must be one of the ids"
                     )
                 } else {
                     Ok(())
@@ -184,13 +171,36 @@ impl UnionArray {
                 Some((0..length as i32).collect::<Vec<_>>().into())
             };
 
-            // all from the same field
-            let types = vec![0i8; length].into();
+            // All from the first field, under its type id if the ids are set.
+            let first = u
+                .ids
+                .as_ref()
+                .and_then(|ids| ids.first())
+                .map_or(0, |&id| id as i8);
+            let types = vec![first; length].into();
 
             Self::new(dtype, types, fields, offsets)
         } else {
             panic!("Union struct must be created with the corresponding Union DataType")
         }
+    }
+
+    // example:
+    // * types = [5, 7, 5, 7, 7, 7, 5, 7, 7, 5, 5]
+    // * ids = [5, 7]
+    // => hash = [MAX, MAX, MAX, MAX, MAX, 0, MAX, 1, MAX, ...]
+    // `usize::MAX` marks ids without a field, which `try_new` rejects in `types`.
+    fn id_map(ids: &[i32]) -> PolarsResult<[usize; 128]> {
+        let mut hash = [usize::MAX; 128];
+        for (pos, &id) in ids.iter().enumerate() {
+            if !(0..=127).contains(&id) {
+                polars_bail!(ComputeError:
+                    "in a union, when the ids are set, every id must belong to [0, 128[",
+                )
+            }
+            hash[id as usize] = pos;
+        }
+        Ok(hash)
     }
 
     /// Creates a new empty [`UnionArray`].
@@ -208,9 +218,10 @@ impl UnionArray {
                 Some(Buffer::default())
             };
 
+            let map = u.ids.as_ref().map(|ids| Self::id_map(ids).unwrap());
             Self {
                 dtype,
-                map: None,
+                map,
                 fields,
                 offsets,
                 types: Buffer::new(),
@@ -314,6 +325,17 @@ impl UnionArray {
         // SAFETY: assumption of the function
         let index = self.field_slot_unchecked(index);
         (type_, index)
+    }
+
+    /// Whether slot `index` holds a value: a union has no validity of its own, so a slot is null
+    /// iff the value it points at is.
+    pub fn is_slot_valid(&self, index: usize) -> bool {
+        let (field, slot) = self.index(index);
+        let child = self.fields()[field].as_ref();
+        match child.as_any().downcast_ref::<UnionArray>() {
+            Some(inner) => inner.is_slot_valid(slot),
+            None => child.is_valid(slot),
+        }
     }
 
     /// Returns the slot `index` as a [`Scalar`].

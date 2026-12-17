@@ -390,7 +390,7 @@ impl MapChunked {
     ) -> PolarsResult<Series> {
         let cast_key = self
             .key_dtype()
-            .matches_schema_type(to_key)
+            .matches_map_key_type(to_key)
             .map_err(|_| {
                 polars_err!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
             })?;
