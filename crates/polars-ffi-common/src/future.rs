@@ -4,6 +4,7 @@ use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -17,12 +18,15 @@ use crate::waker::{AtomicFfiWaker, FfiWaker};
 #[must_use = "futures do nothing unless polled"]
 #[repr(transparent)]
 pub struct FfiFuture<T: FfiSafe> {
-    task: *const &'static FfiFutureVTable,
+    task: *const NonNull<FfiFutureVTable>,
     _output: PhantomData<fn() -> T>,
 }
 
 /// Defined by the library that created the future. The functions may be called from any thread,
 /// but never at the same time for the same task.
+///
+/// Only read one field at a time through a raw pointer, never through a reference: another
+/// library's vtable can be shorter or longer than this struct.
 #[repr(C)]
 struct FfiFutureVTable {
     /// The number of functions, so that new ones can be added at the end later.
@@ -69,7 +73,7 @@ impl<T: FfiSafe> Future for FfiFuture<T> {
                 waker,
                 ext: std::ptr::null(),
             };
-            (self.vtable().poll)(self.task.cast(), &cx, out.as_mut_ptr().cast())
+            ((*self.vtable()).poll)(self.task.cast(), &cx, out.as_mut_ptr().cast())
         });
         match status {
             FfiPoll::PENDING => Poll::Pending,
@@ -82,7 +86,7 @@ impl<T: FfiSafe> Future for FfiFuture<T> {
 
 impl<T: FfiSafe> Drop for FfiFuture<T> {
     fn drop(&mut self) {
-        unsafe { (self.vtable().drop)(self.task.cast()) }.unwrap()
+        unsafe { ((*self.vtable()).drop)(self.task.cast()) }.unwrap()
     }
 }
 
@@ -102,8 +106,8 @@ impl<T: FfiSafe> FfiFuture<T> {
         }
     }
 
-    fn vtable(&self) -> &'static FfiFutureVTable {
-        unsafe { *self.task }
+    fn vtable(&self) -> *const FfiFutureVTable {
+        unsafe { (*self.task).as_ptr() }
     }
 }
 
