@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.table.sorting import SortOrder
     from pyiceberg.table.update import TableRequirement, TableUpdate
-    from pyiceberg.transforms import Transform
+    from pyiceberg.transforms import TimeTransform, Transform
     from pyiceberg.typedef import Record
     from pyiceberg.types import IcebergType
 
@@ -73,6 +73,9 @@ if TYPE_CHECKING:
 _IcebergSinkedFile = tuple[str, int, int, bytes, "pl.DataFrame | None"]
 
 _SINK_UUID_PROPERTY = "polars.sink-uuid"
+
+# The year or month partition key of a date that Polars has no year for.
+_NO_YEAR = -(2**31)
 
 
 class _StagedTableOption(NoPickleOption["pyiceberg.table.Table"]):
@@ -890,7 +893,7 @@ def _partition_record(
     import struct
 
     from pyiceberg.partitioning import partition_record_value
-    from pyiceberg.transforms import IdentityTransform
+    from pyiceberg.transforms import IdentityTransform, MonthTransform, YearTransform
     from pyiceberg.typedef import Record
     from pyiceberg.types import DoubleType, FloatType
 
@@ -907,6 +910,11 @@ def _partition_record(
     partition_values: list[Any] = []
     for field, value in zip(spec.fields, partition_keys.row(0), strict=True):
         source_type = schema.find_field(field.source_id).field_type
+        if value == _NO_YEAR and isinstance(
+            field.transform, (YearTransform, MonthTransform)
+        ):
+            msg = f"Iceberg sink: a date is out of range for partition '{field.name}'"
+            raise ComputeError(msg)
         if value is None or not isinstance(field.transform, IdentityTransform):
             # Transforms give partition values.
             pass
@@ -1103,26 +1111,42 @@ def _dynamic_overwrite_filter(
         AlwaysTrue,
         And,
         EqualTo,
+        GreaterThanOrEqual,
         IsNull,
+        LessThanOrEqual,
         Or,
         Reference,
     )
+    from pyiceberg.transforms import TimeTransform
 
     spec = table_metadata.spec()
     if not spec.fields:
         # An unpartitioned table is one partition.
         return AlwaysTrue() if partitions else AlwaysFalse()
     schema = table_metadata.schema()
-    names = [schema.find_column_name(field.source_id) for field in spec.fields]
+    sources = [
+        (
+            schema.find_column_name(field.source_id),
+            schema.find_field(field.source_id).field_type,
+            field.transform,
+        )
+        for field in spec.fields
+    ]
 
     partition_filters: list[BooleanExpression] = []
     for partition in partitions:
         predicates: list[BooleanExpression] = []
-        for i, name in enumerate(names):
+        for i, (name, source_type, transform) in enumerate(sources):
             assert name is not None
             value = partition[i]
             if value is None:
                 predicates.append(IsNull(Reference(name)))  # type: ignore[call-arg]
+            elif isinstance(transform, TimeTransform):
+                first, last = _time_partition_range(transform, source_type, value)
+                predicates += [
+                    GreaterThanOrEqual(Reference(name), first),  # type: ignore[arg-type, call-arg]
+                    LessThanOrEqual(Reference(name), last),  # type: ignore[arg-type, call-arg]
+                ]
             else:
                 predicates.append(EqualTo(Reference(name), value))  # type: ignore[call-arg]
         partition_filters.append(
@@ -1136,16 +1160,54 @@ def _dynamic_overwrite_filter(
     return Or(*partition_filters)
 
 
+def _time_partition_range(
+    transform: TimeTransform[Any], source_type: IcebergType, value: int
+) -> tuple[int, int]:
+    """The first and last source value of a time partition, in days or microseconds."""
+    from calendar import monthrange
+    from datetime import date
+
+    from pyiceberg.transforms import HourTransform, MonthTransform, YearTransform
+    from pyiceberg.types import DateType
+    from pyiceberg.utils.datetime import date_to_days, days_to_date
+
+    try:
+        if isinstance(transform, YearTransform):
+            first = date(1970 + value, 1, 1)
+            last = date(1970 + value, 12, 31)
+        elif isinstance(transform, MonthTransform):
+            year, month = 1970 + value // 12, value % 12 + 1
+            first = date(year, month, 1)
+            last = date(year, month, monthrange(year, month)[1])
+        else:
+            is_hour = isinstance(transform, HourTransform)
+            first = last = days_to_date(value // 24 if is_hour else value)
+    except (ValueError, OverflowError):
+        msg = (
+            "partition_overwrite='dynamic' only supports dates in the years 1 to 9999, "
+            f"got {transform} partition {value}"
+        )
+        raise NotImplementedError(msg) from None
+
+    if isinstance(transform, HourTransform):
+        hour = 3_600_000_000
+        return value * hour, (value + 1) * hour - 1
+    if isinstance(source_type, DateType):
+        return date_to_days(first), date_to_days(last)
+    day = 86_400_000_000
+    return date_to_days(first) * day, (date_to_days(last) + 1) * day - 1
+
+
 def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
-    from pyiceberg.transforms import IdentityTransform
+    from pyiceberg.transforms import IdentityTransform, TimeTransform
     from pyiceberg.types import DoubleType, FloatType, UUIDType
 
     from polars.io.iceberg._delete import _under_optional_struct
 
     for field in spec.fields:
-        if not isinstance(field.transform, IdentityTransform):
+        if not isinstance(field.transform, (IdentityTransform, TimeTransform)):
             msg = (
-                "partition_overwrite='dynamic' only supports identity partition "
+                "partition_overwrite='dynamic' only supports identity and time partition "
                 f"transforms, got {field.transform} for partition field '{field.name}'"
             )
             raise NotImplementedError(msg)
@@ -1292,9 +1354,11 @@ def _partition_key_exprs(
                 "TimestamptzNanoType",
             }:
                 expr = expr.dt.cast_time_unit("ns").to_physical()
-        elif isinstance(
-            transform, (YearTransform, MonthTransform, DayTransform, HourTransform)
-        ):
+        elif isinstance(transform, (YearTransform, MonthTransform)):
+            key = _temporal_transform_expr(expr, source_type, transform)
+            # A date that Polars has no year for is not in the null partition.
+            expr = pl.when(expr.is_not_null()).then(key.fill_null(_NO_YEAR))
+        elif isinstance(transform, (DayTransform, HourTransform)):
             expr = _temporal_transform_expr(expr, source_type, transform)
         elif isinstance(transform, TruncateTransform):
             if isinstance(source_type, (IntegerType, LongType)):
@@ -2475,12 +2539,13 @@ class IcebergSinkState:
             removed, may_match = _classify_files(
                 base, delete_filter, whole_partitions=partitions
             )
+            try:
+                candidates = _candidate_tasks(base, delete_filter) if may_match else []
+            except OverflowError:
+                # PyIceberg's planning steps past the years 1 and 9999.
+                candidates = _candidate_tasks(base, AlwaysTrue())
             tasks = (
-                [
-                    t
-                    for t in _candidate_tasks(base, delete_filter)
-                    if t.file.file_path in may_match
-                ]
+                [t for t in candidates if t.file.file_path in may_match]
                 if may_match
                 else []
             )

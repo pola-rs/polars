@@ -308,6 +308,13 @@ def _classify_files(
     inclusive = _InclusiveMetricsEvaluator(schema, prune, case_sensitive=True).eval
     partition_evaluators: dict[int, Any] = {}
 
+    def matches_whole(data_file: DataFile) -> bool:
+        try:
+            return strict(data_file)
+        except ValueError:
+            # PyIceberg cannot compare the bounds of struct fields: read the file.
+            return False
+
     float_partitions = _float_identity_partitions(table)
 
     def partition_may_match(data_file: DataFile) -> bool:
@@ -339,7 +346,7 @@ def _classify_files(
             whole.append(data_file)
         elif not partition_may_match(data_file) or not inclusive(data_file):
             continue
-        elif strict(data_file):
+        elif matches_whole(data_file):
             whole.append(data_file)
         else:
             may_match.add(data_file.file_path)

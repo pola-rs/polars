@@ -960,8 +960,9 @@ Choose what :ref:`INSERT OVERWRITE <insert>` of a catalog table replaces, until 
   adds to other partitions at the same time do not make it fail, if the column statistics of
   the new files show that they are in other partitions.
 
-``'dynamic'`` does not support a table partitioned by a transform, such as ``day(ts)``, nor by
-a floating-point column, a nanosecond timestamp, or a field of a nullable struct. Nor does it
+``'dynamic'`` only supports a table partitioned by columns and by the transforms ``year``,
+``month``, ``day`` and ``hour``, for dates in the years 1 to 9999. It does not support a
+floating-point column, a nanosecond timestamp, or a field of a nullable struct. Nor does it
 support a partition field that was removed from a format version 1 table, which stays as a
 ``void`` field. Registered tables ignore the setting: ``INSERT OVERWRITE`` replaces all their
 rows. There are no other settings.

@@ -17,7 +17,7 @@ import uuid
 import warnings
 import zoneinfo
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal as D
 from functools import partial
 from http import HTTPStatus
@@ -111,6 +111,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from pyiceberg.table.snapshots import Snapshot
+    from pyiceberg.transforms import TimeTransform
 
     from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
@@ -1528,6 +1529,112 @@ def test_sink_iceberg_dynamic_partition_overwrite_earlier_spec(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("evolved", [False, True])
+@pytest.mark.parametrize(
+    ("transform", "kept"),
+    [
+        (YearTransform(), [0, 5, 6]),
+        (MonthTransform(), [0, 1, 5, 6]),
+        (DayTransform(), [0, 1, 2, 5, 6]),
+        (HourTransform(), [0, 1, 2, 3, 5, 6]),
+    ],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_time_transform(
+    tmp_path: Path, transform: TimeTransform[Any], kept: list[int], evolved: bool
+) -> None:
+    spec = PartitionSpec(PartitionField(1, 1000, transform, "ts_part"))
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "ts", TimestampType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=None if evolved else spec,
+    )
+    last = datetime(1969, 12, 31, 23, 59, 59, 999999)
+    pl.DataFrame(
+        {
+            "ts": [
+                datetime(1968, 12, 31, 23, 59, 59, 999999),
+                datetime(1969, 1, 1),
+                datetime(1969, 12, 1),
+                datetime(1969, 12, 31),
+                last,
+                datetime(1970, 1, 1),
+                None,
+            ],
+            "v": range(7),
+        }
+    ).lazy().sink_iceberg(tbl, mode="append")
+    if evolved:
+        with tbl.update_spec() as update:
+            update.add_field("ts", transform, "ts_part")
+
+    pl.LazyFrame({"ts": [last.replace(minute=0)], "v": [9]}).sink_iceberg(
+        tbl, mode="overwrite", partition_overwrite="dynamic"
+    )
+    assert sorted(pl.scan_iceberg(tbl).collect()["v"]) == [*kept, 9]
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_time_transform_earlier_spec(
+    tmp_path: Path,
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "d", DateType()),
+            NestedField(2, "ts", TimestamptzType()),
+            NestedField(3, "v", LongType()),
+        ),
+        partition_spec=PartitionSpec(PartitionField(1, 1000, YearTransform(), "y")),
+    )
+    # Days of `ts` are in UTC.
+    noon = datetime(2024, 3, 1, 12, tzinfo=UTC)
+    midnight = datetime(2024, 3, 1, tzinfo=timezone(timedelta(hours=2)))
+    df = pl.DataFrame(
+        {
+            "d": [date(9999, 11, 30), *[date(9999, 12, 31)] * 2],
+            "ts": [noon, noon, midnight],
+            "v": [1, 2, 3],
+        },
+        schema_overrides={"ts": pl.Datetime("us", "UTC")},
+    )
+    df.lazy().sink_iceberg(tbl, mode="append")
+    with tbl.update_spec() as update:
+        update.remove_field("y")
+        update.add_field("d", MonthTransform(), "m")
+        update.add_field("ts", DayTransform(), "day")
+
+    df[1:2].with_columns(v=pl.lit(9, pl.Int64)).lazy().sink_iceberg(
+        tbl, mode="overwrite", partition_overwrite="dynamic"
+    )
+    assert sorted(pl.scan_iceberg(tbl).collect()["v"]) == [1, 3, 9]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [(2**31 - 1, "out of range for partition"), (2932897, "years 1 to 9999")],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_date_out_of_range(
+    tmp_path: Path, value: int, match: str
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(NestedField(1, "d", DateType())),
+        partition_spec=PartitionSpec(PartitionField(1, 1000, YearTransform(), "y")),
+        properties={"write.metadata.metrics.default": "counts"},
+    )
+    lf = pl.LazyFrame({"d": [None]}, schema={"d": pl.Date})
+    lf.sink_iceberg(tbl, mode="append")
+    with pytest.raises((pl.exceptions.ComputeError, NotImplementedError), match=match):
+        lf.with_columns(pl.lit(value, pl.Int32).cast(pl.Date).alias("d")).sink_iceberg(
+            tbl, mode="overwrite", partition_overwrite="dynamic"
+        )
+    assert pl.scan_iceberg(tbl).collect()["d"].to_list() == [None]
+
+
+@pytest.mark.write_disk
 def test_sink_iceberg_dynamic_partition_overwrite_dotted_name(tmp_path: Path) -> None:
     tbl, _ = new_iceberg_table(
         tmp_path,
@@ -1572,6 +1679,31 @@ def test_sink_iceberg_dynamic_partition_overwrite_nested_source(
         _scan_sorted(tbl).select(pl.col("s").struct.field("x"), "v"),
         pl.DataFrame({"x": [1, 2], "v": [1, 20]}),
     )
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_struct_field_bounds(
+    tmp_path: Path,
+) -> None:
+    x = NestedField(2, "x", LongType(), required=True)
+    schema = IcebergSchema(NestedField(1, "s", StructType(x), required=True))
+    source, catalog = new_iceberg_table(tmp_path, schema=schema)
+    df = pl.DataFrame({"s": [{"x": 1}, {"x": 2}]})
+    df.lazy().sink_iceberg(source, mode="append")
+
+    # Other writers record bounds of struct fields.
+    [task] = source.scan().plan_files()
+    task.file.lower_bounds[2] = struct.pack("<q", 1)
+    task.file.upper_bounds[2] = struct.pack("<q", 2)
+    tbl = catalog.create_table((source.name()[0], "bounds"), schema)
+    with tbl.transaction() as tx, tx.update_snapshot().fast_append() as append:
+        append.append_data_file(task.file)
+    with tbl.update_spec() as update:
+        update.add_identity("s.x")
+
+    df[:1].lazy().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert_frame_equal(pl.scan_iceberg(tbl).collect(), df, check_row_order=False)
+    assert len(list(tbl.scan().plan_files())) == 2
 
 
 @pytest.mark.write_disk
@@ -1889,9 +2021,9 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
     [
         (
             IcebergSchema(NestedField(1, "a", DateType())),
-            PartitionSpec(PartitionField(1, 1000, DayTransform(), "a_day")),
+            PartitionSpec(PartitionField(1, 1000, BucketTransform(4), "a_bucket")),
             NotImplementedError,
-            "only supports identity",
+            "only supports identity and time",
         ),
         (
             IcebergSchema(NestedField(1, "a", DoubleType())),
