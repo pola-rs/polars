@@ -1807,6 +1807,15 @@ def test_union_match_arguments() -> None:
         pl.col("u").union.match({"i": 1}, i=2)
 
 
+def test_union_match_selectors_read_frame_columns() -> None:
+    lf = pl.LazyFrame(
+        {"x": [10, 20], "": [100, 200], "u": pl.Series([1, "a"], dtype=INT_STR)}
+    )
+    arm = pl.element() + pl.first() + pl.col("")
+    out = lf.select(pl.col("u").union.match(i=arm, default=pl.nth(0))).collect()
+    assert out["u"].to_list() == [111, 20]
+
+
 def test_union_match_date_format() -> None:
     lf = pl.LazyFrame({"u": pl.Series(["2020-01-03", "04/02/2020"], dtype=INT_STR)})
     with pytest.raises(InvalidOperationError, match="must be elementwise"):
