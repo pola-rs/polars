@@ -7,6 +7,7 @@ use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_async::primitives::opt_spawned_future::parallelize_first_to_local;
 use polars_buffer::Buffer;
+use polars_compute::hyperloglogplus::HyperLogLog;
 use polars_core::frame::column::DictionaryColumn;
 use polars_core::prelude::Column;
 use polars_error::PolarsResult;
@@ -22,7 +23,7 @@ use crate::nodes::io_sinks::writers::parquet::EncodedRowGroup;
 
 /// Estimate distinct valid codes without compacting them or hashing string values.
 fn estimate_dictionary_code_cardinality(d: &DictionaryColumn) -> usize {
-    let mut cardinality = polars_compute::hyperloglogplus::HyperLogLog::<u32>::new();
+    let mut cardinality = HyperLogLog::new();
     // Repeated codes need only update HLL once. Collisions merely evict this cache entry.
     let mut recent_codes = [0_u64; 256];
     let mut add = |code: &u32| {
@@ -489,11 +490,9 @@ mod tests {
                     }),
                 );
                 codes.append(&codes.clone()).unwrap();
-                let mut uncached = polars_compute::hyperloglogplus::HyperLogLog::<u32>::new();
+                let mut uncached = HyperLogLog::new();
                 for chunk in codes.downcast_iter() {
-                    for code in chunk.iter().flatten() {
-                        uncached.add(code);
-                    }
+                    uncached.extend(chunk.iter().flatten());
                 }
                 let values: Vec<_> = (0..32_768).map(|i| format!("value-{i}")).collect();
                 let values = polars_arrow::array::Utf8ViewArray::from_slice_values(&values);

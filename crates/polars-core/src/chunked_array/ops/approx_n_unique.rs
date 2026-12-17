@@ -27,7 +27,7 @@ impl<T: CatNative + TotalHash> SketchHash<T> for Arc<CategoricalMapping> {
 }
 
 fn estimate<T>(values: impl Iterator<Item = Option<T>>, hasher: &impl SketchHash<T>) -> IdxSize {
-    let mut hllp = HyperLogLog::<u64>::new();
+    let mut hllp = HyperLogLog::new();
     for value in values {
         hllp.add_hash(hasher.sketch_hash(value));
     }
