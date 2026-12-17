@@ -44,6 +44,7 @@ chrono-tz = { workspace = true }
 color-backtrace = { workspace = true, optional = true }
 either = { workspace = true }
 flate2 = { workspace = true }
+futures = { workspace = true, optional = true }
 hashbrown = { workspace = true }
 itoa = { workspace = true }
 libc = { workspace = true }
@@ -60,7 +61,7 @@ rmp-serde = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 slotmap = { workspace = true }
-tokio = { workspace = true, optional = true, features = ["sync"] }
+tokio = { workspace = true, optional = true, features = ["sync", "rt-multi-thread"] }
 uuid = { workspace = true }
 
 [dependencies.polars]
@@ -222,9 +223,11 @@ cloud = [
   "polars/azure",
   "polars/http",
   # I/O plugins (`io::iceberg_plugin`).
+  "dep:futures",
   "dep:object_store",
   "dep:polars-io-ext-ffi",
   "polars-io-ext-ffi/iceberg",
+  "polars-io-ext-ffi/delta",
   "dep:tokio",
 ]
 peaks = ["polars/peaks"]

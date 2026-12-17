@@ -27,6 +27,11 @@ use reqwest::header::HeaderMap;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(
+    feature = "python",
+    any(feature = "aws", feature = "gcp", feature = "azure")
+))]
+use super::credential_provider::CredentialRenewal;
 #[cfg(feature = "cloud")]
 use super::credential_provider::PlCredentialProvider;
 #[cfg(feature = "cloud")]
@@ -446,6 +451,7 @@ impl CloudOptions {
         error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
+        #[cfg(feature = "python")] credential_renewal: Option<&CredentialRenewal>,
     ) -> PolarsResult<impl object_store::ObjectStore> {
         use object_store::client::ReqwestConnector;
 
@@ -538,6 +544,23 @@ impl CloudOptions {
                 from_options(AmazonS3ConfigKey::SecretAccessKey),
             );
             let static_provider = |credential| -> object_store::aws::AwsCredentialProvider {
+                #[cfg(feature = "python")]
+                if let Some(renewal) = credential_renewal
+                    && let Some(CloudConfig::Aws(options)) = &self.config
+                    && supplied_credential_key(options, AmazonS3ConfigKey::AccessKeyId, |key| {
+                        renewal.supplied(key)
+                    })
+                    && supplied_credential_key(options, AmazonS3ConfigKey::SecretAccessKey, |key| {
+                        renewal.supplied(key)
+                    })
+                    && options
+                        .iter()
+                        .filter(|(key, _)| *key == AmazonS3ConfigKey::Token)
+                        .count()
+                        <= 1
+                {
+                    return renewal.aws_provider(credential);
+                }
                 Arc::new(object_store::StaticCredentialProvider::new(credential))
             };
             let credential = if key_id.is_some() || secret_key.is_some() {
@@ -760,6 +783,7 @@ impl CloudOptions {
         error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
+        #[cfg(feature = "python")] credential_renewal: Option<&CredentialRenewal>,
     ) -> PolarsResult<impl object_store::ObjectStore> {
         use object_store::client::ReqwestConnector;
 
@@ -802,6 +826,17 @@ impl CloudOptions {
                 builder
             };
 
+        #[cfg(feature = "python")]
+        let builder = if let Some(renewal) = credential_renewal
+            && let Some(CloudConfig::Azure(options)) = &self.config
+            && let Some((key, initial)) = azure_static_credential(&builder, |key| {
+                supplied_credential_key(options, key, |key| renewal.supplied(key))
+            }) {
+            builder.with_credentials(renewal.azure_provider(initial, key))
+        } else {
+            builder
+        };
+
         // Insert HTTP middleware with rate-limiter.
         let builder = match &rate_limiter {
             Some(rate_limiter) => {
@@ -837,6 +872,7 @@ impl CloudOptions {
         error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
+        #[cfg(feature = "python")] credential_renewal: Option<&CredentialRenewal>,
     ) -> PolarsResult<impl object_store::ObjectStore> {
         use object_store::client::ReqwestConnector;
 
@@ -871,6 +907,17 @@ impl CloudOptions {
 
         let builder = if let Some(v) = credential_provider {
             builder.with_credentials(v.into_gcp_provider())
+        } else {
+            builder
+        };
+
+        #[cfg(feature = "python")]
+        let builder = if let Some(renewal) = credential_renewal
+            && let Some(CloudConfig::Gcp(options)) = &self.config
+            && let Some(initial) =
+                gcp_static_credential(&builder, options, |key| renewal.supplied(key))
+        {
+            builder.with_credentials(renewal.gcp_provider(initial))
         } else {
             builder
         };
@@ -1070,12 +1117,142 @@ impl CloudOptions {
     }
 }
 
+/// Multiple aliases for the same key make the source of the chosen value ambiguous.
+#[cfg(all(
+    feature = "python",
+    any(feature = "aws", feature = "azure", feature = "gcp")
+))]
+fn supplied_credential_key<K: Copy + PartialEq>(
+    options: &[(K, String)],
+    key: K,
+    supplied: impl FnOnce(K) -> bool,
+) -> bool {
+    supplied(key)
+        && options
+            .iter()
+            .filter(|(candidate, _)| *candidate == key)
+            .count()
+            == 1
+}
+
+#[cfg(all(feature = "python", feature = "gcp"))]
+fn gcp_static_credential(
+    builder: &GoogleCloudStorageBuilder,
+    options: &Configs<GoogleConfigKey>,
+    supplied: impl FnOnce(GoogleConfigKey) -> bool,
+) -> Option<object_store::gcp::GcpCredential> {
+    let key = GoogleConfigKey::BearerToken;
+    if supplied_credential_key(options, key, supplied) {
+        let bearer = builder.get_config_value(&key)?;
+        Some(object_store::gcp::GcpCredential { bearer })
+    } else {
+        None
+    }
+}
+
+/// Select a static credential only when it would already have been used by the Azure builder.
+#[cfg(all(feature = "python", feature = "azure"))]
+fn azure_static_credential(
+    builder: &MicrosoftAzureBuilder,
+    supplied: impl FnOnce(AzureConfigKey) -> bool,
+) -> Option<(AzureConfigKey, object_store::azure::AzureCredential)> {
+    use AzureConfigKey as K;
+    use object_store::azure::{AzureAccessKey, AzureCredential, split_sas};
+    let value = |key| builder.get_config_value(&key);
+    let present = |key| value(key).is_some();
+    let key = match value(K::CredentialType).as_deref().unwrap_or("auto") {
+        "auto" => {
+            if [
+                K::FabricTokenServiceUrl,
+                K::FabricWorkloadHost,
+                K::FabricSessionToken,
+                K::FabricClusterIdentifier,
+            ]
+            .into_iter()
+            .all(present)
+            {
+                return None;
+            }
+            if present(K::Token) {
+                K::Token
+            } else if present(K::AccessKey) {
+                K::AccessKey
+            } else if present(K::ClientId)
+                && present(K::AuthorityId)
+                && (present(K::FederatedTokenFile) || present(K::ClientSecret))
+            {
+                return None;
+            } else {
+                K::SasKey
+            }
+        },
+        "bearer_token" => K::Token,
+        "access_key" => K::AccessKey,
+        "sas_token" => K::SasKey,
+        _ => return None,
+    };
+    if !supplied(key) {
+        return None;
+    }
+    let value = value(key)?;
+    match key {
+        K::Token => Some(AzureCredential::BearerToken(value)),
+        K::AccessKey => AzureAccessKey::try_new(&value)
+            .ok()
+            .map(AzureCredential::AccessKey),
+        K::SasKey => split_sas(&value).ok().map(AzureCredential::SASToken),
+        _ => unreachable!(),
+    }
+    .map(|credential| (key, credential))
+}
+
 #[cfg(feature = "cloud")]
 #[cfg(test)]
 mod tests {
     use hashbrown::HashMap;
 
     use super::parse_untyped_config;
+
+    #[cfg(all(feature = "python", feature = "gcp"))]
+    #[test]
+    fn gcp_renews_only_an_unambiguous_provider_token() {
+        use super::{GoogleCloudStorageBuilder, GoogleConfigKey as K, gcp_static_credential};
+
+        let builder = GoogleCloudStorageBuilder::new()
+            .with_bearer_token("provider")
+            .with_config(K::BaseUrl, "https://example.com");
+        let mut options = vec![(K::BearerToken, "provider".into())];
+        let selected = |key| key == K::BearerToken;
+
+        assert_eq!(
+            gcp_static_credential(&builder, &options, selected)
+                .unwrap()
+                .bearer,
+            "provider",
+        );
+        assert!(gcp_static_credential(&builder, &options, |_| false).is_none());
+        options.push((K::BearerToken, "alias".into()));
+        assert!(gcp_static_credential(&builder, &options, selected).is_none());
+    }
+
+    #[cfg(all(feature = "python", feature = "azure"))]
+    #[test]
+    fn azure_renewal_respects_explicit_credential_type() {
+        use super::{AzureConfigKey as K, MicrosoftAzureBuilder, azure_static_credential};
+
+        let builder = MicrosoftAzureBuilder::new()
+            .with_config(K::Token, "provider-token")
+            .with_config(K::SasKey, "sig=other");
+        assert!(azure_static_credential(&builder, |key| key == K::SasKey).is_none());
+        let builder = builder.with_config(K::CredentialType, "sas_token");
+        assert!(azure_static_credential(&builder, |key| key == K::Token).is_none());
+        assert_eq!(
+            azure_static_credential(&builder, |key| key == K::SasKey)
+                .unwrap()
+                .0,
+            K::SasKey,
+        );
+    }
 
     #[cfg(feature = "aws")]
     #[test]

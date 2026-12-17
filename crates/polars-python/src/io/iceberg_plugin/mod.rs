@@ -4,7 +4,7 @@
 //! [`SUPPORTED_IDS`] and calls [`_iceberg_plugin_scan`]. Dispatch is by exact capsule name; any
 //! other name is refused.
 mod convert;
-mod host;
+pub(super) mod host;
 pub mod metadata_cache;
 mod v1;
 mod v2;

@@ -48,7 +48,7 @@ impl HostCtx {
 /// distinguishes `NOT_FOUND` and `IO`; this restores e.g. `PermissionDenied` when the plugin
 /// fails with one of them.
 #[derive(Clone, Default)]
-pub(super) struct IoErrorKinds(Arc<Mutex<Vec<(String, std::io::ErrorKind)>>>);
+pub(in crate::io) struct IoErrorKinds(Arc<Mutex<Vec<(String, std::io::ErrorKind)>>>);
 
 impl IoErrorKinds {
     /// The kind of the storage error a plugin error message was made from: the plugin adds
@@ -63,7 +63,7 @@ impl IoErrorKinds {
             .map(|(_, kind)| *kind)
     }
 
-    fn to_ffi_err(&self, e: PolarsError) -> FfiError {
+    pub(in crate::io) fn to_ffi_err(&self, e: PolarsError) -> FfiError {
         let e = polars_to_ffi_err_kind(e);
         if let Some(kind) = e.1 {
             self.0
@@ -75,7 +75,7 @@ impl IoErrorKinds {
     }
 }
 
-fn polars_to_ffi_err(e: PolarsError) -> FfiError {
+pub(in crate::io) fn polars_to_ffi_err(e: PolarsError) -> FfiError {
     polars_to_ffi_err_kind(e).0
 }
 
@@ -93,7 +93,7 @@ fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKin
     (FfiError::new(kind, e.to_string()), io_kind)
 }
 
-fn str_arg(s: FfiStr) -> Result<String, FfiError> {
+pub(in crate::io) fn str_arg(s: FfiStr) -> Result<String, FfiError> {
     s.as_str().map(str::to_owned).map_err(|e| {
         FfiError::new(
             FfiErrorKind::INVALID_ARGUMENT,
@@ -103,7 +103,7 @@ fn str_arg(s: FfiStr) -> Result<String, FfiError> {
 }
 
 /// Run `fut` on the Polars IO runtime. Dropping the returned future aborts the task.
-fn spawn_io<T: Send + 'static>(
+pub(in crate::io) fn spawn_io<T: Send + 'static>(
     fut: impl Future<Output = Result<T, FfiError>> + Send + 'static,
 ) -> FfiFuture<FfiResult<T>> {
     let handle = AbortOnDropHandle(ASYNC.spawn(fut));
@@ -127,7 +127,7 @@ fn ready<T: Send + 'static>(result: Result<T, FfiError>) -> FfiFuture<FfiResult<
 // `extern "C"` entry points called by the plugin. Unwinding across them would abort the process,
 // so panics are turned into errors. Panics inside the returned futures are caught by the IO task
 // (`spawn_io`).
-fn guard_future<T: Send + 'static>(
+pub(in crate::io) fn guard_future<T: Send + 'static>(
     name: &'static str,
     f: impl FnOnce() -> FfiFuture<FfiResult<T>>,
 ) -> FfiFuture<FfiResult<T>> {
@@ -168,7 +168,7 @@ unsafe extern "C" fn host_get_storage(
     })
 }
 
-unsafe extern "C" fn host_log(_ctx: *const c_void, msg: FfiStr) {
+pub(in crate::io) unsafe extern "C" fn host_log(_ctx: *const c_void, msg: FfiStr) {
     // Logging must never unwind into the plugin.
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
         eprintln!("{}", msg.as_str().unwrap_or("<non-UTF-8 message>"));
@@ -181,32 +181,40 @@ struct HostStorage {
     io_error_kinds: IoErrorKinds,
 }
 
-struct ResolvedLocation {
-    store: PolarsObjectStore,
-    path: object_store::path::Path,
+pub(in crate::io) struct ResolvedLocation {
+    pub(in crate::io) store: PolarsObjectStore,
+    pub(in crate::io) path: object_store::path::Path,
 }
 
 impl HostStorage {
     async fn resolve(&self, url: &str) -> PolarsResult<ResolvedLocation> {
         let url = PlRefPath::new(url);
-        let is_local = matches!(
-            url.scheme(),
-            None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
-        );
         let (CloudLocation { prefix, .. }, store) =
-            build_object_store(url, self.cloud_options.as_ref(), false).await?;
-
-        // Object store paths have no `.`, `..` or empty segments, which local paths (e.g.
-        // `/wh/./t/metadata/...` from a table location) can have. Object keys are kept as they
-        // are: `a//b` is another key than `a/b`.
-        let path = if is_local {
-            object_path_from_str(&resolve_local_path(&prefix)?)?
-        } else {
-            object_path_from_str(&prefix)?
-        };
-
-        Ok(ResolvedLocation { store, path })
+            build_object_store(url.clone(), self.cloud_options.as_ref(), false).await?;
+        locate(&url, &prefix, store)
     }
+}
+
+/// `prefix`, the path of `url` below its store's root, as a key of `store`.
+pub(in crate::io) fn locate(
+    url: &PlRefPath,
+    prefix: &str,
+    store: PolarsObjectStore,
+) -> PolarsResult<ResolvedLocation> {
+    let is_local = matches!(
+        url.scheme(),
+        None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
+    );
+    // Object store paths have no `.`, `..` or empty segments, which local paths (e.g.
+    // `/wh/./t/metadata/...` from a table location) can have. Object keys are kept as they
+    // are: `a//b` is another key than `a/b`.
+    let path = if is_local {
+        object_path_from_str(&resolve_local_path(prefix)?)?
+    } else {
+        object_path_from_str(prefix)?
+    };
+
+    Ok(ResolvedLocation { store, path })
 }
 
 /// `path` with its `..` segments applied as the filesystem applies them. On Unix, `link/..` is
