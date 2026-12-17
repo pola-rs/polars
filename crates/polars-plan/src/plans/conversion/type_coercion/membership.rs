@@ -124,7 +124,7 @@ pub(super) fn resolve_is_in(
     let left_nl = type_left.nesting_level();
     let right_nl = type_other.nesting_level();
 
-    // @HACK. This needs to happen until 3.0 because we support `pl.col.a.is_in(pl.col.a)`.
+    // @3.0: This needs to happen until 3.0 because we support `pl.col.a.is_in(pl.col.a)`.
     if !form.is_contains() && left_nl == right_nl {
         polars_warn!(
             Deprecation,

@@ -251,6 +251,11 @@ def resolved_table_statistics(
     return pl.read_ipc_stream(bytes(frame))
 
 
+def _upgrade_to_v3(metadata: dict[str, Any]) -> None:
+    """Upgrade v2 table metadata to v3, which PyIceberg cannot write."""
+    metadata.update({"format-version": 3, "next-row-id": 0})
+
+
 def new_iceberg_table(
     tmp_path: Path,
     *,
@@ -8800,7 +8805,7 @@ def test_scan_iceberg_v3_field_initial_default(tmp_path: Path) -> None:
     )
     md_object = json.loads(md_path.read_text())
 
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"] += [
 { "id": 102, "name": "BooleanType", "required": False, "type": "boolean", "initial-default": True },
 { "id": 103, "name": "IntegerType", "required": False, "type": "int", "initial-default": 1 },
@@ -8854,7 +8859,7 @@ def test_scan_iceberg_struct_field_initial_default_null_parent(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"][0]["type"]["fields"].append(
         {"id": 3, "name": "b", "required": False, "type": "long", "initial-default": 5}
     )
@@ -10098,7 +10103,7 @@ def test_scan_iceberg_initial_default_identity_partition_added_later(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"].append(
         {
             "id": 2,
@@ -10158,7 +10163,7 @@ def test_scan_iceberg_initial_default_null_identity_partition_value(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     # Replace `old` by a new field `region`, which no file has. Its identity
     # partition (moved over) is null for the second file.
     md_object["schemas"][-1]["fields"][1] = {
@@ -10540,7 +10545,7 @@ def test_scan_iceberg_v3_nested_field_initial_default(tmp_path: Path) -> None:
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     fields = md_object["schemas"][-1]["fields"]
 
     def new_field(field_id: int, default: int) -> dict[str, Any]:
@@ -10935,7 +10940,7 @@ def test_scan_iceberg_missing_struct_with_child_initial_default_is_null(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"].append(
         {
             "id": 2,
@@ -11011,7 +11016,7 @@ def test_scan_iceberg_missing_struct_child_default_with_identity_partition(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     for schema in md_object["schemas"]:
         for field in schema["fields"]:
             if field["name"] == "s":
@@ -11139,6 +11144,45 @@ def test_scan_iceberg_files_without_field_ids_use_name_mapping(
     lf = pl.scan_iceberg(tbl)
     assert_frame_equal(lf.collect(), expect)
     assert_frame_equal(lf.filter(pl.col("b") == 2).collect(), expect.tail(1))
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
+    from polars.io.iceberg.functions import _scan_iceberg_files
+
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "v", LongType()))
+    )
+    for i in range(3):
+        tbl.append(pa.table({"v": pa.array([10 * i, 10 * i + 1], pa.int64())}))
+    tbl = catalog.load_table(tbl.name())
+
+    def group(task: Any) -> int:
+        return int(_scan_iceberg_files(tbl, [task], None).collect()["v"][0]) // 10
+
+    path = next(t for t in tbl.scan().plan_files() if group(t) == 1).file.file_path
+    tbl = _add_position_deletes(tbl, {path: [0]})
+    tasks = list(tbl.scan().plan_files())
+    ids = {group(t): i for i, t in enumerate(tasks)}
+    lf = _scan_iceberg_files(tbl, tasks, None, positions=("f", "p"))
+
+    expect = pl.DataFrame({"v": [0, 1, 11, 20, 21]}).with_columns(
+        f=(pl.col("v") // 10).replace_strict(ids, return_dtype=pl.UInt32),
+        p=(pl.col("v") % 10).cast(pl.get_index_type()),
+    )
+    assert_frame_equal(lf.collect().sort("v"), expect)
+    # Again, through the cached expansion.
+    assert_frame_equal(lf.collect().sort("v"), expect)
+    # The row index moves after the deletes, next to the position.
+    full = lf.collect().with_row_index()
+    assert_frame_equal(lf.with_row_index().tail(2).collect(), full.tail(2))
+    assert_frame_equal(lf.select("f").collect().sort("f"), expect.select("f").sort("f"))
+    assert_frame_equal(lf.select("p").collect().sort("p"), expect.select("p").sort("p"))
+    assert_frame_equal(
+        lf.filter(pl.col("p") == 1).collect().sort("v"), expect[[1, 2, 4]]
+    )
+    with pytest.raises(ValueError):
+        _scan_iceberg_files(tbl, tasks, None, positions=("v", "p")).collect_schema()
 
 
 @pytest.mark.write_disk
@@ -13358,7 +13402,7 @@ def _lineage_table(
     for name, values in files.items():
         data = pa.table([pa.array(values, pa.int64())], schema=pa.schema([field]))
         pq.write_table(data, paths[name])
-    written = {}
+    written: dict[str, dict[str, Any]] = {}
     for name, (added_by, entries) in manifests.items():
         path = str(tmp_path / f"{name}.avro")
         records = [
@@ -13417,7 +13461,7 @@ def _lineage_table(
                 for m, first_row_id in listed
             ],
         )
-        ids = [r for _, r in listed if r is not None]
+        with_ids = [(m, r) for m, r in listed if r is not None]
         snapshot_list.append(
             Snapshot.model_validate(
                 {
@@ -13427,7 +13471,14 @@ def _lineage_table(
                     "timestamp-ms": i,
                     "manifest-list": path,
                     "summary": Summary(operation=Operation(operation)),
-                    "first-row-id": min(ids) if ids else None,
+                    "first-row-id": min((r for _, r in with_ids), default=None),
+                    "added-rows": sum(
+                        written[m]["added_rows_count"]
+                        + written[m]["existing_rows_count"]
+                        for m, _ in with_ids
+                    )
+                    if with_ids
+                    else None,
                     "schema-id": 0,
                 }
             )
@@ -13700,7 +13751,7 @@ def test_scan_iceberg_row_lineage_equality_deletes_without_first_row_id(
     path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
     metadata = json.loads(path.read_text())
     # v3 without first row IDs: the lineage columns are null.
-    metadata.update({"format-version": 3, "next-row-id": 0})
+    _upgrade_to_v3(metadata)
     if key_id > 1:
         historical = copy.deepcopy(metadata["schemas"][0])
         historical["schema-id"] = 1

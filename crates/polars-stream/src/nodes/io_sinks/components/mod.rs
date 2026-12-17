@@ -1,3 +1,4 @@
+pub mod arrow_map_split;
 pub mod df_with_offset;
 pub mod error_capture;
 pub mod exclude_keys_projection;
