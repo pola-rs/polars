@@ -1,19 +1,22 @@
 use std::borrow::Cow;
+use std::convert::Infallible;
 
 use polars_utils::no_call_const;
 
+use crate::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
 use crate::array::static_array::{ParameterFreeDtypeStaticArray, StaticArray};
 use crate::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray, ListArray,
     MutableBinaryArray, MutableBinaryValuesArray, MutableBinaryViewArray, PrimitiveArray,
     StructArray, Utf8Array, Utf8ViewArray,
 };
-use crate::bitmap::BitmapBuilder;
+use crate::bitmap::{BitmapBuilder, OptBitmapBuilder};
 use crate::datatypes::ArrowDataType;
 #[cfg(feature = "dtype-array")]
 use crate::legacy::prelude::fixed_size_list::AnonymousBuilder as AnonymousFixedSizeListArrayBuilder;
 use crate::legacy::prelude::list::AnonymousBuilder as AnonymousListArrayBuilder;
 use crate::legacy::trusted_len::TrustedLenPush;
+use crate::offset::Offsets;
 use crate::trusted_len::TrustedLen;
 use crate::types::NativeType;
 
@@ -715,14 +718,12 @@ impl ArrayFromIter<Option<bool>> for BooleanArray {
 // as Rust considers that AsRef<dyn Array> for Option<&dyn Array> could be implemented.
 trait AsArray {
     fn as_array(&self) -> &dyn Array;
-    #[cfg(feature = "dtype-array")]
     fn into_boxed_array(self) -> Box<dyn Array>; // Prevents unnecessary re-boxing.
 }
 impl AsArray for Box<dyn Array> {
     fn as_array(&self) -> &dyn Array {
         self.as_ref()
     }
-    #[cfg(feature = "dtype-array")]
     fn into_boxed_array(self) -> Box<dyn Array> {
         self
     }
@@ -731,34 +732,145 @@ impl<'a> AsArray for &'a dyn Array {
     fn as_array(&self) -> &'a dyn Array {
         *self
     }
-    #[cfg(feature = "dtype-array")]
     fn into_boxed_array(self) -> Box<dyn Array> {
         self.to_boxed()
     }
 }
 
+/// Collects lists into a [`ListArray`], appending each numeric or boolean child to the output as
+/// it arrives instead of keeping every child until the end.
+fn try_collect_list<T: AsArray, E>(
+    dtype: &ArrowDataType,
+    iter: impl IntoIterator<Item = Result<Option<T>, E>>,
+) -> Result<ListArray<i64>, E> {
+    // Fused, so that the fallback stops at the first `None` like `collect` does.
+    let mut iter = iter.into_iter().fuse();
+    let capacity = iter.size_hint().0;
+
+    let mut leading_nulls = 0;
+    let first = loop {
+        match iter.next() {
+            Some(Ok(Some(arr))) => break arr,
+            Some(Ok(None)) => leading_nulls += 1,
+            Some(Err(e)) => return Err(e),
+            None => return collect_list_fallback(dtype, leading_nulls, None, iter),
+        }
+    };
+
+    let child = first.as_array().dtype();
+    let inner = if child.is_numeric() || *child == ArrowDataType::Boolean {
+        Some(list_inner_physical_dtype(dtype)).filter(|inner| inner == child)
+    } else {
+        None
+    };
+    let Some(inner) = inner else {
+        return collect_list_fallback(dtype, leading_nulls, Some(first), iter);
+    };
+
+    let mut offsets = Offsets::<i64>::with_capacity(capacity);
+    let mut validity = OptBitmapBuilder::default();
+    validity.reserve(capacity);
+    if leading_nulls > 0 {
+        offsets.extend_constant(leading_nulls);
+        validity.extend_constant(leading_nulls, false);
+    }
+    offsets.try_push(first.as_array().len()).unwrap();
+    validity.extend_constant(1, true);
+
+    // The values stay in `held` until a second non-empty child arrives, so that a single
+    // non-empty child is not copied.
+    let mut held = Some(first);
+    let mut builder: Option<Box<dyn ArrayBuilder>> = None;
+    while let Some(item) = iter.next() {
+        let Some(arr) = item? else {
+            offsets.extend_constant(1);
+            validity.extend_constant(1, false);
+            continue;
+        };
+        let values = arr.as_array();
+        if *values.dtype() != inner {
+            // An error from the rest of the iterator takes precedence over the mismatch.
+            for item in iter {
+                item?;
+            }
+            panic!(
+                "cannot collect a list of {:?} values from a {:?} array",
+                inner,
+                values.dtype()
+            );
+        }
+        offsets.try_push(values.len()).unwrap();
+        validity.extend_constant(1, true);
+        if values.is_empty() {
+            continue;
+        }
+        match (&mut builder, &held) {
+            (Some(builder), _) => builder.extend(values, ShareStrategy::Always),
+            (None, Some(h)) if h.as_array().is_empty() => held = Some(arr),
+            (None, _) => {
+                let mut new_builder = make_builder(&inner);
+                new_builder.extend(held.take().unwrap().as_array(), ShareStrategy::Always);
+                new_builder.extend(values, ShareStrategy::Always);
+                builder = Some(new_builder);
+            },
+        }
+    }
+
+    let values = match builder {
+        Some(builder) => builder.freeze(),
+        None => held.unwrap().into_boxed_array(),
+    };
+    Ok(ListArray::new(
+        ListArray::<i64>::default_datatype(inner),
+        offsets.into(),
+        values,
+        validity.into_opt_validity(),
+    ))
+}
+
+/// Collects all children, then concatenates them.
+fn collect_list_fallback<T: AsArray, E>(
+    dtype: &ArrowDataType,
+    leading_nulls: usize,
+    first: Option<T>,
+    rest: impl Iterator<Item = Result<Option<T>, E>>,
+) -> Result<ListArray<i64>, E> {
+    let mut children: Vec<Option<T>> = Vec::with_capacity(leading_nulls + 1 + rest.size_hint().0);
+    children.resize_with(leading_nulls, || None);
+    if let Some(first) = first {
+        children.push(Some(first));
+    }
+    for child in rest {
+        children.push(child?);
+    }
+    let mut builder = AnonymousListArrayBuilder::new(children.len());
+    for arr in &children {
+        builder.push_opt(arr.as_ref().map(|a| a.as_array()));
+    }
+    Ok(builder
+        .finish(Some(&list_inner_physical_dtype(dtype)))
+        .unwrap())
+}
+
+fn list_inner_physical_dtype(dtype: &ArrowDataType) -> ArrowDataType {
+    dtype
+        .inner_dtype()
+        .expect("expected nested type in ListArray collect")
+        .underlying_physical_type()
+}
+
 // TODO: more efficient (fixed size) list collect routines.
 impl<T: AsArray> ArrayFromIterDtype<T> for ListArray<i64> {
     fn arr_from_iter_with_dtype<I: IntoIterator<Item = T>>(dtype: ArrowDataType, iter: I) -> Self {
-        let iter_values: Vec<T> = iter.into_iter().collect();
-        let mut builder = AnonymousListArrayBuilder::new(iter_values.len());
-        for arr in &iter_values {
-            builder.push(arr.as_array());
-        }
-        let inner = dtype
-            .inner_dtype()
-            .expect("expected nested type in ListArray collect");
-        builder
-            .finish(Some(&inner.underlying_physical_type()))
-            .unwrap()
+        let iter = iter.into_iter().map(|arr| Ok(Some(arr)));
+        try_collect_list::<T, Infallible>(&dtype, iter).unwrap_or_else(|e| match e {})
     }
 
     fn try_arr_from_iter_with_dtype<E, I: IntoIterator<Item = Result<T, E>>>(
         dtype: ArrowDataType,
         iter: I,
     ) -> Result<Self, E> {
-        let iter_values = iter.into_iter().collect::<Result<Vec<_>, E>>()?;
-        Ok(Self::arr_from_iter_with_dtype(dtype, iter_values))
+        try_collect_list(&dtype, iter.into_iter().map(|arr| arr.map(Some)))
     }
 }
 
@@ -767,34 +879,15 @@ impl<T: AsArray> ArrayFromIterDtype<Option<T>> for ListArray<i64> {
         dtype: ArrowDataType,
         iter: I,
     ) -> Self {
-        let iter_values: Vec<Option<T>> = iter.into_iter().collect();
-        let mut builder = AnonymousListArrayBuilder::new(iter_values.len());
-        for arr in &iter_values {
-            builder.push_opt(arr.as_ref().map(|a| a.as_array()));
-        }
-        let inner = dtype
-            .inner_dtype()
-            .expect("expected nested type in ListArray collect");
-        builder
-            .finish(Some(&inner.underlying_physical_type()))
-            .unwrap()
+        try_collect_list::<T, Infallible>(&dtype, iter.into_iter().map(Ok))
+            .unwrap_or_else(|e| match e {})
     }
 
     fn try_arr_from_iter_with_dtype<E, I: IntoIterator<Item = Result<Option<T>, E>>>(
         dtype: ArrowDataType,
         iter: I,
     ) -> Result<Self, E> {
-        let iter_values = iter.into_iter().collect::<Result<Vec<_>, E>>()?;
-        let mut builder = AnonymousListArrayBuilder::new(iter_values.len());
-        for arr in &iter_values {
-            builder.push_opt(arr.as_ref().map(|a| a.as_array()));
-        }
-        let inner = dtype
-            .inner_dtype()
-            .expect("expected nested type in ListArray collect");
-        Ok(builder
-            .finish(Some(&inner.underlying_physical_type()))
-            .unwrap())
+        try_collect_list(&dtype, iter)
     }
 }
 

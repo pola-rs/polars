@@ -2591,8 +2591,7 @@ fn scan_supports_field_selection(
         // Expanded after projection pushdown (`pl.scan_delta`, `pl.scan_iceberg`), keeping the
         // field selection; an expansion that can't read it is narrowed after the scan
         // (`narrow_expanded_dataset_scan`).
-        #[cfg(feature = "python")]
-        FileScanIR::PythonDataset { .. } => true,
+        FileScanIR::Dataset { .. } => true,
         _ => false,
     }
 }
@@ -2600,7 +2599,6 @@ fn scan_supports_field_selection(
 /// After a dataset scan at `node` is expanded: if the expanded source can't read the field
 /// selection made for it (e.g. a Python scan fallback), the selection is cleared and the scan's
 /// output narrowed by a `select` above it, keeping the pruned dtypes the plan was made with.
-#[cfg(feature = "python")]
 pub(super) fn narrow_expanded_dataset_scan(
     node: Node,
     ir_arena: &mut Arena<IR>,
@@ -2617,7 +2615,7 @@ pub(super) fn narrow_expanded_dataset_scan(
         return;
     };
     if unified_scan_args.field_selection.is_none()
-        || (!matches!(scan_type.as_ref(), FileScanIR::PythonDataset { .. })
+        || (!matches!(scan_type.as_ref(), FileScanIR::Dataset { .. })
             && scan_supports_field_selection(scan_type, unified_scan_args))
     {
         return;

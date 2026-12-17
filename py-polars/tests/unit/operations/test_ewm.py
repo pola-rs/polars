@@ -9,8 +9,40 @@ from hypothesis import given
 
 import polars as pl
 from polars.expr.expr import _prepare_alpha
-from polars.testing import assert_series_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import series
+
+
+@pytest.mark.parametrize("dtype", [pl.Float16, pl.Float32])
+def test_ewm_float64_accumulator(dtype: type[pl.DataType]) -> None:
+    # The last variance overflows Float16, but its square root fits.
+    lf = pl.LazyFrame({"x": [10, 12, None, -17, 1, -2, 1, 1024]}, schema={"x": dtype})
+    x = pl.col("x")
+    exprs = [
+        x.ewm_sum(alpha=0.1).alias("sum"),
+        x.ewm_mean(alpha=0.1).alias("mean"),
+        x.ewm_var(alpha=0.1).alias("var"),
+        x.ewm_std(alpha=0.1).alias("std"),
+    ]
+    expected = lf.cast(pl.Float64).select(exprs).cast(dtype).collect()
+    assert_frame_equal(lf.select(exprs).collect(), expected, check_exact=True)
+
+
+def test_ewm_mean_difference_overflow() -> None:
+    x = 1.1e308
+    lf = pl.LazyFrame({"x": [x, -x, 0.0]})
+    result = lf.select(pl.col("x").ewm_mean(alpha=0.5)).collect()
+    assert_series_equal(result["x"], pl.Series("x", [x, -x / 3, -x / 7]))
+
+
+def test_ewm_alpha_one() -> None:
+    lf = pl.LazyFrame({"x": [1e36, None, 1e18, 1.0]})
+    x = pl.col("x")
+    result = lf.select(
+        mean=x.ewm_mean(alpha=1, min_samples=2),
+        var=x.ewm_var(alpha=1, min_samples=2, bias=True),
+    ).collect()
+    assert result.rows() == [(None, None), (None, None), (1e18, 0.0), (1.0, 0.0)]
 
 
 def test_ewm_mean() -> None:
