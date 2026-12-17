@@ -11204,6 +11204,41 @@ def test_call_rewrite_data_files_fails_after_commit(
     assert len(table_rows(lake, "tpch", "lineitem")) == 4
 
 
+@pytest.mark.write_disk
+def test_call_rewrite_data_files_unknown_outcome_names_kept_files(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    def unavailable(identifier: Any) -> Any:
+        raise ConnectionError
+
+    def fail(self: Any) -> None:
+        # after the commit: the catalog is gone
+        monkeypatch.setattr(lake, "load_table", unavailable)
+        msg = "could not refresh"
+        raise CommitStateUnknownException(msg)
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    commit_table = lake.commit_table
+
+    def append_first(*args: Any) -> Any:
+        monkeypatch.setattr(lake, "commit_table", commit_table)
+        pl.DataFrame({"k": [4], "v": ["d"]}).write_iceberg(
+            lake.load_table(("tpch", "lineitem")), mode="append"
+        )
+        # the retry commits, then removing the refused attempt's files fails
+        monkeypatch.setattr(_SnapshotProducer, "_cleanup_uncommitted", fail)
+        return commit_table(*args)
+
+    monkeypatch.setattr(lake, "commit_table", append_first)
+    with pytest.raises(CommitStateUnknownException) as exc:
+        ctx.execute(rewrite_all("lineitem"))
+    assert any("data files kept under" in n for n in exc.value.__notes__)
+
+
 NO_COLON_IN_NAMES = pytest.mark.skipif(
     sys.platform == "win32", reason="Windows file names cannot contain ':'"
 )
@@ -11650,6 +11685,50 @@ def test_call_add_files_concurrent_change(
     with pytest.raises(ValidationException, match=f"{change} .*changed"):
         add_files(stale, f"file://{tmp_path / 'landing'}", check_duplicate_files=True)
     assert len(table_rows(lake, "tpch", "lineitem")) == 3
+
+
+@pytest.mark.write_disk
+def test_call_add_files_landed_reads_table_once(
+    lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    from polars.io.iceberg._add_files import add_files
+
+    def fail(self: Any) -> None:
+        # after the commit: one more read succeeds
+        monkeypatch.setattr(lake, "load_table", load_once)
+        msg = "could not refresh"
+        raise CommitStateUnknownException(msg)
+
+    write_files(
+        tmp_path / "landing", {"a.parquet": pl.DataFrame({"k": [7], "v": ["g"]})}
+    )
+    table = lake.load_table(("tpch", "lineitem"))
+    commit_table, load_table = lake.commit_table, lake.load_table
+
+    def load_once(identifier: Any) -> Any:
+        monkeypatch.setattr(lake, "load_table", unavailable)
+        return load_table(identifier)
+
+    def unavailable(identifier: Any) -> Any:
+        raise ConnectionError
+
+    def append_first(*args: Any) -> Any:
+        monkeypatch.setattr(lake, "commit_table", commit_table)
+        pl.DataFrame({"k": [4], "v": ["d"]}).write_iceberg(
+            load_table(("tpch", "lineitem")), mode="append"
+        )
+        # the retry commits, then removing the refused attempt's files fails
+        monkeypatch.setattr(_SnapshotProducer, "_cleanup_uncommitted", fail)
+        return commit_table(*args)
+
+    monkeypatch.setattr(lake, "commit_table", append_first)
+    out = add_files(table, f"file://{tmp_path / 'landing'}", check_duplicate_files=True)
+    assert out[0] == 1
+    monkeypatch.setattr(lake, "load_table", load_table)
+    assert len(table_rows(lake, "tpch", "lineitem")) == 4
 
 
 @pytest.mark.write_disk

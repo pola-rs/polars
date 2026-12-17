@@ -114,7 +114,7 @@ def add_files(
     from pyiceberg.utils.concurrent import ExecutorFactory
 
     from polars.exceptions import DuplicateError
-    from polars.io.iceberg._maintenance import _landed, _landed_despite
+    from polars.io.iceberg._maintenance import _landed
     from polars.io.iceberg._sink import (
         _SINK_UUID_PROPERTY,
         _AlreadyCommitted,
@@ -191,15 +191,13 @@ def add_files(
         _copy_table_state(error.table, table)
         return _counts(table, commit_uuid)
     except CommitStateUnknownException as error:
-        if not _landed_despite(error, catalog, table, commit_uuid):
-            raise
-        table.refresh()
+        _copy_table_state(catalog.landed_after(table, error), table)
         return _counts(table, commit_uuid)
     except Exception as error:
         # not the last request's own refusal: did the append commit?
         if catalog._snapshot_ids and error is not catalog._raised:
-            if _landed(table, commit_uuid):
-                table.refresh()
+            if (current := _landed(table, commit_uuid)) is not None:
+                _copy_table_state(current, table)
                 return _counts(table, commit_uuid)
             if not isinstance(catalog._raised, CommitFailedException):
                 msg = "a failed Iceberg commit may still land"
