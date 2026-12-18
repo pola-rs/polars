@@ -185,7 +185,7 @@ impl TableMetadata {
                 format_args!("schemas[{i}].type"),
             )?;
             self.require(
-                true,
+                v > 1,
                 &schema.schema_id,
                 format_args!("schemas[{i}].schema-id"),
             )?;
@@ -358,7 +358,9 @@ impl Table {
         for (id, json) in metadata.schemas() {
             let schema = Schema::new(id, json.fields.clone());
             schema.validate(metadata.format_version)?;
-            schemas.insert(id, Arc::new(schema));
+            if schemas.insert(id, Arc::new(schema)).is_some() {
+                return Err(invalid("schemas", format_args!("duplicate schema ID {id}")));
+            }
         }
 
         let specs = metadata
@@ -752,6 +754,24 @@ mod tests {
                     set("/partition-spec", json!([])),
                 ],
                 None,
+            ),
+            // A v1 schema without an ID has ID 0.
+            (1, vec![del("/schemas/0/schema-id")], None),
+            (
+                2,
+                vec![del("/schemas/0/schema-id")],
+                Some("schemas[0].schema-id"),
+            ),
+            (
+                1,
+                vec![set(
+                    "/schemas",
+                    json!([
+                        {"type": "struct", "fields": []},
+                        {"type": "struct", "schema-id": 0, "fields": []}
+                    ]),
+                )],
+                Some("duplicate schema ID 0"),
             ),
             // A v1 snapshot in an upgraded table.
             (
