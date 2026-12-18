@@ -19,11 +19,13 @@ pub(crate) fn scan(
         // Refused by `Planner::check_supported`.
         row_lineage: _,
     } = options;
-    let output = call_plugin(
+    let (output, name_mapping) = call_plugin(
         PLUGIN_NAME,
+        &request.metadata_location,
         request.verbose,
         cloud_options.clone(),
         metadata_cache,
+        name_mapping,
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;

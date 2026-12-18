@@ -1,4 +1,4 @@
-use polars_error::PolarsError;
+use polars_error::{PolarsError, polars_err};
 
 /// Why a scan could not be planned. The messages are final: they are reported as they are.
 #[derive(Debug)]
@@ -10,6 +10,18 @@ pub enum HostError {
     /// required.
     NotImplemented(String),
     Polars(PolarsError),
+}
+
+impl HostError {
+    /// For callers without the exception types of Python.
+    pub(crate) fn into_polars(self) -> PolarsError {
+        match self {
+            Self::InvalidInput(msg) | Self::NotImplemented(msg) => {
+                polars_err!(InvalidOperation: "{msg}")
+            },
+            Self::Polars(e) => e,
+        }
+    }
 }
 
 impl From<PolarsError> for HostError {

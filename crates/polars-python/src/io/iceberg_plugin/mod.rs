@@ -8,7 +8,9 @@ use std::sync::Arc;
 use polars::prelude::{CastColumnsPolicy, CloudScheme};
 use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_iceberg_host::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
-use polars_iceberg_host::{HostError, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions};
+use polars_iceberg_host::{
+    HostError, NameMapping, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
+};
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
@@ -217,7 +219,7 @@ pub fn _iceberg_plugin_scan(
         cloud_options,
         metadata_cache,
         cast_columns_policy,
-        name_mapping,
+        name_mapping: NameMapping::Given(name_mapping),
         row_lineage,
     };
     let dsl = py.enter_polars(move || polars_iceberg_host::scan(planner, &request, options))?;

@@ -31,7 +31,7 @@ use crate::convert::{
     import_struct_stream, parse_field_id, position_deletes, resolved_scan,
 };
 use crate::host::call_plugin;
-use crate::{HostError, HostResult, LineageColumns, PLUGIN_NAME, ScanOptions};
+use crate::{HostError, HostResult, LineageColumns, NameMapping, PLUGIN_NAME, ScanOptions};
 
 /// Reserved Iceberg field IDs of the row lineage metadata columns.
 const ROW_ID_FIELD_ID: &str = "2147483540";
@@ -50,11 +50,13 @@ pub(crate) fn scan(
         name_mapping,
         row_lineage,
     } = options;
-    let output = call_plugin(
+    let (output, name_mapping) = call_plugin(
         PLUGIN_NAME,
+        &request.v1.metadata_location,
         request.v1.verbose,
         cloud_options.clone(),
         metadata_cache,
+        name_mapping,
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;
@@ -74,11 +76,13 @@ pub fn files_for_testing(
     request: &Request,
     cloud_options: Option<CloudOptions>,
 ) -> HostResult<polars_core::frame::DataFrame> {
-    let output = call_plugin(
+    let (output, _) = call_plugin(
         PLUGIN_NAME,
+        &request.v1.metadata_location,
         request.v1.verbose,
         cloud_options,
         None,
+        NameMapping::Given(None),
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;

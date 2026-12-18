@@ -1,9 +1,10 @@
 //! Cache for immutable Iceberg metadata files read by the plugin through host storage.
 //!
-//! Counterpart of `polars.io.iceberg._cache` for scans planned by the plugin, with the same
-//! scoping (computed in Python, `plugin_storage_scope`). It is owned by the Python
-//! `IcebergMetadataFileCache`, so it has the same size
+//! Python Polars has one, the counterpart of `polars.io.iceberg._cache` for scans planned by the
+//! plugin, with the same scoping (computed in Python, `plugin_storage_scope`). It is owned by the
+//! Python `IcebergMetadataFileCache`, so it has the same size
 //! (`POLARS_ICEBERG_METADATA_FILE_CACHE_MB`) and is dropped by `reset_metadata_file_cache()`.
+//! [`scan_metadata_file`](crate::scan_metadata_file) has another, of the same size.
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
