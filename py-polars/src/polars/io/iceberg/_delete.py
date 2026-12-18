@@ -117,7 +117,7 @@ def _delete_whole_files(
             # With nothing to commit, PyIceberg only refreshed the table.
             if not _already_committed(wrapped.metadata, commit_uuid):
                 check(wrapped.metadata)
-        except (_AlreadyCommitted, CommitStateUnknownException):
+        except _AlreadyCommitted:
             raise
         except ValidationException:
             # refreshed by a retry: a rerun with the caller's table deletes from it
