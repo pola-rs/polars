@@ -79,6 +79,7 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyExprIR>().unwrap();
     m.add_class::<Alias>().unwrap();
     m.add_class::<Column>().unwrap();
+    m.add_class::<StructField>().unwrap();
     m.add_class::<Literal>().unwrap();
     m.add_class::<BinaryExpr>().unwrap();
     m.add_class::<Cast>().unwrap();
@@ -94,6 +95,7 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<Explode>().unwrap();
     m.add_class::<Window>().unwrap();
     m.add_class::<Rolling>().unwrap();
+    m.add_class::<StructEval>().unwrap();
     m.add_class::<PyOperator>().unwrap();
     m.add_class::<PyStringFunction>().unwrap();
     m.add_class::<PyBooleanFunction>().unwrap();
@@ -104,9 +106,17 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyRollingFunction>().unwrap();
     m.add_class::<PyRollingFunctionBy>().unwrap();
     m.add_class::<PyEwmFunction>().unwrap();
+    m.add_class::<PyBitwiseFunction>().unwrap();
+    m.add_class::<PyRangeFunction>().unwrap();
+    m.add_class::<PyBinaryFunction>().unwrap();
+    m.add_class::<PyCategoricalFunction>().unwrap();
+    m.add_class::<PyMapFunction>().unwrap();
+    m.add_class::<PyExtensionFunction>().unwrap();
+    m.add_class::<PyBusinessFunction>().unwrap();
     // Options
     m.add_class::<PyWindowMapping>().unwrap();
     m.add_class::<PyRollingGroupOptions>().unwrap();
+    m.add_class::<PyDynamicGroupOptions>().unwrap();
     m.add_class::<PyGroupbyOptions>().unwrap();
     Ok(())
 }

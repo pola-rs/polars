@@ -44,7 +44,7 @@ use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::total_ord::{TotalEq, TotalHash};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -408,9 +408,11 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
                 let class = pl.getattr(intern!(py, "Unknown"))?;
                 class.call0()
             },
-            DataType::BinaryOffset => {
-                unimplemented!()
-            },
+            DataType::BinaryOffset => Err(PyNotImplementedError::new_err(
+                "cannot convert data type 'BinaryOffset' to Python: this internal data type, \
+                 which row encoding produces, has no Python equivalent. Cast the expression to \
+                 Binary first.",
+            )),
         }
     }
 }

@@ -795,12 +795,12 @@ def test_array_sort_exposes_sort_options() -> None:
 
 
 def test_array_contains_exposes_nulls_equal() -> None:
-    """arr.contains carries its ``nulls_equal`` flag as a trailing option."""
+    """arr.contains carries its ``nulls_equal`` flag before the needle cast."""
     q = pl.LazyFrame(schema={"x": pl.Array(pl.Int64, 3)}).with_columns(
         pl.col("x").arr.contains(1, nulls_equal=False).alias("out"),
     )
     data = _collect_named_function_data(q, _expr_nodes.ArrayFunction)
-    assert data == [(_expr_nodes.ArrayFunction.Contains, False)]
+    assert data == [(_expr_nodes.ArrayFunction.Contains, False, None)]
 
 
 def test_array_explode_exposes_options() -> None:
@@ -830,7 +830,7 @@ def test_array_to_struct_default_is_exposed() -> None:
     assert len(data) == 1
     name, fields = data[0]
     assert name == _expr_nodes.ArrayFunction.ToStruct
-    assert fields == [f"field_{i}" for i in range(3)]
+    assert fields == ("field_0", "field_1", "field_2")
 
 
 def _collect_row_encode(query: pl.LazyFrame) -> list[tuple[Any, list[str]]]:
@@ -965,3 +965,519 @@ def test_ffi_plugin_expr_visitor(
         kwargs,
         expected_is_elementwise,
     )
+
+
+def _view_expression_tree(node_traverser: Any, node: int) -> list[Any]:
+    """Return views of an expression and of every expression below it."""
+    view = node_traverser.view_expression(node)
+    if isinstance(view, _expr_nodes.Function):
+        children = view.input
+    elif isinstance(view, _expr_nodes.BinaryExpr):
+        children = [view.left, view.right]
+    elif isinstance(view, _expr_nodes.Cast):
+        children = [view.expr]
+    elif isinstance(view, _expr_nodes.SortBy):
+        children = [view.expr, *view.by]
+    elif isinstance(view, _expr_nodes.StructEval):
+        children = [view.expr, *(expr_ir.node for expr_ir in view.evaluation)]
+    elif isinstance(
+        view, (_expr_nodes.Column, _expr_nodes.Literal, _expr_nodes.StructField)
+    ):
+        children = []
+    else:
+        msg = f"cannot find the inputs of a {type(view).__name__} node"
+        raise TypeError(msg)
+    return [
+        view,
+        *(
+            v
+            for child in children
+            for v in _view_expression_tree(node_traverser, child)
+        ),
+    ]
+
+
+def _view_root_expressions(query: pl.LazyFrame) -> list[Any]:
+    """Return views of every expression of the root node of the optimized plan."""
+    views: list[Any] = []
+
+    def callback(node_traverser: Any) -> None:
+        for expr_ir in node_traverser.get_exprs():
+            views.extend(_view_expression_tree(node_traverser, expr_ir.node))
+
+    query.collect(  # pyrefly: ignore[no-matching-overload]
+        post_opt_callback=callback  # type: ignore[call-overload]
+    )
+    return views
+
+
+def _function_data(views: list[Any], kind: type) -> list[tuple[Any, ...]]:
+    """Return the function_data of the Function views whose name is a ``kind``."""
+    return [
+        view.function_data
+        for view in views
+        if isinstance(view, _expr_nodes.Function)
+        and isinstance(view.function_data[0], kind)
+    ]
+
+
+def test_bitwise_function_is_registered() -> None:
+    q = pl.LazyFrame({"x": [1]}).select(pl.col("x").bitwise_count_ones())
+    data = _collect_named_function_data(q, _expr_nodes.BitwiseFunction)
+    assert data == [(_expr_nodes.BitwiseFunction.CountOnes,)]
+
+
+def test_range_function_is_registered() -> None:
+    q = pl.LazyFrame({"x": [1]}).select(pl.int_ranges(0, "x"))
+    data = _collect_named_function_data(q, _expr_nodes.RangeFunction)
+    assert data == [(_expr_nodes.RangeFunction.IntRanges, pl.Int64)]
+
+
+def test_struct_eval_is_registered() -> None:
+    q = pl.LazyFrame({"s": [{"a": 1}]}).select(
+        pl.col("s").struct.with_fields(b=pl.lit(1))
+    )
+    view = _view_root_expressions(q)[0]
+    assert isinstance(view, _expr_nodes.StructEval)
+    assert view.variant == "with_fields"
+
+
+def test_dynamic_group_options_is_registered() -> None:
+    q = (
+        pl.LazyFrame({"t": [1, 2], "x": [1, 2]})
+        .group_by_dynamic("t", every="2i")
+        .agg(pl.col("x").sum())
+    )
+    dynamic_options = []
+
+    def callback(node_traverser: Any) -> None:
+        dynamic_options.append(node_traverser.view_current_node().options.dynamic)
+
+    q.collect(  # pyrefly: ignore[no-matching-overload]
+        post_opt_callback=callback  # type: ignore[call-overload]
+    )
+    [options] = dynamic_options
+    assert isinstance(options, _expr_nodes.DynamicGroupOptions)
+    assert options.index_column == "t"
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        (pl.col("a").bin.contains(b"a"), (_expr_nodes.BinaryFunction.Contains,)),
+        (pl.col("a").bin.starts_with(b"a"), (_expr_nodes.BinaryFunction.StartsWith,)),
+        (pl.col("a").bin.ends_with(b"b"), (_expr_nodes.BinaryFunction.EndsWith,)),
+        (pl.col("a").bin.find(b"a"), (_expr_nodes.BinaryFunction.Find,)),
+        (
+            pl.col("a").bin.find_many(
+                [b"a"], ascii_case_insensitive=True, overlapping=True
+            ),
+            (_expr_nodes.BinaryFunction.FindMany, True, True, False),
+        ),
+        (
+            pl.col("a").bin.decode("hex"),
+            (_expr_nodes.BinaryFunction.HexDecode, True),
+        ),
+        (pl.col("a").bin.encode("hex"), (_expr_nodes.BinaryFunction.HexEncode,)),
+        (
+            pl.col("a").bin.decode("base64", strict=False),
+            (_expr_nodes.BinaryFunction.Base64Decode, False),
+        ),
+        (
+            pl.col("a").bin.encode("base64"),
+            (_expr_nodes.BinaryFunction.Base64Encode,),
+        ),
+        (pl.col("a").bin.size(), (_expr_nodes.BinaryFunction.Size,)),
+        (
+            pl.col("a").bin.reinterpret(dtype=pl.UInt8, endianness="big"),
+            (_expr_nodes.BinaryFunction.Reinterpret, pl.UInt8, False),
+        ),
+        (pl.col("a").bin.slice(0, 1), (_expr_nodes.BinaryFunction.Slice,)),
+        (pl.col("a").bin.head(1), (_expr_nodes.BinaryFunction.Head,)),
+        (pl.col("a").bin.tail(1), (_expr_nodes.BinaryFunction.Tail,)),
+        (
+            pl.col("a").bin.get(0, null_on_oob=True),
+            (_expr_nodes.BinaryFunction.Get, True),
+        ),
+    ],
+)
+def test_binary_function_data(expr: pl.Expr, expected: tuple[Any, ...]) -> None:
+    q = pl.LazyFrame(schema={"a": pl.Binary}).select(expr)
+    views = _view_root_expressions(q)
+    assert _function_data(views, _expr_nodes.BinaryFunction) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("expr", "dtype", "expected"),
+    [
+        (
+            pl.col("a").cat.len_bytes(),
+            pl.Categorical,
+            (_expr_nodes.CategoricalFunction.LenBytes,),
+        ),
+        (
+            pl.col("a").cat.len_chars(),
+            pl.Categorical,
+            (_expr_nodes.CategoricalFunction.LenChars,),
+        ),
+        (
+            pl.col("a").cat.starts_with("x"),
+            pl.Categorical,
+            (_expr_nodes.CategoricalFunction.StartsWith, "x"),
+        ),
+        (
+            pl.col("a").cat.ends_with("y"),
+            pl.Categorical,
+            (_expr_nodes.CategoricalFunction.EndsWith, "y"),
+        ),
+        (
+            pl.col("a").cat.slice(0, 1),
+            pl.Categorical,
+            (_expr_nodes.CategoricalFunction.Slice, 0, 1),
+        ),
+        (
+            pl.col("a").cat.slice(-1),
+            pl.Categorical,
+            (_expr_nodes.CategoricalFunction.Slice, -1, None),
+        ),
+        (
+            pl.col("a").cat.to(pl.Enum(["x", "y"]), strict=False),
+            pl.UInt8,
+            (_expr_nodes.CategoricalFunction.To, pl.Enum(["x", "y"]), False),
+        ),
+        (
+            pl.col("a").cat.physical(),
+            pl.Categorical,
+            (_expr_nodes.CategoricalFunction.Physical,),
+        ),
+    ],
+)
+def test_categorical_function_data(
+    expr: pl.Expr, dtype: pl.DataType, expected: tuple[Any, ...]
+) -> None:
+    q = pl.LazyFrame(schema={"a": dtype}).select(expr)
+    views = _view_root_expressions(q)
+    assert _function_data(views, _expr_nodes.CategoricalFunction) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        (pl.col("a").map.entries(), (_expr_nodes.MapFunction.Entries,)),
+        (pl.col("a").map.keys(), (_expr_nodes.MapFunction.Keys,)),
+        (pl.col("a").map.values(), (_expr_nodes.MapFunction.Values,)),
+        (pl.col("a").map.len(), (_expr_nodes.MapFunction.Length,)),
+        (
+            pl.col("a").map.contains_key("k"),
+            (_expr_nodes.MapFunction.ContainsKey, None),
+        ),
+        (pl.col("a").map.get("k"), (_expr_nodes.MapFunction.Get, None)),
+    ],
+)
+def test_map_function_data(expr: pl.Expr, expected: tuple[Any, ...]) -> None:
+    q = pl.LazyFrame(schema={"a": pl.Map(pl.String, pl.Int64)}).select(expr)
+    views = _view_root_expressions(q)
+    assert _function_data(views, _expr_nodes.MapFunction) == [expected]
+
+
+@pytest.fixture
+def probe_extension() -> pl.BaseExtension:
+    class ProbeExtension(pl.BaseExtension):
+        def __init__(self) -> None:
+            super().__init__("probe.ext", pl.Int64)
+
+    return ProbeExtension()
+
+
+def test_extension_to_function_data(probe_extension: pl.BaseExtension) -> None:
+    q = pl.LazyFrame(schema={"a": pl.Int64}).select(pl.col("a").ext.to(probe_extension))
+    views = _view_root_expressions(q)
+    assert _function_data(views, _expr_nodes.ExtensionFunction) == [
+        (_expr_nodes.ExtensionFunction.To, probe_extension)
+    ]
+
+
+def test_extension_storage_function_data(probe_extension: pl.BaseExtension) -> None:
+    q = pl.LazyFrame(schema={"a": probe_extension}).select(pl.col("a").ext.storage())
+    views = _view_root_expressions(q)
+    assert _function_data(views, _expr_nodes.ExtensionFunction) == [
+        (_expr_nodes.ExtensionFunction.Storage,)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        (
+            pl.business_day_count("a", "b"),
+            (
+                _expr_nodes.BusinessFunction.BusinessDayCount,
+                (True, True, True, True, True, False, False),
+            ),
+        ),
+        (
+            pl.col("a").dt.add_business_days(1),
+            (
+                _expr_nodes.BusinessFunction.AddBusinessDay,
+                (True, True, True, True, True, False, False),
+                "raise",
+            ),
+        ),
+        (
+            pl.col("a").dt.add_business_days(
+                1, week_mask=[True] * 6 + [False], roll="forward"
+            ),
+            (
+                _expr_nodes.BusinessFunction.AddBusinessDay,
+                (True, True, True, True, True, True, False),
+                "forward",
+            ),
+        ),
+        (
+            pl.col("a").dt.add_business_days(1, roll="backward"),
+            (
+                _expr_nodes.BusinessFunction.AddBusinessDay,
+                (True, True, True, True, True, False, False),
+                "backward",
+            ),
+        ),
+        (
+            pl.col("a").dt.is_business_day(),
+            (
+                _expr_nodes.BusinessFunction.IsBusinessDay,
+                (True, True, True, True, True, False, False),
+            ),
+        ),
+    ],
+)
+def test_business_function_data(expr: pl.Expr, expected: tuple[Any, ...]) -> None:
+    q = pl.LazyFrame(schema={"a": pl.Date, "b": pl.Date}).select(expr)
+    views = _view_root_expressions(q)
+    assert _function_data(views, _expr_nodes.BusinessFunction) == [expected]
+
+
+@pytest.mark.parametrize(
+    ("expr", "variant"),
+    [
+        (pl.col("a").struct.eval(pl.field("x") + 1), "select"),
+        (pl.col("a").struct.with_fields(pl.field("x") + 1), "with_fields"),
+    ],
+)
+def test_struct_field_in_struct_eval(expr: pl.Expr, variant: str) -> None:
+    q = pl.LazyFrame(schema={"a": pl.Struct({"x": pl.Int64})}).select(expr)
+    views = _view_root_expressions(q)
+    assert views[0].variant == variant
+    assert [
+        view.name for view in views if isinstance(view, _expr_nodes.StructField)
+    ] == ["x"]
+
+
+@pytest.mark.parametrize(
+    ("expr", "haystack_dtype", "expected"),
+    [
+        (
+            pl.col("n").is_in(pl.col("h")),
+            pl.List(pl.Int32),
+            (_expr_nodes.BooleanFunction.IsIn, False, pl.Int32),
+        ),
+        (
+            pl.col("h").list.contains(pl.col("n")),
+            pl.List(pl.Int32),
+            (_expr_nodes.ListFunction.Contains, True, pl.Int32),
+        ),
+        (
+            pl.col("h").arr.contains(pl.col("n")),
+            pl.Array(pl.Int32, 2),
+            (_expr_nodes.ArrayFunction.Contains, True, pl.Int32),
+        ),
+        (
+            pl.col("h").map.contains_key(pl.col("n")),
+            pl.Map(pl.Int32, pl.Int64),
+            (_expr_nodes.MapFunction.ContainsKey, pl.Int32),
+        ),
+        (
+            pl.col("h").map.get(pl.col("n")),
+            pl.Map(pl.Int32, pl.Int64),
+            (_expr_nodes.MapFunction.Get, pl.Int32),
+        ),
+    ],
+)
+def test_membership_exposes_needle_cast(
+    expr: pl.Expr, haystack_dtype: pl.DataType, expected: tuple[Any, ...]
+) -> None:
+    q = pl.LazyFrame(schema={"n": pl.Int64, "h": haystack_dtype}).select(expr)
+    assert _view_root_expressions(q)[0].function_data == expected
+
+
+@pytest.mark.parametrize(
+    ("expr", "haystack_dtype", "expected"),
+    [
+        (
+            pl.col("n").is_in(pl.col("h")),
+            pl.List(pl.Int64),
+            (_expr_nodes.BooleanFunction.IsIn, False, None),
+        ),
+        (
+            pl.col("h").list.contains(pl.col("n")),
+            pl.List(pl.Int64),
+            (_expr_nodes.ListFunction.Contains, True, None),
+        ),
+        (
+            pl.col("h").arr.contains(pl.col("n")),
+            pl.Array(pl.Int64, 2),
+            (_expr_nodes.ArrayFunction.Contains, True, None),
+        ),
+        (
+            pl.col("h").map.contains_key(pl.col("n")),
+            pl.Map(pl.Int64, pl.Int64),
+            (_expr_nodes.MapFunction.ContainsKey, None),
+        ),
+        (
+            pl.col("h").map.get(pl.col("n")),
+            pl.Map(pl.Int64, pl.Int64),
+            (_expr_nodes.MapFunction.Get, None),
+        ),
+    ],
+)
+def test_membership_without_needle_cast_exposes_none(
+    expr: pl.Expr, haystack_dtype: pl.DataType, expected: tuple[Any, ...]
+) -> None:
+    q = pl.LazyFrame(schema={"n": pl.Int32, "h": haystack_dtype}).select(expr)
+    assert _view_root_expressions(q)[0].function_data == expected
+
+
+def test_sort_by_sort_options_are_tuples() -> None:
+    q = pl.LazyFrame(schema={"a": pl.Int64, "b": pl.Int64}).select(
+        pl.col("a").sort_by(
+            "b", "a", descending=[True, False], nulls_last=[False, True]
+        )
+    )
+    view = _view_root_expressions(q)[0]
+    assert view.sort_options == (False, (False, True), (True, False))
+
+
+@pytest.mark.parametrize(
+    ("expr", "dtype", "expected"),
+    [
+        (
+            pl.col("a").struct.rename_fields(["y"]),
+            pl.Struct({"x": pl.Int64}),
+            (_expr_nodes.StructFunction.RenameFields, ("y",)),
+        ),
+        (
+            pl.col("a").struct.drop(["x"], strict=False),
+            pl.Struct({"x": pl.Int64, "y": pl.Int64}),
+            (_expr_nodes.StructFunction.DropFields, ("x",), False),
+        ),
+        (
+            pl.col("a").list.to_struct(fields=["p", "q"]),
+            pl.List(pl.Int64),
+            (_expr_nodes.ListFunction.ToStruct, ("p", "q")),
+        ),
+        (
+            pl.col("a").arr.to_struct(fields=["p", "q"]),
+            pl.Array(pl.Int64, 2),
+            (_expr_nodes.ArrayFunction.ToStruct, ("p", "q")),
+        ),
+        (
+            pl.col("a").top_k_by(["a", pl.col("a").abs()], k=1, reverse=[True, False]),
+            pl.Int64,
+            ("top_k_by", (True, False)),
+        ),
+    ],
+)
+def test_function_data_sequence_options_are_tuples(
+    expr: pl.Expr, dtype: pl.DataType, expected: tuple[Any, ...]
+) -> None:
+    q = pl.LazyFrame(schema={"a": dtype}).select(expr)
+    assert _view_root_expressions(q)[0].function_data == expected
+
+
+def test_ndjson_scan_type_has_cloud_options(tmp_path: Path) -> None:
+    path = tmp_path / "data.ndjson"
+    pl.DataFrame({"x": [1]}).write_ndjson(path)
+    q = pl.scan_ndjson(path, storage_options={"file_cache_ttl": 7})
+    name, _, cloud_options = q._ldf.visit().view_current_node().scan_type
+    assert name == "ndjson"
+    assert json.loads(cloud_options)["file_cache_ttl"] == 7
+
+
+def _append_nodes(node_traverser: Any, kind: type, nodes: list[Any]) -> None:
+    current = node_traverser.get_node()
+    node = node_traverser.view_current_node()
+    if isinstance(node, kind):
+        nodes.append(node)
+    for inp in node_traverser.get_inputs():
+        node_traverser.set_node(inp)
+        _append_nodes(node_traverser, kind, nodes)
+    node_traverser.set_node(current)
+
+
+def _collect_nodes(query: pl.LazyFrame, kind: type) -> list[Any]:
+    """Return the nodes of the optimized plan that are instances of ``kind``."""
+    nodes: list[Any] = []
+    query.collect(  # pyrefly: ignore[no-matching-overload]
+        post_opt_callback=partial(  # type: ignore[call-overload]
+            _append_nodes, kind=kind, nodes=nodes
+        )
+    )
+    return nodes
+
+
+@pytest.mark.parametrize(("length", "expected"), [(None, (1, None)), (1, (1, 1))])
+def test_slice_node_length(
+    length: int | None, expected: tuple[int, int | None]
+) -> None:
+    q = pl.LazyFrame({"a": [1]}).with_columns(pl.col("a").cum_sum()).slice(1, length)
+    [node] = _collect_nodes(q, _ir_nodes.Slice)
+    assert (node.offset, node.len) == expected
+
+
+@pytest.mark.parametrize(("length", "expected"), [(None, (1, None)), (1, (1, 1))])
+def test_scan_n_rows_length(
+    tmp_path: Path, length: int | None, expected: tuple[int, int | None]
+) -> None:
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"a": [1]}).write_parquet(path)
+    q = pl.scan_parquet(path).slice(1, length)
+    [node] = _collect_nodes(q, _ir_nodes.Scan)
+    assert node.file_options.n_rows == expected
+
+
+def test_join_open_ended_slice() -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    [node] = _collect_nodes(lf.join(lf, on="a").slice(1), _ir_nodes.Join)
+    assert node.options[2] == (1, None)
+
+
+def test_group_by_open_ended_slice() -> None:
+    q = pl.LazyFrame({"a": [1]}).group_by("a").agg(pl.len()).slice(1)
+    [node] = _collect_nodes(q, _ir_nodes.GroupBy)
+    assert node.options.slice == (1, None)
+
+
+def test_sort_open_ended_slice() -> None:
+    q = pl.LazyFrame({"a": [2, 1]}).sort("a").slice(1)
+    [node] = _collect_nodes(q, _ir_nodes.Sort)
+    assert node.slice[:2] == (1, None)
+
+
+def test_distinct_open_ended_slice() -> None:
+    q = pl.LazyFrame({"a": [1]}).unique(maintain_order=True).slice(1)
+    [node] = _collect_nodes(q, _ir_nodes.Distinct)
+    assert node.options[3] == (1, None)
+
+
+def test_union_open_ended_slice() -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    [node] = _collect_nodes(pl.concat([lf, lf]).slice(1), _ir_nodes.Union)
+    assert node.slice == (1, None)
+
+
+def test_get_dtype_binary_offset_raises() -> None:
+    visitor = pl.LazyFrame(schema={"a": pl.Int64})._ldf.visit()
+    [node], _ = visitor.add_expressions(
+        [_row_encode(["a"], output="binary_offset")._pyexpr]
+    )
+    with pytest.raises(NotImplementedError, match="'BinaryOffset'"):
+        visitor.get_dtype(node)
