@@ -13,6 +13,7 @@ import gzip
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import uuid
 from datetime import UTC, date, datetime
@@ -373,6 +374,23 @@ def test_cli_read_iceberg_self_join(tmp_path: Path) -> None:
         "WHERE a.k < b.k"
     )
     assert out.rows() == [(1, 4)]
+
+
+def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
+    # Both directories exist: the escape must not be taken literally.
+    for k, name in enumerate(["a b", "a%20b"]):
+        (tmp_path / name).mkdir()
+        tbl, _ = new_iceberg_table(
+            tmp_path / name, schema=IcebergSchema(NestedField(1, "k", LongType()))
+        )
+        pl.DataFrame({"k": [k]}).write_iceberg(tbl, mode="append")
+        shutil.copy(
+            path_of(tbl.metadata_location), tmp_path / name / "v1.metadata.json"
+        )
+
+    for k, name in enumerate(["a b", "a%20b"]):
+        uri = (tmp_path / name / "v1.metadata.json").as_uri()
+        assert query(f"SELECT k FROM read_iceberg('{uri}')").rows() == [(k,)]
 
 
 def test_cli_read_iceberg_errors(tmp_path: Path) -> None:

@@ -36,7 +36,7 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
   `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` and `LIMIT` do
   not reduce the manifests that are read.
 - **Locations:** local files and globs, S3 and S3-compatible stores, Azure, Google Cloud Storage,
-  HTTP(S) and public Hugging Face repositories (`hf://`).
+  HTTP(S) and public Hugging Face repositories (`hf://`, except for Iceberg tables).
 - **Credentials:** keys in the environment, AWS profiles from `~/.aws` as the AWS CLI reads them
   (static keys, SSO, roles and `credential_process`), Google application-default credentials from
   `gcloud auth application-default login` or a service-account key, and the identity of the machine

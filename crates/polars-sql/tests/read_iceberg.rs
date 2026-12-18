@@ -42,6 +42,15 @@ fn read_iceberg() {
         ("'s3://b/t.metadata.json'", "s3://b/t.metadata.json".into()),
         ("'t.metadata.json'", path(cwd.join("t.metadata.json"))),
         ("'~/t.metadata.json'", path(home.join("t.metadata.json"))),
+        // Only a `file://` URI without a hostname is decoded.
+        (
+            "'s3://b/a%20b/t.metadata.json'",
+            "s3://b/a%20b/t.metadata.json".into(),
+        ),
+        (
+            "'file://host/a%20b/t.metadata.json'",
+            "file://host/a%20b/t.metadata.json".into(),
+        ),
     ] {
         assert_eq!(scan(ctx, arg), Ok(expected));
     }
@@ -56,6 +65,10 @@ fn read_iceberg() {
             "'storage_options' is not supported in SQL: cloud credentials are read from",
         ),
         ("'a', b => 1", "unknown `read_iceberg` option 'b'"),
+        (
+            "'hf://datasets/n/r/t.metadata.json'",
+            "does not read Hugging Face locations",
+        ),
     ] {
         let error = scan(ctx, args).unwrap_err();
         assert!(error.contains(message), "{args}: {error}");

@@ -4,12 +4,13 @@ use std::sync::OnceLock;
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
 use polars_core::prelude::{DataFrame, PolarsError, PolarsResult, polars_bail, polars_ensure};
+use polars_io::path_utils::decode_file_uri_paths;
 #[cfg(feature = "csv")]
 use polars_lazy::prelude::LazyCsvReader;
 use polars_lazy::prelude::{IntoLazy, LazyFrame};
 use polars_plan::dsl::DslPlan;
 use polars_plan::utils::expr_to_leaf_column_names_iter;
-use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use sqlparser::ast::{
     Array as SQLArray, Expr as SQLExpr, FunctionArg as SQLFunctionArg,
     FunctionArgExpr as SQLFunctionArgExpr, Value as SQLValue, ValueWithSpan as SQLValueWithSpan,
@@ -669,7 +670,20 @@ fn read_iceberg(
             single-quoted string; found: {}", function, arg
         );
     };
+    polars_ensure!(
+        path.scheme() != Some(CloudScheme::Hf),
+        SQLInterface: "`{}` does not read Hugging Face locations: '{}'", function, path
+    );
     let name = path.to_string();
+    // Decoding drops the hostname of a `file://` URI, which the scan refuses.
+    let has_hostname = path
+        .strip_scheme_split_authority()
+        .is_some_and(|(authority, _)| !authority.is_empty());
+    let path = if has_hostname {
+        path
+    } else {
+        decode_file_uri_paths(&[path], false)[0].clone()
+    };
     let path = expand_home_dir(path)?.to_absolute_path()?.into_owned();
     let plan = scan(path.as_str()).map_err(|e| {
         // Such as the directory of the table.
