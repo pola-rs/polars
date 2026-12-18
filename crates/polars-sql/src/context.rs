@@ -457,6 +457,8 @@ pub struct SQLContext {
     views: Arc<RwLock<PlHashMap<String, Arc<View>>>>,
     /// The plans of the views the current statement reads, shared by all its contexts.
     view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
+    /// The tables that the current statement reads by path, shared by all its contexts.
+    table_datasets: Arc<Mutex<PlHashMap<PlRefPath, Arc<TableDataset>>>>,
     /// The views being planned, outermost first.
     views_in_progress: Vec<String>,
     pub(crate) function_registry: Arc<dyn FunctionRegistry>,
@@ -586,6 +588,7 @@ impl Default for SQLContext {
             macros: Default::default(),
             expanded_macros: false,
             view_frames: Default::default(),
+            table_datasets: Default::default(),
             views_in_progress: Default::default(),
             cte_map: Default::default(),
             table_aliases: Default::default(),
@@ -2273,11 +2276,12 @@ impl SQLContext {
         Ok(res?.logical_plan)
     }
 
-    /// Give the statement about to be planned its own clock and view plans, which its nested
-    /// contexts share.
+    /// Give the statement about to be planned its own clock, view plans and tables, which its
+    /// nested contexts share.
     fn start_statement(&mut self) {
         self.statement_time = Default::default();
         self.view_frames = Default::default();
+        self.table_datasets = Default::default();
     }
 
     fn clear_statement_state(&mut self) {
@@ -2285,6 +2289,7 @@ impl SQLContext {
         self.cte_map.clear();
         self.params = Default::default();
         self.view_frames = Default::default();
+        self.table_datasets = Default::default();
         self.catalog_tables.clear();
         self.catalog_names.clear();
         self.catalog_spellings.clear();
@@ -2296,6 +2301,15 @@ impl SQLContext {
         self.named_windows.clear();
         // a failed statement may not have restored it
         self.group_scope = Default::default();
+    }
+
+    /// The Iceberg table with its metadata file at `path`, which a statement opens once.
+    pub(crate) fn iceberg_table(&self, path: PlRefPath) -> Arc<TableDataset> {
+        let mut datasets = self.table_datasets.lock().unwrap();
+        datasets
+            .entry(path.clone())
+            .or_insert_with(|| Arc::new(TableDataset::iceberg(path, TableOpenOptions::default())))
+            .clone()
     }
 
     /// The value of the query parameter `placeholder` that has no SQL literal form.
@@ -2367,6 +2381,7 @@ impl SQLContext {
             table_map: Arc::new(RwLock::new(self.table_map.read().unwrap().clone())),
             views: self.views.clone(),
             view_frames: self.view_frames.clone(),
+            table_datasets: self.table_datasets.clone(),
             views_in_progress: self.views_in_progress.clone(),
             macros: self.macros.clone(),
             expanded_macros: self.expanded_macros,
@@ -2890,6 +2905,7 @@ impl SQLContext {
             table_map: self.table_map.clone(),
             views: self.views.clone(),
             view_frames: self.view_frames.clone(),
+            table_datasets: self.table_datasets.clone(),
             views_in_progress,
             macros: self.macros.clone(),
             function_registry: self.function_registry.clone(),

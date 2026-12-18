@@ -393,6 +393,101 @@ def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
         assert query(f"SELECT k FROM read_iceberg('{uri}')").rows() == [(k,)]
 
 
+def append_each(tbl: Any, tables: list[pa.Table]) -> list[Path]:
+    """Append each table, and return its data file."""
+    paths: list[Path] = []
+    for table in tables:
+        tbl.append(table)
+        added = {path_of(task.file.file_path) for task in tbl.scan().plan_files()}
+        (path,) = added.difference(paths)
+        paths.append(path)
+    return paths
+
+
+def test_cli_read_iceberg_skips_files(tmp_path: Path) -> None:
+    # A query fails if it opens a file that is not there.
+    schema = IcebergSchema(
+        NestedField(1, "k", LongType()),
+        NestedField(2, "p", IntegerType()),
+        NestedField(3, "x", DoubleType()),
+    )
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p"))
+    tbl, catalog = new_iceberg_table(tmp_path, schema=schema, partition_spec=spec)
+    low, high = -(2**63), 2**63 - 1
+    rows = [
+        {"k": [low, 1], "p": 1, "x": [0.0, float("nan")]},
+        {"k": [2, None], "p": 2, "x": [None, None]},
+        {"k": [3, high], "p": 3, "x": [1.0, -0.0]},
+    ]
+    frames = [
+        pl.DataFrame(row, schema={"k": pl.Int64, "p": pl.Int32, "x": pl.Float64})
+        for row in rows
+    ]
+    paths = append_each(tbl, [df.to_arrow() for df in frames])
+    with tbl.update_schema() as update:
+        update.update_column("p", LongType())
+    tbl = catalog.load_table(tbl.name())
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    contents = [path.read_bytes() for path in paths]
+    expect = pl.concat(frames).cast({"p": pl.Int64})
+
+    for where, read, kept in [
+        # By the statistics of a column, then by the partition.
+        ("k = 2", [1], [2]),
+        ("k > 2", [2], [4, 5]),
+        (f"k = {high}", [2], [5]),
+        (f"k <= {low}", [0], [0]),
+        ("k IS NULL", [1], [3]),
+        ("k = 100", [2], []),
+        ("p = 3", [2], [4, 5]),
+        ("p IN (1, 2) AND k > 1", [1], [2]),
+        # Bounds do not tell where NaN is.
+        ("x > 5", [0, 1, 2], [1]),
+        ("x IS NULL", [1], [2, 3]),
+    ]:
+        for i, path in enumerate(paths):
+            path.unlink(missing_ok=True)
+            if i in read:
+                path.write_bytes(contents[i])
+        out = query(f"SELECT * FROM {scan} WHERE {where}")
+        assert_frame_equal(out, expect[kept], check_row_order=False)
+
+    # Two scans of one table, each with its own filter.
+    for path, data in zip(paths, contents, strict=True):
+        path.write_bytes(data)
+    paths[0].unlink()
+    out = query(
+        f"SELECT a.k, b.k AS bk FROM {scan} a JOIN {scan} b ON a.k + 1 = b.k "
+        "WHERE a.p = 2 AND b.p = 3"
+    )
+    assert out.rows() == [(2, 3)]
+
+    # Answered from metadata.
+    for path in paths:
+        path.unlink(missing_ok=True)
+    out = query(f"SELECT count(*), count(k), min(k), max(k) FROM {scan}")
+    assert out.rows() == [(6, 5, low, high)]
+    assert query(f"SELECT count(*) FROM {scan}").item() == 6
+    assert query(f"SELECT k FROM {scan} LIMIT 0").schema == {"k": pl.Int64}
+    assert query(f"SELECT k FROM {scan} WHERE p = 4").height == 0
+
+
+def test_cli_read_iceberg_join_runtime_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    for start in (0, 100, 200):
+        tbl.append(pa.table({"k": range(start, start + 100)}))
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    sql = f"SELECT a.k FROM {scan} a JOIN {scan} b ON a.k = b.k + 1 WHERE b.k = 150"
+    assert query(sql).rows() == [(151,)]
+    plan = "\n".join(query(f"EXPLAIN {sql}").to_series())
+    assert "dynamic_predicate()" in plan
+
+
 def test_cli_read_iceberg_errors(tmp_path: Path) -> None:
     tbl, _ = new_iceberg_table(
         tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
