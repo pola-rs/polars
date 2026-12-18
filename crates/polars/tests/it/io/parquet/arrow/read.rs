@@ -147,3 +147,24 @@ fn read_int96_timestamps() -> PolarsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn unrecognized_logical_type_ignores_converted_type() -> PolarsResult<()> {
+    use polars_parquet::parquet::schema::Repetition;
+    use polars_parquet::parquet::schema::types::{
+        PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType,
+    };
+
+    // only the physical type is trusted, not a converted type alongside the logical type
+    let leaf = ParquetType::try_from_primitive(
+        "u".into(),
+        PhysicalType::Int64,
+        Repetition::Optional,
+        Some(PrimitiveConvertedType::Uint64),
+        Some(PrimitiveLogicalType::Unrecognized),
+        None,
+    )?;
+    let schema = schema::parquet_to_arrow_schema(&[leaf])?;
+    assert_eq!(schema.get("u").unwrap().dtype, ArrowDataType::Int64);
+    Ok(())
+}

@@ -46,15 +46,18 @@ fn to_aexpr_impl_materialized_lit(
 }
 
 pub struct ExprToIRContext<'a> {
-    pub(super) with_fields: Option<Schema>,
+    pub(super) with_fields: Option<Arc<Schema>>,
     pub arena: &'a mut Arena<AExpr>,
     pub schema: &'a Schema,
-
     pub allow_unknown: bool,
     /// Check whether mentioned column names exist in the schema.
     pub check_column_names: bool,
-    /// In the evaluation of an `eval`: the columns of the frame it reads.
-    pub(super) eval_columns: Option<PlIndexSet<PlSmallStr>>,
+    /// In the evaluation of an `eval`: the columns it reads, by name, each with the expression
+    /// that computes it in the enclosing scope.
+    pub(super) eval_columns: Option<PlIndexMap<PlSmallStr, Expr>>,
+    /// In the arms and default of a `union.match`: the values of the enclosing scope they read.
+    #[cfg(feature = "dtype-union")]
+    pub(super) union_match_inputs: Option<super::union_match::UnionMatchInputs>,
 }
 
 impl<'a> ExprToIRContext<'a> {
@@ -66,6 +69,8 @@ impl<'a> ExprToIRContext<'a> {
             allow_unknown: false,
             check_column_names: true,
             eval_columns: None,
+            #[cfg(feature = "dtype-union")]
+            union_match_inputs: None,
         }
     }
 
@@ -78,8 +83,7 @@ impl<'a> ExprToIRContext<'a> {
                 let DataType::Struct(fields) = &dtype else {
                     unreachable!()
                 };
-                let struct_schema = Schema::from_iter(fields.iter().cloned());
-                Some(struct_schema)
+                Some(fields.clone())
             },
             _ => None,
         };
@@ -91,6 +95,8 @@ impl<'a> ExprToIRContext<'a> {
             allow_unknown: false,
             check_column_names: true,
             eval_columns: None,
+            #[cfg(feature = "dtype-union")]
+            union_match_inputs: None,
         }
     }
 
@@ -139,7 +145,13 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
     }
 
     let (v, output_name) = match expr {
-        Expr::Element => (AExpr::Element, PlSmallStr::EMPTY),
+        Expr::Element => {
+            #[cfg(feature = "dtype-union")]
+            if let Some(input) = ctx.union_match_inputs.as_mut().and_then(|i| i.element()) {
+                return Ok((ctx.arena.add(input), PlSmallStr::EMPTY));
+            }
+            (AExpr::Element, PlSmallStr::EMPTY)
+        },
         Expr::Explode { input, options } => {
             let (expr, output_name) = recurse!(input)?;
             (
@@ -159,8 +171,14 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             if ctx.check_column_names {
                 ctx.schema.try_index_of(name)?;
             }
+            #[cfg(feature = "dtype-union")]
+            if let Some(input) = ctx.union_match_inputs.as_mut().and_then(|i| i.column(name)) {
+                return Ok((ctx.arena.add(input), name.clone()));
+            }
             if let Some(eval_columns) = &mut ctx.eval_columns {
-                eval_columns.insert(name.clone());
+                eval_columns
+                    .entry(name.clone())
+                    .or_insert_with(|| expr.clone());
                 (AExpr::EvalColumn(name.clone()), name.clone())
             } else {
                 (AExpr::Column(name.clone()), name.clone())
@@ -495,6 +513,14 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 output_name,
             )
         },
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch {
+            expr,
+            arms,
+            default,
+        } => {
+            return super::union_match::lower_union_match(expr, arms, default.as_deref(), ctx);
+        },
         Expr::Eval {
             expr,
             evaluation,
@@ -505,23 +531,38 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             let element_dtype = variant.element_dtype(&expr_dtype)?;
 
             let mut evaluation_schema = ctx.schema.clone();
-            evaluation_schema.insert(get_pl_element_name(), element_dtype.clone());
+            evaluation_schema.with_column(get_pl_element_name(), element_dtype.clone());
+            #[cfg(feature = "dtype-union")]
+            let mut union_match_inputs = ctx.union_match_inputs.take();
+            #[cfg(feature = "dtype-union")]
+            let match_scope = union_match_inputs
+                .as_mut()
+                .map(|i| i.enter_eval(ctx.with_fields.as_deref(), &mut evaluation_schema));
             let mut evaluation_ctx = ExprToIRContext {
                 with_fields: ctx.with_fields.clone(),
                 schema: &evaluation_schema,
                 arena: ctx.arena,
                 allow_unknown: ctx.allow_unknown,
                 check_column_names: ctx.check_column_names,
-                eval_columns: Some(PlIndexSet::new()),
+                eval_columns: Some(PlIndexMap::new()),
+                #[cfg(feature = "dtype-union")]
+                union_match_inputs,
             };
-            let (evaluation, _) = to_aexpr_impl(evaluation, &mut evaluation_ctx)?;
+            let evaluation = to_aexpr_impl(evaluation, &mut evaluation_ctx);
+            let eval_columns = evaluation_ctx.eval_columns.unwrap();
+            #[cfg(feature = "dtype-union")]
+            {
+                ctx.union_match_inputs = evaluation_ctx.union_match_inputs.map(|mut i| {
+                    i.leave(match_scope.unwrap());
+                    i
+                });
+            }
+            let (evaluation, _) = evaluation?;
             // Read in the context of the `eval`, which may be the evaluation of another.
-            let columns = evaluation_ctx
-                .eval_columns
-                .unwrap()
+            let columns = eval_columns
                 .into_iter()
-                .map(|name| {
-                    let (node, _) = to_aexpr_impl(&Expr::Column(name.clone()), ctx)?;
+                .map(|(name, e)| {
+                    let (node, _) = to_aexpr_impl(&e, ctx)?;
                     Ok(ExprIR::new(node, OutputName::Alias(name)))
                 })
                 .collect::<PolarsResult<Vec<_>>>()?;
@@ -570,24 +611,36 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 polars_bail!(op = variant.to_name(), expr_dtype);
             };
 
-            let struct_schema = Schema::from_iter(fields.iter().cloned());
+            let struct_fields = fields.clone();
             let mut eval_schema = ctx.schema.clone();
-            eval_schema.insert(get_pl_structfields_name(), expr_dtype.clone());
+            eval_schema.with_column(get_pl_structfields_name(), expr_dtype);
 
             let mut eval_ir = Vec::with_capacity(evaluation.len());
 
             let mut field_names = PlIndexSet::new();
+            // Its `pl.field` is a field of this struct, not one an arm reads.
+            #[cfg(feature = "dtype-union")]
+            let match_scope = ctx
+                .union_match_inputs
+                .as_mut()
+                .map(|i| i.enter_struct_eval());
             for e in evaluation {
                 let mut eval_ctx = ExprToIRContext {
-                    with_fields: Some(struct_schema.clone()),
+                    with_fields: Some(struct_fields.clone()),
                     arena: ctx.arena,
                     schema: &eval_schema,
                     allow_unknown: ctx.allow_unknown,
                     check_column_names: ctx.check_column_names,
                     eval_columns: ctx.eval_columns.take(),
+                    #[cfg(feature = "dtype-union")]
+                    union_match_inputs: ctx.union_match_inputs.take(),
                 };
                 let exprir = to_expr_ir(e, &mut eval_ctx);
                 ctx.eval_columns = eval_ctx.eval_columns;
+                #[cfg(feature = "dtype-union")]
+                {
+                    ctx.union_match_inputs = eval_ctx.union_match_inputs;
+                }
                 let exprir = exprir?;
 
                 // The evaluated fields are zipped back into the input struct, so they must have a
@@ -617,6 +670,10 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                     Duplicate: "field with name `{field_name}` has more than one occurrence");
                 eval_ir.push(exprir);
             }
+            #[cfg(feature = "dtype-union")]
+            if let Some(i) = &mut ctx.union_match_inputs {
+                i.leave(match_scope.unwrap());
+            }
 
             (
                 AExpr::StructEval {
@@ -631,7 +688,16 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
         Expr::KeepName(expr) => {
             let (expr, _) = to_aexpr_impl(expr, ctx)?;
             let name = ArenaExprIter::iter(ctx.arena, expr).find_map(|e| match e.1 {
+                // A captured field is not a column for `name.keep()`.
+                #[cfg(feature = "dtype-union")]
+                AExpr::EvalColumn(name)
+                    if name.starts_with(crate::constants::POLARS_UNION_MATCH_FIELD) =>
+                {
+                    None
+                },
                 AExpr::Column(name) | AExpr::EvalColumn(name) => Some(name.clone()),
+                #[cfg(feature = "dtype-union")]
+                AExpr::UnionMatchInput(UnionMatchCapture::Column(name)) => Some(name.clone()),
                 _ => None,
             });
             let Some(name) = name else {
@@ -685,6 +751,19 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 );
             }
 
+            #[cfg(feature = "dtype-union")]
+            if let Some(inputs) = &mut ctx.union_match_inputs {
+                if let Some(input) = inputs.field(name) {
+                    return Ok((ctx.arena.add(input), name.clone()));
+                }
+                if let Some(column) = inputs.eval_field(name) {
+                    let eval_columns = ctx.eval_columns.as_mut().unwrap();
+                    eval_columns
+                        .entry(column.clone())
+                        .or_insert_with(|| expr.clone());
+                    return Ok((ctx.arena.add(AExpr::EvalColumn(column)), name.clone()));
+                }
+            }
             (AExpr::StructField(name.clone()), name.clone())
         },
 

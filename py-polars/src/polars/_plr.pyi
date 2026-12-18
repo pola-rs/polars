@@ -5,7 +5,7 @@ from typing import Any, Literal, TypeAlias, overload
 
 from numpy.typing import NDArray
 
-from polars._typing import ArrowSchemaExportable
+from polars._typing import ArrowSchemaExportable, RowLineageColumns
 from polars.io.delta._sink import DeltaSinkState
 from polars.io.iceberg._sink import IcebergSinkState
 from polars.io.scan_options._options import ScanOptions
@@ -2114,6 +2114,14 @@ class PyExpr:
     def map_contains_key(self, key: PyExpr) -> PyExpr: ...
     def map_get(self, key: PyExpr) -> PyExpr: ...
 
+    # union
+    def union_tag(self) -> PyExpr: ...
+    def union_field(self, name: str) -> PyExpr: ...
+    def union_value(self, variant: str, dtype: PyDataTypeExpr | None) -> PyExpr: ...
+    def union_match(
+        self, arms: Sequence[tuple[str, PyExpr]], default: PyExpr | None
+    ) -> PyExpr: ...
+
     # extension
     def ext_to(self, dtype: PyDataTypeExpr) -> PyExpr: ...
     def ext_storage(self) -> PyExpr: ...
@@ -2190,6 +2198,8 @@ class PySelector:
     def struct_() -> PySelector: ...
     @staticmethod
     def map() -> PySelector: ...
+    @staticmethod
+    def union_dtype() -> PySelector: ...
     @staticmethod
     def integer() -> PySelector: ...
     @staticmethod
@@ -2548,7 +2558,19 @@ def _iceberg_plugin_scan(
     cast_options: Any,
     metadata_cache: PyIcebergMetadataFileCache | None,
     metadata_cache_scope: str | None,
+    schema_id: int | None = None,
+    row_lineage: RowLineageColumns | None = None,
 ) -> PyLazyFrame: ...
+
+# Testing only: the `files` rows of an `iceberg.v2` plan.
+def _iceberg_plugin_files_for_testing(
+    capsule: Any,
+    *,
+    metadata_location: str,
+    snapshot_id: int | None,
+    row_filter: str | None,
+    filter_columns: pylist[str] | None,
+) -> PyDataFrame: ...
 
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
@@ -2795,6 +2817,7 @@ class PyCatalogRead:
 class PySQLContext:
     @staticmethod
     def new(allow_file_reads: bool, allow_file_writes: bool) -> PySQLContext: ...
+    def set_single_statement(self) -> None: ...
     def execute(
         self, query: str, params: pylist[Any] | dict[str, Any] | None = None
     ) -> PyLazyFrame: ...
@@ -2815,6 +2838,12 @@ class PySQLContext:
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
         params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
+    def resolve(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> tuple[str, Any]: ...
     def catalog_delete_predicate(
         self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
     ) -> PyExpr: ...

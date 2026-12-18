@@ -10,7 +10,9 @@ use super::flags::StatisticsFlags;
 #[cfg(feature = "dtype-datetime")]
 use crate::prelude::DataType::Datetime;
 use crate::prelude::*;
-use crate::utils::{handle_array_casting_failures, handle_casting_failures};
+use crate::utils::{
+    get_numeric_upcast_supertype_lossless, handle_array_casting_failures, handle_casting_failures,
+};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Hash, Eq)]
 #[cfg_attr(feature = "serde-lazy", derive(Serialize, Deserialize))]
@@ -53,7 +55,12 @@ pub(crate) fn cast_chunks(
     let check_nulls = matches!(options, CastOptions::Strict);
     let options = options.into();
 
-    let arrow_dtype = dtype.try_to_arrow(CompatLevel::newest())?;
+    // Unions are stored as Polars' own `LargeUnion`, not as the Arrow `Union` they export to.
+    let arrow_dtype = if dtype.contains_union() {
+        dtype.to_physical_arrow(CompatLevel::newest())
+    } else {
+        dtype.try_to_arrow(CompatLevel::newest())?
+    };
     chunks
         .iter()
         .map(|arr| {
@@ -169,11 +176,15 @@ where
                 // maintain sorted if data types
                 // - remain signed
                 // - unsigned -> signed
-                // this may still fail with overflow?
+                // - nothing wraps: other overflow raises or becomes null (caught by the null
+                //   count) but a wrapping cast reorders values unless the target holds them all
                 let to_signed = dtype.is_signed_integer();
                 let unsigned2unsigned =
                     self.dtype().is_unsigned_integer() && dtype.is_unsigned_integer();
-                let allowed = to_signed || unsigned2unsigned;
+                let allowed = (to_signed || unsigned2unsigned)
+                    && (options != CastOptions::Overflowing
+                        || get_numeric_upcast_supertype_lossless(self.dtype(), dtype).as_ref()
+                            == Some(dtype));
 
                 if (allowed)
                     && (s.null_count() == self.null_count())
@@ -442,7 +453,19 @@ impl ChunkCast for ListChunked {
                 let ca = s.list().unwrap();
                 let inner_dtype = ca.inner_dtype();
                 let physical_type = Array(Box::new(inner_dtype.to_physical()), *width);
-                let chunks = cast_chunks(ca.chunks(), &physical_type, options)?;
+                // The kernel nulls rows of the wrong width, so raise the width error here.
+                let chunk_options = match options {
+                    CastOptions::Strict => CastOptions::NonStrict,
+                    o => o,
+                };
+                let chunks = cast_chunks(ca.chunks(), &physical_type, chunk_options)?;
+                if options.is_strict() {
+                    let null_count: usize = chunks.iter().map(|arr| arr.null_count()).sum();
+                    polars_ensure!(
+                        null_count == ca.null_count(),
+                        ComputeError: "not all elements have the specified width {width}"
+                    );
+                }
                 // SAFETY: we just cast so the dtype matches.
                 unsafe {
                     Ok(Series::from_chunks_and_dtype_unchecked(
@@ -722,14 +745,19 @@ mod test {
         let s = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr).into_series();
         let fields = vec![Field::new(PlSmallStr::from_static("x"), DataType::String)];
         let out = s
-            .cast_with_options(&DataType::Struct(fields), CastOptions::NonStrict)
+            .cast_with_options(
+                &DataType::try_new_struct(fields).unwrap(),
+                CastOptions::NonStrict,
+            )
             .unwrap();
         assert_eq!(out.struct_().unwrap().fields_as_series()[0].null_count(), 1);
 
         let arr = BinaryArray::<i64>::from_slice([b"42".as_slice(), b"17"]);
         let s = BinaryOffsetChunked::with_chunk(PlSmallStr::from_static("a"), arr).into_series();
         let fields = vec![Field::new(PlSmallStr::from_static("v"), DataType::Int64)];
-        let out = s.strict_cast(&DataType::Struct(fields)).unwrap();
+        let out = s
+            .strict_cast(&DataType::try_new_struct(fields).unwrap())
+            .unwrap();
         let v = out.struct_().unwrap().fields_as_series()[0].clone();
         assert_eq!(v.i64().unwrap().to_vec(), [Some(42), Some(17)]);
     }

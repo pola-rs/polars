@@ -17,6 +17,8 @@ macro_rules! invalid_operation_panic {
 
 pub mod amortized_iter;
 mod any_value;
+#[cfg(feature = "dtype-union")]
+pub use any_value::union_variant_of_kind;
 pub mod arithmetic;
 pub mod arrow_export;
 pub mod builder;
@@ -173,12 +175,13 @@ impl Hash for Wrap<Series> {
 #[cfg(feature = "dtype-struct")]
 fn cast_single_to_struct(
     s: &Series,
-    fields: &[Field],
+    fields: &Schema,
     options: CastOptions,
 ) -> PolarsResult<Series> {
     polars_ensure!(fields.len() == 1, InvalidOperation: "must specify one field in the struct");
-    let mut field = s.cast_with_options(&fields[0].dtype, options)?;
-    field.rename(fields[0].name.clone());
+    let (name, dtype) = fields.get_at_index(0).unwrap();
+    let mut field = s.cast_with_options(dtype, options)?;
+    field.rename(name.clone());
     StructChunked::from_series(s.name().clone(), s.len(), std::iter::once(&field))
         .map(|ca| ca.into_series())
 }
@@ -427,6 +430,10 @@ impl Series {
 
     /// Cast [`Series`] to another [`DataType`].
     pub fn cast_with_options(&self, dtype: &DataType, options: CastOptions) -> PolarsResult<Self> {
+        // Before the all-null shortcut below, so whether a cast is allowed doesn't depend on the
+        // data.
+        #[cfg(feature = "dtype-union")]
+        self.dtype().ensure_union_cast(dtype)?;
         let slf = self
             .trim_lists_to_normalized_offsets()
             .map_or(Cow::Borrowed(self), Cow::Owned);
@@ -460,29 +467,19 @@ impl Series {
                 #[cfg(feature = "dtype-struct")]
                 D::Struct(fields) => {
                     // @NOTE: We only allocate if we really need to.
+                    let (i, first) = fields
+                        .iter_field_refs()
+                        .enumerate()
+                        .find_map(|(i, f)| Some((i, cast_dtype(f.dtype)?)))?;
 
-                    let mut field_iter = fields.iter().enumerate();
-                    let mut new_fields = loop {
-                        let (i, field) = field_iter.next()?;
-
-                        if let Some(dtype) = cast_dtype(&field.dtype) {
-                            let mut new_fields = Vec::with_capacity(fields.len());
-                            new_fields.extend(fields.iter().take(i).cloned());
-                            new_fields.push(Field {
-                                name: field.name.clone(),
-                                dtype,
-                            });
-                            break new_fields;
+                    let mut new_fields = fields.clone();
+                    let mut dtypes = Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
+                    *dtypes.next().unwrap() = first;
+                    for dtype in dtypes {
+                        if let Some(new_dtype) = cast_dtype(dtype) {
+                            *dtype = new_dtype;
                         }
-                    };
-
-                    new_fields.extend(fields.iter().skip(new_fields.len()).cloned().map(|field| {
-                        let dtype = cast_dtype(&field.dtype).unwrap_or(field.dtype);
-                        Field {
-                            name: field.name,
-                            dtype,
-                        }
-                    }));
+                    }
 
                     Some(D::Struct(new_fields))
                 },
@@ -636,10 +633,16 @@ impl Series {
             (D::Struct(_), D::Struct(to)) => unsafe {
                 self.struct_()
                     .unwrap()
-                    .from_physical_unchecked(to.as_slice())
+                    .from_physical_unchecked(to)
                     .map(|ca| ca.into_series())
             },
 
+            #[cfg(feature = "dtype-union")]
+            (D::Union(_), D::Union(_)) => {
+                let mut ca = self.union().unwrap().clone();
+                unsafe { ca.set_dtype(dtype.clone()) };
+                Ok(ca.into_series())
+            },
             #[cfg(feature = "dtype-map")]
             (D::List(_), D::Map(_, _)) => {
                 use crate::chunked_array::logical::ensure_live_entries_non_null;
@@ -852,6 +855,18 @@ impl Series {
                 Cow::Borrowed(_) => Cow::Borrowed(self),
                 Cow::Owned(ca) => Cow::Owned(ca.into_series()),
             },
+            // Variant children are stored physical, so only the dtype changes.
+            #[cfg(feature = "dtype-union")]
+            Union(_) => {
+                let physical = self.dtype().to_physical();
+                if &physical == self.dtype() {
+                    Cow::Borrowed(self)
+                } else {
+                    let mut ca = self.union().unwrap().clone();
+                    unsafe { ca.set_dtype(physical) };
+                    Cow::Owned(ca.into_series())
+                }
+            },
             #[cfg(feature = "dtype-map")]
             Map(_, _) => match self.map().unwrap().storage().to_physical_repr() {
                 Cow::Borrowed(storage) => Cow::Owned(storage.clone()),
@@ -955,7 +970,7 @@ impl Series {
     /// leaving any other differences to the caller; values that overflow raise if `strict`,
     /// else become null.
     pub fn cast_time_units_like(&self, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
-        if !self.dtype().contains_time_units() {
+        if !self.dtype().contains_time_unit(|_| true) {
             return Ok(self.clone());
         }
         let mut target = self.dtype().clone();
@@ -1316,8 +1331,8 @@ mod test {
     #[test]
     #[cfg(feature = "dtype-struct")]
     fn new_series_from_empty_structs() {
-        let dtype = DataType::Struct(vec![]);
-        let empties = vec![AnyValue::StructOwned(Box::new((vec![], vec![]))); 3];
+        let dtype = DataType::Struct(Default::default());
+        let empties = vec![AnyValue::StructOwned(Box::new((vec![], Default::default()))); 3];
         let s = Series::from_any_values_and_dtype("".into(), &empties, &dtype, false).unwrap();
         assert_eq!(s.len(), 3);
     }

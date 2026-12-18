@@ -4,17 +4,22 @@ use polars::prelude::*;
 fn test_schema_rename() {
     use DataType::*;
 
+    fn make_schema_fields() -> Vec<Field> {
+        vec![
+            Field::new("a".into(), UInt64),
+            Field::new("b".into(), Int32),
+            Field::new("c".into(), Int8),
+        ]
+    }
+
+    fn make_schema() -> Schema {
+        Schema::from_iter(make_schema_fields())
+    }
+
     #[track_caller]
     fn test_case(old: &str, new: &str, expected: Option<(&str, Vec<Field>)>) {
-        fn make_schema() -> Schema {
-            Schema::from_iter([
-                Field::new("a".into(), UInt64),
-                Field::new("b".into(), Int32),
-                Field::new("c".into(), Int8),
-            ])
-        }
         let mut schema = make_schema();
-        let res = schema.rename(old, new.into());
+        let res = schema.rename(old, new.into()).unwrap();
         if let Some((old_name, expected_fields)) = expected {
             assert_eq!(res.unwrap(), old_name);
             assert_eq!(schema, Schema::from_iter(expected_fields));
@@ -51,6 +56,11 @@ fn test_schema_rename() {
     );
 
     test_case("d", "dan", None);
+    test_case("a", "a", Some(("a", make_schema_fields())));
+
+    let mut schema = make_schema();
+    assert!(schema.rename("a", "b".into()).is_err());
+    assert_eq!(schema, make_schema());
 }
 
 #[test]

@@ -6,7 +6,7 @@ use super::*;
 impl IR {
     /// Get the schema of the logical plan node but don't take projections into account at the scan
     /// level. This ensures we can apply the predicate
-    pub(crate) fn scan_schema(&self) -> &SchemaRef {
+    pub(crate) fn scan_schema(&self) -> &Arc<Schema> {
         use IR::*;
         match self {
             Scan { file_info, .. } => &file_info.schema,
@@ -55,7 +55,7 @@ impl IR {
         }
     }
 
-    pub fn input_schema<'a>(&'a self, arena: &'a Arena<IR>) -> Option<Cow<'a, SchemaRef>> {
+    pub fn input_schema<'a>(&'a self, arena: &'a Arena<IR>) -> Option<Cow<'a, Arc<Schema>>> {
         use IR::*;
         let schema = match self {
             #[cfg(feature = "python")]
@@ -72,7 +72,7 @@ impl IR {
 
     /// Get the schema of the logical plan node.
     #[recursive]
-    pub fn schema<'a>(&'a self, arena: &'a Arena<IR>) -> Cow<'a, SchemaRef> {
+    pub fn schema<'a>(&'a self, arena: &'a Arena<IR>) -> Cow<'a, Arc<Schema>> {
         use IR::*;
         let schema = match self {
             #[cfg(feature = "python")]

@@ -240,12 +240,20 @@ fn get_column_function_name(fn_name: &syn::Ident) -> syn::Ident {
 
 fn quote_get_inputs() -> proc_macro2::TokenStream {
     quote!(
-             let inputs = std::slice::from_raw_parts(field, len);
-             let inputs = inputs.iter().map(|field| {
-                 let field = polars_arrow::ffi::import_field_from_c(field).unwrap();
-                 let out = polars_core::prelude::Field::from(&field);
-                 out
-             }).collect::<Vec<_>>();
+             let inputs = std::slice::from_raw_parts(field, len)
+                 .iter()
+                 .map(|field| {
+                     let field = polars_arrow::ffi::import_field_from_c(field)?;
+                     polars_core::prelude::Field::try_from(&field)
+                 })
+                 .collect::<polars_error::PolarsResult<Vec<_>>>();
+             let inputs = match inputs {
+                 Ok(inputs) => inputs,
+                 Err(err) => {
+                     pyo3_polars::derive::_update_last_error(err);
+                     return;
+                 }
+             };
     )
 }
 
@@ -317,13 +325,26 @@ fn create_field_function_from_with_dtype(
             len: usize,
             return_value: *mut polars_arrow::ffi::ArrowSchema
         ) {
-            #inputs
+            let panic_result = std::panic::catch_unwind(move || {
+                #inputs
 
-            let mapper = polars_plan::prelude::FieldsMapper::new(&inputs);
-            let dtype = polars_core::datatypes::DataType::#dtype;
-            let out = mapper.with_dtype(dtype).unwrap();
-            let out = polars_arrow::ffi::export_field_to_c(&out.to_arrow(polars_core::datatypes::CompatLevel::newest()));
-            *return_value = out;
+                let mapper = polars_plan::prelude::FieldsMapper::new(&inputs);
+                let dtype = polars_core::datatypes::DataType::#dtype;
+                match mapper.with_dtype(dtype) {
+                    Ok(out) => {
+                        let out = polars_arrow::ffi::export_field_to_c(&out.to_arrow(polars_core::datatypes::CompatLevel::newest()));
+                        *return_value = out;
+                    },
+                    Err(err) => {
+                        // Set latest error, but leave return value in empty state.
+                        pyo3_polars::derive::_update_last_error(err);
+                    }
+                }
+            });
+
+            if panic_result.is_err() {
+                pyo3_polars::derive::_set_panic();
+            }
         }
     )
 }

@@ -31,7 +31,6 @@ pub mod if_then_else;
 pub mod min_max;
 pub mod moment;
 pub mod nonfinite;
-pub mod propagate_dictionary;
 pub mod propagate_nulls;
 pub mod rebuild_list;
 pub mod reverse;

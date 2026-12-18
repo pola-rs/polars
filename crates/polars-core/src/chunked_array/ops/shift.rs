@@ -183,6 +183,25 @@ impl ChunkShift<StructType> for StructChunked {
     }
 }
 
+#[cfg(feature = "dtype-union")]
+impl ChunkShift<UnionType> for UnionChunked {
+    fn shift(&self, periods: i64) -> UnionChunked {
+        let len = self.len() as i64;
+        let periods = periods.clamp(-len, len);
+        let fill_length = periods.unsigned_abs() as usize;
+        let mut slice = self.slice(((-periods).max(0), self.len() - fill_length));
+        let mut fill = Self::full_null_with_dtype(self.name().clone(), fill_length, self.dtype());
+
+        if periods < 0 {
+            slice.append_owned(fill).unwrap();
+            slice
+        } else {
+            fill.append_owned(slice).unwrap();
+            fill
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::prelude::*;

@@ -9,8 +9,7 @@ use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator, Task
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{BooleanChunked, DataType, NamedFrom};
-use polars_core::schema::{Schema, SchemaRef};
-use polars_core::series::Series;
+use polars_core::schema::Schema;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_error::{PolarsResult, feature_gated, polars_bail, polars_err};
 use polars_io::cloud::CloudOptions;
@@ -57,12 +56,8 @@ pub enum DeletionFilesProvider {
         equality: Option<Arc<EqualityDeletes>>,
         // Amortized allocations
         reader_builder: Box<ParquetReaderBuilder>,
-        projected_schema: SchemaRef,
-        deletion_load_tasks: Arc<
-            parking_lot::Mutex<
-                PlHashMap<PlRefPath, Arc<tokio::sync::OnceCell<PuffinDeletionVectors>>>,
-            >,
-        >,
+        projected_schema: Arc<Schema>,
+        deletion_load_tasks: Arc<parking_lot::Mutex<PuffinLoads>>,
         /// The scan's data file paths, by shared delete file.
         shared_targets: Arc<PlHashMap<PlRefPath, Arc<PlHashSet<PlSmallStr>>>>,
         /// Shared delete files, loaded once per scan.
@@ -388,12 +383,16 @@ impl DeletionFilesProvider {
                         IcebergPositionDeletes::DeletionVector {
                             path,
                             content_offset,
+                            data_file_path,
                         } => {
                             use polars_async::ASYNC;
                             use polars_utils::async_utils::tokio_handle_ext;
 
                             let deletion_load_tasks = Arc::clone(deletion_load_tasks);
-                            let data_path = data_paths[scan_source_idx].clone();
+                            let as_opened = data_file_path.is_none();
+                            let data_file_path = data_file_path.clone().unwrap_or_else(|| {
+                                PlSmallStr::from(data_paths[scan_source_idx].as_str())
+                            });
                             let path = path.clone();
                             let content_offset = *content_offset;
                             let cloud_options = cloud_options.clone();
@@ -402,12 +401,13 @@ impl DeletionFilesProvider {
                             Box::pin(async move {
                                 let deletions = {
                                     let mut tasks = deletion_load_tasks.lock();
-                                    Arc::clone(tasks.entry(path.clone()).or_default())
+                                    Arc::clone(tasks.entry((path.clone(), as_opened)).or_default())
                                 };
                                 let dv_path = path.clone();
 
                                 deletions
                                     .get_or_try_init(|| async move {
+                                        let err_path = path.clone();
                                         let fetch_bytes_handle =
                                             tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn({
                                                 async move {
@@ -428,10 +428,18 @@ impl DeletionFilesProvider {
                                             }));
 
                                         let puffin_bytes = fetch_bytes_handle.await.unwrap()?;
-                                        load_iceberg_puffin_deletes(puffin_bytes)
+                                        load_iceberg_puffin_deletes(puffin_bytes, as_opened)
+                                            .map_err(|e| {
+                                                e.wrap_msg(|m| {
+                                                    format!(
+                                                        "iceberg: deletion vector file {}: {m}",
+                                                        err_path
+                                                    )
+                                                })
+                                            })
                                     })
                                     .await?
-                                    .get(&dv_path, &data_path, content_offset)
+                                    .get(&dv_path, &data_file_path, content_offset)
                             })
                         },
                     };
@@ -607,7 +615,7 @@ fn single_pass_scan(
 /// A builder for reading delete files and key columns, with a fixed byte window.
 #[cfg(feature = "parquet")]
 fn delete_reader_builder(
-    schema: Option<SchemaRef>,
+    schema: Option<Arc<Schema>>,
     execution_state: &crate::execute::StreamingExecutionState,
     io_metrics: Option<Arc<IOMetrics>>,
 ) -> ParquetReaderBuilder {
@@ -890,33 +898,44 @@ fn nth_set_bit_extend(mask: &Bitmap, n: usize) -> usize {
     }
 }
 
-/// `file://C:/x` → `file:///C:/x`, as data file paths are normalized when the scan is
-/// resolved, so that deletion vectors are found by their referenced data file.
-#[cfg(feature = "python")]
+/// A referenced data file as the scan opens it, for scans without manifest paths:
+/// `file://C:/x` becomes `file:///C:/x`, `file://h:8020/x` is kept.
+#[cfg(any(feature = "parquet", test))]
 fn normalize_windows_file_uri(path: &str) -> std::borrow::Cow<'_, str> {
     match path.strip_prefix("file://") {
-        Some(rest) if matches!(rest.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic()) => {
+        Some(rest) if matches!(rest.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic()) => {
             format!("file:///{rest}").into()
         },
         _ => path.into(),
     }
 }
 
-/// The deletion vectors of a Puffin file.
-pub struct PuffinDeletionVectors {
-    /// `(referenced data file, mask)` by blob offset.
-    by_offset: PlHashMap<u64, (PlRefPath, ExternalFilterMask)>,
-    /// Blob offsets by referenced data file.
-    offsets_by_data_path: PlHashMap<PlRefPath, Vec<u64>>,
+/// The key of a blob's referenced data file: as written, or as the scan opens it.
+#[cfg(any(feature = "parquet", test))]
+fn blob_key(referenced: &str, as_opened: bool) -> PlSmallStr {
+    if as_opened {
+        PlSmallStr::from(PlRefPath::new(&*normalize_windows_file_uri(referenced)).as_str())
+    } else {
+        PlSmallStr::from(referenced)
+    }
 }
 
-impl PuffinDeletionVectors {
-    fn get(
+/// The deletion vectors of a Puffin file, decoded when requested.
+pub struct PuffinDeletionVectors<B> {
+    /// `(referenced data file, blob)` by blob offset.
+    by_offset: PlHashMap<u64, (PlSmallStr, B)>,
+    /// Blob offsets by referenced data file.
+    offsets_by_data_path: PlHashMap<PlSmallStr, Vec<u64>>,
+}
+
+impl<B> PuffinDeletionVectors<B> {
+    /// The blob of a data file: the one at `content_offset`, else its only one.
+    fn select(
         &self,
         dv_path: &PlRefPath,
-        data_path: &PlRefPath,
+        data_path: &str,
         content_offset: Option<u64>,
-    ) -> PolarsResult<ExternalFilterMask> {
+    ) -> PolarsResult<&B> {
         let offset = match content_offset {
             Some(offset) => offset,
             None => match self.offsets_by_data_path.get(data_path).map(Vec::as_slice) {
@@ -936,7 +955,7 @@ impl PuffinDeletionVectors {
         };
 
         match self.by_offset.get(&offset) {
-            Some((referenced, mask)) if referenced == data_path => Ok(mask.clone()),
+            Some((referenced, blob)) if referenced.as_str() == data_path => Ok(blob),
             Some((referenced, _)) => polars_bail!(
                 ComputeError:
                 "iceberg: deletion vector at offset {} of {} is of data file {}, expected {}",
@@ -951,6 +970,55 @@ impl PuffinDeletionVectors {
     }
 }
 
+/// A `deletion-vector-v1` blob and a copy of its bytes.
+#[cfg(feature = "parquet")]
+pub struct DeletionVectorBytes {
+    blob: polars_io::iceberg::puffin::DeletionVectorBlob,
+    bytes: Box<[u8]>,
+}
+
+#[cfg(feature = "parquet")]
+impl PuffinDeletionVectors<DeletionVectorBytes> {
+    fn get(
+        &self,
+        dv_path: &PlRefPath,
+        data_path: &str,
+        content_offset: Option<u64>,
+    ) -> PolarsResult<ExternalFilterMask> {
+        use polars_error::constants::LENGTH_LIMIT_MSG;
+        use polars_error::polars_ensure;
+        use polars_utils::index::idxsize_try_from;
+
+        let DeletionVectorBytes { blob, bytes } =
+            self.select(dv_path, data_path, content_offset)?;
+        let mask = || {
+            let positions = blob.decode(bytes)?;
+            let filter_mask_len = positions.max().map_or(0, |x| x.saturating_add(1));
+            polars_ensure!(
+                idxsize_try_from(filter_mask_len).is_ok(),
+                ComputeError: LENGTH_LIMIT_MSG
+            );
+            positions.to_keep_mask()
+        };
+        let bitmap = mask()
+            .map_err(|e| e.wrap_msg(|m| format!("iceberg: deletion vector file {dv_path}: {m}")))?;
+
+        // Also trigger the bitcount to reduce blocking later down.
+        bitmap.unset_bits();
+
+        let mask = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap);
+        Ok(ExternalFilterMask::Iceberg { mask })
+    }
+}
+
+/// Deletion vectors by Puffin file, and whether their blobs are keyed as opened, loaded once per
+/// scan.
+#[cfg(feature = "parquet")]
+type PuffinLoads = PlHashMap<
+    (PlRefPath, bool),
+    Arc<tokio::sync::OnceCell<PuffinDeletionVectors<DeletionVectorBytes>>>,
+>;
+
 /// Positions by data file path, loaded once per scan.
 #[cfg(feature = "parquet")]
 type SharedPositionDeletes = Arc<tokio::sync::OnceCell<Arc<PlHashMap<PlSmallStr, Vec<usize>>>>>;
@@ -959,7 +1027,7 @@ type SharedPositionDeletes = Arc<tokio::sync::OnceCell<Arc<PlHashMap<PlSmallStr,
 #[cfg(feature = "parquet")]
 async fn read_position_delete_file(
     reader: PolarsResult<Box<dyn FileReader>>,
-    projected_schema: SchemaRef,
+    projected_schema: Arc<Schema>,
     num_pipelines: usize,
 ) -> PolarsResult<DataFrame> {
     use crate::nodes::io_sources::multi_scan::components::projection::Projection;
@@ -1095,115 +1163,91 @@ fn group_shared_position_deletes(
     Ok(by_path)
 }
 
-fn load_iceberg_puffin_deletes(puffin_bytes: Buffer<u8>) -> PolarsResult<PuffinDeletionVectors> {
-    #[cfg(feature = "python")]
-    {
-        use std::sync::LazyLock;
+/// The deletion vectors of a Puffin file, by referenced data file as written, or `as_opened`.
+/// Keeps copies of their bytes only, not the file.
+#[cfg(feature = "parquet")]
+fn load_iceberg_puffin_deletes(
+    puffin_bytes: Buffer<u8>,
+    as_opened: bool,
+) -> PolarsResult<PuffinDeletionVectors<DeletionVectorBytes>> {
+    let blobs = polars_io::iceberg::puffin::deletion_vector_blobs(puffin_bytes.as_slice())?;
 
-        use polars_arrow::array::UInt64Array;
-        use polars_error::constants::LENGTH_LIMIT_MSG;
-        use polars_error::polars_ensure;
-        use polars_utils::index::idxsize_try_from;
-        use pyo3::{Py, PyAny, Python};
+    let mut out = PuffinDeletionVectors {
+        by_offset: PlHashMap::with_capacity(blobs.len()),
+        offsets_by_data_path: PlHashMap::with_capacity(blobs.len()),
+    };
 
-        let deletions: Vec<(u64, PlRefPath, Series)> = Python::attach(|py| {
-            use pyo3::pybacked::PyBackedStr;
-            use pyo3::types::{PyAnyMethods, PyTuple};
-
-            if LazyLock::get(&LOAD_FROM_BYTES_FN).is_none() {
-                py.detach(|| LazyLock::force(&LOAD_FROM_BYTES_FN));
-            }
-
-            // `[(offset, referenced data file, positions)]`
-            let blobs = LOAD_FROM_BYTES_FN.call1(py, (puffin_bytes.as_slice(),))?;
-            let blobs = blobs.bind(py);
-
-            blobs
-                .try_iter()?
-                .map(|blob| {
-                    let blob = blob?;
-                    let blob = blob.cast::<PyTuple>()?;
-                    Ok((
-                        blob.get_item(0)?.extract::<u64>()?,
-                        PlRefPath::new(&*normalize_windows_file_uri(
-                            &blob.get_item(1)?.extract::<PyBackedStr>()?,
-                        )),
-                        *(polars_utils::python_convert_registry::get_python_convert_registry()
-                            .from_py
-                            .series)(
-                            blob.get_item(2)?.getattr("_s")?.into()
-                        )
-                        .unwrap()
-                        .downcast::<Series>()
-                        .unwrap(),
-                    ))
-                })
-                .collect::<PolarsResult<Vec<(u64, PlRefPath, Series)>>>()
-        })?;
-
-        let mut out = PuffinDeletionVectors {
-            by_offset: PlHashMap::with_capacity(deletions.len()),
-            offsets_by_data_path: PlHashMap::with_capacity(deletions.len()),
-        };
-
-        for (offset, data_path, indices) in deletions {
-            let filter_mask_len = indices.max::<u64>()?.map_or(0, |x| x.saturating_add(1));
-
-            polars_ensure!(
-                idxsize_try_from(filter_mask_len).is_ok(),
-                ComputeError: LENGTH_LIMIT_MSG
-            );
-
-            let indices = indices.rechunk();
-            let indices: &UInt64Array = indices.chunks()[0].as_any().downcast_ref().unwrap();
-
-            let mut filter_mask = MutableBitmap::from_len_set(filter_mask_len as usize);
-
-            for idx in indices.non_null_values_iter() {
-                let idx = usize::try_from(idx).unwrap();
-                filter_mask.set(idx, false);
-            }
-
-            let bitmap = filter_mask.freeze();
-
-            // Also trigger the bitcount to reduce blocking later down.
-            bitmap.unset_bits();
-
-            let mask = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, bitmap);
-            let mask = ExternalFilterMask::Iceberg { mask };
-
-            out.offsets_by_data_path
-                .entry(data_path.clone())
-                .or_default()
-                .push(offset);
-            out.by_offset.insert(offset, (data_path, mask));
-        }
-
-        return Ok(out);
-
-        static LOAD_FROM_BYTES_FN: LazyLock<Py<PyAny>> = LazyLock::new(|| {
-            Python::attach(|py| {
-                use pyo3::types::PyAnyMethods;
-
-                py.import("polars.io.iceberg._utils")
-                    .unwrap()
-                    .getattr("load_puffin_deletion_file")
-                    .unwrap()
-                    .unbind()
-            })
-        });
+    for blob in blobs {
+        let data_path = blob_key(&blob.referenced_data_file, as_opened);
+        out.offsets_by_data_path
+            .entry(data_path.clone())
+            .or_default()
+            .push(blob.offset);
+        let bytes = blob.bytes(puffin_bytes.as_slice())?.into();
+        out.by_offset.insert(
+            blob.offset,
+            (data_path, DeletionVectorBytes { blob, bytes }),
+        );
     }
-    #[cfg(not(feature = "python"))]
-    {
-        panic!("failed to load iceberg deletion vector: 'python' feature not enabled")
-    }
+
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use polars_utils::aliases::{InitHashMaps, PlHashMap};
+    use polars_utils::pl_path::PlRefPath;
     use polars_utils::slice_enum::Slice;
 
-    use super::ExternalFilterMask;
+    use super::{ExternalFilterMask, PuffinDeletionVectors, blob_key};
+
+    #[test]
+    fn deletion_vector_found_by_its_data_file() {
+        // A blob at offset 4 referencing `blob_path`.
+        let vectors = |blob_path: &str, as_opened| {
+            let referenced = blob_key(blob_path, as_opened);
+            let mut by_offset = PlHashMap::new();
+            by_offset.insert(4, (referenced.clone(), ()));
+            let mut offsets_by_data_path = PlHashMap::new();
+            offsets_by_data_path.insert(referenced, vec![4]);
+            PuffinDeletionVectors {
+                by_offset,
+                offsets_by_data_path,
+            }
+        };
+        let dv_path = PlRefPath::new("file:///w/dv.puffin");
+
+        // (blob reference, manifest path of the data file, match): exact strings.
+        for (blob_path, data_path, same) in [
+            ("file://C:\\w\\a", "file://C:\\w\\a", true),
+            ("file:///C:/w/a", "file:///C:/w/a", true),
+            ("file://C:\\w\\a", "file:///C:/w/a", false),
+            ("file:///C:/w/a", "file://C:\\w\\a", false),
+            ("file://C:/w/a", "file:///C:/w/a", false),
+        ] {
+            for offset in [Some(4), None] {
+                let found = vectors(blob_path, false)
+                    .select(&dv_path, data_path, offset)
+                    .is_ok();
+                assert_eq!(found, same, "{blob_path} {data_path} {offset:?}");
+            }
+        }
+
+        // Without manifest paths: (blob reference, path the scan opens, match).
+        for (blob_path, opened, same) in [
+            ("file://C:/w/a", "file:///C:/w/a", true),
+            ("file://h:8020/w/a", "file://h:8020/w/a", true),
+            ("file://h:8020/w/a", "file:///h:8020/w/a", false),
+        ] {
+            for offset in [Some(4), None] {
+                let opened = PlRefPath::new(opened);
+                let found = vectors(blob_path, true)
+                    .select(&dv_path, opened.as_str(), offset)
+                    .is_ok();
+                assert_eq!(found, same, "{blob_path} {opened} {offset:?}");
+            }
+        }
+    }
 
     fn split_mask<I>(mask: I, slice: Slice) -> (Vec<bool>, Slice)
     where

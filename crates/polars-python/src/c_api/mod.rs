@@ -79,6 +79,7 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyExprIR>().unwrap();
     m.add_class::<Alias>().unwrap();
     m.add_class::<Column>().unwrap();
+    m.add_class::<StructField>().unwrap();
     m.add_class::<Literal>().unwrap();
     m.add_class::<BinaryExpr>().unwrap();
     m.add_class::<Cast>().unwrap();
@@ -94,6 +95,7 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<Explode>().unwrap();
     m.add_class::<Window>().unwrap();
     m.add_class::<Rolling>().unwrap();
+    m.add_class::<StructEval>().unwrap();
     m.add_class::<PyOperator>().unwrap();
     m.add_class::<PyStringFunction>().unwrap();
     m.add_class::<PyBooleanFunction>().unwrap();
@@ -104,9 +106,17 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyRollingFunction>().unwrap();
     m.add_class::<PyRollingFunctionBy>().unwrap();
     m.add_class::<PyEwmFunction>().unwrap();
+    m.add_class::<PyBitwiseFunction>().unwrap();
+    m.add_class::<PyRangeFunction>().unwrap();
+    m.add_class::<PyBinaryFunction>().unwrap();
+    m.add_class::<PyCategoricalFunction>().unwrap();
+    m.add_class::<PyMapFunction>().unwrap();
+    m.add_class::<PyExtensionFunction>().unwrap();
+    m.add_class::<PyBusinessFunction>().unwrap();
     // Options
     m.add_class::<PyWindowMapping>().unwrap();
     m.add_class::<PyRollingGroupOptions>().unwrap();
+    m.add_class::<PyDynamicGroupOptions>().unwrap();
     m.add_class::<PyGroupbyOptions>().unwrap();
     Ok(())
 }
@@ -316,12 +326,17 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     ))
     .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
-    m.add_class::<crate::io::iceberg_plugin::metadata_cache::PyIcebergMetadataFileCache>()
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::iceberg_plugin::_iceberg_plugin_files_for_testing
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_class::<crate::io::iceberg_plugin::PyIcebergMetadataFileCache>()
         .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add(
         "_IO_PLUGIN_IDS",
-        crate::io::iceberg_plugin::SUPPORTED_IDS
+        polars_iceberg_host::SUPPORTED_IDS
             .iter()
             .map(|id| id.as_str())
             .collect::<Vec<_>>(),

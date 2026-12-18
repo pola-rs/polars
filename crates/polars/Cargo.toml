@@ -402,6 +402,7 @@ dtype-full = [
   "dtype-categorical",
   "dtype-struct",
   "dtype-map",
+  "dtype-union",
 ]
 
 # sensible minimal set of opt-in datatypes
@@ -518,6 +519,12 @@ dtype-extension = [
   "polars-ops/dtype-extension",
   "polars-plan?/dtype-extension",
 ]
+dtype-union = [
+  "polars-core/dtype-union",
+  "polars-io?/dtype-union",
+  "polars-lazy?/dtype-union",
+  "polars-ops/dtype-union",
+]
 dtype-map = [
   "polars-core/dtype-map",
   "polars-expr?/dtype-map",
@@ -604,11 +611,6 @@ bench = ["lazy"]
 
 # All features except python, nightly and numa.
 full = ["docs-selection", "performant", "fmt"]
-allow_unused = [
-  "polars-lazy?/allow_unused",
-  "polars-core/allow_unused",
-  "polars-time?/allow_unused",
-]
 
 include-polars-plan = ["dep:polars-plan"]
 

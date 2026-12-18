@@ -44,7 +44,7 @@ use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::total_ord::{TotalEq, TotalHash};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -209,12 +209,12 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<NullValues> {
 fn struct_dict<'a, 'py>(
     py: Python<'py>,
     vals: impl Iterator<Item = AnyValue<'a>>,
-    flds: &[Field],
+    flds: &Schema,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    flds.iter().zip(vals).try_for_each(|(fld, val)| {
-        dict.set_item(fld.name().as_str(), Wrap(val).into_pyobject(py)?)
-    })?;
+    flds.iter_names()
+        .zip(vals)
+        .try_for_each(|(name, val)| dict.set_item(name.as_str(), Wrap(val).into_pyobject(py)?))?;
     Ok(dict)
 }
 
@@ -356,7 +356,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
             DataType::Time => pl.getattr(intern!(py, "Time")).and_then(|x| x.call0()),
             DataType::Struct(fields) => {
                 let field_class = pl.getattr(intern!(py, "Field"))?;
-                let iter = fields.iter().map(|fld| {
+                let iter = fields.iter_field_refs().map(|fld| {
                     let name = fld.name().as_str();
                     let dtype = Wrap(fld.dtype().clone());
                     field_class.call1((name, &dtype)).unwrap()
@@ -368,6 +368,17 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
             DataType::Null => {
                 let class = pl.getattr(intern!(py, "Null"))?;
                 class.call0()
+            },
+            DataType::Union(fields) => {
+                let field_class = pl.getattr(intern!(py, "Field"))?;
+                let iter = fields.iter().map(|fld| {
+                    let name = fld.name().as_str();
+                    let dtype = Wrap(fld.dtype().clone());
+                    field_class.call1((name, &dtype)).unwrap()
+                });
+                let fields = PyList::new(py, iter)?;
+                let union_class = pl.getattr(intern!(py, "Union"))?;
+                union_class.call1((fields,))
             },
             DataType::Map(key, value) => {
                 let class = pl.getattr(intern!(py, "Map"))?;
@@ -397,9 +408,11 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
                 let class = pl.getattr(intern!(py, "Unknown"))?;
                 class.call0()
             },
-            DataType::BinaryOffset => {
-                unimplemented!()
-            },
+            DataType::BinaryOffset => Err(PyNotImplementedError::new_err(
+                "cannot convert data type 'BinaryOffset' to Python: this internal data type, \
+                 which row encoding produces, has no Python equivalent. Cast the expression to \
+                 Binary first.",
+            )),
         }
     }
 }
@@ -459,13 +472,19 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     "Duration" => DataType::Duration(TimeUnit::Microseconds),
                     "List" => DataType::List(Box::new(DataType::Null)),
                     "Array" => DataType::Array(Box::new(DataType::Null), 0),
-                    "Struct" => DataType::Struct(vec![]),
+                    "Struct" => DataType::Struct(Default::default()),
                     #[cfg(feature = "dtype-map")]
                     "Map" => {
                         // `Map(Null, _)` is not a valid dtype, so there is no bare
                         // stand-in the way `List` has `List(Null)`.
                         return Err(PyTypeError::new_err(
                             "Map requires a key and a value type, e.g. `pl.Map(pl.String, pl.Int64)`",
+                        ));
+                    },
+                    #[cfg(feature = "dtype-union")]
+                    "Union" => {
+                        return Err(PyTypeError::new_err(
+                            "Union requires its variants, e.g. `pl.Union({\"i\": pl.Int64, \"s\": pl.String})`",
                         ));
                     },
                     "Null" => DataType::Null,
@@ -568,7 +587,17 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     .into_iter()
                     .map(|f| f.0)
                     .collect::<Vec<Field>>();
-                DataType::Struct(fields)
+                DataType::try_new_struct(fields).map_err(PyPolarsErr::from)?
+            },
+            #[cfg(feature = "dtype-union")]
+            "Union" => {
+                let fields = ob.getattr(intern!(py, "fields"))?;
+                let fields = fields
+                    .extract::<Vec<Wrap<Field>>>()?
+                    .into_iter()
+                    .map(|f| f.0)
+                    .collect::<Vec<Field>>();
+                DataType::try_new_union(fields).map_err(PyPolarsErr::from)?
             },
             "Null" => DataType::Null,
             #[cfg(feature = "object")]
@@ -643,16 +672,16 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<Schema> {
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let items = ob.cast::<PyMapping>()?.items()?;
+        let fields = items
+            .iter()
+            .map(|item| {
+                let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
+                Ok(Field::new((&*key).into(), val.0))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
 
-        Ok(Wrap(
-            items
-                .iter()
-                .map(|item| {
-                    let (key, val) = item.extract::<(PyBackedStr, Wrap<DataType>)>()?;
-                    Ok(Field::new((&*key).into(), val.0))
-                })
-                .collect::<PyResult<Schema>>()?,
-        ))
+        let schema = Schema::from_iter_check_duplicates(fields).map_err(PyPolarsErr::from)?;
+        Ok(Wrap(schema))
     }
 }
 
@@ -2165,6 +2194,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DeletionFilesList> {
                             position: Some(IcebergPositionDeletes::DeletionVector {
                                 path: path.0,
                                 content_offset,
+                                data_file_path: None,
                             }),
                             equality: None,
                         },
@@ -2325,7 +2355,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DefaultFieldValues> {
 
             v => {
                 return Err(PyValueError::new_err(format!(
-                    "unknown deletion file type: {v}"
+                    "unknown default values type: {v}"
                 )));
             },
         }))

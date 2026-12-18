@@ -31,6 +31,14 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::Range;
 
+#[cfg(feature = "approx_unique")]
+pub use approx_n_unique::new_approx_n_unique_reduction;
+#[cfg(all(
+    feature = "approx_unique",
+    feature = "dtype-array",
+    feature = "dtype-u8"
+))]
+pub use approx_n_unique::new_approx_n_unique_state_reduction;
 #[cfg(feature = "approx_quantile")]
 pub use approx_quantile::{
     new_approx_quantile_sketch_reduction, new_approx_quantile_state_reduction,

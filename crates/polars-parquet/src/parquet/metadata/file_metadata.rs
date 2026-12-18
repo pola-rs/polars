@@ -1,6 +1,8 @@
+use std::cell::LazyCell;
 use std::sync::Arc;
 
 use polars_buffer::Buffer;
+use polars_parquet_format::SortingColumn;
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
 
 use super::RowGroupMetadata;
@@ -10,7 +12,7 @@ use super::schema_descriptor::SchemaDescriptor;
 use crate::parquet::encryption::decrypt::{FileDecryptor, decrypt_column_metadata};
 use crate::parquet::error::ParquetResult;
 use crate::parquet::metadata::get_sort_order;
-use crate::parquet::schema::types::ParquetType;
+use crate::parquet::schema::types::{ParquetType, PrimitiveLogicalType};
 pub use crate::parquet::thrift_format::KeyValue;
 
 /// Metadata for a Parquet file.
@@ -96,7 +98,8 @@ impl FileMetadata {
     /// `predicate_top_level_names` is treated as a subset of
     /// `keep_top_level_names`; pass `&[]` to drop all stats. `created_by` and
     /// `key_value_metadata` are also dropped (not needed by the read hot
-    /// path); `column_orders` is kept for the remaining leaves.
+    /// path); `column_orders` is kept for the remaining leaves. Sorting columns
+    /// are renumbered to the remaining leaves and cut at the first pruned one.
     ///
     /// Metadata for encrypted files is returned unpruned, as decrypting column
     /// chunks relies on each column's position in the full file schema.
@@ -154,8 +157,25 @@ impl FileMetadata {
                 .is_none_or(|o| o.len() == pruned_schema.columns().len())
         );
 
-        // 3. Per row group: pick chunks whose top-level field is in `keep`,
-        //    drop stats from non-predicate columns.
+        // Sorting columns index the source leaves: map each to its index among the
+        // kept leaves, or `None` if pruned. Built only if a row group has any.
+        let kept_leaf_idx = LazyCell::new(|| {
+            let mut num_kept = 0;
+            self.schema_descr
+                .columns()
+                .iter()
+                .map(|column| {
+                    keep.contains_key(column.path_in_schema[0].as_str())
+                        .then(|| {
+                            num_kept += 1;
+                            num_kept - 1
+                        })
+                })
+                .collect::<Vec<Option<i32>>>()
+        });
+
+        // 3. Per row group: pick chunks whose top-level field is in `keep`, drop
+        //    stats from non-predicate columns, and renumber the sorting columns.
         let mut max_row_group_height = 0;
         let row_groups: Vec<RowGroupMetadata> = self
             .row_groups
@@ -178,7 +198,20 @@ impl FileMetadata {
                     columns: kept_chunks,
                     total_byte_size: rg.total_byte_size() as i64,
                     num_rows: rg.num_rows() as i64,
-                    sorting_columns: rg.sorting_columns().map(|sc| sc.to_vec()),
+                    // Later sorting columns only order the ties of earlier ones, so the
+                    // list stops before the first pruned (or out-of-range) one.
+                    sorting_columns: rg.sorting_columns().map(|sorting_columns| {
+                        sorting_columns
+                            .iter()
+                            .map_while(|s| {
+                                let column_idx = (*kept_leaf_idx.get(s.column_idx as usize)?)?;
+                                Some(SortingColumn {
+                                    column_idx,
+                                    ..s.clone()
+                                })
+                            })
+                            .collect()
+                    }),
                 };
 
                 let md = RowGroupMetadata::from_compact(&pruned_schema, compact_rg, None)?;
@@ -218,6 +251,7 @@ impl FileMetadata {
         let CompactFileMetaData {
             version,
             schema,
+            unrecognized,
             num_rows,
             mut row_groups,
             key_value_metadata,
@@ -229,7 +263,7 @@ impl FileMetadata {
             mut footer_buf,
         } = compact;
 
-        let schema_descr = SchemaDescriptor::try_from_thrift(&schema)?;
+        let schema_descr = SchemaDescriptor::try_from_thrift(&schema, &unrecognized)?;
 
         if let Some(decryptor) = &decryptor
             && let Some(buf) =
@@ -238,6 +272,10 @@ impl FileMetadata {
             // Replace footer buffer with one that has had decrypted column metadata appended.
             // All referenced byte ranges point into this new buffer.
             footer_buf = buf;
+        }
+
+        if !unrecognized.is_empty() {
+            ignore_unrecognized_bounds(&mut row_groups, &schema_descr);
         }
 
         let mut max_row_group_height = 0;
@@ -266,6 +304,36 @@ impl FileMetadata {
             footer_buf,
             decryptor,
         })
+    }
+}
+
+/// Drops the min/max statistics of the leaves whose logical type this reader doesn't
+/// recognise, and truncates each row group's sorting columns at the first such leaf: they
+/// need not hold for the values it reads, which are only those of the physical type.
+fn ignore_unrecognized_bounds(row_groups: &mut [CompactRowGroup], schema_descr: &SchemaDescriptor) {
+    let is_unrecognized = |leaf: usize| {
+        schema_descr.columns().get(leaf).is_some_and(|column| {
+            column.descriptor.primitive_type.logical_type
+                == Some(PrimitiveLogicalType::Unrecognized)
+        })
+    };
+    for rg in row_groups {
+        for (leaf, chunk) in rg.columns.iter_mut().enumerate() {
+            if is_unrecognized(leaf)
+                && let Some(stats) = chunk.meta_data.as_mut().and_then(|m| m.statistics.as_mut())
+            {
+                stats.min_value = None;
+                stats.max_value = None;
+            }
+        }
+        // later sorting columns only order the ties of an earlier one
+        if let Some(sorting_columns) = &mut rg.sorting_columns
+            && let Some(end) = sorting_columns
+                .iter()
+                .position(|sorting| is_unrecognized(sorting.column_idx as usize))
+        {
+            sorting_columns.truncate(end);
+        }
     }
 }
 

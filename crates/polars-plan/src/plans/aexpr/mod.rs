@@ -25,7 +25,7 @@ pub use function_expr::*;
 pub use minterm_iter::MintermIter;
 #[cfg(feature = "round_series")]
 pub(crate) use order_keeping::int_literal;
-pub use order_keeping::{OrderKeeping, order_keeping_column};
+pub use order_keeping::{OrderKeeping, is_order_keeping_column, null_unless, order_keeping_column};
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 use polars_core::utils::{get_time_units, try_get_supertype};
@@ -47,6 +47,8 @@ pub use properties::*;
 #[cfg(feature = "dtype-struct")]
 pub(crate) use schema::get_struct_numeric_dtype;
 pub use schema::{ToFieldContext, eval_schema};
+#[cfg(feature = "dtype-union")]
+pub use schema::{union_arm_schema, union_match_schema};
 
 use crate::constants::LEN;
 use crate::prelude::*;
@@ -169,6 +171,43 @@ impl From<IRAggExpr> for GroupByMethod {
     }
 }
 
+/// What an arm or the `default` of a `union.match` reads from the scope enclosing the match.
+#[cfg(feature = "dtype-union")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum UnionMatchCapture {
+    Column(PlSmallStr),
+    /// A field of the struct of an enclosing `struct.with_fields`.
+    Field(PlSmallStr),
+    /// The `pl.element()` of an enclosing `eval`, which only the `default` can read.
+    Element,
+}
+
+#[cfg(feature = "dtype-union")]
+impl UnionMatchCapture {
+    /// The column holding this capture in the arm, with all fields sharing one struct.
+    pub fn local_name(&self) -> PlSmallStr {
+        use crate::constants::{get_pl_element_name, get_pl_structfields_name};
+        match self {
+            Self::Column(name) => name.clone(),
+            Self::Field(_) => get_pl_structfields_name(),
+            Self::Element => get_pl_element_name(),
+        }
+    }
+
+    /// The expression that reads this value in the scope enclosing the match.
+    pub fn to_expr(&self) -> Expr {
+        match self {
+            Self::Column(name) => Expr::Column(name.clone()),
+            #[cfg(feature = "dtype-struct")]
+            Self::Field(name) => Expr::Field(Arc::new([name.clone()])),
+            #[cfg(not(feature = "dtype-struct"))]
+            Self::Field(_) => unreachable!("`pl.field` requires the `dtype-struct` feature"),
+            Self::Element => Expr::Element,
+        }
+    }
+}
+
 /// IR expression node that is allocated in an [`Arena`][polars_utils::arena::Arena].
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
@@ -180,6 +219,10 @@ pub enum AExpr {
     /// A column of the frame read in the `evaluation` of an `Eval`: the output of the one of its
     /// `columns` with this name, a single value per evaluated list.
     EvalColumn(PlSmallStr),
+    /// A value of the scope enclosing a `union.match`, read by one of its arms or its `default`
+    /// on the rows that it covers.
+    #[cfg(feature = "dtype-union")]
+    UnionMatchInput(UnionMatchCapture),
     Explode {
         expr: Node,
         options: ExplodeOptions,
@@ -238,7 +281,7 @@ pub enum AExpr {
         options: FunctionOptions,
         fmt_str: Box<PlSmallStr>,
         /// Resolved when converting from the DSL, as it can depend on the input dtypes.
-        output_field: FieldRef,
+        output_field: Arc<Field>,
     },
     /// Evaluates the `evaluation` expression on the output of the `expr`.
     ///
@@ -261,6 +304,22 @@ pub enum AExpr {
         expr: Node,
         evaluation: Vec<ExprIR>,
         variant: StructEvalVariant,
+    },
+    /// `union.match`: each arm runs on the rows of its variant, with `pl.element()` bound to the
+    /// variant's value, and `default` on the other non-null rows.
+    ///
+    /// Like the evaluation of an `Eval`, the arms and `default` are not inputs: they read the
+    /// `inputs` through [`AExpr::UnionMatchInput`], resolved against [`union_match_schema`].
+    #[cfg(feature = "dtype-union")]
+    UnionMatch {
+        expr: Node,
+        /// The variant of each arm.
+        names: Vec<PlSmallStr>,
+        arms: Vec<Node>,
+        default: Option<Node>,
+        /// The values of the enclosing scope that the arms and `default` read, each with the
+        /// expression that computes it there.
+        inputs: Vec<(UnionMatchCapture, Node)>,
     },
     Function {
         /// Function arguments

@@ -1,6 +1,8 @@
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
+use polars_core::series::arrow_export::MAX_I32_SPAN;
 use polars_io::utils::bytes_bufferer::BytesBuffererConfig;
 use polars_plan::dsl::file_provider::FileProviderType;
 use polars_plan::dsl::{FileWriteFormat, SinkTarget, UnifiedSinkArgs};
@@ -19,12 +21,24 @@ pub struct IOSinkNodeConfig {
     pub file_format: FileWriteFormat,
     pub target: IOSinkTarget,
     pub unified_sink_args: UnifiedSinkArgs,
-    pub input_schema: SchemaRef,
+    pub input_schema: Arc<Schema>,
 }
 
 impl IOSinkNodeConfig {
     pub fn num_pipelines_per_sink(&self, num_pipelines: NonZeroUsize) -> NonZeroUsize {
         NonZeroUsize::min(num_pipelines, self.inflight_morsel_limit(num_pipelines))
+    }
+
+    /// The most entries the sink puts in one arrow MAP of a record batch or row group; tests
+    /// lower it to cut morsels of a few rows.
+    pub fn max_arrow_map_entries(&self) -> u64 {
+        std::env::var("POLARS_SINK_MAX_ARROW_MAP_ENTRIES").map_or(MAX_I32_SPAN, |x| {
+            x.parse::<u64>()
+                .unwrap_or_else(|_| {
+                    panic!("invalid value for POLARS_SINK_MAX_ARROW_MAP_ENTRIES: {x}")
+                })
+                .min(MAX_I32_SPAN)
+        })
     }
 
     pub fn inflight_morsel_limit(&self, num_pipelines: NonZeroUsize) -> NonZeroUsize {
@@ -166,6 +180,6 @@ pub struct PartitionedTarget {
     /// How to hstack the keys back into the dataframe (with_columns)
     pub hstack_keys: Option<HStackColumns>,
     pub include_keys_in_file: bool,
-    pub file_schema: SchemaRef,
+    pub file_schema: Arc<Schema>,
     pub file_size_limit: Option<NonZeroRowCountAndSize>,
 }

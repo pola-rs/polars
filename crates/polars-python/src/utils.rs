@@ -61,6 +61,7 @@ macro_rules! apply_all_polars_dtypes {
                 .$method($($args),*)
             },
             DataType::Map(_, _) => $self.map().unwrap().$method($($args),*),
+            DataType::Union(_) => $self.union().unwrap().$method($($args),*),
             DataType::Extension(_, _) => $self.ext().unwrap().$method($($args),*),
 
             DataType::Null => $self.null().unwrap().$method($($args),*),
@@ -142,7 +143,7 @@ impl EnterPolarsExt for Python<'_> {
             Ok(Err(err)) => Err(PyErr::from(err.into())),
             Err(QueryAborted::KeyboardInterrupt) => Err(PyKeyboardInterrupt::new_err("")),
             Err(QueryAborted::OocOutOfDisk) => Err(ComputeError::new_err(
-                "query aborted: spilled data exceeded the out-of-core disk budget, increase POLARS_OOC_DISK_BUDGET_MB",
+                "query aborted: out of disk space for spilling, see POLARS_OOC_DISK_BUDGET_MB and POLARS_OOC_MIN_FREE_DISK_MB",
             )),
         }
     }

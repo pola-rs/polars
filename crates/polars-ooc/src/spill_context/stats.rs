@@ -1,10 +1,12 @@
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
 use rand::{Rng, RngExt};
 use rand_distr::Distribution;
+
+use crate::spill_metrics::{SpillMetricAggregator, SpillMetrics};
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -82,7 +84,7 @@ impl IoCounters {
 }
 
 impl SpillContextStatistics {
-    pub(crate) fn new(name: PlSmallStr) -> Self {
+    pub(crate) fn new(name: PlSmallStr, spill_metrics: Option<&SpillMetricAggregator>) -> Self {
         Self {
             last_recent_sync_ts: RelaxedCell::new_u64(EPOCH.elapsed().as_nanos() as u64),
             recent_spilled_drain_events: RelaxedCell::new_u64(0),
@@ -94,6 +96,7 @@ impl SpillContextStatistics {
             prefetch_score_cache: RelaxedCell::new_u64(UNEXPLORED_SCORE.to_bits()),
 
             stats: Mutex::new(Statistics {
+                metrics: spill_metrics.map(|m| m.context_metrics(&name)),
                 name,
                 ..Default::default()
             }),
@@ -130,7 +133,7 @@ impl SpillContextStatistics {
         (self.io.prefetch_hits.load(), self.io.prefetch_wasted.load())
     }
 
-    pub(crate) fn reset(&self, name: PlSmallStr) {
+    pub(crate) fn reset(&self, name: PlSmallStr, spill_metrics: Option<&SpillMetricAggregator>) {
         let mut stats = self.stats.lock().unwrap();
         self.recent_spilled_drain_events.store(0);
         self.prefetch_without_spill_streak.store(0);
@@ -138,6 +141,7 @@ impl SpillContextStatistics {
         self.prefetch_score_cache.store(UNEXPLORED_SCORE.to_bits());
         self.io.reset();
         *stats = Statistics {
+            metrics: spill_metrics.map(|m| m.context_metrics(&name)),
             name,
             ..Default::default()
         };
@@ -146,6 +150,7 @@ impl SpillContextStatistics {
 
 struct Statistics {
     name: PlSmallStr,
+    metrics: Option<Arc<SpillMetrics>>,
 
     // Total stats.
     spilled_byte_seconds: f64,
@@ -305,7 +310,11 @@ impl SpillContextStatistics {
         let now = Instant::now();
         stats.step_time(now); // Important: step time before mutating.
 
-        let spill_time_sec = (now - spill_start).as_secs_f64();
+        let spill_time = now - spill_start;
+        if let Some(m) = &stats.metrics {
+            m.spill_time_ns.fetch_add(spill_time.as_nanos() as u64);
+        }
+        let spill_time_sec = spill_time.as_secs_f64();
         stats.spill_time += spill_time_sec;
         stats.failed_spills += 1;
         stats.add_bandit_spill_event(0, spill_time_sec, 0.0, 0.0);
@@ -316,6 +325,16 @@ impl SpillContextStatistics {
     /// given back as arguments to `add_unspill`, to prevent accidental
     /// statistics drift and keep the accumulators precise.
     pub fn add_successful_spill(&self, n_bytes: usize, spill_start: Instant) -> (u64, Instant) {
+        self.add_spill(n_bytes, spill_start, true)
+    }
+
+    /// [`Self::add_successful_spill`] for a copy of an already spilled value,
+    /// which is not reported as spilled data.
+    pub fn add_cloned_spill(&self, n_bytes: usize, spill_start: Instant) -> (u64, Instant) {
+        self.add_spill(n_bytes, spill_start, false)
+    }
+
+    fn add_spill(&self, n_bytes: usize, spill_start: Instant, report: bool) -> (u64, Instant) {
         let mut stats = self.stats.lock().unwrap();
         let now = Instant::now();
         let spill_time = now - spill_start;
@@ -327,6 +346,10 @@ impl SpillContextStatistics {
         let mean_r_before = stats.active_spills_bytes_ns as f64
             / (stats.active_spills.max(1) as f64 * NANOSECONDS_IN_SECOND as f64);
 
+        if report && let Some(m) = &stats.metrics {
+            m.bytes_spilled.fetch_add(n_bytes as u64);
+            m.spill_time_ns.fetch_add(spill_time_ns);
+        }
         stats.spill_time += spill_time.as_secs_f64();
         stats.successful_spills += 1;
         stats.active_spills += 1;
@@ -372,6 +395,10 @@ impl SpillContextStatistics {
 
         let spilled_time = unspill_start - spilled_start;
         let unspill_time = now - unspill_start;
+        if let Some(m) = &stats.metrics {
+            m.bytes_unspilled.fetch_add(n_bytes as u64);
+            m.unspill_time_ns.fetch_add(unspill_time.as_nanos() as u64);
+        }
         stats.unspill_time += unspill_time.as_secs_f64();
         stats.active_spills -= 1;
         stats.active_spills_bytes -= n_bytes as u64;
@@ -619,6 +646,7 @@ impl Default for Statistics {
     fn default() -> Self {
         Self {
             name: PlSmallStr::EMPTY,
+            metrics: None,
 
             spilled_byte_seconds: 0.0,
             spill_time: 0.0,

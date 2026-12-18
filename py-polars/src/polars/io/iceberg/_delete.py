@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
     import pyiceberg.expressions
     import pyiceberg.table
-    from pyiceberg.manifest import DataFile
+    from pyiceberg.manifest import DataFile, ManifestFile
     from pyiceberg.schema import Schema
     from pyiceberg.table import FileScanTask
 
@@ -117,7 +117,7 @@ def _delete_whole_files(
             # With nothing to commit, PyIceberg only refreshed the table.
             if not _already_committed(wrapped.metadata, commit_uuid):
                 check(wrapped.metadata)
-        except (_AlreadyCommitted, CommitStateUnknownException):
+        except _AlreadyCommitted:
             raise
         except ValidationException:
             # refreshed by a retry: a rerun with the caller's table deletes from it
@@ -242,18 +242,22 @@ def _matching_files(
 def _live_data_files(base: _WriteBase) -> list[DataFile]:
     """The data files of `base`'s snapshot, read from its manifests."""
     from pyiceberg.manifest import ManifestContent
+    from pyiceberg.utils.concurrent import ExecutorFactory
 
     if base.snapshot_id is None:
         return []
     io = base.table.io
     snapshot = base.table.metadata.snapshot_by_id(base.snapshot_id)
     assert snapshot is not None
-    return [
-        entry.data_file
-        for manifest in snapshot.manifests(io)
-        if manifest.content == ManifestContent.DATA
-        for entry in manifest.fetch_manifest_entry(io, discard_deleted=True)
-    ]
+
+    def live(manifest: ManifestFile) -> list[DataFile]:
+        return [
+            e.data_file for e in manifest.fetch_manifest_entry(io, discard_deleted=True)
+        ]
+
+    manifests = [m for m in snapshot.manifests(io) if m.content == ManifestContent.DATA]
+    files = ExecutorFactory.get_or_create().map(live, manifests)
+    return [data_file for entries in files for data_file in entries]
 
 
 def _pruning_filter(
@@ -440,6 +444,7 @@ def _write_rows(
     mode: Literal["append", "overwrite"],
     storage_options: StorageOptionsDict | None,
     *,
+    partition_overwrite: Literal["dynamic"] | None = None,
     replace: _ReplaceFiles | None = None,
     require_empty_table: bool = False,
 ) -> None:
@@ -458,6 +463,7 @@ def _write_rows(
         state = IcebergSinkState.new(
             base.table,
             mode=mode,
+            partition_overwrite=partition_overwrite,
             storage_options=storage_options,
             replace_files=replace,
             branch=base.branch,

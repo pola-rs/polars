@@ -124,7 +124,7 @@ pub(super) fn resolve_is_in(
     let left_nl = type_left.nesting_level();
     let right_nl = type_other.nesting_level();
 
-    // @HACK. This needs to happen until 3.0 because we support `pl.col.a.is_in(pl.col.a)`.
+    // @3.0: This needs to happen until 3.0 because we support `pl.col.a.is_in(pl.col.a)`.
     if !form.is_contains() && left_nl == right_nl {
         polars_warn!(
             Deprecation,
@@ -295,8 +295,8 @@ fn is_null_shape_of(element: &DataType, needle: &DataType) -> bool {
         (DataType::Struct(ef), DataType::Struct(nf)) => {
             ef.len() == nf.len()
                 && ef
-                    .iter()
-                    .zip(nf)
+                    .iter_field_refs()
+                    .zip(nf.iter_field_refs())
                     .all(|(e, n)| e.name() == n.name() && is_null_shape_of(e.dtype(), n.dtype()))
         },
         _ => false,

@@ -15,23 +15,25 @@ Hugging Face:
 ### Path format
 
 To scan from Hugging Face, a `hf://` path can be passed to the scan functions. The `hf://` path
-format is defined as `hf://BUCKET/REPOSITORY@REVISION/PATH`, where:
+format is defined as `hf://TYPE/REPOSITORY@REVISION/PATH`, where:
 
-- `BUCKET` is one of `datasets` or `spaces`
+- `TYPE` is one of `datasets`, `spaces` or `buckets`
+  ([Storage Buckets](https://huggingface.co/docs/hub/storage-buckets))
 - `REPOSITORY` is the location of the repository, this is usually in the format of
   `username/repo_name`. A branch can also be optionally specified by appending `@branch`
 - `REVISION` is the name of the branch (or commit) to use. This is optional and defaults to `main`
-  if not given.
+  if not given. Buckets have no revisions.
 - `PATH` is a file or directory path, or a glob pattern from the repository root.
 
 Example `hf://` paths:
 
-| Path                                                  | Path components                                                                                                                                                                                 |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| hf://datasets/nameexhaustion/polars-docs/iris.csv     | Bucket: datasets<br>Repository: nameexhaustion/polars-docs<br>Branch: main<br>Path: iris.csv<br> [Web URL](https://huggingface.co/datasets/nameexhaustion/polars-docs/tree/main/)               |
-| hf://datasets/nameexhaustion/polars-docs@foods/\*.csv | Bucket: datasets<br>Repository: nameexhaustion/polars-docs<br>Branch: foods<br>Path: \*.csv<br> [Web URL](https://huggingface.co/datasets/nameexhaustion/polars-docs/tree/foods/)               |
-| hf://datasets/nameexhaustion/polars-docs/hive_dates/  | Bucket: datasets<br>Repository: nameexhaustion/polars-docs<br>Branch: main<br>Path: hive_dates/<br> [Web URL](https://huggingface.co/datasets/nameexhaustion/polars-docs/tree/main/hive_dates/) |
-| hf://spaces/nameexhaustion/polars-docs/orders.feather | Bucket: spaces<br>Repository: nameexhaustion/polars-docs<br>Branch: main<br>Path: orders.feather<br> [Web URL](https://huggingface.co/spaces/nameexhaustion/polars-docs/tree/main/)             |
+| Path                                                  | Path components                                                                                                                                                                               |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| hf://datasets/nameexhaustion/polars-docs/iris.csv     | Type: datasets<br>Repository: nameexhaustion/polars-docs<br>Branch: main<br>Path: iris.csv<br> [Web URL](https://huggingface.co/datasets/nameexhaustion/polars-docs/tree/main/)               |
+| hf://datasets/nameexhaustion/polars-docs@foods/\*.csv | Type: datasets<br>Repository: nameexhaustion/polars-docs<br>Branch: foods<br>Path: \*.csv<br> [Web URL](https://huggingface.co/datasets/nameexhaustion/polars-docs/tree/foods/)               |
+| hf://datasets/nameexhaustion/polars-docs/hive_dates/  | Type: datasets<br>Repository: nameexhaustion/polars-docs<br>Branch: main<br>Path: hive_dates/<br> [Web URL](https://huggingface.co/datasets/nameexhaustion/polars-docs/tree/main/hive_dates/) |
+| hf://spaces/nameexhaustion/polars-docs/orders.feather | Type: spaces<br>Repository: nameexhaustion/polars-docs<br>Branch: main<br>Path: orders.feather<br> [Web URL](https://huggingface.co/spaces/nameexhaustion/polars-docs/tree/main/)             |
+| hf://buckets/username/bucket_name/data/\*.parquet     | Type: buckets<br>Repository: username/bucket_name<br>Path: data/\*.parquet                                                                                                                    |
 
 ### Authentication
 
