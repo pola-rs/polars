@@ -1705,6 +1705,8 @@ def test_sink_iceberg_dynamic_partition_overwrite_truncate(
         ([("b", BucketTransform(4))], [("d", IdentityTransform())]),
         # A bucket of 4 holds rows of 4 buckets of 16.
         ([("b", BucketTransform(4))], [("-b", None), ("b16", BucketTransform(16))]),
+        # Two buckets: only the written pairs go.
+        ([], [("b", BucketTransform(4)), ("db", BucketTransform(8))]),
     ],
 )
 def test_sink_iceberg_dynamic_partition_overwrite_bucket(
@@ -1712,7 +1714,7 @@ def test_sink_iceberg_dynamic_partition_overwrite_bucket(
     first: list[tuple[str, Transform[Any, Any]]],
     then: list[tuple[str, Transform[Any, Any] | None]],
 ) -> None:
-    source = {"b": 1, "b16": 1, "d": 2}
+    source = {"b": 1, "b16": 1, "d": 2, "db": 2}
     tbl, _ = new_iceberg_table(
         tmp_path,
         schema=IcebergSchema(
@@ -1756,6 +1758,33 @@ def test_sink_iceberg_dynamic_partition_overwrite_bucket(
 
     new = pl.DataFrame({"id": [1, 3, None], "d": [d1, d2, d2], "v": [90, 91, 92]})
     _dynamic_overwrite_check(tbl, df, new, key)
+
+
+@pytest.mark.write_disk
+def test_dynamic_overwrite_filter_is_shared_by_buckets(tmp_path: Path) -> None:
+    from pyiceberg.typedef import Record
+
+    from polars.io.iceberg._sink import _dynamic_overwrite_filter
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "id", LongType()), NestedField(2, "d", DateType())
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(2, 1000, DayTransform(), "d_day"),
+            PartitionField(1, 1001, BucketTransform(16), "b16"),
+        ),
+    )
+
+    def filter_of(*partitions: tuple[int, int | None]) -> Any:
+        return _dynamic_overwrite_filter(tbl.metadata, {Record(*p) for p in partitions})
+
+    one = filter_of((20454, 3))
+    assert filter_of(*((20454, b) for b in range(16))) == one
+    # Other days and the null bucket keep their own filter.
+    assert filter_of((20454, 3), (20455, 3)) != one
+    assert filter_of((20454, 3), (20454, None)) != one
 
 
 @pytest.mark.write_disk

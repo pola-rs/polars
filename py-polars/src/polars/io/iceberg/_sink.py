@@ -1108,15 +1108,32 @@ def _dynamic_overwrite_filter(
     """Match the rows of `partitions` (of the default spec), or more with a bucket."""
     from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, Or
 
-    if not table_metadata.spec().fields:
+    spec = table_metadata.spec()
+    if not spec.fields:
         # An unpartitioned table is one partition.
         return AlwaysTrue() if partitions else AlwaysFalse()
+    partitions = {_without_buckets(spec, partition) for partition in partitions}
     filters = list(_partition_filters(table_metadata, partitions).values())
     if not filters:
         return AlwaysFalse()
     if len(filters) == 1:
         return filters[0]
     return Or(*filters)
+
+
+def _without_buckets(spec: PartitionSpec, partition: Record) -> Record:
+    """The same for partitions that differ only in their non-null buckets."""
+    from pyiceberg.transforms import BucketTransform
+    from pyiceberg.typedef import Record
+
+    return Record(
+        *(
+            0
+            if partition[i] is not None and isinstance(field.transform, BucketTransform)
+            else partition[i]
+            for i, field in enumerate(spec.fields)
+        )
+    )
 
 
 def _dynamic_overwrite_predicate(
@@ -1142,29 +1159,50 @@ def _dynamic_overwrite_predicate(
     if not any(p[i] is not None for p in partitions for i, _ in buckets):
         return None
 
-    # Partitions by bucket values, so that each hash is computed once per value.
-    by_buckets: dict[tuple[Any, ...], list[BooleanExpression]] = {}
-    for partition, row_filter in _partition_filters(table_metadata, partitions).items():
-        key = tuple(partition[i] for i, _ in buckets)
-        by_buckets.setdefault(key, []).append(row_filter)
+    values_of: dict[Record, set[tuple[Any, ...]]] = {}
+    for partition in partitions:
+        values = tuple(partition[i] for i, _ in buckets)
+        values_of.setdefault(_without_buckets(spec, partition), set()).add(values)
+    # Filters do not share subexpressions: hash per set of bucket values, or per value
+    # if there are fewer of those.
+    by_set: dict[frozenset[tuple[Any, ...]], list[BooleanExpression]] = {}
+    by_value: dict[frozenset[tuple[Any, ...]], list[BooleanExpression]] = {}
+    filters = _partition_filters(table_metadata, set(values_of))
+    for partition, row_filter in filters.items():
+        by_set.setdefault(frozenset(values_of[partition]), []).append(row_filter)
+        for values in values_of[partition]:
+            by_value.setdefault(frozenset([values]), []).append(row_filter)
+    by_values = by_set if len(by_set) <= len(by_value) else by_value
+
     predicates = []
-    for key, row_filters in by_buckets.items():
-        conditions = [
-            pl.any_horizontal(
-                _filter_predicate(schema, _exact_filter(schema, f)) for f in row_filters
+    for bucket_values, row_filters in by_values.items():
+        condition = pl.any_horizontal(
+            _filter_predicate(schema, _exact_filter(schema, f)) for f in row_filters
+        )
+        # The row filter has the null buckets, which are the same for all values.
+        first = next(iter(bucket_values))
+        hashed = [i for i, value in enumerate(first) if value is not None]
+        hashes = []
+        for i in hashed:
+            field = buckets[i][1]
+            bucket = _bucket_transform_expr(
+                _iceberg_source_expr(schema, field.source_id),
+                schema.find_field(field.source_id).field_type,
+                field.transform.num_buckets,  # type: ignore[attr-defined]
             )
-        ]
-        for (_, field), value in zip(buckets, key, strict=True):
-            if value is not None:
-                source = schema.find_field(field.source_id).field_type
-                bucket = _bucket_transform_expr(
-                    _iceberg_source_expr(schema, field.source_id),
-                    source,
-                    field.transform.num_buckets,  # type: ignore[attr-defined]
-                )
-                assert bucket is not None
-                conditions.append(bucket == value)
-        predicates.append(pl.all_horizontal(conditions))
+            assert bucket is not None
+            hashes.append(bucket.cast(pl.Int64).alias(str(i)))
+        if len(hashes) == 1:
+            condition &= hashes[0].is_in(
+                [values[hashed[0]] for values in bucket_values]
+            )
+        elif hashes:
+            written = pl.Series(
+                [{str(i): values[i] for i in hashed} for values in bucket_values],
+                dtype=pl.Struct({str(i): pl.Int64 for i in hashed}),
+            )
+            condition &= pl.struct(hashes).is_in(written.implode())
+        predicates.append(condition)
     return pl.any_horizontal(predicates)
 
 
