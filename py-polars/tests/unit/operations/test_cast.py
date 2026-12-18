@@ -1406,6 +1406,31 @@ def test_cast_to_struct_raises(strict: bool) -> None:
         q.collect_schema()
 
 
+def test_cast_to_list_without_inner_dtype_keeps_inner_dtype() -> None:
+    df = pl.DataFrame(
+        {
+            "list": [[1, 2]],
+            "array": pl.Series([[1, 2]], dtype=pl.Array(pl.Int64, 2)),
+            "nested": [[[1]]],
+            "struct": [{"f": [1]}],
+        }
+    )
+    out = df.select(
+        pl.col("list", "array").cast(pl.List),
+        pl.col("nested").cast(pl.List(pl.List)),
+        pl.col("struct").cast(pl.Struct({"f": pl.List})),
+    )
+    assert out.schema == {
+        "list": pl.List(pl.Int64),
+        "array": pl.List(pl.Int64),
+        "nested": pl.List(pl.List(pl.Int64)),
+        "struct": pl.Struct({"f": pl.List(pl.Int64)}),
+    }
+
+    out = df.clear().select(pl.col("list", "array").cast(pl.List))
+    assert out.schema == {"list": pl.List(pl.Int64), "array": pl.List(pl.Int64)}
+
+
 @pytest.mark.parametrize(
     ("expr", "dtype", "non_strict"),
     [

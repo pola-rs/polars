@@ -2422,6 +2422,10 @@ def test_from_dicts_mixed_struct_schema_raises_not_panics_27170() -> None:
     df = pl.DataFrame(records, strict=False)
     assert df["vals"].tail(5).to_list() == [None] * 5
 
+    records += [{"id": "bad", "vals": [{"value": {"key": 1}}, {"value": {"key": 2}}]}]
+    df = pl.DataFrame(records, strict=False)
+    assert df["vals"].tail(6).to_list() == [None] * 6
+
 
 def test_with_fields_optimize_expr_fused_multiply_add_27233() -> None:
     df = pl.DataFrame({"s": [{"x": 10, "y": 11}, {"x": 20, "y": 21}]})
