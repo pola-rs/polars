@@ -3071,7 +3071,7 @@ dependencies = [
  "polars-iceberg",
  "polars-iceberg-host",
  "polars-ooc",
- "polars-sql",
+ "polars-plan",
  "recursive",
  "signal-hook",
  "sqlparser",
@@ -3333,6 +3333,7 @@ name = "polars-iceberg-host"
 version = "0.55.1"
 dependencies = [
  "bytes",
+ "chrono",
  "flate2",
  "object_store",
  "parking_lot",
@@ -3340,7 +3341,9 @@ dependencies = [
  "polars-buffer",
  "polars-config",
  "polars-core",
+ "polars-defs",
  "polars-error",
+ "polars-iceberg",
  "polars-io",
  "polars-io-ext-ffi",
  "polars-io-ext-host",

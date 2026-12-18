@@ -32,6 +32,11 @@ pub(crate) use field_selection::insert_merged;
 pub use field_selection::{FieldSelection, ScanFieldSelection};
 mod dataset;
 pub use dataset::Dataset;
+mod table_dataset;
+pub use table_dataset::{
+    OpenTableFn, PinnedTable, PruningFilterFn, ScanRequest, ScanResponse, TableDataset,
+    TableFormat, TableFormatFns, TableOpenOptions, TableScanProvider,
+};
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -82,6 +87,10 @@ pub enum FileScanDsl {
     #[cfg(feature = "python")]
     PythonDataset {
         dataset_object: Arc<python_dataset::PythonDatasetProvider>,
+    },
+
+    TableDataset {
+        table: Arc<TableDataset>,
     },
 
     #[cfg(feature = "scan_lines")]
@@ -347,7 +356,6 @@ pub enum FileScanIR {
         metadata: Option<Arc<polars_arrow::io::ipc::read::FileMetadata>>,
     },
 
-    #[strum(serialize = "PythonDataset")]
     Dataset {
         dataset: Dataset,
         cached_ir: Arc<Mutex<Option<ExpandedDataset>>>,
@@ -374,6 +382,14 @@ pub enum FileScanIR {
 }
 
 impl FileScanIR {
+    /// The kind of scan in a printed plan.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Dataset { dataset, .. } => dataset.scan_name(),
+            scan => scan.into(),
+        }
+    }
+
     pub fn flags(&self) -> ScanFlags {
         match self {
             #[cfg(feature = "csv")]

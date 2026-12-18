@@ -1,14 +1,17 @@
 //! Host side of the Iceberg I/O plugin (`polars_iceberg`), see `polars_io_ext_ffi`.
 //!
-//! [`scan`] plans an Iceberg scan with the plugin and returns it as a parquet scan.
+//! [`scan`] plans an Iceberg scan with the plugin and returns it as a parquet scan. [`open_table`]
+//! opens a table for the dataset scans of `polars_plan`.
 #![cfg(feature = "parquet")]
 
 mod convert;
 mod error;
+#[cfg(feature = "filter")]
+mod filter;
 mod host;
 pub mod metadata_cache;
-mod metadata_file;
 mod name_mapping;
+mod table;
 mod v1;
 mod v2;
 
@@ -17,9 +20,12 @@ use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{CastColumnsPolicy, DslPlan};
 
 pub use self::error::{HostError, HostResult};
+#[cfg(feature = "filter")]
+pub use self::filter::pruning_filter;
+pub use self::host::MetadataFile;
 use self::metadata_cache::ScopedMetadataCache;
-pub use self::metadata_file::scan_metadata_file;
 pub use self::name_mapping::{FieldNames, NameMapping};
+pub use self::table::open_table;
 pub use self::v2::files_for_testing;
 
 /// Iceberg plugin IDs this Polars can call, oldest first. Removing an ID drops support for

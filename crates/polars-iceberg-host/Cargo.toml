@@ -14,6 +14,7 @@ polars-arrow = { workspace = true }
 polars-buffer = { workspace = true }
 polars-config = { workspace = true }
 polars-core = { workspace = true, features = ["dtype-struct"] }
+polars-defs = { workspace = true, optional = true }
 polars-error = { workspace = true }
 polars-io = { workspace = true, features = ["cloud"] }
 polars-io-ext-ffi = { workspace = true, features = ["iceberg"] }
@@ -22,6 +23,7 @@ polars-plan = { workspace = true, features = ["cloud", "dtype-struct"] }
 polars-utils = { workspace = true }
 
 bytes = { workspace = true }
+chrono = { workspace = true, optional = true }
 flate2 = { workspace = true, features = ["zlib-rs"] }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
@@ -29,11 +31,26 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
+[dev-dependencies]
+polars-iceberg = { path = "../polars-iceberg" }
+
 [features]
 default = []
 # Required: without it the crate is empty. A feature so that `polars-python` can enable the crate
 # for `cloud` and `parquet` together.
 parquet = ["polars-io/parquet", "polars-plan/parquet"]
+# `pruning_filter`.
+filter = [
+  "polars-core/dtype-date",
+  "polars-core/dtype-datetime",
+  "polars-core/dtype-decimal",
+  "polars-core/dtype-time",
+  "polars-plan/is_between",
+  "polars-plan/is_in",
+  "polars-plan/strings",
+  "dep:chrono",
+  "dep:polars-defs",
+]
 
 [lints]
 workspace = true
