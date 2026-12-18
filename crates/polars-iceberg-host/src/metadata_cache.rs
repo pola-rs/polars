@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use polars_utils::aliases::PlHashMap;
-use pyo3::prelude::*;
 use tokio::sync::OnceCell;
 
 /// Whether the file at `location` is immutable and can be cached: manifest lists and manifests
@@ -222,27 +221,6 @@ pub struct ScopedMetadataCache {
     pub scope: String,
     /// Cache reads of this scan.
     pub stats: Arc<CacheStats>,
-}
-
-/// Handle to a [`MetadataFileCache`], owned by Python's `IcebergMetadataFileCache`.
-#[pyclass(frozen)]
-pub struct PyIcebergMetadataFileCache(pub Arc<MetadataFileCache>);
-
-#[pymethods]
-impl PyIcebergMetadataFileCache {
-    #[new]
-    fn new(max_bytes: u64) -> Self {
-        Self(Arc::new(MetadataFileCache::new(max_bytes)))
-    }
-
-    #[getter]
-    fn total_bytes(&self) -> u64 {
-        self.0.total_bytes()
-    }
-
-    fn __len__(&self) -> usize {
-        self.0.num_entries()
-    }
 }
 
 #[cfg(test)]
