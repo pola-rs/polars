@@ -1533,6 +1533,19 @@ class BaseExtension(DataType):
         """Returns the metadata for this extension type."""
         return self._metadata
 
+    def ext_equivalence_key(self) -> str | None:
+        """
+        Return the key used to check if instances of this type are equivalent.
+
+        Defaults to the metadata.
+
+        If instances have the same name, storage, and key, they can be combined.
+        The result gets the type of the first (left) one.
+        Override this if different metadata can mean the same thing,
+        e.g. PROJJSON and proj strings for geo types.
+        """
+        return self.ext_metadata()
+
     def _string_repr(self) -> str:
         """
         Return a short string representation of the extension type.

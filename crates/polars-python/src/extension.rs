@@ -21,6 +21,7 @@ struct PyExtensionTypeImpl {
     name: String,
     display: String,
     metadata: Option<String>,
+    equivalence_key: Option<String>,
 }
 
 impl ExtensionTypeFactory for PyExtensionTypeFactory {
@@ -47,11 +48,17 @@ impl ExtensionTypeFactory for PyExtensionTypeFactory {
                 .unwrap()
                 .extract()
                 .unwrap();
+            let equivalence_key = typ_obj
+                .call_method0("ext_equivalence_key")
+                .unwrap()
+                .extract()
+                .unwrap();
 
             Box::new(PyExtensionTypeImpl {
                 name: name.to_string(),
                 display,
                 metadata,
+                equivalence_key,
             })
         })
     }
@@ -76,6 +83,14 @@ impl ExtensionTypeImpl for PyExtensionTypeImpl {
         };
 
         self.name == other.name && self.metadata == other.metadata
+    }
+
+    fn dyn_is_equivalent(&self, other: &dyn ExtensionTypeImpl) -> bool {
+        let Some(other) = (other as &dyn Any).downcast_ref::<PyExtensionTypeImpl>() else {
+            return false;
+        };
+
+        self.name == other.name && self.equivalence_key == other.equivalence_key
     }
 
     fn dyn_hash(&self) -> u64 {
