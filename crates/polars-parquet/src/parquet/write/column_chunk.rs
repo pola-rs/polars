@@ -207,6 +207,7 @@ fn build_column_chunk(
         bloom_filter_offset: None,
         bloom_filter_length: None,
         size_statistics,
+        geospatial_statistics: None,
     };
 
     Ok(ColumnChunk {
