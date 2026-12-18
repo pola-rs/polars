@@ -29,6 +29,7 @@ default-members = [
   "crates/polars-error",
   "crates/polars-expr",
   "crates/polars-ffi",
+  "crates/polars-iceberg-host",
   "crates/polars-io",
   "crates/polars-io-ext-ffi",
   "crates/polars-json",
@@ -61,7 +62,6 @@ repository = "https://github.com/pola-rs/polars"
 aho-corasick = "1.1"
 arboard = { version = "3.4.0", default-features = false }
 argminmax = { version = "0.7.0", default-features = false, features = ["float", "half"] }
-async-channel = { version = "2.3.1" }
 async-ffi = { version = "0.5.1" }
 async-trait = { version = "0.1.59" }
 atoi_simd = "0.18"
@@ -172,6 +172,7 @@ polars-dtype = { version = "0.55.1", path = "crates/polars-dtype", default-featu
 polars-error = { version = "0.55.1", path = "crates/polars-error", default-features = false }
 polars-expr = { version = "0.55.1", path = "crates/polars-expr", default-features = false }
 polars-ffi = { version = "0.55.1", path = "crates/polars-ffi", default-features = false }
+polars-iceberg-host = { version = "0.55.1", path = "crates/polars-iceberg-host", default-features = false }
 polars-io = { version = "0.55.1", path = "crates/polars-io", default-features = false }
 polars-io-ext-ffi = { version = "0.1.0", path = "crates/polars-io-ext-ffi" }
 polars-json = { version = "0.55.1", path = "crates/polars-json", default-features = false }

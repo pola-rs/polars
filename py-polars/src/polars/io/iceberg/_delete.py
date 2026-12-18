@@ -117,7 +117,7 @@ def _delete_whole_files(
             # With nothing to commit, PyIceberg only refreshed the table.
             if not _already_committed(wrapped.metadata, commit_uuid):
                 check(wrapped.metadata)
-        except (_AlreadyCommitted, CommitStateUnknownException):
+        except _AlreadyCommitted:
             raise
         except ValidationException:
             # refreshed by a retry: a rerun with the caller's table deletes from it
@@ -444,6 +444,7 @@ def _write_rows(
     mode: Literal["append", "overwrite"],
     storage_options: StorageOptionsDict | None,
     *,
+    partition_overwrite: Literal["dynamic"] | None = None,
     replace: _ReplaceFiles | None = None,
     require_empty_table: bool = False,
 ) -> None:
@@ -462,6 +463,7 @@ def _write_rows(
         state = IcebergSinkState.new(
             base.table,
             mode=mode,
+            partition_overwrite=partition_overwrite,
             storage_options=storage_options,
             replace_files=replace,
             branch=base.branch,

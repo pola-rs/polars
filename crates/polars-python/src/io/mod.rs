@@ -1,7 +1,5 @@
 pub mod arrow_c_stream;
 pub mod cloud_options;
-#[cfg(all(feature = "cloud", feature = "parquet", feature = "io_plugin_ffi"))]
-mod delta_plugin;
 #[cfg(all(feature = "parquet", feature = "json"))]
 pub mod delta_stats;
 #[cfg(all(feature = "cloud", feature = "parquet"))]

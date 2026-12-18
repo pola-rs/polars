@@ -268,6 +268,109 @@ fn struct_serializer<'a>(
     materialize_serializer(f, iter, offset, take)
 }
 
+/// The serialized values of a union variant: from `positions[0]` on if `contiguous`, else at the
+/// sorted, distinct `positions` its rows use.
+struct VariantBytes {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    positions: Vec<usize>,
+    contiguous: bool,
+}
+
+impl VariantBytes {
+    fn value(&self, position: usize) -> &[u8] {
+        let i = if self.contiguous {
+            position - self.positions[0]
+        } else {
+            self.positions.binary_search(&position).unwrap()
+        };
+        &self.bytes[self.ends[i]..self.ends[i + 1]]
+    }
+}
+
+/// Writes each row as `{"<variant>": value}`, as DuckDB does, and a null row as `null`.
+fn union_serializer<'a>(
+    array: &'a UnionArray,
+    offset: usize,
+    take: usize,
+) -> Box<dyn JsonSerializer<Item = [u8]> + 'a + Send + Sync> {
+    // Rows may point at their variant's values in any order and repeat them, so serialize each
+    // referenced value once, in runs of consecutive positions, and copy each row's bytes. Values
+    // no row references are skipped: they may be invalid.
+    let rows = offset.min(array.len())..offset.saturating_add(take).min(array.len());
+    let n_variants = array.fields().len();
+    let mut positions: Vec<Vec<usize>> = vec![vec![]; n_variants];
+    for i in rows.filter(|&i| array.is_slot_valid(i)) {
+        let (t, slot) = array.index(i);
+        positions[t].push(slot);
+    }
+    let children: Vec<VariantBytes> = positions
+        .into_iter()
+        .zip(array.fields())
+        .map(|(mut positions, child)| {
+            if !positions.is_sorted() {
+                positions.sort_unstable();
+            }
+            positions.dedup();
+            // A gap of nulls is serialized with its neighbours if the child writes a null
+            // without formatting what it hides, which the serializers of containers still do.
+            let validity = child.validity();
+            let is_container = matches!(
+                child.dtype().to_storage(),
+                ArrowDataType::List(_)
+                    | ArrowDataType::LargeList(_)
+                    | ArrowDataType::FixedSizeList(..)
+                    | ArrowDataType::Struct(_)
+                    | ArrowDataType::Map(..)
+                    | ArrowDataType::Union(_)
+            );
+            let contiguous = !is_container
+                && positions
+                    .windows(2)
+                    .all(|w| (w[0] + 1..w[1]).all(|j| validity.is_some_and(|v| !v.get_bit(j))));
+            let (mut bytes, mut ends) = (vec![], vec![0]);
+            let mut serialize_run = |start, len| {
+                let mut serializer = new_serializer(child.as_ref(), start, len);
+                while let Some(value) = serializer.next() {
+                    bytes.extend_from_slice(value);
+                    ends.push(bytes.len());
+                }
+            };
+            if contiguous {
+                if let (Some(&first), Some(&last)) = (positions.first(), positions.last()) {
+                    serialize_run(first, last + 1 - first);
+                }
+                positions.truncate(1);
+            } else {
+                for run in positions.chunk_by(|&a, &b| a + 1 == b) {
+                    serialize_run(run[0], run.len());
+                }
+            }
+            VariantBytes {
+                bytes,
+                ends,
+                positions,
+                contiguous,
+            }
+        })
+        .collect();
+
+    let names: Vec<&str> = UnionArray::get_fields(array.dtype())
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let f = move |i: usize, buf: &mut Vec<u8>| {
+        if !array.is_slot_valid(i) {
+            buf.extend_from_slice(b"null");
+            return;
+        }
+        let (t, slot) = array.index(i);
+        let value = children[t].value(slot);
+        serialize_item(buf, std::iter::once((names[t], value)), true);
+    };
+    materialize_serializer(f, 0..array.len(), offset, take)
+}
+
 fn list_serializer<'a, O: Offset>(
     array: &'a ListArray<O>,
     offset: usize,
@@ -689,6 +792,9 @@ pub fn new_serializer<'a>(
             )
         },
         ArrowDataType::Null => null_serializer(array.len(), offset, take),
+        ArrowDataType::Union(_) => {
+            union_serializer(array.as_any().downcast_ref().unwrap(), offset, take)
+        },
         other => todo!("Writing {:?} to JSON", other),
     }
 }

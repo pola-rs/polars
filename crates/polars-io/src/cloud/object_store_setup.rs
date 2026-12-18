@@ -231,12 +231,6 @@ pub(crate) struct PolarsObjectStoreBuilder {
     path: PlRefPath,
     cloud_type: CloudType,
     options: Option<CloudOptions>,
-    #[cfg(feature = "python")]
-    #[cfg_attr(
-        not(any(feature = "aws", feature = "azure", feature = "gcp")),
-        allow(dead_code)
-    )]
-    credential_renewal: Option<super::credential_provider::CredentialRenewal>,
     // RateLimiter. Authoritative for config and read/write request rate cells (atomics).
     // The rate-limiter, below the object store, updates them dynamically. The concurrency controller,
     // above the object store, uses the request rate to limit the number of concurrent requests.
@@ -315,8 +309,6 @@ impl PolarsObjectStoreBuilder {
                             super::ObjectStoreErrorContext::for_build(self.path.clone(), rebuild),
                             rebuild,
                             self.rate_limiter.as_deref(),
-                            #[cfg(feature = "python")]
-                            self.credential_renewal.as_ref(),
                         )
                         .await?;
                     Ok::<_, PolarsError>(Arc::new(store) as Arc<dyn ObjectStore>)
@@ -332,8 +324,6 @@ impl PolarsObjectStoreBuilder {
                         super::ObjectStoreErrorContext::for_build(self.path.clone(), rebuild),
                         rebuild,
                         self.rate_limiter.as_deref(),
-                        #[cfg(feature = "python")]
-                        self.credential_renewal.as_ref(),
                     )?;
 
                     Ok::<_, PolarsError>(Arc::new(store) as Arc<dyn ObjectStore>)
@@ -350,8 +340,6 @@ impl PolarsObjectStoreBuilder {
                             super::ObjectStoreErrorContext::for_build(self.path.clone(), rebuild),
                             rebuild,
                             self.rate_limiter.as_deref(),
-                            #[cfg(feature = "python")]
-                            self.credential_renewal.as_ref(),
                         )?;
                         Ok::<_, PolarsError>(Arc::new(store) as Arc<dyn ObjectStore>)
                     }
@@ -412,12 +400,6 @@ impl PolarsObjectStoreBuilder {
         }?;
 
         Ok(store)
-    }
-
-    /// The store, built now and not entered in (or taken from) the store caches.
-    pub(super) async fn build_uncached(self) -> PolarsResult<PolarsObjectStore> {
-        let store = self.build_impl(false).await?;
-        Ok(PolarsObjectStore::new_from_inner(store, self))
     }
 
     /// Note: Use `build_impl` for a non-caching version.
@@ -547,54 +529,12 @@ impl PolarsObjectStoreBuilder {
 /// Build an [`ObjectStore`] based on the URL and passed in url. Return the cloud location and an implementation of the object store.
 pub async fn build_object_store(
     path: PlRefPath,
-    options: Option<&CloudOptions>,
-    glob: bool,
-) -> PolarsResult<(CloudLocation, PolarsObjectStore)> {
-    build_object_store_impl(
-        path,
-        options,
-        glob,
-        true,
-        #[cfg(feature = "python")]
-        None,
-    )
-    .await
-}
-
-/// [`build_object_store`] without the store cache: the store is built from the options and the
-/// environment as they are now (the cache is keyed on the URL and the options alone, not on
-/// the environment) and belongs to the caller, who keeps it for as long as it needs it.
-pub async fn build_object_store_uncached(
-    path: PlRefPath,
-    options: Option<&CloudOptions>,
-    glob: bool,
-    #[cfg(feature = "python")] credential_renewal: Option<
-        super::credential_provider::CredentialRenewal,
-    >,
-) -> PolarsResult<(CloudLocation, PolarsObjectStore)> {
-    build_object_store_impl(
-        path,
-        options,
-        glob,
-        false,
-        #[cfg(feature = "python")]
-        credential_renewal,
-    )
-    .await
-}
-
-async fn build_object_store_impl(
-    path: PlRefPath,
     #[cfg_attr(
         not(any(feature = "aws", feature = "gcp", feature = "azure")),
         allow(unused_variables)
     )]
     options: Option<&CloudOptions>,
     glob: bool,
-    cached: bool,
-    #[cfg(feature = "python")] credential_renewal: Option<
-        super::credential_provider::CredentialRenewal,
-    >,
 ) -> PolarsResult<(CloudLocation, PolarsObjectStore)> {
     let path = path.to_absolute_path()?.into_owned();
 
@@ -616,19 +556,14 @@ async fn build_object_store_impl(
         _ => None,
     };
 
-    let builder = PolarsObjectStoreBuilder {
+    let store = PolarsObjectStoreBuilder {
         path,
         cloud_type,
         options: options.cloned(),
-        #[cfg(feature = "python")]
-        credential_renewal,
         rate_limiter,
-    };
-    let store = if cached {
-        builder.build().await?
-    } else {
-        builder.build_uncached().await?
-    };
+    }
+    .build()
+    .await?;
 
     Ok((cloud_location, store))
 }

@@ -1,6 +1,7 @@
-use polars_arrow::array::{Array, FixedSizeListArray, ListArray, StructArray};
+use polars_arrow::array::{Array, FixedSizeListArray, LargeUnionArray, ListArray, StructArray};
 use polars_arrow::types::Offset;
 
+use crate::propagate_nulls::map_union_children;
 use crate::rebuild_list::rebuild_list_shallow;
 
 /// Trim all lists of unused start and end elements recursively.
@@ -17,6 +18,9 @@ pub fn trim_lists_to_normalized_offsets(arr: &dyn Array) -> Option<Box<dyn Array
     }
     if let Some(arr) = arr.downcast_ref::<StructArray>() {
         return trim_lists_to_normalized_offsets_struct(arr).map(|arr| Box::new(arr) as _);
+    }
+    if let Some(arr) = arr.downcast_ref::<LargeUnionArray>() {
+        return trim_lists_to_normalized_offsets_union(arr).map(|arr| Box::new(arr) as _);
     }
 
     None
@@ -83,4 +87,9 @@ pub fn trim_lists_to_normalized_offsets_struct(arr: &StructArray) -> Option<Stru
         new_values,
         arr.validity().cloned(),
     ))
+}
+
+/// Trim the lists in the children of a union.
+pub fn trim_lists_to_normalized_offsets_union(arr: &LargeUnionArray) -> Option<LargeUnionArray> {
+    map_union_children(arr, trim_lists_to_normalized_offsets)
 }

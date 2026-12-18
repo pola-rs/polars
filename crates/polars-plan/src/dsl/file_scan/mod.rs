@@ -1445,11 +1445,20 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             };
 
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
+            let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
             let cast_value = self.should_cast_column(column_name, target_value, incoming_value)?;
             return Ok(cast_key || cast_value);
+        }
+
+        // A union only widens, which never turns a value null.
+        if target_dtype.is_union() {
+            return if incoming_dtype.widens_to(target_dtype) {
+                Ok(incoming_dtype != target_dtype)
+            } else {
+                mismatch_err("Union variants do not widen to the target's")
+            };
         }
 
         // Eq here should be cheap as we have intercepted all nested types above.

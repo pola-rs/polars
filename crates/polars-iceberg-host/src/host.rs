@@ -20,7 +20,8 @@ use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
-use crate::io::iceberg_plugin::metadata_cache::{ScopedMetadataCache, is_cacheable};
+use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
+use crate::{HostError, HostResult};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
 struct HostCtx {
@@ -48,7 +49,7 @@ impl HostCtx {
 /// distinguishes `NOT_FOUND` and `IO`; this restores e.g. `PermissionDenied` when the plugin
 /// fails with one of them.
 #[derive(Clone, Default)]
-pub(in crate::io) struct IoErrorKinds(Arc<Mutex<Vec<(String, std::io::ErrorKind)>>>);
+pub(crate) struct IoErrorKinds(Arc<Mutex<Vec<(String, std::io::ErrorKind)>>>);
 
 impl IoErrorKinds {
     /// The kind of the storage error a plugin error message was made from: the plugin adds
@@ -63,7 +64,7 @@ impl IoErrorKinds {
             .map(|(_, kind)| *kind)
     }
 
-    pub(in crate::io) fn to_ffi_err(&self, e: PolarsError) -> FfiError {
+    pub(crate) fn to_ffi_err(&self, e: PolarsError) -> FfiError {
         let e = polars_to_ffi_err_kind(e);
         if let Some(kind) = e.1 {
             self.0
@@ -75,7 +76,7 @@ impl IoErrorKinds {
     }
 }
 
-pub(in crate::io) fn polars_to_ffi_err(e: PolarsError) -> FfiError {
+pub(crate) fn polars_to_ffi_err(e: PolarsError) -> FfiError {
     polars_to_ffi_err_kind(e).0
 }
 
@@ -93,7 +94,7 @@ fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKin
     (FfiError::new(kind, e.to_string()), io_kind)
 }
 
-pub(in crate::io) fn str_arg(s: FfiStr) -> Result<String, FfiError> {
+pub(crate) fn str_arg(s: FfiStr) -> Result<String, FfiError> {
     s.as_str().map(str::to_owned).map_err(|e| {
         FfiError::new(
             FfiErrorKind::INVALID_ARGUMENT,
@@ -103,7 +104,7 @@ pub(in crate::io) fn str_arg(s: FfiStr) -> Result<String, FfiError> {
 }
 
 /// Run `fut` on the Polars IO runtime. Dropping the returned future aborts the task.
-pub(in crate::io) fn spawn_io<T: Send + 'static>(
+pub(crate) fn spawn_io<T: Send + 'static>(
     fut: impl Future<Output = Result<T, FfiError>> + Send + 'static,
 ) -> FfiFuture<FfiResult<T>> {
     let handle = AbortOnDropHandle(ASYNC.spawn(fut));
@@ -120,14 +121,14 @@ pub(in crate::io) fn spawn_io<T: Send + 'static>(
     .into_ffi()
 }
 
-fn ready<T: Send + 'static>(result: Result<T, FfiError>) -> FfiFuture<FfiResult<T>> {
+pub(crate) fn ready<T: Send + 'static>(result: Result<T, FfiError>) -> FfiFuture<FfiResult<T>> {
     async move { FfiResult::from(result) }.into_ffi()
 }
 
 // `extern "C"` entry points called by the plugin. Unwinding across them would abort the process,
 // so panics are turned into errors. Panics inside the returned futures are caught by the IO task
 // (`spawn_io`).
-pub(in crate::io) fn guard_future<T: Send + 'static>(
+pub(crate) fn guard_future<T: Send + 'static>(
     name: &'static str,
     f: impl FnOnce() -> FfiFuture<FfiResult<T>>,
 ) -> FfiFuture<FfiResult<T>> {
@@ -168,7 +169,7 @@ unsafe extern "C" fn host_get_storage(
     })
 }
 
-pub(in crate::io) unsafe extern "C" fn host_log(_ctx: *const c_void, msg: FfiStr) {
+pub(crate) unsafe extern "C" fn host_log(_ctx: *const c_void, msg: FfiStr) {
     // Logging must never unwind into the plugin.
     let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
         eprintln!("{}", msg.as_str().unwrap_or("<non-UTF-8 message>"));
@@ -181,9 +182,9 @@ struct HostStorage {
     io_error_kinds: IoErrorKinds,
 }
 
-pub(in crate::io) struct ResolvedLocation {
-    pub(in crate::io) store: PolarsObjectStore,
-    pub(in crate::io) path: object_store::path::Path,
+struct ResolvedLocation {
+    store: PolarsObjectStore,
+    path: object_store::path::Path,
 }
 
 impl HostStorage {
@@ -191,30 +192,23 @@ impl HostStorage {
         let url = PlRefPath::new(url);
         let (CloudLocation { prefix, .. }, store) =
             build_object_store(url.clone(), self.cloud_options.as_ref(), false).await?;
-        locate(&url, &prefix, store)
+        let path = object_path(&url, &prefix)?;
+
+        Ok(ResolvedLocation { store, path })
     }
 }
 
-/// `prefix`, the path of `url` below its store's root, as a key of `store`.
-pub(in crate::io) fn locate(
-    url: &PlRefPath,
-    prefix: &str,
-    store: PolarsObjectStore,
-) -> PolarsResult<ResolvedLocation> {
-    let is_local = matches!(
+pub(crate) fn object_path(url: &PlRefPath, prefix: &str) -> PolarsResult<object_store::path::Path> {
+    // Object store paths have no `.`, `..` or empty segments, which local paths can have.
+    // Object keys are kept as they are: `a//b` is another key than `a/b`.
+    if matches!(
         url.scheme(),
         None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
-    );
-    // Object store paths have no `.`, `..` or empty segments, which local paths (e.g.
-    // `/wh/./t/metadata/...` from a table location) can have. Object keys are kept as they
-    // are: `a//b` is another key than `a/b`.
-    let path = if is_local {
-        object_path_from_str(&resolve_local_path(prefix)?)?
+    ) {
+        object_path_from_str(&resolve_local_path(prefix)?)
     } else {
-        object_path_from_str(prefix)?
-    };
-
-    Ok(ResolvedLocation { store, path })
+        object_path_from_str(prefix)
+    }
 }
 
 /// `path` with its `..` segments applied as the filesystem applies them. On Unix, `link/..` is
@@ -333,14 +327,14 @@ unsafe extern "C" fn storage_head(
     })
 }
 
-/// Call a plugin's `plan` with the host functions. Blocks; must be called without the GIL.
-pub(super) fn call_plugin<O>(
+/// Call a plugin's `plan` with the host functions. Blocks.
+pub(crate) fn call_plugin<O>(
     plugin_name: &str,
     verbose: bool,
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
     plan: impl FnOnce(&Host) -> FfiResult<O>,
-) -> PolarsResult<O> {
+) -> HostResult<O> {
     let ctx = HostCtx {
         cloud_options,
         metadata_cache,
@@ -350,7 +344,7 @@ pub(super) fn call_plugin<O>(
 
     let output = plan(&host).into_result().map_err(|e| {
         let io_kind = ctx.io_error_kinds.kind_of(&e.message());
-        ffi_to_polars_err(e, plugin_name, io_kind)
+        ffi_to_host_err(e, plugin_name, io_kind)
     })?;
 
     if verbose && let Some(c) = &ctx.metadata_cache {
@@ -367,24 +361,14 @@ pub(super) fn call_plugin<O>(
     Ok(output)
 }
 
-fn ffi_to_polars_err(
-    e: FfiError,
-    plugin: &str,
-    io_kind: Option<std::io::ErrorKind>,
-) -> PolarsError {
+fn ffi_to_host_err(e: FfiError, plugin: &str, io_kind: Option<std::io::ErrorKind>) -> HostError {
     if e.kind() == FfiErrorKind::INVALID_INPUT {
-        // Invalid user input (e.g. an unknown snapshot ID) is reported as a `ValueError` with the
-        // plugin's message, like the parameter errors of the PyIceberg planner.
-        return pyo3::exceptions::PyValueError::new_err(e.message()).into();
+        // Reported with the plugin's message, like the parameter errors of the PyIceberg planner.
+        return HostError::InvalidInput(e.message());
     }
     if e.kind() == FfiErrorKind::NOT_IMPLEMENTED {
-        // Unsupported table features (e.g. non-Parquet files) are raised as `NotImplementedError`,
-        // on which `IcebergScanResolver` falls back to PyIceberg unless the plugin is required.
-        return pyo3::exceptions::PyNotImplementedError::new_err(format!(
-            "{plugin}: {}",
-            e.message()
-        ))
-        .into();
+        // Unsupported table features, e.g. non-Parquet files.
+        return HostError::NotImplemented(format!("{plugin}: {}", e.message()));
     }
     let io_kind = match e.kind() {
         FfiErrorKind::NOT_FOUND => Some(std::io::ErrorKind::NotFound),
@@ -398,10 +382,12 @@ fn ffi_to_polars_err(
         _ => None,
     };
     if let Some(kind) = io_kind {
-        return std::io::Error::new(kind, format!("{plugin}: {}", e.message())).into();
+        let e = std::io::Error::new(kind, format!("{plugin}: {}", e.message()));
+        return PolarsError::from(e).into();
     }
     polars_err!(
         ComputeError: "{} failed ({}): {}",
         plugin, e.kind().name(), e.message()
     )
+    .into()
 }

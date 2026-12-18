@@ -103,6 +103,15 @@ fn watchdog(timeout: Duration) {
                 "exiting the process, POLARS_TIMEOUT_MS exceeded by a call on thread 0x{python_thread_ident:0width$x}, aborting to let faulthandler dump the Python stacks",
                 width = 2 * size_of::<std::ffi::c_ulong>()
             );
+            // Writing a core dump can take minutes, we're only interested in the stack trace.
+            #[cfg(unix)]
+            unsafe {
+                let limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &limit);
+            }
             // Unlike std::process::abort, this raises SIGABRT on Windows too,
             // which triggers faulthandler.
             unsafe { libc::abort() }

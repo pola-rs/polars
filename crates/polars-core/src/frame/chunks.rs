@@ -8,7 +8,7 @@ use crate::prelude::*;
 use crate::runtime::RAYON;
 use crate::series::arrow_dtypes_compatible;
 use crate::series::arrow_export::{
-    MAX_MAP_ENTRIES, arrow_export_cut, contains_arrow_map, max_map_span,
+    MAX_I32_SPAN, arrow_export_cut, contains_i32_offsets, max_i32_span,
 };
 use crate::utils::{_split_offsets, accumulate_dataframes_vertical_unchecked, split_df_as_ref};
 
@@ -120,7 +120,8 @@ pub(crate) fn scalar_column_row(sc: &ScalarColumn) -> Option<ArrayRef> {
 
 impl DataFrame {
     /// The pieces of this frame that each export to `arrow_dtypes`, one per column, with at most
-    /// `max_map_entries` entries in any arrow MAP; just the frame unless that would be exceeded.
+    /// `max_map_entries` entries in any arrow MAP and rows in any dense Union; just the frame
+    /// unless that would be exceeded.
     pub fn split_for_arrow_export<'a, I>(
         self,
         arrow_dtypes: I,
@@ -133,7 +134,7 @@ impl DataFrame {
         let arrow_dtypes = arrow_dtypes.into_iter();
         let height = self.height();
         // Before any row is read, as an empty Scalar column has none.
-        if height == 0 || !arrow_dtypes.clone().any(contains_arrow_map) {
+        if height == 0 || !arrow_dtypes.clone().any(contains_i32_offsets) {
             return ArrowExportPieces::whole(self);
         }
         assert_eq!(
@@ -141,19 +142,19 @@ impl DataFrame {
             self.width(),
             "one arrow dtype per column"
         );
-        let limit = max_map_entries.min(MAX_MAP_ENTRIES);
+        let limit = max_map_entries.min(MAX_I32_SPAN);
         let map_columns: Vec<PlannedMapColumn> = self
             .columns()
             .iter()
             .zip(arrow_dtypes)
             .enumerate()
-            .filter(|(_, (_, dtype))| contains_arrow_map(dtype))
+            .filter(|(_, (_, dtype))| contains_i32_offsets(dtype))
             .map(|(idx, (c, dtype))| PlannedMapColumn {
                 idx,
                 dtype: dtype.clone(),
                 // Kept as a span, so that the row materialized to measure it is dropped here.
                 scalar_span: c.as_scalar_column().map(|sc| {
-                    scalar_column_row(sc).map_or(0, |row| max_map_span(row.as_ref(), 0..1, dtype))
+                    scalar_column_row(sc).map_or(0, |row| max_i32_span(row.as_ref(), 0..1, dtype))
                 }),
                 chunk: 0,
                 chunk_start: 0,
@@ -168,7 +169,7 @@ impl DataFrame {
                     .as_materialized_series()
                     .chunks()
                     .iter()
-                    .map(|arr| max_map_span(arr.as_ref(), 0..arr.len(), &m.dtype))
+                    .map(|arr| max_i32_span(arr.as_ref(), 0..arr.len(), &m.dtype))
                     .fold(0u64, u64::saturating_add)
                     <= limit
             },
@@ -269,7 +270,7 @@ impl SplitPlan {
                 None => {
                     let chunks = df.columns()[m.idx].as_materialized_series().chunks();
                     let local = rows.start - m.chunk_start..rows.end - m.chunk_start;
-                    max_map_span(chunks[m.chunk].as_ref(), local, &m.dtype)
+                    max_i32_span(chunks[m.chunk].as_ref(), local, &m.dtype)
                 },
             };
             span <= self.limit
@@ -335,7 +336,7 @@ impl Iterator for ArrowExportPieces {
 /// reasonable performance when writing.
 ///
 /// [`DataFrame::iter_chunks`] can still cut a chunk into several record batches, where its
-/// arrow MAP arrays would overflow their `i32` offsets.
+/// arrow MAP or dense Union arrays would overflow their `i32` offsets.
 pub fn chunk_df_for_writing(
     df: &mut DataFrame,
     row_group_size: usize,

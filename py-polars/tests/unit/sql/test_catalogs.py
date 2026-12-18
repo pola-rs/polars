@@ -2797,6 +2797,29 @@ def test_drop_catalog_schema_filled_meanwhile(
     assert lake.table_exists(("tpch", "lineitem"))
 
 
+def fake_listing_outside_drop(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, fake: Callable[..., Any]
+) -> None:
+    """Have Polars' own `list_namespaces` calls go to `fake`, as a REST catalog's."""
+    # PyIceberg after 0.12 lists child namespaces in the SQL catalog's own drop.
+    list_namespaces, drop_namespace = lake.list_namespaces, lake.drop_namespace
+    dropping = False
+
+    def listing(*args: Any, **kwargs: Any) -> Any:
+        return (list_namespaces if dropping else fake)(*args, **kwargs)
+
+    def drop(*args: Any, **kwargs: Any) -> Any:
+        nonlocal dropping
+        dropping = True
+        try:
+            return drop_namespace(*args, **kwargs)
+        finally:
+            dropping = False
+
+    monkeypatch.setattr(lake, "list_namespaces", listing)
+    monkeypatch.setattr(lake, "drop_namespace", drop)
+
+
 @pytest.mark.write_disk
 def test_drop_catalog_schema_listing_fails(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
@@ -2807,7 +2830,7 @@ def test_drop_catalog_schema_listing_fails(
 
     # a failed listing of child namespaces is left to the drop
     lake.create_namespace(("empty",))
-    monkeypatch.setattr(lake, "list_namespaces", fail)
+    fake_listing_outside_drop(lake, monkeypatch, fail)
     ctx = lake_ctx(lake)
     ctx.execute("DROP SCHEMA empty")
     assert not lake.namespace_exists(("empty",))
@@ -2852,7 +2875,7 @@ def test_drop_catalog_schema_listing_says_missing(
 
     # PyIceberg's REST client lists children of `x y` as `x%20y`, which is missing
     lake.create_namespace(("x y",))
-    monkeypatch.setattr(lake, "list_namespaces", missing)
+    fake_listing_outside_drop(lake, monkeypatch, missing)
     ctx = lake_ctx(lake)
     ctx.execute('DROP SCHEMA "x y"')
     assert not lake.namespace_exists(("x y",))
@@ -3919,7 +3942,13 @@ def test_alter_catalog_table_partitioning_nested(lake: CountingCatalog) -> None:
     ctx.execute("INSERT INTO n SELECT * FROM src")
     assert file_spec_ids(lake, "n") == {spec_of(lake, "n")[0]}
     # the struct is NOT NULL: a condition on its field can delete
-    ctx.execute("DELETE FROM n WHERE s.f = 'a' AND id = 1")
+    try:
+        ctx.execute("DELETE FROM n WHERE s.f = 'a' AND id = 1")
+    except ValueError as error:
+        field_id = lake.load_table(("tpch", "n")).schema().find_field("s.f").field_id
+        if f"might be nested or missing: {field_id}" not in str(error):
+            raise
+        pytest.xfail("PyIceberg bug apache/iceberg-python#4706")
     assert table_rows(lake, "tpch", "n") == [(2, {"f": "a", "g": 1})]
 
 
@@ -4708,6 +4737,66 @@ def test_insert_catalog_table_overwrite(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_dynamic(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, d DATE) PARTITION BY (d)")
+    ctx.execute(
+        "INSERT INTO e VALUES (1, DATE '2026-01-01'), (2, DATE '2026-01-02'), "
+        "(3, DATE '2026-01-02'), (4, DATE '2026-01-03')"
+    )
+
+    def ids() -> list[int]:
+        return [row[0] for row in table_rows(lake, "tpch", "e")]
+
+    res = ctx.execute("SET partition_overwrite = 'dynamic'", eager=True)
+    assert res.item() == "SET partition_overwrite = 'dynamic'"
+    ctx.execute("INSERT OVERWRITE e VALUES (5, DATE '2026-01-02')")
+    assert ids() == [1, 4, 5]
+    ctx.execute("INSERT OVERWRITE e SELECT * FROM e WHERE false")
+    assert ids() == [1, 4, 5]
+    # A partition source column needs a value, NULL if meant.
+    with pytest.raises(InvalidOperationError, match="is a partition source"):
+        ctx.execute("INSERT OVERWRITE e (id) VALUES (8)")
+    ctx.execute("INSERT OVERWRITE e (id, d) VALUES (8, NULL)")
+    assert ids() == [1, 4, 5, 8]
+
+    # An unpartitioned table is one partition.
+    ctx.execute("INSERT OVERWRITE lineitem VALUES (7, 'g')")
+    assert table_rows(lake, "tpch", "lineitem") == [(7, "g")]
+    # A registered table ignores the setting.
+    ctx.register("frame", pl.LazyFrame({"a": [1]}))
+    ctx.execute("INSERT OVERWRITE frame SELECT a FROM frame WHERE false")
+    assert ctx.execute("SELECT * FROM frame", eager=True).height == 0
+
+    # Another context has the default.
+    lake_ctx(lake).execute("INSERT OVERWRITE e VALUES (6, DATE '2026-01-01')")
+    assert ids() == [6]
+    ctx.execute("SET PARTITION_OVERWRITE TO ?", params=["static"])
+    ctx.execute("INSERT OVERWRITE e VALUES (7, DATE '2026-01-02')")
+    assert ids() == [7]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SET other = 'dynamic'",
+        "SET partition_overwrite = 'x'",
+        "SET LOCAL partition_overwrite = 'dynamic'",
+    ],
+)
+def test_set_unsupported(query: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="the one setting is"):
+        pl.SQLContext().execute(query)
+
+
+def test_set_one_statement_context() -> None:
+    query = "SET partition_overwrite = 'dynamic'"
+    for run in (pl.sql, pl.DataFrame().sql, pl.LazyFrame().sql):
+        with pytest.raises(SQLInterfaceError, match="has no effect"):
+            run(query)
+
+
+@pytest.mark.write_disk
 @pytest.mark.usefixtures("planner")
 def test_insert_catalog_table_partitioned(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
@@ -5024,14 +5113,26 @@ def test_catalog_commit_keeps_ref_retention_31165(
     pl.DataFrame({"k": [1, 2, 3], "v": ["a", "b", "c"]}).write_iceberg(table, "append")
 
     def retain(days: int, snapshots: int) -> None:
+        from pyiceberg.table.refs import SnapshotRefType
+        from pyiceberg.table.update import AssertRefSnapshotId, SetSnapshotRefUpdate
+
+        # PyIceberg after 0.12 refuses `create_branch` on an existing ref.
         table = lake.load_table(("tpch", "lineitem"))
-        table.manage_snapshots().create_branch(
-            table.metadata.current_snapshot_id,
-            "main",
-            max_ref_age_ms=2 * days * DAY_MS,
-            max_snapshot_age_ms=days * DAY_MS,
-            min_snapshots_to_keep=snapshots,
-        ).commit()
+        snapshot_id = table.metadata.current_snapshot_id
+        lake.commit_table(
+            table,
+            (AssertRefSnapshotId(snapshot_id=snapshot_id, ref="main"),),  # type: ignore[call-arg]
+            (
+                SetSnapshotRefUpdate(  # type: ignore[call-arg]
+                    ref_name="main",
+                    type=SnapshotRefType.BRANCH,
+                    snapshot_id=snapshot_id,
+                    max_ref_age_ms=2 * days * DAY_MS,
+                    max_snapshot_age_ms=days * DAY_MS,
+                    min_snapshots_to_keep=snapshots,
+                ),
+            ),
+        )
 
     retain(1, 5)
     ctx = lake_ctx(lake)
@@ -5131,6 +5232,7 @@ def test_truncate_catalog_table_without_record_count(
                 partition=file.partition,
                 record_count=-1,
                 file_size_in_bytes=file.file_size_in_bytes,
+                spec_id=file.spec_id,
             )
         )
     assert len(table_rows(lake, "tpch", "legacy")) == 2 * (1 + with_counted_file)
@@ -5454,6 +5556,8 @@ RETRY = {"commit.retry.min-wait-ms": "0", "commit.retry.max-wait-ms": "0"}
         # it lands while the retry refreshes the table
         (RETRY, "conflict, lands later", {2: "lands"}, "ok", True),
         (RETRY, "conflict, lands later", {2: "lands, fails"}, "ok", True),
+        # as PyIceberg after 0.12 raises a failed refresh
+        (RETRY, "conflict, lands later", {2: "lands, unknown"}, "ok", True),
         (
             RETRY,
             "conflict, lands later",
@@ -5523,6 +5627,9 @@ def test_delete_catalog_table_commit_outcome(
             if "fails" in action:
                 msg = "unreachable"
                 raise OSError(msg)
+            if "unknown" in action:
+                msg = "could not refresh"
+                raise CommitStateUnknownException(msg)
         return load(identifier)
 
     monkeypatch.setattr(lake, "commit_table", commit_table)
@@ -9728,6 +9835,7 @@ def test_call_expire_snapshots_partition_statistics_removed_meanwhile(
     from pyiceberg.table.update import (
         RemovePartitionStatisticsUpdate,
         SetPartitionStatisticsUpdate,
+        update_table_metadata,
     )
 
     import polars.io.iceberg._maintenance as maintenance
@@ -9758,7 +9866,16 @@ def test_call_expire_snapshots_partition_statistics_removed_meanwhile(
     monkeypatch.setattr(maintenance, "_commit_expiry", remove_stats_first)
     ctx.execute(f"CALL lake.system.expire_snapshots('lineitem', {LATER})")
 
-    assert len(calls) == 2
+    # PyIceberg after 0.12 removes statistics that are gone without an error.
+    try:
+        update_table_metadata(
+            lake.load_table(("tpch", "lineitem")).metadata,
+            (RemovePartitionStatisticsUpdate(snapshot_id=first),),  # type: ignore[call-arg]
+        )
+        retried = False
+    except ValueError:
+        retried = True
+    assert len(calls) == (2 if retried else 1)
     assert len(snapshot_ids(lake, "tpch", "lineitem")) == 1
 
 
@@ -10617,12 +10734,18 @@ def test_call_rewrite_manifests_fails_before_commit(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_rewrite_manifests_fails_after_commit(
-    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
 
     def fail(self: Any) -> None:
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
         raise OSError
 
     ctx = lake_ctx(lake)
@@ -11169,12 +11292,18 @@ def test_call_rewrite_data_files_commit_fails(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_rewrite_data_files_fails_after_commit(
-    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
 
     def fail(self: Any) -> None:
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
         raise OSError
 
     ctx = lake_ctx(lake)
@@ -11194,6 +11323,54 @@ def test_call_rewrite_data_files_fails_after_commit(
     res = ctx.execute(rewrite_all("lineitem"), eager=True)
     assert res.rows()[0][:2] == (2, 1)
     assert len(table_rows(lake, "tpch", "lineitem")) == 4
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
+def test_call_rewrite_data_files_unknown_outcome_names_kept_files(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    def unavailable(identifier: Any) -> Any:
+        raise ConnectionError
+
+    def fail(self: Any) -> None:
+        # after the commit: the catalog is gone
+        monkeypatch.setattr(lake, "load_table", unavailable)
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
+        raise OSError
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    commit_table = lake.commit_table
+
+    def append_first(*args: Any) -> Any:
+        monkeypatch.setattr(lake, "commit_table", commit_table)
+        pl.DataFrame({"k": [4], "v": ["d"]}).write_iceberg(
+            lake.load_table(("tpch", "lineitem")), mode="append"
+        )
+        # the retry commits, then removing the refused attempt's files fails
+        monkeypatch.setattr(_SnapshotProducer, "_cleanup_uncommitted", fail)
+        return commit_table(*args)
+
+    monkeypatch.setattr(lake, "commit_table", append_first)
+    with pytest.raises(CommitStateUnknownException) as exc:
+        ctx.execute(rewrite_all("lineitem"))
+    [kept] = [
+        m.group(1)
+        for n in exc.value.__notes__
+        if (m := re.search(r"data files kept under '(.+)'", n))
+    ]
+    monkeypatch.undo()
+    # the directory holds the file of the landed compaction
+    table = lake.load_table(("tpch", "lineitem"))
+    paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert any(Path(kept).name in Path(path).parts for path in paths)
 
 
 NO_COLON_IN_NAMES = pytest.mark.skipif(
@@ -11458,7 +11635,13 @@ def field_id_table(nested: bool) -> Any:
             "SchemaError",
             "cannot read",
         ),
-        ("mk", {"decimal_keys": True}, "SchemaError", "cannot read"),
+        # PyIceberg after 0.12 checks the schema first, by name mapping.
+        (
+            "mk",
+            {"decimal_keys": True},
+            "SchemaError",
+            "cannot read|columns of .* do not fit",
+        ),
         ("lineitem", {"field_ids": False}, "InvalidOperationError", "field ids"),
         ("lineitem", {"field_ids": True}, "InvalidOperationError", "field ids"),
         ("l", {"legacy_list": True}, "SchemaError", "does not name"),
@@ -11636,6 +11819,58 @@ def test_call_add_files_concurrent_change(
     with pytest.raises(ValidationException, match=f"{change} .*changed"):
         add_files(stale, f"file://{tmp_path / 'landing'}", check_duplicate_files=True)
     assert len(table_rows(lake, "tpch", "lineitem")) == 3
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
+def test_call_add_files_landed_reads_table_once(
+    lake: CountingCatalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unknown: bool,
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    from polars.io.iceberg._add_files import add_files
+
+    def fail(self: Any) -> None:
+        # after the commit: one more read succeeds
+        monkeypatch.setattr(lake, "load_table", load_once)
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
+        raise OSError
+
+    write_files(
+        tmp_path / "landing", {"a.parquet": pl.DataFrame({"k": [7], "v": ["g"]})}
+    )
+    table = lake.load_table(("tpch", "lineitem"))
+    commit_table, load_table = lake.commit_table, lake.load_table
+
+    def load_once(identifier: Any) -> Any:
+        monkeypatch.setattr(lake, "load_table", unavailable)
+        return load_table(identifier)
+
+    def unavailable(identifier: Any) -> Any:
+        raise ConnectionError
+
+    def append_first(*args: Any) -> Any:
+        monkeypatch.setattr(lake, "commit_table", commit_table)
+        pl.DataFrame({"k": [4], "v": ["d"]}).write_iceberg(
+            load_table(("tpch", "lineitem")), mode="append"
+        )
+        # the retry commits, then removing the refused attempt's files fails
+        monkeypatch.setattr(_SnapshotProducer, "_cleanup_uncommitted", fail)
+        return commit_table(*args)
+
+    monkeypatch.setattr(lake, "commit_table", append_first)
+    out = add_files(table, f"file://{tmp_path / 'landing'}", check_duplicate_files=True)
+    assert out[0] == 1
+    monkeypatch.setattr(lake, "load_table", load_table)
+    # the table is the one that landed
+    assert table.metadata_location == load_table(table.name()).metadata_location
+    assert len(table_rows(lake, "tpch", "lineitem")) == 4
 
 
 @pytest.mark.write_disk

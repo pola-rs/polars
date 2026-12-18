@@ -411,254 +411,6 @@ impl IntoCredentialProvider for CredentialProviderFunction {
     }
 }
 
-/// A refresh callback for static credentials already supplied to the store builder.
-#[cfg(feature = "python")]
-#[cfg_attr(
-    not(any(feature = "aws", feature = "azure", feature = "gcp")),
-    allow(dead_code)
-)]
-#[derive(Clone, Debug)]
-pub struct CredentialRenewal {
-    provider: PythonCredentialProvider,
-    runtime: tokio::runtime::Handle,
-    expiry: u64,
-    keys: Vec<String>,
-    enabled: Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[cfg(feature = "python")]
-impl CredentialRenewal {
-    pub fn new(
-        provider: pyo3::Py<pyo3::PyAny>,
-        runtime: tokio::runtime::Handle,
-        expiry: u64,
-        keys: Vec<String>,
-    ) -> Self {
-        Self {
-            provider: PythonCredentialProvider::Provider(Arc::new(PythonObject(provider))),
-            runtime,
-            expiry,
-            keys,
-            enabled: Default::default(),
-        }
-    }
-
-    pub fn enable(&self) {
-        self.enabled
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-    pub(super) fn supplied<K: std::str::FromStr + PartialEq>(&self, key: K) -> bool {
-        self.keys
-            .iter()
-            .any(|k| k.parse::<K>().is_ok_and(|k| k == key))
-    }
-
-    #[cfg(feature = "aws")]
-    pub(super) fn aws_provider(
-        &self,
-        initial: AwsCredential,
-    ) -> object_store::aws::AwsCredentialProvider {
-        Arc::new(SeededCredentialProvider {
-            fetch: self
-                .provider
-                .clone()
-                .into_aws_function(Some(self.runtime.clone())),
-            convert: ObjectStoreCredential::unwrap_aws,
-            cache: FetchedCredentialsCache::seeded(Arc::new(initial), self.expiry),
-            enabled: self.enabled.clone(),
-        })
-    }
-
-    #[cfg(feature = "azure")]
-    pub(super) fn azure_provider(
-        &self,
-        initial: AzureCredential,
-        key: object_store::azure::AzureConfigKey,
-    ) -> object_store::azure::AzureCredentialProvider {
-        Arc::new(SeededCredentialProvider {
-            fetch: self
-                .provider
-                .clone()
-                .into_azure_function(Some(self.runtime.clone()), Some(key)),
-            convert: ObjectStoreCredential::unwrap_azure,
-            cache: FetchedCredentialsCache::seeded(Arc::new(initial), self.expiry),
-            enabled: self.enabled.clone(),
-        })
-    }
-
-    #[cfg(feature = "gcp")]
-    pub(super) fn gcp_provider(
-        &self,
-        initial: GcpCredential,
-    ) -> object_store::gcp::GcpCredentialProvider {
-        Arc::new(SeededCredentialProvider {
-            fetch: self
-                .provider
-                .clone()
-                .into_gcp_function(Some(self.runtime.clone())),
-            convert: ObjectStoreCredential::unwrap_gcp,
-            cache: FetchedCredentialsCache::seeded(Arc::new(initial), self.expiry),
-            enabled: self.enabled.clone(),
-        })
-    }
-}
-
-#[cfg(all(
-    feature = "python",
-    any(test, feature = "aws", feature = "azure", feature = "gcp")
-))]
-struct SeededCredentialProvider<C> {
-    fetch: CredentialProviderFunction,
-    convert: fn(ObjectStoreCredential) -> Arc<C>,
-    cache: FetchedCredentialsCache<Arc<C>>,
-    enabled: Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[cfg(all(
-    feature = "python",
-    any(test, feature = "aws", feature = "azure", feature = "gcp")
-))]
-impl<C> Debug for SeededCredentialProvider<C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SeededCredentialProvider")
-    }
-}
-
-#[cfg(all(
-    feature = "python",
-    any(test, feature = "aws", feature = "azure", feature = "gcp")
-))]
-#[async_trait]
-impl<C: Send + Sync + 'static> object_store::CredentialProvider for SeededCredentialProvider<C> {
-    type Credential = C;
-
-    async fn get_credential(&self) -> object_store::Result<Arc<Self::Credential>> {
-        if !self.enabled.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(self.cache.0.lock().await.0.clone());
-        }
-        self.cache
-            .get_maybe_update(async {
-                let (credential, expiry) = self.fetch.0().await?;
-                Ok(((self.convert)(credential), expiry))
-            })
-            .await
-            .map_err(build_to_object_store_err!("credential-provider"))
-    }
-}
-
-#[cfg(all(test, feature = "python"))]
-mod seeded_provider_tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    use object_store::CredentialProvider;
-
-    use super::*;
-
-    fn provider(fetch: CredentialProviderFunction) -> SeededCredentialProvider<&'static str> {
-        SeededCredentialProvider {
-            fetch,
-            convert: |_| Arc::new("renewed"),
-            cache: FetchedCredentialsCache::seeded(Arc::new("initial"), 0),
-            enabled: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    #[test]
-    fn seeded_credentials_are_used_until_enabled_then_refreshed_once() {
-        let started = Arc::new(AtomicUsize::new(0));
-        let finish = Arc::new(tokio::sync::Notify::new());
-        let fetch = CredentialProviderFunction(Arc::new({
-            let started = started.clone();
-            let finish = finish.clone();
-            move || {
-                let finish = finish.clone();
-                started.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async move {
-                    finish.notified().await;
-                    Ok((ObjectStoreCredential::None, u64::MAX))
-                })
-            }
-        }));
-        let provider = provider(fetch);
-
-        polars_core::runtime::ASYNC.block_on(async {
-            assert_eq!(*provider.get_credential().await.unwrap(), "initial");
-            assert_eq!(started.load(Ordering::Relaxed), 0);
-
-            provider.enabled.store(true, Ordering::Release);
-            let mut first = std::pin::pin!(provider.get_credential());
-            let mut second = std::pin::pin!(provider.get_credential());
-            assert!(futures::poll!(&mut first).is_pending());
-            assert!(futures::poll!(&mut second).is_pending());
-            assert_eq!(started.load(Ordering::Relaxed), 1);
-            finish.notify_one();
-
-            let (first, second) = futures::join!(first, second);
-            assert_eq!(*first.unwrap(), "renewed");
-            assert_eq!(*second.unwrap(), "renewed");
-            assert_eq!(started.load(Ordering::Relaxed), 1);
-        });
-    }
-
-    #[cfg(feature = "azure")]
-    #[test]
-    fn azure_refresh_uses_the_selected_credential_kind() {
-        use object_store::azure::AzureConfigKey;
-        use pyo3::prelude::*;
-        use pyo3::types::PyModule;
-
-        Python::initialize();
-        let provider = Python::attach(|py| {
-            let module = PyModule::from_code(
-                py,
-                c"def refresh(): return {'bearer_token': 'new', 'sas_token': 'sig=other'}, None",
-                c"",
-                c"",
-            )
-            .unwrap();
-            PythonCredentialProvider::Provider(Arc::new(PythonObject(
-                module.getattr("refresh").unwrap().unbind(),
-            )))
-        });
-        let fetch = provider.into_azure_function(None, Some(AzureConfigKey::Token));
-        let (credential, expiry) = polars_core::runtime::ASYNC.block_on(fetch.0()).unwrap();
-        assert!(matches!(
-            credential.unwrap_azure().as_ref(),
-            AzureCredential::BearerToken(token) if token == "new"
-        ));
-        assert_eq!(expiry, u64::MAX);
-    }
-
-    #[test]
-    fn seeded_credentials_report_refresh_errors_and_can_retry_later() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let fetch = CredentialProviderFunction(Arc::new({
-            let calls = calls.clone();
-            move || {
-                let attempt = calls.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async move {
-                    if attempt == 0 {
-                        polars_bail!(ComputeError: "refresh failed");
-                    }
-                    Ok((ObjectStoreCredential::None, u64::MAX))
-                })
-            }
-        }));
-        let provider = provider(fetch);
-        provider.enabled.store(true, Ordering::Release);
-
-        polars_core::runtime::ASYNC.block_on(async {
-            let err = provider.get_credential().await.unwrap_err();
-            assert!(err.to_string().contains("refresh failed"));
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-            assert_eq!(*provider.get_credential().await.unwrap(), "renewed");
-            assert_eq!(calls.load(Ordering::Relaxed), 2);
-        });
-    }
-}
-
 impl Debug for CredentialProviderFunction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -817,11 +569,7 @@ struct FetchedCredentialsCache<C>(tokio::sync::Mutex<(C, u64, bool)>);
 
 impl<C: Clone> FetchedCredentialsCache<C> {
     fn new(init_creds: C) -> Self {
-        Self::seeded(init_creds, 0)
-    }
-
-    fn seeded(init_creds: C, expiry: u64) -> Self {
-        Self(tokio::sync::Mutex::new((init_creds, expiry, true)))
+        Self(tokio::sync::Mutex::new((init_creds, 0, true)))
     }
 
     async fn get_maybe_update(
@@ -1029,12 +777,9 @@ mod python_impl {
         }
     }
 
-    impl PythonCredentialProvider {
+    impl IntoCredentialProvider for PythonCredentialProvider {
         #[cfg(feature = "aws")]
-        pub(super) fn into_aws_function(
-            self,
-            runtime: Option<tokio::runtime::Handle>,
-        ) -> super::CredentialProviderFunction {
+        fn into_aws_provider(self) -> object_store::aws::AwsCredentialProvider {
             use polars_error::PolarsResult;
 
             use crate::cloud::credential_provider::{
@@ -1045,7 +790,7 @@ mod python_impl {
 
             CredentialProviderFunction(Arc::new(move || {
                 let func = func.clone();
-                Box::pin(call_provider(runtime.clone(), move || {
+                Box::pin(async move {
                     let mut credentials = object_store::aws::AwsCredential {
                         key_id: String::new(),
                         secret_key: String::new(),
@@ -1103,17 +848,14 @@ mod python_impl {
                     }
 
                     PolarsResult::Ok((ObjectStoreCredential::Aws(Arc::new(credentials)), expiry))
-                }))
+                })
             }))
+            .into_aws_provider()
         }
 
         #[cfg(feature = "azure")]
-        pub(super) fn into_azure_function(
-            self,
-            runtime: Option<tokio::runtime::Handle>,
-            selected_key: Option<object_store::azure::AzureConfigKey>,
-        ) -> super::CredentialProviderFunction {
-            use object_store::azure::{AzureAccessKey, AzureConfigKey};
+        fn into_azure_provider(self) -> object_store::azure::AzureCredentialProvider {
+            use object_store::azure::AzureAccessKey;
             use percent_encoding::percent_decode_str;
             use polars_core::config::verbose_print_sensitive;
             use polars_error::PolarsResult;
@@ -1126,10 +868,11 @@ mod python_impl {
 
             return CredentialProviderFunction(Arc::new(move || {
                 let func = func.clone();
-                Box::pin(call_provider(runtime.clone(), move || {
+                Box::pin(async move {
                     let mut credentials = None;
 
-                    static VALID_KEYS_MSG: &str = "valid configuration keys are: ('account_key', 'bearer_token', 'sas_token')";
+                    static VALID_KEYS_MSG: &str =
+                        "valid configuration keys are: ('account_key', 'bearer_token', 'sas_token')";
 
                     let expiry = Python::attach(|py| {
                         let v = func.0.call0(py)?.into_bound(py);
@@ -1138,22 +881,9 @@ mod python_impl {
 
                         for (k, v) in storage_options.iter() {
                             let k = k.extract::<PyBackedStr>()?;
-                            let key = if let Some(selected_key) = selected_key {
-                                if k.parse::<AzureConfigKey>().ok() != Some(selected_key) {
-                                    continue;
-                                }
-                                match selected_key {
-                                    AzureConfigKey::AccessKey => "account_key",
-                                    AzureConfigKey::Token => "bearer_token",
-                                    AzureConfigKey::SasKey => "sas_token",
-                                    _ => unreachable!(),
-                                }
-                            } else {
-                                k.as_ref()
-                            };
                             let v = v.extract::<String>()?;
 
-                            match key {
+                            match k.as_ref() {
                                 "account_key" => {
                                     credentials =
                                         Some(object_store::azure::AzureCredential::AccessKey(
@@ -1193,9 +923,6 @@ mod python_impl {
                     })?;
 
                     let Some(credentials) = credentials else {
-                        if let Some(key) = selected_key {
-                            polars_error::polars_bail!(ComputeError: "the credential provider did not return the selected Azure credential key '{}'", key.as_ref());
-                        }
                         return Err(PolarsError::ComputeError(
                             format!(
                                 "did not find a valid configuration key for azure, {VALID_KEYS_MSG}"
@@ -1205,8 +932,9 @@ mod python_impl {
                     };
 
                     PolarsResult::Ok((ObjectStoreCredential::Azure(Arc::new(credentials)), expiry))
-                }))
-            }));
+                })
+            }))
+            .into_azure_provider();
 
             /// Copied and adjusted from object-store.
             ///
@@ -1236,10 +964,7 @@ mod python_impl {
         }
 
         #[cfg(feature = "gcp")]
-        pub(super) fn into_gcp_function(
-            self,
-            runtime: Option<tokio::runtime::Handle>,
-        ) -> super::CredentialProviderFunction {
+        fn into_gcp_provider(self) -> object_store::gcp::GcpCredentialProvider {
             use polars_error::PolarsResult;
 
             use crate::cloud::credential_provider::{
@@ -1250,7 +975,7 @@ mod python_impl {
 
             CredentialProviderFunction(Arc::new(move || {
                 let func = func.clone();
-                Box::pin(call_provider(runtime.clone(), move || {
+                Box::pin(async move {
                     let mut credentials = object_store::gcp::GcpCredential {
                         bearer: String::new(),
                     };
@@ -1286,40 +1011,9 @@ mod python_impl {
                     }
 
                     PolarsResult::Ok((ObjectStoreCredential::Gcp(Arc::new(credentials)), expiry))
-                }))
+                })
             }))
-        }
-    }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-    async fn call_provider<R: Send + 'static>(
-        runtime: Option<tokio::runtime::Handle>,
-        callback: impl FnOnce() -> PolarsResult<R> + Send + 'static,
-    ) -> PolarsResult<R> {
-        if let Some(runtime) = runtime {
-            runtime
-                .spawn_blocking(callback)
-                .await
-                .map_err(to_compute_err)?
-        } else {
-            callback()
-        }
-    }
-
-    impl IntoCredentialProvider for PythonCredentialProvider {
-        #[cfg(feature = "aws")]
-        fn into_aws_provider(self) -> object_store::aws::AwsCredentialProvider {
-            self.into_aws_function(None).into_aws_provider()
-        }
-
-        #[cfg(feature = "azure")]
-        fn into_azure_provider(self) -> object_store::azure::AzureCredentialProvider {
-            self.into_azure_function(None, None).into_azure_provider()
-        }
-
-        #[cfg(feature = "gcp")]
-        fn into_gcp_provider(self) -> object_store::gcp::GcpCredentialProvider {
-            self.into_gcp_function(None).into_gcp_provider()
+            .into_gcp_provider()
         }
 
         /// # Panics

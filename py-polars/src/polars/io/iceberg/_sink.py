@@ -27,7 +27,6 @@ from polars.io.iceberg._utils import (
     _cast_columns,
     _exact_col,
     _exact_field,
-    _is_null_pushdown_safe,
     _normalize_windows_iceberg_file_uri,
     predicate_to_pyiceberg_delete_filter,
 )
@@ -330,8 +329,9 @@ class _SinkCatalog:
         """The table as it is now, if a commit that failed after its request landed.
 
         For `error` raised after a commit request but not by it (eg: the refresh for a
-        retry). Re-raises `error` if no request was sent or it is the request's own,
-        and raises `CommitStateUnknownException` if the commit may still land.
+        retry, which PyIceberg after 0.12 raises as `CommitStateUnknownException`).
+        Re-raises `error` if no request was sent or it is the request's own, and raises
+        `CommitStateUnknownException` if the commit may still land.
         """
         from pyiceberg.exceptions import CommitStateUnknownException
 
@@ -341,7 +341,11 @@ class _SinkCatalog:
             current = self._catalog.load_table(table.name())
         except Exception:
             current = None
-        if current is None or not _already_committed(current.metadata, self._sink_uuid):
+        if (
+            current is None
+            or current.metadata.table_uuid != table.metadata.table_uuid
+            or not _already_committed(current.metadata, self._sink_uuid)
+        ):
             msg = "a failed Iceberg commit may still land"
             raise CommitStateUnknownException(msg) from error
         return current
@@ -1079,20 +1083,35 @@ def _data_files_for_commit(
 def _written_partitions(
     table_metadata: TableMetadata, sinked_files: list[_IcebergSinkedFile]
 ) -> set[Record]:
-    """The partitions of the default spec that `sinked_files` are written to."""
+    """The partitions of the default spec that the rows of `sinked_files` are in."""
     spec = table_metadata.spec()
     schema = table_metadata.schema()
     _check_dynamic_overwrite_spec(spec, schema)
-    return {_partition_record(keys, spec, schema) for *_, keys in sinked_files}
+    return {
+        _partition_record(keys, spec, schema)
+        for _, rows, *_, keys in sinked_files
+        if rows > 0
+    }
 
 
 def _dynamic_overwrite_filter(
     table_metadata: TableMetadata, partitions: set[Record]
 ) -> BooleanExpression:
     """Match the rows of `partitions` (of the default spec)."""
-    from pyiceberg.expressions import AlwaysFalse, And, EqualTo, IsNull, Or, Reference
+    from pyiceberg.expressions import (
+        AlwaysFalse,
+        AlwaysTrue,
+        And,
+        EqualTo,
+        IsNull,
+        Or,
+        Reference,
+    )
 
     spec = table_metadata.spec()
+    if not spec.fields:
+        # An unpartitioned table is one partition.
+        return AlwaysTrue() if partitions else AlwaysFalse()
     schema = table_metadata.schema()
     names = [schema.find_column_name(field.source_id) for field in spec.fields]
 
@@ -1119,11 +1138,10 @@ def _dynamic_overwrite_filter(
 
 def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
     from pyiceberg.transforms import IdentityTransform
-    from pyiceberg.types import DoubleType, FloatType
+    from pyiceberg.types import DoubleType, FloatType, UUIDType
 
-    if spec.is_unpartitioned():
-        msg = "partition_overwrite='dynamic' requires a partitioned Iceberg table"
-        raise ValueError(msg)
+    from polars.io.iceberg._delete import _under_optional_struct
+
     for field in spec.fields:
         if not isinstance(field.transform, IdentityTransform):
             msg = (
@@ -1139,6 +1157,13 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
                 f"partition source columns (partition field '{field.name}')"
             )
             raise NotImplementedError(msg)
+        # PyIceberg 0.12 never matches uuid partition values (#31695).
+        if isinstance(source_type, UUIDType):
+            msg = (
+                "partition_overwrite='dynamic' does not support uuid partition "
+                f"source columns (partition field '{field.name}')"
+            )
+            raise NotImplementedError(msg)
         # PyIceberg has no nanosecond literals.
         if type(source_type).__name__ in {"TimestampNanoType", "TimestamptzNanoType"}:
             msg = (
@@ -1148,9 +1173,7 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
             raise NotImplementedError(msg)
         # A null optional ancestor makes the source column null, which
         # `IsNull` does not match.
-        source_name = schema.find_column_name(field.source_id)
-        assert source_name is not None
-        if not _is_null_pushdown_safe(source_name.split("."), schema):
+        if _under_optional_struct(schema, field.source_id):
             msg = (
                 "partition_overwrite='dynamic' does not support partition source "
                 f"columns nested within an optional struct (partition field "
@@ -2221,7 +2244,6 @@ class IcebergSinkState:
     ) -> None:
         from pyiceberg.exceptions import (
             CommitFailedException,
-            CommitStateUnknownException,
             ValidationException,
         )
         from pyiceberg.table import StagedTable, Table
@@ -2335,8 +2357,6 @@ class IcebergSinkState:
                 eprint("IcebergSinkState[commit]: already committed, skipping")
             _copy_table_state(e.table, table)
             return
-        except CommitStateUnknownException:
-            raise
         except ValidationException:
             # refreshed by a retry: a rerun with the caller's table writes for it
             _copy_table_state(wrapped, table)
@@ -2525,7 +2545,7 @@ class IcebergSinkState:
                     )
                     if verbose:
                         eprint("IcebergSinkState[commit]: begin transaction commit")
-            except (_AlreadyCommitted, CommitStateUnknownException):
+            except _AlreadyCommitted:
                 raise
             except ValidationException:
                 _copy_table_state(wrapped, table)
@@ -2639,7 +2659,6 @@ class IcebergSinkState:
         """Replace the table, with the sinked files as its data, in one commit."""
         from pyiceberg.exceptions import (
             CommitFailedException,
-            CommitStateUnknownException,
             ValidationException,
         )
         from pyiceberg.table import Table
@@ -2670,7 +2689,7 @@ class IcebergSinkState:
         except _AlreadyCommitted as e:
             _copy_table_state(e.table, table)
             return
-        except (CommitStateUnknownException, ValidationException):
+        except ValidationException:
             raise
         except CommitFailedException as e:
             raise_replace_refused(table, e)
