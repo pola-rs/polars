@@ -392,7 +392,7 @@ impl<'a> CoreReader<'a> {
         );
         let mut total_offset = 0;
         let mut previous_total_offset = 0;
-        let check_utf8 = matches!(self.parse_options.encoding, CsvEncoding::Utf8)
+        let validate_utf8 = matches!(self.parse_options.encoding, CsvEncoding::Utf8)
             && self.schema.iter_fields().any(|f| f.dtype().is_string());
 
         RAYON.scope(|s| {
@@ -437,12 +437,9 @@ impl<'a> CoreReader<'a> {
                     let projection = projection.as_ref();
                     let slf = &(*self);
                     s.spawn(move |_| {
-                        if check_utf8 && !super::builder::validate_utf8(b) {
+                        if validate_utf8 && let Err(e) = super::builder::check_utf8(b) {
                             let mut results = results.lock().unwrap();
-                            results.push((
-                                b.as_ptr() as usize,
-                                Err(polars_err!(ComputeError: "invalid utf-8 sequence")),
-                            ));
+                            results.push((b.as_ptr() as usize, Err(e)));
                             return;
                         }
 

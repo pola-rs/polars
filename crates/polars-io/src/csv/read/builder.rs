@@ -194,6 +194,33 @@ pub fn validate_utf8(bytes: &[u8]) -> bool {
     simdutf8::basic::from_utf8(bytes).is_ok()
 }
 
+/// Error for CSV data that is not valid UTF-8, with a best-effort guess at its encoding.
+pub(super) fn invalid_utf8_err(bytes: &[u8]) -> PolarsError {
+    // UTF-16 encodes ASCII characters with a NUL byte, which hardly ever occurs in text otherwise.
+    // Failing that, Windows-1252 is the most common encoding for CSV files that aren't UTF-8.
+    let guess = if memchr::memchr(0, bytes).is_some() {
+        "utf-16"
+    } else {
+        "windows-1252"
+    };
+    polars_err!(
+        ComputeError:
+        "invalid utf-8 sequence\n\n\
+        The CSV data is not valid UTF-8. If you are using `read_csv`, you can pass the file's \
+        encoding via `encoding`. You could try `encoding=\"{guess}\"`, though this is only a \
+        guess."
+    )
+}
+
+/// Check that CSV data is valid UTF-8.
+pub fn check_utf8(bytes: &[u8]) -> PolarsResult<()> {
+    if validate_utf8(bytes) {
+        Ok(())
+    } else {
+        Err(invalid_utf8_err(bytes))
+    }
+}
+
 impl ParsedBuilder for Utf8Field {
     #[inline(always)]
     fn parse_bytes(
@@ -255,7 +282,7 @@ impl ParsedBuilder for Utf8Field {
                         if needs_escaping && validate_utf8(bytes) {
                             polars_bail!(ComputeError: "string field is not properly escaped");
                         } else {
-                            polars_bail!(ComputeError: "invalid utf-8 sequence");
+                            return Err(invalid_utf8_err(escaped_bytes));
                         }
                     }
                 },
@@ -323,7 +350,7 @@ impl<T: PolarsCategoricalType> CategoricalField<T> {
         match simdutf8::basic::from_utf8(escaped_bytes) {
             Ok(key) => self.builder.append_str(key)?,
             Err(_) if ignore_errors => self.builder.append_null(),
-            Err(_) => polars_bail!(ComputeError: "invalid utf-8 sequence"),
+            Err(_) => return Err(invalid_utf8_err(escaped_bytes)),
         }
         Ok(())
     }
@@ -466,7 +493,7 @@ where
                     buf.builder.append_null();
                     return Ok(());
                 } else {
-                    polars_bail!(ComputeError: "invalid utf-8 sequence");
+                    return Err(invalid_utf8_err(bytes));
                 }
             },
         }
