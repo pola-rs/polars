@@ -263,8 +263,8 @@ def test_scalar_window_split_with_null_literal() -> None:
 
 
 def test_scalar_window_not_split_with_null_result() -> None:
-    clipped = pl.col("x").max().cast(pl.Null, strict=False).clip(0, 1)
-    q = pl.LazyFrame(schema={"g": pl.Int64, "x": pl.Int64}).select(w=clipped.over("g"))
+    clipped = pl.col("x").max().clip(0, 1)
+    q = pl.LazyFrame(schema={"g": pl.Int64, "x": pl.Null}).select(w=clipped.over("g"))
     assert q.collect(engine="streaming").schema == {"w": pl.Null}
 
 

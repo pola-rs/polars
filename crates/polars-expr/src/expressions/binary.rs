@@ -1,5 +1,7 @@
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
+#[cfg(feature = "dtype-struct")]
+use polars_core::series::arithmetic::_struct_arithmetic;
 #[cfg(feature = "round_series")]
 use polars_ops::prelude::{floor_div_series, trunc_div_series};
 #[cfg(feature = "dtype-struct")]
@@ -147,6 +149,16 @@ pub fn apply_operator(left: &Column, right: &Column, op: Operator) -> PolarsResu
             _ if right.dtype().is_array() => left / right,
             List(_) => left / right,
             _ if right.dtype().is_list() => left / right,
+            #[cfg(feature = "dtype-struct")]
+            Struct(_) if right.dtype().is_struct() => _struct_arithmetic(
+                left.as_materialized_series(),
+                right.as_materialized_series(),
+                |l, r| {
+                    apply_operator(&l.clone().into_column(), &r.clone().into_column(), op)
+                        .map(Column::take_materialized_series)
+                },
+            )
+            .map(Column::from),
             _ if left.dtype().is_string() || right.dtype().is_string() => {
                 polars_bail!(InvalidOperation: "cannot divide using strings")
             },

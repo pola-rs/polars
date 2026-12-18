@@ -420,6 +420,16 @@ def test_from_rows_strict_nested_converts_like_nonstrict() -> None:
             assert_frame_equal(result, expected)
 
 
+def test_from_rows_nonstrict_failed_list_cast_is_one_null_row() -> None:
+    rows: list[dict[str, Any]] = [{"a": [[1], [2]]}, {"a": [3]}]
+    df = pl.from_dicts(rows, schema={"a": pl.List(pl.Int64)}, strict=False)
+    assert df["a"].to_list() == [None, [3]]
+
+    rows = [{"a": [True, False]}, {"a": [date(2020, 1, 1)]}]
+    df = pl.from_dicts(rows, schema={"a": pl.List(pl.Date)}, strict=False)
+    assert df["a"].to_list() == [None, [date(2020, 1, 1)]]
+
+
 def test_from_rows_strict_map_value_struct_fields() -> None:
     wide = pl.Map(pl.String, pl.Struct({"x": pl.Int8, "y": pl.String}))
     narrow = pl.Map(pl.String, pl.Struct({"x": pl.Int64}))

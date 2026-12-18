@@ -172,6 +172,22 @@ impl Hash for Wrap<Series> {
     }
 }
 
+#[cfg(feature = "dtype-struct")]
+fn cast_single_to_struct(
+    s: &Series,
+    fields: &Schema,
+    options: CastOptions,
+) -> PolarsResult<Series> {
+    polars_ensure!(fields.len() == 1, InvalidOperation: "must specify one field in the struct");
+    let (name, dtype) = fields.get_at_index(0).unwrap();
+    let mut field = s.cast_with_options(dtype, options)?;
+    field.rename(name.clone());
+    let mut out = StructChunked::from_series(s.name().clone(), s.len(), std::iter::once(&field))?;
+    // A null value is a null struct, as in a cast of all-null data.
+    out.set_outer_validity(s.rechunk_validity());
+    Ok(out.into_series())
+}
+
 impl Series {
     /// Create a new empty Series.
     pub fn new_empty(name: PlSmallStr, dtype: &DataType) -> Series {
@@ -484,10 +500,18 @@ impl Series {
             Some(ref dtype) => dtype,
         };
 
-        // Always allow casting all nulls to other all nulls.
+        // Casts of all-null data, and casts to Null, only depend on the dtypes.
         let len = slf.len();
-        if slf.null_count() == len {
+        if slf.null_count() == len || dtype.is_null() {
+            slf.dtype().ensure_can_cast_to(dtype)?;
             return Ok(Series::full_null(slf.name().clone(), len, dtype));
+        }
+
+        #[cfg(feature = "dtype-struct")]
+        if let DataType::Struct(fields) = dtype
+            && !slf.dtype().is_nested()
+        {
+            return cast_single_to_struct(&slf, fields, options);
         }
 
         let new_options = match options {
