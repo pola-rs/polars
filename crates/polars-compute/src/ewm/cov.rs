@@ -2,6 +2,7 @@ use num_traits::{AsPrimitive, Float};
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
+use super::partition::EwmPrefix;
 use super::{EWMOptions, EwmKernel};
 
 pub struct EwmCovState {
@@ -70,12 +71,19 @@ impl EwmCovState {
                     self.non_null_count += 1;
 
                     let new_weight = self.weight + other_weight;
-                    let other_weight_frac = other_weight / new_weight;
-                    let delta_mean_x = other_x - self.mean_x;
-                    let delta_mean_y = other_y - self.mean_y;
-
-                    let new_mean_x = self.mean_x + delta_mean_x * other_weight_frac;
-                    let new_mean_y = self.mean_y + delta_mean_y * other_weight_frac;
+                    let dx = other_x - self.mean_x;
+                    let dy = other_y - self.mean_y;
+                    // After a long gap, debiasing amplifies even a tiny rounding error
+                    // in the distance from the new observation. Anchor at the heavier pair.
+                    let (anchor_x, anchor_y, signed_weight) =
+                        if self.weight < other_weight && dx.is_finite() && dy.is_finite() {
+                            (other_x, other_y, -self.weight)
+                        } else {
+                            (self.mean_x, self.mean_y, other_weight)
+                        };
+                    let frac = signed_weight / new_weight;
+                    let new_mean_x = anchor_x + dx * frac;
+                    let new_mean_y = anchor_y + dy * frac;
 
                     let cov = ((self.weight
                         * (self.cov + (self.mean_x - new_mean_x) * (self.mean_y - new_mean_y)))
@@ -166,6 +174,25 @@ where
     f64: AsPrimitive<T>,
 {
     EwmStdState::new(options).apply(xs)
+}
+
+impl EwmPrefix {
+    pub fn var_state(&self) -> EwmVarState {
+        let m = self.decayed_moments();
+        EwmVarState(EwmCovState {
+            mean_x: m.mean,
+            mean_y: m.mean,
+            cov: m.variance,
+            weight: m.weight,
+            weight_pair_sum: m.pairs,
+            non_null_count: self.count,
+            ..EwmCovState::new(self.options)
+        })
+    }
+
+    pub fn std_state(&self) -> EwmStdState {
+        EwmStdState(self.var_state())
+    }
 }
 
 #[cfg(test)]
