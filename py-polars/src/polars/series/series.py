@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import numbers
 import os
 import sys
 from collections.abc import Iterable, Sequence
@@ -747,12 +748,8 @@ class Series(metaclass=_Meta):
             elif (other is False and op == "eq") or (other is True and op == "neq"):
                 return ~self
 
-        elif isinstance(other, float) and self.dtype.is_integer():
-            # require upcast when comparing int series to float value
-            self = self.cast(Float64)
-            f = get_ffi_func(op + "_<>", Float64, self._s)
-            assert f is not None
-            return self._from_pyseries(f(other))
+        elif self.dtype.is_integer() and _is_non_integral_number(other):
+            other = Series([other])
 
         elif isinstance(other, datetime):
             if self.dtype == Date:
@@ -1070,8 +1067,12 @@ class Series(metaclass=_Meta):
                 return self._from_pyseries(getattr(_s, op_s)(self._s))
             else:
                 return self._from_pyseries(getattr(self._s, op_s)(_s))
-        elif isinstance(other, str) or (
-            isinstance(other, (float, date, datetime)) and not self.dtype.is_float()
+        elif (
+            isinstance(other, str)
+            or (
+                isinstance(other, (float, date, datetime)) and not self.dtype.is_float()
+            )
+            or (self.dtype.is_integer() and _is_non_integral_number(other))
         ):
             _s = sequence_to_pyseries(self.name, [other])
             if "rhs" in op_ffi:
@@ -10254,3 +10255,9 @@ def _resolve_temporal_dtype(
         elif time_unit == "D" and ndtype.type == np.datetime64:
             dtype = Date if dtype is None else Datetime("us")
     return dtype
+
+
+def _is_non_integral_number(value: Any) -> bool:
+    return isinstance(value, (numbers.Real, PyDecimal)) and not isinstance(
+        value, numbers.Integral
+    )
