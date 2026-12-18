@@ -343,6 +343,11 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     ))
     .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::iceberg_plugin::_iceberg_reused_name
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_class::<crate::io::iceberg_plugin::PyIcebergMetadataFileCache>()
         .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]

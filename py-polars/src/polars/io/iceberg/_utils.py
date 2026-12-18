@@ -542,6 +542,26 @@ def name_mapping_by_field_id(tbl: Table) -> dict[int, list[str]] | None:
     return out
 
 
+def reused_name_reason(tbl: Table) -> str | None:
+    """
+    Why file statistics of `tbl` can be those of other columns, with hints, or None.
+
+    See `reused_name.rs` in `polars-iceberg-host`.
+    """
+    mapping = tbl.metadata.properties.get("schema.name-mapping.default")
+    if not mapping:
+        return None
+
+    import polars._plr as plr
+
+    # absent in builds without cloud support
+    if not hasattr(plr, "_iceberg_reused_name"):
+        return None
+
+    schemas = [schema.model_dump_json() for schema in tbl.metadata.schemas]
+    return plr._iceberg_reused_name(mapping, schemas)
+
+
 def filter_for_pyiceberg_reader(
     expr: pyiceberg.expressions.BooleanExpression,
     schema: pyiceberg.schema.Schema,
