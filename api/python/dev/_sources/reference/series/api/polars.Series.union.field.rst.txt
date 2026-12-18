@@ -1,0 +1,6 @@
+﻿polars.Series.union.field
+=========================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Series.union.field

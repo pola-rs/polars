@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["DELETION_VECTOR_V1"],"fn":["deletion_vector_blobs","read_footer"],"struct":["BlobMetadata","DeletionVectorBlob","FileMetadata","Footer"]};
