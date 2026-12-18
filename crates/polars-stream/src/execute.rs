@@ -363,6 +363,7 @@ pub fn execute_graph(
     if let Some(metrics) = &metrics {
         metrics.lock().start_execution();
     }
+    let _end_execution = EndExecutionOnDrop(metrics.clone());
     let result = run_graph(
         graph,
         &state,
@@ -380,9 +381,6 @@ pub fn execute_graph(
                 let _ = handle.await;
             }
         });
-        if let Some(metrics) = &metrics {
-            metrics.lock().end_execution();
-        }
         return Err(e);
     }
 
@@ -403,10 +401,17 @@ pub fn execute_graph(
         }
     }
 
-    if let Some(metrics) = &metrics {
-        metrics.lock().end_execution();
-    }
     Ok(out)
+}
+
+struct EndExecutionOnDrop(Option<Arc<Mutex<GraphMetrics>>>);
+
+impl Drop for EndExecutionOnDrop {
+    fn drop(&mut self) {
+        if let Some(metrics) = &self.0 {
+            metrics.lock().end_execution();
+        }
+    }
 }
 
 /// Runs the graph's phases until every pipe is done.

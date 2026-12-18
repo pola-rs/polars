@@ -163,17 +163,31 @@ impl GraphMetrics {
         self.end_ns = None;
     }
 
+    /// Stops the wall time and the task metrics: tasks that outlive the execution don't count.
     pub fn end_execution(&mut self) {
-        self.end_ns = Some(clock_ns(Instant::now()));
+        if self.end_ns.is_none() {
+            self.flush_task_metrics();
+            self.end_ns = Some(clock_ns(Instant::now()));
+        }
     }
 
-    /// A copy whose wall time stops now, so it can be flushed after the execution ended.
+    /// A copy that ends now if the execution still runs.
     pub fn snapshot(&self) -> Self {
         let mut snapshot = self.clone();
-        if snapshot.query_metrics.start_ns.is_some() && snapshot.end_ns.is_none() {
+        if snapshot.query_metrics.start_ns.is_some() {
             snapshot.end_execution();
         }
         snapshot
+    }
+
+    fn flush_task_metrics(&mut self) {
+        if self.end_ns.is_some() {
+            return;
+        }
+        for (key, task_metrics) in self.task_metrics.iter() {
+            let this_node_metrics = self.node_metrics.entry(key).unwrap().or_default();
+            this_node_metrics.set_task_metrics(&task_metrics.snapshot());
+        }
     }
 
     pub fn start_state_update(&mut self, key: GraphNodeKey) {
@@ -189,10 +203,7 @@ impl GraphMetrics {
     }
 
     pub fn flush(&mut self, pipes: &SlotMap<LogicalPipeKey, LogicalPipe>) {
-        for (key, task_metrics) in self.task_metrics.iter() {
-            let this_node_metrics = self.node_metrics.entry(key).unwrap().or_default();
-            this_node_metrics.set_task_metrics(&task_metrics.snapshot());
-        }
+        self.flush_task_metrics();
 
         for (key, spill_metrics) in self.spill_metrics.iter() {
             let this_node_metrics = self.node_metrics.entry(key).unwrap().or_default();
@@ -1113,13 +1124,17 @@ mod tests {
 
         graph_metrics.lock().start_execution();
         std::thread::sleep(IO_TIME);
-        let running = flushed(&graph_metrics).query().wall_time_ns;
+        let mut snapshot = graph_metrics.lock().snapshot();
+        std::thread::sleep(IO_TIME);
+        snapshot.flush(&SlotMap::with_key());
+        let running = snapshot.query().wall_time_ns;
         graph_metrics.lock().end_execution();
         let ended = flushed(&graph_metrics).query().wall_time_ns;
         std::thread::sleep(IO_TIME);
 
         assert!(running >= IO_TIME.as_nanos() as u64);
-        assert!(ended >= running);
+        assert!(running < 2 * IO_TIME.as_nanos() as u64);
+        assert!(ended >= 2 * IO_TIME.as_nanos() as u64);
         assert_eq!(flushed(&graph_metrics).query().wall_time_ns, ended);
     }
 
