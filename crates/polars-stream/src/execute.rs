@@ -17,10 +17,9 @@ use polars_utils::vec::reuse_vec;
 use slotmap::{SecondaryMap, SparseSecondaryMap};
 use tokio::task::JoinHandle;
 
-use crate::execution_order::choose_accumulating_node;
 use crate::graph::{Graph, GraphNode, GraphNodeKey, LogicalPipeKey, PortState};
 use crate::metrics::GraphMetrics;
-use crate::nodes::NodeMemoryUsage;
+use crate::phase_scheduler::PhaseScheduler;
 use crate::pipe::PhysicalPipe;
 
 #[derive(Clone)]
@@ -84,32 +83,6 @@ impl StreamingExecutionState {
     }
 }
 
-/// Finds all runnable phase sinks, that is, nodes which:
-///  - Only have blocked output ports.
-///  - Have at least one ready input port connected to a ready output port.
-fn find_runnable_phase_sinks(graph: &Graph) -> Vec<GraphNodeKey> {
-    let mut phase_sinks = Vec::new();
-    for (node_key, node) in graph.nodes.iter() {
-        // TODO: how does the multiplexer fit into this?
-        let only_has_blocked_outputs = node
-            .outputs
-            .iter()
-            .all(|o| graph.pipes[*o].send_state == PortState::Blocked);
-        if !only_has_blocked_outputs {
-            continue;
-        }
-
-        let has_input_ready = node.inputs.iter().any(|i| {
-            graph.pipes[*i].send_state == PortState::Ready
-                && graph.pipes[*i].recv_state == PortState::Ready
-        });
-        if has_input_ready {
-            phase_sinks.push(node_key);
-        }
-    }
-    phase_sinks
-}
-
 /// Given a set of nodes expand this set with all nodes which are inputs to the
 /// set and whose connecting pipe is ready on both sides, recursively.
 ///
@@ -136,30 +109,6 @@ fn expand_ready_subgraph(
     }
 
     (in_subgraph, pipes)
-}
-
-/// Finds a part of the graph which we can run.
-fn find_runnable_subgraph(graph: &mut Graph) -> (PlHashSet<GraphNodeKey>, Vec<LogicalPipeKey>) {
-    // Find phase sinks, choose a subset with at most one accumulating node, and
-    // return the subgraph needed to feed them.
-    let phase_sinks = find_runnable_phase_sinks(graph);
-    let (accumulating, mut to_run): (Vec<_>, Vec<_>) = phase_sinks
-        .into_iter()
-        .partition(|n| graph.nodes[*n].compute.memory_usage() == NodeMemoryUsage::Accumulating);
-
-    // If all accumulating nodes left are sinks (InMemorySink), we're not gaining
-    // anything by only running a subset.
-    let only_accumulating_sinks_left = accumulating
-        .iter()
-        .all(|node_key| graph.nodes[*node_key].outputs.is_empty());
-
-    if only_accumulating_sinks_left {
-        to_run.extend(accumulating);
-    } else {
-        to_run.push(choose_accumulating_node(graph, &accumulating));
-    }
-
-    expand_ready_subgraph(graph, to_run)
 }
 
 /// Orders the nodes of a subgraph such that each node comes after the nodes it sends to in the
@@ -403,12 +352,21 @@ fn run_graph(
     subphase_tasks_recv: &crossbeam_channel::Receiver<JoinHandle<PolarsResult<()>>>,
 ) -> PolarsResult<()> {
     let mut pipe_seq_offsets = SecondaryMap::new();
+    let mut phase_scheduler = PhaseScheduler::new(graph);
+    let mut to_update: PlHashSet<GraphNodeKey> = graph.nodes.keys().collect();
     loop {
-        // Update the states.
+        // Update the states of all nodes in the first round, afterwards of the nodes that ran and,
+        // through them, the rest of the graph.
         if polars_core::config::verbose() {
             eprintln!("polars-stream: updating graph state");
         }
-        graph.update_all_states(node_states, metrics.as_deref())?;
+        let updated = graph.update_states(
+            &to_update,
+            phase_scheduler.topo_index(),
+            node_states,
+            metrics.as_deref(),
+        )?;
+        phase_scheduler.update(graph, &updated);
 
         if let Some(m) = metrics.as_ref() {
             m.lock().flush(&graph.pipes);
@@ -423,7 +381,7 @@ fn run_graph(
         })?;
 
         // Find a subgraph to run.
-        let (nodes, pipes) = find_runnable_subgraph(graph);
+        let (nodes, pipes) = expand_ready_subgraph(graph, phase_scheduler.phase_sinks_to_run());
         if polars_core::config::verbose() {
             for node in &nodes {
                 eprintln!(
@@ -457,6 +415,8 @@ fn run_graph(
         if polars_core::config::verbose() {
             eprintln!("polars-stream: done running graph phase");
         }
+
+        to_update = nodes;
     }
 
     // Ensure everything is done.
