@@ -648,6 +648,8 @@ impl DataType {
                 _ => false,
             },
 
+            // `Series::cast` keeps the inner dtype for a `List(Null)` target.
+            (from, D::List(to)) if to.is_null() && from.inner_dtype().is_some() => true,
             (D::List(from), D::List(to)) => from.can_cast_to(to)?,
             #[cfg(feature = "dtype-map")]
             (D::Map(from_key, from_value), D::Map(to_key, to_value)) => {

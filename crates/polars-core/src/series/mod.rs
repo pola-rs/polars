@@ -182,8 +182,10 @@ fn cast_single_to_struct(
     let (name, dtype) = fields.get_at_index(0).unwrap();
     let mut field = s.cast_with_options(dtype, options)?;
     field.rename(name.clone());
-    StructChunked::from_series(s.name().clone(), s.len(), std::iter::once(&field))
-        .map(|ca| ca.into_series())
+    let mut out = StructChunked::from_series(s.name().clone(), s.len(), std::iter::once(&field))?;
+    // A null value is a null struct, as in a cast of all-null data.
+    out.set_outer_validity(s.rechunk_validity());
+    Ok(out.into_series())
 }
 
 impl Series {
