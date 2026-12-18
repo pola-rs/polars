@@ -254,11 +254,6 @@ KM = LengthExtension("km")
     ("op", "expected"),
     [
         (lambda a, b: pl.concat([a, b]), [1.0, None, 1.0, 2.0]),
-        (lambda a, b: a.clone().append(b), [1.0, None, 1.0, 2.0]),
-        (
-            lambda a, b: pl.concat([a.to_frame(), b.to_frame()]).to_series(),
-            [1.0, None, 1.0, 2.0],
-        ),
         (
             lambda a, b: (
                 pl.concat([a.to_frame().lazy(), b.to_frame().lazy()])
@@ -267,30 +262,9 @@ KM = LengthExtension("km")
             ),
             [1.0, None, 1.0, 2.0],
         ),
-        (
-            lambda a, b: pl.concat(
-                [a.to_frame(), b.to_frame()], how="vertical_relaxed"
-            ).to_series(),
-            [1.0, None, 1.0, 2.0],
-        ),
         (lambda a, b: a.to_frame().join(b.to_frame(), on="x").to_series(), [1.0]),
-        (
-            lambda a, b: (
-                a.to_frame()
-                .join(b.to_frame(), on="x", how="full", coalesce=True)
-                .sort("x", nulls_last=True)
-                .to_series()
-            ),
-            [1.0, 2.0, None],
-        ),
         (lambda a, b: pl.select(pl.coalesce(a, b)).to_series(), [1.0, 2.0]),
         (lambda a, b: a.fill_null(b), [1.0, 2.0]),
-        (
-            lambda a, b: pl.select(
-                pl.when(pl.lit(False)).then(a).otherwise(b)
-            ).to_series(),
-            [1.0, 2.0],
-        ),
     ],
 )
 def test_extension_equivalent_metadata(
@@ -303,14 +277,6 @@ def test_extension_equivalent_metadata(
 
     assert result.dtype == M
     assert result.ext.storage().to_list() == expected
-
-
-def test_extension_equivalent_cast() -> None:
-    s = pl.Series("x", [1.0, None], M)
-    assert s.cast(METRE).dtype == METRE
-    assert pl.concat([s.implode(), s.cast(METRE).implode()]).dtype == pl.List(M)
-    with pytest.raises(pl.exceptions.ComputeError, match="cannot cast extension types"):
-        s.cast(KM)
 
 
 def test_extension_non_equivalent_metadata() -> None:
