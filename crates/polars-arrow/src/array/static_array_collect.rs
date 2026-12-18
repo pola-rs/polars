@@ -830,7 +830,8 @@ fn try_collect_list<T: AsArray, E>(
     ))
 }
 
-/// Whether children of this dtype can be appended to a [`make_builder`] builder as they arrive.
+/// Whether children of this dtype can be appended to a [`make_incremental_builder`] builder as
+/// they arrive.
 fn is_incremental_child(dtype: &ArrowDataType) -> bool {
     use ArrowDataType as D;
     // Views are left out: concatenating decides for all children at once whether to share their
