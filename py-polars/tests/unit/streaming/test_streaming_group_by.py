@@ -1254,3 +1254,86 @@ def test_streaming_group_by_string_key_runs(
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+def test_streaming_group_by_agg_of_explode() -> None:
+    lf = pl.LazyFrame(
+        {
+            "g": [1, 3, 1, 2, 3, 1, 2, 3, 1, 3],
+            "x": [[1, 2], [3, None], None, [], [4], [5, 6, 7], [], [10, 11], [9], None],
+        },
+        schema={"g": pl.Int64, "x": pl.List(pl.Int64)},
+    )
+    x = pl.col("x").explode()
+    aggs = [
+        x.first().alias("first"),
+        x.last().alias("last"),
+        x.mean().alias("mean"),
+        x.count().alias("count"),
+        x.len().alias("len"),
+    ]
+
+    q = lf.group_by("g").agg(aggs)
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in plan
+    expected = pl.DataFrame(
+        {
+            "g": [1, 2, 3],
+            "first": [1, None, 3],
+            "last": [9, None, None],
+            "mean": [5.0, None, 7.0],
+            "count": [6, 0, 4],
+            "len": [7, 0, 6],
+        },
+        schema_overrides={"count": pl.get_index_type(), "len": pl.get_index_type()},
+    )
+    assert_frame_equal(q.collect().sort("g"), expected)
+
+    q = lf.select("g", *(a.over("g") for a in aggs))
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in plan
+    expected = expected.join(lf.select("g").collect(), on="g", how="right")
+    assert_frame_equal(q.collect(), expected.select(q.collect_schema().names()))
+
+
+def test_streaming_group_by_n_unique_of_explode() -> None:
+    lf = pl.LazyFrame(
+        {
+            "g": [1, 3, 1, 2, 3, 1, 2, 3, 1, 3],
+            "x": [[1, 2], [3, None], None, [], [4], [5, 6, 1], [], [10, 4], [9], None],
+        },
+        schema={"g": pl.Int64, "x": pl.List(pl.Int64)},
+    )
+    x = pl.col("x").explode()
+    q = lf.group_by("g").agg(
+        x.n_unique().alias("n_unique"),
+        x.drop_nulls().n_unique().alias("non_null"),
+    )
+
+    # Reduced directly, not by deduplicating (key, value) pairs in another group-by.
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "n_unique()" in plan
+    expected = pl.DataFrame(
+        {"g": [1, 2, 3], "n_unique": [6, 0, 4], "non_null": [5, 0, 3]},
+        schema_overrides={
+            "n_unique": pl.get_index_type(),
+            "non_null": pl.get_index_type(),
+        },
+    )
+    assert_frame_equal(q.collect().sort("g"), expected)
+
+
+def test_streaming_group_by_agg_of_explode_non_list() -> None:
+    lf = pl.LazyFrame({"g": [1, 1, 2], "a": [1, 2, 3], "x": [[1, 2], [3], [4]]})
+    q = lf.group_by("g").agg(
+        pl.col("a").explode().sum().alias("sum"),
+        pl.col("a").explode().n_unique().alias("n_unique"),
+        pl.col("x").explode().explode().min().alias("min"),
+    )
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in plan
+    expected = pl.DataFrame(
+        {"g": [1, 2], "sum": [3, 3], "n_unique": [2, 1], "min": [1, 4]},
+        schema_overrides={"n_unique": pl.get_index_type()},
+    )
+    assert_frame_equal(q.collect().sort("g"), expected)
