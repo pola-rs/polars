@@ -424,8 +424,8 @@ pub fn phys_props(
         ),
         PhysNodeKind::Rle(input, ..) => (PhysicalPropsDescription::Rle, vec![input.node]),
         PhysNodeKind::RleId(input, ..) => (PhysicalPropsDescription::RleId, vec![input.node]),
-        PhysNodeKind::SortedUnique { input, keys, .. } => (
-            PhysicalPropsDescription::SortedUnique {
+        PhysNodeKind::PartedUnique { input, keys, .. } => (
+            PhysicalPropsDescription::PartedUnique {
                 keys: keys.iter().map(ToString::to_string).collect(),
             },
             vec![input.node],

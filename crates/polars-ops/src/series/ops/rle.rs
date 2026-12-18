@@ -39,6 +39,12 @@ pub fn rle_lengths(s: &Column, lengths: &mut Vec<IdxSize>) -> PolarsResult<()> {
                 return Ok(());
             })
         },
+        // The bit representation of Int128 requires the optional dtype-u128 feature.
+        #[cfg(feature = "dtype-i128")]
+        DataType::Int128 => {
+            rle_lengths_helper_ca(s.i128()?, lengths);
+            return Ok(());
+        },
         dt if dt.is_numeric() => {
             use BitRepr as B;
             match s.bit_repr().unwrap() {
