@@ -3142,10 +3142,10 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             With ``mode='overwrite'``, only delete the existing rows of the
             partitions that the incoming data is written to. An unpartitioned table
             is one partition. The partition spec can use only identity transforms,
-            on source columns that are not floating-point, nanosecond timestamps, or
-            nested within a nullable struct. If there is no incoming data, nothing is
-            deleted. Data files written under an earlier partition spec lose exactly
-            the rows of those partitions.
+            on source columns that are not floating-point, uuid, nanosecond
+            timestamps, or nested within a nullable struct. If there is no incoming
+            data, nothing is deleted. Data files written under an earlier partition
+            spec lose exactly the rows of those partitions.
 
             .. warning::
                 This functionality is considered **unstable**. It may be changed

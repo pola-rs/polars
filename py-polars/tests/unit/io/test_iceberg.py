@@ -1880,6 +1880,12 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
             "floating-point",
         ),
         (
+            IcebergSchema(NestedField(1, "a", UUIDType())),
+            PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "a")),
+            NotImplementedError,
+            "does not support uuid",
+        ),
+        (
             IcebergSchema(
                 NestedField(
                     1,
