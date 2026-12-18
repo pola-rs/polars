@@ -4,8 +4,6 @@
 #![cfg(feature = "parquet")]
 
 mod convert;
-#[cfg(feature = "delta")]
-pub mod delta;
 mod error;
 mod host;
 pub mod metadata_cache;

@@ -3329,7 +3329,6 @@ name = "polars-iceberg-host"
 version = "0.55.1"
 dependencies = [
  "bytes",
- "futures",
  "object_store",
  "parking_lot",
  "polars-arrow",
@@ -3338,6 +3337,7 @@ dependencies = [
  "polars-error",
  "polars-io",
  "polars-io-ext-ffi",
+ "polars-io-ext-host",
  "polars-plan",
  "polars-utils",
  "tokio",
@@ -3418,6 +3418,21 @@ name = "polars-io-ext-ffi"
 version = "0.1.0"
 dependencies = [
  "async-ffi",
+]
+
+[[package]]
+name = "polars-io-ext-host"
+version = "0.55.1"
+dependencies = [
+ "bytes",
+ "futures",
+ "object_store",
+ "polars-async",
+ "polars-error",
+ "polars-io",
+ "polars-io-ext-ffi",
+ "polars-utils",
+ "tokio",
 ]
 
 [[package]]

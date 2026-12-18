@@ -18,6 +18,7 @@ on:
       - crates/polars-iceberg/**
       - crates/polars-iceberg-host/**
       - crates/polars-io-ext-ffi/**
+      - crates/polars-io-ext-host/**
       - crates/polars-python/src/io/iceberg_plugin/**
       - py-polars/polars-iceberg/**
       - py-polars/src/polars/io/iceberg/**

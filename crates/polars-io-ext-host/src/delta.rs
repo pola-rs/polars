@@ -1,27 +1,32 @@
 //! Host storage callbacks for the Delta I/O plugin contract (`delta.v1`).
 use std::ffi::c_void;
 use std::future::Future;
-use std::ops::Range;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
-use futures::TryStreamExt;
-use object_store::path::Path;
-use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
-use polars_error::{PolarsError, PolarsResult, polars_bail};
-use polars_io::cloud::{
-    CloudLocation, CloudOptions, PolarsObjectStore, build_object_store, object_path_from_str,
-};
+use polars_error::PolarsResult;
+use polars_io::cloud::{CloudOptions, object_path_from_str};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec, FutureExt,
 };
 use polars_io_ext_ffi::delta_v1::{Host, ListEntry, RangeRead, StorageHandle};
-use polars_utils::aliases::PlHashMap;
-use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
-use crate::host::{
-    IoErrorKinds, guard_future, host_log, object_path, polars_to_ffi_err, ready, spawn_io, str_arg,
-};
+use crate::ffi::spawn_on;
+use crate::path::is_local;
+use crate::storage::TableStorage;
+use crate::{IoErrorKinds, guard_future, host_log, polars_to_ffi_err, ready, spawn_io, str_arg};
+
+/// The storage of one Delta table, shared across plugin calls.
+pub struct DeltaStorage(TableStorage);
+
+impl DeltaStorage {
+    /// Bind storage options to the table URI. The store is opened on the first read.
+    pub fn new(table_url: &str, cloud_options: Option<CloudOptions>) -> Result<Self, FfiError> {
+        TableStorage::new(&decode_url_path(table_url)?, cloud_options, "delta")
+            .map(Self)
+            .map_err(polars_to_ffi_err)
+    }
+}
 
 /// The storage and error log for one plugin call. Reuse the table storage for later calls.
 pub struct HostCtx {
@@ -64,10 +69,9 @@ unsafe extern "C" fn get_storage(
         // SAFETY: `ctx` is the `HostCtx` of the current call.
         let ctx = unsafe { &*(ctx as *const HostCtx) };
         let storage = (|| {
-            let url = PlRefPath::new(decode_url_path(&str_arg(url)?)?);
-            let url = url.to_absolute_path().map_err(polars_to_ffi_err)?;
             ctx.storage
-                .check_location(&url)
+                .0
+                .check_url(&decode_url_path(&str_arg(url)?)?)
                 .map_err(polars_to_ffi_err)?;
             Ok(Arc::new(CallStorage {
                 table: ctx.storage.clone(),
@@ -81,163 +85,6 @@ unsafe extern "C" fn get_storage(
         }
         .into_ffi()
     })
-}
-
-/// The storage of one Delta table, shared across plugin calls.
-pub struct DeltaStorage {
-    table_url: PlRefPath,
-    cloud_options: Option<CloudOptions>,
-    store: tokio::sync::OnceCell<Arc<StableStore>>,
-    e_tags: Mutex<EntityTags>,
-}
-
-#[derive(Default)]
-struct EntityTags {
-    per_key: PlHashMap<Path, String>,
-    // An identical Unix path containing `..` may resolve to a different key after a symlink swap.
-    canonicalized_urls: PlHashMap<PlRefPath, String>,
-}
-
-struct StableStore {
-    wrapper: PolarsObjectStore,
-    inner: Arc<dyn ObjectStore>,
-}
-
-struct Resolved {
-    store: Arc<StableStore>,
-    path: Path,
-    canonicalized_url: Option<PlRefPath>,
-}
-
-impl DeltaStorage {
-    /// Bind storage options to the host's table URI. The store is opened on the first read.
-    /// `table_url` is an absolute Delta table URI with a percent-encoded path.
-    pub fn new(table_url: &str, cloud_options: Option<CloudOptions>) -> Result<Self, FfiError> {
-        let table_url = PlRefPath::new(decode_url_path(table_url)?);
-        let table_url = table_url.to_absolute_path().map_err(polars_to_ffi_err)?;
-        Ok(Self {
-            table_url: with_bucket_separator(table_url.into_owned()),
-            cloud_options,
-            store: tokio::sync::OnceCell::new(),
-            e_tags: Default::default(),
-        })
-    }
-
-    /// Compare range responses for the same key to detect object replacement.
-    fn check_unchanged(
-        &self,
-        path: &Path,
-        canonicalized_url: Option<&PlRefPath>,
-        e_tag: Option<&str>,
-    ) -> Result<(), String> {
-        let Some(e_tag) = e_tag else { return Ok(()) };
-        let mut tags = self.e_tags.lock().unwrap();
-        let for_key = tags.per_key.get(path);
-        let for_url = canonicalized_url.and_then(|url| tags.canonicalized_urls.get(url));
-        if for_key.is_some_and(|known| known != e_tag)
-            || for_url.is_some_and(|known| known != e_tag)
-        {
-            let name = canonicalized_url.map_or(path.as_ref(), PlRefPath::as_str);
-            return Err(format!("{name} changed while it was being read"));
-        }
-        let record_url = for_url.is_none();
-        if for_key.is_none() {
-            tags.per_key.insert(path.clone(), e_tag.to_owned());
-        }
-        if let Some(url) = canonicalized_url.filter(|_| record_url) {
-            tags.canonicalized_urls
-                .insert(url.clone(), e_tag.to_owned());
-        }
-        Ok(())
-    }
-
-    fn check_location(&self, url: &PlRefPath) -> PolarsResult<()> {
-        let authority = &url.as_str()[..url.authority_end_position()];
-        let table_authority = &self.table_url.as_str()[..self.table_url.authority_end_position()];
-        if authority != table_authority {
-            polars_bail!(ComputeError: "storage requested for {url}, whose scheme or authority differs from the table's");
-        }
-        Ok(())
-    }
-
-    async fn resolve(&self, url: &str, is_list: bool) -> PolarsResult<Option<Resolved>> {
-        let url = PlRefPath::new(url);
-        let url = url.to_absolute_path()?.into_owned();
-        self.check_location(&url)?;
-        let url = if is_list {
-            with_bucket_separator(url)
-        } else {
-            url
-        };
-        let CloudLocation { prefix, .. } = CloudLocation::new(url.clone(), false)?;
-        let is_http = matches!(url.scheme(), Some(CloudScheme::Http | CloudScheme::Https));
-        let is_local = matches!(
-            url.scheme(),
-            None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
-        );
-        // On an HTTP origin the empty key addresses the root. CloudLocation also returns an
-        // empty prefix for URLs that need their own store. Reject those instead of reading root.
-        if is_http
-            && prefix.is_empty()
-            && !matches!(&url.as_str()[url.authority_end_position()..], "" | "/")
-        {
-            polars_bail!(ComputeError: "storage URL cannot be addressed on the table's HTTP origin: {url}");
-        }
-        let path = match object_path(&url, &prefix) {
-            Err(PolarsError::IO { error, .. })
-                if is_list && is_local && error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(None);
-            },
-            other => other?,
-        };
-        if !is_local
-            && path.as_ref() != prefix
-            && !(is_list
-                && !prefix.starts_with('/')
-                && prefix.strip_suffix('/') == Some(path.as_ref()))
-        {
-            polars_bail!(ComputeError: "storage URL cannot be addressed without changing its object key: {url}");
-        }
-        let canonicalized_url =
-            (cfg!(unix) && is_local && prefix.split('/').any(|part| part == "..")).then_some(url);
-        let store = self
-            .store
-            .get_or_try_init(|| async {
-                // HTTP stores for exact URLs cannot serve other paths on the same origin.
-                let store_url = if is_http {
-                    self.table_url
-                        .sliced(0..self.table_url.authority_end_position())
-                } else {
-                    self.table_url.clone()
-                };
-                let (_, wrapper) =
-                    build_object_store(store_url, self.cloud_options.as_ref(), false).await?;
-                // Between opens, store reuse follows the normal Polars cache rules.
-                // The cached wrapper can be rebuilt by another scan. Keep the underlying store
-                // alive so that every read for this table uses the same endpoint and options.
-                let inner = wrapper.to_dyn_object_store().await.into_owned();
-                PolarsResult::Ok(Arc::new(StableStore { wrapper, inner }))
-            })
-            .await?;
-        Ok(Some(Resolved {
-            store: store.clone(),
-            path,
-            canonicalized_url,
-        }))
-    }
-}
-
-/// CloudLocation requires a slash to separate a bucket from its possibly empty key.
-fn with_bucket_separator(url: PlRefPath) -> PlRefPath {
-    if url.has_scheme()
-        && url.strip_scheme_split_authority().is_none()
-        && !matches!(url.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
-    {
-        PlRefPath::new(format!("{url}/"))
-    } else {
-        url
-    }
 }
 
 /// Each handle uses the table's store and entity tags, and records errors only for its own call.
@@ -258,36 +105,23 @@ unsafe extern "C" fn storage_release(storage: StorageHandle) {
     unsafe { Arc::decrement_strong_count(storage.0 as *const CallStorage) };
 }
 
-/// Resolve `url` and run the callback on the IO runtime, then convert any error.
+/// Decode the URL, choose the IO runtime, and convert any storage error.
 fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 'static>(
     storage: StorageHandle,
     url: FfiStr,
-    missing_local_path: Option<fn() -> T>,
-    f: impl FnOnce(Arc<DeltaStorage>, Resolved) -> Fut + Send + 'static,
+    f: impl FnOnce(Arc<DeltaStorage>, String) -> Fut + Send + 'static,
 ) -> FfiFuture<FfiResult<T>> {
     let storage = unsafe { storage_arc(storage) };
     let url = str_arg(url).and_then(|u| decode_url_path(&u));
-    let local = url.as_ref().is_ok_and(|u| {
-        matches!(
-            PlRefPath::new(u).scheme(),
-            None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
-        )
-    });
+    let local = url.as_ref().is_ok_and(|u| is_local(&PlRefPath::new(u)));
     let task = async move {
-        let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
         let url = url?;
-        let loc = storage
-            .table
-            .resolve(&url, missing_local_path.is_some())
+        f(storage.table.clone(), url)
             .await
-            .map_err(to_ffi_err)?;
-        match loc {
-            Some(loc) => f(storage.table.clone(), loc).await.map_err(to_ffi_err),
-            None => Ok(missing_local_path.unwrap()()),
-        }
+            .map_err(|e| storage.io_error_kinds.to_ffi_err(e))
     };
     if local {
-        spawn_local_io(task)
+        spawn_on(LOCAL_IO.spawn(task))
     } else {
         spawn_io(task)
     }
@@ -306,49 +140,13 @@ static LOCAL_IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("cannot start the runtime of local Delta reads")
 });
 
-/// `spawn_io` on the runtime of local reads.
-fn spawn_local_io<T: Send + 'static>(
-    fut: impl Future<Output = Result<T, FfiError>> + Send + 'static,
-) -> FfiFuture<FfiResult<T>> {
-    let handle = AbortOnDropHandle(LOCAL_IO.spawn(fut));
-    async move {
-        match handle.await {
-            Ok(result) => result.into(),
-            Err(join_err) => FfiResult::Err(FfiError::new(
-                FfiErrorKind::OTHER,
-                format!("host IO task failed: {join_err}"),
-            )),
-        }
-    }
-    .into_ffi()
-}
-
-/// The store handles its configured retries. The table keeps the same store on errors.
-async fn exec_once<'s, O, Fut>(
-    store: &'s StableStore,
-    path: &Path,
-    func: impl FnOnce(&'s dyn ObjectStore) -> Fut,
-) -> PolarsResult<O>
-where
-    Fut: Future<Output = object_store::Result<O>>,
-{
-    func(store.inner.as_ref())
-        .await
-        .map_err(|e| store.wrapper.error_context(path).attach_err_info(e).into())
-}
-
 unsafe extern "C" fn storage_get(
     storage: StorageHandle,
     url: FfiStr,
 ) -> FfiFuture<FfiResult<FfiBuf>> {
     guard_future("storage_get", || {
-        on_store(storage, url, None, move |_, loc| async move {
-            let path = &loc.path;
-            let bytes = exec_once(&loc.store, path, |s| async move {
-                s.get(path).await?.bytes().await
-            })
-            .await?;
-            Ok(FfiBuf::from_owner(bytes))
+        on_store(storage, url, |table, url| async move {
+            table.0.get(&url).await.map(FfiBuf::from_owner)
         })
     })
 }
@@ -360,28 +158,11 @@ unsafe extern "C" fn storage_get_range(
     length: u64,
 ) -> FfiFuture<FfiResult<RangeRead>> {
     guard_future("storage_get_range", || {
-        on_store(storage, url, None, move |storage, loc| async move {
-            let path = &loc.path;
-            let range: Range<u64> = offset..offset.saturating_add(length);
-            let storage = &storage;
-            let canonicalized_url = loc.canonicalized_url.as_ref();
-            // What `ObjectStoreExt::get_range` does, keeping the response's meta: its `size` is
-            // the whole object's.
-            let (bytes, size) = exec_once(&loc.store, path, |s| {
-                let options = GetOptions::new().with_range(Some(range.clone()));
-                async move {
-                    let got = s.get_opts(path, options).await?;
-                    storage
-                        .check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())
-                        .map_err(|e| object_store::Error::Generic {
-                            store: "delta",
-                            source: e.into(),
-                        })?;
-                    let size = got.meta.size;
-                    Ok((got.bytes().await?, size))
-                }
-            })
-            .await?;
+        on_store(storage, url, move |table, url| async move {
+            let (bytes, size) = table
+                .0
+                .get_range(&url, offset..offset.saturating_add(length))
+                .await?;
             Ok(RangeRead {
                 bytes: FfiBuf::from_owner(bytes),
                 size,
@@ -395,23 +176,8 @@ unsafe extern "C" fn storage_head(
     url: FfiStr,
 ) -> FfiFuture<FfiResult<u64>> {
     guard_future("storage_head", || {
-        on_store(storage, url, None, move |_, loc| async move {
-            let path = &loc.path;
-            let size = exec_once(&loc.store, path, |s| async move {
-                match s.head(path).await {
-                    Ok(meta) => Ok(meta.size),
-                    // Pre-signed URLs forbid HEAD: a one-byte range read carries the size.
-                    Err(e) => match s
-                        .get_opts(path, GetOptions::new().with_range(Some(0..1)))
-                        .await
-                    {
-                        Ok(got) => Ok(got.meta.size),
-                        Err(_) => Err(e),
-                    },
-                }
-            })
-            .await?;
-            Ok(size)
+        on_store(storage, url, |table, url| async move {
+            table.0.head(&url).await
         })
     })
 }
@@ -431,38 +197,23 @@ unsafe extern "C" fn storage_list(
             Ok(after) => after,
             Err(error) => return ready(Err(error)),
         };
-        on_store(
-            storage,
-            prefix,
-            Some(|| FfiVec::from_vec(Vec::new())),
-            move |_, loc| async move {
-                let (prefix, after) = (&loc.path, &after);
-                let metas = exec_once(&loc.store, prefix, |s| async move {
-                    match after {
-                        Some(after) => s.list_with_offset(Some(prefix), after),
-                        None => s.list(Some(prefix)),
-                    }
-                    .try_collect::<Vec<_>>()
-                    .await
-                })
-                .await?;
-
-                Ok(FfiVec::from_vec(
-                    metas
-                        .into_iter()
-                        .map(|m| ListEntry {
-                            path: FfiBuf::from_string(m.location.to_string()),
-                            size: m.size,
-                            last_modified_ms: m.last_modified.timestamp_millis(),
-                        })
-                        .collect(),
-                ))
-            },
-        )
+        on_store(storage, prefix, move |table, prefix| async move {
+            let metas = table.0.list(&prefix, after.as_ref()).await?;
+            Ok(FfiVec::from_vec(
+                metas
+                    .into_iter()
+                    .map(|m| ListEntry {
+                        path: FfiBuf::from_string(m.location.to_string()),
+                        size: m.size,
+                        last_modified_ms: m.last_modified.timestamp_millis(),
+                    })
+                    .collect(),
+            ))
+        })
     })
 }
 
-/// The URL the plugin sends names an object by its percent-encoded path; the host resolves
+/// A URL names an object by its percent-encoded path; the store resolves
 /// object keys, which are the decoded segments (`has space`, not `has%20space`), as
 /// `object_store::path::Path::from_url_path` does.
 fn decode_url_path(url: &str) -> Result<String, FfiError> {
@@ -499,7 +250,7 @@ fn decode_url_path(url: &str) -> Result<String, FfiError> {
     }
     let path = String::from_utf8(out).map_err(|_| {
         FfiError::new(
-            polars_io_ext_ffi::common::FfiErrorKind::OTHER,
+            FfiErrorKind::OTHER,
             format!("the path of {url} is not UTF-8 once decoded"),
         )
     })?;
@@ -512,6 +263,7 @@ mod tests {
     use std::path::Path as FsPath;
     use std::time::Duration;
 
+    use polars_io_ext_ffi::common::FfiErrorKind;
     use polars_utils::pl_path::format_file_uri;
 
     use super::*;
@@ -528,6 +280,38 @@ mod tests {
         assert_eq!(d("s3://bucket"), "s3://bucket");
         assert_eq!(d("/tmp/100%"), "/tmp/100%");
         assert!(decode_url_path("file:///tmp/%FF").is_err());
+    }
+
+    #[test]
+    fn reads_space_and_literal_percent_sequence_as_distinct_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("polars-delta-encoding-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b"), b"space").unwrap();
+        std::fs::write(dir.join("a%20b"), b"percent").unwrap();
+        let root = format_file_uri(dir.to_str().unwrap());
+        let root = root.as_str().replace('%', "%25").replace(' ', "%20");
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(&root, None).unwrap()));
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = rt
+            .block_on(unsafe { (host.get_storage)(host.ctx, FfiStr::new(&root)) })
+            .into_result()
+            .unwrap();
+
+        for (encoded, expected) in [("a%20b", b"space".as_slice()), ("a%2520b", b"percent")] {
+            let url = format!("{root}/{encoded}");
+            let bytes = rt
+                .block_on(unsafe { (host.storage_get)(handle, FfiStr::new(&url)) })
+                .into_result()
+                .unwrap();
+            assert_eq!(bytes.as_slice(), expected);
+        }
+
+        unsafe { (host.storage_release)(handle) };
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn replace_file(file: &FsPath) {
@@ -651,16 +435,6 @@ mod tests {
         let first = get(&plan_ctx, root.as_str()).unwrap();
         assert!(Arc::ptr_eq(&unsafe { storage_arc(first) }.table, &kept));
         assert_eq!(read(first, 0).unwrap().bytes.as_slice(), b"0123");
-        let pinned = kept.store.get().expect("the first read builds the store");
-        let rebuilt = rt
-            .block_on(pinned.wrapper.rebuild_inner(&pinned.inner))
-            .unwrap();
-        assert!(!Arc::ptr_eq(&rebuilt, &pinned.inner));
-        let resolved = rt
-            .block_on(kept.resolve(url.as_str(), false))
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&resolved.store.inner, &pinned.inner));
 
         // `dv_masks`: a context that starts with it hands out the same storage again.
         let dv_ctx = HostCtx::new(kept.clone());
@@ -706,9 +480,6 @@ mod tests {
     #[test]
     fn refuses_another_authority_or_scheme_before_opening_the_store() {
         let table = Arc::new(DeltaStorage::new("s3://bucket", None).unwrap());
-        let location = CloudLocation::new(table.table_url.clone(), false).unwrap();
-        assert_eq!(location.bucket.as_str(), "bucket");
-        assert!(location.prefix.is_empty());
         let ctx = HostCtx::new(table);
         let host = ctx.host();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -748,28 +519,6 @@ mod tests {
                 error.message()
             );
         }
-        assert!(ctx.storage.store.get().is_none());
-        // A bare bucket also works as a list prefix. Use an empty in-memory store so the
-        // test can exercise the callback without connecting to S3.
-        let (_, wrapper) = rt
-            .block_on(build_object_store(PlRefPath::new("file:///"), None, false))
-            .unwrap();
-        assert!(
-            ctx.storage
-                .store
-                .set(Arc::new(StableStore {
-                    wrapper,
-                    inner: Arc::new(object_store::memory::InMemory::new()),
-                }))
-                .is_ok()
-        );
-        let result = rt
-            .block_on(unsafe {
-                (host.storage_list)(handle, FfiStr::new("s3://bucket"), None.into())
-            })
-            .into_result()
-            .unwrap();
-        assert!(result.as_slice().is_empty());
         unsafe { (host.storage_release)(handle) };
     }
 
@@ -825,27 +574,5 @@ mod tests {
 
         unsafe { (host.storage_release)(handle) };
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn e_tags_are_compared_per_object_and_a_missing_one_is_skipped() {
-        let s = DeltaStorage::new("s3://b/t/", None).unwrap();
-        assert!(s.check_unchanged(&Path::from("k"), None, Some("a")).is_ok());
-        assert!(s.check_unchanged(&Path::from("k"), None, Some("a")).is_ok());
-        assert!(s.check_unchanged(&Path::from("k"), None, None).is_ok());
-        assert!(
-            s.check_unchanged(&Path::from("k"), None, Some("b"))
-                .is_err()
-        );
-        // Another object has its own.
-        assert!(
-            s.check_unchanged(&Path::from("other"), None, Some("b"))
-                .is_ok()
-        );
-        assert!(s.check_unchanged(&Path::from("new"), None, None).is_ok());
-        assert!(
-            s.check_unchanged(&Path::from("new"), None, Some("c"))
-                .is_ok()
-        );
     }
 }
