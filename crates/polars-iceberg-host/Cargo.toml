@@ -16,6 +16,7 @@ polars-core = { workspace = true, features = ["dtype-struct"] }
 polars-error = { workspace = true }
 polars-io = { workspace = true, features = ["cloud"] }
 polars-io-ext-ffi = { workspace = true, features = ["iceberg"] }
+polars-io-ext-host = { workspace = true }
 polars-plan = { workspace = true, features = ["cloud", "dtype-struct"] }
 polars-utils = { workspace = true }
 
