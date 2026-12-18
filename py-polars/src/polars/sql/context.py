@@ -127,6 +127,11 @@ def _query_params(
     return values
 
 
+def _same_catalog(a: tuple[Any, ...] | None, b: tuple[Any, ...]) -> bool:
+    """Whether two registrations (config, instance, storage options) are one catalog."""
+    return a is not None and a[0] == b[0] and a[1] is b[1] and a[2] == b[2]
+
+
 class SQLContext(Generic[FrameType]):
     """
     Run SQL queries against DataFrame, LazyFrame, and Series data.
@@ -140,8 +145,10 @@ class SQLContext(Generic[FrameType]):
     _ctxt: PySQLContext
     _eager_execution: Final[bool]
     _tables_scope_stack: list[set[str]]
-    # Attached catalogs and the default catalog on scope entry.
-    _catalogs_scope_stack: list[tuple[set[str], str | None]]
+    # On scope entry: the catalogs, the default catalog and the current namespace.
+    _catalogs_scope_stack: list[
+        tuple[dict[str, Any], tuple[str, list[str] | None] | None]
+    ]
     # Attached catalogs by name: config (or the catalog name to resolve), instance
     # (if known) and storage options.
     _catalogs: dict[
@@ -385,7 +392,7 @@ class SQLContext(Generic[FrameType]):
         self._tables_scope_stack.append(set(self.tables()))
         self._catalogs_scope_stack = getattr(self, "_catalogs_scope_stack", [])
         self._catalogs_scope_stack.append(
-            (set(self._catalogs), self._ctxt.default_catalog())
+            (dict(self._catalogs), self._ctxt.current_catalog())
         )
         return self
 
@@ -398,7 +405,9 @@ class SQLContext(Generic[FrameType]):
         """
         Unregister any tables and catalogs created within the given scope on exit.
 
-        If that detaches the default catalog, the default on scope entry is restored.
+        The default catalog and the current namespace on scope entry are restored. If
+        that name is not the same catalog, with the same storage options, at exit,
+        there is no default catalog.
 
         See Also
         --------
@@ -408,14 +417,15 @@ class SQLContext(Generic[FrameType]):
         self.unregister(
             names=(set(self.tables()) - self._tables_scope_stack.pop()),
         )
-        attached, entry_default = self._catalogs_scope_stack.pop()
-        detached = set(self._catalogs) - attached
-        detaches_default = self._ctxt.default_catalog() in detached
-        for name in detached:
+        attached, current = self._catalogs_scope_stack.pop()
+        for name in set(self._catalogs) - set(attached):
             self._ctxt.unregister_catalog(name)
             del self._catalogs[name]
-        if detaches_default and entry_default in self._catalogs:
-            self._ctxt.set_default_catalog(entry_default)
+        if current is not None and not _same_catalog(
+            self._catalogs.get(current[0]), attached[current[0]]
+        ):
+            current = None
+        self._ctxt.set_current_catalog(current)
 
     def __repr__(self) -> str:
         n_tables = len(self.tables())
@@ -994,7 +1004,8 @@ class SQLContext(Generic[FrameType]):
             catalog refer to it. At most one catalog is the default; a later default
             replaces it. `False` never removes the default: re-registering the
             default catalog keeps it the default, and re-registering another
-            catalog leaves it. Only `unregister_catalog` leaves no default.
+            catalog leaves it. Becoming or staying the default makes
+            `default_namespace` the current namespace, also after a `USE`.
         storage_options
             Options for the storage of the catalog's tables, as for
             :func:`scan_iceberg`; `CREATE TABLE ... AS` also writes the rows with
@@ -1059,15 +1070,19 @@ class SQLContext(Generic[FrameType]):
         :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>`.
 
         Catalogs attached inside a `with SQLContext()` block are detached on exit,
-        like the tables registered there. If that detaches the default catalog, the
-        default catalog on entry is restored.
+        like the tables registered there. The default catalog and the current namespace
+        on entry are restored, if that name is the same catalog with the same storage
+        options at exit. Otherwise there is no default catalog.
+
+        `USE <catalog>.<namespace>` sets the default catalog and the current namespace.
+        See :ref:`USE <use>`.
 
         A serialized query plan over catalog tables can contain the catalog's
         properties and the storage options, which may include credentials: treat
         serialized plans as secret.
 
-        `SQLContext` is not thread-safe: do not register catalogs or tables while
-        another thread executes a query on the same context.
+        `SQLContext` is not thread-safe: do not register catalogs or tables, or run
+        `USE`, while another thread executes a query on the same context.
 
         Examples
         --------
@@ -1933,8 +1948,8 @@ def _probe_ref_suffix(
         error.add_note(
             f"to use {kind} '{name}' of table "
             f"'{_display_name([catalog_name, *parent])}', name it relative to the "
-            f"default namespace ({base}.{kind}_{name}, with the catalog registered "
-            f"with default_namespace '{_display_name(namespace)}'), or read it with "
+            f"current namespace ({base}.{kind}_{name}, after "
+            f"`USE {_sql_name([catalog_name, *namespace])}`), or read it with "
             f"FOR VERSION AS OF '{name}'"
         )
         raise

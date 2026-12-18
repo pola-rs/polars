@@ -2339,11 +2339,120 @@ def test_scope_exit_restores_default_catalog(lake: CountingCatalog) -> None:
         assert lineitem_rows() == 1
     assert lineitem_rows() == 2
 
-    # a default moved to a catalog attached before the scope stays
+    # a default moved to a catalog attached before the scope is restored
     ctx.register_catalog("other", lake, default_namespace="CH0010")
     with ctx:
         ctx.register_catalog("other", lake, default_namespace="CH0010", default=True)
-    assert lineitem_rows() == 1
+        assert lineitem_rows() == 1
+    assert lineitem_rows() == 2
+
+
+@pytest.mark.write_disk
+def test_use(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake, default=False)
+    with pytest.raises(SQLInterfaceError, match="'tpch' is not an attached catalog"):
+        ctx.execute("USE tpch.x")
+
+    def rows(name: str) -> int:
+        return int(ctx.execute(f"SELECT COUNT(*) FROM {name}", eager=True).item())
+
+    assert ctx.execute("USE lake", eager=True).rows() == [("USE lake",)]
+    assert rows("lineitem") == 2
+    # applies at `execute`, also for a lazy result
+    assert isinstance(ctx.execute("USE Lake.CH0010;"), pl.LazyFrame)
+    assert rows("lineitem") == rows("lake.lineitem") == 1
+    assert rows("tpch.lineitem") == 2
+    current = ctx.execute("SHOW SCHEMAS", eager=True).filter("current")
+    assert current["schema_name"].to_list() == ["CH0010"]
+    ctx.execute("USE tpch")
+    assert rows("lineitem") == 2
+    ctx.execute("USE CH0010")
+    assert rows("lineitem") == 1
+
+    # a catalog name wins over a namespace, and `lake` still has its default namespace
+    ctx.register_catalog("CH0010", lake)
+    ctx.execute("USE CH0010")
+    assert rows("lake.lineitem") == 2
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows("lineitem")
+
+    with pytest.raises(SQLInterfaceError, match="invalid name"):
+        ctx.execute('USE lake.""')
+    with pytest.raises(SQLInterfaceError, match="statement can be parsed at a time"):
+        ctx.execute("USE lake; SELECT 1")
+
+
+@pytest.mark.write_disk
+def test_use_then_write(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    tpch, upper = lake.list_tables("tpch"), lake.list_tables("CH0010")
+    ctx.execute("CREATE TABLE t AS SELECT 1 AS x")
+    ctx.execute("USE lake.CH0010")
+    ctx.execute("CREATE TABLE t AS SELECT 2 AS x")
+    ctx.execute("INSERT INTO lake.t VALUES (3)")
+    assert table_rows(lake, "CH0010", "t") == [(2,), (3,)]
+    ctx.execute("DROP TABLE lake.t")
+    assert lake.list_tables("CH0010") == upper
+    assert sorted(lake.list_tables("tpch")) == sorted([*tpch, ("tpch", "t")])
+    assert table_rows(lake, "tpch", "t") == [(1,)]
+
+
+@pytest.mark.write_disk
+def test_change_of_ambiguous_catalog_table(lake: CountingCatalog) -> None:
+    # refused as a read is: a registered table has the catalog table's dotted name
+    ctx = lake_ctx(lake)
+    ctx.register("lake.tpch.lineitem", pl.LazyFrame({"k": [0], "v": ["local"]}))
+    location = lake.load_table("tpch.lineitem").metadata_location
+    for query in [
+        "DROP TABLE lineitem",
+        "DROP TABLE IF EXISTS tpch.lineitem",
+        "TRUNCATE TABLE lake.lineitem",
+        "INSERT INTO tpch.lineitem VALUES (3, 'c')",
+        "ALTER TABLE lineitem DROP COLUMN v",
+        "ALTER TABLE lineitem CREATE BRANCH dev",
+        "MERGE INTO lineitem FOR VERSION AS OF 'main' USING (SELECT 1 AS n) AS s "
+        "ON k = n WHEN MATCHED THEN DELETE",
+    ]:
+        with pytest.raises(SQLInterfaceError, match="also the name of a registered"):
+            ctx.execute(query)
+    assert lake.load_table("tpch.lineitem").metadata_location == location
+
+    # accepted as a read is: a version names the catalog table only
+    for name in ["lineitem FOR VERSION AS OF 'main'", "lineitem.branch_main"]:
+        ctx.execute(f"INSERT INTO {name} VALUES (3, 'c'), (4, 'd')")
+        ctx.execute(f"DELETE FROM {name} WHERE k < 4")
+        ctx.execute(f"UPDATE {name} SET v = 'u' WHERE k = 4")
+        rows = ctx.execute(f"SELECT * FROM {name}", eager=True).rows()
+        assert rows == table_rows(lake, "tpch", "lineitem") == [(4, "u")]
+        ctx.execute(f"TRUNCATE TABLE {name}")
+        assert table_rows(lake, "tpch", "lineitem") == []
+
+
+@pytest.mark.write_disk
+def test_use_in_scope(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake, default=False)
+
+    def rows() -> int:
+        return int(ctx.execute("SELECT COUNT(*) FROM lineitem", eager=True).item())
+
+    with ctx:
+        ctx.execute("USE lake.CH0010")
+        with ctx:
+            ctx.execute("USE tpch")
+            assert rows() == 2
+        assert rows() == 1
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
+
+    # another catalog that took the name is not the default
+    ctx.execute("USE lake")
+    with ctx:
+        ctx.register_catalog(
+            "lake", lake, default_namespace="tpch", storage_options={"a": "b"}
+        )
+        assert rows() == 2
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
 
 
 @pytest.mark.write_disk
@@ -4986,8 +5095,8 @@ def test_set_unsupported(query: str) -> None:
         pl.SQLContext().execute(query)
 
 
-def test_set_one_statement_context() -> None:
-    query = "SET partition_overwrite = 'dynamic'"
+@pytest.mark.parametrize("query", ["SET partition_overwrite = 'dynamic'", "USE lake"])
+def test_one_statement_context(query: str) -> None:
     for run in (pl.sql, pl.DataFrame().sql, pl.LazyFrame().sql):
         with pytest.raises(SQLInterfaceError, match="has no effect"):
             run(query)
@@ -8562,7 +8671,7 @@ def test_catalog_ref_suffix_table_wins(
     monkeypatch.setattr(lake, "table_exists", unavailable)
     with pytest.raises(ServerError) as raised:
         ctx.execute("SELECT * FROM lake.tpch.t.branch_dev", eager=True)
-    assert "default_namespace 'tpch'" in raised.value.__notes__[-1]
+    assert "after `USE lake.tpch`" in raised.value.__notes__[-1]
 
 
 @pytest.mark.write_disk
