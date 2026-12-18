@@ -33,7 +33,7 @@ impl StreamingQueryMetricsSnapshotter {
 
 impl QueryMetricsSnapshotter for StreamingQueryMetricsSnapshotter {
     fn snapshot(&self) -> MetricsSnapshotDescription {
-        let mut metrics = { self.metrics.lock().clone() };
+        let mut metrics = { self.metrics.lock().snapshot() };
         metrics.flush(&self.pipes);
 
         let nodes = self

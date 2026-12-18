@@ -167,6 +167,15 @@ impl GraphMetrics {
         self.end_ns = Some(clock_ns(Instant::now()));
     }
 
+    /// A copy whose wall time stops now, so it can be flushed after the execution ended.
+    pub fn snapshot(&self) -> Self {
+        let mut snapshot = self.clone();
+        if snapshot.query_metrics.start_ns.is_some() && snapshot.end_ns.is_none() {
+            snapshot.end_execution();
+        }
+        snapshot
+    }
+
     pub fn start_state_update(&mut self, key: GraphNodeKey) {
         self.node_metrics
             .entry(key)

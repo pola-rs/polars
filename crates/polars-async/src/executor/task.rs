@@ -153,7 +153,10 @@ pub trait Runnable<M>: Send + Sync {
     fn metadata(&self) -> &M;
 
     /// Runs a task, and returns true if the task is done.
-    fn run(self: Arc<Self>) -> bool;
+    ///
+    /// `on_polled` is called with whether the task is done after a poll, before the task can be
+    /// polled again or joined.
+    fn run(self: Arc<Self>, on_polled: Option<&dyn Fn(bool)>) -> bool;
 
     /// Schedules this task.
     fn schedule(self: Arc<Self>);
@@ -171,7 +174,7 @@ where
         &self.metadata
     }
 
-    fn run(self: Arc<Self>) -> bool {
+    fn run(self: Arc<Self>, on_polled: Option<&dyn Fn(bool)>) -> bool {
         let mut data = self.data.lock();
 
         let poll_result = match &mut *data {
@@ -188,6 +191,9 @@ where
             TaskData::Cancelled => return true,
             _ => unreachable!("invalid TaskData when polling"),
         };
+        if let Some(on_polled) = on_polled {
+            on_polled(!matches!(poll_result, Ok(Poll::Pending)));
+        }
 
         *data = match poll_result {
             Err(error) => TaskData::Panic(error),

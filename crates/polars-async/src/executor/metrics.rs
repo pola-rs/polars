@@ -42,7 +42,7 @@ impl Default for TaskMetrics {
 }
 
 impl TaskMetrics {
-    /// Called by the runner after each poll, `done` is published last.
+    /// Called after each poll, before the task can be polled again. `done` is published last.
     pub(super) fn record_poll(&self, start: Instant, end: Instant, stolen: bool, done: bool) {
         let elapsed_ns = end.saturating_duration_since(start).as_nanos() as u64;
         self.total_polls.fetch_add(1);
@@ -51,7 +51,7 @@ impl TaskMetrics {
         }
         self.total_poll_time_ns.fetch_add(elapsed_ns);
         self.max_poll_time_ns.fetch_max(elapsed_ns);
-        // A task is polled by one thread at a time, so no read-modify-write is needed.
+        // Polls of a task are recorded while it holds its lock, so no read-modify-write is needed.
         if self.first_poll_start_ns.load() == u64::MAX {
             self.first_poll_start_ns.store(clock_ns(start));
         }
