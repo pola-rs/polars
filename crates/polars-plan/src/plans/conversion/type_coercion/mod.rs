@@ -1747,6 +1747,8 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
         #[cfg(feature = "dtype-union")]
         (DataType::Union(_), DataType::Union(_)) => from.widens_to(to),
         (a, b) if a == b => true,
+        #[cfg(feature = "dtype-extension")]
+        (a, b) if a.is_equivalent_extension(b) => true,
         (_, DataType::Null) => true,
         // Here we know the exact value, so we can report it to the user if it
         // doesn't fit:

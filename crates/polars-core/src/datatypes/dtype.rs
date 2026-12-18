@@ -1693,10 +1693,25 @@ impl DataType {
             },
 
             (l, r) if l == r => Ok(false),
+            #[cfg(feature = "dtype-extension")]
+            (l, r) if r.is_equivalent_extension(l) => Ok(true),
             (l, r) => {
                 polars_bail!(SchemaMismatch: "type {:?} is incompatible with expected type {:?}", l, r)
             },
         }
+    }
+
+    /// Whether `self` and `other` are extension types with equal storage that are equivalent
+    /// (see [`ExtensionTypeImpl::dyn_is_equivalent`]), so `other` can be relabelled to `self`.
+    ///
+    /// [`ExtensionTypeImpl::dyn_is_equivalent`]: crate::datatypes::extension::ExtensionTypeImpl::dyn_is_equivalent
+    #[cfg(feature = "dtype-extension")]
+    pub fn is_equivalent_extension(&self, other: &DataType) -> bool {
+        matches!(
+            (self, other),
+            (DataType::Extension(l, ls), DataType::Extension(r, rs))
+                if ls == rs && l.0.dyn_is_equivalent(&*r.0)
+        )
     }
 
     #[inline]
