@@ -8,7 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     import pyiceberg.expressions
     import pyiceberg.table
@@ -282,13 +282,16 @@ def _classify_files(
     row_filter: pyiceberg.expressions.BooleanExpression,
     *,
     whole_partitions: Collection[Any] = (),
+    may_hold: Callable[[DataFile], bool] | None = None,
+    prove_whole: bool = True,
 ) -> tuple[list[DataFile], set[str]]:
     """
     Classify the live data files of `base` from metadata only.
 
     Returns the files whose rows all match `row_filter` (of `_exact_filter`), and the
     paths of the files that may hold a match. Files of the default spec whose partition
-    is in `whole_partitions` match whole.
+    is in `whole_partitions` match whole. Files that `may_hold` refuses hold no match.
+    Without `prove_whole`, statistics prove no file whole.
     """
     from pyiceberg.expressions.visitors import (
         _InclusiveMetricsEvaluator,
@@ -307,6 +310,13 @@ def _classify_files(
     ).eval
     inclusive = _InclusiveMetricsEvaluator(schema, prune, case_sensitive=True).eval
     partition_evaluators: dict[int, Any] = {}
+
+    def matches_whole(data_file: DataFile) -> bool:
+        try:
+            return strict(data_file)
+        except ValueError:
+            # PyIceberg cannot compare the bounds of struct fields: read the file.
+            return False
 
     float_partitions = _float_identity_partitions(table)
 
@@ -337,9 +347,11 @@ def _classify_files(
             whole_partitions
         ):
             whole.append(data_file)
+        elif may_hold is not None and not may_hold(data_file):
+            continue
         elif not partition_may_match(data_file) or not inclusive(data_file):
             continue
-        elif strict(data_file):
+        elif prove_whole and matches_whole(data_file):
             whole.append(data_file)
         else:
             may_match.add(data_file.file_path)
@@ -622,7 +634,7 @@ def _filter_predicate(
         NotNull,
         Or,
     )
-    from pyiceberg.types import DoubleType, FloatType
+    from pyiceberg.types import BinaryType, DoubleType, FixedType, FloatType
 
     import polars as pl
     from polars.io.iceberg._sink import _iceberg_source_expr
@@ -667,7 +679,8 @@ def _filter_predicate(
             return found if isinstance(bound, BoundIn) else ~found
         v = pl.lit(*_value(field.field_type, bound.literal.value))
         if isinstance(bound, (BoundStartsWith, BoundNotStartsWith)):
-            found = c.str.starts_with(v)
+            is_binary = isinstance(field.field_type, (BinaryType, FixedType))
+            found = c.bin.starts_with(v) if is_binary else c.str.starts_with(v)
             return found if isinstance(bound, BoundStartsWith) else ~found
         compare = {
             BoundEqualTo: c.__eq__,
