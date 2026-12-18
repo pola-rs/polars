@@ -723,12 +723,19 @@ struct AttachedCatalog {
     default_namespace: Option<Vec<String>>,
 }
 
+/// The default catalog and the current namespace, which names without them refer to.
+#[derive(Clone, Debug)]
+pub(crate) struct CurrentCatalog {
+    pub(crate) catalog: String,
+    /// `None`: a name without a namespace refers to no table.
+    pub(crate) namespace: Option<Vec<String>>,
+}
+
 /// The catalogs attached to a context.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CatalogRegistry {
     catalogs: Vec<AttachedCatalog>,
-    /// The catalog of table names that don't start with an attached catalog.
-    default: Option<String>,
+    current: Option<CurrentCatalog>,
 }
 
 impl CatalogRegistry {
@@ -760,21 +767,39 @@ impl CatalogRegistry {
                 name, other.name
             );
         }
-        let keep_default = self.default.as_deref() == Some(name);
+        let keep_default = self.default_catalog() == Some(name);
         self.unregister(name);
         self.catalogs.push(AttachedCatalog {
             name: name.to_string(),
             default_namespace,
         });
         if default || keep_default {
-            self.default = Some(name.to_string());
+            self.set_default(name)?;
         }
         Ok(())
     }
 
     /// The name of the default catalog.
     pub(crate) fn default_catalog(&self) -> Option<&str> {
-        self.default.as_deref()
+        self.current.as_ref().map(|c| c.catalog.as_str())
+    }
+
+    /// The default catalog and the current namespace.
+    pub(crate) fn current(&self) -> Option<&CurrentCatalog> {
+        self.current.as_ref()
+    }
+
+    /// Set the default catalog and the current namespace; `None` for none. The catalog must be
+    /// attached.
+    pub(crate) fn set_current(&mut self, current: Option<CurrentCatalog>) -> PolarsResult<()> {
+        if let Some(current) = &current {
+            polars_ensure!(
+                self.catalogs.iter().any(|c| c.name == current.catalog),
+                SQLInterface: "catalog '{}' is not attached", current.catalog
+            );
+        }
+        self.current = current;
+        Ok(())
     }
 
     /// The attached catalogs' names, in the order they were attached.
@@ -782,21 +807,47 @@ impl CatalogRegistry {
         self.catalogs.iter().map(|c| c.name.as_str())
     }
 
-    /// The default catalog's default namespace, which one-part table names resolve to.
+    /// The namespace that one-part table names resolve to.
     pub(crate) fn current_namespace(&self) -> Option<CatalogNamespace> {
-        let catalog = &self.catalogs[self.position(self.default.as_deref()?)?];
+        let current = self.current.as_ref()?;
         Some(CatalogNamespace {
-            catalog: catalog.name.clone(),
-            namespace: catalog.default_namespace.clone()?,
+            catalog: current.catalog.clone(),
+            namespace: current.namespace.clone()?,
         })
     }
 
-    /// Make an attached catalog (exact name, else ignoring case) the default.
+    /// Make an attached catalog (exact name, else ignoring case) the default, with its default
+    /// namespace as the current one.
     pub(crate) fn set_default(&mut self, name: &str) -> PolarsResult<()> {
-        let Some(name) = self.catalog_name(name).map(str::to_string) else {
+        let Some(idx) = self.position(name) else {
             polars_bail!(SQLInterface: "catalog '{}' is not attached", name);
         };
-        self.default = Some(name);
+        let catalog = &self.catalogs[idx];
+        self.current = Some(CurrentCatalog {
+            catalog: catalog.name.clone(),
+            namespace: catalog.default_namespace.clone(),
+        });
+        Ok(())
+    }
+
+    /// `USE <parts>`: a catalog, a catalog and a namespace, or a namespace of the default
+    /// catalog. A catalog name wins over a namespace.
+    pub(crate) fn use_name(&mut self, parts: &[String]) -> PolarsResult<()> {
+        if let [name] = parts
+            && self.position(name).is_some()
+        {
+            return self.set_default(name);
+        }
+        let Some((catalog, namespace)) = self.select(parts) else {
+            polars_bail!(
+                SQLInterface: "'{}' is not an attached catalog, and no default catalog is set; write `USE <catalog>.<namespace>`",
+                parts[0]
+            );
+        };
+        self.current = Some(CurrentCatalog {
+            catalog: catalog.name.clone(),
+            namespace: Some(namespace.to_vec()),
+        });
         Ok(())
     }
 
@@ -804,8 +855,8 @@ impl CatalogRegistry {
     pub(crate) fn unregister(&mut self, name: &str) -> Option<String> {
         let idx = self.position(name)?;
         let removed = self.catalogs.remove(idx).name;
-        if self.default.as_deref() == Some(removed.as_str()) {
-            self.default = None;
+        if self.default_catalog() == Some(removed.as_str()) {
+            self.current = None;
         }
         Some(removed)
     }
@@ -835,13 +886,14 @@ impl CatalogRegistry {
     }
 
     /// The catalog table a table name refers to: a leading part naming an attached catalog
-    /// selects it, else the default catalog; a name without namespace parts gets the catalog's
-    /// default namespace. `None` if no catalog applies.
+    /// selects it, else the default catalog. A name without namespace parts gets the current
+    /// namespace in the default catalog, else the catalog's default namespace. `None` if no
+    /// catalog applies.
     pub(crate) fn resolve(&self, parts: &[String]) -> Option<CatalogTable> {
         let (catalog, rest) = self.select(parts)?;
         let identifier = match rest {
             [table] => {
-                let mut identifier = catalog.default_namespace.clone()?;
+                let mut identifier = self.namespace_of(catalog)?;
                 identifier.push(table.clone());
                 identifier
             },
@@ -853,6 +905,14 @@ impl CatalogRegistry {
             ref_suffix: self.ref_suffix(parts, rest),
             branch: None,
         })
+    }
+
+    /// The namespace of one-part table names of `catalog`.
+    fn namespace_of(&self, catalog: &AttachedCatalog) -> Option<Vec<String>> {
+        match &self.current {
+            Some(current) if current.catalog == catalog.name => current.namespace.clone(),
+            _ => catalog.default_namespace.clone(),
+        }
     }
 
     /// The ref `parts` name if no table has that name (`<table>.branch_<name>`).
@@ -895,7 +955,7 @@ impl CatalogRegistry {
         };
         let (idx, rest) = match named {
             Some(named) => named,
-            None => (self.position(self.default.as_deref()?)?, parts),
+            None => (self.position(self.default_catalog()?)?, parts),
         };
         Some((&self.catalogs[idx], rest))
     }
@@ -908,8 +968,8 @@ impl CatalogRegistry {
         }
         let catalog = match self.named_catalog(parts) {
             Some(named) => named,
-            None => match &self.default {
-                Some(default) => default.as_str(),
+            None => match self.default_catalog() {
+                Some(default) => default,
                 None => return Some("; no default catalog is set".to_string()),
             },
         };
@@ -963,6 +1023,14 @@ pub(crate) fn rewrite_catalog_names(
         return Err(err);
     }
     Ok((rewriter.rewritten, rewriter.spellings))
+}
+
+/// The error for a name `written` whose catalog table `full` has the dotted name of a local table.
+pub(crate) fn ambiguous_name_error(written: &str, full: &[String]) -> PolarsError {
+    polars_err!(
+        SQLInterface: "table '{}' refers to catalog table '{}', which is also the name of a registered table, CTE or alias; rename one of them",
+        written, display_name(full)
+    )
 }
 
 /// The aliases of the statement's derived tables, table functions and `UNNEST`s, which are
@@ -1035,10 +1103,7 @@ where
             .iter()
             .any(|alias| alias.eq_ignore_ascii_case(&key));
         if is_alias || self.is_cte(&key) || (self.is_local)(&key) {
-            polars_bail!(
-                SQLInterface: "table '{}' refers to catalog table '{}', which is also the name of a registered table, CTE or alias; rename one of them",
-                display_name(parts), display_name(full)
-            );
+            return Err(ambiguous_name_error(&display_name(parts), full));
         }
         if let Some((_, other)) = self
             .rewritten
