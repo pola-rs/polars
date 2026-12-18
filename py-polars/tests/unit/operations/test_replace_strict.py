@@ -430,6 +430,28 @@ def test_replace_strict_incompatible_types_26329() -> None:
         df.with_columns(pl.col("x").replace_strict({"a": 1}))
 
 
+@pytest.mark.parametrize(
+    ("s", "mapping"),
+    [
+        (pl.Series([{"x": "a"}]), {"a": 42}),
+        (pl.Series([{"x": None}, {"x": 1}]), {None: 10, 1: 20}),
+        (pl.Series([[1, 2]], dtype=pl.List(pl.UInt8)), {b"\x01\x02": 5}),
+    ],
+)
+def test_replace_strict_flat_keys_for_nested_column(
+    s: pl.Series, mapping: dict[Any, Any]
+) -> None:
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError, match="cannot use values of type"
+    ):
+        s.replace_strict(mapping)
+
+
+def test_replace_strict_null_key_for_nested_column() -> None:
+    s = pl.Series([None, {"x": 1}])
+    assert s.replace_strict({None: 10}, default=0).to_list() == [10, 0]
+
+
 def test_replace_strict_str_enum_27060() -> None:
     enum = pl.Enum(["A", "B"])
     out = pl.Series(["A", "B"]).cast(enum).replace_strict({"A": "X", "B": "Y"})
