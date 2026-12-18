@@ -409,3 +409,10 @@ def test_unpivot_selector_parsing_parity() -> None:
             pl.Series("value", [2, 4], dtype=pl.Int64),
         ],
     )
+
+
+def test_unpivot_without_supertype_raises_31674() -> None:
+    lf = pl.LazyFrame({"a": [1], "b": [b"x"]})
+
+    with pytest.raises(pl.exceptions.SchemaError):
+        lf.unpivot().collect()

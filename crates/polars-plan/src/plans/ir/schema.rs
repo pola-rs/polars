@@ -110,10 +110,15 @@ impl IR {
                 let input_schema = arena.get(*input).schema(arena);
 
                 return match input_schema {
-                    Cow::Owned(schema) => {
-                        Cow::Owned(function.schema(&schema).unwrap().into_owned())
+                    Cow::Owned(schema) => match function.schema(&schema) {
+                        Ok(schema) => Cow::Owned(schema.into_owned()),
+                        // Schema resolution failed (e.g. unpivot without a
+                        // supertype); fall back to the input schema so the
+                        // error can surface at execution instead of panicking
+                        // here while building the plan.
+                        Err(_) => Cow::Owned(schema),
                     },
-                    Cow::Borrowed(schema) => function.schema(schema).unwrap(),
+                    Cow::Borrowed(schema) => function.schema(schema).unwrap_or(input_schema),
                 };
             },
             #[cfg(feature = "merge_sorted")]
@@ -214,7 +219,11 @@ impl IR {
             } => schema.clone(),
             MapFunction { input, function } => {
                 let input_schema = IR::schema_with_cache(*input, arena, cache);
-                function.schema(&input_schema).unwrap().into_owned()
+                let fallback = input_schema.clone();
+                function
+                    .schema(&input_schema)
+                    .map(|schema| schema.into_owned())
+                    .unwrap_or(fallback)
             },
             #[cfg(feature = "merge_sorted")]
             MergeSorted { input_left, .. } => IR::schema_with_cache(*input_left, arena, cache),
