@@ -82,6 +82,7 @@ fn table_dtype(ty: &Type) -> ArrowDataType {
             )),
             false,
         ),
+        Type::Unsupported(_) => unreachable!("refused by Table::parse"),
     }
 }
 
@@ -118,6 +119,7 @@ pub fn value_dtype(ty: &Type) -> ArrowDataType {
             )),
             false,
         ),
+        Type::Unsupported(_) => unreachable!("refused by Table::parse"),
     }
 }
 
