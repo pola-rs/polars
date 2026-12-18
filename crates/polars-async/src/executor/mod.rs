@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as WorkQueue};
 use crossbeam_utils::CachePadded;
 use metrics::TaskMetrics;
-pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot};
+pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot, clock_ns};
 use numa::{NumaRegionId, cpu_idx_to_numa_region, num_numa_regions, pin_thread_to_numa_region};
 use park_group::ParkGroup;
 use parking_lot::Mutex;
@@ -370,10 +370,11 @@ impl Executor {
 
                 if let Some(metrics) = task.metadata().metrics.clone() {
                     let start = Instant::now();
-                    let done = task.run();
-                    metrics.record_poll(start.elapsed().as_nanos() as u64, !local, done);
+                    task.run(Some(&|done| {
+                        metrics.record_poll(start, Instant::now(), !local, done)
+                    }));
                 } else {
-                    task.run();
+                    task.run(None);
                 }
             }
         }
@@ -672,7 +673,7 @@ mod tests {
 
     use parking_lot::Mutex;
 
-    use super::{TaskPriority, task_scope};
+    use super::{TaskMetricAggregator, TaskPriority, clock_ns, task_scope};
 
     struct SetOnDrop<'a>(&'a AtomicBool);
 
@@ -725,5 +726,38 @@ mod tests {
 
         assert!(sibling_cancelled.load(Ordering::SeqCst));
         assert_eq!(*outcome.lock(), Some(true));
+    }
+
+    #[test]
+    fn the_poll_span_covers_the_polls_of_all_tasks() {
+        const WORK: Duration = Duration::from_millis(30);
+        let aggregator = TaskMetricAggregator::default();
+        assert!(aggregator.snapshot().poll_span_ns.is_none());
+
+        let before = clock_ns(Instant::now());
+        let (done_send, done_recv) = std::sync::mpsc::channel();
+        task_scope(Some(&aggregator), |scope| {
+            let workers: Vec<_> = (0..2)
+                .map(|_| scope.spawn_task(TaskPriority::High, async { std::thread::sleep(WORK) }))
+                .collect();
+            scope.set_task_metrics(None);
+            scope.spawn_task(TaskPriority::High, async move {
+                for worker in workers {
+                    worker.await;
+                }
+                done_send.send(()).unwrap();
+            });
+            done_recv.recv().unwrap();
+        });
+
+        // A poll is recorded before its task can be joined.
+        let snapshot = aggregator.snapshot();
+        let after = clock_ns(Instant::now());
+
+        assert_eq!(snapshot.total_polls, 2);
+        let (first, last) = snapshot.poll_span_ns.unwrap();
+        assert!(before <= first && first <= last && last <= after);
+        assert!(last - first >= WORK.as_nanos() as u64);
+        assert!(snapshot.total_poll_time_ns >= 2 * WORK.as_nanos() as u64);
     }
 }
