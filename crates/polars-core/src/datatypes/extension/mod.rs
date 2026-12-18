@@ -34,8 +34,9 @@ pub trait ExtensionTypeImpl: 'static + Send + Sync + Any {
     fn dyn_eq(&self, other: &dyn ExtensionTypeImpl) -> bool;
     fn dyn_hash(&self) -> u64;
 
-    /// Whether values of `other` can be relabelled to `self` when combining data (concat, join
-    /// keys, supertypes). Must be an equivalence relation. Storage types are checked separately.
+    /// Whether `other` can be relabelled to `self` when combining data.
+    /// Must be an equivalence relation!
+    /// The storage types are considered separate from this call.
     fn dyn_is_equivalent(&self, other: &dyn ExtensionTypeImpl) -> bool {
         self.dyn_eq(other)
     }

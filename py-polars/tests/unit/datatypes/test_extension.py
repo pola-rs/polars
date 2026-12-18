@@ -227,7 +227,9 @@ def test_ext_concat_27512() -> None:
 
 
 class LengthExtension(pl.datatypes.BaseExtension):
-    """A length whose metadata is its unit, where "m" and "metre" are the same unit."""
+    """A length with unit as metadata. The idea here is that "m" and "metre" are the same unit,
+    just written differently, so they should be able to be combined.
+    """
 
     def __init__(self, unit: str | None) -> None:
         super().__init__(name="testing.length", storage=pl.Float64, metadata=unit)
