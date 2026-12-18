@@ -360,7 +360,19 @@ pub fn execute_graph(
         }
     }
 
-    let result = run_graph(graph, &state, &node_states, metrics, &subphase_tasks_recv);
+    if let Some(metrics) = &metrics {
+        metrics.lock().start_execution();
+    }
+    let result = run_graph(
+        graph,
+        &state,
+        &node_states,
+        metrics.clone(),
+        &subphase_tasks_recv,
+    );
+    if let Some(metrics) = &metrics {
+        metrics.lock().end_execution();
+    }
     if let Err(e) = result {
         // The failed query's nodes, and the background tasks they hold, are dropped first: work
         // they hand to the query on drop (a source's cleanup) can then end, and ends before the

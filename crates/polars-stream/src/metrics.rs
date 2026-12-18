@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use polars_async::executor::{TaskMetricAggregator, TaskMetricsSnapshot};
+use polars_async::executor::{TaskMetricAggregator, TaskMetricsSnapshot, clock_ns};
 pub use polars_descriptions::MetricUnit;
 use polars_io::metrics::QueryIOTimers;
 pub use polars_io::metrics::{IOMetrics, OptIOMetrics};
@@ -45,6 +45,11 @@ pub struct NodeMetrics {
 
     /// One entry per spill context name.
     pub spill: Vec<SpillMetricsSnapshot>,
+
+    /// The first poll start and the last poll end of the node's tasks, on the [`clock_ns`] clock.
+    pub poll_span_ns: Option<(u64, u64)>,
+    /// The first start and the last end of the node's state updates, on the [`clock_ns`] clock.
+    pub state_update_span_ns: Option<(u64, u64)>,
 }
 
 impl NodeMetrics {
@@ -54,6 +59,12 @@ impl NodeMetrics {
         self.total_poll_time_ns = task_metrics.total_poll_time_ns;
         self.max_poll_time_ns = task_metrics.max_poll_time_ns;
         self.num_running_tasks = task_metrics.num_running_tasks;
+        self.poll_span_ns = task_metrics.poll_span_ns;
+    }
+
+    /// From the first moment the node did work to the last, on the [`clock_ns`] clock.
+    pub fn active_span_ns(&self) -> Option<(u64, u64)> {
+        merge_spans(self.poll_span_ns, self.state_update_span_ns)
     }
 
     fn add_io(&mut self, io_metrics: &IOMetrics) {
@@ -74,8 +85,12 @@ impl NodeMetrics {
         self.state_update_in_progress = true;
     }
 
-    fn stop_state_update(&mut self, time: Duration, is_done: bool) {
-        let time_ns = time.as_nanos() as u64;
+    fn stop_state_update(&mut self, start: Instant, end: Instant, is_done: bool) {
+        let time_ns = end.saturating_duration_since(start).as_nanos() as u64;
+        self.state_update_span_ns = merge_spans(
+            self.state_update_span_ns,
+            Some((clock_ns(start), clock_ns(end))),
+        );
         self.total_state_updates += 1;
         self.total_state_update_time_ns += time_ns;
         self.max_state_update_time_ns = self.max_state_update_time_ns.max(time_ns);
@@ -100,12 +115,25 @@ impl NodeMetrics {
     }
 }
 
+fn merge_spans(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (a, b) {
+        (Some((a_start, a_end)), Some((b_start, b_end))) => {
+            Some((a_start.min(b_start), a_end.max(b_end)))
+        },
+        (a, b) => a.or(b),
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct QueryMetrics {
     pub io_total_active_ns: u64,
     pub io_rx_active_ns: u64,
     pub io_tx_active_ns: u64,
     pub num_threads: u64,
+    /// When the graph started running, on the [`clock_ns`] clock.
+    pub start_ns: Option<u64>,
+    /// Time from the start until the graph finished, or until the last flush if it still runs.
+    pub wall_time_ns: u64,
 }
 
 #[derive(Default, Clone)]
@@ -118,6 +146,7 @@ pub struct GraphMetrics {
     task_metrics: SecondaryMap<GraphNodeKey, Arc<TaskMetricAggregator>>,
     spill_metrics: SecondaryMap<GraphNodeKey, Arc<SpillMetricAggregator>>,
     in_progress_pipe_metrics: SecondaryMap<LogicalPipeKey, Vec<Arc<PipeMetrics>>>,
+    end_ns: Option<u64>,
 }
 
 impl GraphMetrics {
@@ -149,6 +178,15 @@ impl GraphMetrics {
             .push(pipe_metrics);
     }
 
+    pub fn start_execution(&mut self) {
+        self.query_metrics.start_ns = Some(clock_ns(Instant::now()));
+        self.end_ns = None;
+    }
+
+    pub fn end_execution(&mut self) {
+        self.end_ns = Some(clock_ns(Instant::now()));
+    }
+
     pub fn start_state_update(&mut self, key: GraphNodeKey) {
         self.node_metrics
             .entry(key)
@@ -157,8 +195,14 @@ impl GraphMetrics {
             .start_state_update();
     }
 
-    pub fn stop_state_update(&mut self, key: GraphNodeKey, time: Duration, is_done: bool) {
-        self.node_metrics[key].stop_state_update(time, is_done);
+    pub fn stop_state_update(
+        &mut self,
+        key: GraphNodeKey,
+        start: Instant,
+        end: Instant,
+        is_done: bool,
+    ) {
+        self.node_metrics[key].stop_state_update(start, end, is_done);
     }
 
     pub fn flush(&mut self, pipes: &SlotMap<LogicalPipeKey, LogicalPipe>) {
@@ -176,6 +220,11 @@ impl GraphMetrics {
             let this_node_metrics = self.node_metrics.entry(key).unwrap().or_default();
             this_node_metrics.reset_io_metrics();
             this_node_metrics.add_io(io_metrics);
+        }
+
+        if let Some(start_ns) = self.query_metrics.start_ns {
+            let end_ns = self.end_ns.unwrap_or_else(|| clock_ns(Instant::now()));
+            self.query_metrics.wall_time_ns = end_ns.saturating_sub(start_ns);
         }
 
         self.query_metrics.io_rx_active_ns = self.query_io_timers.rx.total_time_live_ns();
@@ -621,6 +670,8 @@ impl MetricReporter<kind::Gauge> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use slotmap::SlotMap;
 
     use super::*;
@@ -1073,6 +1124,38 @@ mod tests {
         assert!(node_a > 0);
         assert!(query.io_rx_active_ns >= node_a);
         assert!(query.io_total_active_ns >= query.io_rx_active_ns);
+    }
+
+    #[test]
+    fn the_wall_time_ends_when_the_execution_ends() {
+        let graph_metrics = parking_lot::Mutex::new(GraphMetrics::new(1));
+
+        graph_metrics.lock().start_execution();
+        std::thread::sleep(IO_TIME);
+        let running = flushed(&graph_metrics).query().wall_time_ns;
+        graph_metrics.lock().end_execution();
+        let ended = flushed(&graph_metrics).query().wall_time_ns;
+        std::thread::sleep(IO_TIME);
+
+        assert!(running >= IO_TIME.as_nanos() as u64);
+        assert!(ended >= running);
+        assert_eq!(flushed(&graph_metrics).query().wall_time_ns, ended);
+    }
+
+    #[test]
+    fn the_active_span_covers_every_state_update() {
+        let (graph_metrics, a, _) = two_nodes();
+        let start = Instant::now();
+        let mut metrics = graph_metrics.lock();
+
+        metrics.start_state_update(a.graph_key);
+        metrics.stop_state_update(a.graph_key, start, start + IO_TIME, false);
+        metrics.start_state_update(a.graph_key);
+        metrics.stop_state_update(a.graph_key, start + 4 * IO_TIME, start + 5 * IO_TIME, true);
+
+        let (first, last) = metrics.get(a.graph_key).unwrap().active_span_ns().unwrap();
+        assert_eq!(first, clock_ns(start));
+        assert_eq!(last, clock_ns(start + 5 * IO_TIME));
     }
 
     #[test]

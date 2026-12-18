@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as WorkQueue};
 use crossbeam_utils::CachePadded;
 use metrics::TaskMetrics;
-pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot};
+pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot, clock_ns};
 use numa::{NumaRegionId, cpu_idx_to_numa_region, num_numa_regions, pin_thread_to_numa_region};
 use park_group::ParkGroup;
 use parking_lot::Mutex;
@@ -371,7 +371,7 @@ impl Executor {
                 if let Some(metrics) = task.metadata().metrics.clone() {
                     let start = Instant::now();
                     let done = task.run();
-                    metrics.record_poll(start.elapsed().as_nanos() as u64, !local, done);
+                    metrics.record_poll(start, Instant::now(), !local, done);
                 } else {
                     task.run();
                 }
@@ -672,7 +672,7 @@ mod tests {
 
     use parking_lot::Mutex;
 
-    use super::{TaskPriority, task_scope};
+    use super::{TaskMetricAggregator, TaskPriority, clock_ns, task_scope};
 
     struct SetOnDrop<'a>(&'a AtomicBool);
 
@@ -725,5 +725,40 @@ mod tests {
 
         assert!(sibling_cancelled.load(Ordering::SeqCst));
         assert_eq!(*outcome.lock(), Some(true));
+    }
+
+    #[test]
+    fn the_poll_span_covers_the_polls_of_all_tasks() {
+        const WORK: Duration = Duration::from_millis(30);
+        let aggregator = TaskMetricAggregator::default();
+        assert!(aggregator.snapshot().poll_span_ns.is_none());
+
+        let before = clock_ns(Instant::now());
+        let (done_send, done_recv) = std::sync::mpsc::channel();
+        task_scope(Some(&aggregator), |scope| {
+            for _ in 0..2 {
+                let done_send = done_send.clone();
+                scope.spawn_task(TaskPriority::High, async move {
+                    std::thread::sleep(WORK);
+                    done_send.send(()).unwrap();
+                });
+            }
+            done_recv.recv().unwrap();
+            done_recv.recv().unwrap();
+        });
+
+        // A task records its poll just after the poll returns.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut snapshot = aggregator.snapshot();
+        while snapshot.total_polls < 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+            snapshot = aggregator.snapshot();
+        }
+        let after = clock_ns(Instant::now());
+
+        let (first, last) = snapshot.poll_span_ns.unwrap();
+        assert!(before <= first && first <= last && last <= after);
+        assert!(last - first >= WORK.as_nanos() as u64);
+        assert!(snapshot.total_poll_time_ns >= 2 * WORK.as_nanos() as u64);
     }
 }

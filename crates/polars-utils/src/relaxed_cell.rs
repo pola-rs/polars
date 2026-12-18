@@ -32,6 +32,11 @@ impl<T: AtomicNative> RelaxedCell<T> {
     }
 
     #[inline(always)]
+    pub fn fetch_min(&self, value: T) -> T {
+        T::fetch_min(&self.0, value)
+    }
+
+    #[inline(always)]
     pub fn get_mut(&mut self) -> &mut T {
         T::get_mut(&mut self.0)
     }
@@ -69,6 +74,7 @@ pub trait AtomicNative: Sized + Default + fmt::Debug {
     fn fetch_add(atomic: &Self::Atomic, val: Self) -> Self;
     fn fetch_sub(atomic: &Self::Atomic, val: Self) -> Self;
     fn fetch_max(atomic: &Self::Atomic, val: Self) -> Self;
+    fn fetch_min(atomic: &Self::Atomic, val: Self) -> Self;
     fn get_mut(atomic: &mut Self::Atomic) -> &mut Self;
     fn swap(atomic: &Self::Atomic, val: Self) -> Self;
 }
@@ -113,6 +119,11 @@ macro_rules! impl_relaxed_cell {
             #[inline(always)]
             fn fetch_max(atomic: &Self::Atomic, val: Self) -> Self {
                 atomic.fetch_max(val, Ordering::Relaxed)
+            }
+
+            #[inline(always)]
+            fn fetch_min(atomic: &Self::Atomic, val: Self) -> Self {
+                atomic.fetch_min(val, Ordering::Relaxed)
             }
 
             #[inline(always)]
@@ -172,6 +183,11 @@ impl AtomicNative for bool {
     #[inline(always)]
     fn fetch_max(atomic: &Self::Atomic, val: Self) -> Self {
         atomic.fetch_or(val, Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn fetch_min(atomic: &Self::Atomic, val: Self) -> Self {
+        atomic.fetch_and(val, Ordering::Relaxed)
     }
 
     #[inline(always)]

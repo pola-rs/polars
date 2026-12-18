@@ -1,28 +1,57 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use polars_utils::relaxed_cell::RelaxedCell;
 
-#[derive(Default)]
+static CLOCK_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Nanoseconds from a fixed point in this process to `instant`.
+///
+/// The times that task metrics report are on this clock.
+pub fn clock_ns(instant: Instant) -> u64 {
+    instant.saturating_duration_since(*CLOCK_START).as_nanos() as u64
+}
+
 #[repr(align(128))]
 pub(super) struct TaskMetrics {
     total_polls: RelaxedCell<u64>,
     total_stolen_polls: RelaxedCell<u64>,
     total_poll_time_ns: RelaxedCell<u64>,
     max_poll_time_ns: RelaxedCell<u64>,
+    /// `u64::MAX` until the first poll.
+    first_poll_start_ns: RelaxedCell<u64>,
+    last_poll_end_ns: RelaxedCell<u64>,
     done: AtomicBool,
+}
+
+impl Default for TaskMetrics {
+    fn default() -> Self {
+        Self {
+            total_polls: RelaxedCell::default(),
+            total_stolen_polls: RelaxedCell::default(),
+            total_poll_time_ns: RelaxedCell::default(),
+            max_poll_time_ns: RelaxedCell::default(),
+            first_poll_start_ns: RelaxedCell::new_u64(u64::MAX),
+            last_poll_end_ns: RelaxedCell::default(),
+            done: AtomicBool::default(),
+        }
+    }
 }
 
 impl TaskMetrics {
     /// Called by the runner after each poll, `done` is published last.
-    pub(super) fn record_poll(&self, elapsed_ns: u64, stolen: bool, done: bool) {
+    pub(super) fn record_poll(&self, start: Instant, end: Instant, stolen: bool, done: bool) {
+        let elapsed_ns = end.saturating_duration_since(start).as_nanos() as u64;
         self.total_polls.fetch_add(1);
         if stolen {
             self.total_stolen_polls.fetch_add(1);
         }
         self.total_poll_time_ns.fetch_add(elapsed_ns);
         self.max_poll_time_ns.fetch_max(elapsed_ns);
+        self.first_poll_start_ns.fetch_min(clock_ns(start));
+        self.last_poll_end_ns.fetch_max(clock_ns(end));
         if done {
             self.mark_done();
         }
@@ -40,6 +69,9 @@ pub struct TaskMetricsSnapshot {
     pub total_poll_time_ns: u64,
     pub max_poll_time_ns: u64,
     pub num_running_tasks: u32,
+    /// The first poll start and the last poll end of all tasks, on the [`clock_ns`] clock. `None`
+    /// before the first poll ended.
+    pub poll_span_ns: Option<(u64, u64)>,
 }
 
 impl TaskMetricsSnapshot {
@@ -48,6 +80,15 @@ impl TaskMetricsSnapshot {
         self.total_stolen_polls += m.total_stolen_polls.load();
         self.total_poll_time_ns += m.total_poll_time_ns.load();
         self.max_poll_time_ns = self.max_poll_time_ns.max(m.max_poll_time_ns.load());
+
+        let first = m.first_poll_start_ns.load();
+        if first != u64::MAX {
+            let last = m.last_poll_end_ns.load();
+            self.poll_span_ns = Some(match self.poll_span_ns {
+                Some((s, e)) => (s.min(first), e.max(last)),
+                None => (first, last),
+            });
+        }
     }
 }
 
