@@ -848,8 +848,9 @@ INSERT
 ------
 Write rows to a table. ``INSERT INTO`` appends the rows of a ``VALUES`` list or a query.
 ``INSERT OVERWRITE`` replaces all rows of the table, in every partition. A ``WHERE`` in its
-query selects the new rows, not the rows replaced. On a catalog table, :ref:`SET <set>` can
-limit it to the partitions that the new rows go to.
+query selects the new rows, not the rows replaced. On a catalog table, ``PARTITION (...)`` can
+limit it to the rows of given partition values, and :ref:`SET <set>` to the partitions that the
+new rows go to.
 
 Values fill the columns in order, or the listed columns. Other columns get NULL. A
 ``NOT NULL`` column of a catalog table needs a value. Numbers convert to any numeric type.
@@ -874,6 +875,24 @@ rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
 :ref:`SET <set>`). It does not fail if the table's ``write.delete.isolation-level`` is
 ``snapshot``.
 
+On a catalog table, ``INSERT OVERWRITE <table> PARTITION (<column> = <value>, ...)`` replaces
+only the rows with those values, also in files written before the table's partitioning
+changed. If the query gives no rows, those rows are removed. The query gives the other
+columns, in table order.
+
+* The columns are those of the table's ``identity`` partition fields, with their exact names.
+  ``FLOAT``, ``DOUBLE`` and nanosecond timestamp columns are not supported.
+* A value is a literal of the column's exact type: ``1.555`` for a ``DECIMAL(5, 2)`` column
+  is an error, not 1.56. A string may give a number or a date. ``NULL`` matches the null
+  partition.
+* A ``TIMESTAMPTZ`` column takes a ``TIMESTAMPTZ`` value with a UTC offset, such as
+  ``TIMESTAMPTZ '2026-01-01 10:00:00+00:00'``. A ``TIMESTAMP`` column takes a ``TIMESTAMP``
+  value without one.
+* A column list is not supported with ``PARTITION``.
+* After ``SET partition_overwrite = 'dynamic'``, the values only fill their columns, and an
+  entry may have no value, such as ``PARTITION (region)``. Without that setting, such an
+  entry is an error.
+
 ``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, and
 ``INSERT OVERWRITE`` replaces its rows, with the table's current schema. The ``main`` branch
 does not change. A table named ``branch_<name>`` comes first.
@@ -889,6 +908,8 @@ table's.
     INSERT INTO orders VALUES (1, 10), (2, 20)
     INSERT INTO lake.sales.orders (quantity, id) SELECT qty, order_id FROM staged
     INSERT OVERWRITE lake.sales.orders SELECT * FROM staged
+    INSERT OVERWRITE lake.sales.orders PARTITION (day = DATE '2026-01-01')
+        SELECT * EXCLUDE (day) FROM staged
     INSERT INTO lake.sales.orders.branch_audit SELECT * FROM staged
     INSERT INTO lake.sales.orders FOR VERSION AS OF 'audit' SELECT * FROM staged
 
@@ -952,7 +973,8 @@ SET
 Choose what :ref:`INSERT OVERWRITE <insert>` of a catalog table replaces, until the next
 ``SET`` in the same context (also after a ``with`` block):
 
-* ``SET partition_overwrite = 'static'``, the default, replaces all rows of the table;
+* ``SET partition_overwrite = 'static'``, the default, replaces all rows of the table, or with
+  ``PARTITION (...)`` the rows with its values;
 * ``SET partition_overwrite = 'dynamic'`` replaces the rows of the partitions that the new
   rows go to, and keeps the other partitions. If the query gives no rows, nothing changes.
   An unpartitioned table counts as one partition. A column list must name every column the
