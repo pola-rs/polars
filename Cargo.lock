@@ -180,18 +180,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
-name = "async-channel"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2"
-dependencies = [
- "concurrent-queue",
- "event-listener-strategy",
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
 name = "async-ffi"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1113,15 +1101,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "concurrent-queue"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1446,9 +1425,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -1518,26 +1497,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40404c3f5f511ec4da6fe866ddf6a717c309fdbb69fbbad7b0f3edab8f2e835f"
 
 [[package]]
-name = "event-listener"
-version = "5.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
-dependencies = [
- "parking",
- "pin-project-lite",
-]
-
-[[package]]
-name = "event-listener-strategy"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
-dependencies = [
- "event-listener",
- "pin-project-lite",
-]
-
-[[package]]
 name = "expression_lib"
 version = "0.1.0"
 dependencies = [
@@ -1557,7 +1516,6 @@ dependencies = [
  "polars",
  "polars-core",
  "polars-lazy",
- "polars-python",
  "pyo3",
  "pyo3-polars",
  "rayon",
@@ -2886,12 +2844,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parking"
-version = "2.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3091,6 +3043,7 @@ dependencies = [
  "polars-error",
  "polars-utils",
  "rand",
+ "rayon",
  "slotmap",
  "tokio",
 ]
@@ -3353,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "polars-iceberg"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -3372,8 +3325,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-iceberg-host"
+version = "0.55.1"
+dependencies = [
+ "bytes",
+ "object_store",
+ "parking_lot",
+ "polars-arrow",
+ "polars-buffer",
+ "polars-core",
+ "polars-error",
+ "polars-io",
+ "polars-io-ext-ffi",
+ "polars-plan",
+ "polars-utils",
+ "tokio",
+]
+
+[[package]]
 name = "polars-iceberg-python"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "polars-iceberg",
  "pyo3",
@@ -3392,6 +3363,7 @@ dependencies = [
  "bytes",
  "chrono",
  "chrono-tz",
+ "crc32fast",
  "crossbeam-queue",
  "fast-float2",
  "fastrand",
@@ -3541,6 +3513,7 @@ version = "0.55.1"
 dependencies = [
  "async-trait",
  "boxcar",
+ "fs4",
  "libc",
  "mimalloc",
  "polars-async",
@@ -3715,7 +3688,6 @@ dependencies = [
  "ndarray",
  "num-traits",
  "numpy",
- "object_store",
  "parking_lot",
  "parquet-key-management",
  "polars",
@@ -3730,6 +3702,7 @@ dependencies = [
  "polars-error",
  "polars-expr",
  "polars-ffi",
+ "polars-iceberg-host",
  "polars-io",
  "polars-io-ext-ffi",
  "polars-lazy",
@@ -3751,7 +3724,6 @@ dependencies = [
  "serde",
  "serde_json",
  "slotmap",
- "tokio",
  "uuid",
  "version_check",
 ]
@@ -3845,7 +3817,6 @@ dependencies = [
 name = "polars-stream"
 version = "0.55.1"
 dependencies = [
- "async-channel",
  "async-trait",
  "bitflags",
  "bytes",
@@ -4173,10 +4144,6 @@ dependencies = [
 name = "pyo3-polars-derive"
 version = "0.22.0"
 dependencies = [
- "polars-arrow",
- "polars-core",
- "polars-ffi",
- "polars-plan",
  "polars-python",
  "proc-macro2",
  "pyo3-polars",
@@ -4803,9 +4770,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap",

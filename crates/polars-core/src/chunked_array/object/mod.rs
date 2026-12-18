@@ -13,7 +13,6 @@ use crate::prelude::*;
 pub mod builder;
 #[cfg(feature = "object")]
 pub(crate) mod extension;
-mod is_valid;
 mod iterator;
 pub mod registry;
 

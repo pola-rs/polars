@@ -612,15 +612,15 @@ mod tests {
     fn secrets_after_a_password_with_a_question_mark() {
         let secrets = |uri: &str| ConnectionSpec::new(ConnectionTarget::Uri(uri.into())).secrets();
         let s = secrets("postgresql://u:ab?c=d@db.example.com/app?sslpassword=s3cr3tpw");
-        assert!(s.contains(&"s3cr3tpw".to_string()), "{s:?}");
-        assert!(s.contains(&"ab?c=d".to_string()), "{s:?}");
+        assert!(s.iter().any(|i: &String| i == "s3cr3tpw"), "{s:?}");
+        assert!(s.iter().any(|i: &String| i == "ab?c=d"), "{s:?}");
         let s = secrets(
             "mssql://u:ab?c=d@h/db?odbc_connect=Driver%3D%7BX%7D%3BPWD%3Dodbcsecret%3BUID%3Du",
         );
-        assert!(s.contains(&"odbcsecret".to_string()), "{s:?}");
+        assert!(s.iter().any(|i: &String| i == "odbcsecret"), "{s:?}");
         // an encoded key
         let s = secrets("postgresql://u@h/db?ssl%50assword=encodedkey");
-        assert!(s.contains(&"encodedkey".to_string()), "{s:?}");
+        assert!(s.iter().any(|i: &String| i == "encodedkey"), "{s:?}");
     }
 
     #[test]
@@ -631,7 +631,7 @@ mod tests {
         ));
         let s = spec.secrets();
         for expected in ["ab%2Fcd", "ab/cd", "x%20y+z", "x y z", "x y+z"] {
-            assert!(s.contains(&expected.to_string()), "{expected}: {s:?}");
+            assert!(s.iter().any(|i| i == expected), "{expected}: {s:?}");
         }
         assert_eq!(
             scrub_secrets("bad value ab/cd and x y+z", &s),
@@ -665,7 +665,7 @@ mod tests {
             let uri = format!("teradata://u:{pw}@h/db?x=1");
             assert_eq!(redact_uri(&uri), "teradata://u:***@h/db?x=1", "{pw}");
             let spec = ConnectionSpec::new(ConnectionTarget::Uri(uri.into()));
-            assert!(spec.secrets().contains(&pw.to_string()), "{pw}");
+            assert!(spec.secrets().iter().any(|i| i == pw), "{pw}");
         }
         // A password that starts like a port.
         for pw in ["12#Sekr3t", "12/Sekr3t", "12?Sekr3t"] {
@@ -749,7 +749,7 @@ mod tests {
             "Driver={ODBC Driver 18 for SQL Server};Server=s;UID=u;PWD=***;X=1"
         );
         let spec = ConnectionSpec::new(ConnectionTarget::Odbc(s.into()));
-        assert!(spec.secrets().contains(&"a;Sek}r3t".to_string()));
+        assert!(spec.secrets().iter().any(|i| i == "a;Sek}r3t"));
         assert!(!redact_odbc(s).contains("Sek"));
         assert_eq!(redact_odbc("DSN=x;Trusted;"), "DSN=x;Trusted;");
         assert_eq!(redact_odbc("PWD={unclosed;x"), "PWD=***");

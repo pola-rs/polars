@@ -2,9 +2,10 @@
 use std::sync::Arc;
 
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{AnyValue, Column, DataType};
+use polars_core::prelude::{AnyValue, ArrayRef, Column, DataType, IdxSize, PlSmallStr};
 use polars_core::scalar::Scalar;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
+use polars_core::utils::polars_arrow::array::{Array, BinaryViewArrayGeneric, View, ViewType};
 use polars_error::{PolarsResult, polars_err};
 use polars_io::RowIndex;
 use polars_io::predicates::ScanIOPredicate;
@@ -15,11 +16,18 @@ use polars_utils::slice_enum::Slice;
 
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
 use crate::nodes::io_sources::multi_scan::components::column_selector::builder::ColumnSelectorBuilder;
+use crate::nodes::io_sources::multi_scan::components::column_selector::transform::ColumnTransform;
 use crate::nodes::io_sources::multi_scan::components::equality_keys::{EqualityProbe, ProbeKeep};
 use crate::nodes::io_sources::multi_scan::components::errors::missing_column_err;
+use crate::nodes::io_sources::multi_scan::components::physical_position::{
+    DerivedColumns, OutputSelector, PhysicalPosition,
+};
 use crate::nodes::io_sources::multi_scan::components::projection::Projection;
 use crate::nodes::io_sources::multi_scan::components::row_deletions::ExternalFilterMask;
 use crate::nodes::io_sources::multi_scan::pipeline::models::ExtraOperations;
+
+/// Sparse is below this fraction: kept rows of a filter, or used bytes of a buffer.
+const SPARSE_FRACTION: f64 = 0.5;
 
 /// Apply extra operations onto morsels originating from a reader. This should be initialized
 /// per-reader (it contains e.g. file path).
@@ -29,13 +37,14 @@ pub enum ApplyExtraOps {
     /// the same schema. The initialized state can then be executed potentially in parallel by wrapping
     /// in Arc.
     Uninitialized {
-        final_output_schema: SchemaRef,
+        derived_columns: Option<DerivedColumns>,
+        final_output_schema: Arc<Schema>,
         projection: Projection,
         cast_columns_policy: CastColumnsPolicy,
         missing_columns_policy: MissingColumnsPolicy,
         extra_ops: ExtraOperations,
         /// If set, the schema to narrow the output to after the predicate (if any) was evaluated. Must be a subset of `final_output_schema`.
-        output_schema_after_predicate: Option<SchemaRef>,
+        output_schema_after_predicate: Option<Arc<Schema>>,
         /// This here so that we can get the include file path name if needed.
         scan_source: ScanSource,
         scan_source_idx: usize,
@@ -44,23 +53,32 @@ pub enum ApplyExtraOps {
         external_filter_mask: Option<ExternalFilterMask>,
         /// Iceberg equality deletes. Its key columns must be in `final_output_schema`.
         equality_probe: Option<EqualityProbe>,
+        /// See `FileReader::disjoint_view_ranges`.
+        disjoint_view_ranges: bool,
     },
 
     /// Note: These fields are ordered according to the order in which they are applied.
     Initialized {
         /// Physical - i.e. applied before `external_filter_mask`. This is calculated in `initialize()` if needed.
         physical_pre_slice: Option<Slice>,
+        /// Column name of a position attached here, before deletes remove rows.
+        post_position: Option<PlSmallStr>,
         external_filter_mask: Option<ExternalFilterMask>,
         equality_probe: Option<EqualityProbeStep>,
         /// `(_, insertion_position)`
         row_index: Option<(RowIndex, usize)>,
         /// This will have include_file_paths, hive columns, missing columns.
-        column_selectors: Option<Vec<ColumnSelector>>,
+        column_selectors: Option<Vec<OutputSelector>>,
         predicate: Option<ScanIOPredicate>,
         /// Indices of the columns to keep, applied after evaluating the predicate and before it
         /// filters the rows (so that columns only needed by the predicate are not gathered).
         output_projection_after_predicate: Option<Vec<usize>>,
+        /// Copy out the strings a sparse predicate keeps.
+        compact_sparse_filter: bool,
     },
+
+    /// Only column picks, renames and constants. These cannot fail, so the bridge applies them.
+    Columns(InlineColumns),
 
     /// No-op.
     Noop,
@@ -71,6 +89,7 @@ impl ApplyExtraOps {
         match self {
             ApplyExtraOps::Uninitialized { .. } => "Uninitialized",
             ApplyExtraOps::Initialized { .. } => "Initialized",
+            ApplyExtraOps::Columns(_) => "Columns",
             ApplyExtraOps::Noop => "Noop",
         }
     }
@@ -78,14 +97,15 @@ impl ApplyExtraOps {
     pub fn initialize(
         self,
         // Schema of the incoming morsels.
-        incoming_schema: &SchemaRef,
+        incoming_schema: &Arc<Schema>,
     ) -> PolarsResult<Self> {
         use ApplyExtraOps::*;
         match self {
-            Initialized { .. } => panic!("ApplyExtraOps already initialized"),
+            Initialized { .. } | Columns(_) => panic!("ApplyExtraOps already initialized"),
             Noop => Ok(Noop),
 
             Uninitialized {
+                derived_columns,
                 final_output_schema,
                 projection,
                 cast_columns_policy,
@@ -105,6 +125,7 @@ impl ApplyExtraOps {
                 hive_parts,
                 external_filter_mask,
                 equality_probe,
+                disjoint_view_ranges,
             } => {
                 // Negative slice should have been resolved earlier.
                 if let Some(Slice::Negative { .. }) = pre_slice {
@@ -119,10 +140,26 @@ impl ApplyExtraOps {
                 // Tracks if the input already has all columns in the right order and type.
                 let mut is_input_passthrough = incoming_schema.len() == final_output_schema.len();
 
-                for (output_index, (output_name, output_dtype)) in
-                    final_output_schema.iter().enumerate()
-                {
-                    let selector = if output_index == file_path_col_idx {
+                let position_index =
+                    match derived_columns.as_ref().and_then(|c| c.position.as_ref()) {
+                        Some(PhysicalPosition::Reader(name)) => {
+                            Some(incoming_schema.index_of(name).ok_or_else(|| {
+                                polars_err!(
+                                    ComputeError:
+                                    "file row position: reader did not emit '{name}'"
+                                )
+                            })?)
+                        },
+                        // Appended after the incoming columns.
+                        Some(PhysicalPosition::Post(_)) => Some(incoming_schema.len()),
+                        None => None,
+                    };
+
+                let base_selector = |output_index: usize,
+                                     output_name: &PlSmallStr,
+                                     output_dtype: &DataType|
+                 -> PolarsResult<ColumnSelector> {
+                    Ok(if output_index == file_path_col_idx {
                         ColumnSelector::Constant(Box::new((
                             include_file_paths.clone().unwrap(),
                             Scalar::new(
@@ -197,10 +234,34 @@ impl ApplyExtraOps {
                                 return Err(missing_column_err(output_name));
                             },
                         }
+                    })
+                };
+
+                for (output_index, (output_name, output_dtype)) in
+                    final_output_schema.iter().enumerate()
+                {
+                    let derived = derived_columns
+                        .as_ref()
+                        .and_then(|c| c.columns.iter().find(|d| d.name == *output_name));
+                    let selector = if let Some(derived) = derived {
+                        let stored = derived
+                            .kind
+                            .reads_stored()
+                            .then(|| base_selector(output_index, output_name, output_dtype))
+                            .transpose()?;
+                        derived.bind(stored, position_index)?
+                    } else {
+                        OutputSelector::Select(base_selector(
+                            output_index,
+                            output_name,
+                            output_dtype,
+                        )?)
                     };
 
                     is_input_passthrough &= match &selector {
-                        ColumnSelector::Position(input_index) => *input_index == output_index,
+                        OutputSelector::Select(ColumnSelector::Position(input_index)) => {
+                            *input_index == output_index
+                        },
                         _ => false,
                     };
 
@@ -213,13 +274,15 @@ impl ApplyExtraOps {
                             .key_names()
                             .iter()
                             .map(|name| {
-                                let idx = final_output_schema.index_of(name).ok_or_else(|| {
-                                    polars_err!(
-                                        ComputeError:
-                                        "iceberg equality deletes: key column {name} is not read"
-                                    )
-                                })?;
-                                PolarsResult::Ok(column_selectors[idx].clone())
+                                // Keys read the file's column, also under a derived name.
+                                let (idx, _, dtype) =
+                                    final_output_schema.get_full(name).ok_or_else(|| {
+                                        polars_err!(
+                                            ComputeError:
+                                            "iceberg equality deletes: key column {name} is not read"
+                                        )
+                                    })?;
+                                base_selector(idx, name, dtype)
                             })
                             .collect::<PolarsResult<_>>()?;
                         PolarsResult::Ok(EqualityProbeStep {
@@ -243,28 +306,56 @@ impl ApplyExtraOps {
                             .collect::<Vec<_>>()
                     });
 
+                let post_position = derived_columns
+                    .and_then(|c| c.position)
+                    .filter(|p| p.is_post())
+                    .map(|p| p.name().clone());
+
                 let out = Self::Initialized {
                     physical_pre_slice: pre_slice,
+                    post_position,
                     external_filter_mask,
                     equality_probe,
                     row_index: row_index.map(|ri| (ri, row_index_col_idx)),
                     column_selectors,
                     predicate: predicate.map(|x| x.scan_io_predicate),
                     output_projection_after_predicate,
+                    compact_sparse_filter: disjoint_view_ranges,
                 };
 
                 // Return a `Noop` if our initialized state does not have any operations. Downstream
-                // can see the `Noop` and avoid running through an extra distributor pipeline.
+                // can see the `Noop` and skip the post queue.
                 let out = match out {
                     Initialized {
                         physical_pre_slice: None,
+                        post_position: None,
                         external_filter_mask: None,
                         equality_probe: None,
                         row_index: None,
                         column_selectors: None,
                         predicate: None,
                         output_projection_after_predicate: None,
+                        compact_sparse_filter: _,
                     } => Self::Noop,
+
+                    Initialized {
+                        physical_pre_slice: None,
+                        post_position: None,
+                        external_filter_mask: None,
+                        equality_probe: None,
+                        row_index: None,
+                        predicate: None,
+                        column_selectors: Some(ref column_selectors),
+                        ref output_projection_after_predicate,
+                        compact_sparse_filter: _,
+                    } => match InlineColumns::new(
+                        column_selectors,
+                        output_projection_after_predicate.as_deref(),
+                    ) {
+                        Some(columns) if columns.is_identity(incoming_schema.len()) => Self::Noop,
+                        Some(columns) => Self::Columns(columns),
+                        None => out,
+                    },
 
                     Initialized { .. } => out,
 
@@ -286,17 +377,23 @@ impl ApplyExtraOps {
     ) -> PolarsResult<()> {
         let Self::Initialized {
             physical_pre_slice,
+            post_position,
             external_filter_mask,
             equality_probe,
             row_index,
             column_selectors,
             predicate,
             output_projection_after_predicate,
+            compact_sparse_filter,
         } = ({
             use ApplyExtraOps::*;
 
             match self {
                 Noop => return Ok(()),
+                Columns(columns) => {
+                    columns.apply(df);
+                    return Ok(());
+                },
                 Uninitialized { .. } => panic!("ApplyExtraOps not initialized"),
                 Initialized { .. } => self,
             }
@@ -316,6 +413,17 @@ impl ApplyExtraOps {
             local_slice_offset = slice.positive_offset();
 
             *df = df.slice(slice)
+        }
+
+        // Attached before deletes, from unfiltered morsels in order.
+        if let Some(name) = post_position {
+            let start = current_row_position
+                .num_physical_rows()
+                .saturating_add(local_slice_offset);
+            let offset = IdxSize::try_from(start)
+                .map_err(|_| polars_err!(ComputeError: "file row position overflows IdxSize"))?;
+            let column = Column::new_row_index(name.clone(), offset, df.height())?;
+            df.with_column(column)?;
         }
 
         if let Some(external_filter_mask) = external_filter_mask {
@@ -385,10 +493,179 @@ impl ApplyExtraOps {
         }
 
         if let Some(mask) = mask {
+            let height_before = df.height();
             *df = df.filter_seq(mask.bool().expect("predicate not boolean"))?;
+
+            // The values a sparse filter keeps should not keep the dropped ones alive.
+            if *compact_sparse_filter
+                && (df.height() as f64) < SPARSE_FRACTION * height_before as f64
+            {
+                compact_sparse_view_columns(df);
+            }
         }
 
         Ok(())
+    }
+}
+
+/// Copies out the String and Binary values of `df` that are sparse in their buffers.
+fn compact_sparse_view_columns(df: &mut DataFrame) {
+    // SAFETY: The columns keep their names, dtypes and lengths.
+    for column in unsafe { df.columns_mut_retain_schema() } {
+        let s = match column {
+            Column::Series(s) => s,
+            // A one-row scalar owns its value: drop the array it came from.
+            Column::Scalar(s)
+                if s.len() == 1 && matches!(s.dtype(), DataType::String | DataType::Binary) =>
+            {
+                s.map_scalar(|scalar| scalar);
+                continue;
+            },
+            _ => continue,
+        };
+        let compacted: Vec<Option<ArrayRef>> = match s.dtype() {
+            DataType::String => (s.str().unwrap().downcast_iter())
+                .map(|arr| compact_sparse_values(arr).map(|arr| arr.boxed()))
+                .collect(),
+            DataType::Binary => (s.binary().unwrap().downcast_iter())
+                .map(|arr| compact_sparse_values(arr).map(|arr| arr.boxed()))
+                .collect(),
+            _ => continue,
+        };
+        if compacted.iter().all(Option::is_none) {
+            continue;
+        }
+        // SAFETY: The values, lengths and nulls are unchanged.
+        let chunks = unsafe { s.chunks_mut() };
+        for (chunk, compacted) in chunks.iter_mut().zip(compacted) {
+            if let Some(compacted) = compacted {
+                *chunk = compacted;
+            }
+        }
+    }
+}
+
+/// Below this the copy is not worth it, as `gc` allocates at least one block.
+const GC_MIN_BUFFER_LEN: usize = 32 * 1024;
+
+/// Copies out the values of `arr` if they are sparse in its buffers, or returns `None`.
+fn compact_sparse_values<T: ViewType + ?Sized>(
+    arr: &BinaryViewArrayGeneric<T>,
+) -> Option<BinaryViewArrayGeneric<T>> {
+    if arr.total_buffer_len() < GC_MIN_BUFFER_LEN
+        || arr.total_bytes_len() as f64 >= SPARSE_FRACTION * arr.total_buffer_len() as f64
+    {
+        return None;
+    }
+    // Null rows' views may hold a value; clear them so they are not copied.
+    let views = match arr.validity() {
+        Some(validity) => arr
+            .views()
+            .iter()
+            .zip(validity.iter())
+            .map(|(v, is_valid)| if is_valid { *v } else { View::default() })
+            .collect::<Vec<_>>()
+            .into(),
+        None => arr.views().clone(),
+    };
+    // SAFETY: the views are the array's own or empty.
+    let arr = unsafe {
+        BinaryViewArrayGeneric::<T>::new_unchecked_unknown_md(
+            arr.dtype().clone(),
+            views,
+            arr.data_buffers().clone(),
+            arr.validity().cloned(),
+            Some(arr.total_buffer_len()),
+        )
+    };
+    Some(arr.gc())
+}
+
+/// Column-only post work: column picks, renames and constants.
+#[derive(Debug)]
+pub struct InlineColumns(Box<[InlineColumn]>);
+
+#[derive(Debug, Clone)]
+enum InlineColumn {
+    /// The input column at `idx`, renamed to `name` if set.
+    Input {
+        idx: usize,
+        name: Option<PlSmallStr>,
+    },
+    /// `(column_name, value)`
+    Constant(Box<(PlSmallStr, Scalar)>),
+}
+
+impl InlineColumns {
+    /// `None` if any selector, also one narrowed away, is not column-only.
+    fn new(column_selectors: &[OutputSelector], projection: Option<&[usize]>) -> Option<Self> {
+        let columns = column_selectors
+            .iter()
+            .map(|selector| match selector {
+                OutputSelector::Select(selector) => InlineColumn::new(selector),
+                OutputSelector::Derived(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        Some(Self(match projection {
+            Some(idxs) => idxs.iter().map(|&i| columns[i].clone()).collect(),
+            None => columns.into(),
+        }))
+    }
+
+    /// Whether the output equals the input.
+    fn is_identity(&self, input_width: usize) -> bool {
+        self.0.len() == input_width
+            && self
+                .0
+                .iter()
+                .enumerate()
+                .all(|(i, c)| matches!(c, InlineColumn::Input { idx, name: None } if *idx == i))
+    }
+
+    pub fn apply(&self, df: &mut DataFrame) {
+        let height = df.height();
+
+        let columns = self
+            .0
+            .iter()
+            .map(|c| match c {
+                InlineColumn::Input { idx, name } => {
+                    let column = df.columns()[*idx].clone();
+                    match name {
+                        Some(name) => column.with_name(name.clone()),
+                        None => column,
+                    }
+                },
+                InlineColumn::Constant(parts) => {
+                    let (name, scalar) = parts.as_ref();
+                    Column::new_scalar(name.clone(), scalar.clone(), height)
+                },
+            })
+            .collect();
+
+        // SAFETY: all columns have `height` rows and the output schema's names.
+        *df = unsafe { DataFrame::new_unchecked(height, columns) };
+    }
+}
+
+impl InlineColumn {
+    /// `None` if the selector is not column-only.
+    fn new(selector: &ColumnSelector) -> Option<Self> {
+        Some(match selector {
+            ColumnSelector::Position(idx) => Self::Input {
+                idx: *idx,
+                name: None,
+            },
+            ColumnSelector::Constant(parts) => Self::Constant(parts.clone()),
+            ColumnSelector::Transformed(parts) => match parts.as_ref() {
+                (ColumnSelector::Position(idx), ColumnTransform::Rename { name }) => Self::Input {
+                    idx: *idx,
+                    name: Some(name.clone()),
+                },
+                _ => return None,
+            },
+        })
     }
 }
 

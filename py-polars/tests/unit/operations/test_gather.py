@@ -9,7 +9,7 @@ import pyarrow as pa
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError, OutOfBoundsError
+from polars.exceptions import OutOfBoundsError
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
@@ -111,22 +111,22 @@ def test_list_get_null_on_oob_false_success() -> None:
 def test_list_get_null_on_oob_false_failure() -> None:
     # test Series (single offset) with nulls
     s_nulls = pl.Series("a", [[1, 2], None, [1, 2, 3]])
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         s_nulls.list.get(2, null_on_oob=False)
 
     # test Expr (multiple offsets) with nulls
     df = s_nulls.to_frame().with_columns(pl.lit(2).alias("idx"))
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.select(pl.col("a").list.get("idx", null_on_oob=False))
 
     # test Series (single offset) with no nulls
     s_no_nulls = pl.Series("a", [[1, 2], [1], [1, 2, 3]])
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         s_no_nulls.list.get(2, null_on_oob=False)
 
     # test Expr (multiple offsets) with no nulls
     df = s_no_nulls.to_frame().with_columns(pl.lit(2).alias("idx"))
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.select(pl.col("a").list.get("idx", null_on_oob=False))
 
 

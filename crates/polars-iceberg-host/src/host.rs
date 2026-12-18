@@ -1,8 +1,9 @@
-//! Host functions of `iceberg.v1`: storage over `PolarsObjectStore`, executed on the Polars IO
-//! runtime.
+//! Host functions of the Iceberg plugin contracts (`iceberg.v2` uses those of `iceberg.v1`):
+//! storage over `PolarsObjectStore`, executed on the Polars IO runtime, and the call of a plugin.
 use std::ffi::c_void;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use object_store::ObjectStoreExt;
@@ -19,10 +20,11 @@ use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
-use crate::io::iceberg_plugin::metadata_cache::{ScopedMetadataCache, is_cacheable};
+use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
+use crate::{HostError, HostResult};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
-pub(super) struct HostCtx {
+struct HostCtx {
     /// `storage_options` and credential provider of the scan.
     pub cloud_options: Option<CloudOptions>,
     pub metadata_cache: Option<ScopedMetadataCache>,
@@ -47,7 +49,7 @@ impl HostCtx {
 /// distinguishes `NOT_FOUND` and `IO`; this restores e.g. `PermissionDenied` when the plugin
 /// fails with one of them.
 #[derive(Clone, Default)]
-pub(super) struct IoErrorKinds(Arc<Mutex<Vec<(String, std::io::ErrorKind)>>>);
+struct IoErrorKinds(Arc<Mutex<Vec<(String, std::io::ErrorKind)>>>);
 
 impl IoErrorKinds {
     /// The kind of the storage error a plugin error message was made from: the plugin adds
@@ -322,4 +324,69 @@ unsafe extern "C" fn storage_head(
             Ok(meta.size)
         })
     })
+}
+
+/// Call a plugin's `plan` with the host functions. Blocks.
+pub(crate) fn call_plugin<O>(
+    plugin_name: &str,
+    verbose: bool,
+    cloud_options: Option<CloudOptions>,
+    metadata_cache: Option<ScopedMetadataCache>,
+    plan: impl FnOnce(&Host) -> FfiResult<O>,
+) -> HostResult<O> {
+    let ctx = HostCtx {
+        cloud_options,
+        metadata_cache,
+        io_error_kinds: Default::default(),
+    };
+    let host = ctx.host();
+
+    let output = plan(&host).into_result().map_err(|e| {
+        let io_kind = ctx.io_error_kinds.kind_of(&e.message());
+        ffi_to_host_err(e, plugin_name, io_kind)
+    })?;
+
+    if verbose && let Some(c) = &ctx.metadata_cache {
+        // Same message as the PyIceberg planner.
+        eprintln!(
+            "IcebergScanResolver: to_dataset_scan(): metadata file cache: hits: {}, misses: {}, \
+            cached bytes: {}",
+            c.stats.hits.load(Ordering::Relaxed),
+            c.stats.misses.load(Ordering::Relaxed),
+            c.cache.total_bytes(),
+        );
+    }
+
+    Ok(output)
+}
+
+fn ffi_to_host_err(e: FfiError, plugin: &str, io_kind: Option<std::io::ErrorKind>) -> HostError {
+    if e.kind() == FfiErrorKind::INVALID_INPUT {
+        // Reported with the plugin's message, like the parameter errors of the PyIceberg planner.
+        return HostError::InvalidInput(e.message());
+    }
+    if e.kind() == FfiErrorKind::NOT_IMPLEMENTED {
+        // Unsupported table features, e.g. non-Parquet files.
+        return HostError::NotImplemented(format!("{plugin}: {}", e.message()));
+    }
+    let io_kind = match e.kind() {
+        FfiErrorKind::NOT_FOUND => Some(std::io::ErrorKind::NotFound),
+        // Storage errors keep their Python exception type (e.g. `PermissionError`), as with the
+        // PyIceberg planner.
+        FfiErrorKind::IO => Some(
+            io_kind
+                .filter(|k| *k != std::io::ErrorKind::NotFound)
+                .unwrap_or(std::io::ErrorKind::Other),
+        ),
+        _ => None,
+    };
+    if let Some(kind) = io_kind {
+        let e = std::io::Error::new(kind, format!("{plugin}: {}", e.message()));
+        return PolarsError::from(e).into();
+    }
+    polars_err!(
+        ComputeError: "{} failed ({}): {}",
+        plugin, e.kind().name(), e.message()
+    )
+    .into()
 }

@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         FileSource,
         ParallelStrategy,
         ParquetDecryption,
+        RowLineage,
         SchemaDict,
         StorageOptionsDict,
     )
@@ -474,7 +475,7 @@ def read_parquet_metadata(
         source = normalize_filepath(source, check_not_directory=False)
 
     credential_provider_builder = _init_credential_provider_builder(
-        credential_provider, source, storage_options, "scan_parquet"
+        credential_provider, source, storage_options, "read_parquet_metadata"
     )
     del credential_provider
 
@@ -545,6 +546,7 @@ def scan_parquet(
     _expand_paths: bool = True,
     _column_mapping: ColumnMapping | None = None,
     _default_values: DefaultFieldValues | None = None,
+    _row_lineage: RowLineage | None = None,
     _deletion_files: DeletionFiles | None = None,
     _table_statistics: DataFrame | None = None,
     _table_statistics_tight: bool = False,
@@ -552,6 +554,8 @@ def scan_parquet(
     _row_count: tuple[int, int] | None = None,
     _source_sizes: Sequence[int] | None = None,
     _resolve_heavy_sources: int | None = None,
+    _file_row_position: str | None = None,
+    _file_ids: tuple[str, Sequence[int]] | None = None,
 ) -> LazyFrame:
     """
     Lazily read from a local or cloud-hosted parquet file (or files).
@@ -765,6 +769,8 @@ def scan_parquet(
             extra_columns=extra_columns,
             missing_columns=missing_columns,
             include_file_paths=include_file_paths,
+            file_row_position=_file_row_position,
+            file_ids=_file_ids,
             glob=glob,
             expand_paths=_expand_paths,
             hidden_file_prefix=(
@@ -781,6 +787,7 @@ def scan_parquet(
             credential_provider=credential_provider_builder,
             column_mapping=_column_mapping,
             default_values=_default_values,
+            row_lineage=_row_lineage,
             deletion_files=_deletion_files,
             table_statistics=_table_statistics,
             table_statistics_tight=_table_statistics_tight,

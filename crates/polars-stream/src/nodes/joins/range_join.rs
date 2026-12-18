@@ -2,7 +2,7 @@ use std::mem;
 use std::ops::BitAnd;
 
 use polars_arrow::array::builder::ShareStrategy;
-use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
@@ -12,6 +12,7 @@ use polars_ops::series::{SearchSortedSide, search_sorted};
 
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::nodes::in_memory_sink::InMemorySinkNode;
 use crate::nodes::joins::utils::JoinPayload;
@@ -52,8 +53,8 @@ pub struct RangeJoinNode {
 struct RangeJoinParams {
     /// The schemas of the columns that are output: without the temporary key columns, which are
     /// never gathered.
-    point_schema: SchemaRef,
-    interval_schema: SchemaRef,
+    point_schema: Arc<Schema>,
+    interval_schema: Arc<Schema>,
     payloads: Option<(JoinPayload, JoinPayload)>,
     point_on: PlSmallStr,
     point_tmp_key_col: Option<PlSmallStr>,
@@ -83,9 +84,9 @@ impl RangeJoinParams {
 impl RangeJoinNode {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left_schema: SchemaRef,
-        right_schema: SchemaRef,
-        projected_output: Option<&SchemaRef>,
+        left_schema: Arc<Schema>,
+        right_schema: Arc<Schema>,
+        projected_output: Option<&Arc<Schema>>,
         left_on: Vec<PlSmallStr>,
         right_on: Vec<PlSmallStr>,
         tmp_left_key_cols: Vec<Option<PlSmallStr>>,
@@ -93,7 +94,7 @@ impl RangeJoinNode {
         descending: bool,
         args: JoinArgs,
         options: IEJoinOptions,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         let left_is_point = left_is_point(&left_on, &right_on, &args);
         let ops_n = if options.operator2.is_some() { 2 } else { 1 };
@@ -186,7 +187,7 @@ impl RangeJoinNode {
                 (point, interval)
             }
         });
-        let without_tmp = |schema: SchemaRef, tmp_cols: &[&Option<PlSmallStr>]| {
+        let without_tmp = |schema: Arc<Schema>, tmp_cols: &[&Option<PlSmallStr>]| {
             let mut schema = (*schema).clone();
             for col in tmp_cols.iter().copied().flatten() {
                 schema.shift_remove(col);
@@ -218,7 +219,7 @@ impl RangeJoinNode {
             args,
         };
         RangeJoinNode {
-            state: RangeJoinState::Build(InMemorySinkNode::new(input_point_schema, task_metrics)),
+            state: RangeJoinState::Build(InMemorySinkNode::new(input_point_schema, metrics)),
             params,
         }
     }

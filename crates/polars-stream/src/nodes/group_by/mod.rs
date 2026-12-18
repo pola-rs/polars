@@ -215,10 +215,8 @@ impl GroupByNode {
             num_inputs,
             num_pipelines,
             tuning: GroupByTuning::from_env(),
-            spill_ctx: MostRecentSpillContext::new(
-                "group-by".into(),
-                metrics_registry.task_metrics(),
-            ),
+            spill_ctx: metrics_registry
+                .spill_context("group-by".into(), MostRecentSpillContext::new),
             estimated_groups: metrics_registry
                 .new_counter("group_by.estimated_groups", MetricUnit::Unit),
             actual_groups: metrics_registry.new_counter("group_by.actual_groups", MetricUnit::Unit),
@@ -391,7 +389,7 @@ impl GroupByNode {
         state: &StreamingExecutionState,
     ) -> PolarsResult<Vec<StoredPartition>> {
         let spill_ctx =
-            MostRecentSpillContext::new("group-by-partition".into(), state.task_metrics.clone());
+            state.spill_context("group-by-partition".into(), MostRecentSpillContext::new);
         let mut stored: Vec<StoredPartition> = (0..partitioner.num_partitions())
             .map(|p| StoredPartition::new(p, self.num_inputs, spill_ctx.clone()))
             .collect();

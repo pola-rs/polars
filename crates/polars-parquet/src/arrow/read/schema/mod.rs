@@ -9,8 +9,8 @@ mod metadata;
 pub(crate) use convert::*;
 pub use convert::{parquet_to_arrow_schema, parquet_to_arrow_schema_with_options};
 pub use metadata::{read_custom_key_value_metadata, read_schema_from_metadata};
-use polars_error::{PolarsResult, polars_ensure};
-use polars_utils::aliases::{InitHashMaps, PlHashMap, PlHashSet};
+use polars_error::PolarsResult;
+use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_str::PlSmallStr;
 
 use self::metadata::parse_key_value_metadata;
@@ -80,11 +80,8 @@ pub fn infer_schema_with_options(
     options: &SchemaInferenceOptions,
 ) -> PolarsResult<ArrowSchema> {
     let fields = file_metadata.schema().fields();
-    let mut seen = PlHashSet::with_capacity(fields.len());
-    for f in fields {
-        polars_ensure!(seen.insert(f.name()), duplicate = f.name());
-    }
-
+    // Before decoding the Arrow schema hint, so repeated names are reported over a bad hint.
+    ensure_unique_names(fields)?;
     let mut metadata = parse_key_value_metadata(file_metadata.key_value_metadata());
 
     let arrow_hints = read_schema_from_metadata(&mut metadata)?;

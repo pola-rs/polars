@@ -33,6 +33,10 @@ pub fn expand_expression(
         return Ok(());
     }
 
+    let schema = ExpansionSchema {
+        fields: schema,
+        legacy_element: schema.contains(POLARS_ELEMENT),
+    };
     expand_expression_rec(expr, ignored_selector_columns, schema, out, opt_flags)?;
     Ok(())
 }
@@ -130,10 +134,18 @@ fn function_input_wildcard_expansion(function: &FunctionExpr) -> FunctionExpansi
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExpansionSchema<'a> {
+    fields: &'a Schema,
+    // `eval` accepts `pl.col("")` and `pl.first()` as aliases for `pl.element()`.
+    // A match arm also binds an element, but has no legacy aliases.
+    legacy_element: bool,
+}
+
 fn expand_expression_by_combination(
     exprs: &[Expr],
     ignored_selector_columns: &PlIndexSet<PlSmallStr>,
-    schema: &Schema,
+    schema: ExpansionSchema<'_>,
     out: &mut Vec<Expr>,
     opt_flags: &mut OptFlags,
     f: impl Fn(&[Expr]) -> Expr,
@@ -204,7 +216,7 @@ fn expand_expression_by_combination(
 fn expand_single(
     subexpr: &Expr,
     ignored_selector_columns: &PlIndexSet<PlSmallStr>,
-    schema: &Schema,
+    schema: ExpansionSchema<'_>,
     out: &mut Vec<Expr>,
     opt_flags: &mut OptFlags,
     f: impl Fn(Expr) -> Expr,
@@ -222,7 +234,7 @@ fn expand_single(
 fn try_expand_single(
     subexpr: &Expr,
     ignored_selector_columns: &PlIndexSet<PlSmallStr>,
-    schema: &Schema,
+    schema: ExpansionSchema<'_>,
     out: &mut Vec<Expr>,
     opt_flags: &mut OptFlags,
     f: impl Fn(Expr) -> PolarsResult<Expr>,
@@ -264,7 +276,7 @@ pub(crate) fn needs_expansion(expr: &Expr) -> bool {
 fn expand_expression_rec(
     expr: &Expr,
     ignored_selector_columns: &PlIndexSet<PlSmallStr>,
-    schema: &Schema,
+    schema: ExpansionSchema<'_>,
     out: &mut Vec<Expr>,
     opt_flags: &mut OptFlags,
 ) -> PolarsResult<usize> {
@@ -275,7 +287,7 @@ fn expand_expression_rec(
 fn expand_expression_rec_inner(
     expr: &Expr,
     ignored_selector_columns: &PlIndexSet<PlSmallStr>,
-    schema: &Schema,
+    schema: ExpansionSchema<'_>,
     out: &mut Vec<Expr>,
     opt_flags: &mut OptFlags,
 ) -> PolarsResult<usize> {
@@ -293,19 +305,18 @@ fn expand_expression_rec_inner(
             )?
         },
 
-        // Backwards compatibility. We previously allowed `pl.col("")` and `pl.first()`
-        Expr::Column(column) if schema.contains(POLARS_ELEMENT) && column.is_empty() => {
+        Expr::Column(column) if schema.legacy_element && column.is_empty() => {
             out.push(Expr::Element)
         },
         Expr::Selector(Selector::ByIndex { indices, strict: _ })
-            if schema.contains(POLARS_ELEMENT) && indices.len() == 1 && indices[0] == 0 =>
+            if schema.legacy_element && indices.len() == 1 && indices[0] == 0 =>
         {
             out.push(Expr::Element)
         },
 
         Expr::Column(_) => out.push(expr.clone()),
         Expr::Selector(selector) => {
-            let mut schema = std::borrow::Cow::Borrowed(schema);
+            let mut schema = std::borrow::Cow::Borrowed(schema.fields);
 
             // Remove `element()` and `field()` for selectors.
             if schema.contains(POLARS_ELEMENT) {
@@ -652,13 +663,12 @@ fn expand_expression_rec_inner(
                             |e| e,
                         )?;
                         for e in tmp_out {
-                            let dtype = e.to_field(schema)?.dtype;
+                            let dtype = e.to_field(schema.fields)?.dtype;
 
                             let DataType::Struct(fields) = dtype else {
                                 polars_bail!(op = "struct.field", &dtype);
                             };
-                            let schema = Schema::from_iter(fields);
-                            let fields = selector.into_columns(&schema, &Default::default())?;
+                            let fields = selector.into_columns(&fields, &Default::default())?;
                             out.extend(
                                 fields
                                     .into_iter()
@@ -849,16 +859,19 @@ fn expand_expression_rec_inner(
 
             for expr in tmp {
                 let expr = Arc::new(expr);
-                let expr_dtype = expr.to_field(schema)?.dtype;
+                let expr_dtype = expr.to_field(schema.fields)?.dtype;
                 let element_dtype = variant.element_dtype(&expr_dtype)?;
-                let mut evaluation_schema = schema.clone();
-                evaluation_schema.insert(get_pl_element_name(), element_dtype.clone());
+                let mut evaluation_schema = schema.fields.clone();
+                evaluation_schema.with_column(get_pl_element_name(), element_dtype.clone());
 
                 let start_length = out.len();
                 expand_expression_rec(
                     evaluation,
                     &Default::default(),
-                    &evaluation_schema,
+                    ExpansionSchema {
+                        fields: &evaluation_schema,
+                        legacy_element: true,
+                    },
                     out,
                     opt_flags,
                 )?;
@@ -870,6 +883,62 @@ fn expand_expression_rec_inner(
                         variant: *variant,
                     };
                 }
+            }
+        },
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch {
+            expr,
+            arms,
+            default,
+        } => {
+            let mut unions = Vec::with_capacity(1);
+            expand_expression_rec(
+                expr,
+                ignored_selector_columns,
+                schema,
+                &mut unions,
+                opt_flags,
+            )?;
+            let mut single = |e: &Expr, fields: &Schema| {
+                let mut out = Vec::with_capacity(1);
+                let schema = ExpansionSchema {
+                    fields,
+                    legacy_element: false,
+                };
+                expand_expression_rec(e, &Default::default(), schema, &mut out, opt_flags)?;
+                polars_ensure!(
+                    out.len() == 1,
+                    InvalidOperation: "each arm and the default of `union.match` must be a single expression"
+                );
+                Ok(out.pop().unwrap())
+            };
+            for union in unions {
+                let dtype = union.to_field(schema.fields)?.dtype;
+                // Lowering rejects a non-union input; until then the arms see the outer schema.
+                let arms = arms
+                    .iter()
+                    .map(|(name, arm)| {
+                        let arm_schema = match &dtype {
+                            DataType::Union(fields) => {
+                                Some(crate::plans::union_arm_schema(schema.fields, fields, name)?)
+                            },
+                            _ => None,
+                        };
+                        Ok((
+                            name.clone(),
+                            single(arm, arm_schema.as_ref().unwrap_or(schema.fields))?,
+                        ))
+                    })
+                    .collect::<PolarsResult<Vec<_>>>()?;
+                let default = default
+                    .as_deref()
+                    .map(|d| single(d, schema.fields).map(Arc::new))
+                    .transpose()?;
+                out.push(Expr::UnionMatch {
+                    expr: Arc::new(union),
+                    arms,
+                    default,
+                });
             }
         },
         #[cfg(feature = "dtype-struct")]
@@ -890,16 +959,19 @@ fn expand_expression_rec_inner(
             for expr in expr_out {
                 let expr = Arc::new(expr);
 
-                let expr_dtype = expr.to_field(schema)?.dtype;
-                let mut evaluation_schema = schema.clone();
-                evaluation_schema.insert(get_pl_structfields_name(), expr_dtype.clone());
+                let expr_dtype = expr.to_field(schema.fields)?.dtype;
+                let mut evaluation_schema = schema.fields.clone();
+                evaluation_schema.with_column(get_pl_structfields_name(), expr_dtype);
 
                 let mut eval = Vec::with_capacity(evaluation.len());
                 for e in evaluation {
                     _ = expand_expression_rec(
                         e,
                         &Default::default(),
-                        &evaluation_schema,
+                        ExpansionSchema {
+                            fields: &evaluation_schema,
+                            ..schema
+                        },
                         &mut eval,
                         opt_flags,
                     )?
@@ -947,7 +1019,7 @@ fn expand_expression_rec_inner(
                 };
                 let dtypes = input
                     .iter()
-                    .map(|e| Ok(e.to_field(schema)?.dtype))
+                    .map(|e| Ok(e.to_field(schema.fields)?.dtype))
                     .collect::<PolarsResult<Vec<_>>>()?;
                 let resolved = callback.call((input, dtypes))?;
                 expand_expression_rec(&resolved, ignored_selector_columns, schema, out, opt_flags)?;

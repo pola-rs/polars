@@ -112,9 +112,14 @@ pub enum AnyValue<'a> {
     // - The array itself
     // - The fields
     #[cfg(feature = "dtype-struct")]
-    Struct(usize, &'a StructArray, &'a [Field]),
+    Struct(usize, &'a StructArray, &'a Arc<Schema>),
     #[cfg(feature = "dtype-struct")]
-    StructOwned(Box<(Vec<AnyValue<'static>>, Vec<Field>)>),
+    StructOwned(Box<(Vec<AnyValue<'static>>, Arc<Schema>)>),
+    /// A union value: the variant index, its value and the variants of the union.
+    #[cfg(feature = "dtype-union")]
+    Union(usize, Box<AnyValue<'a>>, &'a UnionFields),
+    #[cfg(feature = "dtype-union")]
+    UnionOwned(Box<(usize, AnyValue<'static>, UnionFields)>),
     /// An UTF8 encoded string type.
     StringOwned(PlSmallStr),
     Binary(&'a [u8]),
@@ -196,9 +201,15 @@ impl AnyValue<'static> {
             #[cfg(feature = "dtype-struct")]
             DT::Struct(fields) => AV::StructOwned(Box::new((
                 fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|f| AnyValue::default_value(f.dtype(), numeric_to_one, num_list_values))
                     .collect(),
+                fields.clone(),
+            ))),
+            #[cfg(feature = "dtype-union")]
+            DT::Union(fields) => AV::UnionOwned(Box::new((
+                0,
+                AnyValue::default_value(fields.variant(0).dtype(), numeric_to_one, num_list_values),
                 fields.clone(),
             ))),
             #[cfg(feature = "dtype-map")]
@@ -284,16 +295,14 @@ impl AnyValue<'static> {
                 let (values, mut fields) = *payload;
                 let values = values
                     .into_iter()
-                    .zip(&mut fields)
-                    .map(
-                        |(value, field)| match targets.iter().find(|t| t.name == field.name) {
-                            Some(target) => {
-                                field.dtype.adopt_time_units_from(&target.dtype);
-                                value.cast_time_units_like(&target.dtype, strict)
-                            },
-                            None => Ok(value),
+                    .zip(Arc::make_mut(&mut fields).iter_mut())
+                    .map(|(value, (name, dtype))| match targets.get(name) {
+                        Some(target) => {
+                            dtype.adopt_time_units_from(target);
+                            value.cast_time_units_like(target, strict)
                         },
-                    )
+                        None => Ok(value),
+                    })
                     .collect::<PolarsResult<Vec<_>>>()?;
                 Ok(AnyValue::StructOwned(Box::new((values, fields))))
             },
@@ -352,16 +361,20 @@ impl<'a> AnyValue<'a> {
                     unimplemented!("Map AnyValue payload must be a Struct")
                 };
                 DataType::Map(
-                    Box::new(fields[0].dtype().clone()),
-                    Box::new(fields[1].dtype().clone()),
+                    Box::new(fields.field_at(0).unwrap().dtype().clone()),
+                    Box::new(fields.field_at(1).unwrap().dtype().clone()),
                 )
             },
             #[cfg(feature = "dtype-array")]
             Array(s, size) => DataType::Array(Box::new(s.dtype().clone()), *size),
             #[cfg(feature = "dtype-struct")]
-            Struct(_, _, fields) => DataType::Struct(fields.to_vec()),
+            Struct(_, _, fields) => DataType::Struct((*fields).clone()),
             #[cfg(feature = "dtype-struct")]
             StructOwned(payload) => DataType::Struct(payload.1.clone()),
+            #[cfg(feature = "dtype-union")]
+            Union(_, _, fields) => DataType::Union((*fields).clone()),
+            #[cfg(feature = "dtype-union")]
+            UnionOwned(payload) => DataType::Union(payload.2.clone()),
             #[cfg(feature = "dtype-decimal")]
             Decimal(_, p, s) => DataType::Decimal(*p, *s),
             #[cfg(feature = "object")]
@@ -497,6 +510,10 @@ impl<'a> AnyValue<'a> {
             AnyValue::Array(s, _) => s.null_count() == s.len(),
             #[cfg(feature = "dtype-struct")]
             AnyValue::Struct(_, _, _) => self._iter_struct_av().all(|av| av.is_nested_null()),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::Union(_, v, _) => v.is_nested_null(),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::UnionOwned(v) => v.1.is_nested_null(),
             _ => false,
         }
     }
@@ -603,12 +620,12 @@ impl<'a> AnyValue<'a> {
 
             #[cfg(feature = "dtype-categorical")]
             (AnyValue::String(s), DataType::Enum(_, map)) => {
-                AnyValue::CategoricalOwned(map.get_cat(s)?, map.clone())
+                AnyValue::EnumOwned(map.get_cat(s)?, map.clone())
             },
 
             #[cfg(feature = "dtype-categorical")]
             (AnyValue::StringOwned(s), DataType::Enum(_, map)) => {
-                AnyValue::CategoricalOwned(map.get_cat(s)?, map.clone())
+                AnyValue::EnumOwned(map.get_cat(s)?, map.clone())
             },
 
             // to string
@@ -818,15 +835,17 @@ impl<'a> AnyValue<'a> {
             #[cfg(feature = "dtype-struct")]
             Self::StructOwned(values) => Self::StructOwned(Box::new((
                 values.0.into_iter().map(|v| v.to_physical()).collect(),
-                values
-                    .1
-                    .into_iter()
-                    .map(|mut f| {
-                        f.dtype = f.dtype.to_physical();
-                        f
-                    })
-                    .collect(),
+                values.1.map_values(|f| f.dtype().to_physical()).into(),
             ))),
+
+            #[cfg(feature = "dtype-union")]
+            Self::Union(..) | Self::UnionOwned(_) => {
+                let (tag, value, fields) = self.into_static().into_union_owned().unwrap();
+                let DataType::Union(fields) = DataType::Union(fields).to_physical() else {
+                    unreachable!()
+                };
+                Self::UnionOwned(Box::new((tag, value.to_physical(), fields)))
+            },
 
             #[cfg(feature = "dtype-decimal")]
             Self::Decimal(v, _, _) => Self::Int128(v),
@@ -915,6 +934,8 @@ impl AnyValue<'_> {
         match self {
             #[cfg(feature = "dtype-struct")]
             Struct(..) | StructOwned(..) => 0.hash(state),
+            #[cfg(feature = "dtype-union")]
+            Union(..) | UnionOwned(..) => 1.hash(state),
             StringOwned(v) => std::mem::discriminant(&String(v)).hash(state),
             BinaryOwned(v) => std::mem::discriminant(&Binary(v)).hash(state),
             _ => std::mem::discriminant(self).hash(state),
@@ -989,6 +1010,16 @@ impl AnyValue<'_> {
                 if !cheap {
                     v.0.hash(state);
                 }
+            },
+            #[cfg(feature = "dtype-union")]
+            Union(tag, v, _) => {
+                tag.hash(state);
+                v.hash_impl(state, cheap);
+            },
+            #[cfg(feature = "dtype-union")]
+            UnionOwned(v) => {
+                v.0.hash(state);
+                v.1.hash_impl(state, cheap);
             },
             #[cfg(feature = "dtype-decimal")]
             Decimal(v, s, p) => {
@@ -1203,10 +1234,14 @@ impl<'a> AnyValue<'a> {
             #[cfg(feature = "dtype-struct")]
             Struct(idx, arr, fields) => {
                 let avs = struct_to_avs_static(idx, arr, fields);
-                StructOwned(Box::new((avs, fields.to_vec())))
+                StructOwned(Box::new((avs, fields.clone())))
             },
             #[cfg(feature = "dtype-struct")]
             StructOwned(v) => StructOwned(v),
+            #[cfg(feature = "dtype-union")]
+            Union(tag, v, fields) => UnionOwned(Box::new((tag, v.into_static(), fields.clone()))),
+            #[cfg(feature = "dtype-union")]
+            UnionOwned(v) => UnionOwned(v),
             #[cfg(feature = "object")]
             ObjectOwned(v) => ObjectOwned(v),
             #[cfg(feature = "dtype-decimal")]
@@ -1256,8 +1291,9 @@ impl<'a> From<AnyValue<'a>> for Option<i64> {
 impl AnyValue<'_> {
     #[inline]
     pub fn eq_missing(&self, other: &Self, null_equal: bool) -> bool {
+        #[cfg(feature = "dtype-struct")]
         fn struct_owned_value_iter<'a>(
-            v: &'a (Vec<AnyValue<'_>>, Vec<Field>),
+            v: &'a (Vec<AnyValue<'_>>, Arc<Schema>),
         ) -> impl ExactSizeIterator<Item = AnyValue<'a>> {
             v.0.iter().map(|v| v.as_borrowed())
         }
@@ -1265,19 +1301,19 @@ impl AnyValue<'_> {
         fn struct_value_iter<'a>(
             idx: usize,
             arr: &'a StructArray,
-            fields: &'a [Field],
+            fields: &'a Schema,
         ) -> impl ExactSizeIterator<Item = AnyValue<'a>> {
             assert!(idx < arr.len());
             assert_eq!(arr.values().len(), fields.len());
 
             arr.values()
                 .iter()
-                .zip(fields)
-                .map(move |(field_arr, field)| unsafe {
+                .zip(fields.iter_values())
+                .map(move |(field_arr, dtype)| unsafe {
                     // SAFETY: We asserted before that idx is smaller than the array length. Since
                     // it is an invariant of StructArray that all fields have the same length this
                     // is fine to do.
-                    arr_to_any_value(field_arr.as_ref(), idx, &field.dtype)
+                    arr_to_any_value(field_arr.as_ref(), idx, dtype)
                 })
         }
 
@@ -1405,6 +1441,12 @@ impl AnyValue<'_> {
                 struct_value_iter(*r_idx, r_arr, r_fields),
                 null_equal,
             ),
+            #[cfg(feature = "dtype-union")]
+            (Union(..) | UnionOwned(_), Union(..) | UnionOwned(_)) => {
+                let (lt, lv) = self.union_parts().unwrap();
+                let (rt, rv) = other.union_parts().unwrap();
+                lt == rt && lv.eq_missing(rv, null_equal)
+            },
             #[cfg(feature = "dtype-decimal")]
             (Decimal(lv, _lp, ls), Decimal(rv, _rp, rs)) => dec128_eq(*lv, *ls, *rv, *rs),
             #[cfg(feature = "object")]
@@ -1434,6 +1476,26 @@ impl AnyValue<'_> {
             },
 
             (_, _) => false,
+        }
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl<'a> AnyValue<'a> {
+    /// The variant index and value of a union value.
+    pub fn union_parts(&self) -> Option<(usize, &AnyValue<'_>)> {
+        match self {
+            AnyValue::Union(tag, v, _) => Some((*tag, v.as_ref())),
+            AnyValue::UnionOwned(v) => Some((v.0, &v.1)),
+            _ => None,
+        }
+    }
+
+    /// Splits an owned union value into its variant index, value and variants.
+    pub fn into_union_owned(self) -> Option<(usize, AnyValue<'static>, UnionFields)> {
+        match self.into_static() {
+            AnyValue::UnionOwned(v) => Some(*v),
+            _ => None,
         }
     }
 }
@@ -1575,7 +1637,7 @@ impl TotalEq for AnyValue<'_> {
 }
 
 #[cfg(feature = "dtype-struct")]
-fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &[Field]) -> Vec<AnyValue<'static>> {
+fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &Schema) -> Vec<AnyValue<'static>> {
     assert!(idx < arr.len());
 
     let arrs = arr.values();
@@ -1583,12 +1645,12 @@ fn struct_to_avs_static(idx: usize, arr: &StructArray, fields: &[Field]) -> Vec<
     debug_assert_eq!(arrs.len(), fields.len());
 
     arrs.iter()
-        .zip(fields)
-        .map(|(arr, field)| {
+        .zip(fields.iter_values())
+        .map(|(arr, dtype)| {
             // SAFETY: We asserted above that the length of StructArray is larger than `idx`. Since
             // StructArray has the invariant that each array is the same length. This is okay to do
             // now.
-            unsafe { arr_to_any_value(arr.as_ref(), idx, &field.dtype) }.into_static()
+            unsafe { arr_to_any_value(arr.as_ref(), idx, dtype) }.into_static()
         })
         .collect()
 }
@@ -1733,7 +1795,7 @@ mod test {
         ];
 
         for (dt_a, dt_p) in dtypes {
-            let dt = DataType::from_arrow_dtype(&dt_a);
+            let dt = DataType::from_arrow_dtype(&dt_a).unwrap();
 
             assert_eq!(dt_p, dt);
         }

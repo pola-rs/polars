@@ -35,7 +35,7 @@ pub(crate) struct AnonymousScanExec {
     pub(crate) unified_scan_args: Box<UnifiedScanArgs>,
     pub(crate) file_info: FileInfo,
     pub(crate) predicate: Option<ScanPredicate>,
-    pub(crate) output_schema: Option<SchemaRef>,
+    pub(crate) output_schema: Option<Arc<Schema>>,
     pub(crate) predicate_has_windows: bool,
 }
 

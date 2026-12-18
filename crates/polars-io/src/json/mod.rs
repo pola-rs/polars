@@ -221,7 +221,7 @@ where
     infer_schema_len: Option<NonZeroUsize>,
     batch_size: NonZeroUsize,
     projection: Option<Vec<PlSmallStr>>,
-    schema: Option<SchemaRef>,
+    schema: Option<Arc<Schema>>,
     schema_overwrite: Option<&'a Schema>,
     json_format: JsonFormat,
 }
@@ -320,14 +320,14 @@ where
                                 .unwrap_or(NonZeroUsize::new(usize::MAX).unwrap()),
                         )?
                     } else {
-                        DataType::from_arrow_dtype(&polars_json::json::infer(json_value)?)
+                        DataType::from_arrow_dtype(&polars_json::json::infer(json_value)?)?
                     };
 
                     let DataType::Struct(fields) = inner_dtype else {
                         polars_bail!(ComputeError: "can only deserialize json objects")
                     };
 
-                    Schema::from_iter(fields)
+                    Schema::clone(&fields)
                 };
 
                 if let Some(overwrite) = self.schema_overwrite {
@@ -349,7 +349,7 @@ where
                     }
                 };
                 let arrow_dtype = as_document_dtype(
-                    DataType::Struct(deserialize_schema.iter_fields().collect())
+                    DataType::Struct(deserialize_schema.clone().into())
                         .to_arrow(CompatLevel::newest()),
                 );
 
@@ -357,8 +357,7 @@ where
                 let json_value = match &tape {
                     Some(tape) => {
                         let guide = as_document_dtype(
-                            DataType::Struct(schema.iter_fields().collect())
-                                .to_arrow(CompatLevel::newest()),
+                            DataType::Struct(schema.clone().into()).to_arrow(CompatLevel::newest()),
                         );
                         let guide = polars_json::json::ordered::TapeGuide::new(&guide);
                         guided_value =
@@ -368,11 +367,31 @@ where
                     None => json_value.as_ref().unwrap(),
                 };
 
+                // The deserializer does not say which column failed, so only list the unions.
+                let union_hint = |e: PolarsError| {
+                    let unions: Vec<_> = schema
+                        .iter()
+                        .filter(|(_, dt)| dt.contains_union())
+                        .map(|(name, _)| format!("'{name}'"))
+                        .collect();
+                    if unions.is_empty() {
+                        return e;
+                    }
+                    e.context(
+                        format!(
+                            "the schema has union columns ({}); in JSON a union is an object \
+                             whose only key is its variant, e.g. {{\"<variant>\": value}}",
+                            unions.join(", ")
+                        )
+                        .into(),
+                    )
+                };
                 let arr = polars_json::json::deserialize(
                     json_value,
                     arrow_dtype,
                     allow_extra_fields_in_struct,
-                )?;
+                )
+                .map_err(union_hint)?;
 
                 let arr = arr.as_any().downcast_ref::<StructArray>().ok_or_else(
                     || polars_err!(ComputeError: "can only deserialize json objects"),
@@ -386,14 +405,14 @@ where
                 }
 
                 if needs_cast {
-                    for (col, dt) in unsafe { df.columns_mut() }
-                        .iter_mut()
-                        .zip(schema.iter_values())
+                    for (col, (name, dt)) in
+                        unsafe { df.columns_mut() }.iter_mut().zip(schema.iter())
                     {
                         *col = col
                             .as_materialized_series()
                             .clone()
-                            .from_json_decoded(dt, self.ignore_errors)?
+                            .from_json_decoded(dt, self.ignore_errors)
+                            .map_err(|e| dt.json_union_context(e, name))?
                             .into_column();
                     }
                 }
@@ -439,7 +458,7 @@ where
     R: MmapBytesReader,
 {
     /// Set the JSON file's schema
-    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+    pub fn with_schema(mut self, schema: Arc<Schema>) -> Self {
         self.schema = Some(schema);
         self
     }

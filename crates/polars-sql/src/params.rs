@@ -30,6 +30,16 @@ impl Default for QueryParams {
     }
 }
 
+impl QueryParams {
+    /// Whether no parameter has a value.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Positional(values) => values.is_empty(),
+            Self::Named(values) => values.is_empty(),
+        }
+    }
+}
+
 /// The parameter a placeholder refers to.
 #[derive(Clone, Copy)]
 enum ParamRef<'a> {
@@ -116,7 +126,7 @@ fn sql_literal(value: &AnyValue) -> Option<SQLExpr> {
             SQLExpr::Dictionary(
                 values
                     .iter()
-                    .zip(fields)
+                    .zip(fields.iter_field_refs())
                     .map(|(v, field)| {
                         Some(DictionaryField {
                             key: Ident::with_quote('\'', field.name.as_str()),

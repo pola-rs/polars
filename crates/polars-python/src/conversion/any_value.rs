@@ -10,10 +10,12 @@ use polars::chunked_array::object::PolarsObjectSafe;
 #[cfg(feature = "object")]
 use polars::datatypes::OwnedObject;
 use polars::datatypes::{DataType, Field, TimeUnit};
-use polars::prelude::{AnyValue, PlSmallStr, Series, TimeZone};
+use polars::prelude::{AnyValue, PlSmallStr, Schema, Series, TimeZone};
 use polars_compute::decimal::{DEC128_MAX_PREC, DecimalFmtBuffer, dec128_fits};
 use polars_core::datatypes::time_unit::time_unit_conversion_error;
 use polars_core::prelude::{pack_map_entries, try_unpack_map_entries};
+#[cfg(feature = "dtype-union")]
+use polars_core::series::union_variant_of_kind;
 use polars_core::utils::any_values_to_supertype_and_n_dtypes;
 #[cfg(feature = "dtype-map")]
 use polars_core::utils::polars_arrow::array::{MAP_KEY_NAME, MAP_VALUE_NAME};
@@ -120,6 +122,8 @@ pub(crate) fn any_value_into_py_object<'py>(
         AnyValue::StructOwned(payload) => {
             Ok(struct_dict(py, payload.0.into_iter(), &payload.1)?.into_any())
         },
+        AnyValue::Union(_, v, _) => any_value_into_py_object(*v, py),
+        AnyValue::UnionOwned(payload) => any_value_into_py_object(payload.1, py),
         #[cfg(feature = "object")]
         AnyValue::Object(v) => {
             let object = v.as_any().downcast_ref::<ObjectValue>().unwrap();
@@ -241,6 +245,66 @@ fn get_container_of_map(
     let values = PyList::new(py, [ob])?;
     let s = py_series_of(py, PlSmallStr::EMPTY, values.as_any(), dtype, strict)?;
     Ok(s.get(0).map_err(PyPolarsErr::from)?.into_static())
+}
+
+/// Converts a sequence whose target dtype holds a union, so that its elements are routed to
+/// variants; the untargeted conversion infers one dtype for all of them. `None` if `dtype` is not
+/// a List or Array, or a union whose only List or Array variant holds a union.
+#[cfg(feature = "dtype-union")]
+fn get_sequence_with_unions(
+    ob: &Bound<'_, PyAny>,
+    strict: bool,
+    allow_object: bool,
+    dtype: &DataType,
+) -> PyResult<Option<AnyValue<'static>>> {
+    if !(ob.is_instance_of::<PyList>() || ob.is_instance_of::<PyTuple>()) {
+        return Ok(None);
+    }
+    let elements = |inner: &DataType| -> PyResult<Series> {
+        let avs = ob
+            .try_iter()?
+            .map(|v| py_object_to_any_value(&v?, strict, allow_object, Some(inner)))
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(
+            Series::from_any_values_and_dtype(PlSmallStr::EMPTY, &avs, inner, strict)
+                .map_err(PyPolarsErr::from)?,
+        )
+    };
+    match dtype {
+        DataType::List(inner) => Ok(Some(AnyValue::List(elements(inner)?))),
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(inner, width) => Ok(Some(AnyValue::Array(elements(inner)?, *width))),
+        DataType::Union(fields) => {
+            let sequence = DataType::List(Box::new(DataType::Null));
+            let Some(tag) = union_variant_of_kind(fields, &sequence) else {
+                return Ok(None);
+            };
+            match fields.variant(tag).dtype() {
+                dt if dt.contains_union() => get_sequence_with_unions(ob, strict, allow_object, dt),
+                // A Map in the variant needs its dtype to tell it from a Struct.
+                #[cfg(feature = "dtype-map")]
+                dt if dt.contains_map() => get_container_of_map(ob, dt, strict).map(Some),
+                _ => Ok(None),
+            }
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The Map or Struct dtype a dict takes in the union `dtype`, through nested unions, if exactly
+/// one variant at each level takes dicts.
+#[cfg(feature = "dtype-union")]
+fn union_dict_variant(dtype: &DataType) -> Option<&DataType> {
+    match dtype {
+        DataType::Union(fields) => {
+            let tag = union_variant_of_kind(fields, &DataType::Struct(Default::default()))?;
+            union_dict_variant(fields.variant(tag).dtype())
+        },
+        #[cfg(feature = "dtype-map")]
+        dt @ DataType::Map(..) => Some(dt),
+        dt @ DataType::Struct(_) => Some(dt),
+        _ => None,
+    }
 }
 
 /// Whether `ob` is the entries form of a `Map`: a sequence of `{key, value}` mappings.
@@ -764,6 +828,8 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), val.dtype()));
             vals.push(val);
         }
+        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Arc::new(keys);
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
@@ -779,6 +845,8 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), dtype));
             vals.push(val)
         }
+        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Arc::new(keys);
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
@@ -797,6 +865,8 @@ pub(crate) fn py_object_to_any_value(
             keys.push(Field::new(key.as_ref().into(), dtype));
             vals.push(val)
         }
+        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
+        let keys = Arc::new(keys);
         Ok(AnyValue::StructOwned(Box::new((vals, keys))))
     }
 
@@ -926,6 +996,27 @@ pub(crate) fn py_object_to_any_value(
                 Ok(get_object as InitFn)
             } else {
                 Err(PyValueError::new_err(format!("Cannot convert {ob}")))
+            }
+        }
+    }
+
+    #[cfg(feature = "dtype-union")]
+    if let Some(dtype) = dtype.filter(|dt| dt.contains_union()) {
+        if let Some(av) = get_sequence_with_unions(ob, strict, allow_object, dtype)? {
+            return Ok(av);
+        }
+        // A dict is a Struct or a Map value, so the only variant of either kind decides.
+        #[cfg(feature = "dtype-map")]
+        if ob.is_instance_of::<PyDict>() || PyMapping::type_check(ob) {
+            match union_dict_variant(dtype) {
+                Some(DataType::Map(key_dtype, value_dtype)) => {
+                    return get_map(ob, strict, key_dtype, value_dtype);
+                },
+                // A Map in the variant needs its dtype to tell it from a Struct.
+                Some(dt @ DataType::Struct(_)) if dt.contains_map() => {
+                    return get_container_of_map(ob, dt, strict);
+                },
+                _ => {},
             }
         }
     }

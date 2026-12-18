@@ -76,7 +76,6 @@ pub mod total_ord;
 pub mod unique_id;
 pub mod vec;
 pub mod version;
-pub mod with_drop;
 
 #[cfg(feature = "async-utils")]
 pub mod async_utils;

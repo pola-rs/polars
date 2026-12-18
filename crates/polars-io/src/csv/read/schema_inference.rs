@@ -103,7 +103,7 @@ pub(super) fn infer_file_schema_impl(
         }
     }
 
-    Ok(build_schema(&headers, &column_types, schema_overwrite))
+    build_schema(&headers, &column_types, schema_overwrite)
 }
 
 fn infer_headers(
@@ -278,7 +278,7 @@ fn build_schema(
     headers: &[PlSmallStr],
     column_types: &[PlIndexSet<DataType>],
     schema_overwrite: Option<&Schema>,
-) -> Schema {
+) -> PolarsResult<Schema> {
     assert!(headers.len() == column_types.len());
 
     let get_schema_overwrite = |field_name| {
@@ -293,21 +293,19 @@ fn build_schema(
         None
     };
 
-    Schema::from_iter(
-        headers
-            .iter()
-            .zip(column_types)
-            .map(|(field_name, type_possibilities)| {
-                let (name, dtype) = get_schema_overwrite(field_name).unwrap_or_else(|| {
-                    (
-                        field_name.clone(),
-                        finish_infer_field_schema(type_possibilities),
-                    )
-                });
+    // `new_columns` replaces the (deduplicated) file headers, so names can repeat.
+    Schema::try_from_iter_check_duplicates(headers.iter().zip(column_types).map(
+        |(field_name, type_possibilities)| {
+            let (name, dtype) = get_schema_overwrite(field_name).unwrap_or_else(|| {
+                (
+                    field_name.clone(),
+                    finish_infer_field_schema(type_possibilities),
+                )
+            });
 
-                Field::new(name, dtype)
-            }),
-    )
+            Ok(Field::new(name, dtype))
+        },
+    ))
 }
 
 pub fn finish_infer_field_schema(possibilities: &PlIndexSet<DataType>) -> DataType {

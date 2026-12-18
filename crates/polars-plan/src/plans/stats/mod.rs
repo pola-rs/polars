@@ -5,7 +5,6 @@
 //! over a whole subtree.
 
 mod cost;
-#[cfg(any(feature = "python", test))]
 mod dataset;
 mod node;
 mod value_range;
@@ -13,7 +12,6 @@ mod value_range;
 use std::sync::Arc;
 
 pub(crate) use cost::subplan_cost;
-#[cfg(feature = "python")]
 pub(crate) use dataset::{counts, dataset_scan_stats, sum_if_all_known};
 pub use node::{
     NodeStats, composite_key_domain, join_cardinality, key_domain, node_stats, unique_side_rows,
@@ -265,6 +263,17 @@ impl ScanStats {
     pub fn with_columns(mut self, columns: ScanColumnStatsMap) -> Self {
         self.columns = (!columns.is_empty()).then(|| Arc::new(columns));
         self
+    }
+
+    /// Drops the statistics of the columns `names`.
+    pub(crate) fn exclude_columns<'a>(&mut self, names: impl Iterator<Item = &'a PlSmallStr>) {
+        if let Some(columns) = &mut self.columns {
+            for name in names {
+                if columns.contains_key(name) {
+                    Arc::make_mut(columns).remove(name);
+                }
+            }
+        }
     }
 
     pub fn column(&self, name: &str) -> Option<&ScanColumnStats> {

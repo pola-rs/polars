@@ -45,6 +45,9 @@ impl AExpr {
             #[cfg(feature = "dtype-struct")]
             StructEval { .. } | StructField(_) => true,
 
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { .. } | UnionMatchInput(_) => true,
+
             #[cfg(feature = "dynamic_group_by")]
             Rolling { .. } => false,
 
@@ -184,6 +187,8 @@ fn evaluates_fallible(ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
         AExpr::Eval { evaluation, .. } => unitvec![*evaluation],
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { evaluation, .. } => evaluation.iter().map(ExprIR::node).collect(),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { arms, default, .. } => arms.iter().chain(default).copied().collect(),
         _ => return false,
     };
 
@@ -206,6 +211,8 @@ pub fn is_elementwise(stack: &mut UnitVec<Node>, ae: &AExpr, expr_arena: &Arena<
 pub fn is_splittable(ae: &AExpr, inputs_rev: &[Node], expr_arena: &Arena<AExpr>) -> bool {
     match ae {
         AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => return false,
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => return false,
         _ => {},
@@ -231,6 +238,39 @@ where
 /// Recursive variant of `is_elementwise`
 pub fn is_elementwise_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     property_rec(node, expr_arena, is_elementwise)
+}
+
+/// Raises unless the `arms` for the variants `names` and the `default` of a `union.match` are
+/// elementwise.
+#[cfg(feature = "dtype-union")]
+pub fn ensure_union_match_elementwise(
+    names: &[PlSmallStr],
+    arms: &[Node],
+    default: Option<Node>,
+    expr_arena: &Arena<AExpr>,
+) -> PolarsResult<()> {
+    let branches = names
+        .iter()
+        .map(|name| format!("variant `{name}`"))
+        .zip(arms)
+        .chain(default.iter().map(|d| ("`default`".to_string(), d)));
+    // An `implode` of a value that does not depend on the frame is a literal list.
+    let arm_is_elementwise = |node: Node| {
+        property_rec(node, expr_arena, |stack, ae, expr_arena| match ae {
+            AExpr::Agg(IRAggExpr::Implode { input, .. }) => {
+                matches!(expr_arena.get(*input), AExpr::Literal(_))
+                    || is_input_independent_scalar_rec(*input, expr_arena)
+            },
+            ae => is_elementwise(stack, ae, expr_arena),
+        })
+    };
+    for (what, node) in branches {
+        polars_ensure!(
+            arm_is_elementwise(*node),
+            InvalidOperation: "the arm for {what} in `union.match` must be elementwise"
+        );
+    }
+    Ok(())
 }
 
 /// Whether `node` yields one scalar value that does not depend on any input frame: a scalar

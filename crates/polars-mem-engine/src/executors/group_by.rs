@@ -26,7 +26,7 @@ pub struct GroupByExec {
     aggs: Vec<Arc<dyn PhysicalExpr>>,
     apply: Option<PlanCallback<DataFrame, DataFrame>>,
     maintain_order: bool,
-    output_schema: SchemaRef,
+    output_schema: Arc<Schema>,
     slice: Option<Slice>,
 }
 
@@ -38,7 +38,7 @@ impl GroupByExec {
         aggs: Vec<Arc<dyn PhysicalExpr>>,
         apply: Option<PlanCallback<DataFrame, DataFrame>>,
         maintain_order: bool,
-        output_schema: SchemaRef,
+        output_schema: Arc<Schema>,
         slice: Option<Slice>,
     ) -> Self {
         Self {
@@ -61,7 +61,7 @@ pub(super) fn group_by_helper(
     apply: Option<PlanCallback<DataFrame, DataFrame>>,
     state: &ExecutionState,
     maintain_order: bool,
-    output_schema: &SchemaRef,
+    output_schema: &Arc<Schema>,
     slice: Option<Slice>,
 ) -> PolarsResult<DataFrame> {
     df.rechunk_mut_par();

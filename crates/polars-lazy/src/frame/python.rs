@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use either::Either;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_utils::pl_str::PlSmallStr;
 use pyo3::{Py, PyAny};
 
@@ -10,7 +10,7 @@ use crate::prelude::*;
 
 impl LazyFrame {
     pub fn scan_from_python_function(
-        schema: Either<Py<PyAny>, SchemaRef>,
+        schema: Either<Py<PyAny>, Arc<Schema>>,
         scan_fn: Py<PyAny>,
         pyarrow: bool,
         // Validate that the source gives the proper schema

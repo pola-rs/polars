@@ -35,14 +35,14 @@ impl<'a, T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>>
     fn new(
         _decoder: &CategoricalDecoder<T>,
         page: &'a DataPage,
-        _dict: Option<&'a <CategoricalDecoder<T> as Decoder>::Dict>,
+        dict: Option<&'a <CategoricalDecoder<T> as Decoder>::Dict>,
         page_validity: Option<&Bitmap>,
     ) -> ParquetResult<Self> {
-        match page.encoding() {
-            Encoding::PlainDictionary | Encoding::RleDictionary => Ok(Self::Dictionary(
+        match (page.encoding(), dict) {
+            (Encoding::PlainDictionary | Encoding::RleDictionary, Some(_)) => Ok(Self::Dictionary(
                 dict_indices_decoder(page, page_validity.map_or(0, |bm| bm.unset_bits()))?,
             )),
-            Encoding::Plain => {
+            (Encoding::Plain, _) => {
                 let values = split_buffer(page)?.values;
                 let num_values = page.num_values();
                 Ok(Self::Plain(BinaryIter::new(values, num_values), num_values))
@@ -333,13 +333,22 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
         filter: Option<super::Filter>,
         _chunks: &mut Vec<Self::Output>,
     ) -> ParquetResult<()> {
+        // A validity, once needed, also covers the keys before it, which are all valid.
+        let track_validity =
+            state.is_optional || !decoded.1.is_empty() || state.page_validity.is_some();
+        if track_validity {
+            decoded
+                .1
+                .extend_constant(decoded.0.len() - decoded.1.len(), true);
+        }
+
         match state.translation {
             CategoricalTranslation::Dictionary(translation) => {
                 with_cast_mut_vec::<T, T::AlignedBytes, _, _>(&mut decoded.0, |aligned_bytes_vec| {
                     super::dictionary_encoded::decode_dict_dispatch(
                         translation,
                         T::try_from(self.dict_size).ok().unwrap(),
-                        state.is_optional,
+                        track_validity,
                         state.page_validity.as_ref(),
                         filter,
                         &mut decoded.1,
@@ -371,7 +380,7 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
                     },
                     filter,
                     state.page_validity,
-                    state.is_optional,
+                    track_validity,
                     &mut decoded.1,
                     &mut decoded.0,
                 )

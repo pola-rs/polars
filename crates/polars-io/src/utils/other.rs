@@ -51,12 +51,10 @@ pub fn get_reader_bytes<R: Read + MmapBytesReader + ?Sized>(
     feature = "parquet",
     feature = "avro"
 ))]
-pub fn apply_projection(schema: &ArrowSchema, projection: &[usize]) -> ArrowSchema {
-    projection
-        .iter()
-        .map(|idx| schema.get_at_index(*idx).unwrap())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+pub fn apply_projection(schema: &ArrowSchema, projection: &[usize]) -> PolarsResult<ArrowSchema> {
+    let mut projected = schema.try_project_indices(projection)?;
+    *projected.metadata_mut() = Default::default();
+    Ok(projected)
 }
 
 #[cfg(any(

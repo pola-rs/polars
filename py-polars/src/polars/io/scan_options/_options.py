@@ -9,6 +9,7 @@ if TYPE_CHECKING:
         ColumnMapping,
         DefaultFieldValues,
         DeletionFiles,
+        RowLineage,
         SchemaDict,
         StorageOptionsDict,
     )
@@ -34,6 +35,10 @@ class ScanOptions:
     extra_columns: Literal["ignore", "raise"] = "raise"
     missing_columns: Literal["insert", "raise"] = "raise"
     include_file_paths: str | None = None
+    # Zero-based position of each row in its file, before deletes, slices and filters.
+    file_row_position: str | None = None
+    # (name, id per source): a caller-supplied UInt32 id of each row's source.
+    file_ids: tuple[str, Sequence[int]] | None = None
 
     # For path expansion
     glob: bool = True
@@ -56,6 +61,7 @@ class ScanOptions:
 
     column_mapping: ColumnMapping | None = None
     default_values: DefaultFieldValues | None = None
+    row_lineage: RowLineage | None = None
     deletion_files: DeletionFiles | None = None
     table_statistics: DataFrame | None = None
     # Iceberg: integer, decimal, date, time and boolean bounds are values of their file
