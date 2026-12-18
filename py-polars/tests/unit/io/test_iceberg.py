@@ -11653,6 +11653,61 @@ def test_scan_iceberg_files_without_field_ids_use_name_mapping(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("reuse", [True, False])
+def test_scan_iceberg_reused_name_in_name_mapping_30689(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    reuse: bool,
+) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [1, 2]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "b")
+    if reuse:
+        # moves `a` to the new field, also for the file
+        with tbl.update_schema() as update:
+            update.add_column("a", LongType())
+    tbl = catalog.load_table(tbl.name())
+
+    values = [None, None] if reuse else [1, 2]
+    predicate = pl.col("b").is_null() if reuse else pl.col("b") > 1
+    message = "not using file statistics"
+
+    lf = pl.scan_iceberg(tbl)
+    b = pl.col("b")
+    matches = lf.filter(predicate).select(pl.len())
+    aggregates = lf.select(b.max(), n=b.null_count())
+
+    def query() -> tuple[int, Any, int]:
+        return matches.collect().item(), *aggregates.collect().row(0)
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    assert lf.collect()["b"].to_list() == values
+    assert query() == ((2, None, 2) if reuse else (1, 2, 0))
+    assert (message in capfd.readouterr().err) == reuse
+
+    # Without the check. One query in a row: another one replaces the resolved scan.
+    n = matches.collect().item()
+    plmonkeypatch.setenv("POLARS_ICEBERG_ALLOW_REUSED_NAMES", "1")
+    capfd.readouterr()
+    assert matches.collect().item() == (0 if reuse else n)
+    assert message not in capfd.readouterr().err
+    plmonkeypatch.setenv("POLARS_ICEBERG_ALLOW_REUSED_NAMES", "0")
+    assert matches.collect().item() == n
+
+    _remove_data_files(tbl)
+    assert lf.select(pl.len()).collect().item() == 2
+    if not reuse:
+        assert aggregates.collect().row(0) == (2, 0)
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
     from polars.io.iceberg.functions import _scan_iceberg_files
 
