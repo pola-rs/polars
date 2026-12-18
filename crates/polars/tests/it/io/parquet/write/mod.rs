@@ -330,18 +330,8 @@ fn test_writers_reject_unrecognized_logical_type() {
 
     for field in fields {
         let schema = SchemaDescriptor::new("schema".into(), vec![leaf("x", None), field]);
-        let writer = FileWriter::try_new(Cursor::new(vec![]), schema.clone(), options, None, None);
+        let writer = FileWriter::try_new(Cursor::new(vec![]), schema, options, None, None);
         let err = writer.err().unwrap().to_string();
         assert!(err.contains("parquet column 'u'"), "{err}");
-
-        #[cfg(feature = "async")]
-        {
-            use polars_parquet::parquet::write::FileStreamer;
-
-            let mut buf = futures::io::Cursor::new(vec![]);
-            let mut streamer = FileStreamer::new(&mut buf, schema, options, None);
-            assert!(futures::executor::block_on(streamer.end(None)).is_err());
-            assert!(buf.into_inner().is_empty());
-        }
     }
 }

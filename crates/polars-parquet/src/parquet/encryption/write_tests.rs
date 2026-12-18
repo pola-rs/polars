@@ -9,7 +9,7 @@ use polars_arrow::array::{Array, Int64Array};
 use polars_arrow::datatypes::{ArrowDataType, ArrowSchema, Field};
 use polars_arrow::record_batch::RecordBatchT;
 use polars_buffer::Buffer;
-use polars_parquet_format::thrift::protocol::{ReadThrift, TCompactInputProtocol};
+use polars_parquet_format::thrift::protocol::{TCompactInputProtocol, TSerializable};
 use polars_parquet_format::{ColumnIndex, OffsetIndex};
 use polars_utils::aliases::PlHashMap;
 
@@ -110,7 +110,7 @@ fn read_index_module(data: &[u8], offset: Option<i64>, length: Option<i32>) -> V
     data[offset..offset + length.unwrap() as usize].to_vec()
 }
 
-fn decode<T: ReadThrift>(bytes: &[u8]) -> T {
+fn decode<T: TSerializable>(bytes: &[u8]) -> T {
     T::read_from_in_protocol(&mut TCompactInputProtocol::new(bytes, usize::MAX)).unwrap()
 }
 

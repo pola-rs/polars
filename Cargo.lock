@@ -2825,6 +2825,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "ordered-float"
+version = "5.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3575,7 +3584,6 @@ dependencies = [
 name = "polars-parquet"
 version = "0.55.1"
 dependencies = [
- "async-stream",
  "aws-lc-rs",
  "base64 0.23.1",
  "brotli",
@@ -3583,7 +3591,6 @@ dependencies = [
  "ethnum",
  "fallible-streaming-iterator",
  "flate2",
- "futures",
  "hashbrown 0.17.1",
  "lz4",
  "lz4_flex",
@@ -3610,12 +3617,9 @@ dependencies = [
 
 [[package]]
 name = "polars-parquet-format"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c025243dcfe8dbc57e94d9f82eb3bef10b565ab180d5b99bed87fd8aea319ce1"
+version = "0.2.0"
 dependencies = [
- "async-trait",
- "futures",
+ "ordered-float",
 ]
 
 [[package]]
