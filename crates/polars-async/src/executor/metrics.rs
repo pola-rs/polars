@@ -28,6 +28,7 @@ pub(super) struct TaskMetrics {
 
 impl Default for TaskMetrics {
     fn default() -> Self {
+        LazyLock::force(&CLOCK_START);
         Self {
             total_polls: RelaxedCell::default(),
             total_stolen_polls: RelaxedCell::default(),
@@ -50,8 +51,11 @@ impl TaskMetrics {
         }
         self.total_poll_time_ns.fetch_add(elapsed_ns);
         self.max_poll_time_ns.fetch_max(elapsed_ns);
-        self.first_poll_start_ns.fetch_min(clock_ns(start));
-        self.last_poll_end_ns.fetch_max(clock_ns(end));
+        // A task is polled by one thread at a time, so no read-modify-write is needed.
+        if self.first_poll_start_ns.load() == u64::MAX {
+            self.first_poll_start_ns.store(clock_ns(start));
+        }
+        self.last_poll_end_ns.store(clock_ns(end));
         if done {
             self.mark_done();
         }
@@ -82,8 +86,9 @@ impl TaskMetricsSnapshot {
         self.max_poll_time_ns = self.max_poll_time_ns.max(m.max_poll_time_ns.load());
 
         let first = m.first_poll_start_ns.load();
-        if first != u64::MAX {
-            let last = m.last_poll_end_ns.load();
+        let last = m.last_poll_end_ns.load();
+        // `last < first` while the first poll is still being recorded.
+        if first != u64::MAX && last >= first {
             self.poll_span_ns = Some(match self.poll_span_ns {
                 Some((s, e)) => (s.min(first), e.max(last)),
                 None => (first, last),

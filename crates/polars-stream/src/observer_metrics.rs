@@ -68,7 +68,7 @@ fn metrics_row(
     query_start_ns: Option<u64>,
 ) -> NodeMetricsDescription {
     let active_span = m
-        .active_span_ns()
+        .poll_span_ns
         .zip(query_start_ns)
         .map(|((first, last), start)| (first.saturating_sub(start), last.saturating_sub(start)));
     NodeMetricsDescription {

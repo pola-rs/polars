@@ -370,9 +370,6 @@ pub fn execute_graph(
         metrics.clone(),
         &subphase_tasks_recv,
     );
-    if let Some(metrics) = &metrics {
-        metrics.lock().end_execution();
-    }
     if let Err(e) = result {
         // The failed query's nodes, and the background tasks they hold, are dropped first: work
         // they hand to the query on drop (a source's cleanup) can then end, and ends before the
@@ -383,6 +380,9 @@ pub fn execute_graph(
                 let _ = handle.await;
             }
         });
+        if let Some(metrics) = &metrics {
+            metrics.lock().end_execution();
+        }
         return Err(e);
     }
 
@@ -403,6 +403,9 @@ pub fn execute_graph(
         }
     }
 
+    if let Some(metrics) = &metrics {
+        metrics.lock().end_execution();
+    }
     Ok(out)
 }
 

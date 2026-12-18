@@ -133,13 +133,12 @@ impl Graph {
 
             node.compute
                 .update_state(&mut recv_state, &mut send_state, &node_states[node_key])?;
-            let end = start.map(|_| Instant::now());
-            let elapsed = start.zip(end).map(|(s, e)| e - s);
+            let elapsed = start.map(|s| s.elapsed());
             if let Some(lock) = metrics {
                 let is_done = recv_state.iter().all(|s| *s == PortState::Done)
                     && send_state.iter().all(|s| *s == PortState::Done);
                 lock.lock()
-                    .stop_state_update(node_key, start.unwrap(), end.unwrap(), is_done);
+                    .stop_state_update(node_key, elapsed.unwrap(), is_done);
             }
             if verbose {
                 eprintln!(

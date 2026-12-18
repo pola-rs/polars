@@ -238,6 +238,7 @@ impl StreamingQuery {
             m.flush(&graph.pipes);
 
             let mut total_query_ns = 0;
+            let mut total_poll_ns = 0;
             let mut lines = Vec::new();
             for phys_node_key in phys_sm.keys() {
                 let Some(graph_node_key) = phys_to_graph.get(phys_node_key) else {
@@ -250,13 +251,13 @@ impl StreamingQuery {
                 let total_ns =
                     node_metrics.total_poll_time_ns + node_metrics.total_state_update_time_ns;
                 let total_time = Duration::from_nanos(total_ns);
-                let active = match node_metrics.active_span_ns() {
+                let active = match node_metrics.poll_span_ns {
                     Some((first, last)) => {
                         let span_ns = last - first;
                         format!(
                             "active({:.2?}, threads={:.1}), ",
                             Duration::from_nanos(span_ns),
-                            threads_busy(total_ns, span_ns)
+                            threads_busy(node_metrics.total_poll_time_ns, span_ns)
                         )
                     },
                     None => String::new(),
@@ -335,6 +336,7 @@ impl StreamingQuery {
                 );
 
                 total_query_ns += total_ns;
+                total_poll_ns += node_metrics.total_poll_time_ns;
             }
             lines.sort_by_key(|(tot, _)| Reverse(*tot));
 
@@ -344,7 +346,7 @@ impl StreamingQuery {
             let io_rx = Duration::from_nanos(query_metrics.io_rx_active_ns);
             let io_tx = Duration::from_nanos(query_metrics.io_tx_active_ns);
             let num_threads = query_metrics.num_threads;
-            let busy = threads_busy(total_query_ns, query_metrics.wall_time_ns);
+            let busy = threads_busy(total_poll_ns, query_metrics.wall_time_ns);
             eprintln!(
                 "Streaming query took {query_elapsed:.2?} ({total_query_time:.2?} CPU on {num_threads} threads, {busy:.1} busy, {io_total:.2?} IO active: {io_rx:.2?} rx, {io_tx:.2?} tx), detailed breakdown:"
             );
@@ -381,10 +383,10 @@ impl StreamingQuery {
     }
 }
 
-/// The average number of threads that worked during `wall_ns`, given the CPU time they used.
-fn threads_busy(cpu_ns: u64, wall_ns: u64) -> f64 {
+/// The average number of threads that polled tasks during `wall_ns`.
+fn threads_busy(poll_ns: u64, wall_ns: u64) -> f64 {
     if wall_ns == 0 {
         return 0.0;
     }
-    cpu_ns as f64 / wall_ns as f64
+    poll_ns as f64 / wall_ns as f64
 }
