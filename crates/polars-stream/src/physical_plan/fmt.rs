@@ -632,6 +632,7 @@ fn visualize_plan_rec(
             let label = match zip_behavior {
                 ZipBehavior::NullExtend => "zip-null-extend",
                 ZipBehavior::Broadcast => "zip-broadcast",
+                ZipBehavior::BroadcastNullExtend => "zip-broadcast-null-extend",
                 ZipBehavior::Strict => "zip-strict",
             };
             (label.to_string(), inputs.as_slice())

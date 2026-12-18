@@ -164,8 +164,24 @@ pub enum ZipBehavior {
     NullExtend,
     /// All inputs must be the same height, or have length 1 in which case they are broadcast.
     Broadcast,
+    /// Broadcast inputs of length 1, and fill the other, shorter DataFrames with nulls to the
+    /// height of the longest one. This is a non-strict horizontal concatenation that broadcasts
+    /// unit-length inputs; expression evaluation uses `Broadcast`, which raises instead.
+    BroadcastNullExtend,
     /// Raise an error if the DataFrames have different heights.
     Strict,
+}
+
+impl ZipBehavior {
+    /// Whether an input of length 1 is broadcast to the length of the others.
+    pub fn broadcasts_unit_length(self) -> bool {
+        matches!(self, Self::Broadcast | Self::BroadcastNullExtend)
+    }
+
+    /// Whether inputs of unequal length, other than broadcast ones, are an error.
+    pub fn requires_equal_lengths(self) -> bool {
+        matches!(self, Self::Broadcast | Self::Strict)
+    }
 }
 
 #[derive(Clone, Debug)]
