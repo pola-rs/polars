@@ -306,7 +306,13 @@ pub fn resolve_join(
         let ltype = get_dtype!(lnode, &schema_left)?;
         let rtype = get_dtype!(rnode, &schema_right)?;
 
-        if let Some(dtype) = get_numeric_upcast_supertype_lossless(&ltype, &rtype) {
+        let cast_to = get_numeric_upcast_supertype_lossless(&ltype, &rtype);
+        // An equivalent extension key on the right is relabelled to the left one.
+        #[cfg(feature = "dtype-extension")]
+        let cast_to =
+            cast_to.or_else(|| ltype.is_equivalent_extension(&rtype).then(|| ltype.clone()));
+
+        if let Some(dtype) = cast_to {
             // We use overflowing cast to allow better optimization as we are casting to a known
             // lossless supertype.
             //

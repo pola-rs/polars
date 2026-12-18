@@ -575,6 +575,10 @@ pub fn get_supertype_with_options(
                     _ => Some(Unknown(UnknownKind::Any))
                 }
             },
+            // The two are equivalent but not the same.
+            // The left type wins because that is what the result would be relabelled to.
+            #[cfg(feature = "dtype-extension")]
+            (Extension(..), Extension(..)) if l.is_equivalent_extension(r) => Some(l.clone()),
             _ => None,
         }
     }

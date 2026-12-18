@@ -220,7 +220,8 @@ impl SeriesTrait for SeriesWrap<ExtensionChunked> {
     }
 
     fn find_validity_mismatch(&self, other: &Series, idxs: &mut Vec<IdxSize>) {
-        assert!(self.0.dtype() == other.dtype());
+        // `other` can be the result of a strict cast to an equivalent extension type.
+        assert!(other.dtype().is_equivalent_extension(self.0.dtype()));
         self.0
             .storage()
             .find_validity_mismatch(other.ext().unwrap().storage(), idxs)

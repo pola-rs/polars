@@ -1533,6 +1533,17 @@ class BaseExtension(DataType):
         """Returns the metadata for this extension type."""
         return self._metadata
 
+    def ext_equivalence_key(self) -> str | None:
+        """
+        Returns the key deciding which instances of this type are equivalent.
+
+        Data of two instances with the same name, storage and key can be combined
+        (e.g. concatenated, joined on), keeping the type of the first or left one.
+        Override this if different metadata can mean the same thing. Defaults to
+        the metadata.
+        """
+        return self.ext_metadata()
+
     def _string_repr(self) -> str:
         """
         Return a short string representation of the extension type.

@@ -10,6 +10,8 @@ import polars as pl
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import JoinStrategy, PolarsDataType
 
 TestExtension = pl.Extension(
@@ -222,3 +224,101 @@ def test_ext_concat_27512() -> None:
                 pl.DataFrame(range(2), schema={"col": ExtensionAFloat}),
             ]
         )
+
+
+class LengthExtension(pl.datatypes.BaseExtension):
+    """A length whose metadata is its unit, where "m" and "metre" are the same unit."""
+
+    def __init__(self, unit: str | None) -> None:
+        super().__init__(name="testing.length", storage=pl.Float64, metadata=unit)
+
+    @classmethod
+    def ext_from_params(
+        cls, name: str, storage: PolarsDataType, metadata: str | None
+    ) -> LengthExtension:
+        return cls(metadata)
+
+    def ext_equivalence_key(self) -> str | None:
+        unit = self.ext_metadata()
+        return "m" if unit == "metre" else unit
+
+
+pl.register_extension_type("testing.length", LengthExtension)
+
+M = LengthExtension("m")
+METRE = LengthExtension("metre")
+KM = LengthExtension("km")
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [
+        (lambda a, b: pl.concat([a, b]), [1.0, None, 1.0, 2.0]),
+        (lambda a, b: a.clone().append(b), [1.0, None, 1.0, 2.0]),
+        (
+            lambda a, b: pl.concat([a.to_frame(), b.to_frame()]).to_series(),
+            [1.0, None, 1.0, 2.0],
+        ),
+        (
+            lambda a, b: (
+                pl.concat([a.to_frame().lazy(), b.to_frame().lazy()])
+                .collect(engine="streaming")
+                .to_series()
+            ),
+            [1.0, None, 1.0, 2.0],
+        ),
+        (
+            lambda a, b: pl.concat(
+                [a.to_frame(), b.to_frame()], how="vertical_relaxed"
+            ).to_series(),
+            [1.0, None, 1.0, 2.0],
+        ),
+        (lambda a, b: a.to_frame().join(b.to_frame(), on="x").to_series(), [1.0]),
+        (
+            lambda a, b: (
+                a.to_frame()
+                .join(b.to_frame(), on="x", how="full", coalesce=True)
+                .sort("x", nulls_last=True)
+                .to_series()
+            ),
+            [1.0, 2.0, None],
+        ),
+        (lambda a, b: pl.select(pl.coalesce(a, b)).to_series(), [1.0, 2.0]),
+        (lambda a, b: a.fill_null(b), [1.0, 2.0]),
+        (
+            lambda a, b: pl.select(
+                pl.when(pl.lit(False)).then(a).otherwise(b)
+            ).to_series(),
+            [1.0, 2.0],
+        ),
+    ],
+)
+def test_extension_equivalent_metadata(
+    op: Callable[[pl.Series, pl.Series], pl.Series], expected: list[float | None]
+) -> None:
+    a = pl.Series("x", [1.0, None], M)
+    b = pl.Series("x", [1.0, 2.0], METRE)
+
+    result = op(a, b)
+
+    assert result.dtype == M
+    assert result.ext.storage().to_list() == expected
+
+
+def test_extension_equivalent_cast() -> None:
+    s = pl.Series("x", [1.0, None], M)
+    assert s.cast(METRE).dtype == METRE
+    assert pl.concat([s.implode(), s.cast(METRE).implode()]).dtype == pl.List(M)
+    with pytest.raises(pl.exceptions.ComputeError, match="cannot cast extension types"):
+        s.cast(KM)
+
+
+def test_extension_non_equivalent_metadata() -> None:
+    a = pl.Series("x", [1.0], M)
+    b = pl.Series("x", [1.0], KM)
+    with pytest.raises(pl.exceptions.SchemaError):
+        pl.concat([a, b])
+    with pytest.raises(pl.exceptions.SchemaError):
+        a.to_frame().join(b.to_frame(), on="x")
+    with pytest.raises(pl.exceptions.SchemaError):
+        pl.select(pl.coalesce(a, b))
