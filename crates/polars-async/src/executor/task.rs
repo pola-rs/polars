@@ -193,7 +193,9 @@ where
             TaskData::Cancelled => return,
             _ => unreachable!("invalid TaskData when polling"),
         };
-        if polled && let Some(on_polled) = on_polled {
+        if !polled {
+            self.metadata.on_cancel();
+        } else if let Some(on_polled) = on_polled {
             on_polled(!matches!(poll_result, Ok(Poll::Pending)));
         }
 

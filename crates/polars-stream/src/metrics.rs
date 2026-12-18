@@ -127,6 +127,7 @@ pub struct GraphMetrics {
     spill_metrics: SecondaryMap<GraphNodeKey, Arc<SpillMetricAggregator>>,
     in_progress_pipe_metrics: SecondaryMap<LogicalPipeKey, Vec<Arc<PipeMetrics>>>,
     end_ns: Option<u64>,
+    task_metrics_frozen: bool,
 }
 
 impl GraphMetrics {
@@ -161,27 +162,35 @@ impl GraphMetrics {
     pub fn start_execution(&mut self) {
         self.query_metrics.start_ns = Some(clock_ns(Instant::now()));
         self.end_ns = None;
+        self.task_metrics_frozen = false;
     }
 
     /// Stops the wall time and the task metrics: tasks that outlive the execution don't count.
     pub fn end_execution(&mut self) {
         if self.end_ns.is_none() {
-            self.flush_task_metrics();
+            self.freeze_task_metrics();
             self.end_ns = Some(clock_ns(Instant::now()));
         }
     }
 
-    /// A copy that ends now if the execution still runs.
+    /// A copy as of now: its task metrics and wall time don't change anymore.
     pub fn snapshot(&self) -> Self {
         let mut snapshot = self.clone();
         if snapshot.query_metrics.start_ns.is_some() {
             snapshot.end_execution();
+        } else {
+            snapshot.freeze_task_metrics();
         }
         snapshot
     }
 
+    fn freeze_task_metrics(&mut self) {
+        self.flush_task_metrics();
+        self.task_metrics_frozen = true;
+    }
+
     fn flush_task_metrics(&mut self) {
-        if self.end_ns.is_some() {
+        if self.task_metrics_frozen {
             return;
         }
         for (key, task_metrics) in self.task_metrics.iter() {
@@ -1122,9 +1131,11 @@ mod tests {
     fn the_wall_time_ends_when_the_execution_ends() {
         let graph_metrics = parking_lot::Mutex::new(GraphMetrics::new(1));
 
+        let start = Instant::now();
         graph_metrics.lock().start_execution();
         std::thread::sleep(IO_TIME);
         let mut snapshot = graph_metrics.lock().snapshot();
+        let snapshot_taken = start.elapsed();
         std::thread::sleep(IO_TIME);
         snapshot.flush(&SlotMap::with_key());
         let running = snapshot.query().wall_time_ns;
@@ -1133,9 +1144,35 @@ mod tests {
         std::thread::sleep(IO_TIME);
 
         assert!(running >= IO_TIME.as_nanos() as u64);
-        assert!(running < 2 * IO_TIME.as_nanos() as u64);
+        assert!(running <= snapshot_taken.as_nanos() as u64);
         assert!(ended >= 2 * IO_TIME.as_nanos() as u64);
         assert_eq!(flushed(&graph_metrics).query().wall_time_ns, ended);
+    }
+
+    #[test]
+    fn a_snapshot_misses_polls_after_it_was_taken() {
+        use polars_async::executor::{TaskPriority, task_scope};
+
+        let (graph_metrics, a, _) = two_nodes();
+        let aggregator = graph_metrics.lock().node_task_metrics(a.graph_key);
+        let mut snapshot = graph_metrics.lock().snapshot();
+
+        let (done_send, done_recv) = std::sync::mpsc::channel();
+        task_scope(None, |scope| {
+            scope.set_task_metrics(Some(&aggregator));
+            let task = scope.spawn_task(TaskPriority::High, async {});
+            scope.set_task_metrics(None);
+            scope.spawn_task(TaskPriority::High, async move {
+                task.await;
+                done_send.send(()).unwrap();
+            });
+            done_recv.recv().unwrap();
+        });
+
+        snapshot.flush(&SlotMap::with_key());
+        let polls = |m: &GraphMetrics| m.get(a.graph_key).map_or(0, |n| n.total_polls);
+        assert_eq!(polls(&snapshot), 0);
+        assert_eq!(polls(&flushed(&graph_metrics)), 1);
     }
 
     #[test]
