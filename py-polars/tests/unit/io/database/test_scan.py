@@ -3225,6 +3225,45 @@ def test_scan_in_an_atexit_hook_registered_before_the_first_scan(
     assert f"rows {N_ROWS}" in out.stdout, out.stderr
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="before Python 3.12 a release can't tell whether its thread holds the GIL",
+)
+def test_scan_in_an_atexit_hook_releases_its_live_connection(tmp_path: Path) -> None:
+    # Once `_at_exit` ran, the plans of later scans no longer released their Python
+    # objects: the live connection stayed referenced after `del lf`
+    duckdb = pytest.importorskip("duckdb")
+    path = str(tmp_path / "t.duckdb")
+    with duckdb.connect(path) as conn:
+        conn.execute("CREATE TABLE t AS SELECT 1 AS id")
+    code = textwrap.dedent(
+        f"""
+        import atexit, gc, sys
+        import duckdb
+        import polars as pl
+
+        def hook():
+            con = duckdb.connect({path!r})
+            before = sys.getrefcount(con)
+            lf = pl.scan_database("t", con)
+            assert lf.collect().height == 1
+            del lf
+            gc.collect()
+            print("extra refs", sys.getrefcount(con) - before)
+            con.close()
+
+        atexit.register(hook)
+        with duckdb.connect({path!r}) as con:
+            pl.scan_database("t", con).collect()
+        """
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert out.returncode == 0, out.stderr
+    assert "extra refs 0" in out.stdout, out.stdout + out.stderr
+
+
 def test_scan_live_duckdb_connection_is_released_with_the_frame(tmp_path: Path) -> None:
     # The scan's Python objects were released only at the plugin's next use of the GIL:
     # the connection kept its file open after `del lf`
