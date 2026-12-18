@@ -1761,6 +1761,25 @@ def test_sink_iceberg_dynamic_partition_overwrite_bucket(
 
 
 @pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_uuid_bucket(tmp_path: Path) -> None:
+    transform: Transform[Any, Any] = BucketTransform(4)
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "u", UUIDType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(1, 1000, transform, "b")),
+    )
+    ids = [uuid.UUID(int=i).bytes for i in range(8)]
+    df = pl.DataFrame({"u": [*ids, None], "v": range(9)})
+    df.lazy().sink_iceberg(tbl, mode="append")
+    new = pl.DataFrame({"u": [ids[0]], "v": [9]})
+    _dynamic_overwrite_check(
+        tbl, df, new, lambda row: transform.transform(UUIDType())(row[0])
+    )
+
+
+@pytest.mark.write_disk
 def test_dynamic_overwrite_filter_is_shared_by_buckets(tmp_path: Path) -> None:
     from pyiceberg.typedef import Record
 

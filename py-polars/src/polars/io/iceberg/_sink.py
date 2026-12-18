@@ -1431,7 +1431,8 @@ def _check_dynamic_overwrite_spec(spec: PartitionSpec, schema: Schema) -> None:
                 f"partition source columns (partition field '{field.name}')"
             )
             raise NotImplementedError(msg)
-        # PyIceberg 0.12 never matches uuid partition values (#31695). Buckets are integers.
+        # PyIceberg 0.12 never matches uuid partition values (#31695), but a bucket is
+        # an integer.
         if isinstance(source_type, UUIDType) and not isinstance(
             field.transform, BucketTransform
         ):

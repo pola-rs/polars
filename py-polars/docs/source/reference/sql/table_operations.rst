@@ -963,10 +963,11 @@ Choose what :ref:`INSERT OVERWRITE <insert>` of a catalog table replaces, until 
 
 ``'dynamic'`` supports a table partitioned by columns and by the transforms ``year``,
 ``month``, ``day``, ``hour`` (for dates in the years 1 to 9999), ``truncate`` and ``bucket``.
-It does not support a floating-point column, a nanosecond timestamp, or a field of a
-nullable struct. Nor does it support a partition field that was removed from a format
-version 1 table, which stays as a ``void`` field. Registered tables ignore the setting:
-``INSERT OVERWRITE`` replaces all their rows. There are no other settings.
+It does not support a floating-point column, a ``uuid`` column (except for ``bucket``), a
+nanosecond timestamp, or a field of a nullable struct. Nor does it support a partition field
+that was removed from a format version 1 table, which stays as a ``void`` field. Registered
+tables ignore the setting: ``INSERT OVERWRITE`` replaces all their rows. There are no other
+settings.
 
 **Example:**
 
