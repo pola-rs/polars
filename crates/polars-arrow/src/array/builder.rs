@@ -415,8 +415,10 @@ impl<B: ArrayBuilder> DeferredValuesBuilder<B> {
         }
     }
 
-    fn materialize(&mut self) {
+    /// Copies the held slice into `builder`, with room for `additional` more elements.
+    fn materialize(&mut self, additional: usize) {
         if let Some(held) = self.held.take() {
+            self.builder.reserve(held.len() + additional);
             // The slice was only held because sharing it was allowed.
             self.builder.extend(&*held, ShareStrategy::Always);
         }
@@ -455,7 +457,7 @@ impl<B: ArrayBuilder> ArrayBuilder for DeferredValuesBuilder<B> {
 
     fn extend_nulls(&mut self, length: usize) {
         if length > 0 {
-            self.materialize();
+            self.materialize(length);
             self.builder.extend_nulls(length);
         }
     }
@@ -474,7 +476,7 @@ impl<B: ArrayBuilder> ArrayBuilder for DeferredValuesBuilder<B> {
         {
             self.held = Some(other.sliced(start, length));
         } else {
-            self.materialize();
+            self.materialize(length);
             self.builder.subslice_extend(other, start, length, share);
         }
     }
@@ -490,7 +492,7 @@ impl<B: ArrayBuilder> ArrayBuilder for DeferredValuesBuilder<B> {
         if repeats == 1 {
             self.subslice_extend(other, start, length, share);
         } else if length > 0 && repeats > 0 {
-            self.materialize();
+            self.materialize(length * repeats);
             self.builder
                 .subslice_extend_repeated(other, start, length, repeats, share);
         }
@@ -507,7 +509,7 @@ impl<B: ArrayBuilder> ArrayBuilder for DeferredValuesBuilder<B> {
         if repeats == 1 {
             self.subslice_extend(other, start, length, share);
         } else if length > 0 && repeats > 0 {
-            self.materialize();
+            self.materialize(length * repeats);
             self.builder
                 .subslice_extend_each_repeated(other, start, length, repeats, share);
         }
@@ -515,14 +517,14 @@ impl<B: ArrayBuilder> ArrayBuilder for DeferredValuesBuilder<B> {
 
     unsafe fn gather_extend(&mut self, other: &dyn Array, idxs: &[IdxSize], share: ShareStrategy) {
         if !idxs.is_empty() {
-            self.materialize();
+            self.materialize(idxs.len());
             unsafe { self.builder.gather_extend(other, idxs, share) };
         }
     }
 
     fn opt_gather_extend(&mut self, other: &dyn Array, idxs: &[IdxSize], share: ShareStrategy) {
         if !idxs.is_empty() {
-            self.materialize();
+            self.materialize(idxs.len());
             self.builder.opt_gather_extend(other, idxs, share);
         }
     }

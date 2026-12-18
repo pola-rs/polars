@@ -808,8 +808,10 @@ fn try_collect_list<T: AsArray, E>(
             (Some(builder), _) => builder.extend(values, ShareStrategy::Always),
             (None, Some(h)) if h.as_array().is_empty() => held = Some(arr),
             (None, _) => {
+                let held = held.take().unwrap();
                 let mut new_builder = make_incremental_builder(&inner);
-                new_builder.extend(held.take().unwrap().as_array(), ShareStrategy::Always);
+                new_builder.reserve(held.as_array().len() + values.len());
+                new_builder.extend(held.as_array(), ShareStrategy::Always);
                 new_builder.extend(values, ShareStrategy::Always);
                 builder = Some(new_builder);
             },
