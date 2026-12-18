@@ -16,7 +16,7 @@ use polars_io::predicates::{
     ColumnIoExpr, DynamicPredicateSource, RuntimeRangeHint, ScanIOPredicate,
 };
 use polars_plan::dsl::default_values::{DefaultFieldValues, IcebergDefaultFieldValues};
-use polars_plan::dsl::deletion::DeletionFilesList;
+use polars_plan::dsl::deletion::{DeletionFilesList, IcebergDeletionFiles};
 use polars_plan::dsl::{
     Operator, PredicateFileSkip, ScanSources, TableStatistics, UnifiedScanArgs,
 };
@@ -26,7 +26,7 @@ use polars_plan::plans::predicates::{
     aexpr_to_column_predicates, aexpr_to_skip_batch_predicate, null_count_dtype,
 };
 use polars_plan::plans::{
-    AExpr, ExprIRDisplay, FileInfo, IR, IRFunctionExpr, MintermIter, OrderKeeping,
+    AExpr, ExprIRDisplay, FileInfo, IR, IRFunctionExpr, MintermIter, ToFieldContext,
     order_keeping_column,
 };
 use polars_plan::utils::aexpr_to_leaf_names_iter;
@@ -164,15 +164,16 @@ pub fn create_scan_predicate(
 
             let mut skip_batch_schema = Schema::with_capacity(1 + live_columns.len());
 
-            skip_batch_schema.insert(PlSmallStr::from_static("len"), IDX_DTYPE);
+            skip_batch_schema.with_column(PlSmallStr::from_static("len"), IDX_DTYPE);
             for (col, dtype) in schema.iter() {
                 if !live_columns.contains(col) {
                     continue;
                 }
 
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_min"), dtype.clone());
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_max"), dtype.clone());
-                skip_batch_schema.insert(format_pl_smallstr!("{col}_nc"), null_count_dtype(dtype));
+                skip_batch_schema.with_column(format_pl_smallstr!("{col}_min"), dtype.clone());
+                skip_batch_schema.with_column(format_pl_smallstr!("{col}_max"), dtype.clone());
+                skip_batch_schema
+                    .with_column(format_pl_smallstr!("{col}_nc"), null_count_dtype(dtype));
             }
 
             skip_batch_predicate = Some(create_physical_expr(
@@ -346,9 +347,14 @@ fn runtime_range_hint(
             constant: None,
         }));
     }
-    let Some(OrderKeeping { column, .. }) = order_keeping_column(input, expr_arena, schema) else {
+    let Some(order_keeping) = order_keeping_column(input, expr_arena, schema) else {
         return Ok(None);
     };
+    // Bounds of row groups where the expression overflows are null, so unknown.
+    let dtype = expr_arena
+        .get(input)
+        .to_dtype(&ToFieldContext::new(expr_arena, schema))?;
+    let input = order_keeping.null_on_overflow(input, &dtype, expr_arena);
     let expr = create_physical_expr(
         &ExprIR::from_node(input, expr_arena),
         expr_arena,
@@ -356,7 +362,7 @@ fn runtime_range_hint(
         state,
     )?;
     Ok(Some(RuntimeRangeHint {
-        column,
+        column: order_keeping.column,
         order_keeping_expr: Some(Arc::new(OrderKeepingExpr(expr))),
         source,
         constant: None,
@@ -718,6 +724,8 @@ where
         missing_columns_policy: _,
         extra_columns_policy: _,
         include_file_paths: _,
+        file_row_position: _,
+        source_metadata,
         deletion_files,
         table_statistics,
         hive_partitions: _,
@@ -752,12 +760,14 @@ where
             .collect::<Vec<_>>()
     });
 
+    source_metadata.select_sources(selected_path_indices.clone());
+
     *deletion_files = deletion_files.take().and_then(|x| match x {
         DeletionFilesList::Iceberg(deletions) => {
             let mut out = None;
 
             for (out_idx, source_idx) in selected_path_indices.clone().enumerate() {
-                if let Some(v) = deletions.get(&source_idx) {
+                if let Some(v) = deletions.by_source.get(&source_idx) {
                     out.get_or_insert_with(|| {
                         PlIndexMap::with_capacity(
                             selected_path_indices.size_hint().0.saturating_sub(out_idx),
@@ -767,7 +777,13 @@ where
                 }
             }
 
-            out.map(|x| DeletionFilesList::Iceberg(Arc::new(x)))
+            // Group indices stay valid: the groups are kept as they are.
+            out.map(|by_source| {
+                DeletionFilesList::Iceberg(Arc::new(IcebergDeletionFiles {
+                    by_source,
+                    equality_groups: deletions.equality_groups.clone(),
+                }))
+            })
         },
         // No-op - Delta takes scan paths at the execution stage.
         #[cfg(feature = "python")]

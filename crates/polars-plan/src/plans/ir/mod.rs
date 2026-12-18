@@ -76,7 +76,7 @@ pub enum IR {
         /// * Some(v): Files were skipped (filtered out)
         predicate_file_skip_applied: Option<PredicateFileSkip>,
         /// schema of the projected file
-        output_schema: Option<SchemaRef>,
+        output_schema: Option<Arc<Schema>>,
         scan_type: Box<FileScanIR>,
         /// generic options that can be used for all file types.
         unified_scan_args: Box<UnifiedScanArgs>,
@@ -85,22 +85,22 @@ pub enum IR {
     },
     DataFrameScan {
         df: Arc<DataFrame>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         // Schema of the projected file
         // If `None`, no projection is applied
-        output_schema: Option<SchemaRef>,
+        output_schema: Option<Arc<Schema>>,
     },
     // Only selects columns (semantically only has row access).
     // This is a more restricted operation than `Select`.
     SimpleProjection {
         input: Node,
-        columns: SchemaRef,
+        columns: Arc<Schema>,
     },
     // Polars' `select` operation. This may access full materialized data.
     Select {
         input: Node,
         expr: Vec<ExprIR>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         options: ProjectionOptions,
     },
     Sort {
@@ -118,7 +118,7 @@ pub enum IR {
         input: Node,
         keys: Vec<ExprIR>,
         aggs: Vec<ExprIR>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         maintain_order: bool,
         options: Arc<GroupbyOptionsIR>,
         apply: Option<PlanCallback<DataFrame, DataFrame>>,
@@ -126,7 +126,7 @@ pub enum IR {
     Join {
         input_left: Node,
         input_right: Node,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         /// Holds the match condition, including the join keys.
         options: Arc<JoinOptionsIR>,
     },
@@ -138,7 +138,7 @@ pub enum IR {
     HStack {
         input: Node,
         exprs: Vec<ExprIR>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         options: ProjectionOptions,
     },
     /// Appends window expressions that share one partitioning and order to the input columns.
@@ -157,7 +157,7 @@ pub enum IR {
         partition_by: Vec<PlSmallStr>,
         order_by: Option<(Vec<PlSmallStr>, SortMultipleOptions)>,
         exprs: Vec<ExprIR>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         maintain_order: bool,
         ordered_eval: bool,
     },
@@ -177,7 +177,7 @@ pub enum IR {
     /// - Invariant: the names will be unique
     HConcat {
         inputs: Vec<Node>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         options: HConcatOptions,
     },
     Sink {
@@ -213,7 +213,7 @@ pub enum IR {
     /// plan of a single round it also reads the value of a cache that is computed once.
     WorkingTableScan {
         id: UniqueId,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     UnoptimizedDispatch {
         inputs: Vec<Node>,
@@ -222,7 +222,7 @@ pub enum IR {
     },
     Resolver {
         resolver: Arc<DslResolver>,
-        resolver_schema: SchemaRef,
+        resolver_schema: Arc<Schema>,
 
         projection: Option<Buffer<PlSmallStr>>,
         slice: Option<Slice>,

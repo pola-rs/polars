@@ -1,26 +1,25 @@
 //! # HyperLogLogPlus
 //!
-//! `hyperloglogplus` module contains implementation of HyperLogLogPlus
-//! algorithm for cardinality estimation so that [`crate::series::approx_n_unique`] function can
-//! be efficiently implemented.
+//! Implements the HyperLogLogPlus algorithm for cardinality estimation
+//! from values or precomputed hashes, used by `approx_n_unique`.
 //!
 //! This module borrows code from [arrow-datafusion](https://github.com/apache/arrow-datafusion/blob/93771052c5ac31f2cf22b8c25bf938656afe1047/datafusion/physical-expr/src/aggregate/hyperloglog.rs).
 //!
 //! # Examples
 //!
 //! ```
-//!     # use polars_compute::hyperloglogplus::*;
-//!     let mut hllp = HyperLogLog::new();
-//!     hllp.add(&12345);
-//!     hllp.add(&23456);
+//! use polars_compute::hyperloglogplus::HyperLogLog;
 //!
-//!     assert_eq!(hllp.count(), 2);
+//! let mut hll = HyperLogLog::new();
+//! hll.add(12345);
+//! hll.add(23456);
+//! assert_eq!(hll.count(), 2);
 //! ```
 
-use std::hash::{BuildHasher, Hash};
-use std::marker::PhantomData;
-
 use polars_utils::aliases::PlFixedStateQuality;
+use polars_utils::total_ord::{BuildHasherTotalExt, TotalHash};
+
+const SEED: PlFixedStateQuality = PlFixedStateQuality::with_seed(0);
 
 /// The greater is P, the smaller the error.
 const HLL_P: usize = 14_usize;
@@ -31,59 +30,33 @@ const NUM_REGISTERS: usize = 1_usize << HLL_P;
 const HLL_P_MASK: u64 = (NUM_REGISTERS as u64) - 1;
 
 #[derive(Clone, Debug)]
-pub struct HyperLogLog<T>
-where
-    T: Hash + ?Sized,
-{
+pub struct HyperLogLog {
     registers: [u8; NUM_REGISTERS],
-    phantom: PhantomData<T>,
 }
 
-impl<T> Default for HyperLogLog<T>
-where
-    T: Hash + ?Sized,
-{
+impl Default for HyperLogLog {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Fixed seed for the hashing so that values are consistent across runs
-///
-/// Note that when we later move on to have serialized HLL register binaries
-/// shared across cluster, this SEED will have to be consistent across all
-/// parties otherwise we might have corruption. So ideally for later this seed
-/// shall be part of the serialized form (or stay unchanged across versions).
-const SEED: PlFixedStateQuality = PlFixedStateQuality::with_seed(0);
-
-impl<T> HyperLogLog<T>
-where
-    T: Hash + ?Sized,
-{
+impl HyperLogLog {
     /// Creates a new, empty HyperLogLog.
     pub fn new() -> Self {
-        let registers = [0; NUM_REGISTERS];
-        Self::new_with_registers(registers)
-    }
-
-    /// Creates a HyperLogLog from already populated registers
-    /// note that this method should not be invoked in untrusted environment
-    /// because the internal structure of registers are not examined.
-    pub(crate) fn new_with_registers(registers: [u8; NUM_REGISTERS]) -> Self {
         Self {
-            registers,
-            phantom: PhantomData,
+            registers: [0; NUM_REGISTERS],
         }
     }
 
+    /// Adds a value using the sketch's fixed seed.
     #[inline]
-    fn hash_value(&self, obj: &T) -> u64 {
-        SEED.hash_one(obj)
+    pub fn add<T: TotalHash>(&mut self, value: T) {
+        self.add_hash(SEED.tot_hash_one(value));
     }
 
-    /// Adds an element to the HyperLogLog.
-    pub fn add(&mut self, obj: &T) {
-        let hash = self.hash_value(obj);
+    /// Adds a precomputed hash, which must be consistent across all sketches being merged.
+    #[inline]
+    pub fn add_hash(&mut self, hash: u64) {
         let index = (hash & HLL_P_MASK) as usize;
         let p = ((hash >> HLL_P) | (1_u64 << HLL_Q)).trailing_zeros() + 1;
         self.registers[index] = self.registers[index].max(p as u8);
@@ -101,14 +74,8 @@ where
         histogram
     }
 
-    /// Merge the other [`HyperLogLog`] into this one
-    pub fn merge(&mut self, other: &HyperLogLog<T>) {
-        assert!(
-            self.registers.len() == other.registers.len(),
-            "unexpected got unequal register size, expect {}, got {}",
-            self.registers.len(),
-            other.registers.len()
-        );
+    /// Merges a sketch built with the same hash function and seed.
+    pub fn merge(&mut self, other: &Self) {
         for i in 0..self.registers.len() {
             self.registers[i] = self.registers[i].max(other.registers[i]);
         }
@@ -176,33 +143,16 @@ fn hll_tau(x: f64) -> f64 {
     }
 }
 
-impl<T> AsRef<[u8]> for HyperLogLog<T>
-where
-    T: Hash + ?Sized,
-{
+impl AsRef<[u8]> for HyperLogLog {
     fn as_ref(&self) -> &[u8] {
         &self.registers
     }
 }
 
-impl<T> Extend<T> for HyperLogLog<T>
-where
-    T: Hash,
-{
-    fn extend<S: IntoIterator<Item = T>>(&mut self, iter: S) {
-        for elem in iter {
-            self.add(&elem);
-        }
-    }
-}
-
-impl<'a, T> Extend<&'a T> for HyperLogLog<T>
-where
-    T: 'a + Hash + ?Sized,
-{
-    fn extend<S: IntoIterator<Item = &'a T>>(&mut self, iter: S) {
-        for elem in iter {
-            self.add(elem);
+impl<T: TotalHash> Extend<T> for HyperLogLog {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for value in iter {
+            self.add(value);
         }
     }
 }
@@ -232,10 +182,9 @@ mod tests {
 
     macro_rules! sized_number_test {
         ($SIZE: expr, $T: tt) => {{
-            let mut hll = HyperLogLog::<$T>::new();
-            for i in 0..$SIZE {
-                hll.add(&i);
-            }
+            let end: $T = $SIZE;
+            let mut hll = HyperLogLog::new();
+            hll.extend(0..end);
             compare_with_delta(hll.count(), $SIZE);
         }};
     }
@@ -261,14 +210,14 @@ mod tests {
 
     #[test]
     fn test_empty() {
-        let hll = HyperLogLog::<u64>::new();
+        let hll = HyperLogLog::new();
         assert_eq!(hll.count(), 0);
     }
 
     #[test]
     fn test_one() {
-        let mut hll = HyperLogLog::<u64>::new();
-        hll.add(&1);
+        let mut hll = HyperLogLog::new();
+        hll.add(1_u64);
         assert_eq!(hll.count(), 1);
     }
 
@@ -299,35 +248,33 @@ mod tests {
 
     #[test]
     fn test_u8() {
-        let mut hll = HyperLogLog::<[u8]>::new();
+        let mut hll = HyperLogLog::new();
         for i in 0..1000 {
-            let s = i.to_string();
-            let b = s.as_bytes();
-            hll.add(b);
+            hll.add(i.to_string().as_bytes());
         }
         compare_with_delta(hll.count(), 1000);
     }
 
     #[test]
     fn test_string() {
-        let mut hll = HyperLogLog::<String>::new();
+        let mut hll = HyperLogLog::new();
         hll.extend((0..1000).map(|i| i.to_string()));
         compare_with_delta(hll.count(), 1000);
     }
 
     #[test]
     fn test_empty_merge() {
-        let mut hll = HyperLogLog::<u64>::new();
-        hll.merge(&HyperLogLog::<u64>::new());
+        let mut hll = HyperLogLog::new();
+        hll.merge(&HyperLogLog::new());
         assert_eq!(hll.count(), 0);
     }
 
     #[test]
     fn test_merge_overlapped() {
-        let mut hll = HyperLogLog::<String>::new();
+        let mut hll = HyperLogLog::new();
         hll.extend((0..1000).map(|i| i.to_string()));
 
-        let mut other = HyperLogLog::<String>::new();
+        let mut other = HyperLogLog::new();
         other.extend((0..1000).map(|i| i.to_string()));
 
         hll.merge(&other);
@@ -336,10 +283,8 @@ mod tests {
 
     #[test]
     fn test_repetition() {
-        let mut hll = HyperLogLog::<u32>::new();
-        for i in 0..1_000_000 {
-            hll.add(&(i % 1000));
-        }
+        let mut hll = HyperLogLog::new();
+        hll.extend((0..1_000_000_u32).map(|i| i % 1000));
         compare_with_delta(hll.count(), 1000);
     }
 }

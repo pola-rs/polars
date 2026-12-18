@@ -1,12 +1,14 @@
 use polars_arrow::array::IntoBoxedArray;
-use polars_error::{PolarsError, PolarsResult, polars_bail};
+use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure};
 use polars_utils::float16::pf16;
 use polars_utils::pl_str::PlSmallStr;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::Scalar;
-use crate::prelude::{AnyValue, DataType, Field};
+use crate::prelude::{AnyValue, Arc, DataType, Field, Schema};
+#[cfg(feature = "dtype-union")]
+use crate::prelude::{SchemaExt, UnionFields};
 use crate::series::Series;
 
 #[cfg(feature = "dsl-schema")]
@@ -136,6 +138,10 @@ pub enum SerializableScalar {
 
     #[cfg(feature = "dtype-struct")]
     Struct(Vec<(PlSmallStr, SerializableScalar)>),
+
+    /// The variant index, the variants and the value as a scalar of the variant's dtype.
+    #[cfg(feature = "dtype-union")]
+    Union(usize, Vec<Field>, Box<SerializableScalar>),
 }
 
 impl TryFrom<Scalar> for SerializableScalar {
@@ -214,6 +220,17 @@ impl TryFrom<Scalar> for SerializableScalar {
             #[cfg(feature = "dtype-array")]
             AnyValue::Array(v, width) => Self::Array(v, width),
 
+            #[cfg(feature = "dtype-union")]
+            av @ (AnyValue::Union(..) | AnyValue::UnionOwned(_)) => {
+                let (tag, value, fields) = av.into_union_owned().unwrap();
+                let inner = Scalar::new(fields.variant(tag).dtype().clone(), value);
+                Self::Union(
+                    tag,
+                    fields.iter_fields().collect(),
+                    Box::new(Self::try_from(inner)?),
+                )
+            },
+
             #[cfg(feature = "object")]
             AnyValue::Object(..) | AnyValue::ObjectOwned(..) => {
                 polars_bail!(nyi = "Cannot serialize object value.")
@@ -227,7 +244,7 @@ impl TryFrom<Scalar> for SerializableScalar {
                 Self::Struct(
                     arr.values()
                         .iter()
-                        .zip(fields.iter())
+                        .zip(fields.iter_field_refs())
                         .map(|(arr, field)| {
                             let series = unsafe {
                                 Series::from_chunks_and_dtype_unchecked(
@@ -253,11 +270,11 @@ impl TryFrom<Scalar> for SerializableScalar {
 
                 Self::Struct(
                     avs.into_iter()
-                        .zip(fields)
+                        .zip(fields.iter_field_refs())
                         .map(|(av, field)| {
                             PolarsResult::Ok((
-                                field.name,
-                                Self::try_from(Scalar::new(field.dtype, av.into_static()))?,
+                                field.name.clone(),
+                                Self::try_from(Scalar::new(field.dtype.clone(), av.into_static()))?,
                             ))
                         })
                         .collect::<Result<Vec<_>, _>>()?,
@@ -331,8 +348,22 @@ impl TryFrom<SerializableScalar> for Scalar {
                     })
                     .collect::<PolarsResult<(Vec<AnyValue<'static>>, Vec<Field>)>>()?;
 
-                let dtype = DataType::Struct(fields.clone());
-                Self::new(dtype, AnyValue::StructOwned(Box::new((avs, fields))))
+                let fields = Arc::new(Schema::from_iter_check_duplicate_fields(fields)?);
+                Self::new(
+                    DataType::Struct(fields.clone()),
+                    AnyValue::StructOwned(Box::new((avs, fields))),
+                )
+            },
+            #[cfg(feature = "dtype-union")]
+            S::Union(tag, fields, value) => {
+                let fields = UnionFields::try_new(fields)?;
+                polars_ensure!(
+                    tag < fields.len(),
+                    ComputeError: "union scalar variant {tag} is out of range"
+                );
+                let Scalar { value, .. } = Scalar::try_from(*value)?;
+                let dtype = DataType::Union(fields.clone());
+                Self::new(dtype, AnyValue::UnionOwned(Box::new((tag, value, fields))))
             },
         })
     }

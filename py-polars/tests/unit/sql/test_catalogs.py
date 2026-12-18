@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import dataclasses
 import io
+import json
+import os
 import pickle
 import re
 import shutil
 import struct
 import sys
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
@@ -16,14 +20,19 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import polars as pl
-from polars.exceptions import InvalidOperationError, SQLInterfaceError, SQLSyntaxError
+from polars.exceptions import (
+    DuplicateError,
+    InvalidOperationError,
+    SQLInterfaceError,
+    SQLSyntaxError,
+)
 from polars.io.iceberg._catalog_resolver import set_iceberg_catalog_resolver
 from polars.testing import assert_frame_equal
 
 pytest.importorskip("pyiceberg.catalog.sql")
 
 from pyiceberg.catalog.sql import SqlCatalog
-from pyiceberg.exceptions import NoSuchTableError, ServerError
+from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError, ServerError
 
 from tests.unit.io.conftest import (
     failing_catalog_resolver,
@@ -453,10 +462,6 @@ def test_create_catalog_table_options(lake: CountingCatalog, tmp_path: Path) -> 
     ("statement", "error"),
     [
         (
-            "CREATE OR REPLACE TABLE t (x INT)",
-            "`CREATE OR REPLACE TABLE` is not supported for catalog tables",
-        ),
-        (
             "CREATE TABLE t (x INT) AS SELECT 1 AS x",
             r"`CREATE TABLE \.\.\. AS SELECT` does not take column definitions",
         ),
@@ -637,6 +642,10 @@ def test_create_catalog_table_options(lake: CountingCatalog, tmp_path: Path) -> 
             "CREATE TABLE t (x INT) WITH ('location' = 'relative/path')",
             "location must be an absolute path or a URI",
         ),
+        (
+            "CREATE TABLE IF NOT EXISTS t AS DELETE FROM lineitem WHERE k = 1",
+            "the query of CREATE TABLE must not change a table",
+        ),
     ],
 )
 def test_create_catalog_table_errors(
@@ -647,6 +656,7 @@ def test_create_catalog_table_errors(
         ctx.execute(statement)
     assert not lake.table_exists(("tpch", "t"))
     assert ctx.tables() == []
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b")]
 
 
 @pytest.mark.write_disk
@@ -1460,6 +1470,450 @@ def test_create_catalog_table_as_select_fsspec_cleanup(
     with pytest.raises(RuntimeError, match="commit failed"):
         ctx.execute("CREATE TABLE t AS SELECT 1 AS x")
     assert not table_files(tmp_path, "ns", "t")
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    before = lake.load_table(("tpch", "lineitem")).metadata
+    res = ctx.execute(
+        # k keeps its type, v becomes an integer, w is new
+        "CREATE OR REPLACE TABLE lineitem AS "
+        "SELECT k, k * 10 AS v, 'x' AS w FROM lineitem",
+        eager=True,
+    )
+    assert res.item() == "CREATE TABLE lake.tpch.lineitem"
+
+    table = lake.load_table(("tpch", "lineitem"))
+    assert table.metadata.table_uuid == before.table_uuid
+    assert_frame_equal(
+        ctx.execute("SELECT * FROM lineitem ORDER BY k", eager=True),
+        pl.DataFrame({"k": [1, 2], "v": [10, 20], "w": ["x", "x"]}),
+    )
+    # k keeps its field id, v and w get new ones
+    last = before.last_column_id
+    assert [(f.name, f.field_id) for f in table.schema().fields] == [
+        ("k", 1),
+        ("v", last + 1),
+        ("w", last + 2),
+    ]
+    # main starts over; the old snapshot keeps its rows and schema
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    assert snapshot.parent_snapshot_id is None
+    old = ctx.execute(
+        f"SELECT * FROM lineitem FOR VERSION AS OF {before.current_snapshot_id}",
+        eager=True,
+    )
+    assert_frame_equal(old, LINEITEM, check_row_order=False)
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_layout(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute(
+        "CREATE TABLE ev WITH ('a' = '1', 'b' = '1') PARTITION BY (bucket(4, p)) "
+        "AS SELECT 1::BIGINT AS k, 'x' AS p"
+    )
+    ctx.execute("ALTER TABLE ev SET SORTED BY (k)")
+    # p becomes an integer
+    ctx.execute(
+        "CREATE OR REPLACE TABLE ev WITH ('b' = '2', 'c' = '2', 'format-version' = 2) "
+        "PARTITION BY (bucket(4, p)) "
+        "AS SELECT 2::BIGINT AS k, 7 AS p"
+    )
+
+    table = lake.load_table(("tpch", "ev"))
+    assert {key: table.properties[key] for key in "abc"} == {
+        "a": "1",
+        "b": "2",
+        "c": "2",
+    }
+    assert "format-version" not in table.properties
+    [field] = table.spec().fields
+    assert field.source_id == table.schema().find_field("p").field_id
+    assert table.sort_order().is_unsorted
+    assert ctx.execute("SELECT k FROM ev WHERE p = 7", eager=True).rows() == [(2,)]
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_promotions(lake: CountingCatalog) -> None:
+    from pyiceberg.table import TableProperties
+    from pyiceberg.table.name_mapping import create_mapping_from_schema
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE pr (i INT, f FLOAT, d DECIMAL(5, 2), s DECIMAL(5, 2))")
+    table = lake.load_table(("tpch", "pr"))
+    # entries without names or field ids, as Iceberg allows
+    mapping = [
+        *create_mapping_from_schema(table.schema()).model_dump(by_alias=True),
+        {"field-id": 99, "names": []},
+        {"names": ["a", "a0"], "fields": [{"field-id": 20, "names": ["element"]}]},
+        {"names": ["b"], "fields": [{"field-id": 21, "names": ["element"]}]},
+    ]
+    with table.transaction() as tx:
+        tx.set_properties({TableProperties.DEFAULT_NAME_MAPPING: json.dumps(mapping)})
+    # the same entry again, with its names in another order
+    again = json.dumps(
+        [{"names": ["a0", "a"], "fields": [{"field-id": 20, "names": ["element"]}]}]
+    )
+
+    # wider types keep the field ids; another scale is a new column
+    ctx.execute(
+        "CREATE OR REPLACE TABLE pr (i BIGINT, f DOUBLE, d DECIMAL(9, 2), w VARCHAR) "
+        f"WITH ('schema.name-mapping.default' = '{again}')"
+    )
+
+    table = lake.load_table(("tpch", "pr"))
+    assert [(f.name, f.field_id) for f in table.schema().fields] == [
+        ("i", 1),
+        ("f", 2),
+        ("d", 3),
+        ("w", 5),
+    ]
+    # the mapping keeps the dropped column, and gets the new one
+    assert [(m.field_id, m.names) for m in table.name_mapping() or []] == [
+        (1, ["i"]),
+        (2, ["f"]),
+        (3, ["d"]),
+        (4, ["s"]),
+        (99, []),
+        (None, ["a", "a0"]),
+        (None, ["b"]),
+        (5, ["w"]),
+    ]
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_from_itself(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (1, 'a')")
+    schemas = lake.load_table(("tpch", "lineitem")).metadata.schemas
+    lake.loads.clear()
+    commit = IcebergSinkState._commit
+    loads_before_commit = []
+
+    def counted(self: IcebergSinkState, *args: Any, **kwargs: Any) -> None:
+        loads_before_commit.extend(lake.loads)
+        commit(self, *args, **kwargs)
+
+    monkeypatch.setattr(IcebergSinkState, "_commit", counted)
+    ctx.execute("CREATE OR REPLACE TABLE lineitem AS SELECT DISTINCT * FROM lineitem")
+
+    # the query reads the table loaded for the replace
+    assert loads_before_commit == [("tpch", "lineitem")]
+    # the same columns: no schema is added
+    assert lake.load_table(("tpch", "lineitem")).metadata.schemas == schemas
+    assert_frame_equal(
+        ctx.execute("SELECT * FROM lineitem", eager=True),
+        LINEITEM,
+        check_row_order=False,
+    )
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_columns(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE OR REPLACE TABLE lineitem (k BIGINT, z DOUBLE)")
+
+    assert lake.load_table(("tpch", "lineitem")).current_snapshot() is None
+    res = ctx.execute("SELECT * FROM lineitem", eager=True)
+    assert_frame_equal(res, pl.DataFrame(schema={"k": pl.Int64, "z": pl.Float64}))
+
+    # the same columns, with a struct map key: no schema is added
+    columns = "(m MAP(STRUCT<a INT>, BIGINT), x BIGINT)"
+    ctx.execute(f"CREATE TABLE mk {columns}")
+    schemas = lake.load_table(("tpch", "mk")).metadata.schemas
+    ctx.execute(f"CREATE OR REPLACE TABLE mk {columns}")
+    assert lake.load_table(("tpch", "mk")).metadata.schemas == schemas
+
+    # the columns reordered, then back: the first schema is current again
+    ctx.execute("CREATE OR REPLACE TABLE mk (x BIGINT, m MAP(STRUCT<a INT>, BIGINT))")
+    ctx.execute(f"CREATE OR REPLACE TABLE mk {columns}")
+    metadata = lake.load_table(("tpch", "mk")).metadata
+    assert len(metadata.schemas) == len(schemas) + 1
+    assert metadata.current_schema_id == schemas[0].schema_id
+
+    # an absent table is created
+    ctx.execute("CREATE OR REPLACE TABLE fresh AS SELECT 1 AS x")
+    assert ctx.execute("SELECT * FROM fresh", eager=True).rows() == [(1,)]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("change", ["append", "add-column"])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE OR REPLACE TABLE e AS SELECT 7::BIGINT AS k",
+        # changes nothing but the rows: the commit still checks the table
+        "CREATE OR REPLACE TABLE e (k BIGINT)",
+    ],
+)
+def test_create_or_replace_catalog_table_changed_meanwhile(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    statement: str,
+    change: str,
+) -> None:
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.types import LongType
+
+    import polars.io.iceberg._replace as replace
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (k BIGINT)")
+    replace_changes = replace.replace_changes
+
+    changed = []
+
+    def change_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        # another writer changes the table after the statement loaded it
+        other = lake.load_table(("tpch", "e"))
+        if change == "append":
+            pl.DataFrame({"k": [1]}).write_iceberg(other, mode="append")
+        else:
+            with other.update_schema() as update:
+                update.add_column("b", LongType())
+        changed.append(lake.load_table(("tpch", "e")).metadata_location)
+        return replace_changes(*args, **kwargs)
+
+    monkeypatch.setattr(replace, "replace_changes", change_meanwhile)
+    with pytest.raises(ValidationException, match="run the statement again"):
+        ctx.execute(statement)
+    monkeypatch.undo()
+
+    table = lake.load_table(("tpch", "e"))
+    assert table.metadata_location == changed[0]
+    # no files of the replace are left
+    planned = {
+        Path(t.file.file_path.removeprefix("file://"))
+        for t in table.scan().plan_files()
+    }
+    assert table_files(tmp_path, "tpch", "e") == planned
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_zero_rows(
+    lake: CountingCatalog, tmp_path: Path
+) -> None:
+    files = table_files(tmp_path, "tpch", "lineitem")
+
+    lake_ctx(lake).execute(
+        "CREATE OR REPLACE TABLE lineitem AS SELECT * FROM lineitem WHERE k > 9"
+    )
+
+    table = lake.load_table(("tpch", "lineitem"))
+    assert table.current_snapshot() is not None
+    assert list(table.scan().plan_files()) == []
+    assert table_files(tmp_path, "tpch", "lineitem") == files
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE OR REPLACE TABLE lineitem AS SELECT k FROM lineitem",
+        "CREATE OR REPLACE TABLE lineitem (k BIGINT)",
+    ],
+)
+def test_create_or_replace_catalog_table_catalog_refuses(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, statement: str
+) -> None:
+    from pyiceberg.exceptions import CommitFailedException
+
+    location = lake.load_table(("tpch", "lineitem")).metadata_location
+
+    def refuse(*args: Any) -> None:
+        # as a catalog rule on the updates, not a changed table
+        msg = "the catalog refuses this schema update"
+        raise CommitFailedException(msg)
+
+    monkeypatch.setattr(lake, "commit_table", refuse)
+    with pytest.raises(CommitFailedException, match="refuses this schema") as exc:
+        lake_ctx(lake).execute(statement)
+    assert exc.value.__notes__[-1] == (
+        "table 'lineitem' was not replaced: catalog table 'tpch.lineitem'"
+    )
+    monkeypatch.undo()
+    assert lake.load_table(("tpch", "lineitem")).metadata_location == location
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_query_fails(
+    lake: CountingCatalog, tmp_path: Path
+) -> None:
+    location = lake.load_table(("tpch", "lineitem")).metadata_location
+    files = table_files(tmp_path, "tpch", "lineitem")
+
+    with pytest.raises(InvalidOperationError) as exc:
+        lake_ctx(lake).execute(
+            "CREATE OR REPLACE TABLE lineitem AS SELECT k, v::INT AS v FROM lineitem"
+        )
+
+    assert exc.value.__notes__[-1] == (
+        "table 'lineitem' was not replaced: catalog table 'tpch.lineitem'"
+    )
+    assert lake.load_table(("tpch", "lineitem")).metadata_location == location
+    assert table_files(tmp_path, "tpch", "lineitem") == files
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("landed", [True, False])
+def test_create_or_replace_catalog_table_unknown_outcome(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, landed: bool
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    commit_table = lake.commit_table
+
+    def lose_response(*args: Any) -> Any:
+        if landed:
+            commit_table(*args)
+        msg = "response lost"
+        raise CommitStateUnknownException(msg)
+
+    monkeypatch.setattr(lake, "commit_table", lose_response)
+    statement = "CREATE OR REPLACE TABLE lineitem AS SELECT k FROM lineitem"
+    if landed:
+        # found in the table: the replace succeeded
+        lake_ctx(lake).execute(statement)
+        monkeypatch.undo()
+        res = lake_ctx(lake).execute("SELECT * FROM lineitem", eager=True)
+        assert res.columns == ["k"]
+        return
+    with pytest.raises(CommitStateUnknownException) as exc:
+        lake_ctx(lake).execute(statement)
+    assert exc.value.__notes__[0].startswith(
+        "the replace may have landed; data files kept under '"
+    )
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_columns_unknown_outcome(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    commit_table = lake.commit_table
+
+    def commit_then_lose(*args: Any) -> Any:
+        commit_table(*args)
+        msg = "response lost"
+        raise CommitStateUnknownException(msg)
+
+    monkeypatch.setattr(lake, "commit_table", commit_then_lose)
+    with pytest.raises(CommitStateUnknownException) as exc:
+        lake_ctx(lake).execute("CREATE OR REPLACE TABLE lineitem (k BIGINT)")
+    assert exc.value.__notes__ == [
+        "table 'lineitem' may have been replaced: catalog table 'tpch.lineitem'"
+    ]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "error", "match"),
+    [
+        (
+            "CREATE OR REPLACE TABLE lineitem LOCATION 'file:///elsewhere' "
+            "AS SELECT * FROM lineitem",
+            InvalidOperationError,
+            "cannot be replaced at another location",
+        ),
+        (
+            "CREATE OR REPLACE TABLE lineitem WITH ('format-version' = 1) "
+            "AS SELECT * FROM lineitem",
+            InvalidOperationError,
+            "format version of table 'lineitem' .* cannot change",
+        ),
+        (
+            # a new field id for v, whose name the mapping gives to the old one
+            "CREATE OR REPLACE TABLE lineitem AS SELECT k, 1 AS v FROM lineitem",
+            DuplicateError,
+            "column name 'v' of table 'lineitem' is mapped to two columns",
+        ),
+        (
+            # a mapping that gives v to k's field id
+            "CREATE OR REPLACE TABLE lineitem WITH ('schema.name-mapping.default' = "
+            '\'[{"field-id": 1, "names": ["v"]}]\') AS SELECT * FROM lineitem',
+            DuplicateError,
+            "column name 'v' of table 'lineitem' is mapped to two columns",
+        ),
+        (
+            # k's field id again, under another column
+            "CREATE OR REPLACE TABLE lineitem WITH ('schema.name-mapping.default' = "
+            '\'[{"field-id": 9, "names": ["s"], "fields": '
+            '[{"field-id": 1, "names": ["z"]}]}]\') AS SELECT * FROM lineitem',
+            DuplicateError,
+            "maps field id 1 in two places",
+        ),
+    ],
+)
+def test_create_or_replace_catalog_table_refused(
+    lake: CountingCatalog, statement: str, error: type[Exception], match: str
+) -> None:
+    from pyiceberg.table import TableProperties
+    from pyiceberg.table.name_mapping import create_mapping_from_schema
+
+    table = lake.load_table(("tpch", "lineitem"))
+    mapping = create_mapping_from_schema(table.schema()).model_dump_json()
+    with table.transaction() as tx:
+        tx.set_properties({TableProperties.DEFAULT_NAME_MAPPING: mapping})
+    location = lake.load_table(("tpch", "lineitem")).metadata_location
+
+    with pytest.raises(error, match=match):
+        lake_ctx(lake).execute(statement)
+
+    assert lake.load_table(("tpch", "lineitem")).metadata_location == location
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_partition_name(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE ev PARTITION BY (p) AS SELECT 1::BIGINT AS k, 'x' AS p")
+    location = lake.load_table(("tpch", "ev")).metadata_location
+
+    # a new field id for p, whose name the old partition field keeps
+    with pytest.raises(
+        InvalidOperationError, match="name of a partition field of partition spec 0"
+    ):
+        ctx.execute(
+            "CREATE OR REPLACE TABLE ev PARTITION BY (p) AS SELECT 2::BIGINT AS k, 7 AS p"
+        )
+    assert lake.load_table(("tpch", "ev")).metadata_location == location
+
+    # under another name
+    ctx.execute(
+        "CREATE OR REPLACE TABLE ev PARTITION BY (q) AS SELECT 2::BIGINT AS k, 7 AS q"
+    )
+    assert ctx.execute("SELECT * FROM ev WHERE q = 7", eager=True).rows() == [(2, 7)]
+
+
+@pytest.mark.write_disk
+def test_create_or_replace_catalog_table_v1(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute(
+        "CREATE TABLE v1t WITH ('format-version' = 1) PARTITION BY (p) "
+        "AS SELECT 1::BIGINT AS k, 'a' AS p"
+    )
+    # the same partitioning
+    ctx.execute(
+        "CREATE OR REPLACE TABLE v1t PARTITION BY (p) AS SELECT 2::BIGINT AS k, 'b' AS p"
+    )
+    assert ctx.execute("SELECT * FROM v1t", eager=True).rows() == [(2, "b")]
+
+    with pytest.raises(InvalidOperationError, match="it is an Iceberg v1 table"):
+        ctx.execute("CREATE OR REPLACE TABLE v1t AS SELECT 3::BIGINT AS k, 'c' AS p")
+
+    # a removed partition field stays in a v1 spec, as void
+    with lake.load_table(("tpch", "v1t")).update_spec() as update:
+        update.remove_field("p")
+    with pytest.raises(InvalidOperationError, match="it is an Iceberg v1 table"):
+        ctx.execute("CREATE OR REPLACE TABLE v1t AS SELECT 3::BIGINT AS k, 'c' AS p")
 
 
 def no_staged_create(*args: Any, **kwargs: Any) -> None:
@@ -2343,6 +2797,29 @@ def test_drop_catalog_schema_filled_meanwhile(
     assert lake.table_exists(("tpch", "lineitem"))
 
 
+def fake_listing_outside_drop(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, fake: Callable[..., Any]
+) -> None:
+    """Have Polars' own `list_namespaces` calls go to `fake`, as a REST catalog's."""
+    # PyIceberg after 0.12 lists child namespaces in the SQL catalog's own drop.
+    list_namespaces, drop_namespace = lake.list_namespaces, lake.drop_namespace
+    dropping = False
+
+    def listing(*args: Any, **kwargs: Any) -> Any:
+        return (list_namespaces if dropping else fake)(*args, **kwargs)
+
+    def drop(*args: Any, **kwargs: Any) -> Any:
+        nonlocal dropping
+        dropping = True
+        try:
+            return drop_namespace(*args, **kwargs)
+        finally:
+            dropping = False
+
+    monkeypatch.setattr(lake, "list_namespaces", listing)
+    monkeypatch.setattr(lake, "drop_namespace", drop)
+
+
 @pytest.mark.write_disk
 def test_drop_catalog_schema_listing_fails(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
@@ -2353,7 +2830,7 @@ def test_drop_catalog_schema_listing_fails(
 
     # a failed listing of child namespaces is left to the drop
     lake.create_namespace(("empty",))
-    monkeypatch.setattr(lake, "list_namespaces", fail)
+    fake_listing_outside_drop(lake, monkeypatch, fail)
     ctx = lake_ctx(lake)
     ctx.execute("DROP SCHEMA empty")
     assert not lake.namespace_exists(("empty",))
@@ -2398,7 +2875,7 @@ def test_drop_catalog_schema_listing_says_missing(
 
     # PyIceberg's REST client lists children of `x y` as `x%20y`, which is missing
     lake.create_namespace(("x y",))
-    monkeypatch.setattr(lake, "list_namespaces", missing)
+    fake_listing_outside_drop(lake, monkeypatch, missing)
     ctx = lake_ctx(lake)
     ctx.execute('DROP SCHEMA "x y"')
     assert not lake.namespace_exists(("x y",))
@@ -2424,6 +2901,337 @@ def test_drop_catalog_schema_quoted(lake: CountingCatalog, quoted: str) -> None:
     lake.create_namespace(namespace)
     lake_ctx(lake).execute(f"DROP SCHEMA lake.{quoted}")
     assert not lake.namespace_exists(namespace)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "names"),
+    [
+        ("SHOW TABLES IN lake.tpch", ["lineitem", "orders"]),
+        # Of the default catalog.
+        ("SHOW TABLES FROM tpch", ["lineitem", "orders"]),
+        ("SHOW TABLES IN SCHEMA lake.tpch", ["lineitem", "orders"]),
+        ('SHOW TABLES IN lake."CH0010"', ["lineitem"]),
+        ("SHOW TABLES IN lake.prod.tpch", ["lineitem"]),
+        # A namespace with only child namespaces.
+        ("SHOW TABLES IN lake.prod", []),
+        ("SHOW TABLES IN lake.tpch LIKE 'o%'", ["orders"]),
+        ("SHOW TABLES IN lake.tpch ILIKE 'LINE%'", ["lineitem"]),
+    ],
+)
+def test_show_catalog_tables(
+    lake: CountingCatalog, query: str, names: list[str]
+) -> None:
+    res = lake_ctx(lake).execute(query, eager=True)
+    assert_frame_equal(res, pl.DataFrame({"name": names}, schema={"name": pl.String}))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "rows"),
+    [
+        (
+            "SHOW SCHEMAS",
+            [
+                ("lake", "CH0010", False),
+                ("lake", "prod", False),
+                ("lake", "tpch", True),
+                ("other", "x", False),
+            ],
+        ),
+        ("SHOW SCHEMAS IN lake LIKE 't%'", [("lake", "tpch", True)]),
+        ("SHOW SCHEMAS FROM LAKE.prod", [("lake", "tpch", False)]),
+        ("SHOW SCHEMAS IN other.x", []),
+    ],
+)
+def test_show_catalog_schemas(
+    lake: CountingCatalog, tmp_path: Path, query: str, rows: list[tuple[Any, ...]]
+) -> None:
+    other = SqlCatalog(
+        "other",
+        uri=f"sqlite:///{tmp_path / 'other.db'}",
+        warehouse=f"file://{tmp_path}",
+    )
+    other.create_namespace("x")
+    ctx = lake_ctx(lake).register_catalog("other", other)
+    res = ctx.execute(query, eager=True)
+    schema = {
+        "database_name": pl.String,
+        "schema_name": pl.String,
+        "current": pl.Boolean,
+    }
+    assert_frame_equal(res, pl.DataFrame(rows, schema=schema, orient="row"))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("query", ["SHOW TABLES IN lake.tpch", "SHOW SCHEMAS"])
+def test_show_catalog_frame_level(lake: CountingCatalog, query: str) -> None:
+    # The statement goes to the catalog, not to the frame-level execute.
+    with pytest.raises(SQLInterfaceError, match="must be performed on the catalog"):
+        lake_ctx(lake)._ctxt.execute(query)
+
+
+@pytest.mark.write_disk
+def test_show_catalog_plain_tables(lake: CountingCatalog) -> None:
+    # The plain listing has the registered tables only.
+    ctx = lake_ctx(lake)
+    ctx.register("frame", pl.LazyFrame({"k": [1]}))
+    assert ctx.execute("SHOW TABLES", eager=True)["name"].to_list() == ["frame"]
+
+
+@pytest.mark.write_disk
+def test_show_catalog_loads_no_table(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("SHOW TABLES IN lake.tpch")
+    ctx.execute("SHOW SCHEMAS")
+    assert lake.loads == []
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "height"),
+    [
+        ("SHOW SCHEMAS IN lake.limit", 1),
+        ("SHOW TABLES IN limit.in", 0),
+        ("SHOW TABLES IN SCHEMA in", 0),
+    ],
+)
+def test_show_catalog_keyword_names(
+    lake: CountingCatalog, query: str, height: int
+) -> None:
+    # A keyword after IN, IN SCHEMA or a dot is a name.
+    lake.create_namespace(("limit", "in"))
+    lake.create_namespace(("in",))
+    assert lake_ctx(lake).execute(query, eager=True).height == height
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "error", "match"),
+    [
+        (
+            "SHOW TABLES IN lake.missing",
+            NoSuchNamespaceError,
+            r"schema 'lake\.missing' does not exist",
+        ),
+        (
+            "SHOW SCHEMAS IN lake.missing",
+            NoSuchNamespaceError,
+            r"schema 'lake\.missing' does not exist",
+        ),
+        ("SHOW TABLES IN lake", SQLInterfaceError, "`SHOW SCHEMAS IN lake` for its"),
+        (
+            "SHOW SCHEMAS IN nope",
+            SQLInterfaceError,
+            r"`SHOW SCHEMAS IN lake\.nope`",
+        ),
+    ],
+)
+def test_show_catalog_errors(
+    lake: CountingCatalog, query: str, error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        lake_ctx(lake).execute(query)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "hint"),
+    [
+        ("SHOW SCHEMAS IN nope", r'`SHOW SCHEMAS IN "la\.ke"\.nope`'),
+        (
+            'SHOW TABLES IN "la.ke"',
+            r'`SHOW SCHEMAS IN "la\.ke"`.*\'<catalog>\."la\.ke"\'',
+        ),
+    ],
+)
+def test_show_catalog_hint_quotes_catalog(
+    lake: CountingCatalog, query: str, hint: str
+) -> None:
+    ctx = pl.SQLContext().register_catalog(
+        "la.ke", lake, default=True, default_namespace="tpch"
+    )
+    with pytest.raises(SQLInterfaceError, match=hint):
+        ctx.execute(query)
+
+
+@pytest.mark.write_disk
+def test_show_catalog_without_default(lake: CountingCatalog) -> None:
+    ctx = pl.SQLContext().register_catalog("lake", lake)
+    with pytest.raises(SQLInterfaceError, match=r"write '<catalog>\.\"n\.s\"'"):
+        ctx.execute('SHOW TABLES IN "n.s"')
+
+
+@pytest.mark.write_disk
+def test_show_catalog_params(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    assert ctx.execute("SHOW TABLES IN tpch", params=[], eager=True).height == 2
+    with pytest.raises(SQLInterfaceError, match="not supported in a SHOW statement"):
+        ctx.execute("SHOW TABLES IN tpch", params=[1])
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("listing", ["empty", "missing", "fails"])
+@pytest.mark.parametrize("exists", [True, False, None])
+def test_show_catalog_namespace_existence(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    listing: str,
+    exists: bool | None,
+) -> None:
+    # A failed listing never becomes a result: existence only picks the error.
+    raised: list[Exception] = []
+
+    def list_tables(namespace: Any) -> list[Any]:
+        if listing == "empty":
+            return []
+        error = (
+            NoSuchNamespaceError("listed as missing")
+            if listing == "missing"
+            else ServerError("listing failed")
+        )
+        raised.append(error)
+        raise error
+
+    def namespace_exists(namespace: Any) -> bool:
+        if exists is None:
+            msg = "existence unknown"
+            raise ServerError(msg)
+        return exists
+
+    monkeypatch.setattr(lake, "list_tables", list_tables)
+    monkeypatch.setattr(lake, "namespace_exists", namespace_exists)
+    ctx = lake_ctx(lake)
+    query = "SHOW TABLES IN lake.tpch"
+    if exists is False:
+        with pytest.raises(
+            NoSuchNamespaceError, match=r"'lake\.tpch' does not exist"
+        ) as missing:
+            ctx.execute(query)
+        # The listing's own error is the cause.
+        assert missing.value.__cause__ is (raised[0] if raised else None)
+    elif listing == "empty" and exists:
+        assert ctx.execute(query, eager=True).height == 0
+    elif listing == "empty":
+        with pytest.raises(ServerError, match="existence unknown"):
+            ctx.execute(query)
+    else:
+        failed = NoSuchNamespaceError if listing == "missing" else ServerError
+        with pytest.raises(failed, match=r"^list") as error:
+            ctx.execute(query)
+        note = "but could not list it" if exists else "could not be checked either"
+        assert note in str(error.value.__notes__)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "method", "listed", "hint"),
+    [
+        (
+            "SHOW TABLES IN lake.tpch",
+            "list_tables",
+            ("TP CH", "t"),
+            r'write `SHOW TABLES IN lake\."TP CH"`',
+        ),
+        (
+            "SHOW TABLES IN lake.tpch",
+            "list_tables",
+            ("prod", "tpch", "t"),
+            r"write `SHOW TABLES IN lake\.prod\.tpch`",
+        ),
+        (
+            "SHOW SCHEMAS IN lake.prod",
+            "list_namespaces",
+            ("PROD", "x"),
+            r'write `SHOW SCHEMAS IN lake\."PROD"`',
+        ),
+        # A schema entry of another length has no namespace to name.
+        ("SHOW SCHEMAS IN lake", "list_namespaces", ("my", "db"), "`list_namespaces`"),
+    ],
+)
+def test_show_catalog_listed_outside_parent(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    method: str,
+    listed: tuple[str, ...],
+    hint: str,
+) -> None:
+    monkeypatch.setattr(lake, method, lambda namespace: [listed])
+    with pytest.raises(SQLInterfaceError, match=f"which is not directly in .*{hint}"):
+        lake_ctx(lake).execute(query)
+
+
+@pytest.mark.write_disk
+def test_show_catalog_dotted_part(lake: CountingCatalog) -> None:
+    # The SQL catalog keeps no dot inside a part: "P.q" lists as P.q would not.
+    lake.create_namespace(("P", "q", "r"))
+    with pytest.raises(
+        SQLInterfaceError, match=r'ambiguous: .* `SHOW SCHEMAS IN lake\."P"\.q`'
+    ):
+        lake_ctx(lake).execute('SHOW SCHEMAS IN lake."P.q"')
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("namespace", "split_exists"), [("x.y", False), ("a.", True)])
+def test_show_catalog_dotted_part_alone(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    namespace: str,
+    split_exists: bool,
+) -> None:
+    # Without the split form, or with an empty part in it, the empty listing stands.
+    monkeypatch.setattr(lake, "list_tables", lambda ns: [])
+    monkeypatch.setattr(
+        lake, "namespace_exists", lambda ns: ns == (namespace,) or split_exists
+    )
+    query = f'SHOW TABLES IN lake."{namespace}"'
+    assert lake_ctx(lake).execute(query, eager=True).height == 0
+
+
+@pytest.mark.write_disk
+def test_show_catalog_dotted_part_probe_fails(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def namespace_exists(namespace: Any) -> bool:
+        if namespace == ("x.y",):
+            return True
+        msg = "probe refused"
+        raise ServerError(msg)
+
+    monkeypatch.setattr(lake, "list_tables", lambda ns: [])
+    monkeypatch.setattr(lake, "namespace_exists", namespace_exists)
+    with pytest.raises(ServerError, match="probe refused") as error:
+        lake_ctx(lake).execute('SHOW TABLES IN lake."x.y"')
+    assert "holds a dot inside a part" in str(error.value.__notes__)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("failing", "error"), [("lake", ServerError), ("other", SQLInterfaceError)]
+)
+def test_show_catalog_schemas_listing_fails(
+    lake: CountingCatalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: str,
+    error: type[Exception],
+) -> None:
+    # A failed listing or an entry outside the root, in either catalog.
+    def fail(namespace: Any) -> Any:
+        msg = "listing failed"
+        raise ServerError(msg)
+
+    other = SqlCatalog("other", uri=f"sqlite:///{tmp_path / 'other.db'}")
+    if failing == "lake":
+        monkeypatch.setattr(lake, "list_namespaces", fail)
+    else:
+        monkeypatch.setattr(other, "list_namespaces", lambda ns: [("bad", "child")])
+    ctx = lake_ctx(lake).register_catalog("other", other)
+    with pytest.raises(error) as raised:
+        ctx.execute("SHOW SCHEMAS")
+    note = f"schemas of catalog '{failing}' could not be listed"
+    assert note in str(raised.value.__notes__)
 
 
 @pytest.mark.write_disk
@@ -3134,7 +3942,13 @@ def test_alter_catalog_table_partitioning_nested(lake: CountingCatalog) -> None:
     ctx.execute("INSERT INTO n SELECT * FROM src")
     assert file_spec_ids(lake, "n") == {spec_of(lake, "n")[0]}
     # the struct is NOT NULL: a condition on its field can delete
-    ctx.execute("DELETE FROM n WHERE s.f = 'a' AND id = 1")
+    try:
+        ctx.execute("DELETE FROM n WHERE s.f = 'a' AND id = 1")
+    except ValueError as error:
+        field_id = lake.load_table(("tpch", "n")).schema().find_field("s.f").field_id
+        if f"might be nested or missing: {field_id}" not in str(error):
+            raise
+        pytest.xfail("PyIceberg bug apache/iceberg-python#4706")
     assert table_rows(lake, "tpch", "n") == [(2, {"f": "a", "g": 1})]
 
 
@@ -3848,6 +4662,36 @@ def test_insert_catalog_table(lake: CountingCatalog, name: str) -> None:
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("VALUES (5, 'a''''b')", (5, "a''b")),
+        (
+            "SELECT array_sum(list_transform([1, 2], lambda x: x + 1)) AS k, 'l' AS v",
+            (5, "l"),
+        ),
+        (
+            "WITH s AS (SELECT k, v FROM lineitem WHERE k = 1) "
+            "SELECT k + 100 AS k, tag(v) AS v FROM s",
+            (101, "a!"),
+        ),
+    ],
+)
+def test_catalog_write_rows_as_query(
+    lake: CountingCatalog, query: str, expected: tuple[Any, ...]
+) -> None:
+    # a catalog write writes the rows its query gives when read directly
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE MACRO tag(x) AS x || '!'")
+    direct = ctx.execute(query, eager=True)
+    assert direct.rows() == [expected]
+    ctx.execute(f"INSERT INTO lineitem {query}")
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), expected]
+    ctx.execute(f"CREATE TABLE t AS {query}")
+    assert_frame_equal(ctx.execute("SELECT * FROM t", eager=True), direct)
+
+
+@pytest.mark.write_disk
 def test_insert_catalog_table_columns(lake: CountingCatalog) -> None:
     from polars.exceptions import ColumnNotFoundError, DuplicateError
 
@@ -3890,6 +4734,85 @@ def test_insert_catalog_table_overwrite(lake: CountingCatalog) -> None:
     assert table_rows(lake, "tpch", "parted") == [(11, "a")]
     ctx.execute("INSERT OVERWRITE parted SELECT * FROM parted WHERE false")
     assert table_rows(lake, "tpch", "parted") == []
+
+
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_dynamic(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, d DATE) PARTITION BY (d)")
+    ctx.execute(
+        "INSERT INTO e VALUES (1, DATE '2026-01-01'), (2, DATE '2026-01-02'), "
+        "(3, DATE '2026-01-02'), (4, DATE '2026-01-03')"
+    )
+
+    def ids() -> list[int]:
+        return [row[0] for row in table_rows(lake, "tpch", "e")]
+
+    res = ctx.execute("SET partition_overwrite = 'dynamic'", eager=True)
+    assert res.item() == "SET partition_overwrite = 'dynamic'"
+    ctx.execute("INSERT OVERWRITE e VALUES (5, DATE '2026-01-02')")
+    assert ids() == [1, 4, 5]
+    ctx.execute("INSERT OVERWRITE e SELECT * FROM e WHERE false")
+    assert ids() == [1, 4, 5]
+    # A partition source column needs a value, NULL if meant.
+    with pytest.raises(InvalidOperationError, match="is a partition source"):
+        ctx.execute("INSERT OVERWRITE e (id) VALUES (8)")
+    ctx.execute("INSERT OVERWRITE e (id, d) VALUES (8, NULL)")
+    assert ids() == [1, 4, 5, 8]
+
+    # An unpartitioned table is one partition.
+    ctx.execute("INSERT OVERWRITE lineitem VALUES (7, 'g')")
+    assert table_rows(lake, "tpch", "lineitem") == [(7, "g")]
+    # A registered table ignores the setting.
+    ctx.register("frame", pl.LazyFrame({"a": [1]}))
+    ctx.execute("INSERT OVERWRITE frame SELECT a FROM frame WHERE false")
+    assert ctx.execute("SELECT * FROM frame", eager=True).height == 0
+
+    # Another context has the default.
+    lake_ctx(lake).execute("INSERT OVERWRITE e VALUES (6, DATE '2026-01-01')")
+    assert ids() == [6]
+    ctx.execute("SET PARTITION_OVERWRITE TO ?", params=["static"])
+    ctx.execute("INSERT OVERWRITE e VALUES (7, DATE '2026-01-02')")
+    assert ids() == [7]
+
+
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_dynamic_bucket(lake: CountingCatalog) -> None:
+    from pyiceberg.transforms import BucketTransform
+    from pyiceberg.types import IntegerType
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, ts TIMESTAMP) PARTITION BY (day(ts))")
+    rows = ", ".join(f"({i}, TIMESTAMP '2026-01-01 10:00:00')" for i in range(1, 9))
+    ctx.execute(f"INSERT INTO e VALUES {rows}")
+    ctx.execute("ALTER TABLE e SET PARTITIONED BY (day(ts), bucket(4, id))")
+    ctx.execute("SET partition_overwrite = 'dynamic'")
+    ctx.execute("INSERT OVERWRITE e VALUES (1, TIMESTAMP '2026-01-01 12:00:00')")
+
+    # Only the rows of the bucket of id 1 on that day are replaced.
+    bucket = BucketTransform(4).transform(IntegerType())
+    kept = [i for i in range(2, 9) if bucket(i) != bucket(1)]
+    assert [row[0] for row in table_rows(lake, "tpch", "e")] == sorted([1, *kept])
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SET other = 'dynamic'",
+        "SET partition_overwrite = 'x'",
+        "SET LOCAL partition_overwrite = 'dynamic'",
+    ],
+)
+def test_set_unsupported(query: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="the one setting is"):
+        pl.SQLContext().execute(query)
+
+
+def test_set_one_statement_context() -> None:
+    query = "SET partition_overwrite = 'dynamic'"
+    for run in (pl.sql, pl.DataFrame().sql, pl.LazyFrame().sql):
+        with pytest.raises(SQLInterfaceError, match="has no effect"):
+            run(query)
 
 
 @pytest.mark.write_disk
@@ -4209,14 +5132,26 @@ def test_catalog_commit_keeps_ref_retention_31165(
     pl.DataFrame({"k": [1, 2, 3], "v": ["a", "b", "c"]}).write_iceberg(table, "append")
 
     def retain(days: int, snapshots: int) -> None:
+        from pyiceberg.table.refs import SnapshotRefType
+        from pyiceberg.table.update import AssertRefSnapshotId, SetSnapshotRefUpdate
+
+        # PyIceberg after 0.12 refuses `create_branch` on an existing ref.
         table = lake.load_table(("tpch", "lineitem"))
-        table.manage_snapshots().create_branch(
-            table.metadata.current_snapshot_id,
-            "main",
-            max_ref_age_ms=2 * days * DAY_MS,
-            max_snapshot_age_ms=days * DAY_MS,
-            min_snapshots_to_keep=snapshots,
-        ).commit()
+        snapshot_id = table.metadata.current_snapshot_id
+        lake.commit_table(
+            table,
+            (AssertRefSnapshotId(snapshot_id=snapshot_id, ref="main"),),  # type: ignore[call-arg]
+            (
+                SetSnapshotRefUpdate(  # type: ignore[call-arg]
+                    ref_name="main",
+                    type=SnapshotRefType.BRANCH,
+                    snapshot_id=snapshot_id,
+                    max_ref_age_ms=2 * days * DAY_MS,
+                    max_snapshot_age_ms=days * DAY_MS,
+                    min_snapshots_to_keep=snapshots,
+                ),
+            ),
+        )
 
     retain(1, 5)
     ctx = lake_ctx(lake)
@@ -4316,6 +5251,7 @@ def test_truncate_catalog_table_without_record_count(
                 partition=file.partition,
                 record_count=-1,
                 file_size_in_bytes=file.file_size_in_bytes,
+                spec_id=file.spec_id,
             )
         )
     assert len(table_rows(lake, "tpch", "legacy")) == 2 * (1 + with_counted_file)
@@ -4639,6 +5575,8 @@ RETRY = {"commit.retry.min-wait-ms": "0", "commit.retry.max-wait-ms": "0"}
         # it lands while the retry refreshes the table
         (RETRY, "conflict, lands later", {2: "lands"}, "ok", True),
         (RETRY, "conflict, lands later", {2: "lands, fails"}, "ok", True),
+        # as PyIceberg after 0.12 raises a failed refresh
+        (RETRY, "conflict, lands later", {2: "lands, unknown"}, "ok", True),
         (
             RETRY,
             "conflict, lands later",
@@ -4708,6 +5646,9 @@ def test_delete_catalog_table_commit_outcome(
             if "fails" in action:
                 msg = "unreachable"
                 raise OSError(msg)
+            if "unknown" in action:
+                msg = "could not refresh"
+                raise CommitStateUnknownException(msg)
         return load(identifier)
 
     monkeypatch.setattr(lake, "commit_table", commit_table)
@@ -4887,15 +5828,55 @@ def test_delete_catalog_table_position_deletes(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
     ctx.execute("DELETE FROM d WHERE k = 1")
     assert table_rows(lake, "tpch", "d") == [(3, "c"), (4, "d")]
-    # a delete file not scoped to one data file can't be read natively: refused
-    _add_position_deletes(
-        lake.load_table(("tpch", "d")), {data_file(): [0]}, path_bounds=False
-    )
+    # A delete file the native reader refuses.
+    _add_position_deletes(lake.load_table(("tpch", "d")), {data_file(): [-1]})
     current = lake.load_table(("tpch", "d")).current_snapshot()
-    with pytest.raises(pl.exceptions.ComputeError, match="not limited to one") as exc:
+    with pytest.raises(pl.exceptions.ComputeError, match="negative position") as exc:
         ctx.execute("DELETE FROM d WHERE k = 4")
     assert "no rows of table 'd' were deleted" in exc.value.__notes__[-1]
     assert lake.load_table(("tpch", "d")).current_snapshot() == current
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("UPDATE d SET v = 'x' WHERE k = 3", [(2, "b"), (3, "x")]),
+        ("DELETE FROM d WHERE k = 3", [(2, "b")]),
+        (
+            "MERGE INTO d USING (SELECT 3 AS k, 'm' AS v) AS s ON d.k = s.k "
+            "WHEN MATCHED THEN UPDATE SET v = s.v",
+            [(2, "b"), (3, "m")],
+        ),
+        ("delete_iceberg", [(2, "b")]),
+    ],
+)
+def test_catalog_table_shared_position_deletes_31330(
+    lake: CountingCatalog, statement: str, expected: list[tuple[Any, ...]]
+) -> None:
+    from tests.unit.io.test_iceberg import _add_position_deletes
+
+    lake.create_table(("tpch", "d"), schema=LINEITEM.to_arrow().schema)
+    paths: list[str] = []
+    for rows in [{"k": [1, 2], "v": ["a", "b"]}, {"k": [3, 4], "v": ["c", "d"]}]:
+        pl.DataFrame(rows).write_iceberg(lake.load_table(("tpch", "d")), mode="append")
+        tasks = lake.load_table(("tpch", "d")).scan().plan_files()
+        paths += [str(t.file.file_path) for t in tasks if t.file.file_path not in paths]
+    # One delete file: position 0 of the first data file, 1 of the second.
+    _add_position_deletes(
+        lake.load_table(("tpch", "d")),
+        {paths[0]: [0], paths[1]: [1]},
+        single_delete_file=True,
+    )
+    assert table_rows(lake, "tpch", "d") == [(2, "b"), (3, "c")]
+
+    if statement == "delete_iceberg":
+        pl.delete_iceberg(lake.load_table(("tpch", "d")), pl.col("k") == 3)
+    else:
+        lake_ctx(lake).execute(statement)
+
+    # Rows deleted before stay deleted.
+    assert table_rows(lake, "tpch", "d") == expected
 
 
 @pytest.mark.write_disk
@@ -5565,11 +6546,9 @@ def test_update_catalog_table_position_deletes(
     ctx.execute("UPDATE d SET v = 'x' WHERE k = 1")
     ctx.execute("UPDATE d SET v = 'y' WHERE k = 2")
     assert table_rows(lake, "tpch", "d") == [(1, "x"), (3, "c")]
-    # a delete file not scoped to one data file: not read in full natively, refused
-    table = _add_position_deletes(
-        lake.load_table(("tpch", "d")), {data_file(): [0]}, path_bounds=False
-    )
-    with pytest.raises(pl.exceptions.ComputeError) as exc:
+    # A delete file the native reader refuses.
+    table = _add_position_deletes(lake.load_table(("tpch", "d")), {data_file(): [-1]})
+    with pytest.raises(pl.exceptions.ComputeError, match="negative position") as exc:
         ctx.execute("UPDATE d SET v = 'z'")
     assert "no rows of table 'd' were updated" in exc.value.__notes__[-1]
     assert lake.load_table(("tpch", "d")).current_snapshot() == table.current_snapshot()
@@ -5824,6 +6803,41 @@ def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
         "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.k)"
     )
     assert table_rows(lake, "tpch", "e") == [(2,), (3,), (5,), (None,)]
+
+
+@pytest.mark.write_disk
+def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
+    from polars.sql.context import _merge_target
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE m (k INT, v STRING)")
+    for k in (1, 2, 3):
+        ctx.execute(f"INSERT INTO m VALUES ({k}, 'a'), ({k + 10}, 'a')")
+
+    def data_files() -> set[str]:
+        tasks = lake.load_table(("tpch", "m")).scan().plan_files()
+        return {task.file.file_path for task in tasks}
+
+    before = data_files()
+    # One scan reads every target file.
+    table = lake.load_table(("tpch", "m"))
+    plan = _merge_target(table, list(table.scan().plan_files()), None).explain()
+    assert plan.count("SCAN") == 1
+    assert "2 other sources" in plan
+    # The first and last file change, the middle one is kept.
+    ctx.execute(
+        "MERGE INTO m USING (VALUES (11, 'x'), (3, 'y')) AS s(k, v) ON m.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = s.v"
+    )
+    assert len(before & data_files()) == 1
+    assert table_rows(lake, "tpch", "m") == [
+        (1, "a"),
+        (2, "a"),
+        (3, "y"),
+        (11, "x"),
+        (12, "a"),
+        (13, "a"),
+    ]
 
 
 @pytest.mark.write_disk
@@ -7188,8 +8202,11 @@ def test_catalog_time_travel_in_statements(
 def test_catalog_time_travel_branch_schema(
     lake: CountingCatalog, plmonkeypatch: PlMonkeyPatch, mode: str
 ) -> None:
+    # A plugin with only `iceberg.v1` reads a snapshot with its own schema only.
+    v1_plugin = False
     if mode in ("default", "plugin"):
-        pytest.importorskip("polars_iceberg")
+        plugin = pytest.importorskip("polars_iceberg")
+        v1_plugin = "polars.io_plugin.iceberg.v2" not in plugin._polars_io_plugin_ids
     plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER", raising=False)
     if mode in ("pyiceberg", "plugin"):
         plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", mode)
@@ -7230,9 +8247,8 @@ def test_catalog_time_travel_branch_schema(
     # A branch reads with the table's schema, as `main` does.
     query = "SELECT * FROM t FOR VERSION AS OF '{}' WHERE key > 1 ORDER BY key"
     branches = {"b1": ([2], ["b"]), "main": ([2, 3], ["b", "c"])}
-    if mode == "plugin":
-        # The plugin reads a snapshot with its own schema: only `main`'s is current.
-        with pytest.raises(NotImplementedError, match="another schema than its head"):
+    if mode == "plugin" and v1_plugin:
+        with pytest.raises(NotImplementedError, match="another schema than its own"):
             ctx.execute(query.format("b1"), eager=True)
         del branches["b1"]
     for branch, (keys, values) in branches.items():
@@ -7245,7 +8261,7 @@ def test_catalog_time_travel_branch_schema(
         assert_frame_equal(pickle.loads(pickle.dumps(lf)).collect(), new)
         aggregates = f"SELECT max(key), count(note) FROM t FOR VERSION AS OF '{branch}'"
         assert ctx.execute(aggregates, eager=True).row(0) == (keys[-1], 0)
-    if mode == "plugin":
+    if mode == "plugin" and v1_plugin:
         return
 
     # A MERGE reading its own table on a branch reads it the same way.
@@ -7565,6 +8581,202 @@ def test_catalog_branch_dml(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_catalog_branch_clause(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k BIGINT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "ALTER TABLE t CREATE BRANCH x",
+        "INSERT INTO t VALUES (3, 'main')",
+    ]:
+        ctx.execute(statement)
+    main = table_rows(lake, "tpch", "t")
+    # A table named as a ref of `t`, with its own branch.
+    lake.create_namespace(("tpch", "t"))
+    nested = lake.create_table(
+        ("tpch", "t", "branch_dev"),
+        schema=pl.Schema({"k": pl.Int64, "v": pl.String}).to_arrow(),
+    )
+    pl.DataFrame({"k": [1], "v": ["a"]}).write_iceberg(nested, mode="append")
+    snapshot = nested.current_snapshot()
+    assert snapshot is not None
+    nested.manage_snapshots().create_branch(snapshot.snapshot_id, "b").commit()
+    # A write keyword in a qualified name is a name part.
+    ctx.execute('CREATE TABLE "update" (k BIGINT)')
+    ctx.execute('INSERT INTO "update" VALUES (1)')
+    for name in ["update", "tpch.update"]:
+        query = f"SELECT * FROM {name} u FOR VERSION AS OF 'main'"
+        assert ctx.execute(query, eager=True).rows() == [(1,)]
+    table_exists = lake.table_exists
+
+    # A catalog that rejects nested namespaces: the clause needs no probe.
+    def flat_only(identifier: Any) -> bool:
+        if len(identifier) > 2:
+            raise ServerError(str(identifier))
+        return bool(table_exists(identifier))
+
+    monkeypatch.setattr(lake, "table_exists", flat_only)
+    # The written name is a table's: no probe, no ref of `t` written.
+    with pytest.raises(NoSuchTableError) as exc:
+        ctx.execute(
+            "INSERT INTO lake.tpch.t.branch_x FOR VERSION AS OF 'x' VALUES (9, 'z')"
+        )
+    assert "write lake.tpch.t FOR VERSION AS OF 'x'" in exc.value.__notes__[-1]
+    ctx.execute(
+        "MERGE INTO tpch.t.branch_dev FOR VERSION AS OF 'b' AS d "
+        "USING tpch.t.branch_dev AS s ON d.k = s.k WHEN MATCHED THEN UPDATE SET v = 'm'"
+    )
+    # An alias written with AS stays an alias.
+    assert ctx.execute('SELECT * FROM t AS "@dev"', eager=True).height == 3
+
+    def dev() -> list[tuple[Any, ...]]:
+        query = "SELECT * FROM t FOR VERSION AS OF 'dev' ORDER BY k"
+        return ctx.execute(query, eager=True).rows()
+
+    res = ctx.execute(
+        "INSERT INTO lake.tpch.t FOR VERSION AS OF 'dev' (k, v) SELECT k + 10, v FROM t",
+        eager=True,
+    )
+    assert res.item() == "INSERT INTO lake.tpch.t (branch 'dev')"
+    assert dev() == [(1, "a"), (2, "b"), (11, "a"), (12, "b"), (13, "main")]
+    ctx.execute("UPDATE t AS d FOR VERSION AS OF 'dev' SET v = 'u' WHERE k = 1")
+    assert dev()[0] == (1, "u")
+    ctx.execute("DELETE FROM t VERSION AS OF 'dev' WHERE k > 11")
+    ctx.execute(
+        "MERGE INTO t FOR VERSION AS OF 'dev' AS d USING t AS s ON d.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = 'm' WHEN NOT MATCHED THEN INSERT VALUES (s.k, 'n')"
+    )
+    assert dev() == [(1, "m"), (2, "m"), (3, "n"), (11, "a")]
+    ctx.execute(
+        "WITH s AS (SELECT k FROM t FOR VERSION AS OF 'dev' WHERE k > 10) "
+        "INSERT OVERWRITE t FOR VERSION AS OF 'dev' SELECT k, 'o' FROM s"
+    )
+    assert dev() == [(11, "o")]
+    res = ctx.execute("TRUNCATE TABLE t FOR VERSION AS OF 'dev'", eager=True)
+    assert res.item() == "TRUNCATE TABLE lake.tpch.t (branch 'dev')"
+    assert dev() == []
+    ctx.execute("INSERT INTO t FOR VERSION AS OF 'main' VALUES (4, 'main')")
+    query = "SELECT * FROM t FOR VERSION AS OF 'x' ORDER BY k"
+    assert ctx.execute(query, eager=True).rows() == [(1, "a"), (2, "b")]
+    assert dev() == []
+    assert table_rows(lake, "tpch", "t") == [*main, (4, "main")]
+    monkeypatch.setattr(lake, "table_exists", table_exists)
+    query = "SELECT * FROM tpch.t.branch_dev FOR VERSION AS OF '{}'"
+    assert ctx.execute(query.format("b"), eager=True).rows() == [(1, "m")]
+    assert ctx.execute(query.format("main"), eager=True).rows() == [(1, "a")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("query", "error", "match"),
+    [
+        (
+            "INSERT INTO hist FOR VERSION AS OF 'v1' VALUES (9)",
+            InvalidOperationError,
+            "a tag names",
+        ),
+        (
+            "DELETE FROM hist FOR VERSION AS OF 'nope' WHERE k = 0",
+            ValueError,
+            "no branch 'nope'",
+        ),
+        (
+            "TRUNCATE TABLE IF EXISTS hist FOR VERSION AS OF 'nope'",
+            ValueError,
+            "no branch 'nope'",
+        ),
+        (
+            "UPDATE hist FOR TIMESTAMP AS OF '2024-01-01' SET k = 1",
+            SQLInterfaceError,
+            "a write takes a branch",
+        ),
+        (
+            "MERGE INTO hist FOR VERSION AS OF b1 USING hist AS s ON hist.k = s.k WHEN MATCHED THEN DELETE",
+            SQLInterfaceError,
+            "quote a branch or tag name, 'b1'",
+        ),
+        (
+            "INSERT INTO hist VALUES (9) FOR VERSION AS OF 'b1'",
+            SQLInterfaceError,
+            None,
+        ),
+        (
+            "INSERT INTO frame FOR VERSION AS OF 'b1' VALUES (9, 'z')",
+            SQLInterfaceError,
+            "of a catalog table can be written",
+        ),
+        (
+            "DELETE FROM frame FOR VERSION AS OF 'b1' WHERE k = 0",
+            SQLInterfaceError,
+            "of a catalog table can be written",
+        ),
+        (
+            "SELECT * FROM hist FOR VERSION AS OF 'b1' FOR VERSION AS OF 'v1'",
+            SQLInterfaceError,
+            "takes one time travel clause",
+        ),
+        (
+            "TRUNCATE TABLE hist AT (VERSION => 'b1')",
+            SQLInterfaceError,
+            "not `AT (VERSION => 'b1')`",
+        ),
+        (
+            "DELETE FROM hist AT (VERSION => 'b1') WHERE k = 0",
+            SQLInterfaceError,
+            "not `AT (VERSION => 'b1')`",
+        ),
+        (
+            "CREATE MACRO m() AS TABLE INSERT INTO hist FOR VERSION AS OF 'b1' VALUES (9)",
+            SQLInterfaceError,
+            "not supported here",
+        ),
+        (
+            "CREATE TABLE c AS INSERT INTO hist FOR VERSION AS OF 'b1' VALUES (9)",
+            SQLInterfaceError,
+            "not supported here",
+        ),
+        ("TRUNCATE TABLE IF EXISTS hist@b1", SQLInterfaceError, "unquoted `@`"),
+        ("CREATE TABLE hist@b1 (k INT)", SQLInterfaceError, "unquoted `@`"),
+        ("DROP TABLE IF EXISTS hist@b1", SQLInterfaceError, "unquoted `@`"),
+        ("SELECT * FROM hist@b1", SQLInterfaceError, "unquoted `@`"),
+        (
+            "DELETE FROM hist @b1 WHERE k = 0",
+            SQLInterfaceError,
+            "write FOR VERSION AS OF 'b1'",
+        ),
+        ("SELECT * FROM hist @b1", SQLInterfaceError, "write FOR VERSION AS OF 'b1'"),
+        (
+            "UPDATE hist @b1 SET k = 1",
+            SQLInterfaceError,
+            "write FOR VERSION AS OF 'b1'",
+        ),
+        (
+            "MERGE INTO hist @b1 USING hist AS s ON k = s.k WHEN MATCHED THEN DELETE",
+            SQLInterfaceError,
+            "write FOR VERSION AS OF 'b1'",
+        ),
+    ],
+)
+def test_catalog_branch_clause_refused(
+    history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
+    query: str,
+    error: type[Exception],
+    match: str | None,
+) -> None:
+    ctx, _ = history
+    ctx.register("frame", pl.DataFrame({"k": [1], "v": ["a"]}))
+    read = "SELECT * FROM hist FOR VERSION AS OF '{}' ORDER BY k"
+    rows = [ctx.execute(read.format(ref), eager=True) for ref in ["main", "b1"]]
+    with pytest.raises(error, match=None if match is None else re.escape(match)):
+        ctx.execute(query, eager=True)
+    for ref, before in zip(["main", "b1"], rows, strict=True):
+        assert_frame_equal(ctx.execute(read.format(ref), eager=True), before)
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize("change", ["deleted", "appended", "rolled back"])
 def test_catalog_branch_replace_from_newer_table(
     lake: CountingCatalog, change: str
@@ -7752,7 +8964,7 @@ def test_catalog_branch_dml_concurrent(
         (
             "DELETE FROM hist FOR VERSION AS OF {0} WHERE k = 0",
             SQLInterfaceError,
-            "time travel is for reads only",
+            "a write takes a branch",
         ),
         (
             "SELECT substring(v FROM k FOR VERSION AS OF 1) FROM local",
@@ -7970,8 +9182,14 @@ def test_catalog_time_travel_table_without_snapshots(lake: CountingCatalog) -> N
     query = "SELECT * FROM empty FOR TIMESTAMP AS OF TIMESTAMP '2024-01-01 00:00:00'"
     with pytest.raises(ValueError, match="has no snapshots"):
         ctx.execute(query, eager=True)
-    with pytest.raises(SQLInterfaceError, match="invalid table name"):
-        ctx.execute('SELECT * FROM lineitem."\x00snapshot:1"', eager=True)
+    # No written name holds a version part, also on a write.
+    for query, match in [
+        ('SELECT * FROM lineitem."\x00snapshot:1"', "invalid table name"),
+        ("TRUNCATE TABLE lineitem.'\x00ref:main'", "invalid table name"),
+        ('DROP TABLE IF EXISTS lineitem."\x00ref:main"', "invalid table name"),
+    ]:
+        with pytest.raises(SQLInterfaceError, match=match):
+            ctx.execute(query)
 
 
 @pytest.mark.write_disk
@@ -8636,6 +9854,7 @@ def test_call_expire_snapshots_partition_statistics_removed_meanwhile(
     from pyiceberg.table.update import (
         RemovePartitionStatisticsUpdate,
         SetPartitionStatisticsUpdate,
+        update_table_metadata,
     )
 
     import polars.io.iceberg._maintenance as maintenance
@@ -8666,7 +9885,16 @@ def test_call_expire_snapshots_partition_statistics_removed_meanwhile(
     monkeypatch.setattr(maintenance, "_commit_expiry", remove_stats_first)
     ctx.execute(f"CALL lake.system.expire_snapshots('lineitem', {LATER})")
 
-    assert len(calls) == 2
+    # PyIceberg after 0.12 removes statistics that are gone without an error.
+    try:
+        update_table_metadata(
+            lake.load_table(("tpch", "lineitem")).metadata,
+            (RemovePartitionStatisticsUpdate(snapshot_id=first),),  # type: ignore[call-arg]
+        )
+        retried = False
+    except ValueError:
+        retried = True
+    assert len(calls) == (2 if retried else 1)
     assert len(snapshot_ids(lake, "tpch", "lineitem")) == 1
 
 
@@ -8732,10 +9960,506 @@ def test_call_expire_snapshots_ref_moved_meanwhile(
     ]
 
 
+def aged(*paths: Path, days: int = 5) -> None:
+    when = time.time() - days * 24 * 60 * 60
+    for path in paths:
+        os.utime(path, (when, when))
+
+
+def lineitem_dir(tmp_path: Path, *parts: str) -> Path:
+    path = tmp_path.joinpath("tpch", "lineitem", "data", *parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def local_paths(res: pl.DataFrame) -> list[Path]:
+    return [Path(u.removeprefix("file://")) for u in res["orphan_file_location"]]
+
+
+@pytest.mark.parametrize("file_io", ["pyarrow", "fsspec"])
+@pytest.mark.write_disk
+def test_call_remove_orphan_files(
+    lake: CountingCatalog, tmp_path: Path, file_io: str
+) -> None:
+    if file_io == "fsspec":
+        lake.properties["py-io-impl"] = "pyiceberg.io.fsspec.FsspecFileIO"
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    table_dir = tmp_path / "tpch" / "lineitem"
+    kept = set(table_dir.rglob("*"))
+    # A failed run's file, and the leftover of a killed write.
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    killed = lineitem_dir(tmp_path, "killed-run", "y.parquet#1")
+    pl.DataFrame({"k": [9]}).write_parquet(stray)
+    killed.write_bytes(b"x")
+    aged(stray, killed, *kept)
+    # A new file next to the table's data files.
+    data_file = lake.load_table(("tpch", "lineitem")).scan().plan_files()[0].file
+    fresh = Path(data_file.file_path.removeprefix("file://")).with_name("new.parquet")
+    fresh.write_bytes(b"x")
+
+    res = ctx.execute("CALL lake.system.remove_orphan_files('lineitem')", eager=True)
+
+    assert local_paths(res) == [stray, killed]
+    assert not stray.exists()
+    assert not killed.exists()
+    assert fresh.exists()
+    assert kept <= set(table_dir.rglob("*"))
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), (3, "c")]
+    again = ctx.execute("CALL lake.system.remove_orphan_files('lineitem')", eager=True)
+    assert again.schema == {"orphan_file_location": pl.String}
+    assert again.height == 0
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "hidden",
+        "dot",
+        "running-write",
+        "new",
+        "unknown-age",
+        "link",
+        "partition-statistics",
+        "younger-than-default",
+        "other-case",
+        "other-normalization",
+    ],
+)
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_keeps(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file: str
+) -> None:
+    from pyiceberg.table.statistics import PartitionStatisticsFile
+    from pyiceberg.table.update import SetPartitionStatisticsUpdate
+
+    import polars.io.iceberg._maintenance as maintenance
+
+    table = lake.load_table(("tpch", "lineitem"))
+    # Next to a referenced data file, only its age keeps a file.
+    data_dir = Path(
+        next(iter(table.scan().plan_files())).file.file_path.removeprefix("file://")
+    ).parent
+    path = {
+        "hidden": lineitem_dir(tmp_path, "_temporary", "x.parquet"),
+        "dot": lineitem_dir(tmp_path, ".staging", "x.parquet"),
+        "running-write": lineitem_dir(tmp_path, "running", "x.parquet"),
+        "new": data_dir / "x.parquet",
+        "unknown-age": data_dir / "x.parquet",
+        "link": tmp_path / "elsewhere" / "x.parquet",
+        "partition-statistics": lineitem_dir(tmp_path, "stats", "p.parquet"),
+        "younger-than-default": lineitem_dir(tmp_path, "failed-run", "x.parquet"),
+        "other-case": lineitem_dir(tmp_path, "stats", "p.parquet"),
+        "other-normalization": lineitem_dir(tmp_path, "stats", "\u00e9.parquet"),
+    }[file]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    if file == "younger-than-default":
+        # The default `older_than` is 3 days ago.
+        aged(path, days=2)
+    elif file != "new":
+        aged(path)
+    if file == "running-write":
+        # A write still running: a new file in the same directory.
+        path.with_name("y.parquet").write_bytes(b"x")
+    elif file == "unknown-age":
+        list_files = maintenance._list_files
+
+        def no_mtime(*args: Any) -> Any:
+            return [dataclasses.replace(f, mtime_ms=None) for f in list_files(*args)]
+
+        monkeypatch.setattr(maintenance, "_list_files", no_mtime)
+    elif file == "link":
+        if sys.platform == "win32":
+            pytest.skip("symbolic links need privileges on Windows")
+        lineitem_dir(tmp_path, "link").symlink_to(path.parent, target_is_directory=True)
+    elif file in ("partition-statistics", "other-case", "other-normalization"):
+        snapshot = table.current_snapshot()
+        assert snapshot is not None
+        # Another case, or Unicode normalization, names the file on some disks.
+        stats_file = {
+            "partition-statistics": "stats/p.parquet",
+            "other-case": "STATS/P.parquet",
+            "other-normalization": "stats/e\u0301.parquet",
+        }[file]
+        stats = PartitionStatisticsFile.model_validate(
+            {
+                "snapshot-id": snapshot.snapshot_id,
+                "statistics-path": f"{table.location()}/data/{stats_file}",
+                "file-size-in-bytes": 1,
+            }
+        )
+        with table.transaction() as tx:
+            tx._stage((SetPartitionStatisticsUpdate(partition_statistics=stats),))  # type: ignore[call-arg]
+
+    res = lake_ctx(lake).execute(
+        "CALL lake.system.remove_orphan_files('lineitem')", eager=True
+    )
+
+    assert res.height == 0
+    assert path.exists()
+
+
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_hidden_name_of_a_partition_field(
+    lake: CountingCatalog, tmp_path: Path
+) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE parts (_p VARCHAR, k INT) PARTITION BY (_p)")
+    ctx.execute("INSERT INTO parts VALUES ('a', 1)")
+    # `_p=` is a partition directory, not a hidden one.
+    stray = tmp_path / "tpch" / "parts" / "data" / "failed-run" / "_p=a" / "x.parquet"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"x")
+    aged(stray)
+
+    res = ctx.execute("CALL lake.system.remove_orphan_files('parts')", eager=True)
+
+    assert local_paths(res) == [stray]
+
+
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_dry_run(
+    lake: CountingCatalog, tmp_path: Path
+) -> None:
+    old = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    recent = lineitem_dir(tmp_path, "other-run", "y.parquet")
+    for path in (old, recent):
+        path.write_bytes(b"x")
+    aged(old, days=5)
+    aged(recent, days=2)
+    ctx = lake_ctx(lake)
+    call = "CALL lake.system.remove_orphan_files('lineitem', {}, dry_run => true)"
+    three_days_ago = datetime.fromtimestamp(time.time() - 3 * 24 * 60 * 60, tz=UTC)
+
+    res = ctx.execute(
+        call.format(f"older_than => TIMESTAMP '{three_days_ago:%Y-%m-%d %H:%M:%S}'"),
+        eager=True,
+    )
+    assert local_paths(res) == [old]
+    # The 24-hour floor does not hold for a dry run.
+    res = ctx.execute(
+        call.format("older_than => TIMESTAMP '2100-01-01 00:00:00'"), eager=True
+    )
+    assert recent in local_paths(res)
+    assert old.exists()
+    assert recent.exists()
+
+
+@pytest.mark.parametrize("mode", ["default", "IGNORE", "mapped"])
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_prefix_mismatch(
+    lake: CountingCatalog, tmp_path: Path, mode: str
+) -> None:
+    from urllib.parse import urlparse
+
+    from pyiceberg.table.statistics import StatisticsFile
+    from pyiceberg.table.update import SetStatisticsUpdate
+
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    stray.write_bytes(b"x")
+    aged(stray)
+    table = lake.load_table(("tpch", "lineitem"))
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    # The table references the same path in a bucket (a Windows drive is the authority).
+    same = urlparse(f"{table.location()}/data/failed-run/x.parquet")
+    stats = StatisticsFile.model_validate(
+        {
+            "snapshot-id": snapshot.snapshot_id,
+            "statistics-path": f"s3://bucket{same.path}",
+            "file-size-in-bytes": 1,
+            "file-footer-size-in-bytes": 1,
+            "blob-metadata": [],
+        }
+    )
+    with table.transaction() as tx:
+        tx._stage((SetStatisticsUpdate(statistics=stats),))  # type: ignore[call-arg]
+    call = "CALL lake.system.remove_orphan_files('lineitem'{})".format(
+        {
+            "default": "",
+            "IGNORE": ", prefix_mismatch_mode => 'IGNORE'",
+            # The bucket names the same storage: the file is referenced.
+            "mapped": ", equal_schemes => map('s3a,s3', 'file'), "
+            f"equal_authorities => map('other,bucket', '{same.netloc}')",
+        }[mode]
+    )
+
+    if mode == "default":
+        with pytest.raises(InvalidOperationError, match="another scheme or authority"):
+            lake_ctx(lake).execute(call)
+    else:
+        assert lake_ctx(lake).execute(call, eager=True).height == 0
+    assert stray.exists()
+
+
+@pytest.mark.parametrize("file_io", ["pyarrow", "fsspec"])
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_listing_misses_referenced(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file_io: str
+) -> None:
+    import polars.io.iceberg._maintenance as maintenance
+
+    if file_io == "fsspec":
+        monkeypatch.setitem(
+            lake.properties, "py-io-impl", "pyiceberg.io.fsspec.FsspecFileIO"
+        )
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    stray.write_bytes(b"x")
+    aged(stray, *(tmp_path / "tpch" / "lineitem").rglob("*"))
+    list_files = maintenance._list_files
+
+    def without_data(*args: Any) -> Any:
+        # A listing without the table's data files.
+        return [
+            f
+            for f in list_files(*args)
+            if "/metadata/" in f.uri or "failed-run" in f.uri
+        ]
+
+    monkeypatch.setattr(maintenance, "_list_files", without_data)
+    with pytest.raises(InvalidOperationError, match="misses"):
+        lake_ctx(lake).execute("CALL lake.system.remove_orphan_files('lineitem')")
+    assert stray.exists()
+
+
+@pytest.mark.parametrize("read_as", ["default-scheme", "relative"])
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_location_read_otherwise(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, read_as: str
+) -> None:
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    import polars.io.iceberg._maintenance as maintenance
+
+    # A table location without a scheme.
+    if read_as == "default-scheme":
+        ctx = lake_ctx(lake)
+        location = (tmp_path / "bare").as_posix()
+        ctx.execute(
+            f"CREATE TABLE lake.tpch.bare (k INT) WITH ('location' = '{location}')"
+        )
+        # The file IO reads it as another storage (`DEFAULT_SCHEME`).
+        monkeypatch.setattr(maintenance, "_fs_scheme", lambda *args: "hdfs")
+        match = "without a scheme as a 'hdfs' one"
+    else:
+        # A catalog with a relative warehouse.
+        monkeypatch.chdir(tmp_path)
+        catalog = SqlCatalog(
+            "relative", uri=f"sqlite:///{tmp_path}/relative.db", warehouse="wh"
+        )
+        catalog.create_namespace("tpch")
+        ctx = pl.SQLContext().register_catalog("lake", catalog)
+        ctx.execute("CREATE TABLE lake.tpch.bare (k INT)")
+        match = "the file IO reads it as"
+    ctx.execute("INSERT INTO lake.tpch.bare VALUES (1)")
+
+    with pytest.raises(InvalidOperationError, match=match):
+        ctx.execute("CALL lake.system.remove_orphan_files('tpch.bare')")
+
+
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_dangling_reference(
+    lake: CountingCatalog, tmp_path: Path
+) -> None:
+    ctx = lake_ctx(lake)
+    first = lake.load_table(("tpch", "lineitem"))
+    replaced = next(iter(first.scan().plan_files())).file.file_path
+    # Copy-on-write: only the first snapshot references the replaced file, which is
+    # gone from storage.
+    ctx.execute("DELETE FROM lineitem WHERE k = 1")
+    Path(replaced.removeprefix("file://")).unlink()
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    stray.write_bytes(b"x")
+    aged(stray)
+
+    res = ctx.execute("CALL lake.system.remove_orphan_files('lineitem')", eager=True)
+
+    assert local_paths(res) == [stray]
+
+
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_delete_fails(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import polars.io.iceberg._maintenance as maintenance
+
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    stray.write_bytes(b"x")
+    aged(stray)
+    monkeypatch.setattr(maintenance, "_delete_listed", lambda *args: False)
+
+    with pytest.warns(UserWarning, match="1 of them could not be deleted"):
+        res = lake_ctx(lake).execute(
+            "CALL lake.system.remove_orphan_files('lineitem')", eager=True
+        )
+
+    assert local_paths(res) == [stray]
+    assert stray.exists()
+
+
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_referenced_meanwhile(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import polars.io.iceberg._maintenance as maintenance
+
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    pl.DataFrame({"k": [9], "v": ["z"]}).write_parquet(stray)
+    aged(stray)
+    referenced_files = maintenance._referenced_files
+    calls: list[None] = []
+
+    def add_first(*args: Any) -> Any:
+        found = referenced_files(*args)
+        if not calls:
+            # After the valid set is read, another writer adds the old file.
+            lake.load_table(("tpch", "lineitem")).add_files([str(stray)])
+        calls.append(None)
+        return found
+
+    monkeypatch.setattr(maintenance, "_referenced_files", add_first)
+    res = lake_ctx(lake).execute(
+        "CALL lake.system.remove_orphan_files('lineitem')", eager=True
+    )
+
+    assert len(calls) == 2
+    assert res.height == 0
+    assert stray.exists()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "error", "match"),
+    [
+        ("floor", InvalidOperationError, "less than 24 hours ago"),
+        ("other-table", InvalidOperationError, "another table has its name now"),
+        ("changing", InvalidOperationError, "changed during each of"),
+        ("unreadable-manifest-list", InvalidOperationError, "could not be read"),
+        ("gc", InvalidOperationError, r"gc\.enabled is false"),
+        ("refs-only", InvalidOperationError, "snapshot-loading-mode"),
+        ("location", InvalidOperationError, "must be the table location"),
+        ("location-dots", InvalidOperationError, "with `.` or `..`"),
+        ("location-fragment", InvalidOperationError, "names another directory"),
+        ("listing", InvalidOperationError, "listing .* failed"),
+        ("listing-nested", InvalidOperationError, "listing .* failed"),
+        ("location-link", InvalidOperationError, "through a symbolic link"),
+        ("location-case", InvalidOperationError, "names are case-sensitive"),
+        ("unreadable-manifest", InvalidOperationError, "could not be read"),
+        ("gc-meanwhile", InvalidOperationError, r"gc\.enabled is false"),
+        ("file-list-view", NotImplementedError, "file_list_view"),
+        ("delete-mode", NotImplementedError, "use 'IGNORE'"),
+    ],
+)
+@pytest.mark.write_disk
+def test_call_remove_orphan_files_refused(
+    lake: CountingCatalog,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    refusal: str,
+    error: type[Exception],
+    match: str,
+) -> None:
+    from unittest.mock import Mock
+
+    ctx = lake_ctx(lake)
+    table_location = lake.load_table(("tpch", "lineitem")).location()
+    two_hours_ago = datetime.fromtimestamp(time.time() - 2 * 60 * 60, tz=UTC)
+    extra = {
+        "floor": f", older_than => TIMESTAMP '{two_hours_ago:%Y-%m-%d %H:%M:%S}'",
+        "location": f", location => '{table_location}2'",
+        "location-dots": f", location => '{table_location}/data/../../orders'",
+        "location-fragment": f", location => '{table_location}/data#x'",
+        "location-link": f", location => '{table_location}/data/link'",
+        "location-case": f", location => '{table_location}/DATA'",
+        "file-list-view": ", file_list_view => 'listing'",
+        "delete-mode": ", prefix_mismatch_mode => 'DELETE'",
+    }.get(refusal, "")
+    if refusal == "gc":
+        ctx.execute("ALTER TABLE lineitem SET TBLPROPERTIES ('gc.enabled' = 'false')")
+    elif refusal == "refs-only":
+        monkeypatch.setitem(lake.properties, "snapshot-loading-mode", "refs")
+    elif refusal == "listing":
+        import polars.io.iceberg._maintenance as maintenance
+
+        monkeypatch.setattr(
+            maintenance, "_list_files", Mock(side_effect=OSError("denied"))
+        )
+    elif refusal == "location-link":
+        if sys.platform == "win32":
+            pytest.skip("symbolic links need privileges on Windows")
+        (tmp_path / "elsewhere").mkdir()
+        lineitem_dir(tmp_path, "link").symlink_to(
+            tmp_path / "elsewhere", target_is_directory=True
+        )
+    elif refusal in ("other-table", "changing"):
+        import polars.io.iceberg._maintenance as maintenance
+
+        step = (
+            maintenance._list_files
+            if refusal == "other-table"
+            else maintenance._orphans
+        )
+
+        def then_change(*args: Any) -> Any:
+            found = step(*args)
+            if refusal == "other-table":
+                # Another table takes the name.
+                lake.drop_table(("tpch", "lineitem"))
+                ctx.execute("CREATE TABLE lineitem (k BIGINT, v VARCHAR)")
+            else:
+                # Another writer commits during every attempt.
+                ctx.execute("INSERT INTO lineitem VALUES (9, 'z')")
+            return found
+
+        name = "_list_files" if refusal == "other-table" else "_orphans"
+        monkeypatch.setattr(maintenance, name, then_change)
+    elif refusal == "unreadable-manifest-list":
+        snapshot = lake.load_table(("tpch", "lineitem")).current_snapshot()
+        assert snapshot is not None
+        Path(snapshot.manifest_list.removeprefix("file://")).write_bytes(b"x")
+    elif refusal == "unreadable-manifest":
+        table = lake.load_table(("tpch", "lineitem"))
+        snapshot = table.current_snapshot()
+        assert snapshot is not None
+        manifest = snapshot.manifests(table.io)[0]
+        Path(manifest.manifest_path.removeprefix("file://")).write_bytes(b"x")
+    elif refusal == "gc-meanwhile":
+        import polars.io.iceberg._maintenance as maintenance
+
+        list_files = maintenance._list_files
+
+        def then_disable_gc(*args: Any) -> Any:
+            found = list_files(*args)
+            ctx.execute(
+                "ALTER TABLE lineitem SET TBLPROPERTIES ('gc.enabled' = 'false')"
+            )
+            return found
+
+        monkeypatch.setattr(maintenance, "_list_files", then_disable_gc)
+    elif refusal == "listing-nested":
+        from fsspec.implementations.local import LocalFileSystem
+
+        # fsspec, a directory below the location cannot be read.
+        lineitem_dir(tmp_path, "unreadable", "x.parquet").write_bytes(b"x")
+        monkeypatch.setitem(
+            lake.properties, "py-io-impl", "pyiceberg.io.fsspec.FsspecFileIO"
+        )
+        ls = LocalFileSystem.ls
+
+        def deny(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
+            if path.rstrip("/").endswith("unreadable"):
+                raise PermissionError(path)
+            return ls(self, path, *args, **kwargs)
+
+        monkeypatch.setattr(LocalFileSystem, "ls", deny)
+    with pytest.raises(error, match=match):
+        ctx.execute(f"CALL lake.system.remove_orphan_files('lineitem'{extra})")
+
+
 @pytest.mark.parametrize(
     ("statement", "error"),
     [
-        ("lake.system.remove_orphan_files(table => 'lineitem')", "unknown procedure"),
+        ("lake.system.rewrite_position_delete_files('lineitem')", "unknown procedure"),
         ("lake.rewrite_manifests(table => 'lineitem')", r"\[<catalog>\.\]system\."),
         ("other.system.rewrite_manifests('lineitem')", "'other' is not attached"),
         ("lake.system.rewrite_manifests", "needs an argument list"),
@@ -8761,6 +10485,18 @@ def test_call_expire_snapshots_ref_moved_meanwhile(
         (
             "system.expire_snapshots('lineitem', snapshot_ids => array(1, '2'))",
             "must be literals",
+        ),
+        (
+            "system.remove_orphan_files('lineitem', dry_run => 'yes')",
+            "`dry_run` must be bool",
+        ),
+        (
+            "system.remove_orphan_files('lineitem', max_concurrent_deletes => 0)",
+            "`max_concurrent_deletes` must be positive",
+        ),
+        (
+            "system.remove_orphan_files('lineitem', prefix_mismatch_mode => 'SOME')",
+            "must be 'ERROR' or 'IGNORE'",
         ),
     ],
 )
@@ -9017,12 +10753,18 @@ def test_call_rewrite_manifests_fails_before_commit(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_rewrite_manifests_fails_after_commit(
-    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
 
     def fail(self: Any) -> None:
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
         raise OSError
 
     ctx = lake_ctx(lake)
@@ -9302,6 +11044,67 @@ def test_call_rewrite_data_files_older_spec(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_replace_commit_reads_each_manifest_once(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io import FileIO
+
+    import polars.io.iceberg._cache as cache
+    import polars.io.iceberg._sink as sink
+
+    commit_file_io = cache.commit_file_io
+    fetch, read = cache.CachedInputFile._fetch, cache.CachedInputFile._bytes
+    ios: list[Any] = []
+    fetched: list[tuple[Any, str]] = []
+    reads: list[tuple[Any, str]] = []
+
+    def spy(inner: Any) -> Any:
+        ios.append(commit_file_io(inner))
+        return ios[-1]
+
+    def counted_fetch(self: Any) -> bytes:
+        fetched.append((self._cache, Path(self.location).name))
+        return fetch(self)
+
+    def counted_read(self: Any) -> bytes:
+        reads.append((self._cache, Path(self.location).name))
+        return read(self)
+
+    monkeypatch.setattr(cache, "commit_file_io", spy)
+    monkeypatch.setattr(sink, "commit_file_io", spy)
+    monkeypatch.setattr(cache.CachedInputFile, "_fetch", counted_fetch)
+    monkeypatch.setattr(cache.CachedInputFile, "_bytes", counted_read)
+    # A scan cache too small for any file bounds no commit cache.
+    monkeypatch.setattr(
+        cache, "_global_metadata_file_cache", cache.IcebergMetadataFileCache(1)
+    )
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE p (k INT)")
+    for k in range(3):
+        ctx.execute(f"INSERT INTO p VALUES ({k})")
+    ctx.execute("UPDATE p SET k = 10 WHERE k = 0")
+    ctx.execute(rewrite_all("p"))
+    table = lake.load_table(("tpch", "p"))
+    pl.LazyFrame({"k": [7]}, schema={"k": pl.Int32}).sink_iceberg(
+        table, mode="overwrite"
+    )
+    assert len(ios) == 3
+    for commit_io in ios:
+        commit_cache = commit_io.cache
+        names = [n for c, n in fetched if c is commit_cache]
+        read_names = [n for c, n in reads if c is commit_cache]
+        # Also for catalogs that check the table's FileIO.
+        assert isinstance(commit_io, FileIO)
+        # Released after the commit.
+        assert len(commit_cache) == 0
+        # From storage once, and manifests, not only lists, again from memory.
+        assert len(names) == len(set(names))
+        assert any(read_names.count(n) > 1 for n in names if not n.startswith("snap-"))
+    assert not isinstance(table.io, cache.CachingFileIO)
+    assert table_rows(lake, "tpch", "p") == [(7,)]
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(
     "statement",
     [
@@ -9393,28 +11196,20 @@ def test_call_rewrite_data_files_invalid(
 def test_call_rewrite_data_files_refused(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import pyarrow as pa
     from pyiceberg.table import Table
 
     import polars.io.iceberg._maintenance as maintenance
-    from tests.unit.io.test_iceberg import _add_position_deletes
+    from tests.unit.io.test_iceberg import _add_equality_deletes, _add_position_deletes
 
     ctx = lake_ctx(lake)
-    ctx.execute("CREATE TABLE e (k INT)")
-    ctx.execute("INSERT INTO e VALUES (1), (2)")
     ctx.execute("CREATE TABLE s (k INT)")
     ctx.execute("INSERT INTO s VALUES (1), (2)")
-    deletes: list[tuple[str, dict[str, Any]]] = [
-        ("e", {"equality_ids": [1]}),
-        ("s", {"path_bounds": False}),
-    ]
-    for name, kwargs in deletes:
-        (data_file,) = live_files(lake, "tpch", name)
-        _add_position_deletes(
-            lake.load_table(("tpch", name)), {data_file.file_path: [0]}, **kwargs
-        )
-    # Polars reads neither
-    with pytest.raises(NotImplementedError, match="equality delete files"):
-        ctx.execute(rewrite_all("e"))
+    (data_file,) = live_files(lake, "tpch", "s")
+    _add_position_deletes(
+        lake.load_table(("tpch", "s")), {data_file.file_path: [0]}, path_bounds=False
+    )
+    # A delete file of several data files outlives the rewrite.
     with pytest.raises(NotImplementedError, match="position delete file of one"):
         ctx.execute(rewrite_all("s"))
     # as Iceberg Java, the delete ratio counts the delete files of one data file only
@@ -9433,6 +11228,17 @@ def test_call_rewrite_data_files_refused(
         update.delete_column("g")
     with pytest.raises(NotImplementedError, match="partition field 'g' of spec 0"):
         ctx.execute(rewrite_all("p"))
+    # Polars does not apply equality deletes on a double key
+    ctx.execute("CREATE TABLE f (x DOUBLE)")
+    ctx.execute("INSERT INTO f VALUES (1.0), (2.0)")
+    _add_equality_deletes(
+        lake.load_table(("tpch", "f")), pa.table({"x": pa.array([1.0])}), [1]
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match=r"table 'tpch\.f' is not supported: equality delete key 'x' of type double",
+    ):
+        ctx.execute(rewrite_all("f"))
     # as PyIceberg 0.12.0, which reads doubles as 32-bit floats (#30832)
     monkeypatch.setattr(maintenance, "_pyiceberg_rounds_doubles", lambda: True)
     ctx.execute("CREATE TABLE d (x DOUBLE, k INT) PARTITION BY (x)")
@@ -9505,12 +11311,18 @@ def test_call_rewrite_data_files_commit_fails(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
 def test_call_rewrite_data_files_fails_after_commit(
-    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
 ) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.table.update.snapshot import _SnapshotProducer
 
     def fail(self: Any) -> None:
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
         raise OSError
 
     ctx = lake_ctx(lake)
@@ -9530,6 +11342,54 @@ def test_call_rewrite_data_files_fails_after_commit(
     res = ctx.execute(rewrite_all("lineitem"), eager=True)
     assert res.rows()[0][:2] == (2, 1)
     assert len(table_rows(lake, "tpch", "lineitem")) == 4
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
+def test_call_rewrite_data_files_unknown_outcome_names_kept_files(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, unknown: bool
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    def unavailable(identifier: Any) -> Any:
+        raise ConnectionError
+
+    def fail(self: Any) -> None:
+        # after the commit: the catalog is gone
+        monkeypatch.setattr(lake, "load_table", unavailable)
+        # PyIceberg after 0.12 raises an unknown outcome when its check fails.
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
+        raise OSError
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    commit_table = lake.commit_table
+
+    def append_first(*args: Any) -> Any:
+        monkeypatch.setattr(lake, "commit_table", commit_table)
+        pl.DataFrame({"k": [4], "v": ["d"]}).write_iceberg(
+            lake.load_table(("tpch", "lineitem")), mode="append"
+        )
+        # the retry commits, then removing the refused attempt's files fails
+        monkeypatch.setattr(_SnapshotProducer, "_cleanup_uncommitted", fail)
+        return commit_table(*args)
+
+    monkeypatch.setattr(lake, "commit_table", append_first)
+    with pytest.raises(CommitStateUnknownException) as exc:
+        ctx.execute(rewrite_all("lineitem"))
+    [kept] = [
+        m.group(1)
+        for n in exc.value.__notes__
+        if (m := re.search(r"data files kept under '(.+)'", n))
+    ]
+    monkeypatch.undo()
+    # the directory holds the file of the landed compaction
+    table = lake.load_table(("tpch", "lineitem"))
+    paths = [task.file.file_path for task in table.scan().plan_files()]
+    assert any(Path(kept).name in Path(path).parts for path in paths)
 
 
 NO_COLON_IN_NAMES = pytest.mark.skipif(
@@ -9794,7 +11654,13 @@ def field_id_table(nested: bool) -> Any:
             "SchemaError",
             "cannot read",
         ),
-        ("mk", {"decimal_keys": True}, "SchemaError", "cannot read"),
+        # PyIceberg after 0.12 checks the schema first, by name mapping.
+        (
+            "mk",
+            {"decimal_keys": True},
+            "SchemaError",
+            "cannot read|columns of .* do not fit",
+        ),
         ("lineitem", {"field_ids": False}, "InvalidOperationError", "field ids"),
         ("lineitem", {"field_ids": True}, "InvalidOperationError", "field ids"),
         ("l", {"legacy_list": True}, "SchemaError", "does not name"),
@@ -9975,6 +11841,58 @@ def test_call_add_files_concurrent_change(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("unknown", [False, True])
+def test_call_add_files_landed_reads_table_once(
+    lake: CountingCatalog,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unknown: bool,
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+    from pyiceberg.table.update.snapshot import _SnapshotProducer
+
+    from polars.io.iceberg._add_files import add_files
+
+    def fail(self: Any) -> None:
+        # after the commit: one more read succeeds
+        monkeypatch.setattr(lake, "load_table", load_once)
+        if unknown:
+            msg = "could not refresh"
+            raise CommitStateUnknownException(msg)
+        raise OSError
+
+    write_files(
+        tmp_path / "landing", {"a.parquet": pl.DataFrame({"k": [7], "v": ["g"]})}
+    )
+    table = lake.load_table(("tpch", "lineitem"))
+    commit_table, load_table = lake.commit_table, lake.load_table
+
+    def load_once(identifier: Any) -> Any:
+        monkeypatch.setattr(lake, "load_table", unavailable)
+        return load_table(identifier)
+
+    def unavailable(identifier: Any) -> Any:
+        raise ConnectionError
+
+    def append_first(*args: Any) -> Any:
+        monkeypatch.setattr(lake, "commit_table", commit_table)
+        pl.DataFrame({"k": [4], "v": ["d"]}).write_iceberg(
+            load_table(("tpch", "lineitem")), mode="append"
+        )
+        # the retry commits, then removing the refused attempt's files fails
+        monkeypatch.setattr(_SnapshotProducer, "_cleanup_uncommitted", fail)
+        return commit_table(*args)
+
+    monkeypatch.setattr(lake, "commit_table", append_first)
+    out = add_files(table, f"file://{tmp_path / 'landing'}", check_duplicate_files=True)
+    assert out[0] == 1
+    monkeypatch.setattr(lake, "load_table", load_table)
+    # the table is the one that landed
+    assert table.metadata_location == load_table(table.name()).metadata_location
+    assert len(table_rows(lake, "tpch", "lineitem")) == 4
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(
     "mapping",
     [
@@ -10020,3 +11938,65 @@ def test_call_add_files_fsspec(lake: CountingCatalog, tmp_path: Path) -> None:
     finally:
         hidden.chmod(0o755)
     assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), (7, "g")]
+
+
+def _equality_delete_table(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
+    """Table `e` (k INT, v VARCHAR) of rows 1 to 4, with an equality delete of k = 2."""
+    import pyarrow as pa
+
+    from tests.unit.io.test_iceberg import _add_equality_deletes
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (k INT, v VARCHAR)")
+    ctx.execute("INSERT INTO e VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')")
+    _add_equality_deletes(
+        lake.load_table(("tpch", "e")), pa.table({"k": pa.array([2], pa.int32())}), [1]
+    )
+    return ctx
+
+
+def _polars_rows(lake: CountingCatalog, name: str) -> list[tuple[Any, ...]]:
+    # PyIceberg's reader cannot apply equality deletes.
+    return sorted(pl.scan_iceberg(lake.load_table(("tpch", name))).collect().rows())
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "expect"),
+    [
+        # The rewritten file keeps the deleted row deleted.
+        ("UPDATE e SET v = 'x' WHERE k >= 3", [(1, "a"), (3, "x"), (4, "x")]),
+        # Key 2 is deleted, so it does not match.
+        (
+            "MERGE INTO e USING (SELECT 2 AS k UNION ALL SELECT 3) AS s ON e.k = s.k "
+            "WHEN MATCHED THEN UPDATE SET v = 'matched' "
+            "WHEN NOT MATCHED THEN INSERT VALUES (s.k, 'inserted')",
+            [(1, "a"), (2, "inserted"), (3, "matched"), (4, "d")],
+        ),
+    ],
+)
+def test_update_merge_catalog_table_with_equality_deletes(
+    lake: CountingCatalog, statement: str, expect: list[tuple[Any, ...]]
+) -> None:
+    ctx = _equality_delete_table(lake)
+    ctx.execute(statement)
+    assert _polars_rows(lake, "e") == expect
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_data_files_equality_delete_threshold(
+    lake: CountingCatalog,
+) -> None:
+    ctx = _equality_delete_table(lake)
+    before = lake.load_table(("tpch", "e")).metadata.current_snapshot_id
+    # The file has one delete file, an equality delete.
+    call = (
+        "CALL system.rewrite_data_files(table => 'e', "
+        "options => map('delete-file-threshold', '{}'))"
+    )
+    assert ctx.execute(call.format(2), eager=True).rows()[0][:2] == (0, 0)
+    assert ctx.execute(call.format(1), eager=True).rows()[0][:2] == (1, 1)
+    assert _polars_rows(lake, "e") == [(1, "a"), (3, "c"), (4, "d")]
+    # The snapshot before the rewrite still applies the delete.
+    old = ctx.execute(f"SELECT * FROM e VERSION AS OF {before} ORDER BY k", eager=True)
+    assert old.rows() == [(1, "a"), (3, "c"), (4, "d")]

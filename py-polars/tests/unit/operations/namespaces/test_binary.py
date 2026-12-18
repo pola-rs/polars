@@ -711,5 +711,5 @@ def test_get() -> None:
 
     # OOB raises error.
     df = pl.DataFrame({"a": [b"\x01\x02"]})
-    with pytest.raises(pl.exceptions.ComputeError, match="out of bounds"):
+    with pytest.raises(pl.exceptions.OutOfBoundsError, match="out of bounds"):
         df.select(pl.col("a").bin.get(5))

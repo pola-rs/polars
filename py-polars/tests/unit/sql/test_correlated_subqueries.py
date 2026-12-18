@@ -2900,6 +2900,18 @@ def test_nested_subquery_reading_outermost_query() -> None:
             """,
             [(2, None), (3, None)],
         ),
+        (
+            "SELECT a, (SELECT b.v FROM (SELECT a * 10 AS v) AS b) AS r FROM t AS o",
+            [(1, 10), (2, 20), (3, 30), (4, 40)],
+        ),
+        (
+            """
+            SELECT a, (
+                SELECT MIN(s.y) FROM (SELECT x AS y FROM u WHERE k = a) AS s
+            ) AS r FROM t AS o
+            """,
+            [(1, 5), (2, 7), (3, 8), (4, None)],
+        ),
     ],
 )
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
@@ -2948,3 +2960,284 @@ def test_scalar_subquery_derived_table_reads_outer_unsupported(query: str) -> No
     )
     with pytest.raises(pl.exceptions.SQLInterfaceError, match="named 'o'"):
         ctx.execute(query, eager=True)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            """
+            SELECT a, (
+                SELECT COUNT(*) FROM (
+                    SELECT * FROM t AS m
+                    WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a = m.a AND i.a = o.a)
+                ) AS s
+            ) AS n FROM t AS o
+            """,
+            [(1, 1), (2, 1), (3, 1)],
+        ),
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE EXISTS (SELECT 1 FROM t AS i WHERE i.a = m.a AND i.a <= o.a)
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 3)],
+        ),
+        # The `o` of the derived table in the nested query is visible only there.
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m WHERE EXISTS (
+                    SELECT 1 FROM (SELECT a FROM t AS o) AS i
+                    WHERE i.a = m.a AND i.a = o.a
+                )
+            ) AS x
+            """,
+            [(1, 1), (2, 1), (3, 1)],
+        ),
+        # `rec.a` reads the outer row, and the struct column `rec` in the nested query.
+        (
+            """
+            SELECT rec.a, x.n FROM t AS rec, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE m.a <= rec.a AND EXISTS (SELECT 1 FROM v AS i WHERE rec.a = 2)
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 3)],
+        ),
+        # `x.a` reads the outer row, as the column `x` of `u` is no struct.
+        (
+            """
+            SELECT x.a, (
+                SELECT COUNT(*) FROM (
+                    SELECT * FROM t AS m
+                    WHERE EXISTS (SELECT 1 FROM u WHERE u.k = m.a AND u.k = x.a)
+                ) AS s
+            ) AS n FROM t AS x
+            """,
+            [(1, 1), (2, 1), (3, 0)],
+        ),
+        # The `o` of the nested query is its own relation.
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m
+                WHERE EXISTS (SELECT 1 FROM t AS o WHERE o.a = m.a)
+            ) AS x
+            """,
+            [(1, 3), (2, 3), (3, 3)],
+        ),
+        (
+            """
+            SELECT o.a, x.n FROM t AS o, LATERAL (
+                SELECT COUNT(*) AS n FROM t AS m WHERE EXISTS (
+                    SELECT 1 FROM u WHERE u.k = m.a AND EXISTS (
+                        SELECT 1 FROM t AS z WHERE z.a = u.k AND z.a <= o.a
+                    )
+                )
+            ) AS x
+            """,
+            [(1, 1), (2, 2), (3, 2)],
+        ),
+        (
+            """
+            SELECT o.a, x.v FROM t AS o, LATERAL (
+                SELECT m.a AS v FROM t AS m
+                WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = m.a AND u.x > o.a + 4)
+            ) AS x
+            """,
+            [(1, 3), (2, 1), (2, 3), (3, 1), (3, 2), (3, 3)],
+        ),
+        (
+            "SELECT a, (SELECT MAX(s.a) FROM (SELECT * FROM t AS m WHERE m.a < o.a) AS s) "
+            "AS n FROM t AS o",
+            [(1, None), (2, 1), (3, 2)],
+        ),
+        (
+            "SELECT a, (SELECT COUNT(*) FROM (SELECT x FROM u WHERE u.k = o.a) AS s) "
+            "AS n FROM t AS o",
+            [(1, 2), (2, 1), (3, 0)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_exists_in_derived_table_reads_outer(
+    query: str, expected: list[tuple[int, int | None]], engine: EngineType
+) -> None:
+    ctx = pl.SQLContext(
+        t=pl.DataFrame({"a": [1, 2, 3]}),
+        u=pl.DataFrame({"k": [1, 1, 2, None], "x": [5, 6, 7, 8]}),
+        v=pl.DataFrame({"rec": [{"a": 2}]}),
+    )
+    res = ctx.execute(query).collect(engine=engine)
+    assert sorted(res.rows(), key=str) == expected
+
+
+_AGGREGATES_31464 = [
+    "COUNT(*)",
+    "COUNT(*) FILTER (WHERE FALSE)",
+    "COUNT(1 + 1)",
+    "COUNT(NULL)",
+    "COUNT(DISTINCT 1)",
+    "COUNT(DISTINCT c.n) FILTER (WHERE c.b)",
+    "COUNT_IF(c.b)",
+    "COUNT_IF(TRUE)",
+    "APPROX_COUNT_DISTINCT(c.n)",
+    "APPROX_COUNT_DISTINCT(1)",
+    "APPROX_COUNT_DISTINCT(c.n) FILTER (WHERE c.b)",
+    "TOTAL(c.x)",
+    "TOTAL(1)",
+    "SUM(c.n)",
+    "SUM(1)",
+    "AVG(c.x)",
+    "MIN(c.x)",
+    "MAX(c.s)",
+    "MAX(1) FILTER (WHERE c.b)",
+    "MEDIAN(c.x)",
+    "STDDEV(c.x)",
+    "VARIANCE(c.x)",
+    "BOOL_AND(c.b)",
+    "BOOL_OR(c.b)",
+    "FIRST(c.x ORDER BY c.x)",
+    "LAST(c.x ORDER BY c.x)",
+    "FIRST_VALUE(c.x ORDER BY c.x DESC)",
+    "ANY_VALUE(1)",
+    "ARRAY_AGG(c.x ORDER BY c.x)",
+    "STRING_AGG(c.s, ',' ORDER BY c.s)",
+    "STRING_AGG('z', ',')",
+    "MAX_BY(c.s, c.x)",
+    "MIN_BY(c.s, c.x) FILTER (WHERE c.b)",
+    "CORR(c.x, c.n)",
+    "COVAR_POP(c.x, c.n)",
+    "COVAR_SAMP(c.x, c.n)",
+    "QUANTILE_CONT(c.x, 0.5)",
+    "QUANTILE_DISC(c.x, 0.5)",
+    "QUANTILE_CONT(c.x, 0.5) FILTER (WHERE c.b)",
+    "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY c.x)",
+    "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY c.x)",
+    "APPROX_QUANTILE(c.x, 0.5)",
+    "TYPEOF(MAX(c.x))",
+    "TYPEOF(COUNT(*))",
+]
+
+
+@pytest.mark.parametrize("aggregate", _AGGREGATES_31464)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_correlated_aggregate_over_no_rows_31464(
+    aggregate: str, engine: EngineType
+) -> None:
+    # An outer row gets the subquery run on its own for that row, also when it
+    # has no inner rows.
+    frames = {
+        "p": pl.DataFrame({"id": [1, 2, 3, None]}, schema={"id": pl.Int64}),
+        "c": pl.DataFrame(
+            {
+                "g": [1, 1, 1, 2, None],
+                "x": [1.0, 2.0, 4.0, 5.0, 7.0],
+                "n": [1, 3, 3, 2, 5],
+                "s": ["a", "b", "c", "d", "e"],
+                "b": [True, False, True, False, True],
+            }
+        ),
+    }
+    ctx = pl.SQLContext(frames)
+    for proj in (aggregate, f"CASE WHEN COUNT(*) >= 0 THEN {aggregate} END"):
+        for corr in ("c.g = {}", "c.g < {}", "c.g <> {}"):
+            values = pl.concat(
+                [
+                    ctx.execute(
+                        f"SELECT {proj} AS v FROM c WHERE {corr.format(key)}"
+                    ).collect(engine=engine)
+                    for key in ("1", "2", "3", "NULL")
+                ],
+                how="vertical_relaxed",
+            )
+            expected = pl.concat([frames["p"], values], how="horizontal")
+            subquery = f"(SELECT {proj} FROM c WHERE {corr.format('p.id')})"
+            result = ctx.execute(
+                f"SELECT id, {subquery} AS v FROM p ORDER BY id NULLS LAST"
+            ).collect(engine=engine)
+            assert_frame_equal(result, expected)
+            result = ctx.execute(
+                f"SELECT id FROM p WHERE {subquery} IS NULL ORDER BY id NULLS LAST"
+            ).collect(engine=engine)
+            assert_frame_equal(
+                result, expected.filter(pl.col("v").is_null()).select("id")
+            )
+
+
+@pytest.mark.parametrize(
+    ("proj", "expected"),
+    [
+        ("APPROX_COUNT_DISTINCT(c.x) + COUNT(*)", [4, 2, 0]),
+        ("COALESCE(QUANTILE_CONT(c.x, 0.5), 0) + COUNT(*)", [3.5, 6.0, 0.0]),
+        ("QUANTILE_CONT(c.x, 0.5)", [1.5, 5.0, None]),
+        (
+            "COALESCE(MAX_BY(c.s, c.x), 'none') || ':' || COUNT(*)",
+            ["b:2", "c:1", "none:0"],
+        ),
+        ("COUNT(*) FILTER (WHERE c.x > 1)", [1, 1, 0]),
+        ("COUNT(DISTINCT 1)", [1, 1, 0]),
+        ("MAX_BY(c.s, c.x)", ["b", "c", None]),
+    ],
+)
+def test_correlated_function_aggregate_31464(proj: str, expected: list[Any]) -> None:
+    assert_sql_matches(
+        {
+            "p": pl.DataFrame({"id": [1, 2, 3]}),
+            "c": pl.DataFrame(
+                {"g": [1, 1, 2], "x": [1.0, 2.0, 5.0], "s": ["a", "b", "c"]}
+            ),
+        },
+        query=f"SELECT id, (SELECT {proj} FROM c WHERE c.g = p.id) AS n FROM p ORDER BY id",
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+        expected={"id": [1, 2, 3], "n": expected},
+    )
+
+
+def test_correlated_narrowing_cast_of_count_31464() -> None:
+    # The cast runs after the fill: a matched group of 128 rows overflows to NULL,
+    # an outer row without inner rows gets 0.
+    frames = {"p": pl.DataFrame({"id": [1, 2]}), "c": pl.DataFrame({"g": [1] * 128})}
+    assert_sql_matches(
+        frames,
+        query="""
+          SELECT id, (SELECT TRY_CAST(COUNT(*) AS TINYINT) FROM c WHERE c.g = p.id) AS n
+          FROM p ORDER BY id
+        """,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+        expected={"id": [1, 2], "n": [None, 0]},
+    )
+
+
+@pytest.mark.parametrize(
+    "aggregate",
+    [
+        "PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY c.x)",
+        "PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY c.x)",
+        "QUANTILE_CONT(c.x, 0.5)",
+    ],
+)
+def test_nested_correlated_function_aggregate_31464(aggregate: str) -> None:
+    assert_sql_matches(
+        {
+            "p": pl.DataFrame({"id": [1, 2, 3]}),
+            "c": pl.DataFrame({"g": [1, 1, 2], "x": [1.0, 2.0, 5.0]}),
+            "d": pl.DataFrame({"y": [10, 20]}),
+        },
+        query=f"""
+          SELECT id FROM p
+          WHERE EXISTS (
+            SELECT 1 FROM d
+            WHERE d.y / 10.0 > (SELECT {aggregate} FROM c WHERE c.g = p.id)
+          )
+          ORDER BY id
+        """,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+        expected={"id": [1]},
+    )

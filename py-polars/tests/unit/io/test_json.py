@@ -29,7 +29,7 @@ import pyarrow as pa
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError
+from polars.exceptions import ComputeError, InvalidOperationError
 from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import dataframes
 
@@ -1303,3 +1303,149 @@ def test_ndjson_empty_schema_row_counts_follow_policy_29330(
         lf = pl.scan_ndjson([p1, p2], include_file_paths="p", n_rows=3, **kwargs)  # type: ignore[arg-type]
         out = lf.filter(pl.col("p").str.ends_with("2.ndjson")).collect(engine=engine)
         assert out.height == 1
+
+
+JSON_STRUCT_EXTENSION = "testing.json_struct_extension"
+pl.register_extension_type(JSON_STRUCT_EXTENSION, pl.Extension)
+
+
+JSON_PATHS = ["read_json", "json_decode", "read_ndjson", "scan_ndjson"]
+
+
+def _read_json_column(
+    path: str, values: list[str], dtype: pl.DataType, *, ignore_errors: bool = False
+) -> pl.Series:
+    if path == "json_decode":
+        return pl.Series("a", values).str.json_decode(dtype)
+    lines = [f'{{"a":{v}}}' for v in values]
+    if path == "read_json":
+        doc = "[" + ",".join(lines) + "]"
+        return pl.read_json(io.StringIO(doc), schema={"a": dtype})["a"]
+    ndjson = "\n".join(lines) + "\n"
+    if path == "read_ndjson":
+        return pl.read_ndjson(
+            io.StringIO(ndjson), schema={"a": dtype}, ignore_errors=ignore_errors
+        )["a"]
+    return pl.scan_ndjson(
+        io.BytesIO(ndjson.encode()), schema={"a": dtype}, ignore_errors=ignore_errors
+    ).collect()["a"]
+
+
+@pytest.mark.parametrize("path", JSON_PATHS)
+@pytest.mark.parametrize(
+    ("dtype", "values", "expected"),
+    [
+        (
+            pl.Array(pl.Int64, 2),
+            ["[1,2]", "null", "[3,null]"],
+            [[1, 2], None, [3, None]],
+        ),
+        (
+            pl.List(pl.Array(pl.Int64, 2)),
+            ["[[1,2],null,[3,4]]", "[]", "null"],
+            [[[1, 2], None, [3, 4]], [], None],
+        ),
+        (
+            pl.Struct({"x": pl.Array(pl.Int64, 2), "y": pl.String}),
+            ['{"x":[1,2],"y":"a"}', '{"x":null,"y":"b"}', "null"],
+            [{"x": [1, 2], "y": "a"}, {"x": None, "y": "b"}, None],
+        ),
+        (
+            pl.Array(pl.Array(pl.Int64, 2), 2),
+            ["[[1,2],[3,4]]", "[null,[5,6]]", "null"],
+            [[[1, 2], [3, 4]], [None, [5, 6]], None],
+        ),
+        (
+            pl.Array(pl.Enum(["x", "y"]), 2),
+            ['["y","x"]', '[null,"x"]'],
+            [["y", "x"], [None, "x"]],
+        ),
+    ],
+)
+def test_json_read_array(
+    path: str, dtype: pl.DataType, values: list[str], expected: list[Any]
+) -> None:
+    assert_series_equal(
+        _read_json_column(path, values, dtype),
+        pl.Series("a", expected, dtype=dtype),
+    )
+
+
+ARRAY_WRONG_WIDTH = [
+    (pl.Array(pl.Int64, 2), "[1]", None),
+    (pl.Array(pl.Int64, 2), "[1,2,3]", None),
+    (pl.Array(pl.Int64, 2), "[]", None),
+    (pl.List(pl.Array(pl.Int64, 2)), "[[1,2],[3]]", [[1, 2], None]),
+    (pl.Struct({"x": pl.Array(pl.Int64, 2)}), '{"x":[1]}', {"x": None}),
+    (pl.Array(pl.Array(pl.Int64, 2), 2), "[[1,2],[3]]", [[1, 2], None]),
+]
+
+
+@pytest.mark.parametrize("path", JSON_PATHS)
+@pytest.mark.parametrize(("dtype", "value", "ignored"), ARRAY_WRONG_WIDTH)
+def test_json_read_array_wrong_width_raises(
+    path: str, dtype: pl.DataType, value: str, ignored: Any
+) -> None:
+    with pytest.raises(ComputeError, match="not all elements have the specified width"):
+        _read_json_column(path, ["null", value], dtype)
+
+
+@pytest.mark.parametrize("path", ["read_ndjson", "scan_ndjson"])
+@pytest.mark.parametrize(("dtype", "value", "ignored"), ARRAY_WRONG_WIDTH)
+def test_ndjson_read_array_wrong_width_ignore_errors(
+    path: str, dtype: pl.DataType, value: str, ignored: Any
+) -> None:
+    s = _read_json_column(path, ["null", value], dtype, ignore_errors=True)
+    assert_series_equal(s, pl.Series("a", [None, ignored], dtype=dtype))
+
+
+@pytest.mark.parametrize("path", ["read_json", "json_decode"])
+def test_json_read_struct_extension(path: str) -> None:
+    storage = pl.Struct({"x": pl.Int64, "y": pl.Array(pl.Int64, 2)})
+    dtype = pl.Extension(name=JSON_STRUCT_EXTENSION, storage=storage)
+    s = _read_json_column(
+        path, ['{"x":1,"y":[2,3]}', '{"x":null,"y":null}', "null"], dtype
+    )
+    expected = pl.Series(
+        "a", [{"x": 1, "y": [2, 3]}, {"x": None, "y": None}, None], dtype=storage
+    ).ext.to(dtype)
+    assert_series_equal(s, expected)
+
+
+@pytest.mark.parametrize("path", ["read_json", "json_decode"])
+def test_json_read_nested_extension_raises(path: str) -> None:
+    dtype = pl.Extension(
+        name=JSON_STRUCT_EXTENSION,
+        storage=pl.Extension(name=JSON_STRUCT_EXTENSION, storage=pl.Int64),
+    )
+    with pytest.raises(InvalidOperationError, match="cannot be nested directly"):
+        _read_json_column(path, ["1"], dtype)
+
+
+def test_json_roundtrip_array_and_extension() -> None:
+    ext = pl.Extension(
+        name=JSON_STRUCT_EXTENSION, storage=pl.Struct({"x": pl.Array(pl.Int64, 2)})
+    )
+    df = pl.DataFrame(
+        {
+            "arr": [[1, 2], None, [None, 4]],
+            "list": [[[1, 2]], [], None],
+            "nested": [[[1, 2], [3, 4]], None, [None, [5, 6]]],
+            "ext": [{"x": [1, 2]}, None, {"x": None}],
+        },
+        schema={
+            "arr": pl.Array(pl.Int64, 2),
+            "list": pl.List(pl.Array(pl.Int64, 2)),
+            "nested": pl.Array(pl.Array(pl.Int64, 2), 2),
+            "ext": pl.Struct({"x": pl.Array(pl.Int64, 2)}),
+        },
+    ).with_columns(pl.col("ext").ext.to(ext))
+
+    assert_frame_equal(pl.read_json(io.StringIO(df.write_json()), schema=df.schema), df)
+    decoded = (
+        df.select(pl.struct(pl.all()).struct.json_encode())
+        .to_series()
+        .str.json_decode(pl.Struct(df.schema))
+        .struct.unnest()
+    )
+    assert_frame_equal(decoded, df)

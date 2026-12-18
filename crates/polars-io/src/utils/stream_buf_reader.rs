@@ -9,12 +9,19 @@ use polars_utils::async_utils::tokio_handle_ext;
 #[cfg(feature = "async")]
 use tokio::sync::OwnedSemaphorePermit;
 
+/// A fetched chunk and the permits that bound read-ahead. They return when it is received.
+#[cfg(feature = "async")]
+pub struct PrefetchedChunk {
+    pub handle: tokio_handle_ext::AbortOnDropHandle<PolarsResult<Buffer<u8>>>,
+    /// One of the scan's chunks in flight.
+    pub chunk_permit: OwnedSemaphorePermit,
+    /// The KiB of a Progressive read in its reader's byte window.
+    pub bytes_permit: Option<OwnedSemaphorePermit>,
+}
+
 #[cfg(feature = "async")]
 pub struct OpenReaderState {
-    receiver: tokio::sync::mpsc::Receiver<(
-        tokio_handle_ext::AbortOnDropHandle<PolarsResult<Buffer<u8>>>,
-        OwnedSemaphorePermit,
-    )>,
+    receiver: tokio::sync::mpsc::Receiver<PrefetchedChunk>,
     producer_task_handle: tokio_handle_ext::AbortOnDropHandle<std::io::Result<()>>,
     current: Buffer<u8>,
 }
@@ -29,10 +36,7 @@ pub enum StreamBufReader {
 #[cfg(feature = "async")]
 impl StreamBufReader {
     pub fn new(
-        receiver: tokio::sync::mpsc::Receiver<(
-            tokio_handle_ext::AbortOnDropHandle<PolarsResult<Buffer<u8>>>,
-            OwnedSemaphorePermit,
-        )>,
+        receiver: tokio::sync::mpsc::Receiver<PrefetchedChunk>,
         producer_task_handle: tokio_handle_ext::AbortOnDropHandle<std::io::Result<()>>,
     ) -> Self {
         Self::Open(OpenReaderState {
@@ -92,7 +96,7 @@ impl std::io::BufRead for StreamBufReader {
 
         if state.current.is_empty() {
             match state.receiver.blocking_recv() {
-                Some((handle, _permit)) => {
+                Some(PrefetchedChunk { handle, .. }) => {
                     let fetched_bytes = ASYNC.block_in_place_on(handle).unwrap()?;
                     state.current = fetched_bytes;
                 },

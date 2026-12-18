@@ -42,6 +42,8 @@ mod strings;
 mod struct_;
 #[cfg(feature = "trigonometry")]
 mod trigonometry;
+#[cfg(feature = "dtype-union")]
+mod union_;
 
 use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
@@ -95,6 +97,10 @@ pub use self::strings::TZ_AWARE_RE;
 pub use self::struct_::IRStructFunction;
 #[cfg(feature = "trigonometry")]
 pub use self::trigonometry::IRTrigonometricFunction;
+#[cfg(feature = "dtype-union")]
+pub use self::union_::IRUnionFunction;
+#[cfg(feature = "dtype-union")]
+pub(crate) use self::union_::{union_match_dtype, value_fits as union_value_fits};
 use super::*;
 
 /// How `min_by` and `max_by` order the `by` values.
@@ -122,6 +128,8 @@ pub enum IRFunctionExpr {
     ListExpr(IRListFunction),
     #[cfg(feature = "dtype-map")]
     MapExpr(IRMapFunction),
+    #[cfg(feature = "dtype-union")]
+    UnionExpr(IRUnionFunction),
     #[cfg(feature = "strings")]
     StringExpr(IRStringFunction),
     #[cfg(feature = "dtype-struct")]
@@ -157,6 +165,8 @@ pub enum IRFunctionExpr {
     SearchSorted {
         side: SearchSortedSide,
         descending: bool,
+        /// Whether the search value is a scalar.
+        returns_scalar: bool,
     },
     #[cfg(feature = "range")]
     Range(IRRangeFunction),
@@ -315,6 +325,7 @@ pub enum IRFunctionExpr {
         scale: usize,
     },
     TruncArith(TruncArithOp),
+    RaiseError,
     #[cfg(feature = "round_series")]
     RoundSF {
         digits: i32,
@@ -375,7 +386,7 @@ pub enum IRFunctionExpr {
         flags: FunctionOptions,
         is_deterministic: bool,
         /// Shared library.
-        lib: PlSmallStr,
+        lib: plugin::PluginLib,
         /// Identifier in the shared lib.
         symbol: PlSmallStr,
         /// Pickle serialized keyword arguments.
@@ -503,6 +514,8 @@ impl Hash for IRFunctionExpr {
             ListExpr(f) => f.hash(state),
             #[cfg(feature = "dtype-map")]
             MapExpr(f) => f.hash(state),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(f) => f.hash(state),
             #[cfg(feature = "strings")]
             StringExpr(f) => f.hash(state),
             #[cfg(feature = "dtype-struct")]
@@ -520,9 +533,14 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "index_of")]
             IndexOf => {},
             #[cfg(feature = "search_sorted")]
-            SearchSorted { side, descending } => {
+            SearchSorted {
+                side,
+                descending,
+                returns_scalar,
+            } => {
                 side.hash(state);
                 descending.hash(state);
+                returns_scalar.hash(state);
             },
             #[cfg(feature = "random")]
             Random { method, .. } => method.hash(state),
@@ -739,6 +757,7 @@ impl Hash for IRFunctionExpr {
                 scale.hash(state);
             },
             TruncArith(op) => op.hash(state),
+            RaiseError => {},
             #[cfg(feature = "round_series")]
             IRFunctionExpr::RoundSF { digits } => digits.hash(state),
             #[cfg(feature = "round_series")]
@@ -904,6 +923,8 @@ impl IRFunctionExpr {
             ListExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "dtype-map")]
             MapExpr(func) => return write!(f, "{func}"),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "strings")]
             StringExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "dtype-struct")]
@@ -1047,6 +1068,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
+            RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
             #[cfg(feature = "round_series")]
@@ -1273,6 +1295,8 @@ impl IRFunctionExpr {
             F::ListExpr(e) => e.function_options(),
             #[cfg(feature = "dtype-map")]
             F::MapExpr(e) => e.function_options(),
+            #[cfg(feature = "dtype-union")]
+            F::UnionExpr(e) => e.function_options(),
             #[cfg(feature = "strings")]
             F::StringExpr(e) => e.function_options(),
             #[cfg(feature = "dtype-struct")]
@@ -1303,9 +1327,16 @@ impl IRFunctionExpr {
                 FunctionOptions::aggregation().with_casting_rules(CastingRules::FirstArgLossless)
             },
             #[cfg(feature = "search_sorted")]
-            F::SearchSorted { .. } => FunctionOptions::groupwise().with_supertyping(
-                (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
-            ),
+            F::SearchSorted { returns_scalar, .. } => {
+                let options = if *returns_scalar {
+                    FunctionOptions::aggregation()
+                } else {
+                    FunctionOptions::groupwise()
+                };
+                options.with_supertyping(
+                    (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
+                )
+            },
             #[cfg(feature = "trigonometry")]
             F::Trigonometry(_) => FunctionOptions::elementwise(),
             #[cfg(feature = "trigonometry")]
@@ -1453,6 +1484,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),
+            F::RaiseError => FunctionOptions::elementwise(),
             #[cfg(feature = "fused")]
             F::Fused(_) => FunctionOptions::elementwise(),
             F::ConcatExpr { .. } => FunctionOptions::groupwise()

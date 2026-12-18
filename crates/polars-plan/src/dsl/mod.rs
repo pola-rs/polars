@@ -47,6 +47,8 @@ pub mod string;
 #[cfg(feature = "dtype-struct")]
 mod struct_;
 pub mod udf;
+#[cfg(feature = "dtype-union")]
+mod union_;
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -712,6 +714,11 @@ impl Expr {
     #[cfg(feature = "round_series")]
     pub fn truncate(self, decimals: u32) -> Self {
         self.map_unary(FunctionExpr::Truncate { decimals })
+    }
+
+    /// Raise the first non-null string as an error. Null rows give null of dtype `Null`.
+    pub fn raise_error(self) -> Self {
+        self.map_unary(FunctionExpr::RaiseError)
     }
 
     /// Floor underlying floating point array to the lowest integers smaller or equal to the float value.
@@ -1763,6 +1770,12 @@ impl Expr {
     #[cfg(feature = "dtype-map")]
     pub fn map_(self) -> map::MapNameSpace {
         map::MapNameSpace(self)
+    }
+
+    /// Get the [`union_::UnionNameSpace`].
+    #[cfg(feature = "dtype-union")]
+    pub fn union(self) -> union_::UnionNameSpace {
+        union_::UnionNameSpace(self)
     }
 
     /// Get the [`struct_::StructNameSpace`].

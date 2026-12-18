@@ -11,8 +11,6 @@ use chrono::NaiveDateTime;
 #[cfg(feature = "timezones")]
 use chrono::TimeZone;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
-use comfy_table::modifiers::*;
-#[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::presets::*;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::*;
@@ -460,6 +458,11 @@ impl Debug for Series {
                 let dt = format!("{}", self.dtype());
                 format_array!(f, self.ext().unwrap(), &dt, self.name(), "Series")
             },
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(_) => {
+                let dt = format!("{}", self.dtype());
+                format_array!(f, self.union().unwrap(), &dt, self.name(), "Series")
+            },
             dt => panic!("{dt:?} not impl"),
         }
     }
@@ -604,7 +607,7 @@ impl Display for DataFrame {
 
             let table_style = std::env::var(FMT_TABLE_FORMATTING).unwrap_or("DEFAULT".to_string());
             let is_utf8 = !table_style.starts_with("ASCII");
-            let preset = match table_style.as_str() {
+            let mut style = match table_style.as_str() {
                 "ASCII_FULL" => ASCII_FULL,
                 "ASCII_FULL_CONDENSED" => ASCII_FULL_CONDENSED,
                 "ASCII_NO_BORDERS" => ASCII_NO_BORDERS,
@@ -653,14 +656,13 @@ impl Display for DataFrame {
                 name_lengths.push(l);
             }
 
+            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
+                style = style.with_rounded_corners();
+            }
             let mut table = Table::new();
             table
-                .load_preset(preset)
+                .load_style(style)
                 .set_content_arrangement(ContentArrangement::Dynamic);
-
-            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
-                table.apply_modifier(UTF8_ROUND_CORNERS);
-            }
             let mut constraints = Vec::with_capacity(n_tbl_cols);
             let mut max_elem_lengths: Vec<usize> = vec![0; n_tbl_cols];
 
@@ -1230,6 +1232,10 @@ impl Display for AnyValue<'_> {
             },
             #[cfg(feature = "dtype-struct")]
             AnyValue::StructOwned(payload) => fmt_struct(f, &payload.0),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::Union(_, v, _) => Display::fmt(v, f),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::UnionOwned(v) => Display::fmt(&v.1, f),
             #[cfg(feature = "dtype-decimal")]
             AnyValue::Decimal(v, _prec, scale) => fmt_decimal(f, *v, *scale),
         }

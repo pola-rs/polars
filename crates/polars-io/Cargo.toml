@@ -30,6 +30,7 @@ blake3 = { workspace = true, optional = true }
 bytes = { workspace = true }
 chrono = { workspace = true, optional = true }
 chrono-tz = { workspace = true, optional = true }
+crc32fast = { workspace = true }
 crossbeam-queue = { workspace = true }
 fast-float2 = { workspace = true, optional = true }
 fastrand = { workspace = true, optional = true }
@@ -65,7 +66,7 @@ zmij = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-fs4 = { version = "1.1", features = ["sync"], optional = true }
+fs4 = { workspace = true, features = ["sync"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -102,6 +103,8 @@ dsl-schema = [
 ipc = ["polars-arrow/io_ipc", "polars-arrow/io_ipc_compression"]
 # support for arrows streaming ipc file parsing
 ipc_streaming = ["polars-arrow/io_ipc", "polars-arrow/io_ipc_compression"]
+# Puffin files and their deletion vectors
+iceberg = ["dep:serde", "serde_json"]
 # support for arrow avro parsing
 avro = ["polars-arrow/io_avro", "polars-arrow/io_avro_compression"]
 csv = ["atoi_simd", "polars-core/rows", "itoa", "zmij", "fast-float2", "simdutf8"]
@@ -134,6 +137,7 @@ timezones = [
 dtype-time = ["polars-core/dtype-time"]
 dtype-duration = ["polars-core/dtype-duration"]
 dtype-struct = ["polars-core/dtype-struct"]
+dtype-union = ["polars-core/dtype-union", "dtype-struct"]
 dtype-decimal = ["polars-core/dtype-decimal", "polars-json?/dtype-decimal"]
 fmt = ["polars-core/fmt"]
 lazy = []
@@ -173,7 +177,6 @@ nightly = []
 python = ["pyo3", "polars-error/python", "polars-utils/python"]
 # Host side of the generic I/O plugin contracts (`file_reader.v1`, `lazyframe_resolver.v1`).
 io_plugin_ffi = ["dep:polars-io-ext-ffi", "dtype-struct"]
-allow_unused = []
 
 [package.metadata.docs.rs]
 all-features = true

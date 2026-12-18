@@ -49,7 +49,7 @@ pub fn sub_fixed_size_list_get_literal(
 ) -> PolarsResult<ArrayRef> {
     let take_by = sub_fixed_size_list_get_indexes_literal(arr.size(), arr.len(), index);
     if !null_on_oob && take_by.null_count() > 0 {
-        polars_bail!(ComputeError: "get index is out of bounds");
+        polars_bail!(OutOfBounds: "get index is out of bounds");
     }
     // Null rows may store any values, so don't read them.
     let validity = combine_validities_and(take_by.validity(), arr.validity());
@@ -68,7 +68,7 @@ pub fn sub_fixed_size_list_get(
 ) -> PolarsResult<ArrayRef> {
     let take_by = sub_fixed_size_list_get_indexes(arr.size(), index);
     if !null_on_oob && take_by.null_count() > 0 {
-        polars_bail!(ComputeError: "get index is out of bounds");
+        polars_bail!(OutOfBounds: "get index is out of bounds");
     }
     // Null rows may store any values, so don't read them.
     let validity = combine_validities_and(take_by.validity(), arr.validity());

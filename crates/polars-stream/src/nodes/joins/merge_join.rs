@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::ops::{Range, RangeBounds};
 
-use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::distributor_channel::{self, distributor_channel};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::builder::DataFrameBuilder;
@@ -17,6 +17,7 @@ use rayon::slice::ParallelSliceMut;
 use crate::DEFAULT_DISTRIBUTOR_BUFFER_SIZE;
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::nodes::in_memory_source::InMemorySourceNode;
 use crate::nodes::joins::utils::SpillFrameSearchBuffer;
@@ -42,7 +43,8 @@ struct ComputeJoinArenas {
 pub struct MergeJoinParams {
     pub left: MergeJoinSideParams,
     pub right: MergeJoinSideParams,
-    pub output_schema: SchemaRef,
+    pub output_schema: Arc<Schema>,
+    projection: MergeJoinProjection,
     pub key_descending: bool,
     pub key_nulls_last: bool,
     pub keys_row_encoded: bool,
@@ -108,9 +110,10 @@ impl MergeJoinSideParams {
 impl MergeJoinNode {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        left_input_schema: SchemaRef,
-        right_input_schema: SchemaRef,
-        output_schema: SchemaRef,
+        left_input_schema: Arc<Schema>,
+        right_input_schema: Arc<Schema>,
+        output_schema: Arc<Schema>,
+        pre_drop_schema: Option<Arc<Schema>>,
         left_on: Vec<PlSmallStr>,
         right_on: Vec<PlSmallStr>,
         tmp_left_key_col: Option<PlSmallStr>,
@@ -119,7 +122,7 @@ impl MergeJoinNode {
         nulls_last: bool,
         keys_row_encoded: bool,
         args: JoinArgs,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> PolarsResult<Self> {
         let left_key_col = tmp_left_key_col.as_ref().unwrap_or(&left_on[0]);
         let right_key_col = tmp_right_key_col.as_ref().unwrap_or(&right_on[0]);
@@ -128,6 +131,15 @@ impl MergeJoinNode {
         assert!(left_on.len() == right_on.len());
         assert_eq!(left_key_dtype, right_key_dtype);
 
+        let projection = MergeJoinProjection::new(
+            &left_input_schema,
+            &right_input_schema,
+            &output_schema,
+            pre_drop_schema.as_deref().unwrap_or(&output_schema),
+            &args,
+            &left_on,
+            &right_on,
+        );
         let state = MergeJoinState::Running;
         let left = MergeJoinSideParams {
             on: left_on,
@@ -143,6 +155,7 @@ impl MergeJoinNode {
             left,
             right,
             output_schema,
+            projection,
             key_descending: descending,
             key_nulls_last: nulls_last,
             keys_row_encoded,
@@ -154,11 +167,11 @@ impl MergeJoinNode {
         };
         let build_unmerged = SpillFrameSearchBuffer::empty_with_schema(
             build_schema.clone(),
-            RandomSpillContext::new("merge-join-build-buffer".into(), task_metrics.clone()),
+            metrics.spill_context("merge-join-build-buffer".into(), RandomSpillContext::new),
         );
         let probe_unmerged = SpillFrameSearchBuffer::empty_with_schema(
             probe_schema.clone(),
-            RandomSpillContext::new("merge-join-probe-buffer".into(), task_metrics),
+            metrics.spill_context("merge-join-probe-buffer".into(), RandomSpillContext::new),
         );
         Ok(MergeJoinNode {
             state,
@@ -487,6 +500,9 @@ async fn compute_join_and_send(
     let build_key = build_key.to_physical_repr();
     let probe_key = probe_key.to_physical_repr();
 
+    let left_is_build = params.left_is_build();
+    let (build_payload, probe_payload) = params.projection.select(&build, &probe, left_is_build);
+
     let mut build_row_offset = 0;
     let mut probe_row_offset = 0;
     let mut probe_last_matched = 0;
@@ -514,18 +530,20 @@ async fn compute_join_and_send(
             &mut probe_last_matched,
         );
 
-        let df = gather_and_postprocess(
-            build.clone(),
-            probe.clone(),
-            Some(&arenas.gather_build),
-            Some(&arenas.gather_probe),
-            &mut arenas.df_builders,
-            &params.args,
-            &params.left.on,
-            &params.right.on,
-            params.left_is_build(),
-            &params.output_schema,
-        )?;
+        // SAFETY: Both frames were rechunked and projected above. match_keys
+        // emits paired in-bounds indices or MAX on a side that gathers nulls.
+        // Only this projection initializes and resets the builders.
+        let df = unsafe {
+            params.projection.gather_and_postprocess(
+                &build_payload,
+                &probe_payload,
+                Some(&arenas.gather_build),
+                Some(&arenas.gather_probe),
+                &mut arenas.df_builders,
+                left_is_build,
+            )
+        }?;
+        debug_assert_eq!(df.schema(), &params.output_schema);
         if df.height() > 0 {
             let mut morsel = Morsel::new_unregistered(df, seq, source_token.clone());
             morsel.set_consume_token(wait_group.token());
@@ -537,18 +555,19 @@ async fn compute_join_and_send(
     }
 
     if params.probe_params().emit_unmatched {
-        let df_unmatched = gather_and_postprocess(
-            build,
-            probe,
-            None,
-            Some(&arenas.gather_probe_unmatched),
-            &mut arenas.df_builders,
-            &params.args,
-            &params.left.on,
-            &params.right.on,
-            params.left_is_build(),
-            &params.output_schema,
-        )?;
+        // SAFETY: The frames and builders are as above. The unmatched probe
+        // indices are in bounds, and the build side is supplied as all nulls.
+        let df_unmatched = unsafe {
+            params.projection.gather_and_postprocess(
+                &build_payload,
+                &probe_payload,
+                None,
+                Some(&arenas.gather_probe_unmatched),
+                &mut arenas.df_builders,
+                left_is_build,
+            )
+        }?;
+        debug_assert_eq!(df_unmatched.schema(), &params.output_schema);
         if df_unmatched.height() > 0 {
             if params.args.maintain_order == MaintainOrderJoin::None {
                 let mut morsel = Morsel::new_unregistered(df_unmatched, seq, source_token.clone());
@@ -919,7 +938,7 @@ mod tests {
         let schema = Arc::new(Schema::from_iter([Field::new("k".into(), DataType::Int64)]));
         let mut buf = SpillFrameSearchBuffer::empty_with_schema(
             schema,
-            RandomSpillContext::new("test".into(), None),
+            RandomSpillContext::new("test".into(), None, None),
         );
         for chunk in keys.chunks(5) {
             let df = df!("k" => chunk).unwrap();
@@ -939,6 +958,15 @@ mod tests {
         MergeJoinParams {
             left: side(matches!(how, JoinType::Left | JoinType::Full)),
             right: side(matches!(how, JoinType::Right | JoinType::Full)),
+            projection: MergeJoinProjection::new(
+                &Schema::default(),
+                &Schema::default(),
+                &Schema::default(),
+                &Schema::default(),
+                &args,
+                &[],
+                &[],
+            ),
             output_schema: Arc::new(Schema::default()),
             key_descending: false,
             key_nulls_last: true,

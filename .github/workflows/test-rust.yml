@@ -69,8 +69,10 @@ jobs:
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi
+          -p polars-io-ext-host
           -p polars-lazy
           -p polars-ops
           -p polars-parquet
@@ -90,8 +92,10 @@ jobs:
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi
+          -p polars-io-ext-host
           -p polars-lazy
           -p polars-ops
           -p polars-parquet
@@ -101,6 +105,11 @@ jobs:
           -p polars-stream
           -p polars-time
           -p polars-utils
+
+      # Default features: `python` builds the extension module. The tests are platform-independent.
+      - name: Run polars-iceberg tests
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        run: cargo test --lib -p polars-iceberg
 
   integration-test:
     if: ${{ !github.event.pull_request.draft }}

@@ -79,12 +79,8 @@ async fn resolve_negative_slice(
         });
     }
 
-    let deletion_files_provider = DeletionFilesProvider::try_new(
-        config.deletion_files.clone(),
-        config.sources.clone(),
-        execution_state,
-        io_metrics,
-    )?;
+    let deletion_files_provider =
+        DeletionFilesProvider::try_new(config, execution_state, io_metrics)?;
     let num_pipelines = config.num_pipelines();
 
     let mut initialized_readers =
@@ -124,12 +120,15 @@ async fn resolve_negative_slice(
                     eprintln!("resolve_negative_slice(): init scan source {scan_source_idx}");
                 }
 
-                let row_deletions = deletion_files_provider.spawn_row_deletions_init(
+                let deletes = deletion_files_provider.spawn_row_deletions_init(
                     scan_source_idx,
                     cloud_options,
                     num_pipelines,
                     verbose,
                 );
+                // With a slice, every file is read in two passes.
+                assert!(deletes.equality_probe.is_none());
+                let row_deletions = deletes.mask;
 
                 reader.initialize().await?;
                 PolarsResult::Ok((scan_source_idx, reader, row_deletions))

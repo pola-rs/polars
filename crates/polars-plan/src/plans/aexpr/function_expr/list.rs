@@ -128,7 +128,7 @@ impl IRListFunction {
                 let DataType::List(inner_dtype) = dtype else {
                     polars_bail!(
                         InvalidOperation:
-                        "attempted list to_struct on non-list dtype: {dtype}",
+                        "attempted list join on non-list dtype: {dtype}",
                     );
                 };
                 let inner_dtype = inner_dtype.as_ref();
@@ -150,12 +150,11 @@ impl IRListFunction {
                 };
                 let inner_dtype = inner_dtype.as_ref();
 
-                Ok(DataType::Struct(
+                DataType::try_new_struct(
                     names
                         .iter()
-                        .map(|x| Field::new(x.clone(), inner_dtype.clone()))
-                        .collect::<Vec<_>>(),
-                ))
+                        .map(|x| Field::new(x.clone(), inner_dtype.clone())),
+                )
             }),
             #[cfg(feature = "dtype-map")]
             ToMap => mapper.try_map_dtype(|dtype| {

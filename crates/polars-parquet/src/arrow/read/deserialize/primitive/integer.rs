@@ -1,4 +1,3 @@
-use bytemuck::Zeroable;
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::datatypes::ArrowDataType;
@@ -274,14 +273,19 @@ where
                 );
             },
             (StateTranslation::Plain(values), S::EqualOneOf(needles))
-                if (1..=8).contains(&needles.len()) =>
+                if needles.iter().filter(|n| !n.is_null()).count() <= 8 =>
             {
                 let values = ArrayChunks::new(values).unwrap();
-                let mut needles_array = [<T::AlignedBytes>::zeroed(); 8];
-                for i in 0..8 {
-                    needles_array[i] = needles[i.min(needles.len() - 1)]
-                        .to_aligned_bytes::<T::AlignedBytes>()
-                        .unwrap();
+                // This page has no validity, so a null needle can never match.
+                let mut needles = needles.iter().filter(|n| !n.is_null());
+                let Some(first) = needles.next() else {
+                    pred_true_mask.extend_constant(values.len(), false);
+                    return Ok(true);
+                };
+                let first = first.to_aligned_bytes::<T::AlignedBytes>().unwrap();
+                let mut needles_array = [first; 8];
+                for (slot, needle) in needles_array[1..].iter_mut().zip(needles) {
+                    *slot = needle.to_aligned_bytes::<T::AlignedBytes>().unwrap();
                 }
                 super::plain::predicate::decode_is_in(values, &needles_array, pred_true_mask);
             },

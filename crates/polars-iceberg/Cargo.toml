@@ -2,7 +2,7 @@
 name = "polars-iceberg"
 # Released independently of Polars; compatibility is decided by the plugin IDs it exports (see
 # `polars-io-ext-ffi`), not by this version.
-version = "0.1.1"
+version = "0.2.0"
 authors = { workspace = true }
 edition = { workspace = true }
 homepage = { workspace = true }
@@ -34,6 +34,7 @@ serde = { workspace = true }
 # `float_roundtrip`: filter literals must parse to the exact float PyIceberg serialized.
 # `unbounded_depth`: see `iceberg::json`.
 serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
+serde_path_to_error = { version = "0.1" }
 snap = { version = "1" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 zstd = { workspace = true }

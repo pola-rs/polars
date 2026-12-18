@@ -1810,3 +1810,79 @@ def test_scan_expand_paths_arg(tmp_path: Path) -> None:
 
     with pytest.raises(OSError):
         q.collect()
+
+
+def _data_buffer_size(s: pl.Series) -> int:
+    # Per chunk, as `Series.to_arrow` rechunks, which copies the values.
+    newest = pl.CompatLevel.newest()
+    return sum(
+        buffer.size
+        for chunk in s.get_chunks()
+        for buffer in chunk.to_arrow(compat_level=newest).buffers()[2:]
+    )
+
+
+@pytest.mark.parametrize("scan_fn", ["scan_csv", "scan_ndjson", "scan_lines"])
+@pytest.mark.write_disk
+def test_scan_sparse_filter_copies_kept_strings(scan_fn: str, tmp_path: Path) -> None:
+    # One long value per two short ones. 1 in 100 long ones ends in "!", the short ones
+    # in "o".
+    values = [
+        f"{i:08d}{'x' * 191}{'!' if i % 300 == 0 else 'e'}"
+        if i % 3 == 0
+        else f"{i:08d}{'o' * 12}"
+        for i in range(30_000)
+    ]
+    df = pl.DataFrame({"a": values})
+    path = tmp_path / "data"
+    if scan_fn == "scan_lines":
+        path.write_text("\n".join(values) + "\n")
+        lf = pl.scan_lines(path, name="a")
+    else:
+        getattr(df, scan_fn.replace("scan", "write"))(path)
+        lf = getattr(pl, scan_fn)(path)
+
+    sparse = pl.col("a").str.ends_with("!")
+    out = lf.filter(sparse).collect()
+    assert_frame_equal(out, df.filter(sparse))
+    # The kept values do not hold the dropped ones.
+    total_size = df["a"].str.len_bytes().sum()
+    for s in out:
+        assert _data_buffer_size(s) < total_size // 10
+
+    # A single kept row holds only itself.
+    one = pl.col("a").str.starts_with("00005001")
+    out = lf.filter(one).collect()
+    assert_frame_equal(out, df.filter(one))
+    assert _data_buffer_size(out["a"]) == len(values[5001])
+
+    # Most rows, few of the bytes: no copy.
+    dense = pl.col("a").str.ends_with("o")
+    out = lf.filter(dense).collect()
+    assert_frame_equal(out, df.filter(dense))
+    assert _data_buffer_size(out["a"]) > total_size // 2
+
+
+@pytest.mark.write_disk
+def test_scan_ipc_sparse_filter_keeps_shared_views(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Repeated views into a buffer shared by morsels are not copied per morsel.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
+    long, filler = "x" * 32_768, "y" * 1_000_000
+    df = pl.DataFrame({"a": [filler, long]}).select(
+        pl.col("a").gather([0] + [1] * 999), i=pl.int_range(1000)
+    )
+    path = tmp_path / "data.ipc"
+    df.write_ipc(path)
+
+    q = pl.scan_ipc(path).filter(pl.col("i") % 10 == 1).with_columns(pl.col("i") + 1)
+    out = q.collect(engine="streaming")
+    assert out.height == 100
+    newest = pl.CompatLevel.newest()
+    buffers = {
+        buffer.address: buffer.size
+        for chunk in out["a"].get_chunks()
+        for buffer in chunk.to_arrow(compat_level=newest).buffers()[2:]
+    }
+    assert sum(buffers.values()) < len(filler) + 2 * len(long)

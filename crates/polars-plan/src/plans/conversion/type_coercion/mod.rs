@@ -170,7 +170,8 @@ impl OptimizationRule for TypeCoercionRule {
                             Ok(false) => {
                                 return Ok(Some(expr_arena.get(input_expr).clone()));
                             },
-                            Ok(true) => {
+                            // The policy accepts any unknown dtype, so the cast may be lossy.
+                            Ok(true) if !cast_from.contains_unknown() => {
                                 let options = if cast_from.is_primitive_numeric()
                                     && cast_to.is_primitive_numeric()
                                 {
@@ -191,7 +192,7 @@ impl OptimizationRule for TypeCoercionRule {
                                 );
                             },
 
-                            Err(_) => {},
+                            Ok(true) | Err(_) => {},
                         }
                     }
                 }
@@ -481,6 +482,38 @@ impl OptimizationRule for TypeCoercionRule {
                 };
 
                 Some(out)
+            },
+            // `Null`s and dynamic literals take the variant's dtype; other values must match it.
+            #[cfg(feature = "dtype-union")]
+            AExpr::Function {
+                function:
+                    IRFunctionExpr::UnionExpr(IRUnionFunction::Value {
+                        ref dtype,
+                        ref variant,
+                    }),
+                ref input,
+                options,
+            } => {
+                let DataType::Union(fields) = dtype else {
+                    unreachable!()
+                };
+                let to = fields.variant(fields.try_index_of(variant)?).dtype();
+                let from = try_get_dtype(expr_arena, input[0].node(), schema)?;
+                if &from == to || !union_value_fits(&from, to) {
+                    return Ok(None);
+                }
+                let to = to.clone();
+                let function = IRFunctionExpr::UnionExpr(IRUnionFunction::Value {
+                    dtype: dtype.clone(),
+                    variant: variant.clone(),
+                });
+                let mut input = input.clone();
+                cast_expr_ir(&mut input[0], &from, &to, expr_arena, CastOptions::Strict)?;
+                Some(AExpr::Function {
+                    function,
+                    input,
+                    options,
+                })
             },
             // Map lookup must work without the `is_in` feature.
             #[cfg(feature = "dtype-map")]
@@ -1048,8 +1081,26 @@ impl OptimizationRule for TypeCoercionRule {
                 let function = function.clone();
                 let mut input = input.clone();
                 let mut changed = false;
-                for (i, is_list) in [(1, old_is_list), (2, new_is_list)] {
+                use crate::plans::projection_height::{
+                    ExprProjectionHeight, aexpr_projection_height_rec,
+                };
+                let mut deprecated = Vec::new();
+                for (i, arg, is_list) in [(1, "old", old_is_list), (2, "new", new_is_list)] {
                     if !is_list {
+                        // A single value or a literal is a list of values either way; a value per
+                        // row of the frame could also be a list per row.
+                        let height = aexpr_projection_height_rec(
+                            input[i].node(),
+                            expr_arena,
+                            &mut Default::default(),
+                            &mut Default::default(),
+                        );
+                        if matches!(
+                            height,
+                            ExprProjectionHeight::Column | ExprProjectionHeight::Unknown
+                        ) {
+                            deprecated.push(format!("`{arg}`"));
+                        }
                         let imploded = expr_arena.add(AExpr::Agg(IRAggExpr::Implode {
                             input: input[i].node(),
                             maintain_order: true,
@@ -1057,6 +1108,18 @@ impl OptimizationRule for TypeCoercionRule {
                         input[i].set_node(imploded);
                         changed = true;
                     }
+                }
+                // @3.0: This needs to happen until 3.0 because we support
+                // `pl.col.a.replace(pl.col.b, pl.col.c)`.
+                if !deprecated.is_empty() {
+                    polars_warn!(
+                        Deprecation,
+                        "`{function}` with a flat expression as {} uses all of its values, which is deprecated.
+Please use `implode` to return to previous behavior.
+
+See https://github.com/pola-rs/polars/issues/31645 for more information.",
+                        deprecated.join(" and ")
+                    );
                 }
                 changed.then_some(AExpr::Function {
                     function,
@@ -1655,6 +1718,8 @@ pub(crate) fn fill_supertype(
 /// Can we cast the `from` dtype to the `to` dtype without losing information?
 fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
     let can_cast = match (to, from) {
+        #[cfg(feature = "dtype-union")]
+        (DataType::Union(_), DataType::Union(_)) => from.widens_to(to),
         (a, b) if a == b => true,
         (_, DataType::Null) => true,
         // Here we know the exact value, so we can report it to the user if it
@@ -1752,8 +1817,10 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             if to_fields.len() != from_fields.len() {
                 false
             } else {
-                return to_fields.iter().zip(from_fields.iter()).try_for_each(
-                    |(to_field, from_field)| {
+                return to_fields
+                    .iter_field_refs()
+                    .zip(from_fields.iter_field_refs())
+                    .try_for_each(|(to_field, from_field)| {
                         polars_ensure!(
                             to_field.name == from_field.name,
                             InvalidOperation:
@@ -1761,9 +1828,8 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
                             from,
                             to
                         );
-                        can_cast_to_lossless(&to_field.dtype, &from_field.dtype)
-                    },
-                );
+                        can_cast_to_lossless(to_field.dtype, from_field.dtype)
+                    });
             }
         },
         _ => false,

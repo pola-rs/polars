@@ -453,7 +453,7 @@ mod tests {
 
     fn leaf(node: usize, rows: f64) -> Leaf {
         let mut schema = Schema::default();
-        schema.insert("k".into(), DataType::Int64);
+        schema.with_column("k".into(), DataType::Int64);
         Leaf {
             node: Node(node),
             schema: schema.into(),

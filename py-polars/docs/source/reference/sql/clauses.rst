@@ -138,7 +138,10 @@ with ``ORDER BY``, this keeps the first row per group according to the given ord
 
 .. note::
 
-   ``DISTINCT ON`` only supports column names (not arbitrary expressions).
+   ``DISTINCT ON`` expressions follow the rules of ``ORDER BY`` items: an output name or
+   ordinal refers to that output, any other expression to the input columns. Aggregates
+   are not supported as keys; in an aggregate query, a key must be an output name, an
+   ordinal, or an expression over columns named in ``GROUP BY``.
 
 **Example:**
 
@@ -265,7 +268,12 @@ one writes to it use. A snapshot id, a tag or a time is read with the schema of 
 snapshot. A time is refused when its snapshot has expired, or when it is older than the
 metadata log (``write.metadata.previous-versions-max``). Only reads can travel: a
 ``MERGE`` that reads its own table as of a version uses those rows as they were, so it
-can bring back deleted rows or overwrite newer values.
+can bring back deleted rows or overwrite newer values. On the table a write changes,
+``FOR VERSION AS OF '<branch>'`` names the branch written (see :ref:`INSERT <insert>`).
+
+On a catalog table, an alias that starts with ``@`` (``orders @audit``) needs ``AS``, and a
+name with ``@`` (``orders@audit``) needs quotes (``"orders@audit"``), as ``@`` names a branch
+in other engines.
 
 .. code-block:: sql
 

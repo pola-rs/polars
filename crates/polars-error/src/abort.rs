@@ -65,35 +65,44 @@ pub fn register_polars_abort_mechanism() {
     #[cfg(not(target_family = "wasm"))]
     unsafe {
         // SAFETY: we only do an atomic op in the signal handler, which is allowed.
-        signal_hook::low_level::register(signal_hook::consts::signal::SIGINT, move || {
-            // Set the keyboard interrupt flag, but only if there are active catchers.
-            ABORT_STATE
-                .try_update(Ordering::Release, Ordering::Relaxed, |state| {
-                    let num_catchers = state >> ABORT_CATCHERS_UNIT.trailing_zeros();
-                    if num_catchers > 0 {
-                        Some(state | ABORT_KEYBOARD_INTERRUPT_BIT)
-                    } else {
-                        None
-                    }
-                })
-                .ok();
+        signal_hook::low_level::register(signal_hook::consts::signal::SIGINT, || {
+            set_abort(AbortReason::Interrupt)
         })
         .unwrap();
     }
 }
 
-pub fn polars_abort_ooc_out_of_disk() -> ! {
+pub enum AbortReason {
+    Interrupt,
+    OutOfDisk,
+}
+
+pub fn polars_abort_interrupt() {
+    set_abort(AbortReason::Interrupt);
+}
+
+fn set_abort(reason: AbortReason) {
+    // Set the keyboard interrupt flag, but only if there are active catchers.
     ABORT_STATE
         .try_update(Ordering::Release, Ordering::Relaxed, |state| {
             let num_catchers = state >> ABORT_CATCHERS_UNIT.trailing_zeros();
             if num_catchers > 0 {
-                Some(state | ABORT_OOC_OUT_OF_DISK_BIT)
+                Some(
+                    state
+                        | match reason {
+                            AbortReason::Interrupt => ABORT_KEYBOARD_INTERRUPT_BIT,
+                            AbortReason::OutOfDisk => ABORT_OOC_OUT_OF_DISK_BIT,
+                        },
+                )
             } else {
                 None
             }
         })
         .ok();
+}
 
+pub fn polars_abort_ooc_out_of_disk() -> ! {
+    set_abort(AbortReason::OutOfDisk);
     std::panic::panic_any(POLARS_ABORT_OOC_OUT_OF_DISK_STR);
 }
 

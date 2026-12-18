@@ -25,7 +25,10 @@ on:
 
 env:
   RUSTFLAGS: -C debuginfo=0 # Do not produce debug symbols to keep memory usage down
-
+  # The GeoPolars release whose guides are used.
+  # Separate from `py-polars/pyproject.toml`,
+  # which is the minimum version supported for interop.
+  GEOPOLARS_VERSION: 0.1.0
 jobs:
   markdown-link-check:
     if: ${{ !github.event.pull_request.draft }}
@@ -111,6 +114,13 @@ jobs:
           uv pip install --no-deps -e .
           make build
 
+      - name: Install GeoPolars
+        # `--no-deps` keeps the Polars we just built.
+        run: uv pip install --no-deps "geopolars==$GEOPOLARS_VERSION"
+
+      - name: Download GeoPolars guides
+        run: docs/source/_build/scripts/fetch_geo.sh "v$GEOPOLARS_VERSION"
+
       - name: Set up Graphviz
         uses: ts-graphviz/setup-graphviz@v2
 
@@ -135,6 +145,7 @@ jobs:
           # prune build files before publishing to avoid dragging that with us
           rm -rf \
             site/_build/API_REFERENCE_LINKS.yml \
+            site/_build/API_REFERENCE_LINKS.geo.yml \
             site/_build/overrides \
             site/_build/scripts \
             site/_build/snippets \

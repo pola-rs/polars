@@ -496,8 +496,8 @@ mod tests {
             }
         }
         assert_eq!(cuts.len(), p.len() - 1);
-        assert!(cuts.contains(&"-0.01".to_string()), "{cuts:?}");
-        assert!(cuts.contains(&"0.00".to_string()), "{cuts:?}");
+        assert!(cuts.iter().any(|i: &String| i == "-0.01"), "{cuts:?}");
+        assert!(cuts.iter().any(|i: &String| i == "0.00"), "{cuts:?}");
         assert!(cuts.iter().all(|c| c.split_once('.').unwrap().1.len() == 2));
     }
 

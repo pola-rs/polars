@@ -257,6 +257,12 @@ def _check_for_pytz(obj: Any, *, check_type: bool = True) -> bool:
     )
 
 
+def _check_for_pyiceberg(obj: Any, *, check_type: bool = True) -> bool:
+    return _PYICEBERG_AVAILABLE and _might_be(
+        cast("Hashable", type(obj) if check_type else obj), "pyiceberg"
+    )
+
+
 def import_optional(
     module_name: str,
     err_prefix: str = "required package",
@@ -353,6 +359,7 @@ __all__ = [
     "_check_for_pydantic",
     "_check_for_torch",
     "_check_for_pytz",
+    "_check_for_pyiceberg",
     # exported flags/guards
     "_ALTAIR_AVAILABLE",
     "_DELTALAKE_AVAILABLE",
