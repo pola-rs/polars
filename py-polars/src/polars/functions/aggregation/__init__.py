@@ -5,7 +5,9 @@ from polars.functions.aggregation.horizontal import (
     max_horizontal,
     mean_horizontal,
     min_horizontal,
+    std_horizontal,
     sum_horizontal,
+    var_horizontal,
 )
 from polars.functions.aggregation.vertical import (
     all,
@@ -30,4 +32,6 @@ __all__ = [
     "min_horizontal",
     "sum",
     "sum_horizontal",
+    "var_horizontal",
+    "std_horizontal",
 ]
