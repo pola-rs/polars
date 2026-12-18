@@ -1701,8 +1701,7 @@ impl DataType {
         }
     }
 
-    /// Whether `self` and `other` are extension types with equal storage that are equivalent
-    /// (see [`ExtensionTypeImpl::dyn_is_equivalent`]), so `other` can be relabelled to `self`.
+    /// Whether both are extension types with equal storage that are [`ExtensionTypeImpl::dyn_is_equivalent`].
     ///
     /// [`ExtensionTypeImpl::dyn_is_equivalent`]: crate::datatypes::extension::ExtensionTypeImpl::dyn_is_equivalent
     #[cfg(feature = "dtype-extension")]

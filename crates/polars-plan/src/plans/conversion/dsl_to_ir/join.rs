@@ -307,7 +307,6 @@ pub fn resolve_join(
         let rtype = get_dtype!(rnode, &schema_right)?;
 
         let cast_to = get_numeric_upcast_supertype_lossless(&ltype, &rtype);
-        // An equivalent extension key on the right is relabelled to the left one.
         #[cfg(feature = "dtype-extension")]
         let cast_to =
             cast_to.or_else(|| ltype.is_equivalent_extension(&rtype).then(|| ltype.clone()));

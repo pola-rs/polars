@@ -1535,12 +1535,13 @@ class BaseExtension(DataType):
 
     def ext_equivalence_key(self) -> str | None:
         """
-        Returns the key deciding which instances of this type are equivalent.
+        Returns the key that decides which is used to check if instances of this type are equivalent.
+        Defaults to the metadata.
 
-        Data of two instances with the same name, storage and key can be combined
-        (e.g. concatenated, joined on), keeping the type of the first or left one.
-        Override this if different metadata can mean the same thing. Defaults to
-        the metadata.
+        If instances have the same name, storage, and key, they can be combined.
+        The result gets the type of the first (left) one.
+        Override this if different metadata can mean the same thing,
+        e.g. PROJJSON and proj strings for geo types.
         """
         return self.ext_metadata()
 
