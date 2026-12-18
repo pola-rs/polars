@@ -889,3 +889,17 @@ def test_min_max_horizontal_scalar_column_29082() -> None:
     )
     expected = pl.DataFrame({"mn": [2.0, 2.0, 2.0], "mx": [3.0, 3.0, 3.0]})
     assert_frame_equal(out, expected)
+
+
+def test_mean_horizontal_single_decimal_31676() -> None:
+    lf = pl.LazyFrame({"d": pl.Series([D("1.50"), D("2.25")], dtype=pl.Decimal(10, 2))})
+    q = lf.select(pl.mean_horizontal("d"))
+    assert q.collect_schema() == pl.Schema({"d": pl.Float64})
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame({"d": [1.5, 2.25]}, schema={"d": pl.Float64}),
+    )
+    assert_frame_equal(
+        lf.select(pl.mean_horizontal("d").sum()).collect(),
+        pl.DataFrame({"d": [3.75]}, schema={"d": pl.Float64}),
+    )
