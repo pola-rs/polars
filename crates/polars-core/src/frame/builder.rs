@@ -109,11 +109,6 @@ impl ColumnBuilder {
         length: usize,
         share: ShareStrategy,
     ) -> bool {
-        // An expression that draws random values is evaluated once for a scalar column, and a
-        // column of one row is a scalar whatever it holds, so it must not grow into a longer one.
-        if column.len() <= 1 {
-            return false;
-        }
         let scalar = column.scalar();
         match &mut self.rows {
             Rows::Scalar(rows) => rows.try_append_scalar(scalar, length),
@@ -141,16 +136,18 @@ impl ColumnBuilder {
 
     fn freeze(self, name: PlSmallStr) -> Column {
         match self.rows {
+            Rows::Empty => Column::new_empty(name, self.series.dtype()),
             Rows::Scalar(scalar) => Column::from(scalar).with_name(name),
-            _ => self.series.freeze(name).into(),
+            Rows::Series => self.series.freeze(name).into(),
         }
     }
 
     fn freeze_reset(&mut self, name: PlSmallStr) -> Column {
         self.reserve = 0;
         match std::mem::replace(&mut self.rows, Rows::Empty) {
+            Rows::Empty => Column::new_empty(name, self.series.dtype()),
             Rows::Scalar(scalar) => Column::from(scalar).with_name(name),
-            _ => self.series.freeze_reset(name).into(),
+            Rows::Series => self.series.freeze_reset(name).into(),
         }
     }
 }
