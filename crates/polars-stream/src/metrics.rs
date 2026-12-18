@@ -173,7 +173,7 @@ impl GraphMetrics {
         }
     }
 
-    /// A copy as of now: its task metrics and wall time don't change anymore.
+    /// A copy as of now: its task metrics and wall time don't change anymore. Flush it to read them.
     pub fn snapshot(&self) -> Self {
         let mut snapshot = self.clone();
         if snapshot.query_metrics.start_ns.is_some() {
