@@ -23,6 +23,17 @@ use crate::subquery::strip_nested;
 use crate::time_travel::{VersionSpec, is_version_part, split_version, with_version};
 use crate::types::map_sql_dtype_to_polars;
 
+/// What `INSERT OVERWRITE` replaces, as `SET partition_overwrite` gives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PartitionOverwrite {
+    /// Every row.
+    #[default]
+    Static,
+    /// The rows of the partitions that the new rows go to. An unpartitioned table is one
+    /// partition.
+    Dynamic,
+}
+
 /// A table of an attached catalog that a statement reads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CatalogTable {
@@ -157,8 +168,8 @@ pub enum CatalogStatement {
         columns: Vec<String>,
         /// The query giving the rows, as SQL.
         query: String,
-        /// `OVERWRITE`: replace the table's rows.
-        overwrite: bool,
+        /// For `INSERT OVERWRITE`, which rows of the table it replaces.
+        overwrite: Option<PartitionOverwrite>,
     },
     /// `DELETE FROM <name> [WHERE <condition>]`.
     Delete {

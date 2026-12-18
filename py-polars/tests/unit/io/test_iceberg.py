@@ -17,7 +17,7 @@ import uuid
 import warnings
 import zoneinfo
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal as D
 from functools import partial
 from http import HTTPStatus
@@ -111,6 +111,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from pyiceberg.table.snapshots import Snapshot
+    from pyiceberg.transforms import TimeTransform, Transform
+    from pyiceberg.types import IcebergType
 
     from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
@@ -251,6 +253,11 @@ def resolved_table_statistics(
     return pl.read_ipc_stream(bytes(frame))
 
 
+def _upgrade_to_v3(metadata: dict[str, Any]) -> None:
+    """Upgrade v2 table metadata to v3, which PyIceberg cannot write."""
+    metadata.update({"format-version": 3, "next-row-id": 0})
+
+
 def new_iceberg_table(
     tmp_path: Path,
     *,
@@ -280,6 +287,26 @@ def new_iceberg_table(
     return catalog.create_table(
         (namespace, name), schema, **create_table_kwargs
     ), catalog
+
+
+def edited_iceberg_table(
+    tbl: pyiceberg.table.Table,
+    catalog: SqlCatalog,
+    edit: Callable[[dict[str, Any]], None],
+) -> pyiceberg.table.Table:
+    """`tbl` with its metadata JSON changed by `edit`, as another engine may write it.
+
+    PyIceberg after 0.12 refuses to create or commit some of these tables.
+    """
+    path = Path(tbl.metadata_location.removeprefix("file://"))
+    metadata = json.loads(path.read_text())
+    edit(metadata)
+    edited = path.with_name(f"00001-{uuid.uuid4()}.metadata.json")
+    edited.write_text(json.dumps(metadata))
+    namespace, name = tbl.name()
+    return catalog.register_table(
+        (namespace, f"{name}_edited"), format_file_uri_iceberg(edited)
+    )
 
 
 def nested_field_by_path(
@@ -1457,6 +1484,21 @@ def test_sink_iceberg_dynamic_partition_overwrite(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_unpartitioned(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    pl.LazyFrame({"a": [1, 2]}).sink_iceberg(tbl, mode="append")
+
+    # The table is one partition: no rows replace nothing.
+    lf = pl.LazyFrame({"a": [3]})
+    lf.clear().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert _scan_sorted(tbl)["a"].to_list() == [1, 2]
+    lf.sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert _scan_sorted(tbl)["a"].to_list() == [3]
+
+
+@pytest.mark.write_disk
 def test_sink_iceberg_dynamic_partition_overwrite_earlier_spec(
     tmp_path: Path,
 ) -> None:
@@ -1488,6 +1530,330 @@ def test_sink_iceberg_dynamic_partition_overwrite_earlier_spec(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("evolved", [False, True])
+@pytest.mark.parametrize(
+    ("transform", "kept"),
+    [
+        (YearTransform(), [0, 5, 6]),
+        (MonthTransform(), [0, 1, 5, 6]),
+        (DayTransform(), [0, 1, 2, 5, 6]),
+        (HourTransform(), [0, 1, 2, 3, 5, 6]),
+    ],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_time_transform(
+    tmp_path: Path, transform: TimeTransform[Any], kept: list[int], evolved: bool
+) -> None:
+    spec = PartitionSpec(PartitionField(1, 1000, transform, "ts_part"))
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "ts", TimestampType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=None if evolved else spec,
+    )
+    last = datetime(1969, 12, 31, 23, 59, 59, 999999)
+    pl.DataFrame(
+        {
+            "ts": [
+                datetime(1968, 12, 31, 23, 59, 59, 999999),
+                datetime(1969, 1, 1),
+                datetime(1969, 12, 1),
+                datetime(1969, 12, 31),
+                last,
+                datetime(1970, 1, 1),
+                None,
+            ],
+            "v": range(7),
+        }
+    ).lazy().sink_iceberg(tbl, mode="append")
+    if evolved:
+        with tbl.update_spec() as update:
+            update.add_field("ts", transform, "ts_part")
+
+    pl.LazyFrame({"ts": [last.replace(minute=0)], "v": [9]}).sink_iceberg(
+        tbl, mode="overwrite", partition_overwrite="dynamic"
+    )
+    assert sorted(pl.scan_iceberg(tbl).collect()["v"]) == [*kept, 9]
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_time_transform_earlier_spec(
+    tmp_path: Path,
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "d", DateType()),
+            NestedField(2, "ts", TimestamptzType()),
+            NestedField(3, "v", LongType()),
+        ),
+        partition_spec=PartitionSpec(PartitionField(1, 1000, YearTransform(), "y")),
+    )
+    # Days of `ts` are in UTC.
+    noon = datetime(2024, 3, 1, 12, tzinfo=UTC)
+    midnight = datetime(2024, 3, 1, tzinfo=timezone(timedelta(hours=2)))
+    df = pl.DataFrame(
+        {
+            "d": [date(9999, 11, 30), *[date(9999, 12, 31)] * 2],
+            "ts": [noon, noon, midnight],
+            "v": [1, 2, 3],
+        },
+        schema_overrides={"ts": pl.Datetime("us", "UTC")},
+    )
+    df.lazy().sink_iceberg(tbl, mode="append")
+    with tbl.update_spec() as update:
+        update.remove_field("y")
+        update.add_field("d", MonthTransform(), "m")
+        update.add_field("ts", DayTransform(), "day")
+
+    df[1:2].with_columns(v=pl.lit(9, pl.Int64)).lazy().sink_iceberg(
+        tbl, mode="overwrite", partition_overwrite="dynamic"
+    )
+    assert sorted(pl.scan_iceberg(tbl).collect()["v"]) == [1, 3, 9]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [(2**31 - 1, "out of range for partition"), (2932897, "years 1 to 9999")],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_date_out_of_range(
+    tmp_path: Path, value: int, match: str
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(NestedField(1, "d", DateType())),
+        partition_spec=PartitionSpec(PartitionField(1, 1000, YearTransform(), "y")),
+        properties={"write.metadata.metrics.default": "counts"},
+    )
+    lf = pl.LazyFrame({"d": [None]}, schema={"d": pl.Date})
+    lf.sink_iceberg(tbl, mode="append")
+    with pytest.raises((pl.exceptions.ComputeError, NotImplementedError), match=match):
+        lf.with_columns(pl.lit(value, pl.Int32).cast(pl.Date).alias("d")).sink_iceberg(
+            tbl, mode="overwrite", partition_overwrite="dynamic"
+        )
+    assert pl.scan_iceberg(tbl).collect()["d"].to_list() == [None]
+
+
+def _dynamic_overwrite_check(
+    tbl: pyiceberg.table.Table,
+    df: pl.DataFrame,
+    new: pl.DataFrame,
+    key: Callable[[tuple[Any, ...]], Any],
+) -> None:
+    """Overwrite `tbl`, which holds `df`, with `new`: the rows of its keys go."""
+    new.lazy().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    written = {key(row) for row in new.rows()}
+    kept = [row for row in df.rows() if key(row) not in written]
+    expected = pl.DataFrame(kept + new.rows(), schema=df.schema, orient="row")
+    assert_frame_equal(
+        _scan_sorted(tbl), expected.sort(pl.all(), nulls_last=True), check_dtypes=False
+    )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("evolved", [False, True])
+@pytest.mark.parametrize(
+    ("source", "values", "new"),
+    [
+        # Truncating the minimum wraps, as other writers do.
+        (IntegerType(), [-(2**31), -(2**31) + 7, -(2**31) + 8, -5, 5], -(2**31) + 3),
+        (LongType(), [-(2**63), -(2**63) + 8, 2**63 - 1, -1], -(2**63) + 1),
+        (StringType(), ["ab", "abc", "a", "ac", "é漢x", "é漢", "é"], "é漢q"),
+        (StringType(), ["ab", "abc", "a", "ac"], "a"),
+        (BinaryType(), [b"ab", b"abc", b"a", b"\xff\x00"], b"abq"),
+    ],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_truncate(
+    tmp_path: Path, source: IcebergType, values: list[Any], new: Any, evolved: bool
+) -> None:
+    width = 10 if isinstance(source, (IntegerType, LongType)) else 2
+    spec = PartitionSpec(PartitionField(1, 1000, TruncateTransform(width), "t"))
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", source), NestedField(2, "v", LongType())
+        ),
+        partition_spec=None if evolved else spec,
+    )
+    dtype = pl.Schema(tbl.schema().as_arrow())["a"]
+    df = pl.DataFrame({"a": [*values, None], "v": range(len(values) + 1)})
+    df = df.cast({"a": dtype})
+    df.lazy().sink_iceberg(tbl, mode="append")
+    if evolved:
+        with tbl.update_spec() as update:
+            update.add_field("a", TruncateTransform(width), "t")
+
+    def key(row: tuple[Any, ...]) -> Any:
+        a = row[0]
+        if a is None:
+            return None
+        return a - a % width if isinstance(a, int) else a[:width]
+
+    new_df = pl.DataFrame({"a": [new], "v": [9]}).cast({"a": dtype})
+    _dynamic_overwrite_check(tbl, df, new_df, key)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("first", "then"),
+    [
+        ([("b", BucketTransform(4))], []),
+        ([("d", IdentityTransform()), ("b", BucketTransform(4))], []),
+        # Older files hold rows of every bucket, or of every day.
+        ([("d", IdentityTransform())], [("b", BucketTransform(4))]),
+        ([("b", BucketTransform(4))], [("d", IdentityTransform())]),
+        # A bucket of 4 holds rows of 4 buckets of 16.
+        ([("b", BucketTransform(4))], [("-b", None), ("b16", BucketTransform(16))]),
+        # Two buckets: only the written pairs go.
+        ([], [("b", BucketTransform(4)), ("db", BucketTransform(8))]),
+    ],
+)
+def test_sink_iceberg_dynamic_partition_overwrite_bucket(
+    tmp_path: Path,
+    first: list[tuple[str, Transform[Any, Any]]],
+    then: list[tuple[str, Transform[Any, Any] | None]],
+) -> None:
+    source = {"b": 1, "b16": 1, "d": 2, "db": 2}
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "id", LongType()),
+            NestedField(2, "d", DateType()),
+            NestedField(3, "v", LongType()),
+        ),
+        partition_spec=PartitionSpec(
+            *(
+                PartitionField(source[name], 1000 + i, transform, name)
+                for i, (name, transform) in enumerate(first)
+            )
+        ),
+    )
+    d1, d2 = date(2026, 1, 1), date(2026, 1, 2)
+    df = pl.DataFrame(
+        {
+            "id": [*range(16), None, None, 5],
+            "d": [d1, d2] * 8 + [d1, d2, None],
+            "v": range(19),
+        }
+    )
+    df.lazy().sink_iceberg(tbl, mode="append")
+    for name, transform in then:
+        with tbl.update_spec() as update:
+            if transform is None:
+                update.remove_field(name[1:])
+            else:
+                update.add_field(("id", "d")[source[name] - 1], transform, name)
+
+    def key(row: tuple[Any, ...]) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for field in tbl.spec().fields:
+            value = row[field.source_id - 1]
+            out.append(
+                field.transform.transform(tbl.schema().find_type(field.source_id))(
+                    value
+                )
+            )
+        return tuple(out)
+
+    new = pl.DataFrame({"id": [1, 3, None], "d": [d1, d2, d2], "v": [90, 91, 92]})
+    _dynamic_overwrite_check(tbl, df, new, key)
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_uuid_bucket(tmp_path: Path) -> None:
+    transform: Transform[Any, Any] = BucketTransform(4)
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "u", UUIDType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(1, 1000, transform, "b")),
+    )
+    ids = [uuid.UUID(int=i).bytes for i in range(8)]
+    df = pl.DataFrame({"u": [*ids, None], "v": range(9)})
+    df.lazy().sink_iceberg(tbl, mode="append")
+    new = pl.DataFrame({"u": [ids[0]], "v": [9]})
+    _dynamic_overwrite_check(
+        tbl, df, new, lambda row: transform.transform(UUIDType())(row[0])
+    )
+
+
+@pytest.mark.write_disk
+def test_dynamic_overwrite_filter_is_shared_by_buckets(tmp_path: Path) -> None:
+    from pyiceberg.typedef import Record
+
+    from polars.io.iceberg._sink import _dynamic_overwrite_filter
+
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "id", LongType()), NestedField(2, "d", DateType())
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(2, 1000, DayTransform(), "d_day"),
+            PartitionField(1, 1001, BucketTransform(16), "b16"),
+        ),
+    )
+
+    def filter_of(*partitions: tuple[int, int | None]) -> Any:
+        return _dynamic_overwrite_filter(tbl.metadata, {Record(*p) for p in partitions})
+
+    one = filter_of((20454, 3))
+    assert filter_of(*((20454, b) for b in range(16))) == one
+    # Other days and the null bucket keep their own filter.
+    assert filter_of((20454, 3), (20455, 3)) != one
+    assert filter_of((20454, 3), (20454, None)) != one
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_truncate_promoted(
+    tmp_path: Path,
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", IntegerType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(1, 1000, TruncateTransform(10), "a_trunc")
+        ),
+    )
+    df = pl.DataFrame(
+        {"a": [-(2**31)], "v": [1]}, schema={"a": pl.Int32, "v": pl.Int64}
+    )
+    df.lazy().sink_iceberg(tbl, mode="append")
+    with tbl.update_schema() as update:
+        update.update_column("a", LongType())
+
+    # The key of the old file wrapped at 32 bits.
+    df.with_columns(
+        pl.col("a").cast(pl.Int64), v=pl.lit(2, pl.Int64)
+    ).lazy().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert pl.scan_iceberg(tbl).collect()["v"].to_list() == [2]
+    df.lazy().sink_iceberg(tbl, mode="append", schema_mode="merge")
+    assert [t.file.partition[0] for t in tbl.scan().plan_files()] == [-2147483650] * 2
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_dotted_name(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "s.f", LongType()), NestedField(2, "v", LongType())
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(1, 1000, IdentityTransform(), "s.f")
+        ),
+    )
+    pl.LazyFrame({"s.f": [1, 2], "v": [1, 2]}).sink_iceberg(tbl, mode="append")
+    pl.LazyFrame({"s.f": [1], "v": [3]}).sink_iceberg(
+        tbl, mode="overwrite", partition_overwrite="dynamic"
+    )
+    assert sorted(pl.scan_iceberg(tbl).collect()["v"]) == [2, 3]
+
+
+@pytest.mark.write_disk
 def test_sink_iceberg_dynamic_partition_overwrite_nested_source(
     tmp_path: Path,
 ) -> None:
@@ -1514,6 +1880,31 @@ def test_sink_iceberg_dynamic_partition_overwrite_nested_source(
         _scan_sorted(tbl).select(pl.col("s").struct.field("x"), "v"),
         pl.DataFrame({"x": [1, 2], "v": [1, 20]}),
     )
+
+
+@pytest.mark.write_disk
+def test_sink_iceberg_dynamic_partition_overwrite_struct_field_bounds(
+    tmp_path: Path,
+) -> None:
+    x = NestedField(2, "x", LongType(), required=True)
+    schema = IcebergSchema(NestedField(1, "s", StructType(x), required=True))
+    source, catalog = new_iceberg_table(tmp_path, schema=schema)
+    df = pl.DataFrame({"s": [{"x": 1}, {"x": 2}]})
+    df.lazy().sink_iceberg(source, mode="append")
+
+    # Other writers record bounds of struct fields.
+    [task] = source.scan().plan_files()
+    task.file.lower_bounds[2] = struct.pack("<q", 1)
+    task.file.upper_bounds[2] = struct.pack("<q", 2)
+    tbl = catalog.create_table((source.name()[0], "bounds"), schema)
+    with tbl.transaction() as tx, tx.update_snapshot().fast_append() as append:
+        append.append_data_file(task.file)
+    with tbl.update_spec() as update:
+        update.add_identity("s.x")
+
+    df[:1].lazy().sink_iceberg(tbl, mode="overwrite", partition_overwrite="dynamic")
+    assert_frame_equal(pl.scan_iceberg(tbl).collect(), df, check_row_order=False)
+    assert len(list(tbl.scan().plan_files())) == 2
 
 
 @pytest.mark.write_disk
@@ -1830,22 +2221,16 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
     ("schema", "partition_spec", "error", "match"),
     [
         (
-            IcebergSchema(NestedField(1, "a", LongType())),
-            None,
-            ValueError,
-            "requires a partitioned",
-        ),
-        (
-            IcebergSchema(NestedField(1, "a", DateType())),
-            PartitionSpec(PartitionField(1, 1000, DayTransform(), "a_day")),
-            NotImplementedError,
-            "only supports identity",
-        ),
-        (
             IcebergSchema(NestedField(1, "a", DoubleType())),
             PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "a")),
             NotImplementedError,
             "floating-point",
+        ),
+        (
+            IcebergSchema(NestedField(1, "a", UUIDType())),
+            PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "a")),
+            NotImplementedError,
+            "does not support uuid",
         ),
         (
             IcebergSchema(
@@ -1865,7 +2250,7 @@ def test_sink_iceberg_create_if_not_exists_dtypes(
 def test_sink_iceberg_dynamic_partition_overwrite_unsupported(
     tmp_path: Path,
     schema: IcebergSchema,
-    partition_spec: PartitionSpec | None,
+    partition_spec: PartitionSpec,
     error: type[Exception],
     match: str,
 ) -> None:
@@ -2481,10 +2866,19 @@ def test_sink_iceberg_sort_order_unknown_transform_rejected(tmp_path: Path) -> N
     from pyiceberg.exceptions import ValidationError
     from pyiceberg.transforms import UnknownTransform
 
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(NestedField(1, "id", LongType())),
-        sort_order=SortOrder(SortField(1, UnknownTransform("future"))),
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
+    )
+    order = SortOrder(SortField(1, UnknownTransform("future")), order_id=1)
+    tbl = edited_iceberg_table(
+        tbl,
+        catalog,
+        lambda m: m.update(
+            {
+                "sort-orders": [order.model_dump(mode="json", by_alias=True)],
+                "default-sort-order-id": 1,
+            }
+        ),
     )
     with pytest.raises(ValidationError, match="Invalid source field"):
         pl.LazyFrame({"id": [1]}).sink_iceberg(tbl, mode="append")
@@ -3089,6 +3483,7 @@ def test_sink_iceberg_partitioned_allows_bounds_metrics_override(
 def test_sink_iceberg_partitioned_nested_source_name_collision(
     tmp_path: Path, nested_metrics_mode: str | None
 ) -> None:
+    from pyiceberg.conversions import from_bytes
     from pyiceberg.table import TableProperties
 
     tbl, _ = new_iceberg_table(
@@ -3132,14 +3527,13 @@ def test_sink_iceberg_partitioned_nested_source_name_collision(
         top_level_source_id in (data_file.lower_bounds or {})
         for data_file in data_files
     )
-    assert all(
-        nested_source_id not in (data_file.lower_bounds or {})
-        for data_file in data_files
-    )
-    assert all(
-        nested_source_id not in (data_file.upper_bounds or {})
-        for data_file in data_files
-    )
+    # PyIceberg after 0.12 keeps bounds of nested columns. These are `b.a`'s, not `a`'s.
+    for data_file in data_files:
+        for bounds in (data_file.lower_bounds or {}, data_file.upper_bounds or {}):
+            if nested_source_id in bounds:
+                assert nested_metrics_mode is None
+                value = from_bytes(LongType(), bounds[nested_source_id])
+                assert value == data_file.partition[0]
     if nested_metrics_mode == "none":
         assert all(
             nested_source_id not in (data_file.value_counts or {})
@@ -3253,10 +3647,19 @@ def test_sink_iceberg_partitioned_unsupported_transform(
     transform: Any,
     values: list[Any],
 ) -> None:
-    tbl, _ = new_iceberg_table(
-        tmp_path,
-        schema=IcebergSchema(NestedField(1, "a", iceberg_type)),
-        partition_spec=PartitionSpec(PartitionField(1, 1000, transform, "part")),
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", iceberg_type))
+    )
+    spec = PartitionSpec(PartitionField(1, 1000, transform, "part"))
+    tbl = edited_iceberg_table(
+        tbl,
+        catalog,
+        lambda m: m.update(
+            {
+                "partition-specs": [spec.model_dump(mode="json", by_alias=True)],
+                "last-partition-id": 1000,
+            }
+        ),
     )
 
     with pytest.raises(NotImplementedError, match="partition transform"):
@@ -5358,6 +5761,31 @@ def test_scan_iceberg_table_name(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.write_disk
+def test_scan_iceberg_current_snapshot_missing(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    tbl.append(pa.table({"a": [1, 2, 3]}))
+    path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    metadata = json.loads(path.read_text())
+    metadata.pop("refs")
+
+    def scan(current_snapshot_id: int) -> pl.DataFrame:
+        metadata["current-snapshot-id"] = current_snapshot_id
+        # A new path: metadata files are cached.
+        location = path.with_name(f"{uuid.uuid4()}.metadata.json")
+        location.write_text(json.dumps(metadata))
+        return pl.scan_iceberg(str(location)).collect()
+
+    # `-1` means no current snapshot.
+    assert scan(-1).shape == (0, 1)
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="current snapshot 1234 not found"
+    ):
+        scan(1234)
+
+
 def test_scan_iceberg_rejects_snapshot_id_with_incremental_range() -> None:
     with pytest.raises(ValueError, match="cannot combine `snapshot_id`"):
         pl.scan_iceberg(
@@ -6867,14 +7295,6 @@ def test_scan_iceberg_nested_column_cast_deletion_rename(tmp_path: Path) -> None
 
 
 @pytest.mark.write_disk
-@pytest.mark.xfail(
-    reason="""\
-[Upstream Issue]
-PyIceberg writes NULL as empty lists into the Parquet file.
-* Issue on Polars repo - https://github.com/pola-rs/polars/issues/23715
-* Issue on PyIceberg repo - https://github.com/apache/iceberg-python/issues/2246
-"""
-)
 def test_scan_iceberg_nulls_multiple_nesting(tmp_path: Path) -> None:
     catalog = SqlCatalog(
         "default",
@@ -7011,6 +7431,13 @@ def test_scan_iceberg_nulls_multiple_nesting(tmp_path: Path) -> None:
 
     tbl.append(arrow_tbl)
 
+    path = next(iter(tbl.scan().plan_files())).file.file_path
+    written = pq.read_table(path.removeprefix("file://"))["column_1"].to_pylist()
+    if written[4] == []:
+        pytest.xfail(
+            "PyIceberg 0.12 writes NULL as empty lists: "
+            "apache/iceberg-python#2246, pola-rs/polars#23715"
+        )
     assert_frame_equal(pl.scan_iceberg(tbl, reader_override="pyiceberg").collect(), df)
     assert_frame_equal(pl.scan_iceberg(tbl, reader_override="native").collect(), df)
 
@@ -7234,17 +7661,13 @@ def test_fill_missing_fields_with_identity_partition_values(
         ),
     )
 
-    if not exclude_uuid:
-        # Note: If this starts working one day we can include it in tests.
-        with pytest.raises(
-            pa.ArrowNotImplementedError,
-            match=r"Keys of type extension<arrow\.uuid>",
-        ):
-            tbl.append(arrow_tbl)
-
+    try:
+        tbl.append(arrow_tbl)
+    except pa.ArrowNotImplementedError as e:
+        # PyIceberg 0.12 cannot partition by a UUID column.
+        if exclude_uuid or "Keys of type extension<arrow.uuid>" not in str(e):
+            raise
         return
-
-    tbl.append(arrow_tbl)
 
     expect = table_data.polars_df
 
@@ -7363,8 +7786,14 @@ def test_fill_missing_fields_with_identity_partition_values_nested(
         schema=pl.Schema(iceberg_schema.as_arrow()),
     ).write_iceberg(tbl, mode="append")
 
+    # The value each partition spec's file was written with. PyIceberg after 0.12
+    # lists the files in another order.
+    written = {0: 300, 1: 301, 2: None}
+    filled = []
     for i, data_file in enumerate(tbl.scan().plan_files()):
         p = data_file.file.file_path.removeprefix("file://")
+        value = written[data_file.file.spec_id]
+        filled.append(None if value is None else {"struct_2": {"field_1": value}})
 
         pq.write_table(
             pa.Table.from_pydict(
@@ -7380,11 +7809,7 @@ def test_fill_missing_fields_with_identity_partition_values_nested(
             pl.Series("height_provider", [0, 1, 2], dtype=pl.Int32),
             pl.Series(
                 "struct_1",
-                [
-                    None,
-                    {"struct_2": {"field_1": 301}},
-                    {"struct_2": {"field_1": 300}},
-                ],
+                filled,
                 dtype=pl.Struct({"struct_2": pl.Struct({"field_1": pl.Int64})}),
             ),
         ]
@@ -8775,7 +9200,7 @@ def test_scan_iceberg_v3_field_initial_default(tmp_path: Path) -> None:
     )
     md_object = json.loads(md_path.read_text())
 
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"] += [
 { "id": 102, "name": "BooleanType", "required": False, "type": "boolean", "initial-default": True },
 { "id": 103, "name": "IntegerType", "required": False, "type": "int", "initial-default": 1 },
@@ -8829,7 +9254,7 @@ def test_scan_iceberg_struct_field_initial_default_null_parent(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"][0]["type"]["fields"].append(
         {"id": 3, "name": "b", "required": False, "type": "long", "initial-default": 5}
     )
@@ -9088,6 +9513,7 @@ def test_iceberg_metadata_file_cache_eviction() -> None:
     assert cache.get("a") is None
     assert cache.get("b") == b"123456"
     assert stats.evicted == 1
+    assert "POLARS_ICEBERG_METADATA_FILE_CACHE_MB" in stats.describe(cache)
 
     # Entries larger than the budget are not stored.
     cache.put("c", b"12345678901", stats)
@@ -9321,6 +9747,116 @@ def test_iceberg_caching_file_io_copy_pickle(tmp_path: Path) -> None:
         input_file = copied.new_input(format_file_uri_iceberg(manifest))
         with input_file.open(False) as f:
             assert f.read() == b"data"
+
+
+def _pyiceberg_read_cached(location: str) -> bytes:
+    return b""
+
+
+def test_iceberg_caching_file_io_forwards_private() -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    from polars.io.iceberg._cache import CachingFileIO, IcebergMetadataFileCache
+
+    # PyIceberg reads private FileIO attributes.
+    inner = PyArrowFileIO()
+    inner._polars_test_attr = 1  # type: ignore[attr-defined]
+    # PyIceberg's own cache, as with `io.manifest.cache-enabled`.
+    inner._read_cached = _pyiceberg_read_cached  # type: ignore[attr-defined]
+    file_io = CachingFileIO(inner, IcebergMetadataFileCache(1024))
+    for wrapper in (file_io, copy.copy(file_io)):
+        assert wrapper._polars_test_attr == 1  # type: ignore[attr-defined]
+        assert wrapper._read_cached is None
+    # Used when this cache is bypassed.
+    bypassed = CachingFileIO(inner, IcebergMetadataFileCache(0))
+    assert bypassed._read_cached is _pyiceberg_read_cached
+
+    copied = pickle.loads(pickle.dumps(CachingFileIO(PyArrowFileIO(), file_io.cache)))
+    assert isinstance(copied, CachingFileIO)
+    assert copied._read_cached is None
+    # The wrapper's own fields are never forwarded.
+    bare = CachingFileIO.__new__(CachingFileIO)
+    with pytest.raises(AttributeError):
+        bare._inner
+
+
+def test_iceberg_server_side_planning_table_config() -> None:
+    from types import SimpleNamespace
+
+    from polars.io.iceberg._planning import _server_side_planning
+
+    class Catalog:
+        def supports_server_side_planning(self) -> bool:
+            return True
+
+    class TableConfigCatalog:
+        # As PyIceberg after 0.12.
+        def supports_server_side_planning(
+            self, table_config: dict[str, str] | None = None
+        ) -> bool:
+            return (table_config or {}).get("scan-planning-mode") == "server"
+
+    class ForwardingCatalog(TableConfigCatalog):
+        def supports_server_side_planning(self, *args: Any, **kwargs: Any) -> bool:
+            return super().supports_server_side_planning(*args, **kwargs)
+
+    assert not _server_side_planning(SimpleNamespace(catalog=None))
+    assert _server_side_planning(SimpleNamespace(catalog=Catalog()))
+    server = {"scan-planning-mode": "server"}
+    for catalog in (TableConfigCatalog(), ForwardingCatalog()):
+        for config, expected in (({}, False), (server, True)):
+            scan = SimpleNamespace(catalog=catalog, table_config=config)
+            assert _server_side_planning(scan) is expected
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("filtered", [False, True])
+def test_scan_iceberg_native_reads_use_planning_file_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filtered: bool
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    import polars.io.iceberg._credentials
+    import polars.io.iceberg._dataset as dataset
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    pl.DataFrame({"a": [1, 2]}).write_iceberg(tbl, mode="append")
+
+    real_plan_files = dataset.plan_files
+    real_native_storage_options = dataset._native_storage_options
+    plan_properties = {**tbl.io.properties, "polars-test-plan-credential": "1"}
+
+    # As server-side planning that returns credentials.
+    def plan_files(scan: Any, load_manifests: Any = None) -> Any:
+        tasks = real_plan_files(scan, load_manifests)
+        scan.io = PyArrowFileIO(plan_properties)
+        return tasks
+
+    seen: list[Any] = []
+
+    def native_storage_options(*args: Any) -> Any:
+        seen.append(args[3])
+        return real_native_storage_options(*args)
+
+    def renewing_credential_provider(*args: Any, **kwargs: Any) -> Any:
+        msg = "plan credentials renewed from the table"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(dataset, "plan_files", plan_files)
+    monkeypatch.setattr(dataset, "_native_storage_options", native_storage_options)
+    monkeypatch.setattr(
+        polars.io.iceberg._credentials,
+        "renewing_credential_provider",
+        renewing_credential_provider,
+    )
+
+    lf = pl.scan_iceberg(tbl, reader_override="native")
+    if filtered:
+        lf = lf.filter(pl.col("a") > 1)
+    assert lf.collect().sort("a")["a"].to_list() == ([2] if filtered else [1, 2])
+    assert seen == [plan_properties]
 
 
 def test_iceberg_metadata_file_cache_wraps_once() -> None:
@@ -10073,7 +10609,7 @@ def test_scan_iceberg_initial_default_identity_partition_added_later(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"].append(
         {
             "id": 2,
@@ -10133,7 +10669,7 @@ def test_scan_iceberg_initial_default_null_identity_partition_value(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     # Replace `old` by a new field `region`, which no file has. Its identity
     # partition (moved over) is null for the second file.
     md_object["schemas"][-1]["fields"][1] = {
@@ -10515,7 +11051,7 @@ def test_scan_iceberg_v3_nested_field_initial_default(tmp_path: Path) -> None:
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     fields = md_object["schemas"][-1]["fields"]
 
     def new_field(field_id: int, default: int) -> dict[str, Any]:
@@ -10910,7 +11446,7 @@ def test_scan_iceberg_missing_struct_with_child_initial_default_is_null(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     md_object["schemas"][-1]["fields"].append(
         {
             "id": 2,
@@ -10986,7 +11522,7 @@ def test_scan_iceberg_missing_struct_child_default_with_identity_partition(
         .removeprefix("//")
     )
     md_object = json.loads(md_path.read_text())
-    md_object["format-version"] = 3
+    _upgrade_to_v3(md_object)
     for schema in md_object["schemas"]:
         for field in schema["fields"]:
             if field["name"] == "s":
@@ -11114,6 +11650,45 @@ def test_scan_iceberg_files_without_field_ids_use_name_mapping(
     lf = pl.scan_iceberg(tbl)
     assert_frame_equal(lf.collect(), expect)
     assert_frame_equal(lf.filter(pl.col("b") == 2).collect(), expect.tail(1))
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
+    from polars.io.iceberg.functions import _scan_iceberg_files
+
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "v", LongType()))
+    )
+    for i in range(3):
+        tbl.append(pa.table({"v": pa.array([10 * i, 10 * i + 1], pa.int64())}))
+    tbl = catalog.load_table(tbl.name())
+
+    def group(task: Any) -> int:
+        return int(_scan_iceberg_files(tbl, [task], None).collect()["v"][0]) // 10
+
+    path = next(t for t in tbl.scan().plan_files() if group(t) == 1).file.file_path
+    tbl = _add_position_deletes(tbl, {path: [0]})
+    tasks = list(tbl.scan().plan_files())
+    ids = {group(t): i for i, t in enumerate(tasks)}
+    lf = _scan_iceberg_files(tbl, tasks, None, positions=("f", "p"))
+
+    expect = pl.DataFrame({"v": [0, 1, 11, 20, 21]}).with_columns(
+        f=(pl.col("v") // 10).replace_strict(ids, return_dtype=pl.UInt32),
+        p=(pl.col("v") % 10).cast(pl.get_index_type()),
+    )
+    assert_frame_equal(lf.collect().sort("v"), expect)
+    # Again, through the cached expansion.
+    assert_frame_equal(lf.collect().sort("v"), expect)
+    # The row index moves after the deletes, next to the position.
+    full = lf.collect().with_row_index()
+    assert_frame_equal(lf.with_row_index().tail(2).collect(), full.tail(2))
+    assert_frame_equal(lf.select("f").collect().sort("f"), expect.select("f").sort("f"))
+    assert_frame_equal(lf.select("p").collect().sort("p"), expect.select("p").sort("p"))
+    assert_frame_equal(
+        lf.filter(pl.col("p") == 1).collect().sort("v"), expect[[1, 2, 4]]
+    )
+    with pytest.raises(ValueError):
+        _scan_iceberg_files(tbl, tasks, None, positions=("v", "p")).collect_schema()
 
 
 @pytest.mark.write_disk
@@ -11802,11 +12377,11 @@ def _deletion_vector_blob(positions: list[int]) -> bytes:
 
     from pyroaring import BitMap  # type: ignore[import-not-found]
 
+    bitmap = BitMap(positions)
+    bitmap.run_optimize()
     # One 32-bit Roaring bitmap, of key 0 (the upper 32 bits of the positions).
     vector: bytes = (
-        (1).to_bytes(8, "little")
-        + (0).to_bytes(4, "little")
-        + BitMap(positions).serialize()
+        (1).to_bytes(8, "little") + (0).to_bytes(4, "little") + bitmap.serialize()
     )
     body = b"\xd1\xd3\x39\x64" + vector
     return len(body).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
@@ -13023,10 +13598,12 @@ def test_scan_iceberg_equality_deletes_double_partition_filter(tmp_path: Path) -
     reader = pl.scan_iceberg(tbl, reader_override="pyiceberg").filter(
         pl.col("p") == 0.1
     )
-    if parse_version(pyiceberg.__version__) < (0, 13):
+    from polars.io.iceberg._maintenance import _pyiceberg_rounds_doubles
+
+    if _pyiceberg_rounds_doubles():
         # PyIceberg reads the double partition value 0.1 as float32.
         for q in (native, reader):
-            with pytest.raises(NotImplementedError, match=r"pyiceberg >= 0\.13"):
+            with pytest.raises(NotImplementedError, match="reads double partition"):
                 q.collect()
     else:
         assert native.collect().rows() == [(2, 0.1)]
@@ -13206,3 +13783,497 @@ def test_scan_iceberg_equality_deletes_join_runtime_filter(
     expect = pl.DataFrame({"k": [170], "v": ["170"], "e": [2]})
     assert_frame_equal(query(q).collect(engine="streaming"), expect)
     assert_frame_equal(query(q.head(10**9)).collect(), expect)
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.avro.file import AvroFile, AvroOutputFile
+    from pyiceberg.manifest import MANIFEST_LIST_FILE_SCHEMAS, ManifestFile
+
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
+    )
+    tbl.append(pa.table({"id": [10, 20, 30]}))
+    available = _lineage_plugin(monkeypatch)
+    with pytest.raises(ValueError, match="requires an Iceberg v3"):
+        pl.scan_iceberg(tbl, row_lineage=True).collect()
+
+    # A v2 data file without stored lineage, in a manifest with a first row ID.
+    md_path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    metadata = json.loads(md_path.read_text())
+    metadata["format-version"] = 3
+    metadata["next-row-id"] = 103
+    snapshot = metadata["snapshots"][-1]
+    snapshot.update({"first-row-id": 100, "added-rows": 3})
+    list_path = str(tmp_path / "v3-list.avro")
+    list_schema = MANIFEST_LIST_FILE_SCHEMAS[3]
+    first_id_idx = next(
+        i for i, f in enumerate(list_schema.fields) if f.field_id == 520
+    )
+    with (
+        AvroFile[ManifestFile](
+            tbl.io.new_input(snapshot["manifest-list"]),
+            list_schema,
+            read_types={-1: ManifestFile},
+        ) as reader,
+        AvroOutputFile[ManifestFile](
+            tbl.io.new_output(list_path),
+            list_schema,
+            "manifest_file",
+            record_schema=list_schema,
+            metadata={
+                "format-version": "3",
+                "snapshot-id": str(snapshot["snapshot-id"]),
+                "sequence-number": "1",
+            },
+        ) as writer,
+    ):
+        for manifest in reader:
+            manifest[first_id_idx] = 100
+            writer.write_block([manifest])
+    snapshot["manifest-list"] = list_path
+    location = tmp_path / "v3.metadata.json"
+    location.write_text(json.dumps(metadata))
+    if not available:
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            pl.scan_iceberg(str(location), row_lineage=True).collect()
+        return
+    q = pl.scan_iceberg(str(location), row_lineage=True)
+    expect = pl.DataFrame(
+        {
+            "id": [10, 20, 30],
+            "_row_id": [100, 101, 102],
+            "_last_updated_sequence_number": [1, 1, 1],
+        }
+    )
+    assert_frame_equal(q.collect(), expect)
+    assert q.filter(pl.col("_row_id") == 101).select("id").collect().item() == 20
+    assert q.select(
+        "_last_updated_sequence_number"
+    ).collect().to_series().to_list() == [1, 1, 1]
+    assert pl.scan_iceberg(str(location)).collect_schema().names() == ["id"]
+
+
+def _lineage_table(
+    tmp_path: Path,
+    files: dict[str, list[int]],
+    manifests: dict[str, tuple[int, list[tuple[str, str, int | None, int | None]]]],
+    snapshots: list[tuple[str, list[tuple[str, int | None]]]],
+    partitions: dict[str, int] | None = None,
+) -> str:
+    """Write a v3 table with one Int64 column `v`, and return its metadata path.
+
+    `manifests`: name -> (adding snapshot, entries of (status, data file, data
+    sequence number, stored first row ID)). `snapshots`: (operation, manifests of
+    its list with their first row ID), with IDs and sequence numbers 1, 2, ...
+    `partitions`: manifest name -> value of the identity partition column `p` of its
+    entries. Given, the table has a second Int64 column `p`, not in the files.
+    """
+    from pyiceberg.avro.file import AvroOutputFile
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+    from pyiceberg.manifest import (
+        MANIFEST_ENTRY_SCHEMAS,
+        MANIFEST_LIST_FILE_SCHEMAS,
+        DataFile,
+        DataFileContent,
+        FileFormat,
+        ManifestContent,
+        ManifestEntry,
+        ManifestEntryStatus,
+        ManifestFile,
+        data_file_with_partition,
+        manifest_entry_schema_with_data_file,
+    )
+    from pyiceberg.table.metadata import new_table_metadata
+    from pyiceberg.table.snapshots import Operation, Snapshot, Summary
+    from pyiceberg.typedef import Record
+
+    file_io = PyArrowFileIO()
+    schema = IcebergSchema(NestedField(1, "v", LongType()))
+    spec = PartitionSpec()
+    entry_schema = MANIFEST_ENTRY_SCHEMAS[3]
+    if partitions is not None:
+        schema = IcebergSchema(*schema.fields, NestedField(2, "p", LongType()))
+        spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p"))
+        entry_schema = manifest_entry_schema_with_data_file(
+            3, data_file_with_partition(spec.partition_type(schema), 3)
+        )
+
+    def write(path: str, schema: Any, name: str, records: list[Any]) -> None:
+        with AvroOutputFile[Any](file_io.new_output(path), schema, name) as writer:
+            writer.write_block(records)
+
+    field = pa.field("v", pa.int64(), metadata={"PARQUET:field_id": "1"})
+    paths = {name: str(tmp_path / f"{name}.parquet") for name in files}
+    for name, values in files.items():
+        data = pa.table([pa.array(values, pa.int64())], schema=pa.schema([field]))
+        pq.write_table(data, paths[name])
+    written: dict[str, dict[str, Any]] = {}
+    for name, (added_by, entries) in manifests.items():
+        path = str(tmp_path / f"{name}.avro")
+        records = [
+            ManifestEntry.from_args(
+                _table_format_version=3,
+                status=ManifestEntryStatus[status],
+                snapshot_id=seq or added_by,
+                sequence_number=seq,
+                file_sequence_number=seq,
+                data_file=DataFile.from_args(
+                    _table_format_version=3,
+                    content=DataFileContent.DATA,
+                    file_path=paths[file],
+                    file_format=FileFormat.PARQUET,
+                    partition=Record()
+                    if partitions is None
+                    else Record(partitions[name]),
+                    record_count=len(files[file]),
+                    file_size_in_bytes=Path(paths[file]).stat().st_size,
+                    first_row_id=first_row_id,
+                ),
+            )
+            for status, file, seq, first_row_id in entries
+        ]
+        write(path, entry_schema, "manifest_entry", records)
+        counts = {
+            s: [len(files[e[1]]) for e in entries if e[0] == s]
+            for s in ("ADDED", "EXISTING", "DELETED")
+        }
+        written[name] = {
+            "manifest_path": path,
+            "manifest_length": Path(path).stat().st_size,
+            "partition_spec_id": 0,
+            "content": ManifestContent.DATA,
+            "sequence_number": added_by,
+            "min_sequence_number": added_by,
+            "added_snapshot_id": added_by,
+            "added_files_count": len(counts["ADDED"]),
+            "existing_files_count": len(counts["EXISTING"]),
+            "deleted_files_count": len(counts["DELETED"]),
+            "added_rows_count": sum(counts["ADDED"]),
+            "existing_rows_count": sum(counts["EXISTING"]),
+            "deleted_rows_count": sum(counts["DELETED"]),
+        }
+    snapshot_list = []
+    for i, (operation, listed) in enumerate(snapshots, 1):
+        path = str(tmp_path / f"list-{i}.avro")
+        write(
+            path,
+            MANIFEST_LIST_FILE_SCHEMAS[3],
+            "manifest_file",
+            [
+                ManifestFile.from_args(
+                    _table_format_version=3, **written[m], first_row_id=first_row_id
+                )
+                for m, first_row_id in listed
+            ],
+        )
+        with_ids = [(m, r) for m, r in listed if r is not None]
+        snapshot_list.append(
+            Snapshot.model_validate(
+                {
+                    "snapshot-id": i,
+                    "parent-snapshot-id": i - 1 if i > 1 else None,
+                    "sequence-number": i,
+                    "timestamp-ms": i,
+                    "manifest-list": path,
+                    "summary": Summary(operation=Operation(operation)),
+                    "first-row-id": min((r for _, r in with_ids), default=None),
+                    "added-rows": sum(
+                        written[m]["added_rows_count"]
+                        + written[m]["existing_rows_count"]
+                        for m, _ in with_ids
+                    )
+                    if with_ids
+                    else None,
+                    "schema-id": 0,
+                }
+            )
+        )
+    metadata = new_table_metadata(
+        schema,
+        spec,
+        SortOrder(),
+        str(tmp_path),
+        {"format-version": "3"},
+    ).model_copy(
+        update={
+            "snapshots": snapshot_list,
+            "current_snapshot_id": len(snapshot_list),
+            "last_sequence_number": len(snapshot_list),
+            "next_row_id": 1000,
+        }
+    )
+    location = tmp_path / "lineage.metadata.json"
+    # `model_dump_json` refuses v3.
+    dump = metadata.model_dump(mode="json", by_alias=True, exclude_none=True)
+    location.write_text(json.dumps(dump))
+    return str(location)
+
+
+def _lineage_plugin(monkeypatch: pytest.MonkeyPatch) -> bool:
+    """Require the plugin planner. False if the plugin cannot plan row lineage."""
+    plugin = pytest.importorskip("polars_iceberg")
+    monkeypatch.setenv("POLARS_ICEBERG_PLANNER", "plugin")
+    return "polars.io_plugin.iceberg.v2" in plugin._polars_io_plugin_ids
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_inheritance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # DELETED does not use up IDs, a stored first row ID is kept, and the EXISTING
+    # entry of file "c" has no data sequence number.
+    location = _lineage_table(
+        tmp_path,
+        {"a": [1, 2, 3], "b": [4, 5], "c": [6], "d": [7, 8]},
+        {
+            "m": (
+                1,
+                [
+                    ("DELETED", "a", 1, None),
+                    ("ADDED", "b", 1, None),
+                    ("EXISTING", "c", None, None),
+                    ("EXISTING", "d", 1, 500),
+                ],
+            )
+        },
+        [("append", [("m", 100)])],
+    )
+    available = _lineage_plugin(monkeypatch)
+    q = pl.scan_iceberg(location, row_lineage=True)
+    if not available:
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            q.collect()
+        return
+    assert q.select("v", "_row_id").collect().sort("v").rows() == [
+        (4, 100),
+        (5, 101),
+        (6, 102),
+        (7, 500),
+        (8, 501),
+    ]
+    # Only a query that reads the version needs the sequence number.
+    other = pl.LazyFrame({"_row_id": [102]})
+    assert q.select("_row_id").join(other, on="_row_id").collect().rows() == [(102,)]
+    with pytest.raises(pl.exceptions.InvalidOperationError, match=r"c\.parquet"):
+        q.select("_last_updated_sequence_number").collect()
+    ctx = pl.SQLContext()
+    ctx.register("t", q)
+    assert ctx.execute("SELECT v FROM t WHERE _row_id = 501").collect().rows() == [(8,)]
+    # explain() lists the lineage columns the scan outputs.
+    plan = q.select("_row_id").join(other, on="_row_id").explain()
+    assert [x.strip() for x in plan.splitlines() if "LINEAGE" in x] == [
+        "ROW_LINEAGE: _row_id"
+    ]
+    plan = q.filter(pl.col("_last_updated_sequence_number") == 1).select("v").explain()
+    assert "ROW_LINEAGE: _last_updated_sequence_number" in plan
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_upgrade_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Lists 1 and 2 model pre-upgrade lists without first row IDs. List 3 assigns
+    # them, list 4 keeps them.
+    location = _lineage_table(
+        tmp_path,
+        {"a": [10, 11], "b": [20, 21], "c": [30], "d": [40]},
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "b", 2, None)]),
+            "m3": (3, [("ADDED", "c", 3, None)]),
+            "m4": (4, [("ADDED", "d", 4, None)]),
+        },
+        [
+            ("append", [("m1", None)]),
+            ("append", [("m2", None), ("m1", None)]),
+            ("append", [("m3", 0), ("m2", 1), ("m1", 3)]),
+            ("append", [("m4", 5), ("m3", 0), ("m2", 1), ("m1", 3)]),
+        ],
+    )
+
+    def rows(**kwargs: Any) -> list[tuple[int, int | None, int | None]]:
+        q = pl.scan_iceberg(location, row_lineage=True, **kwargs)
+        return q.collect().sort("v").rows()
+
+    if not _lineage_plugin(monkeypatch):
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            rows()
+        return
+    b, c, d = [(20, 1, 2), (21, 2, 2)], [(30, 0, 3)], [(40, 5, 4)]
+    assert rows() == [(10, 3, 1), (11, 4, 1), *b, *c, *d]
+    assert rows(snapshot_id=2) == [(v, None, None) for v in (10, 11, 20, 21)]
+    assert rows(from_snapshot_id_exclusive=1) == [*b, *c, *d]
+    span = {"from_snapshot_id_exclusive": 1, "to_snapshot_id_inclusive": 3}
+    assert rows(**span) == [*b, *c]
+    span["to_snapshot_id_inclusive"] = 2
+    assert rows(**span) == [(20, None, None), (21, None, None)]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_range_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {"a": [10], "b": [20], "c": [30]}
+
+    def rows(location: str, **kwargs: Any) -> list[Any]:
+        q = pl.scan_iceberg(location, row_lineage=True, **kwargs)
+        return q.collect().sort("v").rows()
+
+    # The first list after the upgrade belongs to a delete, which an incremental
+    # range does not read. A later append carries the manifest of "b".
+    (tmp_path / "delete").mkdir()
+    delete = _lineage_table(
+        tmp_path / "delete",
+        files,
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "b", 2, None)]),
+            "m4": (4, [("ADDED", "c", 4, None)]),
+        },
+        [
+            ("append", [("m1", None)]),
+            ("append", [("m2", None), ("m1", None)]),
+            ("delete", [("m2", 1), ("m1", 0)]),
+            ("append", [("m4", 2), ("m2", 1), ("m1", 0)]),
+        ],
+    )
+    # The first list after the upgrade merges the manifest of "b" into "m3".
+    (tmp_path / "merge").mkdir()
+    merge = _lineage_table(
+        tmp_path / "merge",
+        files,
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "b", 2, None)]),
+            "m3": (3, [("EXISTING", "b", 2, None), ("ADDED", "c", 3, None)]),
+        },
+        [
+            ("append", [("m1", None)]),
+            ("append", [("m2", None), ("m1", None)]),
+            ("append", [("m3", 0), ("m1", 2)]),
+        ],
+    )
+    # "m4" holds an ADDED entry of "a" from snapshot 1, outside the range.
+    (tmp_path / "entry").mkdir()
+    entry = _lineage_table(
+        tmp_path / "entry",
+        files,
+        {
+            "m1": (1, [("ADDED", "a", 1, None)]),
+            "m2": (2, [("ADDED", "a", 2, None)]),
+            "m3": (3, [("DELETED", "a", 2, None)]),
+            "m4": (4, [("ADDED", "a", 1, None)]),
+        },
+        [
+            ("append", [("m1", 90)]),
+            ("append", [("m2", 100)]),
+            ("delete", [("m3", 101)]),
+            ("append", [("m4", 101)]),
+        ],
+    )
+    if not _lineage_plugin(monkeypatch):
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            rows(delete)
+        return
+    span = {"from_snapshot_id_exclusive": 1, "to_snapshot_id_inclusive": 3}
+    assert rows(delete, **span) == [(20, None, None)]
+    assert rows(delete, from_snapshot_id_exclusive=1) == [(20, 1, 2), (30, 2, 4)]
+    assert rows(merge, **span) == [(20, None, None), (30, 1, 3)]
+    assert rows(merge) == [(10, 2, 1), (20, 0, 2), (30, 1, 3)]
+    assert rows(entry, from_snapshot_id_exclusive=1) == [(10, 100, 2)]
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_row_lineage_readded_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # File "x" is appended in partition 1, removed, and appended again in partition 2.
+    location = _lineage_table(
+        tmp_path,
+        {"x": [42]},
+        {
+            "m1": (1, [("ADDED", "x", 1, None)]),
+            "m2": (2, [("DELETED", "x", 1, None)]),
+            "m3": (3, [("ADDED", "x", 3, None)]),
+        },
+        [
+            ("append", [("m1", 100)]),
+            ("delete", [("m2", 101)]),
+            ("append", [("m3", 101)]),
+        ],
+        partitions={"m1": 1, "m2": 1, "m3": 2},
+    )
+    q = pl.scan_iceberg(location, row_lineage=True, to_snapshot_id_inclusive=3)
+    if not _lineage_plugin(monkeypatch):
+        with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+            q.collect()
+        return
+    pruned = q.filter(pl.col("p") == 1)
+    assert q.collect().sort("p").rows() == [(42, 1, 100, 1), (42, 2, 101, 3)]
+    assert pruned.collect().rows() == [(42, 1, 100, 1)]
+    other = pl.LazyFrame({"v": [42]})
+    assert q.select("v").join(other, on="v").collect().rows() == [(42,), (42,)]
+    assert pruned.select("v").collect().rows() == [(42,)]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("key_id", "stored_type"),
+    [(2147483540, pa.int64()), (2147483539, pa.int64()), (1, pa.string())],
+    ids=["row_id_key", "sequence_number_key", "string_row_id"],
+)
+@pytest.mark.parametrize("lineage_column", ["_row_id", "_last_updated_sequence_number"])
+def test_scan_iceberg_row_lineage_equality_deletes_without_first_row_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key_id: int,
+    stored_type: Any,
+    lineage_column: str,
+) -> None:
+    if not _lineage_plugin(monkeypatch):
+        pytest.skip("requires plugin contract iceberg.v2")
+    # The data file also stores `k` under a lineage field ID. A delete keyed on that ID
+    # is malformed, and only a historical schema holding the ID makes the planner
+    # accept it. Key 1 is an ordinary key, with a String field under `_row_id`'s ID.
+    field_id = key_id if key_id > 1 else 2147483540
+    field = pa.field(
+        "legacy", stored_type, metadata={"PARQUET:field_id": str(field_id)}
+    )
+    write_table = pq.write_table
+
+    def write(table: pa.Table, path: str, *args: Any, **kwargs: Any) -> None:
+        if not Path(path).name.startswith("eq-delete"):
+            table = table.append_column(field, table["k"].cast(stored_type))
+        elif key_id > 1:
+            table = pa.Table.from_arrays([table["k"]], schema=pa.schema([field]))
+        write_table(table, path, *args, **kwargs)
+
+    tbl = _equality_table(tmp_path)
+    data = pa.table({"k": [1, 2, 3], "v": ["a", "b", "c"]})
+    with patch.object(pq, "write_table", write):
+        tbl = _add_equality_deletes(tbl, _keys(99), [key_id], data=data)
+        tbl = _add_equality_deletes(tbl, _keys(2), [key_id])
+    path = Path(tbl.metadata_location.removeprefix("file:").removeprefix("//"))
+    metadata = json.loads(path.read_text())
+    # v3 without first row IDs: the lineage columns are null.
+    _upgrade_to_v3(metadata)
+    if key_id > 1:
+        historical = copy.deepcopy(metadata["schemas"][0])
+        historical["schema-id"] = 1
+        historical["fields"].append(
+            {"id": key_id, "name": "dropped", "required": False, "type": "long"}
+        )
+        metadata["schemas"].append(historical)
+        metadata["last-column-id"] = key_id
+    location = tmp_path / "v3.metadata.json"
+    location.write_text(json.dumps(metadata))
+
+    q = pl.scan_iceberg(str(location), row_lineage=True, use_metadata_statistics=False)
+    expect = [(1, "a", None, None), (3, "c", None, None)]
+    assert q.collect().rows() == expect
+    assert q.select("k").collect().rows() == [(1,), (3,)]
+    assert q.select(lineage_column).collect().rows() == [(None,), (None,)]
+    assert q.head(99).collect().rows() == expect

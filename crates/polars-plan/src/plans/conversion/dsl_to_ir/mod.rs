@@ -1,3 +1,4 @@
+use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::LazyLock;
 
@@ -15,9 +16,8 @@ use polars_error::{ErrorAttachment, SqlLocation, feature_gated};
 use polars_io::ExternalCompression;
 use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
-use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use polars_utils::unique_id::UniqueId;
-use polars_utils::with_drop::WithDrop;
 
 use super::convert_utils::{SplitPredicates, simplify_predicate};
 use super::stack_opt::ConversionOptimizer;
@@ -38,6 +38,8 @@ mod join;
 mod scans;
 mod sinks;
 mod sql;
+#[cfg(feature = "dtype-union")]
+mod union_match;
 mod utils;
 pub(crate) use expr_expansion::needs_expansion;
 pub use expr_expansion::{expand_expression, is_regex_projection, prepare_projection};
@@ -142,9 +144,10 @@ async fn fetch_metadata(
 
     // A resolver's schema may call a plugin on a blocking thread, which can't be aborted: it is
     // waited for when anything fails, so that it doesn't keep running after the query returned.
-    let mut futures = FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
+    let mut futures =
+        FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>> + Send>>>::new();
     let mut resolver_futures =
-        FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>::new();
+        FuturesUnordered::<Pin<Box<dyn Future<Output = PolarsResult<()>> + Send>>>::new();
 
     for dsl in lp.into_iter() {
         match dsl {
@@ -211,7 +214,7 @@ async fn fetch_metadata(
 
 /// Runs the futures until the first error.
 async fn run_all(
-    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>>>>>,
+    futures: &mut FuturesUnordered<Pin<Box<dyn Future<Output = PolarsResult<()>> + Send>>>,
 ) -> PolarsResult<()> {
     use futures::stream::StreamExt;
     while let Some(result) = futures.next().await {
@@ -522,7 +525,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             slice,
             mut sort_options,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(select))?;
+            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(sort))?;
             polars_ensure!(
                 slice.is_none_or(|slice| slice.is_within_i64()),
                 OutOfBounds: "slice {slice:?} runs past row i64::MAX"
@@ -836,7 +839,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             per_column,
             extra_columns,
         } => {
-            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(unique))?;
+            let input = to_alp_impl(owned(input), ctxt).context(failed_here!(match_to_schema))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
 
             assert_eq!(per_column.len(), match_schema.len());
@@ -1471,7 +1474,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             let orig_opt_flags = *ctxt.opt_flags;
             *ctxt.opt_flags |= OptFlags::STREAMING;
 
-            let mut ctxt = WithDrop::new(ctxt, |ctxt| {
+            let mut ctxt = DropGuard::new(ctxt, |ctxt| {
                 *ctxt.opt_flags = orig_opt_flags;
             });
 
@@ -1533,6 +1536,29 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
 
                     return to_alp_impl(*plan, &mut ctxt);
                 })
+            }
+
+            // Writes to `hf://` are not supported: raise before the sink runs. A provider function
+            // may return a writable instead of a path under the base path.
+            let sink_path = match &payload {
+                SinkType::File(FileSinkOptions {
+                    target: SinkTarget::Path(path),
+                    ..
+                }) => Some(path),
+                SinkType::Partitioned(options)
+                    if !matches!(
+                        options.file_path_provider,
+                        Some(FileProviderType::Function(_))
+                    ) =>
+                {
+                    Some(&options.base_path)
+                },
+                _ => None,
+            };
+            if let Some(path) = sink_path
+                && matches!(path.scheme(), Some(CloudScheme::Hf))
+            {
+                polars_bail!(InvalidOperation: "writing to Hugging Face is not supported: {}", path);
             }
 
             let input = to_alp_impl(owned(input), &mut ctxt).context(failed_here!(sink))?;
@@ -1710,7 +1736,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 .into_iter()
                 .map(|lp| to_alp_impl(lp, ctxt))
                 .collect::<PolarsResult<Vec<_>>>()
-                .context(failed_here!(vertical concat))?;
+                .context(failed_here!(sink_multiple))?;
             IR::SinkMultiple { inputs }
         },
         #[cfg(feature = "merge_sorted")]
@@ -2034,7 +2060,7 @@ fn validate_encrypted_partition_keys<'a>(
 }
 
 /// Replaces `pl.element()` and `pl.len()` in a pivot aggregation with the pivoted values, except
-/// in an `eval`, where they refer to the evaluated values.
+/// in an `eval` and the arms of a `union.match`, which bind `pl.element()` themselves.
 fn replace_pivot_values(expr: Expr, values: &Expr) -> Expr {
     use crate::plans::visitor::TreeWalker;
 
@@ -2049,6 +2075,17 @@ fn replace_pivot_values(expr: Expr, values: &Expr) -> Expr {
             expr: Arc::new(replace_pivot_values(Arc::unwrap_or_clone(expr), values)),
             evaluation,
             variant,
+        },
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch {
+            expr,
+            arms,
+            default,
+        } => Expr::UnionMatch {
+            expr: Arc::new(replace_pivot_values(Arc::unwrap_or_clone(expr), values)),
+            arms,
+            default: default
+                .map(|d| Arc::new(replace_pivot_values(Arc::unwrap_or_clone(d), values))),
         },
         e => e
             .map_children(&mut |c, _| Ok(replace_pivot_values(c, values)), &mut ())

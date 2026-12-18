@@ -206,6 +206,10 @@ where
             .reserve(additional, |s| random_state.tot_hash_one(s.key));
     }
 
+    fn slot_bytes(&self) -> usize {
+        size_of::<Slot<K>>()
+    }
+
     fn num_keys(&self) -> IdxSize {
         self.table.len() as IdxSize
     }

@@ -203,6 +203,42 @@ pub(crate) fn constrain_page_validity(
     })
 }
 
+/// Writes the rows `mask` keeps of the `len` buffered from `offset` to `out` without branching, and
+/// returns how many. Null rows in `validity` (all ones without `HAS_VALIDITY`) write a placeholder.
+///
+/// # Safety
+/// The buffered indices must be in `dict`, and `out` must have room for the kept rows, plus one
+/// unless the last row is kept.
+#[inline(never)]
+unsafe fn write_kept_dense<
+    const HAS_VALIDITY: bool,
+    B: AlignedBytes,
+    D: IndexMapping<Output = B>,
+>(
+    values_buffer: &[u32; 128],
+    offset: usize,
+    len: usize,
+    mask: u64,
+    validity: u64,
+    dict: &D,
+    out: *mut B,
+) -> usize {
+    debug_assert!(HAS_VALIDITY || validity == u64::MAX);
+    let mut num_written = 0;
+    let mut num_read = 0;
+    for i in 0..len {
+        let value_offset = if HAS_VALIDITY { num_read } else { i };
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let value = dict.get_unchecked(values_buffer[(offset + value_offset) % 128]);
+            out.add(num_written).write(value);
+        }
+        num_written += ((mask >> i) & 1) as usize;
+        num_read += ((validity >> i) & 1) as usize;
+    }
+    num_written
+}
+
 #[cold]
 fn oob_dict_idx() -> ParquetError {
     ParquetError::oos("Dictionary Index is out-of-bounds")

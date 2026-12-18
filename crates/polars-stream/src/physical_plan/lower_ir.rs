@@ -1064,8 +1064,8 @@ fn lower_ir_inner(
                         },
                     ) as _,
                     #[cfg(feature = "python")]
-                    FileScanIR::PythonDataset {
-                        dataset_object: _,
+                    FileScanIR::Dataset {
+                        dataset: _,
                         cached_ir,
                     } => {
                         use crate::physical_plan::io::python_dataset::python_dataset_scan_to_reader_builder;
@@ -1078,6 +1078,10 @@ fn lower_ir_inner(
                             .expect("should be python scan");
 
                         python_dataset_scan_to_reader_builder(expanded_scan)
+                    },
+                    #[cfg(not(feature = "python"))]
+                    FileScanIR::Dataset { .. } => {
+                        polars_bail!(ComputeError: "dataset scan was not expanded")
                     },
 
                     #[cfg(feature = "scan_lines")]
@@ -1134,8 +1138,8 @@ fn lower_ir_inner(
                     let file_schema = file_info.schema;
 
                     let derived_columns: Vec<&str> = unified_scan_args
-                        .derived_columns()
-                        .map(|(name, _)| name.as_str())
+                        .unread_derived_columns()
+                        .map(|name| name.as_str())
                         .collect();
                     let (projected_schema, file_schema) =
                         multi_scan::functions::resolve_projections::resolve_projections(

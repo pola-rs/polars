@@ -32,10 +32,13 @@ import polars as pl
 import polars._plr as plr
 from polars._utils.various import parse_version
 from polars._utils.wrap import wrap_df
+from polars.exceptions import ComputeError
 from polars.io.iceberg._utils import _normalize_windows_iceberg_file_uri
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
@@ -64,7 +67,9 @@ from tests.unit.io.test_iceberg import (
     _add_equality_deletes,
     _add_position_deletes,
     _append_hand_built_data_file,
+    _deletion_vector_blob,
     _keys,
+    _lineage_table,
     format_file_uri_iceberg,
     new_iceberg_scan_resolver,
     new_iceberg_table,
@@ -583,7 +588,6 @@ def test_iceberg_plugin_position_deletes(
     assert_frame_equal(pl.scan_iceberg(tbl, snapshot_id=first).collect(), TEST_DF)
 
 
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("deletion_vectors", [False, True])
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 def test_iceberg_plugin_empty_position_deletes(
@@ -605,7 +609,6 @@ def test_iceberg_plugin_empty_position_deletes(
     )
 
 
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("planner", ["plugin", "pyiceberg"])
 def test_iceberg_plugin_deletion_vector_scoped_to_partition(
     tmp_path: Path, planner: str, plmonkeypatch: PlMonkeyPatch
@@ -648,6 +651,48 @@ def test_iceberg_plugin_deletion_vector_selected_by_offset(
     )
     expected = TEST_DF.filter(~pl.int_range(pl.len()).is_in(live))
 
+    lf = pl.scan_iceberg(tbl)
+    assert_frame_equal(lf.collect(), expected)
+    assert lf.select(pl.len()).collect().item() == expected.height
+
+
+def test_iceberg_plugin_deletion_vector_decoded_when_referenced(tmp_path: Path) -> None:
+    # A corrupt replaced vector is not read; a corrupt live one raises.
+    tbl = _new_table(tmp_path)
+    (path,) = _data_file_paths(tbl)
+    tbl = _add_position_deletes(
+        tbl, {path: [1]}, deletion_vectors=True, stale_deletion_vectors={path: [0]}
+    )
+    (puffin,) = tmp_path.rglob("*.puffin")
+    stale_end = 4 + len(_deletion_vector_blob([0]))
+    live_end = stale_end + len(_deletion_vector_blob([1]))
+
+    # The last byte of a vector is its CRC.
+    data = bytearray(puffin.read_bytes())
+    data[stale_end - 1] ^= 1
+    puffin.write_bytes(data)
+    assert_frame_equal(pl.scan_iceberg(tbl).collect(), TEST_DF.filter(pl.col("a") != 2))
+
+    data[live_end - 1] ^= 1
+    puffin.write_bytes(data)
+    with pytest.raises(
+        pl.exceptions.ComputeError, match=r"deletion vector file .*: .*CRC mismatch"
+    ):
+        pl.scan_iceberg(tbl).collect()
+
+
+def test_iceberg_plugin_deletion_vector_run_container(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    tbl.append(pl.DataFrame({"a": range(100)}).to_arrow())
+    (path,) = _data_file_paths(tbl)
+    deleted = [*range(10, 90), 95]
+    # The run cookie, after the length, magic, bucket count and key.
+    assert _deletion_vector_blob(deleted)[20:22] == (12347).to_bytes(2, "little")
+
+    tbl = _add_position_deletes(tbl, {path: deleted}, deletion_vectors=True)
+    expected = pl.DataFrame({"a": [*range(10), *range(90, 95), *range(96, 100)]})
     lf = pl.scan_iceberg(tbl)
     assert_frame_equal(lf.collect(), expected)
     assert lf.select(pl.len()).collect().item() == expected.height
@@ -938,6 +983,52 @@ def test_iceberg_plugin_gzip_metadata(metadata_path: str) -> None:
     gz_path.write_bytes(gzip.compress(local_path.read_bytes()))
 
     assert_frame_equal(pl.scan_iceberg(str(gz_path)).collect(), TEST_DF)
+
+
+def _edited_metadata(tbl: Any, edit: Callable[[dict[str, Any]], None]) -> str:
+    """Write an edited copy of the table metadata and return its path."""
+    location = Path(_local_path(tbl.metadata_location))
+    metadata = json.loads(location.read_text())
+    edit(metadata)
+    # A new path: metadata files are cached.
+    other = location.with_name(f"{uuid.uuid4()}.metadata.json")
+    other.write_text(json.dumps(metadata))
+    return str(other)
+
+
+@pytest.mark.parametrize("format_version", [2, 3])
+def test_iceberg_plugin_upgraded_v1_table(tmp_path: Path, format_version: int) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()), NestedField(2, "b", StringType())
+        ),
+        properties={"format-version": "1"},
+    )
+    tbl.append(TEST_DF.to_arrow())
+
+    def upgrade(metadata: dict[str, Any]) -> None:
+        """Upgrade as Iceberg Java does: the snapshots stay unchanged."""
+        metadata["format-version"] = format_version
+        del metadata["schema"], metadata["partition-spec"]
+        metadata["last-sequence-number"] = 0
+        metadata["snapshots"][0].pop("sequence-number", None)
+        if format_version > 2:
+            metadata["next-row-id"] = 0
+
+    path = _edited_metadata(tbl, upgrade)
+    assert_frame_equal(pl.scan_iceberg(path).collect(), TEST_DF)
+
+
+@requires_plugin_0_2
+def test_iceberg_plugin_invalid_metadata_does_not_fall_back(
+    table: Any, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    path = _edited_metadata(table, lambda m: m.pop("last-updated-ms"))
+    # PyIceberg accepts this metadata.
+    with pytest.raises(ComputeError, match="last-updated-ms"):
+        pl.scan_iceberg(path).collect()
 
 
 def test_iceberg_plugin_metadata_path_with_dot_segments(metadata_path: str) -> None:
@@ -1774,7 +1865,6 @@ def test_iceberg_plugin_unsupported_io_properties(
     _catalog_storage_options(properties, "file:///t.metadata.json")
 
 
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("deletion_vectors", [False, True])
 def test_iceberg_plugin_top_k_with_deletes(
     tmp_path: Path, deletion_vectors: bool
@@ -2736,7 +2826,6 @@ def _plugin_data_files(tbl: Any) -> list[Any]:
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("vector", [False, True])
 def test_iceberg_plugin_shared_position_deletes_listed_and_read(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch, vector: bool
@@ -2773,7 +2862,6 @@ def test_iceberg_plugin_shared_position_deletes_listed_and_read(
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize(
     ("data_dir", "other_dir"),
     [
@@ -2833,7 +2921,6 @@ def test_iceberg_plugin_paths_compared_as_written(
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("contract", [ID_V1, ID_V2])
 @pytest.mark.parametrize("case", ["partition", "spec", "older_vector"])
 def test_iceberg_plugin_single_target_deletes_refused_as_java_does(
@@ -2924,7 +3011,6 @@ def test_iceberg_pyiceberg_planner_opens_paths_as_the_plugin_host(path: str) -> 
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 @pytest.mark.parametrize("file_format", ["AVRO", "ORC"])
 def test_iceberg_plugin_vector_supersedes_position_deletes_of_any_format(
     tmp_path: Path, file_format: str
@@ -3276,7 +3362,6 @@ def test_iceberg_plugin_uncertain_partition_of_a_delete_that_cannot_apply(
 
 
 @requires_plugin_v2
-@pytest.mark.filterwarnings("ignore:Call to to_vector:DeprecationWarning")
 def test_iceberg_plugin_vector_names_its_data_file_by_manifest_path(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
@@ -3535,8 +3620,12 @@ def test_iceberg_plugin_partition_source_promoted_from_unknown(tmp_path: Path) -
     tbl = tbl.catalog.load_table(tbl.name())
     tbl.append(pa.table({"k": pa.array([1, 2], pa.int64()), "p": ["a", "a"]}))
     tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record("a"))
+    # `unknown` needs v3, which PyIceberg cannot write.
+    path = _edited_metadata(
+        tbl, lambda m: m.update({"format-version": 3, "next-row-id": 0})
+    )
 
-    assert pl.scan_iceberg(tbl).collect().rows() == [(2, "a")]
+    assert pl.scan_iceberg(path).collect().rows() == [(2, "a")]
 
 
 @requires_plugin_v2
@@ -3634,3 +3723,37 @@ def test_iceberg_plugin_branch_head_without_schema_id(
         return sorted(resolved[0].collect().rows())
 
     assert rows(planner) == rows("pyiceberg") == sorted(TEST_DF.rows())
+
+
+def test_iceberg_plugin_row_lineage_refused_by_pyiceberg_planner(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    location = _lineage_table(
+        tmp_path,
+        {"a": [1]},
+        {"m": (1, [("ADDED", "a", 1, None)])},
+        [("append", [("m", 0)])],
+    )
+    q = pl.scan_iceberg(location, row_lineage=True)
+    refused = "row lineage is not supported by the PyIceberg planner"
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "pyiceberg")
+    with pytest.raises(NotImplementedError, match=refused):
+        q.collect()
+    # Automatic selection falls back to PyIceberg without `iceberg.v2` or the plugin.
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", (ID_V1,))
+    with pytest.raises(NotImplementedError, match=refused):
+        q.collect()
+    # Also when the query reads no lineage column.
+    with pytest.raises(NotImplementedError, match=refused):
+        q.select("v").collect()
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "plugin")
+    with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
+        q.select("v").collect()
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    plmonkeypatch.setitem(sys.modules, "polars_iceberg", None)
+    with (
+        pytest.warns(pl.exceptions.PerformanceWarning),
+        pytest.raises(NotImplementedError, match=refused),
+    ):
+        q.collect()

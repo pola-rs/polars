@@ -23,6 +23,8 @@ impl IRFunctionExpr {
             ListExpr(func) => func.get_field(mapper),
             #[cfg(feature = "dtype-map")]
             MapExpr(func) => func.get_field(mapper),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(func) => func.get_field(mapper),
             #[cfg(feature = "strings")]
             StringExpr(s) => s.get_field(mapper),
             #[cfg(feature = "dtype-struct")]
@@ -180,7 +182,15 @@ impl IRFunctionExpr {
                 has_min: _,
                 has_max: _,
             } => mapper.with_same_dtype(),
-            Quantile { method: _ } => mapper.quantile_dtype(),
+            Quantile { method: _ } => {
+                // Unions have no order, and grouped kernels would give nulls instead of raising.
+                polars_ensure!(
+                    !mapper.fields[0].dtype().is_union(),
+                    InvalidOperation: "`quantile` operation not supported for dtype `{}`",
+                    mapper.fields[0].dtype()
+                );
+                mapper.quantile_dtype()
+            },
             #[cfg(feature = "mode")]
             Mode { maintain_order: _ } => mapper.with_same_dtype(),
             #[cfg(feature = "moment")]
@@ -1030,7 +1040,7 @@ impl<'a> FieldsMapper<'a> {
                 let new = &self.fields[2];
                 let default = self.fields.get(3);
 
-                // @HACK: Related to implicit implode see #22149.
+                // @3.0: Related to implicit implode see #22149.
                 let inner_dtype = new.dtype().inner_dtype().unwrap_or(new.dtype());
 
                 match default {

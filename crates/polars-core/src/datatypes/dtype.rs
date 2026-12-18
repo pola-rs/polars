@@ -140,6 +140,9 @@ pub enum DataType {
     /// A map from keys to values, keys are unique and non-null.
     #[cfg(feature = "dtype-map")]
     Map(Box<DataType>, Box<DataType>),
+    /// A tagged union: each value belongs to exactly one of the uniquely named variants.
+    #[cfg(feature = "dtype-union")]
+    Union(UnionFields),
     #[cfg(feature = "dtype-extension")]
     Extension(ExtensionTypeInstance, Box<DataType>),
     // some logical types we cannot know statically, e.g. Datetime
@@ -191,6 +194,8 @@ impl DataType {
             Struct(..) => true,
             #[cfg(feature = "dtype-map")]
             Map(..) => true,
+            #[cfg(feature = "dtype-union")]
+            Union(..) => true,
             #[cfg(feature = "dtype-categorical")]
             Categorical(..) | Enum(..) => true,
             #[cfg(feature = "object")]
@@ -224,6 +229,8 @@ impl DataType {
             },
             #[cfg(feature = "dtype-struct")]
             Struct(fields_l) => matches!(other, Struct(fields_r) if fields_l == fields_r),
+            #[cfg(feature = "dtype-union")]
+            Union(fields_l) => matches!(other, Union(fields_r) if fields_l == fields_r),
             #[cfg(feature = "dtype-categorical")]
             Categorical(cats_l, _) => {
                 matches!(other, Categorical(cats_r, _) if Arc::ptr_eq(cats_l, cats_r))
@@ -285,6 +292,15 @@ impl DataType {
             Self::Map(key, value) => {
                 format!("map[{}, {}]", key.pretty_format(), value.pretty_format())
             },
+            #[cfg(feature = "dtype-union")]
+            Self::Union(fields) => {
+                let formatted_fields = fields
+                    .iter_field_refs()
+                    .map(|field| format!("{}: {}", field.name, field.dtype.pretty_format()))
+                    .collect::<Vec<String>>()
+                    .join(", ");
+                format!("union[{}]", formatted_fields)
+            },
             _ => {
                 format!("{}", self)
             },
@@ -317,6 +333,18 @@ impl DataType {
     #[cfg(feature = "dtype-struct")]
     pub fn new_struct(fields: impl IntoIterator<Item = Field>) -> Self {
         Self::Struct(Arc::new(Schema::from_iter(fields)))
+    }
+
+    /// A union of `fields`, panicking if they aren't valid [`UnionFields`].
+    #[cfg(feature = "dtype-union")]
+    pub fn new_union(fields: impl IntoIterator<Item = Field>) -> Self {
+        Self::try_new_union(fields).unwrap()
+    }
+
+    /// A union of `fields`, raising if they aren't valid [`UnionFields`].
+    #[cfg(feature = "dtype-union")]
+    pub fn try_new_union(fields: impl IntoIterator<Item = Field>) -> PolarsResult<Self> {
+        UnionFields::try_new(fields).map(Self::Union)
     }
 
     /// A struct of `fields`, raising `DuplicateError` on a repeated name.
@@ -496,6 +524,12 @@ impl DataType {
             },
             #[cfg(feature = "dtype-map")]
             Map(key, value) => Map(Box::new(key.map_leaves(f)), Box::new(value.map_leaves(f))),
+            #[cfg(feature = "dtype-union")]
+            Union(fields) => Union(
+                fields
+                    .try_map_dtypes(|dt| Ok(dt.clone().map_leaves(f)))
+                    .expect("`map_leaves` produced an invalid Union variant"),
+            ),
             #[cfg(feature = "dtype-extension")]
             Extension(ext, storage) => Extension(ext, Box::new(storage.map_leaves(f))),
             _ => f(self),
@@ -544,7 +578,7 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             (D::Map(from_key, from_value), D::Map(to_key, to_value)) => {
                 // Same key rule as `MapChunked::cast_with_options`.
-                from_key.matches_schema_type(to_key).is_ok() && from_value.can_cast_to(to_value)?
+                from_key.matches_map_key_type(to_key).is_ok() && from_value.can_cast_to(to_value)?
             },
             #[cfg(feature = "dtype-map")]
             (from @ D::Map(_, _), D::List(to)) => {
@@ -577,6 +611,9 @@ impl DataType {
                 true
             },
 
+            #[cfg(feature = "dtype-union")]
+            (D::Union(_), _) | (_, D::Union(_)) => self.ensure_union_cast(to).is_ok(),
+
             // @NOTE: we are being conservative
             _ => return None,
         })
@@ -605,24 +642,11 @@ impl DataType {
             Array(dt, width) => Array(Box::new(dt.to_physical()), *width),
             List(dt) => List(Box::new(dt.to_physical())),
             #[cfg(feature = "dtype-struct")]
-            Struct(fields) => {
-                let first_changed = fields.iter_values().enumerate().find_map(|(i, dt)| {
-                    let physical = dt.to_physical();
-                    (physical != *dt).then_some((i, physical))
-                });
-                let Some((i, physical)) = first_changed else {
-                    return self.clone();
-                };
-                let mut fields = fields.clone();
-                let mut dtypes = Arc::make_mut(&mut fields).iter_values_mut().skip(i);
-                *dtypes.next().unwrap() = physical;
-                for dt in dtypes {
-                    *dt = dt.to_physical();
-                }
-                Struct(fields)
-            },
+            Struct(fields) => Struct(physical_fields(fields)),
             #[cfg(feature = "dtype-map")]
             Map(_, _) => self.map_storage_dtype().unwrap().to_physical(),
+            #[cfg(feature = "dtype-union")]
+            Union(fields) => Union(fields.to_physical()),
             #[cfg(feature = "dtype-extension")]
             Extension(_, storage) => storage.to_physical(),
             _ => self.clone(),
@@ -748,6 +772,8 @@ impl DataType {
             DataType::Struct(_) => true,
             #[cfg(feature = "dtype-map")]
             DataType::Map(_, _) => true,
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(_) => true,
             #[cfg(feature = "dtype-extension")]
             DataType::Extension(_, storage) => storage.is_nested(),
             _ => false,
@@ -773,6 +799,18 @@ impl DataType {
             matches!(self, DataType::Map(_, _))
         }
         #[cfg(not(feature = "dtype-map"))]
+        {
+            false
+        }
+    }
+
+    /// Check if this [`DataType`] is a union
+    pub fn is_union(&self) -> bool {
+        #[cfg(feature = "dtype-union")]
+        {
+            matches!(self, DataType::Union(_))
+        }
+        #[cfg(not(feature = "dtype-union"))]
         {
             false
         }
@@ -809,66 +847,30 @@ impl DataType {
     }
 
     pub fn contains_views(&self) -> bool {
-        use DataType::*;
-        match self {
-            Binary | String => true,
-            List(inner) => inner.contains_views(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_views(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_views()),
-            #[cfg(feature = "dtype-map")]
-            Map(key, value) => key.contains_views() || value.contains_views(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_views(),
-            _ => false,
-        }
+        self.satisfies_recursive(|dt| matches!(dt, DataType::Binary | DataType::String))
     }
 
     pub fn contains_categoricals(&self) -> bool {
-        use DataType::*;
-        match self {
-            #[cfg(feature = "dtype-categorical")]
-            Categorical(_, _) => true,
-            List(inner) => inner.contains_categoricals(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_categoricals(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_categoricals()),
-            #[cfg(feature = "dtype-map")]
-            Map(key, value) => key.contains_categoricals() || value.contains_categoricals(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_categoricals(),
-            _ => false,
-        }
-    }
-
-    /// Check if this [`DataType`] is, or contains, a type with a [`TimeUnit`].
-    pub fn contains_time_units(&self) -> bool {
-        self.any_time_unit(|_| true)
+        self.satisfies_recursive(DataType::is_categorical)
     }
 
     /// Check if any (possibly nested) [`TimeUnit`] in this [`DataType`] satisfies `f`.
-    fn any_time_unit(&self, f: impl Fn(TimeUnit) -> bool + Copy) -> bool {
+    pub fn contains_time_unit(&self, f: impl Fn(TimeUnit) -> bool + Copy) -> bool {
         use DataType::*;
         match self {
             #[cfg(feature = "dtype-datetime")]
             Datetime(tu, _) => f(*tu),
             #[cfg(feature = "dtype-duration")]
             Duration(tu) => f(*tu),
-            List(inner) => inner.any_time_unit(f),
+            List(inner) => inner.contains_time_unit(f),
             #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.any_time_unit(f),
+            Array(inner, _) => inner.contains_time_unit(f),
             #[cfg(feature = "dtype-struct")]
             Struct(fields) => fields
                 .iter_field_refs()
-                .any(|field| field.dtype.any_time_unit(f)),
+                .any(|field| field.dtype.contains_time_unit(f)),
             #[cfg(feature = "dtype-map")]
-            Map(key, value) => key.any_time_unit(f) || value.any_time_unit(f),
+            Map(key, value) => key.contains_time_unit(f) || value.contains_time_unit(f),
             _ => false,
         }
     }
@@ -880,7 +882,7 @@ impl DataType {
         others: impl IntoIterator<Item = impl Borrow<DataType>>,
     ) {
         let mut others = others.into_iter();
-        while self.any_time_unit(|tu| tu != TimeUnit::Nanoseconds)
+        while self.contains_time_unit(|tu| tu != TimeUnit::Nanoseconds)
             && let Some(other) = others.next()
         {
             self.merge_time_units(other.borrow(), |tu, other_tu| tu.min(other_tu));
@@ -907,7 +909,7 @@ impl DataType {
             #[cfg(feature = "dtype-struct")]
             (Struct(fields), Struct(other_fields)) => {
                 for (name, dtype) in Arc::make_mut(fields).iter_mut() {
-                    if !dtype.contains_time_units() {
+                    if !dtype.contains_time_unit(|_| true) {
                         continue;
                     }
                     if let Some(other) = other_fields.get(name) {
@@ -925,122 +927,60 @@ impl DataType {
     }
 
     pub fn contains_enums(&self) -> bool {
-        use DataType::*;
-        match self {
-            #[cfg(feature = "dtype-categorical")]
-            Enum(_, _) => true,
-            List(inner) => inner.contains_enums(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_enums(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_enums()),
-            #[cfg(feature = "dtype-map")]
-            Map(key, value) => key.contains_enums() || value.contains_enums(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_enums(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_enum)
     }
 
     pub fn contains_objects(&self) -> bool {
-        use DataType::*;
-        match self {
-            #[cfg(feature = "object")]
-            Object(_) => true,
-            List(inner) => inner.contains_objects(),
-            #[cfg(feature = "dtype-array")]
-            Array(inner, _) => inner.contains_objects(),
-            #[cfg(feature = "dtype-struct")]
-            Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_objects()),
-            #[cfg(feature = "dtype-map")]
-            Map(key, value) => key.contains_objects() || value.contains_objects(),
-            #[cfg(feature = "dtype-extension")]
-            Extension(_, storage) => storage.contains_objects(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_object)
     }
 
     pub fn contains_map(&self) -> bool {
-        use DataType as D;
-        match self {
-            #[cfg(feature = "dtype-map")]
-            D::Map(_, _) => true,
-            D::List(inner) => inner.contains_map(),
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_map(),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_map()),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_map(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_map)
     }
 
     pub fn contains_list_recursive(&self) -> bool {
-        use DataType as D;
-        match self {
-            D::List(_) => true,
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_list_recursive(),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_list_recursive()),
-            // The storage of a Map is a list, so its offsets need the same
-            // normalization a `List` needs.
-            #[cfg(feature = "dtype-map")]
-            D::Map(_, _) => true,
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_list_recursive(),
-            _ => false,
-        }
+        // The storage of a Map is a list, so its offsets need the same
+        // normalization a `List` needs.
+        self.satisfies_recursive(|dt| dt.is_list() || dt.is_map())
+    }
+
+    pub fn contains_union(&self) -> bool {
+        self.satisfies_recursive(DataType::is_union)
     }
 
     pub fn contains_unknown(&self) -> bool {
-        use DataType as D;
-        match self {
-            D::Unknown(_) => true,
-            D::List(inner) => inner.contains_unknown(),
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_unknown(),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_unknown()),
-            #[cfg(feature = "dtype-map")]
-            D::Map(key, value) => key.contains_unknown() || value.contains_unknown(),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_unknown(),
-            _ => false,
-        }
+        self.satisfies_recursive(DataType::is_unknown)
     }
 
-    pub fn contains_dtype_recursive(&self, dtype: &DataType) -> bool {
-        if self == dtype {
-            return true;
-        }
-        use DataType as D;
-        match self {
-            D::List(inner) => inner.contains_dtype_recursive(dtype),
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) => inner.contains_dtype_recursive(dtype),
-            #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => fields
-                .iter_field_refs()
-                .any(|field| field.dtype.contains_dtype_recursive(dtype)),
-            #[cfg(feature = "dtype-map")]
-            D::Map(key, value) => {
-                key.contains_dtype_recursive(dtype) || value.contains_dtype_recursive(dtype)
-            },
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) => storage.contains_dtype_recursive(dtype),
-            _ => false,
+    /// Return whether `predicate` holds for this dtype or any dtype nested within it.
+    pub fn satisfies_recursive(&self, predicate: impl Fn(&DataType) -> bool) -> bool {
+        return satisfies_recursive(self, &predicate);
+
+        fn satisfies_recursive<F: Fn(&DataType) -> bool>(dtype: &DataType, predicate: &F) -> bool {
+            if predicate(dtype) {
+                return true;
+            }
+            use DataType as D;
+            match dtype {
+                D::List(inner) => satisfies_recursive(inner, predicate),
+                #[cfg(feature = "dtype-array")]
+                D::Array(inner, _) => satisfies_recursive(inner, predicate),
+                #[cfg(feature = "dtype-struct")]
+                D::Struct(fields) => fields
+                    .iter_field_refs()
+                    .any(|field| satisfies_recursive(field.dtype, predicate)),
+                #[cfg(feature = "dtype-map")]
+                D::Map(key, value) => {
+                    satisfies_recursive(key, predicate) || satisfies_recursive(value, predicate)
+                },
+                #[cfg(feature = "dtype-union")]
+                D::Union(fields) => fields
+                    .iter_field_refs()
+                    .any(|field| satisfies_recursive(field.dtype, predicate)),
+                #[cfg(feature = "dtype-extension")]
+                D::Extension(_, storage) => satisfies_recursive(storage, predicate),
+                _ => false,
+            }
         }
     }
 
@@ -1287,6 +1227,90 @@ impl DataType {
         })
     }
 
+    /// Whether a cast to `to` only retypes nulls: `to` equals `self` except that `Null`s in `self`
+    /// may be any dtype in `to`, and unions may reorder and add variants.
+    pub fn widens_to(&self, to: &DataType) -> bool {
+        use DataType as D;
+        match (self, to) {
+            _ if self == to => true,
+            (D::Null, _) => true,
+            (D::List(l), D::List(r)) => l.widens_to(r),
+            #[cfg(feature = "dtype-array")]
+            (D::Array(l, lw), D::Array(r, rw)) => lw == rw && l.widens_to(r),
+            #[cfg(feature = "dtype-struct")]
+            (D::Struct(l), D::Struct(r)) => {
+                l.len() == r.len()
+                    && l.iter_field_refs()
+                        .zip(r.iter_field_refs())
+                        .all(|(l, r)| l.name() == r.name() && l.dtype().widens_to(r.dtype()))
+            },
+            #[cfg(feature = "dtype-map")]
+            (D::Map(lk, lv), D::Map(rk, rv)) => lk.widens_to(rk) && lv.widens_to(rv),
+            #[cfg(feature = "dtype-union")]
+            (D::Union(l), D::Union(r)) => l
+                .iter_field_refs()
+                .all(|l| r.get(l.name()).is_some_and(|r| l.dtype().widens_to(r))),
+            _ => false,
+        }
+    }
+
+    /// Errors if a cast from `self` to `to` involves a `Union` and is not allowed.
+    ///
+    /// A union casts to a union that has all its variants, by name: each variant's values are cast
+    /// to its namesake's dtype, as struct fields are, unless that dtype holds a `Null`, which only
+    /// takes nulls (see [`DataType::widens_to`]). `Null` casts to any dtype, and a union casts to
+    /// `String` if all its variants do. Nested dtypes are checked the
+    /// way `Series::cast` recurses into them, and any other cast that reaches a union is rejected,
+    /// so the answer never depends on the data.
+    #[cfg_attr(not(feature = "dtype-union"), allow(unused_variables))]
+    pub fn ensure_union_cast(&self, to: &DataType) -> PolarsResult<()> {
+        #[cfg(feature = "dtype-union")]
+        if self.contains_union() || to.contains_union() {
+            return self.ensure_union_cast_rec(to);
+        }
+        Ok(())
+    }
+
+    /// The Arrow dtype of the arrays Polars holds in memory for this dtype: like
+    /// `self.to_physical().to_arrow(..)`, but every union is an [`ArrowDataType::LargeUnion`].
+    pub fn to_physical_arrow(&self, compat_level: CompatLevel) -> ArrowDataType {
+        let physical = self.to_physical();
+        if !physical.contains_union() {
+            return physical.to_arrow(compat_level);
+        }
+
+        fn convert(dtype: &DataType, compat_level: CompatLevel) -> ArrowDataType {
+            let field = |name: PlSmallStr, dtype: &DataType| {
+                ArrowField::new(name, convert(dtype, compat_level), true)
+            };
+            match dtype {
+                #[cfg(feature = "dtype-union")]
+                DataType::Union(fields) => ArrowDataType::LargeUnion(
+                    fields
+                        .iter_field_refs()
+                        .map(|f| field(f.name().clone(), f.dtype()))
+                        .collect(),
+                ),
+                DataType::List(inner) => {
+                    ArrowDataType::LargeList(Box::new(field(LIST_VALUES_NAME, inner)))
+                },
+                #[cfg(feature = "dtype-array")]
+                DataType::Array(inner, width) => {
+                    ArrowDataType::FixedSizeList(Box::new(field(LIST_VALUES_NAME, inner)), *width)
+                },
+                #[cfg(feature = "dtype-struct")]
+                DataType::Struct(fields) => ArrowDataType::Struct(
+                    fields
+                        .iter_field_refs()
+                        .map(|f| field(f.name().clone(), f.dtype()))
+                        .collect(),
+                ),
+                dt => dt.to_arrow(compat_level),
+            }
+        }
+        convert(&physical, compat_level)
+    }
+
     pub fn is_extension(&self) -> bool {
         #[cfg(feature = "dtype-extension")]
         {
@@ -1496,6 +1520,20 @@ impl DataType {
                 Ok(ArrowDataType::Struct(fields))
             },
             BinaryOffset => Ok(ArrowDataType::LargeBinary),
+            #[cfg(feature = "dtype-union")]
+            Union(fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|fld| fld.dtype().to_arrow_field(fld.name().clone(), compat_level))
+                    .collect();
+                Ok(ArrowDataType::Union(Box::new(
+                    polars_arrow::datatypes::UnionType {
+                        fields,
+                        ids: None,
+                        mode: polars_arrow::datatypes::UnionMode::Dense,
+                    },
+                )))
+            },
             #[cfg(feature = "dtype-map")]
             Map(_, _) => {
                 let entries = self.map_entries_dtype().unwrap();
@@ -1542,6 +1580,10 @@ impl DataType {
                 .all(|fld| fld.dtype.is_nested_null()),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => key.is_nested_null() && value.is_nested_null(),
+            #[cfg(feature = "dtype-union")]
+            Union(fields) => fields
+                .iter_field_refs()
+                .all(|fld| fld.dtype.is_nested_null()),
             #[cfg(feature = "dtype-extension")]
             Extension(_, storage) => storage.is_nested_null(),
             _ => false,
@@ -1556,15 +1598,30 @@ impl DataType {
     /// error is returned if the types, container shapes, or Struct field names
     /// are incompatible.
     pub fn matches_schema_type(&self, schema_type: &DataType) -> PolarsResult<bool> {
+        self.matches_schema_type_impl(schema_type, false)
+    }
+
+    /// Like [`DataType::matches_schema_type`] for the key of a Map being cast to the key
+    /// `to_key`, where a union also matches a union that reorders and adds variants.
+    #[cfg(feature = "dtype-map")]
+    pub fn matches_map_key_type(&self, to_key: &DataType) -> PolarsResult<bool> {
+        self.matches_schema_type_impl(to_key, true)
+    }
+
+    fn matches_schema_type_impl(
+        &self,
+        schema_type: &DataType,
+        #[allow(unused_variables)] widen_unions: bool,
+    ) -> PolarsResult<bool> {
         match (self, schema_type) {
-            (DataType::List(l), DataType::List(r)) => l.matches_schema_type(r),
+            (DataType::List(l), DataType::List(r)) => l.matches_schema_type_impl(r, widen_unions),
             #[cfg(feature = "dtype-array")]
             (DataType::Array(l, sl), DataType::Array(r, sr)) => {
                 polars_ensure!(
                     sl == sr,
                     SchemaMismatch: "array widths differ: {sl} vs {sr}"
                 );
-                l.matches_schema_type(r)
+                l.matches_schema_type_impl(r, widen_unions)
             },
             #[cfg(feature = "dtype-struct")]
             (DataType::Struct(l), DataType::Struct(r)) => {
@@ -1578,14 +1635,44 @@ impl DataType {
                         SchemaMismatch: "struct field names differ: `{}` vs `{}`",
                         l.name(), r.name(),
                     );
-                    must_cast |= l.dtype.matches_schema_type(r.dtype)?;
+                    must_cast |= l.dtype.matches_schema_type_impl(r.dtype, widen_unions)?;
+                }
+                Ok(must_cast)
+            },
+            #[cfg(feature = "dtype-union")]
+            (DataType::Union(_), DataType::Union(_)) if widen_unions => {
+                polars_ensure!(
+                    self.widens_to(schema_type),
+                    SchemaMismatch: "union `{self}` does not widen to `{schema_type}`"
+                );
+                Ok(self != schema_type)
+            },
+            #[cfg(feature = "dtype-union")]
+            (DataType::Union(l), DataType::Union(r)) => {
+                if l.len() != r.len() {
+                    polars_bail!(SchemaMismatch: "unions have different number of variants: {} vs {}", l.len(), r.len());
+                }
+                let mut must_cast = false;
+                for (l, r) in l.iter_field_refs().zip(r.iter_field_refs()) {
+                    polars_ensure!(
+                        l.name() == r.name(),
+                        SchemaMismatch: "union variant names differ: `{}` vs `{}`",
+                        l.name(), r.name(),
+                    );
+                    must_cast |= l.dtype.matches_schema_type_impl(r.dtype, widen_unions)?;
+                    // A union cast only retypes nulls, so it must not change a variant's values.
+                    polars_ensure!(
+                        l.dtype.widens_to(r.dtype),
+                        SchemaMismatch: "union variant `{}` has dtype `{}`, expected `{}`",
+                        l.name(), l.dtype, r.dtype,
+                    );
                 }
                 Ok(must_cast)
             },
             #[cfg(feature = "dtype-map")]
             (DataType::Map(lk, lv), DataType::Map(rk, rv)) => {
-                let key_cast = lk.matches_schema_type(rk)?;
-                let value_cast = lv.matches_schema_type(rv)?;
+                let key_cast = lk.matches_schema_type_impl(rk, widen_unions)?;
+                let value_cast = lv.matches_schema_type_impl(rv, widen_unions)?;
                 Ok(key_cast || value_cast)
             },
             (DataType::Null, DataType::Null) => Ok(false),
@@ -1731,6 +1818,17 @@ impl Display for DataType {
             DataType::Struct(fields) => return write!(f, "struct[{}]", fields.len()),
             #[cfg(feature = "dtype-map")]
             DataType::Map(key, value) => return write!(f, "map[{key}, {value}]"),
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(fields) => {
+                f.write_str("union[")?;
+                for (i, fld) in fields.iter_field_refs().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}: {}", fld.name(), fld.dtype())?;
+                }
+                return f.write_str("]");
+            },
             #[cfg(feature = "dtype-extension")]
             DataType::Extension(typ, _) => return write!(f, "ext[{}]", typ.0.dyn_display()),
             DataType::Unknown(kind) => match kind {
@@ -1817,11 +1915,39 @@ impl std::fmt::Debug for DataType {
             Null => write!(f, "Null"),
             #[cfg(feature = "dtype-map")]
             Map(key, value) => write!(f, "Map({key:?}, {value:?})"),
+            #[cfg(feature = "dtype-union")]
+            Union(fields) => {
+                write!(f, "Union({{")?;
+                for (i, field) in fields.iter_field_refs().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "'{}': {:?}", field.name(), field.dtype())?;
+                }
+                write!(f, "}})")
+            },
             #[cfg(feature = "dtype-extension")]
             Extension(typ, inner) => write!(f, "Extension({}, {inner:?})", typ.0.dyn_debug()),
             Unknown(kind) => write!(f, "Unknown({kind:?})"),
         }
     }
+}
+
+#[cfg(any(feature = "dtype-struct", feature = "dtype-union"))]
+pub(super) fn physical_fields(fields: &Arc<Schema>) -> Arc<Schema> {
+    let first_changed = fields.iter_values().enumerate().find_map(|(i, dt)| {
+        let physical = dt.to_physical();
+        (physical != *dt).then_some((i, physical))
+    });
+    let mut fields = fields.clone();
+    if let Some((i, physical)) = first_changed {
+        let mut dtypes = Arc::make_mut(&mut fields).iter_values_mut().skip(i);
+        *dtypes.next().unwrap() = physical;
+        for dt in dtypes {
+            *dt = dt.to_physical();
+        }
+    }
+    fields
 }
 
 pub fn merge_dtypes(left: &DataType, right: &DataType) -> PolarsResult<DataType> {
@@ -1895,6 +2021,15 @@ fn collect_nested_types(
             }
             for field in fields.iter_field_refs() {
                 collect_nested_types(field.dtype(), result, include_compound_types);
+            }
+        },
+        #[cfg(feature = "dtype-union")]
+        DataType::Union(fields) => {
+            if include_compound_types {
+                result.insert(dtype.clone());
+            }
+            for dtype in fields.iter_values() {
+                collect_nested_types(dtype, result, include_compound_types);
             }
         },
         #[cfg(feature = "dtype-map")]
@@ -2032,35 +2167,27 @@ impl<'d, 'f> DtypeVisitor<'d, 'f> {
 
                     Cow::Owned(DataType::Struct(fields))
                 },
-                Cow::Borrowed(DataType::Struct(fields)) => {
-                    let mut first_changed = None;
-
-                    for (i, f) in fields.iter_field_refs().enumerate() {
-                        let ret = self.visit_rec(Cow::Borrowed(f.dtype()))?;
-
-                        if !std::ptr::eq(ret.as_ref(), f.dtype()) {
-                            first_changed = Some((i, ret.into_owned()));
-                            break;
-                        }
+                Cow::Borrowed(DataType::Struct(fields)) => match self.visit_schema(fields)? {
+                    None => dtype,
+                    Some(new_fields) => Cow::Owned(DataType::Struct(new_fields)),
+                },
+                _ => unreachable!(),
+            },
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(_) => match dtype {
+                Cow::Owned(DataType::Union(fields)) => {
+                    let mut fields = fields.into_schema();
+                    for dtype in Arc::make_mut(&mut fields).iter_values_mut() {
+                        self.visit_ref_mut(dtype)?;
                     }
 
-                    match first_changed {
+                    Cow::Owned(DataType::Union(UnionFields::try_from_schema(fields)?))
+                },
+                Cow::Borrowed(DataType::Union(fields)) => {
+                    match self.visit_schema(fields.schema())? {
                         None => dtype,
-                        Some((i, first)) => {
-                            let mut new_fields = fields.clone();
-                            let mut dtypes =
-                                Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
-                            *dtypes.next().unwrap() = first;
-
-                            for (new_dtype, f) in dtypes.zip(fields.iter_field_refs().skip(i + 1)) {
-                                let ret = self.visit_rec(Cow::Borrowed(f.dtype()))?;
-
-                                if !std::ptr::eq(ret.as_ref(), f.dtype()) {
-                                    *new_dtype = ret.into_owned();
-                                }
-                            }
-
-                            Cow::Owned(DataType::Struct(new_fields))
+                        Some(new_fields) => {
+                            Cow::Owned(DataType::Union(UnionFields::try_from_schema(new_fields)?))
                         },
                     }
                 },
@@ -2114,6 +2241,38 @@ impl<'d, 'f> DtypeVisitor<'d, 'f> {
         };
 
         (self.visitor_fn)(dtype)
+    }
+
+    /// Visits borrowed fields; returns `None` if no field dtype changed.
+    #[cfg(any(feature = "dtype-struct", feature = "dtype-union"))]
+    fn visit_schema(&mut self, fields: &'d Arc<Schema>) -> PolarsResult<Option<Arc<Schema>>> {
+        let mut first_changed = None;
+
+        for (i, f) in fields.iter_field_refs().enumerate() {
+            let ret = self.visit_rec(Cow::Borrowed(f.dtype()))?;
+
+            if !std::ptr::eq(ret.as_ref(), f.dtype()) {
+                first_changed = Some((i, ret.into_owned()));
+                break;
+            }
+        }
+
+        let Some((i, first)) = first_changed else {
+            return Ok(None);
+        };
+        let mut new_fields = fields.clone();
+        let mut dtypes = Arc::make_mut(&mut new_fields).iter_values_mut().skip(i);
+        *dtypes.next().unwrap() = first;
+
+        for (new_dtype, f) in dtypes.zip(fields.iter_field_refs().skip(i + 1)) {
+            let ret = self.visit_rec(Cow::Borrowed(f.dtype()))?;
+
+            if !std::ptr::eq(ret.as_ref(), f.dtype()) {
+                *new_dtype = ret.into_owned();
+            }
+        }
+
+        Ok(Some(new_fields))
     }
 
     /// `dtype` will be set to an unspecified value if this returns an error.

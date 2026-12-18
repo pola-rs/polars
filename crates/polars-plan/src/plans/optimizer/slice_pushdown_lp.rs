@@ -324,8 +324,7 @@ impl SlicePushDown {
                     #[cfg(feature = "json")]
                     FileScanIR::NDJson { .. } => true,
 
-                    #[cfg(feature = "python")]
-                    FileScanIR::PythonDataset { .. } => true,
+                    FileScanIR::Dataset { .. } => true,
 
                     #[cfg(feature = "scan_lines")]
                     FileScanIR::Lines { .. } => true,

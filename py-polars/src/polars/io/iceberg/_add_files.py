@@ -190,13 +190,14 @@ def add_files(
     except _AlreadyCommitted as error:
         _copy_table_state(error.table, table)
         return _counts(table, commit_uuid)
-    except CommitStateUnknownException:
-        raise
+    except CommitStateUnknownException as error:
+        _copy_table_state(catalog.landed_after(table, error), table)
+        return _counts(table, commit_uuid)
     except Exception as error:
         # not the last request's own refusal: did the append commit?
         if catalog._snapshot_ids and error is not catalog._raised:
-            if _landed(table, commit_uuid):
-                table.refresh()
+            if (current := _landed(table, commit_uuid)) is not None:
+                _copy_table_state(current, table)
                 return _counts(table, commit_uuid)
             if not isinstance(catalog._raised, CommitFailedException):
                 msg = "a failed Iceberg commit may still land"

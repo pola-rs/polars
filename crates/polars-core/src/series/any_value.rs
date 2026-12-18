@@ -14,7 +14,7 @@ use crate::datatypes::time_unit::time_unit_conversion_error;
 #[cfg(feature = "dtype-struct")]
 use crate::prelude::any_value::arr_to_any_value;
 use crate::prelude::*;
-use crate::utils::any_values_to_supertype;
+use crate::utils::{any_values_to_supertype, match_struct_fields};
 
 /// How values that do not match the target dtype are converted.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,7 +114,7 @@ impl Series {
                 // Use the finest time unit(s), so that mixed-unit values can be
                 // represented without loss of precision (top-level datetimes and
                 // durations resolve this while building, avoiding a separate pass).
-                mut dt if dt.is_nested() && dt.contains_time_units() => {
+                mut dt if dt.is_nested() && dt.contains_time_unit(|_| true) => {
                     dt.merge_finest_time_units_from(
                         values.iter().filter(|v| !v.is_null()).map(|v| v.dtype()),
                     );
@@ -264,6 +264,8 @@ impl Series {
                 .cast(&DataType::Array(inner.clone(), *size))?,
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(fields) => any_values_to_struct(values, Some(fields), mode)?,
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(fields) => any_values_to_union(values, dtype, fields, mode)?,
             #[cfg(feature = "object")]
             DataType::Object(_) => any_values_to_object(values)?,
             DataType::Null => any_values_to_null(values, strict)?,
@@ -822,6 +824,21 @@ fn any_values_to_decimal(
     builder.finish().into_decimal(precision, scale)
 }
 
+/// Casts the values of one list to `dtype`, raising if `strict` and a non-null value, at any
+/// nesting level, becomes null.
+fn cast_list_values(values: &Series, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
+    if !strict {
+        return values.cast(dtype);
+    }
+    // A strict cast rejects structs with other fields, which building from values accepts.
+    let shape = match_struct_fields(values.dtype(), dtype, true);
+    if &shape == values.dtype() {
+        values.strict_cast(dtype)
+    } else {
+        values.cast(&shape)?.strict_cast(dtype)
+    }
+}
+
 fn any_values_to_list(
     avs: &[AnyValue],
     inner_type: &DataType,
@@ -877,19 +894,14 @@ fn any_values_to_list(
                     AnyValue::List(b) => {
                         // (if strict, values that overflow a time unit raise, at any nesting level)
                         let rescaled;
-                        let b = if strict && inner_type.contains_time_units() {
+                        let b = if strict && inner_type.contains_time_unit(|_| true) {
                             rescaled = b.cast_time_units_like(inner_type, true)?;
                             &rescaled
                         } else {
                             b
                         };
-                        match b.cast(inner_type) {
-                            Ok(casted) => {
-                                if casted.null_count() != b.null_count() {
-                                    valid = !strict;
-                                }
-                                builder.append_series(&casted)?;
-                            },
+                        match cast_list_values(b, inner_type, strict) {
+                            Ok(casted) => builder.append_series(&casted)?,
                             Err(_) => {
                                 valid = false;
                                 for _ in 0..b.len() {
@@ -968,11 +980,8 @@ fn any_values_to_array(
                     if b.dtype() == inner_type {
                         to_arr(b)
                     } else {
-                        let s = match b.cast(inner_type) {
-                            Ok(out) => {
-                                valid &= out.null_count() == b.null_count();
-                                out
-                            },
+                        let s = match cast_list_values(b, inner_type, strict) {
+                            Ok(out) => out,
                             Err(_) => {
                                 valid = false;
                                 Series::full_null(b.name().clone(), b.len(), inner_type)
@@ -1237,6 +1246,159 @@ fn any_values_to_object(values: &[AnyValue]) -> PolarsResult<Series> {
     }
 
     Ok(builder.to_series())
+}
+
+#[cfg(feature = "dtype-union")]
+fn any_values_to_union(
+    values: &[AnyValue],
+    dtype: &DataType,
+    fields: &UnionFields,
+    mode: Strictness,
+) -> PolarsResult<Series> {
+    use polars_arrow::array::LargeUnionArray;
+
+    let strict = mode != Strictness::NonStrict;
+
+    let mut types = Vec::with_capacity(values.len());
+    let mut offsets = Vec::with_capacity(values.len());
+    let mut child_values: Vec<Vec<AnyValue>> = vec![Vec::new(); fields.len()];
+    for av in values {
+        let av_fields = match av {
+            AnyValue::Union(_, _, f) => Some(*f),
+            AnyValue::UnionOwned(payload) => Some(&payload.2),
+            _ => None,
+        };
+        let same_variants = av_fields.is_some_and(|f| f.iter_names().eq(fields.iter_names()));
+        let (tag, value) = match av.union_parts() {
+            Some((tag, value)) if same_variants => (tag, value.clone()),
+            _ if av.is_null() => (0, AnyValue::Null),
+            Some(_) if strict => return Err(invalid_value_error(dtype, av)),
+            Some(_) => (0, AnyValue::Null),
+            None => match union_variant_of_kind(fields, &av.dtype()) {
+                Some(tag) => (tag, av.clone()),
+                None if strict => return Err(no_variant_of_kind_error(dtype, fields, av)),
+                None => (0, AnyValue::Null),
+            },
+        };
+        types.push(tag as i8);
+        offsets.push(child_values[tag].len() as i64);
+        child_values[tag].push(value);
+    }
+
+    let children = child_values
+        .iter()
+        .zip(fields.iter())
+        .map(|(values, field)| {
+            // Python values arrive in their own dtype (a `float` as `Float64`), so they convert
+            // as in a Series of the variant's dtype, but strictly no value may become null.
+            let mode = if strict {
+                Strictness::Checked
+            } else {
+                Strictness::NonStrict
+            };
+            let s = Series::from_any_values_and_dtype_unnamed(values, field.dtype(), mode, false)
+                .with_context(|| {
+                format!("while building variant `{}` of `{dtype}`", field.name())
+            })?;
+            Ok(s.to_physical_repr().rechunk().chunks()[0].clone())
+        })
+        .collect::<PolarsResult<Vec<_>>>()?;
+
+    // A slot is valid iff its child value is: that covers nulls and failed non-strict casts.
+    let validity = Bitmap::opt_from_iter(
+        types
+            .iter()
+            .zip(&offsets)
+            .map(|(&t, &o)| children[t as usize].is_valid(o as usize)),
+    );
+
+    let arr = LargeUnionArray::try_new(
+        dtype.to_physical_arrow(CompatLevel::newest()),
+        types.into(),
+        offsets.into(),
+        children,
+        validity,
+    )?;
+    // SAFETY: the chunk has the physical arrow dtype of `dtype`.
+    Ok(unsafe {
+        Series::from_chunks_and_dtype_unchecked(PlSmallStr::EMPTY, vec![arr.boxed()], dtype)
+    })
+}
+
+/// The variant of `fields` that takes a value of dtype `value` given without a variant: the only
+/// one of the value's kind, so that integers go to the integer variant and strings to the
+/// string-like one.
+#[cfg(feature = "dtype-union")]
+pub fn union_variant_of_kind(fields: &UnionFields, value: &DataType) -> Option<usize> {
+    let mut matches = variants_of_kind(fields, value);
+    match (matches.next(), matches.next()) {
+        (Some(tag), None) => Some(tag),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+fn variants_of_kind<'a>(
+    fields: &'a UnionFields,
+    value: &'a DataType,
+) -> impl Iterator<Item = usize> + 'a {
+    fields
+        .iter()
+        .enumerate()
+        .filter(move |(_, f)| takes_kind_of(f.dtype(), value))
+        .map(|(tag, _)| tag)
+}
+
+#[cfg(feature = "dtype-union")]
+fn no_variant_of_kind_error(dtype: &DataType, fields: &UnionFields, av: &AnyValue) -> PolarsError {
+    let value = av.dtype();
+    let names = variants_of_kind(fields, &value)
+        .map(|tag| format!("`{}`", fields.variant(tag).name()))
+        .collect::<Vec<_>>();
+    let which = if names.is_empty() {
+        "none of its variants".to_string()
+    } else {
+        format!("more than one of its variants ({})", names.join(", "))
+    };
+    polars_err!(
+        SchemaMismatch:
+        "cannot tell which variant of `{dtype}` the value {av} of type `{value}` belongs \
+        to: {which} take values of that kind; use `union_value` to pick one"
+    )
+}
+
+/// Whether a variant of dtype `variant` takes values of dtype `value`; a nested union takes them
+/// if exactly one of its variants does.
+#[cfg(feature = "dtype-union")]
+fn takes_kind_of(variant: &DataType, value: &DataType) -> bool {
+    use DataType as D;
+    match (variant, value) {
+        (D::Union(fields), v) if !matches!(v, D::Union(_)) => {
+            union_variant_of_kind(fields, v).is_some()
+        },
+        (_, v) if v.is_integer() => variant.is_integer(),
+        (_, v) if v.is_float() => variant.is_float(),
+        (_, D::String) => variant.is_string() || variant.is_categorical() || variant.is_enum(),
+        (_, D::List(_)) => variant.is_list() || variant.is_array(),
+        // Both are written as a dict in Python.
+        #[cfg(any(feature = "dtype-struct", feature = "dtype-map"))]
+        (_, v) if is_dict_like(v) => is_dict_like(variant),
+        (_, v) => std::mem::discriminant(v) == std::mem::discriminant(variant),
+    }
+}
+
+#[cfg(all(
+    feature = "dtype-union",
+    any(feature = "dtype-struct", feature = "dtype-map")
+))]
+fn is_dict_like(dtype: &DataType) -> bool {
+    match dtype {
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(_) => true,
+        #[cfg(feature = "dtype-map")]
+        DataType::Map(..) => true,
+        _ => false,
+    }
 }
 
 fn invalid_value_error(dtype: &DataType, value: &AnyValue) -> PolarsError {

@@ -9,7 +9,9 @@ use polars_core::frame::DataFrame;
 use polars_core::runtime::ASYNC;
 use polars_error::PolarsResult;
 use polars_expr::state::ExecutionState;
+use polars_ooc::SpillMetricAggregator;
 use polars_utils::aliases::PlHashSet;
+use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
 use polars_utils::vec::reuse_vec;
 use slotmap::{SecondaryMap, SparseSecondaryMap};
@@ -33,6 +35,10 @@ pub struct StreamingExecutionState {
     /// belongs to.
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
 
+    /// The aggregator for the metrics of the spill contexts of the node this
+    /// state belongs to.
+    pub spill_metrics: Option<Arc<SpillMetricAggregator>>,
+
     query_tasks_send: Sender<JoinHandle<PolarsResult<()>>>,
     subphase_tasks_send: Sender<JoinHandle<PolarsResult<()>>>,
 }
@@ -40,6 +46,24 @@ pub struct StreamingExecutionState {
 impl StreamingExecutionState {
     pub fn task_metrics(&self) -> Option<&TaskMetricAggregator> {
         self.task_metrics.as_deref()
+    }
+
+    /// Creates a spill context with `new` that reports to the metrics of this
+    /// state's node.
+    pub fn spill_context<C>(
+        &self,
+        name: PlSmallStr,
+        new: impl FnOnce(
+            PlSmallStr,
+            Option<Arc<TaskMetricAggregator>>,
+            Option<&SpillMetricAggregator>,
+        ) -> C,
+    ) -> C {
+        new(
+            name,
+            self.task_metrics.clone(),
+            self.spill_metrics.as_deref(),
+        )
     }
 
     /// Spawns a task which is awaited at the end of the query. Spawned once the query has ended
@@ -138,6 +162,44 @@ fn find_runnable_subgraph(graph: &mut Graph) -> (PlHashSet<GraphNodeKey>, Vec<Lo
     expand_ready_subgraph(graph, to_run)
 }
 
+/// Orders the nodes of a subgraph such that each node comes after the nodes it sends to in the
+/// subgraph, as the receive port of a physical pipe must be initialized before its send port.
+fn spawn_order(
+    graph: &Graph,
+    nodes: &PlHashSet<GraphNodeKey>,
+    physical_pipes: &SecondaryMap<LogicalPipeKey, PhysicalPipe>,
+) -> Vec<GraphNodeKey> {
+    let mut ready = Vec::new();
+    let mut num_send_ports_not_yet_ready = SparseSecondaryMap::new();
+    for node_key in nodes {
+        let num_outputs_in_subgraph = graph.nodes[*node_key]
+            .outputs
+            .iter()
+            .filter(|o| physical_pipes.contains_key(**o))
+            .count();
+        num_send_ports_not_yet_ready.insert(*node_key, num_outputs_in_subgraph);
+        if num_outputs_in_subgraph == 0 {
+            ready.push(*node_key);
+        }
+    }
+
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(node_key) = ready.pop() {
+        order.push(node_key);
+        for input in &graph.nodes[node_key].inputs {
+            if physical_pipes.contains_key(*input) {
+                let sender = graph.pipes[*input].sender;
+                let count = &mut num_send_ports_not_yet_ready[sender];
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(sender);
+                }
+            }
+        }
+    }
+    order
+}
+
 /// Runs the given subgraph. Assumes the set of pipes is correct for the subgraph.
 fn run_subgraph(
     graph: &mut Graph,
@@ -162,40 +224,21 @@ fn run_subgraph(
         );
     }
 
-    // We do a topological sort of the graph: we want to spawn each node,
-    // starting with the sinks and moving backwards. This order is important
-    // for the initialization of physical pipes - the receive port must be
-    // initialized first.
-    let mut ready = Vec::new();
-    let mut num_send_ports_not_yet_ready = SecondaryMap::new();
-    for node_key in nodes {
-        let node = &graph.nodes[*node_key];
-        let num_outputs_in_subgraph = node
-            .outputs
-            .iter()
-            .filter(|o| physical_pipes.contains_key(**o))
-            .count();
-        num_send_ports_not_yet_ready.insert(*node_key, num_outputs_in_subgraph);
-        if num_outputs_in_subgraph == 0 {
-            ready.push(*node_key);
-        }
-    }
+    // Detach the nodes from the graph so we can mutably borrow all of them at once.
+    let mut detached: Vec<(GraphNodeKey, GraphNode)> = spawn_order(graph, nodes, &physical_pipes)
+        .into_iter()
+        .map(|key| (key, graph.nodes.detach(key).unwrap()))
+        .collect();
 
-    executor::task_scope(None, |scope| {
-        // Using SlotMap::iter_mut we can get simultaneous mutable references. By storing them and
-        // removing the references from the secondary map as we do our topological sort we ensure
-        // they are unique.
-        let mut node_refs: SecondaryMap<GraphNodeKey, &mut GraphNode> =
-            graph.nodes.iter_mut().collect();
-
+    let result = executor::task_scope(None, |scope| {
         // Initialize tasks.
         let mut join_handles = Vec::new();
         let mut input_pipes = Vec::new();
         let mut output_pipes = Vec::new();
         let mut recv_ports = Vec::new();
         let mut send_ports = Vec::new();
-        while let Some(node_key) = ready.pop() {
-            let node = node_refs.remove(node_key).unwrap();
+        for (node_key, node) in &mut detached {
+            let node_key = *node_key;
 
             // Temporarily remove the physical pipes from the SecondaryMap so that we can mutably
             // borrow them simultaneously.
@@ -237,20 +280,6 @@ fn run_subgraph(
             for (input, input_pipe) in node.inputs.iter().zip(input_pipes.drain(..)) {
                 if let Some(pipe) = input_pipe {
                     physical_pipes.insert(*input, pipe);
-
-                    // For all the receive ports we just initialized inside spawn(), decrement
-                    // the num_send_ports_not_yet_ready for the node it was connected to and mark
-                    // the node as ready to spawn if all its send ports are connected to
-                    // initialized recv ports.
-                    let sender = graph.pipes[*input].sender;
-                    if let Some(count) = num_send_ports_not_yet_ready.get_mut(sender) {
-                        if *count > 0 {
-                            *count -= 1;
-                            if *count == 0 {
-                                ready.push(sender);
-                            }
-                        }
-                    }
                 }
             }
             for (output, output_pipe) in node.outputs.iter().zip(output_pipes.drain(..)) {
@@ -281,9 +310,12 @@ fn run_subgraph(
             }
             PolarsResult::Ok(())
         })
-    })?;
+    });
 
-    Ok(())
+    for (key, node) in detached {
+        graph.nodes.reattach(key, node);
+    }
+    result
 }
 
 pub fn execute_graph(
@@ -300,13 +332,18 @@ pub fn execute_graph(
         query_tasks_send,
         subphase_tasks_send,
         task_metrics: None,
+        spill_metrics: None,
     };
     let node_states: SecondaryMap<GraphNodeKey, StreamingExecutionState> = graph
         .nodes
         .keys()
         .map(|key| {
             let mut node_state = state.clone();
-            node_state.task_metrics = metrics.as_ref().map(|m| m.lock().node_task_metrics(key));
+            if let Some(metrics) = &metrics {
+                let mut metrics = metrics.lock();
+                node_state.task_metrics = Some(metrics.node_task_metrics(key));
+                node_state.spill_metrics = Some(metrics.node_spill_metrics(key));
+            }
             (key, node_state)
         })
         .collect();

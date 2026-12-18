@@ -552,7 +552,7 @@ pub fn pushdown_eligibility(
             let input_schema = input_schema.get_or_insert_with(|| input_ir.schema(ir_arena));
             (is_parquet_scan
                 && substitutable_cast_input(e.node(), expr_arena, input_schema).is_some())
-                || order_keeping_column(e.node(), expr_arena, input_schema).is_some()
+                || is_order_keeping_column(e.node(), expr_arena, input_schema)
         };
         if can_substitute {
             substitutions.insert(e.output_name().clone(), e.node());

@@ -4,16 +4,16 @@
 //! The output is checked against the contract before the scan is built.
 use std::sync::Arc;
 
-use polars::prelude::{CastColumnsPolicy, DataType, DslPlan, Field, PlIndexMap};
 use polars_arrow::array::{Array, PrimitiveArray, StaticArray, StructArray, Utf8ViewArray};
 use polars_arrow::datatypes::{
     ArrowDataType, ArrowSchema as PolarsArrowSchema, Field as ArrowField, TimeUnit,
 };
 use polars_buffer::Buffer;
-use polars_core::prelude::{Column, PlHashSet};
+use polars_core::prelude::{Column, DataType, Field, PlHashSet};
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_io::cloud::CloudOptions;
+use polars_io_ext_ffi::common::ArrowArrayStream;
 use polars_io_ext_ffi::iceberg_v2::{
     ICEBERG_TYPE_KEY, Output, OutputHeader, Plugin, Request, path_to_open,
 };
@@ -21,49 +21,61 @@ use polars_plan::dsl::deletion::{
     IcebergDeletionFiles, IcebergEqualityDeleteFile, IcebergEqualityGroup, IcebergEqualityRefs,
     IcebergFileDeletes, IcebergPositionDeletes,
 };
-use polars_utils::aliases::PlHashMap;
+use polars_plan::dsl::{DslPlan, FileLineage, RowLineage};
+use polars_utils::aliases::{PlHashMap, PlIndexMap};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 
-use super::convert::{
+use crate::convert::{
     Files, ResolvedScan, build_scan, import_arrow_schema, import_struct_series,
     import_struct_stream, parse_field_id, position_deletes, resolved_scan,
 };
-use super::host::call_plugin;
-use super::metadata_cache::ScopedMetadataCache;
+use crate::host::call_plugin;
+use crate::{HostError, HostResult, LineageColumns, PLUGIN_NAME, ScanOptions};
 
-/// Plan the scan with the plugin. Blocks; must be called without the GIL.
-pub(super) fn scan(
+/// Reserved Iceberg field IDs of the row lineage metadata columns.
+const ROW_ID_FIELD_ID: &str = "2147483540";
+const LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID: &str = "2147483539";
+
+/// Plan the scan with the plugin.
+pub(crate) fn scan(
     plugin: &Plugin,
-    plugin_name: &str,
     request: &Request,
-    cloud_options: Option<CloudOptions>,
-    metadata_cache: Option<ScopedMetadataCache>,
-    cast_columns_policy: CastColumnsPolicy,
-    name_mapping: Option<PlHashMap<u32, Vec<PlSmallStr>>>,
-) -> PolarsResult<DslPlan> {
+    options: ScanOptions,
+) -> HostResult<DslPlan> {
+    let ScanOptions {
+        cloud_options,
+        metadata_cache,
+        cast_columns_policy,
+        name_mapping,
+        row_lineage,
+    } = options;
     let output = call_plugin(
-        plugin_name,
+        PLUGIN_NAME,
         request.v1.verbose,
         cloud_options.clone(),
         metadata_cache,
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;
-    let scan = import_output(output, name_mapping.as_ref())?;
-    build_scan(scan, cloud_options, cast_columns_policy, name_mapping)
+    let scan = import_output(output, name_mapping.as_ref(), row_lineage)?;
+    Ok(build_scan(
+        scan,
+        cloud_options,
+        cast_columns_policy,
+        name_mapping,
+    )?)
 }
 
 /// Testing only: the `files` rows of the plugin's output, with the column types checked as for a
 /// scan.
-pub(super) fn files_for_testing(
+pub fn files_for_testing(
     plugin: &Plugin,
-    plugin_name: &str,
     request: &Request,
     cloud_options: Option<CloudOptions>,
-) -> PolarsResult<polars_core::frame::DataFrame> {
+) -> HostResult<polars_core::frame::DataFrame> {
     let output = call_plugin(
-        plugin_name,
+        PLUGIN_NAME,
         request.v1.verbose,
         cloud_options,
         None,
@@ -82,7 +94,8 @@ pub(super) fn files_for_testing(
 fn import_output(
     output: Output,
     name_mapping: Option<&PlHashMap<u32, Vec<PlSmallStr>>>,
-) -> PolarsResult<ResolvedScan> {
+    row_lineage: Option<LineageColumns>,
+) -> HostResult<ResolvedScan> {
     let Output {
         header,
         schema,
@@ -96,7 +109,30 @@ fn import_output(
     check_types(&schema, "schema")?;
     let keys = import_arrow_schema(equality_keys)?;
     check_types(&keys, "equality_keys")?;
+    Ok(import_rows(
+        header,
+        schema,
+        files,
+        table_values,
+        keys,
+        equality_groups,
+        name_mapping,
+        row_lineage,
+    )?)
+}
 
+/// The scan of an output whose header and schemas are imported.
+#[allow(clippy::too_many_arguments)]
+fn import_rows(
+    header: OutputHeader,
+    schema: PolarsArrowSchema,
+    files: ArrowArrayStream,
+    table_values: ArrowArrayStream,
+    keys: PolarsArrowSchema,
+    equality_groups: ArrowArrayStream,
+    name_mapping: Option<&PlHashMap<u32, Vec<PlSmallStr>>>,
+    row_lineage: Option<LineageColumns>,
+) -> PolarsResult<ResolvedScan> {
     let files = Files::from_frame(
         struct_rows(import_struct_series(files)?, "files")?
             .map(|s| polars_core::frame::DataFrame::new(s.len(), fields(&s)?))
@@ -206,7 +242,43 @@ fn import_output(
         equality_groups: Buffer::from(groups),
     };
     deletes.validate(Some(n))?;
-    resolved_scan(header, schema, &files, table_values, deletes)
+    let mut scan = resolved_scan(header, schema, &files, table_values, deletes)?;
+    // Lineage can be enabled for a query that reads neither column.
+    if let Some(columns) = row_lineage.filter(|c| c.row_id || c.last_updated_sequence_number) {
+        let sources = if n == 0 {
+            Buffer::default()
+        } else {
+            let first_row_ids = files.required("first_row_id")?.i64()?;
+            let sequence_numbers = files.required("data_sequence_number")?.i64()?;
+            (0..n)
+                .map(|i| FileLineage::new(first_row_ids.get(i), sequence_numbers.get(i)))
+                .collect()
+        };
+        let row_id = columns.row_id.then(|| PlSmallStr::from_static("_row_id"));
+        let last_updated_sequence_number = columns
+            .last_updated_sequence_number
+            .then(|| PlSmallStr::from_static("_last_updated_sequence_number"));
+        for (name, field_id) in [
+            (&row_id, ROW_ID_FIELD_ID),
+            (
+                &last_updated_sequence_number,
+                LAST_UPDATED_SEQUENCE_NUMBER_FIELD_ID,
+            ),
+        ] {
+            if let Some(name) = name {
+                let field = ArrowField::new(name.clone(), ArrowDataType::Int64, true)
+                    .with_metadata([("PARQUET:field_id".into(), field_id.into())].into());
+                scan.arrow_schema.with_column(name.clone(), field);
+                scan.schema.with_column(name.clone(), DataType::Int64);
+            }
+        }
+        scan.row_lineage = Some(RowLineage {
+            row_id,
+            last_updated_sequence_number,
+            sources,
+        });
+    }
+    Ok(scan)
 }
 
 /// The types of the `files` columns, checked before any value is read.
@@ -248,8 +320,8 @@ fn check_file_types(files: &Files) -> PolarsResult<()> {
 /// The Arrow types of `schema` or `equality_keys`, nested fields included, before any conversion:
 /// a field with `ICEBERG:type` is refused as not implemented, a type `iceberg.v2` does not use as
 /// malformed.
-fn check_types(schema: &PolarsArrowSchema, what: &str) -> PolarsResult<()> {
-    fn check(field: &ArrowField, parent: &str, what: &str) -> PolarsResult<()> {
+fn check_types(schema: &PolarsArrowSchema, what: &str) -> HostResult<()> {
+    fn check(field: &ArrowField, parent: &str, what: &str) -> HostResult<()> {
         use ArrowDataType as D;
         let path = if parent.is_empty() {
             field.name.to_string()
@@ -261,10 +333,9 @@ fn check_types(schema: &PolarsArrowSchema, what: &str) -> PolarsResult<()> {
             .as_ref()
             .and_then(|m| m.get(ICEBERG_TYPE_KEY))
         {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+            return Err(HostError::NotImplemented(format!(
                 "iceberg: unsupported: type {ty:?} of field {path:?}"
-            ))
-            .into());
+            )));
         }
         match &field.dtype {
             D::Null
@@ -294,10 +365,11 @@ fn check_types(schema: &PolarsArrowSchema, what: &str) -> PolarsResult<()> {
             D::Map(entries, _) if matches!(&entries.dtype, D::Struct(kv) if kv.len() == 2) => {
                 check(entries, &path, what)
             },
-            dtype => polars_bail!(
+            dtype => Err(polars_err!(
                 ComputeError: "iceberg plugin {what}: field {path:?} has type {dtype:?}, which \
                 iceberg.v2 does not use"
-            ),
+            )
+            .into()),
         }
     }
     schema.iter_values().try_for_each(|f| check(f, "", what))

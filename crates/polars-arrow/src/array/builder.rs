@@ -5,6 +5,7 @@ use crate::array::binview::BinaryViewArrayGenericBuilder;
 use crate::array::boolean::BooleanArrayBuilder;
 use crate::array::fixed_size_binary::FixedSizeBinaryArrayBuilder;
 use crate::array::fixed_size_list::FixedSizeListArrayBuilder;
+use crate::array::large_union::LargeUnionArrayBuilder;
 use crate::array::list::ListArrayBuilder;
 use crate::array::null::NullArrayBuilder;
 use crate::array::struct_::StructArrayBuilder;
@@ -338,6 +339,16 @@ impl ArrayBuilder for Box<dyn ArrayBuilder> {
 
 /// Construct an ArrayBuilder for the given type.
 pub fn make_builder(dtype: &ArrowDataType) -> Box<dyn ArrayBuilder> {
+    make_builder_impl(dtype, false)
+}
+
+/// Construct an ArrayBuilder for the given type that shares the values of each nested list when
+/// they all come from one slice.
+pub(crate) fn make_incremental_builder(dtype: &ArrowDataType) -> Box<dyn ArrayBuilder> {
+    make_builder_impl(dtype, true)
+}
+
+fn make_builder_impl(dtype: &ArrowDataType, defer_list_values: bool) -> Box<dyn ArrayBuilder> {
     use PhysicalType::*;
     match dtype.to_physical_type() {
         Null => Box::new(NullArrayBuilder::new(dtype.clone())),
@@ -351,10 +362,15 @@ pub fn make_builder(dtype: &ArrowDataType) -> Box<dyn ArrayBuilder> {
             let ArrowDataType::LargeList(inner_dt) = dtype else {
                 unreachable!()
             };
-            Box::new(ListArrayBuilder::<i64, _>::new(
-                dtype.clone(),
-                make_builder(inner_dt.dtype()),
-            ))
+            let values = make_builder_impl(inner_dt.dtype(), defer_list_values);
+            if defer_list_values {
+                Box::new(ListArrayBuilder::<i64, _>::new(
+                    dtype.clone(),
+                    DeferredValuesBuilder::new(values),
+                ))
+            } else {
+                Box::new(ListArrayBuilder::<i64, _>::new(dtype.clone(), values))
+            }
         },
         FixedSizeList => {
             let ArrowDataType::FixedSizeList(inner_dt, _) = dtype else {
@@ -362,21 +378,156 @@ pub fn make_builder(dtype: &ArrowDataType) -> Box<dyn ArrayBuilder> {
             };
             Box::new(FixedSizeListArrayBuilder::new(
                 dtype.clone(),
-                make_builder(inner_dt.dtype()),
+                make_builder_impl(inner_dt.dtype(), defer_list_values),
             ))
         },
         Struct => {
             let ArrowDataType::Struct(fields) = dtype else {
                 unreachable!()
             };
-            let builders = fields.iter().map(|f| make_builder(f.dtype())).collect();
+            let builders = fields
+                .iter()
+                .map(|f| make_builder_impl(f.dtype(), defer_list_values))
+                .collect();
             Box::new(StructArrayBuilder::new(dtype.clone(), builders))
         },
+        LargeUnion => Box::new(LargeUnionArrayBuilder::new(dtype.clone())),
         BinaryView => Box::new(BinaryViewArrayGenericBuilder::<[u8]>::new(dtype.clone())),
         Utf8View => Box::new(BinaryViewArrayGenericBuilder::<str>::new(dtype.clone())),
 
         List | Binary | Utf8 | LargeUtf8 | Map | Union | Dictionary(_) => {
             unimplemented!()
         },
+    }
+}
+
+/// Holds the first non-empty slice it is extended with, and copies it into `builder` only when
+/// more values arrive, so that values coming from one slice are shared.
+struct DeferredValuesBuilder<B: ArrayBuilder> {
+    builder: B,
+    /// Only set while `builder` is empty.
+    held: Option<Box<dyn Array>>,
+}
+
+impl<B: ArrayBuilder> DeferredValuesBuilder<B> {
+    fn new(builder: B) -> Self {
+        Self {
+            builder,
+            held: None,
+        }
+    }
+
+    /// Copies the held slice into `builder`, with room for `additional` more elements.
+    fn materialize(&mut self, additional: usize) {
+        if let Some(held) = self.held.take() {
+            self.builder.reserve(held.len() + additional);
+            // The slice was only held because sharing it was allowed.
+            self.builder.extend(&*held, ShareStrategy::Always);
+        }
+    }
+}
+
+impl<B: ArrayBuilder> ArrayBuilder for DeferredValuesBuilder<B> {
+    fn dtype(&self) -> &ArrowDataType {
+        self.builder.dtype()
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        // Reserving while nothing is copied yet could allocate for values that end up shared.
+        if self.builder.len() > 0 {
+            self.builder.reserve(additional);
+        }
+    }
+
+    fn freeze(mut self) -> Box<dyn Array> {
+        match self.held.take() {
+            Some(held) => held,
+            None => self.builder.freeze(),
+        }
+    }
+
+    fn freeze_reset(&mut self) -> Box<dyn Array> {
+        match self.held.take() {
+            Some(held) => held,
+            None => self.builder.freeze_reset(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.held.as_ref().map_or(0, |held| held.len()) + self.builder.len()
+    }
+
+    fn extend_nulls(&mut self, length: usize) {
+        if length > 0 {
+            self.materialize(length);
+            self.builder.extend_nulls(length);
+        }
+    }
+
+    fn subslice_extend(
+        &mut self,
+        other: &dyn Array,
+        start: usize,
+        length: usize,
+        share: ShareStrategy,
+    ) {
+        if length == 0 {
+            return;
+        }
+        if self.held.is_none() && self.builder.len() == 0 && matches!(share, ShareStrategy::Always)
+        {
+            self.held = Some(other.sliced(start, length));
+        } else {
+            self.materialize(length);
+            self.builder.subslice_extend(other, start, length, share);
+        }
+    }
+
+    fn subslice_extend_repeated(
+        &mut self,
+        other: &dyn Array,
+        start: usize,
+        length: usize,
+        repeats: usize,
+        share: ShareStrategy,
+    ) {
+        if repeats == 1 {
+            self.subslice_extend(other, start, length, share);
+        } else if length > 0 && repeats > 0 {
+            self.materialize(length * repeats);
+            self.builder
+                .subslice_extend_repeated(other, start, length, repeats, share);
+        }
+    }
+
+    fn subslice_extend_each_repeated(
+        &mut self,
+        other: &dyn Array,
+        start: usize,
+        length: usize,
+        repeats: usize,
+        share: ShareStrategy,
+    ) {
+        if repeats == 1 {
+            self.subslice_extend(other, start, length, share);
+        } else if length > 0 && repeats > 0 {
+            self.materialize(length * repeats);
+            self.builder
+                .subslice_extend_each_repeated(other, start, length, repeats, share);
+        }
+    }
+
+    unsafe fn gather_extend(&mut self, other: &dyn Array, idxs: &[IdxSize], share: ShareStrategy) {
+        if !idxs.is_empty() {
+            self.materialize(idxs.len());
+            unsafe { self.builder.gather_extend(other, idxs, share) };
+        }
+    }
+
+    fn opt_gather_extend(&mut self, other: &dyn Array, idxs: &[IdxSize], share: ShareStrategy) {
+        if !idxs.is_empty() {
+            self.materialize(idxs.len());
+            self.builder.opt_gather_extend(other, idxs, share);
+        }
     }
 }

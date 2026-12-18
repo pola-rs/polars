@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     import pyiceberg.table
 
     from polars import LazyFrame
-    from polars._typing import StorageOptionsDict
+    from polars._typing import RowLineageColumns, StorageOptionsDict
 
 # Python distribution name of the plugin, as used with pip.
 PLUGIN_PACKAGE_NAME = "polars_iceberg"
@@ -131,6 +131,7 @@ def plugin_scan(
     user_storage_options: StorageOptionsDict | None,
     catalog_name: str | None = None,
     schema_id: int | None = None,
+    row_lineage: RowLineageColumns | None = None,
 ) -> LazyFrame:
     """
     Plan the scan of `tbl` with the plugin; returns the native parquet scan.
@@ -217,6 +218,7 @@ def plugin_scan(
                 metadata_cache_scope=metadata_cache_scope,
                 name_mapping=name_mapping_by_field_id(tbl),
                 schema_id=schema_id,
+                row_lineage=row_lineage,
             )
         )
     except NotImplementedError as e:
@@ -342,20 +344,26 @@ def _native_storage_options(
     table: pyiceberg.table.Table,
     user_storage_options: Mapping[str, Any] | None,
     source: str | None = None,
+    properties: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """
     Object store options for Polars' own reads and writes of `table`'s files.
 
     As `_storage_options`, for files at the table's data path, or at `source`
-    (a file to read) if that is on another backend. With FileIO properties that
-    have no object store equivalent, the user's storage options alone.
+    (a file to read) if that is on another backend. `properties` replace the table's
+    FileIO properties if given. With FileIO properties that have no object store
+    equivalent, the user's storage options alone.
     """
     location = _data_location(table)
     # Files on another backend (e.g. added from elsewhere) take its properties.
     if source is not None and _backend(source) != _backend(location):
         location = source
     try:
-        return _storage_options(table.io.properties, location, user_storage_options)
+        return _storage_options(
+            table.io.properties if properties is None else properties,
+            location,
+            user_storage_options,
+        )
     except NotImplementedError as e:
         if verbose():
             eprint(f"{e}; using the user's storage options only")
