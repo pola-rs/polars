@@ -341,6 +341,19 @@ pub(super) fn process_binary(
     let (right, type_right): (&AExpr, DataType) =
         unpack!(get_aexpr_and_type(expr_arena, node_right, input_schema));
 
+    #[cfg(feature = "dtype-union")]
+    if matches!(
+        op,
+        Operator::Lt | Operator::Gt | Operator::LtEq | Operator::GtEq
+    ) {
+        for dtype in [&type_left, &type_right] {
+            polars_ensure!(
+                !dtype.contains_union(),
+                InvalidOperation: "`{op}` is not supported for `{dtype}`: unions have no order"
+            );
+        }
+    }
+
     match (&type_left, &type_right) {
         (Unknown(UnknownKind::Any), Unknown(UnknownKind::Any)) => return Ok(None),
         (

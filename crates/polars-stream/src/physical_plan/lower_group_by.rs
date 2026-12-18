@@ -345,6 +345,8 @@ fn try_lower_elementwise_scalar_agg_expr(
     match expr_arena.get(expr) {
         // Should be handled separately in `Eval`.
         AExpr::Element | AExpr::EvalColumn(_) => unreachable!(),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => unreachable!(),
 
         AExpr::StructField(_) => {
             // Reflecting StructEval expr state is not yet supported.
@@ -414,6 +416,28 @@ fn try_lower_elementwise_scalar_agg_expr(
                 evaluation,
                 variant,
                 columns: Vec::new(),
+            }))
+        },
+
+        // The values that the arms read are not aggregated.
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { inputs, .. } if !inputs.is_empty() => None,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch {
+            expr,
+            names,
+            arms,
+            default,
+            inputs: _,
+        } => {
+            let (expr, names, arms, default) = (*expr, names.clone(), arms.clone(), *default);
+            let expr = lower_rec!(expr)?;
+            Some(expr_arena.add(AExpr::UnionMatch {
+                expr,
+                names,
+                arms,
+                default,
+                inputs: Vec::new(),
             }))
         },
 

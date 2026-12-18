@@ -20,11 +20,10 @@ use crate::iceberg::manifest::{
     DataFile, MANIFEST_CONTENT_DATA, MANIFEST_CONTENT_DELETES, ManifestEntry, ManifestFile,
     STATUS_ADDED, parse_manifest, parse_manifest_list,
 };
+use crate::iceberg::metadata::{Snapshot, Table};
 use crate::iceberg::prune::Pruner;
 use crate::iceberg::resolve::Contract;
-use crate::iceberg::spec::{
-    PartitionSpec, PrimitiveType, Schema, Snapshot, Table, Transform, Type,
-};
+use crate::iceberg::spec::{PartitionSpec, PrimitiveType, Schema, Transform, Type};
 use crate::iceberg::values::parse_uuid;
 
 /// Maximum number of manifests fetched and decoded concurrently.
@@ -241,6 +240,7 @@ async fn plan_incremental(
 
     let append_ids: PlHashSet<i64> = append_snapshots.iter().map(|s| s.snapshot_id).collect();
 
+    // Newest list first: the first occurrence of a manifest path supplies its first row ID.
     let mut seen = PlHashSet::default();
     let mut manifests = vec![];
     for snapshot in &append_snapshots {

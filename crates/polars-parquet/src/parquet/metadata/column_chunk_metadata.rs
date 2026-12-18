@@ -23,7 +23,7 @@ use crate::parquet::statistics::Statistics;
 #[derive(Debug)]
 pub struct ColumnChunkMetadata {
     column_chunk: CompactColumnChunk,
-    column_descr: ColumnDescriptorRef,
+    pub(crate) column_descr: ColumnDescriptorRef,
     /// Set for encrypted columns if the file was read with decryption properties.
     decryption: Option<Box<ColumnChunkDecryption>>,
 }
@@ -120,10 +120,17 @@ impl ColumnChunkMetadata {
 
     /// Total number of values in this column chunk. Note that this is not
     /// necessarily the number of rows. E.g. the (nested) array `[[1, 2], [3]]`
-    /// has 2 rows and 3 values.
+    /// has 2 rows and 3 values. Errors if it is negative.
     #[inline]
     pub fn num_values(&self) -> ParquetResult<i64> {
-        Ok(self.compact_metadata()?.num_values)
+        let num_values = self.compact_metadata()?.num_values;
+        if num_values < 0 {
+            return Err(ParquetError::oos(format!(
+                "column '{}' has a negative number of values ({num_values})",
+                self.descriptor().path_in_schema.join("."),
+            )));
+        }
+        Ok(num_values)
     }
 
     /// Null count from the chunk statistics.

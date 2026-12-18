@@ -4,6 +4,7 @@ use std::sync::Arc;
 use futures::FutureExt;
 use polars_async::executor::{self, TaskMetricAggregator};
 use polars_async::primitives::connector;
+use polars_core::prelude::ArrowDataType;
 use polars_error::{PolarsResult, polars_err};
 use polars_io::utils::sync_on_close::SyncOnCloseType;
 use polars_utils::index::NonZeroIdxSize;
@@ -22,6 +23,10 @@ pub trait FileWriterStarter: Send + Sync + 'static {
 
     /// Hints to the sender how morsels should be sized.
     fn target_sink_morsel_size(&self) -> TargetSinkMorselSize;
+
+    /// The arrow dtype each column of the file schema is converted to, for the sender to cut
+    /// morsels whose arrow MAP arrays would overflow; `None` if the writer converts to none.
+    fn arrow_dtypes(&self) -> Option<Arc<[ArrowDataType]>>;
 
     fn start_file_writer(
         &self,

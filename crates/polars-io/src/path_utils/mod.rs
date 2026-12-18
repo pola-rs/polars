@@ -235,9 +235,18 @@ pub fn expanded_from_single_directory(paths: &[PlRefPath], expanded_paths: &[PlR
         || (
             // For cloud paths, we determine that the input path isn't a file by checking that the
             // output path differs.
-            expanded_paths.is_empty() || (paths[0] != expanded_paths[0])
+            expanded_paths.is_empty() || !is_expanded_file(&paths[0], &expanded_paths[0])
         )
     }
+}
+
+/// Whether `expanded` is the file `path` names, also when expansion rewrote its URL.
+fn is_expanded_file(path: &PlRefPath, expanded: &PlRefPath) -> bool {
+    #[cfg(feature = "cloud")]
+    if path.scheme() == Some(CloudScheme::Hf) {
+        return hugging_face::hf_file_uri(path.as_str()).as_deref() == Some(expanded.as_str());
+    }
+    path == expanded
 }
 
 /// Recursively traverses directories and expands globs if `glob` is `true`.
@@ -447,6 +456,7 @@ pub async fn expand_paths_hive(
             if first_path.scheme() == Some(CloudScheme::Hf) {
                 let (expand_start_idx, paths) = hugging_face::expand_paths_hf(
                     paths,
+                    hidden_file_prefix,
                     check_directory_level,
                     cloud_options,
                     glob,
@@ -715,6 +725,20 @@ mod tests {
     use polars_utils::pl_path::PlRefPath;
 
     use super::resolve_homedir;
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn test_hf_expanded_from_single_directory() {
+        use super::expanded_from_single_directory;
+
+        let file = "https://huggingface.co/datasets/ns/r/resolve/main/a%3D1/f.parquet";
+        let expanded = [PlRefPath::new(file)];
+        let is_dir =
+            |path: &str| expanded_from_single_directory(&[PlRefPath::new(path)], &expanded);
+
+        assert!(!is_dir("hf://datasets/ns/r/a=1/f.parquet"));
+        assert!(is_dir("hf://datasets/ns/r/a=1"));
+    }
 
     #[cfg(not(target_os = "windows"))]
     #[test]

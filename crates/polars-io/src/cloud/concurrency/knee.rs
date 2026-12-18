@@ -396,7 +396,7 @@ impl Round {
         let settled_in_use = self.settled_in_use_sum as f64 / (self.ticks - 1) as f64;
         let mean_in_use = self.in_use_sum as f64 / self.ticks as f64;
         (self.bytes_bound && bw > 0.0 && settled_in_use >= self.half_budget())
-            .then(|| mean_in_use / bw)
+            .then_some(mean_in_use / bw)
             .filter(|&lifetime| lifetime > 0.0)
     }
 }
@@ -438,10 +438,9 @@ impl Stats {
     /// tick length in seconds.
     fn push(&mut self, t: &KneeTick, nominal_tick: Duration) -> f64 {
         self.brake.push(t.bytes_in_use, t.bytes_arrived);
-        let tick_secs = self.last_tick.map_or_else(
-            || nominal_tick.as_secs_f64(),
-            |last| t.now.duration_since(last).as_secs_f64(),
-        );
+        let tick_secs = self.last_tick.map_or(nominal_tick.as_secs_f64(), |last| {
+            t.now.duration_since(last).as_secs_f64()
+        });
         self.last_tick = Some(t.now);
         self.round.push(t, tick_secs);
         tick_secs

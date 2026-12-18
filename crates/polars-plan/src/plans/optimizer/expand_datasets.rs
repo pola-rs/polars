@@ -1,4 +1,3 @@
-#[cfg(feature = "python")]
 use std::cell::LazyCell;
 use std::fmt::Debug;
 use std::ops::ControlFlow;
@@ -7,12 +6,11 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use futures::StreamExt;
-use futures::future::LocalBoxFuture;
+use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use polars_core::config;
 use polars_core::error::{PolarsResult, polars_bail, polars_ensure};
 use polars_core::runtime::ASYNC;
-#[cfg(feature = "python")]
 use polars_utils::aliases::{InitHashMaps, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
@@ -25,15 +23,12 @@ use polars_utils::python_function::PythonObject;
 use crate::dsl::MetadataPerSource::Unresolved;
 #[cfg(feature = "python")]
 use crate::dsl::python_dsl::PythonScanSource;
-use crate::dsl::{DslPlan, FileScanDsl, FileScanIR, UnifiedScanArgs};
+use crate::dsl::{Dataset, DslPlan, FileScanDsl, FileScanIR, UnifiedScanArgs};
 use crate::plans::hive::HivePartitionsDf;
-#[cfg(feature = "python")]
 use crate::plans::iterator::ArenaLpIter;
 use crate::plans::optimizer::ApplyScanPredicateFn;
 use crate::plans::optimizer::ir_traversal::ir_graph_traversal;
-#[cfg(feature = "python")]
 use crate::plans::optimizer::projection_pushdown::narrow_expanded_dataset_scan;
-#[cfg(feature = "python")]
 use crate::plans::stats::dataset_scan_stats;
 use crate::plans::{AExpr, Card, IR, is_elementwise_rec, is_inherently_nondeterministic};
 use crate::traversal::visitor::{FnVisitors, SubtreeVisit};
@@ -42,6 +37,24 @@ use crate::utils::aexpr_to_leaf_names_iter;
 #[cfg(feature = "python")]
 pub type PyScanResolveThreadPool = polars_utils::python_thread_pool::PyThreadPool;
 
+/// What the expansions of one pass share.
+#[derive(Clone)]
+struct ExpansionContext {
+    #[cfg(feature = "python")]
+    py_scan_resolve_threadpool: Arc<PyScanResolveThreadPool>,
+}
+
+impl ExpansionContext {
+    fn new() -> Self {
+        Self {
+            #[cfg(feature = "python")]
+            py_scan_resolve_threadpool: Arc::new(
+                PyScanResolveThreadPool::new_scan_resolve_thread_pool(),
+            ),
+        }
+    }
+}
+
 pub(super) fn expand_datasets(
     root: Node,
     ir_arena: &mut Arena<IR>,
@@ -49,14 +62,11 @@ pub(super) fn expand_datasets(
     prune_hive_filters: bool,
     apply_scan_predicate_to_scan_ir: ApplyScanPredicateFn,
 ) -> PolarsResult<()> {
-    // Polled locally by block_in_place_on; the continuations do not need Send.
-    let mut expansion_tasks: FuturesUnordered<LocalBoxFuture<'static, (Node, PolarsResult<IR>)>> =
+    let mut expansion_tasks: FuturesUnordered<BoxFuture<'static, (Node, PolarsResult<IR>)>> =
         FuturesUnordered::new();
     let mut hive_filter_nodes = Vec::new();
 
-    #[cfg(feature = "python")]
-    let py_scan_resolve_threadpool: LazyCell<Arc<PyScanResolveThreadPool>> =
-        LazyCell::new(|| Arc::new(PyScanResolveThreadPool::new_scan_resolve_thread_pool()));
+    let context = LazyCell::new(ExpansionContext::new);
 
     match ir_graph_traversal(
         root,
@@ -68,17 +78,11 @@ pub(super) fn expand_datasets(
                 };
 
                 match scan_type.as_ref() {
-                    #[cfg(feature = "python")]
-                    FileScanIR::PythonDataset { .. } => {
+                    FileScanIR::Dataset { .. } => {
                         let args = DatasetScanArgs::new(storage.get(key), expr_arena);
                         let ir = storage.take(key);
 
-                        expansion_tasks.push(spawn_expansion(
-                            key,
-                            ir,
-                            args,
-                            Arc::clone(&py_scan_resolve_threadpool),
-                        ));
+                        expansion_tasks.push(spawn_expansion(key, ir, args, (*context).clone()));
                     },
 
                     _ => apply_scan_predicate_to_scan_ir(key, storage, expr_arena)?,
@@ -108,7 +112,6 @@ pub(super) fn expand_datasets(
             while let Some((node, ir)) = expansion_tasks.next().await {
                 ir_arena.replace(node, ir?);
                 apply_scan_predicate_to_scan_ir(node, ir_arena, expr_arena)?;
-                #[cfg(feature = "python")]
                 narrow_expanded_dataset_scan(node, ir_arena, expr_arena);
             }
 
@@ -124,7 +127,6 @@ pub(super) fn expand_datasets(
 }
 
 /// What [`expand_datasets_early`] does with the dataset scans.
-#[cfg(feature = "python")]
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum EarlyExpansion {
     /// Expand the dataset scans that resolve to a native scan, so that join ordering
@@ -153,18 +155,14 @@ pub fn attach_dataset_scan_statistics(
     ir_arena: &mut Arena<IR>,
     expr_arena: &Arena<AExpr>,
 ) {
-    #[cfg(feature = "python")]
     if let Err(err) =
         expand_datasets_early(root, ir_arena, expr_arena, EarlyExpansion::StatisticsOnly)
         && config::verbose()
     {
         eprintln!("attach_dataset_scan_statistics(): {err}");
     }
-    #[cfg(not(feature = "python"))]
-    let _ = (root, ir_arena, expr_arena);
 }
 
-#[cfg(feature = "python")]
 pub(super) fn expand_datasets_early(
     root: Node,
     ir_arena: &mut Arena<IR>,
@@ -181,7 +179,7 @@ pub(super) fn expand_datasets_early(
             file_info,
             ..
         } => {
-            matches!(scan_type.as_ref(), FileScanIR::PythonDataset { .. })
+            matches!(scan_type.as_ref(), FileScanIR::Dataset { .. })
                 && !(statistics_only && file_info.stats.rows.value().is_some())
         },
         _ => false,
@@ -229,7 +227,7 @@ pub(super) fn expand_datasets_early(
             },
             Err(err) => return Err(err),
         };
-        if is_python_dataset(&ir) {
+        if is_dataset(&ir) {
             return Ok(());
         }
         match mode {
@@ -256,7 +254,6 @@ pub(super) fn expand_datasets_early(
 
 /// Expands the dataset scans at the given nodes in place, each with statistics for its
 /// columns. A scan that falls back to a Python scan stays as it was.
-#[cfg(feature = "python")]
 pub(super) fn expand_dataset_scans_with_statistics(
     scans: Vec<(Node, Arc<[PlSmallStr]>)>,
     ir_arena: &mut Arena<IR>,
@@ -268,7 +265,7 @@ pub(super) fn expand_dataset_scans_with_statistics(
         .collect();
     expand_concurrently(scans, ir_arena, expr_arena, |ir_arena, node, ir| {
         let ir = ir?;
-        if !is_python_dataset(&ir) {
+        if !is_dataset(&ir) {
             ir_arena.replace(node, ir);
         }
         Ok(())
@@ -277,16 +274,14 @@ pub(super) fn expand_dataset_scans_with_statistics(
 
 /// Expands the dataset scans at the given nodes concurrently, each with statistics for
 /// its columns, and passes each result to `on_expanded`.
-#[cfg(feature = "python")]
 fn expand_concurrently(
     scans: Vec<(Node, Option<Arc<[PlSmallStr]>>)>,
     ir_arena: &mut Arena<IR>,
     expr_arena: &Arena<AExpr>,
-    mut on_expanded: impl FnMut(&mut Arena<IR>, Node, PolarsResult<IR>) -> PolarsResult<()>,
+    mut on_expanded: impl FnMut(&mut Arena<IR>, Node, PolarsResult<IR>) -> PolarsResult<()> + Send,
 ) -> PolarsResult<()> {
-    let py_scan_resolve_threadpool =
-        Arc::new(PyScanResolveThreadPool::new_scan_resolve_thread_pool());
-    let mut expansion_tasks: FuturesUnordered<LocalBoxFuture<'static, (Node, PolarsResult<IR>)>> =
+    let context = ExpansionContext::new();
+    let mut expansion_tasks: FuturesUnordered<BoxFuture<'static, (Node, PolarsResult<IR>)>> =
         FuturesUnordered::new();
 
     for (node, columns) in scans {
@@ -295,12 +290,7 @@ fn expand_concurrently(
         args.request.statistics_columns = columns;
         args.derive_stats = true;
 
-        expansion_tasks.push(spawn_expansion(
-            node,
-            ir,
-            args,
-            Arc::clone(&py_scan_resolve_threadpool),
-        ));
+        expansion_tasks.push(spawn_expansion(node, ir, args, context.clone()));
     }
 
     ASYNC.block_in_place_on(async {
@@ -311,17 +301,15 @@ fn expand_concurrently(
     })
 }
 
-#[cfg(feature = "python")]
-fn is_python_dataset(ir: &IR) -> bool {
+fn is_dataset(ir: &IR) -> bool {
     let IR::Scan { scan_type, .. } = ir else {
         unreachable!()
     };
-    matches!(scan_type.as_ref(), FileScanIR::PythonDataset { .. })
+    matches!(scan_type.as_ref(), FileScanIR::Dataset { .. })
 }
 
 /// The join keys and filtered columns of a dataset scan, to ask its provider for
 /// statistics on.
-#[cfg(feature = "python")]
 fn statistics_columns(
     scan_ir: &IR,
     key_and_filter_names: &PlIndexSet<PlSmallStr>,
@@ -364,7 +352,6 @@ struct DatasetScanRequest {
     pyarrow_predicate: Option<String>,
 }
 
-#[cfg(feature = "python")]
 impl DatasetScanRequest {
     /// Whether an expansion for `self` serves `other`.
     /// Same request, but `self` may have statistics for more columns.
@@ -382,7 +369,6 @@ impl DatasetScanRequest {
     }
 }
 
-#[cfg(feature = "python")]
 struct DatasetScanArgs {
     request: DatasetScanRequest,
     row_index_in_live_filter: bool,
@@ -390,11 +376,11 @@ struct DatasetScanArgs {
     derive_stats: bool,
 }
 
-#[cfg(feature = "python")]
 impl DatasetScanArgs {
     fn new(scan_ir: &IR, expr_arena: &Arena<AExpr>) -> Self {
         let IR::Scan {
             unified_scan_args,
+            #[cfg(feature = "python")]
             file_info,
             predicate,
             ..
@@ -450,6 +436,9 @@ impl DatasetScanArgs {
             out
         });
 
+        #[cfg(not(feature = "python"))]
+        let pyarrow_predicate = None;
+        #[cfg(feature = "python")]
         let pyarrow_predicate: Option<String> = if !unified_scan_args.has_row_index_or_slice()
             && let Some(predicate) = &predicate
         {
@@ -484,21 +473,16 @@ impl DatasetScanArgs {
 }
 
 /// Expand a dataset scan on a blocking thread, then resolve its heavy-source footers.
-#[cfg(feature = "python")]
 fn spawn_expansion(
     key: Node,
     ir: IR,
     args: DatasetScanArgs,
-    py_scan_resolve_threadpool: Arc<PyScanResolveThreadPool>,
-) -> LocalBoxFuture<'static, (Node, PolarsResult<IR>)> {
+    context: ExpansionContext,
+) -> BoxFuture<'static, (Node, PolarsResult<IR>)> {
     assert!(matches!(ir, IR::Scan { .. }));
 
-    let handle = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-        (
-            key,
-            expand_python_dataset(ir, args, py_scan_resolve_threadpool.as_ref()),
-        )
-    }));
+    let handle =
+        AbortOnDropHandle(ASYNC.spawn_blocking(move || (key, expand_dataset(ir, args, &context))));
 
     // Resolve before filtering, concurrently with other datasets.
     Box::pin(resolve_after_expansion(handle))
@@ -573,7 +557,6 @@ fn prune_hive_filter(
 }
 
 /// Await one dataset expansion, then read the footers that planning needs.
-#[cfg(feature = "python")]
 async fn resolve_after_expansion(
     handle: AbortOnDropHandle<(Node, PolarsResult<IR>)>,
 ) -> (Node, PolarsResult<IR>) {
@@ -641,7 +624,7 @@ async fn resolve_planning_footers(_scan_ir: &mut IR, _statistics: bool) -> Polar
     Ok(())
 }
 
-/// Drops the computed columns not in `output_schema` and returns their names.
+/// Drops the computed columns not in `output_schema` and returns the names the file does not store.
 fn drop_unprojected_computed_columns(
     args: &mut UnifiedScanArgs,
     output_schema: &polars_core::schema::Schema,
@@ -649,9 +632,11 @@ fn drop_unprojected_computed_columns(
     let file_row_position = args
         .file_row_position
         .take_if(|name| !output_schema.contains(name));
-    let file_ids = (args.source_metadata.file_ids)
-        .take_if(|f| !output_schema.contains(&f.name))
-        .map(|f| f.name);
+    let file_ids = (args.source_metadata.file_ids.as_ref())
+        .map(|f| f.name.clone())
+        .filter(|name| !output_schema.contains(name));
+    // Files can store lineage columns: their names stay in the file schema.
+    (args.source_metadata).retain_columns(|name| output_schema.contains(name));
     file_row_position.into_iter().chain(file_ids).collect()
 }
 
@@ -820,8 +805,8 @@ fn rebuild_scan_from_expanded(
         FileScanDsl::NDJson { options } => FileScanIR::NDJson { options },
 
         #[cfg(feature = "python")]
-        FileScanDsl::PythonDataset { dataset_object } => FileScanIR::PythonDataset {
-            dataset_object,
+        FileScanDsl::PythonDataset { dataset_object } => FileScanIR::Dataset {
+            dataset: Dataset::Python(dataset_object),
             cached_ir: Default::default(),
         },
 
@@ -889,8 +874,8 @@ fn rebuild_scan_from_expanded(
         )?;
         // The provider's request kept these names: the scan computes them.
         let derived: Vec<PlSmallStr> = unified_scan_args
-            .derived_columns()
-            .map(|(name, _)| name.clone())
+            .unread_derived_columns()
+            .cloned()
             .collect();
         if let Some(projection) = unified_scan_args.projection.as_mut() {
             *projection = projection
@@ -903,11 +888,33 @@ fn rebuild_scan_from_expanded(
     Ok(())
 }
 
-#[cfg(feature = "python")]
-fn expand_python_dataset(
+/// Asks `dataset` for the scan that answers `request`. `None` if the expansion with the
+/// given version is still current.
+#[cfg_attr(not(feature = "python"), expect(unused_variables))]
+fn to_dataset_scan(
+    dataset: &Dataset,
+    existing_resolved_version_key: Option<&str>,
+    request: &DatasetScanRequest,
+    context: &ExpansionContext,
+) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
+    match *dataset {
+        #[cfg(feature = "python")]
+        Dataset::Python(ref provider) => provider.to_dataset_scan(
+            existing_resolved_version_key,
+            request.limit,
+            request.projection.as_deref(),
+            request.live_filter_columns.as_deref(),
+            request.statistics_columns.as_deref(),
+            request.pyarrow_predicate.as_deref(),
+            &context.py_scan_resolve_threadpool,
+        ),
+    }
+}
+
+fn expand_dataset(
     mut scan_ir: IR,
     args: DatasetScanArgs,
-    py_scan_resolve_threadpool: &PyScanResolveThreadPool,
+    context: &ExpansionContext,
 ) -> PolarsResult<IR> {
     let DatasetScanArgs {
         request,
@@ -919,11 +926,7 @@ fn expand_python_dataset(
         unreachable!()
     };
 
-    let FileScanIR::PythonDataset {
-        dataset_object,
-        cached_ir,
-    } = scan_type.as_mut()
-    else {
+    let FileScanIR::Dataset { dataset, cached_ir } = scan_type.as_mut() else {
         unreachable!()
     };
 
@@ -933,7 +936,7 @@ fn expand_python_dataset(
     if config::verbose() {
         eprintln!(
             "expand_datasets(): python[{}]: limit: {:?}, project: {}",
-            dataset_object.name(),
+            dataset.name(),
             request.limit,
             request.projection.as_ref().map_or(
                 PlSmallStr::from_static("all"),
@@ -947,30 +950,27 @@ fn expand_python_dataset(
         .filter(|resolved| resolved.request.covers(&request))
         .map(|resolved| resolved.version.as_str());
 
-    if let Some((expanded_dsl, version)) = dataset_object.to_dataset_scan(
-        existing_resolved_version_key,
-        request.limit,
-        request.projection.as_deref(),
-        request.live_filter_columns.as_deref(),
-        request.statistics_columns.as_deref(),
-        request.pyarrow_predicate.as_deref(),
-        py_scan_resolve_threadpool,
-    )? {
+    if let Some((expanded_dsl, version)) =
+        to_dataset_scan(dataset, existing_resolved_version_key, &request, context)?
+    {
         *guard = Some(ExpandedDataset {
             version,
             request,
             expanded_dsl,
+            #[cfg(feature = "python")]
             python_scan: None,
         })
     }
 
-    // The `dataset_object` borrow of `scan_ir` must end before the rebuild below.
-    let dataset_name = dataset_object.name();
+    // The `dataset` borrow of `scan_ir` must end before the rebuild below.
+    #[cfg(feature = "python")]
+    let dataset_name = dataset.name();
 
     let ExpandedDataset {
         version: _,
         request: _,
         expanded_dsl,
+        #[cfg(feature = "python")]
         python_scan,
     } = guard.as_mut().unwrap();
 
@@ -979,6 +979,7 @@ fn expand_python_dataset(
             rebuild_scan_from_expanded(&mut scan_ir, expanded_dsl, row_index_in_live_filter)?
         },
 
+        #[cfg(feature = "python")]
         DslPlan::PythonScan { options } => {
             *python_scan = Some(ExpandedPythonScan {
                 name: dataset_name,
@@ -1012,7 +1013,7 @@ fn expand_python_dataset(
         file_info.stats.rows = Card::Exact(u64::saturating_sub(physical, deleted));
     }
 
-    if derive_stats && !matches!(scan_type.as_ref(), FileScanIR::PythonDataset { .. }) {
+    if derive_stats && !matches!(scan_type.as_ref(), FileScanIR::Dataset { .. }) {
         file_info.stats = dataset_scan_stats(
             sources.len(),
             file_info.stats.rows,

@@ -14,7 +14,7 @@ from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterator
 
     import pyiceberg.table
     from pyiceberg.expressions import BooleanExpression
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from pyiceberg.typedef import Record
 
     from polars._typing import StorageOptionsDict
-    from polars.io.iceberg._sink import _IcebergSinkedFile
+    from polars.io.iceberg._sink import IcebergSinkState, _IcebergSinkedFile
 
 # Iceberg's default of `commit.manifest.target-size-bytes`.
 _MANIFEST_TARGET_SIZE_BYTES = 8 * 1024 * 1024
@@ -183,12 +183,14 @@ def rewrite_manifests(
             producers[0].commit()
     except _AlreadyCommitted:
         return counts()
-    except CommitStateUnknownException:
-        raise
+    except CommitStateUnknownException as error:
+        if not _landed_despite(error, catalog, table, commit_uuid):
+            raise
+        return counts()
     except Exception as error:
         # not the last request's own refusal: did the rewrite commit?
         if catalog._snapshot_ids and error is not catalog._raised:
-            if _landed(table, commit_uuid):
+            if _landed(table, commit_uuid) is not None:
                 # failed after this rewrite committed
                 return counts()
             if not isinstance(catalog._raised, CommitFailedException):
@@ -203,8 +205,24 @@ def rewrite_manifests(
     return counts()
 
 
-def _landed(table: pyiceberg.table.Table, commit_uuid: str) -> bool:
-    """Whether the commit `commit_uuid` is in `table`'s catalog."""
+def _landed_despite(
+    error: Exception, catalog: Any, table: pyiceberg.table.Table, commit_uuid: str
+) -> bool:
+    """Whether a commit landed, for an unknown outcome not of its own request.
+
+    PyIceberg after 0.12 raises one when the refresh for a retry fails.
+    """
+    return (
+        bool(catalog._snapshot_ids)
+        and error is not catalog._raised
+        and _landed(table, commit_uuid) is not None
+    )
+
+
+def _landed(
+    table: pyiceberg.table.Table, commit_uuid: str
+) -> pyiceberg.table.Table | None:
+    """The table in `table`'s catalog, if the commit `commit_uuid` is in it."""
     from pyiceberg.exceptions import CommitStateUnknownException
 
     from polars.io.iceberg._sink import _already_committed
@@ -214,7 +232,7 @@ def _landed(table: pyiceberg.table.Table, commit_uuid: str) -> bool:
     except Exception as load_error:
         msg = "a failed Iceberg commit may still land"
         raise CommitStateUnknownException(msg) from load_error
-    return _already_committed(current.metadata, commit_uuid)
+    return current if _already_committed(current.metadata, commit_uuid) else None
 
 
 def _target_size(metadata: TableMetadata) -> int:
@@ -702,6 +720,7 @@ def rewrite_data_files(
     from pyiceberg.expressions import AlwaysFalse
     from pyiceberg.table import Table
 
+    from polars.io.iceberg._cache import commit_file_io, release_commit_file_io
     from polars.io.iceberg._credentials import refresh_file_io
     from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
     from polars.io.iceberg._planning import plan_files
@@ -773,6 +792,7 @@ def rewrite_data_files(
     written: list[tuple[list[_IcebergSinkedFile], int | None]] = []
     producers: list[Any] = []
     landed = False
+    commit_io = table.io
     try:
         # one by one: a failed group keeps the earlier ones' files for the cleanup
         written.extend(
@@ -781,7 +801,8 @@ def rewrite_data_files(
         )
         # vended credentials may have expired while the groups were written
         refresh_file_io(table)
-        wrapped.io = table.io
+        commit_io = commit_file_io(table.io)
+        wrapped.io = commit_io
         with _replace_transaction(wrapped, sink_uuid, replace, "main") as tx:
             _assert_replace_base(tx, replace)
             added = [
@@ -804,18 +825,20 @@ def rewrite_data_files(
     except _AlreadyCommitted:
         landed = True
     except CommitStateUnknownException as error:
-        location, _ = state.written_files_dir()
-        error.add_note(
-            f"the compaction may have landed; data files kept under '{location}'"
-        )
-        raise
+        with _note_kept_files(state):
+            if not _landed_despite(error, catalog, table, sink_uuid):
+                raise
+        landed = True
     except Exception as error:
         if catalog._snapshot_ids and error is not catalog._raised:
             # failed after a commit request, not by it
-            landed = _landed(table, sink_uuid)
-            if not landed and not isinstance(catalog._raised, CommitFailedException):
-                msg = "a failed Iceberg commit may still land"
-                raise CommitStateUnknownException(msg) from error
+            with _note_kept_files(state):
+                landed = _landed(table, sink_uuid) is not None
+                if not landed and not isinstance(
+                    catalog._raised, CommitFailedException
+                ):
+                    msg = "a failed Iceberg commit may still land"
+                    raise CommitStateUnknownException(msg) from error
         if not landed:
             # PyIceberg removes the manifests of some refusals only; twice is a no-op
             for producer in producers:
@@ -826,7 +849,24 @@ def rewrite_data_files(
                 [file[0] for files, _ in written for file in files],
             )
             raise
+    finally:
+        release_commit_file_io(commit_io)
     return counts
+
+
+@contextlib.contextmanager
+def _note_kept_files(state: IcebergSinkState) -> Iterator[None]:
+    """Name the directory of the kept data files on an unknown commit outcome."""
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    try:
+        yield
+    except CommitStateUnknownException as error:
+        location, _ = state.written_files_dir()
+        error.add_note(
+            f"the compaction may have landed; data files kept under '{location}'"
+        )
+        raise
 
 
 def _write_group(
@@ -903,10 +943,15 @@ def _as_compaction(producer: Any) -> None:
             return
         table = producer._transaction._table
         files = producer._deleted_data_files
+        # Its parameters differ between PyIceberg versions.
+        validate_deletes: Any = _validate_no_new_deletes_for_data_files
+        if hasattr(window, "base_id"):
+            # PyIceberg after 0.12 keeps only the id of the starting snapshot.
+            _validate_data_files_exist(table, window.head, files, window.base_id)
+            validate_deletes(table, window.head, files, window.base_id)
+            return
         _validate_data_files_exist(table, window.head, files, window.base)
-        _validate_no_new_deletes_for_data_files(
-            table, window.head, None, files, window.base
-        )
+        validate_deletes(table, window.head, None, files, window.base)
 
     # private in PyIceberg 0.12
     producer._summary = _summary
@@ -1354,20 +1399,23 @@ def _delete_expired_files(
     def delete(paths: list[str]) -> int:
         nonlocal failed
 
-        def one(path: str) -> bool:
+        def one(path: str) -> bool | None:
             # FileIOs drop a query or fragment, and fsspec expands globs: both widen
             # the delete.
             if any(c in path for c in "?#*["):
                 return False
             try:
                 io.delete(path)
+            except FileNotFoundError:
+                # Already gone, as after another writer removed it.
+                return None
             except Exception:
                 return False
             return True
 
-        done = sum(executor.map(one, paths))
-        failed += len(paths) - done
-        return done
+        results = list(executor.map(one, paths))
+        failed += results.count(False)
+        return results.count(True)
 
     def of(kind: DataFileContent) -> list[str]:
         return sorted(path for path, content in files.values() if content == kind)

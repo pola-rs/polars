@@ -1179,6 +1179,131 @@ def test_list_sample_fraction_unequal_lengths_22018() -> None:
         )
 
 
+def test_list_sample_scalar_column_draws_per_row() -> None:
+    # A literal that `with_columns` broadcasts is stored as one repeated value.
+    df = pl.DataFrame({"a": range(500)}).with_columns(x=pl.lit(list(range(1000))))
+    draws = pl.col("x").list.sample(n=1).list.first().n_unique()
+    assert df.select(draws).item() > 100
+    assert df.lazy().select(draws).collect().item() > 100
+
+    series = pl.Series("x", [list(range(1000))])
+    one_row = pl.LazyFrame([series])
+    crossed = one_row.join(pl.LazyFrame({"a": range(500)}), how="cross")
+    assert crossed.select(draws).collect().item() > 100
+
+
+def test_list_sample_seeded_scalar_column_evaluated_once() -> None:
+    values = list(range(1000))
+    df = pl.DataFrame({"a": range(500)}).with_columns(x=pl.lit(values))
+    out = df.select(pl.col("x").list.sample(fraction=1.0, seed=7))
+    # Equal lists get the same draw, so the result is one list that is repeated.
+    assert out.estimated_size() == pl.Series([values]).estimated_size()
+    assert out.height == 500
+    assert out.n_unique() == 1
+
+
+def test_list_sample_scalar_column_row_arguments() -> None:
+    df = pl.DataFrame({"a": range(6)}).with_columns(
+        x=pl.lit([1, 2, 3, 4]), null=pl.lit(None, dtype=pl.List(pl.Int64))
+    )
+    n = pl.when(pl.col("a") != 5).then(pl.col("a") % 3)
+    out = df.select(
+        n=pl.col("x").list.sample(n=n).list.len(),
+        fraction=pl.col("x").list.sample(fraction=pl.col("a") % 3 / 2).list.len(),
+        null_list=pl.col("null").list.sample(n=1),
+        null_n=pl.col("x").list.sample(n=pl.lit(None, dtype=pl.UInt32)),
+    )
+    expected = pl.DataFrame(
+        {
+            "n": [0, 1, 2, 0, 1, None],
+            "fraction": [0, 2, 4, 0, 2, 4],
+            "null_list": [None] * 6,
+            "null_n": [None] * 6,
+        },
+        schema={
+            "n": pl.get_index_type(),
+            "fraction": pl.get_index_type(),
+            "null_list": pl.List(pl.Int64),
+            "null_n": pl.List(pl.Int64),
+        },
+    )
+    assert_frame_equal(out, expected)
+
+    with pytest.raises(pl.exceptions.ShapeError):
+        df.select(pl.col("x").list.sample(n=pl.Series([1, 2, 3])))
+
+
+def test_list_sample_scalar_arguments() -> None:
+    # `pl.repeat` gives a constant of the frame's height.
+    df = pl.DataFrame({"a": [[1, 2, 3], [4, 5, 6, 7], None]})
+    n = pl.repeat(2, pl.len())
+    fraction = pl.repeat(0.5, pl.len())
+    null = pl.repeat(None, pl.len(), dtype=pl.UInt32)
+    out = df.select(
+        n=pl.col("a").list.sample(n=n).list.len(),
+        fraction=pl.col("a").list.sample(fraction=fraction).list.len(),
+        lit_n=pl.lit([1, 2, 3]).list.sample(n=n).list.len(),
+        lit_fraction=pl.lit([1, 2, 3, 4]).list.sample(fraction=fraction).list.len(),
+        null_n=pl.col("a").list.sample(n=null).list.len(),
+        lit_null_n=pl.lit([1, 2, 3]).list.sample(n=null).list.len(),
+    )
+    expected = pl.DataFrame(
+        {
+            "n": [2, 2, None],
+            "fraction": [1, 2, None],
+            "lit_n": [2, 2, 2],
+            "lit_fraction": [2, 2, 2],
+            "null_n": [None, None, None],
+            "lit_null_n": [None, None, None],
+        },
+        schema_overrides=dict.fromkeys(
+            ["n", "fraction", "lit_n", "lit_fraction", "null_n", "lit_null_n"],
+            pl.get_index_type(),
+        ),
+    )
+    assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype"),
+    [
+        (Decimal("1.23"), pl.Decimal(9, 2)),
+        ("a", pl.Enum(["a", "b"])),
+        ("a", pl.Categorical),
+    ],
+)
+def test_list_sample_single_list_keeps_logical_dtype(
+    value: Any, dtype: pl.DataType
+) -> None:
+    single = pl.lit([value], dtype=pl.List(dtype))
+    df = pl.DataFrame({"n": [1, 1, 1]}).with_columns(x=single)
+    out = df.select(
+        scalar_n=pl.col("x").list.sample(n=1),
+        scalar_fraction=pl.col("x").list.sample(fraction=1.0),
+        literal_n=single.list.sample(n=pl.col("n")),
+        literal_fraction=single.list.sample(fraction=pl.col("n").cast(pl.Float64)),
+    )
+    expected = pl.Series([[value]] * 3, dtype=pl.List(dtype))
+    for name in out.columns:
+        assert_series_equal(out[name], expected.alias(name))
+
+
+pl.register_extension_type("testing.list_sample", pl.Extension)
+
+
+@pytest.mark.parametrize(
+    ("value", "storage"),
+    [("a", pl.String), (b"a", pl.Binary), (True, pl.Boolean)],
+)
+def test_list_sample_single_list_extension(value: Any, storage: pl.DataType) -> None:
+    dtype = pl.Extension("testing.list_sample", storage)
+    single = pl.Series("x", [value], dtype=storage).ext.to(dtype).implode()
+    expected = pl.concat([single] * 3)
+    assert_series_equal(single.list.sample(n=pl.Series([1, 1, 1])), expected)
+    fraction = pl.Series([1.0, 1.0, 1.0])
+    assert_series_equal(single.list.sample(fraction=fraction), expected)
+
+
 def test_list_sample_n_self_broadcast() -> None:
     result = pl.Series("a", [[1, 2, 3, 4]]).list.sample(pl.Series([1, 2, 3]), seed=0)
     assert result.len() == 3
@@ -1724,3 +1849,223 @@ def test_concat_list_all_null_list_eval_scalar_31086() -> None:
         pl.concat_list("a", pl.col("b").list.eval(pl.element()))
     ).to_series()
     assert_series_equal(out, pl.Series("a", [None, None], dtype=pl.List(pl.Int64)))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        (pl.Int8, [1, -2, 3]),
+        (pl.Int64, [1, -2, 3]),
+        (pl.UInt32, [1, 2, 3]),
+        (pl.Int128, [1, -(2**100), 3]),
+        (pl.Float32, [1.5, -2.5, 3.5]),
+        (pl.Float64, [1.5, float("nan"), 3.5]),
+        (pl.Boolean, [True, False, True]),
+        (pl.Decimal(10, 2), [Decimal("1.23"), Decimal("-4.56"), Decimal("7.89")]),
+        (pl.Date, [date(2020, 1, 1), date(1970, 1, 2), date(2030, 12, 31)]),
+        (pl.Datetime("us", "UTC"), [datetime(2020, 1, 1, tzinfo=UTC)] * 3),
+        (pl.Duration("ms"), [timedelta(seconds=1), timedelta(0), timedelta(days=-1)]),
+        (pl.Time, [time(1), time(2, 30), time(23, 59)]),
+        (pl.Categorical, ["a", "b", "a"]),
+        (pl.Enum(["x", "y", "z"]), ["z", "x", "y"]),
+        (pl.String, ["", "a string longer than twelve bytes", "short"]),
+        (pl.Binary, [b"", b"bytes longer than twelve bytes", b"short"]),
+        (pl.Null, [None, None, None]),
+        (pl.List(pl.Int64), [[1, None], [], None]),
+        (pl.List(pl.String), [["x"], [None, "a string longer than twelve"], []]),
+        (pl.Array(pl.Int64, 2), [[1, 2], [None, 4], [5, 6]]),
+        (pl.Array(pl.Int64, 0), [[], [], []]),
+        (
+            pl.Struct({"a": pl.Int64, "b": pl.String, "c": pl.Categorical}),
+            [
+                {"a": 1, "b": "a string longer than twelve", "c": "p"},
+                {"a": None, "b": None, "c": None},
+                {"a": 3, "b": "s", "c": "q"},
+            ],
+        ),
+        (
+            pl.Struct({"l": pl.List(pl.Boolean)}),
+            [{"l": [True]}, {"l": None}, {"l": []}],
+        ),
+    ],
+)
+def test_list_apply_children(dtype: PolarsDataType, values: list[Any]) -> None:
+    a, b, c = values
+    # Null and empty rows before, between and after the first two non-empty lists.
+    rows: list[list[Any] | None] = [None, [], [a, None, b], [], None, [c], None]
+    s = pl.Series("x", rows, dtype=pl.List(dtype))
+
+    assert_series_equal(s.list.gather_every(1), s)
+    assert_series_equal(s.list.shift(0), s)
+    expected = pl.Series(
+        "x", [None, [], [a, b], [], None, [c], None], dtype=pl.List(dtype)
+    )
+    assert_series_equal(s.list.gather_every(2), expected)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [None, None],
+        [[], None, []],
+        [None, [], [1, 2], [], None],
+        [[1], [2, 3], [4, 5, 6]],
+        [],
+    ],
+)
+def test_list_apply_children_edge_cases(rows: list[list[int] | None]) -> None:
+    s = pl.Series("x", rows, dtype=pl.List(pl.Int64))
+    assert_series_equal(s.list.gather_every(1), s)
+    assert_series_equal(s.list.shift(0), s)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values"),
+    [
+        (pl.Int64, [1, 2, 3]),
+        (pl.Boolean, [True, False, True]),
+        (pl.List(pl.Int64), [[1, 2], [], [3]]),
+    ],
+)
+def test_list_apply_single_non_empty_child_is_not_copied(
+    dtype: PolarsDataType, values: list[Any]
+) -> None:
+    s = pl.Series([None, [], values, [], None], dtype=pl.List(dtype))
+    out = s.list.shift(0)
+    assert_series_equal(out, s)
+
+    def leaf_values(s: pl.Series) -> Any:
+        arr: Any = s.to_arrow(compat_level=pl.CompatLevel.newest())
+        while arr.type.num_fields == 1:
+            arr = arr.values
+        return arr
+
+    # Both arrays stay alive, so that an address cannot be reused.
+    src, dst = leaf_values(s), leaf_values(out)
+    assert src.buffers()[1].address == dst.buffers()[1].address
+
+
+def test_list_sample_error_in_later_row() -> None:
+    s = pl.Series([[1, 2, 3], [4, 5, 6], [7]])
+    with pytest.raises(ShapeError, match="cannot take a larger sample"):
+        s.list.sample(n=2)
+
+
+def _leaf(s: pl.Series, path: list[str]) -> Any:
+    """Follow `path` ("[]" for list values, else a field) in the Arrow export."""
+    arr: Any = s.to_arrow(compat_level=pl.CompatLevel.newest())
+    for step in path:
+        arr = arr.values if step == "[]" else arr.field(step)
+    return arr
+
+
+def test_list_apply_single_non_empty_nested_values_not_copied() -> None:
+    s = pl.Series([[[0], []], [[1], [10, 11, 12]]], dtype=pl.List(pl.List(pl.Int64)))
+    out = s.list.gather_every(1, offset=1)
+    assert_series_equal(out, pl.Series([[[]], [[10, 11, 12]]], dtype=s.dtype))
+
+    # Both arrays stay alive, so that an address cannot be reused.
+    src, dst = _leaf(s, ["[]", "[]"]), _leaf(out, ["[]", "[]"])
+    src_address = src.buffers()[1].address + 8 * src.offset
+    dst_address = dst.buffers()[1].address + 8 * dst.offset
+    # The selected values start two integers into the input's.
+    assert dst_address == src_address + 2 * 8
+
+
+@pytest.mark.parametrize(
+    ("rows", "dtype", "shared"),
+    [
+        # Empty spans before and after the only non-empty one.
+        (
+            [[[0], [], []], [[1], [], [10, 11]], [[2], []], None, [[3]]],
+            pl.List(pl.List(pl.Int64)),
+            {("[]", "[]"): True},
+        ),
+        # The only non-empty span comes first.
+        (
+            [[[0], [10, 11]], [[1], []], [[2], []]],
+            pl.List(pl.List(pl.Int64)),
+            {("[]", "[]"): True},
+        ),
+        # Several non-empty spans, separated by empty and null rows.
+        (
+            [[[0], [10]], [[1], []], None, [[2], [None]], [[3], [11]]],
+            pl.List(pl.List(pl.Int64)),
+            {("[]", "[]"): False},
+        ),
+        # All inner lists empty.
+        ([[[0], []], [[1], []]], pl.List(pl.List(pl.Int64)), {}),
+        # Null integers in the shared span.
+        (
+            [[[0], []], [[1], [None, 10, None]]],
+            pl.List(pl.List(pl.Int64)),
+            {("[]", "[]"): True},
+        ),
+        # Three levels of lists.
+        (
+            [[[[0]], [[]]], [[[1]], [[], [10, 11]]]],
+            pl.List(pl.List(pl.List(pl.Int64))),
+            {("[]", "[]", "[]"): True},
+        ),
+        # A whole intermediate list, offsets included, with a null list in it.
+        (
+            [[[[0]], []], [[[1]], [[10, 11], None, [], [None, 12]]]],
+            pl.List(pl.List(pl.List(pl.Int64))),
+            {("[]", "[]"): True, ("[]", "[]", "[]"): True},
+        ),
+        # A list in a struct, next to a list field that has two non-empty spans.
+        (
+            [
+                [{"l": [0], "m": [0]}, {"l": [], "m": [20]}],
+                [{"l": [1], "m": [1]}, {"l": [10, 11], "m": [21]}],
+            ],
+            pl.List(pl.Struct({"l": pl.List(pl.Int64), "m": pl.List(pl.Int64)})),
+            {("[]", "l", "[]"): True, ("[]", "m", "[]"): False},
+        ),
+        # A list in a fixed-size array.
+        (
+            [[[[0], [0]], [[], []]], [[[1], [1]], [[10, 11], []]]],
+            pl.List(pl.Array(pl.List(pl.Int64), 2)),
+            {("[]", "[]", "[]"): True},
+        ),
+        # Lists behind a struct, a list and a fixed-size array.
+        (
+            [
+                [{"id": 0, "data": [[[0], [0]]]}, {"id": 1, "data": [[[], []]]}],
+                [{"id": 2, "data": [[[1], [1]]]}, {"id": 3, "data": [[[10, 11], []]]}],
+            ],
+            pl.List(
+                pl.Struct(
+                    {"id": pl.Int64, "data": pl.List(pl.Array(pl.List(pl.Int64), 2))}
+                )
+            ),
+            {("[]", "id"): False, ("[]", "data", "[]", "[]", "[]"): True},
+        ),
+        # Boolean values.
+        (
+            [[[True], []], [[False], [True, False, True]]],
+            pl.List(pl.List(pl.Boolean)),
+            {("[]", "[]"): True},
+        ),
+    ],
+)
+@pytest.mark.parametrize("sliced", [False, True])
+def test_list_apply_nested_values_shared(
+    rows: list[Any],
+    dtype: PolarsDataType,
+    shared: dict[tuple[str, ...], bool],
+    sliced: bool,
+) -> None:
+    s = pl.Series(rows, dtype=dtype)
+    if sliced:
+        # Non-zero offsets at every level.
+        s = pl.Series([rows[0], *rows], dtype=dtype).slice(1)
+    out = s.list.gather_every(1, offset=1)
+    expected = pl.Series([None if r is None else r[1:] for r in rows], dtype=dtype)
+    assert_series_equal(out, expected)
+
+    for path, is_shared in shared.items():
+        src, dst = _leaf(s, list(path)), _leaf(out, list(path))
+        src_buf, dst_buf = src.buffers()[1], dst.buffers()[1]
+        in_src = src_buf.address <= dst_buf.address < src_buf.address + src_buf.size
+        assert in_src == is_shared, path

@@ -179,6 +179,16 @@ pub enum Expr {
         evaluation: Vec<Expr>,
         variant: StructEvalVariant,
     },
+    /// Evaluates the arm of each row's variant of the union `expr`, where `pl.element()` is the
+    /// variant's value; rows whose variant has no arm give `default`.
+    ///
+    /// `expr` and `default` use the outer scope; each arm rebinds only `pl.element()`.
+    #[cfg(feature = "dtype-union")]
+    UnionMatch {
+        expr: Arc<Expr>,
+        arms: Vec<(PlSmallStr, Expr)>,
+        default: Option<Arc<Expr>>,
+    },
     /// SQL SubQueries
     /// Plan,
     /// Post-select expression and output-name of that expr
@@ -425,6 +435,16 @@ impl Hash for Expr {
                 input.hash(state);
                 evaluation.hash(state);
                 variant.hash(state);
+            },
+            #[cfg(feature = "dtype-union")]
+            Expr::UnionMatch {
+                expr,
+                arms,
+                default,
+            } => {
+                expr.hash(state);
+                arms.hash(state);
+                default.hash(state);
             },
             Expr::PipeWithDtype { input: _, callback } => callback.hash_location(state),
             Expr::SubPlan(_, names) => names.hash(state),

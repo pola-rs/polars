@@ -2,35 +2,37 @@
 //! `polars_io_ext_ffi::iceberg_v1` and `iceberg_v2` for the layouts).
 use std::sync::Arc;
 
-use polars::prelude::default_values::DefaultFieldValues;
-use polars::prelude::deletion::DeletionFilesList;
-use polars::prelude::{
-    ArrowDataType, CastColumnsPolicy, ColumnMapping, DataFrame, DataType, DslBuilder, DslPlan,
-    ExtraColumnsPolicy, Field, IDX_DTYPE, MissingColumnsPolicy, ParquetOptions, PlIndexMap,
-    ScanSources, Schema, Series, TableStatistics, UnifiedScanArgs,
-};
-use polars_arrow::datatypes::ArrowSchema as PolarsArrowSchema;
+use polars_arrow::datatypes::{ArrowDataType, ArrowSchema as PolarsArrowSchema};
 use polars_arrow::ffi;
 use polars_buffer::Buffer;
-use polars_core::prelude::{Column, IntoColumn};
+use polars_core::prelude::{
+    Column, DataFrame, DataType, Field, IDX_DTYPE, IntoColumn, Schema, Series,
+};
 use polars_core::scalar::Scalar;
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_io::HiveOptions;
 use polars_io::cloud::CloudOptions;
+use polars_io::parquet::read::ParquetOptions;
 use polars_io_ext_ffi::common::{ArrowArrayStream, ArrowSchema};
 use polars_io_ext_ffi::iceberg_v1::{Output, OutputHeader};
 use polars_io_ext_ffi::iceberg_v2::path_to_open;
-use polars_plan::dsl::StatisticsBounds;
-use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
+use polars_plan::dsl::default_values::{DefaultFieldValues, IcebergDefaultFieldValues};
 use polars_plan::dsl::deletion::{
-    IcebergDeletionFiles, IcebergFileDeletes, IcebergPositionDeleteFile, IcebergPositionDeletes,
+    DeletionFilesList, IcebergDeletionFiles, IcebergFileDeletes, IcebergPositionDeleteFile,
+    IcebergPositionDeletes,
 };
-use polars_utils::aliases::{PlHashMap, PlIndexMapHashable};
+use polars_plan::dsl::{
+    CastColumnsPolicy, ColumnMapping, DslBuilder, DslPlan, ExtraColumnsPolicy,
+    MissingColumnsPolicy, RowLineage, ScanSources, SourceMetadata, StatisticsBounds,
+    TableStatistics, UnifiedScanArgs,
+};
+use polars_utils::aliases::{PlHashMap, PlIndexMap, PlIndexMapHashable};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 
 pub(crate) struct ResolvedScan {
+    pub row_lineage: Option<RowLineage>,
     pub schema: Schema,
     pub arrow_schema: PolarsArrowSchema,
     pub paths: Vec<PlRefPath>,
@@ -61,7 +63,7 @@ pub(crate) fn import_arrow_schema(schema: ArrowSchema) -> PolarsResult<PolarsArr
     PolarsArrowSchema::from_iter_check_duplicates(fields)
 }
 
-pub(super) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
+pub(crate) fn import_output(output: Output) -> PolarsResult<ResolvedScan> {
     let Output {
         header,
         schema,
@@ -242,6 +244,7 @@ pub(crate) fn resolved_scan(
     };
 
     Ok(ResolvedScan {
+        row_lineage: None,
         schema,
         arrow_schema,
         paths,
@@ -443,6 +446,7 @@ pub(crate) fn build_scan(
     name_mapping: Option<PlHashMap<u32, Vec<PlSmallStr>>>,
 ) -> PolarsResult<DslPlan> {
     let ResolvedScan {
+        row_lineage,
         schema,
         arrow_schema,
         paths,
@@ -468,6 +472,10 @@ pub(crate) fn build_scan(
     };
 
     let unified_scan_args = UnifiedScanArgs {
+        source_metadata: SourceMetadata {
+            row_lineage,
+            ..Default::default()
+        },
         cloud_options,
         hive_options: HiveOptions::new_disabled(),
         glob: false,

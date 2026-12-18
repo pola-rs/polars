@@ -40,14 +40,14 @@ fn finish_output(values: Vec<(f64, usize)>, dtype: &DataType) -> Series {
         DataType::Float32 => {
             let ca: Float32Chunked = values
                 .into_iter()
-                .map(|(s, c)| (c != 0).then(|| (s / c as f64) as f32))
+                .map(|(s, c)| (c != 0).then_some((s / c as f64) as f32))
                 .collect_ca(PlSmallStr::EMPTY);
             ca.into_series()
         },
         dt if dt.is_primitive_numeric() => {
             let ca: Float64Chunked = values
                 .into_iter()
-                .map(|(s, c)| (c != 0).then(|| s / c as f64))
+                .map(|(s, c)| (c != 0).then_some(s / c as f64))
                 .collect_ca(PlSmallStr::EMPTY);
             ca.into_series()
         },
@@ -56,14 +56,14 @@ fn finish_output(values: Vec<(f64, usize)>, dtype: &DataType) -> Series {
             const US_IN_DAY: f64 = MICROSECONDS_IN_DAY as f64;
             let ca: Int64Chunked = values
                 .into_iter()
-                .map(|(s, c)| (c != 0).then(|| (s / c as f64 * US_IN_DAY) as i64))
+                .map(|(s, c)| (c != 0).then_some((s / c as f64 * US_IN_DAY) as i64))
                 .collect_ca(PlSmallStr::EMPTY);
             ca.into_datetime(TimeUnit::Microseconds, None).into_series()
         },
         DataType::Datetime(_, _) | DataType::Duration(_) | DataType::Time => {
             let ca: Int64Chunked = values
                 .into_iter()
-                .map(|(s, c)| (c != 0).then(|| (s / c as f64) as i64))
+                .map(|(s, c)| (c != 0).then_some((s / c as f64) as i64))
                 .collect_ca(PlSmallStr::EMPTY);
             ca.into_series().cast(dtype).unwrap()
         },
@@ -218,7 +218,7 @@ impl Reducer for DecimalMeanReducer {
         let ca: Float64Chunked = v
             .into_iter()
             .map(|(acc, spilled, c)| {
-                (c != 0).then(|| (spilled + acc as f64) / c as f64 / scale_factor)
+                (c != 0).then_some((spilled + acc as f64) / c as f64 / scale_factor)
             })
             .collect_ca(PlSmallStr::EMPTY);
         Ok(ca.into_series())
@@ -264,7 +264,7 @@ impl Reducer for BoolMeanReducer {
         assert!(dtype == &DataType::Boolean);
         let ca: Float64Chunked = v
             .into_iter()
-            .map(|(s, c)| (c != 0).then(|| s as f64 / c as f64))
+            .map(|(s, c)| (c != 0).then_some(s as f64 / c as f64))
             .collect_ca(PlSmallStr::EMPTY);
         Ok(ca.into_series())
     }

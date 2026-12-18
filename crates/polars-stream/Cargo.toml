@@ -9,7 +9,6 @@ repository = { workspace = true }
 description = "Private crate for the streaming execution engine for the Polars DataFrame library"
 
 [dependencies]
-async-channel = { workspace = true }
 async-trait = { workspace = true }
 bitflags = { workspace = true }
 bytes = { workspace = true }
@@ -94,7 +93,7 @@ ipc = [
   "dtype-categorical",
 ]
 index_of = ["polars-plan/index_of", "polars-expr/index_of"]
-parquet = ["polars-mem-engine/parquet", "polars-plan/parquet", "cloud"]
+parquet = ["polars-mem-engine/parquet", "polars-plan/parquet", "polars-io/iceberg", "cloud"]
 csv = ["polars-mem-engine/csv", "polars-plan/csv", "polars-io/csv"]
 json = [
   "polars-mem-engine/json",
@@ -120,7 +119,7 @@ dtype-u128 = ["polars-core/dtype-u128", "polars-ops/dtype-u128", "polars-plan/dt
 dtype-i8 = ["polars-core/dtype-i8", "polars-plan/dtype-i8"]
 dtype-i16 = ["polars-core/dtype-i16", "polars-plan/dtype-i16"]
 dtype-i128 = ["polars-core/dtype-i128", "polars-ops/dtype-i128", "polars-plan/dtype-i128"]
-dtype-f16 = ["polars-core/dtype-f16", "polars-plan/dtype-f16"]
+dtype-f16 = ["polars-core/dtype-f16", "polars-ops/dtype-f16", "polars-plan/dtype-f16"]
 dtype-date = ["polars-core/dtype-date", "polars-plan/dtype-date", "polars-time/dtype-date"]
 dtype-time = ["polars-core/dtype-time", "polars-plan/dtype-time", "polars-time/dtype-time"]
 dtype-datetime = [
@@ -144,6 +143,14 @@ dtype-categorical = [
 dtype-decimal = ["dtype-i128", "polars-core/dtype-decimal", "polars-expr/dtype-decimal", "polars-plan/dtype-decimal"]
 dtype-extension = ["polars-core/dtype-extension", "polars-expr/dtype-extension", "polars-plan/dtype-extension"]
 dtype-map = ["polars-core/dtype-map", "polars-expr/dtype-map", "polars-plan/dtype-map"]
+dtype-union = [
+  "polars-core/dtype-union",
+  "polars-io/dtype-union",
+  "polars-ops/dtype-union",
+  "polars-expr/dtype-union",
+  "polars-plan/dtype-union",
+  "dtype-categorical",
+]
 ewma = ["polars-expr/ewma", "polars-plan/ewma"]
 mode = ["polars-expr/mode", "polars-plan/mode"]
 moment = ["polars-expr/moment", "polars-plan/moment"]

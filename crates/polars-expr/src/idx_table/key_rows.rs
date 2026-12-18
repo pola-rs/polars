@@ -158,6 +158,10 @@ impl IdxTable for KeyRowIdxTable {
         self.idx_map.reserve(additional);
     }
 
+    fn slot_bytes(&self) -> usize {
+        size_of::<IdxSize>()
+    }
+
     fn num_keys(&self) -> IdxSize {
         self.idx_map.len()
     }

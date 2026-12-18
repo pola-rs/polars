@@ -12,6 +12,18 @@ use polars_core::series::arrow_export::categorical::CategoricalToArrowConverter;
 use polars_core::utils::polars_arrow;
 use polars_utils::pl_str::PlSmallStr;
 
+/// The arrow field a column of `dtype` is written as.
+pub fn ipc_arrow_field(dtype: &DataType, compat_level: CompatLevel) -> ArrowField {
+    DataType::try_mutate_with(Cow::Borrowed(dtype), |dtype| {
+        Ok(dtype
+            .cat_physical()
+            .ok()
+            .map_or(dtype, |physical| Cow::Owned(physical.dtype())))
+    })
+    .unwrap()
+    .to_arrow_field(PlSmallStr::EMPTY, compat_level)
+}
+
 #[expect(clippy::type_complexity)]
 pub fn build_ipc_write_components(
     file_schema: &Schema,
@@ -34,16 +46,7 @@ pub fn build_ipc_write_components(
                 categorical_converter,
             };
 
-            let arrow_field = DataType::try_mutate_with(Cow::Borrowed(dtype), |dtype| {
-                Ok(dtype
-                    .cat_physical()
-                    .ok()
-                    .map_or(dtype, |physical| Cow::Owned(physical.dtype())))
-            })
-            .unwrap()
-            .to_arrow_field(PlSmallStr::EMPTY, compat_level);
-
-            (converter, arrow_field)
+            (converter, ipc_arrow_field(dtype, compat_level))
         })
         .collect();
 
@@ -116,6 +119,14 @@ where
             #[cfg(feature = "dtype-array")]
             Array(inner, _width) => IpcField {
                 fields: vec![self.dtype_to_ipc_field(inner)],
+                dictionary_id: None,
+            },
+            #[cfg(feature = "dtype-union")]
+            Union(fields) => IpcField {
+                fields: fields
+                    .iter()
+                    .map(|x| self.dtype_to_ipc_field(x.dtype()))
+                    .collect(),
                 dictionary_id: None,
             },
             Struct(fields) => IpcField {

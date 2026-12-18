@@ -396,13 +396,15 @@ def _set_initial_default(table: Any, catalog: Any, path: list[str], value: Any) 
     import json
     from pathlib import Path
 
+    from tests.unit.io.test_iceberg import _upgrade_to_v3
+
     md_path = Path(
         table.metadata_location.removeprefix("file:")
         # Windows //C:/... -> C:/...
         .removeprefix("//")
     )
     md = json.loads(md_path.read_text())
-    md["format-version"] = 3
+    _upgrade_to_v3(md)
     for schema in md["schemas"]:
         fields = schema["fields"]
         for name in path:
