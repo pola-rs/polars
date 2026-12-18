@@ -118,6 +118,13 @@ pub fn _iceberg_plugin_files_for_testing(
     Ok(files.into())
 }
 
+/// Why the statistics of a table with a name mapping can be those of other columns, or `None`.
+#[pyfunction]
+pub fn _iceberg_reused_name(mapping: &str, schemas: Vec<String>) -> Option<String> {
+    polars_iceberg_host::find_reused_name(mapping, schemas.iter().map(|s| s.as_str()))
+        .map(|reused| reused.to_string())
+}
+
 /// As `polars_iceberg_host::LineageColumns`.
 #[derive(Clone, Copy, FromPyObject)]
 #[pyo3(from_item_all)]

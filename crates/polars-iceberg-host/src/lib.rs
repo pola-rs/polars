@@ -9,6 +9,7 @@ mod host;
 pub mod metadata_cache;
 mod metadata_file;
 mod name_mapping;
+mod reused_name;
 mod v1;
 mod v2;
 
@@ -20,6 +21,7 @@ pub use self::error::{HostError, HostResult};
 use self::metadata_cache::ScopedMetadataCache;
 pub use self::metadata_file::scan_metadata_file;
 pub use self::name_mapping::{FieldNames, NameMapping};
+pub use self::reused_name::{ReusedName, find_reused_name};
 pub use self::v2::files_for_testing;
 
 /// Iceberg plugin IDs this Polars can call, oldest first. Removing an ID drops support for
