@@ -126,7 +126,7 @@ mod tests {
 
         let names = r#"[{"field-id": 1, "names": ["b"]}, {"field-id": 2, "names": ["a"]}]"#;
         let now = schema(&[long(1, "b"), long(2, "a")].join(","));
-        assert_eq!(find(names, &[now.clone()]), None);
+        assert_eq!(find(names, std::slice::from_ref(&now)), None);
         assert_eq!(
             find(names, &[schema(&long(1, "a")), now]),
             Some(("a".into(), 2, 1))
