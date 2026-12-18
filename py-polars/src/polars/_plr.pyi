@@ -2495,6 +2495,9 @@ def mean_horizontal(exprs: Sequence[PyExpr], ignore_nulls: bool) -> PyExpr: ...
 def var_horizontal(
     exprs: Sequence[PyExpr], ignore_nulls: bool, ddof: int
 ) -> PyExpr: ...
+def std_horizontal(
+    exprs: Sequence[PyExpr], ignore_nulls: bool, ddof: int
+) -> PyExpr: ...
 
 # functions.business
 def business_day_count(

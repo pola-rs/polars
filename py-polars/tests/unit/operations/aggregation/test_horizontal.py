@@ -647,6 +647,39 @@ def test_var_horizontal_float32() -> None:
     assert_frame_equal(result, expected)
 
 
+def test_std_horizontal() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3], "b": [2.0, 4.0, 6.0], "c": [3, 6, 9]})
+    result = lf.select(pl.std_horizontal(pl.all()).alias("std"))
+
+    expected = pl.LazyFrame({"std": [1.0, 2.0, 3.0]}, schema={"std": pl.Float64})
+    assert_frame_equal(result, expected)
+
+
+def test_std_horizontal_nulls() -> None:
+    lf = pl.LazyFrame({"a": [5, 5, None], "b": [9, None, None]})
+    result_ignore = lf.select(pl.std_horizontal(pl.all(), ddof=0).alias("std"))
+    result_keep = lf.select(
+        pl.std_horizontal(pl.all(), ignore_nulls=False, ddof=0).alias("std")
+    )
+
+    expected_without = pl.LazyFrame(
+        {"std": [2.0, 0.0, None]}, schema={"std": pl.Float64}
+    )
+    expected_with = pl.LazyFrame({"std": [2.0, None, None]}, schema={"std": pl.Float64})
+    assert_frame_equal(result_ignore, expected_without)
+    assert_frame_equal(result_keep, expected_with)
+
+
+def test_std_horizontal_float32() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3], "b": [2.0, 4.0, 6.0], "c": [3, 6, 9]}).cast(
+        pl.Float32
+    )
+    result = lf.select(pl.std_horizontal(pl.all()).alias("std"))
+
+    expected = pl.LazyFrame({"std": [1.0, 2.0, 3.0]}, schema={"std": pl.Float32})
+    assert_frame_equal(result, expected)
+
+
 @pytest.mark.parametrize(
     ("in_dtype", "out_dtype"),
     [

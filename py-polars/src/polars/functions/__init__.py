@@ -10,6 +10,7 @@ from polars.functions.aggregation import (
     mean_horizontal,
     min,
     min_horizontal,
+    std_horizontal,
     sum,
     sum_horizontal,
     var_horizontal,
@@ -189,6 +190,7 @@ __all__ = [
     "time",
     "var",
     "var_horizontal",
+    "std_horizontal",
     # polars.functions.len
     "len",
     # polars.functions.whenthen

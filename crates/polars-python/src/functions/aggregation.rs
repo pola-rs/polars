@@ -75,3 +75,10 @@ pub fn var_horizontal(exprs: Vec<PyExpr>, ignore_nulls: bool, ddof: u8) -> PyRes
     let e = dsl::var_horizontal(exprs, ignore_nulls, ddof).map_err(PyPolarsErr::from)?;
     Ok(e.into())
 }
+
+#[pyfunction]
+pub fn std_horizontal(exprs: Vec<PyExpr>, ignore_nulls: bool, ddof: u8) -> PyResult<PyExpr> {
+    let exprs = exprs.to_exprs();
+    let e = dsl::std_horizontal(exprs, ignore_nulls, ddof).map_err(PyPolarsErr::from)?;
+    Ok(e.into())
+}

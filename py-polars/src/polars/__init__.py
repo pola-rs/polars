@@ -200,6 +200,7 @@ from polars.functions import (
     set_random_seed,
     sql_expr,
     std,
+    std_horizontal,
     struct,
     struct_with_fields,
     sum,
@@ -497,6 +498,7 @@ __all__ = [
     "time",
     "var",
     "var_horizontal",
+    "std_horizontal",
     # polars.functions.len
     "len",
     # polars.functions.random

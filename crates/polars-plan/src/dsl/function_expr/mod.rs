@@ -443,6 +443,11 @@ pub enum FunctionExpr {
         ignore_nulls: bool,
         ddof: u8,
     },
+
+    StdHorizontal {
+        ignore_nulls: bool,
+        ddof: u8,
+    },
     #[cfg(feature = "ewma")]
     EwmMean {
         options: EWMOptions,
@@ -604,6 +609,10 @@ impl Hash for FunctionExpr {
                 ignore_nulls.hash(state)
             },
             VarHorizontal { ignore_nulls, ddof } => {
+                ignore_nulls.hash(state);
+                ddof.hash(state)
+            },
+            StdHorizontal { ignore_nulls, ddof } => {
                 ignore_nulls.hash(state);
                 ddof.hash(state)
             },
@@ -1068,6 +1077,7 @@ impl Display for FunctionExpr {
             SumHorizontal { .. } => "sum_horizontal",
             MeanHorizontal { .. } => "mean_horizontal",
             VarHorizontal { .. } => "var_horizontal",
+            StdHorizontal { .. } => "std_horizontal",
             #[cfg(feature = "ewma")]
             EwmMean { .. } => "ewm_mean",
             #[cfg(feature = "ewma_by")]

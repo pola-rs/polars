@@ -418,6 +418,10 @@ pub enum IRFunctionExpr {
         ignore_nulls: bool,
         ddof: u8,
     },
+    StdHorizontal {
+        ignore_nulls: bool,
+        ddof: u8,
+    },
     #[cfg(feature = "ewma")]
     EwmMean {
         options: EWMOptions,
@@ -591,6 +595,10 @@ impl Hash for IRFunctionExpr {
                 ignore_nulls.hash(state)
             },
             VarHorizontal { ignore_nulls, ddof } => {
+                ignore_nulls.hash(state);
+                ddof.hash(state)
+            },
+            StdHorizontal { ignore_nulls, ddof } => {
                 ignore_nulls.hash(state);
                 ddof.hash(state)
             },
@@ -1089,6 +1097,7 @@ impl IRFunctionExpr {
             SumHorizontal { .. } => "sum_horizontal",
             MeanHorizontal { .. } => "mean_horizontal",
             VarHorizontal { .. } => "var_horizontal",
+            StdHorizontal { .. } => "std_horizontal",
             #[cfg(feature = "ewma")]
             EwmMean { .. } => "ewm_mean",
             #[cfg(feature = "ewma_by")]
@@ -1519,6 +1528,8 @@ impl IRFunctionExpr {
             F::MeanHorizontal { .. } => FunctionOptions::elementwise()
                 .with_flags(|f| f | FunctionFlags::INPUT_WILDCARD_EXPANSION),
             F::VarHorizontal { .. } => FunctionOptions::elementwise()
+                .with_flags(|f| f | FunctionFlags::INPUT_WILDCARD_EXPANSION),
+            F::StdHorizontal { .. } => FunctionOptions::elementwise()
                 .with_flags(|f| f | FunctionFlags::INPUT_WILDCARD_EXPANSION),
             F::SumHorizontal { .. } => FunctionOptions::elementwise()
                 .with_flags(|f| f | FunctionFlags::INPUT_WILDCARD_EXPANSION)

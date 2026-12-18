@@ -326,6 +326,10 @@ def std(column: str, ddof: int = 1) -> Expr:
         where N represents the number of elements.
         By default ddof is 1.
 
+    See Also
+    --------
+    std_horizontal
+
     Examples
     --------
     >>> df = pl.DataFrame(

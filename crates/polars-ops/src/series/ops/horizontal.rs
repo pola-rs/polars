@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+#[cfg(feature = "dtype-f16")]
+use num_traits::Float;
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::compute::utils::combine_validities_or;
 use polars_core::chunked_array::cast::CastOptions;
@@ -445,6 +447,35 @@ pub fn var_horizontal(
             let result = std::ops::Div::div(&running_diff, &divisor)?;
 
             Ok(Some(result))
+        },
+    }
+}
+
+pub fn std_horizontal(
+    columns: &[Column],
+    null_strategy: NullStrategy,
+    ddof: u8,
+) -> PolarsResult<Option<Column>> {
+    let var = var_horizontal(columns, null_strategy, ddof)?;
+
+    match var {
+        None => Ok(None),
+        Some(column) => {
+            let root = match column.dtype() {
+                #[cfg(feature = "dtype-f16")]
+                DataType::Float16 => column.f16()?.apply_values(|v| v.sqrt()).into_column(),
+                DataType::Float32 => column.f32()?.apply_values(|v| v.sqrt()).into_column(),
+                DataType::Float64 => column.f64()?.apply_values(|v| v.sqrt()).into_column(),
+                _ => {
+                    polars_bail!(
+                        InvalidOperation: "'horizontal_std' expects numeric expressions, found {:?} (dtype={})",
+                        column.name(),
+                        column.dtype(),
+                    );
+                },
+            };
+
+            Ok(Some(root))
         },
     }
 }
