@@ -116,6 +116,10 @@ impl IdxTable for RowEncodedIdxTable {
         self.idx_map.reserve(additional);
     }
 
+    fn slot_bytes(&self) -> usize {
+        size_of::<IdxSize>()
+    }
+
     fn num_keys(&self) -> IdxSize {
         self.idx_map.len()
     }
