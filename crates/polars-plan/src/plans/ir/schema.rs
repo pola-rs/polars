@@ -219,11 +219,10 @@ impl IR {
             } => schema.clone(),
             MapFunction { input, function } => {
                 let input_schema = IR::schema_with_cache(*input, arena, cache);
-                let fallback = input_schema.clone();
                 function
                     .schema(&input_schema)
                     .map(|schema| schema.into_owned())
-                    .unwrap_or(fallback)
+                    .unwrap_or_else(|_| input_schema.clone())
             },
             #[cfg(feature = "merge_sorted")]
             MergeSorted { input_left, .. } => IR::schema_with_cache(*input_left, arena, cache),

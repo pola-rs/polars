@@ -414,5 +414,10 @@ def test_unpivot_selector_parsing_parity() -> None:
 def test_unpivot_without_supertype_raises_31674() -> None:
     lf = pl.LazyFrame({"a": [1], "b": [b"x"]})
 
+    # Plan-time schema resolution falls back to the input schema when an
+    # unpivot has no supertype, so collect_schema reports the pre-unpivot
+    # columns and the error surfaces on collect.
+    assert lf.unpivot().collect_schema() == {"a": pl.Int64, "b": pl.Binary}
+
     with pytest.raises(pl.exceptions.SchemaError):
         lf.unpivot().collect()
