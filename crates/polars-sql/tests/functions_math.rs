@@ -58,3 +58,53 @@ fn test_math_functions() {
     println!("{}", df_sql.head(Some(10)));
     assert!(df_sql.equals_missing(&df_pl));
 }
+
+#[test]
+fn test_log_exact_values() {
+    // Regression test for #31358: `log10(1000)` was 2.9999999999999996 because
+    // the logarithm was computed as `ln(x) / ln(base)`.
+    let df = df! {
+        "a" => [1000.0, 8.0, 100.0, 1024.0]
+    }
+    .unwrap();
+    let mut context = SQLContext::new();
+    context.register("df", df.clone().lazy());
+    let sql = r#"
+        SELECT
+            LOG10(a) AS log10,
+            LOG2(a) AS log2,
+            LOG(a, 10) AS log_base10
+        FROM df"#;
+    let out = context.execute(sql).unwrap().collect().unwrap();
+    let log10 = out.column("log10").unwrap().f64().unwrap();
+    assert_eq!(log10.get(0), Some(3.0));
+    assert_eq!(log10.get(2), Some(2.0));
+    let log2 = out.column("log2").unwrap().f64().unwrap();
+    assert_eq!(log2.get(1), Some(3.0));
+    assert_eq!(log2.get(3), Some(10.0));
+    let log_base10 = out.column("log_base10").unwrap().f64().unwrap();
+    assert_eq!(log_base10.get(0), Some(3.0));
+
+    // And the expression API directly.
+    let df_pl = df
+        .lazy()
+        .select(&[
+            col("a").log(lit(10.0)).alias("log10"),
+            col("a").log(lit(2.0)).alias("log2"),
+        ])
+        .collect()
+        .unwrap();
+    assert_eq!(
+        df_pl
+            .column("log10")
+            .unwrap()
+            .f64()
+            .unwrap()
+            .get(0),
+        Some(3.0)
+    );
+    assert_eq!(
+        df_pl.column("log2").unwrap().f64().unwrap().get(1),
+        Some(3.0)
+    );
+}

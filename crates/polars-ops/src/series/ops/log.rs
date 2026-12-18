@@ -13,6 +13,22 @@ fn exp<T: PolarsNumericType>(ca: &ChunkedArray<T>) -> Float64Chunked {
     ca.cast_and_apply_in_place(|v: f64| v.exp())
 }
 
+/// Compute `log(x)` to the given base, using the dedicated `log10`/`log2`/`ln`
+/// routines for the common bases instead of the generic `ln(x) / ln(base)`,
+/// which loses precision (e.g. `log10(1000)` came out as 2.9999999999999996).
+/// Any other base falls back to `Float::log`, preserving its behavior exactly.
+fn log_base<F: Float>(x: F, base: F) -> F {
+    if base == NumCast::from(10.0).unwrap() {
+        x.log10()
+    } else if base == NumCast::from(2.0).unwrap() {
+        x.log2()
+    } else if base == NumCast::from(std::f64::consts::E).unwrap() {
+        x.ln()
+    } else {
+        x.log(base)
+    }
+}
+
 fn erf_f64(v: f64) -> f64 {
     #[cfg(feature = "nightly")]
     {
@@ -64,7 +80,7 @@ pub trait LogSeries: SeriesSealed {
                     let ca: &ChunkedArray<$T> = s.as_ref().as_ref();
                     let base_ca: &ChunkedArray<$T> = base.as_ref().as_ref();
                     let out: ChunkedArray<$T> = broadcast_binary_elementwise_values(ca, base_ca,
-                        |x, base| x.log(base)
+                        |x, base| log_base(x, base)
                     );
                     Ok(out.into_series())
                 })
@@ -233,7 +249,7 @@ fn x_log_y<F: Float>(x: F, y: F, base: F) -> F {
     if x == F::zero() && !y.is_nan() {
         F::zero()
     } else {
-        x * y.log(base)
+        x * log_base(y, base)
     }
 }
 
