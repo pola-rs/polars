@@ -1535,7 +1535,8 @@ class BaseExtension(DataType):
 
     def ext_equivalence_key(self) -> str | None:
         """
-        Returns the key that decides which is used to check if instances of this type are equivalent.
+        Return the key used to check if instances of this type are equivalent.
+
         Defaults to the metadata.
 
         If instances have the same name, storage, and key, they can be combined.
