@@ -1617,14 +1617,16 @@ def test_scan_duckdb_lossy_values_are_errors() -> None:
             "SELECT [{'key': 'a', 'value': 1::BIGINT}] AS x",
             pl.Map(pl.String, pl.Datetime("us")),
         ),
-        ("SELECT 1::BIGINT AS x", pl.Struct({"t": pl.Datetime("us")})),
     ]:
         with pytest.raises(pl.exceptions.SchemaError, match="raw ticks"):
             scan(sql, schema={"x": dtype}).collect()
-    with pytest.raises(pl.exceptions.SchemaError, match="would round"):
-        scan(
-            "SELECT 1.5::DOUBLE AS x", schema={"x": pl.Struct({"v": pl.Int64})}
-        ).collect()
+    # a value isn't cast to a struct
+    for sql, dtype in [
+        ("SELECT 1::BIGINT AS x", pl.Struct({"t": pl.Datetime("us")})),
+        ("SELECT 1.5::DOUBLE AS x", pl.Struct({"v": pl.Int64})),
+    ]:
+        with pytest.raises(pl.exceptions.SchemaError, match="can't be cast to"):
+            scan(sql, schema={"x": dtype}).collect()
     # a list of entries cast to a map is checked as one
     with pytest.raises(pl.exceptions.SchemaError, match="would round"):
         scan(
