@@ -113,11 +113,15 @@ impl PolarsTruncate for DateChunked {
                     let w = Window::new(every, every, offset);
                     let mut out = self.physical().try_apply_nonnull_values_generic(
                         |t| -> PolarsResult<i32> {
-                            Ok((w.truncate(
+                            // Floor division: truncating `/` rounds negative
+                            // bucket starts toward zero, i.e. to the day
+                            // after the bucket start.
+                            let truncated = w.truncate(
                                 TimeUnit::Milliseconds,
                                 MILLISECONDS_IN_DAY * t as i64,
                                 None,
-                            )? / MILLISECONDS_IN_DAY) as i32)
+                            )?;
+                            Ok((truncated.div_euclid(MILLISECONDS_IN_DAY)) as i32)
                         },
                     )?;
                     out.set_sorted_flag(self.physical().is_sorted_flag());
@@ -142,13 +146,12 @@ impl PolarsTruncate for DateChunked {
                         }
 
                         let w = Window::new(every, every, offset);
-                        Ok(Some(
-                            (w.truncate(
-                                TimeUnit::Milliseconds,
-                                MILLISECONDS_IN_DAY * t as i64,
-                                None,
-                            )? / MILLISECONDS_IN_DAY) as i32,
-                        ))
+                        let truncated = w.truncate(
+                            TimeUnit::Milliseconds,
+                            MILLISECONDS_IN_DAY * t as i64,
+                            None,
+                        )?;
+                        Ok(Some((truncated.div_euclid(MILLISECONDS_IN_DAY)) as i32))
                     },
                     _ => Ok(None),
                 })
