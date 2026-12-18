@@ -237,6 +237,20 @@ impl PyExpr {
         self.inner.clone().str().base64_decode(strict).into()
     }
 
+    #[pyo3(signature = (characters=None))]
+    fn str_percent_encode(&self, characters: Option<String>) -> Self {
+        self.inner
+            .clone()
+            .str()
+            .percent_encode(characters.map(PlSmallStr::from))
+            .into()
+    }
+
+    #[cfg(feature = "binary_encoding")]
+    fn str_percent_decode(&self, strict: bool) -> Self {
+        self.inner.clone().str().percent_decode(strict).into()
+    }
+
     #[pyo3(signature = (base, dtype=Some(Wrap(DataType::Int64)), strict=true))]
     fn str_to_integer(&self, base: Self, dtype: Option<Wrap<DataType>>, strict: bool) -> Self {
         self.inner
