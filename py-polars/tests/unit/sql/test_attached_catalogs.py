@@ -67,7 +67,15 @@ def attached(server: RestServer) -> pl.SQLContext[pl.LazyFrame]:
 @pytest.fixture
 def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServer]:
     # No S3 endpoint from this machine.
-    for name in ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT"]:
+    for name in [
+        "AWS_ENDPOINT_URL",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ENDPOINT",
+        "POLARS_ICEBERG_REST_URI",
+        "POLARS_ICEBERG_REST_TOKEN",
+        "POLARS_ICEBERG_REST_WAREHOUSE",
+        "POLARS_ICEBERG_REST_ALLOW_HTTP",
+    ]:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no_config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no_credentials"))
@@ -362,8 +370,13 @@ def test_signed_metadata_location(server: RestServer) -> None:
     ("answer", "message"),
     [
         (error(401, "NotAuthorizedException"), "requires a login"),
+        # The body is cut off.
+        ((401, {"Content-Length": "9"}, ""), "requires a login"),
         (error(403, "ForbiddenException"), "denies access to this table"),
-        (error(400, f"a/{SECRET}"), r"refuses the request \(status 400 of"),
+        (
+            error(400, f"a/{SECRET}"),
+            r"refuses the request \(status 400 of(?s:.*)POLARS_VERBOSE_SENSITIVE=1",
+        ),
         ((200, {}, f"<html>{SECRET}"), "does not answer as an Iceberg REST catalog"),
     ],
 )
@@ -433,18 +446,24 @@ def test_ownership(server: RestServer, tmp_path: Path) -> None:
         ("(TYPE iceberg, URI x)", "string in single quotes"),
         ("(TYPE iceberg, URI 'https://s3cr3t@h')", "no user info"),
         ("(TYPE iceberg, ENDPOINT 'http://h')", "with URI"),
-        ("(TYPE iceberg, CATALOG 'default')", "CATALOG is not supported yet"),
+        ("(TYPE iceberg, CATALOG 's3cr3t')", "takes only 'default'"),
+        ("(TYPE iceberg, URI 'http://h', CATALOG 'default')", "cannot be combined"),
+        ("(TYPE iceberg, CATALOG 'default', TOKEN 's3cr3t')", "cannot be combined"),
+        ("(TYPE iceberg, TOKEN 's3cr3t')", "needs the address"),
         ("(TYPE iceberg, CATALOG_TYPE 'rest')", "is not needed"),
-        (
-            "(TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')",
-            "TOKEN is not supported yet",
-        ),
-        ("(TYPE iceberg, CLIENT_SECRET 's3cr3t')", "takes no secrets"),
+        ("(TYPE iceberg, URI 'https://h', TOKEN s3cr3t)", "in single quotes"),
+        ("(TYPE iceberg, URI 'https://h', TOKEN 'Bearer s3cr3t')", "without `Bearer`"),
+        ("(TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')", "_ALLOW_HTTP=true"),
+        ("(TYPE iceberg, CLIENT_SECRET 's3cr3t')", "not support CLIENT_SECRET"),
         ("(TYPE iceberg, REGION 's3cr3t')", "unknown ATTACH option 'REGION'"),
         ("(TYPE iceberg, URI = 's3cr3t')", "invalid ATTACH statement"),
+        ("(TYPE iceberg, 's3cr3t' TOKEN)", "invalid ATTACH statement"),
     ],
 )
-def test_refused_options(options: str, message: str) -> None:
+def test_refused_options(
+    options: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
     with pytest.raises(PolarsError, match=message) as info:
         pl.SQLContext().execute(f"ATTACH 'w' AS c {options}")
     assert SECRET not in str(info.value)
@@ -499,3 +518,119 @@ def test_refused_statements(server: RestServer) -> None:
     with pytest.raises(SQLInterfaceError, match="no metadata tables"):
         ctx.execute('SELECT * FROM c.ns."t$snapshots"')
     assert server.log == []
+
+
+ATTACH_DEFAULT = "ATTACH '' AS c (TYPE iceberg, CATALOG 'default')"
+
+
+def test_token_goes_to_its_server_only(
+    server: RestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", "unused")
+    with rest_server(tmp_path / "other") as other:
+        ctx = attached(server)
+        assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+        assert server.logins == [None, None]
+
+        # Not through a proxy.
+        for name in ["NO_PROXY", "no_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"]:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("http_proxy", other.origin)
+        server.logins.clear()
+        ctx.execute(attach_sql(server.uri, how="OR REPLACE", token=SECRET))
+        lf = ctx.execute("SELECT k FROM c.ns.t")
+        assert lf.collect().item() == 1
+        assert server.logins == [f"Bearer {SECRET}"] * 2
+        assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+
+        server.on_request = lambda _: (307, {"Location": other.uri}, "")
+        with pytest.raises(ComputeError, match="refers to another address"):
+            ctx.execute("SELECT * FROM c.ns.t", eager=True)
+        assert other.log == []
+
+
+def test_default_catalog(server: RestServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    server.create(["ns", "t"], kv([1]))
+    monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", SECRET)
+    monkeypatch.setenv("POLARS_ICEBERG_REST_WAREHOUSE", "w")
+    ctx = pl.SQLContext()
+    ctx.execute(ATTACH_DEFAULT)
+    ctx.execute("ATTACH 'sql' AS d (TYPE iceberg, CATALOG 'default')")
+    # The environment is read by `ATTACH` only.
+    monkeypatch.setenv("POLARS_ICEBERG_REST_URI", "http://127.0.0.1:1")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", "new")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_WAREHOUSE", "new")
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    assert keys(ctx, "SELECT k FROM d.ns.t") == [1]
+    assert server.take_log() == [CONFIG, T, "config?warehouse=sql", T]
+    assert server.logins == [f"Bearer {SECRET}"] * 4
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"TOKEN": SECRET}, "address of the catalog in POLARS_ICEBERG_REST_URI"),
+        ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no user info"),
+        ({"URI": "https://h", "TOKEN": ""}, "POLARS_ICEBERG_REST_TOKEN is set, but"),
+        ({"URI": "https://h", "WAREHOUSE": ""}, "_WAREHOUSE is set, but"),
+        ({"URI": "http://h", "TOKEN": SECRET}, "POLARS_ICEBERG_REST_ALLOW_HTTP=true"),
+    ],
+)
+@pytest.mark.usefixtures("server")
+def test_refused_environment(
+    env: dict[str, str], message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(f"POLARS_ICEBERG_REST_{name}", value)
+    with pytest.raises(SQLInterfaceError, match=message) as info:
+        pl.SQLContext().execute(ATTACH_DEFAULT)
+    assert SECRET not in str(info.value)
+
+
+def test_token_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
+    for host in ["localhost:1", "127.0.0.2", "[::1]:1"]:
+        pl.SQLContext().execute(attach_sql(f"http://{host}", token=SECRET))
+    for host in ["localhost.example", "127.0.0.1.example", "10.0.0.1"]:
+        with pytest.raises(SQLInterfaceError, match="over plain http"):
+            pl.SQLContext().execute(attach_sql(f"http://{host}", token=SECRET))
+    monkeypatch.setenv("POLARS_ICEBERG_REST_ALLOW_HTTP", "true")
+    pl.SQLContext().execute(attach_sql("http://10.0.0.1", token=SECRET))
+
+
+def test_catalogs_with_other_tokens_share_nothing(server: RestServer) -> None:
+    server.create(["ns", "t"], kv([1]))
+    ctx = pl.SQLContext()
+    for name, token in [("a", "x"), ("b", "y"), ("c", "x")]:
+        ctx.execute(attach_sql(server.uri, name, token=token))
+    sql = """
+        SELECT k FROM a.ns.t JOIN b.ns.t AS t2 USING (k) JOIN c.ns.t AS t3 USING (k)
+    """
+    assert keys(ctx, sql) == [1]
+    assert sorted(server.take_log()) == [CONFIG, CONFIG, T, T]
+    assert sorted(map(str, server.logins)) == ["Bearer x"] * 2 + ["Bearer y"] * 2
+
+    # At scope exit, a catalog with another token is not the one that was the default.
+    ctx.execute("USE a.ns")
+    with ctx:
+        ctx.execute(attach_sql(server.uri, "a", how="OR REPLACE", token="y"))
+    with pytest.raises(SQLInterfaceError, match="'t' was not found"):
+        ctx.execute("SELECT * FROM t", eager=True)
+
+
+def test_login_required(server: RestServer) -> None:
+    # The type holds the token.
+    server.on_request = lambda _: error(401, SECRET)
+    ctx = attached(server)
+    with pytest.raises(ComputeError, match="requires a login") as e:
+        ctx.execute("SELECT * FROM c.ns.t", eager=True)
+    assert "the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN" in str(e.value)
+
+    ctx.execute(attach_sql(server.uri, "e", token=SECRET))
+    with pytest.raises(
+        ComputeError, match=r"refuses the token, .* \(status 401 of"
+    ) as e:
+        ctx.execute("SELECT * FROM e.ns.t", eager=True)
+    assert SECRET not in str(e.value)

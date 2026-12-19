@@ -19,13 +19,22 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use url::Url;
+use url::{Host, Url};
 
-use crate::{AttemptCell, Catalog, CatalogSource, PinnedTable, TableIdent, rest_uri};
+use crate::{AttemptCell, Catalog, CatalogSource, Login, PinnedTable, TableIdent, rest_uri};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_RETRIES: usize = 5;
 const READ_TIMEOUT_SECONDS: u64 = 60;
+
+/// The variable that allows a token over plain `http`.
+const ALLOW_HTTP: &str = "POLARS_ICEBERG_REST_ALLOW_HTTP";
+
+const LOGIN_HINT: &str = "Attach it again with `ATTACH OR REPLACE` and the option TOKEN, or set \
+    POLARS_ICEBERG_REST_TOKEN for CATALOG 'default'.";
+
+const MESSAGE_HINT: &str =
+    "Start with POLARS_VERBOSE_SENSITIVE=1 in the environment to see the message of the server.";
 
 const CREDENTIALS_HINT: &str = "The catalog offers its own storage credentials, which Polars \
     does not use yet. Set storage credentials in the environment.";
@@ -35,6 +44,7 @@ pub struct RestCatalog {
     /// As [`rest_uri`] gives it.
     uri: PlSmallStr,
     warehouse: Option<PlSmallStr>,
+    login: Option<Login>,
     client: reqwest::Client,
     retry: RetryConfig,
     config: AttemptCell<Arc<Config>>,
@@ -123,14 +133,27 @@ fn is_true(value: &str) -> bool {
 }
 
 impl RestCatalog {
-    /// Sends nothing: the config call comes with the first lookup.
+    /// Sends nothing yet. Refuses a token that others could read on its way.
     pub fn new(source: &CatalogSource) -> PolarsResult<Self> {
-        let CatalogSource::Rest { uri, warehouse } = source;
+        let CatalogSource::Rest {
+            uri,
+            warehouse,
+            login,
+        } = source;
         let timeouts = HttpTimeouts::from_env_or_read(READ_TIMEOUT_SECONDS);
         // Redirects are followed by hand, to check their address.
         let mut client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::none());
+        if login.is_some() && !uri.starts_with("https:") {
+            polars_ensure!(
+                is_this_machine(uri)
+                    || std::env::var(ALLOW_HTTP).is_ok_and(|v| v.eq_ignore_ascii_case("true")),
+                SQLInterface: "the token would go over plain http to {uri}, where others can read it; use https, or set {ALLOW_HTTP}=true"
+            );
+            // A proxy could read the token.
+            client = client.no_proxy();
+        }
         if let Some(connect) = timeouts.connect {
             client = client.connect_timeout(connect);
         }
@@ -144,6 +167,7 @@ impl RestCatalog {
         Ok(Self {
             uri: uri.clone(),
             warehouse: warehouse.clone(),
+            login: login.clone(),
             client: client.build().map_err(to_compute_err)?,
             retry: RetryConfig::from(CloudRetryConfig {
                 max_retries: (!env_sets_retries).then_some(MAX_RETRIES),
@@ -307,10 +331,13 @@ impl RestCatalog {
     async fn get_once(&self, mut url: Url) -> PolarsResult<reqwest::Result<(StatusCode, Bytes)>> {
         for _ in 0..=MAX_REDIRECTS {
             self.check_origin(&url)?;
-            let request = self
+            let mut request = self
                 .client
                 .get(url.clone())
                 .header(ACCEPT, "application/json");
+            if let Some(login) = &self.login {
+                request = request.bearer_auth(&login.token);
+            }
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(e) => return Ok(Err(e)),
@@ -321,7 +348,14 @@ impl RestCatalog {
                 .and_then(|location| url.join(location.to_str().ok()?).ok());
             match target {
                 Some(target) => url = target,
-                None => return Ok(response.bytes().await.map(|body| (status, body))),
+                None => {
+                    let body = match response.bytes().await {
+                        // The status tells enough.
+                        Err(_) if !status.is_success() && !is_transient(status) => Ok(Bytes::new()),
+                        body => body,
+                    };
+                    return Ok(body.map(|body| (status, body)));
+                },
             }
         }
         polars_bail!(ComputeError: "the catalog at {} redirects too many times", self.uri)
@@ -378,29 +412,59 @@ impl RestCatalog {
             Some(warehouse) => format!("warehouse '{warehouse}'"),
             None => "no warehouse given".to_string(),
         };
+        let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
+        let error = &error["error"];
+        let message = error["message"].as_str();
+        let mut hint = None;
         let text = match (status.as_u16(), call) {
             (400, Call::Config) => &format!("the catalog refuses the request, {warehouse}"),
-            (401 | 419, _) => "the catalog requires a login, which ATTACH does not support yet",
+            (401 | 419, _) if self.login.is_none() => {
+                hint = Some(LOGIN_HINT);
+                "the catalog requires a login"
+            },
+            (401 | 419, _) => {
+                "the catalog refuses the token, which may have expired; use a new one with `ATTACH OR REPLACE`"
+            },
             (403, Call::Config) => "the catalog denies access",
             (403, Call::Table) => "the catalog denies access to this table",
             (404, Call::Config) => &format!(
                 "not found, {warehouse}, or this is not the address of an Iceberg REST catalog"
             ),
             (404, Call::Table) => "not found, or it is a view",
-            _ if status.is_client_error() => "the catalog refuses the request",
-            _ => "the catalog cannot answer",
+            _ => {
+                hint = message.map(|_| MESSAGE_HINT);
+                match status.is_client_error() {
+                    true => "the catalog refuses the request",
+                    false => "the catalog cannot answer",
+                }
+            },
         };
-        let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
-        let error = &error["error"];
         if polars_config::config().verbose_sensitive()
-            && let Some(message) = error["message"].as_str()
+            && let Some(message) = message
         {
-            eprintln!("iceberg REST catalog at {}: {message}", self.uri);
+            eprintln!(
+                "iceberg REST catalog at {}: {}",
+                self.uri,
+                self.without_token(message)
+            );
         }
-        let kind = (error["type"].as_str())
+        let kind = (error["type"].as_str().map(|kind| self.without_token(kind)))
             .filter(|kind| kind.len() <= 64 && kind.chars().all(|c| c.is_ascii_alphanumeric()))
             .map_or(String::new(), |kind| format!(" {kind}"));
-        polars_err!(ComputeError: "{text} (status {}{kind} of {})", status.as_u16(), self.uri)
+        let error =
+            polars_err!(ComputeError: "{text} (status {}{kind} of {})", status.as_u16(), self.uri);
+        match hint {
+            Some(hint) => error.with_hint(hint),
+            None => error,
+        }
+    }
+
+    /// `text` of the server, which may quote the token.
+    fn without_token(&self, text: &str) -> String {
+        match &self.login {
+            Some(login) => text.replace(&login.token, "<token>"),
+            None => text.to_string(),
+        }
     }
 }
 
@@ -421,6 +485,15 @@ enum Call {
 
 fn is_transient(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_this_machine(uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|url| match url.host() {
+        Some(Host::Domain(host)) => host == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    })
 }
 
 /// The scheme, host and port of an address, which are safe to show.
