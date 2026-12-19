@@ -191,6 +191,7 @@ pub trait ArrayNameSpace: AsArray {
                 let values = arr.values().as_ref();
                 for row in 0..arr.len() {
                     if !arr.is_valid(row) {
+                        builder.extend_nulls(slice_len);
                         validity.push(false);
                         continue;
                     }
