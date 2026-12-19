@@ -46,6 +46,8 @@ class RestServer:
         # Added to the answers on a table.
         self.table: dict[str, Any] = {}
         self.log: list[str] = []
+        # The `Authorization` header of each request in `log`.
+        self.logins: list[str | None] = []
         # Gives a status, headers and a body for a request URI, or `None`.
         self.on_request: (
             Callable[[str], tuple[int, dict[str, str], str] | None] | None
@@ -75,6 +77,7 @@ class RestServer:
         # `PATH_INFO` is decoded.
         uri = environ["REQUEST_URI"]
         self.log.append(uri)
+        self.logins.append(environ.get("HTTP_AUTHORIZATION"))
         answer = self.on_request(uri) if self.on_request is not None else None
         status, headers, body = answer or self._answer(uri)
         start_response(
@@ -121,5 +124,12 @@ def rest_server(tmp_path: Path) -> Iterator[RestServer]:
         server.server.server_close()
 
 
-def attach_sql(uri: str, name: str = "c", warehouse: str = "w", how: str = "") -> str:
-    return f"ATTACH {how} '{warehouse}' AS {name} (TYPE iceberg, URI '{uri}')"
+def attach_sql(
+    uri: str,
+    name: str = "c",
+    warehouse: str = "w",
+    how: str = "",
+    token: str | None = None,
+) -> str:
+    login = "" if token is None else f", TOKEN '{token}'"
+    return f"ATTACH {how} '{warehouse}' AS {name} (TYPE iceberg, URI '{uri}'{login})"
