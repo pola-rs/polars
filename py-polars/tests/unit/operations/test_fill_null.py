@@ -29,6 +29,22 @@ def test_fill_enum_upcast() -> None:
     assert_series_equal(s_filled, expected)
 
 
+def test_fill_enum_value_not_in_categories_raises_31694() -> None:
+    dtype = pl.Enum(["a", "b"])
+    s = pl.Series("cat", ["a", "b", None], dtype=dtype)
+    match = "conversion from `str` to `enum` failed"
+
+    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
+        s.fill_null("NONE")
+    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
+        s.to_frame().lazy().select(pl.col("cat").fill_null(pl.lit("NONE"))).collect()
+
+    # A value that is one of the categories still fills the nulls.
+    assert_series_equal(
+        s.fill_null("a"), pl.Series("cat", ["a", "b", "a"], dtype=dtype)
+    )
+
+
 def test_fill_null_static_schema_4843() -> None:
     df1 = pl.DataFrame(
         {
