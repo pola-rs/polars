@@ -1,0 +1,472 @@
+"""
+Tests for `read_iceberg` in the Python-free `polars` command (`crates/polars-cli`).
+
+Its output is compared with rows stated here and with both Python planners. Set
+`POLARS_TEST_CLI` to the command, e.g. `target/debug/polars` as built by
+`cargo build -p polars-cli`. It is split as a shell does, so that it can be one that
+runs `polars` in a container.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import uuid
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+import pytest
+
+import polars as pl
+from polars.testing import assert_frame_equal
+
+pytest.importorskip("polars_iceberg")
+pytest.importorskip("pyiceberg")
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.manifest import FileFormat
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema as IcebergSchema
+from pyiceberg.transforms import IdentityTransform
+from pyiceberg.typedef import Record
+from pyiceberg.types import (
+    DateType,
+    DoubleType,
+    FloatType,
+    IntegerType,
+    LongType,
+    NestedField,
+    StringType,
+    StructType,
+    TimestamptzType,
+)
+
+from tests.unit.io.cloud.conftest import (  # noqa: F401
+    ACCESS_KEY,
+    REGION,
+    SECRET_KEY,
+    s3,
+)
+from tests.unit.io.test_iceberg import (
+    EQUALITY_FIXTURES,
+    _add_equality_deletes,
+    _add_position_deletes,
+    _append_hand_built_data_file,
+    format_file_uri_iceberg,
+    new_iceberg_table,
+    sqlcatalog_uses_null_pool_connections,  # noqa: F401
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from tests.conftest import PlMonkeyPatch
+    from tests.unit.io.cloud.conftest import CountingS3
+
+CLI = shlex.split(os.environ.get("POLARS_TEST_CLI", ""))
+
+pytestmark = [
+    pytest.mark.write_disk,
+    pytest.mark.skipif(not CLI, reason="POLARS_TEST_CLI is not set"),
+]
+
+
+def run_cli(sql: str) -> subprocess.CompletedProcess[bytes]:
+    command = [*CLI, "--format", "arrow-stream", "-c", sql]
+    return subprocess.run(command, capture_output=True, check=False, timeout=60)
+
+
+def query(sql: str) -> pl.DataFrame:
+    result = run_cli(sql)
+    assert result.returncode == 0, result.stderr.decode()
+    return pl.read_ipc_stream(result.stdout)
+
+
+def path_of(uri: str) -> Path:
+    # Windows: `file://C:/...`.
+    return Path(uri.removeprefix("file://"))
+
+
+def edit_metadata(
+    tbl: Any, edit: Callable[[Any], None], *, compress: bool = False
+) -> str:
+    """Write an edited copy of the metadata file of `tbl`; returns its location."""
+    path = path_of(tbl.metadata_location)
+    metadata = json.loads(path.read_text())
+    edit(metadata)
+    data = json.dumps(metadata).encode()
+    suffix = ".gz.metadata.json" if compress else ".metadata.json"
+    path = path.with_name(f"00099-{uuid.uuid4()}{suffix}")
+    path.write_bytes(gzip.compress(data) if compress else data)
+    return format_file_uri_iceberg(path)
+
+
+class Case(NamedTuple):
+    """A table, with what it holds."""
+
+    metadata_location: str
+    expect: pl.DataFrame
+    # `WHERE` conditions, with the rows of `expect` that they keep.
+    filters: dict[str, list[int]]
+
+
+def position_deletes(tmp_path: Path, *, deletion_vectors: bool = False) -> Case:
+    schema = IcebergSchema(
+        NestedField(1, "k", LongType()), NestedField(2, "v", StringType())
+    )
+    tbl, _ = new_iceberg_table(tmp_path, schema=schema)
+    tbl.append(pa.table({"k": [1, 2, 3, 4], "v": ["a", "b", None, "d"]}))
+    (task,) = tbl.scan().plan_files()
+    tbl = _add_position_deletes(
+        tbl, {task.file.file_path: [0, 3]}, deletion_vectors=deletion_vectors
+    )
+    tbl.append(pa.table({"k": [5], "v": ["e"]}))
+    return Case(
+        tbl.metadata_location,
+        pl.DataFrame({"k": [2, 3, 5], "v": ["b", None, "e"]}),
+        {"k <= 3": [0, 1], "v IS NULL": [1], "v = 'a'": []},
+    )
+
+
+def deletion_vectors(tmp_path: Path) -> Case:
+    return position_deletes(tmp_path, deletion_vectors=True)
+
+
+def partitions(tmp_path: Path) -> Case:
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(2, "p", StringType()),
+            NestedField(3, "d", DateType()),
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p")),
+    )
+    days = [date(2026, 1, 1), date(2026, 1, 2)]
+    tbl.append(pa.table({"k": [1, 2], "p": ["a", "b"], "d": days}))
+    # A file without its partition column, as Hive writes them.
+    tbl = _append_hand_built_data_file(
+        tbl,
+        pa.table(
+            {"k": [3]},
+            schema=pa.schema(
+                [pa.field("k", pa.int64(), metadata={"PARQUET:field_id": "1"})]
+            ),
+        ),
+        partition=Record("c"),
+    )
+    with tbl.update_spec() as update:
+        update.remove_field("p")
+        update.add_identity("d")
+    tbl = catalog.load_table(tbl.name())
+    tbl.append(pa.table({"k": [4, 5], "p": ["a", None], "d": days}))
+    return Case(
+        tbl.metadata_location,
+        pl.DataFrame(
+            {
+                "k": [1, 2, 3, 4, 5],
+                "p": ["a", "b", "c", "a", None],
+                "d": [*days, None, *days],
+            }
+        ),
+        {
+            "p = 'a'": [0, 3],
+            "p = 'c'": [2],
+            "d = DATE '2026-01-02'": [1, 4],
+            "k > 3 AND p IS NULL": [4],
+        },
+    )
+
+
+def schema_evolution(tmp_path: Path) -> Case:
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", IntegerType()),
+            NestedField(2, "x", FloatType()),
+            NestedField(3, "old", StringType()),
+            NestedField(4, "s", StructType(NestedField(5, "i", IntegerType()))),
+        ),
+    )
+    tbl.append(
+        pl.DataFrame(
+            {"a": [1, 2], "x": [0.5, 1.5], "old": ["p", "q"], "s": [{"i": 1}, None]},
+            schema_overrides={
+                "a": pl.Int32,
+                "x": pl.Float32,
+                "s": pl.Struct({"i": pl.Int32}),
+            },
+        ).to_arrow()
+    )
+    with tbl.update_schema() as update:
+        update.update_column("a", LongType())
+        update.update_column("x", DoubleType())
+        update.update_column(("s", "i"), LongType())
+        update.delete_column("old")
+    with tbl.update_schema() as update:
+        update.rename_column("a", "id")
+        update.rename_column(("s", "i"), "j")
+        # The name of the dropped column.
+        update.add_column("old", LongType())
+    tbl = catalog.load_table(tbl.name())
+    rows = {"id": [2**40], "x": [0.1], "s": [{"j": 2**40}], "old": [7]}
+    tbl.append(pl.DataFrame(rows).to_arrow())
+    # Files of other writers, with other units and another zone.
+    with tbl.update_schema() as update:
+        update.add_column("t", TimestamptzType())
+    noon = datetime(2026, 7, 1, 12, tzinfo=UTC)
+    for unit, zone in [("ms", "UTC"), ("ns", "UTC"), ("us", "Europe/Amsterdam")]:
+        field_id = str(tbl.schema().find_field("t").field_id)
+        field = pa.field(
+            "t", pa.timestamp(unit, zone), metadata={"PARQUET:field_id": field_id}
+        )
+        tbl = _append_hand_built_data_file(
+            tbl, pa.table({"t": [noon]}, schema=pa.schema([field]))
+        )
+    # After the last snapshot.
+    with tbl.update_schema() as update:
+        update.add_column("new", StringType())
+    return Case(
+        tbl.metadata_location,
+        pl.DataFrame(
+            {
+                "id": [1, 2, 2**40, None, None, None],
+                "x": [0.5, 1.5, 0.1, None, None, None],
+                "s": [{"j": 1}, None, {"j": 2**40}, None, None, None],
+                "old": [None, None, 7, None, None, None],
+                "t": [None, None, None, noon, noon, noon],
+                "new": pl.Series([None] * 6, dtype=pl.String),
+            }
+        ),
+        {"id > 1": [1, 2], "id < 3 AND old IS NULL": [0, 1], "x < 1": [0, 2]},
+    )
+
+
+def name_mapping(tmp_path: Path) -> Case:
+    # A file without field IDs, an equality delete on its first column, and
+    # gzip-compressed metadata with a spelling of `field-id` that PyIceberg reads too.
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "s", StructType(NestedField(3, "x", StringType()))),
+        ),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [1, 2, 3], "s": [{"x": v} for v in "pqr"]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    tbl = _add_equality_deletes(tbl, pa.table({"a": [3]}), [1])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "b")
+        update.rename_column(("s", "x"), "y")
+
+    def edit(metadata: Any) -> None:
+        key = "schema.name-mapping.default"
+        mapping = metadata["properties"][key]
+        assert '"field-id"' in mapping
+        metadata["properties"][key] = mapping.replace('"field-id"', '"field_id"')
+
+    return Case(
+        edit_metadata(tbl, edit, compress=True),
+        pl.DataFrame({"b": [1, 2], "s": [{"y": "p"}, {"y": "q"}]}),
+        {"b = 2": [1]},
+    )
+
+
+def initial_defaults(tmp_path: Path) -> Case:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    tbl.append(pa.table({"k": [1, 2]}))
+
+    def edit(metadata: Any) -> None:
+        metadata["format-version"] = 3
+        metadata["next-row-id"] = 2
+        metadata["last-column-id"] = 3
+        metadata["schemas"][-1]["fields"] += [
+            {"id": 2, "name": "s", "required": False, "type": "string"}
+            | {"initial-default": "new"},
+            {"id": 3, "name": "d", "required": False, "type": "date"}
+            | {"initial-default": "2026-01-01"},
+        ]
+
+    return Case(
+        edit_metadata(tbl, edit),
+        pl.DataFrame({"k": [1, 2], "s": ["new"] * 2, "d": [date(2026, 1, 1)] * 2}),
+        {"s = 'new'": [0, 1], "d > DATE '2026-01-01'": []},
+    )
+
+
+def empty(tmp_path: Path) -> Case:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    return Case(
+        tbl.metadata_location, pl.DataFrame(schema={"k": pl.Int64}), {"k > 1": []}
+    )
+
+
+def equality_deletes(tmp_path: Path) -> Case:
+    # Scoped to a partition and global, on one key and on two.
+    tbl, rows = EQUALITY_FIXTURES["scopes"](tmp_path)
+    expect = pl.DataFrame(rows, schema={"k": pl.Int64, "p": pl.String}, orient="row")
+    return Case(tbl.metadata_location, expect, {"p = 'a'": [0, 1], "k = 1": [0, 2]})
+
+
+def equality_deletes_dropped_key(tmp_path: Path) -> Case:
+    tbl, rows = EQUALITY_FIXTURES["dropped_key"](tmp_path)
+    expect = pl.DataFrame(rows, schema={"id": pl.Int64, "kk": pl.String}, orient="row")
+    return Case(tbl.metadata_location, expect, {"kk = 'x'": [1]})
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        position_deletes,
+        deletion_vectors,
+        equality_deletes,
+        equality_deletes_dropped_key,
+        partitions,
+        schema_evolution,
+        name_mapping,
+        initial_defaults,
+        empty,
+    ],
+)
+def test_cli_read_iceberg(
+    build: Callable[[Path], Case], tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    location, expect, filters = build(tmp_path)
+    scan = f"read_iceberg('{location}')"
+
+    # Without the other columns, such as the keys of equality deletes.
+    last = expect.columns[-1]
+    queries = {(where, "*"): rows for where, rows in filters.items()}
+    everything = list(range(expect.height))
+    queries |= {("true", "*"): everything, ("true", last): everything}
+    assert query(f"SELECT count(*) FROM {scan}").item() == expect.height
+
+    cli = {}
+    for (where, columns), rows in queries.items():
+        out = query(f"SELECT {columns} FROM {scan} WHERE {where}")
+        assert_frame_equal(out, expect[rows].select(columns), check_row_order=False)
+        cli[where, columns] = out
+
+    for planner in ("plugin", "pyiceberg"):
+        plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", planner)
+        lf = pl.scan_iceberg(location)
+        for (where, columns), out in cli.items():
+            python = lf.filter(pl.sql_expr(where)).select(columns).collect()
+            assert_frame_equal(out, python, check_row_order=False)
+
+
+def test_cli_read_iceberg_self_join(tmp_path: Path) -> None:
+    scan = f"read_iceberg('{partitions(tmp_path).metadata_location}')"
+    out = query(
+        f"SELECT a.k, b.k AS bk FROM {scan} AS a JOIN {scan} AS b ON a.p = b.p "
+        "WHERE a.k < b.k"
+    )
+    assert out.rows() == [(1, 4)]
+
+
+def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
+    # Both directories exist: the escape must not be taken literally.
+    for k, name in enumerate(["a b", "a%20b"]):
+        (tmp_path / name).mkdir()
+        tbl, _ = new_iceberg_table(
+            tmp_path / name, schema=IcebergSchema(NestedField(1, "k", LongType()))
+        )
+        pl.DataFrame({"k": [k]}).write_iceberg(tbl, mode="append")
+        shutil.copy(
+            path_of(tbl.metadata_location), tmp_path / name / "v1.metadata.json"
+        )
+
+    for k, name in enumerate(["a b", "a%20b"]):
+        uri = (tmp_path / name / "v1.metadata.json").as_uri()
+        assert query(f"SELECT k FROM read_iceberg('{uri}')").rows() == [(k,)]
+
+
+def test_cli_read_iceberg_errors(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    location = tbl.metadata_location
+    missing = location.replace(".metadata.json", "-missing.metadata.json")
+
+    def set_invalid_mapping(metadata: Any) -> None:
+        metadata["properties"]["schema.name-mapping.default"] = "{"
+
+    def make_view(metadata: Any) -> None:
+        schemas = [metadata["schemas"][0] | {"schema-id": 1}]
+        metadata.clear()
+        metadata |= {"view-uuid": str(uuid.uuid4()), "format-version": 1}
+        metadata |= {"location": tbl.location(), "schemas": schemas, "properties": {}}
+        metadata |= {"current-version-id": 1, "versions": [], "version-log": []}
+
+    invalid_mapping = edit_metadata(tbl, set_invalid_mapping)
+    view = edit_metadata(tbl, make_view)
+    orc = _append_hand_built_data_file(
+        tbl, pa.table({"k": [1]}), file_format=FileFormat.ORC
+    )
+
+    for args, messages in {
+        f"'{missing}'": ["IOError", "not found", path_of(missing).name],
+        f"'{tbl.location()}'": ["IOError", "hint: give the path of a table metadata"],
+        f"'{location}', snapshot_id => 1": ["'snapshot_id' is not supported in SQL"],
+        # Also with an invalid mapping: the first error is that of the planner.
+        f"'{edit_metadata(orc, set_invalid_mapping)}'": [
+            "InvalidOperationError",
+            "ORC",
+        ],
+        f"'{invalid_mapping}'": ["schema.name-mapping.default"],
+        f"'{view}'": ["InvalidOperationError", "an Iceberg view, not of a table"],
+    }.items():
+        result = run_cli(f"SELECT * FROM read_iceberg({args})")
+        assert (result.returncode, result.stdout) == (1, b"")
+        for message in messages:
+            assert message in result.stderr.decode()
+
+
+def test_cli_read_iceberg_s3(
+    s3: CountingS3,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Moto does not decode the checksums that PyArrow adds to uploads.
+    monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    catalog = SqlCatalog(
+        "default",
+        uri=f"sqlite:///{tmp_path / 'catalog.sqlite'}",
+        warehouse="s3://bucket/warehouse",
+        **{
+            "s3.endpoint": s3.endpoint,
+            "s3.access-key-id": ACCESS_KEY,
+            "s3.secret-access-key": SECRET_KEY,
+            "s3.region": REGION,
+        },
+    )
+    catalog.create_namespace("ns")
+    tbl = catalog.create_table("ns.t", IcebergSchema(NestedField(1, "k", LongType())))
+    tbl.append(pa.table({"k": [1, 2]}))
+    assert tbl.metadata_location.startswith("s3://bucket/")
+    monkeypatch.setenv("AWS_ENDPOINT_URL", s3.endpoint)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+    monkeypatch.setenv("AWS_REGION", REGION)
+    # A name without a UUID: the file is not cached.
+    key = tbl.metadata_location.removeprefix("s3://bucket/")
+    s3.client.copy_object(
+        Bucket="bucket", Key="v1.metadata.json", CopySource=f"bucket/{key}"
+    )
+    s3.log.clear()
+    out = query("SELECT * FROM read_iceberg('s3://bucket/v1.metadata.json')")
+    assert out.rows() == [(1,), (2,)]
+    gets = [path for method, path, _ in s3.log if method == "GET"]
+    assert gets.count("bucket/v1.metadata.json") == 1

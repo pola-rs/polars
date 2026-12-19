@@ -1,0 +1,578 @@
+//! Host storage callbacks for the Delta I/O plugin contract (`delta.v1`).
+use std::ffi::c_void;
+use std::future::Future;
+use std::sync::{Arc, LazyLock};
+
+use polars_error::PolarsResult;
+use polars_io::cloud::{CloudOptions, object_path_from_str};
+use polars_io_ext_ffi::common::{
+    FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec, FutureExt,
+};
+use polars_io_ext_ffi::delta_v1::{Host, ListEntry, RangeRead, StorageHandle};
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
+
+use crate::ffi::spawn_on;
+use crate::path::is_local;
+use crate::storage::TableStorage;
+use crate::{IoErrorKinds, guard_future, host_log, polars_to_ffi_err, ready, spawn_io, str_arg};
+
+/// The storage of one Delta table, shared across plugin calls.
+pub struct DeltaStorage(TableStorage);
+
+impl DeltaStorage {
+    /// Bind storage options to the table URI. The store is opened on the first read.
+    pub fn new(table_url: &str, cloud_options: Option<CloudOptions>) -> Result<Self, FfiError> {
+        TableStorage::new(&decode_url_path(table_url)?, cloud_options, "delta")
+            .map(Self)
+            .map_err(polars_to_ffi_err)
+    }
+}
+
+/// The storage and error log for one plugin call. Reuse the table storage for later calls.
+pub struct HostCtx {
+    storage: Arc<DeltaStorage>,
+    io_error_kinds: IoErrorKinds,
+}
+
+impl HostCtx {
+    pub fn new(storage: Arc<DeltaStorage>) -> Self {
+        Self {
+            storage,
+            io_error_kinds: IoErrorKinds::default(),
+        }
+    }
+
+    pub fn io_error_kind(&self, plugin_message: &str) -> Option<std::io::ErrorKind> {
+        self.io_error_kinds.kind_of(plugin_message)
+    }
+
+    /// The host functions. The context must outlive the plugin call.
+    pub fn host(&self) -> Host {
+        Host {
+            ctx: self as *const Self as *const c_void,
+            get_storage,
+            storage_get,
+            storage_get_range,
+            storage_head,
+            storage_list,
+            storage_release,
+            log: host_log,
+        }
+    }
+}
+
+unsafe extern "C" fn get_storage(
+    ctx: *const c_void,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<StorageHandle>> {
+    guard_future("get_storage", || {
+        // SAFETY: `ctx` is the `HostCtx` of the current call.
+        let ctx = unsafe { &*(ctx as *const HostCtx) };
+        let storage = (|| {
+            ctx.storage
+                .0
+                .check_url(&decode_url_path(&str_arg(url)?)?)
+                .map_err(polars_to_ffi_err)?;
+            Ok(Arc::new(CallStorage {
+                table: ctx.storage.clone(),
+                io_error_kinds: ctx.io_error_kinds.clone(),
+            }))
+        })();
+        // The future owns the reference until it is polled: a future dropped before that frees
+        // it (`storage_release` frees the handle it hands out).
+        async move {
+            FfiResult::from(storage.map(|s| StorageHandle(Arc::into_raw(s) as *const c_void)))
+        }
+        .into_ffi()
+    })
+}
+
+/// Each handle uses the table's store and entity tags, and records errors only for its own call.
+struct CallStorage {
+    table: Arc<DeltaStorage>,
+    io_error_kinds: IoErrorKinds,
+}
+
+unsafe fn storage_arc(storage: StorageHandle) -> Arc<CallStorage> {
+    // SAFETY: The handle comes from `Arc::into_raw` in `get_storage` and has not been released.
+    unsafe {
+        Arc::increment_strong_count(storage.0 as *const CallStorage);
+        Arc::from_raw(storage.0 as *const CallStorage)
+    }
+}
+
+unsafe extern "C" fn storage_release(storage: StorageHandle) {
+    unsafe { Arc::decrement_strong_count(storage.0 as *const CallStorage) };
+}
+
+/// Decode the URL, choose the IO runtime, and convert any storage error.
+fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 'static>(
+    storage: StorageHandle,
+    url: FfiStr,
+    f: impl FnOnce(Arc<DeltaStorage>, String) -> Fut + Send + 'static,
+) -> FfiFuture<FfiResult<T>> {
+    let storage = unsafe { storage_arc(storage) };
+    let url = str_arg(url).and_then(|u| decode_url_path(&u));
+    let local = url.as_ref().is_ok_and(|u| is_local(&PlRefPath::new(u)));
+    let task = async move {
+        let url = url?;
+        f(storage.table.clone(), url)
+            .await
+            .map_err(|e| storage.io_error_kinds.to_ffi_err(e))
+    };
+    if local {
+        spawn_on(LOCAL_IO.spawn(task))
+    } else {
+        spawn_io(task)
+    }
+}
+
+/// The runtime of local file reads. `LocalFileSystem` reads on its runtime's blocking pool
+/// (`spawn_blocking`). The caller of a plan call may itself hold a slot of the Polars runtime's
+/// bounded blocking pool (`POLARS_MAX_BLOCKING_THREAD_COUNT`: the callback of `sink_batches`, a
+/// `collect_async` query) and wait for the read: on that pool the two wait for each other. This
+/// runtime has a blocking pool of its own.
+static LOCAL_IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("polars-delta-local-io")
+        .build()
+        .expect("cannot start the runtime of local Delta reads")
+});
+
+unsafe extern "C" fn storage_get(
+    storage: StorageHandle,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<FfiBuf>> {
+    guard_future("storage_get", || {
+        on_store(storage, url, |table, url| async move {
+            table.0.get(&url).await.map(FfiBuf::from_owner)
+        })
+    })
+}
+
+unsafe extern "C" fn storage_get_range(
+    storage: StorageHandle,
+    url: FfiStr,
+    offset: u64,
+    length: u64,
+) -> FfiFuture<FfiResult<RangeRead>> {
+    guard_future("storage_get_range", || {
+        on_store(storage, url, move |table, url| async move {
+            let (bytes, size) = table
+                .0
+                .get_range(&url, offset..offset.saturating_add(length))
+                .await?;
+            Ok(RangeRead {
+                bytes: FfiBuf::from_owner(bytes),
+                size,
+            })
+        })
+    })
+}
+
+unsafe extern "C" fn storage_head(
+    storage: StorageHandle,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<u64>> {
+    guard_future("storage_head", || {
+        on_store(storage, url, |table, url| async move {
+            table.0.head(&url).await
+        })
+    })
+}
+
+unsafe extern "C" fn storage_list(
+    storage: StorageHandle,
+    prefix: FfiStr,
+    after: FfiOption<FfiStr>,
+) -> FfiFuture<FfiResult<FfiVec<ListEntry>>> {
+    guard_future("storage_list", || {
+        // The offset is a key of the same store. Validate it before resolving a missing prefix.
+        let after = after
+            .into_option()
+            .map(|a| object_path_from_str(&str_arg(a)?).map_err(polars_to_ffi_err))
+            .transpose();
+        let after = match after {
+            Ok(after) => after,
+            Err(error) => return ready(Err(error)),
+        };
+        on_store(storage, prefix, move |table, prefix| async move {
+            let metas = table.0.list(&prefix, after.as_ref()).await?;
+            Ok(FfiVec::from_vec(
+                metas
+                    .into_iter()
+                    .map(|m| ListEntry {
+                        path: FfiBuf::from_string(m.location.to_string()),
+                        size: m.size,
+                        last_modified_ms: m.last_modified.timestamp_millis(),
+                    })
+                    .collect(),
+            ))
+        })
+    })
+}
+
+/// A URL names an object by its percent-encoded path; the store resolves
+/// object keys, which are the decoded segments (`has space`, not `has%20space`), as
+/// `object_store::path::Path::from_url_path` does.
+fn decode_url_path(url: &str) -> Result<String, FfiError> {
+    // HTTP paths are sent to the origin as URL paths, including their percent encoding.
+    if matches!(
+        CloudScheme::from_path(url),
+        Some(CloudScheme::Http | CloudScheme::Https)
+    ) {
+        return Ok(url.to_owned());
+    }
+    let path_start = url.find("://").map_or(0, |i| {
+        url[i + 3..].find('/').map_or(url.len(), |j| i + 3 + j)
+    });
+    let (head, path) = url.split_at(path_start);
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).and_then(|&b| hex(b)),
+            bytes.get(i + 2).and_then(|&b| hex(b)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            },
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            },
+        }
+    }
+    let path = String::from_utf8(out).map_err(|_| {
+        FfiError::new(
+            FfiErrorKind::OTHER,
+            format!("the path of {url} is not UTF-8 once decoded"),
+        )
+    })?;
+    Ok(format!("{head}{path}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::path::Path as FsPath;
+    use std::time::Duration;
+
+    use polars_io_ext_ffi::common::FfiErrorKind;
+    use polars_utils::pl_path::format_file_uri;
+
+    use super::*;
+
+    #[test]
+    fn urls_are_decoded_to_object_keys() {
+        let d = |u| decode_url_path(u).unwrap();
+        assert_eq!(
+            d("file:///tmp/has%20space/_delta_log/"),
+            "file:///tmp/has space/_delta_log/"
+        );
+        assert_eq!(d("file:///tmp/has%2520space"), "file:///tmp/has%20space");
+        assert_eq!(d("s3://b%20k/a%C3%A9/x"), "s3://b%20k/a\u{e9}/x");
+        assert_eq!(d("s3://bucket"), "s3://bucket");
+        assert_eq!(d("/tmp/100%"), "/tmp/100%");
+        assert!(decode_url_path("file:///tmp/%FF").is_err());
+    }
+
+    #[test]
+    fn reads_space_and_literal_percent_sequence_as_distinct_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("polars-delta-encoding-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b"), b"space").unwrap();
+        std::fs::write(dir.join("a%20b"), b"percent").unwrap();
+        let root = format_file_uri(dir.to_str().unwrap());
+        let root = root.as_str().replace('%', "%25").replace(' ', "%20");
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(&root, None).unwrap()));
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = rt
+            .block_on(unsafe { (host.get_storage)(host.ctx, FfiStr::new(&root)) })
+            .into_result()
+            .unwrap();
+
+        for (encoded, expected) in [("a%20b", b"space".as_slice()), ("a%2520b", b"percent")] {
+            let url = format!("{root}/{encoded}");
+            let bytes = rt
+                .block_on(unsafe { (host.storage_get)(handle, FfiStr::new(&url)) })
+                .into_result()
+                .unwrap();
+            assert_eq!(bytes.as_slice(), expected);
+        }
+
+        unsafe { (host.storage_release)(handle) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn replace_file(file: &FsPath) {
+        let replacement = file.with_extension("new");
+        let original_mtime = file.metadata().unwrap().modified().unwrap();
+        {
+            let mut new_file = std::fs::File::create(&replacement).unwrap();
+            new_file.write_all(b"abcdefgh").unwrap();
+            new_file
+                .set_modified(original_mtime - Duration::from_secs(60))
+                .unwrap();
+        }
+        std::fs::rename(replacement, file).unwrap();
+    }
+
+    #[test]
+    fn a_range_read_after_a_swap_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("polars-delta-etag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.parquet");
+        std::fs::write(&file, b"01234567").unwrap();
+        let url = format_file_uri(file.to_str().unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(url.as_str(), None).unwrap()));
+        let ctx_ptr = &ctx as *const HostCtx as *const c_void;
+        let handle = rt
+            .block_on(unsafe { get_storage(ctx_ptr, FfiStr::new(url.as_str())) })
+            .into_result()
+            .unwrap();
+        let alias = format_file_uri(dir.join("./x.parquet").to_str().unwrap());
+        let read = |url: &str, offset| {
+            rt.block_on(unsafe { storage_get_range(handle, FfiStr::new(url), offset, 4) })
+                .into_result()
+        };
+        assert_eq!(read(url.as_str(), 0).unwrap().bytes.as_slice(), b"0123");
+        assert_eq!(read(url.as_str(), 4).unwrap().bytes.as_slice(), b"4567");
+        // Another object of the same length takes its place.
+        replace_file(&file);
+        let err = read(alias.as_str(), 4).err().unwrap();
+        assert!(err.message().contains("changed while"), "{}", err.message());
+        assert!(err.message().contains("x.parquet"), "{}", err.message());
+        unsafe { storage_release(handle) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_range_read_after_a_symlink_swap_is_an_error() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("polars-delta-symlink-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        let first = dir.join("first");
+        std::fs::write(&first, b"01234567").unwrap();
+        let mut second = std::fs::File::create(dir.join("second")).unwrap();
+        second.write_all(b"abcdefgh").unwrap();
+        second
+            .set_modified(first.metadata().unwrap().modified().unwrap() - Duration::from_secs(60))
+            .unwrap();
+        drop(second);
+        let link = dir.join("current.parquet");
+        symlink("first", &link).unwrap();
+        let root = format_file_uri(dir.to_str().unwrap());
+        let url = format_file_uri(dir.join("nested/../current.parquet").to_str().unwrap());
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(root.as_str(), None).unwrap()));
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = rt
+            .block_on(unsafe { (host.get_storage)(host.ctx, FfiStr::new(root.as_str())) })
+            .into_result()
+            .unwrap();
+        let read = |offset| {
+            rt.block_on(unsafe {
+                (host.storage_get_range)(handle, FfiStr::new(url.as_str()), offset, 4)
+            })
+            .into_result()
+        };
+        assert_eq!(read(0).unwrap().bytes.as_slice(), b"0123");
+        std::fs::remove_file(&link).unwrap();
+        symlink("second", &link).unwrap();
+        let err = read(4).err().unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::IO);
+        assert!(
+            err.message().contains("current.parquet changed"),
+            "{}",
+            err.message()
+        );
+        unsafe { (host.storage_release)(handle) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn get_storage_hands_out_the_one_storage_of_the_table() {
+        let dir = std::env::temp_dir().join(format!("polars-delta-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.parquet");
+        std::fs::write(&file, b"01234567").unwrap();
+        let root = format_file_uri(dir.to_str().unwrap());
+        let url = format_file_uri(file.to_str().unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let get = |ctx: &HostCtx, url: &str| {
+            let ctx = ctx as *const HostCtx as *const c_void;
+            rt.block_on(unsafe { get_storage(ctx, FfiStr::new(url)) })
+                .into_result()
+        };
+        let read = |h: StorageHandle, offset| {
+            rt.block_on(unsafe { storage_get_range(h, FfiStr::new(url.as_str()), offset, 4) })
+                .into_result()
+        };
+
+        let kept = Arc::new(DeltaStorage::new(root.as_str(), None).unwrap());
+        let plan_ctx = HostCtx::new(kept.clone());
+        let first = get(&plan_ctx, root.as_str()).unwrap();
+        assert!(Arc::ptr_eq(&unsafe { storage_arc(first) }.table, &kept));
+        assert_eq!(read(first, 0).unwrap().bytes.as_slice(), b"0123");
+
+        // `dv_masks`: a context that starts with it hands out the same storage again.
+        let dv_ctx = HostCtx::new(kept.clone());
+        let second = get(&dv_ctx, root.as_str()).unwrap();
+        assert!(Arc::ptr_eq(&unsafe { storage_arc(second) }.table, &kept));
+        // Four strong counts besides `kept`'s own: the two contexts and one per handle.
+        assert_eq!(Arc::strong_count(&kept), 1 + 2 + 2);
+        // The `e_tag` record is shared: a swap after the read through `first` shows in `second`.
+        replace_file(&file);
+        let err = read(second, 4).err().unwrap();
+        assert!(err.message().contains("changed while"), "{}", err.message());
+
+        let missing = dir.join("missing");
+        let missing = format_file_uri(missing.to_str().unwrap());
+        let err = rt
+            .block_on(unsafe { storage_get(second, FfiStr::new(missing.as_str())) })
+            .into_result()
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::NOT_FOUND);
+        assert_eq!(
+            dv_ctx.io_error_kind(&err.message()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        assert_eq!(plan_ctx.io_error_kind(&err.message()), None);
+
+        // Credentials of the table's scheme are not lent for another.
+        let err = get(&dv_ctx, "s3://bucket/t/").err().unwrap();
+        assert_eq!(err.kind(), FfiErrorKind::OTHER);
+        assert_eq!(
+            Arc::strong_count(&kept),
+            1 + 2 + 2,
+            "a refused request gives no handle"
+        );
+
+        // Every handle is released once.
+        unsafe { storage_release(first) };
+        unsafe { storage_release(second) };
+        assert_eq!(Arc::strong_count(&kept), 1 + 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_another_authority_or_scheme_before_opening_the_store() {
+        let table = Arc::new(DeltaStorage::new("s3://bucket", None).unwrap());
+        let ctx = HostCtx::new(table);
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let get = |url: &str| {
+            rt.block_on(unsafe { (host.get_storage)(host.ctx, FfiStr::new(url)) })
+                .into_result()
+        };
+        assert!(
+            get("s3://other/t/").is_err(),
+            "the first request cannot pick a bucket"
+        );
+        let handle = get("s3://bucket/t/").unwrap();
+        for url in ["s3://other/t/x", "file:///tmp/x"] {
+            assert!(get(url).is_err(), "{url}");
+            let error = rt
+                .block_on(unsafe { (host.storage_get)(handle, FfiStr::new(url)) })
+                .into_result()
+                .err()
+                .unwrap();
+            assert!(
+                error.message().contains("scheme or authority differs"),
+                "{}",
+                error.message()
+            );
+        }
+        for url in ["s3://bucket//x", "s3://bucket/%2Fx", "s3://bucket/x/"] {
+            let error = rt
+                .block_on(unsafe { (host.storage_get)(handle, FfiStr::new(url)) })
+                .into_result()
+                .err()
+                .unwrap();
+            assert!(
+                error.message().contains("changing its object key"),
+                "{}",
+                error.message()
+            );
+        }
+        unsafe { (host.storage_release)(handle) };
+    }
+
+    #[test]
+    fn list_returns_metadata_and_excludes_the_offset() {
+        let dir = std::env::temp_dir().join(format!("polars-delta-list-{}", std::process::id()));
+        let nested = dir.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("a"), b"abc").unwrap();
+        let b = nested.join("b");
+        std::fs::write(&b, b"defgh").unwrap();
+
+        let root = format_file_uri(dir.to_str().unwrap());
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(root.as_str(), None).unwrap()));
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = rt
+            .block_on(unsafe { (host.get_storage)(host.ctx, FfiStr::new(root.as_str())) })
+            .into_result()
+            .unwrap();
+        let list = |prefix: &str, after: Option<&str>| {
+            rt.block_on(unsafe {
+                (host.storage_list)(handle, FfiStr::new(prefix), after.map(FfiStr::new).into())
+            })
+            .into_result()
+            .unwrap()
+        };
+        let all = list(root.as_str(), None);
+        let mut entries: Vec<_> = all.as_slice().iter().collect();
+        entries.sort_by_key(|e| e.path.as_slice());
+        assert_eq!(entries.len(), 2);
+        let a = std::str::from_utf8(entries[0].path.as_slice()).unwrap();
+        assert!(a.ends_with("/a"), "{a}");
+        assert_eq!(entries[0].size, 3);
+        let filtered = list(root.as_str(), Some(a));
+        let [entry] = filtered.as_slice() else {
+            panic!("expected exactly one result")
+        };
+        assert!(entry.path.as_slice().ends_with(b"/nested/b"));
+        assert_eq!(entry.size, 5);
+        let mtime = b.metadata().unwrap().modified().unwrap();
+        assert_eq!(
+            entry.last_modified_ms,
+            mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        );
+        let missing = format_file_uri(dir.join("nested/../missing").to_str().unwrap());
+        assert!(list(missing.as_str(), None).as_slice().is_empty());
+
+        unsafe { (host.storage_release)(handle) };
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
