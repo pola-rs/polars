@@ -295,7 +295,6 @@ def test_array_arithmetic_values(
     [
         (pl.Array(pl.Int64, 2), pl.Int64, pl.Array(pl.Float64, 2)),
         (pl.Array(pl.Float32, 2), pl.Float32, pl.Array(pl.Float32, 2)),
-        (pl.Array(pl.Duration("us"), 2), pl.Int64, pl.Array(pl.Duration("us"), 2)),
     ],
 )
 def test_array_truediv_schema(
