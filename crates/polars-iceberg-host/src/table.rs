@@ -6,13 +6,15 @@ use polars_error::{PolarsResult, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::{iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{
-    CastColumnsPolicy, ExtraColumnsPolicy, MissingColumnsPolicy, PinnedTable, ScanRequest,
+    CastColumnsPolicy, DslPlan, ExtraColumnsPolicy, MissingColumnsPolicy, PinnedTable, ScanRequest,
     ScanResponse, TableOpenOptions, TableScanProvider,
 };
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
-use crate::{HostError, MetadataFile, NameMapping, ScanOptions, v2};
+use crate::name_mapping::TableMetadata;
+use crate::reused_name::Untrusted;
+use crate::{FieldNames, HostError, HostResult, MetadataFile, ScanOptions, v2};
 
 /// As `ScanCastOptions._default_iceberg()` in Python.
 const CAST_COLUMNS_POLICY: CastColumnsPolicy = CastColumnsPolicy {
@@ -48,19 +50,115 @@ static METADATA_CACHE: LazyLock<Result<Arc<MetadataFileCache>, String>> = LazyLo
     Ok(Arc::new(MetadataFileCache::new(size_mb << 20)))
 });
 
-/// The current snapshot of an Iceberg table.
-struct IcebergTable {
+/// An Iceberg table at a snapshot. It keeps the metadata file as it was read.
+pub struct IcebergTable {
     plugin: &'static iceberg_v2::Plugin,
     metadata_file: Arc<MetadataFile>,
+    metadata: TableMetadata,
+    name_mapping: Option<FieldNames>,
+    /// Workaround for reused column names (#30689).
+    untrusted: Option<Untrusted>,
+    /// `None`: the current one.
+    snapshot_id: Option<i64>,
     schema: Arc<Schema>,
-    cloud_options: Option<CloudOptions>,
-    metadata_cache: Option<Arc<MetadataFileCache>>,
-    /// `false` with a name mapping: the statistics of files without field IDs can be another
-    /// column's (#30689).
-    use_filter: bool,
 }
 
-/// Opens an Iceberg table. Its scans use the metadata file as it was read here. Blocking.
+impl IcebergTable {
+    /// Reads the metadata file. [`HostError::NotImplemented`] if another reader has to open the
+    /// table. Blocking.
+    pub fn open(
+        plugin: &'static iceberg_v2::Plugin,
+        metadata_location: String,
+        snapshot_id: Option<i64>,
+        cloud_options: Option<CloudOptions>,
+        metadata_cache: Option<ScopedMetadataCache>,
+    ) -> HostResult<Self> {
+        let metadata_file = Arc::new(MetadataFile::new(metadata_location));
+        let schema = v2::schema(
+            plugin,
+            request(&metadata_file, snapshot_id),
+            cloud_options,
+            metadata_cache,
+            metadata_file.clone(),
+        )?;
+        let metadata = TableMetadata::read(&metadata_file)?;
+        // PyIceberg reads such a table without the mapping.
+        let name_mapping = (metadata.name_mapping())
+            .map_err(|e| HostError::NotImplemented(format!("{e}: {}", metadata_file.location())))?;
+        let untrusted = metadata.untrusted(snapshot_id.is_none());
+        Ok(Self {
+            plugin,
+            metadata_file,
+            metadata,
+            name_mapping,
+            untrusted,
+            snapshot_id,
+            schema: Arc::new(schema),
+        })
+    }
+
+    pub fn schema(&self) -> &Arc<Schema> {
+        &self.schema
+    }
+
+    /// The table's current schema with its field IDs, as JSON. `None` in a table of format version 1
+    /// that has no list of schemas.
+    pub fn current_schema(&self) -> Option<&str> {
+        self.metadata.current_schema()
+    }
+
+    /// The table properties that are text.
+    pub fn properties(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.metadata.properties.iter().flatten())
+            .filter_map(|(k, v)| Some((k.as_str(), v.as_str()?)))
+    }
+
+    pub fn metadata_location(&self) -> &str {
+        self.metadata_file.location()
+    }
+
+    pub fn metadata_bytes(&self) -> &[u8] {
+        self.metadata_file.bytes().expect("read by `open`")
+    }
+
+    /// Plans a scan. The table and planner settings in `request` are ignored. Blocking.
+    pub fn scan(
+        &self,
+        request: iceberg_v1::Request,
+        cloud_options: Option<CloudOptions>,
+        metadata_cache: Option<ScopedMetadataCache>,
+    ) -> HostResult<DslPlan> {
+        let mut plugin_request = self::request(&self.metadata_file, self.snapshot_id);
+        let v1 = &mut plugin_request.v1;
+        v1.limit = request.limit;
+        v1.projection = request.projection;
+        v1.testing_fail = request.testing_fail;
+        v1.row_filter = request.row_filter;
+        v1.filter_columns = request.filter_columns;
+        v1.statistics_columns = request.statistics_columns;
+        if let Some(untrusted) = &self.untrusted {
+            untrusted.remove_from(v1);
+        }
+        let options = ScanOptions {
+            cloud_options,
+            metadata_cache,
+            cast_columns_policy: CAST_COLUMNS_POLICY,
+            metadata_file: Some(self.metadata_file.clone()),
+            name_mapping: self.name_mapping.clone(),
+            row_lineage: None,
+        };
+        v2::scan(self.plugin, &plugin_request, options)
+    }
+}
+
+/// A table with the storage options and cache of its scans.
+struct OpenTable {
+    table: IcebergTable,
+    cloud_options: Option<CloudOptions>,
+    metadata_cache: Option<ScopedMetadataCache>,
+}
+
+/// Opens the current snapshot of an Iceberg table. Blocking.
 pub fn open_table(
     plugin: &'static iceberg_v2::Plugin,
     table: &PinnedTable,
@@ -70,21 +168,22 @@ pub fn open_table(
     let cloud_options = options.cloud_options.clone();
     // Files read with given options are not cached: other options may not give access.
     let metadata_cache = match &cloud_options {
-        None => Some(
-            METADATA_CACHE
+        None => Some(ScopedMetadataCache {
+            cache: METADATA_CACHE
                 .as_ref()
                 .map_err(|msg| polars_err!(ComputeError: "{msg}"))?
                 .clone(),
-        ),
+            scope: "environment".to_owned(),
+            stats: Default::default(),
+        }),
         Some(_) => None,
     };
-    let metadata_file = Arc::new(MetadataFile::new(metadata_location.to_string()));
-    let schema = v2::schema(
+    let table = IcebergTable::open(
         plugin,
-        request(&metadata_file),
+        metadata_location.to_string(),
+        None,
         cloud_options.clone(),
-        metadata_cache.as_ref().map(scoped),
-        metadata_file.clone(),
+        metadata_cache.clone(),
     )
     .map_err(|e| {
         let e = e.into_polars();
@@ -97,22 +196,19 @@ pub fn open_table(
             )
         }
     })?;
-    let use_filter = !crate::name_mapping::may_have_name_mapping(&metadata_file);
-    Ok(Arc::new(IcebergTable {
-        plugin,
-        use_filter,
-        metadata_file,
-        schema: Arc::new(schema),
+    Ok(Arc::new(OpenTable {
+        table,
         cloud_options,
         metadata_cache,
     }))
 }
 
-fn request(metadata_file: &MetadataFile) -> iceberg_v2::Request {
+fn request(metadata_file: &MetadataFile, snapshot_id: Option<i64>) -> iceberg_v2::Request {
     let config = polars_config::config();
     iceberg_v2::Request {
         v1: iceberg_v1::Request {
             metadata_location: metadata_file.location().to_owned(),
+            snapshot_id,
             max_threads: Some(config.max_threads() as u64),
             use_metadata_statistics: true,
             verbose: config.verbose(),
@@ -122,17 +218,9 @@ fn request(metadata_file: &MetadataFile) -> iceberg_v2::Request {
     }
 }
 
-fn scoped(cache: &Arc<MetadataFileCache>) -> ScopedMetadataCache {
-    ScopedMetadataCache {
-        cache: cache.clone(),
-        scope: "environment".to_owned(),
-        stats: Default::default(),
-    }
-}
-
-impl TableScanProvider for IcebergTable {
+impl TableScanProvider for OpenTable {
     fn schema(&self) -> Arc<Schema> {
-        self.schema.clone()
+        self.table.schema.clone()
     }
 
     fn has_tight_statistics(&self) -> bool {
@@ -143,22 +231,21 @@ impl TableScanProvider for IcebergTable {
         let names = |columns: Option<&[PlSmallStr]>| {
             columns.map(|columns| columns.iter().map(|name| name.to_string()).collect())
         };
-        let mut plugin_request = self::request(&self.metadata_file);
-        plugin_request.v1.limit = request.limit.map(|limit| limit as u64);
-        plugin_request.v1.projection = names(request.projection);
-        plugin_request.v1.filter_columns = names(request.filter_columns);
-        plugin_request.v1.statistics_columns = names(request.statistics_columns);
-        plugin_request.v1.row_filter =
-            (request.filter.filter(|_| self.use_filter)).map(str::to_owned);
-        let options = ScanOptions {
-            cloud_options: self.cloud_options.clone(),
-            metadata_cache: self.metadata_cache.as_ref().map(scoped),
-            cast_columns_policy: CAST_COLUMNS_POLICY,
-            name_mapping: NameMapping::FromMetadata(self.metadata_file.clone()),
-            row_lineage: None,
+        let plugin_request = iceberg_v1::Request {
+            limit: request.limit.map(|limit| limit as u64),
+            projection: names(request.projection),
+            filter_columns: names(request.filter_columns),
+            statistics_columns: names(request.statistics_columns),
+            row_filter: request.filter.map(str::to_owned),
+            ..Default::default()
         };
-        let scan =
-            v2::scan(self.plugin, &plugin_request, options).map_err(HostError::into_polars)?;
+        let metadata_cache = (self.metadata_cache.clone()).map(|cache| ScopedMetadataCache {
+            stats: Default::default(),
+            ..cache
+        });
+        let scan = (self.table)
+            .scan(plugin_request, self.cloud_options.clone(), metadata_cache)
+            .map_err(HostError::into_polars)?;
         Ok(ScanResponse { scan })
     }
 }

@@ -83,7 +83,7 @@ pub(super) fn expand_datasets(
 
                 match scan_type.as_ref() {
                     FileScanIR::Dataset { .. } => {
-                        let args = DatasetScanArgs::new(storage.get(key), expr_arena);
+                        let args = DatasetScanArgs::new(storage.get(key), expr_arena)?;
                         let ir = storage.take(key);
 
                         expansion_tasks.push(spawn_expansion(key, ir, args, context.clone()));
@@ -290,7 +290,7 @@ fn expand_concurrently(
 
     for (node, columns) in scans {
         let ir = ir_arena.get(node).clone();
-        let mut args = DatasetScanArgs::new(&ir, expr_arena);
+        let mut args = DatasetScanArgs::new(&ir, expr_arena)?;
         args.request.statistics_columns = columns;
         args.derive_stats = true;
 
@@ -356,6 +356,9 @@ struct DatasetScanRequest {
     /// The filter as the provider takes it: PyArrow code for Python, else the text of
     /// [`TableFormat`](crate::dsl::TableFormat). Equal texts give equal expansions.
     filter: Option<String>,
+    /// The filter as an Iceberg expression, for `scan_iceberg` with the plugin. If it falls back
+    /// to PyIceberg, that uses `filter`.
+    table_filter: Option<String>,
 }
 
 impl DatasetScanRequest {
@@ -372,6 +375,7 @@ impl DatasetScanRequest {
             && self.projection == other.projection
             && self.live_filter_columns == other.live_filter_columns
             && self.filter == other.filter
+            && self.table_filter == other.table_filter
     }
 }
 
@@ -383,7 +387,7 @@ struct DatasetScanArgs {
 }
 
 impl DatasetScanArgs {
-    fn new(scan_ir: &IR, expr_arena: &Arena<AExpr>) -> Self {
+    fn new(scan_ir: &IR, expr_arena: &Arena<AExpr>) -> PolarsResult<Self> {
         let IR::Scan {
             unified_scan_args,
             scan_type,
@@ -445,32 +449,38 @@ impl DatasetScanArgs {
             out
         });
 
-        let filter = predicate
+        let predicate = predicate
             .as_ref()
-            .filter(|_| !unified_scan_args.has_row_index_or_slice())
-            .and_then(|predicate| match dataset {
-                Dataset::Table(table) => {
-                    table
-                        .format()
-                        .pruning_filter(predicate.node(), expr_arena, &file_info.schema)
-                },
-                #[cfg(feature = "python")]
-                Dataset::Python(_) => {
-                    pyarrow_filter(predicate.node(), expr_arena, &file_info.schema)
-                },
-            });
+            .filter(|_| !unified_scan_args.has_row_index_or_slice());
+        let table_filter = match (dataset, predicate) {
+            #[cfg(feature = "python")]
+            (Dataset::Python(provider), Some(predicate)) => provider
+                .pruning_filter()?
+                .and_then(|filter| filter(predicate.node(), expr_arena, &file_info.schema)),
+            _ => None,
+        };
+        let filter = predicate.and_then(|predicate| match dataset {
+            Dataset::Table(table) => {
+                table
+                    .format()
+                    .pruning_filter(predicate.node(), expr_arena, &file_info.schema)
+            },
+            #[cfg(feature = "python")]
+            Dataset::Python(_) => pyarrow_filter(predicate.node(), expr_arena, &file_info.schema),
+        });
 
-        DatasetScanArgs {
+        Ok(DatasetScanArgs {
             request: DatasetScanRequest {
                 limit,
                 projection,
                 live_filter_columns,
                 statistics_columns: None,
                 filter,
+                table_filter,
             },
             row_index_in_live_filter,
             derive_stats: false,
-        }
+        })
     }
 }
 
@@ -946,6 +956,7 @@ fn to_dataset_scan(
             request.live_filter_columns.as_deref(),
             request.statistics_columns.as_deref(),
             request.filter.as_deref(),
+            request.table_filter.as_deref(),
             &context.py_scan_resolve_threadpool,
         ),
     }
@@ -1124,6 +1135,7 @@ impl Debug for ExpandedDataset {
                     live_filter_columns,
                     statistics_columns,
                     filter,
+                    table_filter,
                 },
             expanded_dsl,
 
@@ -1141,7 +1153,7 @@ impl Debug for ExpandedDataset {
                 Ok(v) => v.to_string(),
                 Err(e) => e.to_string(),
             },
-            filter: if filter.is_some() {
+            filter: if filter.is_some() || table_filter.is_some() {
                 "Some(<redacted>)"
             } else {
                 "None"

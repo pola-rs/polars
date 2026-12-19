@@ -48,6 +48,7 @@ pub(crate) fn scan(
         cloud_options,
         metadata_cache,
         cast_columns_policy,
+        metadata_file,
         name_mapping,
         row_lineage,
     } = options;
@@ -56,11 +57,10 @@ pub(crate) fn scan(
         request.v1.verbose,
         cloud_options.clone(),
         metadata_cache,
-        name_mapping.metadata_file(),
+        metadata_file,
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;
-    let name_mapping = name_mapping.resolve()?;
     let scan = import_output(output, name_mapping.as_ref(), row_lineage)?;
     Ok(build_scan(
         scan,
@@ -70,7 +70,7 @@ pub(crate) fn scan(
     )?)
 }
 
-/// The schema of the table. Reads no manifest, unless its partition spec is unknown.
+/// The schema of the table. Reads only the metadata file.
 pub(crate) fn schema(
     plugin: &Plugin,
     mut request: Request,
@@ -78,8 +78,9 @@ pub(crate) fn schema(
     metadata_cache: Option<ScopedMetadataCache>,
     metadata_file: Arc<MetadataFile>,
 ) -> HostResult<Schema> {
-    // No file matches it.
+    // No file matches it, and no column is needed.
     request.v1.row_filter = Some("false".to_owned());
+    request.v1.projection = Some(vec![]);
     let output = call_plugin(
         PLUGIN_NAME,
         request.v1.verbose,

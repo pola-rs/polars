@@ -54,6 +54,10 @@ def scan_iceberg(
     source
         A PyIceberg table, or a 'namespace.table_name' identifier string,
         or an absolute path to the metadata.
+
+        A path to a `.metadata.json` file is read without PyIceberg if
+        `polars_iceberg>=0.2.0` is installed. PyIceberg is still needed for tables and
+        options that this package does not support.
     snapshot_id
         The snapshot ID to scan from.
     from_snapshot_id_exclusive

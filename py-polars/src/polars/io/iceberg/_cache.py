@@ -214,15 +214,19 @@ def _default_credential_provider_scope() -> str | None:
 
 
 def plugin_storage_scope(
-    file_io: FileIO, storage_options: Mapping[str, Any] | None
+    file_io: FileIO | None, storage_options: Mapping[str, Any] | None
 ) -> str | None:
     """Cache scope of a scan planned by the plugin.
 
     The plugin reads with storage configured from the FileIO's properties, the
     user's storage options and Polars' default credential provider, so all are
-    fingerprinted. None when one cannot be.
+    fingerprinted. None when one cannot be. `file_io` is None for a table loaded
+    without PyIceberg.
     """
-    if (io_scope := _file_io_scope(file_io)) is None:
+    io_scope = (
+        _credential_env_fingerprint() if file_io is None else _file_io_scope(file_io)
+    )
+    if io_scope is None:
         return None
     if (provider_scope := _default_credential_provider_scope()) is None:
         return None
@@ -438,17 +442,20 @@ def reset_metadata_file_cache() -> None:
 
 
 def load_static_table(
-    metadata_location: str, properties: dict[str, Any]
+    metadata_location: str,
+    properties: dict[str, Any],
+    metadata_bytes: bytes | None = None,
 ) -> tuple[StaticTable, CacheStats]:
     """Load a table like `StaticTable.from_metadata`, through the cache.
 
+    `metadata_bytes` is the content of the metadata file if it was read before.
     The metadata file is read through the metadata file cache. Every load builds
     its own table and FileIO. The returned stats count the cache read, or record
     why the cache was bypassed.
     """
     from pyiceberg.catalog.noop import NoopCatalog
     from pyiceberg.io import load_file_io
-    from pyiceberg.serializers import FromInputFile
+    from pyiceberg.serializers import Compressor, FromByteStream, FromInputFile
     from pyiceberg.table import StaticTable
 
     if not metadata_location.endswith(".metadata.json"):
@@ -466,7 +473,14 @@ def load_static_table(
 
     # `StaticTable.from_metadata` of PyIceberg 0.12, with the metadata file read
     # through the cache.
-    metadata = FromInputFile.table_metadata(file_io.new_input(metadata_location))
+    if metadata_bytes is None:
+        metadata = FromInputFile.table_metadata(file_io.new_input(metadata_location))
+    else:
+        stats.bypass = "read by the plugin"
+        metadata = FromByteStream.table_metadata(
+            io.BytesIO(metadata_bytes),
+            compression=Compressor.get_compressor(metadata_location),
+        )
     table = StaticTable(
         identifier=("static-table", metadata_location),
         metadata_location=metadata_location,
