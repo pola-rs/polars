@@ -10,14 +10,17 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
 
+use crate::attach::{AttachStatement, parse_attach_statement};
 use crate::catalog::{CatalogAlter, CatalogRefKind, CatalogRefMode};
 use crate::macros::{MacroStatement, parse_macro_statement, unparenthesize_positions};
-use crate::sql_expr::{sql_parser, to_sql_interface_err};
+use crate::secrets::without_secrets;
+use crate::sql_expr::{TakenClauses, sql_parser, to_sql_interface_err};
 
 /// A statement that sqlparser does not parse.
 pub(crate) enum OtherStatement {
     Alter(IcebergAlter),
     Macro(MacroStatement),
+    Attach(AttachStatement),
 }
 
 /// A parsed `ALTER TABLE [IF EXISTS] <name> <operation>`, for one of the operations above.
@@ -58,7 +61,20 @@ enum Head {
 pub(crate) fn parse_statements_or_alter(
     query: &str,
 ) -> PolarsResult<Result<Vec<Statement>, OtherStatement>> {
-    let (mut parser, taken) = sql_parser(query)?;
+    let (mut parser, taken) = sql_parser(query).map_err(|e| without_secrets(e, query))?;
+    // Its errors quote nothing of the statement.
+    if let Some(statement) = parse_attach_statement(&mut parser)? {
+        taken.refuse()?;
+        return Ok(Err(OtherStatement::Attach(statement)));
+    }
+    parse_other_statements(query, parser, taken).map_err(|e| without_secrets(e, query))
+}
+
+fn parse_other_statements(
+    query: &str,
+    mut parser: Parser<'static>,
+    taken: TakenClauses,
+) -> PolarsResult<Result<Vec<Statement>, OtherStatement>> {
     if let Some(alter) = parse_iceberg_alter(&mut parser)? {
         // a time travel clause has no table to read here
         taken.refuse()?;

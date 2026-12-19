@@ -16,7 +16,8 @@ import shlex
 import shutil
 import subprocess
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -34,10 +35,17 @@ from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.manifest import FileFormat
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema as IcebergSchema
-from pyiceberg.transforms import IdentityTransform
+from pyiceberg.transforms import (
+    BucketTransform,
+    DayTransform,
+    IdentityTransform,
+    TruncateTransform,
+)
 from pyiceberg.typedef import Record
 from pyiceberg.types import (
+    BooleanType,
     DateType,
+    DecimalType,
     DoubleType,
     FloatType,
     IntegerType,
@@ -45,7 +53,9 @@ from pyiceberg.types import (
     NestedField,
     StringType,
     StructType,
+    TimestampType,
     TimestamptzType,
+    TimeType,
 )
 
 from tests.unit.io.cloud.conftest import (  # noqa: F401
@@ -54,6 +64,7 @@ from tests.unit.io.cloud.conftest import (  # noqa: F401
     SECRET_KEY,
     s3,
 )
+from tests.unit.io.iceberg_rest import SECRET, attach_sql, error, rest_server
 from tests.unit.io.test_iceberg import (
     EQUALITY_FIXTURES,
     _add_equality_deletes,
@@ -66,6 +77,8 @@ from tests.unit.io.test_iceberg import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pyiceberg.transforms import Transform
 
     from tests.conftest import PlMonkeyPatch
     from tests.unit.io.cloud.conftest import CountingS3
@@ -393,6 +406,271 @@ def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
         assert query(f"SELECT k FROM read_iceberg('{uri}')").rows() == [(k,)]
 
 
+def append_each(tbl: Any, tables: list[pa.Table]) -> list[Path]:
+    """Append each table, and return its data file."""
+    paths: list[Path] = []
+    for table in tables:
+        tbl.append(table)
+        added = {path_of(task.file.file_path) for task in tbl.scan().plan_files()}
+        (path,) = added.difference(paths)
+        paths.append(path)
+    return paths
+
+
+def test_cli_read_iceberg_skips_files(tmp_path: Path) -> None:
+    # A query fails if it opens a file that is not there.
+    schema = IcebergSchema(
+        NestedField(1, "k", LongType()),
+        NestedField(2, "p", IntegerType()),
+        NestedField(3, "x", DoubleType()),
+    )
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "p"))
+    tbl, catalog = new_iceberg_table(tmp_path, schema=schema, partition_spec=spec)
+    low, high = -(2**63), 2**63 - 1
+    rows = [
+        {"k": [low, 1], "p": 1, "x": [0.0, float("nan")]},
+        {"k": [2, None], "p": 2, "x": [None, None]},
+        {"k": [3, high], "p": 3, "x": [1.0, -0.0]},
+    ]
+    frames = [
+        pl.DataFrame(row, schema={"k": pl.Int64, "p": pl.Int32, "x": pl.Float64})
+        for row in rows
+    ]
+    paths = append_each(tbl, [df.to_arrow() for df in frames])
+    with tbl.update_schema() as update:
+        update.update_column("p", LongType())
+    tbl = catalog.load_table(tbl.name())
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    contents = [path.read_bytes() for path in paths]
+    expect = pl.concat(frames).cast({"p": pl.Int64})
+
+    for where, read, kept in [
+        # By the statistics of a column, then by the partition.
+        ("k = 2", [1], [2]),
+        ("k > 2", [2], [4, 5]),
+        (f"k = {high}", [2], [5]),
+        (f"k <= {low}", [0], [0]),
+        ("k IS NULL", [1], [3]),
+        ("k = 100", [2], []),
+        ("p = 3", [2], [4, 5]),
+        ("p IN (1, 2) AND k > 1", [1], [2]),
+        # Bounds do not tell where NaN is.
+        ("x > 5", [0, 1, 2], [1]),
+        ("x IS NULL", [1], [2, 3]),
+        ("x < 0.5", [0, 2], [0, 5]),
+        ("p NOT IN (2)", [0, 2], [0, 1, 4, 5]),
+    ]:
+        for i, path in enumerate(paths):
+            path.unlink(missing_ok=True)
+            if i in read:
+                path.write_bytes(contents[i])
+        out = query(f"SELECT * FROM {scan} WHERE {where}")
+        assert_frame_equal(out, expect[kept], check_row_order=False)
+
+    # Two scans of one table, each with its own filter.
+    for path, data in zip(paths, contents, strict=True):
+        path.write_bytes(data)
+    # A filter after a limit does not choose the files of the limit.
+    limited = [
+        query(f"SELECT * FROM (SELECT * FROM {scan} LIMIT 1) WHERE k = {k}").height
+        for k in [low, 2, 3]
+    ]
+    assert sum(limited) == 1
+    paths[0].unlink()
+    out = query(
+        f"SELECT a.k, b.k AS bk FROM {scan} a JOIN {scan} b ON a.k + 1 = b.k "
+        "WHERE a.p = 2 AND b.p = 3"
+    )
+    assert out.rows() == [(2, 3)]
+    out = query(
+        f"WITH t AS (SELECT * FROM {scan}) SELECT a.k, b.k AS bk "
+        "FROM t a JOIN t b ON a.k + 1 = b.k WHERE a.x IS NULL AND b.p = 3"
+    )
+    assert out.rows() == [(2, 3)]
+
+    # Answered from metadata.
+    for path in paths:
+        path.unlink(missing_ok=True)
+    out = query(f"SELECT count(*), count(k), min(k), max(k) FROM {scan}")
+    assert out.rows() == [(6, 5, low, high)]
+    assert query(f"SELECT count(*) FROM {scan}").item() == 6
+    assert query(f"SELECT k FROM {scan} LIMIT 0").schema == {"k": pl.Int64}
+    assert query(f"SELECT k FROM {scan} WHERE p = 4").height == 0
+
+
+@pytest.mark.parametrize(
+    ("transform", "filters"),
+    [
+        # `WHERE` conditions, with the rows that they keep. Each row is in a manifest.
+        (
+            IdentityTransform(),
+            {
+                "k = 20": [1],
+                "k IN (10, 20) AND s <> 'x'": [0, 1],
+                "k = 10 OR k = 30": [0, 2],
+                "k BETWEEN 15 AND 25": [1],
+            },
+        ),
+        (TruncateTransform(1), {"s = 'bb'": [1], "s LIKE 'c%'": [2]}),
+        (
+            DayTransform(),
+            {
+                "ts = '2026-01-02 12:00:00'": [1],
+                "ts >= DATE '2026-01-03' OR ts < DATE '2026-01-02'": [0, 2],
+            },
+        ),
+    ],
+)
+def test_cli_read_iceberg_skips_manifests(
+    tmp_path: Path, transform: Transform[Any, Any], filters: dict[str, list[int]]
+) -> None:
+    # A query fails if it opens a manifest that is not there.
+    schema = IcebergSchema(
+        NestedField(1, "k", LongType()),
+        NestedField(2, "s", StringType()),
+        NestedField(3, "ts", TimestampType()),
+    )
+    column = next(iter(filters)).split()[0]
+    source_id = schema.find_field(column).field_id
+    spec = PartitionSpec(PartitionField(source_id, 1000, transform, "p"))
+    tbl, _ = new_iceberg_table(tmp_path, schema=schema, partition_spec=spec)
+    rows = [
+        (10 * i, s, datetime(2026, 1, i, 12))
+        for i, s in enumerate(["aa", "bb", "cc"], 1)
+    ]
+    manifests: list[Path] = []
+    for row in rows:
+        tbl.append(
+            pl.DataFrame([row], schema=["k", "s", "ts"], orient="row").to_arrow()
+        )
+        snapshot = tbl.current_snapshot()
+        assert snapshot is not None
+        listed = {path_of(m.manifest_path) for m in snapshot.manifests(tbl.io)}
+        (path,) = listed.difference(manifests)
+        manifests.append(path)
+    contents = [path.read_bytes() for path in manifests]
+
+    for where, kept in filters.items():
+        for i, path in enumerate(manifests):
+            path.unlink(missing_ok=True)
+            if i in kept:
+                path.write_bytes(contents[i])
+        out = query(
+            f"SELECT * FROM read_iceberg('{tbl.metadata_location}') WHERE {where}"
+        )
+        assert sorted(out.rows()) == [rows[i] for i in kept], where
+
+
+def test_cli_read_iceberg_filter_with_name_mapping(tmp_path: Path) -> None:
+    # A file without field IDs: the planner gets no filter.
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", DoubleType()), NestedField(2, "b", DoubleType())
+        ),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [11.0], "b": [22.0]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "tmp")
+    with tbl.update_schema() as update:
+        update.rename_column("b", "a")
+    with tbl.update_schema() as update:
+        update.rename_column("tmp", "b")
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    expect = query(f"SELECT * FROM {scan}").filter(pl.col("a") == 11)
+    assert expect.height == 1
+    assert_frame_equal(query(f"SELECT * FROM {scan} WHERE a = 11"), expect)
+
+
+def test_cli_read_iceberg_filters_keep_rows(tmp_path: Path) -> None:
+    """Skipping files by a filter never changes the rows."""
+    schema = IcebergSchema(
+        NestedField(1, "n", IntegerType()),
+        NestedField(2, "i", IntegerType()),
+        NestedField(3, "f", FloatType()),
+        NestedField(4, "g", DoubleType()),
+        NestedField(5, "dec", DecimalType(9, 2)),
+        NestedField(6, "old", StringType()),
+        NestedField(7, "b", BooleanType()),
+        NestedField(8, "d", DateType()),
+        NestedField(9, "t", TimeType()),
+        NestedField(10, "ts", TimestampType()),
+        NestedField(11, "tz", TimestamptzType()),
+        NestedField(12, "st", StructType(NestedField(13, "x", LongType()))),
+    )
+    spec = PartitionSpec(
+        PartitionField(2, 1000, TruncateTransform(10), "i10"),
+        PartitionField(6, 1001, BucketTransform(4), "s4"),
+        PartitionField(10, 1002, DayTransform(), "day"),
+    )
+    tbl, catalog = new_iceberg_table(tmp_path, schema=schema, partition_spec=spec)
+    nan = float("nan")
+    low, high = -(2**31), 2**31 - 1
+    before, after = datetime(1969, 12, 31, 23, 59, 59, 999999), datetime(2026, 1, 2)
+    # fmt: off
+    rows: list[tuple[Any, ...]] = [
+        (low, 0.1, 0.1, Decimal("-0.05"), "", True, date(1969, 12, 31), time(0), before, {"x": 1}),
+        (high, nan, nan, Decimal("1.23"), "ab", False, date(1970, 1, 1), time(1, 2, 3, 4), after, {"x": None}),
+        (9, -0.0, -0.0, Decimal("50.00"), "b\u00e9", None, date(2026, 1, 1), time(23, 59), datetime(1970, 1, 1), None),
+        (10, 1.5, 1e300, Decimal("9999999.99"), "\U0001f600", True, None, None, None, {"x": 7}),
+        (None,) * 10,
+        (11, 0.0, 0.0, Decimal("0.00"), "abc", False, date(2026, 1, 2), time(1, 2, 3), datetime(2026, 1, 1, 12), {"x": -1}),
+    ]
+    # fmt: on
+    names = [field.name for field in schema.fields]
+    for n, (*values, ts, st) in enumerate(rows):
+        if n == 3:
+            with tbl.update_schema() as update:
+                update.update_column("i", LongType())
+                update.update_column("f", DoubleType())
+                update.rename_column("old", "s")
+            tbl = catalog.load_table(tbl.name())
+            names[5] = "s"
+        tz = ts and ts.replace(tzinfo=UTC)
+        row = dict(zip(names, [n, *values, ts, tz, st], strict=True))
+        tbl.append(pa.Table.from_pylist([row], schema=tbl.schema().as_arrow()))
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    everything = query(f"SELECT * FROM {scan}").sort("n")
+    assert everything.height == len(rows)
+
+    for where in [
+        "i = 9", f"i = {low}", f"i >= {high}", "i <> 10", "9 < i", "i BETWEEN 9 AND 10",
+        "i IN (9, 11)", "i NOT IN (9, 10)", "i IN (9, NULL)", "i = 9 OR i + 1 = 11",
+        "NOT (i = 9 OR i = 10)", "NOT (i = 9 AND s = 'x')", "i IS NULL",
+        "i IS DISTINCT FROM 9", "i IS NOT DISTINCT FROM NULL", "i > 9 AND i % 2 = 1",
+        "f = CAST(0.1 AS REAL)", "f > 1", "f <> 1.5", "f = 0", "g = 0.1", "g > 1",
+        "g >= CAST('NaN' AS DOUBLE)", "g = CAST('NaN' AS DOUBLE)", "g NOT IN (0, 0.1)",
+        "dec = -0.05", "dec >= 1.23", "dec > 1.225", "dec < 50", "dec IN (0, 50)",
+        "s = ''", "s = 'ab'", "s LIKE 'ab%'", "s NOT LIKE 'ab%'", "s >= 'b'",
+        "s LIKE '\U0001f600%'", "s IN ('ab', 'abc')", "b", "NOT b", "b IS NOT NULL",
+        "d = DATE '1969-12-31'", "d < DATE '2026-01-01'", "t = TIME '01:02:03.000004'",
+        "t <= TIME '01:02:03'", "ts < TIMESTAMP '1970-01-01'", "ts::date = DATE '2026-01-01'",
+        "ts >= TIMESTAMP '2026-01-02'", "tz = TIMESTAMPTZ '2026-01-02 01:00:00+01:00'",
+        "st.x = 7", "st.x < 1 OR i = 10", "st.x IS NULL", "st IS NULL",
+    ]:  # fmt: skip
+        out = query(f"SELECT * FROM {scan} WHERE {where}")
+        expect = pl.SQLContext(t=everything).execute(f"SELECT * FROM t WHERE {where}")
+        assert_frame_equal(out, expect.collect(), check_row_order=False)
+
+
+def test_cli_read_iceberg_join_runtime_filter(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS", "0")
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    for start in (0, 100, 200):
+        tbl.append(pa.table({"k": range(start, start + 100)}))
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    sql = f"SELECT a.k FROM {scan} a JOIN {scan} b ON a.k = b.k + 1 WHERE b.k = 150"
+    assert query(sql).rows() == [(151,)]
+    plan = "\n".join(query(f"EXPLAIN {sql}").to_series())
+    assert "dynamic_predicate()" in plan
+
+
 def test_cli_read_iceberg_errors(tmp_path: Path) -> None:
     tbl, _ = new_iceberg_table(
         tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
@@ -470,3 +748,74 @@ def test_cli_read_iceberg_s3(
     assert out.rows() == [(1,), (2,)]
     gets = [path for method, path, _ in s3.log if method == "GET"]
     assert gets.count("bucket/v1.metadata.json") == 1
+
+
+def test_cli_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "1")
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1, 2]}))
+        # The first two calls of a run fail once.
+        server.on_request = lambda uri: (
+            error(503, "Busy") if server.log.count(uri) == 1 else None
+        )
+        attach = attach_sql(server.uri)
+        out = query(
+            f"{attach}; USE c.ns; SELECT count(*) FROM t JOIN c.ns.t AS b USING (k)"
+        )
+        assert out.item() == 2
+        config, t = "config?warehouse=w", "namespaces/ns/tables/t"
+        assert server.take_log() == [config, config, t, t]
+        sql = f"{attach}; COPY (SELECT k FROM c.ns.t) TO STDOUT (FORMAT csv)"
+        result = subprocess.run([*CLI, "-c", sql], capture_output=True, check=True)
+        assert result.stdout.split() == [b"k", b"1", b"2"]
+        # Without a retry that helps, the last answer is the error.
+        server.on_request = lambda uri: error(500, "Broken")
+        server.take_log()
+        result = run_cli(f"{attach}; SELECT * FROM c.ns.t")
+        assert b"(status 500 Broken of " in result.stderr
+        assert server.take_log() == [config] * 6
+        # The wait before a retry is part of the time for all of them.
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "2000")
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_TIMEOUT_MS", "1000")
+        run_cli(f"{attach}; SELECT * FROM c.ns.t")
+        assert server.take_log() == [config]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')"],
+        ["-c", "SELECT nope; ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-c", "ATTACHX 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t)"],
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN\n's3cr3t' oops)"],
+        ["ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-f", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+    ],
+)
+def test_cli_shows_no_secrets(args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
+    result = subprocess.run([*CLI, *args], capture_output=True, check=False)
+    assert result.returncode != 0
+    assert SECRET.encode() not in result.stdout + result.stderr
+
+
+def test_cli_attach_with_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1]}))
+        monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+        monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", SECRET)
+        monkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+        sql = "ATTACH 'w' AS c (TYPE iceberg, CATALOG 'default'); SELECT * FROM c.ns.t"
+        assert query(sql).item() == 1
+        assert server.logins == [f"Bearer {SECRET}"] * 2
+        # The message of the server quotes the token.
+        server.on_request = lambda _: error(401, "Expired")
+        result = run_cli(sql)
+        assert b"see https://h/?sig=<token>" in result.stderr
+        assert SECRET.encode() not in result.stdout + result.stderr
+
+
+def test_cli_shows_a_column_called_token() -> None:
+    result = run_cli("SELECT token FROM (SELECT 1 AS a) AS t WHERE token = 'a'")
+    assert b"WHERE token = 'a'" in result.stderr

@@ -1,0 +1,636 @@
+"""Iceberg REST catalogs attached with `ATTACH`, next to `register_catalog`."""
+
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+import polars as pl
+from polars.exceptions import (
+    ComputeError,
+    InvalidOperationError,
+    PolarsError,
+    SQLInterfaceError,
+)
+
+pytest.importorskip("polars_iceberg")
+pytest.importorskip("pyiceberg.catalog.sql")
+
+import pyarrow as pa
+from pyiceberg.types import StringType
+
+from tests.unit.io.iceberg_rest import (
+    SECRET,
+    attach_sql,
+    error,
+    rest_server,
+)
+from tests.unit.io.test_iceberg import (
+    sqlcatalog_uses_null_pool_connections,  # noqa: F401
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from tests.unit.io.iceberg_rest import RestServer
+
+pytestmark = [
+    pytest.mark.write_disk,
+    pytest.mark.usefixtures("sqlcatalog_uses_null_pool_connections"),
+]
+
+CONFIG = "config?warehouse=w"
+T = "namespaces/ns/tables/t"
+
+
+def kv(keys: list[int]) -> pa.Table:
+    return pa.table({"k": pa.array(keys, pa.int64())})
+
+
+def keys(ctx: pl.SQLContext[pl.LazyFrame], sql: str) -> list[int]:
+    return sorted(ctx.execute(sql, eager=True)["k"].to_list())
+
+
+def storage_credential(config: dict[str, str]) -> dict[str, Any]:
+    return {"storage-credentials": [{"prefix": "s3://b", "config": config}]}
+
+
+def attached(server: RestServer) -> pl.SQLContext[pl.LazyFrame]:
+    ctx = pl.SQLContext()
+    ctx.execute(attach_sql(server.uri))
+    return ctx
+
+
+@pytest.fixture
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServer]:
+    # No S3 endpoint from this machine.
+    for name in [
+        "AWS_ENDPOINT_URL",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_ENDPOINT",
+        "POLARS_ICEBERG_REST_URI",
+        "POLARS_ICEBERG_REST_TOKEN",
+        "POLARS_ICEBERG_REST_WAREHOUSE",
+        "POLARS_ICEBERG_REST_ALLOW_HTTP",
+    ]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no_config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no_credentials"))
+    with rest_server(tmp_path / "rest") as server:
+        yield server
+
+
+def test_names(server: RestServer) -> None:
+    server.create(["ns", "t"], kv([1]))
+    server.create(["ns", "sub", "t"], kv([2]))
+    server.create(["n s", "x/%é"], kv([3]))
+    ctx = attached(server)
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    assert keys(ctx, "SELECT k FROM c.ns.sub.t") == [2]
+    assert keys(ctx, 'SELECT k FROM c."n s"."x/%é"') == [3]
+    assert server.take_log() == [
+        CONFIG,
+        T,
+        "namespaces/ns%1Fsub/tables/t",
+        "namespaces/n%20s/tables/x%2F%25%C3%A9",
+    ]
+    ctx.execute("USE c.ns")
+    assert keys(ctx, "SELECT k FROM t") == [1]
+    # A registered table and a CTE come first.
+    assert keys(ctx, "WITH t AS (SELECT 9 AS k) SELECT k FROM t") == [9]
+    ctx.register("c.ns.sub.t", pl.LazyFrame({"k": [7]}))
+    assert keys(ctx, "SELECT k FROM c.ns.sub.t") == [7]
+    # Two tables of one dotted name.
+    with pytest.raises(SQLInterfaceError, match="the same dotted name"):
+        ctx.execute('SELECT * FROM c.a.b.t, c."a.b".t')
+    ctx.execute("USE c")
+    with pytest.raises(SQLInterfaceError, match="relation 't' was not found"):
+        ctx.execute("SELECT * FROM t", eager=True)
+    with pytest.raises(ComputeError, match="cannot be part of the name of a table"):
+        ctx.execute('SELECT * FROM c."..".t', eager=True)
+
+
+def test_one_lookup_per_statement(server: RestServer) -> None:
+    tbl = server.create(["ns", "t"], kv([1, 2]))
+    old = tbl.current_snapshot().snapshot_id
+    with tbl.update_schema() as update:
+        update.add_column("v", StringType())
+    tbl.append(pa.table({"k": pa.array([3], pa.int64()), "v": ["x"]}))
+    ctx = attached(server)
+    # The same catalog: one client, and one lookup in a statement.
+    ctx.execute(attach_sql(f"{server.uri}/", "d"))
+    lf = ctx.execute(
+        f"""
+        SELECT
+          (SELECT count(*) FROM c.ns.t AS a JOIN d.ns.t AS b USING (k)) AS now,
+          (SELECT count(*) FROM c.ns.t FOR VERSION AS OF {old}) AS old
+        """
+    )
+    # Nothing is sent before the query runs.
+    assert server.log == []
+    assert lf.collect().row(0) == (3, 2)
+    assert server.take_log() == [CONFIG, T]
+    # The old snapshot has its own schema.
+    sql = f"SELECT * FROM d.ns.t AT (VERSION => {old})"
+    assert ctx.execute(sql, eager=True).columns == ["k"]
+    assert server.take_log() == [T]
+    # A query with parameters is planned by `execute`.
+    ctx.execute("SELECT k FROM c.ns.t WHERE k > ?", params=[1])
+    assert server.take_log() == [T]
+    # An error names the table as the read does.
+    with pytest.raises(
+        ComputeError, match=r"'d\.ns\.gone': not found, or it is a view"
+    ):
+        ctx.execute("SELECT * FROM d.ns.gone", eager=True)
+    with pytest.raises(SQLInterfaceError, match="as of a snapshot ID only"):
+        ctx.execute("SELECT * FROM c.ns.t FOR VERSION AS OF 'main'")
+
+
+def test_states(server: RestServer) -> None:
+    tbl = server.create(["ns", "t"], kv([1]))
+    ctx = attached(server)
+    old = ctx.execute("SELECT k FROM c.ns.t")
+    assert old.collect()["k"].to_list() == [1]
+    tbl.append(kv([2]))
+    # A plan keeps the state it read. A new statement reads the new one.
+    assert old.collect()["k"].to_list() == [1]
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1, 2]
+    # An answer without a metadata location.
+    server.table = {"metadata-location": None}
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1, 2]
+
+
+def test_with_registered_catalog(server: RestServer, tmp_path: Path) -> None:
+    server.create(["ns", "t"], kv([1, 2, 3]))
+    with rest_server(tmp_path / "lake") as lake:
+        lake.create(["ns", "t"], kv([1, 2]))
+        ctx = attached(server)
+        ctx.register_catalog("lake", lake.catalog)
+        assert keys(ctx, "SELECT k FROM lake.ns.t JOIN c.ns.t USING (k)") == [1, 2]
+        assert server.take_log() == [CONFIG, T]
+        ctx.execute("INSERT INTO lake.ns.t SELECT k FROM c.ns.t WHERE k = 3")
+        assert server.take_log() == [T]
+        assert keys(ctx, "SELECT k FROM lake.ns.t") == [1, 2, 3]
+        ctx.execute(
+            "MERGE INTO lake.ns.t USING c.ns.t AS s ON t.k = s.k"
+            " WHEN MATCHED AND s.k > 1 THEN DELETE"
+        )
+        assert server.take_log() == [T]
+        assert keys(ctx, "SELECT k FROM lake.ns.t") == [1]
+
+
+def test_config(server: RestServer) -> None:
+    server.create(["a", "b", "t"], kv([1]))
+    server.config = {
+        "defaults": {"prefix": "unused", "namespace-separator": "%2E"},
+        "overrides": {"prefix": "ws/x%20y", "uri": f"{server.origin}/catalog/"},
+    }
+    ctx = attached(server)
+    assert keys(ctx, "SELECT k FROM c.a.b.t") == [1]
+    assert server.take_log() == [CONFIG, "ws/x%20y/namespaces/a%2Eb/tables/t"]
+    with pytest.raises(ComputeError, match=r"namespace 'a\.b' cannot be named"):
+        ctx.execute('SELECT * FROM c."a.b".t', eager=True)
+
+    # The next read repeats a failed config call. `OR REPLACE` renews the client.
+    ctx.execute(attach_sql(server.uri, "d"))
+    ctx.execute(attach_sql(server.uri, "d", how="OR REPLACE"))
+    for prefix in ["a/%2e%2e/b", "a?b", "a//b"]:
+        server.config = {"overrides": {"prefix": prefix}}
+        with pytest.raises(ComputeError, match="prefix that is not valid"):
+            ctx.execute("SELECT * FROM c.a.b.t", eager=True)
+    for separator in ["%2F", ""]:
+        server.config = {
+            "defaults": {"namespace-separator": "%1F"},
+            "overrides": {"namespace-separator": separator},
+        }
+        with pytest.raises(ComputeError, match="separator that is not valid"):
+            ctx.execute("SELECT * FROM c.a.b.t", eager=True)
+    # An empty override wins: no prefix.
+    server.config = {"defaults": {"prefix": "unused"}, "overrides": {"prefix": ""}}
+    server.take_log()
+    assert keys(ctx, "SELECT k FROM c.a.b.t") == [1]
+    assert keys(ctx, "SELECT k FROM d.a.b.t") == [1]
+    t = "namespaces/a%1Fb/tables/t"
+    assert server.take_log() == [CONFIG, t, t]
+
+
+def test_redirects(server: RestServer, tmp_path: Path) -> None:
+    server.create(["ns", "t"], kv([1]))
+    target = f"/catalog/v1/{T}"
+
+    with rest_server(tmp_path / "other") as other:
+        ctx = attached(server)
+        server.config = {"overrides": {"uri": other.uri}}
+        match = f"refers to another address, {other.origin}. Attach that address"
+        with pytest.raises(ComputeError, match=match):
+            ctx.execute("SELECT * FROM c.ns.t", eager=True)
+        server.config = {}
+        server.on_request = lambda uri: (
+            (307, {"Location": f"{other.uri}?sig={SECRET}"}, "")
+            if "/tables/" in uri
+            else None
+        )
+        with pytest.raises(ComputeError, match=match) as info:
+            ctx.execute("SELECT * FROM c.ns.t", eager=True)
+        assert SECRET not in str(info.value)
+        assert other.log == []
+    # Within the server.
+    server.on_request = lambda uri: (
+        (307, {"Location": target}, "") if "/moved/" in uri else None
+    )
+    server.config = {"overrides": {"prefix": "moved"}}
+    ctx = attached(server)
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+
+
+@pytest.mark.parametrize(
+    ("config", "table", "message"),
+    [
+        ({}, {"config": {"scan-planning-mode": "server"}}, "plans the scans"),
+        ({"scan-planning-mode": "new"}, {}, "plans the scans"),
+        ({}, {"read-restrictions": {"required-filter": {}}}, "restricts what may be"),
+        ({}, {"config": {"s3.remote-signing-enabled": "true"}}, "remote signing"),
+        ({"s3.remote-signing-enabled": "1"}, {}, "remote signing"),
+        (
+            {},
+            storage_credential({"s3.remote-signing-enabled": "true"}),
+            "remote signing",
+        ),
+        ({}, {"config": {"s3.endpoint": "http://h:9100/?x"}}, "at http://h:9100. Set"),
+        ({"s3.endpoint": "http://h:9100"}, {}, "AWS_ENDPOINT_URL"),
+        (
+            {},
+            storage_credential({"s3.endpoint": "http://h:9100"}),
+            "at http://h:9100. Set",
+        ),
+    ],
+)
+def test_refused_tables(
+    server: RestServer, config: Any, table: Any, message: str
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    server.config = {"defaults": config, "overrides": {}}
+    server.table = table
+    ctx = attached(server)
+    with pytest.raises(ComputeError, match=message):
+        ctx.execute("SELECT * FROM c.ns.t", eager=True)
+
+
+@pytest.mark.parametrize(
+    ("key", "good", "bad", "order"),
+    [
+        (
+            "s3.endpoint",
+            "https://s3.eu-west-1.amazonaws.com",
+            "http://h:9100",
+            ["defaults", "table", "overrides"],
+        ),
+        (
+            "s3.remote-signing-enabled",
+            "false",
+            "true",
+            ["defaults", "table", "overrides"],
+        ),
+        (
+            "scan-planning-mode",
+            "client",
+            "server",
+            ["defaults", "overrides", "table"],
+        ),
+    ],
+)
+def test_precedence_of_settings(
+    server: RestServer, key: str, good: str, bad: str, order: list[str]
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    # The last one that is given wins over the opposite in the ones before it.
+    for n in [2, 3]:
+        for winner, loser in [(good, bad), (bad, good)]:
+            values: dict[str, Any] = {where: {} for where in order}
+            for where in order[:n]:
+                values[where] = {key: loser}
+            values[order[n - 1]] = {key: winner}
+            server.table = {"config": values.pop("table")}
+            server.config = values
+            ctx = attached(server)
+            if winner == good:
+                assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+            else:
+                with pytest.raises(ComputeError, match="the catalog"):
+                    ctx.execute("SELECT * FROM c.ns.t", eager=True)
+
+
+def test_endpoint_of_the_environment(
+    server: RestServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    server.table = {"config": {"s3.endpoint": "http://minio:9000"}}
+    ctx = attached(server)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", "http://localhost:9000")
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+
+
+def test_offered_credentials(server: RestServer) -> None:
+    server.create(["ns", "t"], kv([1]))
+    server.table = {
+        "config": {"s3.access-key-id": SECRET, "s3.secret-access-key": SECRET},
+        "storage-credentials": [{"prefix": "s3://", "config": {"x": SECRET}}],
+    }
+    ctx = attached(server)
+    lf = ctx.execute("SELECT k FROM c.ns.t")
+    assert lf.collect().item() == 1
+    assert "c.ns.t" in lf.explain(optimized=False)
+    assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+    with pytest.raises(ComputeError, match=r"'c\.ns\.t' cannot be serialized"):
+        pickle.dumps(lf)
+    gone = server.create(["ns", "gone"], kv([1]))
+    location = gone.location().removeprefix("file://")
+    for path in Path(location, "metadata").glob("*.avro"):
+        path.unlink()
+    with pytest.raises(OSError, match="offers its own storage credentials") as info:
+        ctx.execute("SELECT k FROM c.ns.gone", eager=True)
+    assert SECRET not in str(info.value)
+
+
+def test_signed_metadata_location(server: RestServer) -> None:
+    server.create(["ns", "t"], kv([1]))
+    server.table = {"metadata-location": f"s3://b/m.json?sig={SECRET}#{SECRET}"}
+    ctx = attached(server)
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    server.table["metadata"] = {"format-version": 99}
+    with pytest.raises(PolarsError, match=r"s3://b/m\.json") as info:
+        ctx.execute("SELECT * FROM c.ns.t", eager=True)
+    assert SECRET not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("answer", "message"),
+    [
+        (error(401, "NotAuthorizedException"), "requires a login"),
+        # The body is cut off.
+        ((401, {"Content-Length": "9"}, ""), "requires a login"),
+        (error(403, "ForbiddenException"), "denies access to this table"),
+        (
+            error(400, f"a/{SECRET}"),
+            r"refuses the request \(status 400 of(?s:.*)POLARS_VERBOSE_SENSITIVE=1",
+        ),
+        ((200, {}, f"<html>{SECRET}"), "does not answer as an Iceberg REST catalog"),
+    ],
+)
+def test_error_answers(server: RestServer, answer: Any, message: str) -> None:
+    server.on_request = lambda uri: answer if "/tables/" in uri else None
+    ctx = attached(server)
+    with pytest.raises(ComputeError, match=message) as info:
+        ctx.execute("SELECT * FROM c.ns.t", eager=True)
+    assert SECRET not in str(info.value)
+
+
+@pytest.mark.parametrize("status", [400, 404])
+def test_config_error_names_the_warehouse(server: RestServer, status: int) -> None:
+    server.on_request = lambda uri: error(status, "Refused")
+    for warehouse, message in [("w x", "warehouse 'w x'"), ("", "no warehouse given")]:
+        ctx = pl.SQLContext()
+        ctx.execute(attach_sql(server.uri, warehouse=warehouse))
+        with pytest.raises(ComputeError, match=message):
+            ctx.execute("SELECT * FROM c.ns.t", eager=True)
+
+
+def test_ownership(server: RestServer, tmp_path: Path) -> None:
+    server.create(["ns", "t"], kv([1]))
+    ctx = attached(server)
+    with pytest.raises(SQLInterfaceError, match="attached already"):
+        ctx.execute(attach_sql(server.uri))
+    with pytest.raises(InvalidOperationError, match="use DETACH"):
+        ctx.register_catalog("c", server.catalog)
+    with pytest.raises(InvalidOperationError, match="use DETACH"):
+        ctx.unregister_catalog("c")
+    ctx.register_catalog("lake", server.catalog, default_namespace="ns", default=True)
+    for sql in [attach_sql(server.uri, "lake", how="OR REPLACE"), "DETACH lake"]:
+        with pytest.raises(SQLInterfaceError, match="use `unregister_catalog`"):
+            ctx.execute(sql)
+    ctx.execute(attach_sql(server.uri, "lake", how="IF NOT EXISTS"))
+    with pytest.raises(SQLInterfaceError, match="cannot be combined"):
+        ctx.execute(attach_sql(server.uri, how="OR REPLACE IF NOT EXISTS"))
+    with pytest.raises(SQLInterfaceError, match="'x' is not attached"):
+        ctx.execute("DETACH x")
+    ctx.execute("DETACH IF EXISTS x")
+
+    # Scope exit detaches `d`, and restores the default catalog and current namespace.
+    with ctx:
+        ctx.execute(attach_sql(server.uri, "d"))
+        ctx.execute("USE d.other")
+    assert [name for name, _ in ctx._ctxt.attached_catalogs()] == ["c"]
+    assert ctx._ctxt.current_catalog() == ("lake", ["ns"])
+    # They stay if the same catalog has the name again, and not if another one has.
+    ctx.execute("USE c.ns")
+    with ctx:
+        ctx.execute("DETACH c")
+        assert ctx._ctxt.current_catalog() is None
+        ctx.execute(attach_sql(server.uri))
+    assert ctx._ctxt.current_catalog() == ("c", ["ns"])
+    with ctx:
+        ctx.execute(attach_sql(server.uri, warehouse="w2", how="OR REPLACE"))
+    assert ctx._ctxt.current_catalog() is None
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ("", "needs a TYPE"),
+        ("(TYPE iceberg)", "needs the address"),
+        ("(TYPE delta, URI 'http://h')", "unsupported ATTACH TYPE"),
+        ("(TYPE iceberg, TYPE iceberg)", "given twice"),
+        ("(TYPE iceberg, URI x)", "string in single quotes"),
+        ("(TYPE iceberg, URI 'https://s3cr3t@h')", "no user info"),
+        ("(TYPE iceberg, ENDPOINT 'http://h')", "with URI"),
+        ("(TYPE iceberg, CATALOG 's3cr3t')", "takes only 'default'"),
+        ("(TYPE iceberg, URI 'http://h', CATALOG 'default')", "cannot be combined"),
+        ("(TYPE iceberg, CATALOG 'default', TOKEN 's3cr3t')", "cannot be combined"),
+        ("(TYPE iceberg, TOKEN 's3cr3t')", "needs the address"),
+        ("(TYPE iceberg, CATALOG_TYPE 'rest')", "is not needed"),
+        ("(TYPE iceberg, URI 'https://h', TOKEN s3cr3t)", "in single quotes"),
+        ("(TYPE iceberg, URI 'https://h', TOKEN 'Bearer s3cr3t')", "without `Bearer`"),
+        ("(TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')", "_ALLOW_HTTP=true"),
+        ("(TYPE iceberg, CLIENT_SECRET 's3cr3t')", "not support CLIENT_SECRET"),
+        ("(TYPE iceberg, REGION 's3cr3t')", "unknown ATTACH option 'REGION'"),
+        ("(TYPE iceberg, URI = 's3cr3t')", "invalid ATTACH statement"),
+        ("(TYPE iceberg, 's3cr3t' TOKEN)", "invalid ATTACH statement"),
+    ],
+)
+def test_refused_options(
+    options: str, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
+    with pytest.raises(PolarsError, match=message) as info:
+        pl.SQLContext().execute(f"ATTACH 'w' AS c {options}")
+    assert SECRET not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ATTACHX 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')",
+        "EXPLAIN ATTACH 'w' AS c (TYPE iceberg, TOKEN = 's3cr3t')",
+        "ATTACH 'w' AS c (TYPE iceberg, TOKEN\n's3cr3t",
+        "DESCRIBE x (\"token\" /* x */ E's3cr3t')",
+    ],
+)
+def test_no_secrets_in_parser_errors(sql: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="cannot be parsed") as info:
+        pl.SQLContext().execute(sql)
+    assert SECRET not in str(info.value)
+
+
+@pytest.mark.parametrize("how", ["EXPLAIN", "DESCRIBE"])
+def test_no_secrets_in_refused_statements(how: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="queries only") as info:
+        pl.SQLContext().execute(f"{how} ATTACH (TOKEN = 's3cr3t') AS c")
+    assert SECRET not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    "condition", ["token = 'a'", "kind = 'token'", "kind IN ('token', 'x')"]
+)
+def test_parser_errors_show_the_word_token(condition: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="ANDX"):
+        pl.SQLContext().execute(f"SELECT * FROM t WHERE {condition} ANDX x")
+
+
+def test_refused_statements(server: RestServer) -> None:
+    sql = attach_sql(server.uri)
+    with pytest.raises(SQLInterfaceError, match="runs one statement"):
+        pl.sql(sql)
+    with pytest.raises(SQLInterfaceError, match="does not allow"):
+        pl.SQLContext(allow_file_reads=False).execute(sql)
+    ctx = attached(server)
+    for statement, what in [
+        ("DROP TABLE c.ns.t", "DROP TABLE"),
+        ("INSERT INTO c.ns.t VALUES (1)", "INSERT"),
+        ("ALTER TABLE c.ns.t SET PARTITIONED BY (k)", "ALTER TABLE"),
+        ("SHOW TABLES IN c.ns", "SHOW TABLES"),
+        ("SHOW SCHEMAS", "SHOW SCHEMAS"),
+    ]:
+        with pytest.raises(SQLInterfaceError, match=f"{what} is not supported for"):
+            ctx.execute(statement)
+    with pytest.raises(SQLInterfaceError, match="no metadata tables"):
+        ctx.execute('SELECT * FROM c.ns."t$snapshots"')
+    assert server.log == []
+
+
+ATTACH_DEFAULT = "ATTACH '' AS c (TYPE iceberg, CATALOG 'default')"
+
+
+def test_token_goes_to_its_server_only(
+    server: RestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", "unused")
+    with rest_server(tmp_path / "other") as other:
+        ctx = attached(server)
+        assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+        assert server.logins == [None, None]
+
+        # Not through a proxy.
+        for name in ["NO_PROXY", "no_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"]:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("http_proxy", other.origin)
+        server.logins.clear()
+        ctx.execute(attach_sql(server.uri, how="OR REPLACE", token=SECRET))
+        lf = ctx.execute("SELECT k FROM c.ns.t")
+        assert lf.collect().item() == 1
+        assert server.logins == [f"Bearer {SECRET}"] * 2
+        assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+
+        server.on_request = lambda _: (307, {"Location": other.uri}, "")
+        with pytest.raises(ComputeError, match="refers to another address"):
+            ctx.execute("SELECT * FROM c.ns.t", eager=True)
+        assert other.log == []
+
+
+def test_default_catalog(server: RestServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    server.create(["ns", "t"], kv([1]))
+    monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", SECRET)
+    monkeypatch.setenv("POLARS_ICEBERG_REST_WAREHOUSE", "w")
+    ctx = pl.SQLContext()
+    ctx.execute(ATTACH_DEFAULT)
+    ctx.execute("ATTACH 'sql' AS d (TYPE iceberg, CATALOG 'default')")
+    # The environment is read by `ATTACH` only.
+    monkeypatch.setenv("POLARS_ICEBERG_REST_URI", "http://127.0.0.1:1")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", "new")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_WAREHOUSE", "new")
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    assert keys(ctx, "SELECT k FROM d.ns.t") == [1]
+    assert server.take_log() == [CONFIG, T, "config?warehouse=sql", T]
+    assert server.logins == [f"Bearer {SECRET}"] * 4
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        ({"TOKEN": SECRET}, "address of the catalog in POLARS_ICEBERG_REST_URI"),
+        ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no user info"),
+        ({"URI": "https://h", "TOKEN": ""}, "POLARS_ICEBERG_REST_TOKEN is set, but"),
+        ({"URI": "https://h", "WAREHOUSE": ""}, "_WAREHOUSE is set, but"),
+        ({"URI": "http://h", "TOKEN": SECRET}, "POLARS_ICEBERG_REST_ALLOW_HTTP=true"),
+    ],
+)
+@pytest.mark.usefixtures("server")
+def test_refused_environment(
+    env: dict[str, str], message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(f"POLARS_ICEBERG_REST_{name}", value)
+    with pytest.raises(SQLInterfaceError, match=message) as info:
+        pl.SQLContext().execute(ATTACH_DEFAULT)
+    assert SECRET not in str(info.value)
+
+
+def test_token_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
+    for host in ["localhost:1", "127.0.0.2", "[::1]:1"]:
+        pl.SQLContext().execute(attach_sql(f"http://{host}", token=SECRET))
+    for host in ["localhost.example", "127.0.0.1.example", "10.0.0.1"]:
+        with pytest.raises(SQLInterfaceError, match="over plain http"):
+            pl.SQLContext().execute(attach_sql(f"http://{host}", token=SECRET))
+    monkeypatch.setenv("POLARS_ICEBERG_REST_ALLOW_HTTP", "true")
+    pl.SQLContext().execute(attach_sql("http://10.0.0.1", token=SECRET))
+
+
+def test_catalogs_with_other_tokens_share_nothing(server: RestServer) -> None:
+    server.create(["ns", "t"], kv([1]))
+    ctx = pl.SQLContext()
+    for name, token in [("a", "x"), ("b", "y"), ("c", "x")]:
+        ctx.execute(attach_sql(server.uri, name, token=token))
+    sql = """
+        SELECT k FROM a.ns.t JOIN b.ns.t AS t2 USING (k) JOIN c.ns.t AS t3 USING (k)
+    """
+    assert keys(ctx, sql) == [1]
+    assert sorted(server.take_log()) == [CONFIG, CONFIG, T, T]
+    assert sorted(map(str, server.logins)) == ["Bearer x"] * 2 + ["Bearer y"] * 2
+
+    # At scope exit, a catalog with another token is not the one that was the default.
+    ctx.execute("USE a.ns")
+    with ctx:
+        ctx.execute(attach_sql(server.uri, "a", how="OR REPLACE", token="y"))
+    with pytest.raises(SQLInterfaceError, match="'t' was not found"):
+        ctx.execute("SELECT * FROM t", eager=True)
+
+
+def test_login_required(server: RestServer) -> None:
+    # The type holds the token.
+    server.on_request = lambda _: error(401, SECRET)
+    ctx = attached(server)
+    with pytest.raises(ComputeError, match="requires a login") as e:
+        ctx.execute("SELECT * FROM c.ns.t", eager=True)
+    assert "the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN" in str(e.value)
+
+    ctx.execute(attach_sql(server.uri, "e", token=SECRET))
+    with pytest.raises(
+        ComputeError, match=r"refuses the token, .* \(status 401 of"
+    ) as e:
+        ctx.execute("SELECT * FROM e.ns.t", eager=True)
+    assert SECRET not in str(e.value)

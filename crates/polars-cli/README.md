@@ -33,8 +33,13 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
   with options through `read_parquet`, `read_csv`, `read_ndjson` and `read_ipc`.
 - **Iceberg tables:** the current snapshot, with `read_iceberg` (or `iceberg_scan`) and the path or
   URL of the table's metadata file:
-  `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` and `LIMIT` do
-  not reduce the manifests that are read.
+  `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` skips data
+  files by their statistics; all manifests are read.
+- **Iceberg REST catalogs:** without a login or with a token, read only.
+  `ATTACH 'warehouse' AS lake (TYPE iceberg, CATALOG 'default')` takes the address from
+  `POLARS_ICEBERG_REST_URI` and the token, if any, from `POLARS_ICEBERG_REST_TOKEN`.
+  `ATTACH 'warehouse' AS lake (TYPE iceberg, URI 'http://localhost:8181/catalog')` names the address
+  in SQL and uses no login. For development, `TOKEN '<token>'` next to `URI` gives one.
 - **Locations:** local files and globs, S3 and S3-compatible stores, Azure, Google Cloud Storage,
   HTTP(S) and public Hugging Face repositories (`hf://`, except for Iceberg tables).
 - **Credentials:** keys in the environment, AWS profiles from `~/.aws` as the AWS CLI reads them
@@ -46,8 +51,10 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
 
 These need Python Polars for now. They are planned for `polars` in later releases.
 
-- Delta Lake tables, catalogs, and older snapshots of Iceberg tables. Reading the Parquet files of a
-  Delta Lake or Iceberg table directly can return removed data.
+- Delta Lake tables, Iceberg catalogs with another login than a token or that give access to their
+  storage only with credentials of their own, and older snapshots of Iceberg tables outside a
+  catalog. Reading the Parquet files of a Delta Lake or Iceberg table directly can return removed
+  data.
 - More credential sources, such as Azure CLI logins and AWS roles that need an MFA code, which
   Python Polars gets from `boto3`, `azure-identity` and `google-auth`.
 - Excel and databases.
