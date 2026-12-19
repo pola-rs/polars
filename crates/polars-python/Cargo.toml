@@ -156,6 +156,7 @@ parquet = [
   "polars-io/parquet_kms",
   "dep:parquet-key-management",
   "polars-iceberg-host?/parquet",
+  "polars-iceberg-host?/filter",
 ]
 ipc = ["polars/ipc", "polars-mem-engine/ipc"]
 ipc_streaming = ["polars/ipc_streaming"]
