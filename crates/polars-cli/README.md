@@ -31,8 +31,12 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
 
 - **Formats:** Parquet, CSV, NDJSON and Arrow IPC, named by path (`FROM 'data.parquet'`) or read
   with options through `read_parquet`, `read_csv`, `read_ndjson` and `read_ipc`.
+- **Iceberg tables:** the current snapshot, with `read_iceberg` (or `iceberg_scan`) and the path or
+  URL of the table's metadata file:
+  `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` and `LIMIT` do
+  not reduce the manifests that are read.
 - **Locations:** local files and globs, S3 and S3-compatible stores, Azure, Google Cloud Storage,
-  HTTP(S) and public Hugging Face repositories (`hf://`).
+  HTTP(S) and public Hugging Face repositories (`hf://`, except for Iceberg tables).
 - **Credentials:** keys in the environment, AWS profiles from `~/.aws` as the AWS CLI reads them
   (static keys, SSO, roles and `credential_process`), Google application-default credentials from
   `gcloud auth application-default login` or a service-account key, and the identity of the machine
@@ -42,8 +46,8 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
 
 These need Python Polars for now. They are planned for `polars` in later releases.
 
-- Delta Lake and Iceberg tables, and catalogs. Until then, reading their files directly can return
-  removed data.
+- Delta Lake tables, catalogs, and older snapshots of Iceberg tables. Reading the Parquet files of a
+  Delta Lake or Iceberg table directly can return removed data.
 - More credential sources, such as Azure CLI logins and AWS roles that need an MFA code, which
   Python Polars gets from `boto3`, `azure-identity` and `google-auth`.
 - Excel and databases.

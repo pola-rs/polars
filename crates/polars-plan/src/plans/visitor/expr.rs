@@ -109,6 +109,12 @@ impl TreeWalker for Expr {
             StructEval { expr: input, evaluation, variant } => {
                 StructEval { expr: am(input, &mut f)?, evaluation: evaluation.into_iter().map(f).collect::<Result<_, _>>()?, variant  }
             },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { expr, arms, default } => UnionMatch {
+                expr: am(expr, &mut f)?,
+                arms: arms.into_iter().map(|(name, e)| f(e).map(|e| (name, e))).collect::<Result<_, _>>()?,
+                default: default.map(|d| am(d, &mut f)).transpose()?,
+            },
             SubPlan(_, _) => self,
             Selector(_) => self,
         };

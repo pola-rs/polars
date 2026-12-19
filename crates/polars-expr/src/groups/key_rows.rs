@@ -111,6 +111,10 @@ impl Grouper for KeyRowHashGrouper {
         self.idx_map.reserve(additional);
     }
 
+    fn slot_bytes(&self) -> usize {
+        size_of::<IdxSize>()
+    }
+
     #[inline]
     fn num_groups(&self) -> IdxSize {
         self.idx_map.len()

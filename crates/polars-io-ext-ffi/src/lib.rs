@@ -28,11 +28,16 @@
 //! They are not [`PluginId`] variants: released plugins match on `PluginId` exhaustively, and
 //! Cargo feature unification would add the variants to their builds.
 //!
+//! `delta_v1` (feature `delta`) is likewise not a [`PluginId`] variant: Polars finds its plugin
+//! through [`registry`].
+//!
 //! Each plugin type's contract is behind a Cargo feature of the same name (e.g. `iceberg`).
 //! Features only control what is compiled; they never change an ID or a layout.
 #![allow(clippy::missing_safety_doc)]
 
 pub mod common;
+#[cfg(feature = "delta")]
+pub mod delta_v1;
 #[cfg(feature = "file_reader")]
 pub mod file_reader_v1;
 #[cfg(feature = "iceberg")]

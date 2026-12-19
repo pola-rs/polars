@@ -29,7 +29,10 @@ pub(crate) fn new_chunks_owned(chunks: &mut Vec<ArrayRef>, other: Vec<ArrayRef>,
 
 /// Keeps the nesting flags of `ca` only if `other` has them too, as they must hold for every chunk.
 /// This applies to an empty `other` as well, whose chunks replace those of an empty `ca`.
-fn retain_nesting_flags<T: PolarsDataType>(ca: &mut ChunkedArray<T>, other: &ChunkedArray<T>) {
+pub(crate) fn retain_nesting_flags<T: PolarsDataType>(
+    ca: &mut ChunkedArray<T>,
+    other: &ChunkedArray<T>,
+) {
     let nesting = StatisticsFlags::HAS_TRIMMED_LISTS_TO_NORMALIZED_OFFSETS
         | StatisticsFlags::HAS_PROPAGATED_NULLS;
     ca.set_flags(ca.get_flags() - (nesting - other.get_flags()));
