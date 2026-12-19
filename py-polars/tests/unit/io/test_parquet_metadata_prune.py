@@ -106,3 +106,25 @@ def test_pruned_metadata_keeps_arrow_schema_hints(
 
     assert_frame_equal(lf.collect(), expected)
     assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
+
+
+@pytest.mark.write_disk
+def test_pruned_metadata_keeps_union_hint(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # Unions are stored as structs; only the `ARROW:schema` hint turns them back.
+    dtype = pl.Union({"i": pl.Int64, "s": pl.String})
+    path = tmp_path / "t.parquet"
+    pl.DataFrame({"u": pl.Series([1, "a"], dtype=dtype), "b": [1, 2]}).write_parquet(
+        path
+    )
+
+    lf = pl.scan_parquet(path).select("u")
+    expected = lf.collect()
+    assert expected.schema == {"u": dtype}
+
+    plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
+
+    assert_frame_equal(lf.collect(), expected)
+    # The two variant leaves of `u`, not `b`.
+    assert lf._ldf._retained_parquet_footers(columns=True) == [[(0, 2)]]
