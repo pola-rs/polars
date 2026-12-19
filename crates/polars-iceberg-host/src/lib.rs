@@ -1,0 +1,90 @@
+//! Host side of the Iceberg I/O plugin (`polars_iceberg`), see `polars_io_ext_ffi`.
+//!
+//! [`scan`] plans an Iceberg scan with the plugin and returns it as a parquet scan.
+#![cfg(feature = "parquet")]
+
+mod convert;
+mod error;
+mod host;
+pub mod metadata_cache;
+mod metadata_file;
+mod name_mapping;
+mod v1;
+mod v2;
+
+use polars_io::cloud::CloudOptions;
+use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
+use polars_plan::dsl::{CastColumnsPolicy, DslPlan};
+
+pub use self::error::{HostError, HostResult};
+use self::metadata_cache::ScopedMetadataCache;
+pub use self::metadata_file::scan_metadata_file;
+pub use self::name_mapping::{FieldNames, NameMapping};
+pub use self::v2::files_for_testing;
+
+/// Iceberg plugin IDs this Polars can call, oldest first. Removing an ID drops support for
+/// plugins that only provide it.
+pub const SUPPORTED_IDS: &[PluginId] = &[PluginId::IcebergV1, PluginId::IcebergV2];
+
+/// Python distribution name of the plugin, for error messages.
+pub const PLUGIN_NAME: &str = "polars_iceberg";
+
+/// The entry point of a plugin, by contract.
+#[derive(Clone, Copy)]
+pub enum Planner {
+    V1(&'static iceberg_v1::Plugin),
+    V2(&'static iceberg_v2::Plugin),
+}
+
+impl Planner {
+    /// Refuse what the contract cannot express.
+    pub fn check_supported(
+        self,
+        schema_id: Option<i32>,
+        row_lineage: Option<LineageColumns>,
+    ) -> HostResult<()> {
+        if matches!(self, Self::V1(_)) && row_lineage.is_some() {
+            return Err(HostError::NotImplemented(
+                "Iceberg row lineage requires plugin contract iceberg.v2".to_owned(),
+            ));
+        }
+        if matches!(self, Self::V1(_)) && schema_id.is_some() {
+            return Err(HostError::NotImplemented(
+                "iceberg: unsupported: a snapshot read with another schema than its own".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Row lineage columns an Iceberg scan reads.
+#[derive(Clone, Copy)]
+pub struct LineageColumns {
+    pub row_id: bool,
+    pub last_updated_sequence_number: bool,
+}
+
+/// What a scan needs besides the request sent to the plugin.
+pub struct ScanOptions {
+    /// Storage options and credential provider, for the metadata and the data files.
+    pub cloud_options: Option<CloudOptions>,
+    /// Cache through which immutable metadata files are read.
+    pub metadata_cache: Option<ScopedMetadataCache>,
+    pub cast_columns_policy: CastColumnsPolicy,
+    pub name_mapping: NameMapping,
+    pub row_lineage: Option<LineageColumns>,
+}
+
+/// Plan the scan with the plugin. Blocking: it reads the table metadata. Python callers must
+/// release the GIL.
+pub fn scan(
+    planner: Planner,
+    request: &iceberg_v2::Request,
+    options: ScanOptions,
+) -> HostResult<DslPlan> {
+    planner.check_supported(request.schema_id, options.row_lineage)?;
+    match planner {
+        Planner::V1(plugin) => v1::scan(plugin, &request.v1, options),
+        Planner::V2(plugin) => v2::scan(plugin, request, options),
+    }
+}

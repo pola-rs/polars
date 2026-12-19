@@ -23,6 +23,9 @@ pub trait Grouper: Any + Send + Sync {
     /// Reserves space for the given number additional groups.
     fn reserve(&mut self, additional: usize);
 
+    /// The size of a hash table slot, in bytes.
+    fn slot_bytes(&self) -> usize;
+
     /// Returns the number of groups in this Grouper.
     fn num_groups(&self) -> IdxSize;
 

@@ -1,0 +1,343 @@
+//! Table-bound object storage with a pinned store and range-read consistency checks.
+use std::future::Future;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use futures::TryStreamExt;
+use object_store::path::Path;
+use object_store::{GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt};
+use polars_error::{PolarsError, PolarsResult, polars_bail};
+use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
+use polars_utils::aliases::PlHashMap;
+use polars_utils::pl_path::{CloudScheme, PlRefPath};
+
+use crate::object_path;
+use crate::path::is_local;
+
+/// The storage of one table, shared across plugin calls.
+///
+/// All URL arguments use decoded local paths and object keys. HTTP paths keep their URL
+/// encoding because Polars sends them to the origin as URL paths.
+pub struct TableStorage {
+    table_url: PlRefPath,
+    cloud_options: Option<CloudOptions>,
+    store: tokio::sync::OnceCell<Arc<StableStore>>,
+    e_tags: Mutex<EntityTags>,
+    error_store_name: &'static str,
+}
+
+#[derive(Default)]
+struct EntityTags {
+    per_key: PlHashMap<Path, String>,
+    // An identical Unix path containing `..` may resolve to a different key after a symlink swap.
+    canonicalized_urls: PlHashMap<PlRefPath, String>,
+}
+
+struct StableStore {
+    wrapper: PolarsObjectStore,
+    inner: Arc<dyn ObjectStore>,
+}
+
+struct Resolved {
+    store: Arc<StableStore>,
+    path: Path,
+    canonicalized_url: Option<PlRefPath>,
+}
+
+impl TableStorage {
+    /// Bind storage options to the host's table URI. The store is opened on the first read.
+    pub fn new(
+        table_url: &str,
+        cloud_options: Option<CloudOptions>,
+        error_store_name: &'static str,
+    ) -> PolarsResult<Self> {
+        let table_url = PlRefPath::new(table_url);
+        let table_url = table_url.to_absolute_path()?;
+        Ok(Self {
+            table_url: with_bucket_separator(table_url.into_owned()),
+            cloud_options,
+            store: tokio::sync::OnceCell::new(),
+            e_tags: Default::default(),
+            error_store_name,
+        })
+    }
+
+    /// Compare range responses for the same key to detect object replacement.
+    fn check_unchanged(
+        &self,
+        path: &Path,
+        canonicalized_url: Option<&PlRefPath>,
+        e_tag: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(e_tag) = e_tag else { return Ok(()) };
+        let mut tags = self.e_tags.lock().unwrap();
+        let for_key = tags.per_key.get(path);
+        let for_url = canonicalized_url.and_then(|url| tags.canonicalized_urls.get(url));
+        if for_key.is_some_and(|known| known != e_tag)
+            || for_url.is_some_and(|known| known != e_tag)
+        {
+            let name = canonicalized_url.map_or(path.as_ref(), PlRefPath::as_str);
+            return Err(format!("{name} changed while it was being read"));
+        }
+        let record_url = for_url.is_none();
+        if for_key.is_none() {
+            tags.per_key.insert(path.clone(), e_tag.to_owned());
+        }
+        if let Some(url) = canonicalized_url.filter(|_| record_url) {
+            tags.canonicalized_urls
+                .insert(url.clone(), e_tag.to_owned());
+        }
+        Ok(())
+    }
+
+    fn check_location(&self, url: &PlRefPath) -> PolarsResult<()> {
+        let authority = &url.as_str()[..url.authority_end_position()];
+        let table_authority = &self.table_url.as_str()[..self.table_url.authority_end_position()];
+        if authority != table_authority {
+            polars_bail!(ComputeError: "storage requested for {url}, whose scheme or authority differs from the table's");
+        }
+        Ok(())
+    }
+
+    /// Check a storage request before opening a store.
+    pub fn check_url(&self, url: &str) -> PolarsResult<()> {
+        let url = PlRefPath::new(url);
+        let url = url.to_absolute_path()?;
+        self.check_location(&url)
+    }
+
+    async fn resolve(&self, url: &str, is_list: bool) -> PolarsResult<Option<Resolved>> {
+        let url = PlRefPath::new(url);
+        let url = url.to_absolute_path()?.into_owned();
+        self.check_location(&url)?;
+        let url = if is_list {
+            with_bucket_separator(url)
+        } else {
+            url
+        };
+        let CloudLocation { prefix, .. } = CloudLocation::new(url.clone(), false)?;
+        let is_http = matches!(url.scheme(), Some(CloudScheme::Http | CloudScheme::Https));
+        let is_local = is_local(&url);
+        // On an HTTP origin the empty key addresses the root. CloudLocation also returns an
+        // empty prefix for URLs that need their own store. Reject those instead of reading root.
+        if is_http
+            && prefix.is_empty()
+            && !matches!(&url.as_str()[url.authority_end_position()..], "" | "/")
+        {
+            polars_bail!(ComputeError: "storage URL cannot be addressed on the table's HTTP origin: {url}");
+        }
+        let path = match object_path(&url, &prefix) {
+            Err(PolarsError::IO { error, .. })
+                if is_list && is_local && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            },
+            other => other?,
+        };
+        if !is_local
+            && path.as_ref() != prefix
+            && !(is_list
+                && !prefix.starts_with('/')
+                && prefix.strip_suffix('/') == Some(path.as_ref()))
+        {
+            polars_bail!(ComputeError: "storage URL cannot be addressed without changing its object key: {url}");
+        }
+        let canonicalized_url =
+            (cfg!(unix) && is_local && prefix.split('/').any(|part| part == "..")).then_some(url);
+        let store = self
+            .store
+            .get_or_try_init(|| async {
+                // HTTP stores for exact URLs cannot serve other paths on the same origin.
+                let store_url = if is_http {
+                    self.table_url
+                        .sliced(0..self.table_url.authority_end_position())
+                } else {
+                    self.table_url.clone()
+                };
+                let (_, wrapper) =
+                    build_object_store(store_url, self.cloud_options.as_ref(), false).await?;
+                // Between opens, store reuse follows the normal Polars cache rules.
+                // The cached wrapper can be rebuilt by another scan. Keep the underlying store
+                // alive so that every read for this table uses the same endpoint and options.
+                let inner = wrapper.to_dyn_object_store().await.into_owned();
+                PolarsResult::Ok(Arc::new(StableStore { wrapper, inner }))
+            })
+            .await?;
+        Ok(Some(Resolved {
+            store: store.clone(),
+            path,
+            canonicalized_url,
+        }))
+    }
+
+    /// Read the whole object.
+    pub async fn get(&self, url: &str) -> PolarsResult<Bytes> {
+        let loc = self.resolve_object(url).await?;
+        let path = &loc.path;
+        exec_once(&loc.store, path, |s| async move {
+            s.get(path).await?.bytes().await
+        })
+        .await
+    }
+
+    /// Read a range and return the bytes and the size of the whole object.
+    pub async fn get_range(&self, url: &str, range: Range<u64>) -> PolarsResult<(Bytes, u64)> {
+        let loc = self.resolve_object(url).await?;
+        let path = &loc.path;
+        let canonicalized_url = loc.canonicalized_url.as_ref();
+        // Keep the response's metadata: its size is that of the whole object.
+        exec_once(&loc.store, path, |s| async move {
+            let options = GetOptions::new().with_range(Some(range));
+            let got = s.get_opts(path, options).await?;
+            self.check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())
+                .map_err(|e| object_store::Error::Generic {
+                    store: self.error_store_name,
+                    source: e.into(),
+                })?;
+            let size = got.meta.size;
+            Ok((got.bytes().await?, size))
+        })
+        .await
+    }
+
+    /// Read the object's size.
+    pub async fn head(&self, url: &str) -> PolarsResult<u64> {
+        let loc = self.resolve_object(url).await?;
+        let path = &loc.path;
+        exec_once(&loc.store, path, |s| async move {
+            match s.head(path).await {
+                Ok(meta) => Ok(meta.size),
+                // Pre-signed URLs forbid HEAD: a one-byte range read carries the size.
+                Err(e) => match s
+                    .get_opts(path, GetOptions::new().with_range(Some(0..1)))
+                    .await
+                {
+                    Ok(got) => Ok(got.meta.size),
+                    Err(_) => Err(e),
+                },
+            }
+        })
+        .await
+    }
+
+    /// List objects after an optional offset key.
+    pub async fn list(&self, prefix: &str, after: Option<&Path>) -> PolarsResult<Vec<ObjectMeta>> {
+        let Some(loc) = self.resolve(prefix, true).await? else {
+            return Ok(Vec::new());
+        };
+        let prefix = &loc.path;
+        exec_once(&loc.store, prefix, |s| async move {
+            match after {
+                Some(after) => s.list_with_offset(Some(prefix), after),
+                None => s.list(Some(prefix)),
+            }
+            .try_collect()
+            .await
+        })
+        .await
+    }
+
+    async fn resolve_object(&self, url: &str) -> PolarsResult<Resolved> {
+        // Only listing a missing local prefix can return None.
+        Ok(self.resolve(url, false).await?.unwrap())
+    }
+}
+
+/// CloudLocation requires a slash to separate a bucket from its possibly empty key.
+fn with_bucket_separator(url: PlRefPath) -> PlRefPath {
+    if url.has_scheme()
+        && url.strip_scheme_split_authority().is_none()
+        && !matches!(url.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
+    {
+        PlRefPath::new(format!("{url}/"))
+    } else {
+        url
+    }
+}
+
+/// The store handles its configured retries. The table keeps the same store on errors.
+async fn exec_once<'s, O, Fut>(
+    store: &'s StableStore,
+    path: &Path,
+    func: impl FnOnce(&'s dyn ObjectStore) -> Fut,
+) -> PolarsResult<O>
+where
+    Fut: Future<Output = object_store::Result<O>>,
+{
+    func(store.inner.as_ref())
+        .await
+        .map_err(|e| store.wrapper.error_context(path).attach_err_info(e).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_first_store_after_a_rebuild() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let table = TableStorage::new("file:///", None, "test").unwrap();
+        rt.block_on(async {
+            let first = table.resolve_object("file:///some-key").await.unwrap();
+            let pinned = &first.store;
+            let rebuilt = pinned.wrapper.rebuild_inner(&pinned.inner).await.unwrap();
+            assert!(!Arc::ptr_eq(&rebuilt, &pinned.inner));
+            let next = table.resolve_object("file:///some-key").await.unwrap();
+            assert!(Arc::ptr_eq(&next.store.inner, &pinned.inner));
+        });
+    }
+
+    #[test]
+    fn rejects_invalid_keys_before_opening_the_store_and_lists_a_bare_bucket() {
+        let table = TableStorage::new("s3://bucket", None, "test").unwrap();
+        let location = CloudLocation::new(table.table_url.clone(), false).unwrap();
+        assert_eq!(location.bucket.as_str(), "bucket");
+        assert!(location.prefix.is_empty());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(table.get("s3://bucket//x").await.is_err());
+            assert!(table.store.get().is_none());
+            let (_, wrapper) = build_object_store(PlRefPath::new("file:///"), None, false)
+                .await
+                .unwrap();
+            assert!(
+                table
+                    .store
+                    .set(Arc::new(StableStore {
+                        wrapper,
+                        inner: Arc::new(object_store::memory::InMemory::new()),
+                    }))
+                    .is_ok()
+            );
+            assert!(table.list("s3://bucket", None).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn e_tags_are_compared_per_object_and_a_missing_one_is_skipped() {
+        let s = TableStorage::new("s3://b/t/", None, "test").unwrap();
+        assert!(s.check_unchanged(&Path::from("k"), None, Some("a")).is_ok());
+        assert!(s.check_unchanged(&Path::from("k"), None, Some("a")).is_ok());
+        assert!(s.check_unchanged(&Path::from("k"), None, None).is_ok());
+        assert!(
+            s.check_unchanged(&Path::from("k"), None, Some("b"))
+                .is_err()
+        );
+        // Another object has its own.
+        assert!(
+            s.check_unchanged(&Path::from("other"), None, Some("b"))
+                .is_ok()
+        );
+        assert!(s.check_unchanged(&Path::from("new"), None, None).is_ok());
+        assert!(
+            s.check_unchanged(&Path::from("new"), None, Some("c"))
+                .is_ok()
+        );
+    }
+}

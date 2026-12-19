@@ -654,6 +654,23 @@ def test_approx_n_unique(dtype: pl.DataType) -> None:
     assert 92 <= cardinality <= 108
 
 
+@pytest.mark.parametrize("physical", [pl.UInt8, pl.UInt16, pl.UInt32])
+def test_approx_n_unique_categorical(physical: PolarsDataType) -> None:
+    values = pl.Series([str(i) for i in range(200)] + ["100", None, None])
+    # Casting before slicing assigns different codes to the same labels.
+    a = values[100:].cast(pl.Categorical(pl.Categories.random(physical=physical)))
+    b = values.cast(pl.Categorical(pl.Categories.random(physical=physical)))[100:]
+    lf = pl.LazyFrame({"g": [0] * 100 + [1] * 3, "a": a, "b": b})
+    counts = pl.col("a", "b").approx_n_unique()
+
+    x, y = lf.select(counts).collect().row(0)
+    assert x == y
+
+    out = lf.group_by("g").agg(counts).sort("g").collect()
+    assert_series_equal(out["a"], out["b"], check_names=False)
+    assert out["a"][1] == 2  # "100" and null
+
+
 def test_approx_n_unique_null() -> None:
     df = pl.DataFrame({"a": 100 * [None]})
     cardinality = df.select(pl.col("a").approx_n_unique()).to_series()[0]

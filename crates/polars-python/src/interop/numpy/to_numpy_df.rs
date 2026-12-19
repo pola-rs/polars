@@ -63,7 +63,15 @@ pub(super) fn df_values_to_numpy(
     let columns = df
         .columns()
         .iter()
-        .map(|c| c.as_materialized_series().with_validity(None).into_column())
+        .map(|c| {
+            let s = c.as_materialized_series();
+            // A null union slot may point to a null child and cannot be made valid.
+            if s.to_storage().dtype().is_union() {
+                c.clone()
+            } else {
+                s.with_validity(None).into_column()
+            }
+        })
         .collect();
     let df = unsafe { DataFrame::new_unchecked(df.height(), columns) };
     df_to_numpy(py, &df, order, writable, allow_copy)

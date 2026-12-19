@@ -20,6 +20,8 @@ use polars::sql::{CopyToStdout, SQLContext};
 
 mod args;
 mod error;
+#[cfg(feature = "iceberg")]
+mod iceberg;
 mod printer;
 mod script;
 
@@ -54,6 +56,8 @@ where
     O: Write + Send + 'static,
     E: Write,
 {
+    #[cfg(feature = "iceberg")]
+    iceberg::register();
     let mut context = SQLContext::new().with_file_writes(read_only.is_none());
     if let Some(origin) = read_only {
         context = context.with_file_writes_disabled_by(origin);

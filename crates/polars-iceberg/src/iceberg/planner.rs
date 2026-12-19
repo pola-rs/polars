@@ -20,11 +20,10 @@ use crate::iceberg::manifest::{
     DataFile, MANIFEST_CONTENT_DATA, MANIFEST_CONTENT_DELETES, ManifestEntry, ManifestFile,
     STATUS_ADDED, parse_manifest, parse_manifest_list,
 };
+use crate::iceberg::metadata::{Snapshot, Table};
 use crate::iceberg::prune::Pruner;
 use crate::iceberg::resolve::Contract;
-use crate::iceberg::spec::{
-    PartitionSpec, PrimitiveType, Schema, Snapshot, Table, Transform, Type,
-};
+use crate::iceberg::spec::{PartitionSpec, PrimitiveType, Schema, Transform, Type};
 use crate::iceberg::values::parse_uuid;
 
 /// Maximum number of manifests fetched and decoded concurrently.
@@ -99,7 +98,7 @@ pub fn resolve_selection<'a>(
         Some(id) if id != current_schema.schema_id => requested_schema(id)?,
         _ => current_schema.clone(),
     };
-    let current = table.current_snapshot()?;
+    let current = table.current_snapshot();
 
     let version_key = if selection.is_incremental() {
         let end = selection
@@ -208,7 +207,7 @@ async fn plan_incremental(
 ) -> IcebergResult<Plan> {
     if selection.from_snapshot_id_exclusive.is_none()
         && selection.to_snapshot_id_inclusive.is_none()
-        && table.current_snapshot()?.is_none()
+        && table.current_snapshot().is_none()
     {
         return Ok(Plan::empty());
     }
@@ -217,7 +216,7 @@ async fn plan_incremental(
         Some(id) => table.snapshot_by_id(id).ok_or_else(|| {
             err_invalid_input(format!("End snapshot not found in table metadata: {id}"))
         })?,
-        None => table.current_snapshot()?.ok_or_else(|| {
+        None => table.current_snapshot().ok_or_else(|| {
             err_invalid_input("End snapshot is not set and table has no current snapshot")
         })?,
     };
