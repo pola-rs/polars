@@ -1,4 +1,5 @@
 use std::cell::UnsafeCell;
+use std::mem::DropGuard;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -8,7 +9,6 @@ use std::time::Instant;
 
 use polars_async::ASYNC;
 use polars_utils::UnitVec;
-use polars_utils::with_drop::WithDrop;
 
 use crate::memory_manager::{OocActivity, PrefetchInProgressTracker, memory_manager};
 use crate::spill_context::InsertReason;
@@ -238,13 +238,13 @@ impl<T: Spillable> SpillTokenInner<T> {
                 slf.state.load(Ordering::Relaxed) & (SPILLED_BIT | LOCK_BIT | RO_PIN_MASK)
                     == (SPILLED_BIT | LOCK_BIT)
             );
-            let lock_guard = WithDrop::new(slf, |slf| {
+            let lock_guard = DropGuard::new(slf, |slf| {
                 slf.wake_waiters(slf.state.fetch_and(!LOCK_BIT, Ordering::AcqRel));
             });
 
             Self::unspill_while_locked(slf, prefetch).await;
 
-            WithDrop::dismiss(lock_guard);
+            DropGuard::dismiss(lock_guard);
             slf.wake_waiters(
                 slf.state
                     .fetch_add(RO_PIN_COUNT_UNIT - LOCK_BIT, Ordering::AcqRel),
@@ -266,7 +266,7 @@ impl<T: Spillable> SpillTokenInner<T> {
     async fn pin_mut(slf: &Arc<Self>) -> PinnedMut<'_, T> {
         unsafe {
             slf.lock().await;
-            let lock_guard = WithDrop::new(slf, |slf| {
+            let lock_guard = DropGuard::new(slf, |slf| {
                 slf.wake_waiters(slf.state.fetch_and(!LOCK_BIT, Ordering::AcqRel));
             });
 
@@ -278,7 +278,7 @@ impl<T: Spillable> SpillTokenInner<T> {
             *slf.spilled_value.get() = None;
             slf.est_size.store(usize::MAX, Ordering::Relaxed);
 
-            WithDrop::dismiss(lock_guard);
+            DropGuard::dismiss(lock_guard);
             PinnedMut { inner: slf }
         }
     }
@@ -480,7 +480,7 @@ where
 
         // We now hold the lock, meaning the value was spilled.
         unsafe {
-            let lock_guard = WithDrop::new(slf, |slf| {
+            let lock_guard = DropGuard::new(slf, |slf| {
                 slf.wake_waiters(slf.state.fetch_and(!LOCK_BIT, Ordering::AcqRel));
             });
 
@@ -731,14 +731,14 @@ impl<T: Spillable> DynSpillToken for SpillTokenInner<T> {
                 }
             })?;
 
-        let owned_pin_guard = WithDrop::new(self, |s| unsafe { SpillTokenInner::unpin(&s) });
+        let owned_pin_guard = DropGuard::new(self, |s| unsafe { SpillTokenInner::unpin(&s) });
 
         if let Some(strong) = stats_ctx.upgrade() {
             strong.stats().add_spill_start()
         }
 
         Ok(Box::pin(async move {
-            let slf = WithDrop::dismiss(owned_pin_guard);
+            let slf = DropGuard::dismiss(owned_pin_guard);
             let pin_guard = PinnedRef { inner: &slf };
 
             let spill_start = Instant::now();

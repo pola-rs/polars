@@ -7,11 +7,14 @@ use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_async::primitives::opt_spawned_future::parallelize_first_to_local;
 use polars_buffer::Buffer;
+use polars_compute::hyperloglogplus::HyperLogLog;
 use polars_core::frame::column::DictionaryColumn;
 use polars_core::prelude::Column;
 use polars_error::PolarsResult;
 use polars_parquet::parquet::error::ParquetResult;
 use polars_parquet::read::ParquetError;
+#[cfg(feature = "dtype-union")]
+use polars_parquet::write::dtype_unions_to_structs;
 use polars_parquet::write::{
     CompressedPage, Compressor, Encoding, SchemaDescriptor, WriteOptions, array_to_columns,
 };
@@ -22,7 +25,7 @@ use crate::nodes::io_sinks::writers::parquet::EncodedRowGroup;
 
 /// Estimate distinct valid codes without compacting them or hashing string values.
 fn estimate_dictionary_code_cardinality(d: &DictionaryColumn) -> usize {
-    let mut cardinality = polars_compute::hyperloglogplus::HyperLogLog::<u32>::new();
+    let mut cardinality = HyperLogLog::new();
     // Repeated codes need only update HLL once. Collisions merely evict this cache entry.
     let mut recent_codes = [0_u64; 256];
     let mut add = |code: &u32| {
@@ -272,10 +275,26 @@ impl RowGroupEncoder {
                                 let field = arrow_schema.get_at_index(i).unwrap().1;
                                 let array = match dictionary_array(&c, field, encodings) {
                                     Some(array) => array,
-                                    None => c
-                                        .as_materialized_series()
-                                        .rechunk()
-                                        .to_arrow_with_field(0, Cow::Borrowed(field), true)?,
+                                    None => {
+                                        let series = c.as_materialized_series().rechunk();
+                                        // Parquet has no union type; the file's Arrow schema
+                                        // keeps the unions so they are restored on read.
+                                        let field = Cow::Borrowed(field);
+                                        #[cfg(feature = "dtype-union")]
+                                        let (series, field) = match series.unions_to_structs()? {
+                                            Some(series) => {
+                                                let dtype = dtype_unions_to_structs(&field.dtype);
+                                                (
+                                                    series,
+                                                    Cow::Owned(
+                                                        field.into_owned().with_dtype(dtype),
+                                                    ),
+                                                )
+                                            },
+                                            None => (series, field),
+                                        };
+                                        series.to_arrow_with_field(0, field, true)?
+                                    },
                                 };
 
                                 let encode_page_iters = array_to_columns(
@@ -489,11 +508,9 @@ mod tests {
                     }),
                 );
                 codes.append(&codes.clone()).unwrap();
-                let mut uncached = polars_compute::hyperloglogplus::HyperLogLog::<u32>::new();
+                let mut uncached = HyperLogLog::new();
                 for chunk in codes.downcast_iter() {
-                    for code in chunk.iter().flatten() {
-                        uncached.add(code);
-                    }
+                    uncached.extend(chunk.iter().flatten());
                 }
                 let values: Vec<_> = (0..32_768).map(|i| format!("value-{i}")).collect();
                 let values = polars_arrow::array::Utf8ViewArray::from_slice_values(&values);

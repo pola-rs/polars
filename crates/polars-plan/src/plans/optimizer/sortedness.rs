@@ -689,6 +689,8 @@ pub fn aexpr_sortedness(
 ) -> Option<AExprSorted> {
     match aexpr {
         AExpr::Element | AExpr::EvalColumn(_) => None,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => None,
         AExpr::Explode { .. } => None,
         AExpr::Column(col) => {
             let fst = input_sorted?.first()?;
@@ -821,6 +823,8 @@ pub fn aexpr_sortedness(
 
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => None,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { .. } => None,
 
         #[cfg(feature = "dynamic_group_by")]
         AExpr::Rolling { .. } => None,

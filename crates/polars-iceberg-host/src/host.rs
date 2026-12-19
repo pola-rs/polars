@@ -1,0 +1,259 @@
+//! Iceberg plugin storage callbacks and plan dispatch.
+use std::ffi::c_void;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+
+use bytes::Bytes;
+use object_store::ObjectStoreExt;
+use polars_error::{PolarsError, PolarsResult, polars_err};
+use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
+use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
+use polars_io_ext_ffi::common::{FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiResult, FfiStr};
+use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
+use polars_io_ext_ffi::iceberg_v2::path_to_open;
+use polars_io_ext_host::{
+    IoErrorKinds, guard_future, host_log, object_path, polars_to_ffi_err, ready, spawn_io, str_arg,
+};
+use polars_utils::pl_path::PlRefPath;
+
+use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
+use crate::name_mapping::{FieldNames, NameMapping, view_error};
+use crate::{HostError, HostResult};
+
+/// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
+struct HostCtx {
+    /// `storage_options` and credential provider of the scan.
+    pub cloud_options: Option<CloudOptions>,
+    pub metadata_cache: Option<ScopedMetadataCache>,
+    pub metadata_file: Option<Arc<MetadataFile>>,
+    pub io_error_kinds: IoErrorKinds,
+}
+
+/// The table metadata file of a scan that needs its bytes, which are set when the plugin reads it.
+struct MetadataFile {
+    location: String,
+    bytes: OnceLock<Bytes>,
+}
+
+impl HostCtx {
+    /// The host functions. `self` must outlive the plugin call.
+    pub fn host(&self) -> Host {
+        Host {
+            ctx: self as *const Self as *const c_void,
+            get_storage: host_get_storage,
+            storage_get,
+            storage_head,
+            storage_release,
+            log: host_log,
+        }
+    }
+}
+
+unsafe fn host_ctx<'a>(ctx: *const c_void) -> &'a HostCtx {
+    // SAFETY: `ctx` is the `HostCtx` of the current plugin call, which the caller keeps alive
+    // until the call returns.
+    unsafe { &*(ctx as *const HostCtx) }
+}
+
+unsafe extern "C" fn host_get_storage(
+    ctx: *const c_void,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<StorageHandle>> {
+    guard_future("get_storage", || {
+        let ctx = unsafe { host_ctx(ctx) };
+        ready((|| {
+            // Validated here so that errors surface at `get_storage` rather than at first use.
+            let url = str_arg(url)?;
+            PlRefPath::new(&url)
+                .to_absolute_path()
+                .map_err(polars_to_ffi_err)?;
+
+            let storage = Arc::new(HostStorage {
+                cloud_options: ctx.cloud_options.clone(),
+                metadata_cache: ctx.metadata_cache.clone(),
+                metadata_file: ctx.metadata_file.clone(),
+                io_error_kinds: ctx.io_error_kinds.clone(),
+            });
+            Ok(StorageHandle(Arc::into_raw(storage) as *const c_void))
+        })())
+    })
+}
+
+struct HostStorage {
+    cloud_options: Option<CloudOptions>,
+    metadata_cache: Option<ScopedMetadataCache>,
+    metadata_file: Option<Arc<MetadataFile>>,
+    io_error_kinds: IoErrorKinds,
+}
+
+struct ResolvedLocation {
+    store: PolarsObjectStore,
+    path: object_store::path::Path,
+}
+
+impl HostStorage {
+    async fn resolve(&self, url: &str) -> PolarsResult<ResolvedLocation> {
+        let url = PlRefPath::new(url);
+        let (CloudLocation { prefix, .. }, store) =
+            build_object_store(url.clone(), self.cloud_options.as_ref(), false).await?;
+        let path = object_path(&url, &prefix)?;
+
+        Ok(ResolvedLocation { store, path })
+    }
+}
+
+unsafe fn storage_arc(storage: StorageHandle) -> Arc<HostStorage> {
+    // SAFETY: The handle comes from `Arc::into_raw` in `host_get_storage` and has not been
+    // released.
+    unsafe {
+        Arc::increment_strong_count(storage.0 as *const HostStorage);
+        Arc::from_raw(storage.0 as *const HostStorage)
+    }
+}
+
+unsafe extern "C" fn storage_release(storage: StorageHandle) {
+    unsafe { Arc::decrement_strong_count(storage.0 as *const HostStorage) };
+}
+
+unsafe extern "C" fn storage_get(
+    storage: StorageHandle,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<FfiBuf>> {
+    guard_future("storage_get", || {
+        let storage = unsafe { storage_arc(storage) };
+        let url = str_arg(url);
+
+        spawn_io(async move {
+            let url = url?;
+            let fetch = || async {
+                let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
+                let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
+                let path = &loc.path;
+
+                loc.store
+                    .exec_with_rebuild_retry_on_err(path, |s| async move {
+                        s.get(path).await?.bytes().await
+                    })
+                    .await
+                    .map_err(to_ffi_err)
+            };
+
+            let bytes = match &storage.metadata_cache {
+                Some(c) if is_cacheable(&url) => {
+                    let key = format!("{}:{url}", c.scope);
+                    c.cache.get_or_fetch(&key, &c.stats, fetch).await?
+                },
+                _ => fetch().await?,
+            };
+            if let Some(file) = &storage.metadata_file
+                && path_to_open(&url) == path_to_open(&file.location)
+            {
+                let _ = file.bytes.set(bytes.clone());
+            }
+
+            Ok(FfiBuf::from_owner(bytes))
+        })
+    })
+}
+
+unsafe extern "C" fn storage_head(
+    storage: StorageHandle,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<u64>> {
+    guard_future("storage_head", || {
+        let storage = unsafe { storage_arc(storage) };
+        let url = str_arg(url);
+
+        spawn_io(async move {
+            let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
+            let loc = storage.resolve(&url?).await.map_err(to_ffi_err)?;
+
+            let meta = loc
+                .store
+                .head(&loc.path, ConcurrencyStrategy::BytesBased)
+                .await
+                .map_err(to_ffi_err)?;
+
+            Ok(meta.size)
+        })
+    })
+}
+
+/// Call a plugin's `plan` with the host functions. Also returns the table's name mapping.
+pub(crate) fn call_plugin<O>(
+    plugin_name: &str,
+    metadata_location: &str,
+    verbose: bool,
+    cloud_options: Option<CloudOptions>,
+    metadata_cache: Option<ScopedMetadataCache>,
+    name_mapping: NameMapping,
+    plan: impl FnOnce(&Host) -> FfiResult<O>,
+) -> HostResult<(O, Option<FieldNames>)> {
+    let ctx = HostCtx {
+        cloud_options,
+        metadata_cache,
+        metadata_file: matches!(name_mapping, NameMapping::FromMetadata).then(|| {
+            Arc::new(MetadataFile {
+                location: metadata_location.to_owned(),
+                bytes: OnceLock::new(),
+            })
+        }),
+        io_error_kinds: Default::default(),
+    };
+    let host = ctx.host();
+    let metadata = || ctx.metadata_file.as_ref()?.bytes.get();
+
+    let output = plan(&host).into_result().map_err(|e| {
+        // The plugin's error on a view does not say that it is one.
+        if let Some(e) = metadata().and_then(|bytes| view_error(metadata_location, bytes)) {
+            return e.into();
+        }
+        let io_kind = ctx.io_error_kinds.kind_of(&e.message());
+        ffi_to_host_err(e, plugin_name, io_kind)
+    })?;
+    let name_mapping = name_mapping.resolve(metadata_location, metadata())?;
+
+    if verbose && let Some(c) = &ctx.metadata_cache {
+        // Same message as the PyIceberg planner.
+        eprintln!(
+            "IcebergScanResolver: to_dataset_scan(): metadata file cache: hits: {}, misses: {}, \
+            cached bytes: {}",
+            c.stats.hits.load(Ordering::Relaxed),
+            c.stats.misses.load(Ordering::Relaxed),
+            c.cache.total_bytes(),
+        );
+    }
+
+    Ok((output, name_mapping))
+}
+
+fn ffi_to_host_err(e: FfiError, plugin: &str, io_kind: Option<std::io::ErrorKind>) -> HostError {
+    if e.kind() == FfiErrorKind::INVALID_INPUT {
+        // Reported with the plugin's message, like the parameter errors of the PyIceberg planner.
+        return HostError::InvalidInput(e.message());
+    }
+    if e.kind() == FfiErrorKind::NOT_IMPLEMENTED {
+        // Unsupported table features, e.g. non-Parquet files.
+        return HostError::NotImplemented(format!("{plugin}: {}", e.message()));
+    }
+    let io_kind = match e.kind() {
+        FfiErrorKind::NOT_FOUND => Some(std::io::ErrorKind::NotFound),
+        // Storage errors keep their Python exception type (e.g. `PermissionError`), as with the
+        // PyIceberg planner.
+        FfiErrorKind::IO => Some(
+            io_kind
+                .filter(|k| *k != std::io::ErrorKind::NotFound)
+                .unwrap_or(std::io::ErrorKind::Other),
+        ),
+        _ => None,
+    };
+    if let Some(kind) = io_kind {
+        let e = std::io::Error::new(kind, format!("{plugin}: {}", e.message()));
+        return PolarsError::from(e).into();
+    }
+    polars_err!(
+        ComputeError: "{} failed ({}): {}",
+        plugin, e.kind().name(), e.message()
+    )
+    .into()
+}

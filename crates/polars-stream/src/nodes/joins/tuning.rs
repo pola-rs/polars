@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
-use super::utils::table_bytes;
+use polars_utils::IdxSize;
+
+use super::utils::{hash_table_alloc_bytes, reserved_keys, table_bytes};
 use crate::hash_shuffle::frame_with_keys::FrameWithKeys;
 use crate::hash_shuffle::split::unhashed_validity;
 
@@ -39,6 +41,8 @@ pub struct BuildStats {
     /// The estimated memory of the keys of all rows, in bytes.
     pub key_bytes: u64,
     pub estimated_keys: u64,
+    /// The size of a slot of the hash tables, in bytes.
+    pub slot_bytes: usize,
 }
 
 impl BuildStats {
@@ -66,24 +70,32 @@ impl BuildStats {
     /// The estimated memory of a table of `rows` rows whose payload and keys take `bytes` bytes,
     /// in bytes.
     pub fn table_bytes(&self, rows: u64, bytes: u64) -> u64 {
-        let key_width = self.key_bytes as f64 / self.rows.max(1) as f64;
-        let row_width = bytes as f64 / rows.max(1) as f64;
-        table_bytes(self.keys_in(rows) as f64, key_width, rows as f64, row_width) as u64
+        self.key_table_bytes(rows) + bytes + rows * size_of::<IdxSize>() as u64
     }
 
     /// The estimated memory of a table of the distinct keys of `rows` rows, without the rows, in
     /// bytes.
     pub fn key_table_bytes(&self, rows: u64) -> u64 {
         let key_width = self.key_bytes as f64 / self.rows.max(1) as f64;
-        table_bytes(self.keys_in(rows) as f64, key_width, 0.0, 0.0) as u64
+        let keys = self.keys_in(rows);
+        let key_bytes = table_bytes(keys as f64, key_width, 0.0, 0.0) as u64;
+        let alloc_bytes = hash_table_alloc_bytes(reserved_keys(keys as usize), self.slot_bytes);
+        key_bytes.max(alloc_bytes as u64)
     }
 
-    /// The estimated memory of all tables, in bytes. The rows with a null key are in a table only
-    /// if `with_null_rows`.
-    pub fn all_tables_bytes(&self, with_null_rows: bool) -> u64 {
+    /// The estimated memory of all tables, in bytes, if the rows are split over `num_tables`
+    /// tables. The rows with a null key are in a table only if `with_null_rows`.
+    pub fn all_tables_bytes(&self, with_null_rows: bool, num_tables: usize) -> u64 {
+        let n = num_tables as u64;
         let rows = self.table_rows(with_null_rows);
         let bytes = self.bytes as f64 * rows as f64 / self.rows.max(1) as f64;
-        self.table_bytes(rows, bytes as u64)
+        n * self.table_bytes(rows.div_ceil(n), (bytes as u64).div_ceil(n))
+    }
+
+    /// As `all_tables_bytes`, for tables of only the distinct keys, without null keys.
+    pub fn all_key_tables_bytes(&self, num_tables: usize) -> u64 {
+        let n = num_tables as u64;
+        n * self.key_table_bytes(self.table_rows(false).div_ceil(n))
     }
 
     /// The rows in all tables. The rows with a null key are in a table only if `with_null_rows`.
@@ -153,10 +165,11 @@ impl JoinTuning {
     }
 
     /// The number of partitions to store the build side in, or `None` to build every table in
-    /// memory: when the tables fit in the grant taken. Stored, the tables of any
-    /// `2 * num_pipelines` partitions fit in half the memory budget, the partitions are a multiple
-    /// of `num_pipelines`, and each pipeline writes frames of at least `MIN_STORED_FRAME_BYTES` for
-    /// every partition into a quarter of the budget.
+    /// memory: when the tables fit in the grant taken. Stored, the partitions are a multiple of
+    /// `num_pipelines`, and each pipeline writes frames of at least `MIN_STORED_FRAME_BYTES` for
+    /// every partition into a quarter of the budget. Within that limit, the tables of any
+    /// `2 * num_pipelines` partitions aim to fit in half the memory budget. They can take up to
+    /// twice that, as the rounding of hash table sizes depends on the number of partitions.
     pub fn num_partitions(
         &self,
         table_bytes: u64,

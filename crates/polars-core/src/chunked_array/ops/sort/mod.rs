@@ -659,20 +659,51 @@ impl ChunkSort<BinaryOffsetType> for BinaryOffsetChunked {
     }
 }
 
+/// Sorts `ca` by gathering it in the order of [`arg_sort_row_encoded`].
+fn sort_row_encoded<T: PolarsDataType>(
+    ca: &ChunkedArray<T>,
+    mut options: SortOptions,
+) -> ChunkedArray<T>
+where
+    ChunkedArray<T>: IntoSeries + ChunkTakeUnchecked<IdxCa>,
+{
+    options.multithreaded &= RAYON.current_num_threads() > 1;
+    let idx = arg_sort_row_encoded(ca, options);
+    let mut out = unsafe { ca.take_unchecked(&idx) };
+
+    let s = if options.descending {
+        IsSorted::Descending
+    } else {
+        IsSorted::Ascending
+    };
+    out.set_sorted_flag(s);
+    out
+}
+
+/// Arg-sorts `ca` by its row encoding.
+fn arg_sort_row_encoded<T: PolarsDataType>(ca: &ChunkedArray<T>, options: SortOptions) -> IdxCa
+where
+    ChunkedArray<T>: IntoSeries,
+{
+    let bin = _get_rows_encoded_ca(
+        ca.name().clone(),
+        &[ca.clone().into_column()],
+        &[options.descending],
+        &[options.nulls_last],
+        false,
+    )
+    .unwrap();
+    bin.arg_sort(SortOptions {
+        maintain_order: options.maintain_order,
+        multithreaded: options.multithreaded,
+        ..Default::default()
+    })
+}
+
 #[cfg(feature = "dtype-struct")]
 impl ChunkSort<StructType> for StructChunked {
-    fn sort_with(&self, mut options: SortOptions) -> ChunkedArray<StructType> {
-        options.multithreaded &= RAYON.current_num_threads() > 1;
-        let idx = self.arg_sort(options);
-        let mut out = unsafe { self.take_unchecked(&idx) };
-
-        let s = if options.descending {
-            IsSorted::Descending
-        } else {
-            IsSorted::Ascending
-        };
-        out.set_sorted_flag(s);
-        out
+    fn sort_with(&self, options: SortOptions) -> ChunkedArray<StructType> {
+        sort_row_encoded(self, options)
     }
 
     fn sort(&self, descending: bool) -> ChunkedArray<StructType> {
@@ -680,28 +711,28 @@ impl ChunkSort<StructType> for StructChunked {
     }
 
     fn arg_sort(&self, options: SortOptions) -> IdxCa {
-        let bin = self.get_row_encoded(options).unwrap();
-        bin.arg_sort(SortOptions {
-            maintain_order: options.maintain_order,
-            multithreaded: options.multithreaded,
-            ..Default::default()
-        })
+        arg_sort_row_encoded(self, options)
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl ChunkSort<UnionType> for UnionChunked {
+    fn sort_with(&self, options: SortOptions) -> UnionChunked {
+        sort_row_encoded(self, options)
+    }
+
+    fn sort(&self, descending: bool) -> UnionChunked {
+        self.sort_with(SortOptions::new().with_order_descending(descending))
+    }
+
+    fn arg_sort(&self, options: SortOptions) -> IdxCa {
+        arg_sort_row_encoded(self, options)
     }
 }
 
 impl ChunkSort<ListType> for ListChunked {
-    fn sort_with(&self, mut options: SortOptions) -> ListChunked {
-        options.multithreaded &= RAYON.current_num_threads() > 1;
-        let idx = self.arg_sort(options);
-        let mut out = unsafe { self.take_unchecked(&idx) };
-
-        let s = if options.descending {
-            IsSorted::Descending
-        } else {
-            IsSorted::Ascending
-        };
-        out.set_sorted_flag(s);
-        out
+    fn sort_with(&self, options: SortOptions) -> ListChunked {
+        sort_row_encoded(self, options)
     }
 
     fn sort(&self, descending: bool) -> ListChunked {
@@ -709,19 +740,7 @@ impl ChunkSort<ListType> for ListChunked {
     }
 
     fn arg_sort(&self, options: SortOptions) -> IdxCa {
-        let bin = _get_rows_encoded_ca(
-            self.name().clone(),
-            &[self.clone().into_column()],
-            &[options.descending],
-            &[options.nulls_last],
-            false,
-        )
-        .unwrap();
-        bin.arg_sort(SortOptions {
-            maintain_order: options.maintain_order,
-            multithreaded: options.multithreaded,
-            ..Default::default()
-        })
+        arg_sort_row_encoded(self, options)
     }
 }
 

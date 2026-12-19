@@ -148,7 +148,7 @@ where
         let ca = self;
         let targets: Vec<_> = ca.downcast_iter().collect();
         let arr = gather_idx_array_unchecked(
-            ca.dtype().to_arrow(CompatLevel::newest()),
+            ca.dtype().to_physical_arrow(CompatLevel::newest()),
             &targets,
             ca.null_count() > 0,
             indices.as_ref(),
@@ -203,7 +203,7 @@ where
         let targets: Vec<_> = ca.downcast_iter().collect();
 
         let chunks = indices.downcast_iter().map(|idx_arr| {
-            let dtype = ca.dtype().to_arrow(CompatLevel::newest());
+            let dtype = ca.dtype().to_physical_arrow(CompatLevel::newest());
             if idx_arr.null_count() == 0 {
                 gather_idx_array_unchecked(dtype, &targets, targets_have_nulls, idx_arr.values())
             } else if targets.len() == 1 {
@@ -251,7 +251,7 @@ impl ChunkTakeUnchecked<IdxCa> for BinaryChunked {
         let targets: Vec<_> = ca.downcast_iter().collect();
 
         let chunks = indices.downcast_iter().map(|idx_arr| {
-            let dtype = ca.dtype().to_arrow(CompatLevel::newest());
+            let dtype = ca.dtype().to_physical_arrow(CompatLevel::newest());
             if targets.len() == 1 {
                 let target = targets.first().unwrap();
                 take_unchecked(&**target, idx_arr)
@@ -287,7 +287,7 @@ impl ChunkTakeUnchecked<IdxCa> for StringChunked {
         let targets: Vec<_> = ca.downcast_iter().collect();
 
         let chunks = indices.downcast_iter().map(|idx_arr| {
-            let dtype = ca.dtype().to_arrow(CompatLevel::newest());
+            let dtype = ca.dtype().to_physical_arrow(CompatLevel::newest());
             if targets.len() == 1 {
                 let target = targets.first().unwrap();
                 take_unchecked(&**target, idx_arr)
@@ -355,6 +355,29 @@ impl<I: AsRef<[IdxSize]> + ?Sized> ChunkTakeUnchecked<I> for StructChunked {
     }
 }
 
+#[cfg(feature = "dtype-union")]
+impl ChunkTakeUnchecked<IdxCa> for UnionChunked {
+    unsafe fn take_unchecked(&self, indices: &IdxCa) -> Self {
+        let a = self.rechunk();
+        let index = indices.rechunk();
+
+        let chunks = a
+            .downcast_iter()
+            .zip(index.downcast_iter())
+            .map(|(arr, idx)| unsafe { take_unchecked(arr, idx) })
+            .collect::<Vec<_>>();
+        unsafe { self.copy_with_chunks(chunks) }
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl<I: AsRef<[IdxSize]> + ?Sized> ChunkTakeUnchecked<I> for UnionChunked {
+    unsafe fn take_unchecked(&self, indices: &I) -> Self {
+        let idx = IdxCa::mmap_slice(PlSmallStr::EMPTY, indices.as_ref());
+        unsafe { self.take_unchecked(&idx) }
+    }
+}
+
 impl IdxCa {
     pub fn with_nullable_idx<T, F: FnOnce(&IdxCa) -> T>(idx: &[NullableIdxSize], f: F) -> T {
         let validity: Bitmap = idx.iter().map(|idx| !idx.is_null_idx()).collect_trusted();
@@ -384,7 +407,7 @@ impl ChunkTakeUnchecked<IdxCa> for ArrayChunked {
         let targets: Vec<_> = ca.downcast_iter().collect();
 
         let chunks = indices.downcast_iter().map(|idx_arr| {
-            let dtype = ca.dtype().to_arrow(CompatLevel::newest());
+            let dtype = ca.dtype().to_physical_arrow(CompatLevel::newest());
             if targets.len() == 1 {
                 let target = targets.first().unwrap();
                 take_unchecked(&**target, idx_arr)
@@ -437,7 +460,7 @@ impl ChunkTakeUnchecked<IdxCa> for ListChunked {
         let targets: Vec<_> = ca.downcast_iter().collect();
 
         let chunks = indices.downcast_iter().map(|idx_arr| {
-            let dtype = ca.dtype().to_arrow(CompatLevel::newest());
+            let dtype = ca.dtype().to_physical_arrow(CompatLevel::newest());
             if targets.len() == 1 {
                 let target = targets.first().unwrap();
                 take_unchecked(&**target, idx_arr)

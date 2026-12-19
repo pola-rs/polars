@@ -698,6 +698,44 @@ impl<'a> SelectionWalker<'a> {
                 })
             },
 
+            // The arms and default are not inputs: they read the struct fields and columns they
+            // need through `inputs`.
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch {
+                expr,
+                names,
+                arms,
+                default,
+                mut inputs,
+            } => {
+                let mut walk = |node| {
+                    self.walk_rec(
+                        node,
+                        &FieldSelection::All,
+                        out,
+                        struct_fields.as_deref_mut(),
+                    )
+                };
+                let new_expr = walk(expr);
+                let mut changed = new_expr != expr;
+                for (_, input) in &mut inputs {
+                    let new_node = walk(*input);
+                    changed |= new_node != *input;
+                    *input = new_node;
+                }
+                if !changed {
+                    return node;
+                }
+                // The arms and default are not inputs, so they are not replaced.
+                self.expr_arena.add(AExpr::UnionMatch {
+                    expr: new_expr,
+                    names,
+                    arms,
+                    default,
+                    inputs,
+                })
+            },
+
             _ => self.walk_default(node, out, struct_fields),
         }
     }

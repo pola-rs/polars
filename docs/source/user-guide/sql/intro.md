@@ -150,6 +150,14 @@ ctx.execute("UPDATE lake.sales.orders SET quantity = quantity + 1 WHERE id = 2")
 ctx.execute("TRUNCATE TABLE lake.sales.orders")
 ```
 
+To replace only the partitions that the new rows go to, set `partition_overwrite` first. It stays on
+for the context until it is set back to `'static'`:
+
+```python
+ctx.execute("SET partition_overwrite = 'dynamic'")
+ctx.execute("INSERT OVERWRITE lake.sales.orders SELECT * FROM orders_of_today")
+```
+
 See `SQLContext.register_catalog` for the details.
 
 !!! warning "Serialized plans"

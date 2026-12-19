@@ -1,0 +1,39 @@
+[package]
+name = "polars-iceberg-host"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+publish = false
+repository = { workspace = true }
+description = "Host side of the native Iceberg scan planning plugin for Polars."
+
+[dependencies]
+polars-arrow = { workspace = true }
+polars-buffer = { workspace = true }
+polars-config = { workspace = true }
+polars-core = { workspace = true, features = ["dtype-struct"] }
+polars-error = { workspace = true }
+polars-io = { workspace = true, features = ["cloud"] }
+polars-io-ext-ffi = { workspace = true, features = ["iceberg"] }
+polars-io-ext-host = { workspace = true }
+polars-plan = { workspace = true, features = ["cloud", "dtype-struct"] }
+polars-utils = { workspace = true }
+
+bytes = { workspace = true }
+flate2 = { workspace = true, features = ["zlib-rs"] }
+object_store = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+
+[features]
+default = []
+# Required: without it the crate is empty. A feature so that `polars-python` can enable the crate
+# for `cloud` and `parquet` together.
+parquet = ["polars-io/parquet", "polars-plan/parquet"]
+
+[lints]
+workspace = true

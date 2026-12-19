@@ -1,9 +1,10 @@
 //! Cache for immutable Iceberg metadata files read by the plugin through host storage.
 //!
-//! Counterpart of `polars.io.iceberg._cache` for scans planned by the plugin, with the same
-//! scoping (computed in Python, `plugin_storage_scope`). It is owned by the Python
-//! `IcebergMetadataFileCache`, so it has the same size
+//! Python Polars has one, the counterpart of `polars.io.iceberg._cache` for scans planned by the
+//! plugin, with the same scoping (computed in Python, `plugin_storage_scope`). It is owned by the
+//! Python `IcebergMetadataFileCache`, so it has the same size
 //! (`POLARS_ICEBERG_METADATA_FILE_CACHE_MB`) and is dropped by `reset_metadata_file_cache()`.
+//! [`scan_metadata_file`](crate::scan_metadata_file) has another, of the same size.
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -12,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use polars_utils::aliases::PlHashMap;
-use pyo3::prelude::*;
 use tokio::sync::OnceCell;
 
 /// Whether the file at `location` is immutable and can be cached: manifest lists and manifests
@@ -222,27 +222,6 @@ pub struct ScopedMetadataCache {
     pub scope: String,
     /// Cache reads of this scan.
     pub stats: Arc<CacheStats>,
-}
-
-/// Handle to a [`MetadataFileCache`], owned by Python's `IcebergMetadataFileCache`.
-#[pyclass(frozen)]
-pub struct PyIcebergMetadataFileCache(pub Arc<MetadataFileCache>);
-
-#[pymethods]
-impl PyIcebergMetadataFileCache {
-    #[new]
-    fn new(max_bytes: u64) -> Self {
-        Self(Arc::new(MetadataFileCache::new(max_bytes)))
-    }
-
-    #[getter]
-    fn total_bytes(&self) -> u64 {
-        self.0.total_bytes()
-    }
-
-    fn __len__(&self) -> usize {
-        self.0.num_entries()
-    }
 }
 
 #[cfg(test)]

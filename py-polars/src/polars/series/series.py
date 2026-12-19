@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import numbers
 import os
 import sys
 from collections.abc import Iterable, Sequence
@@ -118,6 +119,7 @@ from polars.series.map import MapNameSpace
 from polars.series.plotting import SeriesPlot
 from polars.series.string import StringNameSpace
 from polars.series.struct import StructNameSpace
+from polars.series.union import UnionNameSpace
 from polars.series.utils import expr_dispatch, get_ffi_func
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
@@ -291,6 +293,7 @@ class Series(metaclass=_Meta):
         "plot",
         "str",
         "struct",
+        "union",
     }
 
     def __init__(
@@ -438,6 +441,11 @@ class Series(metaclass=_Meta):
     def map(self) -> MapNameSpace:
         """Create an object namespace of all map related methods."""
         return MapNameSpace(self)
+
+    @property
+    def union(self) -> UnionNameSpace:
+        """Create an object namespace of all union related methods."""
+        return UnionNameSpace(self)
 
     @property
     def ext(self) -> ExtensionNameSpace:
@@ -740,12 +748,8 @@ class Series(metaclass=_Meta):
             elif (other is False and op == "eq") or (other is True and op == "neq"):
                 return ~self
 
-        elif isinstance(other, float) and self.dtype.is_integer():
-            # require upcast when comparing int series to float value
-            self = self.cast(Float64)
-            f = get_ffi_func(op + "_<>", Float64, self._s)
-            assert f is not None
-            return self._from_pyseries(f(other))
+        elif self.dtype.is_integer() and _is_non_integral_number(other):
+            other = Series([other])
 
         elif isinstance(other, datetime):
             if self.dtype == Date:
@@ -1063,8 +1067,12 @@ class Series(metaclass=_Meta):
                 return self._from_pyseries(getattr(_s, op_s)(self._s))
             else:
                 return self._from_pyseries(getattr(self._s, op_s)(_s))
-        elif isinstance(other, str) or (
-            isinstance(other, (float, date, datetime)) and not self.dtype.is_float()
+        elif (
+            isinstance(other, str)
+            or (
+                isinstance(other, (float, date, datetime)) and not self.dtype.is_float()
+            )
+            or (self.dtype.is_integer() and _is_non_integral_number(other))
         ):
             _s = sequence_to_pyseries(self.name, [other])
             if "rhs" in op_ffi:
@@ -10247,3 +10255,9 @@ def _resolve_temporal_dtype(
         elif time_unit == "D" and ndtype.type == np.datetime64:
             dtype = Date if dtype is None else Datetime("us")
     return dtype
+
+
+def _is_non_integral_number(value: Any) -> bool:
+    return isinstance(value, (numbers.Real, PyDecimal)) and not isinstance(
+        value, numbers.Integral
+    )

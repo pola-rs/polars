@@ -13,7 +13,7 @@ use crate::types::NativeType;
 fn read_swapped<T: NativeType>(
     reader: &mut dyn ReadSeek,
     length: usize,
-    buffer: &mut Vec<T>,
+    buffer: &mut [T],
     is_little_endian: bool,
 ) -> PolarsResult<()> {
     // Slow case where we must reverse bits.
@@ -26,7 +26,6 @@ fn read_swapped<T: NativeType>(
     if !is_little_endian {
         // machine is little endian, file is big endian
         buffer
-            .as_mut_slice()
             .iter_mut()
             .zip(chunks)
             .try_for_each(|(slot, chunk)| {
