@@ -165,13 +165,26 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 
 .. code-block:: sql
 
-    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (TYPE iceberg, URI '<address>')
+    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (TYPE iceberg, CATALOG 'default')
+    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
+        TYPE iceberg, URI '<address>' [, TOKEN '<token>']
+    )
 
 * ``<warehouse>`` is the name of the warehouse in the catalog. With ``''``, the catalog uses its
   default warehouse, if it has one.
-* ``URI`` is the address of the catalog, before ``/v1/config``.
-* Only catalogs without a login can be attached. Use :meth:`SQLContext.register_catalog` for the
-  others, and to write.
+* ``CATALOG 'default'`` is the catalog that these environment variables name:
+
+  * ``POLARS_ICEBERG_REST_URI``: the address of the catalog.
+  * ``POLARS_ICEBERG_REST_TOKEN``: the token of the login, if the catalog requires one.
+  * ``POLARS_ICEBERG_REST_WAREHOUSE``: the warehouse to use if the statement has ``''``.
+
+  Change the address and the token together, as a new address gets the old token otherwise.
+* ``URI`` is the address of the catalog, before ``/v1/config``. The variables are not used with it.
+* ``TOKEN`` is for development and tests, as other programs may log or store the SQL text. Never put
+  your token into SQL that someone else wrote: it chooses the address that gets the token.
+* A token is not renewed: attach the catalog again with a new one and ``OR REPLACE``. It is not sent
+  over plain ``http``, except to this machine or with ``POLARS_ICEBERG_REST_ALLOW_HTTP=true``.
+* Use :meth:`SQLContext.register_catalog` for catalogs with another login, and to write.
 * Storage credentials come from the environment, as for ``read_parquet`` in SQL. Those that the
   catalog offers are not used yet. In Python, export the credentials of an AWS profile with single
   sign-on.
@@ -194,6 +207,9 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 
     ATTACH 'demo' AS lake (TYPE iceberg, URI 'http://localhost:8181/catalog')
     SELECT * FROM lake.sales.orders
+
+    ATTACH 'sales' AS prod (TYPE iceberg, CATALOG 'default')
+    SELECT * FROM prod.public.orders
 
 .. _call:
 

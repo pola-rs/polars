@@ -783,8 +783,10 @@ def test_cli_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert server.take_log() == [config] * 6
         monkeypatch.setenv("POLARS_CLOUD_RETRY_BASE_MULTIPLIER", "-1")
         monkeypatch.setenv("POLARS_CLOUD_RETRY_MAX_BACKOFF_MS", "1")
+        # The body is cut off.
+        server.on_request = lambda uri: (500, {"Content-Length": "9"}, "")
         result = run_cli(f"{attach}; SELECT * FROM c.ns.t")
-        assert b"(status 500 Broken of " in result.stderr
+        assert b"(status 500 of " in result.stderr
         assert server.take_log() == [config] * 6
         # The wait before a retry is part of the time for all of them.
         monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "2000")
@@ -806,10 +808,27 @@ def test_cli_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ["-f", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
     ],
 )
-def test_cli_shows_no_secrets(args: list[str]) -> None:
+def test_cli_shows_no_secrets(args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
     result = subprocess.run([*CLI, *args], capture_output=True, check=False)
     assert result.returncode != 0
     assert SECRET.encode() not in result.stdout + result.stderr
+
+
+def test_cli_attach_with_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1]}))
+        monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+        monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", SECRET)
+        monkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+        sql = "ATTACH 'w' AS c (TYPE iceberg, CATALOG 'default'); SELECT * FROM c.ns.t"
+        assert query(sql).item() == 1
+        assert server.logins == [f"Bearer {SECRET}"] * 2
+        # The message of the server quotes the token.
+        server.on_request = lambda _: error(401, "Expired")
+        result = run_cli(sql)
+        assert b"see https://h/?sig=<token>" in result.stderr
+        assert SECRET.encode() not in result.stdout + result.stderr
 
 
 def test_cli_shows_a_column_called_token() -> None:

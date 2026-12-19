@@ -18,7 +18,7 @@ mod attempt_cell;
 pub mod rest;
 
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 pub use attempt_cell::AttemptCell;
@@ -52,15 +52,47 @@ pub enum CatalogSource {
         /// The address before `/v1/config`, as [`rest_uri`] gives it.
         uri: PlSmallStr,
         warehouse: Option<PlSmallStr>,
+        login: Option<Login>,
     },
 }
 
 impl CatalogSource {
-    /// A number that is the same for equal sources, in this process only.
+    /// A number that is the same for equal sources and tokens, in this process only.
     pub fn id(&self) -> u64 {
         static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-        STATE.hash_one(self)
+        let Self::Rest { login, .. } = self;
+        let token = login.as_ref().map(|login| login.token.as_str());
+        STATE.hash_one((self, token))
     }
+}
+
+/// A login with a bearer token. `Debug` and `Hash` leave out the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Login {
+    token: String,
+}
+
+impl Login {
+    /// Errors do not quote the token.
+    pub fn bearer(token: &str) -> PolarsResult<Self> {
+        polars_ensure!(
+            !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            SQLInterface: "the token of a catalog must be one word of ASCII characters, without `Bearer`"
+        );
+        Ok(Self {
+            token: token.to_string(),
+        })
+    }
+}
+
+impl fmt::Debug for Login {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Login").finish_non_exhaustive()
+    }
+}
+
+impl Hash for Login {
+    fn hash<H: Hasher>(&self, _state: &mut H) {}
 }
 
 /// A table of a catalog.
@@ -153,6 +185,19 @@ impl fmt::Debug for TableBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_is_compared_and_not_shown() {
+        let source = |token| CatalogSource::Rest {
+            uri: "https://h".into(),
+            warehouse: None,
+            login: Some(Login::bearer(token).unwrap()),
+        };
+        assert_eq!(source("s3cr3t"), source("s3cr3t"));
+        assert_ne!(source("s3cr3t"), source("other"));
+        assert_ne!(source("s3cr3t").id(), source("other").id());
+        assert!(!format!("{:?}", source("s3cr3t")).contains("s3cr3t"));
+    }
 
     #[test]
     fn rest_uris() {
