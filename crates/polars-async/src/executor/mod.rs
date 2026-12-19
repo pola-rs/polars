@@ -14,6 +14,7 @@ mod task;
 use std::cell::{Cell, UnsafeCell};
 use std::future::Future;
 use std::marker::PhantomData;
+use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, Location};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,7 +30,6 @@ pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot};
 use numa::{NumaRegionId, cpu_idx_to_numa_region, num_numa_regions, pin_thread_to_numa_region};
 use park_group::ParkGroup;
 use parking_lot::Mutex;
-use polars_utils::with_drop::WithDrop;
 use rand::rngs::SmallRng;
 use rand::{Rng, RngExt, SeedableRng};
 use slotmap::SlotMap;
@@ -622,7 +622,7 @@ pub fn block_in_place<R, F: FnOnce() -> R>(f: F) -> R {
 
     // Try to steal our thread id back afterwards, even if f panics. If we can't
     // steal our thread id back we become a runner without identity.
-    let _restore_identity = WithDrop::new(msg, |msg| {
+    let _restore_identity = DropGuard::new(msg, |msg| {
         let thread_id = msg.swap(usize::MAX, Ordering::AcqRel);
         if thread_id != usize::MAX {
             TLS_THREAD_ID.set(thread_id);

@@ -2,8 +2,8 @@ use parking_lot::RwLock;
 use polars::prelude::{PlHashMap, PlSmallStr, Scalar};
 use polars::sql::{
     CallArg, CatalogAction, CatalogAlter, CatalogPartitionField, CatalogRefKind, CatalogRefMode,
-    CatalogStatement, CatalogTable, QueryParams, SQLContext, SqlAction, TableContents, VersionSpec,
-    extract_table_identifiers,
+    CatalogStatement, CatalogTable, PartitionOverwrite, QueryParams, SQLContext, SqlAction,
+    TableContents, VersionSpec, extract_table_identifiers,
 };
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -118,6 +118,11 @@ impl PySQLContext {
         PySQLContext {
             context: RwLock::new(context),
         }
+    }
+
+    /// Refuse a `SET`, as the context runs one statement.
+    pub fn set_single_statement(&self) {
+        self.context.write().set_single_statement();
     }
 
     /// Execute a SQL query in the current SQLContext.
@@ -515,7 +520,7 @@ fn catalog_statement_dict<'py>(
             set_table(&dict, table)?;
             dict.set_item("columns", columns)?;
             dict.set_item("query", query)?;
-            dict.set_item("overwrite", overwrite)?;
+            dict.set_item("overwrite", overwrite.map(overwrite_name))?;
         },
         CatalogStatement::Delete {
             name,
@@ -690,6 +695,13 @@ fn catalog_statement_dict<'py>(
     Ok(dict)
 }
 
+fn overwrite_name(mode: PartitionOverwrite) -> &'static str {
+    match mode {
+        PartitionOverwrite::Static => "static",
+        PartitionOverwrite::Dynamic => "dynamic",
+    }
+}
+
 /// The "properties" and "partition_by" items of a `CREATE TABLE` dict.
 fn set_table_options(
     py: Python<'_>,
@@ -726,7 +738,7 @@ fn catalog_action_dict<'py>(
             set_table(&dict, table)?;
             dict.set_item("columns", columns)?;
             dict.set_item("rows", PyLazyFrame::from(*rows))?;
-            dict.set_item("overwrite", overwrite)?;
+            dict.set_item("overwrite", overwrite.map(overwrite_name))?;
         },
         CatalogAction::Create {
             name,

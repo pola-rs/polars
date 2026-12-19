@@ -240,7 +240,7 @@ impl ColumnSelectorBuilder {
             };
 
             // Mirrors what `should_cast_column` does for non-streaming scans.
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
+            let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
 
@@ -267,6 +267,23 @@ impl ColumnSelectorBuilder {
             }
 
             return Ok(selector);
+        }
+
+        // A union only widens, which never turns a value null.
+        #[cfg(feature = "dtype-union")]
+        if target_dtype.is_union() {
+            return if incoming_dtype == target_dtype {
+                Ok(input_selector)
+            } else if incoming_dtype.widens_to(target_dtype) {
+                Ok(ColumnTransform::Cast {
+                    dtype: target_dtype.clone(),
+                    options: CastOptions::NonStrict,
+                    preserves_null_count: true,
+                }
+                .into_selector(input_selector))
+            } else {
+                mismatch_err("Union variants do not widen to the target's")
+            };
         }
 
         // Eq here should be cheap as we have intercepted all nested types above.
@@ -649,7 +666,7 @@ impl ColumnSelectorBuilder {
                         let target_key_dtype = target_key.type_.to_polars_dtype()?;
 
                         let Ok(cast_key) =
-                            incoming_key_dtype.matches_schema_type(&target_key_dtype)
+                            incoming_key_dtype.matches_map_key_type(&target_key_dtype)
                         else {
                             return mismatch_err("Map key types are not castable");
                         };

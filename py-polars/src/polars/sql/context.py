@@ -375,6 +375,7 @@ class SQLContext(Generic[FrameType]):
         # get compatible objects from the globals, constraining by possible names
         named_frames = _get_frame_locals(all_compatible=True, named=table_names)
         with cls(frames=named_frames, register_globals=False) as ctx:
+            ctx._ctxt.set_single_statement()
             return ctx.execute(query=query, eager=eager, params=params)
 
     def __enter__(self) -> SQLContext[FrameType]:
@@ -1034,8 +1035,9 @@ class SQLContext(Generic[FrameType]):
           :ref:`ALTER TABLE <alter_table>`.
         * `INSERT INTO <name> [(<column>, ...)] <query>` appends the rows of a
           `VALUES` list or a query in one commit, and `INSERT OVERWRITE` replaces
-          all of the table's rows. Values convert to the column types as described
-          in :ref:`INSERT <insert>`.
+          all of the table's rows, or after `SET partition_overwrite = 'dynamic'`,
+          those of the partitions written. Values convert to the column types as
+          described in :ref:`INSERT <insert>`.
         * `TRUNCATE [TABLE] [IF EXISTS] <name>` deletes all of a catalog table's
           rows in one commit, without writing data files.
         * `DELETE FROM <name> [WHERE <condition>]` deletes the matching rows in one
@@ -2298,7 +2300,7 @@ def _merge_catalog_table(
         empty = LazyFrame(schema=source_plan.collect_schema())
         _merge_check(
             plan_of(
-                _merge_target(table, [], target, storage_options),
+                _merge_target(table, [], storage_options),
                 empty.with_row_index(_MERGE_SOURCE_ROW),
             ),
             table,
@@ -2314,7 +2316,7 @@ def _merge_catalog_table(
 
         # execution A: the files to rewrite and the rows to insert
         pairs, inserts, matched, not_matched = plan_of(
-            _merge_target(table, tasks, target, storage_options), source.lazy()
+            _merge_target(table, tasks, storage_options), source.lazy()
         )
         modifying = [k for k, (kind, _, _) in enumerate(matched) if kind != "nothing"]
         changed = pairs.filter(col(_MERGE_ACTION).is_in(modifying))
@@ -2333,7 +2335,7 @@ def _merge_catalog_table(
         _check_changed_once(twice_df.item(), name)
         _check_not_null(inserted_df, table, name)
         affected = set(files_df[_MERGE_FILE])
-        replaced = [t for t in tasks if t.file.file_path in affected]
+        replaced = [t for i, t in enumerate(tasks) if i in affected]
         if not replaced and inserted_df.is_empty():
             return response
 
@@ -2343,7 +2345,7 @@ def _merge_catalog_table(
             rows.insert(
                 0,
                 _merge_rewritten_rows(
-                    _merge_target(table, replaced, target, storage_options),
+                    _merge_target(table, replaced, storage_options),
                     plan_of,
                     source.lazy(),
                     table,
@@ -2388,27 +2390,13 @@ def _check_changed_once(count: int, name: str) -> None:
 def _merge_target(
     table: pyiceberg.table.Table,
     tasks: list[FileScanTask],
-    schema: Schema,
     storage_options: StorageOptionsDict | None,
 ) -> LazyFrame:
-    """The rows of the files of `tasks`, each with its file and position in it."""
-    from polars.datatypes import String
-    from polars.functions import concat, lit
+    """The rows of the files of `tasks`, each with its task's index and its position."""
     from polars.io.iceberg.functions import _scan_iceberg_files
-    from polars.meta.index_type import get_index_type
 
-    parts = [
-        # directly on the scan, so that the reader numbers the rows and still prunes
-        _scan_iceberg_files(table, [task], storage_options)
-        .with_row_index(_MERGE_POS)
-        .with_columns(lit(task.file.file_path).alias(_MERGE_FILE))
-        for task in tasks
-    ]
-    if not parts:
-        return LazyFrame(
-            schema={_MERGE_POS: get_index_type(), **schema, _MERGE_FILE: String}
-        )
-    return concat(parts)
+    positions = (_MERGE_FILE, _MERGE_POS)
+    return _scan_iceberg_files(table, tasks, storage_options, positions=positions)
 
 
 def _merge_key_filter(
@@ -3591,6 +3579,22 @@ def _insert_catalog_table(
     if omitted := [c for c in target if c in required and c not in columns]:
         msg = f"column '{omitted[0]}' of table '{name}' is NOT NULL and has no value"
         raise InvalidOperationError(msg)
+    if stmt["overwrite"] == "dynamic" and stmt["columns"]:
+        from pyiceberg.transforms import VoidTransform
+
+        # A filled NULL would pick the partition that is replaced.
+        schema = table.schema()
+        sources = [
+            schema.fields[schema.accessor_for_field(f.source_id).position].name
+            for f in table.spec().fields
+            if not isinstance(f.transform, VoidTransform)
+        ]
+        if omitted := [c for c in sources if c not in columns]:
+            msg = (
+                f"column '{omitted[0]}' of table '{name}' is a partition source and "
+                "has no value; a dynamic INSERT OVERWRITE needs it, write NULL if meant"
+            )
+            raise InvalidOperationError(msg)
     # by position: a column name such as "*" is a pattern to `col`
     values = {
         c: (i, dtype)
@@ -3621,6 +3625,7 @@ def _insert_catalog_table(
             rows.select(exprs),
             "overwrite" if stmt["overwrite"] else "append",
             storage_options,
+            partition_overwrite=("dynamic" if stmt["overwrite"] == "dynamic" else None),
         )
     except CommitStateUnknownException as error:
         error.add_note(

@@ -19,7 +19,10 @@ test = false
 
 [dependencies]
 polars-arrow = { workspace = true, features = ["io_ipc"] }
+polars-iceberg = { path = "../polars-iceberg", optional = true }
+polars-iceberg-host = { workspace = true, optional = true, features = ["parquet"] }
 polars-ooc = { workspace = true, features = ["fast_alloc"] }
+polars-sql = { workspace = true, optional = true }
 
 clap = { workspace = true, features = ["env"] }
 libc = { workspace = true }
@@ -155,7 +158,13 @@ polars = { workspace = true, features = ["ipc_streaming"] }
 
 [features]
 # The Python runtime builds with `nightly` too; some SQL functions need it.
-default = ["nightly"]
+default = ["iceberg", "nightly"]
+# The SQL function `read_iceberg`, with the planner of `polars-iceberg` linked in.
+iceberg = [
+  "dep:polars-iceberg",
+  "dep:polars-iceberg-host",
+  "dep:polars-sql",
+]
 nightly = ["polars/nightly"]
 
 [lints]

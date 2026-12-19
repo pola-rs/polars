@@ -1,3 +1,4 @@
+use std::mem::DropGuard;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -6,7 +7,6 @@ use std::time::Duration;
 
 use polars_error::polars_warn;
 use polars_utils::relaxed_cell::RelaxedCell;
-use polars_utils::with_drop::WithDrop;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::executor::{THREAD_SPAWNED_BY_POLARS_EXECUTOR, is_scheduling_polars_executor_thread};
@@ -124,7 +124,7 @@ impl RuntimeManager {
                 // SAFETY: we wait until the task has finished before returning from here,
                 // after which the runtime no longer accesses it. If for whatever reason we
                 // unwind we abort.
-                let abort = WithDrop::new((), |()| std::process::abort());
+                let abort = DropGuard::new((), |()| std::process::abort());
                 let task: Pin<&'static mut (dyn Future<Output = ()> + Send)> =
                     unsafe { std::mem::transmute(task) };
                 let mut handle = self.rt.spawn(task);
@@ -142,7 +142,7 @@ impl RuntimeManager {
                     }
                 }
 
-                WithDrop::dismiss(abort);
+                DropGuard::dismiss(abort);
                 // Unconstrained, as the coop budget could make it return Pending even though
                 // the task has finished.
                 let Poll::Ready(join_result) =

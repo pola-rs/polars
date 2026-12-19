@@ -1,10 +1,10 @@
 use std::cell::RefCell;
+use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use polars_utils::with_drop::WithDrop;
 use rayon::{ThreadPool, ThreadPoolBuilder, Yield};
 
 pub struct RAYON;
@@ -179,7 +179,7 @@ impl RAYON {
             // SAFETY: we always await the future to completion before returning from here, meaning
             // wrap_f stays alive for as long as it needs to. If for whatever reason we unwind we
             // abort.
-            let abort = WithDrop::new((), |()| std::process::abort());
+            let abort = DropGuard::new((), |()| std::process::abort());
             let ref_wrap_f: &mut (dyn Send + FnMut()) = &mut wrap_f;
             let static_wrap_f: &'static mut (dyn Send + FnMut() + 'static) =
                 unsafe { core::mem::transmute(ref_wrap_f) };
@@ -197,7 +197,7 @@ impl RAYON {
                 }
             }
 
-            WithDrop::dismiss(abort);
+            DropGuard::dismiss(abort);
             match out.unwrap() {
                 Ok(v) => v,
                 Err(panic) => std::panic::resume_unwind(panic),

@@ -3,12 +3,12 @@ use std::convert::Infallible;
 
 use polars_utils::no_call_const;
 
-use crate::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
+use crate::array::builder::{ArrayBuilder, ShareStrategy, make_incremental_builder};
 use crate::array::static_array::{ParameterFreeDtypeStaticArray, StaticArray};
 use crate::array::{
-    Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray, ListArray,
-    MutableBinaryArray, MutableBinaryValuesArray, MutableBinaryViewArray, PrimitiveArray,
-    StructArray, Utf8Array, Utf8ViewArray,
+    Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray, LargeUnionArray,
+    ListArray, MutableBinaryArray, MutableBinaryValuesArray, MutableBinaryViewArray,
+    PrimitiveArray, StructArray, Utf8Array, Utf8ViewArray,
 };
 use crate::bitmap::{BitmapBuilder, OptBitmapBuilder};
 use crate::datatypes::ArrowDataType;
@@ -737,8 +737,8 @@ impl<'a> AsArray for &'a dyn Array {
     }
 }
 
-/// Collects lists into a [`ListArray`], appending each numeric or boolean child to the output as
-/// it arrives instead of keeping every child until the end.
+/// Collects lists into a [`ListArray`], appending each child to the output as it arrives instead
+/// of keeping every child until the end, when its dtype allows.
 fn try_collect_list<T: AsArray, E>(
     dtype: &ArrowDataType,
     iter: impl IntoIterator<Item = Result<Option<T>, E>>,
@@ -758,7 +758,7 @@ fn try_collect_list<T: AsArray, E>(
     };
 
     let child = first.as_array().dtype();
-    let inner = if child.is_numeric() || *child == ArrowDataType::Boolean {
+    let inner = if is_incremental_child(child) {
         Some(list_inner_physical_dtype(dtype)).filter(|inner| inner == child)
     } else {
         None
@@ -778,7 +778,7 @@ fn try_collect_list<T: AsArray, E>(
     validity.extend_constant(1, true);
 
     // The values stay in `held` until a second non-empty child arrives, so that a single
-    // non-empty child is not copied.
+    // non-empty child is not copied. The builder does the same for the values of nested lists.
     let mut held = Some(first);
     let mut builder: Option<Box<dyn ArrayBuilder>> = None;
     while let Some(item) = iter.next() {
@@ -808,8 +808,10 @@ fn try_collect_list<T: AsArray, E>(
             (Some(builder), _) => builder.extend(values, ShareStrategy::Always),
             (None, Some(h)) if h.as_array().is_empty() => held = Some(arr),
             (None, _) => {
-                let mut new_builder = make_builder(&inner);
-                new_builder.extend(held.take().unwrap().as_array(), ShareStrategy::Always);
+                let held = held.take().unwrap();
+                let mut new_builder = make_incremental_builder(&inner);
+                new_builder.reserve(held.as_array().len() + values.len());
+                new_builder.extend(held.as_array(), ShareStrategy::Always);
                 new_builder.extend(values, ShareStrategy::Always);
                 builder = Some(new_builder);
             },
@@ -826,6 +828,22 @@ fn try_collect_list<T: AsArray, E>(
         values,
         validity.into_opt_validity(),
     ))
+}
+
+/// Whether children of this dtype can be appended to a [`make_incremental_builder`] builder as
+/// they arrive.
+fn is_incremental_child(dtype: &ArrowDataType) -> bool {
+    use ArrowDataType as D;
+    // Views are left out: concatenating decides for all children at once whether to share their
+    // buffers or copy the referenced bytes, which a builder cannot do per child.
+    match dtype {
+        D::Boolean => true,
+        D::LargeList(field) | D::FixedSizeList(field, _) => is_incremental_child(field.dtype()),
+        D::Struct(fields) => {
+            !fields.is_empty() && fields.iter().all(|f| is_incremental_child(f.dtype()))
+        },
+        _ => dtype.is_numeric(),
+    }
 }
 
 /// Collects all children, then concatenates them.
@@ -1004,6 +1022,60 @@ impl ArrayFromIterDtype<()> for StructArray {
 }
 
 impl ArrayFromIterDtype<Option<()>> for StructArray {
+    fn arr_from_iter_with_dtype<I: IntoIterator<Item = Option<()>>>(
+        _dtype: ArrowDataType,
+        _iter: I,
+    ) -> Self {
+        no_call_const!()
+    }
+
+    fn try_arr_from_iter_with_dtype<E, I: IntoIterator<Item = Result<Option<()>, E>>>(
+        _dtype: ArrowDataType,
+        _iter: I,
+    ) -> Result<Self, E> {
+        no_call_const!()
+    }
+}
+
+impl ArrayFromIter<Option<()>> for LargeUnionArray {
+    fn arr_from_iter<I: IntoIterator<Item = Option<()>>>(_iter: I) -> Self {
+        no_call_const!()
+    }
+
+    fn try_arr_from_iter<E, I: IntoIterator<Item = Result<Option<()>, E>>>(
+        _iter: I,
+    ) -> Result<Self, E> {
+        no_call_const!()
+    }
+}
+
+impl ArrayFromIter<()> for LargeUnionArray {
+    fn arr_from_iter<I: IntoIterator<Item = ()>>(_iter: I) -> Self {
+        no_call_const!()
+    }
+
+    fn try_arr_from_iter<E, I: IntoIterator<Item = Result<(), E>>>(_iter: I) -> Result<Self, E> {
+        no_call_const!()
+    }
+}
+
+impl ArrayFromIterDtype<()> for LargeUnionArray {
+    fn arr_from_iter_with_dtype<I: IntoIterator<Item = ()>>(
+        _dtype: ArrowDataType,
+        _iter: I,
+    ) -> Self {
+        no_call_const!()
+    }
+
+    fn try_arr_from_iter_with_dtype<E, I: IntoIterator<Item = Result<(), E>>>(
+        _dtype: ArrowDataType,
+        _iter: I,
+    ) -> Result<Self, E> {
+        no_call_const!()
+    }
+}
+
+impl ArrayFromIterDtype<Option<()>> for LargeUnionArray {
     fn arr_from_iter_with_dtype<I: IntoIterator<Item = Option<()>>>(
         _dtype: ArrowDataType,
         _iter: I,
