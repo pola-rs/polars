@@ -62,7 +62,7 @@ impl ErrorRecord {
             };
             let start = in_script(statement_start, location.start.line, location.start.column)?;
             let end = in_script(statement_start, location.end.line, location.end.column)?;
-            Some(source_location(kind, start, end, script))
+            source_location(kind, start, end, script)
         });
         // sqlparser writes the position into its message, counted from the statement.
         if location.is_none()
@@ -75,7 +75,7 @@ impl ErrorRecord {
                 column: start.column + token,
                 ..start
             };
-            location = Some(source_location(LocationKind::Exact, start, end, script));
+            location = source_location(LocationKind::Exact, start, end, script);
         }
 
         let text = error
@@ -112,7 +112,7 @@ impl ErrorRecord {
             ..at
         };
         Self {
-            location: Some(source_location(LocationKind::Exact, at, end, script)),
+            location: source_location(LocationKind::Exact, at, end, script),
             ..Self::bare("SQLInterfaceError", message, number)
         }
     }
@@ -142,18 +142,22 @@ impl ErrorRecord {
     }
 }
 
+/// `None` if the line may not be shown.
 fn source_location(
     kind: LocationKind,
     start: Location,
     end: Location,
     script: &Script,
-) -> SourceLocation {
-    SourceLocation {
+) -> Option<SourceLocation> {
+    if script.may_hold_secret() {
+        return None;
+    }
+    Some(SourceLocation {
         kind,
         start,
         end,
         line: script.line(start.line).unwrap_or_default().to_string(),
-    }
+    })
 }
 
 /// The position in the script of `line` and `column` of a statement that starts at `start`.
