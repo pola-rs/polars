@@ -1,5 +1,5 @@
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
@@ -8,7 +8,7 @@ use polars_io::path_utils::decode_file_uri_paths;
 #[cfg(feature = "csv")]
 use polars_lazy::prelude::LazyCsvReader;
 use polars_lazy::prelude::{IntoLazy, LazyFrame};
-use polars_plan::dsl::DslPlan;
+use polars_plan::dsl::{DslBuilder, TableFormat};
 use polars_plan::utils::expr_to_leaf_column_names_iter;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use sqlparser::ast::{
@@ -24,20 +24,6 @@ use crate::subquery::strip_nested;
 use crate::table_function_args::TableFunctionOptions;
 #[cfg(feature = "csv")]
 use crate::table_function_args::{DtypeOverrides, StringValues};
-
-/// Plans a scan of the Iceberg table with its metadata file at an absolute path or a URL.
-pub type ReadIcebergFn = fn(&str) -> PolarsResult<DslPlan>;
-
-static READ_ICEBERG: OnceLock<ReadIcebergFn> = OnceLock::new();
-
-/// Makes `read_iceberg` available in every [`SQLContext`] of the process: a query can be planned
-/// in another context than the one that it was given to. Returns `false` if a function was set
-/// already (which is kept).
-#[doc(hidden)]
-#[must_use]
-pub fn set_read_iceberg(scan: ReadIcebergFn) -> bool {
-    READ_ICEBERG.set(scan).is_ok()
-}
 
 /// Table functions that are supported by Polars
 #[allow(clippy::enum_variant_names)]
@@ -83,8 +69,8 @@ pub(crate) enum PolarsTableFunctions {
     /// ```sql
     /// SELECT * FROM read_iceberg('path/to/table/metadata/00002-<uuid>.metadata.json')
     /// ```
+    /// Available if the process can open Iceberg tables.
     ReadIceberg {
-        scan: ReadIcebergFn,
         /// The name that the query uses.
         name: &'static str,
     },
@@ -106,8 +92,8 @@ impl FromStr for PolarsTableFunctions {
 
     #[allow(unreachable_code)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some(scan) = READ_ICEBERG.get() {
-            let function = |name| Ok(Self::ReadIceberg { scan: *scan, name });
+        if read_iceberg_enabled() {
+            let function = |name| Ok(Self::ReadIceberg { name });
             match s.to_lowercase().as_str() {
                 "read_iceberg" => return function("read_iceberg"),
                 "iceberg_scan" => return function("iceberg_scan"),
@@ -280,7 +266,7 @@ impl PolarsTableFunctions {
             PolarsTableFunctions::ReadJson => self.read_json(args)?,
             #[cfg(feature = "json")]
             PolarsTableFunctions::ReadNdjson => self.read_ndjson(args)?,
-            PolarsTableFunctions::ReadIceberg { scan, name } => read_iceberg(name, args, *scan)?,
+            PolarsTableFunctions::ReadIceberg { name } => read_iceberg(name, args, ctx)?,
             PolarsTableFunctions::GenerateSeries => return self.series(args, ctx, true),
             PolarsTableFunctions::Range => return self.series(args, ctx, false),
         };
@@ -653,10 +639,21 @@ fn path_literal(expr: &SQLExpr) -> Option<PlRefPath> {
     }
 }
 
+static READ_ICEBERG: AtomicBool = AtomicBool::new(false);
+
+/// Enable `read_iceberg`, which needs [`TableFormat::set_fns`].
+pub fn enable_read_iceberg() {
+    READ_ICEBERG.store(true, Ordering::Relaxed);
+}
+
+fn read_iceberg_enabled() -> bool {
+    READ_ICEBERG.load(Ordering::Relaxed) && TableFormat::Iceberg.can_open()
+}
+
 fn read_iceberg(
     function: &'static str,
     args: &[SQLFunctionArg],
-    scan: ReadIcebergFn,
+    ctx: &SQLContext,
 ) -> PolarsResult<(String, LazyFrame)> {
     let (arg, _) = TableFunctionOptions::parse(function, args, &[], READ_ICEBERG_EXCLUDED_OPTIONS)?;
     let path = match arg {
@@ -685,17 +682,8 @@ fn read_iceberg(
         decode_file_uri_paths(&[path], false)[0].clone()
     };
     let path = expand_home_dir(path)?.to_absolute_path()?.into_owned();
-    let plan = scan(path.as_str()).map_err(|e| {
-        // Such as the directory of the table.
-        if name.contains(".metadata.json") {
-            e
-        } else {
-            e.with_hint(
-                "give the path of a table metadata file, such as 't/metadata/v2.metadata.json'",
-            )
-        }
-    })?;
-    Ok((name, plan.into()))
+    let scan = DslBuilder::scan_table(ctx.iceberg_table(path)).build();
+    Ok((name, scan.into()))
 }
 
 /// The path with a leading `~` replaced by the home directory. The Python API does this before
@@ -935,7 +923,7 @@ impl PolarsTableFunctions {
             "generate_series",
             "range",
         ];
-        if READ_ICEBERG.get().is_some() {
+        if read_iceberg_enabled() {
             keywords.extend(["read_iceberg", "iceberg_scan"]);
         }
         keywords

@@ -20,9 +20,9 @@ test = false
 [dependencies]
 polars-arrow = { workspace = true, features = ["io_ipc"] }
 polars-iceberg = { path = "../polars-iceberg", optional = true }
-polars-iceberg-host = { workspace = true, optional = true, features = ["parquet"] }
+polars-iceberg-host = { workspace = true, optional = true, features = ["filter", "parquet"] }
 polars-ooc = { workspace = true, features = ["fast_alloc"] }
-polars-sql = { workspace = true, optional = true }
+polars-plan = { workspace = true, optional = true }
 
 clap = { workspace = true, features = ["env"] }
 libc = { workspace = true }
@@ -163,7 +163,7 @@ default = ["iceberg", "nightly"]
 iceberg = [
   "dep:polars-iceberg",
   "dep:polars-iceberg-host",
-  "dep:polars-sql",
+  "dep:polars-plan",
 ]
 nightly = ["polars/nightly"]
 

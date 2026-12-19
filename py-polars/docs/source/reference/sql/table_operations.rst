@@ -9,6 +9,8 @@ Table Operations
      - Description
    * - :ref:`ALTER TABLE <alter_table>`
      - Change the columns, properties or partitioning of a table in an attached catalog.
+   * - :ref:`ATTACH <attach>`
+     - Attach an Iceberg REST catalog, to read its tables.
    * - :ref:`CALL <call>`
      - Run a maintenance procedure on a table in an attached catalog.
    * - :ref:`COPY <copy>`
@@ -25,6 +27,8 @@ Table Operations
      - Remove specific rows of data from a table using an (optional) constraint.
    * - :ref:`DESCRIBE <describe>`
      - Returns the column names and types of a table, view, file or query.
+   * - :ref:`DETACH <detach>`
+     - Detach a catalog attached with ``ATTACH``.
    * - :ref:`DROP MACRO <drop_macro>`
      - Deletes the specified macro.
    * - :ref:`DROP SCHEMA <drop_schema>`
@@ -59,6 +63,8 @@ Table Operations
      - Remove all data from a table without actually deleting it.
    * - :ref:`UPDATE <update>`
      - Change rows of a table.
+   * - :ref:`USE <use>`
+     - Set the default catalog and the current namespace.
 
 
 .. _alter_table:
@@ -151,6 +157,44 @@ Column names are case-sensitive and name top-level columns. ``SET PARTITIONED BY
     ALTER TABLE lake.sales.orders CREATE BRANCH audit WITH SNAPSHOT RETENTION 3 SNAPSHOTS
     ALTER TABLE lake.sales.orders DROP TAG IF EXISTS "end-of-quarter"
 
+.. _attach:
+
+ATTACH
+------
+Attach an Iceberg REST catalog, to read its tables. This functionality is considered **unstable**.
+
+.. code-block:: sql
+
+    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (TYPE iceberg, URI '<address>')
+
+* ``<warehouse>`` is the name of the warehouse in the catalog. With ``''``, the catalog uses its
+  default warehouse, if it has one.
+* ``URI`` is the address of the catalog, before ``/v1/config``.
+* Only catalogs without a login can be attached. Use :meth:`SQLContext.register_catalog` for the
+  others, and to write.
+* Storage credentials come from the environment, as for ``read_parquet`` in SQL. Those that the
+  catalog offers are not used yet. In Python, export the credentials of an AWS profile with single
+  sign-on.
+* For S3 storage outside AWS, set ``AWS_ENDPOINT_URL``. All attached catalogs share it.
+* Attach only servers that you trust. A catalog can name any file, also one on this machine, and
+  your credentials are used to read it.
+* All reads of a table in one statement see the same state. A plan keeps that state when it runs
+  again, and cannot be serialized yet.
+* Read a snapshot with ``FOR VERSION AS OF <snapshot id>`` or ``AT (VERSION => <snapshot id>)``.
+  Branches, tags, timestamps and metadata tables are not supported.
+* Statements that change a table or list schemas and tables are refused.
+* A call fails after 60 seconds without an answer. ``POLARS_HTTP_READ_TIMEOUT_SECONDS`` changes
+  that.
+* ``IF NOT EXISTS`` keeps any catalog of that name. The default catalog stays as it is: set it with
+  :ref:`USE <use>`.
+
+**Example:**
+
+.. code-block:: sql
+
+    ATTACH 'demo' AS lake (TYPE iceberg, URI 'http://localhost:8181/catalog')
+    SELECT * FROM lake.sales.orders
+
 .. _call:
 
 CALL
@@ -167,7 +211,8 @@ Run a procedure on a table of a catalog attached with
 * Argument values are literals: strings, integers, booleans, ``NULL``, ``map('k', 'v')``,
   ``array('a', 'b')`` or ``array(1, 2)``.
 * The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'``, or
-  ``'t'`` in the catalog's default namespace. It may start with the catalog's name.
+  ``'t'`` for ``<catalog>.<current namespace>.t`` (see :ref:`USE <use>`). It may start with the
+  catalog's name.
 
 **add_files**
 
@@ -760,6 +805,18 @@ a nested type; such a name cannot be used in ``CAST``.
     DESCRIBE 'data/events.parquet'
     DESCRIBE SELECT a, b * 2 AS c FROM some_table
 
+.. _detach:
+
+DETACH
+------
+Detach a catalog attached with :ref:`ATTACH <attach>`. If it is the default catalog, there is no
+default catalog after it. A catalog attached with :meth:`SQLContext.register_catalog` is detached
+with :meth:`SQLContext.unregister_catalog`.
+
+.. code-block:: sql
+
+    DETACH [IF EXISTS] <name>
+
 .. _drop_macro:
 
 DROP MACRO
@@ -997,9 +1054,11 @@ SHOW SCHEMAS
 Lists the schemas (namespaces) of the catalogs attached with
 :meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
 catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
-unqualified table names resolve to, which is the ``default_namespace`` of the default catalog.
+unqualified table names resolve to: the ``default_namespace`` of the default catalog, or the
+namespace that :ref:`USE <use>` set.
 
-On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. Use
+On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. It is refused
+while a catalog is attached with :ref:`ATTACH <attach>`. Use
 ``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
 nested inside a schema. ``FROM`` works the same as ``IN``.
 
@@ -1157,3 +1216,36 @@ or partition spec.
 
     UPDATE orders SET status = 'shipped' WHERE id = 42
     UPDATE lake.sales.orders SET (qty, amount) = (qty + 1, amount * 2) WHERE region = 'EU'
+
+.. _use:
+
+USE
+---
+Set the catalog and namespace that table names without them refer to. This replaces the default
+catalog set with :meth:`SQLContext.register_catalog`.
+
+.. code-block:: sql
+
+    USE <catalog>
+    USE <catalog>.<namespace>
+    USE <namespace>
+
+* ``USE <catalog>`` sets the default catalog. The current namespace becomes the
+  ``default_namespace`` it has from :meth:`SQLContext.register_catalog`.
+* ``USE <namespace>`` keeps the default catalog. The name of an attached catalog is read as
+  that catalog.
+* After ``USE lake.sales``, both ``orders`` and ``lake.orders`` refer to ``lake.sales.orders``,
+  in reads and in writes. Registered tables and CTEs come first. If a registered table is
+  called ``lake.sales.orders``, the short names are refused, also with ``IF EXISTS``. With
+  ``FOR VERSION AS OF``, they refer to the catalog table, except in ``MERGE``.
+* The namespace is not looked up: a wrong name shows when a table is used.
+* Leaving a ``with`` block of the context restores the default catalog and the current
+  namespace from before it, if that name is the same catalog with the same storage options
+  at exit. Otherwise there is no default catalog.
+
+**Example:**
+
+.. code-block:: python
+
+    ctx.execute("USE lake.sales")
+    ctx.execute("SELECT * FROM orders")
