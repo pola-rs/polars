@@ -151,6 +151,7 @@ publish:  ## Publish Polars crates
 	 -p polars-time \
 	 -p polars-parquet \
 	 -p polars-io \
+	 -p polars-catalog \
 	 -p polars-ooc \
 	 -p polars-plan \
 	 -p polars-expr \
@@ -179,6 +180,7 @@ publish:  ## Publish Polars crates
 	cargo publish --allow-dirty -p polars-time
 	cargo publish --allow-dirty -p polars-parquet
 	cargo publish --allow-dirty -p polars-io
+	cargo publish --allow-dirty -p polars-catalog
 	cargo publish --allow-dirty -p polars-ooc
 	cargo publish --allow-dirty -p polars-plan
 	cargo publish --allow-dirty -p polars-expr

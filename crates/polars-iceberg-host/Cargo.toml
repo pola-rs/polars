@@ -12,6 +12,7 @@ description = "Host side of the native Iceberg scan planning plugin for Polars."
 [dependencies]
 polars-arrow = { workspace = true }
 polars-buffer = { workspace = true }
+polars-catalog = { workspace = true }
 polars-config = { workspace = true }
 polars-core = { workspace = true, features = ["dtype-struct"] }
 polars-defs = { workspace = true, optional = true }

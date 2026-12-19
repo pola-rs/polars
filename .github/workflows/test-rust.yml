@@ -65,6 +65,7 @@ jobs:
         run: >
           cargo test --lib --tests --bins --all-features --no-run
           -p polars-arrow
+          -p polars-catalog
           -p polars-cli
           -p polars-compute
           -p polars-core
@@ -88,6 +89,7 @@ jobs:
         run: >
           cargo test --lib --tests --bins --all-features
           -p polars-arrow
+          -p polars-catalog
           -p polars-cli
           -p polars-compute
           -p polars-core

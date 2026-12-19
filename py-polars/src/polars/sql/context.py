@@ -126,8 +126,15 @@ def _query_params(
     return values
 
 
-def _same_catalog(a: tuple[Any, ...] | None, b: tuple[Any, ...]) -> bool:
-    """Whether two registrations (config, instance, storage options) are one catalog."""
+def _same_catalog(a: Any, b: Any) -> bool:
+    """
+    Whether two catalogs are one.
+
+    A catalog is its registration (config, instance, storage options), or the number of
+    one attached with `ATTACH`.
+    """
+    if isinstance(a, int) or isinstance(b, int):
+        return a == b
     return a is not None and a[0] == b[0] and a[1] is b[1] and a[2] == b[2]
 
 
@@ -144,7 +151,7 @@ class SQLContext(Generic[FrameType]):
     _ctxt: PySQLContext
     _eager_execution: Final[bool]
     _tables_scope_stack: list[set[str]]
-    # On scope entry: the catalogs, the default catalog and the current namespace.
+    # On scope entry: `_all_catalogs`, the default catalog and the current namespace.
     _catalogs_scope_stack: list[
         tuple[dict[str, Any], tuple[str, list[str] | None] | None]
     ]
@@ -391,9 +398,13 @@ class SQLContext(Generic[FrameType]):
         self._tables_scope_stack.append(set(self.tables()))
         self._catalogs_scope_stack = getattr(self, "_catalogs_scope_stack", [])
         self._catalogs_scope_stack.append(
-            (dict(self._catalogs), self._ctxt.current_catalog())
+            (self._all_catalogs(), self._ctxt.current_catalog())
         )
         return self
+
+    def _all_catalogs(self) -> dict[str, Any]:
+        """Registered catalogs, and those attached with `ATTACH` with their number."""
+        return {**self._catalogs, **dict(self._ctxt.attached_catalogs())}
 
     def __exit__(
         self,
@@ -417,11 +428,14 @@ class SQLContext(Generic[FrameType]):
             names=(set(self.tables()) - self._tables_scope_stack.pop()),
         )
         attached, current = self._catalogs_scope_stack.pop()
-        for name in set(self._catalogs) - set(attached):
-            self._ctxt.unregister_catalog(name)
-            del self._catalogs[name]
+        for name in set(self._all_catalogs()) - set(attached):
+            if name in self._catalogs:
+                self._ctxt.unregister_catalog(name)
+                del self._catalogs[name]
+            else:
+                self._ctxt.detach_catalog(name)
         if current is not None and not _same_catalog(
-            self._catalogs.get(current[0]), attached[current[0]]
+            self._all_catalogs().get(current[0]), attached[current[0]]
         ):
             current = None
         self._ctxt.set_current_catalog(current)

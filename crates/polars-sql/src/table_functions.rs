@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
@@ -91,7 +92,7 @@ impl FromStr for PolarsTableFunctions {
 
     #[allow(unreachable_code)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if TableFormat::Iceberg.can_open() {
+        if read_iceberg_enabled() {
             let function = |name| Ok(Self::ReadIceberg { name });
             match s.to_lowercase().as_str() {
                 "read_iceberg" => return function("read_iceberg"),
@@ -638,6 +639,17 @@ fn path_literal(expr: &SQLExpr) -> Option<PlRefPath> {
     }
 }
 
+static READ_ICEBERG: AtomicBool = AtomicBool::new(false);
+
+/// Enable `read_iceberg`, which needs [`TableFormat::set_fns`].
+pub fn enable_read_iceberg() {
+    READ_ICEBERG.store(true, Ordering::Relaxed);
+}
+
+fn read_iceberg_enabled() -> bool {
+    READ_ICEBERG.load(Ordering::Relaxed) && TableFormat::Iceberg.can_open()
+}
+
 fn read_iceberg(
     function: &'static str,
     args: &[SQLFunctionArg],
@@ -911,7 +923,7 @@ impl PolarsTableFunctions {
             "generate_series",
             "range",
         ];
-        if TableFormat::Iceberg.can_open() {
+        if read_iceberg_enabled() {
             keywords.extend(["read_iceberg", "iceberg_scan"]);
         }
         keywords

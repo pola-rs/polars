@@ -1,7 +1,9 @@
 //! Catalogs attached to a [`SQLContext`](crate::SQLContext): resolving table names to tables
 //! of a catalog.
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
+use polars_catalog::{Catalog, CatalogSource};
 use polars_core::prelude::*;
 use polars_utils::aliases::PlHashMap;
 use sqlparser::ast::{
@@ -237,6 +239,31 @@ pub enum CatalogStatement {
         /// The other arguments given, by name, in signature order; `NULL` ones are left out.
         args: Vec<(String, CallArg)>,
     },
+}
+
+impl CatalogStatement {
+    /// The catalogs the statement acts on, and its first words, for messages.
+    pub(crate) fn targets(&self) -> (Vec<&str>, &'static str) {
+        let (catalog, what) = match self {
+            Self::DropTable { table, .. } => (&table.catalog, "DROP TABLE"),
+            Self::CreateTable { table, .. } => (&table.catalog, "CREATE TABLE"),
+            Self::CreateSchema { namespace, .. } => (&namespace.catalog, "CREATE SCHEMA"),
+            Self::DropSchema { namespace, .. } => (&namespace.catalog, "DROP SCHEMA"),
+            Self::ShowTables { namespace, .. } => (&namespace.catalog, "SHOW TABLES"),
+            Self::ShowSchemas { parents, .. } => {
+                let catalogs = parents.iter().map(|p| p.catalog.as_str()).collect();
+                return (catalogs, "SHOW SCHEMAS");
+            },
+            Self::Insert { table, .. } => (&table.catalog, "INSERT"),
+            Self::Delete { table, .. } => (&table.catalog, "DELETE"),
+            Self::Update { table, .. } => (&table.catalog, "UPDATE"),
+            Self::Merge { table, .. } => (&table.catalog, "MERGE"),
+            Self::Truncate { table, .. } => (&table.catalog, "TRUNCATE"),
+            Self::AlterTable { table, .. } => (&table.catalog, "ALTER TABLE"),
+            Self::Call { table, .. } => (&table.catalog, "CALL"),
+        };
+        (vec![catalog.as_str()], what)
+    }
 }
 
 /// A literal argument of a `CALL`.
@@ -716,11 +743,24 @@ impl CatalogNamespace {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Who reads the tables of a catalog.
+#[derive(Clone)]
+pub(crate) enum Owner {
+    /// `register_catalog`: the caller scans the tables of a statement.
+    Registered,
+    /// `ATTACH`: the context reads the tables.
+    Attached {
+        catalog: Arc<dyn Catalog>,
+        source: CatalogSource,
+    },
+}
+
+#[derive(Clone)]
 struct AttachedCatalog {
     name: String,
     /// The namespace of one-part table names.
     default_namespace: Option<Vec<String>>,
+    owner: Owner,
 }
 
 /// The default catalog and the current namespace, which names without them refer to.
@@ -732,7 +772,7 @@ pub(crate) struct CurrentCatalog {
 }
 
 /// The catalogs attached to a context.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CatalogRegistry {
     catalogs: Vec<AttachedCatalog>,
     current: Option<CurrentCatalog>,
@@ -767,16 +807,101 @@ impl CatalogRegistry {
                 name, other.name
             );
         }
+        self.ensure_registered(name)?;
         let keep_default = self.default_catalog() == Some(name);
-        self.unregister(name);
+        self.remove(name);
         self.catalogs.push(AttachedCatalog {
             name: name.to_string(),
             default_namespace,
+            owner: Owner::Registered,
         });
         if default || keep_default {
             self.set_default(name)?;
         }
         Ok(())
+    }
+
+    /// Attach a catalog with `ATTACH`. The default catalog and the current namespace stay.
+    pub(crate) fn attach(
+        &mut self,
+        name: &str,
+        mut owner: Owner,
+        or_replace: bool,
+        if_not_exists: bool,
+    ) -> PolarsResult<()> {
+        let position = self.position(name);
+        if let Some(existing) = position.map(|idx| &self.catalogs[idx]) {
+            if if_not_exists {
+                return Ok(());
+            }
+            if matches!(existing.owner, Owner::Registered) {
+                return Err(registered_error(&existing.name));
+            }
+            polars_ensure!(
+                or_replace,
+                SQLInterface: "catalog '{}' is attached already; detach it first, or use `ATTACH OR REPLACE`",
+                existing.name
+            );
+        }
+        // The names of one catalog share its client, and so its configuration.
+        let new_source = owner.source().cloned();
+        for catalog in &mut self.catalogs {
+            if catalog.owner.source() == new_source.as_ref() {
+                match or_replace {
+                    true => catalog.owner = owner.clone(),
+                    false => owner = catalog.owner.clone(),
+                }
+            }
+        }
+        match position {
+            Some(idx) => self.catalogs[idx].owner = owner,
+            None => self.catalogs.push(AttachedCatalog {
+                name: name.to_string(),
+                default_namespace: None,
+                owner,
+            }),
+        }
+        Ok(())
+    }
+
+    /// Detach a catalog that `ATTACH` attached (exact name, else ignoring case).
+    pub(crate) fn detach(&mut self, name: &str, if_exists: bool) -> PolarsResult<()> {
+        match self.position(name).map(|idx| &self.catalogs[idx]) {
+            None => polars_ensure!(if_exists, SQLInterface: "catalog '{}' is not attached", name),
+            Some(catalog) if matches!(catalog.owner, Owner::Registered) => {
+                return Err(registered_error(&catalog.name));
+            },
+            Some(_) => {
+                self.remove(name);
+            },
+        }
+        Ok(())
+    }
+
+    /// An error if `ATTACH` attached `name`.
+    fn ensure_registered(&self, name: &str) -> PolarsResult<()> {
+        if let Some(name) = self.catalog_name(name) {
+            polars_ensure!(
+                self.attached(name).is_none(),
+                InvalidOperation: "catalog '{}' was attached with ATTACH; use DETACH", name
+            );
+        }
+        Ok(())
+    }
+
+    /// The catalogs that `ATTACH` attached, in the order they were attached.
+    pub(crate) fn attached_sources(&self) -> impl Iterator<Item = (&str, &CatalogSource)> {
+        self.catalogs
+            .iter()
+            .filter_map(|c| Some((c.name.as_str(), c.owner.source()?)))
+    }
+
+    /// The client and source of `name`, if `ATTACH` attached it.
+    pub(crate) fn attached(&self, name: &str) -> Option<(&Arc<dyn Catalog>, &CatalogSource)> {
+        match &self.catalogs[self.position(name)?].owner {
+            Owner::Attached { catalog, source } => Some((catalog, source)),
+            Owner::Registered => None,
+        }
     }
 
     /// The name of the default catalog.
@@ -851,8 +976,13 @@ impl CatalogRegistry {
         Ok(())
     }
 
-    /// Detach a catalog (exact name, else ignoring case), returning the name it had.
-    pub(crate) fn unregister(&mut self, name: &str) -> Option<String> {
+    /// Detach a catalog that `register_catalog` attached, returning the name it had.
+    pub(crate) fn unregister(&mut self, name: &str) -> PolarsResult<Option<String>> {
+        self.ensure_registered(name)?;
+        Ok(self.remove(name))
+    }
+
+    fn remove(&mut self, name: &str) -> Option<String> {
         let idx = self.position(name)?;
         let removed = self.catalogs.remove(idx).name;
         if self.default_catalog() == Some(removed.as_str()) {
@@ -899,10 +1029,14 @@ impl CatalogRegistry {
             },
             _ => rest.to_vec(),
         };
+        let ref_suffix = match catalog.owner {
+            Owner::Registered => self.ref_suffix(parts, rest),
+            Owner::Attached { .. } => None,
+        };
         Some(CatalogTable {
             catalog: catalog.name.clone(),
             identifier,
-            ref_suffix: self.ref_suffix(parts, rest),
+            ref_suffix,
             branch: None,
         })
     }
@@ -975,6 +1109,22 @@ impl CatalogRegistry {
         };
         Some(format!("; catalog '{catalog}' has no default namespace"))
     }
+}
+
+impl Owner {
+    fn source(&self) -> Option<&CatalogSource> {
+        match self {
+            Self::Registered => None,
+            Self::Attached { source, .. } => Some(source),
+        }
+    }
+}
+
+fn registered_error(name: &str) -> PolarsError {
+    polars_err!(
+        SQLInterface: "catalog '{}' was attached with `register_catalog`; use `unregister_catalog`",
+        name
+    )
 }
 
 /// The identifier parts of a table name, or `None` if a part is not an identifier.
