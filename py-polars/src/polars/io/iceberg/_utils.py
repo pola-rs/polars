@@ -546,7 +546,8 @@ def reused_name_reason(tbl: Table) -> str | None:
     """
     Why file statistics of `tbl` can be those of other columns, with hints, or None.
 
-    See `reused_name.rs` in `polars-iceberg-host`.
+    Workaround for reused column names (#30689), see `reused_name.rs` in
+    `polars-iceberg-host`.
     """
     mapping = tbl.metadata.properties.get("schema.name-mapping.default")
     if not mapping:

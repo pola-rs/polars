@@ -1,5 +1,5 @@
-//! Works around name mappings in which a reused column name moved to another field
-//! (#30689, apache/iceberg-python#4318): files without field IDs are then read as one
+//! Workaround for reused column names (#30689, apache/iceberg-python#4318): they can move to
+//! another field in the name mapping. Files without field IDs are then read as one
 //! column, while their statistics describe another. Existing tables keep such mappings
 //! after the upstream fix.
 use std::fmt;

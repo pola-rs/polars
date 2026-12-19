@@ -640,6 +640,7 @@ class IcebergScanResolver:
                 ]
 
         iceberg_table_filter = None
+        # Workaround for reused column names (#30689): no file statistics.
         untrusted_statistics = (
             reused_name_reason(tbl)
             if self.use_metadata_statistics
