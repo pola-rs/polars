@@ -141,11 +141,22 @@ pub enum DataPageHeader {
 }
 
 impl DataPageHeader {
+    /// Number of values declared by the page header.
+    ///
+    /// Callers must only use this after the header has been validated (negative
+    /// `num_values` is rejected when the page is read). Casting a negative `i32`
+    /// with `as usize` would wrap to a huge length and abort on allocation.
     #[inline]
     pub fn num_values(&self) -> usize {
         match &self {
-            DataPageHeader::V1(d) => d.num_values as usize,
-            DataPageHeader::V2(d) => d.num_values as usize,
+            DataPageHeader::V1(d) => {
+                debug_assert!(d.num_values >= 0);
+                d.num_values as usize
+            },
+            DataPageHeader::V2(d) => {
+                debug_assert!(d.num_values >= 0);
+                d.num_values as usize
+            },
         }
     }
 
@@ -153,7 +164,10 @@ impl DataPageHeader {
     pub fn null_count(&self) -> Option<usize> {
         match &self {
             DataPageHeader::V1(_) => None,
-            DataPageHeader::V2(d) => Some(d.num_nulls as usize),
+            DataPageHeader::V2(d) => {
+                debug_assert!(d.num_nulls >= 0);
+                Some(d.num_nulls as usize)
+            },
         }
     }
 
