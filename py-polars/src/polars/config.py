@@ -354,9 +354,9 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
                 self.restore_defaults()
         elif self._original_runtime_state is None:
             self._original_runtime_state = _snapshot_runtime_vars()
-        self._nesting_depth += 1
         if self._context_options and (reentering or self._apply_on_context_enter):
             self._set_config_params(**self._context_options)
+        self._nesting_depth += 1
         return self
 
     def __exit__(

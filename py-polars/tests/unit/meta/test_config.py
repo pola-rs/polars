@@ -1080,6 +1080,31 @@ def test_config_reenter_context_manager_31558() -> None:
     assert "i64" in str(df)
 
 
+def test_config_failed_reenter_restores_original_state_31558(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df = pl.DataFrame({"value": [42]})
+    config = pl.Config(tbl_hide_column_data_types=True, apply_on_context_enter=True)
+
+    with config:
+        assert "i64" not in str(df)
+    assert "i64" in str(df)
+
+    def fail(**_options: Any) -> None:
+        msg = "invalid option"
+        raise AttributeError(msg)
+
+    with monkeypatch.context() as m:
+        m.setattr(config, "_set_config_params", fail)
+        with pytest.raises(AttributeError, match="invalid option"), config:
+            pass
+
+    # A failed enter must not leave the nesting depth incremented.
+    with config:
+        assert "i64" not in str(df)
+    assert "i64" in str(df)
+
+
 def test_config_reenter_context_manager_nested_31558() -> None:
     df = pl.DataFrame({"value": [42]})
     config = pl.Config(tbl_hide_column_data_types=True)
