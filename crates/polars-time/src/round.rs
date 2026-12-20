@@ -31,12 +31,18 @@ impl PolarsRound for DatetimeChunked {
                 if every_parsed.negative {
                     polars_bail!(ComputeError: "cannot round a Datetime to a negative duration")
                 }
+                if every_parsed.is_zero() {
+                    polars_bail!(ComputeError: "duration cannot be zero")
+                }
                 if (time_zone.is_none() || time_zone == &Some(TimeZone::UTC))
                     && (every_parsed.months() == 0 && every_parsed.weeks() == 0)
                 {
                     // ... yes we can! Weeks, months, and time zones require extra logic.
                     // But in this simple case, it's just simple integer arithmetic.
                     let every = every_parsed.duration(self.time_unit());
+                    if every == 0 {
+                        return Ok(self.clone());
+                    }
                     return Ok(self
                         .physical()
                         .apply_values(|t| fast_round(t, every))
@@ -140,5 +146,37 @@ impl PolarsRound for DateChunked {
             },
         };
         Ok(out?.into_date())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_round_sub_unit_and_zero_duration() {
+        let s_us = Int64Chunked::from_slice("t".into(), &[1_000_000])
+            .into_datetime(TimeUnit::Microseconds, None);
+        let sub_unit = StringChunked::from_slice("every".into(), &["1ns"]);
+        let out = s_us.round(&sub_unit, None).unwrap();
+        assert_eq!(out.physical().get(0), Some(1_000_000));
+
+        let s_ms = Int64Chunked::from_slice("t".into(), &[1_500])
+            .into_datetime(TimeUnit::Milliseconds, None);
+        let sub_ms = StringChunked::from_slice("every".into(), &["500us"]);
+        let out_ms = s_ms.round(&sub_ms, None).unwrap();
+        assert_eq!(out_ms.physical().get(0), Some(1_500));
+
+        for zero in ["0d", "0ns", "0mo"] {
+            let every_zero = StringChunked::from_slice("every".into(), &[zero]);
+            let err = match s_us.round(&every_zero, None) {
+                Ok(_) => panic!("expected ComputeError for {zero}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, PolarsError::ComputeError(ref msg) if msg.as_ref() == "duration cannot be zero"),
+                "unexpected error for {zero}: {err}"
+            );
+        }
     }
 }
