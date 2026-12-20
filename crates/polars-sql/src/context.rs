@@ -3338,11 +3338,28 @@ impl SQLContext {
     ) -> PolarsResult<LazyFrame> {
         let quantifier = *quantifier;
 
-        // Note: each side of the UNION operation should execute
-        // in isolation to prevent context state leakage between them
+        // Walk only the left spine of positional UNION ALL. Save right operands
+        // to process in SQL order after the innermost pair.
+        let (mut first, mut second) = (left, right);
+        let mut pending = Vec::new();
+        if matches!(quantifier, SetQuantifier::All) {
+            while let SetExpr::SetOperation {
+                op: SetOperator::Union,
+                set_quantifier: SetQuantifier::All,
+                left: inner_left,
+                right: inner_right,
+            } = first
+            {
+                pending.push(second);
+                first = inner_left;
+                second = inner_right;
+            }
+        }
+
+        // Plan each operand in isolation to avoid leaking context state.
         let operand_query = Self::set_op_operand_query(query);
-        let mut lf = self.execute_isolated(|ctx| ctx.process_query(left, &operand_query))?;
-        let mut rf = self.execute_isolated(|ctx| ctx.process_query(right, &operand_query))?;
+        let mut lf = self.execute_isolated(|ctx| ctx.process_query(first, &operand_query))?;
+        let mut rf = self.execute_isolated(|ctx| ctx.process_query(second, &operand_query))?;
 
         let opts = UnionArgs {
             parallel: true,
@@ -3351,19 +3368,38 @@ impl SQLContext {
             ..Default::default()
         };
         let lf = match quantifier {
-            // UNION [ALL | DISTINCT]
             SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None => {
-                let lf_schema = self.get_frame_schema(&mut lf)?;
-                let rf_schema = self.get_frame_schema(&mut rf)?;
-                if lf_schema.len() != rf_schema.len() {
-                    polars_bail!(SQLInterface: "UNION requires equal number of columns in each table (use 'UNION BY NAME' to combine mismatched tables)")
+                let mut schema = self.get_frame_schema(&mut lf)?;
+                let mut frames = Vec::with_capacity(pending.len() + 2);
+                frames.push(lf);
+
+                loop {
+                    let rf_schema = self.get_frame_schema(&mut rf)?;
+                    if schema.len() != rf_schema.len() {
+                        polars_bail!(SQLInterface: "UNION requires equal number of columns in each table (use 'UNION BY NAME' to combine mismatched tables)")
+                    }
+                    // Positional UNION takes its output names from the first operand.
+                    if schema.iter_names().ne(rf_schema.iter_names()) {
+                        rf = rf.rename(rf_schema.iter_names(), schema.iter_names(), true);
+                    }
+                    frames.push(rf);
+
+                    let Some(next) = pending.pop() else {
+                        break;
+                    };
+                    // Plan the next right operand before checking the prefix schema.
+                    rf = self.execute_isolated(|ctx| ctx.process_query(next, &operand_query))?;
+
+                    // Preserve intermediate casts before introducing another dtype.
+                    // Equal-typed inputs need no schema check on the growing prefix.
+                    if schema.iter_values().ne(rf_schema.iter_values()) {
+                        let mut prefix = concat(frames, opts)?;
+                        schema = self.get_frame_schema(&mut prefix)?;
+                        frames = vec![prefix];
+                    }
                 }
-                // rename `rf` columns to match `lf` if they differ; SQL behaves
-                // positionally on UNION ops (unless using the "BY NAME" qualifier)
-                if lf_schema.iter_names().ne(rf_schema.iter_names()) {
-                    rf = rf.rename(rf_schema.iter_names(), lf_schema.iter_names(), true);
-                }
-                let concatenated = concat(vec![lf, rf], opts);
+
+                let concatenated = concat(frames, opts);
                 match quantifier {
                     SetQuantifier::Distinct | SetQuantifier::None => {
                         concatenated.map(|lf| lf.unique(None, UniqueKeepStrategy::Any))
