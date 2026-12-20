@@ -156,6 +156,41 @@ def test_lazyframe_resolver_filter() -> None:
     )
 
 
+def test_lazyframe_resolver_applied_filter_columns_not_read(tmp_path: Path) -> None:
+    # The resolver applies the filter itself, so the filter column is only in the
+    # projection for the filter mask and does not need to be read at all.
+    path = tmp_path / "already_filtered.parquet"
+    pl.DataFrame({"a": [0, 0], "b": ["x", "y"]}).write_parquet(path)
+    source = pl.scan_parquet(path)
+
+    class AppliesFilters(LazyFrameResolver):
+        def schema(self) -> SchemaDict:
+            return source.collect_schema()
+
+        def resolve_lazyframe(
+            self,
+            *,
+            projection: list[str] | None,
+            limit: int | None,
+            filters: list[FilterExpr],
+            filter_columns: list[str],
+            filter_drop_columns_idx: int | None,
+            existing_resolved_version_key: str | None,
+        ) -> tuple[pl.LazyFrame, ResolvedLazyFrameProps]:
+            lf = source if projection is None else source.select(projection)
+            return lf, ResolvedLazyFrameProps(applied_filters=set(range(len(filters))))
+
+    lf = AppliesFilters().lazy().filter(pl.col("a") == 0)
+
+    for q in (lf.select(pl.len()), lf.drop("*")):
+        plan = q.explain()
+        assert "PROJECT 0/2 COLUMNS" in plan[plan.index("RESOLVER") :]
+
+    assert lf.select(pl.len()).collect().item() == 2
+    assert_frame_equal(lf.drop("*").collect(), pl.DataFrame(height=2))
+    assert_frame_equal(lf.select("b").collect(), pl.DataFrame({"b": ["x", "y"]}))
+
+
 def test_lazyframe_resolver_slice_with_filter() -> None:
     # A slice pushed into the resolver must still be applied, also when the
     # resolver reports that it applied the filters itself. The resolver is only
