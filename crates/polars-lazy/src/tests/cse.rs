@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use polars_defs::join::JoinType;
+use polars_plan::constants::CSE_REPLACED;
 
 use super::*;
 
@@ -334,6 +335,127 @@ fn test_cse_columns_projections() -> PolarsResult<()> {
 
     assert_eq!(out.get_column_names(), &["C", "A", "D"]);
 
+    Ok(())
+}
+
+/// CSE must not hoist a fallible strict cast out of a guarded `when/then` arm (#30746).
+#[test]
+fn test_cse_does_not_hoist_fallible_strict_cast_from_when_then() -> PolarsResult<()> {
+    let df = df![
+        "ok" => [true, false],
+        "s" => ["10", "not_an_int"],
+    ]?;
+
+    let strict_num = col("s").strict_cast(DataType::Int64);
+    let q = df
+        .lazy()
+        .select([when(col("ok"))
+            .then(strict_num.clone() + strict_num)
+            .otherwise(lit(0))
+            .alias("res")])
+        .with_comm_subexpr_elim(true);
+
+    let explain = q.explain(true)?;
+    assert!(
+        !explain.contains(CSE_REPLACED),
+        "fallible strict_cast must not be CSE-hoisted out of when/then: {explain}"
+    );
+
+    let out = q.collect()?;
+    let expected = df!["res" => [20i64, 0]]?;
+    assert!(out.equals(&expected));
+    Ok(())
+}
+
+/// Infallible common subexpressions inside `when/then` may still be extracted.
+#[test]
+fn test_cse_still_hoists_infallible_expr_from_when_then() -> PolarsResult<()> {
+    let df = df![
+        "ok" => [true, false],
+        "x" => [3i64, 5],
+    ]?;
+
+    let doubled = col("x") + col("x");
+    let q = df
+        .lazy()
+        .select([when(col("ok"))
+            .then(doubled.clone() + doubled)
+            .otherwise(lit(0))
+            .alias("res")])
+        .with_comm_subexpr_elim(true);
+
+    let explain = q.explain(true)?;
+    assert!(
+        explain.contains(CSE_REPLACED),
+        "infallible (x + x) inside when/then should still CSE: {explain}"
+    );
+
+    let out = q.collect()?;
+    let expected = df!["res" => [12i64, 0]]?;
+    assert!(out.equals(&expected));
+    Ok(())
+}
+
+/// A fallible expression that already appears unmasked may still be CSE'd into a `when/then` arm.
+#[test]
+fn test_cse_allows_fallible_when_also_used_unconditionally() -> PolarsResult<()> {
+    let df = df![
+        "ok" => [true, true],
+        "s" => ["10", "20"],
+    ]?;
+
+    let strict_num = col("s").strict_cast(DataType::Int64);
+    let q = df
+        .lazy()
+        .select([
+            strict_num.clone().alias("n"),
+            when(col("ok"))
+                .then(strict_num.clone() + strict_num)
+                .otherwise(lit(0))
+                .alias("res"),
+        ])
+        .with_comm_subexpr_elim(true);
+
+    let explain = q.explain(true)?;
+    assert!(
+        explain.contains(CSE_REPLACED),
+        "strict_cast used both unmasked and in when/then should CSE: {explain}"
+    );
+
+    let out = q.collect()?;
+    let expected = df![
+        "n" => [10i64, 20],
+        "res" => [20i64, 40],
+    ]?;
+    assert!(out.equals(&expected));
+    Ok(())
+}
+
+#[test]
+fn test_cse_does_not_hoist_fallible_list_get_from_when_then() -> PolarsResult<()> {
+    let df = df![
+        "non_empty" => [true, false],
+        "xs" => [Series::new("".into(), &[7i64, 8]), Series::new("".into(), &[] as &[i64])],
+    ]?;
+
+    let head = col("xs").list().get(lit(0i64), false);
+    let q = df
+        .lazy()
+        .select([when(col("non_empty"))
+            .then(head.clone() + head)
+            .otherwise(lit(-1i64))
+            .alias("res")])
+        .with_comm_subexpr_elim(true);
+
+    let explain = q.explain(true)?;
+    assert!(
+        !explain.contains(CSE_REPLACED),
+        "fallible list.get must not be CSE-hoisted out of when/then: {explain}"
+    );
+
+    let out = q.collect()?;
+    let expected = df!["res" => [14i64, -1]]?;
+    assert!(out.equals(&expected));
     Ok(())
 }
 
