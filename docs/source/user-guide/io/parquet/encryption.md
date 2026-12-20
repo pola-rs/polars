@@ -29,10 +29,10 @@ when reading.
 
 For example, you can write a Parquet file that uses different encryption keys for different columns:
 
-{{code_block('user-guide/io/parquet_encryption','direct_write',['ParquetEncryptionProperties','write_parquet'])}}
+{{code_block('user-guide/io/parquet/encryption','direct_write',['ParquetEncryptionProperties','write_parquet'])}}
 
-```python exec="on" session="user-guide/io/parquet_encryption"
---8<-- "python/user-guide/io/parquet_encryption.py:direct_write"
+```python exec="on" session="user-guide/io/parquet/encryption"
+--8<-- "python/user-guide/io/parquet/encryption.py:direct_write"
 ```
 
 If `column_keys` is omitted, all columns are encrypted with `footer_key`. If `column_keys` is
@@ -44,10 +44,10 @@ so readers with `footer_key` can detect tampering.
 When reading this file, you only need to provide decryption keys for the footer and the columns that
 are read:
 
-{{code_block('user-guide/io/parquet_encryption','direct_read',['ParquetDecryptionProperties','scan_parquet'])}}
+{{code_block('user-guide/io/parquet/encryption','direct_read',['ParquetDecryptionProperties','scan_parquet'])}}
 
-```python exec="on" result="text" session="user-guide/io/parquet_encryption"
---8<-- "python/user-guide/io/parquet_encryption.py:direct_read"
+```python exec="on" result="text" session="user-guide/io/parquet/encryption"
+--8<-- "python/user-guide/io/parquet/encryption.py:direct_read"
 ```
 
 !!! warning "Query serialization"
@@ -68,11 +68,11 @@ To write and read Parquet files with a KMS, you first need to implement a
 [`KmsClient`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.KmsClient.html)
 class that lets Polars interact with your KMS to wrap (encrypt) and unwrap (decrypt) keys:
 
-{{code_block('user-guide/io/parquet_encryption','kms_client',['KmsClient','KmsConnectionConfig'])}}
+{{code_block('user-guide/io/parquet/encryption','kms_client',['KmsClient','KmsConnectionConfig'])}}
 
-```python exec="on" session="user-guide/io/parquet_encryption"
---8<-- "python/user-guide/io/parquet_encryption.py:kms_client"
---8<-- "python/user-guide/io/parquet_encryption.py:kms_client_impl"
+```python exec="on" session="user-guide/io/parquet/encryption"
+--8<-- "python/user-guide/io/parquet/encryption.py:kms_client"
+--8<-- "python/user-guide/io/parquet/encryption.py:kms_client_impl"
 ```
 
 Polars is also compatible with KMS clients that derive from PyArrow's base `KmsClient` class,
@@ -91,10 +91,10 @@ and specify how to connect to the KMS with a
 then combine them with a `CryptoFactory` to define a
 [`ParquetEncryptionConfig`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.ParquetEncryptionConfig.html):
 
-{{code_block('user-guide/io/parquet_encryption','kms_write',['CryptoFactory','KmsConnectionConfig','EncryptionConfiguration','ParquetEncryptionConfig','write_parquet'])}}
+{{code_block('user-guide/io/parquet/encryption','kms_write',['CryptoFactory','KmsConnectionConfig','EncryptionConfiguration','ParquetEncryptionConfig','write_parquet'])}}
 
-```python exec="on" session="user-guide/io/parquet_encryption"
---8<-- "python/user-guide/io/parquet_encryption.py:kms_write"
+```python exec="on" session="user-guide/io/parquet/encryption"
+--8<-- "python/user-guide/io/parquet/encryption.py:kms_write"
 ```
 
 Note that `EncryptionConfiguration.column_keys` maps master key IDs to lists of column names (unlike
@@ -108,10 +108,10 @@ required to read the footer and column data, so these do not need to be specifie
 and
 [`DecryptionConfiguration`](https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.DecryptionConfiguration.html):
 
-{{code_block('user-guide/io/parquet_encryption','kms_read',['ParquetDecryptionConfig','DecryptionConfiguration','scan_parquet'])}}
+{{code_block('user-guide/io/parquet/encryption','kms_read',['ParquetDecryptionConfig','DecryptionConfiguration','scan_parquet'])}}
 
-```python exec="on" result="text" session="user-guide/io/parquet_encryption"
---8<-- "python/user-guide/io/parquet_encryption.py:kms_read"
+```python exec="on" result="text" session="user-guide/io/parquet/encryption"
+--8<-- "python/user-guide/io/parquet/encryption.py:kms_read"
 ```
 
 If you serialize queries for remote execution, it's recommended that you configure your `KmsClient`
