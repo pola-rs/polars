@@ -152,37 +152,17 @@ def plugin_plans_schema_ids() -> bool:
     return _id_version(plugin_id) > 1
 
 
-def local_without_dot_dot(location: str, *, resolve: bool) -> str:
-    """
-    A local path or `file:` URI with its `..` segments applied.
-
-    Through the filesystem as the plugin opens it if `resolve`, else as PyArrow's FileIO
-    opens it: without the filesystem for a path, through it for a URI.
-    """
+def local_without_dot_dot(location: str) -> str:
+    """A local path or `file:` URI with its `..` segments applied by the filesystem."""
     prefix = m.group() if (m := re.match(r"file:(//)?", location)) else ""
     path = location.removeprefix(prefix)
     if (
         ".." not in re.split(r"[/\\]", path)
-        or (prefix and not (resolve and Path(path).is_absolute()))
+        or (prefix and not Path(path).is_absolute())
         or (not prefix and "://" in path)
     ):
         return location
-    return prefix + (
-        str(Path(path).resolve())
-        if resolve
-        else os.path.normpath(Path(path).absolute())
-    )
-
-
-def metadata_file_read(tbl: pyiceberg.table.Table) -> str:
-    """The metadata file that PyIceberg loaded `tbl` from."""
-    # By name, so that pyarrow is not imported.
-    if all(
-        f"{cls.__module__}.{cls.__qualname__}" != "pyiceberg.io.pyarrow.PyArrowFileIO"
-        for cls in type(tbl.io).__mro__
-    ):
-        return tbl.metadata_location
-    return local_without_dot_dot(tbl.metadata_location, resolve=False)
+    return prefix + str(Path(path).resolve())
 
 
 class LoadedRefusal(NotImplementedError):
@@ -310,7 +290,7 @@ def plugin_scan(
         # E.g. loaded from a REST catalog that does not return it.
         msg = "iceberg: unsupported: table without a metadata location"
         raise NotImplementedError(msg)
-    metadata_location = metadata_file_read(tbl)
+    metadata_location = tbl.metadata_location
 
     storage_options = _storage_options(
         tbl.io.properties, metadata_location, user_storage_options

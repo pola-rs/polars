@@ -43,7 +43,6 @@ from polars.io.iceberg._plugin import (
     _data_location,
     _native_storage_options,
     local_without_dot_dot,
-    metadata_file_read,
     open_table,
     plugin_loads_tables,
     plugin_planner_required,
@@ -104,7 +103,7 @@ class IcebergTableSerializer(ABC):
 class IcebergScanTableSerializer(IcebergTableSerializer):
     @staticmethod
     def serialize_table(table: pyiceberg.table.Table) -> SerializedTableState:
-        return metadata_file_read(table)
+        return table.metadata_location
 
 
 @dataclass(kw_only=True)
@@ -165,7 +164,7 @@ def _load_static_table(
     metadata_bytes: bytes | None = None,
 ) -> pyiceberg.table.Table:
     table, stats = load_static_table(
-        local_without_dot_dot(metadata_location, resolve=True),
+        local_without_dot_dot(metadata_location),
         properties,
         metadata_bytes,
     )

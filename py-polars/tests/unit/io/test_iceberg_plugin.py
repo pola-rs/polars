@@ -1097,14 +1097,11 @@ def test_iceberg_plugin_metadata_path_through_symlink_parent(tmp_path: Path) -> 
     io_impl = {"py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO"}
     lf = pl.scan_iceberg(path, storage_options=io_impl)
     assert_frame_equal(lf.collect(), TEST_DF)
-    # A caller's table reads the file its FileIO read.
-    for io_impl, expected in [
-        ({}, pl.DataFrame({"c": [1]})),
-        ({"py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"}, TEST_DF),
-    ]:
-        lf = pl.scan_iceberg(StaticTable.from_metadata(path, properties=io_impl))
-        assert_frame_equal(lf.collect(), expected)
-        assert_frame_equal(pickle.loads(pickle.dumps(lf)).collect(), expected)
+    # A caller's table, through the filesystem.
+    io_impl = {"py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"}
+    lf = pl.scan_iceberg(StaticTable.from_metadata(path, properties=io_impl))
+    assert_frame_equal(lf.collect(), TEST_DF)
+    assert_frame_equal(pickle.loads(pickle.dumps(lf)).collect(), TEST_DF)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks")
