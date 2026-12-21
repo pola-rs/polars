@@ -689,6 +689,20 @@ def test_union_ipc(tmp_path: Path) -> None:
     assert roundtrip.schema == df.schema
 
 
+def test_union_ipc_extension() -> None:
+    dtype = pl.Extension("test.union.ipc", INT_STR)
+    pl.register_extension_type(dtype.ext_name(), pl.Extension)
+    try:
+        s = pl.Series("u", [1, "x", None], dtype=INT_STR).ext.to(dtype)
+        buf = io.BytesIO()
+        s.to_frame().write_ipc(buf)
+        out = pl.read_ipc(buf.getvalue())["u"]
+        assert out.dtype == dtype
+        assert_series_equal(out.ext.storage(), s.ext.storage())
+    finally:
+        pl.unregister_extension_type(dtype.ext_name())
+
+
 def nested_unions() -> list[pl.Series]:
     lists = pa.LargeListArray.from_arrays(pa.array([0, 2, 2, 6]), int_str())
     arrays = pa.FixedSizeListArray.from_arrays(int_str(), 2)

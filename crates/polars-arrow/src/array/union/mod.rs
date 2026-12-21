@@ -158,7 +158,7 @@ impl UnionArray {
 
     /// Creates a new null [`UnionArray`].
     pub fn new_null(dtype: ArrowDataType, length: usize) -> Self {
-        if let ArrowDataType::Union(u) = &dtype {
+        if let ArrowDataType::Union(u) = dtype.to_storage() {
             let fields = u
                 .fields
                 .iter()
