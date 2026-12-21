@@ -176,6 +176,11 @@ impl DataFrameBuilder {
         }
     }
 
+    /// The height after appending `num_rows` rows.
+    fn height_after(&self, num_rows: usize) -> usize {
+        self.height.checked_add(num_rows).expect(LENGTH_LIMIT_MSG)
+    }
+
     pub fn freeze(self) -> DataFrame {
         self.check_height();
         let columns = self
@@ -241,6 +246,7 @@ impl DataFrameBuilder {
         if num_rows == 0 {
             return;
         }
+        let height = self.height_after(num_rows);
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -263,7 +269,7 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += num_rows;
+        self.height = height;
     }
 
     /// Extends this builder with the contents of the given dataframe subslice, repeating it `repeats` times.
@@ -276,10 +282,14 @@ impl DataFrameBuilder {
         repeats: usize,
         share: ShareStrategy,
     ) {
-        let num_rows = length.min(other.height().saturating_sub(start)) * repeats;
+        let num_rows = length
+            .min(other.height().saturating_sub(start))
+            .checked_mul(repeats)
+            .expect(LENGTH_LIMIT_MSG);
         if num_rows == 0 {
             return;
         }
+        let height = self.height_after(num_rows);
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -303,7 +313,7 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += num_rows;
+        self.height = height;
     }
 
     /// Extends this builder with the contents of the given dataframe subslice.
@@ -317,10 +327,14 @@ impl DataFrameBuilder {
         repeats: usize,
         share: ShareStrategy,
     ) {
-        let num_rows = length.min(other.height().saturating_sub(start)) * repeats;
+        let num_rows = length
+            .min(other.height().saturating_sub(start))
+            .checked_mul(repeats)
+            .expect(LENGTH_LIMIT_MSG);
         if num_rows == 0 {
             return;
         }
+        let height = self.height_after(num_rows);
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -348,7 +362,7 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += num_rows;
+        self.height = height;
     }
 
     /// Extends this builder with the contents of the given dataframe at the given
@@ -367,6 +381,7 @@ impl DataFrameBuilder {
         if idxs.is_empty() {
             return;
         }
+        let height = self.height_after(idxs.len());
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -386,7 +401,7 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += idxs.len();
+        self.height = height;
     }
 
     /// Extends this builder with the contents of the given dataframe at the given
@@ -398,6 +413,7 @@ impl DataFrameBuilder {
         if idxs.is_empty() {
             return;
         }
+        let height = self.height_after(idxs.len());
         let columns = other.columns();
         assert!(self.builders.len() == columns.len());
         for (builder, column) in self.builders.iter_mut().zip(columns) {
@@ -440,6 +456,6 @@ impl DataFrameBuilder {
             }
         }
 
-        self.height += idxs.len();
+        self.height = height;
     }
 }
