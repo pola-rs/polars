@@ -121,15 +121,12 @@ impl StackOptimizer {
                         AExpr::StructEval {
                             expr, evaluation, ..
                         } => {
-                            let struct_field = expr_arena
-                                .get(current_expr_node)
-                                .to_field_impl(&ToFieldContext::new(expr_arena, schema))?;
+                            let struct_dtype = expr_arena
+                                .get(*expr)
+                                .to_dtype(&ToFieldContext::new(expr_arena, schema))?;
 
                             let mut eval_schema = (**schema).clone();
-                            eval_schema.with_column(
-                                get_pl_structfields_name(),
-                                struct_field.dtype().clone(),
-                            );
+                            eval_schema.with_column(get_pl_structfields_name(), struct_dtype);
                             let eval_schema_idx = schema_stack.len();
                             schema_stack.push(Arc::new(eval_schema));
 

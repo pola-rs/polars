@@ -1883,6 +1883,12 @@ def test_union_match_plan() -> None:
     )
 
 
+def test_union_match_overwrites_struct_field() -> None:
+    expr = pl.field("u").union.match(i=pl.element(), default=0)
+    out = match_frame().lazy().select(pl.struct("u").struct.with_fields(expr)).collect()
+    assert_values(out.to_series().struct.field("u"), [1, 0, 3, None], pl.Int64)
+
+
 def test_union_match_arm_only_sees_its_rows() -> None:
     # The `i` arm fails on the `s` row's text.
     dtype = pl.Union({"i": pl.Int64, "s": pl.String})
