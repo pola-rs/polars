@@ -162,7 +162,7 @@ impl OptimizationRule for TypeCoercionRule {
                         // `Series.cast`.
                         let v = check_is_valid_struct_cast(&cast_from, cast_to, &PlSmallStr::EMPTY)
                             .and_then(|()| {
-                                RELAXED_CAST_POLICY.should_cast_column("", cast_to, &cast_from)
+                                RELAXED_CAST_POLICY.check_cast_for_relaxation(cast_to, &cast_from)
                             });
 
                         match v {
@@ -170,7 +170,8 @@ impl OptimizationRule for TypeCoercionRule {
                             Ok(false) => {
                                 return Ok(Some(expr_arena.get(input_expr).clone()));
                             },
-                            Ok(true) if !cast_from.satisfies_recursive(requires_strict_cast) => {
+                            // The policy accepts any unknown dtype, so the cast may be lossy.
+                            Ok(true) if !cast_from.contains_unknown() => {
                                 let options = if cast_from.is_primitive_numeric()
                                     && cast_to.is_primitive_numeric()
                                 {
@@ -1520,16 +1521,6 @@ fn try_inline_literal_cast(
     };
 
     Ok(Some(lv))
-}
-
-// The scan policy accepts unknown dtypes and Map key rescaling, which can overflow
-// even inside a Struct key. Neither guarantees an infallible cast.
-fn requires_strict_cast(dtype: &DataType) -> bool {
-    #[cfg(feature = "dtype-map")]
-    if let DataType::Map(key, _) = dtype {
-        return key.satisfies_recursive(DataType::is_decimal);
-    }
-    dtype.is_unknown()
 }
 
 /// Options for a cast to a supertype. It is strict, unless it changes struct fields in a way

@@ -1321,6 +1321,28 @@ impl CastColumnsPolicy {
         target_dtype: &DataType,
         incoming_dtype: &DataType,
     ) -> PolarsResult<bool> {
+        self.should_cast_column_impl(column_name, target_dtype, incoming_dtype, true)
+    }
+
+    /// Like [`Self::should_cast_column`], but a Map key conversion must stay strict.
+    pub(crate) fn check_cast_for_relaxation(
+        &self,
+        target_dtype: &DataType,
+        incoming_dtype: &DataType,
+    ) -> PolarsResult<bool> {
+        self.should_cast_column_impl("", target_dtype, incoming_dtype, false)
+    }
+
+    fn should_cast_column_impl(
+        &self,
+        column_name: &str,
+        target_dtype: &DataType,
+        incoming_dtype: &DataType,
+        allow_map_key_casts: bool,
+    ) -> PolarsResult<bool> {
+        let recurse = |target: &DataType, incoming: &DataType| {
+            self.should_cast_column_impl(column_name, target, incoming, allow_map_key_casts)
+        };
         let mismatch_err = |hint: &str| {
             let hint_spacing = if hint.is_empty() { "" } else { ", " };
 
@@ -1379,8 +1401,7 @@ impl CastColumnsPolicy {
                 // no API parameter to control this - we always do this by default.
                 should_cast |= incoming_idx != target_idx;
 
-                should_cast |=
-                    self.should_cast_column(column_name, target_field.dtype, incoming_field_dtype)?;
+                should_cast |= recurse(target_field.dtype, incoming_field_dtype)?;
             }
 
             // Casting is also needed if there are extra fields, check them here.
@@ -1409,7 +1430,7 @@ impl CastColumnsPolicy {
         if let DataType::List(target_inner) = target_dtype {
             #[cfg(feature = "dtype-map")]
             if let Some(incoming_entries) = incoming_dtype.map_entries_dtype() {
-                self.should_cast_column(column_name, target_inner, &incoming_entries)?;
+                recurse(target_inner, &incoming_entries)?;
                 return Ok(true);
             }
 
@@ -1417,7 +1438,7 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             };
 
-            return self.should_cast_column(column_name, target_inner, incoming_inner);
+            return recurse(target_inner, incoming_inner);
         }
 
         #[cfg(feature = "dtype-array")]
@@ -1430,14 +1451,14 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             }
 
-            return self.should_cast_column(column_name, target_inner, incoming_inner);
+            return recurse(target_inner, incoming_inner);
         }
 
         #[cfg(feature = "dtype-map")]
         if let DataType::Map(target_key, target_value) = target_dtype {
             if let DataType::List(incoming_inner) = incoming_dtype {
                 let target_entries = target_dtype.map_entries_dtype().unwrap();
-                self.should_cast_column(column_name, &target_entries, incoming_inner)?;
+                recurse(&target_entries, incoming_inner)?;
                 return Ok(true);
             }
 
@@ -1448,7 +1469,11 @@ impl CastColumnsPolicy {
             let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
-            let cast_value = self.should_cast_column(column_name, target_value, incoming_value)?;
+            // A compatible key cast can still overflow a Decimal nested inside the key.
+            if cast_key && !allow_map_key_casts {
+                return mismatch_err("Map key cast may fail");
+            }
+            let cast_value = recurse(target_value, incoming_value)?;
             return Ok(cast_key || cast_value);
         }
 

@@ -172,6 +172,15 @@ def test_map_strict_cast_decimal_in_struct_key() -> None:
         m.to_frame().lazy().select(pl.col("m").cast(target)).collect()
 
 
+def test_map_cast_relaxes_value_upcast_with_unchanged_key() -> None:
+    key = pl.Map(pl.Struct({"x": pl.Decimal(10, 2)}), pl.Int64)
+    lf = pl.LazyFrame(schema={"m": pl.Map(key, pl.Int32)})
+    target = pl.Map(key, pl.Int64)
+    q = lf.select(pl.col("m").cast(target))
+    assert ".cast(" in q.explain()
+    assert q.collect().schema["m"] == target
+
+
 def test_map_strict_cast_failure_reports_value_column() -> None:
     s = pl.Series("m", [{"a": "nope"}], dtype=pl.Map(pl.String, pl.String))
     with pytest.raises(InvalidOperationError, match="conversion from `str` to `i64`"):
