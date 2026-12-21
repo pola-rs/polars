@@ -238,6 +238,9 @@ impl ScalarColumn {
         if length == 0 {
             return true;
         }
+        let Some(new_length) = self.length.checked_add(length) else {
+            return false;
+        };
         // The value of a length-0 column is unspecified, so it takes on the appended one.
         if self.is_empty() {
             self.scalar = scalar.clone();
@@ -246,7 +249,7 @@ impl ScalarColumn {
             return false;
         }
 
-        self.length += length;
+        self.length = new_length;
         self.materialized.take();
         true
     }
