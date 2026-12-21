@@ -1868,6 +1868,13 @@ def test_struct_arithmetic_broadcast_21376(empty_as_null: bool) -> None:
     assert_frame_equal(out, expected)
 
 
+def test_empty_struct_cast_string() -> None:
+    s = pl.Series([None, {}, None], dtype=pl.Struct({}))
+    out = s.cast(pl.String)
+    assert out.to_list() == [None, "{}", None]
+    assert out.sort().to_list() == [None, None, "{}"]
+
+
 def test_struct_cast_string_multiple_chunks_21650() -> None:
     df = pl.DataFrame({"a": [{"a": 1, "b": 2}]})
     df = pl.concat([df, df], rechunk=False)
