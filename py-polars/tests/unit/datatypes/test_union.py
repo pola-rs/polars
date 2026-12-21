@@ -208,6 +208,15 @@ def test_union_from_python_values_by_kind(
     assert_values(pl.Series(values, dtype=dtype).union.field(field), expected)
 
 
+@pytest.mark.parametrize("dtype", [pl.Categorical, pl.Enum(["x"])])
+def test_union_from_positional_struct_category(dtype: PolarsDataType) -> None:
+    values = pl.Series(["x"], dtype=dtype)
+    df = pl.DataFrame(
+        [(values,)], schema={"a": pl.Struct({"u": INT_STR})}, orient="row"
+    )
+    assert_values(df["a"].struct.field("u"), ["x"], INT_STR)
+
+
 @pytest.mark.parametrize(
     ("values", "dtype", "match"),
     [
