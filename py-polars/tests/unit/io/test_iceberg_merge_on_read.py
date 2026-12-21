@@ -93,7 +93,7 @@ def orphans(tmp_path: Path, table: pyiceberg.table.Table) -> set[str]:
         for manifest in snapshot.manifests(table.io)
         for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=False)
     }
-    on_disk = {str(p) for p in tmp_path.rglob("*.parquet")}
+    on_disk = {p.as_posix() for p in tmp_path.rglob("*.parquet")}
     return on_disk - referenced
 
 
@@ -105,7 +105,7 @@ def metadata_orphans(tmp_path: Path, table: pyiceberg.table.Table) -> set[str]:
         referenced.add(snapshot.manifest_list)
         referenced.update(m.manifest_path for m in snapshot.manifests(table.io))
     referenced = {path.removeprefix("file://") for path in referenced}
-    on_disk = {str(p) for p in tmp_path.rglob("*.avro")}
+    on_disk = {p.as_posix() for p in tmp_path.rglob("*.avro")}
     return on_disk - referenced
 
 
@@ -787,7 +787,7 @@ def test_merge_on_read_delete_old_metadata_removed(tmp_path: Path) -> None:
     pl.delete_iceberg(table, pl.col("id") == 1)
 
     table.refresh()
-    on_disk = {str(p) for p in tmp_path.rglob("*.metadata.json")}
+    on_disk = {p.as_posix() for p in tmp_path.rglob("*.metadata.json")}
     logged = {
         log.metadata_file.removeprefix("file://") for log in table.metadata.metadata_log
     }
