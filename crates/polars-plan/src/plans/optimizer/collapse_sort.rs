@@ -3,7 +3,7 @@ use polars_core::prelude::*;
 use polars_utils::arena::{Arena, Node};
 
 use super::OptimizationRule;
-use crate::plans::{AExpr, is_sorted};
+use crate::plans::{AExpr, ColOrder, OrderKind, is_sorted};
 use crate::prelude::*;
 
 pub struct CollapseSort {}
@@ -136,16 +136,18 @@ fn try_prune_sort_with_sortedness(
         sort_options.descending.iter(),
         sort_options.nulls_last.iter(),
     );
-    let node_sortedness = by.zip(sort_props).map(|(col, (d, nl))| Sorted {
-        column: col,
-        descending: Some(*d),
-        nulls_last: Some(*nl),
-    });
+    let node_sortedness = by
+        .zip(sort_props)
+        .map(|(col, (d, nl))| ColOrder::new(col, OrderKind::from_descending(Some(*d)), Some(*nl)));
     let input_sortedness = is_sorted(*input, lp_arena, expr_arena)?;
+    // A constant column doesn't change the order, wherever it is.
+    let node_sortedness = node_sortedness.filter(|c| !input_sortedness.is_constant(&c.column));
+    let input_list = input_sortedness
+        .list
+        .iter()
+        .filter(|c| !input_sortedness.is_constant(&c.column));
     let node_sorts_most_columns =
-        prefix_dominance(input_sortedness.0.iter(), node_sortedness, |n1, n2| {
-            *n1 == n2
-        })?;
+        prefix_dominance(input_list, node_sortedness, |n1, n2| **n1 == *n2)?;
     if !node_sorts_most_columns {
         return None;
     }

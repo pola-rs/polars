@@ -1254,3 +1254,72 @@ def test_streaming_group_by_string_key_runs(
         q.collect(engine="in-memory"),
         check_row_order=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("df", "key", "sort_kwargs"),
+    [
+        (
+            pl.DataFrame(
+                {"a": [2, 1, 2, 1, 2], "b": [1, 2, 3, 1, 1], "v": [1, 2, 3, 4, 5]}
+            ),
+            pl.col("b").reverse(),
+            {},
+        ),
+        (
+            pl.DataFrame(
+                {"a": [1, 1, 2, 2, 2], "b": [1, 3, None, 2, 3], "v": [1, 2, 3, 4, 5]}
+            ),
+            pl.col("b").forward_fill(),
+            {"nulls_last": False},
+        ),
+        (
+            pl.DataFrame({"a": [1, 1, 1, 2], "b": [1, 2, None, 1], "v": [1, 2, 3, 4]}),
+            pl.col("b").backward_fill(),
+            {"nulls_last": True},
+        ),
+    ],
+)
+def test_group_by_row_moving_key_after_a_sorted_key(
+    df: pl.DataFrame, key: pl.Expr, sort_kwargs: dict[str, Any]
+) -> None:
+    # The sortedness of the second key holds among equal first keys only: a reverse or a
+    # fill moves values across them.
+    q = (
+        df.lazy()
+        .sort("a", "b", **sort_kwargs)
+        .group_by(pl.col("a"), key.alias("k"))
+        .agg(pl.col("v").sum())
+    )
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+
+def test_group_by_reversed_first_key_with_further_keys() -> None:
+    df = pl.DataFrame(
+        {"a": [2, 1, 2, 1, 2], "b": [1, 2, 3, 1, 1], "v": [1, 2, 3, 4, 5]}
+    )
+    q = (
+        df.lazy()
+        .sort("a", "b")
+        .group_by(pl.col("a").reverse(), pl.col("b"))
+        .agg(pl.col("v").sum())
+    )
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
+
+
+def test_group_by_single_reversed_key_of_sorted_input() -> None:
+    df = pl.DataFrame({"a": [2, 1, 2, 1, 2], "v": [1, 2, 3, 4, 5]})
+    q = df.lazy().sort("a").group_by(pl.col("a").reverse()).agg(pl.col("v").sum())
+    assert_frame_equal(
+        q.collect(engine="streaming"),
+        q.collect(engine="in-memory"),
+        check_row_order=False,
+    )
