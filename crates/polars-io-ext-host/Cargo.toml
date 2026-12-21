@@ -10,7 +10,9 @@ repository = { workspace = true }
 description = "Host utilities for Polars I/O plugins."
 
 [dependencies]
+polars-arrow = { workspace = true, optional = true }
 polars-async = { workspace = true }
+polars-core = { workspace = true, optional = true }
 polars-error = { workspace = true }
 polars-io = { workspace = true, features = ["cloud"] }
 polars-io-ext-ffi = { workspace = true }
@@ -20,11 +22,20 @@ bytes = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
+walkdir = { version = "2", optional = true }
 
 [features]
 default = []
 table-storage = ["dep:bytes", "dep:futures", "tokio/sync"]
-delta = ["table-storage", "polars-io-ext-ffi/delta", "tokio/rt-multi-thread"]
+delta = [
+  "table-storage",
+  "dep:polars-arrow",
+  "dep:polars-core",
+  "dep:walkdir",
+  "polars-io/io_plugin_ffi",
+  "polars-io-ext-ffi/delta",
+  "tokio/rt-multi-thread",
+]
 
 [lints]
 workspace = true

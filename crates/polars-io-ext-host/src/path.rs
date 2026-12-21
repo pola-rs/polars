@@ -64,3 +64,28 @@ pub(crate) fn is_local(url: &PlRefPath) -> bool {
         None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
     )
 }
+
+#[cfg(feature = "delta")]
+pub(crate) fn decode_path(path: &str) -> Result<String, std::string::FromUtf8Error> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (
+            bytes[i],
+            bytes.get(i + 1).and_then(|&b| hex(b)),
+            bytes.get(i + 2).and_then(|&b| hex(b)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            },
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            },
+        }
+    }
+    String::from_utf8(out)
+}

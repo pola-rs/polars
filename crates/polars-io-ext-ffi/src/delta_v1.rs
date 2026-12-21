@@ -3,7 +3,7 @@
 //! **Frozen once released**: any change requires a new module and ID (see the crate docs).
 //!
 //! Modelled on `iceberg_v1` (feature `iceberg`), whose conventions apply unless stated here. The
-//! host (Polars) calls both [`Plugin::plan`] and [`Plugin::dv_masks`] from a blocking thread
+//! host (Polars) calls [`Plugin::plan`] from a blocking thread
 //! with the Python GIL released, since host storage may need Python to obtain credentials. The
 //! plugin reads the table's log and checkpoints through [`Host`], whose futures run on the
 //! host's IO runtime and may be awaited from any executor. `Host` and everything borrowed from
@@ -14,12 +14,8 @@
 //! plugin opens the snapshot (at [`Request::version`], or at the latest version as of
 //! [`Request::timestamp_ms`]) and replays the log once, returning every file with the
 //! statistics of the table's indexed columns. The host keeps that file list and plans every
-//! query from it: no later call reads the log. The only later call is [`Plugin::dv_masks`], which
-//! decodes deletion vectors from descriptors the host got from `plan`.
-//!
-//! **Stateless.** [`Plugin::dv_masks`] takes the table's URI and asks the host for storage again
-//! ([`Host::get_storage`]). The host may keep the storage it made for `plan` and return it, so that
-//! its connections are reused. Calls may run concurrently, for one table too.
+//! query from it. The plugin returns deletion vector descriptors, which the host decodes as
+//! needed, without another plugin call.
 //!
 //! **Storage objects.** The plugin releases each [`StorageHandle`] it got once, from any thread.
 //! Until then the object and the storage functions of [`Host`] (`storage_*`) stay valid, also
@@ -83,20 +79,14 @@
 //!   size_in_bytes: i32, cardinality: i64}`: present only if the table has the `deletionVectors`
 //!   reader feature (`header.reader_features`), else the column is omitted, and
 //!   a file with a deletion vector is an error (`INVALID_ARGUMENT`). Null if the file has no
-//!   deletion vector. For a stored vector (`u`), `offset` is the byte offset in the vector file.
-//!   An absent log offset is returned as 1 (after the version byte). Explicit offsets, including
-//!   zero, are preserved. For an inline vector (`i`), `offset` is null and an explicit log offset
-//!   is an error (`INVALID_ARGUMENT`). Only
-//!   descriptors [`Plugin::dv_masks`] reads are returned, each with the file's `num_records`
-//!   known and at most [`MAX_DV_MASK_ROWS`], and a `u` prefix that stays inside the table root; a
-//!   table with any other errors with `INVALID_OPERATION` (the host's other route reads it). Which
-//!   `storage_type`s are read is up to the plugin: the host passes descriptors back without
-//!   interpreting them. Nothing is decoded by `plan`.
+//!   deletion vector. For a stored vector (`u` or `p`), `offset` is the byte offset in the vector
+//!   file. An absent log offset is returned as 1 (after the version byte). Explicit offsets,
+//!   including zero, are preserved. For an inline vector (`i`), `offset` is null and an explicit
+//!   log offset is an error (`INVALID_ARGUMENT`). Nothing is decoded by `plan`.
 use std::ffi::{CStr, c_void};
 
 use crate::common::{
-    ArrowArrayStream, ArrowSchema, FfiBuf, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr,
-    FfiVec,
+    ArrowArrayStream, ArrowSchema, FfiBuf, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec,
 };
 
 pub const ID: &CStr = c"polars.io_plugin.delta.v1";
@@ -136,7 +126,7 @@ pub struct ListEntry {
 #[derive(Clone, Copy)]
 pub struct Host {
     pub ctx: *const c_void,
-    /// Storage for URLs with the scheme of `url`, using the cloud options and credentials the
+    /// Storage for URLs within the table root, using the cloud options and credentials the
     /// host has for the table, as in `iceberg.v1`. The plugin never sees them. The host may return
     /// one object several times: each handle returned is released once.
     pub get_storage: unsafe extern "C" fn(
@@ -212,85 +202,6 @@ pub struct Plugin {
     /// then differ from `schema`, and the output does not say how.
     pub plan:
         unsafe extern "C" fn(host: *const Host, request: *const FfiRequest) -> FfiResult<Output>,
-    /// Decode deletion vectors: the keep masks of `descriptors` (taken from `plan`'s `files`) of
-    /// the table at `table_uri` (the [`Request::table_uri`] of that `plan`). The log is not read.
-    /// The output is a stream of struct arrays with one
-    /// column, `selection_vector: large_list<bool>`, one row per descriptor in the order given,
-    /// each a keep mask over the file's physical rows (`true` keeps the row) as long as
-    /// the descriptor's `num_records`. `host` is valid for the call. Error kinds
-    /// are `plan`'s (an unreadable deletion vector file is `IO` or `NOT_FOUND`), and the host raises
-    /// all of them: the scan has started, so there is no other route. A descriptor that
-    /// does not fit its file (`num_records` negative or above [`MAX_DV_MASK_ROWS`], a deleted row
-    /// at or past `num_records`, a number of deleted rows other than `cardinality`) is
-    /// `INVALID_ARGUMENT`.
-    pub dv_masks: unsafe extern "C" fn(
-        host: *const Host,
-        table_uri: FfiStr,
-        descriptors: FfiSlice<FfiDvDescriptor>,
-    ) -> FfiResult<ArrowArrayStream>,
-}
-
-/// The largest `num_records` of a file with a deletion vector, which is the length of its mask:
-/// 2^30 rows, a 128 MiB bit mask. A Delta data file is a Parquet file of a few hundred MB to a
-/// few GB, far from a billion rows; a log claiming more is refused, as the mask is sized from it
-/// (a hostile `numRecords` would otherwise be an allocation that aborts the process).
-pub const MAX_DV_MASK_ROWS: i64 = 1 << 30;
-
-/// A file's deletion vector descriptor, as `plan` returned it, and its row count, borrowed.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiDvDescriptor<'a> {
-    pub storage_type: FfiStr<'a>,
-    pub path_or_inline_dv: FfiStr<'a>,
-    pub offset: FfiOption<i32>,
-    pub size_in_bytes: i32,
-    pub cardinality: i64,
-    /// `files.num_records` of the file: the length of its mask, at most [`MAX_DV_MASK_ROWS`].
-    pub num_records: i64,
-}
-
-/// Owned form of [`FfiDvDescriptor`].
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct DvDescriptor {
-    pub storage_type: String,
-    pub path_or_inline_dv: String,
-    pub offset: Option<i32>,
-    pub size_in_bytes: i32,
-    pub cardinality: i64,
-    pub num_records: i64,
-}
-
-impl DvDescriptor {
-    /// Call `f` with the borrowed FFI form of `descriptors`.
-    pub fn with_ffi<R>(
-        descriptors: &[Self],
-        f: impl FnOnce(FfiSlice<'_, FfiDvDescriptor<'_>>) -> R,
-    ) -> R {
-        let ffi: Vec<_> = descriptors
-            .iter()
-            .map(|d| FfiDvDescriptor {
-                storage_type: FfiStr::new(&d.storage_type),
-                path_or_inline_dv: FfiStr::new(&d.path_or_inline_dv),
-                offset: d.offset.into(),
-                size_in_bytes: d.size_in_bytes,
-                cardinality: d.cardinality,
-                num_records: d.num_records,
-            })
-            .collect();
-        f(FfiSlice::new(&ffi))
-    }
-
-    /// Copy borrowed descriptors. Errors if a string is not UTF-8.
-    pub fn from_ffi(d: &FfiDvDescriptor<'_>) -> Result<Self, std::str::Utf8Error> {
-        Ok(Self {
-            storage_type: d.storage_type.as_str()?.to_owned(),
-            path_or_inline_dv: d.path_or_inline_dv.as_str()?.to_owned(),
-            offset: d.offset.into_option(),
-            size_in_bytes: d.size_in_bytes,
-            cardinality: d.cardinality,
-            num_records: d.num_records,
-        })
-    }
 }
 
 /// The request, borrowed for the duration of [`Plugin::plan`]. See [`Request`] for the fields.
@@ -414,20 +325,17 @@ const _: () = {
     let ptr = size_of::<*const c_void>();
     assert!(size_of::<StorageHandle>() == ptr);
     assert!(size_of::<Host>() == 8 * ptr);
-    assert!(size_of::<Plugin>() == 2 * ptr);
+    assert!(size_of::<Plugin>() == ptr);
     assert!(size_of::<FfiBuf>() == 4 * ptr);
     assert!(size_of::<ArrowSchema>() == 9 * 8);
     assert!(size_of::<ArrowArrayStream>() == 5 * 8);
     assert!(size_of::<FfiStr>() == 2 * ptr);
-    assert!(size_of::<FfiSlice<FfiStr>>() == 2 * ptr);
     assert!(size_of::<FfiVec<FfiBuf>>() == 4 * ptr);
     assert!(size_of::<ListEntry>() == 4 * ptr + 16);
     assert!(size_of::<RangeRead>() == 4 * ptr + 8);
     assert!(size_of::<FfiOption<i64>>() == 16);
     assert!(size_of::<FfiOption<FfiStr>>() == 3 * ptr);
     assert!(size_of::<FfiOption<FfiVec<FfiBuf>>>() == 5 * ptr);
-    assert!(size_of::<FfiOption<i32>>() == 8);
-    assert!(size_of::<FfiDvDescriptor>() == 4 * ptr + 32);
     assert!(size_of::<FfiRequest>() == 2 * ptr + 16 + 16 + 8);
     assert!(size_of::<FfiOutputHeader>() == 4 * ptr + 16 + 5 * ptr + 4 * ptr);
     assert!(size_of::<Output>() == size_of::<FfiOutputHeader>() + 9 * 8 + 5 * 8);
@@ -438,7 +346,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requests_and_descriptors_round_trip() {
+    fn requests_round_trip() {
         let request = Request {
             table_uri: "file:///t/".into(),
             version: None,
@@ -447,28 +355,6 @@ mod tests {
         };
         let back = request.with_ffi(|r| Request::from_ffi(r).unwrap());
         assert_eq!(back, request);
-
-        let descriptors = vec![
-            DvDescriptor {
-                storage_type: "u".into(),
-                path_or_inline_dv: "ab".into(),
-                offset: Some(1),
-                size_in_bytes: 2,
-                cardinality: 3,
-                num_records: 4,
-            },
-            DvDescriptor {
-                storage_type: "i".into(),
-                ..Default::default()
-            },
-        ];
-        let back = DvDescriptor::with_ffi(&descriptors, |s| {
-            s.as_slice()
-                .iter()
-                .map(|d| DvDescriptor::from_ffi(d).unwrap())
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(back, descriptors);
     }
 
     #[test]

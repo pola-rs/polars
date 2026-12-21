@@ -2534,6 +2534,17 @@ def _parquet_metadata_pruned_json(
     path: str, projection: pylist[str], predicate: pylist[str]
 ) -> str: ...
 
+class _DeltaMalformedTableError(ComputeError): ...
+
+def _delta_plugin_plan(
+    *,
+    table_uri: str,
+    version: int | None,
+    timestamp_ms: int | None,
+    storage_options: Any,
+    verbose: bool,
+) -> tuple[dict[str, Any], dict[str, DataType], PyDataFrame]: ...
+
 # I/O plugin IDs (capsule names) this build can call.
 _IO_PLUGIN_IDS: pylist[str]
 

@@ -21,6 +21,7 @@ polars-error = { workspace = true }
 polars-expr = { workspace = true }
 polars-ffi = { workspace = true }
 polars-iceberg-host = { workspace = true, optional = true }
+polars-io-ext-host = { workspace = true, optional = true, features = ["delta"] }
 polars-io = { workspace = true }
 polars-io-ext-ffi = { workspace = true, optional = true }
 polars-lazy = { workspace = true, features = ["python"] }
@@ -221,8 +222,9 @@ cloud = [
   "polars/gcp",
   "polars/azure",
   "polars/http",
-  # I/O plugins (`io::iceberg_plugin`).
+  # I/O plugins.
   "dep:polars-iceberg-host",
+  "dep:polars-io-ext-host",
   "dep:polars-io-ext-ffi",
   "polars-io-ext-ffi/iceberg",
 ]
