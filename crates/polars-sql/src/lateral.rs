@@ -72,8 +72,7 @@ struct LateralBlock {
     /// those they read as the first part of a qualified name.
     item_names: Vec<Ident>,
     item_roots: Vec<Ident>,
-    /// Per FROM item, the number of `names` and of `schema` columns of the FROM items before
-    /// it.
+    /// The number of `names` and of `schema` columns of the first `i` FROM items, for each `i`.
     preceding: Vec<(usize, usize)>,
     empty_group: bool,
 }
@@ -324,8 +323,9 @@ impl OuterColumns<'_> {
         let inner = Inner::at(self.block, Clause::ReadsItems);
         for clause in clause_names(order_by, selects) {
             let name = clause.name;
-            // Not the aliases, which the first part of a qualified name doesn't read.
+            // The first part of a qualified name doesn't read the aliases.
             if !self.outer_schema.contains(&name)
+                || !clause.qualified && inner.aliases.iter().any(|alias| alias.value == *name)
                 || inner.has_column(&name)
                 || inner.is_item(&name)
                 || inner.is_item_root(&name)
@@ -517,21 +517,22 @@ impl<'a> ReadDomain<'a> {
 }
 
 /// The clauses of `select`, a query block of the derived table with the ORDER BY `order_by`.
-/// The FROM items in a nested join have the index of that join.
+/// The FROM items in a nested join also read that join.
 fn block_clauses(select: &Select, order_by: Option<&OrderBy>) -> Clauses {
     let factors = select.from.iter().flat_map(|tbl| {
         std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|join| &join.relation))
     });
     let mut indexed = Vec::new();
     for (index, factor) in factors.enumerate() {
-        let mut nested = vec![factor];
+        indexed.push((index, factor));
+        let mut nested = Vec::new();
         if let TableFactor::NestedJoin {
             table_with_joins, ..
         } = factor
         {
             table_factors(table_with_joins, &mut nested);
         }
-        indexed.extend(nested.into_iter().map(|factor| (index, factor)));
+        indexed.extend(nested.into_iter().map(|factor| (index + 1, factor)));
     }
     Clauses::new(&[select], order_by, indexed)
 }
@@ -1129,7 +1130,7 @@ impl SQLContext {
             })
             .collect();
         let mut schema = Schema::default();
-        let mut preceding = Vec::with_capacity(factors.len());
+        let mut preceding = Vec::with_capacity(factors.len() + 1);
         let mut name_count = 0;
         let mut ctx = self.isolated();
         for (factor, join) in factors.iter().zip(joins) {
@@ -1198,6 +1199,7 @@ impl SQLContext {
             }
             schema.merge((*factor_schema).clone());
         }
+        preceding.push((name_count, schema.len()));
         let aliases: Vec<Ident> = select
             .projection
             .iter()

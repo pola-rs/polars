@@ -3769,6 +3769,18 @@ def test_nested_names_are_scoped_by_clause(subquery: str) -> None:
     )
 
 
+def test_lateral_in_parenthesized_join_reads_join() -> None:
+    df = pl.SQLContext(o=pl.DataFrame({"x": [1]}), p=pl.DataFrame({"x": [2]})).execute(
+        """
+        SELECT l.a FROM o, LATERAL (
+          SELECT a FROM (p CROSS JOIN LATERAL (SELECT x AS a) AS d) AS n WHERE o.x > 0
+        ) AS l
+        """,
+        eager=True,
+    )
+    assert_frame_equal(df, pl.DataFrame({"a": [2]}))
+
+
 def test_where_does_not_read_select_alias_of_outer_name() -> None:
     frames = {
         "o": pl.DataFrame({"x": [1, 2, 4]}),

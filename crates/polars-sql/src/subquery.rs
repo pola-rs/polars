@@ -3843,6 +3843,7 @@ impl BlockScope {
         let unsuffixed: Vec<&str> = self.names[visible.clone()]
             .iter()
             .flatten()
+            .filter(|_| name.contains(':'))
             .filter_map(|relation| {
                 name.strip_suffix(relation.key().as_str())?
                     .strip_suffix(':')

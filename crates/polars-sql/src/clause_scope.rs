@@ -16,7 +16,7 @@ use crate::dyn_visit;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Clause {
-    /// The FROM item with this index.
+    /// A FROM item that reads the FROM items before this index.
     From(usize),
     /// WHERE or a join condition.
     Condition,
@@ -36,7 +36,7 @@ pub(crate) struct Clauses {
 }
 
 impl Clauses {
-    /// `factors` are the FROM items of `selects`, with their indices.
+    /// `factors` are the FROM items of `selects`, each with the index [`Clause::From`] has.
     pub(crate) fn new<'a>(
         selects: &[&Select],
         order_by: Option<&OrderBy>,
