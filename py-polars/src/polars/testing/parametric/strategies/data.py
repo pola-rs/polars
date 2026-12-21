@@ -72,7 +72,7 @@ from polars.testing.parametric.strategies.dtype import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
     from datetime import date, time
 
     from hypothesis.strategies import SearchStrategy
@@ -445,6 +445,14 @@ _DTYPE_BIT_WIDTHS: Mapping[type[FloatType], int] = {
 }
 
 
+def _union_kinds(dtype: PolarsDataType) -> Iterator[object]:
+    if isinstance(dtype, Union):
+        for field in dtype.fields:
+            yield from _union_kinds(field.dtype)
+    else:
+        yield _union_kind(dtype)
+
+
 def data(
     dtype: PolarsDataType, *, allow_null: bool = False, **kwargs: Any
 ) -> SearchStrategy[Any]:
@@ -519,7 +527,8 @@ def data(
         strategy = structs(fields, allow_null=allow_null, **kwargs)
     elif dtype == Union:
         fields = getattr(dtype, "fields", None) or []
-        if len({_union_kind(f.dtype) for f in fields}) < len(fields):
+        kinds = [kind for f in fields for kind in _union_kinds(f.dtype)]
+        if len(set(kinds)) < len(kinds):
             msg = (
                 f"cannot generate data for {dtype}: a Python value picks the variant"
                 " of its kind, so the variants must be of distinct kinds"

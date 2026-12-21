@@ -2922,9 +2922,19 @@ def test_union_parametric_rejects_variants_of_one_kind() -> None:
     for dtype in [
         pl.Union({"a": pl.Int64, "b": pl.Int8}),
         pl.Union({"a": pl.List(pl.Int64), "b": pl.Array(pl.Int8, 2)}),
+        pl.Union({"a": INT_STR, "b": pl.Int8}),
     ]:
         with pytest.raises(InvalidArgument, match="distinct kinds"):
             data(dtype)
+
+
+@given(st.data())
+def test_union_parametric_disjoint_nested_variants(data: st.DataObject) -> None:
+    from polars.testing.parametric.strategies.data import data as values
+
+    dtype = pl.Union({"a": pl.Union({"i": pl.Int64}), "b": pl.Union({"s": pl.String})})
+    value = data.draw(values(dtype))
+    assert pl.Series([value], dtype=dtype).to_list() == [value]
 
 
 @given(st.data())
