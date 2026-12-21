@@ -3,11 +3,13 @@ use std::sync::{Arc, Mutex};
 use polars_error::PolarsError;
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 
+type RecordedError = (String, Option<std::io::ErrorKind>);
+
 /// Kinds of the IO errors of a plugin call's storage operations, by message. The contract only
 /// distinguishes `NOT_FOUND` and `IO`; this restores e.g. `PermissionDenied` when the plugin
 /// fails with one of them. Entries without an I/O kind are confinement refusals.
 #[derive(Clone, Default)]
-pub struct IoErrorKinds(Arc<Mutex<Vec<(String, Option<std::io::ErrorKind>)>>>);
+pub struct IoErrorKinds(Arc<Mutex<Vec<RecordedError>>>);
 
 #[cfg(feature = "delta")]
 #[derive(Debug)]
