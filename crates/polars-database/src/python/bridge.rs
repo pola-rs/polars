@@ -10,8 +10,8 @@
 //! return the driver's Arrow C stream, which is imported without the GIL.
 
 use std::ffi::CString;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
 
 use polars_arrow::ffi::ArrowArrayStream;
 use polars_core::frame::DataFrame;
@@ -89,11 +89,7 @@ fn exiting() -> bool {
     EXITING.load(Ordering::Acquire)
 }
 
-/// Set by `_at_exit` to stop [`release_queued_objects`] from taking the GIL on a thread that
-/// doesn't hold it.
-pub(crate) static RELEASE_CLOSED: RwLock<bool> = RwLock::new(false);
-
-/// Releases the Python objects dropped without the GIL, which pyo3 queues until this module's
+/// Release the Python objects dropped without the GIL, which pyo3 queues until this module's
 /// next use of it: the host releases plans on its own threads, or with a GIL this module
 /// doesn't know it holds. A scan's live connection (a DuckDB file kept open), connection
 /// factory or credential provider would stay referenced until the next scan.
@@ -102,16 +98,9 @@ pub(crate) fn release_queued_objects() {
     if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
         return;
     }
-    if holds_gil() {
-        // (a thread that holds the GIL is never ended for taking it)
-        Python::attach(|_| {});
-        return;
-    }
-    // (fails while `_at_exit` waits for or holds the write lock)
-    let Ok(closed) = RELEASE_CLOSED.try_read() else {
-        return;
-    };
-    if !*closed && !exiting() {
+    // BUG: before Python 3.12 this takes the GIL on a thread that doesn't hold it. Python ends
+    // such a thread while it finalizes, which aborts the process inside Rust frames.
+    if holds_gil() || (!IS_TSTATE_THREAD_LOCAL.load(Ordering::Acquire) && !exiting()) {
         Python::attach(|_| {});
     }
 }

@@ -23,7 +23,6 @@ use polars_io_ext_ffi::lazyframe_resolver_v1::{self, ResolverHandle};
 use polars_utils::python_function::PythonObject;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::sync::RwLockExt;
 use pyo3::types::{PyBool, PyBytes, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::database::backend::adbc::{file_path_params, file_rest};
@@ -540,7 +539,6 @@ fn _at_exit(py: Python<'_>) -> bool {
             crate::reader::wait_for_scans(Duration::from_secs(2))
         }
     });
-    *bridge::RELEASE_CLOSED.write_py_attached(py).unwrap() = true;
     if !ended {
         bridge::EXITING.store(true, std::sync::atomic::Ordering::Release);
     }
