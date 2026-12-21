@@ -216,7 +216,6 @@ impl OptimizationRule for TypeCoercionRule {
                 if dtype.is_list() || dtype.is_array() {
                     return Ok(None);
                 }
-                // @3.0: Raise on columns that are neither List nor Array instead of noop.
                 // Prevent exploded non-explodable scalars from broadcasting.
                 if is_scalar_ae(input, expr_arena) {
                     let offset = expr_arena.add(AExpr::Literal(LiteralValue::new_idxsize(0)));

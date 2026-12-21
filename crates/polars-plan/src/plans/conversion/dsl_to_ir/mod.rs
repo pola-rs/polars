@@ -1268,7 +1268,6 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                         let is_unknown_any = matches!(dtype, &DataType::Unknown(UnknownKind::Any));
                         polars_ensure!(!is_unknown_any, opq = explode, dtype);
                     }
-                    // @3.0: Raise on columns that are neither List nor Array instead of noop.
                     let is_explodable = |dt: &DataType| dt.is_list() || dt.is_array();
                     columns.retain(|name| input_schema.get(name).is_some_and(is_explodable));
                     if columns.is_empty() {
