@@ -7,9 +7,9 @@ use polars_utils::aliases::PlHashMap;
 use sqlparser::ast::{
     AccessExpr, BinaryOperator, ColumnDef, ColumnOption, CreateTableOptions,
     DataType as SQLDataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator,
-    FunctionArguments, HiveDistributionStyle, Ident, ObjectName, ObjectNamePart, OrderByExpr,
-    OrderBySort, Query, SetExpr, SqlOption, Statement, TableAlias, TableFactor, UnaryOperator,
-    Value, ValueWithSpan, Visitor, VisitorMut, With,
+    FunctionArguments, HiveDistributionStyle, Ident, Insert, ObjectName, ObjectNamePart,
+    OrderByExpr, OrderBySort, Query, SetExpr, SqlOption, Statement, TableAlias, TableFactor,
+    TimezoneInfo, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut, With,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -22,6 +22,139 @@ use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::strip_nested;
 use crate::time_travel::{VersionSpec, is_version_part, split_version, with_version};
 use crate::types::map_sql_dtype_to_polars;
+
+/// What `INSERT OVERWRITE` replaces, as `SET partition_overwrite` gives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PartitionOverwrite {
+    /// Every row, or with `PARTITION (...)` the rows with its values.
+    #[default]
+    Static,
+    /// The rows of the partitions that the new rows go to. An unpartitioned table is one
+    /// partition.
+    Dynamic,
+}
+
+/// An entry of `INSERT OVERWRITE <name> PARTITION (...)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionEntry {
+    /// The column name, as written.
+    pub column: String,
+    /// The value, or `None` for an entry without one, which only dynamic mode accepts.
+    pub value: Option<PartitionLiteral>,
+}
+
+/// The value of a `PARTITION` entry, as written: converting it to the column's type is up to
+/// the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartitionLiteral {
+    /// `NULL`.
+    Null,
+    /// `TRUE` or `FALSE`.
+    Boolean(bool),
+    /// A number, with its sign, as written.
+    Number(String),
+    /// A string.
+    String(String),
+    /// `DATE '<text>'`.
+    Date(String),
+    /// `TIME '<text>'`, without a time zone.
+    Time(String),
+    /// `TIMESTAMP '<text>'`, without a time zone.
+    Timestamp(String),
+    /// `TIMESTAMPTZ '<text>'`.
+    TimestampTz(String),
+}
+
+/// The entries of the `PARTITION (...)` of an `INSERT`, in the order written.
+pub(crate) fn partition_entries(insert: &Insert) -> PolarsResult<Vec<PartitionEntry>> {
+    let Some(partitioned) = &insert.partitioned else {
+        return Ok(vec![]);
+    };
+    let mut entries: Vec<PartitionEntry> = Vec::with_capacity(partitioned.len());
+    for expr in partitioned {
+        let (name, value) = match expr {
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } => (left.as_ref(), Some(partition_literal(right)?)),
+            other => (other, None),
+        };
+        let column = match name {
+            Expr::Identifier(ident) => ident.value.clone(),
+            Expr::CompoundIdentifier(_) => polars_bail!(
+                SQLInterface: "`PARTITION` takes top-level columns only; found `{}`", name
+            ),
+            _ => polars_bail!(
+                SQLInterface: "a `PARTITION` entry is `<column>` or `<column> = <literal>`; found `{}`", expr
+            ),
+        };
+        polars_ensure!(
+            entries.iter().all(|entry| entry.column != column),
+            SQLInterface: "column '{}' is in `PARTITION` more than once", column
+        );
+        entries.push(PartitionEntry { column, value });
+    }
+    Ok(entries)
+}
+
+/// The literal of a `PARTITION` entry.
+fn partition_literal(expr: &Expr) -> PolarsResult<PartitionLiteral> {
+    let invalid =
+        || polars_err!(SQLInterface: "a `PARTITION` value must be a literal; found `{}`", expr);
+    Ok(match expr {
+        Expr::Value(value) => match &value.value {
+            Value::Null => PartitionLiteral::Null,
+            Value::Boolean(value) => PartitionLiteral::Boolean(*value),
+            Value::Number(number, false) => PartitionLiteral::Number(number.clone()),
+            Value::SingleQuotedString(text) => PartitionLiteral::String(text.clone()),
+            _ => return Err(invalid()),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: inner,
+        } => match inner.as_ref() {
+            Expr::Value(ValueWithSpan {
+                value: Value::Number(number, false),
+                ..
+            }) => PartitionLiteral::Number(format!("-{number}")),
+            _ => return Err(invalid()),
+        },
+        Expr::TypedString(typed) => {
+            let Value::SingleQuotedString(text) = &typed.value.value else {
+                return Err(invalid());
+            };
+            let text = text.clone();
+            let precision = matches!(
+                typed.data_type,
+                SQLDataType::Timestamp(Some(_), _)
+                    | SQLDataType::Datetime(Some(_))
+                    | SQLDataType::Time(Some(_), _)
+            );
+            polars_ensure!(
+                !precision,
+                SQLInterface: "a `PARTITION` value takes no precision; write `{}` without one", expr
+            );
+            match &typed.data_type {
+                SQLDataType::Date => PartitionLiteral::Date(text),
+                SQLDataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+                    PartitionLiteral::Time(text)
+                },
+                SQLDataType::Time(..) => polars_bail!(
+                    SQLInterface: "a `PARTITION` time has no time zone; write it as `TIME` without one"
+                ),
+                SQLDataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+                    PartitionLiteral::TimestampTz(text)
+                },
+                SQLDataType::Timestamp(..) | SQLDataType::Datetime(_) => {
+                    PartitionLiteral::Timestamp(text)
+                },
+                _ => return Err(invalid()),
+            }
+        },
+        _ => return Err(invalid()),
+    })
+}
 
 /// A table of an attached catalog that a statement reads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -157,8 +290,11 @@ pub enum CatalogStatement {
         columns: Vec<String>,
         /// The query giving the rows, as SQL.
         query: String,
-        /// `OVERWRITE`: replace the table's rows.
-        overwrite: bool,
+        /// For `INSERT OVERWRITE`, which rows of the table it replaces.
+        overwrite: Option<PartitionOverwrite>,
+        /// The entries of `INSERT OVERWRITE ... PARTITION (...)`; empty without the clause.
+        /// A column with a value is not in the query: the value fills it.
+        partition: Vec<PartitionEntry>,
     },
     /// `DELETE FROM <name> [WHERE <condition>]`.
     Delete {
@@ -1272,10 +1408,9 @@ pub(crate) fn create_table_columns(columns: &[ColumnDef]) -> PolarsResult<(Schem
             not_null = Some(is_not_null);
         }
         let dtype = map_sql_dtype_to_polars(&col.data_type)?;
-        polars_ensure!(
-            schema.insert(name.into(), dtype).is_none(),
-            Duplicate: "column '{}' is defined more than once", name
-        );
+        schema
+            .try_insert(name.into(), dtype)
+            .map_err(|_| polars_err!(Duplicate: "column '{}' is defined more than once", name))?;
         if not_null == Some(true) {
             required.push(name.to_string());
         }

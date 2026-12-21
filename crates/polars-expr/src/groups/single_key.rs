@@ -13,6 +13,9 @@ use crate::hash_keys::{BLOCK_SIZE, HashKeys, MIN_PREFETCH_BUCKETS};
 
 /// Where a grouper keeps its keys and their groups.
 pub trait KeyStore<K>: Send + Sync + 'static {
+    /// The size of a hash table slot, in bytes.
+    const SLOT_BYTES: usize;
+
     fn new() -> Self;
 
     fn num_groups(&self) -> IdxSize;
@@ -63,6 +66,8 @@ pub struct InlineKeys<K> {
 }
 
 impl<K: GroupKey> KeyStore<K> for InlineKeys<K> {
+    const SLOT_BYTES: usize = size_of::<(K, IdxSize)>();
+
     fn new() -> Self {
         Self {
             table: HashTable::new(),
@@ -144,6 +149,8 @@ pub struct DenseKeys<K> {
 }
 
 impl<K: GroupKey> KeyStore<K> for DenseKeys<K> {
+    const SLOT_BYTES: usize = size_of::<IdxSize>();
+
     fn new() -> Self {
         Self {
             table: HashTable::new(),
@@ -445,6 +452,10 @@ where
 
     fn reserve(&mut self, additional: usize) {
         self.keys.reserve(additional, &self.random_state);
+    }
+
+    fn slot_bytes(&self) -> usize {
+        K::Store::SLOT_BYTES
     }
 
     fn num_groups(&self) -> IdxSize {

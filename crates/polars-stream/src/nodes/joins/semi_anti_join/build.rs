@@ -21,6 +21,7 @@ use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::flush::{BuildPlan, BuildTarget, JoinPartition};
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
 use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
+use crate::nodes::joins::utils::reserved_keys;
 use crate::nodes::joins::{BufferedStream, select_key_columns};
 
 #[derive(Default)]
@@ -50,16 +51,16 @@ pub struct GroupTableBuilder {
 }
 
 impl GroupTableBuilder {
-    /// Reserves room for a quarter more keys than `estimated_keys`. The rows are kept if `schema`
-    /// is given.
+    /// Reserves room for the `reserved_keys` of `estimated_keys`. The rows are kept if `schema` is
+    /// given.
     pub fn new(
         index: usize,
         grouper: &dyn Grouper,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         estimated_keys: usize,
     ) -> Self {
         let mut grouper = grouper.new_empty();
-        grouper.reserve(estimated_keys * 5 / 4);
+        grouper.reserve(reserved_keys(estimated_keys));
         Self {
             index,
             grouper,
@@ -216,6 +217,7 @@ impl BuildState {
             stats.add(&local.stats);
         }
         stats.estimated_keys = sketch.estimate() as u64;
+        stats.slot_bytes = grouper.slot_bytes();
 
         // Left rows without a hash (null keys when nulls aren't equal) never match, so an anti
         // join keeps them as frames of their own to output.
@@ -229,13 +231,13 @@ impl BuildState {
         // A table of a built left side keeps its rows, one of a built right side only its keys.
         let table_rows = stats.table_rows(false);
         let table_bytes = if left_is_build {
-            stats.all_tables_bytes(false)
+            stats.all_tables_bytes(false, state.num_pipelines)
         } else {
-            stats.key_table_bytes(table_rows)
+            stats.all_key_tables_bytes(state.num_pipelines)
         };
-        let spill_ctx = MostRecentSpillContext::new(
+        let spill_ctx = state.spill_context(
             "semi-anti-join-partition".into(),
-            state.task_metrics.clone(),
+            MostRecentSpillContext::new,
         );
         let plan = BuildPlan::new(table_bytes, table_rows, can_store, spill_ctx, tuning, state);
         let num_partitions = plan.num_partitions;

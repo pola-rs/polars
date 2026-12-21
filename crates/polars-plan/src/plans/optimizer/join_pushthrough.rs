@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use polars_core::prelude::PlIndexMap;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::idx_vec::UnitVec;
 use polars_utils::pl_str::PlSmallStr;
@@ -226,9 +226,9 @@ struct Candidate {
     between: Option<ExprIR>,
     inner_options: Arc<JoinOptionsIR>,
     outer_options: Arc<JoinOptionsIR>,
-    inner_schema: SchemaRef,
-    outer_schema: SchemaRef,
-    output_schema: SchemaRef,
+    inner_schema: Arc<Schema>,
+    outer_schema: Arc<Schema>,
+    output_schema: Arc<Schema>,
 }
 
 /// Match the pattern at `join` and check that the rewrite keeps the schema and the
@@ -541,7 +541,7 @@ struct PushdownCandidate {
     side_is_left: bool,
     s: Node,
     inner: Node,
-    inner_schema: SchemaRef,
+    inner_schema: Arc<Schema>,
     inner_options: Arc<JoinOptionsIR>,
     /// The semi join's options, keyed by the side's own column names.
     side_options: Arc<JoinOptionsIR>,

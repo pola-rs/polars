@@ -1,6 +1,7 @@
 //! Polars SQL
 //! This crate provides a SQL interface for Polars DataFrames
 #![deny(missing_docs)]
+mod action;
 mod catalog;
 mod context;
 mod copy;
@@ -31,22 +32,18 @@ mod subquery;
 mod subquery_group_by;
 mod subquery_outer_select;
 mod subquery_pull_up;
-#[cfg(any(
-    feature = "csv",
-    feature = "json",
-    feature = "parquet",
-    feature = "ipc"
-))]
 mod table_function_args;
 mod table_functions;
 mod time_travel;
 mod types;
 mod window_frames;
 
+pub use action::{CatalogAction, ContextChange, SqlAction, TableContents};
 pub use catalog::{
     CallArg, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead, CatalogRefKind,
     CatalogRefMode, CatalogRefSuffix, CatalogSortField, CatalogStatement, CatalogTable,
-    MergeClausePlan, MergePlan, MergeSourcePlan,
+    MergeClausePlan, MergePlan, MergeSourcePlan, PartitionEntry, PartitionLiteral,
+    PartitionOverwrite,
 };
 pub use context::{SQLContext, extract_table_identifiers};
 pub use copy::CopyToStdout;

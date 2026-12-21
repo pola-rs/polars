@@ -126,14 +126,54 @@ impl StackOptimizer {
                                 .to_field_impl(&ToFieldContext::new(expr_arena, schema))?;
 
                             let mut eval_schema = (**schema).clone();
-                            eval_schema
-                                .insert(get_pl_structfields_name(), struct_field.dtype().clone());
+                            eval_schema.with_column(
+                                get_pl_structfields_name(),
+                                struct_field.dtype().clone(),
+                            );
                             let eval_schema_idx = schema_stack.len();
                             schema_stack.push(Arc::new(eval_schema));
 
                             exprs.push((*expr, schema_idx, false));
                             for node in evaluation.iter().map(ExprIR::node).rev() {
                                 exprs.push((node, eval_schema_idx, false));
+                            }
+                        },
+                        #[cfg(feature = "dtype-union")]
+                        AExpr::UnionMatch {
+                            expr,
+                            names,
+                            arms,
+                            default,
+                            inputs,
+                        } => {
+                            // The default reads the inputs, and the arms also their variant as
+                            // `pl.element()`.
+                            let dtype = expr_arena
+                                .get(*expr)
+                                .to_dtype(&ToFieldContext::new(expr_arena, schema))?;
+                            let match_schema =
+                                crate::plans::union_match_schema(inputs, schema, expr_arena)?;
+                            let (expr, names, arms, default) =
+                                (*expr, names.clone(), arms.clone(), *default);
+                            let input_nodes: Vec<Node> = inputs.iter().map(|i| i.1).collect();
+                            let polars_core::prelude::DataType::Union(fields) = &dtype else {
+                                unreachable!("checked when lowering `union.match`")
+                            };
+                            exprs.push((expr, schema_idx, false));
+                            exprs.extend(input_nodes.into_iter().map(|i| (i, schema_idx, false)));
+                            let arm_schemas = names
+                                .iter()
+                                .map(|name| {
+                                    crate::plans::union_arm_schema(&match_schema, fields, name)
+                                })
+                                .collect::<PolarsResult<Vec<_>>>()?;
+                            if let Some(default) = default {
+                                exprs.push((default, schema_stack.len(), false));
+                                schema_stack.push(Arc::new(match_schema));
+                            }
+                            for (arm, arm_schema) in arms.into_iter().zip(arm_schemas).rev() {
+                                exprs.push((arm, schema_stack.len(), false));
+                                schema_stack.push(Arc::new(arm_schema));
                             }
                         },
                         expr => {

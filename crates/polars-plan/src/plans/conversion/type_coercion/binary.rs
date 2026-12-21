@@ -203,7 +203,10 @@ pub(super) fn coerced_binop_dtype(
             err_date_str_compare()?
         },
         #[cfg(feature = "dtype-time")]
-        (Time | Unknown(UnknownKind::Str), String, op) if op.is_comparison_or_bitwise() => {
+        (Time, String | Unknown(UnknownKind::Str), op)
+        | (String | Unknown(UnknownKind::Str), Time, op)
+            if op.is_comparison_or_bitwise() =>
+        {
             err_date_str_compare()?
         },
         // structs can be arbitrarily nested, leave the complexity to the caller for now.
@@ -337,6 +340,19 @@ pub(super) fn process_binary(
         unpack!(get_aexpr_and_type(expr_arena, node_left, input_schema));
     let (right, type_right): (&AExpr, DataType) =
         unpack!(get_aexpr_and_type(expr_arena, node_right, input_schema));
+
+    #[cfg(feature = "dtype-union")]
+    if matches!(
+        op,
+        Operator::Lt | Operator::Gt | Operator::LtEq | Operator::GtEq
+    ) {
+        for dtype in [&type_left, &type_right] {
+            polars_ensure!(
+                !dtype.contains_union(),
+                InvalidOperation: "`{op}` is not supported for `{dtype}`: unions have no order"
+            );
+        }
+    }
 
     match (&type_left, &type_right) {
         (Unknown(UnknownKind::Any), Unknown(UnknownKind::Any)) => return Ok(None),

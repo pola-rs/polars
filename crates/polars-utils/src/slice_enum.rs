@@ -1,7 +1,6 @@
 use std::num::NonZeroUsize;
 use std::ops::{Index, IndexMut, Range};
 
-use crate::IdxSize;
 use crate::pl_str::PlSmallStr;
 
 /// A selection of rows, resolved against the height of its input once that is known.
@@ -243,17 +242,6 @@ impl Slice {
             Some(len) => crate::format_pl_smallstr!("({offset}, {len})"),
             None => crate::format_pl_smallstr!("({offset}, ∞)"),
         }
-    }
-
-    /// Return the signed offset and the length, writing `IdxSize::MAX` for a length that runs to
-    /// the end or does not fit in an `IdxSize`.
-    // TODO: @3.0: Remove once the Python IR visitor takes an optional length.
-    pub fn to_legacy_signed_offset_len(&self) -> (i64, IdxSize) {
-        let (offset, len) = self.to_signed_offset_len();
-        let len = len.map_or(IdxSize::MAX, |len| {
-            IdxSize::try_from(len).unwrap_or(IdxSize::MAX)
-        });
-        (offset, len)
     }
 
     /// Return the slice that selects the same rows as applying `self` and then `next` at every

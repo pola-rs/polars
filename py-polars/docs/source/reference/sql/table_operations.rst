@@ -39,6 +39,8 @@ Table Operations
      - Append rows to a table, or replace its rows.
    * - :ref:`MERGE <merge>`
      - Update, delete and insert rows of a table in an attached catalog from a source.
+   * - :ref:`SET <set>`
+     - Choose what ``INSERT OVERWRITE`` of a table in an attached catalog replaces.
    * - :ref:`SHOW FUNCTIONS <show_functions>`
      - Returns the names of the SQL functions, optionally those that match a pattern.
    * - :ref:`SHOW SCHEMAS <show_schemas>`
@@ -846,7 +848,9 @@ INSERT
 ------
 Write rows to a table. ``INSERT INTO`` appends the rows of a ``VALUES`` list or a query.
 ``INSERT OVERWRITE`` replaces all rows of the table, in every partition. A ``WHERE`` in its
-query selects the new rows, not the rows replaced.
+query selects the new rows, not the rows replaced. On a catalog table, ``PARTITION (...)`` can
+limit it to the rows of given partition values, and :ref:`SET <set>` to the partitions that the
+new rows go to.
 
 Values fill the columns in order, or the listed columns. Other columns get NULL. A
 ``NOT NULL`` column of a catalog table needs a value. Numbers convert to any numeric type.
@@ -866,8 +870,32 @@ registered again. A query that reads the table itself, as in an incremental load
 
 On a table of a catalog attached with :meth:`SQLContext.register_catalog`, it writes the
 rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
-``INSERT OVERWRITE`` fails if that writer added rows, unless the table's
-``write.delete.isolation-level`` is ``snapshot``.
+``INSERT OVERWRITE`` fails if that writer added rows that it may replace: any rows, or after
+``SET partition_overwrite = 'dynamic'`` rows that may be in its partitions (see
+:ref:`SET <set>`). It does not fail if the table's ``write.delete.isolation-level`` is
+``snapshot``.
+
+On a catalog table, ``INSERT OVERWRITE <table> PARTITION (<column> = <value>, ...)`` replaces
+only the rows with those values, also in files written before the table's partitioning
+changed. If the query gives no rows, those rows are removed. The query gives the other
+columns, in table order.
+
+* The columns are the top-level columns of the table's ``identity`` partition fields, with
+  their exact names. ``FLOAT``, ``DOUBLE`` and nanosecond timestamp columns are not
+  supported. ``UUID``, ``BINARY`` and ``FIXED`` columns only take ``NULL``, and ``UUID``
+  columns are not supported after ``SET partition_overwrite = 'dynamic'``.
+* A value is a literal of the column's exact type: ``1.555`` for a ``DECIMAL(5, 2)`` column
+  is an error, not 1.56. A string may give a number, a date, a timestamp or a time. ``NULL``
+  matches the null partition.
+* A ``TIME`` column takes a time of day, such as ``TIME '12:00:00.5'``, exact to the
+  microsecond.
+* A ``TIMESTAMPTZ`` column takes a ``TIMESTAMPTZ`` value with a UTC offset, such as
+  ``TIMESTAMPTZ '2026-01-01 10:00:00+00:00'``. A ``TIMESTAMP`` column takes a ``TIMESTAMP``
+  value without one.
+* A column list is not supported with ``PARTITION``.
+* After ``SET partition_overwrite = 'dynamic'``, the values only fill their columns, and an
+  entry may have no value, such as ``PARTITION (region)``. Without that setting, such an
+  entry is an error.
 
 ``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, and
 ``INSERT OVERWRITE`` replaces its rows, with the table's current schema. The ``main`` branch
@@ -884,6 +912,8 @@ table's.
     INSERT INTO orders VALUES (1, 10), (2, 20)
     INSERT INTO lake.sales.orders (quantity, id) SELECT qty, order_id FROM staged
     INSERT OVERWRITE lake.sales.orders SELECT * FROM staged
+    INSERT OVERWRITE lake.sales.orders PARTITION (day = DATE '2026-01-01')
+        SELECT * EXCLUDE (day) FROM staged
     INSERT INTO lake.sales.orders.branch_audit SELECT * FROM staged
     INSERT INTO lake.sales.orders FOR VERSION AS OF 'audit' SELECT * FROM staged
 
@@ -939,6 +969,38 @@ rewritten, or changed the table's schema or partition spec.
     WHEN MATCHED AND s.cancelled THEN DELETE
     WHEN MATCHED THEN UPDATE SET status = s.status
     WHEN NOT MATCHED THEN INSERT (id, status) VALUES (s.id, s.status)
+
+.. _set:
+
+SET
+---
+Choose what :ref:`INSERT OVERWRITE <insert>` of a catalog table replaces, until the next
+``SET`` in the same context (also after a ``with`` block):
+
+* ``SET partition_overwrite = 'static'``, the default, replaces all rows of the table, or with
+  ``PARTITION (...)`` the rows with its values;
+* ``SET partition_overwrite = 'dynamic'`` replaces the rows of the partitions that the new
+  rows go to, and keeps the other partitions. If the query gives no rows, nothing changes.
+  An unpartitioned table counts as one partition. A column list must name every column the
+  partitions are built from (write ``NULL`` for the null partition). Rows that another writer
+  adds to other partitions at the same time do not make it fail, if the column statistics of
+  the new files show that they are in other partitions. Column statistics cannot tell buckets
+  apart, so with a ``bucket`` partition such rows can make it fail.
+
+``'dynamic'`` supports a table partitioned by columns and by the transforms ``year``,
+``month``, ``day``, ``hour`` (for dates in the years 1 to 9999), ``truncate`` and ``bucket``.
+It does not support a floating-point column, a ``uuid`` column (except for ``bucket``), a
+nanosecond timestamp, or a field of a nullable struct. Nor does it support a partition field
+that was removed from a format version 1 table, which stays as a ``void`` field. Registered
+tables ignore the setting: ``INSERT OVERWRITE`` replaces all their rows. There are no other
+settings.
+
+**Example:**
+
+.. code-block:: python
+
+    ctx.execute("SET partition_overwrite = 'dynamic'")
+    ctx.execute("INSERT OVERWRITE lake.sales.orders SELECT * FROM orders_of_today")
 
 .. _show_functions:
 

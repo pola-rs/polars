@@ -14,7 +14,9 @@ use polars_parquet::parquet::compression::{BrotliLevel, CompressionOptions};
 use polars_parquet::parquet::error::ParquetResult;
 use polars_parquet::parquet::metadata::{Descriptor, SchemaDescriptor};
 use polars_parquet::parquet::page::Page;
-use polars_parquet::parquet::schema::types::{ParquetType, PhysicalType};
+use polars_parquet::parquet::schema::types::{
+    GroupLogicalType, ParquetType, PhysicalType, PrimitiveLogicalType, PrimitiveType,
+};
 use polars_parquet::parquet::statistics::Statistics;
 use polars_parquet::parquet::write::{
     Compressor, DynIter, DynStreamingIterator, FileWriter, Version, WriteOptions,
@@ -298,4 +300,48 @@ fn test_read_parquet_with_columns() {
         .unwrap();
     assert_eq!(df_read.shape(), (3, 2));
     df_read.equals(&expected);
+}
+
+#[test]
+fn test_writers_reject_unrecognized_logical_type() {
+    use polars_parquet::parquet::schema::Repetition::Optional;
+
+    // a field whose logical type the reader didn't recognise ("u" below) has no annotation
+    // to write back, whether a leaf (top-level or nested) or a group; the error names it
+    let leaf = |name: &str, logical_type| {
+        let mut leaf = PrimitiveType::from_physical(name.into(), PhysicalType::Int64);
+        leaf.logical_type = logical_type;
+        ParquetType::PrimitiveType(leaf)
+    };
+    let group = |name: &str, logical_type, fields| {
+        ParquetType::from_group(name.into(), Optional, None, logical_type, fields, None)
+    };
+    let unrecognized = Some(PrimitiveLogicalType::Unrecognized);
+    let unrecognized_group = Some(GroupLogicalType::Unrecognized);
+    let fields = [
+        leaf("u", unrecognized),
+        group("g", None, vec![leaf("a", None), leaf("u", unrecognized)]),
+        group("u", unrecognized_group, vec![leaf("a", None)]),
+    ];
+    let options = WriteOptions {
+        write_statistics: true,
+        version: Version::V1,
+    };
+
+    for field in fields {
+        let schema = SchemaDescriptor::new("schema".into(), vec![leaf("x", None), field]);
+        let writer = FileWriter::try_new(Cursor::new(vec![]), schema.clone(), options, None, None);
+        let err = writer.err().unwrap().to_string();
+        assert!(err.contains("parquet column 'u'"), "{err}");
+
+        #[cfg(feature = "async")]
+        {
+            use polars_parquet::parquet::write::FileStreamer;
+
+            let mut buf = futures::io::Cursor::new(vec![]);
+            let mut streamer = FileStreamer::new(&mut buf, schema, options, None);
+            assert!(futures::executor::block_on(streamer.end(None)).is_err());
+            assert!(buf.into_inner().is_empty());
+        }
+    }
 }

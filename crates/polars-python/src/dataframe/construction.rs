@@ -232,7 +232,7 @@ impl PyDataFrame {
 fn temporal_dtypes(schema: &Schema) -> Vec<Option<&DataType>> {
     schema
         .iter_values()
-        .map(|dtype| dtype.contains_time_units().then_some(dtype))
+        .map(|dtype| dtype.contains_time_unit(|_| true).then_some(dtype))
         .collect()
 }
 

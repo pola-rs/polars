@@ -5,7 +5,9 @@ use polars_arrow::array::{MutableBinaryViewArray, Utf8ViewArray};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_async::executor::ALLOW_RAYON_THREADS;
 use polars_core::frame::{DataFrame, UniqueKeepStrategy};
-use polars_core::prelude::{DataType, IntoColumn, PlHashMap, PlHashSet, SortMultipleOptions};
+use polars_core::prelude::{
+    DataType, ExplodeOptions, IntoColumn, PlHashMap, PlHashSet, SortMultipleOptions,
+};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::series::Series;
@@ -28,7 +30,7 @@ use polars_plan::plans::{
     window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
-use polars_utils::aliases::PlIndexMap;
+use polars_utils::aliases::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
@@ -158,6 +160,28 @@ pub fn build_row_idx_stream(
     };
     let with_row_idx_node_key = phys_sm.insert(PhysNode::new(Arc::new(output_schema), kind));
     PhysStream::first(with_row_idx_node_key)
+}
+
+pub fn build_explode_stream(
+    input: PhysStream,
+    columns: Arc<[PlSmallStr]>,
+    options: ExplodeOptions,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+) -> PolarsResult<PhysStream> {
+    let function = FunctionIR::Explode {
+        columns: columns.clone(),
+        options,
+        schema: Default::default(),
+    };
+    let output_schema = function.schema(input.output_schema(phys_sm))?.into_owned();
+    let kind = PhysNodeKind::Explode {
+        input,
+        columns,
+        options,
+    };
+    Ok(PhysStream::first(
+        phys_sm.insert(PhysNode::new(output_schema, kind)),
+    ))
 }
 
 /// Adds a row index as the last sort key, so that a top-k node (which is not stable) keeps the
@@ -635,6 +659,16 @@ fn lower_ir_inner(
                     offset,
                 },
 
+                FunctionIR::Explode {
+                    columns,
+                    options,
+                    schema: _,
+                } => PhysNodeKind::Explode {
+                    input: phys_input,
+                    columns,
+                    options,
+                },
+
                 function if function.is_streamable() => {
                     let map = Arc::new(move |df| {
                         polars_mem_engine::function_ir::evaluate_function_ir(&function, df)
@@ -917,6 +951,8 @@ fn lower_ir_inner(
                     "pre_slice"
                 } else if unified_scan_args.include_file_paths.is_some() {
                     "include_file_paths"
+                } else if unified_scan_args.derived_columns().next().is_some() {
+                    "scan-derived columns"
                 } else if unified_scan_args.row_index.is_some() {
                     "row_index"
                 } else if predicate.is_some() {
@@ -1062,8 +1098,8 @@ fn lower_ir_inner(
                         },
                     ) as _,
                     #[cfg(feature = "python")]
-                    FileScanIR::PythonDataset {
-                        dataset_object: _,
+                    FileScanIR::Dataset {
+                        dataset: _,
                         cached_ir,
                     } => {
                         use crate::physical_plan::io::python_dataset::python_dataset_scan_to_reader_builder;
@@ -1076,6 +1112,10 @@ fn lower_ir_inner(
                             .expect("should be python scan");
 
                         python_dataset_scan_to_reader_builder(expanded_scan)
+                    },
+                    #[cfg(not(feature = "python"))]
+                    FileScanIR::Dataset { .. } => {
+                        polars_bail!(ComputeError: "dataset scan was not expanded")
                     },
 
                     #[cfg(feature = "scan_lines")]
@@ -1131,6 +1171,10 @@ fn lower_ir_inner(
                     let cloud_options = unified_scan_args.cloud_options.clone().map(Arc::new);
                     let file_schema = file_info.schema;
 
+                    let derived_columns: Vec<&str> = unified_scan_args
+                        .unread_derived_columns()
+                        .map(|name| name.as_str())
+                        .collect();
                     let (projected_schema, file_schema) =
                         multi_scan::functions::resolve_projections::resolve_projections(
                             &output_schema,
@@ -1145,6 +1189,7 @@ fn lower_ir_inner(
                                 .include_file_paths
                                 .as_ref()
                                 .map(|x| x.as_str()),
+                            &derived_columns,
                         );
 
                     let file_projection_builder = ProjectionBuilder::new(
@@ -1216,6 +1261,8 @@ fn lower_ir_inner(
                         missing_columns_policy: unified_scan_args.missing_columns_policy,
                         forbid_extra_columns,
                         include_file_paths: unified_scan_args.include_file_paths,
+                        file_row_position: unified_scan_args.file_row_position,
+                        source_metadata: Box::new(unified_scan_args.source_metadata),
                         deletion_files,
                         table_statistics: unified_scan_args.table_statistics,
                         file_schema,
@@ -1842,7 +1889,12 @@ fn lower_ir_inner(
             // Create the key expressions.
             let all_col_names = input_schema.iter_names().cloned().collect_vec();
             let key_names = if let Some(subset) = &options.subset {
-                subset.to_vec()
+                subset
+                    .iter()
+                    .cloned()
+                    .collect::<PlIndexSet<_>>()
+                    .into_iter()
+                    .collect_vec()
             } else {
                 all_col_names.clone()
             };
@@ -1852,7 +1904,7 @@ fn lower_ir_inner(
                 .iter()
                 .map(|name| {
                     group_by_output_schema
-                        .insert(name.clone(), input_schema.get(name).unwrap().clone());
+                        .with_column(name.clone(), input_schema.get(name).unwrap().clone());
                     ExprIR::from_column_name(name.clone(), expr_arena)
                 })
                 .collect_vec();
@@ -1897,7 +1949,7 @@ fn lower_ir_inner(
             {
                 let distinct_name = unique_column_name();
                 let mut distinct_out_schema = (**input_schema).clone();
-                distinct_out_schema.insert(distinct_name.clone(), DataType::Boolean);
+                distinct_out_schema.with_column(distinct_name.clone(), DataType::Boolean);
                 let is_first_distinct_node = phys_sm.insert(PhysNode::new(
                     Arc::new(distinct_out_schema),
                     PhysNodeKind::IsFirstDistinct {
@@ -1977,7 +2029,7 @@ fn lower_ir_inner(
                 .filter(|name| !key_name_set.contains(*name))
                 .map(|name| {
                     group_by_output_schema
-                        .insert(name.clone(), input_schema.get(name).unwrap().clone());
+                        .with_column(name.clone(), input_schema.get(name).unwrap().clone());
                     let col_expr = expr_arena.add(AExpr::Column(name.clone()));
                     use UniqueKeepStrategy::*;
                     let agg_expr = match options.keep_strategy {
@@ -1993,7 +2045,7 @@ fn lower_ir_inner(
             if options.keep_strategy == UniqueKeepStrategy::None {
                 // Track the length so we can filter out non-unique keys later.
                 let name = unique_column_name();
-                group_by_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
+                group_by_output_schema.with_column(name.clone(), DataType::IDX_DTYPE);
                 aggs.push(ExprIR::new(
                     expr_arena.add(AExpr::Len),
                     OutputName::Alias(name),

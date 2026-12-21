@@ -24,7 +24,6 @@ mod join_pushthrough;
 mod join_runtime_filter;
 mod join_utils;
 pub(crate) use join_utils::ExprOrigin;
-#[cfg(feature = "python")]
 mod aggregate_from_statistics;
 pub mod call_dsl_resolvers;
 mod expand_datasets;
@@ -259,7 +258,6 @@ pub fn optimize(
     }
 
     // Gives the dataset scans the statistics that the join passes need.
-    #[cfg(feature = "python")]
     if opt_flags.join_order() && get_or_init_members!().has_joins {
         expand_datasets::expand_datasets_early(
             root,
@@ -329,7 +327,6 @@ pub fn optimize(
     }
 
     // Runs after the pushdowns, and before CSE pulls the aggregates out of their select.
-    #[cfg(feature = "python")]
     if !opt_flags.eager() && opt_flags.projection_pushdown() {
         aggregate_from_statistics::aggregate_from_statistics(root, ir_arena, expr_arena)?;
     }

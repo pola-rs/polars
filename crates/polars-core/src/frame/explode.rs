@@ -102,7 +102,7 @@ impl DataFrame {
             } else {
                 polars_bail!(
                     ShapeMismatch: "exploded column(s) {:?} doesn't have the same length: {} \
-                    as the dataframe: {}", exploded.name(), exploded.name(), df.height(),
+                    as the dataframe: {}", exploded.name(), exploded.len(), df.height(),
                 );
             }
             Ok(())

@@ -402,9 +402,20 @@ impl PySeries {
     }
 
     #[staticmethod]
-    fn new_null(name: &str, values: &Bound<PyAny>, _strict: bool) -> PyResult<Self> {
-        let len = values.len()?;
-        Ok(Series::new_null(name.into(), len).into())
+    fn new_null(name: &str, values: &Bound<PyAny>, strict: bool) -> PyResult<Self> {
+        if strict {
+            for v in values.try_iter()? {
+                let v = v?;
+                if !v.is_none() {
+                    return Err(PyTypeError::new_err(format!(
+                        "unexpected value while building Series of type Null; found value of type {}: {}",
+                        v.get_type().name()?,
+                        v.repr()?
+                    )));
+                }
+            }
+        }
+        Ok(Series::new_null(name.into(), values.len()?).into())
     }
 
     #[staticmethod]

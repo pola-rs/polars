@@ -11,7 +11,7 @@ use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
 
 use crate::catalog::{CatalogAlter, CatalogRefKind, CatalogRefMode};
-use crate::macros::{MacroStatement, parse_macro_statement};
+use crate::macros::{MacroStatement, parse_macro_statement, unparenthesize_positions};
 use crate::sql_expr::{sql_parser, to_sql_interface_err};
 
 /// A statement that sqlparser does not parse.
@@ -76,7 +76,9 @@ pub(crate) fn parse_statements_or_alter(
             return Ok(Err(OtherStatement::Macro(stmt)));
         },
     }
-    Ok(Ok(taken.attach(query, parser.parse_statements())?))
+    let mut statements = taken.attach(query, parser.parse_statements())?;
+    statements.iter_mut().for_each(unparenthesize_positions);
+    Ok(Ok(statements))
 }
 
 /// The single statement of `query`, or the statement that sqlparser does not parse.

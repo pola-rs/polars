@@ -36,6 +36,7 @@ use sqlparser::ast::{
 
 use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
+use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
@@ -632,16 +633,11 @@ impl VisitorMut for AggregateColumns<'_> {
 
 /// Whether an aggregate is 0 over no rows rather than NULL.
 fn zero_over_no_rows(ctx: &SQLContext, aggregate: &SQLExpr) -> bool {
-    use PolarsSQLFunctions::*;
     let SQLExpr::Function(function) = aggregate else {
         return false;
     };
-    match PolarsSQLFunctions::try_from_sql(function, ctx) {
-        Ok(Count | CountIf | Total) => true,
-        #[cfg(feature = "approx_unique")]
-        Ok(ApproxCountDistinct) => true,
-        _ => false,
-    }
+    PolarsSQLFunctions::try_from_sql(function, ctx)
+        .is_ok_and(|f| f.value_over_no_rows() == Some(ValueOverNoRows::Zero))
 }
 
 /// Puts the domain table in front of the first FROM item.
@@ -1193,10 +1189,12 @@ impl SQLContext {
                 // A derived table that reads a query further out, whose columns are named by
                 // its SELECT items. Only their names are read.
                 Err(_) if let Some(names) = derived_column_names(self, factor) => Arc::new(
-                    names
-                        .into_iter()
-                        .map(|name| Field::new(name, DataType::Unknown(Default::default())))
-                        .collect(),
+                    Schema::from_iter_check_duplicates(
+                        names
+                            .into_iter()
+                            .map(|name| Field::new(name, DataType::Unknown(Default::default()))),
+                    )
+                    .ok()?,
                 ),
                 // A derived table that reads the relations of `lf` is a LATERAL join itself.
                 Err(_) => {
@@ -1237,7 +1235,7 @@ impl SQLContext {
                     && schema.contains(name)
                     && let Some(table_name) = &table_name
                 {
-                    schema.insert(format_pl_smallstr!("{name}:{table_name}"), dtype.clone());
+                    schema.with_column(format_pl_smallstr!("{name}:{table_name}"), dtype.clone());
                 }
             }
             schema.merge((*factor_schema).clone());

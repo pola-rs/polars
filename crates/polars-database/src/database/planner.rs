@@ -516,7 +516,7 @@ fn is_mariadb(session: &mut dyn DatabaseSession) -> bool {
 /// Polars first needs the schema. Partitions and SQL are left to [`compile_scan`].
 pub fn resolve_scan(
     options: Arc<DatabaseScanOptions>,
-    user_schema: Option<SchemaRef>,
+    user_schema: Option<Arc<Schema>>,
 ) -> PolarsResult<DatabaseScanConfig> {
     let object = object_info(&options.connection)?;
     let dialect = detect_dialect(&options.connection, options.dialect, object.as_ref())?;
@@ -633,7 +633,8 @@ pub fn resolve_scan(
         {
             polars_bail!(
                 InvalidOperation:
-                "this query can't be partitioned: its ORDER BY would only order the rows                 within each partition; pass partition_on=None, or sort after the scan"
+                "this query can't be partitioned: its ORDER BY would only order the rows \
+                 within each partition; pass partition_on=None, or sort after the scan"
             );
         }
         // `SELECT …; -- done`: the trailing `;` and comments can't go inside `(...)`.
@@ -725,7 +726,7 @@ pub fn resolve_scan(
     let mut resolution: Option<Vec<String>> = None;
     let mut mixed_found: Vec<PlSmallStr> = Vec::new();
     let mut bigquery_sampled_schema = Schema::default();
-    let schema: SchemaRef;
+    let schema: Arc<Schema>;
     // the query columns SQL Server declares `money` or `smallmoney`
     let mut money_columns: PlHashMap<PlSmallStr, String> = PlHashMap::default();
     let volatility_unchecked = user_schema.is_some();
@@ -1857,12 +1858,9 @@ fn in_utc(dtype: &DataType) -> DataType {
         DataType::List(inner) => DataType::List(Box::new(in_utc(inner))),
         DataType::Array(inner, width) => DataType::Array(Box::new(in_utc(inner)), *width),
         DataType::Map(key, value) => DataType::Map(Box::new(in_utc(key)), Box::new(in_utc(value))),
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|f| Field::new(f.name().clone(), in_utc(f.dtype())))
-                .collect(),
-        ),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.map_values(|f| in_utc(f.dtype())).into())
+        },
         dt => dt.clone(),
     }
 }
@@ -3297,7 +3295,9 @@ fn bigquery_has_unknown_leaf(dtype: &DataType) -> bool {
     match dtype {
         DataType::Null => true,
         DataType::List(inner) => bigquery_has_unknown_leaf(inner),
-        DataType::Struct(fields) => fields.iter().any(|f| bigquery_has_unknown_leaf(f.dtype())),
+        DataType::Struct(fields) => fields
+            .iter_field_refs()
+            .any(|f| bigquery_has_unknown_leaf(f.dtype())),
         _ => false,
     }
 }
@@ -3328,20 +3328,21 @@ fn fill_bigquery_unknown(dtype: &mut DataType, sampled: Option<&DataType>) -> Op
         },
         (DataType::Struct(fields), sampled) => {
             let sampled: PlHashMap<_, _> = match sampled {
-                Some(DataType::Struct(fields)) => {
-                    fields.iter().map(|f| (f.name(), f.dtype())).collect()
-                },
+                Some(DataType::Struct(fields)) => fields
+                    .iter_field_refs()
+                    .map(|f| (f.name(), f.dtype()))
+                    .collect(),
                 _ => PlHashMap::new(),
             };
-            let observed = fields
-                .iter_mut()
-                .filter_map(|field| {
-                    let inferred = sampled.get(&field.name).copied();
-                    fill_bigquery_unknown(&mut field.dtype, inferred)
-                        .map(|dtype| Field::new(field.name.clone(), dtype))
-                })
-                .collect::<Vec<_>>();
-            (!observed.is_empty()).then_some(DataType::Struct(observed))
+            let mut observed = PlHashMap::new();
+            for (name, dtype) in Arc::make_mut(fields).iter_mut() {
+                if let Some(o) = fill_bigquery_unknown(dtype, sampled.get(name).copied()) {
+                    observed.insert(name.clone(), o);
+                }
+            }
+            (!observed.is_empty()).then(|| {
+                DataType::Struct(fields.filter_map_values(|f| observed.remove(f.name)).into())
+            })
         },
         _ => None,
     }
@@ -3645,7 +3646,7 @@ fn discover_schema(
                     .as_ref()
                     .is_none_or(|overrides| !overrides.contains(name))
             {
-                bigquery_sampled_schema.insert(name.clone(), observed);
+                bigquery_sampled_schema.with_column(name.clone(), observed);
             }
         } else if dtype.is_null() {
             *dtype = DataType::String;
@@ -4001,14 +4002,12 @@ pub(crate) fn check_mssql_text_size(limit: i64, config: &DatabaseScanConfig) -> 
 /// What [`check_mssql_text_size`] refuses: the columns read, and the SQL that reads them.
 fn mssql_text_size_cuts(read: &[&ColumnMeta], sqls: &[&str]) -> Vec<String> {
     fn text_or_bytes(d: &DataType) -> bool {
-        match d {
-            DataType::List(inner) | DataType::Array(inner, _) => text_or_bytes(inner),
-            DataType::Struct(fields) => fields.iter().any(|f| text_or_bytes(f.dtype())),
+        d.satisfies_recursive(|d| match d {
             DataType::String | DataType::Binary | DataType::BinaryOffset | DataType::Unknown(_) => {
                 true
             },
             d => d.is_categorical() || d.is_enum() || d.is_object(),
-        }
+        })
     }
     let long_type = |t: &str| {
         let t = t.trim().to_ascii_lowercase();
@@ -4521,7 +4520,8 @@ fn source_volatility(
             None => {
                 // can't tell: as for the other lookups that fail
                 out.volatile = Some(
-                    "a macro the database couldn't list (one of an operator's or a built-in's                     name may be volatile)"
+                    "a macro the database couldn't list (one of an operator's or a built-in's \
+                     name may be volatile)"
                         .into(),
                 );
                 out.all_columns = true;
@@ -5184,6 +5184,29 @@ mod tests {
         assert!(mssql_text_size_cuts(&[&money], &plain).is_empty());
         let converted = ["SELECT CAST(CAST([m] AS DECIMAL(19, 4)) AS NVARCHAR(MAX)) FROM [t]"];
         assert_eq!(mssql_text_size_cuts(&[&money], &converted).len(), 1);
+    }
+
+    #[test]
+    fn mssql_text_size_refuses_text_in_extension_dtypes() {
+        use polars_core::datatypes::extension::get_extension_type_or_generic;
+
+        // `schema=` leaves the database type unknown
+        let ext = DataType::Extension(
+            get_extension_type_or_generic("test.text", &DataType::String, None),
+            Box::new(DataType::String),
+        );
+        let c = ColumnMeta {
+            name: "e".into(),
+            dtype: ext,
+            db_type: None,
+            strings: crate::database::dialect::StringSemantics::UNKNOWN,
+            is_key: false,
+            comparable: true,
+        };
+        assert_eq!(
+            mssql_text_size_cuts(&[&c], &["SELECT [e] FROM [t]"]),
+            ["'e'"]
+        );
     }
 
     #[test]

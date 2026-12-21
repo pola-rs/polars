@@ -107,6 +107,15 @@ impl AExpr {
                 .schema
                 .get_field(name)
                 .ok_or_else(|| ctx.schema.column_not_found_err(name)),
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(input) => match input {
+                UnionMatchCapture::Column(name) => Column(name.clone()).to_field_impl(ctx),
+                #[cfg(feature = "dtype-struct")]
+                UnionMatchCapture::Field(name) => StructField(name.clone()).to_field_impl(ctx),
+                #[cfg(not(feature = "dtype-struct"))]
+                UnionMatchCapture::Field(_) => Err(polars_err!(invalid_field_use)),
+                UnionMatchCapture::Element => Element.to_field_impl(ctx),
+            },
             #[cfg(feature = "dtype-struct")]
             StructField(name) => {
                 let struct_field = ctx
@@ -118,15 +127,9 @@ impl AExpr {
                         InvalidOperation: "expected `Struct` dtype for `with_fields` Expr, got `{}`", 
                         struct_field.dtype()));
                 };
-                // @NOTE. Linear search performance is not ideal. An alternative approach
-                // would be to map each field to a new column with a temporary name (see streaming engine),
-                // and extend the schema accordingly.
-                for f in fields {
-                    if f.name() == name {
-                        return Ok(f.clone());
-                    }
-                }
-                Err(PolarsError::StructFieldNotFound(name.to_string().into()))
+                fields
+                    .get_field(name)
+                    .ok_or_else(|| PolarsError::StructFieldNotFound(name.to_string().into()))
             },
             Literal(sv) => Ok(match sv {
                 LiteralValue::Series(s) => s.field().into_owned(),
@@ -241,6 +244,7 @@ impl AExpr {
             },
             Cast { expr, dtype, .. } => {
                 let field = ctx.arena.get(*expr).to_field_impl(ctx)?;
+                field.dtype().ensure_union_cast(dtype)?;
                 Ok(Field::new(field.name().clone(), dtype.clone()))
             },
             Ternary { truthy, falsy, .. } => {
@@ -283,6 +287,39 @@ impl AExpr {
                 let out = function.get_field(ctx.schema, &fields)?;
                 Ok(out)
             },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch {
+                expr,
+                names,
+                arms,
+                default,
+                inputs,
+            } => {
+                let field = ctx.arena.get(*expr).to_field_impl(ctx)?;
+                let DataType::Union(fields) = field.dtype() else {
+                    polars_bail!(InvalidOperation: "`union.match` requires a Union dtype, got `{}`", field.dtype());
+                };
+                let match_schema = union_match_schema(inputs, ctx.schema, ctx.arena)?;
+                let mut dtypes = Vec::with_capacity(arms.len() + 1);
+                for (name, arm) in names.iter().zip(arms) {
+                    let arm_schema = union_arm_schema(&match_schema, fields, name)?;
+                    let dt = ctx
+                        .arena
+                        .get(*arm)
+                        .to_field_impl(&ToFieldContext::new(ctx.arena, &arm_schema))?
+                        .dtype;
+                    dtypes.push(dt);
+                }
+                if let Some(default) = default {
+                    let dt = ctx
+                        .arena
+                        .get(*default)
+                        .to_field_impl(&ToFieldContext::new(ctx.arena, &match_schema))?
+                        .dtype;
+                    dtypes.push(dt);
+                }
+                Ok(Field::new(field.name, union_match_dtype(names, &dtypes)?))
+            },
             Eval {
                 expr,
                 evaluation,
@@ -314,7 +351,8 @@ impl AExpr {
             } => {
                 let struct_field = ctx.arena.get(*expr).to_field_impl(ctx)?;
                 let mut evaluation_schema = ctx.schema.clone();
-                evaluation_schema.insert(get_pl_structfields_name(), struct_field.dtype().clone());
+                evaluation_schema
+                    .with_column(get_pl_structfields_name(), struct_field.dtype().clone());
 
                 let eval_fields = func_args_to_fields(
                     evaluation,
@@ -331,21 +369,20 @@ impl AExpr {
                     StructEvalVariant::WithFields => {
                         let mut fields_map =
                             PlIndexMap::with_capacity(expr_fields.len() + eval_fields.len());
-                        for field in expr_fields {
+                        for field in expr_fields.iter_field_refs() {
                             fields_map.insert(field.name(), field.dtype());
                         }
                         for field in &eval_fields {
                             fields_map.insert(field.name(), field.dtype());
                         }
-                        DataType::Struct(
+                        DataType::new_struct(
                             fields_map
                                 .iter()
-                                .map(|(&name, &dtype)| Field::new(name.clone(), dtype.clone()))
-                                .collect(),
+                                .map(|(&name, &dtype)| Field::new(name.clone(), dtype.clone())),
                         )
                     },
                     // Drop the fields of the input Struct that are not selected.
-                    StructEvalVariant::Select => DataType::Struct(eval_fields),
+                    StructEvalVariant::Select => DataType::try_new_struct(eval_fields)?,
                 };
 
                 let mut out = struct_field.clone();
@@ -379,7 +416,7 @@ impl AExpr {
                         ctx.arena.get(input[1].node())
                 {
                     polars_ensure!(*index < *width as i128 && *index >= -(*width as i128),
-                        ComputeError: "get index {index:?} is out of bounds for array of width {width:?}"
+                        OutOfBounds: "get index {index:?} is out of bounds for array of width {width:?}"
                     )
                 }
 
@@ -455,6 +492,8 @@ impl AExpr {
             },
             #[cfg(feature = "dtype-struct")]
             StructEval { expr, .. } => expr_arena.get(*expr).to_name(expr_arena),
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { expr, .. } => expr_arena.get(*expr).to_name(expr_arena),
             Function {
                 input, function, ..
             } => match function.output_name().and_then(|v| v.into_inner()) {
@@ -463,6 +502,11 @@ impl AExpr {
                 None => input[0].output_name().clone(),
             },
             Column(name) | EvalColumn(name) => name.clone(),
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(input) => match input {
+                UnionMatchCapture::Column(name) | UnionMatchCapture::Field(name) => name.clone(),
+                UnionMatchCapture::Element => PlSmallStr::EMPTY,
+            },
             #[cfg(feature = "dtype-struct")]
             StructField(name) => name.clone(),
             Literal(lv) => lv.output_column_name().clone(),
@@ -482,7 +526,45 @@ pub fn eval_schema(
     for field in func_args_to_fields(columns, &ToFieldContext::new(arena, schema))? {
         out.with_column(field.name, field.dtype);
     }
-    out.insert(get_pl_element_name(), element_dtype.clone());
+    out.with_column(get_pl_element_name(), element_dtype.clone());
+    Ok(out)
+}
+
+/// The schema that the `default` of a `union.match` is resolved against, which holds its
+/// `inputs` only, under their [`UnionMatchCapture::local_name`].
+#[cfg(feature = "dtype-union")]
+pub fn union_match_schema(
+    inputs: &[(UnionMatchCapture, Node)],
+    schema: &Schema,
+    arena: &Arena<AExpr>,
+) -> PolarsResult<Schema> {
+    let ctx = ToFieldContext::new(arena, schema);
+    let mut out = Schema::with_capacity(inputs.len() + 1);
+    let mut fields = Schema::default();
+    for (capture, node) in inputs {
+        let dtype = arena.get(*node).to_dtype(&ctx)?;
+        match capture {
+            UnionMatchCapture::Field(name) => fields.with_column(name.clone(), dtype),
+            capture => out.with_column(capture.local_name(), dtype),
+        };
+    }
+    #[cfg(feature = "dtype-struct")]
+    if !fields.is_empty() {
+        out.with_column(
+            get_pl_structfields_name(),
+            DataType::Struct(Arc::new(fields)),
+        );
+    }
+    Ok(out)
+}
+
+/// The schema that the arm for the variant `name` of a `union.match` is resolved against:
+/// `schema`, that of its `default`, with the variant as the element.
+#[cfg(feature = "dtype-union")]
+pub fn union_arm_schema(schema: &Schema, fields: &UnionFields, name: &str) -> PolarsResult<Schema> {
+    let mut out = schema.clone();
+    let variant = fields.variant(fields.try_index_of(name)?).dtype().clone();
+    out.with_column(get_pl_element_name(), variant);
     Ok(out)
 }
 
@@ -500,13 +582,12 @@ fn func_args_to_fields(input: &[ExprIR], ctx: &ToFieldContext) -> PolarsResult<V
 
 #[cfg(feature = "dtype-struct")]
 pub(crate) fn get_struct_numeric_dtype(
-    fields: &[Field],
+    fields: &Schema,
     numeric: &DataType,
     op: Operator,
 ) -> PolarsResult<DataType> {
     fields
-        .iter()
-        .map(|field| {
+        .try_map_values(|field| {
             let dtype = match field.dtype() {
                 DataType::Struct(fields) => get_struct_numeric_dtype(fields, numeric, op)?,
                 DataType::Duration(_) if op == Operator::Multiply => field.dtype().clone(),
@@ -569,10 +650,9 @@ pub(crate) fn get_struct_numeric_dtype(
                     dtype,
                 ),
             };
-            Ok(Field::new(field.name.clone(), dtype))
+            Ok(dtype)
         })
-        .collect::<PolarsResult<Vec<_>>>()
-        .map(DataType::Struct)
+        .map(|fields| DataType::Struct(fields.into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -905,8 +985,8 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
             let mut fields = Vec::with_capacity(a.len());
             // In case b.len() == 1, we broadcast the first field (b[0]).
             // Safety is assured by the constraints above.
-            let b_iter = (0..a.len()).map(|i| b.get(i.min(b.len() - 1)).unwrap());
-            for (left, right) in a.iter().zip(b_iter) {
+            let b_iter = (0..a.len()).map(|i| b.field_at(i.min(b.len() - 1)).unwrap());
+            for (left, right) in a.iter_field_refs().zip(b_iter) {
                 let name = left.name.clone();
                 let (left, right) = (left.dtype(), right.dtype());
                 if !(left.is_numeric() && right.is_numeric()) {
@@ -917,7 +997,7 @@ fn get_truediv_dtype(left_dtype: &DataType, right_dtype: &DataType) -> PolarsRes
                 let field = Field::new(name, get_truediv_dtype(left, right)?);
                 fields.push(field);
             }
-            Struct(fields)
+            DataType::new_struct(fields)
         },
         #[cfg(feature = "dtype-struct")]
         (Struct(fields), numeric) | (numeric, Struct(fields)) if numeric.is_primitive_numeric() => {

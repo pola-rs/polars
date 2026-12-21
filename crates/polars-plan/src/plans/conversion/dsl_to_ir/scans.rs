@@ -44,6 +44,11 @@ pub(super) async fn dsl_to_ir(
     if is_not_cached {
         let unified_scan_args = unified_scan_args_box.as_mut();
 
+        if matches!(&*scan_type, FileScanDsl::TableDataset { .. }) {
+            // A `key=value` in the path of a table does not add a column.
+            unified_scan_args.hive_options = HiveOptions::new_disabled();
+        }
+
         if let Some(hive_schema) = unified_scan_args.hive_options.schema.as_deref() {
             match unified_scan_args.hive_options.enabled {
                 // Enable hive_partitioning if it is unspecified but a non-empty hive_schema given
@@ -62,7 +67,10 @@ pub(super) async fn dsl_to_ir(
         let sources_before_expansion = &sources;
 
         let mut bytes_per_source = unified_scan_args.source_sizes.clone();
-        let sources = if !unified_scan_args.expand_paths {
+        let sources = if let FileScanDsl::TableDataset { table } = &*scan_type {
+            // Not a file to read, but no source at all would be an empty scan.
+            ScanSources::Paths(Buffer::from_owner([table.path().clone()]))
+        } else if !unified_scan_args.expand_paths {
             sources.clone()
         } else {
             match &*scan_type {
@@ -91,6 +99,7 @@ pub(super) async fn dsl_to_ir(
                     // so we just give a dummy path here.
                     ScanSources::Paths(Buffer::from_owner([PlRefPath::new("PL_PY_DSET")]))
                 },
+                FileScanDsl::TableDataset { .. } => unreachable!(),
                 #[cfg(feature = "scan_lines")]
                 FileScanDsl::Lines { .. } => sources.expand_paths(unified_scan_args).await?,
                 FileScanDsl::ExpandedPaths { .. } => {
@@ -154,7 +163,7 @@ pub(super) async fn dsl_to_ir(
                 unified_scan_args.hive_options.schema.clone(),
                 match file_schema {
                     Either::Left(v) => {
-                        owned = Some(Schema::from_arrow_schema(v.as_ref()));
+                        owned = Some(Schema::from_arrow_schema(v.as_ref())?);
                         owned.as_ref().unwrap()
                     },
                     Either::Right(v) => v.as_ref(),
@@ -186,6 +195,38 @@ pub(super) async fn dsl_to_ir(
             }
 
             schema.insert_at_index(schema.len(), file_path_col.clone(), DataType::String)?;
+        }
+
+        #[cfg(feature = "parquet")]
+        let is_parquet = matches!(&*scan_type, FileScanDsl::Parquet { .. });
+        #[cfg(not(feature = "parquet"))]
+        let is_parquet = false;
+        // Per-source values follow the given sources, so none may expand.
+        polars_ensure!(
+            unified_scan_args.source_metadata.is_empty() || !unified_scan_args.expand_paths,
+            InvalidOperation: "per-source values need path expansion disabled"
+        );
+        if unified_scan_args.derived_columns().next().is_some()
+            || !unified_scan_args.source_metadata.is_empty()
+        {
+            // Hive columns, given or parsed from the paths, hold other values.
+            let hive_schema = (hive_parts.as_ref().map(|h| h.schema().clone()))
+                .or_else(|| unified_scan_args.hive_options.schema.clone());
+            let hive_names: Vec<&str> = hive_schema
+                .iter()
+                .flat_map(|s| s.iter_names().map(|n| n.as_str()))
+                .collect();
+            unified_scan_args.resolve_derived_columns(
+                is_parquet,
+                sources.len(),
+                Arc::make_mut(&mut file_info.schema),
+                false,
+                &hive_names,
+            )?;
+            // Footer statistics under these names do not describe the computed values.
+            file_info
+                .stats
+                .exclude_columns(unified_scan_args.derived_columns().map(|(name, _, _)| name));
         }
 
         unified_scan_args.projection = if let Some(file_schema) = file_info.reader_schema.as_ref() {
@@ -237,6 +278,37 @@ pub(super) async fn dsl_to_ir(
     Ok(())
 }
 
+/// `schema` is called on a blocking thread.
+async fn dataset_file_info(
+    dataset: Dataset,
+    schema: impl FnOnce() -> PolarsResult<Arc<Schema>> + Send + 'static,
+    unified_scan_args: &UnifiedScanArgs,
+    exact_row_count: Option<u64>,
+) -> PolarsResult<(FileInfo, FileScanIR)> {
+    use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
+
+    let mut schema = AbortOnDropHandle(ASYNC.spawn_blocking(schema))
+        .await
+        .unwrap()?;
+    let reader_schema = schema.clone();
+
+    if let Some(row_index) = &unified_scan_args.row_index {
+        insert_row_index_to_schema(Arc::make_mut(&mut schema), row_index.name.clone())?;
+    }
+
+    Ok((
+        FileInfo {
+            schema,
+            reader_schema: Some(Either::Right(reader_schema)),
+            stats: exact_row_count.map_or_else(ScanStats::unknown, ScanStats::exact_rows),
+        },
+        FileScanIR::Dataset {
+            dataset,
+            cached_ir: Default::default(),
+        },
+    ))
+}
+
 pub(super) fn insert_row_index_to_schema(
     schema: &mut Schema,
     name: PlSmallStr,
@@ -259,7 +331,7 @@ pub(super) fn insert_row_index_to_schema(
 fn prepare_output_schema(
     mut schema: Schema,
     row_index: Option<&RowIndex>,
-) -> PolarsResult<SchemaRef> {
+) -> PolarsResult<Arc<Schema>> {
     if let Some(rc) = row_index {
         insert_row_index_to_schema(&mut schema, rc.name.clone())?;
     }
@@ -270,7 +342,7 @@ fn prepare_output_schema(
 fn prepare_schemas(
     mut schema: Schema,
     row_index: Option<&RowIndex>,
-) -> PolarsResult<(SchemaRef, SchemaRef)> {
+) -> PolarsResult<(Arc<Schema>, Arc<Schema>)> {
     Ok(if let Some(rc) = row_index {
         let reader_schema = schema.clone();
         insert_row_index_to_schema(&mut schema, rc.name.clone())?;
@@ -575,7 +647,7 @@ pub(super) async fn parquet_file_info(
     };
 
     let schema = prepare_output_schema(
-        Schema::from_arrow_schema(resolved.reader_schema.as_ref()),
+        Schema::from_arrow_schema(resolved.reader_schema.as_ref())?,
         row_index,
     )?;
 
@@ -585,7 +657,7 @@ pub(super) async fn parquet_file_info(
     };
 
     let columns = if use_statistics {
-        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref());
+        let file_0_schema = Schema::from_arrow_schema(resolved.reader_schema.as_ref())?;
         let matching = match column_mapping {
             Some(mapping) => ColumnMatching::Mapped(mapping),
             None => ColumnMatching::ByName(&file_0_schema),
@@ -651,12 +723,17 @@ pub(crate) async fn planning_footers(
         None => ColumnMatching::ByName(&file_columns),
     };
     let metadata: Vec<_> = metadata_per_source.iter_resolved().collect();
-    let columns = parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
+    let mut columns =
+        parquet_column_stats(&metadata, metadata_per_source.is_full(), matching, true);
+    // A mapping can give a file column the name of a computed column.
+    for (name, _, _) in unified_scan_args.derived_columns() {
+        columns.remove(name);
+    }
     (metadata_per_source, columns)
 }
 
 /// The columns of `schema`, the scan's output schema, that come from the files: without
-/// the row index and file path columns, which a file's column of the same name must not
+/// the row index, file path and computed columns, which a file's column of the same name must not
 /// give its statistics to.
 #[cfg(feature = "parquet")]
 fn file_column_schema<'a>(
@@ -667,11 +744,15 @@ fn file_column_schema<'a>(
 
     let row_index = unified_scan_args.row_index.as_ref().map(|r| &r.name);
     let file_path = unified_scan_args.include_file_paths.as_ref();
-    if row_index.is_none() && file_path.is_none() {
+    let mut derived = unified_scan_args
+        .derived_columns()
+        .map(|(name, _, _)| name)
+        .peekable();
+    if row_index.is_none() && file_path.is_none() && derived.peek().is_none() {
         return Cow::Borrowed(schema);
     }
     let mut schema = schema.clone();
-    for name in row_index.into_iter().chain(file_path) {
+    for name in row_index.into_iter().chain(file_path).chain(derived) {
         schema.remove(name);
     }
     Cow::Owned(schema)
@@ -950,15 +1031,15 @@ struct FileColumn {
 #[cfg(feature = "parquet")]
 impl FileColumn {
     /// The scan column `name` of type `dtype`, read from the root column `field`.
-    fn new(field: &ArrowField, name: PlSmallStr, dtype: DataType) -> Self {
-        let file_dtype = DataType::from_arrow_field(field);
+    fn new(field: &ArrowField, name: PlSmallStr, dtype: DataType) -> PolarsResult<Self> {
+        let file_dtype = DataType::from_arrow_field(field)?;
         let same_values = file_dtype == dtype || (file_dtype.is_integer() && dtype.is_integer());
-        Self {
+        Ok(Self {
             name,
             dtype,
             field: field.clone(),
             same_values,
-        }
+        })
     }
 }
 
@@ -981,9 +1062,10 @@ fn file_columns(
             .filter_map(|field| {
                 let dtype = schema.get(&field.name)?.clone();
                 let column = FileColumn::new(field, field.name.clone(), dtype);
-                Some((field.name.clone(), column))
+                Some(column.map(|column| (field.name.clone(), column)))
             })
-            .collect(),
+            .collect::<PolarsResult<_>>()
+            .ok()?,
         ColumnMatching::Mapped(ColumnMapping::Iceberg {
             schema: table,
             has_name_mapping,
@@ -999,11 +1081,14 @@ fn file_columns(
                 .filter_map(|column| {
                     let table_column = table.get(&column.physical_id)?;
                     let field = file_schema.get(&column.name)?;
-                    let dtype = table_column.type_.to_polars_dtype();
-                    let scan_column = FileColumn::new(field, table_column.name.clone(), dtype);
-                    Some((column.name.clone(), scan_column))
+                    let scan_column = table_column
+                        .type_
+                        .to_polars_dtype()
+                        .and_then(|dtype| FileColumn::new(field, table_column.name.clone(), dtype));
+                    Some(scan_column.map(|scan_column| (column.name.clone(), scan_column)))
                 })
-                .collect()
+                .collect::<PolarsResult<_>>()
+                .ok()?
         },
     };
     Some(columns)
@@ -1078,7 +1163,7 @@ fn row_group_stats(
         },
         _ => field,
     };
-    let dtype = DataType::from_arrow_field(field);
+    let dtype = DataType::from_arrow_field(field).ok()?;
     let bounds = polars_parquet::read::statistics::deserialize_all(
         field,
         std::slice::from_ref(row_group),
@@ -1483,7 +1568,7 @@ pub(super) async fn ipc_file_info(
 
     let file_info = FileInfo::new(
         prepare_output_schema(
-            Schema::from_arrow_schema(metadata.schema.as_ref()),
+            Schema::from_arrow_schema(metadata.schema.as_ref())?,
             row_index,
         )?,
         Some(Either::Left(Arc::clone(&metadata.schema))),
@@ -2036,7 +2121,7 @@ pub async fn ndjson_file_info(
 enum CachedSourceKey {
     ParquetIpc {
         paths: Buffer<PlRefPath>,
-        schema_overwrite: Option<SchemaRef>,
+        schema_overwrite: Option<Arc<Schema>>,
         resolve_heavy_sources: Option<NonZeroU32>,
         // Heavy-source selection depends on the sizes, not just the paths.
         bytes_per_source: Option<Buffer<u64>>,
@@ -2047,8 +2132,8 @@ enum CachedSourceKey {
     },
     CsvJson {
         paths: Buffer<PlRefPath>,
-        schema: Option<SchemaRef>,
-        schema_overwrite: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
+        schema_overwrite: Option<Arc<Schema>>,
         dtype_overwrite: Option<Arc<Vec<DataType>>>,
     },
 }
@@ -2281,42 +2366,22 @@ impl SourcesToFileInfo {
             .context(failed_here!(ndjson scan))?,
             #[cfg(feature = "python")]
             FileScanDsl::PythonDataset { dataset_object } => async {
-                use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
-
                 if crate::dsl::DATASET_PROVIDER_VTABLE.get().is_none() {
                     polars_bail!(ComputeError: "DATASET_PROVIDER_VTABLE (python) not initialized")
                 };
-
-                let mut schema =
-                    {
-                        let dataset_object = Arc::clone(&dataset_object);
-                        AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-                            dataset_object.schema(&py_scan_resolve_threadpool)
-                        }))
-                        .await
-                        .unwrap()?
-                    };
-                let reader_schema = schema.clone();
-
-                if let Some(row_index) = &unified_scan_args.row_index {
-                    insert_row_index_to_schema(Arc::make_mut(&mut schema), row_index.name.clone())?;
-                }
-
-                PolarsResult::Ok((
-                    FileInfo {
-                        schema,
-                        reader_schema: Some(either::Either::Right(reader_schema)),
-                        stats: exact_row_count
-                            .map_or_else(ScanStats::unknown, ScanStats::exact_rows),
-                    },
-                    FileScanIR::PythonDataset {
-                        dataset_object,
-                        cached_ir: Default::default(),
-                    },
-                ))
+                let dataset = Dataset::Python(Arc::clone(&dataset_object));
+                let schema = move || dataset_object.schema(&py_scan_resolve_threadpool);
+                dataset_file_info(dataset, schema, unified_scan_args, exact_row_count).await
             }
             .await
             .context(failed_here!(python dataset scan))?,
+            FileScanDsl::TableDataset { table } => {
+                let dataset = Dataset::Table(Arc::clone(&table));
+                let schema = move || Ok(table.open()?.schema());
+                dataset_file_info(dataset, schema, unified_scan_args, exact_row_count)
+                    .await
+                    .context(failed_here!(table scan))?
+            },
             #[cfg(feature = "scan_lines")]
             FileScanDsl::Lines { name } => {
                 let schema = Arc::new(Schema::from_iter([(name.clone(), DataType::String)]));
@@ -2528,7 +2593,10 @@ mod tests {
             .unwrap();
         let metadata = polars_parquet::read::read_metadata(&mut Cursor::new(buf)).unwrap();
         let schema = polars_parquet::read::infer_schema(&metadata).unwrap();
-        (Arc::new(metadata), Schema::from_arrow_schema(&schema))
+        (
+            Arc::new(metadata),
+            Schema::from_arrow_schema(&schema).unwrap(),
+        )
     }
 
     /// The arrow field `name` of type `dtype`, with the parquet field ID `id`.

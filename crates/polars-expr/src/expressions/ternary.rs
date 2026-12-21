@@ -545,14 +545,19 @@ impl PhysicalExpr for TernaryExpr {
                 // @partition-opt
                 let values = out.as_materialized_series().array_ref(0);
                 let offsets = ac_target.get_values().list().unwrap().offsets()?;
-                let inner_type = out.dtype();
-                let dtype = LargeListArray::default_datatype(values.dtype().clone());
+                let arrow_dtype = LargeListArray::default_datatype(values.dtype().clone());
 
                 // SAFETY: offsets are correct.
-                let out = LargeListArray::new(dtype, offsets, values.clone(), None);
+                let arr = LargeListArray::new(arrow_dtype, offsets, values.clone(), None);
 
-                let mut out = ListChunked::with_chunk(truthy.name().clone(), out);
-                unsafe { out.to_logical(inner_type.clone()) };
+                // SAFETY: the values are the chunk of `out`.
+                let mut out = unsafe {
+                    ListChunked::from_chunks_and_dtype(
+                        truthy.name().clone(),
+                        vec![arr.boxed()],
+                        DataType::List(Box::new(out.dtype().clone())),
+                    )
+                };
 
                 if ac_target.get_values().list().unwrap()._can_fast_explode() {
                     out.set_fast_explode();
