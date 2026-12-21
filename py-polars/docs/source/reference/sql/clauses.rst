@@ -282,6 +282,16 @@ in other engines.
     SELECT * FROM lake.sales.orders.branch_audit
     SELECT * FROM lake.sales.orders o AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:00')
 
+``read_iceberg('<metadata file>')`` takes the version as an option instead, with the
+same meaning and the names of :func:`polars.scan_iceberg`: ``snapshot_id => <id>``,
+``ref => '<branch or tag>'`` or ``as_of => <ts>``. One at most; ``ref => 'main'`` with a
+time is that time.
+
+.. code-block:: sql
+
+    SELECT * FROM read_iceberg('t/metadata/00002-<uuid>.metadata.json', ref => 'audit')
+    SELECT * FROM read_iceberg('t/metadata/00002-<uuid>.metadata.json', as_of => DATE '2026-01-01')
+
 .. _join:
 
 JOIN

@@ -3909,6 +3909,7 @@ dependencies = [
  "object_store",
  "parking_lot",
  "polars-arrow",
+ "polars-async",
  "polars-buffer",
  "polars-config",
  "polars-core",
@@ -3924,6 +3925,7 @@ dependencies = [
  "serde_json",
  "serde_stacker",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

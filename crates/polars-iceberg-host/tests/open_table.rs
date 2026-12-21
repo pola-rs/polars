@@ -17,10 +17,12 @@ fn metadata_file_overwritten_after_open() {
         "sort-orders": [{"order-id": 0, "fields": []}]
     }"#;
     let path = std::env::temp_dir().join(format!("polars-{}.metadata.json", std::process::id()));
-    let table = PinnedTable::Iceberg {
-        metadata_location: path.to_str().unwrap().into(),
-    };
     for cloud_options in [None, Some(CloudOptions::default())] {
+        let table = PinnedTable::Iceberg {
+            metadata_location: path.to_str().unwrap().into(),
+            version: None,
+            metadata: Default::default(),
+        };
         std::fs::write(&path, metadata).unwrap();
         let provider = open_table(&PLUGIN_V2, &table, &TableOpenOptions { cloud_options }).unwrap();
         std::fs::write(&path, metadata.replace("\"k\"", "\"l\"")).unwrap();

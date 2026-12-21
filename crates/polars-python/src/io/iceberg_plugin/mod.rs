@@ -5,11 +5,12 @@
 //! is by exact capsule name; any other name is refused.
 use std::sync::Arc;
 
-use polars::prelude::{CastColumnsPolicy, CloudScheme, Schema};
+use polars::prelude::{CastColumnsPolicy, CloudScheme, Schema, TableVersion};
 use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_iceberg_host::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
 use polars_iceberg_host::{
-    HostError, IcebergTable, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
+    HostError, IcebergTable, MetadataFile, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
+    ScanSettings,
 };
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
@@ -138,6 +139,15 @@ pub struct LineageColumns {
     pub last_updated_sequence_number: bool,
 }
 
+impl From<LineageColumns> for polars_iceberg_host::LineageColumns {
+    fn from(columns: LineageColumns) -> Self {
+        Self {
+            row_id: columns.row_id,
+            last_updated_sequence_number: columns.last_updated_sequence_number,
+        }
+    }
+}
+
 /// Plan an Iceberg scan with the plugin and return it as a parquet scan.
 ///
 /// The keyword arguments up to `testing_fail` are the `iceberg.v1` request (see
@@ -180,10 +190,7 @@ pub fn _iceberg_plugin_scan(
     row_lineage: Option<LineageColumns>,
 ) -> PyResult<PyLazyFrame> {
     let planner = dispatch(capsule_of(capsule)?).map_err(PyPolarsErr::from)?;
-    let row_lineage = row_lineage.map(|columns| polars_iceberg_host::LineageColumns {
-        row_id: columns.row_id,
-        last_updated_sequence_number: columns.last_updated_sequence_number,
-    });
+    let row_lineage = row_lineage.map(Into::into);
     // Before the cloud options: their errors have no fallback to PyIceberg.
     planner
         .check_supported(schema_id, row_lineage)
@@ -254,8 +261,8 @@ impl PyIcebergTable {
     /// Raises `NotImplementedError` if PyIceberg has to load the table.
     #[new]
     #[pyo3(signature = (
-        capsule, *, metadata_location, snapshot_id, storage_options, credential_provider,
-        metadata_cache, metadata_cache_scope
+        capsule, *, metadata_location, snapshot_id, schema_id, r#ref, storage_options,
+        credential_provider, metadata_cache, metadata_cache_scope
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -263,6 +270,8 @@ impl PyIcebergTable {
         capsule: &Bound<'_, PyAny>,
         metadata_location: String,
         snapshot_id: Option<i64>,
+        schema_id: Option<i32>,
+        r#ref: Option<String>,
         storage_options: OptPyCloudOptions,
         credential_provider: Option<Py<PyAny>>,
         metadata_cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
@@ -276,10 +285,47 @@ impl PyIcebergTable {
             credential_provider,
         )?;
         let cache = scoped_cache(metadata_cache, metadata_cache_scope);
-        py.enter_polars(move || {
-            IcebergTable::open(plugin, metadata_location, snapshot_id, cloud_options, cache)
+        py.enter_polars(move || match r#ref {
+            Some(name) => IcebergTable::open_version(
+                plugin,
+                MetadataFile::new(metadata_location),
+                Some(&TableVersion::Ref(name)),
+                cloud_options,
+                cache,
+            ),
+            None => IcebergTable::open(
+                plugin,
+                metadata_location,
+                snapshot_id,
+                schema_id,
+                cloud_options,
+                cache,
+            ),
         })
         .map(Self)
+    }
+
+    /// The table at a time in microseconds since the epoch.
+    #[pyo3(signature = (
+        *, timestamp, storage_options, credential_provider, metadata_cache, metadata_cache_scope
+    ))]
+    fn at(
+        &self,
+        py: Python<'_>,
+        timestamp: i64,
+        storage_options: OptPyCloudOptions,
+        credential_provider: Option<Py<PyAny>>,
+        metadata_cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
+        metadata_cache_scope: Option<String>,
+    ) -> PyResult<Self> {
+        let version = TableVersion::Timestamp(timestamp);
+        let cloud_options = storage_options.extract_opt_cloud_options(
+            CloudScheme::from_path(self.0.metadata_location()),
+            credential_provider,
+        )?;
+        let cache = scoped_cache(metadata_cache, metadata_cache_scope);
+        py.enter_polars(|| self.0.at(&version, cloud_options, cache))
+            .map(Self)
     }
 
     fn schema(&self) -> Wrap<Schema> {
@@ -290,6 +336,14 @@ impl PyIcebergTable {
         self.0.current_schema()
     }
 
+    fn snapshot_id(&self) -> Option<i64> {
+        self.0.snapshot_id()
+    }
+
+    fn schema_id(&self) -> Option<i32> {
+        self.0.schema_id()
+    }
+
     fn properties<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.0.properties().into_py_dict(py)
     }
@@ -298,19 +352,30 @@ impl PyIcebergTable {
         PyBytes::new(py, self.0.metadata_bytes())
     }
 
+    fn format_version(&self) -> u8 {
+        self.0.format_version()
+    }
+
     #[pyo3(signature = (
-        *, limit, projection, filter_columns, statistics_columns, row_filter, testing_fail,
-        storage_options, credential_provider, metadata_cache, metadata_cache_scope
+        *, from_snapshot_id_exclusive, to_snapshot_id_inclusive, limit, projection,
+        filter_columns, statistics_columns, row_filter, use_metadata_statistics,
+        fast_deletion_count, row_lineage, testing_fail, storage_options, credential_provider,
+        metadata_cache, metadata_cache_scope
     ))]
     #[allow(clippy::too_many_arguments)]
     fn scan(
         &self,
         py: Python<'_>,
+        from_snapshot_id_exclusive: Option<i64>,
+        to_snapshot_id_inclusive: Option<i64>,
         limit: Option<u64>,
         projection: Option<Vec<String>>,
         filter_columns: Option<Vec<String>>,
         statistics_columns: Option<Vec<String>>,
         row_filter: Option<String>,
+        use_metadata_statistics: bool,
+        fast_deletion_count: bool,
+        row_lineage: Option<LineageColumns>,
         testing_fail: Option<String>,
         storage_options: OptPyCloudOptions,
         credential_provider: Option<Py<PyAny>>,
@@ -323,15 +388,22 @@ impl PyIcebergTable {
         )?;
         let cache = scoped_cache(metadata_cache, metadata_cache_scope);
         let request = iceberg_v1::Request {
+            from_snapshot_id_exclusive,
+            to_snapshot_id_inclusive,
             limit,
             projection,
             filter_columns,
             statistics_columns,
             row_filter,
+            fast_deletion_count,
             testing_fail,
             ..Default::default()
         };
-        let dsl = py.enter_polars(|| self.0.scan(request, cloud_options, cache))?;
+        let settings = ScanSettings {
+            row_lineage: row_lineage.map(Into::into),
+            skip_metadata_statistics: !use_metadata_statistics,
+        };
+        let dsl = py.enter_polars(|| self.0.scan(request, settings, cloud_options, cache))?;
         Ok(polars::prelude::LazyFrame::from(dsl).into())
     }
 }

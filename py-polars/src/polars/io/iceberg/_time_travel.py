@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    import pyiceberg.schema
     import pyiceberg.table
     from pyiceberg.table.metadata import TableMetadata
 
@@ -45,16 +44,16 @@ def resolve_version(table: pyiceberg.table.Table, version: TableVersion) -> int:
         msg = f"iceberg snapshot ID not found: {snapshot_id}"
         # a snapshot the table had: gone, or not sent
         if any(e.snapshot_id == snapshot_id for e in table.metadata.snapshot_log):
-            msg += f" (it expired, {_NOT_SENT})"
+            msg += f" (it expired{_not_sent(table)})"
         raise ValueError(msg)
     return snapshot_id
 
 
-def version_schema(
+def version_schema_id(
     table: pyiceberg.table.Table, version: TableVersion
-) -> pyiceberg.schema.Schema | None:
+) -> int | None:
     """
-    The schema `version` reads with, or None for its snapshot's schema.
+    The ID of the schema `version` reads with, or None for its snapshot's schema.
 
     A branch is read with the table's current schema, the one writes to it use. A tag,
     a snapshot id or a time is read with the schema of its snapshot.
@@ -65,7 +64,7 @@ def version_schema(
     if kind in ("ref", "branch"):
         ref = table.metadata.refs.get(str(value))
         if ref is not None and ref.snapshot_ref_type == SnapshotRefType.BRANCH:
-            return table.schema()
+            return table.metadata.current_schema_id
     return None
 
 
@@ -103,7 +102,15 @@ def _snapshot_as_of(table: pyiceberg.table.Table, micros: int) -> int:
         snapshot_id = metadata.current_snapshot_id
     else:
         then = _read_metadata(table, location, unavailable)
-        if then.table_uuid != metadata.table_uuid or then.last_updated_ms != stamp:
+        if (
+            then.table_uuid != metadata.table_uuid
+            or then.last_updated_ms != stamp
+            # It names one of its snapshots.
+            or (
+                then.current_snapshot_id is not None
+                and then.snapshot_by_id(then.current_snapshot_id) is None
+            )
+        ):
             msg = (
                 f"{unavailable}: metadata file {location} does not match its log entry"
             )
@@ -114,11 +121,18 @@ def _snapshot_as_of(table: pyiceberg.table.Table, micros: int) -> int:
         raise ValueError(msg)
     if table.snapshot_by_id(snapshot_id) is None:
         msg = (
-            f"{unavailable}: snapshot {snapshot_id}, current then, has expired, "
-            f"{_NOT_SENT}"
+            f"{unavailable}: snapshot {snapshot_id}, current then, has expired"
+            f"{_not_sent(table)}"
         )
         raise ValueError(msg)
     return snapshot_id
+
+
+def _not_sent(table: pyiceberg.table.Table) -> str:
+    """The hint for a snapshot that a catalog may not have sent."""
+    from pyiceberg.table import StaticTable
+
+    return "" if isinstance(table, StaticTable) else f", {_NOT_SENT}"
 
 
 def _read_metadata(

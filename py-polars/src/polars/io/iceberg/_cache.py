@@ -481,6 +481,14 @@ def load_static_table(
             io.BytesIO(metadata_bytes),
             compression=Compressor.get_compressor(metadata_location),
         )
+    # PyIceberg bug: a v1 table without `current-schema-id` gets 0, not its schema's ID.
+    if (
+        metadata.format_version == 1
+        and len(metadata.schemas) == 1
+        and metadata.schemas[0].schema_id != metadata.current_schema_id
+    ):
+        current_schema_id = metadata.schemas[0].schema_id
+        metadata = metadata.model_copy(update={"current_schema_id": current_schema_id})
     table = StaticTable(
         identifier=("static-table", metadata_location),
         metadata_location=metadata_location,

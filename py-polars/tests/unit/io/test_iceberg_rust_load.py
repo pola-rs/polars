@@ -13,8 +13,10 @@ import pickle
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +53,7 @@ import polars.io.iceberg._cache as iceberg_cache
 import polars.io.iceberg._dataset as iceberg_dataset
 from tests.unit.io.cloud.conftest import REGION, SECRET_KEY, s3  # noqa: F401
 from tests.unit.io.test_iceberg import (
+    _add_position_deletes,
     _TableDataAllTypes,
     format_file_uri_iceberg,
     new_iceberg_table,
@@ -191,18 +194,18 @@ def test_rust_load_scope(
 ) -> None:
     tbl = _table(tmp_path, 2)
     path = _copy(tbl)
-    first, last = (s.snapshot_id for s in tbl.snapshots())
+    first = tbl.snapshots()[0].snapshot_id
     both = [(0,), (1,)]
     options: list[tuple[dict[str, Any], list[tuple[int]], bool]] = [
         ({}, both, True),
         ({"snapshot_id": first}, [(0,)], True),
         ({"reader_override": "native"}, both, True),
         ({"storage_options": {"max_retries": 1}}, both, True),
-        ({"from_snapshot_id_exclusive": first}, [(1,)], False),
-        ({"to_snapshot_id_inclusive": last}, both, False),
-        ({"use_metadata_statistics": False}, both, False),
-        ({"use_pyiceberg_filter": False}, both, False),
-        ({"fast_deletion_count": True}, both, False),
+        ({"from_snapshot_id_exclusive": first}, [(1,)], True),
+        ({"to_snapshot_id_inclusive": first}, [(0,)], True),
+        ({"use_metadata_statistics": False}, both, True),
+        ({"use_pyiceberg_filter": False}, both, True),
+        ({"fast_deletion_count": True}, both, True),
         ({"reader_override": "pyiceberg"}, both, False),
         (
             {"storage_options": {"py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO"}},
@@ -217,15 +220,167 @@ def test_rust_load_scope(
 
     plain = _local(path)
     (plain.parent / "sub").mkdir()
-    for other in [tbl, f"{plain.parent}/sub/../{plain.name}"]:
+    for other, rust in [(tbl, False), (f"{plain.parent}/sub/../{plain.name}", True)]:
         steps.clear()
         assert pl.scan_iceberg(other).collect().height == 2
-        assert "rust load" not in steps
+        assert steps == RUST if rust else "rust load" not in steps
 
     plmonkeypatch.setenv("POLARS_ICEBERG_READER_OVERRIDE", "pyiceberg")
     steps.clear()
     assert pl.scan_iceberg(path).collect().height == 2
     assert "rust load" not in steps
+
+
+def test_rust_load_options(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, steps: list[str]
+) -> None:
+    spec = PartitionSpec(PartitionField(1, 1000, IdentityTransform(), "p"))
+    tbl = _table(tmp_path, 3, partition_spec=spec)
+    path = _copy(tbl)
+
+    def rows(**kwargs: Any) -> list[tuple[int]]:
+        return pl.scan_iceberg(path, **kwargs).filter(pl.col("a") == 1).collect().rows()
+
+    # A query fails if it opens a file that is not there.
+    plmonkeypatch.setenv("POLARS_ICEBERG_METADATA_FILE_CACHE_MB", "0")
+    snapshot = tbl.current_snapshot()
+    assert snapshot is not None
+    manifest = min(snapshot.manifests(tbl.io), key=lambda m: m.sequence_number)
+    data = next(iter(tbl.scan(row_filter="a == 0").plan_files())).file.file_path
+    # Without the filter, the engine still skips the data file by its statistics.
+    no_filter: dict[str, Any] = {"use_pyiceberg_filter": False}
+    for removed, skips_it, reads_it in [
+        (manifest.manifest_path, {"fast_deletion_count": True}, no_filter),
+        (data, no_filter, {"use_metadata_statistics": False}),
+    ]:
+        file = _local(removed)
+        content = file.read_bytes()
+        file.unlink()
+        assert rows() == rows(**skips_it) == [(1,)]
+        with pytest.raises(FileNotFoundError):
+            rows(**reads_it)
+        file.write_bytes(content)
+
+    # A count from metadata does not open the position delete file.
+    deleted = _table(tmp_path / "deletes", 2)
+    (task, _) = deleted.scan().plan_files()
+    deleted = _add_position_deletes(deleted, {task.file.file_path: [0]})
+    (delete_file,) = {
+        d.file_path for t in deleted.scan().plan_files() for d in t.delete_files
+    }
+    _local(delete_file).unlink()
+    count = pl.scan_iceberg(_copy(deleted), fast_deletion_count=True).select(pl.len())
+    assert count.collect().item() == 1
+    with pytest.raises(FileNotFoundError):
+        pl.scan_iceberg(_copy(deleted)).select(pl.len()).collect()
+
+    with pytest.raises(ValueError, match="not a parent ancestor"):
+        pl.scan_iceberg(path, from_snapshot_id_exclusive=1).collect()
+    with pytest.raises(ValueError, match="requires an Iceberg v3"):
+        pl.scan_iceberg(path, row_lineage=True).collect_schema()
+    assert "pyiceberg load" not in steps
+
+
+def _history(tmp_path: Path, **kwargs: Any) -> tuple[Any, list[int], list[datetime]]:
+    """
+    Snapshots 0, 1 and 2 of `a`, tag `t0`, branch `b1`; `a` is then renamed to `b`.
+
+    Returns the table, the snapshot IDs and the time of each commit.
+    """
+    tbl = _table(tmp_path, 0, **kwargs)
+    times = []
+    for i in range(3):
+        time.sleep(0.002)
+        tbl.append(pa.table({"a": [i]}))
+        # The commit time, not the clock's: the clock can step back.
+        ms = tbl.metadata.last_updated_ms
+        times.append(datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=ms))
+    ids = [s.snapshot_id for s in tbl.snapshots()]
+    tbl.manage_snapshots().create_tag(ids[0], "t0").create_branch(ids[1], "b1").commit()
+    with tbl.update_schema() as update:
+        update.rename_column("a", "b")
+    return tbl, ids, times
+
+
+def test_rust_load_versions(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    steps: list[str],
+) -> None:
+    from pyiceberg.table import StaticTable
+
+    tbl, ids, times = _history(tmp_path)
+    # The second snapshot is current again, then the third expires.
+    tbl.manage_snapshots().rollback_to_snapshot(ids[1]).commit()
+    tbl.maintenance.expire_snapshots().by_id(ids[2]).commit()
+    path = tbl.metadata_location
+    before = times[0] - timedelta(days=1)
+
+    def result(source: Any, **kwargs: Any) -> Any:
+        try:
+            lf = pl.scan_iceberg(source, **kwargs)
+            return lf.collect_schema(), sorted(lf.collect().rows())
+        except ValueError as e:
+            return str(e).split("\n")[0]
+
+    versions: list[dict[str, Any]] = [
+        {"ref": "t0"},
+        {"ref": "b1"},
+        {"ref": "main"},
+        {"ref": "x"},
+        {"as_of": times[0]},
+        {"as_of": times[1]},
+        {"as_of": times[2]},
+        {"as_of": times[2].replace(tzinfo=None) + timedelta(days=1)},
+        {"as_of": before.date()},
+        {"as_of": times[0], "ref": "main"},
+    ]
+    for kwargs in versions:
+        expected = result(StaticTable.from_metadata(path), **kwargs)
+        steps.clear()
+        assert result(path, **kwargs) == expected, kwargs
+        assert steps == (RUST if isinstance(expected, tuple) else ["rust load"])
+    assert result(path, as_of=times[2]) == (
+        f"iceberg table history at {times[2]} is not available: "
+        f"snapshot {ids[2]}, current then, has expired"
+    )
+
+    # A ref reads no other metadata file, a time the one current then.
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    pl.scan_iceberg(path, ref="t0").collect()
+    pl.scan_iceberg(path, as_of=times[0]).collect()
+    reads = [line for line in capfd.readouterr().err.splitlines() if "older" in line]
+    assert len(reads) == 1
+    assert reads[0].endswith(tbl.metadata.metadata_log[1].metadata_file)
+    created = tbl.metadata.metadata_log[0]
+    _local(created.metadata_file).unlink()
+    created_at = datetime.fromtimestamp(created.timestamp_ms / 1000, UTC)
+    with pytest.raises(ValueError, match=r"metadata file .* could not be read"):
+        pl.scan_iceberg(path, as_of=created_at).collect()
+
+
+@pytest.mark.parametrize("codec", ["deflate", "bzip2"])
+def test_rust_load_branch_schema(tmp_path: Path, codec: str, steps: list[str]) -> None:
+    tbl, _, _ = _history(tmp_path, properties={"write.avro.compression-codec": codec})
+    with tbl.update_schema() as update:
+        update.add_column("c", LongType())
+    path = tbl.metadata_location
+    expected = pl.DataFrame(
+        {"b": [0, 1], "c": [None, None]}, schema={"b": pl.Int64, "c": pl.Int64}
+    )
+    lf = pl.scan_iceberg(path, ref="b1")
+    # The plugin plans no bzip2 manifests: PyIceberg plans with the branch's schema.
+    assert_frame_equal(lf.collect(), expected, check_row_order=False)
+    assert steps == ([*RUST, *PYICEBERG] if codec == "bzip2" else RUST)
+    # A scan of a `Table` pickles as its metadata file, with the snapshot and schema.
+    lf = pl.scan_iceberg(tbl, ref="b1")
+    lf.collect_schema()
+    steps.clear()
+    out = pickle.loads(pickle.dumps(lf)).collect()
+    assert_frame_equal(out, expected, check_row_order=False)
+    assert steps[:2] == RUST
 
 
 def test_rust_load_pickled_table_keeps_its_schema_check(
@@ -322,6 +477,28 @@ def test_rust_load_refused_load(
     steps.clear()
     assert pl.scan_iceberg(path).collect().rows() == [(0,)]
     assert steps == RUST
+
+
+def test_rust_load_refused_load_keeps_the_pin(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, steps: list[str]
+) -> None:
+    plmonkeypatch.setenv("POLARS_ICEBERG_METADATA_FILE_CACHE_MB", "0")
+    io_impl = {"py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO"}
+    tbl = _table(tmp_path, 2, properties=io_impl)
+    # A schema newer than the head snapshot's.
+    with tbl.update_schema() as update:
+        update.add_column("b", LongType())
+    path = _copy(tbl)
+    lf = pl.scan_iceberg(path, ref="main")
+    assert lf.collect_schema() == {"a": pl.Int64, "b": pl.Int64}
+    # The file now holds a later snapshot and schema.
+    with tbl.update_schema() as update:
+        update.add_column("c", LongType())
+    tbl.append(pa.table({"a": [2], "b": pa.array([None], pa.int64()), "c": [2]}))
+    Path(path).write_bytes(_local(tbl.metadata_location).read_bytes())
+    for scan in [lf, pickle.loads(pickle.dumps(lf))]:
+        assert sorted(scan.collect().rows()) == [(0, None), (1, None)]
+    assert steps[:2] == ["rust load", "pyiceberg load"]
 
 
 def test_rust_load_filters_one_scan(tmp_path: Path, steps: list[str]) -> None:

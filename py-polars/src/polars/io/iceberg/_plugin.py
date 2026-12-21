@@ -23,6 +23,8 @@ in `.v<N>`, which only orders them for error messages.
 from __future__ import annotations
 
 import os
+import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from polars._utils.logging import eprint, verbose
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
     from polars import LazyFrame
     from polars._plr import PyIcebergTable
     from polars._typing import RowLineageColumns, StorageOptionsDict
+    from polars.io.iceberg._time_travel import TableVersion
 
 # Python distribution name of the plugin, as used with pip.
 PLUGIN_PACKAGE_NAME = "polars_iceberg"
@@ -143,16 +146,66 @@ def plugin_loads_tables() -> bool:
     return _id_version(plugin_id) > 1
 
 
+def plugin_plans_schema_ids() -> bool:
+    """Whether the plugin plans a snapshot with another schema than its own."""
+    plugin_id, _ = _shared_plugin_id(_plr()._IO_PLUGIN_IDS)
+    return _id_version(plugin_id) > 1
+
+
+def local_without_dot_dot(location: str, *, resolve: bool) -> str:
+    """
+    A local path or `file:` URI with its `..` segments applied.
+
+    Through the filesystem as the plugin opens it if `resolve`, else as PyArrow's FileIO
+    opens it: without the filesystem for a path, through it for a URI.
+    """
+    prefix = m.group() if (m := re.match(r"file:(//)?", location)) else ""
+    path = location.removeprefix(prefix)
+    if (
+        ".." not in re.split(r"[/\\]", path)
+        or (prefix and not (resolve and Path(path).is_absolute()))
+        or (not prefix and "://" in path)
+    ):
+        return location
+    return prefix + (
+        str(Path(path).resolve())
+        if resolve
+        else os.path.normpath(Path(path).absolute())
+    )
+
+
+def metadata_file_read(tbl: pyiceberg.table.Table) -> str:
+    """The metadata file that PyIceberg loaded `tbl` from."""
+    # By name, so that pyarrow is not imported.
+    if all(
+        f"{cls.__module__}.{cls.__qualname__}" != "pyiceberg.io.pyarrow.PyArrowFileIO"
+        for cls in type(tbl.io).__mro__
+    ):
+        return tbl.metadata_location
+    return local_without_dot_dot(tbl.metadata_location, resolve=False)
+
+
+class LoadedRefusal(NotImplementedError):
+    """PyIceberg has to load a table that the plugin read."""
+
+    def __init__(self, msg: str, metadata_bytes: bytes) -> None:
+        super().__init__(msg)
+        self.metadata_bytes = metadata_bytes
+
+
 def open_table(
     metadata_location: str,
     *,
     snapshot_id: int | None,
+    schema_id: int | None,
+    version: TableVersion | None,
     user_storage_options: StorageOptionsDict | None,
 ) -> PyIcebergTable | None:
     """
     Load the table of a metadata file with the plugin. None if the plugin is broken.
 
-    Raises `NotImplementedError` if PyIceberg has to load it.
+    The snapshot is `snapshot_id` read with schema `schema_id`, or the one of a `ref`
+    or `timestamp` version. Raises `NotImplementedError` if PyIceberg has to load it.
     """
     if snapshot_id is not None and not -(2**63) <= snapshot_id < 2**63:
         msg = f"iceberg snapshot ID not found: {snapshot_id}"
@@ -164,10 +217,14 @@ def open_table(
     # Reported by `use_plugin_planner` or `plugin_scan`.
     except Exception:
         return None
+    kind, value = version or (None, None)
+    assert kind in (None, "ref", "timestamp")
     table = plr.PyIcebergTable(
         capsule,
         metadata_location=metadata_location,
         snapshot_id=snapshot_id,
+        schema_id=schema_id,
+        ref=str(value) if kind == "ref" else None,
         **table_storage(metadata_location, user_storage_options),
     )
 
@@ -178,7 +235,13 @@ def open_table(
         != _storage_options({**user, **own}, metadata_location, user_storage_options)
     ):
         msg = "iceberg: unsupported: storage settings in the table properties"
-        raise NotImplementedError(msg)
+        raise LoadedRefusal(msg, table.metadata_bytes())
+    if kind == "timestamp":
+        assert isinstance(value, int)
+        # After the check: a time reads an older metadata file.
+        table = table.at(
+            timestamp=value, **table_storage(metadata_location, user_storage_options)
+        )
     return table
 
 
@@ -243,11 +306,11 @@ def plugin_scan(
         msg = f"iceberg: unsupported: custom PyIceberg FileIO ({file_io_class})"
         raise NotImplementedError(msg)
 
-    metadata_location = tbl.metadata_location
-    if metadata_location is None:
+    if tbl.metadata_location is None:
         # E.g. loaded from a REST catalog that does not return it.
         msg = "iceberg: unsupported: table without a metadata location"
         raise NotImplementedError(msg)
+    metadata_location = metadata_file_read(tbl)
 
     storage_options = _storage_options(
         tbl.io.properties, metadata_location, user_storage_options

@@ -42,9 +42,11 @@ const READERS: [&str; 4] = ["read_csv", "read_parquet", "read_ndjson", "read_ipc
 /// The help on `read_iceberg`.
 const HELP_ICEBERG: &str = "
 An Iceberg table is read with read_iceberg, given the path or URL of its
-metadata file. It reads the current snapshot of that file and has no options.
+metadata file. It reads the current snapshot of that file, or one of:
+  snapshot_id => <id>, ref => '<branch or tag>', as_of => TIMESTAMP '<time>'
 The name iceberg_scan is accepted too.
   polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json')\"
+  polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json', ref => 'audit')\"
 ";
 
 /// The help after the list of each reader's options.

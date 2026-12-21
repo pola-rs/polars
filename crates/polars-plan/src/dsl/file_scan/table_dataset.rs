@@ -21,6 +21,19 @@ pub enum TableFormat {
     Iceberg,
 }
 
+/// Which state of a table a scan reads, if not the current one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum TableVersion {
+    /// A snapshot by its ID.
+    Snapshot(i64),
+    /// A branch or tag by its name.
+    Ref(String),
+    /// The state current on the main branch at this time, in microseconds since the epoch.
+    Timestamp(i64),
+}
+
 /// One immutable state of a table, of which nothing is loaded yet.
 // TODO: decide who looks up the version of a Delta table if a catalog returns only its location
 // (e.g. Unity): the Delta code or the catalog.
@@ -29,8 +42,15 @@ pub enum PinnedTable {
     Iceberg {
         /// Absolute path or URL of the table metadata file.
         metadata_location: PlRefPath,
+        /// `None`: the current one.
+        version: Option<TableVersion>,
+        /// The bytes of the metadata file, kept by the first table of the path that reads it.
+        metadata: SharedFile,
     },
 }
+
+/// The bytes of a file, read once by the tables that share it.
+pub type SharedFile = Arc<OnceLock<bytes::Bytes>>;
 
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -121,7 +141,10 @@ impl TableFormat {
 pub struct TableDataset {
     format: TableFormat,
     path: PlRefPath,
+    version: Option<TableVersion>,
     options: TableOpenOptions,
+    #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
+    metadata: SharedFile,
     #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
     opened: Opened,
 }
@@ -134,11 +157,29 @@ struct Opened {
 }
 
 impl TableDataset {
-    pub fn iceberg(metadata_location: PlRefPath, options: TableOpenOptions) -> Self {
+    pub fn iceberg(
+        metadata_location: PlRefPath,
+        version: Option<TableVersion>,
+        options: TableOpenOptions,
+    ) -> Self {
         Self {
             format: TableFormat::Iceberg,
             path: metadata_location,
+            version,
             options,
+            metadata: Default::default(),
+            opened: Default::default(),
+        }
+    }
+
+    /// The table of `other`'s path at `version`, from the metadata file that `other` reads.
+    pub fn at(other: &TableDataset, version: TableVersion) -> Self {
+        Self {
+            format: other.format,
+            path: other.path.clone(),
+            version: Some(version),
+            options: other.options.clone(),
+            metadata: other.metadata.clone(),
             opened: Default::default(),
         }
     }
@@ -183,6 +224,8 @@ impl TableDataset {
         let table = match self.format {
             TableFormat::Iceberg => PinnedTable::Iceberg {
                 metadata_location: self.path.clone(),
+                version: self.version.clone(),
+                metadata: self.metadata.clone(),
             },
         };
         (fns.open)(&table, &self.options)
@@ -211,6 +254,7 @@ impl fmt::Debug for TableDataset {
         f.debug_struct("TableDataset")
             .field("format", &self.format)
             .field("path", &self.path)
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -253,7 +297,11 @@ mod tests {
             },
             pruning_filter: |_, _, _| None,
         }));
-        let table = TableDataset::iceberg(PlRefPath::new("s3://b/t"), TableOpenOptions::default());
+        let table = TableDataset::iceberg(
+            PlRefPath::new("s3://b/t"),
+            None,
+            TableOpenOptions::default(),
+        );
 
         // A failed open is tried again, a successful one is kept.
         assert!(table.open().is_err());

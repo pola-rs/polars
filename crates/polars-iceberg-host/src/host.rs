@@ -1,10 +1,11 @@
 //! Iceberg plugin storage callbacks and plan dispatch.
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use object_store::ObjectStoreExt;
+use polars_async::ASYNC;
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
@@ -15,11 +16,12 @@ use polars_io_ext_host::{
     IoErrorKinds, guard_future, host_log, is_local_url, object_path, polars_to_ffi_err, ready,
     spawn_io_for, str_arg,
 };
+use polars_plan::dsl::SharedFile;
 use polars_utils::pl_path::PlRefPath;
 
 use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
 use crate::name_mapping::view_error;
-use crate::{HostError, HostResult};
+use crate::{HostError, HostResult, PLUGIN_NAME};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
 struct HostCtx {
@@ -33,15 +35,17 @@ struct HostCtx {
 /// A table metadata file. Its bytes are kept from the first read.
 pub struct MetadataFile {
     location: String,
-    bytes: OnceLock<Bytes>,
+    bytes: SharedFile,
 }
 
 impl MetadataFile {
     pub fn new(location: String) -> Self {
-        Self {
-            location,
-            bytes: OnceLock::new(),
-        }
+        Self::shared(location, Default::default())
+    }
+
+    /// Sharing the bytes with other tables of the location.
+    pub fn shared(location: String, bytes: SharedFile) -> Self {
+        Self { location, bytes }
     }
 
     pub(crate) fn location(&self) -> &str {
@@ -118,6 +122,58 @@ impl HostStorage {
 
         Ok(ResolvedLocation { store, path })
     }
+
+    /// The bytes of a file, through the metadata cache if it is immutable.
+    async fn get(&self, url: &str) -> Result<Bytes, FfiError> {
+        let fetch = || async {
+            let to_ffi_err = |e| self.io_error_kinds.to_ffi_err(e);
+            let loc = self.resolve(url).await.map_err(to_ffi_err)?;
+            let path = &loc.path;
+
+            loc.store
+                .exec_with_rebuild_retry_on_err(path, |s| async move {
+                    s.get(path).await?.bytes().await
+                })
+                .await
+                .map_err(to_ffi_err)
+        };
+
+        match &self.metadata_cache {
+            Some(c) if is_cacheable(url) => {
+                let key = format!("{}:{url}", c.scope);
+                c.cache.get_or_fetch(&key, &c.stats, fetch).await
+            },
+            _ => fetch().await,
+        }
+    }
+}
+
+/// The bytes of a metadata file, read once. Blocking.
+pub(crate) fn read_metadata_file(
+    file: &MetadataFile,
+    cloud_options: Option<CloudOptions>,
+    metadata_cache: Option<ScopedMetadataCache>,
+) -> HostResult<Bytes> {
+    if let Some(bytes) = file.bytes() {
+        return Ok(bytes.clone());
+    }
+    let storage = Arc::new(HostStorage {
+        cloud_options,
+        metadata_cache,
+        metadata_file: None,
+        io_error_kinds: Default::default(),
+    });
+    let location = file.location().to_owned();
+    let local = is_local_url(&location);
+    let read = {
+        let storage = storage.clone();
+        spawn_io_for(local, async move { storage.get(&location).await })
+    };
+    let bytes = ASYNC.block_in_place_on(read).into_result().map_err(|e| {
+        let io_kind = storage.io_error_kinds.kind_of(&e.message());
+        ffi_to_host_err(e, PLUGIN_NAME, io_kind)
+    })?;
+    Ok(file.bytes.get_or_init(|| bytes).clone())
 }
 
 unsafe fn storage_arc(storage: StorageHandle) -> Arc<HostStorage> {
@@ -151,28 +207,9 @@ unsafe extern "C" fn storage_get(
             if let Some(bytes) = metadata_file.and_then(|file| file.bytes()) {
                 return Ok(FfiBuf::from_owner(bytes.clone()));
             }
-            let fetch = || async {
-                let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
-                let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
-                let path = &loc.path;
-
-                loc.store
-                    .exec_with_rebuild_retry_on_err(path, |s| async move {
-                        s.get(path).await?.bytes().await
-                    })
-                    .await
-                    .map_err(to_ffi_err)
-            };
-
-            let bytes = match &storage.metadata_cache {
-                Some(c) if is_cacheable(&url) => {
-                    let key = format!("{}:{url}", c.scope);
-                    c.cache.get_or_fetch(&key, &c.stats, fetch).await?
-                },
-                _ => fetch().await?,
-            };
+            let mut bytes = storage.get(&url).await?;
             if let Some(file) = metadata_file {
-                let _ = file.bytes.set(bytes.clone());
+                bytes = file.bytes.get_or_init(|| bytes).clone();
             }
 
             Ok(FfiBuf::from_owner(bytes))

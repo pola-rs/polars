@@ -16,9 +16,10 @@ import shlex
 import shutil
 import subprocess
 import uuid
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import sleep
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
@@ -398,6 +399,51 @@ def test_cli_read_iceberg_one_blocking_thread(
     assert query(f"SELECT count(*) AS n FROM {scan}").item() == case.expect.height
 
 
+def test_cli_read_iceberg_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    tbl.append(pa.table({"k": [0]}))
+    # The commit time, not the clock's: the clock can step back.
+    then = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+        milliseconds=tbl.metadata.last_updated_ms
+    )
+    # The next commit is in a later millisecond.
+    sleep(0.002)
+    tbl.append(pa.table({"k": [1]}))
+    first = tbl.snapshots()[0].snapshot_id
+    tbl.manage_snapshots().create_tag(first, "t0").commit()
+    location = tbl.metadata_location
+    scan = f"read_iceberg('{location}'"
+    stamp = then.strftime("%Y-%m-%d %H:%M:%S.%f")
+    cases: list[tuple[str, dict[str, Any]]] = [
+        (f"snapshot_id => {first}", {"snapshot_id": first}),
+        ("ref => 't0'", {"ref": "t0"}),
+        ("ref => 'main'", {"ref": "main"}),
+        (f"as_of => TIMESTAMP '{stamp}'", {"as_of": then}),
+        (f"as_of => '{then.isoformat()}', ref => 'main'", {"as_of": then}),
+    ]
+    for option, kwargs in cases:
+        out = query(f"SELECT * FROM {scan}, {option})")
+        expect = pl.scan_iceberg(location, **kwargs).collect()
+        assert_frame_equal(out, expect, check_row_order=False)
+        assert out.height == (2 if option == "ref => 'main'" else 1)
+
+    # Two versions of one table in a statement.
+    out = query(
+        f"SELECT now.k, old.k AS old FROM {scan}) AS now "
+        f"LEFT JOIN {scan}, ref => 't0') AS old ON now.k = old.k"
+    )
+    assert sorted(out.rows()) == [(0, 0), (1, None)]
+
+    # Planning holds the only blocking thread while the older metadata file is read.
+    monkeypatch.setenv("POLARS_MAX_BLOCKING_THREAD_COUNT", "1")
+    out = query(f"SELECT count(*) AS n FROM {scan}, as_of => TIMESTAMP '{stamp}')")
+    assert out.item() == 1
+
+
 def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
     # Both directories exist: the escape must not be taken literally.
     for k, name in enumerate(["a b", "a%20b"]):
@@ -707,7 +753,10 @@ def test_cli_read_iceberg_errors(tmp_path: Path) -> None:
     for args, messages in {
         f"'{missing}'": ["IOError", "not found", path_of(missing).name],
         f"'{tbl.location()}'": ["IOError", "hint: give the path of a table metadata"],
-        f"'{location}', snapshot_id => 1": ["'snapshot_id' is not supported in SQL"],
+        f"'{location}', snapshot_id => 1": ["snapshot ID not found: 1"],
+        f"'{location}', to_snapshot_id_inclusive => 1": [
+            "'to_snapshot_id_inclusive' is not supported in SQL"
+        ],
         f"'{orc.metadata_location}'": ["InvalidOperationError", "ORC"],
         f"'{invalid_mapping}'": ["schema.name-mapping.default"],
         f"'{view}'": ["InvalidOperationError", "an Iceberg view, not of a table"],
