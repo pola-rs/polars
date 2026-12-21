@@ -143,9 +143,17 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         F::FillNull => false,
         F::FillNullWithStrategy(_) => false,
         #[cfg(feature = "rolling_window")]
-        F::RollingExpr { function, .. } => is_inherently_nondeterministic_rolling_fn(function),
+        F::RollingExpr { function, options } => {
+            is_inherently_nondeterministic_rolling_fn(function, options.fn_params.as_ref())
+        },
         #[cfg(feature = "rolling_window_by")]
-        F::RollingExprBy { .. } => false,
+        F::RollingExprBy { options, .. } => matches!(
+            options.fn_params,
+            Some(RollingFnParams::Rank {
+                method: RollingRankMethod::Random,
+                ..
+            })
+        ),
         F::ShiftAndFill => false,
         F::Shift => false,
         F::DropNans => false,
@@ -371,10 +379,20 @@ fn is_inherently_nondeterministic_list_fn(f: &IRListFunction) -> bool {
 }
 
 #[cfg(feature = "rolling_window")]
-fn is_inherently_nondeterministic_rolling_fn(f: &IRRollingFunction) -> bool {
+fn is_inherently_nondeterministic_rolling_fn(
+    f: &IRRollingFunction,
+    params: Option<&RollingFnParams>,
+) -> bool {
     use IRRollingFunction as R;
     match f {
-        R::Min | R::Max | R::Mean | R::Sum | R::Quantile | R::Var | R::Std | R::Rank => false,
+        R::Min | R::Max | R::Mean | R::Sum | R::Quantile | R::Var | R::Std => false,
+        R::Rank => matches!(
+            params,
+            Some(RollingFnParams::Rank {
+                method: RollingRankMethod::Random,
+                ..
+            })
+        ),
         #[cfg(feature = "moment")]
         R::Skew | R::Kurtosis => false,
         #[cfg(feature = "cov")]
