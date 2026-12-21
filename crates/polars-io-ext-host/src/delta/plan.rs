@@ -63,12 +63,19 @@ fn plan_with(
         .map_err(|error| {
             let io_kind = ctx.io_error_kind(&error.message());
             plan_error(error, io_kind)
-        })?;
-    Ok(Plan {
-        header: OutputHeader::from_ffi(&output.header),
-        schema: import_struct_schema(output.schema, PLUGIN_NAME)?,
-        files: import_files(output.files)?,
-    })
+        });
+    output
+        .and_then(|output| {
+            Ok(Plan {
+                header: OutputHeader::from_ffi(&output.header),
+                schema: import_struct_schema(output.schema, PLUGIN_NAME)?,
+                files: import_files(output.files)?,
+            })
+        })
+        .map_err(|error| match ctx.io_error_kinds.refusal() {
+            Some(refusal) => PlanError::MalformedTable(format!("{PLUGIN_NAME}: {refusal}")),
+            None => error,
+        })
 }
 
 fn plan_error(error: FfiError, io_kind: Option<std::io::ErrorKind>) -> PlanError {
@@ -128,7 +135,7 @@ fn import_files(stream: ArrowArrayStream) -> PolarsResult<DataFrame> {
 #[cfg(test)]
 mod tests {
     use polars_arrow::datatypes::Field;
-    use polars_io_ext_ffi::common::{ArrowSchema, FfiResult};
+    use polars_io_ext_ffi::common::{ArrowSchema, FfiResult, FfiStr};
     use polars_io_ext_ffi::delta_v1::{FfiRequest, Host, Output, Plugin};
 
     use super::*;
@@ -187,6 +194,118 @@ mod tests {
         assert!(matches!(
             plan(&request, None),
             Err(PlanError::InvalidInput(message)) if message == "version does not exist"
+        ));
+    }
+    #[test]
+    fn rejects_http_tables_before_calling_the_plugin() {
+        unsafe extern "C" fn unused(_: *const Host, _: *const FfiRequest) -> FfiResult<Output> {
+            unreachable!()
+        }
+        let plugin = Plugin { plan: unused };
+        for table_uri in ["http://host/t/", "https://host/t/?token=secret"] {
+            let request = Request {
+                table_uri: table_uri.to_owned(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                plan_with(&plugin, &request, None),
+                Err(PlanError::Unsupported(message))
+                    if message.contains("HTTP storage cannot list the transaction log")
+                        && !message.contains("secret")
+            ));
+        }
+    }
+
+    #[test]
+    fn confinement_refusal_overrides_plugin_and_import_errors() {
+        unsafe extern "C" fn fixture(
+            host: *const Host,
+            request: *const FfiRequest,
+        ) -> FfiResult<Output> {
+            let host = unsafe { &*host };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let version = unsafe { (*request).version }.into_option();
+            let error = if version.is_some() {
+                let handle = rt
+                    .block_on(unsafe {
+                        (host.get_storage)(host.ctx, FfiStr::new("s3://bucket/table/"))
+                    })
+                    .into_result()
+                    .unwrap();
+                let failure = rt
+                    .block_on(unsafe {
+                        (host.storage_get)(handle, FfiStr::new("s3://bucket/outside"))
+                    })
+                    .into_result()
+                    .err()
+                    .unwrap();
+                unsafe { (host.storage_release)(handle) };
+                failure
+            } else {
+                rt.block_on(unsafe {
+                    (host.get_storage)(host.ctx, FfiStr::new("s3://bucket/outside"))
+                })
+                .into_result()
+                .err()
+                .unwrap()
+            };
+            assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+            if version == Some(1) {
+                return FfiResult::from(Ok(Output {
+                    header: OutputHeader::default().into_ffi(),
+                    schema: ArrowSchema::empty(),
+                    // SAFETY: both streams use the Arrow C stream layout.
+                    files: unsafe {
+                        ArrowArrayStream::transmute_from(ffi::ArrowArrayStream::empty())
+                    },
+                }));
+            }
+            FfiResult::from(Err(FfiError::new(
+                FfiErrorKind::IO,
+                "kernel I/O failure".to_owned(),
+            )))
+        }
+        let plugin = Plugin { plan: fixture };
+        let mut request = Request {
+            table_uri: "s3://bucket/table/".to_owned(),
+            ..Default::default()
+        };
+        for version in [None, Some(0), Some(1)] {
+            request.version = version;
+            assert!(matches!(
+                plan_with(&plugin, &request, None),
+                Err(PlanError::MalformedTable(message))
+                    if message.contains("storage requested outside the Delta table root")
+            ));
+        }
+    }
+
+    #[test]
+    fn maps_plugin_errors_for_fallback_and_reporting() {
+        let error = |kind, io_kind| plan_error(FfiError::new(kind, "failure".to_owned()), io_kind);
+        for (kind, io_kind, expected) in [
+            (
+                FfiErrorKind::IO,
+                Some(std::io::ErrorKind::PermissionDenied),
+                std::io::ErrorKind::PermissionDenied,
+            ),
+            (FfiErrorKind::IO, None, std::io::ErrorKind::Other),
+            (FfiErrorKind::NOT_FOUND, None, std::io::ErrorKind::NotFound),
+        ] {
+            assert!(matches!(
+                error(kind, io_kind),
+                PlanError::Polars(PolarsError::IO { error, .. }) if error.kind() == expected
+            ));
+        }
+        assert!(matches!(
+            error(FfiErrorKind::INVALID_ARGUMENT, None),
+            PlanError::MalformedTable(message) if message == "polars_delta: failure"
+        ));
+        assert!(matches!(
+            error(FfiErrorKind::INVALID_OPERATION, None),
+            PlanError::Unsupported(message) if message == "polars_delta: failure"
         ));
     }
 }

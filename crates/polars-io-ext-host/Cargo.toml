@@ -32,7 +32,8 @@ delta = [
   "dep:polars-arrow",
   "dep:polars-core",
   "dep:walkdir",
-  "polars-io/io_plugin_ffi",
+  "polars-io/io_plugin_ffi_common",
+  "polars-core/dtype-struct",
   "polars-io-ext-ffi/delta",
   "tokio/rt-multi-thread",
 ]

@@ -32,7 +32,7 @@ impl From<PlanError> for PyPolarsErr {
 
 /// Plan one Delta snapshot. Returns the protocol header, logical schema, and file list.
 #[pyfunction]
-#[pyo3(signature = (*, table_uri, version, timestamp_ms, storage_options, verbose))]
+#[pyo3(signature = (*, table_uri, version, timestamp_ms, storage_options, verbose, credential_provider=None))]
 pub fn _delta_plugin_plan<'py>(
     py: Python<'py>,
     table_uri: String,
@@ -40,9 +40,10 @@ pub fn _delta_plugin_plan<'py>(
     timestamp_ms: Option<i64>,
     storage_options: OptPyCloudOptions<'py>,
     verbose: bool,
+    credential_provider: Option<Py<PyAny>>,
 ) -> PyResult<(Bound<'py, PyDict>, Wrap<Schema>, PyDataFrame)> {
-    let cloud_options =
-        storage_options.extract_opt_cloud_options(CloudScheme::from_path(&table_uri), None)?;
+    let cloud_options = storage_options
+        .extract_opt_cloud_options(CloudScheme::from_path(&table_uri), credential_provider)?;
     let request = Request {
         table_uri,
         version,

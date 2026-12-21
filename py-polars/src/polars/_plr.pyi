@@ -2543,6 +2543,7 @@ def _delta_plugin_plan(
     timestamp_ms: int | None,
     storage_options: Any,
     verbose: bool,
+    credential_provider: Any | None = None,
 ) -> tuple[dict[str, Any], dict[str, DataType], PyDataFrame]: ...
 
 # I/O plugin IDs (capsule names) this build can call.

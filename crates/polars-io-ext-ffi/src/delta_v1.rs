@@ -82,7 +82,11 @@
 //!   deletion vector. For a stored vector (`u` or `p`), `offset` is the byte offset in the vector
 //!   file. An absent log offset is returned as 1 (after the version byte). Explicit offsets,
 //!   including zero, are preserved. For an inline vector (`i`), `offset` is null and an explicit
-//!   log offset is an error (`INVALID_ARGUMENT`). Nothing is decoded by `plan`.
+//!   log offset is an error (`INVALID_ARGUMENT`). `path_or_inline_dv` preserves the log
+//!   spelling. `plan` does not decode vectors. For `p` it is an absolute URI with a percent-encoded path. The host decodes the
+//!   path once when reading stored vectors, using the same confinement as other reads. When
+//!   decoding a vector, bound the mask size before allocation. A null `num_records` means the
+//!   file's row count is unknown. The vector's cardinality counts deleted rows only.
 use std::ffi::{CStr, c_void};
 
 use crate::common::{
@@ -121,7 +125,10 @@ pub struct ListEntry {
 /// Functions the host provides for the duration of one call of a [`Plugin`] function. URL and slice
 /// arguments are borrowed only for the call; the host copies them before returning the future.
 /// `storage_get`, `storage_get_range` and `storage_head` behave as the `ObjectStore` methods of
-/// the same name; a missing object errors with kind `NOT_FOUND`. URLs are absolute.
+/// the same name; a missing object errors with kind `NOT_FOUND`. URLs are absolute. Reads must
+/// address objects strictly below the table root. A storage request refused by confinement is
+/// terminal. The plugin must propagate the refusal as `INVALID_ARGUMENT`. The host must not
+/// fall back after a confinement refusal even if the plugin returns a different error kind.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Host {
@@ -187,13 +194,15 @@ pub struct Plugin {
     /// * `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature or a data
     ///   type), or may not.
     /// * `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
-    ///   a deletion vector without the reader feature).
+    ///   a deletion vector without the reader feature), or a read was refused by confinement
+    ///   (e.g. a cross-origin log reference).
     /// * `OTHER`: an unclassified failure or a detectable contract violation, such as a null
     ///   top-level host or request pointer, or invalid UTF-8 in otherwise valid memory.
     /// * `IO`: the host's storage failed. Any other kind: no more is known.
     ///
     /// The host may plan the table by another route after any error but `INVALID_ARGUMENT` and
     /// `INVALID_INPUT`, which it raises (the latter as a Python `ValueError`, message unchanged).
+    /// A host storage confinement refusal also forbids fallback, regardless of the plugin error.
     ///
     /// The plugin applies no protocol gate of its own: the host must check the header's reader
     /// version and features, and refuse a table that needs one it does not implement. It must

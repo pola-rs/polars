@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use object_store::ObjectMeta;
 use object_store::path::Path;
-use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::CloudLocation;
-use polars_utils::pl_path::{CloudScheme, PlRefPath};
+use polars_utils::pl_path::PlRefPath;
 
-use crate::path::{decode_path, object_path};
+use crate::error::storage_refusal;
+use crate::path::object_path;
 
 fn canonical_local_path(url: &PlRefPath) -> PolarsResult<PathBuf> {
     let CloudLocation { prefix, .. } = CloudLocation::new(url.clone(), false)?;
@@ -21,27 +22,33 @@ fn canonical_local_path(url: &PlRefPath) -> PolarsResult<PathBuf> {
     fs::canonicalize(path).map_err(|e| local_error(e, path))
 }
 
-fn checked_local_path(table: &PlRefPath, url: &PlRefPath) -> PolarsResult<PathBuf> {
+fn checked_local_path(
+    table: &PlRefPath,
+    url: &PlRefPath,
+    allow_root: bool,
+) -> PolarsResult<(PathBuf, PathBuf)> {
     let root = canonical_local_path(table)?;
     let path = canonical_local_path(url)?;
-    polars_ensure!(
-        path.starts_with(&root),
-        ComputeError: "storage requested outside the Delta table root: {url}"
-    );
-    Ok(path)
+    if !path.starts_with(&root) || (!allow_root && path == root) {
+        return Err(storage_refusal(format!(
+            "storage requested outside the Delta table root: {url}"
+        )));
+    }
+    Ok((root, path))
 }
 
 pub(super) fn check_local_url(table: &PlRefPath, url: &PlRefPath) -> PolarsResult<()> {
-    checked_local_path(table, url).map(drop)
+    checked_local_path(table, url, true).map(drop)
 }
 
 pub(super) fn local_file_key(table: &PlRefPath, url: &PlRefPath) -> PolarsResult<Path> {
-    let path = checked_local_path(table, url)?;
+    let (_, path) = checked_local_path(table, url, false)?;
     let metadata = fs::metadata(&path).map_err(|e| local_error(e, &path))?;
-    polars_ensure!(
-        metadata.is_file(),
-        ComputeError: "Delta storage can read only regular files: {url}"
-    );
+    if !metadata.is_file() {
+        return Err(storage_refusal(format!(
+            "Delta storage can read only regular files: {url}"
+        )));
+    }
     local_key(&path)
 }
 
@@ -76,13 +83,15 @@ pub(super) fn local_list(
 ) -> PolarsResult<Vec<ObjectMeta>> {
     if let Some(after) = after {
         // Kernel can resolve a symlink in the table URI before computing the listing offset.
-        polars_ensure!(
-            after.prefix_matches(&logical_local_key(table)?)
-                || after.prefix_matches(&local_key(&canonical_local_path(table)?)?),
-            ComputeError: "storage list offset is outside the Delta table root: {after}"
-        );
+        if !after.prefix_matches(&logical_local_key(table)?)
+            && !after.prefix_matches(&local_key(&canonical_local_path(table)?)?)
+        {
+            return Err(storage_refusal(format!(
+                "storage list offset is outside the Delta table root: {after}"
+            )));
+        }
     }
-    let prefix = match checked_local_path(table, url) {
+    let (root, prefix) = match checked_local_path(table, url, true) {
         Err(PolarsError::IO { error, .. }) if error.kind() == ErrorKind::NotFound => {
             return Ok(Vec::new());
         },
@@ -90,8 +99,7 @@ pub(super) fn local_list(
     };
     let logical_prefix = logical_local_key(url)?;
     let mut metas = Vec::new();
-    // The shared local object store follows symlinks while enumerating. Refuse a listing with
-    // symlinks rather than traversing outside the root or silently omitting a log entry.
+    // Walk without following directory links. Resolve only links to regular files.
     for entry in walkdir::WalkDir::new(&prefix).min_depth(1) {
         let entry = match entry {
             Ok(entry) => entry,
@@ -110,10 +118,35 @@ pub(super) fn local_list(
             continue;
         }
         let path = entry.path();
-        polars_ensure!(
-            entry.file_type().is_file(),
-            ComputeError: "cannot list a symlink or special file in Delta storage: {}", path.display()
-        );
+        let target_metadata = if entry.file_type().is_file() {
+            None
+        } else if entry.file_type().is_symlink() {
+            let target = fs::canonicalize(path).map_err(|error| {
+                storage_refusal(format!(
+                    "cannot resolve Delta storage symlink {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if !target.starts_with(&root) {
+                return Err(storage_refusal(format!(
+                    "storage requested outside the Delta table root: {}",
+                    path.display()
+                )));
+            }
+            let metadata = fs::symlink_metadata(&target).map_err(|e| local_error(e, path))?;
+            if !metadata.is_file() {
+                return Err(storage_refusal(format!(
+                    "Delta storage can list only regular files through symlinks: {}",
+                    path.display()
+                )));
+            }
+            Some(metadata)
+        } else {
+            return Err(storage_refusal(format!(
+                "cannot list a special file in Delta storage: {}",
+                path.display()
+            )));
+        };
         // Keep the requested key spelling, including a symlink in the table root. Kernel
         // interprets list keys relative to the table URI it supplied.
         let suffix = path.strip_prefix(&prefix).unwrap();
@@ -134,20 +167,25 @@ pub(super) fn local_list(
         {
             continue;
         }
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(e)
-                if e.io_error()
-                    .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
-            {
-                continue;
+        let meta = match target_metadata {
+            Some(meta) => meta,
+            None => match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e)
+                    if e.io_error()
+                        .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+                {
+                    continue;
+                },
+                Err(e) => return Err(local_error(e.into(), path)),
             },
-            Err(e) => return Err(local_error(e.into(), path)),
         };
-        polars_ensure!(
-            meta.is_file(),
-            ComputeError: "cannot list a symlink or special file in Delta storage: {}", path.display()
-        );
+        if !meta.is_file() {
+            return Err(storage_refusal(format!(
+                "cannot list a special file in Delta storage: {}",
+                path.display()
+            )));
+        }
         metas.push(ObjectMeta {
             location,
             size: meta.len(),
@@ -170,63 +208,39 @@ fn cloud_path(url: &PlRefPath) -> PolarsResult<Path> {
     let rest = &url.as_str()[url.authority_end_position()..];
     let key = rest.strip_prefix('/').unwrap_or(rest);
     let prefix = key.strip_suffix('/').unwrap_or(key);
-    let path = polars_io::cloud::object_path_from_str(prefix)?;
-    polars_ensure!(
-        !key.starts_with('/') && path.as_ref() == prefix,
-        ComputeError: "storage URL cannot be addressed without changing its object key: {url}"
-    );
-    Ok(path)
-}
-
-fn http_path(url: &PlRefPath) -> PolarsResult<Path> {
-    let rest = &url.as_str()[url.authority_end_position()..];
-    let bad_path = || polars_err!(ComputeError: "invalid Delta HTTP storage path: {url}");
-    let decoded = decode_path(rest).map_err(|_| bad_path())?;
-    // Keep the escaped form for the request, but validate the path also as seen by an HTTP
-    // server. Encoded separators and dot segments must not change which directory is accessed.
-    if rest.contains(['?', '#'])
-        || decoded.contains(['\\', '%'])
-        || rest.bytes().filter(|b| *b == b'/').count()
-            != decoded.bytes().filter(|b| *b == b'/').count()
-    {
-        return Err(bad_path());
-    }
-    let key = decoded.strip_prefix('/').unwrap_or(&decoded);
-    let prefix = key.strip_suffix('/').unwrap_or(key);
-    let path = polars_io::cloud::object_path_from_str(prefix)?;
+    let invalid_key = || {
+        storage_refusal(
+            "storage URL cannot be addressed without changing its object key".to_owned(),
+        )
+    };
+    let path = polars_io::cloud::object_path_from_str(prefix).map_err(|_| invalid_key())?;
     if key.starts_with('/') || path.as_ref() != prefix {
-        return Err(bad_path());
+        return Err(invalid_key());
     }
     Ok(path)
 }
 
-fn is_http(table: &PlRefPath) -> bool {
-    matches!(table.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
-}
-
-pub(super) fn check_cloud_path(table: &PlRefPath, url: &PlRefPath) -> PolarsResult<()> {
-    let path = if is_http(table) {
-        http_path(url)?
-    } else {
-        cloud_path(url)?
-    };
-    let root = if is_http(table) {
-        http_path(table)?
-    } else {
-        cloud_path(table)?
-    };
-    if !path.prefix_matches(&root) {
-        polars_bail!(ComputeError: "storage requested outside the Delta table root: {url}");
+pub(super) fn check_cloud_path(
+    table: &PlRefPath,
+    url: &PlRefPath,
+    allow_root: bool,
+) -> PolarsResult<()> {
+    let path = cloud_path(url)?;
+    let root = cloud_path(table)?;
+    if !path.prefix_matches(&root) || (!allow_root && path == root) {
+        return Err(storage_refusal(
+            "storage requested outside the Delta table root".to_owned(),
+        ));
     }
     Ok(())
 }
 
 pub(super) fn check_cloud_key(table: &PlRefPath, path: &Path) -> PolarsResult<()> {
-    // HTTP storage does not support listing.
-    polars_ensure!(
-        path.prefix_matches(&cloud_path(table)?),
-        ComputeError: "storage list offset is outside the Delta table root: {path}"
-    );
+    if !path.prefix_matches(&cloud_path(table)?) {
+        return Err(storage_refusal(
+            "storage list offset is outside the Delta table root".to_owned(),
+        ));
+    }
     Ok(())
 }
 

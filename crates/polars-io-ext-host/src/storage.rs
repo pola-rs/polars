@@ -110,6 +110,12 @@ impl TableStorage {
         let authority = &url.as_str()[..url.authority_end_position()];
         let table_authority = &self.table_url.as_str()[..self.table_url.authority_end_position()];
         if authority != table_authority {
+            #[cfg(feature = "delta")]
+            if self.confined {
+                return Err(crate::error::storage_refusal(
+                    "storage URL's scheme or authority differs from the Delta table's".to_owned(),
+                ));
+            }
             polars_bail!(ComputeError: "storage requested for {url}, whose scheme or authority differs from the table's");
         }
         Ok(())
@@ -130,7 +136,7 @@ impl TableStorage {
                     confinement::check_local_url(&self.table_url, &url)?;
                 }
             } else {
-                confinement::check_cloud_path(&self.table_url, &url)?;
+                confinement::check_cloud_path(&self.table_url, &url, true)?;
             }
         }
         Ok(())
@@ -145,9 +151,13 @@ impl TableStorage {
         } else {
             url
         };
+        let is_local = is_local(&url);
+        #[cfg(feature = "delta")]
+        if self.confined && !is_local {
+            confinement::check_cloud_path(&self.table_url, &url, is_list)?;
+        }
         let CloudLocation { prefix, .. } = CloudLocation::new(url.clone(), false)?;
         let is_http = matches!(url.scheme(), Some(CloudScheme::Http | CloudScheme::Https));
-        let is_local = is_local(&url);
         // On an HTTP origin the empty key addresses the root. CloudLocation also returns an
         // empty prefix for URLs that need their own store. Reject those instead of reading root.
         if is_http
@@ -161,14 +171,8 @@ impl TableStorage {
         #[cfg(feature = "delta")]
         let canonicalizes_local = canonicalizes_local || (is_local && self.confined);
         #[cfg(feature = "delta")]
-        let confined_path = if self.confined && is_local {
-            Some(confinement::local_file_key(&self.table_url, &url))
-        } else {
-            if self.confined {
-                confinement::check_cloud_path(&self.table_url, &url)?;
-            }
-            None
-        };
+        let confined_path =
+            (self.confined && is_local).then(|| confinement::local_file_key(&self.table_url, &url));
         #[cfg(not(feature = "delta"))]
         let confined_path: Option<PolarsResult<Path>> = None;
         let path = match confined_path.unwrap_or_else(|| object_path(&url, &prefix)) {
@@ -185,6 +189,12 @@ impl TableStorage {
                 && !prefix.starts_with('/')
                 && prefix.strip_suffix('/') == Some(path.as_ref()))
         {
+            #[cfg(feature = "delta")]
+            if self.confined {
+                return Err(crate::error::storage_refusal(
+                    "storage URL cannot be addressed without changing its object key".to_owned(),
+                ));
+            }
             polars_bail!(ComputeError: "storage URL cannot be addressed without changing its object key: {url}");
         }
         let canonicalized_url = canonicalizes_local.then_some(url);
