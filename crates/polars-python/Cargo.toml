@@ -21,9 +21,9 @@ polars-error = { workspace = true }
 polars-expr = { workspace = true }
 polars-ffi = { workspace = true }
 polars-iceberg-host = { workspace = true, optional = true }
-polars-io-ext-host = { workspace = true, optional = true, features = ["delta"] }
 polars-io = { workspace = true }
 polars-io-ext-ffi = { workspace = true, optional = true }
+polars-io-ext-host = { workspace = true, optional = true, features = ["delta"] }
 polars-lazy = { workspace = true, features = ["python"] }
 polars-mem-engine = { workspace = true, features = ["python"] }
 polars-observer = { workspace = true, optional = true }
