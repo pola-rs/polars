@@ -159,6 +159,19 @@ def test_map_cast_from_entries_canonicalizes_duplicate_keys() -> None:
     assert s.cast(pl.Map(pl.String, pl.Int64)).to_list() == [{"a": 3, "b": 2}]
 
 
+def test_map_strict_cast_decimal_in_struct_key() -> None:
+    key = pl.Struct({"x": pl.Decimal(10, 2)})
+    entries = pl.List(pl.Struct({"key": key, "value": pl.Int64}))
+    row = [
+        {"key": {"x": Decimal("123.41")}, "value": 1},
+        {"key": {"x": Decimal("111.39")}, "value": 2},
+    ]
+    m = pl.Series("m", [row], dtype=entries).list.to_map()
+    target = pl.Map(pl.Struct({"x": pl.Decimal(2, 1)}), pl.Int64)
+    with pytest.raises(InvalidOperationError, match="conversion from `decimal"):
+        m.to_frame().lazy().select(pl.col("m").cast(target)).collect()
+
+
 def test_map_strict_cast_failure_reports_value_column() -> None:
     s = pl.Series("m", [{"a": "nope"}], dtype=pl.Map(pl.String, pl.String))
     with pytest.raises(InvalidOperationError, match="conversion from `str` to `i64`"):
