@@ -34,7 +34,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
-use crate::clause_scope::{Clause, Clauses};
+use crate::clause_scope::{Clause, ClauseScope, Clauses, factor_scope_end};
 use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
 use crate::group_context::ValueOverNoRows;
@@ -122,14 +122,11 @@ struct Inner<'a> {
 }
 
 impl<'a> Inner<'a> {
-    /// The names in scope in `clause` of the query block.
-    fn at(block: &'a LateralBlock, clause: Clause) -> Self {
-        let (name_count, column_count) = match clause {
-            Clause::From(index) => block.preceding[index],
-            _ => (block.names.len(), block.schema.len()),
-        };
-        let (aliases, item_names, item_roots): (&[_], &[_], &[_]) = match clause {
-            Clause::From(_) | Clause::Condition => (&[], &[], &[]),
+    /// The names in scope in a clause of the query block.
+    fn at(block: &'a LateralBlock, scope: ClauseScope) -> Self {
+        let (name_count, column_count) = block.preceding[scope.end];
+        let (aliases, item_names, item_roots): (&[_], &[_], &[_]) = match scope.clause {
+            Clause::From | Clause::Condition => (&[], &[], &[]),
             Clause::Item => (&block.aliases, &[], &[]),
             Clause::ReadsItems => (&block.aliases, &block.item_names, &block.item_roots),
         };
@@ -320,12 +317,24 @@ impl OuterColumns<'_> {
     /// outer columns, and the SELECT items that are one of those outer columns.
     fn item_names(&mut self, order_by: Option<&OrderBy>, selects: &[&Select]) -> ItemNames {
         let mut item_names = ItemNames::default();
-        let inner = Inner::at(self.block, Clause::ReadsItems);
+        let inner = Inner::at(
+            self.block,
+            ClauseScope {
+                clause: Clause::ReadsItems,
+                start: 0,
+                end: self.block.preceding.len() - 1,
+            },
+        );
         for clause in clause_names(order_by, selects) {
             let name = clause.name;
-            // The first part of a qualified name doesn't read the aliases.
-            if !self.outer_schema.contains(&name)
-                || !clause.qualified && inner.aliases.iter().any(|alias| alias.value == *name)
+            // The first part of a qualified name reads an outer relation before an alias.
+            let is_bound = if clause.qualified {
+                matches!(self.ctx.get_relation_frame(&name), Ok(Some(_)))
+            } else {
+                inner.aliases.iter().any(|alias| alias.value == *name)
+            };
+            if is_bound
+                || !self.outer_schema.contains(&name)
                 || inner.has_column(&name)
                 || inner.is_item(&name)
                 || inner.is_item_root(&name)
@@ -519,12 +528,17 @@ impl<'a> ReadDomain<'a> {
 /// The clauses of `select`, a query block of the derived table with the ORDER BY `order_by`.
 /// The FROM items in a nested join also read that join.
 fn block_clauses(select: &Select, order_by: Option<&OrderBy>) -> Clauses {
-    let factors = select.from.iter().flat_map(|tbl| {
-        std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|join| &join.relation))
-    });
-    let mut indexed = Vec::new();
-    for (index, factor) in factors.enumerate() {
-        indexed.push((index, factor));
+    let factors: Vec<&TableFactor> = select
+        .from
+        .iter()
+        .flat_map(|tbl| {
+            std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|join| &join.relation))
+        })
+        .collect();
+    let count = factors.len();
+    let mut indexed = Vec::with_capacity(count);
+    for (index, factor) in factors.into_iter().enumerate() {
+        indexed.push((factor_scope_end(index, factor), factor));
         let mut nested = Vec::new();
         if let TableFactor::NestedJoin {
             table_with_joins, ..
@@ -534,7 +548,12 @@ fn block_clauses(select: &Select, order_by: Option<&OrderBy>) -> Clauses {
         }
         indexed.extend(nested.into_iter().map(|factor| (index + 1, factor)));
     }
-    Clauses::new(&[select], order_by, indexed)
+    let mut clauses = Clauses::new(count);
+    clauses.add_select(select, 0, count, indexed);
+    if let Some(order_by) = order_by {
+        clauses.add_order_by(order_by);
+    }
+    clauses
 }
 
 /// Replaces each aggregate by a column of the domain table, and collects the aggregates,

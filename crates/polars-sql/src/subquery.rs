@@ -28,7 +28,7 @@ use sqlparser::ast::{
 };
 
 use crate::catalog::CatalogSpellings;
-use crate::clause_scope::{Clause, Clauses};
+use crate::clause_scope::{Clause, Clauses, factor_scope_end};
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
     declared_relations, flatten_and_conditions, get_table_name, join_idents, match_qualifier,
@@ -3623,9 +3623,8 @@ struct BlockScope {
     clauses: Clauses,
     /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
-    /// Per FROM item, the relation it declares and the first FROM item of its query block.
+    /// The relation each FROM item declares.
     names: Vec<Option<RelationName>>,
-    starts: Vec<usize>,
     items: ItemNames,
     /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
     /// of a name, so the columns are not known.
@@ -3740,24 +3739,29 @@ impl BlockScope {
     fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
         let selects = block_selects(query);
         let mut factors: Vec<&TableFactor> = Vec::new();
-        let mut starts = Vec::new();
+        let mut ranges = Vec::with_capacity(selects.len());
         for select in &selects {
             let start = factors.len();
             for tbl in &select.from {
                 table_factors(tbl, &mut factors);
             }
-            starts.resize(factors.len(), start);
+            ranges.push(start..factors.len());
         }
         let names: Vec<Option<RelationName>> = factors
             .iter()
             .map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
         let items = ItemNames::new(selects.iter().flat_map(|select| &select.projection), &names);
-        let clauses = Clauses::new(
-            &selects,
-            query.order_by.as_ref(),
-            factors.iter().copied().enumerate(),
-        );
+        let mut clauses = Clauses::new(factors.len());
+        for (select, range) in selects.iter().zip(ranges) {
+            let block_factors = range
+                .clone()
+                .map(|index| (factor_scope_end(index, factors[index]), factors[index]));
+            clauses.add_select(select, range.start, range.end, block_factors);
+        }
+        if let Some(order_by) = &query.order_by {
+            clauses.add_order_by(order_by);
+        }
         Self {
             clauses,
             factor_columns: factors.iter().map(|_| None).collect(),
@@ -3768,7 +3772,6 @@ impl BlockScope {
                 .map(from_only)
                 .collect(),
             names,
-            starts,
             items,
             has_ctes,
         }
@@ -3784,10 +3787,7 @@ impl BlockScope {
 
     /// The FROM items in scope in the current clause.
     fn visible(&self) -> Range<usize> {
-        match self.clauses.current {
-            Clause::From(index) => self.starts[index]..index,
-            _ => 0..self.names.len(),
-        }
+        self.clauses.current.start..self.clauses.current.end
     }
 
     /// The columns of the FROM item with index `index`, or `None` if they are not known. A
@@ -3863,7 +3863,7 @@ impl BlockScope {
         }
         // Without a column of the name, the joins add one only by renaming.
         name.contains(':')
-            && visible.len() == self.names.len()
+            && self.clauses.current.clause != Clause::From
             && self
                 .joined_columns(ctx)
                 .is_none_or(|columns| columns.contains(name, is_struct))
@@ -3873,8 +3873,8 @@ impl BlockScope {
     /// by `name` as the first part of a qualified name.
     fn may_read_item(&self, name: &str, qualified: bool) -> bool {
         let items = &self.items;
-        match self.clauses.current {
-            Clause::From(_) | Clause::Condition => false,
+        match self.clauses.current.clause {
+            Clause::From | Clause::Condition => false,
             Clause::Item => items.aliases.contains(name),
             Clause::ReadsItems => {
                 items.any

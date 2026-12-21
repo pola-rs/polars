@@ -3769,16 +3769,41 @@ def test_nested_names_are_scoped_by_clause(subquery: str) -> None:
     )
 
 
-def test_lateral_in_parenthesized_join_reads_join() -> None:
-    df = pl.SQLContext(o=pl.DataFrame({"x": [1]}), p=pl.DataFrame({"x": [2]})).execute(
-        """
-        SELECT l.a FROM o, LATERAL (
-          SELECT a FROM (p CROSS JOIN LATERAL (SELECT x AS a) AS d) AS n WHERE o.x > 0
-        ) AS l
-        """,
+@pytest.mark.parametrize(
+    ("derived", "expected"),
+    [
+        # A FROM item in a join in parentheses reads the FROM items before it.
+        (
+            "SELECT a FROM (p CROSS JOIN LATERAL (SELECT x AS a) AS d) AS n WHERE o.x > 0",
+            [2],
+        ),
+        # The expressions of a pivot name its own columns.
+        (
+            "SELECT t.x AS a FROM q UNPIVOT (x FOR name IN (z)) AS t WHERE o.x > 0",
+            [8],
+        ),
+        # `o.k` is a column of the outer table, not a field of the SELECT item `o`.
+        (
+            "SELECT i.s AS o, i.v AS a FROM i WHERE o.k > 0 ORDER BY o.k, i.v LIMIT 1",
+            [10],
+        ),
+        # Each query block has its own FROM items.
+        (
+            "SELECT (SELECT MAX(a) FROM (SELECT x AS a UNION ALL SELECT p.x FROM p) AS d) AS a",
+            [2],
+        ),
+    ],
+)
+def test_lateral_reads_from_items_in_scope(derived: str, expected: list[int]) -> None:
+    ctx = pl.SQLContext(
+        o=pl.DataFrame({"x": [1], "k": [1], "o": [0]}),
+        p=pl.DataFrame({"x": [2]}),
+        q=pl.DataFrame({"z": [8]}),
+        i=pl.DataFrame({"s": [{"k": 2}, {"k": 1}], "v": [10, 20]}),
         eager=True,
     )
-    assert_frame_equal(df, pl.DataFrame({"a": [2]}))
+    df = ctx.execute(f"SELECT l.a FROM o, LATERAL ({derived}) AS l")
+    assert_frame_equal(df, pl.DataFrame({"a": expected}))
 
 
 def test_where_does_not_read_select_alias_of_outer_name() -> None:

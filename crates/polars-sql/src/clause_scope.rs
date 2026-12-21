@@ -16,8 +16,8 @@ use crate::dyn_visit;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Clause {
-    /// A FROM item that reads the FROM items before this index.
-    From(usize),
+    /// A FROM item.
+    From,
     /// WHERE or a join condition.
     Condition,
     /// A SELECT item.
@@ -26,66 +26,95 @@ pub(crate) enum Clause {
     ReadsItems,
 }
 
+/// A clause, and the range of the FROM items it reads.
+#[derive(Clone, Copy)]
+pub(crate) struct ClauseScope {
+    pub(crate) clause: Clause,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
 /// The clauses of a query block, or of the query blocks of a set operation. A visitor calls
 /// [`Self::at_factor`] and [`Self::at_expr`] on every FROM item and expression it enters.
 pub(crate) struct Clauses {
-    factors: PlHashMap<*const TableFactor, usize>,
+    factors: PlHashMap<*const TableFactor, ClauseScope>,
     /// The outermost expressions of each clause.
-    exprs: PlHashMap<*const SQLExpr, Clause>,
-    pub(crate) current: Clause,
+    exprs: PlHashMap<*const SQLExpr, ClauseScope>,
+    pub(crate) current: ClauseScope,
 }
 
 impl Clauses {
-    /// `factors` are the FROM items of `selects`, each with the index [`Clause::From`] has.
-    pub(crate) fn new<'a>(
-        selects: &[&Select],
-        order_by: Option<&OrderBy>,
-        factors: impl IntoIterator<Item = (usize, &'a TableFactor)>,
-    ) -> Self {
-        let mut clauses = Self {
-            factors: factors
-                .into_iter()
-                .map(|(index, factor)| (std::ptr::from_ref(factor), index))
-                .collect(),
+    /// The clauses of query blocks that together have `count` FROM items.
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            factors: PlHashMap::default(),
             exprs: PlHashMap::default(),
-            current: Clause::Item,
-        };
-        for select in selects {
-            for tbl in &select.from {
-                clauses.add_join_conditions(tbl);
-            }
-            clauses.add(&select.selection, Clause::Condition);
-            clauses.add(&select.projection, Clause::Item);
-            clauses.add(&select.distinct, Clause::ReadsItems);
-            clauses.add(&select.group_by, Clause::ReadsItems);
-            clauses.add(&select.having, Clause::ReadsItems);
-            clauses.add(&select.qualify, Clause::ReadsItems);
-            clauses.add(&select.named_window, Clause::ReadsItems);
+            current: ClauseScope {
+                clause: Clause::Item,
+                start: 0,
+                end: count,
+            },
         }
-        if let Some(order_by) = order_by {
-            clauses.add(order_by, Clause::ReadsItems);
-        }
-        clauses
     }
 
-    fn add_join_conditions(&mut self, tbl: &TableWithJoins) {
+    /// Adds the clauses of `select`, whose FROM items are `start..end`. `factors` has each FROM
+    /// item with the end of the range it reads.
+    pub(crate) fn add_select<'a>(
+        &mut self,
+        select: &Select,
+        start: usize,
+        end: usize,
+        factors: impl IntoIterator<Item = (usize, &'a TableFactor)>,
+    ) {
+        for (end, factor) in factors {
+            let scope = ClauseScope {
+                clause: Clause::From,
+                start,
+                end,
+            };
+            self.factors.insert(std::ptr::from_ref(factor), scope);
+        }
+        let scope = |clause| ClauseScope { clause, start, end };
+        for tbl in &select.from {
+            self.add_join_conditions(tbl, scope(Clause::Condition));
+        }
+        self.add(&select.selection, scope(Clause::Condition));
+        self.add(&select.projection, scope(Clause::Item));
+        let reads_items = scope(Clause::ReadsItems);
+        self.add(&select.distinct, reads_items);
+        self.add(&select.group_by, reads_items);
+        self.add(&select.having, reads_items);
+        self.add(&select.qualify, reads_items);
+        self.add(&select.named_window, reads_items);
+    }
+
+    /// Adds the ORDER BY of the query blocks.
+    pub(crate) fn add_order_by(&mut self, order_by: &OrderBy) {
+        let scope = ClauseScope {
+            clause: Clause::ReadsItems,
+            ..self.current
+        };
+        self.add(order_by, scope);
+    }
+
+    fn add_join_conditions(&mut self, tbl: &TableWithJoins, scope: ClauseScope) {
         for join in &tbl.joins {
-            self.add(&join.join_operator, Clause::Condition);
+            self.add(&join.join_operator, scope);
         }
         for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
             if let TableFactor::NestedJoin {
                 table_with_joins, ..
             } = factor
             {
-                self.add_join_conditions(table_with_joins);
+                self.add_join_conditions(table_with_joins, scope);
             }
         }
     }
 
-    fn add(&mut self, node: &impl Visit, clause: Clause) {
+    fn add(&mut self, node: &impl Visit, scope: ClauseScope) {
         struct Outermost<'a> {
-            exprs: &'a mut PlHashMap<*const SQLExpr, Clause>,
-            clause: Clause,
+            exprs: &'a mut PlHashMap<*const SQLExpr, ClauseScope>,
+            scope: ClauseScope,
             depth: usize,
         }
 
@@ -94,7 +123,7 @@ impl Clauses {
 
             fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
                 if self.depth == 0 {
-                    self.exprs.insert(std::ptr::from_ref(expr), self.clause);
+                    self.exprs.insert(std::ptr::from_ref(expr), self.scope);
                 }
                 self.depth += 1;
                 ControlFlow::Continue(())
@@ -110,21 +139,31 @@ impl Clauses {
             node,
             &mut Outermost {
                 exprs: &mut self.exprs,
-                clause,
+                scope,
                 depth: 0,
             },
         );
     }
 
     pub(crate) fn at_factor(&mut self, factor: &TableFactor) {
-        if let Some(index) = self.factors.get(&std::ptr::from_ref(factor)) {
-            self.current = Clause::From(*index);
+        if let Some(scope) = self.factors.get(&std::ptr::from_ref(factor)) {
+            self.current = *scope;
         }
     }
 
     pub(crate) fn at_expr(&mut self, expr: &SQLExpr) {
-        if let Some(clause) = self.exprs.get(&std::ptr::from_ref(expr)) {
-            self.current = *clause;
+        if let Some(scope) = self.exprs.get(&std::ptr::from_ref(expr)) {
+            self.current = *scope;
         }
     }
+}
+
+/// The end of the range of FROM items that `factor` with index `index` reads: those before
+/// it, and itself if it is a pivot, whose expressions name its own columns.
+pub(crate) fn factor_scope_end(index: usize, factor: &TableFactor) -> usize {
+    let is_pivot = matches!(
+        factor,
+        TableFactor::Pivot { .. } | TableFactor::Unpivot { .. }
+    );
+    index + usize::from(is_pivot)
 }
