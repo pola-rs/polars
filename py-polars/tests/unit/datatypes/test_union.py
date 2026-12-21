@@ -1883,6 +1883,27 @@ def test_union_match_plan() -> None:
     )
 
 
+def test_union_match_join_key_reads_column() -> None:
+    dtype = pl.Union({"i": pl.Int64})
+    lf = pl.LazyFrame({"u": pl.Series([1, 2, 3], dtype=dtype), "b": [1, 2, 3]})
+    right = pl.LazyFrame({"k": [2, 3, 6]})
+    key = pl.col("u").union.match(i=pl.element() + pl.col("b"))
+    out = lf.join(right, left_on=key, right_on="k").collect()
+    assert sorted(out.select("b", "k").rows()) == [(1, 2), (3, 6)]
+
+
+def test_union_match_column_order_observability() -> None:
+    dtype = pl.Union({"i": pl.Int64})
+    lf = pl.LazyFrame({"u": pl.Series([3, 1, 2], dtype=dtype), "b": [1, 2, 3]})
+    lf = lf.sort("b")
+    match = pl.col("u").union.match(i=pl.element() + pl.col("b"))
+    assert "SORT" not in lf.select(match).group_by("u").len().explain()
+
+    # A sortedness hint on a column that an arm reads pins the order of the frame.
+    match = pl.col("u").union.match(i=pl.element() + pl.col("b").set_sorted())
+    assert "SORT" in lf.select(match).group_by("u").len().explain()
+
+
 def test_union_match_arm_only_sees_its_rows() -> None:
     # The `i` arm fails on the `s` row's text.
     dtype = pl.Union({"i": pl.Int64, "s": pl.String})
