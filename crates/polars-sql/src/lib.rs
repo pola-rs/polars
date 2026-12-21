@@ -32,12 +32,6 @@ mod subquery;
 mod subquery_group_by;
 mod subquery_outer_select;
 mod subquery_pull_up;
-#[cfg(any(
-    feature = "csv",
-    feature = "json",
-    feature = "parquet",
-    feature = "ipc"
-))]
 mod table_function_args;
 mod table_functions;
 mod time_travel;
@@ -48,7 +42,8 @@ pub use action::{CatalogAction, ContextChange, SqlAction, TableContents};
 pub use catalog::{
     CallArg, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead, CatalogRefKind,
     CatalogRefMode, CatalogRefSuffix, CatalogSortField, CatalogStatement, CatalogTable,
-    MergeClausePlan, MergePlan, MergeSourcePlan,
+    MergeClausePlan, MergePlan, MergeSourcePlan, PartitionEntry, PartitionLiteral,
+    PartitionOverwrite,
 };
 pub use context::{SQLContext, extract_table_identifiers};
 pub use copy::CopyToStdout;
@@ -56,6 +51,7 @@ pub use params::QueryParams;
 pub use resolver::register_sql_resolver;
 pub use show::ShowPattern;
 pub use sql_expr::sql_expr;
+pub use table_functions::{ReadIcebergFn, set_read_iceberg};
 pub use time_travel::VersionSpec;
 
 polars_utils::define_unique_column_name!("SQL");

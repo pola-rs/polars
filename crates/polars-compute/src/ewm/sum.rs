@@ -13,6 +13,8 @@ where
     EwmSumState::new(options).apply(xs)
 }
 
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EwmSumState {
     sum: f64,
     alpha: f64,
@@ -54,6 +56,50 @@ impl EwmKernel for EwmSumState {
 
             (opt_v.is_some() && self.non_null_count >= self.min_samples).then_some(self.sum)
         })
+    }
+}
+
+/// A sum partition maps an incoming sum `S` to `(1 - alpha)^ticks * S + local_sum`.
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EwmSumSummary {
+    rows: usize,
+    state: EwmSumState,
+}
+
+impl EwmSumSummary {
+    pub fn new(options: EWMOptions) -> Self {
+        Self {
+            rows: 0,
+            state: EwmSumState::new(options),
+        }
+    }
+
+    /// Append a chunk of this partition without materializing its outputs.
+    pub fn extend<T: NativeType + Float + Into<f64>>(&mut self, values: &PrimitiveArray<T>) {
+        self.rows += values.len();
+        self.state
+            .update_iter(values.iter().map(|v| v.copied().map(Into::into)))
+            .for_each(drop);
+    }
+
+    /// Advance the prefix past the next partition with the same decay rules.
+    pub fn apply(&mut self, part: &Self) {
+        let (left, right) = (&mut self.state, &part.state);
+        assert_eq!(left.alpha, right.alpha);
+        assert_eq!(left.ignore_nulls, right.ignore_nulls);
+        let ticks = if right.ignore_nulls {
+            right.non_null_count
+        } else {
+            part.rows
+        };
+        left.sum = (1.0 - left.alpha).powf(ticks as f64) * left.sum + right.sum;
+        left.non_null_count += right.non_null_count;
+        self.rows += part.rows;
+    }
+
+    pub fn sum_state(&self) -> EwmSumState {
+        self.state.clone()
     }
 }
 

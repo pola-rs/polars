@@ -88,7 +88,7 @@ pub fn aexpr_projection_height_rec_with(
 
 /// Controls how [`ExprHeightVisitor`] resolves the nodes whose height cannot be derived from the
 /// expression alone.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct ExprHeightOptions {
     /// The height reported for a `StructField` reference.
     ///
@@ -113,16 +113,6 @@ pub struct ExprHeightOptions {
     /// [`ExprProjectionHeight::Unknown`]: zipped with a column of one row, a range broadcasts it
     /// to the range's length, which a `Column` height would hide.
     pub range_is_unknown: bool,
-}
-
-impl Default for ExprHeightOptions {
-    fn default() -> Self {
-        Self {
-            struct_field: ExprProjectionHeight::Unknown,
-            structural_unknowns_only: false,
-            range_is_unknown: false,
-        }
-    }
 }
 
 /// Returns whether `aexpr` produces a number of rows that is unrelated to the number of rows of
@@ -316,6 +306,8 @@ pub fn aexpr_projection_height(
 
         Element => H::Column,
         EvalColumn(_) => H::Scalar,
+        #[cfg(feature = "dtype-union")]
+        UnionMatchInput(_) => H::Column,
         #[cfg(feature = "dtype-struct")]
         StructField(_) => H::Unknown,
         Literal(lv) => {
@@ -329,6 +321,9 @@ pub fn aexpr_projection_height(
         Eval { .. } => H::zipped_projection_height(input_heights?.iter().copied()),
         #[cfg(feature = "dtype-struct")]
         StructEval { .. } => input_heights?[0],
+        // Elementwise in the union and its inputs; the arms and default only broadcast.
+        #[cfg(feature = "dtype-union")]
+        UnionMatch { .. } => H::zipped_projection_height(input_heights?.iter().copied()),
 
         Filter { .. } | Slice { .. } | Explode { .. } => H::Unknown,
         Sort { options, .. } if options.limit.is_some() => H::Unknown,

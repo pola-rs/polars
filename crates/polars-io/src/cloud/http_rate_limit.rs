@@ -789,7 +789,7 @@ impl AdaptiveRateController {
             .load(Relaxed)
             .saturating_sub(state.prev_resp_succeeded);
         (elapsed >= FIRST_CUT_MIN_ELAPSED && successes >= FIRST_CUT_MIN_SUCCESSES)
-            .then(|| successes as f64 / elapsed.as_secs_f64())
+            .then_some(successes as f64 / elapsed.as_secs_f64())
     }
 
     // Settle the rate-limiter after every tick interval, on the first success response.

@@ -196,7 +196,7 @@ fn resolve_catalog_insert() {
     };
     assert_eq!(table, orders());
     assert!(columns.is_empty());
-    assert!(!overwrite);
+    assert_eq!(overwrite, None);
     assert_eq!(
         (*rows).collect().unwrap(),
         df! { "a" => [2i64, 3] }.unwrap()
@@ -213,7 +213,52 @@ fn resolve_catalog_insert() {
         panic!("expected a write")
     };
     assert_eq!(columns, ["x"]);
-    assert!(overwrite);
+    assert_eq!(overwrite, Some(PartitionOverwrite::Static));
+}
+
+#[test]
+fn resolve_catalog_insert_partition_overwrite() {
+    let mut ctx = lake_context();
+    let set = "SET partition_overwrite = 'dynamic'";
+    let mode = |ctx: &mut SQLContext| {
+        let query = "INSERT OVERWRITE lake.sales.orders SELECT a FROM df";
+        match catalog(resolve(ctx, query)) {
+            CatalogAction::Write { overwrite, .. } => overwrite,
+            _ => panic!("expected a write"),
+        }
+    };
+    // Resolving a statement does not run it.
+    assert!(matches!(resolve(&mut ctx, set), SqlAction::Context(_)));
+    assert_eq!(mode(&mut ctx), Some(PartitionOverwrite::Static));
+    let _response = ctx.execute(set).unwrap();
+    assert_eq!(mode(&mut ctx), Some(PartitionOverwrite::Dynamic));
+}
+
+#[test]
+fn resolve_catalog_insert_partition() {
+    let mut ctx = lake_context();
+    let query =
+        "INSERT OVERWRITE lake.sales.orders PARTITION (d = DATE '2026-01-01', k) SELECT a FROM df";
+    // An entry without a value needs dynamic mode.
+    let err = resolve_error(&mut ctx, query, &no_params());
+    assert!(err.contains("partition_overwrite = 'dynamic'"), "{err}");
+    let _response = ctx.execute("SET partition_overwrite = 'dynamic'").unwrap();
+    let CatalogAction::Write { partition, .. } = catalog(resolve(&mut ctx, query)) else {
+        panic!("expected a write")
+    };
+    assert_eq!(
+        partition,
+        [
+            PartitionEntry {
+                column: "d".into(),
+                value: Some(PartitionLiteral::Date("2026-01-01".into())),
+            },
+            PartitionEntry {
+                column: "k".into(),
+                value: None,
+            },
+        ]
+    );
 }
 
 #[test]

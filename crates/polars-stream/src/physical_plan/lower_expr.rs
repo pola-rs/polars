@@ -298,6 +298,8 @@ fn lower_exprs_with_ctx(
         match ctx.expr_arena.get(expr).clone() {
             // Handled separately in `Eval` expressions.
             AExpr::Element | AExpr::EvalColumn(_) => unreachable!(),
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => unreachable!(),
             // Mapped to `Column` in `StructEval`.
             AExpr::StructField(_) => unreachable!(),
 
@@ -1449,6 +1451,31 @@ fn lower_exprs_with_ctx(
                     fallback_subset.push(ExprIR::new(expr, OutputName::Alias(out_name.clone())));
                     transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
                 },
+            },
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch {
+                expr: inner,
+                names,
+                arms,
+                default,
+                mut inputs,
+            } => {
+                let nodes: Vec<Node> = std::iter::once(inner)
+                    .chain(inputs.iter().map(|i| i.1))
+                    .collect();
+                let (trans_input, trans_exprs) = lower_exprs_with_ctx(input, &nodes, ctx)?;
+                for (i, node) in inputs.iter_mut().zip(&trans_exprs[1..]) {
+                    i.1 = *node;
+                }
+                let union_match = AExpr::UnionMatch {
+                    expr: trans_exprs[0],
+                    names,
+                    arms,
+                    default,
+                    inputs,
+                };
+                input_streams.insert(trans_input);
+                transformed_exprs.push(ctx.expr_arena.add(union_match));
             },
             AExpr::StructEval {
                 expr: inner,

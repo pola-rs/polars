@@ -1,0 +1,53 @@
+use std::sync::{Arc, Mutex};
+
+use polars_error::PolarsError;
+use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
+
+/// Kinds of the IO errors of a plugin call's storage operations, by message. The contract only
+/// distinguishes `NOT_FOUND` and `IO`; this restores e.g. `PermissionDenied` when the plugin
+/// fails with one of them.
+#[derive(Clone, Default)]
+pub struct IoErrorKinds(Arc<Mutex<Vec<(String, std::io::ErrorKind)>>>);
+
+impl IoErrorKinds {
+    /// The kind of the storage error a plugin error message was made from: the plugin adds
+    /// context around the message.
+    pub fn kind_of(&self, plugin_msg: &str) -> Option<std::io::ErrorKind> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(msg, _)| plugin_msg.contains(msg.as_str()))
+            .max_by_key(|(msg, _)| msg.len())
+            .map(|(_, kind)| *kind)
+    }
+
+    pub fn to_ffi_err(&self, e: PolarsError) -> FfiError {
+        let e = polars_to_ffi_err_kind(e);
+        if let Some(kind) = e.1 {
+            self.0
+                .lock()
+                .unwrap()
+                .push((e.0.message().to_string(), kind));
+        }
+        e.0
+    }
+}
+
+pub fn polars_to_ffi_err(e: PolarsError) -> FfiError {
+    polars_to_ffi_err_kind(e).0
+}
+
+/// Also returns the kind of an IO error.
+fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKind>) {
+    let io_kind = match &e {
+        PolarsError::IO { error, .. } => Some(error.kind()),
+        _ => None,
+    };
+    let kind = match io_kind {
+        Some(std::io::ErrorKind::NotFound) => FfiErrorKind::NOT_FOUND,
+        Some(_) => FfiErrorKind::IO,
+        None => FfiErrorKind::OTHER,
+    };
+    (FfiError::new(kind, e.to_string()), io_kind)
+}

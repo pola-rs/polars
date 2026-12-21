@@ -2,8 +2,8 @@ use parking_lot::RwLock;
 use polars::prelude::{PlHashMap, PlSmallStr, Scalar};
 use polars::sql::{
     CallArg, CatalogAction, CatalogAlter, CatalogPartitionField, CatalogRefKind, CatalogRefMode,
-    CatalogStatement, CatalogTable, QueryParams, SQLContext, SqlAction, TableContents, VersionSpec,
-    extract_table_identifiers,
+    CatalogStatement, CatalogTable, PartitionEntry, PartitionLiteral, PartitionOverwrite,
+    QueryParams, SQLContext, SqlAction, TableContents, VersionSpec, extract_table_identifiers,
 };
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -118,6 +118,11 @@ impl PySQLContext {
         PySQLContext {
             context: RwLock::new(context),
         }
+    }
+
+    /// Refuse a `SET`, as the context runs one statement.
+    pub fn set_single_statement(&self) {
+        self.context.write().set_single_statement();
     }
 
     /// Execute a SQL query in the current SQLContext.
@@ -509,13 +514,15 @@ fn catalog_statement_dict<'py>(
             columns,
             query,
             overwrite,
+            partition,
         } => {
             dict.set_item("kind", "insert")?;
             dict.set_item("name", name)?;
             set_table(&dict, table)?;
             dict.set_item("columns", columns)?;
             dict.set_item("query", query)?;
-            dict.set_item("overwrite", overwrite)?;
+            dict.set_item("overwrite", overwrite.map(overwrite_name))?;
+            dict.set_item("partition", partition_entries(&partition))?;
         },
         CatalogStatement::Delete {
             name,
@@ -690,6 +697,41 @@ fn catalog_statement_dict<'py>(
     Ok(dict)
 }
 
+/// The entries of a `PARTITION (...)`, as `(column, kind, text)`: `kind` is `None` for an
+/// entry without a value, and `text` is `None` for `NULL`.
+fn partition_entries(
+    entries: &[PartitionEntry],
+) -> Vec<(&str, Option<&'static str>, Option<String>)> {
+    entries
+        .iter()
+        .map(|entry| {
+            let (kind, text) = match &entry.value {
+                None => (None, None),
+                Some(PartitionLiteral::Null) => (Some("null"), None),
+                Some(PartitionLiteral::Boolean(value)) => {
+                    (Some("boolean"), Some(value.to_string()))
+                },
+                Some(PartitionLiteral::Number(text)) => (Some("number"), Some(text.clone())),
+                Some(PartitionLiteral::String(text)) => (Some("string"), Some(text.clone())),
+                Some(PartitionLiteral::Date(text)) => (Some("date"), Some(text.clone())),
+                Some(PartitionLiteral::Time(text)) => (Some("time"), Some(text.clone())),
+                Some(PartitionLiteral::Timestamp(text)) => (Some("timestamp"), Some(text.clone())),
+                Some(PartitionLiteral::TimestampTz(text)) => {
+                    (Some("timestamptz"), Some(text.clone()))
+                },
+            };
+            (entry.column.as_str(), kind, text)
+        })
+        .collect()
+}
+
+fn overwrite_name(mode: PartitionOverwrite) -> &'static str {
+    match mode {
+        PartitionOverwrite::Static => "static",
+        PartitionOverwrite::Dynamic => "dynamic",
+    }
+}
+
 /// The "properties" and "partition_by" items of a `CREATE TABLE` dict.
 fn set_table_options(
     py: Python<'_>,
@@ -720,13 +762,15 @@ fn catalog_action_dict<'py>(
             columns,
             rows,
             overwrite,
+            partition,
         } => {
             dict.set_item("kind", "insert")?;
             dict.set_item("name", name)?;
             set_table(&dict, table)?;
             dict.set_item("columns", columns)?;
             dict.set_item("rows", PyLazyFrame::from(*rows))?;
-            dict.set_item("overwrite", overwrite)?;
+            dict.set_item("overwrite", overwrite.map(overwrite_name))?;
+            dict.set_item("partition", partition_entries(&partition))?;
         },
         CatalogAction::Create {
             name,

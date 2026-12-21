@@ -6417,6 +6417,7 @@ class DataFrame:
             "`sql` is considered **unstable** (although it is close to being considered stable)."
         )
         with SQLContext(register_globals=False, eager=True) as ctx:
+            ctx._ctxt.set_single_statement()
             name = table_name if table_name else "self"
             ctx.register(name=name, frame=self)
             return ctx.execute(query, params=params)

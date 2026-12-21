@@ -509,6 +509,38 @@ impl OptimizationRule for TypeCoercionRule {
 
                 Some(out)
             },
+            // `Null`s and dynamic literals take the variant's dtype; other values must match it.
+            #[cfg(feature = "dtype-union")]
+            AExpr::Function {
+                function:
+                    IRFunctionExpr::UnionExpr(IRUnionFunction::Value {
+                        ref dtype,
+                        ref variant,
+                    }),
+                ref input,
+                options,
+            } => {
+                let DataType::Union(fields) = dtype else {
+                    unreachable!()
+                };
+                let to = fields.variant(fields.try_index_of(variant)?).dtype();
+                let from = try_get_dtype(expr_arena, input[0].node(), schema)?;
+                if &from == to || !union_value_fits(&from, to) {
+                    return Ok(None);
+                }
+                let to = to.clone();
+                let function = IRFunctionExpr::UnionExpr(IRUnionFunction::Value {
+                    dtype: dtype.clone(),
+                    variant: variant.clone(),
+                });
+                let mut input = input.clone();
+                cast_expr_ir(&mut input[0], &from, &to, expr_arena, CastOptions::Strict)?;
+                Some(AExpr::Function {
+                    function,
+                    input,
+                    options,
+                })
+            },
             // Map lookup must work without the `is_in` feature.
             #[cfg(feature = "dtype-map")]
             AExpr::Function {
@@ -1712,6 +1744,8 @@ pub(crate) fn fill_supertype(
 /// Can we cast the `from` dtype to the `to` dtype without losing information?
 fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
     let can_cast = match (to, from) {
+        #[cfg(feature = "dtype-union")]
+        (DataType::Union(_), DataType::Union(_)) => from.widens_to(to),
         (a, b) if a == b => true,
         (_, DataType::Null) => true,
         // Here we know the exact value, so we can report it to the user if it

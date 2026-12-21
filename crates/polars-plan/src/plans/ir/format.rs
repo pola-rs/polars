@@ -541,6 +541,12 @@ impl Display for ExprIRDisplay<'_> {
                 f.write_char(')')
             },
             Column(name) | EvalColumn(name) => write!(f, "col(\"{name}\")"),
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(input) => match input {
+                UnionMatchCapture::Column(name) => write!(f, "col(\"{name}\")"),
+                UnionMatchCapture::Field(name) => write!(f, "field(\"{name}\")"),
+                UnionMatchCapture::Element => f.write_str("element()"),
+            },
             #[cfg(feature = "dtype-struct")]
             StructField(name) => write!(f, "field(\"{name}\")"),
             Literal(v) => write!(f, "{v:?}"),
@@ -799,6 +805,28 @@ impl Display for ExprIRDisplay<'_> {
                 let evaluation = self.with_slice(evaluation);
                 let name = variant.to_name();
                 write!(f, "{expr}.{name}({evaluation})")
+            },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch {
+                expr,
+                names,
+                arms,
+                default,
+                inputs: _,
+            } => {
+                let expr = self.with_root(expr).parenthesize_if_binexpr();
+                write!(f, "{expr}.union.match(")?;
+                for (i, (name, arm)) in names.iter().zip(arms).enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{name}={}", self.with_root(arm))?;
+                }
+                if let Some(default) = default {
+                    let sep = if names.is_empty() { "" } else { ", " };
+                    write!(f, "{sep}default={}", self.with_root(default))?;
+                }
+                f.write_str(")")
             },
             Slice {
                 input,

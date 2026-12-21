@@ -191,7 +191,7 @@ fn write_float(spec: &FormatSpec, out: &mut String, num: &mut String, v: f64) {
             _ => write_general(num, v, spec.precision.unwrap_or(6), alternate, true),
         }
     }
-    if matches!(spec.ty, Some(b'E' | b'F' | b'G')) {
+    if matches!(spec.ty, Some(b'E'..=b'G')) {
         num.make_ascii_uppercase();
     }
     write_number(spec, out, negative, "", split_digits(num), 3);
