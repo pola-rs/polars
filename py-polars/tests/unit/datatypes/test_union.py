@@ -1256,6 +1256,13 @@ def test_union_cast_widens_nulls() -> None:
     assert_values(lazy.collect()["x"], [None])
 
 
+def test_union_cast_preserves_null_field() -> None:
+    src = pl.Union({"st": pl.Struct({"a": pl.Int64, "b": pl.Null})})
+    dst = pl.Union({"st": pl.Struct({"a": pl.Float64, "b": pl.Null})})
+    s = pl.Series("u", [{"a": 1, "b": None}, None], dtype=src)
+    assert_values(s.cast(dst), [{"a": 1.0, "b": None}, None], dst)
+
+
 def test_union_cast_to_string() -> None:
     for s in messy_layouts():
         out = s.cast(pl.String)
