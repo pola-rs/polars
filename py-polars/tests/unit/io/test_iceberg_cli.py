@@ -376,6 +376,16 @@ def test_cli_read_iceberg_self_join(tmp_path: Path) -> None:
     assert out.rows() == [(1, 4)]
 
 
+def test_cli_read_iceberg_one_blocking_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Planning holds the only blocking thread while the plugin reads.
+    monkeypatch.setenv("POLARS_MAX_BLOCKING_THREAD_COUNT", "1")
+    case = partitions(tmp_path)
+    scan = f"read_iceberg('{case.metadata_location}')"
+    assert query(f"SELECT count(*) AS n FROM {scan}").item() == case.expect.height
+
+
 def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
     # Both directories exist: the escape must not be taken literally.
     for k, name in enumerate(["a b", "a%20b"]):

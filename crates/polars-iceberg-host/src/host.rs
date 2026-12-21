@@ -12,7 +12,8 @@ use polars_io_ext_ffi::common::{FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiRe
 use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
 use polars_io_ext_ffi::iceberg_v2::path_to_open;
 use polars_io_ext_host::{
-    IoErrorKinds, guard_future, host_log, object_path, polars_to_ffi_err, ready, spawn_io, str_arg,
+    IoErrorKinds, guard_future, host_log, is_local_url, object_path, polars_to_ffi_err, ready,
+    spawn_io_for, str_arg,
 };
 use polars_utils::pl_path::PlRefPath;
 
@@ -139,8 +140,9 @@ unsafe extern "C" fn storage_get(
     guard_future("storage_get", || {
         let storage = unsafe { storage_arc(storage) };
         let url = str_arg(url);
+        let local = url.as_deref().is_ok_and(is_local_url);
 
-        spawn_io(async move {
+        spawn_io_for(local, async move {
             let url = url?;
             let metadata_file = storage
                 .metadata_file
@@ -185,8 +187,9 @@ unsafe extern "C" fn storage_head(
     guard_future("storage_head", || {
         let storage = unsafe { storage_arc(storage) };
         let url = str_arg(url);
+        let local = url.as_deref().is_ok_and(is_local_url);
 
-        spawn_io(async move {
+        spawn_io_for(local, async move {
             let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
             let loc = storage.resolve(&url?).await.map_err(to_ffi_err)?;
 

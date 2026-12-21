@@ -1,7 +1,7 @@
 //! Host storage callbacks for the Delta I/O plugin contract (`delta.v1`).
 use std::ffi::c_void;
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use polars_error::PolarsResult;
 use polars_io::cloud::{CloudOptions, object_path_from_str};
@@ -9,12 +9,13 @@ use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec, FutureExt,
 };
 use polars_io_ext_ffi::delta_v1::{Host, ListEntry, RangeRead, StorageHandle};
-use polars_utils::pl_path::{CloudScheme, PlRefPath};
+use polars_utils::pl_path::CloudScheme;
 
-use crate::ffi::spawn_on;
-use crate::path::is_local;
 use crate::storage::TableStorage;
-use crate::{IoErrorKinds, guard_future, host_log, polars_to_ffi_err, ready, spawn_io, str_arg};
+use crate::{
+    IoErrorKinds, guard_future, host_log, is_local_url, polars_to_ffi_err, ready, spawn_io_for,
+    str_arg,
+};
 
 /// The storage of one Delta table, shared across plugin calls.
 pub struct DeltaStorage(TableStorage);
@@ -113,32 +114,15 @@ fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 's
 ) -> FfiFuture<FfiResult<T>> {
     let storage = unsafe { storage_arc(storage) };
     let url = str_arg(url).and_then(|u| decode_url_path(&u));
-    let local = url.as_ref().is_ok_and(|u| is_local(&PlRefPath::new(u)));
+    let local = url.as_deref().is_ok_and(is_local_url);
     let task = async move {
         let url = url?;
         f(storage.table.clone(), url)
             .await
             .map_err(|e| storage.io_error_kinds.to_ffi_err(e))
     };
-    if local {
-        spawn_on(LOCAL_IO.spawn(task))
-    } else {
-        spawn_io(task)
-    }
+    spawn_io_for(local, task)
 }
-
-/// The runtime of local file reads. `LocalFileSystem` reads on its runtime's blocking pool
-/// (`spawn_blocking`). The caller of a plan call may itself hold a slot of the Polars runtime's
-/// bounded blocking pool (`POLARS_MAX_BLOCKING_THREAD_COUNT`: the callback of `sink_batches`, a
-/// `collect_async` query) and wait for the read: on that pool the two wait for each other. This
-/// runtime has a blocking pool of its own.
-static LOCAL_IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("polars-delta-local-io")
-        .build()
-        .expect("cannot start the runtime of local Delta reads")
-});
 
 unsafe extern "C" fn storage_get(
     storage: StorageHandle,
