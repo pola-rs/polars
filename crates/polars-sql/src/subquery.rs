@@ -3,7 +3,7 @@
 //! Subquery shapes the rewrites can't soundly express return `None` so the
 //! caller falls back to the generic filter path.
 use std::borrow::Cow;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
 use polars_core::prelude::*;
 use polars_core::utils::try_get_supertype;
@@ -28,6 +28,7 @@ use sqlparser::ast::{
 };
 
 use crate::catalog::CatalogSpellings;
+use crate::clause_scope::{Clause, Clauses};
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
     declared_relations, flatten_and_conditions, get_table_name, join_idents, match_qualifier,
@@ -3604,7 +3605,7 @@ fn block_selects(query: &Query) -> Vec<&Select> {
 }
 
 /// The FROM items of `tbl`, the items of its nested joins included.
-fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
+pub(crate) fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
     for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
         factors.push(factor);
         if let TableFactor::NestedJoin {
@@ -3617,24 +3618,26 @@ fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>
 }
 
 /// The relations the query blocks of a nested query declare, without those of the queries
-/// nested in it, and their columns, found when first asked for.
+/// nested in it, and the names of its SELECT items.
 struct BlockScope {
-    names: Vec<RelationName>,
+    clauses: Clauses,
     /// The query blocks without their projection and WHERE.
     from_clauses: Vec<Select>,
-    /// The aliases of the SELECT items of the query blocks, the names wildcards rename
-    /// columns to, and the names ORDER BY, GROUP BY, HAVING or DISTINCT ON read that an item
-    /// may have.
-    aliases: PlHashSet<PlSmallStr>,
-    /// Whether a SELECT item may have any name: a wildcard of a struct column.
-    any_name: bool,
+    /// Per FROM item, the relation it declares and the first FROM item of its query block.
+    names: Vec<Option<RelationName>>,
+    starts: Vec<usize>,
+    items: ItemNames,
     /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
     /// of a name, so the columns are not known.
     has_ctes: bool,
-    columns: Option<Option<BlockColumns>>,
+    /// The columns of each FROM item, and those after their joins, found when first asked
+    /// for. `None` if they are not known.
+    factor_columns: Vec<Option<Option<BlockColumns>>>,
+    joined_columns: Option<Option<BlockColumns>>,
 }
 
-/// The columns of the relations of a [`BlockScope`], and those that may be struct columns.
+/// The columns of a FROM item, and those that may be struct columns.
+#[derive(Default)]
 struct BlockColumns {
     all: PlHashSet<PlSmallStr>,
     structs: PlHashSet<PlSmallStr>,
@@ -3649,86 +3652,125 @@ impl BlockColumns {
             }
         }
     }
+
+    fn contains(&self, name: &str, is_struct: bool) -> bool {
+        if is_struct {
+            self.structs.contains(name)
+        } else {
+            self.all.contains(name)
+        }
+    }
+}
+
+/// The names that the SELECT items of a [`BlockScope`] have or may have.
+#[derive(Default)]
+struct ItemNames {
+    /// The aliases, and the names wildcards rename columns to.
+    aliases: PlHashSet<PlSmallStr>,
+    /// The names of the items that are a column.
+    columns: PlHashSet<PlSmallStr>,
+    /// The columns and fields that items without an alias read, which may name them.
+    read: PlHashSet<PlSmallStr>,
+    /// Whether an item without an alias is another expression, which the planner names.
+    unnamed: bool,
+    /// Whether an item may have any name: a wildcard of a struct column.
+    any: bool,
+}
+
+impl ItemNames {
+    /// The names of `items`, a query over the relations `relations`.
+    fn new<'a>(
+        items: impl Iterator<Item = &'a SelectItem>,
+        relations: &[Option<RelationName>],
+    ) -> Self {
+        let mut names = Self::default();
+        for item in items {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => {
+                    names.aliases.insert(alias.value.as_str().into());
+                },
+                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                    names.aliases.extend(
+                        rename_items(options)
+                            .iter()
+                            .map(|rename| PlSmallStr::from(rename.alias.value.as_str())),
+                    );
+                },
+                SelectItem::UnnamedExpr(expr) => {
+                    match item_name(item) {
+                        Some(name) => _ = names.columns.insert(name.value.as_str().into()),
+                        None => names.unnamed = true,
+                    }
+                    let _ = dyn_visit::visit_expressions(expr, |e| {
+                        let name = match e {
+                            SQLExpr::Identifier(ident) => Some(ident),
+                            SQLExpr::CompoundIdentifier(parts) => parts.last(),
+                            _ => None,
+                        };
+                        names
+                            .read
+                            .extend(name.map(|name| PlSmallStr::from(name.value.as_str())));
+                        ControlFlow::<()>::Continue(())
+                    });
+                },
+                _ => {},
+            }
+            if let SelectItem::QualifiedWildcard(kind, _) = item {
+                names.any |= match kind {
+                    SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                        let parts: Vec<Ident> = name
+                            .0
+                            .iter()
+                            .filter_map(|part| part.as_ident().cloned())
+                            .collect();
+                        !relations
+                            .iter()
+                            .flatten()
+                            .any(|relation| relation.named_by(&parts, false))
+                    },
+                    SelectItemQualifiedWildcardKind::Expr(_) => true,
+                };
+            }
+        }
+        names
+    }
 }
 
 impl BlockScope {
     fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
         let selects = block_selects(query);
-        let items = || selects.iter().flat_map(|select| &select.projection);
-        let mut aliases: PlHashSet<PlSmallStr> = items()
-            .flat_map(|item| match item {
-                SelectItem::ExprWithAlias { alias, .. } => vec![alias.value.as_str().into()],
-                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
-                    rename_items(options)
-                        .iter()
-                        .map(|rename| rename.alias.value.as_str().into())
-                        .collect()
-                },
-                _ => Vec::new(),
-            })
-            .collect();
-        // The columns and fields that unnamed items read, which may name them.
-        let mut read_names: PlHashSet<PlSmallStr> = PlHashSet::new();
-        for item in items() {
-            if let SelectItem::UnnamedExpr(expr) = item {
-                let _ = dyn_visit::visit_expressions(expr, |e| {
-                    match e {
-                        SQLExpr::Identifier(ident) => {
-                            read_names.insert(PlSmallStr::from(ident.value.as_str()));
-                        },
-                        SQLExpr::CompoundIdentifier(parts) => {
-                            read_names.extend(parts.last().map(|part| part.value.as_str().into()));
-                        },
-                        _ => {},
-                    }
-                    ControlFlow::<()>::Continue(())
-                });
+        let mut factors: Vec<&TableFactor> = Vec::new();
+        let mut starts = Vec::new();
+        for select in &selects {
+            let start = factors.len();
+            for tbl in &select.from {
+                table_factors(tbl, &mut factors);
             }
+            starts.resize(factors.len(), start);
         }
-        let clauses = clause_names(query.order_by.as_ref(), &selects);
-        let qualified_wildcards: Vec<Vec<Ident>> = selects
+        let names: Vec<Option<RelationName>> = factors
             .iter()
-            .flat_map(|select| &select.projection)
-            .filter_map(|item| match item {
-                SelectItem::QualifiedWildcard(
-                    SelectItemQualifiedWildcardKind::ObjectName(name),
-                    _,
-                ) => Some(
-                    name.0
-                        .iter()
-                        .filter_map(|part| part.as_ident().cloned())
-                        .collect(),
-                ),
-                _ => None,
-            })
+            .map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
-        let from_clauses: Vec<Select> = selects
-            .into_iter()
-            .filter(|select| !select.from.is_empty())
-            .map(from_only)
-            .collect();
-        let names: Vec<RelationName> = Self::factors(&from_clauses)
-            .into_iter()
-            .filter_map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
-            .collect();
-        let any_name = qualified_wildcards
-            .iter()
-            .any(|parts| !names.iter().any(|relation| relation.named_by(parts, false)));
-        // ORDER BY, GROUP BY, HAVING and DISTINCT ON read a SELECT item of the name first,
-        // so these never read the outer row: an unqualified name, or the first part of a
-        // qualified name that an item may be named after.
-        for clause in clauses {
-            if !clause.qualified || any_name || read_names.contains(clause.name.as_str()) {
-                aliases.insert(clause.name);
-            }
-        }
+        let items = ItemNames::new(selects.iter().flat_map(|select| &select.projection), &names);
+        let clauses = Clauses::new(
+            &selects,
+            query.order_by.as_ref(),
+            factors.iter().copied().enumerate(),
+        );
         Self {
+            clauses,
+            factor_columns: factors.iter().map(|_| None).collect(),
+            joined_columns: None,
+            from_clauses: selects
+                .into_iter()
+                .filter(|select| !select.from.is_empty())
+                .map(from_only)
+                .collect(),
             names,
-            from_clauses,
-            aliases,
-            any_name,
+            starts,
+            items,
             has_ctes,
-            columns: None,
         }
     }
 
@@ -3740,83 +3782,109 @@ impl BlockScope {
         factors
     }
 
-    /// The columns of the relations, as each of them and after their joins, or `None` if
-    /// they are not known. A derived table that can't be planned on its own, as it reads a
-    /// query further out, has the columns its SELECT items name.
-    fn columns(&mut self, ctx: &SQLContext) -> Option<&BlockColumns> {
-        if self.has_ctes {
-            return None;
+    /// The FROM items in scope in the current clause.
+    fn visible(&self) -> Range<usize> {
+        match self.clauses.current {
+            Clause::From(index) => self.starts[index]..index,
+            _ => 0..self.names.len(),
         }
+    }
+
+    /// The columns of the FROM item with index `index`, or `None` if they are not known. A
+    /// derived table that can't be planned on its own, as it reads a query further out, has
+    /// the columns its SELECT items name.
+    fn columns(&mut self, ctx: &SQLContext, index: usize) -> Option<&BlockColumns> {
         let from_clauses = &self.from_clauses;
-        self.columns
+        self.factor_columns[index]
             .get_or_insert_with(|| {
-                let mut columns = BlockColumns {
-                    all: PlHashSet::new(),
-                    structs: PlHashSet::new(),
-                };
-                let mut all_planned = true;
-                for factor in Self::factors(from_clauses) {
-                    let mut ctx = ctx.isolated();
-                    match ctx.get_table(factor) {
-                        Ok((_, mut frame)) => {
-                            let schema = ctx.get_frame_schema(&mut frame).ok()?;
-                            columns.add(&schema);
-                        },
-                        Err(_) => {
-                            for name in derived_column_names(&ctx, factor)? {
-                                columns.all.insert(name.clone());
-                                columns.structs.insert(name);
-                            }
-                            all_planned = false;
-                        },
-                    }
-                }
-                for from in from_clauses {
-                    match ctx.isolated().resolve_subquery_from(from) {
-                        Ok(Some((_, _, schema))) => columns.add(&schema),
-                        _ if all_planned => return None,
-                        _ => {},
-                    }
+                let factor = Self::factors(from_clauses)[index];
+                let mut columns = BlockColumns::default();
+                let mut ctx = ctx.isolated();
+                match ctx.get_table(factor) {
+                    Ok((_, mut frame)) => columns.add(&*ctx.get_frame_schema(&mut frame).ok()?),
+                    Err(_) => {
+                        for name in derived_column_names(&ctx, factor)? {
+                            columns.all.insert(name.clone());
+                            columns.structs.insert(name);
+                        }
+                    },
                 }
                 Some(columns)
             })
             .as_ref()
     }
 
-    /// Whether `name` may be a struct column of the relations, as one of them or after their
-    /// joins.
-    fn may_have_struct_column(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        if self.columns(ctx).is_none() {
-            return true;
-        }
-        let Some(Some(columns)) = &self.columns else {
-            unreachable!()
-        };
-        self.has_joined_column(&columns.structs, name)
-    }
-
-    /// Whether `columns` has `name`, or the column a join names `name`: a column that joined
-    /// relations both have is named `name:relation` after the join, the relation depending on
-    /// the join order.
-    fn has_joined_column(&self, columns: &PlHashSet<PlSmallStr>, name: &str) -> bool {
-        columns.contains(name)
-            || self.names.iter().any(|relation| {
-                name.strip_suffix(relation.key().as_str())
-                    .and_then(|name| name.strip_suffix(':'))
-                    .is_some_and(|name| columns.contains(name))
+    /// The columns after the joins, or `None` if a join can't be planned.
+    fn joined_columns(&mut self, ctx: &SQLContext) -> Option<&BlockColumns> {
+        let from_clauses = &self.from_clauses;
+        self.joined_columns
+            .get_or_insert_with(|| {
+                let mut columns = BlockColumns::default();
+                for from in from_clauses {
+                    let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
+                    columns.add(&schema);
+                }
+                Some(columns)
             })
+            .as_ref()
     }
 
-    /// Whether the unqualified name `name` may read a column of the relations or a SELECT
-    /// item.
-    fn may_have_name(&mut self, ctx: &SQLContext, name: &str) -> bool {
-        if self.any_name || self.aliases.contains(name) || self.columns(ctx).is_none() {
+    /// Whether `name` may be a column (a struct column if `is_struct`) of the FROM items in
+    /// scope, as one of them or after their joins. A column that joined relations both have
+    /// is named `name:relation` after the join, the relation depending on the join order.
+    fn may_have_column(&mut self, ctx: &SQLContext, name: &str, is_struct: bool) -> bool {
+        let visible = self.visible();
+        if visible.is_empty() {
+            return false;
+        }
+        if self.has_ctes {
             return true;
         }
-        let Some(Some(columns)) = &self.columns else {
-            unreachable!()
-        };
-        self.has_joined_column(&columns.all, name)
+        let unsuffixed: Vec<&str> = self.names[visible.clone()]
+            .iter()
+            .flatten()
+            .filter_map(|relation| {
+                name.strip_suffix(relation.key().as_str())?
+                    .strip_suffix(':')
+            })
+            .collect();
+        for index in visible.clone() {
+            let Some(columns) = self.columns(ctx, index) else {
+                return true;
+            };
+            if columns.contains(name, is_struct)
+                || unsuffixed
+                    .iter()
+                    .any(|name| columns.contains(name, is_struct))
+            {
+                return true;
+            }
+        }
+        // Without a column of the name, the joins add one only by renaming.
+        name.contains(':')
+            && visible.len() == self.names.len()
+            && self
+                .joined_columns(ctx)
+                .is_none_or(|columns| columns.contains(name, is_struct))
+    }
+
+    /// Whether the current clause may read a SELECT item by the unqualified name `name`, or
+    /// by `name` as the first part of a qualified name.
+    fn may_read_item(&self, name: &str, qualified: bool) -> bool {
+        let items = &self.items;
+        match self.clauses.current {
+            Clause::From(_) | Clause::Condition => false,
+            Clause::Item => items.aliases.contains(name),
+            Clause::ReadsItems => {
+                items.any
+                    || items.aliases.contains(name)
+                    || if qualified {
+                        items.read.contains(name)
+                    } else {
+                        items.unnamed || items.columns.contains(name)
+                    }
+            },
+        }
     }
 }
 
@@ -4030,23 +4098,36 @@ impl<'a> NestedScopes<'a> {
         !self.scopes.is_empty()
     }
 
-    /// Whether the qualified name `parts` reads nothing of the nested queries: no relation
-    /// of theirs, nor a field of one of their struct columns.
+    /// Tracks the clause of the innermost nested query, on entering a FROM item.
+    pub(crate) fn at_factor(&mut self, factor: &TableFactor) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.clauses.at_factor(factor);
+        }
+    }
+
+    /// Tracks the clause of the innermost nested query, on entering an expression.
+    pub(crate) fn at_expr(&mut self, expr: &SQLExpr) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.clauses.at_expr(expr);
+        }
+    }
+
+    /// Whether the qualified name `parts` reads nothing of the nested queries here: no
+    /// relation of theirs, nor a field of one of their struct columns or SELECT items.
     pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
         self.scopes.iter_mut().rev().all(|scope| {
-            match_qualifier(parts, scope.names.iter()).is_none()
-                && !scope.aliases.contains(parts[0].value.as_str())
-                && !scope.may_have_struct_column(self.ctx, &parts[0].value)
+            match_qualifier(parts, scope.names[scope.visible()].iter().flatten()).is_none()
+                && !scope.may_read_item(&parts[0].value, true)
+                && !scope.may_have_column(self.ctx, &parts[0].value, true)
         })
     }
 
-    /// Whether the unqualified name `name` reads nothing of the nested queries: no column of
-    /// their relations, nor one of their SELECT items.
+    /// Whether the unqualified name `name` reads nothing of the nested queries here: no
+    /// column of their relations, nor one of their SELECT items.
     pub(crate) fn is_outside_name(&mut self, name: &str) -> bool {
-        self.scopes
-            .iter_mut()
-            .rev()
-            .all(|scope| !scope.may_have_name(self.ctx, name))
+        self.scopes.iter_mut().rev().all(|scope| {
+            !scope.may_read_item(name, false) && !scope.may_have_column(self.ctx, name, false)
+        })
     }
 }
 

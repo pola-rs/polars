@@ -3739,3 +3739,46 @@ def test_nested_correlated_function_aggregate_31464(aggregate: str) -> None:
         engines=["in-memory", "streaming"],
         expected={"id": [1]},
     )
+
+
+@pytest.mark.parametrize(
+    "subquery",
+    [
+        # WHERE and ORDER BY read the outer `x`, as no SELECT item has the name.
+        "SELECT COUNT(*) FROM (SELECT i.v FROM i WHERE i.k = x ORDER BY x, v LIMIT 1) AS d",
+        # ORDER BY reads the alias, which is not in scope in a join condition.
+        "SELECT MAX(x) FROM (SELECT i.v AS x FROM i JOIN j ON j.k = x ORDER BY x LIMIT 2) AS d",
+        # A FROM item doesn't read its own columns, nor those of later FROM items.
+        "SELECT MAX(e.x) FROM (SELECT * FROM (SELECT x) AS d) AS e",
+        "SELECT MAX(d.a) FROM (SELECT d.a FROM (SELECT x AS a) AS d CROSS JOIN (SELECT 9 AS x) AS e) AS d",
+        # A FROM item reads those before it, at every depth.
+        "SELECT SUM(e.a) FROM (SELECT d.a FROM i CROSS JOIN LATERAL (SELECT i.v + x AS a) AS d) AS e",
+        "SELECT SUM(e.a) FROM (SELECT d.a FROM i AS o CROSS JOIN LATERAL (SELECT o.k AS a) AS d WHERE o.v > x) AS e",
+    ],
+)
+def test_nested_names_are_scoped_by_clause(subquery: str) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 4]}),
+        "i": pl.DataFrame({"k": [1, 2, 3], "v": [8, 9, 1]}),
+        "j": pl.DataFrame({"k": [1, 2]}),
+    }
+    assert_sql_matches(
+        frames,
+        query=f"SELECT o.x, ({subquery}) AS r FROM o ORDER BY o.x",
+        compare_with="duckdb",
+    )
+
+
+def test_where_does_not_read_select_alias_of_outer_name() -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 4]}),
+        "i": pl.DataFrame({"k": [1, 2, 3], "v": [8, 9, 1]}),
+    }
+    for query in [
+        "SELECT o.x, l.x AS v FROM o, LATERAL (SELECT i.v AS x FROM i WHERE i.k = x) AS l ORDER BY o.x",
+        "SELECT o.x, (SELECT MAX(d.x) FROM (SELECT i.v AS x FROM i WHERE i.k = x) AS d) AS v FROM o WHERE x < 3 ORDER BY x",
+    ]:
+        assert pl.SQLContext(frames, eager=True).execute(query).rows() == [
+            (1, 8),
+            (2, 9),
+        ]
