@@ -880,11 +880,15 @@ only the rows with those values, also in files written before the table's partit
 changed. If the query gives no rows, those rows are removed. The query gives the other
 columns, in table order.
 
-* The columns are those of the table's ``identity`` partition fields, with their exact names.
-  ``FLOAT``, ``DOUBLE`` and nanosecond timestamp columns are not supported.
+* The columns are the top-level columns of the table's ``identity`` partition fields, with
+  their exact names. ``FLOAT``, ``DOUBLE`` and nanosecond timestamp columns are not
+  supported. ``UUID``, ``BINARY`` and ``FIXED`` columns only take ``NULL``, and ``UUID``
+  columns are not supported after ``SET partition_overwrite = 'dynamic'``.
 * A value is a literal of the column's exact type: ``1.555`` for a ``DECIMAL(5, 2)`` column
-  is an error, not 1.56. A string may give a number or a date. ``NULL`` matches the null
-  partition.
+  is an error, not 1.56. A string may give a number, a date, a timestamp or a time. ``NULL``
+  matches the null partition.
+* A ``TIME`` column takes a time of day, such as ``TIME '12:00:00.5'``, exact to the
+  microsecond.
 * A ``TIMESTAMPTZ`` column takes a ``TIMESTAMPTZ`` value with a UTC offset, such as
   ``TIMESTAMPTZ '2026-01-01 10:00:00+00:00'``. A ``TIMESTAMP`` column takes a ``TIMESTAMP``
   value without one.

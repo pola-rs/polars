@@ -57,6 +57,8 @@ pub enum PartitionLiteral {
     String(String),
     /// `DATE '<text>'`.
     Date(String),
+    /// `TIME '<text>'`, without a time zone.
+    Time(String),
     /// `TIMESTAMP '<text>'`, without a time zone.
     Timestamp(String),
     /// `TIMESTAMPTZ '<text>'`.
@@ -125,7 +127,9 @@ fn partition_literal(expr: &Expr) -> PolarsResult<PartitionLiteral> {
             let text = text.clone();
             let precision = matches!(
                 typed.data_type,
-                SQLDataType::Timestamp(Some(_), _) | SQLDataType::Datetime(Some(_))
+                SQLDataType::Timestamp(Some(_), _)
+                    | SQLDataType::Datetime(Some(_))
+                    | SQLDataType::Time(Some(_), _)
             );
             polars_ensure!(
                 !precision,
@@ -133,6 +137,12 @@ fn partition_literal(expr: &Expr) -> PolarsResult<PartitionLiteral> {
             );
             match &typed.data_type {
                 SQLDataType::Date => PartitionLiteral::Date(text),
+                SQLDataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+                    PartitionLiteral::Time(text)
+                },
+                SQLDataType::Time(..) => polars_bail!(
+                    SQLInterface: "a `PARTITION` time has no time zone; write it as `TIME` without one"
+                ),
                 SQLDataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
                     PartitionLiteral::TimestampTz(text)
                 },

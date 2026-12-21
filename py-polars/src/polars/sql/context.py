@@ -3674,6 +3674,7 @@ _ISO_TIMESTAMP = re.compile(
     r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?"
     r"(Z|[+-]\d{2}(?::?\d{2})?)?)?"
 )
+_ISO_TIME = re.compile(r"(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?")
 _NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
@@ -3735,11 +3736,20 @@ def _partition_values(
 
 def _partition_value(kind: str, text: str, dtype: PolarsDataType, column: str) -> Any:
     """The value of `column` that a `PARTITION` literal gives, exactly, or an error."""
-    from datetime import UTC, datetime, timedelta, timezone
+    from datetime import UTC, datetime, time, timedelta, timezone
     from decimal import Context, InvalidOperation
     from decimal import Decimal as PyDecimal
 
-    from polars.datatypes import Boolean, Date, Datetime, Decimal, Int32, Int64, String
+    from polars.datatypes import (
+        Boolean,
+        Date,
+        Datetime,
+        Decimal,
+        Int32,
+        Int64,
+        String,
+        Time,
+    )
     from polars.exceptions import InvalidOperationError
 
     def refuse(reason: str) -> NoReturn:
@@ -3790,6 +3800,24 @@ def _partition_value(kind: str, text: str, dtype: PolarsDataType, column: str) -
         if kind != "boolean":
             refuse("not a boolean; write TRUE or FALSE")
         return text == "true"
+    if dtype == Time:
+        if kind not in ("string", "time"):
+            refuse(f"not a value of type {dtype}")
+        if not (match := _ISO_TIME.fullmatch(text)):
+            refuse("not an ISO time of day")
+        hour, minute, second, fraction = match.groups()
+        fraction = fraction or ""
+        if fraction[6:].strip("0"):
+            refuse("finer than microseconds, which the column would round")
+        try:
+            return time(
+                int(hour),
+                int(minute),
+                int(second or 0),
+                int(fraction[:6].ljust(6, "0")),
+            )
+        except ValueError:
+            refuse("not a valid time of day")
     if dtype != Date and not (isinstance(dtype, Datetime) and dtype.time_unit != "ns"):
         refuse(f"`PARTITION` does not support a column of type {dtype}")
     if kind not in ("string", "date", "timestamp", "timestamptz"):

@@ -714,6 +714,7 @@ fn partition_entries(
                 Some(PartitionLiteral::Number(text)) => (Some("number"), Some(text.clone())),
                 Some(PartitionLiteral::String(text)) => (Some("string"), Some(text.clone())),
                 Some(PartitionLiteral::Date(text)) => (Some("date"), Some(text.clone())),
+                Some(PartitionLiteral::Time(text)) => (Some("time"), Some(text.clone())),
                 Some(PartitionLiteral::Timestamp(text)) => (Some("timestamp"), Some(text.clone())),
                 Some(PartitionLiteral::TimestampTz(text)) => {
                     (Some("timestamptz"), Some(text.clone()))

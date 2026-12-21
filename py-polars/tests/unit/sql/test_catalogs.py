@@ -4884,6 +4884,28 @@ def test_insert_overwrite_catalog_table_partition_values(
 
 
 @pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_partition_time(lake: CountingCatalog) -> None:
+    from datetime import time
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE t (id INT, slot TIME) PARTITION BY (slot)")
+    for value in ["TIME '12:00:00.500001'", "'12:00:00.500001000'"]:
+        ctx.execute(
+            "INSERT OVERWRITE t SELECT 1, TIME '12:00:00.5' "
+            "UNION ALL SELECT 2, TIME '12:00:00.500001'"
+        )
+        ctx.execute(f"INSERT OVERWRITE t PARTITION (slot = {value}) SELECT 3")
+        assert table_rows(lake, "tpch", "t") == [
+            (1, time(12, 0, 0, 500000)),
+            (3, time(12, 0, 0, 500001)),
+        ], value
+    with pytest.raises(InvalidOperationError, match="finer than microseconds"):
+        ctx.execute(
+            "INSERT OVERWRITE t PARTITION (slot = TIME '12:00:00.0000001') SELECT 4"
+        )
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("statement", "error"),
     [
@@ -4893,6 +4915,10 @@ def test_insert_overwrite_catalog_table_partition_values(
         ),
         ("INSERT OVERWRITE t (id) PARTITION (a = 1) SELECT 1", "a column list with"),
         ("INSERT OVERWRITE t PARTITION (a = 1 + 1) SELECT 1, 2", "must be a literal"),
+        (
+            "INSERT OVERWRITE t PARTITION (a = TIME WITH TIME ZONE '1:00') SELECT 1, 2",
+            "has no time zone",
+        ),
         ("INSERT OVERWRITE t PARTITION (A = 1) SELECT 1, 2", "did you mean 'a'"),
         ("INSERT OVERWRITE t PARTITION (id = 1) SELECT 1, 2", "identity partition"),
         ("INSERT OVERWRITE t PARTITION (fl = 1.0) SELECT 1, 2", "does not support"),
