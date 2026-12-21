@@ -452,6 +452,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names, ["B2", "a", "a2", "b", "c"]);
+        let prefix = base(&dir);
+        let after: Vec<_> = block_on(
+            store
+                .list_with_offset(Some(&prefix), &prefix.clone().join("a2"))
+                .map_ok(|m| m.location.filename().unwrap().to_string())
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(after, ["b", "c"]);
     }
 
     /// Lists `root` as Kernel's engine does, reads the listed object that `pick` selects through

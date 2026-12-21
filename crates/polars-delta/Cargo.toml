@@ -28,6 +28,7 @@ polars-io-ext-ffi = { workspace = true, features = ["delta"] }
 url = "2"
 
 [dev-dependencies]
+polars-io-ext-host = { workspace = true, features = ["delta"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 

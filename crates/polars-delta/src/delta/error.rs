@@ -27,9 +27,7 @@ impl fmt::Display for RefusedRead {
 impl Error for RefusedRead {}
 
 pub(super) fn from_kernel(context: &str, error: KernelError) -> FfiError {
-    // Kernel can wrap a handler error, for example during timestamp lookup.
-    let mut causes = std::iter::successors(Some(&error as &dyn Error), |&e| e.source());
-    let kind = if causes.any(|cause| cause.is::<RefusedRead>()) {
+    let kind = if catalog_required_or_read_refused(&error) {
         FfiErrorKind::INVALID_ARGUMENT
     } else {
         kind(&error)
@@ -50,18 +48,29 @@ pub(super) fn missing_version(error: &KernelError) -> Option<u64> {
 fn storage_kind(error: &object_store::Error) -> FfiErrorKind {
     match error {
         object_store::Error::NotFound { .. } => FfiErrorKind::NOT_FOUND,
-        object_store::Error::Generic {
-            store: "host",
-            source,
-        } => {
-            if source.is::<RefusedRead>() {
-                FfiErrorKind::INVALID_ARGUMENT
-            } else {
-                FfiErrorKind::IO
-            }
-        },
+        object_store::Error::Generic { store: "host", .. } => FfiErrorKind::IO,
         _ => FfiErrorKind::OTHER,
     }
+}
+
+pub(super) fn catalog_required_or_read_refused(error: &KernelError) -> bool {
+    let mut cause: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<RefusedRead>() {
+            return true;
+        }
+        // Log history can expose its boxed Kernel error directly as the source.
+        let kernel = error
+            .downcast_ref::<KernelError>()
+            .or_else(|| error.downcast_ref::<Box<KernelError>>().map(Box::as_ref));
+        cause = match kernel {
+            Some(KernelError::MaxCatalogVersion(_)) => return true,
+            // Kernel's ObjectStore variant does not expose its inner error as a source.
+            Some(KernelError::ObjectStore(storage)) => Some(storage),
+            _ => error.source(),
+        };
+    }
+    false
 }
 
 fn kind(error: &KernelError) -> FfiErrorKind {
@@ -106,16 +115,22 @@ mod tests {
 
     #[test]
     fn wrapped_refusal_is_final() {
-        let refusal = KernelError::generic_err(RefusedRead::CrossOrigin);
-        let wrapped = LogHistoryError::Internal {
-            context: "cannot read commit",
-            source: Some(Box::new(refusal)),
+        for source in [
+            KernelError::generic_err(RefusedRead::CrossOrigin),
+            KernelError::ObjectStore(object_store::Error::Generic {
+                store: "host",
+                source: Box::new(RefusedRead::Host("commit read refused".to_owned())),
+            }),
+            KernelError::MaxCatalogVersion("catalog version required".to_owned()),
+        ] {
+            let wrapped = LogHistoryError::Internal {
+                context: "cannot read commit",
+                source: Some(Box::new(source)),
+            }
+            .into();
+            let error = from_kernel("cannot resolve snapshot timestamp", wrapped);
+            assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT, "{error:?}");
         }
-        .into();
-        assert_eq!(
-            from_kernel("cannot resolve snapshot timestamp", wrapped).kind(),
-            FfiErrorKind::INVALID_ARGUMENT,
-        );
         assert_eq!(
             from_kernel(
                 "cannot open snapshot",

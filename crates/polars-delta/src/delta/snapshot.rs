@@ -8,7 +8,7 @@ use polars_io_ext_ffi::delta_v1::{OutputHeader, Request};
 use url::Url;
 
 use super::engine::{HostEngine, check_url};
-use super::error::{from_kernel, missing_version};
+use super::error::{catalog_required_or_read_refused, from_kernel, missing_version};
 use super::host::{Host, PluginResult};
 use super::store::HostStore;
 
@@ -60,9 +60,19 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         if let (Some(requested), Some(missing)) = (version, missing_version(&error)) {
             // Kernel reports the first unavailable version. An earlier gap can mean the
             // request is past the end of the log or that part of the table history is missing.
-            let unavailable = requested == missing
-                || (missing < requested
-                    && snapshot_at(None).is_ok_and(|latest| latest.version() < requested));
+            let unavailable = if requested == missing {
+                true
+            } else if missing < requested {
+                match snapshot_at(None) {
+                    Ok(latest) => latest.version() < requested,
+                    Err(error) if catalog_required_or_read_refused(&error) => {
+                        return from_kernel("cannot open the latest snapshot", error);
+                    },
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
             if unavailable {
                 return FfiError::new(
                     FfiErrorKind::INVALID_INPUT,

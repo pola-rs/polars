@@ -3767,6 +3767,7 @@ dependencies = [
  "futures",
  "object_store",
  "polars-io-ext-ffi",
+ "polars-io-ext-host",
  "tempfile",
  "tokio",
  "url",

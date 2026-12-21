@@ -44,9 +44,11 @@ fn schema_at(host: Host<'_>, request: &Request) -> PluginResult<(OutputHeader, S
 mod tests {
     use std::fs::{self, File};
     use std::path::Path;
+    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
 
     use polars_io_ext_ffi::common::FfiErrorKind;
+    use polars_io_ext_host::delta::{DeltaStorage, HostCtx};
     use url::Url;
 
     use super::*;
@@ -141,6 +143,49 @@ mod tests {
     }
 
     #[test]
+    fn catalog_managed_snapshot_requires_a_catalog_version() {
+        use delta_kernel::Snapshot;
+        use futures::executor::block_on;
+
+        use super::engine::HostEngine;
+        use super::store::HostStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_commit(
+            dir.path(),
+            0,
+            include_str!("../../tests/fixtures/catalog-managed.jsonl"),
+        );
+        let root = Url::from_directory_path(dir.path()).unwrap();
+        let host = TestHost::new();
+        let storage = block_on(host.host().get_storage(root.as_str())).unwrap();
+        let engine = HostEngine::new(HostStore::new(storage, &root), &root);
+        let snapshot = Snapshot::builder_for(root.as_str())
+            .with_max_catalog_version(0)
+            .build(&engine)
+            .unwrap();
+        assert_eq!(snapshot.version(), 0);
+        assert!(snapshot.table_configuration().is_catalog_managed());
+
+        for (version, timestamp_ms) in [
+            (None, None),
+            (Some(0), None),
+            (Some(99), None),
+            (None, Some(1_000_000)),
+        ] {
+            let request = Request {
+                table_uri: root.as_str().to_owned(),
+                version,
+                timestamp_ms,
+                ..Default::default()
+            };
+            let error = unsafe { plan_schema(&host.vtable(), &request) }.unwrap_err();
+            assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+            assert!(error.message().contains("Max catalog version is required"));
+        }
+    }
+
+    #[test]
     fn distinguishes_missing_malformed_and_unsupported_tables() {
         let dir = tempfile::tempdir().unwrap();
         let host = TestHost::new();
@@ -212,18 +257,21 @@ mod tests {
     #[test]
     fn keeps_table_paths_with_url_escapes_distinct() {
         let dir = tempfile::tempdir().unwrap();
-        let host = TestHost::new();
-        let resolve = |root: &Path| {
-            schema_at(
-                host.host(),
-                &Request {
-                    table_uri: uri(root),
-                    ..Default::default()
-                },
-            )
+        let resolve = |root: &Path, version| {
+            let table_uri = uri(root);
+            let storage = DeltaStorage::new(&table_uri, None).unwrap();
+            let host = HostCtx::new(Arc::new(storage));
+            unsafe {
+                plan_schema(
+                    &host.host(),
+                    &Request {
+                        table_uri,
+                        version,
+                        ..Default::default()
+                    },
+                )
+            }
             .unwrap()
-            .0
-            .version
         };
         for (encoded, decoded) in [
             ("t%20x", "t x"),
@@ -236,8 +284,16 @@ mod tests {
             write_table(&encoded, "");
             write_table(&decoded, "");
             fs::remove_file(decoded.join("_delta_log/00000000000000000001.json")).unwrap();
-            assert_eq!(resolve(&encoded), 1, "{encoded:?}");
-            assert_eq!(resolve(&decoded), 0, "{decoded:?}");
+            let (latest, schema) = resolve(&encoded, None);
+            assert_eq!(latest.version, 1, "{encoded:?}");
+            assert_eq!(schema.field(1).name(), "payload", "{encoded:?}");
+            let (pinned, schema) = resolve(&encoded, Some(0));
+            assert_eq!(pinned.version, 0, "{encoded:?}");
+            assert_eq!(schema.fields().len(), 1, "{encoded:?}");
+            assert_eq!(schema.field(0).name(), "part", "{encoded:?}");
+            let (sibling, schema) = resolve(&decoded, None);
+            assert_eq!(sibling.version, 0, "{decoded:?}");
+            assert_eq!(schema.fields().len(), 1, "{decoded:?}");
         }
     }
 }

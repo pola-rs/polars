@@ -1,9 +1,15 @@
 # polars-delta
 
-Native Delta Lake scan planning plugin for [Polars](https://github.com/pola-rs/polars). Unpublished
-prototype; builds of the Polars workspace exclude it by default.
+Native Delta Lake scan planning plugin for [Polars](https://github.com/pola-rs/polars).
+This unpublished crate is excluded from default workspace builds.
 
-The plugin implements the contract `polars.io_plugin.delta.v1` of
-[`polars-io-ext-ffi`](../polars-io-ext-ffi). This crate so far holds the storage adapter: an
-`object_store::ObjectStore` whose calls go to the host's storage functions, and the only plugin code
-that does IO. The planner and the Python package follow.
+`plan_schema` opens a Delta snapshot with Delta Kernel and returns its version,
+table ID, reader protocol, partition columns and Arrow schema. It reads the
+transaction log through the host storage callbacks in
+[`polars.io_plugin.delta.v1`](../polars-io-ext-ffi/src/delta_v1.rs).
+It does not read data files or produce a file list.
+
+The host owns the storage credentials. The plugin sorts listed keys before
+passing them to Kernel. A storage refusal ends planning. For a catalog-managed
+table, a path and a requested version alone cannot establish which commits
+the catalog has approved.
