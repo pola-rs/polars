@@ -1579,9 +1579,41 @@ pub(super) async fn ipc_file_info(
 }
 
 #[cfg(feature = "csv")]
+fn modify_csv_schema(
+    callback: &PlanCallback<Schema, Schema>,
+    schema: Schema,
+) -> PolarsResult<Schema> {
+    match callback {
+        PlanCallback::Rust(f) => f(schema),
+        #[cfg(feature = "python")]
+        PlanCallback::Python(f) => {
+            use pyo3::types::PyList;
+
+            let names = ASYNC.block_in_place(|| {
+                pyo3::Python::attach(|py| {
+                    let names = PyList::new(py, schema.iter_names().map(|name| name.as_str()))?;
+                    f.call1(py, (names,))?.extract::<Vec<String>>(py)
+                })
+            })?;
+            polars_ensure!(
+                names.len() == schema.len(),
+                ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
+                names.len(), schema.len(),
+            );
+            Schema::from_iter_check_duplicates(
+                schema
+                    .into_iter()
+                    .zip(names)
+                    .map(|((_, dtype), name)| (PlSmallStr::from(name), dtype)),
+            )
+        },
+    }
+}
+
+#[cfg(feature = "csv")]
 pub async fn csv_file_info(
     sources: &ScanSources,
-    _first_scan_source: ScanSourceRef<'_>,
+    schema_modify: Option<PlanCallback<Schema, Schema>>,
     row_index: Option<&RowIndex>,
     csv_options: &mut CsvReadOptions,
     cloud_options: Option<&polars_io::cloud::CloudOptions>,
@@ -1592,7 +1624,6 @@ pub async fn csv_file_info(
     use polars_core::runtime::RAYON;
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-    // Holding _first_scan_source should guarantee sources is not empty.
     debug_assert!(!sources.is_empty());
 
     // TODO:
@@ -1602,7 +1633,15 @@ pub async fn csv_file_info(
     let run_async =
         sources.is_cloud_url() || (sources.is_paths() && polars_config::config().force_async());
 
-    let infer_schema_files = csv_options.infer_schema_files;
+    // With a supplied schema we still need the header to rename columns in file order.
+    let (n_files, infer_schema_length) = if csv_options.schema.is_some() {
+        (1, Some(0))
+    } else {
+        (
+            sources.len().min(csv_options.infer_schema_files.get()),
+            csv_options.infer_schema_length,
+        )
+    };
 
     let cache_entries = {
         if run_async {
@@ -1612,7 +1651,7 @@ pub async fn csv_file_info(
             feature_gated!("cloud", {
                 Some(
                     polars_io::file_cache::init_entries_from_uri_list(
-                        (0..usize::min(sources.len(), infer_schema_files.get()))
+                        (0..n_files)
                             .map(move |i| sources.as_paths().unwrap().get(i).unwrap().clone()),
                         cloud_options,
                     )
@@ -1624,8 +1663,13 @@ pub async fn csv_file_info(
         }
     };
 
-    let infer_schema_length = csv_options.infer_schema_length;
-    let infer_schema_func = |i| {
+    // Named overrides refer to the names returned by the callback.
+    let schema_overwrite = if schema_modify.is_some() {
+        csv_options.schema_overwrite.take()
+    } else {
+        None
+    };
+    let infer_schema_func = |i, csv_options: &CsvReadOptions| {
         const ASSUMED_COMPRESSION_RATIO: usize = 4;
         let source = sources.at(i);
 
@@ -1675,11 +1719,13 @@ pub async fn csv_file_info(
             let mut reached_eof = false;
 
             // With a header and `infer_schema_length == 0` only the complete header is needed. An
-            // incomplete one gives no columns, so positional dtype overrides are only checked
-            // against the complete header, after the loop.
+            // incomplete one must give no columns, so apply the supplied schema and positional
+            // dtype overrides only after the loop.
             let header_only_options =
                 (infer_schema_length == 0 && csv_options.has_header).then(|| CsvReadOptions {
                     raise_if_empty: false,
+                    infer_schema_length: Some(0),
+                    schema: None,
                     dtype_overwrite: None,
                     ..csv_options.clone()
                 });
@@ -1880,23 +1926,39 @@ pub async fn csv_file_info(
             },
         };
 
-    assert!(
-        csv_options.schema.is_none(),
-        "DSL to IR schema inference should not run if user provides a schema."
-    );
-    // Run inference in parallel with a specific merge order.
-    // TODO: flatten to single level once Schema::to_supertype is commutative.
-    let si_results = RAYON.join(
-        || infer_schema_func(0),
-        || {
-            (1..usize::min(sources.len(), infer_schema_files.get()))
-                .into_par_iter()
-                .map(infer_schema_func)
-                .reduce(|| Ok(Default::default()), merge_func)
-        },
-    );
+    let infer_remaining = |start, options: &CsvReadOptions| {
+        (start..n_files)
+            .into_par_iter()
+            .map(|i| infer_schema_func(i, options))
+            .reduce(|| Ok(Default::default()), merge_func)
+    };
 
-    let (mut inferred_schema, estimated_n_rows) = merge_func(si_results.0, si_results.1)?;
+    let (mut inferred_schema, estimated_n_rows) = if schema_modify.is_some() {
+        RAYON.install(|| {
+            // The callback names columns by position, using the first non-empty header.
+            let mut first = infer_schema_func(0, csv_options)?;
+            let mut start = 1;
+            while first.0.is_empty() && start < n_files {
+                first = infer_schema_func(start, csv_options)?;
+                start += 1;
+            }
+            if start == n_files {
+                return Ok(first);
+            }
+            let options = CsvReadOptions {
+                column_names_overwrite: Some(first.0.iter_names_cloned().collect()),
+                ..csv_options.clone()
+            };
+            merge_func(Ok(first), infer_remaining(start, &options))
+        })?
+    } else {
+        // TODO: flatten to single level once Schema::to_supertype is commutative.
+        let (first, rest) = RAYON.join(
+            || infer_schema_func(0, csv_options),
+            || infer_remaining(1, csv_options),
+        );
+        merge_func(first, rest)?
+    };
 
     // An added column that no sampled file has is read as String; a Null the user gave stays.
     if missing_columns_policy == MissingColumnsPolicy::Insert
@@ -1914,16 +1976,20 @@ pub async fn csv_file_info(
         }
     }
 
-    let inferred_schema_ref = Arc::new(inferred_schema);
+    if let Some(callback) = &schema_modify {
+        inferred_schema = modify_csv_schema(callback, inferred_schema)?;
+        if let Some(overrides) = schema_overwrite {
+            for (name, dtype) in overrides.iter() {
+                inferred_schema.set_dtype(name, dtype.clone());
+            }
+        }
+        csv_options.column_names_overwrite = Some(inferred_schema.iter_names_cloned().collect());
+    }
 
-    let (schema, reader_schema) = if let Some(rc) = row_index {
-        let mut output_schema = (*inferred_schema_ref).clone();
-        insert_row_index_to_schema(&mut output_schema, rc.name.clone())?;
-
-        (Arc::new(output_schema), inferred_schema_ref)
-    } else {
-        (inferred_schema_ref.clone(), inferred_schema_ref)
-    };
+    let (reader_schema, schema) = prepare_schemas(inferred_schema, row_index)?;
+    if schema_modify.is_some() {
+        csv_options.schema = Some(reader_schema.clone());
+    }
 
     Ok(FileInfo::new(
         schema,
@@ -2289,8 +2355,13 @@ impl SourcesToFileInfo {
             }
             .context(failed_here!(ipc scan))?,
             #[cfg(feature = "csv")]
-            FileScanDsl::Csv { mut options } => {
-                let mut file_info = if let Some(schema) = options.schema.clone() {
+            FileScanDsl::Csv {
+                mut options,
+                schema_modify,
+            } => {
+                let mut file_info = if let Some(schema) = options.schema.clone()
+                    && schema_modify.is_none()
+                {
                     FileInfo {
                         schema: schema.clone(),
                         reader_schema: Some(either::Either::Right(schema)),
@@ -2310,7 +2381,7 @@ impl SourcesToFileInfo {
 
                     scans::csv_file_info(
                         sources,
-                        first_scan_source,
+                        schema_modify,
                         unified_scan_args.row_index.as_ref(),
                         Arc::make_mut(&mut options),
                         cloud_options,
@@ -2506,7 +2577,11 @@ impl SourcesToFileInfo {
                 (key, v.cloned())
             },
             #[cfg(feature = "csv")]
-            FileScanDsl::Csv { options } => {
+            // A callback can change the schema independently of the CSV options in the key.
+            FileScanDsl::Csv {
+                options,
+                schema_modify: None,
+            } => {
                 let key = CachedSourceKey::CsvJson {
                     paths: paths.clone(),
                     schema: options.schema.clone(),

@@ -446,6 +446,22 @@ fn slice_at_union(lp_arena: &Arena<IR>, lp: Node) -> bool {
 }
 
 #[test]
+fn test_csv_schema_modify() -> PolarsResult<()> {
+    let df = LazyCsvReader::new(PlRefPath::new(FOODS_CSV))
+        .with_schema_modify(|mut schema| {
+            schema.rename("calories", "energy".into())?;
+            schema.set_dtype("energy", DataType::String);
+            Ok(schema)
+        })?
+        .finish()?
+        .select([col("energy")])
+        .collect()?;
+
+    assert_eq!(df.column("energy")?.get(0)?, AnyValue::String("45"));
+    Ok(())
+}
+
+#[test]
 fn test_csv_globbing() -> PolarsResult<()> {
     let glob = "../../examples/datasets/foods*.csv";
     let full_df = LazyCsvReader::new(PlRefPath::new(glob))
