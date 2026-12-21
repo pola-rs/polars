@@ -4506,17 +4506,31 @@ def test_categorical_dictionary_columns_with_plain_page_28959() -> None:
     assert_frame_equal(result, df, categorical_as_str=True)
 
 
+@pytest.mark.parametrize(
+    ("data_page_version", "encoding"),
+    [
+        # `num_values` 1000, `encoding` PLAIN
+        ("1.0", b"\x2c\x15\xd0\x0f\x15\x00"),
+        # `num_values` 1000, `num_nulls` 0, `num_rows` 1000, `encoding` PLAIN
+        ("2.0", b"\x5c\x15\xd0\x0f\x15\x00\x15\xd0\x0f\x15\x00"),
+    ],
+)
 def test_categorical_dictionary_encoded_page_without_dictionary_raises(
-    tmp_path: Path,
+    tmp_path: Path, data_page_version: str, encoding: bytes
 ) -> None:
     # Mark the PLAIN page of a column chunk without a dictionary page as RLE_DICTIONARY.
     path = tmp_path / "no_dictionary.parquet"
     df = pl.DataFrame({"idx": range(1000), "cat": [str(i % 7) for i in range(1000)]})
     df = df.cast({"idx": pl.Int32, "cat": pl.Categorical})
-    pq.write_table(df.to_arrow(), path, compression="none", use_dictionary=False)
+    pq.write_table(
+        df.to_arrow(),
+        path,
+        compression="none",
+        use_dictionary=False,
+        data_page_version=data_page_version,
+    )
     offset = pq.ParquetFile(path).metadata.row_group(0).column(1).data_page_offset
     data = bytearray(path.read_bytes())
-    encoding = b"\x2c\x15\xd0\x0f\x15\x00"  # `num_values` 1000, `encoding` PLAIN
     data[data.index(encoding, offset) + len(encoding) - 1] = 0x10  # RLE_DICTIONARY
     path.write_bytes(data)
     _assert_reads_raise(path, r'"RleDictionary"-encoded optional parquet pages')

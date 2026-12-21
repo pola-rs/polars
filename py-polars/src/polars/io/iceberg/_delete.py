@@ -456,6 +456,7 @@ def _write_rows(
     mode: Literal["append", "overwrite"],
     storage_options: StorageOptionsDict | None,
     *,
+    overwrite_filter: pyiceberg.expressions.BooleanExpression | None = None,
     partition_overwrite: Literal["dynamic"] | None = None,
     replace: _ReplaceFiles | None = None,
     require_empty_table: bool = False,
@@ -475,6 +476,7 @@ def _write_rows(
         state = IcebergSinkState.new(
             base.table,
             mode=mode,
+            overwrite_filter=overwrite_filter,
             partition_overwrite=partition_overwrite,
             storage_options=storage_options,
             replace_files=replace,

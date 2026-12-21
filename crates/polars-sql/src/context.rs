@@ -51,8 +51,9 @@ use crate::catalog::{
     CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
     PartitionOverwrite, RewrittenName, alter_table_column, alter_table_properties, call_parts,
     create_schema_options, create_table_columns, create_table_options, create_table_partitioning,
-    display_name, hint_unsupported_part, name_parts, name_position, refuse_at_alias,
-    refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
+    display_name, hint_unsupported_part, name_parts, name_position, partition_entries,
+    refuse_at_alias, refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order,
+    table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
@@ -1282,12 +1283,14 @@ impl SQLContext {
                 columns,
                 query: _,
                 overwrite,
+                partition,
             } => CatalogAction::Write {
                 name,
                 table,
                 columns,
                 rows: Box::new(self.plan_catalog_source(source, sql)?),
                 overwrite,
+                partition,
             },
             CatalogStatement::CreateTable {
                 name,
@@ -4176,12 +4179,27 @@ impl SQLContext {
         let Some(source) = insert_source(insert, outer)? else {
             polars_bail!(SQLInterface: "`INSERT ... DEFAULT VALUES` is not supported")
         };
+        let partition = partition_entries(insert)?;
+        if !partition.is_empty() {
+            polars_ensure!(
+                insert.columns.is_empty(),
+                SQLInterface: "a column list with `PARTITION (...)` is not supported; leave it out and give the other columns in table order"
+            );
+            let valueless = partition.iter().find(|entry| entry.value.is_none());
+            if let (Some(entry), PartitionOverwrite::Static) = (valueless, self.partition_overwrite)
+            {
+                polars_bail!(
+                    SQLInterface: "`PARTITION ({})` without a value needs `SET partition_overwrite = 'dynamic'`; static mode takes a value for each entry", entry.column
+                );
+            }
+        }
         Ok(Some(CatalogStatement::Insert {
             name: tbl,
             table,
             columns: insert_columns(insert)?,
             query: catalog_query_sql(&source)?,
             overwrite: insert.overwrite.then_some(self.partition_overwrite),
+            partition,
         }))
     }
 
@@ -4204,6 +4222,10 @@ impl SQLContext {
         let Some(query) = insert_source(insert, outer)? else {
             polars_bail!(SQLInterface: "`INSERT ... DEFAULT VALUES` is not supported")
         };
+        polars_ensure!(
+            insert.partitioned.is_none(),
+            SQLInterface: "`{} ... PARTITION (...)` is supported only for catalog tables", statement
+        );
         // A VALUES list reads no table, so its rows are computed when the change is applied.
         let reads_no_table = match query.body.as_ref() {
             SetExpr::Values(values) => !values
@@ -12496,15 +12518,10 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
     for (found, clause) in refused {
         polars_ensure!(!found, SQLInterface: "{} is not supported", clause);
     }
-    if insert.partitioned.is_some() {
-        let hint = match insert.overwrite {
-            true => {
-                "; on a catalog table, `SET partition_overwrite = 'dynamic'` makes `INSERT OVERWRITE` replace only the partitions written"
-            },
-            false => "",
-        };
-        polars_bail!(SQLInterface: "`{} ... PARTITION (...)` is not supported{}", statement, hint);
-    }
+    polars_ensure!(
+        insert.partitioned.is_none() || insert.overwrite,
+        SQLInterface: "`INSERT ... PARTITION (...)` is not supported; give the partition columns in the query"
+    );
     polars_ensure!(
         insert.after_columns.is_empty()
             && insert.output.is_none()
