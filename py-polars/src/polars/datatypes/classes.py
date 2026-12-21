@@ -1438,6 +1438,16 @@ class Union(NestedType):
         The variants of the union, with unique names. Can be either a sequence of
         Field objects or a mapping of variant names to data types.
 
+    Notes
+    -----
+    :meth:`Series.to_list` returns the values without their tags. Use
+    ``s.union.tag()`` to distinguish variants that share a data type.
+
+    JSON writers encode a value as an object with the variant name as its only
+    key, for example ``{"i": 1}``. A null row is written as ``null``. NaN and
+    infinity are written as ``null`` inside the object, for example ``{"f": null}``,
+    which reads back as a null row.
+
     Examples
     --------
     >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})

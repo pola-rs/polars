@@ -5384,13 +5384,19 @@ class Series(metaclass=_Meta):
         """
         Return the underlying Arrow array.
 
-        If the Series contains only a single chunk this operation is zero copy.
+        This operation is usually zero copy for a single chunk.
 
         Parameters
         ----------
         compat_level
             Use a specific compatibility level
             when exporting Polars' internal data structures.
+
+        Notes
+        -----
+        Arrow dense unions use 32-bit offsets. A single array can contain at most
+        ``2**31 - 1`` rows of each variant. For larger unions, export smaller
+        slices separately and combine them with ``pyarrow.chunked_array``.
 
         Examples
         --------
