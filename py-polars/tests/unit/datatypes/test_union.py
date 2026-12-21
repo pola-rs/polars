@@ -2790,6 +2790,16 @@ def test_union_parquet_scan_widens_to_schema() -> None:
         lf.collect()
 
 
+def test_union_parquet_map_duplicate_keys() -> None:
+    m = pa.array(
+        [[("a", 1), ("b", 2), ("a", 3)], None], type=pa.map_(pa.string(), pa.int64())
+    )
+    df = pl.DataFrame({"m": m}).select(u=pl.union_value("m", pl.col("m")))
+    out = parquet_round_trip(df)["u"].union.field("m")
+    assert out.map.keys().to_list() == [["a", "b"], None]
+    assert out.map.get("a").to_list() == [3, None]
+
+
 def test_union_parquet_in_map() -> None:
     df = pl.DataFrame(
         {

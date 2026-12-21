@@ -77,6 +77,54 @@ fn canonicalize_maps_rec(series: &Series) -> PolarsResult<Option<Series>> {
 
             Ok(Some(out.into_series()))
         },
+        #[cfg(feature = "dtype-union")]
+        DataType::Union(fields) => {
+            use polars_arrow::array::LargeUnionArray;
+
+            let ca = series.union().unwrap();
+            let mut chunks = None;
+            for (i, arr) in ca.downcast_iter().enumerate() {
+                let mut children = None;
+                for (j, field) in fields.iter().enumerate() {
+                    if !field.dtype().contains_map() {
+                        continue;
+                    }
+                    // SAFETY: the child has the physical dtype of its variant.
+                    let child = unsafe {
+                        Series::from_chunks_and_dtype_unchecked(
+                            field.name().clone(),
+                            vec![arr.fields()[j].clone()],
+                            field.dtype(),
+                        )
+                    };
+                    if let Some(new) = canonicalize_maps_rec(&child)? {
+                        children.get_or_insert_with(|| arr.fields().to_vec())[j] =
+                            new.rechunk().chunks()[0].clone();
+                    }
+                }
+                if let Some(children) = children {
+                    // SAFETY: canonicalization preserves child lengths, dtypes and validity.
+                    let new = unsafe {
+                        LargeUnionArray::new_unchecked(
+                            arr.dtype().clone(),
+                            arr.types().clone(),
+                            arr.offsets().clone(),
+                            children,
+                            arr.validity().cloned(),
+                        )
+                    };
+                    chunks.get_or_insert_with(|| ca.chunks().to_vec())[i] = new.boxed();
+                }
+            }
+            // SAFETY: only nested Map entries changed.
+            Ok(chunks.map(|chunks| unsafe {
+                Series::from_chunks_and_dtype_unchecked(
+                    series.name().clone(),
+                    chunks,
+                    series.dtype(),
+                )
+            }))
+        },
         #[cfg(feature = "dtype-extension")]
         DataType::Extension(typ, _) => Ok(canonicalize_maps_rec(series.ext().unwrap().storage())?
             .map(|s| s.into_extension(typ.clone()))),
