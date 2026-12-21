@@ -21,6 +21,7 @@ import pytest
 
 import polars as pl
 from polars.exceptions import (
+    ColumnNotFoundError,
     DuplicateError,
     InvalidOperationError,
     SQLInterfaceError,
@@ -4795,6 +4796,183 @@ def test_insert_overwrite_catalog_table_dynamic_bucket(lake: CountingCatalog) ->
     assert [row[0] for row in table_rows(lake, "tpch", "e")] == sorted([1, *kept])
 
 
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_partition(
+    lake: CountingCatalog, planner: str
+) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, a INT, b INT) PARTITION BY (a)")
+    ctx.execute("INSERT INTO e VALUES (1, 1, 5), (2, 1, NULL), (3, 2, 5)")
+    ctx.execute("ALTER TABLE e SET PARTITIONED BY (a, b)")
+    ctx.execute("INSERT INTO e VALUES (4, 2, NULL), (5, NULL, 5)")
+
+    def rows() -> list[tuple[Any, ...]]:
+        return table_rows(lake, "tpch", "e")
+
+    # The query gives the other columns in table order, also in files of older specs.
+    ctx.execute("INSERT OVERWRITE e PARTITION (a = 1, b = 5) SELECT 9")
+    assert rows() == [(2, 1, None), (3, 2, 5), (4, 2, None), (5, None, 5), (9, 1, 5)]
+    # One entry replaces every row with its value.
+    ctx.execute("INSERT OVERWRITE e PARTITION (b = 5) SELECT 8, 2")
+    assert rows() == [(2, 1, None), (4, 2, None), (8, 2, 5)]
+    # NULL matches only NULL.
+    ctx.execute("INSERT OVERWRITE e PARTITION (b = NULL) SELECT 7, 3")
+    assert rows() == [(7, 3, None), (8, 2, 5)]
+    # Without rows, the partition is emptied.
+    ctx.execute("INSERT OVERWRITE e PARTITION (a = 3) SELECT 1, 1 WHERE false")
+    assert rows() == [(8, 2, 5)]
+
+    # Dynamic mode replaces the full tuples written, entries without values do nothing.
+    ctx.execute("INSERT INTO e VALUES (6, 2, 6)")
+    ctx.execute("SET partition_overwrite = 'dynamic'")
+    ctx.execute("INSERT OVERWRITE e PARTITION (a = 2, b) SELECT 5, 5")
+    assert rows() == [(5, 2, 5), (6, 2, 6)]
+    ctx.execute("INSERT OVERWRITE e PARTITION (a, b) VALUES (4, 2, 6)")
+    assert rows() == [(4, 2, 6), (5, 2, 5)]
+
+
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_partition_values(
+    lake: CountingCatalog,
+) -> None:
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    ctx = lake_ctx(lake)
+    ctx.execute(
+        "CREATE TABLE t (id INT, n BIGINT NOT NULL, x DECIMAL(5, 2), s VARCHAR, "
+        "f BOOLEAN, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ) "
+        "PARTITION BY (n, x, s, f, d, ts, tz)"
+    )
+    row = (
+        "9007199254740993, 1.55, 'a', true, DATE '2026-01-01', "
+        "TIMESTAMP '2026-01-01 00:00:00', TIMESTAMPTZ '2026-01-01 08:00:00+00:00'"
+    )
+    near = (
+        "9007199254740992, 1.56, 'b', false, DATE '2026-01-02', "
+        "TIMESTAMP '2026-01-01 00:00:00.000001', TIMESTAMPTZ '2026-01-01 10:00:00+00:00'"
+    )
+    written = (
+        3,
+        9007199254740993,
+        Decimal("1.55"),
+        "a",
+        True,
+        date(2026, 1, 1),
+        datetime(2026, 1, 1),
+        datetime(2026, 1, 1, 8, tzinfo=UTC),
+    )
+    for value in [
+        # A NOT NULL column takes a value.
+        "n = 9007199254740993e0",
+        "x = '01.550'",
+        "s = 'a'",
+        "f = TRUE",
+        "d = TIMESTAMP '2026-01-01'",
+        "ts = '2026-01-01'",
+        "tz = TIMESTAMPTZ '2026-01-01 10:00:00+02:00'",
+    ]:
+        ctx.execute(f"INSERT OVERWRITE t SELECT 1, {row} UNION ALL SELECT 2, {near}")
+        column = value.split()[0]
+        ctx.execute(
+            f"INSERT OVERWRITE t PARTITION ({value}) "
+            f"SELECT * EXCLUDE ({column}) REPLACE (3 AS id) FROM t WHERE id = 1"
+        )
+        rows = table_rows(lake, "tpch", "t")
+        assert [r[0] for r in rows] == [2, 3], value
+        assert rows[1] == written, value
+
+
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_partition_time(lake: CountingCatalog) -> None:
+    from datetime import time
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE t (id INT, slot TIME) PARTITION BY (slot)")
+    for value in ["TIME '12:00:00.500001'", "'12:00:00.500001000'"]:
+        ctx.execute(
+            "INSERT OVERWRITE t SELECT 1, TIME '12:00:00.5' "
+            "UNION ALL SELECT 2, TIME '12:00:00.500001'"
+        )
+        ctx.execute(f"INSERT OVERWRITE t PARTITION (slot = {value}) SELECT 3")
+        assert table_rows(lake, "tpch", "t") == [
+            (1, time(12, 0, 0, 500000)),
+            (3, time(12, 0, 0, 500001)),
+        ], value
+    with pytest.raises(InvalidOperationError, match="finer than microseconds"):
+        ctx.execute(
+            "INSERT OVERWRITE t PARTITION (slot = TIME '12:00:00.0000001') SELECT 4"
+        )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "error"),
+    [
+        (
+            "INSERT OVERWRITE t PARTITION (b) SELECT 1, 2",
+            "needs `SET partition_overwrite",
+        ),
+        ("INSERT OVERWRITE t (id) PARTITION (a = 1) SELECT 1", "a column list with"),
+        ("INSERT OVERWRITE t PARTITION (a = 1 + 1) SELECT 1, 2", "must be a literal"),
+        (
+            "INSERT OVERWRITE t PARTITION (a = TIME WITH TIME ZONE '1:00') SELECT 1, 2",
+            "has no time zone",
+        ),
+        ("INSERT OVERWRITE t PARTITION (A = 1) SELECT 1, 2", "did you mean 'a'"),
+        ("INSERT OVERWRITE t PARTITION (id = 1) SELECT 1, 2", "identity partition"),
+        ("INSERT OVERWRITE t PARTITION (fl = 1.0) SELECT 1, 2", "does not support"),
+        ("INSERT OVERWRITE t PARTITION (b = NULL) SELECT 1, 2", "is NOT NULL"),
+        ("INSERT OVERWRITE t PARTITION (x = '1.555') SELECT 1, 2", "would round"),
+        (
+            "INSERT OVERWRITE t PARTITION (ts = TIMESTAMP '2026-01-01 10:00:00.0000001') SELECT 1, 2",
+            "finer than microseconds",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (ts = TIMESTAMP '2026-01-01 10:00:00+02:00') SELECT 1, 2",
+            "a UTC offset needs TIMESTAMPTZ",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (tz = TIMESTAMP '2026-01-01 10:00:00') SELECT 1, 2",
+            "give the UTC offset",
+        ),
+        ("INSERT OVERWRITE t PARTITION (a = '1_000') SELECT 1, 2", "not a number"),
+        (
+            "INSERT OVERWRITE t PARTITION (d = DATE '2025-02-29') SELECT 1, 2",
+            "not a valid",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (ts = TIMESTAMP(3) '2026-01-01 10:00:00') SELECT 1, 2",
+            "takes no precision",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (tz = TIMESTAMPTZ '2026-01-01 10:00:00+02:60') SELECT 1, 2",
+            "not a valid UTC offset",
+        ),
+        (
+            "INSERT OVERWRITE p PARTITION (a = 1) SELECT * EXCLUDE (a) FROM p",
+            "no columns",
+        ),
+        ("INSERT INTO frame PARTITION (a = 1) SELECT 1", "give the partition columns"),
+    ],
+)
+def test_insert_overwrite_catalog_table_partition_errors(
+    lake: CountingCatalog, statement: str, error: str
+) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute(
+        "CREATE TABLE t (id INT, a INT, b INT NOT NULL, x DECIMAL(5, 2), s VARCHAR, "
+        "d DATE, ts TIMESTAMP, tz TIMESTAMPTZ, fl DOUBLE) "
+        "PARTITION BY (a, b, x, s, d, ts, tz, fl)"
+    )
+    ctx.execute("CREATE TABLE p (a INT) PARTITION BY (a)")
+    ctx.register("frame", pl.LazyFrame({"a": [1], "v": [2]}))
+    with pytest.raises(
+        (SQLInterfaceError, ColumnNotFoundError, InvalidOperationError), match=error
+    ):
+        ctx.execute(statement)
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -5009,10 +5187,6 @@ def test_insert_catalog_table_required(lake: CountingCatalog) -> None:
         (
             "INSERT INTO lineitem PARTITION (v) SELECT 1, 'a'",
             "PARTITION \\(...\\)` is not supported",
-        ),
-        (
-            "INSERT OVERWRITE lineitem PARTITION (v = 'a') SELECT 1",
-            "partition_overwrite",
         ),
         ("INSERT INTO lineitem TABLE orders", "write `SELECT \\* FROM <name>`"),
         (
