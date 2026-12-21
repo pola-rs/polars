@@ -2653,6 +2653,14 @@ impl SQLContext {
         }
     }
 
+    /// Whether `name` names a relation of the FROM being planned.
+    pub(crate) fn is_active_relation(&self, name: &str) -> bool {
+        let qualifier = [Ident::new(name)];
+        self.active_relations
+            .iter()
+            .any(|relation| relation.named_by(&qualifier, false))
+    }
+
     /// Make the relations of `from` the ones a qualified column may name.
     pub(crate) fn set_active_relations(&mut self, from: &[TableWithJoins]) {
         self.active_relations = declared_relations(from, &self.catalog_spellings);

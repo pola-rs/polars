@@ -28,7 +28,7 @@ use sqlparser::ast::{
 };
 
 use crate::catalog::CatalogSpellings;
-use crate::clause_scope::{Clause, Clauses, factor_scope_end};
+use crate::clause_scope::{Clause, Clauses};
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
     declared_relations, flatten_and_conditions, get_table_name, join_idents, match_qualifier,
@@ -3754,9 +3754,7 @@ impl BlockScope {
         let items = ItemNames::new(selects.iter().flat_map(|select| &select.projection), &names);
         let mut clauses = Clauses::new(factors.len());
         for (select, range) in selects.iter().zip(ranges) {
-            let block_factors = range
-                .clone()
-                .map(|index| (factor_scope_end(index, factors[index]), factors[index]));
+            let block_factors = range.clone().map(|index| (index, factors[index]));
             clauses.add_select(select, range.start, range.end, block_factors);
         }
         if let Some(order_by) = &query.order_by {
@@ -3834,6 +3832,9 @@ impl BlockScope {
     /// is named `name:relation` after the join, the relation depending on the join order.
     fn may_have_column(&mut self, ctx: &SQLContext, name: &str, is_struct: bool) -> bool {
         let visible = self.visible();
+        if self.clauses.current.clause == Clause::Pivot {
+            return true;
+        }
         if visible.is_empty() {
             return false;
         }
@@ -3874,7 +3875,7 @@ impl BlockScope {
     fn may_read_item(&self, name: &str, qualified: bool) -> bool {
         let items = &self.items;
         match self.clauses.current.clause {
-            Clause::From | Clause::Condition => false,
+            Clause::From | Clause::Pivot | Clause::Condition => false,
             Clause::Item => items.aliases.contains(name),
             Clause::ReadsItems => {
                 items.any

@@ -34,7 +34,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
-use crate::clause_scope::{Clause, ClauseScope, Clauses, factor_scope_end};
+use crate::clause_scope::{Clause, ClauseScope, Clauses};
 use crate::context::{RelationName, match_qualifier, relation_name};
 use crate::functions::PolarsSQLFunctions;
 use crate::group_context::ValueOverNoRows;
@@ -119,6 +119,8 @@ struct Inner<'a> {
     aliases: &'a [Ident],
     item_names: &'a [Ident],
     item_roots: &'a [Ident],
+    /// Whether every name is one of the derived table.
+    is_pivot: bool,
 }
 
 impl<'a> Inner<'a> {
@@ -126,7 +128,7 @@ impl<'a> Inner<'a> {
     fn at(block: &'a LateralBlock, scope: ClauseScope) -> Self {
         let (name_count, column_count) = block.preceding[scope.end];
         let (aliases, item_names, item_roots): (&[_], &[_], &[_]) = match scope.clause {
-            Clause::From | Clause::Condition => (&[], &[], &[]),
+            Clause::From | Clause::Pivot | Clause::Condition => (&[], &[], &[]),
             Clause::Item => (&block.aliases, &[], &[]),
             Clause::ReadsItems => (&block.aliases, &block.item_names, &block.item_roots),
         };
@@ -137,6 +139,7 @@ impl<'a> Inner<'a> {
             aliases,
             item_names,
             item_roots,
+            is_pivot: scope.clause == Clause::Pivot,
         }
     }
 
@@ -156,6 +159,7 @@ impl<'a> Inner<'a> {
 
     fn binds(&self, expr: &SQLExpr) -> bool {
         match expr {
+            _ if self.is_pivot => true,
             SQLExpr::Identifier(ident) => {
                 self.has_column(&ident.value)
                     || self.aliases.iter().any(|a| a.value == ident.value)
@@ -329,7 +333,7 @@ impl OuterColumns<'_> {
             let name = clause.name;
             // The first part of a qualified name reads an outer relation before an alias.
             let is_bound = if clause.qualified {
-                matches!(self.ctx.get_relation_frame(&name), Ok(Some(_)))
+                self.ctx.is_active_relation(&name)
             } else {
                 inner.aliases.iter().any(|alias| alias.value == *name)
             };
@@ -538,7 +542,7 @@ fn block_clauses(select: &Select, order_by: Option<&OrderBy>) -> Clauses {
     let count = factors.len();
     let mut indexed = Vec::with_capacity(count);
     for (index, factor) in factors.into_iter().enumerate() {
-        indexed.push((factor_scope_end(index, factor), factor));
+        indexed.push((index, factor));
         let mut nested = Vec::new();
         if let TableFactor::NestedJoin {
             table_with_joins, ..

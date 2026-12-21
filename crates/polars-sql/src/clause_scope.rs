@@ -1,6 +1,7 @@
 //! The clause of a query block that a visitor is in, which decides the names in scope:
 //!
 //! - A FROM item reads the FROM items before it.
+//! - The expressions of a PIVOT or UNPIVOT read only its own columns.
 //! - WHERE and join conditions read the columns of the FROM items.
 //! - A SELECT item also reads the aliases of SELECT items.
 //! - ORDER BY, GROUP BY, HAVING, DISTINCT ON, QUALIFY and WINDOW read SELECT items by any
@@ -18,6 +19,8 @@ use crate::dyn_visit;
 pub(crate) enum Clause {
     /// A FROM item.
     From,
+    /// The expressions of a PIVOT or UNPIVOT, not its input table.
+    Pivot,
     /// WHERE or a join condition.
     Condition,
     /// A SELECT item.
@@ -73,6 +76,29 @@ impl Clauses {
                 end,
             };
             self.factors.insert(std::ptr::from_ref(factor), scope);
+            let scope = ClauseScope {
+                clause: Clause::Pivot,
+                ..scope
+            };
+            match factor {
+                TableFactor::Pivot {
+                    aggregate_functions,
+                    value_column,
+                    value_source,
+                    default_on_null,
+                    ..
+                } => {
+                    self.add(aggregate_functions, scope);
+                    self.add(value_column, scope);
+                    self.add(value_source, scope);
+                    self.add(default_on_null, scope);
+                },
+                TableFactor::Unpivot { value, columns, .. } => {
+                    self.add(value, scope);
+                    self.add(columns, scope);
+                },
+                _ => {},
+            }
         }
         let scope = |clause| ClauseScope { clause, start, end };
         for tbl in &select.from {
@@ -156,14 +182,4 @@ impl Clauses {
             self.current = *scope;
         }
     }
-}
-
-/// The end of the range of FROM items that `factor` with index `index` reads: those before
-/// it, and itself if it is a pivot, whose expressions name its own columns.
-pub(crate) fn factor_scope_end(index: usize, factor: &TableFactor) -> usize {
-    let is_pivot = matches!(
-        factor,
-        TableFactor::Pivot { .. } | TableFactor::Unpivot { .. }
-    );
-    index + usize::from(is_pivot)
 }
