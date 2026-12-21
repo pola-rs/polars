@@ -1,16 +1,17 @@
-use std::cell::LazyCell;
 use std::fmt::Debug;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 #[cfg(feature = "python")]
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
+use either::Either;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use polars_core::config;
 use polars_core::error::{PolarsResult, polars_bail, polars_ensure};
 use polars_core::runtime::ASYNC;
+use polars_core::schema::Schema;
 use polars_utils::aliases::{InitHashMaps, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
@@ -23,7 +24,9 @@ use polars_utils::python_function::PythonObject;
 use crate::dsl::MetadataPerSource::Unresolved;
 #[cfg(feature = "python")]
 use crate::dsl::python_dsl::PythonScanSource;
-use crate::dsl::{Dataset, DslPlan, FileScanDsl, FileScanIR, UnifiedScanArgs};
+use crate::dsl::{
+    Dataset, DslPlan, FileScanDsl, FileScanIR, ScanRequest, ScanResponse, UnifiedScanArgs,
+};
 use crate::plans::hive::HivePartitionsDf;
 use crate::plans::iterator::ArenaLpIter;
 use crate::plans::optimizer::ApplyScanPredicateFn;
@@ -40,17 +43,18 @@ pub type PyScanResolveThreadPool = polars_utils::python_thread_pool::PyThreadPoo
 /// What the expansions of one pass share.
 #[derive(Clone)]
 struct ExpansionContext {
+    /// Created on first use: other datasets work without an interpreter.
     #[cfg(feature = "python")]
-    py_scan_resolve_threadpool: Arc<PyScanResolveThreadPool>,
+    py_scan_resolve_threadpool: Arc<LazyLock<PyScanResolveThreadPool>>,
 }
 
 impl ExpansionContext {
     fn new() -> Self {
         Self {
             #[cfg(feature = "python")]
-            py_scan_resolve_threadpool: Arc::new(
-                PyScanResolveThreadPool::new_scan_resolve_thread_pool(),
-            ),
+            py_scan_resolve_threadpool: Arc::new(LazyLock::new(
+                PyScanResolveThreadPool::new_scan_resolve_thread_pool,
+            )),
         }
     }
 }
@@ -66,7 +70,7 @@ pub(super) fn expand_datasets(
         FuturesUnordered::new();
     let mut hive_filter_nodes = Vec::new();
 
-    let context = LazyCell::new(ExpansionContext::new);
+    let context = ExpansionContext::new();
 
     match ir_graph_traversal(
         root,
@@ -82,7 +86,7 @@ pub(super) fn expand_datasets(
                         let args = DatasetScanArgs::new(storage.get(key), expr_arena);
                         let ir = storage.take(key);
 
-                        expansion_tasks.push(spawn_expansion(key, ir, args, (*context).clone()));
+                        expansion_tasks.push(spawn_expansion(key, ir, args, context.clone()));
                     },
 
                     _ => apply_scan_predicate_to_scan_ir(key, storage, expr_arena)?,
@@ -703,7 +707,7 @@ fn rebuild_scan_from_expanded(
     } = resolved_unified_scan_args.as_ref()
     else {
         panic!(
-            "invalid scan args from python dataset resolve: {:?}",
+            "invalid scan args from dataset expansion: {:?}",
             resolved_unified_scan_args
         )
     };
@@ -810,6 +814,11 @@ fn rebuild_scan_from_expanded(
             cached_ir: Default::default(),
         },
 
+        FileScanDsl::TableDataset { table } => FileScanIR::Dataset {
+            dataset: Dataset::Table(table),
+            cached_ir: Default::default(),
+        },
+
         #[cfg(feature = "scan_lines")]
         FileScanDsl::Lines { name } => FileScanIR::Lines { name },
 
@@ -895,11 +904,26 @@ fn to_dataset_scan(
     dataset: &Dataset,
     existing_resolved_version_key: Option<&str>,
     request: &DatasetScanRequest,
+    reader_schema: Option<&Schema>,
     context: &ExpansionContext,
 ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
-    match *dataset {
+    match dataset {
+        Dataset::Table(table) => {
+            // An open table never changes.
+            if existing_resolved_version_key.is_some() {
+                return Ok(None);
+            }
+            let request = ScanRequest {
+                limit: request.limit,
+                projection: request.projection.as_deref(),
+                filter_columns: request.live_filter_columns.as_deref(),
+                statistics_columns: request.statistics_columns.as_deref(),
+            };
+            let ScanResponse { scan } = table.plan(&request, reader_schema)?;
+            Ok(Some((scan, PlSmallStr::EMPTY)))
+        },
         #[cfg(feature = "python")]
-        Dataset::Python(ref provider) => provider.to_dataset_scan(
+        Dataset::Python(provider) => provider.to_dataset_scan(
             existing_resolved_version_key,
             request.limit,
             request.projection.as_deref(),
@@ -922,8 +946,17 @@ fn expand_dataset(
         derive_stats,
     } = args;
 
-    let IR::Scan { scan_type, .. } = &mut scan_ir else {
+    let IR::Scan {
+        scan_type,
+        file_info,
+        ..
+    } = &mut scan_ir
+    else {
         unreachable!()
+    };
+    let reader_schema = match &file_info.reader_schema {
+        Some(Either::Right(schema)) => Some(schema.as_ref()),
+        _ => None,
     };
 
     let FileScanIR::Dataset { dataset, cached_ir } = scan_type.as_mut() else {
@@ -935,7 +968,12 @@ fn expand_dataset(
 
     if config::verbose() {
         eprintln!(
-            "expand_datasets(): python[{}]: limit: {:?}, project: {}",
+            "expand_datasets(): {}[{}]: limit: {:?}, project: {}",
+            match dataset {
+                #[cfg(feature = "python")]
+                Dataset::Python(_) => "python",
+                Dataset::Table(_) => "table",
+            },
             dataset.name(),
             request.limit,
             request.projection.as_ref().map_or(
@@ -950,9 +988,13 @@ fn expand_dataset(
         .filter(|resolved| resolved.request.covers(&request))
         .map(|resolved| resolved.version.as_str());
 
-    if let Some((expanded_dsl, version)) =
-        to_dataset_scan(dataset, existing_resolved_version_key, &request, context)?
-    {
+    if let Some((expanded_dsl, version)) = to_dataset_scan(
+        dataset,
+        existing_resolved_version_key,
+        &request,
+        reader_schema,
+        context,
+    )? {
         *guard = Some(ExpandedDataset {
             version,
             request,
@@ -992,7 +1034,7 @@ fn expand_dataset(
         dsl => {
             polars_bail!(
                 ComputeError:
-                "unknown DSL when resolving python dataset scan: {}",
+                "unknown DSL when resolving dataset scan: {}",
                 dsl.display()?
             )
         },

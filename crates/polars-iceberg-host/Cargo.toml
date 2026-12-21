@@ -29,6 +29,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
+[dev-dependencies]
+polars-iceberg = { path = "../polars-iceberg" }
+
 [features]
 default = []
 # Required: without it the crate is empty. A feature so that `polars-python` can enable the crate

@@ -19,12 +19,12 @@ polars-utils = { workspace = true }
 bytes = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 object_store = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 
 [features]
 default = []
 table-storage = ["dep:bytes", "dep:futures", "tokio/sync"]
-delta = ["table-storage", "polars-io-ext-ffi/delta", "tokio/rt-multi-thread"]
+delta = ["table-storage", "polars-io-ext-ffi/delta"]
 
 [lints]
 workspace = true
