@@ -183,6 +183,8 @@ impl<'a> Inner<'a> {
 struct OuterColumns<'a> {
     ctx: &'a SQLContext,
     outer_schema: &'a Schema,
+    /// The name of the derived table, which is not in scope inside it.
+    alias: &'a Ident,
     block: &'a LateralBlock,
     unnest: Option<&'a SQLExpr>,
     nested: NestedScopes<'a>,
@@ -333,7 +335,7 @@ impl OuterColumns<'_> {
             let name = clause.name;
             // The first part of a qualified name reads an outer relation before an alias.
             let is_bound = if clause.qualified {
-                self.ctx.is_active_relation(&name)
+                *name != self.alias.value && self.ctx.is_active_relation(&name)
             } else {
                 inner.aliases.iter().any(|alias| alias.value == *name)
             };
@@ -1414,6 +1416,7 @@ impl SQLContext {
             let mut outer = OuterColumns {
                 ctx: self,
                 outer_schema: &left_schema,
+                alias: &alias.name,
                 block,
                 unnest,
                 nested: NestedScopes::new(self, if is_set_operation { 0 } else { 1 }),

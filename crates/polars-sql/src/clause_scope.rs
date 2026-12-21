@@ -6,14 +6,10 @@
 //! - A SELECT item also reads the aliases of SELECT items.
 //! - ORDER BY, GROUP BY, HAVING, DISTINCT ON, QUALIFY and WINDOW read SELECT items by any
 //!   name they have.
-use std::ops::ControlFlow;
-
 use polars_core::prelude::PlHashMap;
-use sqlparser::ast::{
-    Expr as SQLExpr, OrderBy, Select, TableFactor, TableWithJoins, Visit, Visitor,
-};
+use sqlparser::ast::{Expr as SQLExpr, OrderBy, Select, TableFactor, TableWithJoins, Visit};
 
-use crate::dyn_visit;
+use crate::macros::root_exprs;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Clause {
@@ -76,29 +72,13 @@ impl Clauses {
                 end,
             };
             self.factors.insert(std::ptr::from_ref(factor), scope);
-            let scope = ClauseScope {
-                clause: Clause::Pivot,
-                ..scope
-            };
-            match factor {
-                TableFactor::Pivot {
-                    aggregate_functions,
-                    value_column,
-                    value_source,
-                    default_on_null,
-                    ..
-                } => {
-                    self.add(aggregate_functions, scope);
-                    self.add(value_column, scope);
-                    self.add(value_source, scope);
-                    self.add(default_on_null, scope);
+            self.add_pivots(
+                factor,
+                ClauseScope {
+                    clause: Clause::Pivot,
+                    ..scope
                 },
-                TableFactor::Unpivot { value, columns, .. } => {
-                    self.add(value, scope);
-                    self.add(columns, scope);
-                },
-                _ => {},
-            }
+            );
         }
         let scope = |clause| ClauseScope { clause, start, end };
         for tbl in &select.from {
@@ -137,38 +117,41 @@ impl Clauses {
         }
     }
 
-    fn add(&mut self, node: &impl Visit, scope: ClauseScope) {
-        struct Outermost<'a> {
-            exprs: &'a mut PlHashMap<*const SQLExpr, ClauseScope>,
-            scope: ClauseScope,
-            depth: usize,
-        }
-
-        impl Visitor for Outermost<'_> {
-            type Break = ();
-
-            fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
-                if self.depth == 0 {
-                    self.exprs.insert(std::ptr::from_ref(expr), self.scope);
-                }
-                self.depth += 1;
-                ControlFlow::Continue(())
-            }
-
-            fn post_visit_expr(&mut self, _expr: &SQLExpr) -> ControlFlow<()> {
-                self.depth -= 1;
-                ControlFlow::Continue(())
-            }
-        }
-
-        let _ = dyn_visit::visit(
-            node,
-            &mut Outermost {
-                exprs: &mut self.exprs,
-                scope,
-                depth: 0,
+    /// Adds the expressions of `factor` if it is a pivot, and those of the pivots it reads.
+    fn add_pivots(&mut self, factor: &TableFactor, scope: ClauseScope) {
+        match factor {
+            TableFactor::Pivot {
+                table,
+                aggregate_functions,
+                value_column,
+                value_source,
+                default_on_null,
+                ..
+            } => {
+                self.add(aggregate_functions, scope);
+                self.add(value_column, scope);
+                self.add(value_source, scope);
+                self.add(default_on_null, scope);
+                self.add_pivots(table, scope);
             },
-        );
+            TableFactor::Unpivot {
+                table,
+                value,
+                columns,
+                ..
+            } => {
+                self.add(value, scope);
+                self.add(columns, scope);
+                self.add_pivots(table, scope);
+            },
+            _ => {},
+        }
+    }
+
+    fn add(&mut self, node: &impl Visit, scope: ClauseScope) {
+        let roots = root_exprs(node);
+        self.exprs
+            .extend(roots.into_iter().map(|expr| (expr, scope)));
     }
 
     pub(crate) fn at_factor(&mut self, factor: &TableFactor) {

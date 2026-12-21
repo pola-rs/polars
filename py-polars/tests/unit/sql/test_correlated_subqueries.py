@@ -3786,6 +3786,10 @@ def test_nested_names_are_scoped_by_clause(subquery: str) -> None:
             "SELECT t.jan AS a FROM r PIVOT (SUM(x) FOR m IN (1 AS jan)) AS t WHERE o.x > 0",
             [9],
         ),
+        (
+            "SELECT t.x AS a FROM r PIVOT (SUM(x) FOR m IN (1 AS jan)) UNPIVOT (x FOR m IN (jan)) AS t WHERE o.x > 0",
+            [9],
+        ),
         # `o.k` is a column of the outer table, not a field of the SELECT item `o`.
         (
             "SELECT i.s AS o, i.v AS a FROM i WHERE o.k > 0 ORDER BY o.k, i.v LIMIT 1",
@@ -3794,6 +3798,11 @@ def test_nested_names_are_scoped_by_clause(subquery: str) -> None:
         # `p.k` is a field of the SELECT item `p`: table `p` is not in the query.
         (
             "SELECT i.s AS p, i.v AS a FROM i WHERE o.x > 0 ORDER BY p.k, i.v LIMIT 1",
+            [20],
+        ),
+        # The name of the derived table `l` is not in scope inside it.
+        (
+            "SELECT i.s AS l, i.v AS a FROM i WHERE o.x > 0 ORDER BY l.k, i.v LIMIT 1",
             [20],
         ),
         # Each query block has its own FROM items.
@@ -3805,7 +3814,9 @@ def test_nested_names_are_scoped_by_clause(subquery: str) -> None:
 )
 def test_lateral_reads_from_items_in_scope(derived: str, expected: list[int]) -> None:
     ctx = pl.SQLContext(
-        o=pl.DataFrame({"x": [1], "k": [1], "o": [0], "p": [{"k": 0}]}),
+        o=pl.DataFrame(
+            {"x": [1], "k": [1], "o": [0], "p": [{"k": 0}], "l": [{"k": 0}]}
+        ),
         r=pl.DataFrame({"m": [1], "x": [9]}),
         p=pl.DataFrame({"x": [2]}),
         q=pl.DataFrame({"z": [8]}),
