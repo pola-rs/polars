@@ -1,6 +1,7 @@
 pub mod cov;
 pub mod mean;
 pub mod options;
+pub mod partition;
 pub mod sum;
 pub use cov::{EwmCovState, EwmStdState, EwmVarState, ewm_std, ewm_var};
 pub use mean::{EwmMeanState, ewm_mean};

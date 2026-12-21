@@ -19,6 +19,7 @@ where
     feature = "dtype-array",
     feature = "dtype-struct",
     feature = "dtype-map",
+    feature = "dtype-union",
     feature = "dtype-categorical"
 ))]
 fn shift_and_fill_with_mask(s: &Column, n: i64, fill_value: &Column) -> PolarsResult<Column> {
@@ -98,6 +99,8 @@ pub(super) fn shift_and_fill(args: &[Column]) -> PolarsResult<Column> {
         Struct(_) => shift_and_fill_with_mask(s, n, fill_value_s),
         #[cfg(feature = "dtype-map")]
         Map(_, _) => shift_and_fill_with_mask(s, n, fill_value_s),
+        #[cfg(feature = "dtype-union")]
+        Union(_) => shift_and_fill_with_mask(s, n, fill_value_s),
         #[cfg(feature = "dtype-categorical")]
         Categorical(_, _) | Enum(_, _) => shift_and_fill_with_mask(s, n, fill_value_s),
         // Not `is_logical`: a nested logical dtype has no primitive physical downcast.

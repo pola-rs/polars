@@ -407,6 +407,8 @@ fn aexpr_to_skip_batch_predicate_rec(
 
         match arena.get(e) {
             AExpr::Element | AExpr::EvalColumn(_) => None,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => None,
             AExpr::Explode { .. } => None,
             AExpr::Column(_) => None,
             #[cfg(feature = "dtype-struct")]
@@ -599,6 +601,8 @@ fn aexpr_to_skip_batch_predicate_rec(
             AExpr::Eval { .. } => None,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructEval { .. } => None,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch { .. } => None,
             AExpr::Function {
                 input, function, ..
             } => match function {

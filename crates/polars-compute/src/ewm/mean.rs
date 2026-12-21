@@ -2,6 +2,7 @@ use num_traits::{AsPrimitive, Float};
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
+use super::partition::EwmPrefix;
 use super::{EWMOptions, EwmKernel};
 
 pub fn ewm_mean<I, T>(xs: I, options: EWMOptions) -> PrimitiveArray<T>
@@ -61,16 +62,20 @@ impl EwmKernel for EwmMeanState {
 
                 if let Some(new_v) = opt_v {
                     let new_weight = self.weight + new_value_weight;
-                    let frac = new_value_weight / new_weight;
-                    let mean = self.weighted_mean + (new_v - self.weighted_mean) * frac;
-                    self.weighted_mean =
+                    let delta = new_v - self.weighted_mean;
+                    self.weighted_mean = if self.weight < new_value_weight && delta.is_finite() {
+                        new_v - delta * (self.weight / new_weight)
+                    } else {
+                        let frac = new_value_weight / new_weight;
+                        let mean = self.weighted_mean + delta * frac;
                         if !mean.is_finite() && new_v.is_finite() && self.weighted_mean.is_finite()
                         {
                             // The difference overflowed, but the weighted mean is in range.
                             self.weighted_mean * (self.weight / new_weight) + new_v * frac
                         } else {
                             mean
-                        };
+                        }
+                    };
 
                     self.weight = if self.adjust { new_weight } else { 1.0 };
 
@@ -81,6 +86,18 @@ impl EwmKernel for EwmMeanState {
             (opt_v.is_some() && self.non_null_count >= self.min_samples)
                 .then_some(self.weighted_mean)
         })
+    }
+}
+
+impl EwmPrefix {
+    pub fn mean_state(&self) -> EwmMeanState {
+        let m = self.decayed_moments();
+        EwmMeanState {
+            weighted_mean: m.mean,
+            weight: m.weight,
+            non_null_count: self.count,
+            ..EwmMeanState::new(self.options)
+        }
     }
 }
 

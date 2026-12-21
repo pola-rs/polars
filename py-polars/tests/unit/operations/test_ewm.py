@@ -254,7 +254,8 @@ def test_ewm_std_var_with_nulls() -> None:
 @pytest.mark.parametrize("adjust", [False, True])
 @pytest.mark.parametrize("gap", [5, 34, 60])
 def test_ewm_std_var_long_null_run_28620(adjust: bool, gap: int) -> None:
-    s = pl.Series([10.0] + [None] * gap + [12.0])
+    # A rounding error in 2.1 + (0.1 - 2.1) is amplified by the unbiased correction.
+    s = pl.Series([2.1] + [None] * gap + [0.1])
     kwargs: dict[str, Any] = {
         "span": 2,
         "adjust": adjust,

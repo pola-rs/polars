@@ -135,6 +135,7 @@ def _get_dependency_list() -> list[str]:
         "deltalake",
         "fastexcel",
         "fsspec",
+        "geopolars",
         "gevent",
         "google.auth",
         "great_tables",

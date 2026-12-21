@@ -32,13 +32,11 @@ on:
         type: string
       polars-iceberg-version:
         description: >
-          Version of polars-iceberg to install from PyPI. If omitted, build polars-iceberg from this
-          repository.
+          Version of polars-iceberg to install from PyPI. If omitted, build polars-iceberg from this repository.
         type: string
       polars-database-version:
         description: >
-          Version of polars-database to install from PyPI. If omitted, build polars-database from
-          this checkout.
+          Version of polars-database to install from PyPI. If omitted, build polars-database from this checkout.
         type: string
 
 concurrency:
@@ -96,8 +94,7 @@ jobs:
 
       - name: Enable long paths on Windows
         if: matrix.os == 'windows-latest'
-        shell:
-          powershell
+        shell: powershell
         run: |
           Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -Value 1
 
@@ -190,6 +187,28 @@ jobs:
         env:
           POLARS_TIMEOUT_MS: 60000
         run: pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS"
+
+      # Tests interop against the minimum supported GeoPolars (lower bound)
+      - name: Get GeoPolars version
+        id: geopolars
+        if: github.event_name != 'push' && matrix.python-version == '3.14' && matrix.os == 'ubuntu-latest' && !matrix.variant
+        uses: ./.github/actions/optional-dependency-version
+        with:
+          package: geopolars
+          extra: geo
+
+      # The only tests that need GeoPolars; PRs run them only when they touch a `geo` path.
+      - name: Run GeoPolars tests
+        if: github.event_name != 'push' && matrix.python-version == '3.14' && matrix.os == 'ubuntu-latest' && !matrix.variant
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GEOPOLARS_VERSION: ${{ steps.geopolars.outputs.version }}
+        run: |
+          if [[ -z "$BASE_SHA" ]] || { git fetch -q --depth=1 origin "$BASE_SHA" && git diff --name-only "$BASE_SHA" HEAD | grep -q geo; }; then
+            uv pip install --no-deps "geopolars==$GEOPOLARS_VERSION"
+            python -c 'import polars.geo'  # importorskip would hide a broken install
+            pytest tests/unit/meta/test_geo.py
+          fi
 
       - name: Run Python tests - POLARS_ENGINE_AFFINITY=in-memory
         if: github.event_name != 'push' && matrix.python-version != '3.15t' && matrix.variant == 'engine_affinity_in_memory'
