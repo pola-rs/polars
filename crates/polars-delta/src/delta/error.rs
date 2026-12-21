@@ -2,12 +2,12 @@
 use std::error::Error;
 use std::fmt;
 
-use delta_kernel::KernelError;
 use delta_kernel::arrow::error::ArrowError;
 use delta_kernel::history_manager::error::LogHistoryError;
+use delta_kernel::{KernelError, KernelResult};
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum RefusedRead {
     HttpQuery,
     CrossOrigin,
@@ -51,6 +51,21 @@ fn storage_kind(error: &object_store::Error) -> FfiErrorKind {
         object_store::Error::Generic { store: "host", .. } => FfiErrorKind::IO,
         _ => FfiErrorKind::OTHER,
     }
+}
+
+// Kernel can recover from a storage error (for example by replaying the log when a
+// checksum read fails). Make a refusal terminal even if Kernel discarded it.
+pub(super) fn with_read_refusal<T>(
+    result: KernelResult<T>,
+    refusal: Option<&RefusedRead>,
+) -> KernelResult<T> {
+    if let Some(refusal) = refusal {
+        // Preserve the context if Kernel already returned a terminal error.
+        if !result.as_ref().is_err_and(catalog_required_or_read_refused) {
+            return Err(KernelError::generic_err(refusal.clone()));
+        }
+    }
+    result
 }
 
 pub(super) fn catalog_required_or_read_refused(error: &KernelError) -> bool {

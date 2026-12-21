@@ -1,16 +1,17 @@
 //! Resolve one Kernel snapshot over the host's storage.
-use delta_kernel::Snapshot;
 use delta_kernel::history_manager::{HistoryCommitType, latest_version_as_of};
 use delta_kernel::snapshot::SnapshotRef;
+use delta_kernel::{KernelError, Snapshot};
 use futures::executor::block_on;
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 use polars_io_ext_ffi::delta_v1::{OutputHeader, Request};
 use url::Url;
 
 use super::engine::{HostEngine, check_url};
-use super::error::{catalog_required_or_read_refused, from_kernel, missing_version};
+use super::error::{
+    catalog_required_or_read_refused, from_kernel, missing_version, with_read_refusal,
+};
 use super::host::{Host, PluginResult};
-use super::store::HostStore;
 
 pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRef> {
     if request.version.is_some() && request.timestamp_ms.is_some() {
@@ -34,7 +35,9 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
             format!("invalid table URI: {error}"),
         )
     })?;
-    check_url(&root).map_err(|error| from_kernel("cannot open the snapshot", error))?;
+    check_url(&root).map_err(|error| {
+        from_kernel("cannot open the snapshot", KernelError::generic_err(error))
+    })?;
     if root.cannot_be_a_base() || root.query().is_some() || root.fragment().is_some() {
         return Err(FfiError::new(
             FfiErrorKind::INVALID_INPUT,
@@ -46,7 +49,7 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         root.set_path(&format!("{}/", root.path()));
     }
     let storage = block_on(host.get_storage(root.as_str()))?;
-    let engine = HostEngine::new(HostStore::new(storage, &root), &root);
+    let engine = HostEngine::new(storage.clone(), &root);
 
     let start = std::time::Instant::now();
     let snapshot_at = |version| {
@@ -54,7 +57,7 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         if let Some(version) = version {
             builder = builder.at_version(version);
         }
-        builder.build(&engine)
+        with_read_refusal(builder.build(&engine), storage.refusal())
     };
     let mut snapshot = snapshot_at(version).map_err(|error| {
         if let (Some(requested), Some(missing)) = (version, missing_version(&error)) {
@@ -89,9 +92,11 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
                 "Delta timestamp travel with in-commit timestamps is unsupported",
             ));
         }
-        let commit =
-            latest_version_as_of(&snapshot, &engine, timestamp, HistoryCommitType::Published)
-                .map_err(|error| from_kernel("cannot resolve the snapshot timestamp", error))?;
+        let commit = with_read_refusal(
+            latest_version_as_of(&snapshot, &engine, timestamp, HistoryCommitType::Published),
+            storage.refusal(),
+        )
+        .map_err(|error| from_kernel("cannot resolve the snapshot timestamp", error))?;
         if commit.version != snapshot.version() {
             snapshot = snapshot_at(Some(commit.version))
                 .map_err(|error| from_kernel("cannot open the snapshot", error))?;

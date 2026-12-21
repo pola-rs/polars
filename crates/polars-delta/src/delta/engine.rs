@@ -13,6 +13,7 @@ use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use url::{Position, Url};
 
 use super::error::RefusedRead;
+use super::host::Storage;
 use super::store::HostStore;
 
 pub(super) struct HostEngine {
@@ -23,11 +24,11 @@ pub(super) struct HostEngine {
 }
 
 impl HostEngine {
-    pub(super) fn new(store: HostStore, root: &Url) -> Self {
+    pub(super) fn new(storage: Storage, root: &Url) -> Self {
         // One background thread for all requests, each with its own host storage.
         static EXECUTOR: OnceLock<Arc<TokioBackgroundExecutor>> = OnceLock::new();
         let executor = EXECUTOR.get_or_init(|| Arc::new(TokioBackgroundExecutor::new()));
-        let engine = DefaultEngineBuilder::new(Arc::new(store))
+        let engine = DefaultEngineBuilder::new(Arc::new(HostStore::new(storage.clone(), root)))
             .with_task_executor(Arc::clone(executor))
             .build();
         let origin: Arc<str> = root[..Position::BeforePath].into();
@@ -37,10 +38,12 @@ impl HostEngine {
             storage: Arc::new(HostOnly {
                 handler: engine.storage_handler(),
                 origin: Arc::clone(&origin),
+                storage: storage.clone(),
             }),
             parquet: Arc::new(HostOnly {
                 handler: engine.parquet_handler(),
                 origin,
+                storage,
             }),
         }
     }
@@ -67,10 +70,10 @@ impl Engine for HostEngine {
 // Kernel's default storage and Parquet handlers can use their own HTTP client for signed
 // URLs, including sidecar locations taken from the log. Refuse all HTTP(S) queries at those
 // entry points so the rule doesn't depend on Kernel's list of recognized signing parameters.
-pub(super) fn check_url(url: &Url) -> KernelResult<()> {
+pub(super) fn check_url(url: &Url) -> Result<(), RefusedRead> {
     if matches!(url.scheme(), "http" | "https") && url.query().is_some() {
         // The query may contain credentials.
-        return Err(KernelError::generic_err(RefusedRead::HttpQuery));
+        return Err(RefusedRead::HttpQuery);
     }
     Ok(())
 }
@@ -78,15 +81,17 @@ pub(super) fn check_url(url: &Url) -> KernelResult<()> {
 struct HostOnly<T: ?Sized> {
     handler: Arc<T>,
     origin: Arc<str>,
+    storage: Storage,
 }
 
 impl<T: ?Sized> HostOnly<T> {
     fn check(&self, url: &Url) -> KernelResult<()> {
-        check_url(url)?;
+        let refuse = |error| KernelError::generic_err(self.storage.record_refusal(error));
+        check_url(url).map_err(refuse)?;
         // The store supplies the table's scheme and authority when converting a file key
         // back to a URL. A sidecar at another origin could otherwise read the wrong object.
         if url[..Position::BeforePath] != *self.origin {
-            return Err(KernelError::generic_err(RefusedRead::CrossOrigin));
+            return Err(refuse(RefusedRead::CrossOrigin));
         }
         Ok(())
     }
@@ -167,11 +172,8 @@ mod tests {
     fn signed_urls_are_refused_before_reading() {
         let host = TestHost::new();
         let root = Url::parse("file:///table/").unwrap();
-        let store = HostStore::new(
-            block_on(host.host().get_storage(root.as_str())).unwrap(),
-            &root,
-        );
-        let engine = HostEngine::new(store, &root);
+        let storage = block_on(host.host().get_storage(root.as_str())).unwrap();
+        let engine = HostEngine::new(storage, &root);
         let sidecar = FileMeta {
             location: Url::parse("https://example.invalid/sidecar?X-Amz-Signature=secret").unwrap(),
             last_modified: 0,
@@ -257,7 +259,7 @@ mod tests {
         let footer_error_kind = |vtable| {
             let host = unsafe { Host::from_raw(&vtable).unwrap() };
             let storage = block_on(host.get_storage(root.as_str())).unwrap();
-            let engine = HostEngine::new(HostStore::new(storage, &root), &root);
+            let engine = HostEngine::new(storage, &root);
             let error = engine
                 .parquet_handler()
                 .read_parquet_footer(&file)

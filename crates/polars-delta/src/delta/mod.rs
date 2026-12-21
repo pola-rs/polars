@@ -143,12 +143,81 @@ mod tests {
     }
 
     #[test]
+    fn checksum_read_refusal_is_terminal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use polars_io_ext_ffi::common::{
+            FfiBuf, FfiError, FfiFuture, FfiResult, FfiStr, FutureExt,
+        };
+        use polars_io_ext_ffi::delta_v1::StorageHandle;
+
+        use crate::delta::test_host::storage_get;
+
+        static CHECKSUM_READS: AtomicUsize = AtomicUsize::new(0);
+        const CHECKSUM: &str = "00000000000000000000.crc";
+
+        unsafe fn fail_checksum(
+            handle: StorageHandle,
+            url: FfiStr,
+            kind: FfiErrorKind,
+        ) -> FfiFuture<FfiResult<FfiBuf>> {
+            if url.as_str().unwrap().ends_with(CHECKSUM) {
+                CHECKSUM_READS.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(FfiResult::Err(FfiError::new(kind, "checksum read failed")))
+                    .into_ffi()
+            } else {
+                unsafe { storage_get(handle, url) }
+            }
+        }
+
+        unsafe extern "C" fn io_error(
+            handle: StorageHandle,
+            url: FfiStr,
+        ) -> FfiFuture<FfiResult<FfiBuf>> {
+            unsafe { fail_checksum(handle, url, FfiErrorKind::IO) }
+        }
+
+        unsafe extern "C" fn refuse(
+            handle: StorageHandle,
+            url: FfiStr,
+        ) -> FfiFuture<FfiResult<FfiBuf>> {
+            unsafe { fail_checksum(handle, url, FfiErrorKind::INVALID_ARGUMENT) }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let v0 = metadata(PART, "");
+        write_commit(root, 0, &format!("{PROTOCOL}\n{v0}\n"));
+        // Kernel sees the checksum in the listing. The callback fails before it reads the contents.
+        fs::write(root.join("_delta_log").join(CHECKSUM), "{}").unwrap();
+        let host = TestHost::new();
+        let request = Request {
+            table_uri: uri(root),
+            ..Default::default()
+        };
+        let resolve = |storage_get| {
+            let vtable = delta_v1::Host {
+                storage_get,
+                ..host.vtable()
+            };
+            let before = CHECKSUM_READS.load(Ordering::Relaxed);
+            let result = unsafe { plan_schema(&vtable, &request) };
+            assert!(CHECKSUM_READS.load(Ordering::Relaxed) > before);
+            result
+        };
+
+        assert_eq!(resolve(io_error).unwrap().0.version, 0);
+        let error = resolve(refuse).unwrap_err();
+        assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+        assert!(error.message().contains("checksum read failed"));
+    }
+
+    #[test]
     fn catalog_managed_snapshot_requires_a_catalog_version() {
         use delta_kernel::Snapshot;
         use futures::executor::block_on;
 
         use super::engine::HostEngine;
-        use super::store::HostStore;
 
         let dir = tempfile::tempdir().unwrap();
         write_commit(
@@ -159,7 +228,7 @@ mod tests {
         let root = Url::from_directory_path(dir.path()).unwrap();
         let host = TestHost::new();
         let storage = block_on(host.host().get_storage(root.as_str())).unwrap();
-        let engine = HostEngine::new(HostStore::new(storage, &root), &root);
+        let engine = HostEngine::new(storage, &root);
         let snapshot = Snapshot::builder_for(root.as_str())
             .with_max_catalog_version(0)
             .build(&engine)

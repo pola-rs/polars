@@ -110,7 +110,10 @@ unsafe extern "C" fn get_storage(
     })
 }
 
-unsafe extern "C" fn storage_get(s: StorageHandle, url: FfiStr) -> FfiFuture<FfiResult<FfiBuf>> {
+pub(super) unsafe extern "C" fn storage_get(
+    s: StorageHandle,
+    url: FfiStr,
+) -> FfiFuture<FfiResult<FfiBuf>> {
     let (store, url) = (store_of(s), url.as_str().unwrap().to_owned());
     spawn(async move {
         let r = async {
