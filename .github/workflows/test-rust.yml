@@ -69,6 +69,7 @@ jobs:
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-delta
           -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi
@@ -92,6 +93,7 @@ jobs:
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-delta
           -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi
