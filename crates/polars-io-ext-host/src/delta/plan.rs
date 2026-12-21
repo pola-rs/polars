@@ -28,6 +28,7 @@ pub enum PlanError {
     PluginUnavailable(String),
     InvalidInput(String),
     Unsupported(String),
+    /// The table is malformed, or the read was refused and fallback is forbidden.
     MalformedTable(String),
     Polars(PolarsError),
 }

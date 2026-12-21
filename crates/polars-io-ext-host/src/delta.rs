@@ -282,6 +282,65 @@ mod tests {
     }
 
     #[test]
+    fn dropping_unpolled_get_storage_releases_the_table_reference() {
+        let root = "file:///unused";
+        let table = Arc::new(DeltaStorage::new(root, None).unwrap());
+        let ctx = HostCtx::new(table.clone());
+        let host = ctx.host();
+
+        let future = unsafe { (host.get_storage)(host.ctx, FfiStr::new(root)) };
+        assert_eq!(Arc::strong_count(&table), 3);
+        drop(future);
+        assert_eq!(Arc::strong_count(&table), 2);
+    }
+
+    #[test]
+    fn dropping_pending_storage_future_releases_callback_state() {
+        let root = "file:///unused";
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(root, None).unwrap()));
+        let table = Arc::downgrade(&ctx.storage);
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let handle = unsafe { (host.get_storage)(host.ctx, FfiStr::new(root)) }
+                .await
+                .into_result()
+                .unwrap();
+            let (started, wait_for_start) = tokio::sync::oneshot::channel();
+            let (cancelled, wait_for_cancellation) = tokio::sync::oneshot::channel::<()>();
+            let future = on_store(
+                handle,
+                FfiStr::new("file:///unused/object"),
+                |table, _| async move {
+                    let (_cancelled, _table) = (cancelled, table);
+                    started.send(()).unwrap();
+                    std::future::pending::<PolarsResult<()>>().await
+                },
+            );
+
+            let timeout = Duration::from_secs(5);
+            tokio::time::timeout(timeout, wait_for_start)
+                .await
+                .expect("storage work did not start")
+                .unwrap();
+            drop(future);
+            unsafe { (host.storage_release)(handle) };
+            drop(ctx);
+            tokio::time::timeout(timeout, wait_for_cancellation)
+                .await
+                .expect("storage work was not cancelled")
+                .unwrap_err();
+            // The only local IO worker finishes dropping the task before running this one.
+            LOCAL_IO.spawn(async {}).await.unwrap();
+            assert!(table.upgrade().is_none());
+        });
+    }
+
+    #[test]
     fn reads_space_and_literal_percent_sequence_as_distinct_keys() {
         let dir =
             std::env::temp_dir().join(format!("polars-delta-encoding-{}", std::process::id()));
@@ -353,6 +412,11 @@ mod tests {
         assert_eq!(read(url.as_str(), 4).unwrap().bytes.as_slice(), b"4567");
         // Another object of the same length takes its place.
         replace_file(&file);
+        let whole = rt
+            .block_on(unsafe { storage_get(handle, FfiStr::new(url.as_str())) })
+            .into_result()
+            .unwrap();
+        assert_eq!(whole.as_slice(), b"abcdefgh");
         let err = read(alias.as_str(), 4).err().unwrap();
         assert!(err.message().contains("changed while"), "{}", err.message());
         assert!(err.message().contains("x.parquet"), "{}", err.message());

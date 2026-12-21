@@ -25,11 +25,18 @@
 //! call. Bytes and listings returned by a storage function own their memory and may outlive the
 //! storage object.
 //!
+//! **Cancellation.** Dropping an unpolled `get_storage` future releases its state without
+//! handing out a handle. Dropping a pending storage operation requests cancellation. The task
+//! owns the state it needs until it stops, so releasing the handle and ending the plugin call
+//! after dropping the future does not require waiting for task cleanup. IO already submitted
+//! may still complete.
+//!
 //! **Object versions.** All range reads ([`Host::storage_get_range`]) of one object through one
-//! storage object see one version of it: if the object changed since the first, the read fails with
-//! `IO`. The host checks this, by the ETag for instance, as far as the store identifies versions;
-//! the plugin need not. A whole read ([`Host::storage_get`]) sees one version by itself, but a
-//! later one may see a newer version, as `_last_checkpoint` is overwritten in place.
+//! storage object see one version of it, without the plugin passing a version. If the object has
+//! changed since the first range read, the read fails with `IO`. The host checks this where
+//! the store identifies versions, for example by ETag. A whole read ([`Host::storage_get`])
+//! sees one version by itself, but a later whole read may see a newer version. For example,
+//! `_last_checkpoint` is overwritten in place.
 //!
 //! **Object names.** An object's key is exact: `a b` and `a%20b` name two objects. A URL in
 //! [`Request::table_uri`] or passed to a function of [`Host`] has a percent-encoded path, which
@@ -195,7 +202,9 @@ pub struct Plugin {
     ///   type), or may not.
     /// * `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
     ///   a deletion vector without the reader feature), or a read was refused by confinement
-    ///   (e.g. a cross-origin log reference).
+    ///   (e.g. a cross-origin log reference). A catalog-managed table requires a catalog-approved
+    ///   snapshot version even for explicit time travel. If Kernel reports missing catalog
+    ///   approval, the plugin returns `INVALID_ARGUMENT` and the host must not fall back.
     /// * `OTHER`: an unclassified failure or a detectable contract violation, such as a null
     ///   top-level host or request pointer, or invalid UTF-8 in otherwise valid memory.
     /// * `IO`: the host's storage failed. Any other kind: no more is known.

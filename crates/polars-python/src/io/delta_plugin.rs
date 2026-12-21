@@ -15,7 +15,7 @@ pyo3::create_exception!(
     polars._plr,
     _DeltaMalformedTableError,
     crate::exceptions::ComputeError,
-    "The Delta plugin found a malformed table."
+    "The Delta table is malformed or the read was refused."
 );
 
 impl From<PlanError> for PyPolarsErr {
