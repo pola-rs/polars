@@ -12,6 +12,7 @@ use delta_kernel_default_engine::DefaultEngineBuilder;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use url::{Position, Url};
 
+use super::error::RefusedRead;
 use super::store::HostStore;
 
 pub(super) struct HostEngine {
@@ -69,9 +70,7 @@ impl Engine for HostEngine {
 pub(super) fn check_url(url: &Url) -> KernelResult<()> {
     if matches!(url.scheme(), "http" | "https") && url.query().is_some() {
         // The query may contain credentials.
-        return Err(KernelError::unsupported(
-            "HTTP(S) URLs with a query are unsupported for Delta storage",
-        ));
+        return Err(KernelError::generic_err(RefusedRead::HttpQuery));
     }
     Ok(())
 }
@@ -87,9 +86,7 @@ impl<T: ?Sized> HostOnly<T> {
         // The store supplies the table's scheme and authority when converting a file key
         // back to a URL. A sidecar at another origin could otherwise read the wrong object.
         if url[..Position::BeforePath] != *self.origin {
-            return Err(KernelError::unsupported(
-                "Delta storage cannot read a file outside the table's URL origin",
-            ));
+            return Err(KernelError::generic_err(RefusedRead::CrossOrigin));
         }
         Ok(())
     }
@@ -160,8 +157,10 @@ mod tests {
 
     use delta_kernel::schema::StructType;
     use futures::executor::block_on;
+    use polars_io_ext_ffi::common::FfiErrorKind;
 
     use super::*;
+    use crate::delta::error::from_kernel;
     use crate::delta::test_host::TestHost;
 
     #[test]
@@ -179,11 +178,13 @@ mod tests {
             size: 256,
         };
         let schema = Arc::new(StructType::try_new([]).unwrap());
-        let refused = |err| match err {
-            Some(KernelError::Unsupported(message)) => {
-                assert!(!message.contains("secret"));
-            },
-            _ => panic!("expected the guard to refuse the signed URL"),
+        let refused = |err: Option<KernelError>| {
+            let err = from_kernel(
+                "cannot read log",
+                err.expect("expected a signed URL refusal"),
+            );
+            assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT);
+            assert!(!err.message().contains("secret"));
         };
         refused(
             engine
@@ -207,16 +208,14 @@ mod tests {
             .read_parquet_footer(&other_origin)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("outside the table's URL origin"));
+        let error = from_kernel("cannot read log", error);
+        assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
     }
     #[test]
     fn footer_preserves_host_storage_error_kinds() {
-        use polars_io_ext_ffi::common::{
-            FfiError, FfiErrorKind, FfiFuture, FfiResult, FfiStr, FutureExt,
-        };
+        use polars_io_ext_ffi::common::{FfiError, FfiFuture, FfiResult, FfiStr, FutureExt};
         use polars_io_ext_ffi::delta_v1::{RangeRead, StorageHandle};
 
-        use crate::delta::error::from_kernel;
         use crate::delta::host::Host;
 
         unsafe extern "C" fn fail_range(
@@ -228,6 +227,19 @@ mod tests {
             std::future::ready(FfiResult::Err(FfiError::new(
                 FfiErrorKind::IO,
                 "checkpoint read failed",
+            )))
+            .into_ffi()
+        }
+
+        unsafe extern "C" fn refuse_range(
+            _: StorageHandle,
+            _: FfiStr,
+            _: u64,
+            _: u64,
+        ) -> FfiFuture<FfiResult<RangeRead>> {
+            std::future::ready(FfiResult::Err(FfiError::new(
+                FfiErrorKind::INVALID_ARGUMENT,
+                "checkpoint read refused",
             )))
             .into_ffi()
         }
@@ -260,6 +272,13 @@ mod tests {
                 ..host.vtable()
             }),
             FfiErrorKind::IO,
+        );
+        assert_eq!(
+            footer_error_kind(polars_io_ext_ffi::delta_v1::Host {
+                storage_get_range: refuse_range,
+                ..host.vtable()
+            }),
+            FfiErrorKind::INVALID_ARGUMENT,
         );
     }
 }

@@ -1,13 +1,40 @@
 //! Map Kernel's errors to the contract's error kinds.
 use std::error::Error;
+use std::fmt;
 
 use delta_kernel::KernelError;
 use delta_kernel::arrow::error::ArrowError;
 use delta_kernel::history_manager::error::LogHistoryError;
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 
+#[derive(Debug)]
+pub(super) enum RefusedRead {
+    HttpQuery,
+    CrossOrigin,
+    Host(String),
+}
+
+impl fmt::Display for RefusedRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::HttpQuery => "HTTP(S) URLs with a query are unsupported for Delta storage",
+            Self::CrossOrigin => "Delta storage cannot read a file outside the table's URL origin",
+            Self::Host(message) => message,
+        })
+    }
+}
+
+impl Error for RefusedRead {}
+
 pub(super) fn from_kernel(context: &str, error: KernelError) -> FfiError {
-    FfiError::new(kind(&error), format!("delta: {context}: {error}"))
+    // Kernel can wrap a handler error, for example during timestamp lookup.
+    let mut causes = std::iter::successors(Some(&error as &dyn Error), |&e| e.source());
+    let kind = if causes.any(|cause| cause.is::<RefusedRead>()) {
+        FfiErrorKind::INVALID_ARGUMENT
+    } else {
+        kind(&error)
+    };
+    FfiError::new(kind, format!("delta: {context}: {error}"))
 }
 
 pub(super) fn missing_version(error: &KernelError) -> Option<u64> {
@@ -23,7 +50,16 @@ pub(super) fn missing_version(error: &KernelError) -> Option<u64> {
 fn storage_kind(error: &object_store::Error) -> FfiErrorKind {
     match error {
         object_store::Error::NotFound { .. } => FfiErrorKind::NOT_FOUND,
-        object_store::Error::Generic { store: "host", .. } => FfiErrorKind::IO,
+        object_store::Error::Generic {
+            store: "host",
+            source,
+        } => {
+            if source.is::<RefusedRead>() {
+                FfiErrorKind::INVALID_ARGUMENT
+            } else {
+                FfiErrorKind::IO
+            }
+        },
         _ => FfiErrorKind::OTHER,
     }
 }
@@ -61,5 +97,32 @@ fn kind(error: &KernelError) -> FfiErrorKind {
         | KernelError::InvalidColumnMappingMode(_)
         | KernelError::Schema(_) => FfiErrorKind::INVALID_OPERATION,
         _ => FfiErrorKind::OTHER,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_refusal_is_final() {
+        let refusal = KernelError::generic_err(RefusedRead::CrossOrigin);
+        let wrapped = LogHistoryError::Internal {
+            context: "cannot read commit",
+            source: Some(Box::new(refusal)),
+        }
+        .into();
+        assert_eq!(
+            from_kernel("cannot resolve snapshot timestamp", wrapped).kind(),
+            FfiErrorKind::INVALID_ARGUMENT,
+        );
+        assert_eq!(
+            from_kernel(
+                "cannot open snapshot",
+                KernelError::unsupported("reader feature")
+            )
+            .kind(),
+            FfiErrorKind::INVALID_OPERATION,
+        );
     }
 }

@@ -23,6 +23,7 @@ use object_store::{
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 use url::Url;
 
+use super::error::RefusedRead;
 use crate::delta::host::Storage;
 
 /// Host storage as an object store rooted at `root` (`scheme://authority/`): a [`Path`] is the
@@ -96,13 +97,13 @@ fn not_supported(op: &str) -> object_store::Error {
 
 fn map_err(path: &Path, e: FfiError) -> object_store::Error {
     let msg = e.message();
-    if e.kind() == FfiErrorKind::NOT_FOUND {
-        object_store::Error::NotFound {
+    match e.kind() {
+        FfiErrorKind::NOT_FOUND => object_store::Error::NotFound {
             path: path.to_string(),
             source: msg.into(),
-        }
-    } else {
-        generic(format!("{}: {msg}", e.kind().name()))
+        },
+        FfiErrorKind::INVALID_ARGUMENT => generic(RefusedRead::Host(msg)),
+        kind => generic(format!("{}: {msg}", kind.name())),
     }
 }
 
