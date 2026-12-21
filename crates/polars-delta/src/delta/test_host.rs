@@ -249,6 +249,10 @@ impl TestHost {
         Box::new(Self { vtable, state })
     }
 
+    pub fn vtable(&self) -> delta_v1::Host {
+        self.vtable
+    }
+
     /// The host as the plugin sees it; valid while `self` lives.
     pub fn host(&self) -> Host<'_> {
         unsafe { Host::from_raw(&self.vtable).unwrap() }
