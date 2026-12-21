@@ -1039,6 +1039,12 @@ def test_union_implode_and_repeat() -> None:
     assert_values(repeated, [[v, v] for v in expected])
 
 
+def test_union_repeat_by() -> None:
+    s = pl.Series("u", [1, "a", None, 2, "b"], dtype=INT_STR)
+    out = s.repeat_by(pl.Series([2, 1, 2, 0, None]))
+    assert_values(out, [[1, 1], ["a"], [None, None], [], None], pl.List(INT_STR))
+
+
 def py_eq(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
 
