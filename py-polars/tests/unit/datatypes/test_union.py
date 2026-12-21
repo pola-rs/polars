@@ -3010,6 +3010,17 @@ def test_union_concat_list_and_arr() -> None:
     assert_values(out["reversed"], [r[::-1] for r in expected])
 
 
+def test_union_ipc_duplicate_type_ids() -> None:
+    fields = [pa.field("a", pa.int64()), pa.field("b", pa.string())]
+    dtype = pa.dense_union(fields, type_codes=[7, 7])
+    buf = io.BytesIO()
+    with pa.ipc.new_file(buf, pa.schema([("u", dtype)])):
+        pass
+    buf.seek(0)
+    with pytest.raises(ComputeError, match="duplicate union type id"):
+        pl.read_ipc_schema(buf)
+
+
 @pytest.mark.parametrize("types", [[5, 6, 7], [5, -1, 7], [5, 8, 7]])
 def test_union_from_arrow_unknown_type_code(types: list[int]) -> None:
     children = [pa.array([1, 2, 3], pa.int64()), pa.array(["a", "b", "c"])]

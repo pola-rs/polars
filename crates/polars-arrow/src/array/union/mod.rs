@@ -89,13 +89,7 @@ impl UnionArray {
 
         // build hash
         let map = if let Some(&ids) = ids.as_ref() {
-            if ids.len() != fields.len() {
-                polars_bail!(ComputeError:
-                "in a union, when the ids are set, their length must be equal to the number of fields",
-                )
-            }
-
-            let hash = Self::id_map(ids)?;
+            let hash = Self::id_map(ids, fields.len())?;
 
             types.iter().try_for_each(|&type_| {
                 if type_ < 0 {
@@ -190,13 +184,21 @@ impl UnionArray {
     // * ids = [5, 7]
     // => hash = [MAX, MAX, MAX, MAX, MAX, 0, MAX, 1, MAX, ...]
     // `usize::MAX` marks ids without a field, which `try_new` rejects in `types`.
-    fn id_map(ids: &[i32]) -> PolarsResult<[usize; 128]> {
+    pub(crate) fn id_map(ids: &[i32], n_fields: usize) -> PolarsResult<[usize; 128]> {
+        if ids.len() != n_fields {
+            polars_bail!(ComputeError:
+                "in a union, when the ids are set, their length must be equal to the number of fields",
+            )
+        }
         let mut hash = [usize::MAX; 128];
         for (pos, &id) in ids.iter().enumerate() {
             if !(0..=127).contains(&id) {
                 polars_bail!(ComputeError:
                     "in a union, when the ids are set, every id must belong to [0, 128[",
                 )
+            }
+            if hash[id as usize] != usize::MAX {
+                polars_bail!(ComputeError: "duplicate union type id {id}")
             }
             hash[id as usize] = pos;
         }
@@ -205,31 +207,13 @@ impl UnionArray {
 
     /// Creates a new empty [`UnionArray`].
     pub fn new_empty(dtype: ArrowDataType) -> Self {
-        if let ArrowDataType::Union(u) = dtype.to_storage() {
-            let fields = u
-                .fields
-                .iter()
-                .map(|x| new_empty_array(x.dtype().clone()))
-                .collect();
-
-            let offsets = if u.mode.is_sparse() {
-                None
-            } else {
-                Some(Buffer::default())
-            };
-
-            let map = u.ids.as_ref().map(|ids| Self::id_map(ids).unwrap());
-            Self {
-                dtype,
-                map,
-                fields,
-                offsets,
-                types: Buffer::new(),
-                offset: 0,
-            }
-        } else {
-            panic!("Union struct must be created with the corresponding Union DataType")
-        }
+        let (fields, _, mode) = Self::get_all(&dtype);
+        let fields = fields
+            .iter()
+            .map(|field| new_empty_array(field.dtype().clone()))
+            .collect();
+        let offsets = (!mode.is_sparse()).then(Buffer::new);
+        Self::new(dtype, Buffer::new(), fields, offsets)
     }
 }
 
