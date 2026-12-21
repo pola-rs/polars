@@ -4926,6 +4926,11 @@ class Series(metaclass=_Meta):
 
         This operation copies data.
 
+        Notes
+        -----
+        For a :class:`Union` Series, the list contains the values without their
+        variant tags. Use ``s.union.tag().to_list()`` to get the tags separately.
+
         Examples
         --------
         >>> s = pl.Series("a", [1, 2, 3])
@@ -5395,8 +5400,8 @@ class Series(metaclass=_Meta):
         Notes
         -----
         Arrow dense unions use 32-bit offsets. A single array can contain at most
-        ``2**31 - 1`` rows of each variant. For larger unions, export smaller
-        slices separately and combine them with ``pyarrow.chunked_array``.
+        ``2**31 - 1`` rows of each variant. For larger unions, use
+        ``pyarrow.chunked_array(s)`` to export the Series in chunks.
 
         Examples
         --------

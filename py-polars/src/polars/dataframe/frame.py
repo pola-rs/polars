@@ -2935,6 +2935,11 @@ class DataFrame:
         A :class:`Map` column is written as a JSON object, so its keys must be of type
         String, Categorical or Enum.
 
+        A :class:`Union` value is written as an object with the variant name as
+        its only key, for example ``{"i": 1}``. A null row is written as ``null``.
+        NaN and infinity are written as ``null`` inside the object, for example
+        ``{"f": null}``, which reads back as a null row.
+
         Examples
         --------
         >>> df = pl.DataFrame(
@@ -3031,6 +3036,9 @@ class DataFrame:
         -----
         A :class:`Map` column is written as a JSON object, so its keys must be of type
         String, Categorical or Enum.
+
+        :class:`Union` values use the same tagged objects and null representation
+        as :meth:`DataFrame.write_json`.
 
         Examples
         --------
