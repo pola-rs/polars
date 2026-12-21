@@ -69,6 +69,26 @@ def test_str_slice_wrong_length() -> None:
         df.select(pl.col("num").str.slice(pl.Series([1, 2])))
 
 
+def test_str_slice_out_of_int64_range_offset() -> None:
+    # An offset past the end of every string is an empty slice, not a null one.
+    s = pl.Series(["hello", "ab", None])
+    assert s.str.slice(2**63 - 1).to_list() == ["", "", None]
+    assert s.str.slice(2**63).to_list() == ["", "", None]
+
+    df = pl.DataFrame(
+        {"s": ["hello", "ab"], "n": [2, 2**64 - 1]},
+        schema={"s": pl.String, "n": pl.UInt64},
+    )
+    out = df.select(
+        slice=pl.col("s").str.slice("n"),
+        head=pl.col("s").str.head("n"),
+        tail=pl.col("s").str.tail("n"),
+    )
+    assert out["slice"].to_list() == ["llo", ""]
+    assert out["head"].to_list() == ["he", "ab"]
+    assert out["tail"].to_list() == ["lo", "ab"]
+
+
 @pytest.mark.parametrize("descending", [False, True])
 def test_str_slice_sorted_flag(descending: bool) -> None:
     s = pl.Series("a", ["xb", "ya", "zc"]).sort(descending=descending)
