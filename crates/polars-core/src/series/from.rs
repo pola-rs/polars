@@ -45,7 +45,7 @@ impl Series {
         );
 
         let physical = dtype.to_physical();
-        if &physical.to_arrow(CompatLevel::newest()) != chunk.dtype() {
+        if &dtype.to_physical_arrow(CompatLevel::newest()) != chunk.dtype() {
             polars_bail!(
                 InvalidOperation: "cannot create a series of type '{dtype}' of arrow chunk with type '{:?}'",
                 chunk.dtype()
@@ -145,6 +145,9 @@ impl Series {
                     Series::from_chunks_and_dtype_unchecked(name, chunks, &map.storage_dtype());
                 MapChunked::from_storage_unchecked(map.clone(), storage).into_series()
             },
+            #[cfg(feature = "dtype-union")]
+            Union(_) => UnionChunked::from_chunks_and_dtype_unchecked(name, chunks, dtype.clone())
+                .into_series(),
             #[cfg(feature = "dtype-struct")]
             Struct(_) => {
                 let mut ca =
@@ -608,6 +611,22 @@ impl Series {
                 })
             },
 
+            #[cfg(feature = "dtype-union")]
+            ArrowDataType::Union(_) => {
+                let (chunks, dtype) =
+                    crate::chunked_array::union_::union_from_arrow(chunks, |children, field| {
+                        to_physical_and_dtype(children, field.metadata.as_deref())
+                    })?;
+                Ok(Series::from_chunks_and_dtype_unchecked(
+                    name, chunks, &dtype,
+                ))
+            },
+            // Polars' own physical arrays, e.g. decoded rows.
+            #[cfg(feature = "dtype-union")]
+            // SAFETY: the chunks are `LargeUnion` arrays; their variants and layout are checked.
+            ArrowDataType::LargeUnion(_) => {
+                Ok(UnionChunked::try_from_chunks(name, chunks)?.into_series())
+            },
             dt => polars_bail!(ComputeError: "cannot create series from {:?}", dt),
         }
     }
@@ -836,6 +855,8 @@ unsafe fn to_physical_and_dtype(
         | ArrowDataType::Decimal(_, _)
         | ArrowDataType::Decimal256(_, _)
         | ArrowDataType::Date64
+        | ArrowDataType::Union(_)
+        | ArrowDataType::LargeUnion(_)
         | ArrowDataType::Map(_, _)
         | ArrowDataType::Interval(_)) => {
             let dt = dt.clone();

@@ -30,6 +30,8 @@ pub mod deletion;
 mod field_selection;
 pub(crate) use field_selection::insert_merged;
 pub use field_selection::{FieldSelection, ScanFieldSelection};
+mod dataset;
+pub use dataset::Dataset;
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -345,9 +347,9 @@ pub enum FileScanIR {
         metadata: Option<Arc<polars_arrow::io::ipc::read::FileMetadata>>,
     },
 
-    #[cfg(feature = "python")]
-    PythonDataset {
-        dataset_object: Arc<python_dataset::PythonDatasetProvider>,
+    #[strum(serialize = "PythonDataset")]
+    Dataset {
+        dataset: Dataset,
         cached_ir: Arc<Mutex<Option<ExpandedDataset>>>,
     },
 
@@ -492,7 +494,7 @@ impl FileScanIR {
     {
         // Parquet: gather per-source state by surviving indices so entry `i`
         // still matches sources[i].
-        // Ipc / PythonDataset: file-0-keyed state cleared when file 0 dropped.
+        // Ipc / Dataset: file-0-keyed state cleared when file 0 dropped.
         match self {
             #[cfg(feature = "parquet")]
             Self::Parquet {
@@ -519,9 +521,8 @@ impl FileScanIR {
             Self::Csv { options: _ } => {},
             #[cfg(feature = "json")]
             Self::NDJson { options: _ } => {},
-            #[cfg(feature = "python")]
-            Self::PythonDataset {
-                dataset_object: _,
+            Self::Dataset {
+                dataset: _,
                 cached_ir,
             } => {
                 if first_file_dropped {
@@ -1224,9 +1225,8 @@ mod _file_scan_eq_hash {
             metadata: Option<usize>,
         },
 
-        #[cfg(feature = "python")]
-        PythonDataset {
-            dataset_object: usize,
+        Dataset {
+            dataset: usize,
             cached_ir: usize,
         },
 
@@ -1281,12 +1281,8 @@ mod _file_scan_eq_hash {
                     metadata: metadata.as_ref().map(arc_as_ptr),
                 },
 
-                #[cfg(feature = "python")]
-                FileScanIR::PythonDataset {
-                    dataset_object,
-                    cached_ir,
-                } => FileScanEqHashWrap::PythonDataset {
-                    dataset_object: arc_as_ptr(dataset_object),
+                FileScanIR::Dataset { dataset, cached_ir } => FileScanEqHashWrap::Dataset {
+                    dataset: dataset.as_ptr(),
                     cached_ir: arc_as_ptr(cached_ir),
                 },
 
@@ -1451,11 +1447,20 @@ impl CastColumnsPolicy {
             };
             let (incoming_key, incoming_value) = (incoming.key(), incoming.value());
 
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
+            let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
             let cast_value = self.should_cast_column(column_name, target_value, incoming_value)?;
             return Ok(cast_key || cast_value);
+        }
+
+        // A union only widens, which never turns a value null.
+        if target_dtype.is_union() {
+            return if incoming_dtype.widens_to(target_dtype) {
+                Ok(incoming_dtype != target_dtype)
+            } else {
+                mismatch_err("Union variants do not widen to the target's")
+            };
         }
 
         // Eq here should be cheap as we have intercepted all nested types above.

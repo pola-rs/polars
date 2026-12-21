@@ -380,7 +380,7 @@ pub fn initial_default_array(ty: &Type, json: &JsonValue) -> IcebergResult<Box<d
             .to(dtype)
             .boxed()
         },
-        P::Unknown => new_null_array(dtype, 1),
+        P::Unknown => return Err(invalid()),
     })
 }
 

@@ -44,7 +44,7 @@ use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 use polars_utils::total_ord::{TotalEq, TotalHash};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -369,6 +369,17 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
                 let class = pl.getattr(intern!(py, "Null"))?;
                 class.call0()
             },
+            DataType::Union(fields) => {
+                let field_class = pl.getattr(intern!(py, "Field"))?;
+                let iter = fields.iter().map(|fld| {
+                    let name = fld.name().as_str();
+                    let dtype = Wrap(fld.dtype().clone());
+                    field_class.call1((name, &dtype)).unwrap()
+                });
+                let fields = PyList::new(py, iter)?;
+                let union_class = pl.getattr(intern!(py, "Union"))?;
+                union_class.call1((fields,))
+            },
             DataType::Map(map) => {
                 let class = pl.getattr(intern!(py, "Map"))?;
                 let key = Wrap(map.key().clone());
@@ -397,9 +408,11 @@ impl<'py> IntoPyObject<'py> for &Wrap<DataType> {
                 let class = pl.getattr(intern!(py, "Unknown"))?;
                 class.call0()
             },
-            DataType::BinaryOffset => {
-                unimplemented!()
-            },
+            DataType::BinaryOffset => Err(PyNotImplementedError::new_err(
+                "cannot convert data type 'BinaryOffset' to Python: this internal data type, \
+                 which row encoding produces, has no Python equivalent. Cast the expression to \
+                 Binary first.",
+            )),
         }
     }
 }
@@ -466,6 +479,12 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                         // stand-in the way `List` has `List(Null)`.
                         return Err(PyTypeError::new_err(
                             "Map requires a key and a value type, e.g. `pl.Map(pl.String, pl.Int64)`",
+                        ));
+                    },
+                    #[cfg(feature = "dtype-union")]
+                    "Union" => {
+                        return Err(PyTypeError::new_err(
+                            "Union requires its variants, e.g. `pl.Union({\"i\": pl.Int64, \"s\": pl.String})`",
                         ));
                     },
                     "Null" => DataType::Null,
@@ -567,6 +586,16 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<DataType> {
                     .map(|f| f.0)
                     .collect::<Vec<Field>>();
                 DataType::try_new_struct(fields).map_err(PyPolarsErr::from)?
+            },
+            #[cfg(feature = "dtype-union")]
+            "Union" => {
+                let fields = ob.getattr(intern!(py, "fields"))?;
+                let fields = fields
+                    .extract::<Vec<Wrap<Field>>>()?
+                    .into_iter()
+                    .map(|f| f.0)
+                    .collect::<Vec<Field>>();
+                DataType::try_new_union(fields).map_err(PyPolarsErr::from)?
             },
             "Null" => DataType::Null,
             #[cfg(feature = "object")]

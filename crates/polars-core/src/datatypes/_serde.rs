@@ -108,6 +108,8 @@ enum SerializableDataType {
         metadata: Option<String>,
         storage: Box<SerializableDataType>,
     },
+    #[cfg(feature = "dtype-union")]
+    Union(Vec<Field>),
 }
 
 impl From<&DataType> for SerializableDataType {
@@ -142,6 +144,8 @@ impl From<&DataType> for SerializableDataType {
             Unknown(kind) => Self::Unknown(*kind),
             #[cfg(feature = "dtype-struct")]
             Struct(flds) => Self::Struct(flds.iter_fields().collect()),
+            #[cfg(feature = "dtype-union")]
+            Union(flds) => Self::Union(flds.iter_fields().collect()),
             #[cfg(feature = "dtype-map")]
             Map(map) => Self::Map(Box::new(map.key().into()), Box::new(map.value().into())),
             #[cfg(feature = "dtype-categorical")]
@@ -205,6 +209,8 @@ impl TryFrom<SerializableDataType> for DataType {
             Unknown(kind) => Self::Unknown(kind),
             #[cfg(feature = "dtype-struct")]
             Struct(flds) => DataType::try_new_struct(flds)?,
+            #[cfg(feature = "dtype-union")]
+            Union(flds) => DataType::try_new_union(flds)?,
             #[cfg(feature = "dtype-map")]
             Map(key, value) => DataType::try_new_map((*key).try_into()?, (*value).try_into()?)?,
             #[cfg(feature = "dtype-categorical")]

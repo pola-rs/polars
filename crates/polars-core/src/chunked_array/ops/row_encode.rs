@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use polars_row::{
     RowEncodingContext, RowEncodingField, RowEncodingLayout, RowEncodingOptions, RowEncodingOutput,
     convert_columns,
@@ -63,6 +61,18 @@ pub fn get_row_encoding_context(dtype: &DataType) -> Option<RowEncodingContext> 
         },
 
         DataType::Unknown(_) => panic!("Unsupported in row encoding"),
+
+        #[cfg(feature = "dtype-union")]
+        DataType::Union(fs) => {
+            let ctxts: Vec<_> = fs
+                .iter()
+                .map(|f| get_row_encoding_context(f.dtype()))
+                .collect();
+            ctxts
+                .iter()
+                .any(Option::is_some)
+                .then_some(RowEncodingContext::Union(ctxts))
+        },
 
         #[cfg(feature = "object")]
         DataType::Object(_) => panic!("Unsupported in row encoding"),
@@ -130,7 +140,7 @@ pub fn get_row_encoding_layout(
         .iter()
         .zip(opts)
         .map(|(dtype, opt)| RowEncodingField {
-            dtype: dtype.to_physical().to_arrow(CompatLevel::newest()),
+            dtype: dtype.to_physical_arrow(CompatLevel::newest()),
             opt: *opt,
             ctx: get_row_encoding_context(dtype),
         })
@@ -169,12 +179,11 @@ fn encode_columns(
             ComputeError: "row encoding: column '{}' contains nulls, but its nulls are not encoded", by.name()
         );
 
-        let by = by
-            .trim_lists_to_normalized_offsets()
-            .map_or(Cow::Borrowed(by), Cow::Owned);
-        let by = by.propagate_nulls().map_or(by, Cow::Owned);
-        let by = by.as_materialized_series();
-        cols.push(by.to_physical_repr().rechunk().chunks()[0].to_boxed());
+        // Rechunking can introduce nonzero offsets in previously normalized nested Lists.
+        let by = by.as_materialized_series().rechunk();
+        let by = by.trim_lists_to_normalized_offsets().unwrap_or(by);
+        let by = by.propagate_nulls().unwrap_or(by);
+        cols.push(by.to_physical_repr().chunks()[0].to_boxed());
     }
     Ok(convert_columns(num_rows, &cols, layout, propagate_nulls))
 }
@@ -386,7 +395,13 @@ pub fn row_encoding_decode(
     let struct_arrow_dtype = ArrowDataType::Struct(
         fields
             .iter()
-            .map(|v| v.to_physical().to_arrow(CompatLevel::newest()))
+            .map(|v| {
+                ArrowField::new(
+                    v.name().clone(),
+                    v.dtype().to_physical_arrow(CompatLevel::newest()),
+                    true,
+                )
+            })
             .collect(),
     );
 

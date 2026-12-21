@@ -222,7 +222,7 @@ mod tests {
     use futures::task::noop_waker_ref;
     use polars_async::primitives::connector;
     use polars_core::prelude::*;
-    use polars_core::series::arrow_export::MAX_MAP_ENTRIES;
+    use polars_core::series::arrow_export::MAX_I32_SPAN;
     use polars_core::utils::polars_arrow::array::{
         Array, BooleanArray, ListArray, NullArray, StructArray,
     };
@@ -289,7 +289,7 @@ mod tests {
                 target_num_rows_mode: SplitMode::Approximate,
             },
             inflight_morsel_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
-            arrow_map_split: ArrowMapSplit::new(Some(arrow_dtypes), MAX_MAP_ENTRIES),
+            arrow_map_split: ArrowMapSplit::new(Some(arrow_dtypes), MAX_I32_SPAN),
             morsel_rx: input_rx,
             morsel_tx: output_tx,
         };

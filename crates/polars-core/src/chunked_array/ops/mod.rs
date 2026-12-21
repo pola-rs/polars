@@ -1,4 +1,6 @@
 //! Traits for miscellaneous operations on ChunkedArray
+#[cfg(feature = "dtype-union")]
+use polars_arrow::array::builder::{ShareStrategy, StaticArrayBuilder};
 use polars_arrow::offset::OffsetsBuffer;
 use polars_compute::rolling::QuantileMethod;
 
@@ -9,7 +11,7 @@ pub(crate) mod any_value;
 pub(crate) mod append;
 mod apply;
 #[cfg(feature = "approx_unique")]
-mod approx_n_unique;
+pub mod approx_n_unique;
 pub mod arity;
 pub mod binning;
 mod bit_repr;
@@ -598,6 +600,18 @@ impl ChunkExpandAtIndex<StructType> for StructChunked {
 
         // SAFETY: chunks are from self.
         unsafe { self.copy_with_chunks(vec![chunk]) }
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl ChunkExpandAtIndex<UnionType> for UnionChunked {
+    fn new_from_index(&self, index: usize, length: usize) -> UnionChunked {
+        let (chunk_idx, idx) = self.index_to_chunked_index(index);
+        let chunk = self.downcast_get(chunk_idx).unwrap();
+        let mut builder = LargeUnionArrayBuilder::new(chunk.dtype().clone());
+        builder.subslice_extend_each_repeated(chunk, idx, 1, length, ShareStrategy::Always);
+        // SAFETY: the chunk has the dtype of self.
+        unsafe { self.copy_with_chunks(vec![builder.freeze().boxed()]) }
     }
 }
 

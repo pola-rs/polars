@@ -15,6 +15,7 @@ use crate::iceberg::expr::bind;
 use crate::iceberg::host::{Host, Storage, normalize_path};
 use crate::iceberg::json;
 use crate::iceberg::manifest::DataFile;
+use crate::iceberg::metadata::Table;
 use crate::iceberg::output::{
     DeleteKind, DeleteRef, FilesTable, GroupFile, OutputGroup, OutputTesting, Resolved,
 };
@@ -23,7 +24,7 @@ use crate::iceberg::planner::{
 };
 use crate::iceberg::prune::Pruner;
 use crate::iceberg::request::{Request, selection};
-use crate::iceberg::spec::{NestedField, PrimitiveType, Schema, Table, Transform, Type};
+use crate::iceberg::spec::{NestedField, PrimitiveType, Schema, Transform, Type};
 use crate::iceberg::values::{
     bounds_array, bounds_supported, initial_default_array, partition_type_change_allowed,
     partition_values_array,
@@ -530,7 +531,7 @@ fn widest_type(id: i32, types: &[&Type]) -> IcebergResult<Type> {
 }
 
 /// The name of a type, as PyIceberg prints it.
-fn type_name(ty: &Type) -> String {
+pub fn type_name(ty: &Type) -> String {
     use PrimitiveType as P;
     match ty {
         Type::Primitive(p) => match p {
@@ -555,6 +556,7 @@ fn type_name(ty: &Type) -> String {
         Type::Struct(_) => "struct".into(),
         Type::List { .. } => "list".into(),
         Type::Map { .. } => "map".into(),
+        Type::Unsupported(name) => name.as_str().into(),
     }
 }
 

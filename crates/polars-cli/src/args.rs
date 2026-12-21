@@ -39,6 +39,14 @@ The options of each reader:
 /// The readers whose options the help lists, in this order.
 const READERS: [&str; 4] = ["read_csv", "read_parquet", "read_ndjson", "read_ipc"];
 
+/// The help on `read_iceberg`.
+const HELP_ICEBERG: &str = "
+An Iceberg table is read with read_iceberg, given the path or URL of its
+metadata file. It reads the current snapshot of that file and has no options.
+The name iceberg_scan is accepted too.
+  polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json')\"
+";
+
 /// The help after the list of each reader's options.
 const HELP_AFTER_READERS: &str = "
 SHOW FUNCTIONS lists the SQL functions, and with LIKE those whose name matches.
@@ -103,6 +111,9 @@ fn after_help() -> String {
         }
         help.push_str(&line);
         help.push('\n');
+    }
+    if cfg!(feature = "iceberg") {
+        help.push_str(HELP_ICEBERG);
     }
     help.push_str(HELP_AFTER_READERS);
     help

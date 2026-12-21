@@ -330,6 +330,28 @@ impl DataType {
                 }
                 DataType::List(Self::from_arrow_field(inner)?.boxed())
             },
+            #[cfg(feature = "dtype-union")]
+            ArrowDataType::Union(u) => {
+                // Variants that convert to `Null` hold no values and are dropped on import.
+                let mut fields = u
+                    .fields
+                    .iter()
+                    .map(Field::try_from)
+                    .collect::<PolarsResult<Vec<_>>>()?;
+                fields.retain(|f| !f.dtype().is_null());
+                if fields.is_empty() {
+                    DataType::Null
+                } else {
+                    DataType::try_new_union(fields)?
+                }
+            },
+            #[cfg(feature = "dtype-union")]
+            ArrowDataType::LargeUnion(fields) => DataType::try_new_union(
+                fields
+                    .iter()
+                    .map(Field::try_from)
+                    .collect::<PolarsResult<Vec<_>>>()?,
+            )?,
             ArrowDataType::Interval(IntervalUnit::MonthDayNano) => {
                 check_allow_importing_interval_as_struct("month_day_nano_interval")?;
                 feature_gated!("dtype-struct", DataType::_month_days_ns_struct_type())

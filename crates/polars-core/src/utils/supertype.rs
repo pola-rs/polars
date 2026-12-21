@@ -170,6 +170,15 @@ pub fn get_supertype_with_options(
             return Some(l.clone());
         }
         match (l, r) {
+            // A union is only the supertype of `Null` and of the unions that widen to it.
+            #[cfg(feature = "dtype-union")]
+            (Union(_), _) | (_, Union(_)) => match (l.widens_to(r), r.widens_to(l)) {
+                (true, false) => Some(r.clone()),
+                (false, true) => Some(l.clone()),
+                // They only differ in the order of union variants.
+                (true, true) => Some(if cmp_variant_order(l, r).is_le() { l } else { r }.clone()),
+                (false, false) => None,
+            },
             #[cfg(feature = "dtype-i8")]
             (Int8, Boolean) => Some(Int8),
             //(Int8, Int8) => Some(Int8),
@@ -587,6 +596,35 @@ where
         .try_fold(DataType::Null, |supertype, dtype| {
             try_get_supertype(&supertype, dtype)
         })
+}
+
+/// Orders two dtypes that widen to each other by the names of their first differently ordered
+/// union variants, so that their supertype doesn't depend on the operand order.
+#[cfg(feature = "dtype-union")]
+fn cmp_variant_order(l: &DataType, r: &DataType) -> std::cmp::Ordering {
+    use DataType as D;
+    let cmp_all = |l: &mut dyn Iterator<Item = &DataType>,
+                   r: &mut dyn Iterator<Item = &DataType>| {
+        l.zip(r)
+            .map(|(l, r)| cmp_variant_order(l, r))
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    match (l, r) {
+        (D::Union(l), D::Union(r)) => l
+            .iter_names()
+            .cmp(r.iter_names())
+            .then_with(|| cmp_all(&mut l.iter_values(), &mut r.iter_values())),
+        (D::List(l), D::List(r)) => cmp_variant_order(l, r),
+        #[cfg(feature = "dtype-array")]
+        (D::Array(l, _), D::Array(r, _)) => cmp_variant_order(l, r),
+        #[cfg(feature = "dtype-struct")]
+        (D::Struct(l), D::Struct(r)) => cmp_all(&mut l.iter_values(), &mut r.iter_values()),
+        #[cfg(feature = "dtype-map")]
+        (D::Map(l), D::Map(r)) => cmp_variant_order(l.key(), r.key())
+            .then_with(|| cmp_variant_order(l.value(), r.value())),
+        _ => std::cmp::Ordering::Equal,
+    }
 }
 
 #[cfg(feature = "dtype-struct")]

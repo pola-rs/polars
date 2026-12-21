@@ -355,6 +355,20 @@ pub fn table_bytes(keys: f64, key_width: f64, rows: f64, row_width: f64) -> f64 
     keys * (key_width + KEY_SLOT_OVERHEAD) + rows * (row_width + size_of::<IdxSize>() as f64)
 }
 
+/// The number of keys a table reserves room for: a quarter more than estimated.
+pub fn reserved_keys(estimated_keys: usize) -> usize {
+    estimated_keys * 5 / 4
+}
+
+/// Bytes allocated by a hashbrown table with room for `capacity` slots of `slot_bytes` bytes: at
+/// most 7/8 of its slots are used, their number is a power of two, and each has a control byte.
+pub fn hash_table_alloc_bytes(capacity: usize, slot_bytes: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    (capacity * 8 / 7).next_power_of_two() * (slot_bytes + 1)
+}
+
 /// A side with at least this key ratio is taken to have unique keys, allowing
 /// for some duplicates.
 pub(super) const UNIQUE_KEY_RATIO: f64 = 0.9;

@@ -55,6 +55,9 @@ fn option<'a>(
             SQLSyntax: "`{}` option '{}' expects a value; found: {}",
             function, name.value.to_lowercase(), arg
         ),
+        _ if valid.is_empty() => polars_bail!(
+            SQLSyntax: "`{}` takes one argument (found: {})", function, arg
+        ),
         _ => polars_bail!(
             SQLSyntax: "`{}` options must be named with '=>' (found: {})", function, arg
         ),
@@ -71,6 +74,10 @@ fn option<'a>(
                 SQLInterface: "`{}` option '{}' is not supported in SQL{}", function, key, reason
             );
         }
+        polars_ensure!(
+            !valid.is_empty(),
+            SQLInterface: "unknown `{}` option '{}'; it has no options", function, key
+        );
         polars_bail!(
             SQLInterface: "unknown `{}` option '{}'; valid options are: {}",
             function, key, valid.join(", ")
