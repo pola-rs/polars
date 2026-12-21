@@ -96,6 +96,7 @@ pub(crate) struct ExprOrderSimplifier<'a> {
     element_ordering: Option<ObservableOrders>,
     /// The ordering of the values that the arms and default of a `union.match` read from the
     /// enclosing scope.
+    #[cfg(feature = "dtype-union")]
     union_match_input_ordering: Option<ObservableOrders>,
 
     /// Entries for nodes whose subtrees will no longer change when revisited with a de-ordering
@@ -114,6 +115,7 @@ impl<'a> ExprOrderSimplifier<'a> {
         Self {
             struct_field_ordering: None,
             element_ordering: None,
+            #[cfg(feature = "dtype-union")]
             union_match_input_ordering: None,
 
             revisit_cache,
@@ -265,13 +267,11 @@ impl ExprOrderSimplifier<'_> {
 
                 let union_ordering = self.rec(union, RS::NO_DEORDER);
                 let mut acc = ExprOrderAcc::default();
-                acc.add(union_ordering, union);
-                let mut input_ordering = O::empty();
                 for node in inputs {
-                    let ordering = self.rec(node, RS::NO_DEORDER);
-                    input_ordering |= ordering;
-                    acc.add(ordering, node);
+                    acc.add(self.rec(node, RS::NO_DEORDER), node);
                 }
+                let input_ordering = acc.accumulated_orders();
+                acc.add(union_ordering, union);
 
                 let prev_input_ordering = self.union_match_input_ordering.replace(input_ordering);
                 let prev_element_ordering = self.element_ordering.replace(union_ordering);
