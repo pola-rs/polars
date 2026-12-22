@@ -1,7 +1,8 @@
 //! JSON parsing without `serde_json`'s default recursion limit of 128, which valid inputs exceed:
 //! each nested struct takes three levels in schema JSON, and each `and`/`or` one level in a row
 //! filter.
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::iceberg::error::{IcebergResult, err_invalid_data, err_not_implemented};
 
@@ -25,7 +26,7 @@ pub fn from_slice<T: DeserializeOwned + Send>(bytes: &[u8], what: &str) -> Icebe
         de.disable_recursion_limit();
         T::deserialize(&mut de)
             .and_then(|v| de.end().map(|()| v))
-            .map_err(|e| err_invalid_data(format!("invalid {what}: {e}")))
+            .map_err(|e| err_invalid_data(format!("invalid {what}: {}", with_path::<T>(bytes, e))))
     };
     if depth <= SHALLOW_DEPTH {
         return parse();
@@ -39,6 +40,54 @@ pub fn from_slice<T: DeserializeOwned + Send>(bytes: &[u8], what: &str) -> Icebe
             .join()
             .unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
+}
+
+/// Add the field to `error`, e.g. `snapshots[0].timestamp-ms`. Parses again, so that valid files do
+/// not pay for tracking the field.
+fn with_path<T: DeserializeOwned>(bytes: &[u8], error: serde_json::Error) -> String {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    de.disable_recursion_limit();
+    match serde_path_to_error::deserialize::<_, T>(&mut de) {
+        Err(e) if e.path().iter().next().is_some() => e.to_string(),
+        _ => error.to_string(),
+    }
+}
+
+/// An optional field: absent is `None` (with `#[serde(default)]`), `null` is an error.
+pub fn non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// Make structs with `#[serde(remote = "Self")]` accept only JSON objects. By default, serde also
+/// accepts an array with the field values in order.
+macro_rules! deserialize_object {
+    ($($t:ident),+ $(,)?) => {$(
+        impl<'de> serde::Deserialize<'de> for $t {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                Self::deserialize($crate::iceberg::json::ObjectDeserializer(d))
+            }
+        }
+    )+};
+}
+pub(crate) use deserialize_object;
+
+/// Only accepts JSON objects.
+pub struct ObjectDeserializer<D>(pub D);
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for ObjectDeserializer<D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier
+        ignored_any
+    }
 }
 
 /// Maximum array/object nesting depth. Malformed input is left to the parser to report.

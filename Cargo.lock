@@ -3068,7 +3068,10 @@ dependencies = [
  "libc",
  "polars",
  "polars-arrow",
+ "polars-iceberg",
+ "polars-iceberg-host",
  "polars-ooc",
+ "polars-plan",
  "recursive",
  "signal-hook",
  "sqlparser",
@@ -3204,6 +3207,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-delta"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "futures",
+ "object_store",
+ "polars-io-ext-ffi",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "polars-descriptions"
 version = "0.55.1"
 dependencies = [
@@ -3305,6 +3323,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-ffi-common"
+version = "0.55.1"
+
+[[package]]
 name = "polars-iceberg"
 version = "0.2.0"
 dependencies = [
@@ -3319,6 +3341,7 @@ dependencies = [
  "pyo3",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "snap",
  "tokio",
  "zstd",
@@ -3329,16 +3352,22 @@ name = "polars-iceberg-host"
 version = "0.55.1"
 dependencies = [
  "bytes",
+ "flate2",
  "object_store",
  "parking_lot",
  "polars-arrow",
  "polars-buffer",
+ "polars-config",
  "polars-core",
  "polars-error",
+ "polars-iceberg",
  "polars-io",
  "polars-io-ext-ffi",
+ "polars-io-ext-host",
  "polars-plan",
  "polars-utils",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -3417,6 +3446,24 @@ name = "polars-io-ext-ffi"
 version = "0.1.0"
 dependencies = [
  "async-ffi",
+]
+
+[[package]]
+name = "polars-io-ext-host"
+version = "0.55.1"
+dependencies = [
+ "bytes",
+ "futures",
+ "object_store",
+ "polars-arrow",
+ "polars-async",
+ "polars-core",
+ "polars-error",
+ "polars-io",
+ "polars-io-ext-ffi",
+ "polars-utils",
+ "tokio",
+ "walkdir",
 ]
 
 [[package]]
@@ -3705,6 +3752,7 @@ dependencies = [
  "polars-iceberg-host",
  "polars-io",
  "polars-io-ext-ffi",
+ "polars-io-ext-host",
  "polars-lazy",
  "polars-mem-engine",
  "polars-observer",
@@ -4781,6 +4829,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

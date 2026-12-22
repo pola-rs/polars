@@ -446,6 +446,34 @@ fn help() {
     }
 }
 
+#[test]
+#[cfg(feature = "iceberg")]
+fn read_iceberg_reads_a_metadata_file() {
+    let dir = temp_dir("read_iceberg");
+    let metadata = r#"{"format-version": 2, "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+        "location": "t", "last-sequence-number": 0, "last-updated-ms": 0, "last-column-id": 1,
+        "current-schema-id": 0, "schemas": [{"type": "struct", "schema-id": 0, "fields":
+            [{"id": 1, "name": "k", "required": false, "type": "long"}]}],
+        "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 999,
+        "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}]}"#;
+    std::fs::write(format!("{dir}/v1.metadata.json"), metadata).unwrap();
+    let scan = |file: &str| {
+        let sql = format!("SELECT * FROM read_iceberg('{dir}/{file}')");
+        run(&["--format", "csv", "-c", &sql])
+    };
+
+    let (code, out, err) = scan("v1.metadata.json");
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "k\n", ""));
+    let (code, out, err) = scan("v2.metadata.json");
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(
+        err.contains("not found") && err.contains("v2.metadata.json"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The reason is worded by the operating system.
 #[test]
 fn unreadable_script() {

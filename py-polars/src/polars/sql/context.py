@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import (
     TYPE_CHECKING,
     Generic,
+    NoReturn,
     overload,
 )
 
@@ -3562,7 +3563,15 @@ def _insert_catalog_table(
     source = lf.collect_schema()
     target = scan_iceberg(table).collect_schema()
     required = {f.name for f in table.schema().fields if f.required}
-    columns = stmt["columns"] or list(target)
+    static = _partition_values(table, target, stmt["partition"], name)
+    columns = stmt["columns"] or [c for c in target if c not in static]
+    if static and not columns:
+        # A query without columns has no rows in Polars, so its rows are unknown.
+        msg = (
+            f"every column of table '{name}' has a `PARTITION` value, so the query "
+            "gives no columns; write the rows with DELETE and INSERT INTO instead"
+        )
+        raise InvalidOperationError(msg)
     for i, column in enumerate(columns):
         if column not in target:
             msg = f"column '{column}' not found in table '{name}'; column names are case-sensitive"
@@ -3576,7 +3585,9 @@ def _insert_catalog_table(
             f"query gives {len(source)}"
         )
         raise SQLInterfaceError(msg)
-    if omitted := [c for c in target if c in required and c not in columns]:
+    if omitted := [
+        c for c in target if c in required and c not in columns and c not in static
+    ]:
         msg = f"column '{omitted[0]}' of table '{name}' is NOT NULL and has no value"
         raise InvalidOperationError(msg)
     if stmt["overwrite"] == "dynamic" and stmt["columns"]:
@@ -3602,6 +3613,9 @@ def _insert_catalog_table(
     }
     rounded, exprs = [], []
     for column, dtype in target.items():
+        if column in static:
+            exprs.append(lit(static[column], dtype=dtype).alias(column))
+            continue
         if column not in values:
             exprs.append(lit(None, dtype=dtype).alias(column))
             continue
@@ -3619,12 +3633,25 @@ def _insert_catalog_table(
         exprs.append(nth(len(rounded) - 1).cast(dtype, strict=True))
     # cast in a step of its own, so that a value that does not fit is reported by column
     rows = lf.select(rounded)
+    overwrite_filter = None
+    if static and stmt["overwrite"] == "static":
+        from pyiceberg.expressions import And, EqualTo, IsNull, Reference
+
+        # Exact values, as a catalog filter: it also covers decimal columns.
+        terms: list[pyiceberg.expressions.BooleanExpression] = [
+            IsNull(Reference(c))  # type: ignore[call-arg]
+            if v is None
+            else EqualTo(Reference(c), v)  # type: ignore[call-arg]
+            for c, v in static.items()
+        ]
+        overwrite_filter = terms[0] if len(terms) == 1 else And(*terms)
     try:
         _write_rows(
             base,
             rows.select(exprs),
             "overwrite" if stmt["overwrite"] else "append",
             storage_options,
+            overwrite_filter=overwrite_filter,
             partition_overwrite=("dynamic" if stmt["overwrite"] == "dynamic" else None),
         )
     except CommitStateUnknownException as error:
@@ -3641,6 +3668,208 @@ def _insert_catalog_table(
         )
         raise
     return response
+
+
+_ISO_TIMESTAMP = re.compile(
+    r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?"
+    r"(Z|[+-]\d{2}(?::?\d{2})?)?)?"
+)
+_ISO_TIME = re.compile(r"(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?")
+_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _partition_values(
+    table: pyiceberg.table.Table,
+    target: Schema,
+    entries: list[tuple[str, str | None, str | None]],
+    name: str,
+) -> dict[str, Any]:
+    """The values of the entries of `PARTITION (...)` that have one, by column.
+
+    A column must be the source of an identity field of the table's partition spec. A
+    value must be exactly a value of the column's type: nothing is rounded or truncated.
+    """
+    from pyiceberg.transforms import IdentityTransform
+
+    from polars.datatypes import Datetime, Float32, Float64
+    from polars.exceptions import ColumnNotFoundError, InvalidOperationError
+
+    schema = table.schema()
+    sources = {
+        f.source_id
+        for f in table.spec().fields
+        if isinstance(f.transform, IdentityTransform)
+    }
+    identity = {f.name for f in schema.fields if f.field_id in sources}
+    required = {f.name for f in schema.fields if f.required}
+    values: dict[str, Any] = {}
+    for column, kind, text in entries:
+        if column not in target:
+            msg = f"column '{column}' not found in table '{name}'; column names are case-sensitive"
+            if same := [c for c in target if c.lower() == column.lower()]:
+                msg += f" (did you mean '{same[0]}'?)"
+            raise ColumnNotFoundError(msg)
+        dtype = target[column]
+        if column not in identity:
+            msg = (
+                f"column '{column}' of table '{name}' is not the column of an "
+                "identity partition field; `PARTITION` takes only those"
+            )
+            raise InvalidOperationError(msg)
+        if dtype in (Float32, Float64) or (
+            isinstance(dtype, Datetime) and dtype.time_unit == "ns"
+        ):
+            msg = f"`PARTITION` does not support column '{column}' of type {dtype}"
+            raise InvalidOperationError(msg)
+        if kind is None:
+            continue
+        if kind == "null":
+            if column in required:
+                msg = f"column '{column}' of table '{name}' is NOT NULL"
+                raise InvalidOperationError(msg)
+            values[column] = None
+            continue
+        assert text is not None
+        values[column] = _partition_value(kind, text, dtype, column)
+    return values
+
+
+def _partition_value(kind: str, text: str, dtype: PolarsDataType, column: str) -> Any:
+    """The value of `column` that a `PARTITION` literal gives, exactly, or an error."""
+    from datetime import UTC, datetime, time, timedelta, timezone
+    from decimal import Context, InvalidOperation
+    from decimal import Decimal as PyDecimal
+
+    from polars.datatypes import (
+        Boolean,
+        Date,
+        Datetime,
+        Decimal,
+        Int32,
+        Int64,
+        String,
+        Time,
+    )
+    from polars.exceptions import InvalidOperationError
+
+    def refuse(reason: str) -> NoReturn:
+        if kind == "number":
+            literal = text
+        elif kind == "string":
+            literal = f"'{text}'"
+        elif kind == "boolean":
+            literal = text.upper()
+        else:
+            literal = f"{kind.upper()} '{text}'"
+        msg = f"`PARTITION ({column} = {literal})`: {reason}"
+        raise InvalidOperationError(msg)
+
+    if dtype in (Int32, Int64) or isinstance(dtype, Decimal):
+        if kind not in ("number", "string") or not _NUMBER.fullmatch(text):
+            refuse(f"not a number of type {dtype}")
+        # A context of its own: the caller's traps and precision do not apply.
+        context = Context(prec=80, traps=[InvalidOperation])
+        try:
+            number = PyDecimal(text, context=context)
+        except InvalidOperation:
+            refuse(f"out of the range of {dtype}")
+        if dtype in (Int32, Int64):
+            bits = 32 if dtype == Int32 else 64
+            if number != number.to_integral_value(context=context):
+                refuse(f"not an integer, and {dtype} takes integers")
+            if not -(2 ** (bits - 1)) <= number < 2 ** (bits - 1):
+                refuse(f"out of the range of {dtype}")
+            return int(number)
+        assert isinstance(dtype, Decimal)
+        scale = dtype.scale
+        try:
+            unit = PyDecimal(1).scaleb(-scale, context=context)
+            exact = number.quantize(unit, context=context)
+        except InvalidOperation:
+            refuse(f"out of the range of {dtype}")
+        if exact != number:
+            refuse(f"has more than {scale} decimals, which {dtype} would round")
+        if len(exact.as_tuple().digits) > (dtype.precision or 38):
+            refuse(f"out of the range of {dtype}")
+        return exact
+    if dtype == String:
+        if kind != "string":
+            refuse("not a string; write it in quotes")
+        return text
+    if dtype == Boolean:
+        if kind != "boolean":
+            refuse("not a boolean; write TRUE or FALSE")
+        return text == "true"
+    if dtype == Time:
+        if kind not in ("string", "time"):
+            refuse(f"not a value of type {dtype}")
+        if not (match := _ISO_TIME.fullmatch(text)):
+            refuse("not an ISO time of day")
+        hour, minute, second, fraction = match.groups()
+        fraction = fraction or ""
+        if fraction[6:].strip("0"):
+            refuse("finer than microseconds, which the column would round")
+        try:
+            return time(
+                int(hour),
+                int(minute),
+                int(second or 0),
+                int(fraction[:6].ljust(6, "0")),
+            )
+        except ValueError:
+            refuse("not a valid time of day")
+    if dtype != Date and not (isinstance(dtype, Datetime) and dtype.time_unit != "ns"):
+        refuse(f"`PARTITION` does not support a column of type {dtype}")
+    if kind not in ("string", "date", "timestamp", "timestamptz"):
+        refuse(f"not a value of type {dtype}")
+    if not (match := _ISO_TIMESTAMP.fullmatch(text)):
+        refuse("not an ISO date or timestamp, with a UTC offset such as +02:00 if any")
+    day, hour, minute, second, fraction, offset = match.groups()
+    if kind == "date" and hour is not None:
+        refuse("a date has no time of day")
+    fraction = fraction or ""
+    if fraction[6:].strip("0"):
+        refuse("finer than microseconds, which the column would round")
+    try:
+        value = datetime.fromisoformat(
+            f"{day} {hour or '00'}:{minute or '00'}:{second or '00'}"
+            f".{fraction[:6].ljust(6, '0')}"
+        )
+    except ValueError:
+        refuse("not a valid date or timestamp")
+    if offset is not None and kind == "timestamp":
+        refuse(f"a UTC offset needs TIMESTAMPTZ '{text}'")
+    if dtype == Date:
+        if kind == "timestamptz" or offset is not None:
+            refuse("a timestamp with a time zone is not a date")
+        if value.time() != datetime.min.time():
+            refuse("a timestamp is a date only at midnight")
+        return value.date()
+    assert isinstance(dtype, Datetime)
+    if dtype.time_zone is None:
+        if offset is not None or kind == "timestamptz":
+            refuse(
+                f"column '{column}' has no time zone; write TIMESTAMP '<timestamp>' "
+                "without a UTC offset"
+            )
+        return value
+    if offset is None:
+        refuse(
+            f"column '{column}' has a time zone; give the UTC offset, as in "
+            f"TIMESTAMPTZ '{text}{'' if hour else ' 00:00:00'}+00:00'"
+        )
+    delta = timedelta()
+    if offset != "Z":
+        digits = offset[1:].replace(":", "")
+        hours, minutes = int(digits[:2]), int(digits[2:] or 0)
+        if hours > 23 or minutes > 59:
+            refuse("not a valid UTC offset")
+        delta = timedelta(hours=hours, minutes=minutes)
+        delta = -delta if offset[0] == "-" else delta
+    try:
+        return value.replace(tzinfo=timezone(delta)).astimezone(UTC)
+    except OverflowError:
+        refuse("out of the range of timestamps")
 
 
 def _rounded(expr: Expr, source: PolarsDataType, target: PolarsDataType) -> Expr | None:

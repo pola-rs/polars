@@ -9,7 +9,7 @@ use polars_arrow::datatypes::{
     ArrowDataType, ArrowSchema as PolarsArrowSchema, Field as ArrowField, TimeUnit,
 };
 use polars_buffer::Buffer;
-use polars_core::prelude::{Column, DataType, Field, PlHashSet};
+use polars_core::prelude::{Column, DataType, Field, PlHashSet, Schema};
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_io::cloud::CloudOptions;
@@ -30,7 +30,8 @@ use crate::convert::{
     Files, ResolvedScan, build_scan, import_arrow_schema, import_struct_series,
     import_struct_stream, parse_field_id, position_deletes, resolved_scan,
 };
-use crate::host::call_plugin;
+use crate::host::{MetadataFile, call_plugin};
+use crate::metadata_cache::ScopedMetadataCache;
 use crate::{HostError, HostResult, LineageColumns, PLUGIN_NAME, ScanOptions};
 
 /// Reserved Iceberg field IDs of the row lineage metadata columns.
@@ -55,9 +56,11 @@ pub(crate) fn scan(
         request.v1.verbose,
         cloud_options.clone(),
         metadata_cache,
+        name_mapping.metadata_file(),
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;
+    let name_mapping = name_mapping.resolve()?;
     let scan = import_output(output, name_mapping.as_ref(), row_lineage)?;
     Ok(build_scan(
         scan,
@@ -65,6 +68,28 @@ pub(crate) fn scan(
         cast_columns_policy,
         name_mapping,
     )?)
+}
+
+/// The schema of the table. Reads no manifest, unless its partition spec is unknown.
+pub(crate) fn schema(
+    plugin: &Plugin,
+    mut request: Request,
+    cloud_options: Option<CloudOptions>,
+    metadata_cache: Option<ScopedMetadataCache>,
+    metadata_file: Arc<MetadataFile>,
+) -> HostResult<Schema> {
+    // No file matches it.
+    request.v1.row_filter = Some("false".to_owned());
+    let output = call_plugin(
+        PLUGIN_NAME,
+        request.v1.verbose,
+        cloud_options,
+        metadata_cache,
+        Some(metadata_file),
+        // SAFETY: The host functions and the request are valid for the call.
+        |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
+    )?;
+    Ok(import_output(output, None, None)?.schema)
 }
 
 /// Testing only: the `files` rows of the plugin's output, with the column types checked as for a
@@ -78,6 +103,7 @@ pub fn files_for_testing(
         PLUGIN_NAME,
         request.v1.verbose,
         cloud_options,
+        None,
         None,
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),

@@ -18,6 +18,7 @@ import os
 import pickle
 import re
 import struct
+import subprocess
 import sys
 import uuid
 import warnings
@@ -32,10 +33,13 @@ import polars as pl
 import polars._plr as plr
 from polars._utils.various import parse_version
 from polars._utils.wrap import wrap_df
+from polars.exceptions import ComputeError
 from polars.io.iceberg._utils import _normalize_windows_iceberg_file_uri
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
@@ -136,6 +140,21 @@ def metadata_path(table: Any) -> str:
 def test_iceberg_plugin_collect(metadata_path: str, engine: str) -> None:
     lf = pl.scan_iceberg(metadata_path)
     assert_frame_equal(lf.collect(engine=engine), TEST_DF)  # type: ignore[call-overload]
+
+
+def test_iceberg_plugin_one_blocking_thread(metadata_path: str) -> None:
+    # Planning holds the only blocking thread while the plugin reads.
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import sys, polars as pl; print(pl.scan_iceberg(sys.argv[1]).collect().height)",
+            metadata_path,
+        ],
+        env={**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "1"},
+        timeout=60,
+    )
+    assert out.strip() == b"5"
 
 
 def test_iceberg_plugin_collect_schema(metadata_path: str) -> None:
@@ -980,6 +999,52 @@ def test_iceberg_plugin_gzip_metadata(metadata_path: str) -> None:
     gz_path.write_bytes(gzip.compress(local_path.read_bytes()))
 
     assert_frame_equal(pl.scan_iceberg(str(gz_path)).collect(), TEST_DF)
+
+
+def _edited_metadata(tbl: Any, edit: Callable[[dict[str, Any]], None]) -> str:
+    """Write an edited copy of the table metadata and return its path."""
+    location = Path(_local_path(tbl.metadata_location))
+    metadata = json.loads(location.read_text())
+    edit(metadata)
+    # A new path: metadata files are cached.
+    other = location.with_name(f"{uuid.uuid4()}.metadata.json")
+    other.write_text(json.dumps(metadata))
+    return str(other)
+
+
+@pytest.mark.parametrize("format_version", [2, 3])
+def test_iceberg_plugin_upgraded_v1_table(tmp_path: Path, format_version: int) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()), NestedField(2, "b", StringType())
+        ),
+        properties={"format-version": "1"},
+    )
+    tbl.append(TEST_DF.to_arrow())
+
+    def upgrade(metadata: dict[str, Any]) -> None:
+        """Upgrade as Iceberg Java does: the snapshots stay unchanged."""
+        metadata["format-version"] = format_version
+        del metadata["schema"], metadata["partition-spec"]
+        metadata["last-sequence-number"] = 0
+        metadata["snapshots"][0].pop("sequence-number", None)
+        if format_version > 2:
+            metadata["next-row-id"] = 0
+
+    path = _edited_metadata(tbl, upgrade)
+    assert_frame_equal(pl.scan_iceberg(path).collect(), TEST_DF)
+
+
+@requires_plugin_0_2
+def test_iceberg_plugin_invalid_metadata_does_not_fall_back(
+    table: Any, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
+    path = _edited_metadata(table, lambda m: m.pop("last-updated-ms"))
+    # PyIceberg accepts this metadata.
+    with pytest.raises(ComputeError, match="last-updated-ms"):
+        pl.scan_iceberg(path).collect()
 
 
 def test_iceberg_plugin_metadata_path_with_dot_segments(metadata_path: str) -> None:
@@ -3571,8 +3636,12 @@ def test_iceberg_plugin_partition_source_promoted_from_unknown(tmp_path: Path) -
     tbl = tbl.catalog.load_table(tbl.name())
     tbl.append(pa.table({"k": pa.array([1, 2], pa.int64()), "p": ["a", "a"]}))
     tbl = _add_equality_deletes(tbl, _keys(1), [1], partition=Record("a"))
+    # `unknown` needs v3, which PyIceberg cannot write.
+    path = _edited_metadata(
+        tbl, lambda m: m.update({"format-version": 3, "next-row-id": 0})
+    )
 
-    assert pl.scan_iceberg(tbl).collect().rows() == [(2, "a")]
+    assert pl.scan_iceberg(path).collect().rows() == [(2, "a")]
 
 
 @requires_plugin_v2

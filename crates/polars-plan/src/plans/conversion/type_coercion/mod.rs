@@ -203,6 +203,32 @@ impl OptimizationRule for TypeCoercionRule {
                 input,
                 maintain_order: _,
             }) => inline_implode(input, expr_arena)?,
+            AExpr::Explode {
+                expr: input,
+                options: _,
+            } => {
+                let (_, dtype) = unpack!(get_aexpr_and_type(expr_arena, input, schema));
+                polars_ensure!(
+                    !matches!(dtype, DataType::Unknown(UnknownKind::Any)),
+                    opq = explode,
+                    dtype
+                );
+                if dtype.is_list() || dtype.is_array() {
+                    return Ok(None);
+                }
+                // Prevent exploded non-explodable scalars from broadcasting.
+                if is_scalar_ae(input, expr_arena) {
+                    let offset = expr_arena.add(AExpr::Literal(LiteralValue::new_idxsize(0)));
+                    let length = expr_arena.add(AExpr::Literal(LiteralValue::new_idxsize(1)));
+                    Some(AExpr::Slice {
+                        input,
+                        offset,
+                        length,
+                    })
+                } else {
+                    Some(expr_arena.get(input).clone())
+                }
+            },
             AExpr::Ternary {
                 truthy: truthy_node,
                 falsy: falsy_node,
