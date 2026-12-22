@@ -32,12 +32,6 @@ mod subquery;
 mod subquery_group_by;
 mod subquery_outer_select;
 mod subquery_pull_up;
-#[cfg(any(
-    feature = "csv",
-    feature = "json",
-    feature = "parquet",
-    feature = "ipc"
-))]
 mod table_function_args;
 mod table_functions;
 mod time_travel;
@@ -48,7 +42,8 @@ pub use action::{CatalogAction, ContextChange, SqlAction, TableContents};
 pub use catalog::{
     CallArg, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead, CatalogRefKind,
     CatalogRefMode, CatalogRefSuffix, CatalogSortField, CatalogStatement, CatalogTable,
-    MergeClausePlan, MergePlan, MergeSourcePlan, PartitionOverwrite,
+    MergeClausePlan, MergePlan, MergeSourcePlan, PartitionEntry, PartitionLiteral,
+    PartitionOverwrite,
 };
 pub use context::{SQLContext, extract_table_identifiers};
 pub use copy::CopyToStdout;

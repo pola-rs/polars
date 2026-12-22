@@ -158,6 +158,17 @@ ctx.execute("SET partition_overwrite = 'dynamic'")
 ctx.execute("INSERT OVERWRITE lake.sales.orders SELECT * FROM orders_of_today")
 ```
 
+To replace the rows of given values of identity partition columns, name them in `PARTITION`. The
+query gives the other columns:
+
+```python
+ctx.execute("SET partition_overwrite = 'static'")
+ctx.execute(
+    "INSERT OVERWRITE lake.sales.orders PARTITION (day = DATE '2026-01-01') "
+    "SELECT * EXCLUDE (day) FROM staged_orders"
+)
+```
+
 See `SQLContext.register_catalog` for the details.
 
 !!! warning "Serialized plans"

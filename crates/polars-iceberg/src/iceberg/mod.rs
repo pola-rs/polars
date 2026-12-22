@@ -5,9 +5,10 @@
 //! blocking thread without the GIL. Planning runs on the plugin's own runtime ([`runtime`]); all
 //! storage IO goes through the host, which executes it on the Polars IO runtime.
 //!
-//! Planning is implemented here (no dependency on another Iceberg library): [`spec`] parses table
-//! metadata, [`avro`] and [`manifest`] decode manifest lists and manifests, [`planner`] selects
-//! snapshots and assigns delete files, and [`resolve`] builds the output.
+//! Planning is implemented here (no dependency on another Iceberg library): [`metadata`] parses
+//! table metadata, [`spec`] has the types, schemas and partition specs, [`avro`] and [`manifest`]
+//! decode manifest lists and manifests, [`planner`] selects snapshots and assigns delete files, and
+//! [`resolve`] builds the output.
 use polars_io_ext_ffi::common::FfiResult;
 use polars_io_ext_ffi::{iceberg_v1, iceberg_v2};
 
@@ -22,6 +23,7 @@ mod expr;
 mod host;
 mod json;
 mod manifest;
+mod metadata;
 mod output;
 mod planner;
 mod prune;

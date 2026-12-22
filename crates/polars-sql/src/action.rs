@@ -6,7 +6,9 @@ use polars_core::prelude::*;
 use polars_lazy::frame::LazyFrame;
 use sqlparser::ast::{Ident, ObjectName};
 
-use crate::catalog::{CatalogPartitionField, CatalogStatement, CatalogTable, PartitionOverwrite};
+use crate::catalog::{
+    CatalogPartitionField, CatalogStatement, CatalogTable, PartitionEntry, PartitionOverwrite,
+};
 use crate::context::View;
 use crate::macros::MacroOverload;
 
@@ -160,6 +162,9 @@ pub enum CatalogAction {
         rows: Box<LazyFrame>,
         /// For `INSERT OVERWRITE`, which rows of the table `rows` replace.
         overwrite: Option<PartitionOverwrite>,
+        /// The entries of `INSERT OVERWRITE ... PARTITION (...)`; empty without the clause.
+        /// A column with a value is not in `rows`: the value fills it.
+        partition: Vec<PartitionEntry>,
     },
     /// `CREATE TABLE`, empty or filled by a query.
     Create {

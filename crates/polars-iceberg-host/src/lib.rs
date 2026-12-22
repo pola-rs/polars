@@ -1,23 +1,27 @@
 //! Host side of the Iceberg I/O plugin (`polars_iceberg`), see `polars_io_ext_ffi`.
 //!
-//! [`scan`] plans an Iceberg scan with the plugin and returns it as a parquet scan.
+//! [`scan`] plans an Iceberg scan with the plugin and returns it as a parquet scan. [`open_table`]
+//! opens a table for the dataset scans of `polars_plan`.
 #![cfg(feature = "parquet")]
 
 mod convert;
 mod error;
 mod host;
 pub mod metadata_cache;
+mod name_mapping;
+mod table;
 mod v1;
 mod v2;
 
 use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{CastColumnsPolicy, DslPlan};
-use polars_utils::aliases::PlHashMap;
-use polars_utils::pl_str::PlSmallStr;
 
 pub use self::error::{HostError, HostResult};
+pub use self::host::MetadataFile;
 use self::metadata_cache::ScopedMetadataCache;
+pub use self::name_mapping::{FieldNames, NameMapping};
+pub use self::table::open_table;
 pub use self::v2::files_for_testing;
 
 /// Iceberg plugin IDs this Polars can call, oldest first. Removing an ID drops support for
@@ -69,8 +73,7 @@ pub struct ScanOptions {
     /// Cache through which immutable metadata files are read.
     pub metadata_cache: Option<ScopedMetadataCache>,
     pub cast_columns_policy: CastColumnsPolicy,
-    /// The table's name mapping, by field ID. `None` if it has none or an invalid one.
-    pub name_mapping: Option<PlHashMap<u32, Vec<PlSmallStr>>>,
+    pub name_mapping: NameMapping,
     pub row_lineage: Option<LineageColumns>,
 }
 

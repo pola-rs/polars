@@ -10,7 +10,7 @@ use crate::table_functions::PolarsTableFunctions;
 /// Get all keywords that are supported by Polars SQL
 pub fn all_keywords() -> Vec<&'static str> {
     let mut keywords = vec![];
-    keywords.extend_from_slice(PolarsTableFunctions::keywords());
+    keywords.extend(PolarsTableFunctions::keywords());
     keywords.extend_from_slice(PolarsSQLFunctions::keywords());
 
     use sqlparser::keywords;
@@ -79,7 +79,7 @@ pub fn all_keywords() -> Vec<&'static str> {
 /// Get a list of all function names that are supported by Polars SQL
 pub fn all_functions() -> Vec<&'static str> {
     let mut functions = vec![];
-    functions.extend_from_slice(PolarsTableFunctions::keywords());
+    functions.extend(PolarsTableFunctions::keywords());
     functions.extend_from_slice(PolarsSQLFunctions::keywords());
     functions
 }
