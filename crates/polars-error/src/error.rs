@@ -47,8 +47,90 @@ pub enum PolarsErrorKind {
 
 /// The error of a Polars operation.
 ///
-/// `{}` prints the message of this error only. `{:#}` also prints the messages of its causes,
-/// outermost first, separated by `: `. The attachments are in neither.
+/// It has a [kind](PolarsErrorKind), a message, an optional cause, and
+/// [attachments](ErrorAttachment) such as hints. In Python, the kind decides the exception class,
+/// causes from other libraries become `__cause__`, and attachments become notes.
+///
+/// # Creating an error
+///
+/// Use [`polars_err!`], or [`polars_bail!`] and [`polars_ensure!`] to return it. The message says
+/// what went wrong. Advice goes in a hint.
+///
+/// ```
+/// use polars_error::{PolarsResult, polars_ensure, polars_err};
+///
+/// fn check_quantile(q: f64) -> PolarsResult<()> {
+///     polars_ensure!((0.0..=1.0).contains(&q), ComputeError: "quantile {q} is not in [0, 1]");
+///     Ok(())
+/// }
+/// assert_eq!(check_quantile(2.0).unwrap_err().to_string(), "quantile 2 is not in [0, 1]");
+///
+/// let error = polars_err!(InvalidOperation: "`sum` is not supported for strings")
+///     .with_hint("use `str.join`");
+/// assert_eq!(error.hints(), ["use `str.join`"]);
+/// ```
+///
+/// # Passing an error on
+///
+/// Use `?`, and add what was being done with [`PolarsContext`](crate::PolarsContext). Don't format
+/// an error into the message of a new one: that loses its kind, its cause and its attachments.
+///
+/// ```
+/// use polars_error::{PolarsContext, PolarsErrorKind, PolarsResult};
+///
+/// fn read(path: &str) -> PolarsResult<Vec<u8>> {
+///     let bytes = std::fs::read(path)?;
+///     Ok(bytes)
+/// }
+///
+/// let error = read("missing.bin").context("reading the index").unwrap_err();
+/// assert_eq!(error.kind(), PolarsErrorKind::IO(std::io::ErrorKind::NotFound));
+/// assert!(error.find_cause::<std::io::Error>().is_some());
+/// ```
+///
+/// Wrap an error of another library with [`to_compute_err`](crate::to_compute_err), or with
+/// [`Self::from_error`] for another kind.
+///
+/// ```
+/// use polars_error::{PolarsResult, to_compute_err};
+///
+/// fn parse(s: &str) -> PolarsResult<i64> {
+///     s.parse().map_err(|e| to_compute_err(e).context(format!("invalid offset {s:?}")))
+/// }
+/// assert_eq!(
+///     format!("{:#}", parse("x").unwrap_err()),
+///     "invalid offset \"x\": invalid digit found in string",
+/// );
+/// ```
+///
+/// # Handling an error
+///
+/// Match on [`Self::kind`] or use [`Self::find_cause`], not the text of the message.
+///
+/// # Printing an error
+///
+/// Only format an error where it stops being passed on, e.g. in a log.
+///
+/// | Format | Prints |
+/// |---|---|
+/// | `{}` | The message of this error, without its causes. Rarely enough by itself. |
+/// | `{:#}` | The messages of this error and its causes, outermost first. For logs. |
+/// | [`Self::report`] | As `{:#}`, followed by the hints and other attachments. For users. |
+///
+/// ```
+/// use polars_error::polars_err;
+///
+/// let error = polars_err!(ShapeMismatch: "2 != 3")
+///     .with_hint("use `how='diagonal'`")
+///     .context("could not concat");
+/// assert_eq!(format!("{error}"), "could not concat");
+/// assert_eq!(format!("{error:#}"), "could not concat: 2 != 3");
+/// assert_eq!(error.report(), "could not concat: 2 != 3\n\nHint: use `how='diagonal'`");
+/// ```
+///
+/// [`polars_err!`]: crate::polars_err
+/// [`polars_bail!`]: crate::polars_bail
+/// [`polars_ensure!`]: crate::polars_ensure
 #[derive(Clone)]
 pub struct PolarsError {
     kind: PolarsErrorKind,

@@ -58,6 +58,7 @@ impl From<Infallible> for PolarsError {
     }
 }
 
+/// Adds to the error of a result what was being done.
 pub trait PolarsContext<T> {
     /// Wraps the error in one of the same kind with message `ctx`, which says what was being done.
     fn context(self, ctx: &'static str) -> PolarsResult<T>;
@@ -88,10 +89,17 @@ impl<T> PolarsContext<T> for PolarsResult<T> {
     }
 }
 
-pub fn map_err<E: Error>(error: E) -> PolarsError {
-    polars_err!(ComputeError: "{error}")
-}
-
+/// Creates a [`PolarsError`] of a [`PolarsErrorKind`], with a message as in [`format!`].
+///
+/// Don't put another error in the message. See [`PolarsError`] for how to pass one on.
+///
+/// ```
+/// use polars_error::{PolarsErrorKind, polars_err};
+///
+/// let error = polars_err!(ShapeMismatch: "expected {} rows, got {}", 2, 3);
+/// assert_eq!(error.kind(), PolarsErrorKind::ShapeMismatch);
+/// assert_eq!(error.to_string(), "expected 2 rows, got 3");
+/// ```
 #[macro_export]
 macro_rules! polars_err {
     ($variant:ident: format!($_:tt) $(, _:tt)* $(,)?) => {
@@ -298,6 +306,7 @@ on startup."#.trim_start())
     };
 }
 
+/// Returns the error that [`polars_err!`] creates from the same arguments.
 #[macro_export]
 macro_rules! polars_bail {
     ($($tt:tt)+) => {
@@ -305,6 +314,8 @@ macro_rules! polars_bail {
     };
 }
 
+/// Returns the error that [`polars_err!`] creates from the other arguments, if the condition is
+/// false.
 #[macro_export]
 macro_rules! polars_ensure {
     ($cond:expr, $($tt:tt)+) => {
@@ -314,6 +325,7 @@ macro_rules! polars_ensure {
     };
 }
 
+/// Wraps an error of another library as a compute error. The original error is kept as the cause.
 #[inline]
 #[cold]
 #[must_use]
