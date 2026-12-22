@@ -400,6 +400,12 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "log")]
         F::Log => map_as_slice!(misc::log),
         #[cfg(feature = "log")]
+        F::Ln => map!(misc::ln),
+        #[cfg(feature = "log")]
+        F::Log2 => map!(misc::log2),
+        #[cfg(feature = "log")]
+        F::Log10 => map!(misc::log10),
+        #[cfg(feature = "log")]
         F::Log1p => map!(misc::log1p),
         #[cfg(feature = "log")]
         F::Exp => map!(misc::exp),

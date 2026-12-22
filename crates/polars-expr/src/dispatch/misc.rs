@@ -895,6 +895,27 @@ pub(super) fn x_log_y(columns: &[Column], base: f64) -> PolarsResult<Column> {
 }
 
 #[cfg(feature = "log")]
+pub(super) fn ln(s: &Column) -> PolarsResult<Column> {
+    use polars_ops::series::LogSeries;
+
+    Ok(s.as_materialized_series().ln()?.into())
+}
+
+#[cfg(feature = "log")]
+pub(super) fn log2(s: &Column) -> PolarsResult<Column> {
+    use polars_ops::series::LogSeries;
+
+    Ok(s.as_materialized_series().log2()?.into())
+}
+
+#[cfg(feature = "log")]
+pub(super) fn log10(s: &Column) -> PolarsResult<Column> {
+    use polars_ops::series::LogSeries;
+
+    Ok(s.as_materialized_series().log10()?.into())
+}
+
+#[cfg(feature = "log")]
 pub(super) fn log1p(s: &Column) -> PolarsResult<Column> {
     use polars_ops::series::LogSeries;
 
