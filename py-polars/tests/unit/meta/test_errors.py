@@ -979,3 +979,12 @@ def test_notes_separated_by_blank_lines() -> None:
     text = "".join(traceback.format_exception_only(exc.value))
     assert "\n\nThis error occurred in the following expression:" in text
     assert "\n\nThis error occurred with the following context stack:" in text
+
+
+def test_predicate_error_through_parquet_reader() -> None:
+    f = io.BytesIO()
+    pl.DataFrame({"a": ["1", "x"]}).write_parquet(f)
+    f.seek(0)
+    with pytest.raises(InvalidOperationError, match=r"^conversion from `str`") as exc:
+        pl.scan_parquet(f).filter(pl.col("a").cast(pl.Int64) > 0).collect()
+    assert 'col("a").strict_cast(Int64)' in _notes(exc.value)[0]

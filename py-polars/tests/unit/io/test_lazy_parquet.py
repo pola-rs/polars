@@ -2195,7 +2195,7 @@ def test_scan_parquet_reports_predicate_error_on_data() -> None:
     expr = pl.col("s").str.slice(-1).cast(pl.Int64) == 1
 
     # The truncated statistics end in "x", whereas the invalid value ends in "z".
-    with pytest.raises(ComputeError, match=r'\["z"\]'):
+    with pytest.raises(InvalidOperationError, match=r'\["z"\]'):
         pl.scan_parquet(source.getvalue()).filter(expr).collect(engine="streaming")
 
 

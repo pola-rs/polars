@@ -315,11 +315,7 @@ impl RowGroupEncoder {
                                         |encode_page_iter| async move {
                                             Compressor::new_from_vec(
                                                 encode_page_iter.map(|result| {
-                                                    result.map_err(|e| {
-                                                        ParquetError::FeatureNotSupported(format!(
-                                                            "reraised in polars: {e:#}",
-                                                        ))
-                                                    })
+                                                    result.map_err(ParquetError::from)
                                                 }),
                                                 write_options.compression,
                                                 vec![],

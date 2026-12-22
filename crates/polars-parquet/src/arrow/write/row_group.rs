@@ -41,11 +41,8 @@ pub fn row_group_iter<A: AsRef<dyn Array> + 'static + Send + Sync>(
                     .map(|encoded_pages| {
                         let pages = encoded_pages;
 
-                        let pages = DynIter::new(
-                            pages
-                                .into_iter()
-                                .map(|x| x.map_err(|e| ParquetError::oos(format!("{e:#}")))),
-                        );
+                        let pages =
+                            DynIter::new(pages.into_iter().map(|x| x.map_err(ParquetError::from)));
 
                         let compressed_pages = Compressor::new(pages, options.compression, vec![])
                             .map_err(to_compute_err);

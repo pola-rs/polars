@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use crate::PySeries;
 use crate::conversion::any_value::py_object_to_any_value;
 use crate::conversion::{Wrap, py_int_to_u128};
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::interop::arrow::to_rust::array_to_rust;
 use crate::prelude::ObjectValue;
 use crate::utils::EnterPolarsExt;
@@ -265,7 +265,7 @@ pub(crate) fn construction_error(err: PolarsError) -> PyErr {
         return PyPolarsErr::from(err).into();
     }
     let err = err.with_hint("Try setting `strict=False` to allow passing data with mixed types.");
-    PyTypeError::new_err(err.report())
+    polars_err_as::<PyTypeError>(err)
 }
 
 #[pymethods]

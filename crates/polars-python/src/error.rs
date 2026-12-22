@@ -88,8 +88,19 @@ impl From<PyPolarsErr> for PyErr {
 ///
 /// [`PolarsError::notes`] are added as notes in both cases.
 fn polars_err_to_py(py: Python<'_>, err: &PolarsError) -> PyErr {
+    to_noted_exception(py, err, &new_exception)
+}
+
+/// As the conversion of [`PyPolarsErr`], with class `T` instead of the one of the error's kind.
+pub(crate) fn polars_err_as<T: PyTypeInfo>(err: PolarsError) -> PyErr {
+    attach(|py| to_noted_exception(py, &err, &|_, message| PyErr::new::<T, _>(message)))
+}
+
+type NewException<'a> = &'a dyn Fn(PolarsErrorKind, String) -> PyErr;
+
+fn to_noted_exception(py: Python<'_>, err: &PolarsError, new: NewException<'_>) -> PyErr {
     let mut notes = Vec::new();
-    let py_err = to_exception(py, err, &mut notes);
+    let py_err = to_exception(py, err, new, &mut notes);
     notes.extend(err.notes());
     if !notes.is_empty() {
         add_notes(py_err.value(py), notes);
@@ -97,11 +108,16 @@ fn polars_err_to_py(py: Python<'_>, err: &PolarsError) -> PyErr {
     py_err
 }
 
-/// The exception of [`polars_err_to_py`] without notes. Messages of `err` that are not in the
-/// exception are added to `notes`.
-fn to_exception(py: Python<'_>, err: &PolarsError, notes: &mut Vec<String>) -> PyErr {
+/// The exception of [`polars_err_to_py`] without notes, made with `new`. Messages of `err` that
+/// are not in the exception are added to `notes`.
+fn to_exception(
+    py: Python<'_>,
+    err: &PolarsError,
+    new: NewException<'_>,
+    notes: &mut Vec<String>,
+) -> PyErr {
     let original = match err.nested() {
-        Some(nested) => Some(to_exception(py, nested, notes)),
+        Some(nested) => Some(to_exception(py, nested, new, notes)),
         None => err.py_err().map(|original| original.clone_ref(py)),
     };
     match original {
@@ -120,7 +136,7 @@ fn to_exception(py: Python<'_>, err: &PolarsError, notes: &mut Vec<String>) -> P
             original
         },
         None => {
-            let py_err = new_exception(err.kind(), err.layers_message());
+            let py_err = new(err.kind(), err.layers_message());
             if let Some(cause) = cause_to_py(py, &err.foreign_causes()) {
                 py_err.set_cause(py, Some(cause));
             }

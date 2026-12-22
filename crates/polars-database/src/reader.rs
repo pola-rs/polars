@@ -231,14 +231,14 @@ pub struct Shared {
     backend: OnceLock<Arc<dyn DatabaseBackend>>,
     /// The outcome of [`check_unplanned_volatility`], run on the first session opened:
     /// whether the source turned out volatile.
-    volatility: OnceLock<Result<bool, String>>,
+    volatility: OnceLock<PolarsResult<bool>>,
     /// The outcome of [`check_unwrappable_conversions`], run on the first session opened.
-    unwrappable: OnceLock<Result<(), String>>,
+    unwrappable: OnceLock<PolarsResult<()>>,
     /// The outcome of [`check_mssql_text_size`](crate::database::planner::check_mssql_text_size),
     /// run on the first session under `SET TEXTSIZE`.
-    text_size: OnceLock<Result<(), String>>,
+    text_size: OnceLock<PolarsResult<()>>,
     /// The outcome of [`check_mysql_session_zone`], run on the first session opened.
-    session_zone: OnceLock<Result<(), String>>,
+    session_zone: OnceLock<PolarsResult<()>>,
     /// The first session's resolution of the names, for a source planned without one.
     resolution_baseline: Mutex<Option<Vec<String>>>,
     pool: Mutex<Pool>,
@@ -282,34 +282,32 @@ impl Shared {
         if let Some(limit) = session.text_size_limit()
             && let Err(e) = self.text_size.get_or_init(|| {
                 crate::database::planner::check_mssql_text_size(limit, &self.config)
-                    .map_err(|e| format!("{e:#}"))
             })
         {
-            polars_bail!(InvalidOperation: "{e}");
+            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
         }
-        let checked = self.volatility.get_or_init(|| {
-            check_unplanned_volatility(session.as_mut(), &self.config).map_err(|e| format!("{e:#}"))
-        });
+        let checked = self
+            .volatility
+            .get_or_init(|| check_unplanned_volatility(session.as_mut(), &self.config));
         if let Err(e) = checked {
-            polars_bail!(InvalidOperation: "{e}");
+            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
         }
-        let unwrappable = self.unwrappable.get_or_init(|| {
-            check_unwrappable_conversions(session.as_mut(), &self.config)
-                .map_err(|e| format!("{e:#}"))
-        });
+        let unwrappable = self
+            .unwrappable
+            .get_or_init(|| check_unwrappable_conversions(session.as_mut(), &self.config));
         if let Err(e) = unwrappable {
-            polars_bail!(InvalidOperation: "{e}");
+            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
         }
         crate::database::planner::check_resolution(
             session.as_mut(),
             &self.config,
             &self.resolution_baseline,
         )?;
-        let zone = self.session_zone.get_or_init(|| {
-            check_mysql_session_zone(session.as_mut(), &self.config).map_err(|e| format!("{e:#}"))
-        });
+        let zone = self
+            .session_zone
+            .get_or_init(|| check_mysql_session_zone(session.as_mut(), &self.config));
         if let Err(e) = zone {
-            polars_bail!(InvalidOperation: "{e}");
+            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
         }
         Ok(session)
     }

@@ -2,14 +2,14 @@ use std::io::{BufReader, BufWriter};
 use std::ops::Deref;
 
 use polars::prelude::*;
+use polars_error::PolarsErrorKind;
 use polars_io::mmap::ReaderBytes;
 use pyo3::prelude::*;
 
 use super::PyDataFrame;
 use crate::error::PyPolarsErr;
-use crate::exceptions::ComputeError;
 use crate::file::{get_file_like, get_mmap_bytes_reader};
-use crate::utils::EnterPolarsExt;
+use crate::utils::{EnterPolarsExt, to_py_err};
 
 #[pymethods]
 impl PyDataFrame {
@@ -44,7 +44,7 @@ impl PyDataFrame {
             self.df
                 .read()
                 .serialize_into_json(&mut writer)
-                .map_err(|err| ComputeError::new_err(format!("{err:#}")))
+                .map_err(|err| to_py_err(err.with_kind(PolarsErrorKind::ComputeError)))
         })
     }
 
@@ -58,7 +58,7 @@ impl PyDataFrame {
             let mmap_read: ReaderBytes = (&mut mmap_bytes_r).into();
             let bytes = mmap_read.deref();
             let df = DataFrame::deserialize_from_json(bytes)
-                .map_err(|err| ComputeError::new_err(format!("{err:#}")))?;
+                .map_err(|err| to_py_err(err.with_kind(PolarsErrorKind::ComputeError)))?;
             PyResult::Ok(df.into())
         })
     }

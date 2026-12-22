@@ -3395,11 +3395,10 @@ fn discover_schema(
                 && dialect == DialectName::Clickhouse
                 && format!("{e:#}").contains("column types must match schema types")
             {
-                polars_err!(
-                    InvalidOperation:
+                e.with_kind(PolarsErrorKind::InvalidOperation).context(
                     "ConnectorX can't read an array of decimals from ClickHouse (a column of \
                     this query's result): leave it out of the query, or pin another driver, \
-                    e.g. driver=\"adbc\" or \"clickhouse_connect\" ({e:#})"
+                    e.g. driver=\"adbc\" or \"clickhouse_connect\"",
                 )
             } else {
                 e
@@ -3430,12 +3429,13 @@ fn discover_schema(
                     ran_query = true;
                     first_batch(session, strip_statement_end(sql))?
                 },
-                Err(e) => polars_bail!(
-                    InvalidOperation:
-                    "the schema of this query can't be found without running it, which the \
+                Err(e) => {
+                    return Err(e.with_kind(PolarsErrorKind::InvalidOperation).context(
+                        "the schema of this query can't be found without running it, which the \
                     read would then do again; pass schema=..., or write the query so that \
-                    it can go inside a derived table: {e:#}"
-                ),
+                    it can go inside a derived table",
+                    ));
+                },
             }
         },
         _ => first_batch(session, &probe)?,

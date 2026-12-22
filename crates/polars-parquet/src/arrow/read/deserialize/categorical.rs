@@ -205,7 +205,7 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
             let mask = predicate
                 .predicate
                 .try_evaluate(&values)
-                .map_err(|e| ParquetError::InvalidParameter(format!("{e:#}")))?;
+                .map_err(ParquetError::from)?;
             Some(mask)
         } else {
             None
@@ -216,7 +216,7 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
             && predicate
                 .predicate
                 .evaluate_null()
-                .map_err(|e| ParquetError::InvalidParameter(format!("{e:#}")))?;
+                .map_err(ParquetError::from)?;
         let start_len = pred_true_mask.len();
         for (i, key) in keys.iter().enumerate() {
             // SAFETY: The validity has one bit per key.
