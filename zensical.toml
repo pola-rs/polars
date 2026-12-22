@@ -78,7 +78,10 @@ nav = [
         "user-guide/io/index.md",
         "user-guide/io/csv.md",
         "user-guide/io/excel.md",
-        "user-guide/io/parquet.md",
+        { Parquet = [
+          "user-guide/io/parquet/index.md",
+          { Encryption = "user-guide/io/parquet/encryption.md" },
+        ] },
         "user-guide/io/json.md",
         "user-guide/io/multiple.md",
         "user-guide/io/hive.md",

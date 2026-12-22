@@ -31,7 +31,7 @@ use crate::physical_plan::lower_expr::{
     input_height_expr,
 };
 use crate::physical_plan::lower_ir::{
-    build_filter_stream, build_row_idx_stream, build_slice_stream,
+    build_explode_stream, build_filter_stream, build_row_idx_stream, build_slice_stream,
 };
 use crate::physical_plan::split_select::split_pre_post_select_minsize_elementwise;
 use crate::unique_column_name;
@@ -706,9 +706,11 @@ fn try_lower_elementwise_scalar_agg_expr(
                         } => (input[0].node(), false),
                         _ => (*uniq_input, true),
                     };
-                    if unique_reducible(uniq_input, expr_arena) {
+                    if input_dtype(uniq_input).is_some_and(|dt| supports_unique_reduction(&dt)) {
                         let uniq_input_id = canonical_exprs.resolve(uniq_input, expr_arena);
-                        let n_unique = if unique_input_ids.contains(&uniq_input_id) {
+                        let n_unique = if unique_reducible(uniq_input, expr_arena)
+                            && unique_input_ids.contains(&uniq_input_id)
+                        {
                             // Count the unique list that is already computed.
                             let unique = AExprBuilder::function(
                                 vec![ExprIR::from_node(uniq_input, expr_arena)],
@@ -893,6 +895,35 @@ fn try_lower_agg_input_expr(
                 expr_props,
                 ctx,
             )?;
+
+            let trans_output = expr_arena.add(AExpr::Column(output_name));
+            Ok(Some((stream, trans_output, false)))
+        },
+        AExpr::Explode {
+            expr: list,
+            options,
+        } => {
+            let options = *options;
+            let Some((stream, list, _)) = try_lower_agg_input_expr(
+                input_stream,
+                keys,
+                *list,
+                expr_arena,
+                phys_sm,
+                expr_props,
+                ctx,
+            )?
+            else {
+                return Ok(None);
+            };
+
+            let output_name = unique_column_name();
+            let mut select_exprs = keys.to_vec();
+            select_exprs.push(ExprIR::new(list, OutputName::Alias(output_name.clone())));
+            let stream =
+                build_select_stream(stream, &select_exprs, expr_arena, phys_sm, expr_props, ctx)?;
+            let stream =
+                build_explode_stream(stream, Arc::new([output_name.clone()]), options, phys_sm)?;
 
             let trans_output = expr_arena.add(AExpr::Column(output_name));
             Ok(Some((stream, trans_output, false)))
