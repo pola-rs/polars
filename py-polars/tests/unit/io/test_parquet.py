@@ -2867,6 +2867,29 @@ def test_staged_prefiltering_orders_by_selectivity(
     assert_frame_equal(result, df.filter(expr))
 
 
+def test_staged_prefiltering_order_shared_by_files(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Each file has one row group, so the second file uses the order of the first.
+    df = pl.DataFrame({"a": [0, 1] * 8, "q": [0, 1, 2, 3] * 4})
+    f = io.BytesIO()
+    df.write_parquet(f)
+    files = [f.getvalue()] * 2
+
+    expr = (pl.col("a") == 0) & (pl.col("q") == 0)
+    lf = pl.scan_parquet(files, parallel="prefiltered", use_statistics=False)
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_VERBOSE", "1")
+        cx.setenv("POLARS_ROW_GROUP_PREFETCH_SIZE", "1")
+        capfd.readouterr()
+        result = lf.filter(expr).collect(engine="streaming")
+        capture = capfd.readouterr().err
+
+    assert capture.count("Predicate passes:") == 1
+    assert_frame_equal(result, pl.concat([df.filter(expr)] * 2))
+
+
 def test_staged_prefiltering_nested_column() -> None:
     df = _staged_df().with_columns(s=pl.struct(pl.col("a"), pl.col("c")))
     f = io.BytesIO()

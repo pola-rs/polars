@@ -1037,6 +1037,7 @@ fn lower_ir_inner(
                                 bytes_per_source: bytes_per_source.clone(),
                                 pipeline_budget: std::sync::OnceLock::new(),
                                 shared_prefetch_wait_group_slot: Default::default(),
+                                scan_passes: Default::default(),
                                 file_read_context: std::sync::OnceLock::new(),
                                 io_metrics: std::sync::OnceLock::new(),
                                 task_metrics: std::sync::OnceLock::new(),
