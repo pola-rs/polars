@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import time
+from collections import Counter
 from dataclasses import dataclass
 from functools import partial
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Sequence
 
     import pyiceberg.expressions
     import pyiceberg.table
@@ -17,7 +20,6 @@ if TYPE_CHECKING:
     from pyiceberg.table import FileScanTask
 
     from polars._typing import PolarsDataType, StorageOptionsDict
-    from polars.dataframe import DataFrame
     from polars.expr import Expr
     from polars.io.iceberg._sink import (
         IcebergSinkState,
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
         _ReplaceFiles,
     )
     from polars.lazyframe import LazyFrame
+    from polars.series import Series
 
 
 @dataclass(frozen=True)
@@ -248,6 +251,7 @@ def _delete_positions(
         _ReplaceFiles,
     )
     from polars.io.iceberg.functions import _scan_iceberg_files
+    from polars.meta.index_type import get_index_type
 
     table = base.table
     replace = _ReplaceFiles(
@@ -262,25 +266,9 @@ def _delete_positions(
     try:
         file_id, pos = _position_columns(table, predicate)
         tasks = _candidate_tasks(base, delete_filter)
-        _check_index_width(tasks)
-        # live rows, with their physical positions
-        matches = (
-            _scan_iceberg_files(table, tasks, storage_options, positions=(file_id, pos))
-            .filter(predicate.fill_null(False))
-            .select(file_id, pl.col(pos).cast(pl.Int64).alias("pos"))
-            .sort(file_id, "pos")
-            .collect()
-        )
-        if matches.is_empty():
+        if not tasks:
             return
-        runs = matches.group_by(file_id, maintain_order=True).agg(
-            pl.len(), first=pl.col("pos").first(), last=pl.col("pos").last()
-        )
-        referenced = {key: tasks[key].file for key in runs[file_id]}
-        check_specs(
-            table, {f.spec_id for f in referenced.values()}, "merge-on-read DELETE"
-        )
-        replace.referenced_paths = [f.file_path for f in referenced.values()]
+        _check_index_width(tasks)
         # Fails fast. The sink checks the location it resolves again.
         _check_delete_location(_data_location(table))
         state = IcebergSinkState.new(
@@ -295,27 +283,47 @@ def _delete_positions(
         sink = IcebergSinkState.new(
             table, storage_options=storage_options, replace_files=written
         )
-        lf = matches.lazy().select(
-            file_id,
-            file_path=pl.col(file_id).replace_strict(
-                list(referenced),
-                [f.file_path for f in referenced.values()],
-                return_dtype=pl.String,
-            ),
-            pos="pos",
+        in_order = _OrderCheck()
+        data_paths = pl.Series([t.file.file_path for t in tasks], dtype=pl.String)
+        index = f"_{pos}"
+        # live rows, with their physical positions
+        lf = (
+            _scan_iceberg_files(table, tasks, storage_options, positions=(file_id, pos))
+            .filter(predicate.fill_null(False))
+            .select(file_id, pos)
+            .with_row_index(index)
+            .select(
+                file_id,
+                file_path=pl.lit(data_paths.implode()).list.get(pl.col(file_id)),
+                pos=pl.map_batches(
+                    [file_id, pos, index],
+                    in_order,
+                    return_dtype=get_index_type(),
+                    is_elementwise=True,
+                ).cast(pl.Int64),
+            )
         )
         try:
             sink.attach_sink(lf).collect()
             assert written.files is not None
-            replace.delete_files.extend(
-                _position_delete_files(written.files, file_id, runs, referenced)
-            )
+            counts = in_order.counts()
+            delete_files = _position_delete_files(written.files, file_id, tasks, counts)
+            if not delete_files:
+                return
+            referenced = [tasks[key].file for key in counts]
+            check_specs(table, {f.spec_id for f in referenced}, "merge-on-read DELETE")
+            replace.referenced_paths = [f.file_path for f in referenced]
         except BaseException as error:
-            # Nothing is committed. Remove the files the sink wrote.
-            replace.delete_files.clear()
-            if (remaining := _remove_written(sink, written)) is not None:
-                error.add_note(f"delete files may remain under '{remaining}'")
+            # Nothing is committed.
+            try:
+                remaining = _remove_written(sink, written)
+            except KeyboardInterrupt:
+                # Python raises a Ctrl+C here that Polars has raised already.
+                remaining = _remove_written(sink, written)
+            for location in remaining:
+                error.add_note(f"delete files may remain under '{location}'")
             raise
+        replace.delete_files = delete_files
         state.commit([])
     except CommitStateUnknownException as error:
         error.add_note(unknown)
@@ -336,54 +344,118 @@ def _delete_positions(
         raise
 
 
-def _remove_written(sink: IcebergSinkState, written: _PositionDeletes) -> str | None:
+_NOT_IN_ORDER = "the scan did not return the matched rows in order"
+
+
+class _OrderCheck:
+    """Checks that the matched rows come in file and position order, without gaps.
+
+    Keeps state on purpose: batches are evaluated in parallel, so each is checked by
+    itself, and `counts` checks that they follow each other. A `shift` would buffer rows
+    without limit when the sink is slower than the scan.
+    """
+
+    def __init__(self) -> None:
+        # per batch: row index, first and last (file id, position), rows per file id
+        self.batches: list[
+            tuple[int, tuple[int, int], tuple[int, int], dict[int, int]]
+        ] = []
+
+    def __call__(self, columns: Sequence[Series]) -> Series:
+        """The positions of a batch of (file id, position, row index)."""
+        file, pos, index = columns
+        if (n := len(file)) > 1:
+            next_file = file.slice(1) > file.slice(0, n - 1)
+            next_pos = pos.slice(1) > pos.slice(0, n - 1)
+            if not (file.is_sorted() and (next_file | next_pos).all()):
+                raise RuntimeError(_NOT_IN_ORDER)
+        if n > 0:
+            first, last = (file[0], pos[0]), (file[-1], pos[-1])
+            if file[0] == file[-1]:
+                counts = {file[0]: n}
+            else:
+                counts = dict(file.value_counts().iter_rows())
+            self.batches.append((index[0], first, last, counts))
+        return pos
+
+    def counts(self) -> Counter[int]:
+        """The number of rows per file id, once all batches are in."""
+        out: Counter[int] = Counter()
+        total, previous = 0, (-1, -1)
+        for index, first, last, counts in sorted(self.batches, key=itemgetter(0)):
+            if index != total or first <= previous:
+                raise RuntimeError(_NOT_IN_ORDER)
+            out.update(counts)
+            total += sum(counts.values())
+            previous = last
+        return out
+
+
+def _remove_written(sink: IcebergSinkState, written: _PositionDeletes) -> list[str]:
     """Remove the uncommitted delete files `sink` wrote, best effort.
 
-    Returns where files may remain.
+    Returns the directories where files may remain.
     """
-    from polars.io.iceberg._sink import _delete_dir
+    from polars.io.iceberg._sink import _delete_dir, _remove_files
 
-    if written.files is not None:
-        paths = [f[0] for f in written.files]
-        if sink.remove_unless_landed(paths):
-            return None
-        return written.location or paths[0]
-    if written.location is None:
-        return sink.remove_written_files()
-    try:
-        _delete_dir(sink.storage_file_io(), written.location)
-    except Exception:
-        return written.location
-    return None
+    remaining = written.locations
+    if not remaining:
+        return remaining
+    # A sink that failed or was interrupted can still finish files it was writing.
+    for wait in (0, 0.2, 1) if written.files is None else (0,):
+        time.sleep(wait)
+        remaining = []
+        for location in written.locations:
+            try:
+                _delete_dir(sink.storage_file_io(), location)
+            except Exception:
+                remaining.append(location)
+    if remaining and written.files:
+        # Not every FileIO can delete a directory.
+        own = tuple(f"{location.rstrip('/')}/" for location in remaining)
+        paths = [f[0] for f in written.files if f[0].startswith(own)]
+        with contextlib.suppress(Exception):
+            _remove_files(sink.storage_file_io(), paths)
+    return remaining
 
 
 def _position_delete_files(
     files: list[_IcebergSinkedFile],
     file_id: str,
-    runs: DataFrame,
-    referenced: dict[int, DataFile],
+    tasks: list[FileScanTask],
+    matched: Counter[int],
 ) -> list[DataFile]:
-    """The entries of the delete files the sink wrote, checked against `runs`.
+    """The entries of the delete files the sink wrote, from their footers.
 
-    `runs` has the count and the first and last position per file id. A data file's
-    positions may be split over files (the sink can close and reopen one): each gets
-    the bounds of all of them.
+    `matched` has the number of positions per file id, an index of `tasks`. They may be
+    split over files: the sink can close and reopen one.
     """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
     from polars.io.iceberg._row_delta import position_delete_file
 
-    runs_by_key = {row[0]: row[1:] for row in runs.iter_rows()}
-    counts = dict.fromkeys(runs_by_key, 0)
-    out = []
-    for path, rows, size, _, keys in files:
+    counts: Counter[int] = Counter()
+    out = {}
+    for path, _, size, footer, keys in files:
         assert keys is not None
         key = keys[file_id].item()
-        _, first, last = runs_by_key[key]
-        counts[key] += rows
-        out.append(position_delete_file(referenced[key], path, rows, first, last, size))
-    if counts != {key: run[0] for key, run in runs_by_key.items()}:
+        metadata = pq.read_metadata(pa.BufferReader(footer))
+        groups = (metadata.row_group(i) for i in range(metadata.num_row_groups))
+        stats = [group.column(1).statistics for group in groups]
+        bounds = [bound for s in stats for bound in (s.min, s.max)]
+        if bounds != sorted(bounds):
+            msg = "the positions in a delete file are not in order"
+            raise RuntimeError(msg)
+        n = metadata.num_rows
+        counts[key] += n
+        out[path] = position_delete_file(
+            tasks[key].file, path, n, bounds[0], bounds[-1], size
+        )
+    if len(out) != len(files) or counts != matched:
         msg = "the delete files do not have the matched positions"
         raise RuntimeError(msg)
-    return out
+    return list(out.values())
 
 
 def _position_columns(table: pyiceberg.table.Table, predicate: Expr) -> tuple[str, str]:

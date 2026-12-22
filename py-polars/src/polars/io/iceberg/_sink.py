@@ -170,8 +170,8 @@ class _PositionDeletes(_HandBack):
     def __init__(self, key: str) -> None:
         super().__init__()
         self.key = key
-        # the directory the files are written in, once resolved
-        self.location: str | None = None
+        # the directories the files are written in, one per resolve
+        self.locations: list[str] = []
 
 
 def _check_delete_location(location: str) -> None:
@@ -2676,7 +2676,6 @@ class IcebergSinkState:
             self.sink_base_path(object_storage_enabled=False, write_dir=write_dir)
         )
         _check_delete_location(base)
-        self.replace_files.location = base
         self.partition_spec_id = table.spec().spec_id
         self.table_uuid = str(table.metadata.table_uuid)
         self.schema_id = table.metadata.current_schema_id
@@ -2706,6 +2705,7 @@ class IcebergSinkState:
                 self.catalog_name if self.py_catalog_class_module is None else None
             ),
         )
+        self.replace_files.locations.append(base)
         return (
             wrap_ldf(plf)
             .sink_parquet(  # type: ignore[call-overload]
