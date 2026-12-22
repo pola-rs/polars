@@ -1747,8 +1747,8 @@ def test_join_on_subquery_reading_struct_field() -> None:
 @pytest.mark.parametrize(
     ("condition", "err"),
     [
-        # an unqualified column of the joined tables
-        ("b.v IN (SELECT x FROM c WHERE x = id)", 'unable to find column "id"'),
+        # an unqualified column of both joined tables
+        ("b.v IN (SELECT x FROM c WHERE x = id)", 'ambiguous reference to column "id"'),
         # reads both tables
         ("v IN (SELECT x FROM c)", "not currently supported in the JOIN"),
         # more than one row
@@ -4067,7 +4067,7 @@ def test_lateral_derived_table_ambiguous_outer_column() -> None:
     a = pl.DataFrame({"k": [1]})
     b = pl.DataFrame({"v": [3]})
     c = pl.DataFrame({"k": [9]})
-    with pytest.raises(ColumnNotFoundError):
+    with pytest.raises(SQLInterfaceError, match='ambiguous reference to column "k"'):
         pl.SQLContext(a=a, b=b, c=c).execute(
             "SELECT a.k FROM a CROSS JOIN c CROSS JOIN (SELECT k + b.v AS z FROM b) d",
             eager=True,

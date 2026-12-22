@@ -2,6 +2,7 @@
 //! This crate provides a SQL interface for Polars DataFrames
 #![deny(missing_docs)]
 mod action;
+mod binder;
 mod catalog;
 mod clause_scope;
 mod context;

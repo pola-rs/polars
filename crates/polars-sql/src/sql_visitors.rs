@@ -281,37 +281,39 @@ pub(crate) fn check_ambiguous_column(
         .map(|(t, _)| t.as_str())
         .collect();
 
-    if !tables.is_empty() {
-        tables.push(base_table_name);
-        tables.sort();
-        if tables.windows(2).any(|w| w[0] == w[1]) {
-            polars_bail!(
-                SQLInterface: "ambiguous reference to column {} (a relation appears more than once in FROM; give each an alias)",
-                maybe_quote(col, true)
-            );
-        }
-        let col_hint = maybe_quote(col, false);
-        // Quote each part of a relation's name, so `"a.b"` keeps its quotes and `s.t` has none.
-        let hints = tables.iter().map(|t| {
-            let qualifier = match relations.iter().find(|r| r.key() == *t) {
-                Some(relation) => {
-                    let parts: Vec<String> = relation
-                        .parts()
-                        .iter()
-                        .map(|p| maybe_quote(p, false))
-                        .collect();
-                    parts.join(".")
-                },
-                None => maybe_quote(t, false),
-            };
-            format!("{qualifier}.{col_hint}")
-        });
-        polars_bail!(
-            SQLInterface: "ambiguous reference to column {} (use one of: {})",
-            maybe_quote(col, true), hints.collect::<Vec<_>>().join(", ")
+    if tables.is_empty() {
+        return Ok(());
+    }
+    tables.push(base_table_name);
+    // A relation's name in parts, so `"a.b"` keeps its quotes and `s.t` has none.
+    let parts_of = |table: &str| match relations.iter().find(|r| r.key() == table) {
+        Some(relation) => relation.parts().to_vec(),
+        None => vec![table.to_string()],
+    };
+    Err(ambiguous_column_err(
+        col,
+        tables.into_iter().map(parts_of).collect(),
+    ))
+}
+
+/// The error for the column name `col` that the relations `tables`, named in parts, all have.
+pub(crate) fn ambiguous_column_err(col: &str, mut tables: Vec<Vec<String>>) -> PolarsError {
+    tables.sort_by_key(|parts| parts.join("."));
+    if tables.windows(2).any(|w| w[0] == w[1]) {
+        return polars_err!(
+            SQLInterface: "ambiguous reference to column {} (a relation appears more than once in FROM; give each an alias)",
+            maybe_quote(col, true)
         );
     }
-    Ok(())
+    let col_hint = maybe_quote(col, false);
+    let hints = tables.iter().map(|parts| {
+        let parts: Vec<String> = parts.iter().map(|p| maybe_quote(p, false)).collect();
+        format!("{}.{col_hint}", parts.join("."))
+    });
+    polars_err!(
+        SQLInterface: "ambiguous reference to column {} (use one of: {})",
+        maybe_quote(col, true), hints.collect::<Vec<_>>().join(", ")
+    )
 }
 
 /// Check a SQL expression for unqualified references to columns that

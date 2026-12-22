@@ -457,7 +457,7 @@ pub struct SQLContext {
     /// The views, by name. A view is planned again by each statement that reads it.
     views: Arc<RwLock<PlHashMap<String, Arc<View>>>>,
     /// The plans of the views the current statement reads, shared by all its contexts.
-    view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
+    pub(crate) view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
     /// The tables that the current statement reads by path, shared by all its contexts.
     table_datasets: Arc<Mutex<PlHashMap<PlRefPath, Arc<TableDataset>>>>,
     /// The views being planned, outermost first.
@@ -1827,6 +1827,7 @@ impl SQLContext {
         self.expanded_macros = self.macros.expand(&mut stmt)?;
         self.catalog_spellings = self.rewrite_catalog_names(&mut stmt)?.1;
         desugar_quantified_subqueries(&mut stmt);
+        self.bind_statement(&mut stmt)?;
         Ok(stmt)
     }
 
@@ -2138,9 +2139,12 @@ impl SQLContext {
         self.catalog_spellings = catalog_spellings;
         self.params = Arc::new(bound.unwrap_or_default());
         self.start_statement();
-        let res = run(self, &stmt).inspect_err(|_| {
-            self.clear_statement_state();
-        })?;
+        let res = self
+            .bind_statement(&mut stmt)
+            .and_then(|()| run(self, &stmt))
+            .inspect_err(|_| {
+                self.clear_statement_state();
+            })?;
         let lp_arena = std::mem::take(&mut self.lp_arena);
         let expr_arena = std::mem::take(&mut self.expr_arena);
         self.clear_statement_state();
@@ -2301,10 +2305,12 @@ impl SQLContext {
         };
 
         self.start_statement();
+        let mut stmt = stmt.clone();
         std::mem::swap(&mut self.lp_arena, lp_arena);
         std::mem::swap(&mut self.expr_arena, expr_arena);
         let res = self
-            .execute_statement(stmt)
+            .bind_statement(&mut stmt)
+            .and_then(|()| self.execute_statement(&stmt))
             .map_err(|e| locate_in_statement(e, query));
         std::mem::swap(&mut self.lp_arena, lp_arena);
         std::mem::swap(&mut self.expr_arena, expr_arena);
@@ -2806,7 +2812,7 @@ impl SQLContext {
 
     /// The frame of the CTE, registered table, view or catalog table `name`, with its name as
     /// written.
-    fn get_named_table(&self, name: &ObjectName) -> PolarsResult<(String, LazyFrame)> {
+    pub(crate) fn get_named_table(&self, name: &ObjectName) -> PolarsResult<(String, LazyFrame)> {
         self.get_unlocated_named_table(name)
             .map_err(|e| locate(e, SqlLocationKind::Exact, name.span()))
     }
@@ -2953,11 +2959,15 @@ impl SQLContext {
     /// Plan the view `key` against the current tables, in a context of its own.
     fn plan_view(&self, key: &str, view: &View) -> PolarsResult<LazyFrame> {
         let mut ctx = self.view_context(key);
-        let expanded = self.macros.expanded(&view.query)?.map(|mut query| {
-            desugar_quantified_subqueries(&mut query);
-            query
-        });
-        let lf = ctx.execute_query(expanded.as_ref().unwrap_or(&view.query))?;
+        let mut query = match self.macros.expanded(&view.query)? {
+            Some(mut query) => {
+                desugar_quantified_subqueries(&mut query);
+                query
+            },
+            None => view.query.clone(),
+        };
+        ctx.bind_query(&mut query)?;
+        let lf = ctx.execute_query(&query)?;
         let lf = ctx.rename_columns_from_table_alias(lf, &view.alias)?;
         lf.set_cached_arena(ctx.lp_arena, ctx.expr_arena);
         Ok(lf)
@@ -10096,6 +10106,11 @@ impl RelationName {
         self.parts.join(".")
     }
 
+    /// The parts that qualify a column of the relation, which leave out its version.
+    pub(crate) fn qualifier(&self) -> &[String] {
+        split_version(&self.parts).0
+    }
+
     /// Add the name the statement wrote at `factor` for this catalog table.
     pub(crate) fn spelled(mut self, factor: &TableFactor, spellings: &CatalogSpellings) -> Self {
         if let TableFactor::Table {
@@ -11370,7 +11385,7 @@ pub fn extract_table_identifiers(
 /// The order to register the CTEs of a `WITH RECURSIVE` in, where a CTE may read any other,
 /// and whether each CTE reads itself. Each CTE comes after the other CTEs it reads; CTEs that
 /// read each other are not supported.
-fn recursive_cte_order(with: &With) -> PolarsResult<(Vec<usize>, Vec<bool>)> {
+pub(crate) fn recursive_cte_order(with: &With) -> PolarsResult<(Vec<usize>, Vec<bool>)> {
     let names: Vec<String> = with
         .cte_tables
         .iter()
