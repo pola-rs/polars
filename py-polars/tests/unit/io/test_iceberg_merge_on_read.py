@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import struct
+import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
@@ -455,7 +457,15 @@ def test_merge_on_read_delete_conflicts(tmp_path: Path) -> None:
 @pytest.mark.parametrize("isolation", ["serializable", "snapshot"])
 def test_merge_on_read_delete_concurrent_append(tmp_path: Path, isolation: str) -> None:
     table, _ = two_file_table(tmp_path)
-    set_properties(table, {"write.delete.isolation-level": isolation})
+    set_properties(
+        table,
+        {
+            "write.delete.isolation-level": isolation,
+            # the append also rewrites the manifests of the other files
+            "commit.manifest-merge.enabled": "true",
+            "commit.manifest.min-count-to-merge": "2",
+        },
+    )
     other = stale(table)
     # a row the delete would have matched
     table.append(DATA[1:2].to_arrow().cast(schema_to_pyarrow(SCHEMA)))
@@ -589,6 +599,33 @@ def test_merge_on_read_delete_location_fragment(tmp_path: Path, suffix: str) -> 
     table.refresh()
     assert table.metadata.current_snapshot_id == snapshot_id
     assert target.read_bytes() == b"not ours"
+
+
+@pytest.mark.parametrize("suffix", ["#x", "?x"])
+def test_merge_on_read_delete_metadata_fragment(tmp_path: Path, suffix: str) -> None:
+    # one manifest for both files: PyIceberg rewrites it to remove the first
+    properties = {
+        "commit.manifest-merge.enabled": "true",
+        "commit.manifest.min-count-to-merge": "2",
+    }
+    table, _ = new_iceberg_table(tmp_path, schema=SCHEMA, properties=properties)
+    for part in [DATA[:3], DATA[3:]]:
+        table.append(part.to_arrow().cast(schema_to_pyarrow(SCHEMA)))
+    merge_on_read(table)
+    # PyArrowFileIO drops the suffix: all metadata files would be `meta`, where the
+    # catalog wrote the table metadata
+    target = tmp_path / "meta"
+    set_properties(table, {"write.metadata.path": f"file://{target}{suffix}"})
+    metadata = target.read_bytes()
+
+    # the first file matches completely, the second not or partly
+    for last in [2, 3]:
+        with pytest.raises(ValueError, match="cannot write Iceberg metadata"):
+            pl.delete_iceberg(table, pl.col("id") <= last)
+
+    assert target.read_bytes() == metadata
+    assert_frame_equal(read(table.catalog.load_table(table.name())), DATA)
+    assert not orphans(tmp_path, table)
 
 
 def test_merge_on_read_delete_unsupported_scheme(tmp_path: Path) -> None:
@@ -736,6 +773,43 @@ def test_merge_on_read_delete_retries_used_up(tmp_path: Path) -> None:
     # refused: none of its files stay
     assert not orphans(tmp_path, table)
     assert not metadata_orphans(tmp_path, table)
+
+
+@pytest.mark.parametrize("during", ["request", "backoff"])
+def test_merge_on_read_delete_interrupted(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, during: str
+) -> None:
+    table, _ = two_file_table(tmp_path)
+    set_properties(
+        table,
+        {
+            "commit.retry.min-wait-ms": "600000",
+            "commit.retry.max-wait-ms": "600000",
+            "commit.retry.total-timeout-ms": "60000",
+        },
+    )
+    other = stale(table)
+    pl.delete_iceberg(table, pl.col("id") == 0)
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        if during == "backoff":
+            # no longer than the time left for retries
+            assert args[0] <= 60
+        raise KeyboardInterrupt
+
+    if during == "backoff":
+        clock = SimpleNamespace(monotonic=time.monotonic, sleep=interrupt)
+        plmonkeypatch.setattr("polars.io.iceberg._row_delta.time", clock)
+    else:
+        plmonkeypatch.setattr(type(table.catalog), "commit_table", interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        pl.delete_iceberg(other, pl.col("id") == 4)
+
+    # an interrupted request may still land: its files stay
+    kept = during == "request"
+    assert len(orphans(tmp_path, table)) == (1 if kept else 0)
+    assert len(metadata_orphans(tmp_path, table)) == (2 if kept else 0)
 
 
 def test_merge_on_read_delete_concurrent_new_branch(tmp_path: Path) -> None:
@@ -895,6 +969,8 @@ def test_merge_on_read_delete_concurrent_change(
         ({"client.access-key-id": "user"}, False),
         ({"s3.role-arn": "arn:aws:iam::1:role/r"}, False),
         ({"adls.sas-token.acc.dfs.core.windows.net": "sas"}, False),
+        # PyIceberg cannot read a duration with a unit
+        ({"connect_timeout": "500ms", "timeout": "30s"}, True),
     ],
 )
 def test_file_io_properties_credentials(
@@ -924,6 +1000,8 @@ def test_file_io_properties_credentials(
             "token": "catalog-token",
             **user,
         }
+    assert "s3.connect-timeout" not in properties
+    assert "s3.request-timeout" not in properties
     # object store keys reach the FileIO under its own names
     if "aws_access_key_id" in storage_options:
         assert properties["s3.access-key-id"] == "user"

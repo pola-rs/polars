@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         Transaction,
     )
     from pyiceberg.table.metadata import TableMetadata
+    from pyiceberg.table.snapshots import Snapshot
     from pyiceberg.table.sorting import SortOrder
     from pyiceberg.table.update import TableRequirement, TableUpdate
     from pyiceberg.transforms import TimeTransform, Transform
@@ -137,6 +138,8 @@ class _ReplaceFiles:
     # which stay. Then `data_files` is empty.
     delete_files: list[DataFile] = dataclasses.field(default_factory=list)
     referenced_paths: list[str] = dataclasses.field(default_factory=list)
+    # Merge-on-read: a commit request was sent and is not known to be refused.
+    pending: bool = False
 
 
 class _HandBack:
@@ -801,13 +804,26 @@ def _missing_referenced_files(
         return sorted(replace.referenced_paths)
     if head.snapshot_id == replace.snapshot_id:
         return []
-    live = {
-        entry.data_file.file_path
-        for manifest in head.manifests(table.io)
-        if manifest.content == ManifestContent.DATA
-        for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
-    }
-    return sorted(path for path in replace.referenced_paths if path not in live)
+    assert replace.snapshot_id is not None
+    base = table.metadata.snapshot_by_id(replace.snapshot_id)
+    assert base is not None
+
+    def live_files(snapshot: Snapshot, other: Snapshot) -> set[str]:
+        # those in the data manifests that only `snapshot` has
+        shared = {manifest.manifest_path for manifest in other.manifests(table.io)}
+        return {
+            entry.data_file.file_path
+            for manifest in snapshot.manifests(table.io)
+            if manifest.content == ManifestContent.DATA
+            and manifest.manifest_path not in shared
+            for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True)
+        }
+
+    # Files in a manifest that both snapshots have are still live.
+    missing = live_files(base, head).intersection(replace.referenced_paths)
+    if missing:
+        missing -= live_files(head, base)
+    return sorted(missing)
 
 
 def _added_conflicting_deletes(
@@ -936,7 +952,12 @@ def _file_io_user_properties(storage_options: dict[str, Any]) -> dict[str, Any]:
     """The user's storage options as FileIO properties: object store keys translated."""
     from polars.io.iceberg._dataset import ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP
 
-    to_iceberg = {v: k for k, v in ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP.items()}
+    # PyIceberg takes timeouts in seconds, object store as a duration with a unit.
+    to_iceberg = {
+        v: k
+        for k, v in ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP.items()
+        if v not in ("connect_timeout", "timeout")
+    }
     # Empty values are unset, as for the write.
     return {
         to_iceberg.get(k.lower(), k) if "." not in k else k: v

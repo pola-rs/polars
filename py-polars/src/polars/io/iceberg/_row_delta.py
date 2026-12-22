@@ -48,8 +48,9 @@ _ISOLATION_PROPERTY = {
 def merge_on_read(table: pyiceberg.table.Table, statement: Statement) -> bool:
     """Whether `statement` writes position delete files to `table`.
 
-    Read from the table's mode property. v1 tables have no delete files. Raises if the
-    property holds an unknown mode, or asks for merge-on-read of a v3 table.
+    The table's mode property decides. v1 tables have no delete files, so the answer is
+    always no. It is an error if the mode is unknown. Merge-on-read is also an error for
+    v3 tables, and for tables with a `?` or `#` in the path of their metadata files.
     """
     prop = _MODE_PROPERTY[statement]
     properties = table.metadata.properties
@@ -67,7 +68,16 @@ def merge_on_read(table: pyiceberg.table.Table, statement: Statement) -> bool:
             f"'{'.'.join(table.name())}' is not supported: it needs deletion vectors"
         )
         raise NotImplementedError(msg)
+    _check_metadata_path(table)
     return True
+
+
+def _check_metadata_path(table: pyiceberg.table.Table) -> None:
+    location = table.location_provider().new_metadata_location("")
+    if "?" in location or "#" in location:
+        # PyArrowFileIO drops a query or fragment: all names would be one file
+        msg = f"cannot write Iceberg metadata under '{location}': it has a ? or #"
+        raise ValueError(msg)
 
 
 def _check_value(
@@ -163,7 +173,6 @@ def commit_row_delta(
     from pyiceberg.exceptions import (
         CommitFailedException,
         CommitStateUnknownException,
-        ValidationException,
     )
 
     from polars.io.iceberg._sink import _AlreadyCommitted, _rejected, _SinkCatalog
@@ -174,8 +183,7 @@ def commit_row_delta(
     manifests: list[ManifestFile] | None = None
     manifest_paths: list[str] = []
     list_paths: list[str] = []
-    # Whether the last request's outcome is unknown, and whether the commit landed.
-    pending = landed = False
+    landed = False
     try:
         sink_catalog = _SinkCatalog(table.catalog, sink_uuid, verbose=verbose)
         retry = _Retry(table.metadata.properties)
@@ -204,11 +212,11 @@ def commit_row_delta(
                 branch,
                 list_paths,
             )
-            pending = True
+            replace.pending = True
             try:
                 response = sink_catalog.commit_table(view, requirements, updates)
             except CommitFailedException:
-                pending = False
+                replace.pending = False
                 if not retry.wait(attempt):
                     raise
                 _reload(table)
@@ -219,17 +227,16 @@ def commit_row_delta(
                 )
                 if outcome is None:
                     raise
-                pending = False
                 if outcome == "landed":
                     landed = True
                     on_landed()
                     _keep_landed(table, snapshot_id, list_paths)
                     return
+                replace.pending = False
                 if not retry.wait(attempt):
                     msg = "another writer committed during the delete"
                     raise CommitFailedException(msg) from error
                 continue
-            pending = False
             landed = True
             on_landed()
             _install(table, view.metadata, response, verbose=verbose)
@@ -240,10 +247,9 @@ def commit_row_delta(
         _remove_quietly(table, [*manifest_paths, *list_paths])
         _copy_table_state(error.table, table)
     except BaseException as error:
-        refused = isinstance(error, ValidationException) or (
-            isinstance(error, Exception) and _rejected(error)
-        )
-        if not landed and (not pending or refused):
+        if isinstance(error, Exception) and _rejected(error):
+            replace.pending = False
+        if not landed and not replace.pending:
             _remove_quietly(table, [*manifest_paths, *list_paths])
         raise
 
@@ -337,11 +343,11 @@ class _Retry:
 
     def wait(self, attempt: int) -> bool:
         """Wait before another attempt. False when none is left."""
-        elapsed_ms = (time.monotonic() - self.start) * 1000
-        if attempt >= self.retries or elapsed_ms >= self.timeout_ms:
+        left_ms = self.timeout_ms - (time.monotonic() - self.start) * 1000
+        if attempt >= self.retries or left_ms <= 0:
             return False
         wait = min(self.min_wait_ms * 2**attempt, self.max_wait_ms)
-        time.sleep((wait + random.uniform(0, 0.1 * wait)) / 1000)
+        time.sleep(min(wait + random.uniform(0, 0.1 * wait), left_ms) / 1000)
         return True
 
 
@@ -371,6 +377,7 @@ def _check_attempt(
     if _already_committed(metadata, sink_uuid):
         raise _AlreadyCommitted(table)
     check(metadata)
+    _check_metadata_path(table)
     if metadata.format_version > 2:
         msg = "the table was upgraded to format v3 during the write"
         raise ValidationException(msg)

@@ -320,9 +320,14 @@ def _delete_positions(
     except CommitStateUnknownException as error:
         error.add_note(unknown)
         raise
-    except Exception as error:
+    except BaseException as error:
         paths = [f.file_path for f in replace.delete_files]
-        if state is None or not paths or state.remove_unless_landed(paths):
+        # an interrupted request may still land
+        if (
+            state is None
+            or not paths
+            or (not replace.pending and state.remove_unless_landed(paths))
+        ):
             error.add_note(refused)
         else:
             error.add_note(
