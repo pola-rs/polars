@@ -775,6 +775,14 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["r"],
             [(2,), (2,), (3,), (3,)],
         ),
+        (
+            """
+            SELECT xs, (SELECT COUNT(*) FROM (VALUES (1), (1)) t(k) WHERE k = xs) AS v
+            FROM (VALUES ([1,2])) a(xs) CROSS JOIN UNNEST(xs) u(xs) ORDER BY 1
+            """,
+            ["xs", "v"],
+            [(1, 2), (2, 0)],
+        ),
     ],
 )
 def test_columns_of_nested_query(

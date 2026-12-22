@@ -358,12 +358,10 @@ impl Relation {
         }
     }
 
-    /// Whether a name can qualify its columns. `UNNEST` of a column adds its columns to the
-    /// relation before it.
-    fn can_qualify(&self) -> bool {
-        let is_unnest = matches!(&*self.factor, TableFactor::UNNEST { array_exprs, .. }
-            if !array_exprs.iter().all(|e| matches!(strip_nested(e), SQLExpr::Array(_))));
-        !is_unnest
+    /// Whether it is an `UNNEST` of a column, which adds its columns to the relation before it.
+    fn is_unnest_of_column(&self) -> bool {
+        matches!(&*self.factor, TableFactor::UNNEST { array_exprs, .. }
+            if !array_exprs.iter().all(|e| matches!(strip_nested(e), SQLExpr::Array(_))))
     }
 }
 
@@ -1432,6 +1430,12 @@ impl Binder<'_> {
         let has_column = |relation: &&Relation| has_column_named(relation, name);
         let mut relations: Vec<Relation> =
             from.relations.iter().filter(has_column).cloned().collect();
+        // `UNNEST` of a column may give its name to the new one, which replaces it.
+        if let Some(unnest) = relations.iter().rposition(Relation::is_unnest_of_column)
+            && relations.len() > 1
+        {
+            return Found::One(relations.swap_remove(unnest));
+        }
         if relations.len() > 1
             && let Some(key) = from.keys.get(name)
             && relations
@@ -1637,7 +1641,7 @@ impl Binder<'_> {
             }
             return if is_own && !qualify {
                 match own_path(parts) {
-                    Some(path) if relation.can_qualify() => {
+                    Some(path) if !relation.is_unnest_of_column() => {
                         Some(self.own_column(&relation, parts).unwrap_or(path))
                     },
                     path => path,
@@ -1696,7 +1700,7 @@ impl Binder<'_> {
         column: &[Ident],
     ) -> Option<SQLExpr> {
         let Some(mut parts) = self.qualifier(depth, relation) else {
-            if relation.can_alias && relation.can_qualify() {
+            if relation.can_alias && !relation.is_unnest_of_column() {
                 self.add_alias(relation);
                 return None;
             }
@@ -1727,7 +1731,9 @@ impl Binder<'_> {
     /// The name of `relation`, a relation of the block at `depth`, or `None` if it can't be told
     /// apart from the relations and columns of the blocks in between.
     fn qualifier(&self, depth: usize, relation: &Relation) -> Option<Vec<Ident>> {
-        let qualifier = relation.qualifier().filter(|_| relation.can_qualify())?;
+        let qualifier = relation
+            .qualifier()
+            .filter(|_| !relation.is_unnest_of_column())?;
         let mut parts = qualifier.clone();
         parts.push(Ident::new("*"));
         let is_unique = || {
@@ -1755,7 +1761,8 @@ impl Binder<'_> {
     fn outer_name(&mut self, depth: usize, name: &Ident) -> Option<SQLExpr> {
         let mut parts = vec![Ident::new(OUTER)];
         let relations = self.blocks[depth].from.relations.iter();
-        let mut relations = relations.filter(|relation| !relation.hidden && relation.can_qualify());
+        let mut relations =
+            relations.filter(|relation| !relation.hidden && !relation.is_unnest_of_column());
         if let Some(qualifier) = relations
             .clone()
             .find_map(|relation| self.qualifier(depth, relation))
