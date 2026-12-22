@@ -1437,7 +1437,7 @@ def test_sql_uses_storage_key_of_environment(
 
         do_GET = do_HEAD
 
-        def log_message(self, *_: Any) -> None:
+        def log_message(self, format: str, *args: Any) -> None:
             pass
 
     for name in [n for n in os.environ if n.startswith(("AZURE_", "GOOGLE_"))]:
