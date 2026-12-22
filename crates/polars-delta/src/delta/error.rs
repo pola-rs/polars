@@ -35,13 +35,13 @@ pub(super) fn from_kernel(context: &str, error: KernelError) -> FfiError {
     FfiError::new(kind, format!("delta: {context}: {error}"))
 }
 
-pub(super) fn missing_version(error: &KernelError) -> Option<u64> {
+pub(super) fn missing_protocol_or_metadata(error: &KernelError) -> bool {
     match error {
-        KernelError::Backtraced { source, .. } => missing_version(source),
-        KernelError::MissingVersion(version) | KernelError::UnpublishedVersion(version) => {
-            Some(*version)
-        },
-        _ => None,
+        KernelError::Backtraced { source, .. } => missing_protocol_or_metadata(source),
+        KernelError::MissingProtocol
+        | KernelError::MissingMetadata
+        | KernelError::MissingMetadataAndProtocol => true,
+        _ => false,
     }
 }
 

@@ -94,6 +94,159 @@ mod tests {
         write_commit(root, 1, &format!("{v1}\n"));
     }
 
+    fn resolve(root: &Path, version: Option<i64>) -> PluginResult<(OutputHeader, Schema)> {
+        let table_uri = uri(root);
+        let storage = DeltaStorage::new(&table_uri, None).unwrap();
+        let host = HostCtx::new(Arc::new(storage));
+        unsafe {
+            plan_schema(
+                &host.host(),
+                &Request {
+                    table_uri,
+                    version,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn future_versions_use_bounded_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_table(root, "");
+        const LIMIT: usize = 8;
+        for version in [10_000_000, i64::MAX] {
+            let host = TestHost::with_listing_limit(LIMIT);
+            let error = schema_at(
+                host.host(),
+                &Request {
+                    table_uri: uri(root),
+                    version: Some(version),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                host.listings() <= LIMIT,
+                "version {version}: {}",
+                host.listings()
+            );
+            assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_historical_pin_survives_an_unsupported_latest_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_table(root, "");
+        write_commit(
+            root,
+            2,
+            r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#,
+        );
+        assert_eq!(resolve(root, Some(1)).unwrap().0.version, 1);
+        assert_eq!(
+            resolve(root, None).unwrap_err().kind(),
+            FfiErrorKind::INVALID_OPERATION,
+        );
+    }
+
+    #[test]
+    fn column_mapping_must_be_visible_in_the_reader_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mapped_part = r#"{\"name\":\"part\",\"type\":\"string\",\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":1,\"delta.columnMapping.physicalName\":\"col-1\"}}"#;
+        let mapped = metadata(
+            mapped_part,
+            r#""delta.columnMapping.mode":"name","delta.columnMapping.maxColumnId":"1""#,
+        );
+        let implicit_v2 = r#"{"protocol":{"minReaderVersion":2,"minWriterVersion":5}}"#;
+        let protocol_v3 = |reader_features| {
+            format!(
+                r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":[{reader_features}],"writerFeatures":["columnMapping"]}}}}"#
+            )
+        };
+
+        write_commit(root, 0, &format!("{implicit_v2}\n{mapped}\n"));
+        let header = resolve(root, None).unwrap().0;
+        assert_eq!(header.min_reader_version, 2);
+        assert_eq!(header.reader_features, None);
+
+        let v3 = protocol_v3(r#""columnMapping""#);
+        write_commit(root, 1, &v3);
+        let header = resolve(root, None).unwrap().0;
+        assert_eq!(header.min_reader_version, 3);
+        assert_eq!(header.reader_features.unwrap(), ["columnMapping"]);
+
+        write_commit(root, 2, &protocol_v3(""));
+        let error = resolve(root, None).unwrap_err();
+        assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+        assert!(error.message().contains("columnMapping"), "{error:?}");
+    }
+
+    #[test]
+    fn checkpoint_cannot_replace_the_history_of_an_older_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // These log files come from a deltalake 1.6.6 table with five one-row appends and a
+        // checkpoint at version 3. The data files are unnecessary for schema resolution.
+        let v0 = include_str!("../../tests/fixtures/checkpoint/00000000000000000000.json");
+        write_commit(root, 0, v0);
+        write_commit(
+            root,
+            1,
+            include_str!("../../tests/fixtures/checkpoint/00000000000000000001.json"),
+        );
+        let v2 = include_str!("../../tests/fixtures/checkpoint/00000000000000000002.json");
+        // Repeat protocol and metadata at version 2, so the log still yields a header
+        // after commit 0 is pruned, even though the first added file has been lost.
+        let actions: Vec<_> = v0
+            .lines()
+            .filter(|line| line.starts_with("{\"protocol\"") || line.starts_with("{\"metaData\""))
+            .collect();
+        write_commit(root, 2, &format!("{v2}{}\n", actions.join("\n")));
+        write_commit(
+            root,
+            3,
+            include_str!("../../tests/fixtures/checkpoint/00000000000000000003.json"),
+        );
+        write_commit(
+            root,
+            4,
+            include_str!("../../tests/fixtures/checkpoint/00000000000000000004.json"),
+        );
+
+        let log = root.join("_delta_log");
+        fs::write(
+            log.join("00000000000000000003.checkpoint.parquet"),
+            include_bytes!(
+                "../../tests/fixtures/checkpoint/00000000000000000003.checkpoint.parquet"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            log.join("_last_checkpoint"),
+            include_bytes!("../../tests/fixtures/checkpoint/_last_checkpoint"),
+        )
+        .unwrap();
+
+        assert_eq!(resolve(root, Some(2)).unwrap().0.version, 2);
+        fs::remove_file(log.join("00000000000000000000.json")).unwrap();
+
+        let (latest, schema) = resolve(root, None).unwrap();
+        assert_eq!(latest.version, 4);
+        assert_eq!(schema.field(1).name(), "payload");
+        // Version 3 can be opened using only the checkpoint at that version.
+        fs::remove_file(log.join("00000000000000000003.json")).unwrap();
+        assert_eq!(resolve(root, Some(3)).unwrap().0.version, 3);
+        for version in [2, 1, 0] {
+            let error = resolve(root, Some(version)).unwrap_err();
+            assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT, "{error:?}");
+        }
+    }
+
     #[test]
     fn schema_header_matches_the_requested_snapshot() {
         let dir = tempfile::tempdir().unwrap();

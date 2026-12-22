@@ -49,6 +49,8 @@ struct State {
     handles: Mutex<(usize, usize)>,
     /// How many `storage_get_range` calls were made.
     range_reads: AtomicUsize,
+    listings: AtomicUsize,
+    listing_limit: usize,
 }
 
 pub type Store = Arc<dyn ObjectStore>;
@@ -172,7 +174,16 @@ unsafe extern "C" fn storage_list(
     after: FfiOption<FfiStr>,
 ) -> FfiFuture<FfiResult<FfiVec<ListEntry>>> {
     use futures::TryStreamExt;
-    let (store, reverse) = (store_of(s), storage_of(s).reverse_listings);
+    let storage = storage_of(s);
+    let n = storage.state.listings.fetch_add(1, Ordering::Relaxed);
+    if n >= storage.state.listing_limit {
+        return std::future::ready(FfiResult::Err(FfiError::new(
+            FfiErrorKind::IO,
+            "test listing budget exceeded",
+        )))
+        .into_ffi();
+    }
+    let (store, reverse) = (storage.store.clone(), storage.reverse_listings);
     let prefix = prefix.as_str().unwrap().to_owned();
     let after = after.into_option().map(|a| a.as_str().unwrap().to_owned());
     spawn(async move {
@@ -224,20 +235,26 @@ unsafe extern "C" fn log(ctx: *const c_void, msg: FfiStr) {
 impl TestHost {
     /// Boxed: the plugin keeps pointers into the vtable.
     pub fn new() -> Box<Self> {
-        Self::with_listing_order(false)
+        Self::with_listing_options(false, usize::MAX)
     }
 
     /// A host whose listings come back in descending key order, which the contract allows.
     pub fn reversed_listings() -> Box<Self> {
-        Self::with_listing_order(true)
+        Self::with_listing_options(true, usize::MAX)
     }
 
-    fn with_listing_order(reverse_listings: bool) -> Box<Self> {
+    pub fn with_listing_limit(listing_limit: usize) -> Box<Self> {
+        Self::with_listing_options(false, listing_limit)
+    }
+
+    fn with_listing_options(reverse_listings: bool, listing_limit: usize) -> Box<Self> {
         let state = Arc::new(State {
             messages: Mutex::new(vec![]),
             reverse_listings,
             handles: Mutex::new((0, 0)),
             range_reads: AtomicUsize::new(0),
+            listings: AtomicUsize::new(0),
+            listing_limit,
         });
         let vtable = delta_v1::Host {
             ctx: Arc::as_ptr(&state) as *const c_void,
@@ -259,6 +276,10 @@ impl TestHost {
     /// The host as the plugin sees it; valid while `self` lives.
     pub fn host(&self) -> Host<'_> {
         unsafe { Host::from_raw(&self.vtable).unwrap() }
+    }
+
+    pub fn listings(&self) -> usize {
+        self.state.listings.load(Ordering::Relaxed)
     }
 
     /// The range reads made so far.

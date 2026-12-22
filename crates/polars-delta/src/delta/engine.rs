@@ -171,11 +171,15 @@ mod tests {
     #[test]
     fn signed_urls_are_refused_before_reading() {
         let host = TestHost::new();
-        let root = Url::parse("file:///table/").unwrap();
-        let storage = block_on(host.host().get_storage(root.as_str())).unwrap();
+        let root = Url::parse("https://example.invalid/table/").unwrap();
+        // The callbacks back this synthetic HTTPS origin with local storage.
+        let storage = block_on(host.host().get_storage("file:///table/")).unwrap();
         let engine = HostEngine::new(storage, &root);
         let sidecar = FileMeta {
-            location: Url::parse("https://example.invalid/sidecar?X-Amz-Signature=secret").unwrap(),
+            location: Url::parse(
+                "https://example.invalid/table/_delta_log/_sidecars/a.parquet?token=secret",
+            )
+            .unwrap(),
             last_modified: 0,
             size: 256,
         };
@@ -186,6 +190,7 @@ mod tests {
                 err.expect("expected a signed URL refusal"),
             );
             assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT);
+            assert!(err.message().contains("HTTP(S) URLs with a query"));
             assert!(!err.message().contains("secret"));
         };
         refused(

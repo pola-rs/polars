@@ -1,7 +1,9 @@
 //! Resolve one Kernel snapshot over the host's storage.
-use delta_kernel::history_manager::{HistoryCommitType, latest_version_as_of};
+use delta_kernel::history_manager::{HistoryCommitType, get_earliest_commit, latest_version_as_of};
+use delta_kernel::log_segment_files::list_delta_log_from_storage;
 use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::{KernelError, Snapshot};
+use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
+use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
 use futures::executor::block_on;
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 use polars_io_ext_ffi::delta_v1::{OutputHeader, Request};
@@ -9,7 +11,7 @@ use url::Url;
 
 use super::engine::{HostEngine, check_url};
 use super::error::{
-    catalog_required_or_read_refused, from_kernel, missing_version, with_read_refusal,
+    catalog_required_or_read_refused, from_kernel, missing_protocol_or_metadata, with_read_refusal,
 };
 use super::host::{Host, PluginResult};
 
@@ -59,32 +61,63 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         }
         with_read_refusal(builder.build(&engine), storage.refusal())
     };
-    let mut snapshot = snapshot_at(version).map_err(|error| {
-        if let (Some(requested), Some(missing)) = (version, missing_version(&error)) {
-            // Kernel reports the first unavailable version. An earlier gap can mean the
-            // request is past the end of the log or that part of the table history is missing.
-            let unavailable = if requested == missing {
-                true
-            } else if missing < requested {
-                match snapshot_at(None) {
-                    Ok(latest) => latest.version() < requested,
-                    Err(error) if catalog_required_or_read_refused(&error) => {
-                        return from_kernel("cannot open the latest snapshot", error);
-                    },
-                    Err(_) => false,
-                }
-            } else {
-                false
-            };
-            if unavailable {
-                return FfiError::new(
-                    FfiErrorKind::INVALID_INPUT,
-                    format!("Delta version {requested} does not exist"),
-                );
+    let open_error = |error| from_kernel("cannot open the snapshot", error);
+    let log_root = root.join("_delta_log/").expect("validated table root");
+    let pin_error = |version, error, check_history| {
+        if check_history || missing_protocol_or_metadata(&error) {
+            // A surviving JSON commit may lack protocol and metadata after log cleanup.
+            // Distinguish that case from a malformed table or an interior gap.
+            let earliest = with_read_refusal(
+                get_earliest_commit(&engine, &log_root, None, HistoryCommitType::Recreatable),
+                storage.refusal(),
+            );
+            match earliest {
+                Ok(earliest) if version < earliest => return missing_history(version),
+                Err(error) if catalog_required_or_read_refused(&error) => {
+                    return open_error(error);
+                },
+                _ => {},
             }
         }
-        from_kernel("cannot open the snapshot", error)
-    })?;
+        open_error(error)
+    };
+    let open_pin =
+        |version| snapshot_at(Some(version)).map_err(|error| pin_error(version, error, false));
+    let mut snapshot = if let Some(requested) = version {
+        // Kernel searches backward in fixed-size windows when opening a version without a
+        // usable checkpoint hint. Avoid that search when the requested version is absent.
+        let present = with_read_refusal(
+            contains_version(&engine, &log_root, requested),
+            storage.refusal(),
+        )
+        .map_err(open_error)?;
+        if present {
+            open_pin(requested)?
+        } else {
+            // Resolve the latest snapshot only on a miss. An unsupported protocol upgrade
+            // must not affect an otherwise readable historical pin.
+            let latest = snapshot_at(None)
+                .map_err(|error| from_kernel("cannot open the latest snapshot", error))?;
+            match requested.cmp(&latest.version()) {
+                std::cmp::Ordering::Equal => latest,
+                std::cmp::Ordering::Greater => {
+                    return Err(FfiError::new(
+                        FfiErrorKind::INVALID_INPUT,
+                        format!("Delta version {requested} does not exist"),
+                    ));
+                },
+                std::cmp::Ordering::Less => {
+                    return Err(pin_error(
+                        requested,
+                        KernelError::MissingVersion(requested),
+                        true,
+                    ));
+                },
+            }
+        }
+    } else {
+        snapshot_at(None).map_err(open_error)?
+    };
     if let Some(timestamp) = request.timestamp_ms {
         if snapshot.table_properties().enable_in_commit_timestamps == Some(true) {
             return Err(FfiError::new(
@@ -98,10 +131,20 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         )
         .map_err(|error| from_kernel("cannot resolve the snapshot timestamp", error))?;
         if commit.version != snapshot.version() {
-            snapshot = snapshot_at(Some(commit.version))
-                .map_err(|error| from_kernel("cannot open the snapshot", error))?;
+            snapshot = open_pin(commit.version)?;
         }
     }
+    let segment = snapshot.log_segment();
+    if segment.checkpoint_version.is_none()
+        && !segment
+            .listed
+            .ascending_commit_files
+            .first()
+            .is_some_and(|file| file.version == 0)
+    {
+        return Err(missing_history(snapshot.version()));
+    }
+
     if request.verbose {
         host.log(&format!(
             "delta: snapshot at version {} built in {:.1} ms",
@@ -112,9 +155,38 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
     Ok(snapshot)
 }
 
+fn contains_version(engine: &HostEngine, log_root: &Url, version: u64) -> KernelResult<bool> {
+    let storage = engine.storage_handler();
+    for file in list_delta_log_from_storage(storage.as_ref(), log_root, version, version, None)? {
+        let file = file?;
+        if file.is_commit() || file.is_checkpoint() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn missing_history(version: u64) -> FfiError {
+    FfiError::new(
+        FfiErrorKind::INVALID_INPUT,
+        format!("Delta version {version} has no complete history from commit 0 or a checkpoint"),
+    )
+}
+
 pub(super) fn header(snapshot: &Snapshot) -> PluginResult<OutputHeader> {
     let config = snapshot.table_configuration();
     let protocol = config.protocol();
+    if protocol.min_reader_version() == 3
+        && config.column_mapping_mode() != ColumnMappingMode::None
+        && !protocol
+            .reader_features()
+            .is_some_and(|features| features.contains(&TableFeature::ColumnMapping))
+    {
+        return Err(FfiError::new(
+            FfiErrorKind::INVALID_ARGUMENT,
+            "Delta column mapping requires columnMapping in the reader features",
+        ));
+    }
     let version = i64::try_from(snapshot.version()).map_err(|_| {
         FfiError::new(
             FfiErrorKind::INVALID_OPERATION,
