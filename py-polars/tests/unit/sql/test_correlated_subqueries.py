@@ -3852,3 +3852,12 @@ def test_qualifier_reads_outer_relation_before_select_alias(nested: bool) -> Non
         inner = f"SELECT d.v FROM ({inner}) AS d"
     query = f"SELECT l.v FROM (VALUES (1)) AS o(k), LATERAL ({inner}) AS l"
     assert pl.SQLContext().execute(query, eager=True).rows() == [(10,)]
+
+
+def test_lateral_alias_not_in_its_own_scope() -> None:
+    query = """
+    SELECT l.v FROM (VALUES (1, {'k': 0})) AS o(x, l), LATERAL (
+        SELECT d.v FROM (SELECT {'k': 2} AS l, l.k AS v) AS d WHERE o.x > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]

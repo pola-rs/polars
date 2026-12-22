@@ -2653,12 +2653,17 @@ impl SQLContext {
         }
     }
 
-    /// Whether `name` names a relation of the FROM being planned.
-    pub(crate) fn is_active_relation(&self, name: &str) -> bool {
-        let qualifier = [Ident::new(name)];
+    /// Whether `name` names a relation of the FROM being planned, one before the relation
+    /// `before` if that is given.
+    pub(crate) fn is_active_relation(&self, name: &str, before: Option<&Ident>) -> bool {
+        let named = |relation: &RelationName, ident: &Ident| {
+            relation.named_by(std::slice::from_ref(ident), false)
+        };
+        let name = Ident::new(name);
         self.active_relations
             .iter()
-            .any(|relation| relation.named_by(&qualifier, false))
+            .take_while(|relation| before.is_none_or(|before| !named(relation, before)))
+            .any(|relation| named(relation, &name))
     }
 
     /// Make the relations of `from` the ones a qualified column may name.

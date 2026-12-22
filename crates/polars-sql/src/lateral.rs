@@ -190,11 +190,12 @@ impl<'a> LateralScope<'a> {
         block: &'a LateralBlock,
         clauses: Clauses,
         unscoped: usize,
+        alias: &'a Ident,
     ) -> Self {
         Self {
             block,
             clauses,
-            nested: NestedScopes::new(ctx, unscoped),
+            nested: NestedScopes::in_lateral(ctx, unscoped, alias),
         }
     }
 
@@ -233,8 +234,6 @@ impl<'a> LateralScope<'a> {
 struct OuterColumns<'a> {
     ctx: &'a SQLContext,
     outer_schema: &'a Schema,
-    /// The name of the derived table, which is not in scope inside it.
-    alias: &'a Ident,
     unnest: Option<&'a SQLExpr>,
     scope: LateralScope<'a>,
     found: Vec<SQLExpr>,
@@ -359,7 +358,7 @@ impl OuterColumns<'_> {
             let name = clause.name;
             // The first part of a qualified name reads an outer relation before an alias.
             let is_bound = if clause.qualified {
-                *name != self.alias.value && self.ctx.is_active_relation(&name)
+                self.scope.nested.is_outer_relation(&name)
             } else {
                 inner.aliases.iter().any(|alias| alias.value == *name)
             };
@@ -1410,13 +1409,13 @@ impl SQLContext {
             let mut outer = OuterColumns {
                 ctx: self,
                 outer_schema: &left_schema,
-                alias: &alias.name,
                 unnest,
                 scope: LateralScope::new(
                     self,
                     block,
                     block_clauses(select, order_by),
                     if is_set_operation { 0 } else { 1 },
+                    &alias.name,
                 ),
                 found: Vec::new(),
             };
@@ -1556,7 +1555,7 @@ impl SQLContext {
                 let clauses = block_clauses(select, None);
                 let mut reader = ReadDomain {
                     columns,
-                    scope: LateralScope::new(self, block, clauses, 0),
+                    scope: LateralScope::new(self, block, clauses, 0, &alias.name),
                 };
                 reader.read_fields(select);
                 let _ = dyn_visit::visit_mut(select, &mut reader);
@@ -1565,7 +1564,7 @@ impl SQLContext {
             let clauses = block_clauses(query.body.as_select()?, query.order_by.as_ref());
             let mut reader = ReadDomain {
                 columns: &columns_per_block[0],
-                scope: LateralScope::new(self, &blocks[0], clauses, 1),
+                scope: LateralScope::new(self, &blocks[0], clauses, 1, &alias.name),
             };
             let _ = dyn_visit::visit_mut(&mut query, &mut reader);
         }

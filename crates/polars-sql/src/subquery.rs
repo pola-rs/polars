@@ -4053,6 +4053,8 @@ pub(crate) fn from_only(select: &Select) -> Select {
 pub(crate) struct NestedScopes<'a> {
     ctx: &'a SQLContext,
     unscoped: usize,
+    /// The LATERAL derived table that the queries are in, which reads the relations before it.
+    lateral: Option<&'a Ident>,
     depth: usize,
     scopes: Vec<BlockScope>,
 }
@@ -4062,9 +4064,23 @@ impl<'a> NestedScopes<'a> {
         Self {
             ctx,
             unscoped,
+            lateral: None,
             depth: 0,
             scopes: Vec::new(),
         }
+    }
+
+    /// The scopes of the queries in the LATERAL derived table `alias`.
+    pub(crate) fn in_lateral(ctx: &'a SQLContext, unscoped: usize, alias: &'a Ident) -> Self {
+        Self {
+            lateral: Some(alias),
+            ..Self::new(ctx, unscoped)
+        }
+    }
+
+    /// Whether `name` names a relation of the query around the nested queries.
+    pub(crate) fn is_outer_relation(&self, name: &str) -> bool {
+        self.ctx.is_active_relation(name, self.lateral)
     }
 
     pub(crate) fn enter(&mut self, query: &Query) {
@@ -4106,7 +4122,7 @@ impl<'a> NestedScopes<'a> {
     pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
         let root = &parts[0].value;
         // A qualifier reads an outer relation before a SELECT item.
-        let is_relation = self.ctx.is_active_relation(root);
+        let is_relation = self.is_outer_relation(root);
         self.scopes.iter_mut().rev().all(|scope| {
             match_qualifier(parts, scope.names[scope.visible()].iter().flatten()).is_none()
                 && (is_relation || !scope.may_read_item(root, true))
