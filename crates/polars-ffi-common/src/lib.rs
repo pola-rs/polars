@@ -3,6 +3,7 @@
 //! The layout and meaning of a released type never change: a different layout is a new type.
 //! Contracts that use these types rely on this.
 
+mod alloc;
 mod arc;
 mod future;
 mod option;
