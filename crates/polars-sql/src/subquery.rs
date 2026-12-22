@@ -3,7 +3,7 @@
 //! Subquery shapes the rewrites can't soundly express return `None` so the
 //! caller falls back to the generic filter path.
 use std::borrow::Cow;
-use std::ops::{ControlFlow, Range};
+use std::ops::ControlFlow;
 
 use polars_core::prelude::*;
 use polars_core::utils::try_get_supertype;
@@ -21,18 +21,16 @@ use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
     AccessExpr, BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr,
-    Ident, LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderBy, OrderByKind, Query,
-    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
-    UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
+    Ident, LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select,
+    SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator,
+    Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
 use crate::catalog::CatalogSpellings;
-use crate::clause_scope::{Clause, Clauses};
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
-    declared_relations, flatten_and_conditions, get_table_name, join_idents, match_qualifier,
-    relation_name, rename_items,
+    declared_relations, factor_relations, flatten_and_conditions, get_table_name, join_idents,
+    match_qualifier, relation_name,
 };
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
@@ -1008,7 +1006,7 @@ impl SQLContext {
                         .is_break()
                     });
                     let reads_outer_only = !reads_alias
-                        && !reads_inner_column(&ob.expr, inner_names, inner_schema)
+                        && !reads_inner_column(&ob.expr, inner_names)
                         && !expr_contains_subquery(&ob.expr)
                         && matches!(
                             outer_ctx.try_parse_outer_only_expr(&ob.expr, outer_schema),
@@ -1456,86 +1454,46 @@ impl SQLContext {
 
     // Which inputs of a join the subqueries in `expr` name relations of, as
     // `(reads_left, reads_right)`. `None` if `expr` names a relation of an input that the
-    // alias of a nested join hides. A qualified column of a subquery binds to the
-    // innermost query that declares its relation or has a struct column of its name; one
-    // that a query between may bind is not counted.
+    // alias of a nested join hides.
     pub(crate) fn subqueries_join_inputs(
         &self,
         expr: &SQLExpr,
         tbl_left: &TableInfo,
         tbl_right: &TableInfo,
     ) -> Option<(bool, bool)> {
-        // The relations a query declares and the schema of its FROM, if it is resolved.
-        struct Scope {
-            declared: Vec<RelationName>,
-            schema: Option<Arc<Schema>>,
-        }
-
-        enum Binds {
-            Local,
-            Unknown,
-            Outer,
-        }
-
         struct Reads<'a> {
             ctx: &'a SQLContext,
             left: &'a TableInfo,
             right: &'a TableInfo,
-            scopes: Vec<Scope>,
+            declared: Declared<'a>,
+            query_depth: usize,
             reads_left: bool,
             reads_right: bool,
             hidden: bool,
-        }
-
-        impl Reads<'_> {
-            fn binds(&self, parts: &[Ident]) -> Binds {
-                for scope in self.scopes.iter().rev() {
-                    if match_qualifier(parts, scope.declared.iter()).is_some() {
-                        return Binds::Local;
-                    }
-                    match &scope.schema {
-                        Some(schema) => {
-                            if matches!(schema.get(&parts[0].value), Some(DataType::Struct(_))) {
-                                return Binds::Local;
-                            }
-                        },
-                        None => return Binds::Unknown,
-                    }
-                }
-                Binds::Outer
-            }
         }
 
         impl Visitor for Reads<'_> {
             type Break = ();
 
             fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-                let spellings = self.ctx.catalog_spellings();
-                let scope = match query.body.as_ref() {
-                    SetExpr::Select(select) if query.with.is_none() => Scope {
-                        declared: declared_relations(&select.from, spellings),
-                        schema: match select.from.is_empty() {
-                            true => Some(Default::default()),
-                            false => self
-                                .ctx
-                                .isolated()
-                                .resolve_subquery_from(select)
-                                .ok()
-                                .flatten()
-                                .map(|(_, _, schema)| schema),
-                        },
-                    },
-                    _ => Scope {
-                        declared: declared_anywhere(query, spellings),
-                        schema: None,
-                    },
-                };
-                self.scopes.push(scope);
+                self.query_depth += 1;
+                self.declared.enter_query(query);
                 ControlFlow::Continue(())
             }
 
             fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-                self.scopes.pop();
+                self.query_depth -= 1;
+                self.declared.leave();
+                ControlFlow::Continue(())
+            }
+
+            fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+                self.declared.enter_select(select);
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<()> {
+                self.declared.leave();
                 ControlFlow::Continue(())
             }
 
@@ -1543,13 +1501,13 @@ impl SQLContext {
                 let SQLExpr::CompoundIdentifier(parts) = expr else {
                     return ControlFlow::Continue(());
                 };
-                let in_subquery = !self.scopes.is_empty();
-                if in_subquery && !matches!(self.binds(parts), Binds::Outer) {
+                if !self.declared.is_outer(expr) {
                     return ControlFlow::Continue(());
                 }
                 let Ok(Some((name, _))) = self.ctx.resolve_qualifier(parts) else {
                     return ControlFlow::Continue(());
                 };
+                let in_subquery = self.query_depth > 0;
                 if self.ctx.is_right_relation(&name, self.right) {
                     self.reads_right |= in_subquery;
                 } else if self.ctx.is_joined_relation(&name, self.left) {
@@ -1566,7 +1524,8 @@ impl SQLContext {
             ctx: self,
             left: tbl_left,
             right: tbl_right,
-            scopes: Vec::new(),
+            declared: Declared::new(self.catalog_spellings()),
+            query_depth: 0,
             reads_left: false,
             reads_right: false,
             hidden: false,
@@ -2120,19 +2079,10 @@ impl SQLContext {
         }
     }
 
-    /// Whether `expr` reads no column of the inner relations `inner_names` and no alias of
-    /// `select`: none outside of its subqueries, which each plan on their own.
-    fn reads_no_inner_column(
-        &self,
-        expr: &SQLExpr,
-        select: &Select,
-        inner_names: &[RelationName],
-        inner_schema: &Schema,
-    ) -> bool {
+    /// Whether `expr` reads no column of the inner relations `inner_names`: none outside of its subqueries, which each plan on their own.
+    fn reads_no_inner_column(&self, expr: &SQLExpr, inner_names: &[RelationName]) -> bool {
         struct Parts<'a> {
             inner_names: &'a [RelationName],
-            inner_schema: &'a Schema,
-            aliases: Vec<&'a str>,
             query_depth: usize,
             subqueries: Vec<Query>,
         }
@@ -2161,12 +2111,8 @@ impl SQLContext {
                     SQLExpr::Function(_)
                     | SQLExpr::Wildcard(_)
                     | SQLExpr::QualifiedWildcard(..) => true,
-                    SQLExpr::Identifier(ident) => {
-                        self.aliases.contains(&ident.value.as_str())
-                            || reads_inner_column(expr, self.inner_names, self.inner_schema)
-                    },
-                    SQLExpr::CompoundIdentifier(_) => {
-                        reads_inner_column(expr, self.inner_names, self.inner_schema)
+                    SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_) => {
+                        reads_inner_column(expr, self.inner_names)
                     },
                     _ => false,
                 };
@@ -2178,18 +2124,8 @@ impl SQLContext {
             }
         }
 
-        let aliases = select
-            .projection
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str()),
-                _ => None,
-            })
-            .collect();
         let mut parts = Parts {
             inner_names,
-            inner_schema,
-            aliases,
             query_depth: 0,
             subqueries: Vec::new(),
         };
@@ -2270,7 +2206,7 @@ impl SQLContext {
                 .partition(|conj| {
                     expr_contains_subquery(conj)
                         && !contains_random(*conj, true)
-                        && self.reads_no_inner_column(conj, select, &inner_names, &inner_schema)
+                        && self.reads_no_inner_column(conj, &inner_names)
                 });
             let Some(outer) =
                 combine_conditions(outer.into_iter().cloned().collect(), SQLBinaryOperator::And)
@@ -2935,10 +2871,7 @@ fn correlation_key_pair(
 
 // Whether every column the expression references resolves to the inner relation,
 // so it can be evaluated against the inner frame alone. A qualified name resolves
-// through its qualifier: an inner relation's name or alias, or an inner struct
-// column, counts as inner.
-// An unqualified name binds to the innermost scope that has it, so the inner
-// schema wins over the outer one.
+// through its qualifier: an inner relation's name or alias counts as inner.
 fn binds_to_inner_relation(
     expr: &SQLExpr,
     inner_names: &[RelationName],
@@ -3012,17 +2945,15 @@ fn binds_to_inner_column(
         SQLExpr::Identifier(ident) => inner_schema.contains(&ident.value),
         SQLExpr::CompoundIdentifier(parts) => match match_qualifier(parts, inner_names.iter()) {
             Some((_, len)) => inner_schema.contains(&parts[len].value),
-            // A field of an inner struct column (`s.f`), which an outer relation `s`
-            // doesn't hide.
-            None => matches!(inner_schema.get(&parts[0].value), Some(DataType::Struct(_))),
+            None => false,
         },
         _ => true,
     }
 }
 
 // Classify a correlation operand as an inner- or outer-query column and return
-// its column name in that frame. `None` for non-identifiers or names in neither
-// schema.
+// its column name in that frame. An unqualified name is an inner one. `None` for
+// non-identifiers or names in neither schema.
 fn classify_correlation_column(
     expr: &SQLExpr,
     inner_schema: &Schema,
@@ -3034,20 +2965,12 @@ fn classify_correlation_column(
         SQLExpr::Identifier(ident) => (None, ident.value.as_str()),
         SQLExpr::CompoundIdentifier(parts) => {
             // A relation of the outer query is outer (so same-named columns like
-            // `o.id = c.id` resolve). Any other qualifier, or a struct column of the
-            // subquery, is not an outer column.
+            // `o.id = c.id` resolve). Any other qualifier is not an outer column.
             let (side, q, len) = match inner.resolve_qualifier(parts)? {
                 Some((q, len)) => (CorrelationSide::Inner, q, len),
                 None => match outer.resolve_qualifier(parts)? {
-                    Some((q, len))
-                        if !matches!(
-                            inner_schema.get(&parts[0].value),
-                            Some(DataType::Struct(_))
-                        ) =>
-                    {
-                        (CorrelationSide::Outer, q, len)
-                    },
-                    _ => return Ok(None),
+                    Some((q, len)) => (CorrelationSide::Outer, q, len),
+                    None => return Ok(None),
                 },
             };
             // A struct field is not a column of either frame.
@@ -3072,16 +2995,9 @@ fn classify_correlation_column(
                 .contains(name.as_str())
                 .then(|| (CorrelationSide::Outer, name.into()))
         },
-        // An unqualified name binds to the innermost scope that holds it. An
-        // outer one raises if it is ambiguous between the outer joins.
-        None => match (inner_schema.contains(name), outer_schema.contains(name)) {
-            (true, _) => Some((CorrelationSide::Inner, name.into())),
-            (false, true) => {
-                outer.check_unqualified_column(name)?;
-                Some((CorrelationSide::Outer, name.into()))
-            },
-            (false, false) => None,
-        },
+        None => inner_schema
+            .contains(name)
+            .then(|| (CorrelationSide::Inner, name.into())),
     })
 }
 
@@ -3558,33 +3474,92 @@ pub(crate) fn strip_nested(mut expr: &SQLExpr) -> &SQLExpr {
     expr
 }
 
-/// Call `f` on each compound identifier that `query` reads without naming one of
-/// its own relations.
+/// Call `f` on each qualified column that `query` reads from a query around it.
 pub(crate) fn visit_foreign_qualifiers(
     query: &Query,
     spellings: &CatalogSpellings,
     f: impl FnMut(&[Ident]) -> ControlFlow<()>,
 ) {
-    let declared = declared_anywhere(query, spellings);
-
-    struct Foreign<'a, F>(&'a [RelationName], F);
+    struct Foreign<'a, F>(Declared<'a>, F);
 
     impl<F: FnMut(&[Ident]) -> ControlFlow<()>> Visitor for Foreign<'_, F> {
         type Break = ();
 
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.0.enter_query(query);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.0.leave();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            self.0.enter_select(select);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<()> {
+            self.0.leave();
+            ControlFlow::Continue(())
+        }
+
         fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
             match expr {
-                SQLExpr::CompoundIdentifier(parts)
-                    if match_qualifier(parts, self.0.iter()).is_none() =>
-                {
-                    (self.1)(parts)
-                },
+                SQLExpr::CompoundIdentifier(parts) if self.0.is_outer(expr) => (self.1)(parts),
                 _ => ControlFlow::Continue(()),
             }
         }
     }
 
-    let _ = dyn_visit::visit(query, &mut Foreign(&declared, f));
+    let _ = dyn_visit::visit(query, &mut Foreign(Declared::new(spellings), f));
+}
+
+/// The relations of the queries that a visitor is in. A qualified name that names none of them
+/// reads a query further out (see `binder.rs`).
+pub(crate) struct Declared<'a> {
+    spellings: &'a CatalogSpellings,
+    scopes: Vec<Vec<RelationName>>,
+}
+
+impl<'a> Declared<'a> {
+    pub(crate) fn new(spellings: &'a CatalogSpellings) -> Self {
+        Self {
+            spellings,
+            scopes: Vec::new(),
+        }
+    }
+
+    /// Enters `query`, whose ORDER BY reads the relations of its only query block.
+    pub(crate) fn enter_query(&mut self, query: &Query) {
+        match query.body.as_ref() {
+            SetExpr::Select(select) => self.enter_select(select),
+            _ => self.scopes.push(Vec::new()),
+        }
+    }
+
+    pub(crate) fn enter_select(&mut self, select: &Select) {
+        self.scopes.push(select_relations(select, self.spellings));
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Whether `expr` is a column of a query around those entered.
+    pub(crate) fn is_outer(&self, expr: &SQLExpr) -> bool {
+        matches!(expr, SQLExpr::CompoundIdentifier(parts)
+            if !self.scopes.iter().any(|names| match_qualifier(parts, names.iter()).is_some()))
+    }
+}
+
+/// The names of the relations of the FROM of `select`.
+pub(crate) fn select_relations(select: &Select, spellings: &CatalogSpellings) -> Vec<RelationName> {
+    let factors = select.from.iter().flat_map(|tbl| {
+        std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|join| &join.relation))
+    });
+    factor_relations(factors, spellings)
 }
 
 /// The query blocks of `query`, without those of its nested queries.
@@ -3617,369 +3592,6 @@ pub(crate) fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a T
     }
 }
 
-/// The relations the query blocks of a nested query declare, without those of the queries
-/// nested in it, and the names of its SELECT items.
-struct BlockScope {
-    clauses: Clauses,
-    /// The query blocks without their projection and WHERE.
-    from_clauses: Vec<Select>,
-    /// The relation each FROM item declares.
-    names: Vec<Option<RelationName>>,
-    items: BlockItems,
-    /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
-    /// of a name, so the columns are not known.
-    has_ctes: bool,
-    /// The columns of each FROM item, and those after their joins, found when first asked
-    /// for. `None` if they are not known.
-    factor_columns: Vec<Option<Option<BlockColumns>>>,
-    joined_columns: Option<Option<BlockColumns>>,
-}
-
-/// The columns of a FROM item, and those that may be struct columns.
-#[derive(Default)]
-struct BlockColumns {
-    all: PlHashSet<PlSmallStr>,
-    structs: PlHashSet<PlSmallStr>,
-}
-
-impl BlockColumns {
-    fn add(&mut self, schema: &Schema) {
-        for (name, dtype) in schema.iter() {
-            self.all.insert(name.clone());
-            if matches!(dtype, DataType::Struct(_)) {
-                self.structs.insert(name.clone());
-            }
-        }
-    }
-
-    fn contains(&self, name: &str, is_struct: bool) -> bool {
-        if is_struct {
-            self.structs.contains(name)
-        } else {
-            self.all.contains(name)
-        }
-    }
-}
-
-/// The names that the SELECT items of a [`BlockScope`] have or may have.
-#[derive(Default)]
-struct BlockItems {
-    /// The aliases, and the names wildcards rename columns to.
-    aliases: PlHashSet<PlSmallStr>,
-    /// The names of the items that are a column or field.
-    columns: PlHashSet<PlSmallStr>,
-    /// The columns and fields that items without an alias read, which may name them.
-    read: PlHashSet<PlSmallStr>,
-    /// Whether an item without an alias is another expression, which the planner names.
-    unnamed: bool,
-    /// Whether an item may have any name: a wildcard of a struct column.
-    any: bool,
-}
-
-impl BlockItems {
-    /// The names of `items`, a query over the relations `relations`.
-    fn new<'a>(
-        items: impl Iterator<Item = &'a SelectItem>,
-        relations: &[Option<RelationName>],
-    ) -> Self {
-        let mut names = Self::default();
-        for item in items {
-            match item {
-                SelectItem::ExprWithAlias { alias, .. } => {
-                    names.aliases.insert(alias.value.as_str().into());
-                },
-                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
-                    names.aliases.extend(
-                        rename_items(options)
-                            .iter()
-                            .map(|rename| PlSmallStr::from(rename.alias.value.as_str())),
-                    );
-                },
-                SelectItem::UnnamedExpr(expr) => {
-                    match column_item_name(expr) {
-                        Some(name) => _ = names.columns.insert(name.value.as_str().into()),
-                        None => names.unnamed = true,
-                    }
-                    let _ = dyn_visit::visit_expressions(expr, |e| {
-                        let name = match e {
-                            SQLExpr::Identifier(ident) => Some(ident),
-                            SQLExpr::CompoundIdentifier(parts) => parts.last(),
-                            _ => None,
-                        };
-                        names
-                            .read
-                            .extend(name.map(|name| PlSmallStr::from(name.value.as_str())));
-                        ControlFlow::<()>::Continue(())
-                    });
-                },
-                _ => {},
-            }
-            if let SelectItem::QualifiedWildcard(kind, _) = item {
-                names.any |= match kind {
-                    SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                        let parts: Vec<Ident> = name
-                            .0
-                            .iter()
-                            .filter_map(|part| part.as_ident().cloned())
-                            .collect();
-                        !relations
-                            .iter()
-                            .flatten()
-                            .any(|relation| relation.named_by(&parts, false))
-                    },
-                    SelectItemQualifiedWildcardKind::Expr(_) => true,
-                };
-            }
-        }
-        names
-    }
-}
-
-impl BlockScope {
-    fn new(query: &Query, has_ctes: bool, spellings: &CatalogSpellings) -> Self {
-        let selects = block_selects(query);
-        let mut factors: Vec<&TableFactor> = Vec::new();
-        let mut ranges = Vec::with_capacity(selects.len());
-        for select in &selects {
-            let start = factors.len();
-            for tbl in &select.from {
-                table_factors(tbl, &mut factors);
-            }
-            ranges.push(start..factors.len());
-        }
-        let names: Vec<Option<RelationName>> = factors
-            .iter()
-            .map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
-            .collect();
-        let items = BlockItems::new(selects.iter().flat_map(|select| &select.projection), &names);
-        let mut clauses = Clauses::new(factors.len());
-        for (select, range) in selects.iter().zip(ranges) {
-            let block_factors = range.clone().map(|index| (index, factors[index]));
-            clauses.add_select(select, range.start, range.end, block_factors);
-        }
-        if let Some(order_by) = &query.order_by {
-            let is_set_operation = matches!(*query.body, SetExpr::SetOperation { .. });
-            clauses.add_order_by(order_by, is_set_operation);
-        }
-        Self {
-            clauses,
-            factor_columns: factors.iter().map(|_| None).collect(),
-            joined_columns: None,
-            from_clauses: selects
-                .into_iter()
-                .filter(|select| !select.from.is_empty())
-                .map(from_only)
-                .collect(),
-            names,
-            items,
-            has_ctes,
-        }
-    }
-
-    fn factors(from_clauses: &[Select]) -> Vec<&TableFactor> {
-        let mut factors = Vec::new();
-        for tbl in from_clauses.iter().flat_map(|select| &select.from) {
-            table_factors(tbl, &mut factors);
-        }
-        factors
-    }
-
-    /// The FROM items in scope in the current clause.
-    fn visible(&self) -> Range<usize> {
-        self.clauses.current.start..self.clauses.current.end
-    }
-
-    /// The columns of the FROM item with index `index`, or `None` if they are not known. A
-    /// derived table that can't be planned on its own, as it reads a query further out, has
-    /// the columns its SELECT items name.
-    fn columns(&mut self, ctx: &SQLContext, index: usize) -> Option<&BlockColumns> {
-        let from_clauses = &self.from_clauses;
-        self.factor_columns[index]
-            .get_or_insert_with(|| {
-                let factor = Self::factors(from_clauses)[index];
-                let mut columns = BlockColumns::default();
-                let mut ctx = ctx.isolated();
-                match ctx.get_table(factor) {
-                    Ok((_, mut frame)) => columns.add(&*ctx.get_frame_schema(&mut frame).ok()?),
-                    Err(_) => {
-                        for name in derived_column_names(&ctx, factor)? {
-                            columns.all.insert(name.clone());
-                            columns.structs.insert(name);
-                        }
-                    },
-                }
-                Some(columns)
-            })
-            .as_ref()
-    }
-
-    /// The columns after the joins, or `None` if a join can't be planned.
-    fn joined_columns(&mut self, ctx: &SQLContext) -> Option<&BlockColumns> {
-        let from_clauses = &self.from_clauses;
-        self.joined_columns
-            .get_or_insert_with(|| {
-                let mut columns = BlockColumns::default();
-                for from in from_clauses {
-                    let (_, _, schema) = ctx.isolated().resolve_subquery_from(from).ok()??;
-                    columns.add(&schema);
-                }
-                Some(columns)
-            })
-            .as_ref()
-    }
-
-    /// Whether `name` may be a column (a struct column if `is_struct`) of the FROM items in
-    /// scope, as one of them or after their joins. A column that joined relations both have
-    /// is named `name:relation` after the join, the relation depending on the join order.
-    fn may_have_column(&mut self, ctx: &SQLContext, name: &str, is_struct: bool) -> bool {
-        let visible = self.visible();
-        if self.clauses.current.clause == Clause::OwnColumns {
-            return true;
-        }
-        if visible.is_empty() {
-            return false;
-        }
-        if self.has_ctes {
-            return true;
-        }
-        let unsuffixed: Vec<&str> = self.names[visible.clone()]
-            .iter()
-            .flatten()
-            .filter(|_| name.contains(':'))
-            .filter_map(|relation| {
-                name.strip_suffix(relation.key().as_str())?
-                    .strip_suffix(':')
-            })
-            .collect();
-        for index in visible.clone() {
-            let Some(columns) = self.columns(ctx, index) else {
-                return true;
-            };
-            if columns.contains(name, is_struct)
-                || unsuffixed
-                    .iter()
-                    .any(|name| columns.contains(name, is_struct))
-            {
-                return true;
-            }
-        }
-        // Without a column of the name, the joins add one only by renaming.
-        name.contains(':')
-            && self.clauses.current.clause != Clause::From
-            && self
-                .joined_columns(ctx)
-                .is_some_and(|columns| columns.contains(name, is_struct))
-    }
-
-    /// Whether the current clause may read a SELECT item by the unqualified name `name`, or
-    /// by `name` as the first part of a qualified name.
-    fn may_read_item(&self, name: &str, qualified: bool) -> bool {
-        let items = &self.items;
-        match self.clauses.current.clause {
-            Clause::From | Clause::OwnColumns | Clause::Condition => false,
-            Clause::Item => items.aliases.contains(name),
-            clause @ (Clause::GroupBy | Clause::Having | Clause::ReadsItems) => {
-                items.any
-                    || items.aliases.contains(name)
-                    || if qualified {
-                        items.read.contains(name)
-                    } else {
-                        items.columns.contains(name) || items.unnamed && clause != Clause::Having
-                    }
-            },
-        }
-    }
-}
-
-/// The names of the columns of `factor`, a derived table, as its alias or SELECT items name
-/// them, a wildcard naming the columns of the FROM items it selects. `None` if an item has
-/// no name of its own.
-pub(crate) fn derived_column_names(
-    ctx: &SQLContext,
-    factor: &TableFactor,
-) -> Option<Vec<PlSmallStr>> {
-    let TableFactor::Derived {
-        subquery, alias, ..
-    } = factor
-    else {
-        return None;
-    };
-    if let Some(alias) = alias
-        && !alias.columns.is_empty()
-    {
-        return Some(
-            alias
-                .columns
-                .iter()
-                .map(|c| c.name.value.as_str().into())
-                .collect(),
-        );
-    }
-    let select = block_selects(subquery).into_iter().next()?;
-    let mut factors = Vec::new();
-    for tbl in &select.from {
-        table_factors(tbl, &mut factors);
-    }
-    // The columns of the FROM items, if a wildcard selects them. Joined relations with a
-    // column of the same name have it renamed.
-    let factor_names: Vec<Vec<PlSmallStr>> = if select.projection.iter().any(|item| {
-        matches!(
-            item,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
-        )
-    }) {
-        let factor_names = factors
-            .iter()
-            .map(|factor| factor_column_names(ctx, factor))
-            .collect::<Option<Vec<_>>>()?;
-        let count = factor_names.iter().map(Vec::len).sum::<usize>();
-        if factor_names
-            .iter()
-            .flatten()
-            .collect::<PlHashSet<_>>()
-            .len()
-            != count
-        {
-            return None;
-        }
-        factor_names
-    } else {
-        Vec::new()
-    };
-    let mut names: Vec<PlSmallStr> = Vec::new();
-    for item in &select.projection {
-        match item {
-            SelectItem::Wildcard(options) if *options == WildcardAdditionalOptions::default() => {
-                names.extend(factor_names.iter().flatten().cloned());
-            },
-            SelectItem::QualifiedWildcard(
-                SelectItemQualifiedWildcardKind::ObjectName(name),
-                options,
-            ) if *options == WildcardAdditionalOptions::default() => {
-                let parts: Vec<Ident> = name
-                    .0
-                    .iter()
-                    .filter_map(|p| p.as_ident().cloned())
-                    .collect();
-                let index = factors.iter().position(|factor| {
-                    relation_name(factor).is_some_and(|relation| {
-                        relation
-                            .spelled(factor, ctx.catalog_spellings())
-                            .named_by(&parts, false)
-                    })
-                })?;
-                names.extend(factor_names[index].iter().cloned());
-            },
-            _ => names.push(item_name(item)?.value.as_str().into()),
-        }
-    }
-    // Items of the same name are renamed when planned.
-    if names.iter().collect::<PlHashSet<_>>().len() != names.len() {
-        return None;
-    }
-    Some(names)
-}
-
 /// The name of a SELECT item that is a column, maybe in parentheses, or has an alias.
 pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
     match item {
@@ -4006,178 +3618,12 @@ pub(crate) fn column_item_name(expr: &SQLExpr) -> Option<&Ident> {
     }
 }
 
-/// A name that ORDER BY, GROUP BY or HAVING read: an unqualified name, or the first part of a
-/// qualified name, which may be a SELECT item of struct type.
-pub(crate) struct ClauseName {
-    pub(crate) name: PlSmallStr,
-    pub(crate) qualified: bool,
-}
-
-/// The names that `order_by`, and GROUP BY and HAVING of `select`, read.
-pub(crate) fn clause_names(order_by: Option<&OrderBy>, select: &Select) -> Vec<ClauseName> {
-    let mut exprs: Vec<&SQLExpr> = Vec::new();
-    if let Some(OrderBy {
-        kind: OrderByKind::Expressions(order_exprs),
-        ..
-    }) = order_by
-    {
-        exprs.extend(order_exprs.iter().map(|e| &e.expr));
-    }
-    if let GroupByExpr::Expressions(keys, _) = &select.group_by {
-        exprs.extend(keys);
-    }
-    exprs.extend(&select.having);
-    let mut names = Vec::new();
-    for expr in exprs {
-        let _ = dyn_visit::visit_expressions(expr, |e| {
-            let (ident, qualified) = match e {
-                SQLExpr::Identifier(ident) => (ident, false),
-                SQLExpr::CompoundIdentifier(parts) => (&parts[0], true),
-                _ => return ControlFlow::<()>::Continue(()),
-            };
-            names.push(ClauseName {
-                name: ident.value.as_str().into(),
-                qualified,
-            });
-            ControlFlow::Continue(())
-        });
-    }
-    names
-}
-
-/// The names of the columns of `factor`, planned on its own, or named by its SELECT items
-/// if it is a derived table that can't be.
-fn factor_column_names(ctx: &SQLContext, factor: &TableFactor) -> Option<Vec<PlSmallStr>> {
-    let mut isolated = ctx.isolated();
-    match isolated.get_table(factor) {
-        Ok((_, mut frame)) => Some(
-            isolated
-                .get_frame_schema(&mut frame)
-                .ok()?
-                .iter_names()
-                .cloned()
-                .collect(),
-        ),
-        Err(_) => derived_column_names(ctx, factor),
-    }
-}
-
 /// `select` without its projection and WHERE.
 pub(crate) fn from_only(select: &Select) -> Select {
     let mut from = select.clone();
     from.projection.clear();
     from.selection = None;
     from
-}
-
-/// The scopes of the nested queries a visitor is in, the innermost last. The first
-/// `unscoped` queries it enters are not nested.
-pub(crate) struct NestedScopes<'a> {
-    ctx: &'a SQLContext,
-    unscoped: usize,
-    /// The LATERAL derived table that the queries are in, which reads the relations before it.
-    lateral: Option<&'a Ident>,
-    depth: usize,
-    scopes: Vec<BlockScope>,
-}
-
-impl<'a> NestedScopes<'a> {
-    pub(crate) fn new(ctx: &'a SQLContext, unscoped: usize) -> Self {
-        Self {
-            ctx,
-            unscoped,
-            lateral: None,
-            depth: 0,
-            scopes: Vec::new(),
-        }
-    }
-
-    /// The scopes of the queries in the LATERAL derived table `alias`.
-    pub(crate) fn in_lateral(ctx: &'a SQLContext, unscoped: usize, alias: &'a Ident) -> Self {
-        Self {
-            lateral: Some(alias),
-            ..Self::new(ctx, unscoped)
-        }
-    }
-
-    /// Whether `name` names a relation of the query around the nested queries.
-    pub(crate) fn is_outer_relation(&self, name: &str) -> bool {
-        self.ctx.is_active_relation(name, self.lateral)
-    }
-
-    pub(crate) fn enter(&mut self, query: &Query) {
-        self.depth += 1;
-        if self.depth > self.unscoped {
-            let has_ctes = query.with.is_some() || self.scopes.last().is_some_and(|s| s.has_ctes);
-            let scope = BlockScope::new(query, has_ctes, self.ctx.catalog_spellings());
-            self.scopes.push(scope);
-        }
-    }
-
-    pub(crate) fn leave(&mut self) {
-        if self.depth > self.unscoped {
-            self.scopes.pop();
-        }
-        self.depth -= 1;
-    }
-
-    pub(crate) fn is_nested(&self) -> bool {
-        !self.scopes.is_empty()
-    }
-
-    /// Tracks the clause of the innermost nested query, on entering a FROM item.
-    pub(crate) fn at_factor(&mut self, factor: &TableFactor) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.clauses.at_factor(factor);
-        }
-    }
-
-    /// Tracks the clause of the innermost nested query, on entering an expression.
-    pub(crate) fn at_expr(&mut self, expr: &SQLExpr) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.clauses.at_expr(expr);
-        }
-    }
-
-    /// Whether the qualified name `parts` reads nothing of the nested queries here: no
-    /// relation of theirs, nor a field of one of their struct columns or SELECT items.
-    pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
-        let root = &parts[0].value;
-        // A qualifier reads an outer relation before a SELECT item.
-        let is_relation = self.is_outer_relation(root);
-        self.scopes.iter_mut().rev().all(|scope| {
-            match_qualifier(parts, scope.names[scope.visible()].iter().flatten()).is_none()
-                && (is_relation || !scope.may_read_item(root, true))
-                && !scope.may_have_column(self.ctx, root, true)
-        })
-    }
-
-    /// Whether the unqualified name `name` reads nothing of the nested queries here: no
-    /// column of their relations, nor one of their SELECT items.
-    pub(crate) fn is_outside_name(&mut self, name: &str) -> bool {
-        self.scopes.iter_mut().rev().all(|scope| {
-            !scope.may_read_item(name, false) && !scope.may_have_column(self.ctx, name, false)
-        })
-    }
-}
-
-/// The relations declared anywhere in `query`, its subqueries included.
-fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
-    struct Declared<'a>(Vec<RelationName>, &'a CatalogSpellings);
-
-    impl Visitor for Declared<'_> {
-        type Break = ();
-
-        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            let name = relation_name(factor).map(|name| name.spelled(factor, self.1));
-            self.0.extend(name);
-            ControlFlow::Continue(())
-        }
-    }
-
-    let mut declared = Declared(Vec::new(), spellings);
-    let _ = dyn_visit::visit(query, &mut declared);
-    declared.0
 }
 
 /// `x <op> ANY (SELECT e FROM .. WHERE p)` over a correlated subquery as
@@ -4233,17 +3679,7 @@ pub(crate) fn quantified_as_exists(ctx: &SQLContext, conj: &SQLExpr) -> Option<S
     {
         return None;
     }
-    let declared = declared_anywhere(subquery, spellings);
-    let mut reads_inner = false;
-    let _ = visit_expressions(left.as_ref(), |e: &SQLExpr| {
-        reads_inner |= match e {
-            SQLExpr::Identifier(_) => true,
-            SQLExpr::CompoundIdentifier(parts) => match_qualifier(parts, declared.iter()).is_some(),
-            _ => false,
-        };
-        ControlFlow::<()>::Continue(())
-    });
-    if reads_inner {
+    if reads_inner_column(left, &select_relations(select, spellings)) {
         return None;
     }
     let compare = SQLExpr::Nested(Box::new(SQLExpr::BinaryOp {

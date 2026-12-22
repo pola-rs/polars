@@ -4,7 +4,6 @@
 mod action;
 mod binder;
 mod catalog;
-mod clause_scope;
 mod context;
 mod copy;
 mod datetime_template;

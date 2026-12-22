@@ -5,9 +5,10 @@
 //! -- SELECT (SELECT MAX(i.x) FROM i WHERE i.k = o.c) FROM o
 //! ```
 //!
-//! After it a bare name is a column of the query it is in, and a qualified name reads a query
-//! further out if and only if its qualifier names no relation of the queries in between. A
-//! relation gets an internal alias where its own name can't tell it apart.
+//! After it a bare name in a nested query is a column of that query, and a qualified name reads
+//! a query further out if and only if its qualifier names no relation of the queries in between.
+//! A relation gets an internal alias where its own name can't tell it apart. A path `s.f` into a
+//! struct column of the nested query itself becomes `(s).f`.
 //!
 //! A bare name is, in this order:
 //! 1. a column of the query it is in, or a SELECT item if its clause reads those,
@@ -36,9 +37,10 @@ use crate::context::{
     RelationName, join_keeps_inputs, match_qualifier, recursive_cte_order, relation_name,
     rename_items,
 };
+use crate::lambda::field_access;
 use crate::lateral::series_call;
 use crate::sql_visitors::{ambiguous_column_err, has_column_selector, is_subquery_expr};
-use crate::subquery::{column_item_name, strip_nested};
+use crate::subquery::{column_item_name, select_relations, strip_nested};
 use crate::subquery_pull_up::sql_function;
 use crate::{SQLContext, dyn_visit};
 
@@ -196,11 +198,6 @@ impl Columns {
         }
         self.add_unnamed(other);
     }
-
-    /// Whether `name` is a column that may be a struct.
-    fn may_be_struct(&self, name: &str) -> bool {
-        matches!(self.named.get(name), Some(None | Some(DataType::Struct(_))))
-    }
 }
 
 /// Columns that are found when they are first asked for.
@@ -310,6 +307,8 @@ impl Items {
 #[derive(Default)]
 struct Block {
     from: FromItems,
+    /// The names of all relations of its FROM.
+    declared: Vec<RelationName>,
     items: Items,
     /// Whether the clause only reads the columns of its own operand.
     own_columns: bool,
@@ -487,7 +486,10 @@ impl Binder<'_> {
         select: &mut Select,
         order_by: Option<&mut OrderBy>,
     ) -> PolarsResult<Rc<LazyColumns>> {
-        self.blocks.push(Block::default());
+        self.blocks.push(Block {
+            declared: select_relations(select, self.spellings),
+            ..Default::default()
+        });
         for tbl in &mut select.from {
             self.table_with_joins(tbl)?;
         }
@@ -1029,8 +1031,9 @@ impl Binder<'_> {
         Ok(None)
     }
 
-    /// The bound form of the qualified name `parts`, or `None` to leave it as it is.
-    fn bind_qualified(&mut self, parts: &[Ident]) -> Option<SQLExpr> {
+    /// The bound form of the qualified name `parts`, or `None` to leave it as it is. `qualify`
+    /// also qualifies a path into a struct column of the innermost block.
+    fn bind_qualified(&mut self, parts: &[Ident], qualify: bool) -> Option<SQLExpr> {
         let innermost = self.blocks.len() - 1;
         if self.blocks[innermost].own_columns {
             return None;
@@ -1045,36 +1048,41 @@ impl Binder<'_> {
                     return None;
                 };
                 let relation = (*relation).clone();
-                let hidden_name = !is_own && self.is_hidden(depth, &parts[..len + 1]);
-                return if relation.alias.is_some() || hidden_name {
+                let is_hidden = !is_own && self.is_hidden(depth, &parts[..len + 1]);
+                return if relation.alias.is_some() || is_hidden {
                     self.outer_column(depth, &relation, &parts[len..])
                 } else {
                     None
                 };
             }
-            let (relation, is_struct) = match self.find_column(block, root) {
+            // The fields of a column of the block.
+            let own_path = |innermost: usize| {
+                (innermost > 0)
+                    .then(|| field_access(SQLExpr::Identifier(parts[0].clone()), &parts[1..]))
+            };
+            let relation = match self.find_column(block, root) {
                 Found::None => {
-                    let may_read = is_own && block.items.has(root) || self.is_unknown(block);
-                    if may_read && !self.is_relation(depth, parts) {
-                        return None;
+                    let is_item = is_own && block.items.has(root);
+                    if (is_item || self.is_unknown(block)) && !self.is_relation(depth, parts) {
+                        return if is_item { own_path(innermost) } else { None };
                     }
                     continue;
                 },
-                Found::One(relation) => {
-                    let columns = self.columns(&relation.columns);
-                    let dtype = columns.named.get(root).cloned().flatten();
-                    (relation, dtype.map(|dtype| dtype.is_struct()))
-                },
+                Found::One(relation) => relation,
                 Found::Suffixed(..) | Found::Key(_) | Found::Several(_) if is_own => return None,
                 Found::Suffixed(..) | Found::Key(_) | Found::Several(_) => continue,
             };
             // Only a struct column has fields.
-            let is_struct = is_struct.unwrap_or_else(|| !self.is_relation(depth, parts));
+            let columns = self.columns(&relation.columns);
+            let is_struct = match columns.named.get(root) {
+                Some(Some(dtype)) => dtype.is_struct(),
+                _ => !self.is_relation(depth, parts),
+            };
             if !is_struct {
                 continue;
             }
-            return if is_own {
-                None
+            return if is_own && !qualify {
+                own_path(innermost)
             } else {
                 self.outer_column(depth, &relation, parts)
             };
@@ -1089,16 +1097,12 @@ impl Binder<'_> {
             .any(|block| match_relations(&block.from, parts, false).is_some())
     }
 
-    /// Whether a block inside of the one at `depth` has a relation or struct column that the
-    /// qualified name `parts` reads.
+    /// Whether a block inside of the one at `depth` has a relation that the qualified name
+    /// `parts` reads.
     fn is_hidden(&self, depth: usize, parts: &[Ident]) -> bool {
-        self.blocks[depth + 1..].iter().any(|block| {
-            match_relations(&block.from, parts, true).is_some()
-                || block.from.relations.iter().any(|relation| {
-                    self.columns(&relation.columns)
-                        .may_be_struct(&parts[0].value)
-                })
-        })
+        self.blocks[depth + 1..]
+            .iter()
+            .any(|block| match_qualifier(parts, block.declared.iter()).is_some())
     }
 
     /// Whether `block` has columns that are not known.
@@ -1247,7 +1251,7 @@ impl VisitorMut for QualifyNames<'_, '_> {
 fn bind_expr(binder: &mut Binder, expr: &mut SQLExpr, qualify: bool) -> ControlFlow<PolarsError> {
     let bound = match expr {
         SQLExpr::Identifier(ident) => binder.bind_name(ident, qualify),
-        SQLExpr::CompoundIdentifier(parts) => Ok(binder.bind_qualified(parts)),
+        SQLExpr::CompoundIdentifier(parts) => Ok(binder.bind_qualified(parts, qualify)),
         _ => Ok(None),
     };
     match bound {
