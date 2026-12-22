@@ -11728,7 +11728,8 @@ def test_scan_iceberg_dropped_name_in_name_mapping_30689(
     path = tmp_path / "no-field-ids.parquet"
     pq.write_table(pa.table({"a": [1, 2], "b": [1, 2]}), path)
     tbl.add_files([format_file_uri_iceberg(path)])
-    snapshot_id = tbl.current_snapshot().snapshot_id
+    snapshot = tbl.current_snapshot()
+    assert snapshot is not None
     with tbl.update_schema(allow_incompatible_changes=True) as update:
         update.delete_column("a")
     with tbl.update_schema() as update:
@@ -11741,7 +11742,7 @@ def test_scan_iceberg_dropped_name_in_name_mapping_30689(
     assert pl.scan_iceberg(tbl).filter(pl.col("b") > 5).collect().is_empty()
     assert message not in capfd.readouterr().err
     # The old schema has the dropped field.
-    lf = pl.scan_iceberg(tbl, snapshot_id=snapshot_id)
+    lf = pl.scan_iceberg(tbl, snapshot_id=snapshot.snapshot_id)
     assert lf.filter(pl.col("a").is_null()).collect().height == 2
     assert message in capfd.readouterr().err
 
