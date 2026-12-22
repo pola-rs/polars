@@ -175,7 +175,6 @@ fn env_has_storage_login(config: &AutoInitConfig) -> bool {
     match config {
         #[cfg(feature = "aws")]
         AutoInitConfig::Aws { .. } => vars("AWS_").any(|(key, value)| match key {
-            AmazonS3ConfigKey::MetadataEndpoint => true,
             AmazonS3ConfigKey::SkipSignature | AmazonS3ConfigKey::S3Express => is_true(&value),
             _ => false,
         }),
