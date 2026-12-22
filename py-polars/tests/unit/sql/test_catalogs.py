@@ -2373,6 +2373,8 @@ def test_use(lake: CountingCatalog) -> None:
     ctx.register_catalog("CH0010", lake)
     ctx.execute("USE CH0010")
     assert rows("lake.lineitem") == 2
+    ctx.execute("CALL lake.system.rewrite_manifests('lineitem')")
+    assert lake.loads[-1] == ("tpch", "lineitem")
     with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
         rows("lineitem")
 
@@ -2429,6 +2431,25 @@ def test_change_of_ambiguous_catalog_table(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_use_in_load_table(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = lake_ctx(lake)
+    load_table = lake.load_table
+
+    def use_and_load(identifier: Any) -> Any:
+        monkeypatch.undo()
+        ctx.execute("USE CH0010")
+        return load_table(identifier)
+
+    monkeypatch.setattr(lake, "load_table", use_and_load)
+    ctx.execute("INSERT OVERWRITE lineitem SELECT * FROM lineitem")
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b")]
+    # `USE` applies from the next statement
+    assert ctx.execute("SELECT v FROM lineitem", eager=True).item() == "upper"
+
+
+@pytest.mark.write_disk
 def test_use_in_scope(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake, default=False)
 
@@ -2451,6 +2472,19 @@ def test_use_in_scope(lake: CountingCatalog) -> None:
             "lake", lake, default_namespace="tpch", storage_options={"a": "b"}
         )
         assert rows() == 2
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
+
+    # also if the same config object was changed
+    config = pl.io.iceberg.IcebergCatalogConfig.from_catalog(lake)
+    ctx.register_catalog("lake", config)
+    ctx.execute("USE lake.tpch")
+    with ctx:
+        assert rows() == 2
+    assert rows() == 2
+    with ctx:
+        config.properties["a"] = "b"
+        ctx.register_catalog("lake", config)
     with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
         rows()
 

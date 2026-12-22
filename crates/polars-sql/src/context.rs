@@ -1809,14 +1809,13 @@ impl SQLContext {
     fn parse_catalog_dml_keeping_clock(&mut self, query: &str) -> PolarsResult<Statement> {
         let mut stmt = parse_single_statement(query)?;
         // The written branch is scanned under the table's name.
-        let written = stmt.clone();
         let version = take_write_version(&mut stmt)?;
         if let (Some(version), Statement::Delete(_) | Statement::Update(_)) = (version, &stmt)
             && (self.catalog_tables.keys())
                 .any(|name| !matches!(self.registered_table_key(name), Ok(None)))
         {
             // A registered table has that name, so the branch is scanned under its versioned name.
-            stmt = written;
+            stmt = parse_single_statement(query)?;
             let tables = std::mem::take(&mut self.catalog_tables).into_iter();
             self.catalog_tables = tables
                 .map(|(name, lf)| (format!("{name}.{}", version.marker()), lf))
@@ -4798,8 +4797,8 @@ impl SQLContext {
     }
 
     /// The catalog statement of a `CALL [<catalog>.]system.<procedure>(...)`. The `table`
-    /// argument is a table of the procedure's catalog: `'ns.t'`, or `'t'` in the catalog's
-    /// default namespace.
+    /// argument is a table of the procedure's catalog: `'ns.t'`, or `'t'` in the current namespace
+    /// for the default catalog, in the `default_namespace` for another one.
     fn catalog_call(&self, function: &Function) -> PolarsResult<CatalogStatement> {
         let CallParts {
             name: parts,

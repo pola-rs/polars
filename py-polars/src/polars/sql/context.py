@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import importlib.util
 import re
@@ -125,11 +126,6 @@ def _query_params(
             msg = f"query parameter values must be scalars, got {qualified_type_name(value)!r}"
             raise TypeError(msg)
     return values
-
-
-def _same_catalog(a: tuple[Any, ...] | None, b: tuple[Any, ...]) -> bool:
-    """Whether two registrations (config, instance, storage options) are one catalog."""
-    return a is not None and a[0] == b[0] and a[1] is b[1] and a[2] == b[2]
 
 
 class SQLContext(Generic[FrameType]):
@@ -406,8 +402,8 @@ class SQLContext(Generic[FrameType]):
         Unregister any tables and catalogs created within the given scope on exit.
 
         The default catalog and the current namespace on scope entry are restored. If
-        that name is not the same catalog, with the same storage options, at exit,
-        there is no default catalog.
+        that catalog was unregistered or registered again within the scope, there is no
+        default catalog.
 
         See Also
         --------
@@ -421,8 +417,10 @@ class SQLContext(Generic[FrameType]):
         for name in set(self._catalogs) - set(attached):
             self._ctxt.unregister_catalog(name)
             del self._catalogs[name]
-        if current is not None and not _same_catalog(
-            self._catalogs.get(current[0]), attached[current[0]]
+        # Registered again, it can be another catalog, also with the same config object.
+        if (
+            current is not None
+            and self._catalogs.get(current[0]) is not attached[current[0]]
         ):
             current = None
         self._ctxt.set_current_catalog(current)
@@ -637,7 +635,11 @@ class SQLContext(Generic[FrameType]):
             if params is not None:
                 msg = "query parameters are not supported in a statement that changes a catalog table"
                 raise SQLInterfaceError(msg)
-            return self._execute_catalog_statement(stmt, query, probes)._ldf
+            # A `USE` in the code of a catalog applies from the next statement.
+            pinned = copy.copy(self)
+            pinned._ctxt = self._ctxt.with_own_catalogs()
+            pinned._catalogs = dict(self._catalogs)
+            return pinned._execute_catalog_statement(stmt, query, probes)._ldf
 
         return self._ctxt.execute_with_catalog_tables(
             query, self._catalog_scans(query, probes, target), params
@@ -1071,8 +1073,8 @@ class SQLContext(Generic[FrameType]):
 
         Catalogs attached inside a `with SQLContext()` block are detached on exit,
         like the tables registered there. The default catalog and the current namespace
-        on entry are restored, if that name is the same catalog with the same storage
-        options at exit. Otherwise there is no default catalog.
+        on entry are restored. If that catalog was unregistered or registered again
+        within the block, there is no default catalog.
 
         `USE <catalog>.<namespace>` sets the default catalog and the current namespace.
         See :ref:`USE <use>`.

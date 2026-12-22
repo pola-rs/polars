@@ -120,6 +120,11 @@ impl PySQLContext {
         }
     }
 
+    /// A context with the same tables and views, and its own catalogs.
+    pub fn with_own_catalogs(&self) -> Self {
+        self.clone()
+    }
+
     /// Refuse `SET` and `USE`, as the context runs one statement.
     pub fn set_single_statement(&self) {
         self.context.write().set_single_statement();

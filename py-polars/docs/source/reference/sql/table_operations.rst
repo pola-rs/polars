@@ -168,9 +168,10 @@ Run a procedure on a table of a catalog attached with
 * Arguments are given in order, or by name as ``name => value``.
 * Argument values are literals: strings, integers, booleans, ``NULL``, ``map('k', 'v')``,
   ``array('a', 'b')`` or ``array(1, 2)``.
-* The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'``, or
-  ``'t'`` for ``<catalog>.<current namespace>.t`` (see :ref:`USE <use>`). It may start with the
-  catalog's name.
+* The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'`` or
+  ``'t'``. It may start with the catalog's name. ``'t'`` is a table in the current namespace
+  (see :ref:`USE <use>`) for the default catalog, and in the ``default_namespace`` for another
+  catalog.
 
 **add_files**
 
@@ -1211,8 +1212,8 @@ catalog set with :meth:`SQLContext.register_catalog`.
   ``FOR VERSION AS OF``, they refer to the catalog table, except in ``MERGE``.
 * The namespace is not looked up: a wrong name shows when a table is used.
 * Leaving a ``with`` block of the context restores the default catalog and the current
-  namespace from before it, if that name is the same catalog with the same storage options
-  at exit. Otherwise there is no default catalog.
+  namespace from before it. If that catalog was unregistered or registered again within the
+  block, there is no default catalog.
 
 **Example:**
 
