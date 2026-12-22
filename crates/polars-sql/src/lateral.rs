@@ -1228,6 +1228,9 @@ impl SQLContext {
                         | JoinOperator::Inner(JoinConstraint::Natural)
                         | JoinOperator::Left(JoinConstraint::Natural)
                         | JoinOperator::LeftOuter(JoinConstraint::Natural)
+                        | JoinOperator::Right(JoinConstraint::Natural)
+                        | JoinOperator::RightOuter(JoinConstraint::Natural)
+                        | JoinOperator::FullOuter(JoinConstraint::Natural)
                 )
             );
             for (name, dtype) in factor_schema.iter() {
