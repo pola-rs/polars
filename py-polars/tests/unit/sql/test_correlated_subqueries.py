@@ -3840,3 +3840,15 @@ def test_where_does_not_read_select_alias_of_outer_name() -> None:
             (1, 8),
             (2, 9),
         ]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_qualifier_reads_outer_relation_before_select_alias(nested: bool) -> None:
+    inner = """
+        SELECT i.s AS o, i.v FROM (VALUES ({'k': 2}, 10), ({'k': 1}, 20)) AS i(s, v)
+        WHERE o.k > 0 ORDER BY o.k, i.v LIMIT 1
+    """
+    if nested:
+        inner = f"SELECT d.v FROM ({inner}) AS d"
+    query = f"SELECT l.v FROM (VALUES (1)) AS o(k), LATERAL ({inner}) AS l"
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(10,)]

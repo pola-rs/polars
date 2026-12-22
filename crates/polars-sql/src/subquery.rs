@@ -4104,10 +4104,13 @@ impl<'a> NestedScopes<'a> {
     /// Whether the qualified name `parts` reads nothing of the nested queries here: no
     /// relation of theirs, nor a field of one of their struct columns or SELECT items.
     pub(crate) fn is_outside(&mut self, parts: &[Ident]) -> bool {
+        let root = &parts[0].value;
+        // A qualifier reads an outer relation before a SELECT item.
+        let is_relation = self.ctx.is_active_relation(root);
         self.scopes.iter_mut().rev().all(|scope| {
             match_qualifier(parts, scope.names[scope.visible()].iter().flatten()).is_none()
-                && !scope.may_read_item(&parts[0].value, true)
-                && !scope.may_have_column(self.ctx, &parts[0].value, true)
+                && (is_relation || !scope.may_read_item(root, true))
+                && !scope.may_have_column(self.ctx, root, true)
         })
     }
 
