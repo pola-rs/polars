@@ -11,7 +11,8 @@ use url::Url;
 
 use super::engine::{HostEngine, check_url};
 use super::error::{
-    catalog_required_or_read_refused, from_kernel, missing_protocol_or_metadata, with_read_refusal,
+    catalog_required_or_read_refused, from_kernel, missing_protocol_or_metadata,
+    no_recreatable_commit, with_read_refusal,
 };
 use super::host::{Host, PluginResult};
 
@@ -63,8 +64,8 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
     };
     let open_error = |error| from_kernel("cannot open the snapshot", error);
     let log_root = root.join("_delta_log/").expect("validated table root");
-    let pin_error = |version, error, check_history| {
-        if check_history || missing_protocol_or_metadata(&error) {
+    let pin_error = |version, error, absent, later_checkpoint: Option<u64>| {
+        if absent || missing_protocol_or_metadata(&error) {
             // A surviving JSON commit may lack protocol and metadata after log cleanup.
             // Distinguish that case from a malformed table or an interior gap.
             let earliest = with_read_refusal(
@@ -73,6 +74,14 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
             );
             match earliest {
                 Ok(earliest) if version < earliest => return missing_history(version),
+                // The history query needs at least one commit after a checkpoint to
+                // recognize it. The latest snapshot can be anchored by the checkpoint alone.
+                Err(error)
+                    if no_recreatable_commit(&error)
+                        && later_checkpoint.is_some_and(|checkpoint| version < checkpoint) =>
+                {
+                    return missing_history(version);
+                },
                 Err(error) if catalog_required_or_read_refused(&error) => {
                     return open_error(error);
                 },
@@ -81,8 +90,9 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         }
         open_error(error)
     };
-    let open_pin =
-        |version| snapshot_at(Some(version)).map_err(|error| pin_error(version, error, false));
+    let open_pin = |version| {
+        snapshot_at(Some(version)).map_err(|error| pin_error(version, error, false, None))
+    };
     let mut snapshot = if let Some(requested) = version {
         // Kernel searches backward in fixed-size windows when opening a version without a
         // usable checkpoint hint. Avoid that search when the requested version is absent.
@@ -111,6 +121,7 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
                         requested,
                         KernelError::MissingVersion(requested),
                         true,
+                        latest.log_segment().checkpoint_version,
                     ));
                 },
             }

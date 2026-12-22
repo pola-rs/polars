@@ -45,6 +45,17 @@ pub(super) fn missing_protocol_or_metadata(error: &KernelError) -> bool {
     }
 }
 
+pub(super) fn no_recreatable_commit(error: &KernelError) -> bool {
+    match error {
+        KernelError::Backtraced { source, .. } => no_recreatable_commit(source),
+        KernelError::LogHistory(error) => matches!(
+            error.as_ref(),
+            LogHistoryError::NoRecreatableCommit { .. } | LogHistoryError::NoCommitsFound { .. },
+        ),
+        _ => false,
+    }
+}
+
 fn storage_kind(error: &object_store::Error) -> FfiErrorKind {
     match error {
         object_store::Error::NotFound { .. } => FfiErrorKind::NOT_FOUND,

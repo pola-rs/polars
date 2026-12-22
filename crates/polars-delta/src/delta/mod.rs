@@ -94,17 +94,25 @@ mod tests {
         write_commit(root, 1, &format!("{v1}\n"));
     }
 
-    fn resolve(root: &Path, version: Option<i64>) -> PluginResult<(OutputHeader, Schema)> {
+    fn local_host(table_uri: &str) -> HostCtx {
+        HostCtx::new(Arc::new(DeltaStorage::new(table_uri, None).unwrap()))
+    }
+
+    fn resolve(
+        root: &Path,
+        version: Option<i64>,
+        timestamp_ms: Option<i64>,
+    ) -> PluginResult<(OutputHeader, Schema)> {
         let table_uri = uri(root);
-        let storage = DeltaStorage::new(&table_uri, None).unwrap();
-        let host = HostCtx::new(Arc::new(storage));
+        let host = local_host(&table_uri);
         unsafe {
             plan_schema(
                 &host.host(),
                 &Request {
                     table_uri,
                     version,
-                    ..Default::default()
+                    timestamp_ms,
+                    verbose: true,
                 },
             )
         }
@@ -146,9 +154,9 @@ mod tests {
             2,
             r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#,
         );
-        assert_eq!(resolve(root, Some(1)).unwrap().0.version, 1);
+        assert_eq!(resolve(root, Some(1), None).unwrap().0.version, 1);
         assert_eq!(
-            resolve(root, None).unwrap_err().kind(),
+            resolve(root, None, None).unwrap_err().kind(),
             FfiErrorKind::INVALID_OPERATION,
         );
     }
@@ -170,18 +178,18 @@ mod tests {
         };
 
         write_commit(root, 0, &format!("{implicit_v2}\n{mapped}\n"));
-        let header = resolve(root, None).unwrap().0;
+        let header = resolve(root, None, None).unwrap().0;
         assert_eq!(header.min_reader_version, 2);
         assert_eq!(header.reader_features, None);
 
         let v3 = protocol_v3(r#""columnMapping""#);
         write_commit(root, 1, &v3);
-        let header = resolve(root, None).unwrap().0;
+        let header = resolve(root, None, None).unwrap().0;
         assert_eq!(header.min_reader_version, 3);
         assert_eq!(header.reader_features.unwrap(), ["columnMapping"]);
 
         write_commit(root, 2, &protocol_v3(""));
-        let error = resolve(root, None).unwrap_err();
+        let error = resolve(root, None, None).unwrap_err();
         assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
         assert!(error.message().contains("columnMapping"), "{error:?}");
     }
@@ -192,30 +200,34 @@ mod tests {
         let root = dir.path();
         // These log files come from a deltalake 1.6.6 table with five one-row appends and a
         // checkpoint at version 3. The data files are unnecessary for schema resolution.
-        let v0 = include_str!("../../tests/fixtures/checkpoint/00000000000000000000.json");
+        let v0 = include_str!("../../tests/fixtures/checkpoint/00000000000000000000.jsonl");
         write_commit(root, 0, v0);
         write_commit(
             root,
             1,
-            include_str!("../../tests/fixtures/checkpoint/00000000000000000001.json"),
+            include_str!("../../tests/fixtures/checkpoint/00000000000000000001.jsonl"),
         );
-        let v2 = include_str!("../../tests/fixtures/checkpoint/00000000000000000002.json");
+        let v2 = include_str!("../../tests/fixtures/checkpoint/00000000000000000002.jsonl");
         // Repeat protocol and metadata at version 2, so the log still yields a header
         // after commit 0 is pruned, even though the first added file has been lost.
         let actions: Vec<_> = v0
             .lines()
             .filter(|line| line.starts_with("{\"protocol\"") || line.starts_with("{\"metaData\""))
             .collect();
-        write_commit(root, 2, &format!("{v2}{}\n", actions.join("\n")));
+        write_commit(
+            root,
+            2,
+            &format!("{}\n{}\n", v2.trim_end(), actions.join("\n")),
+        );
         write_commit(
             root,
             3,
-            include_str!("../../tests/fixtures/checkpoint/00000000000000000003.json"),
+            include_str!("../../tests/fixtures/checkpoint/00000000000000000003.jsonl"),
         );
         write_commit(
             root,
             4,
-            include_str!("../../tests/fixtures/checkpoint/00000000000000000004.json"),
+            include_str!("../../tests/fixtures/checkpoint/00000000000000000004.jsonl"),
         );
 
         let log = root.join("_delta_log");
@@ -232,19 +244,29 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(resolve(root, Some(2)).unwrap().0.version, 2);
+        assert_eq!(resolve(root, Some(2), None).unwrap().0.version, 2);
         fs::remove_file(log.join("00000000000000000000.json")).unwrap();
 
-        let (latest, schema) = resolve(root, None).unwrap();
+        let (latest, schema) = resolve(root, None, None).unwrap();
         assert_eq!(latest.version, 4);
         assert_eq!(schema.field(1).name(), "payload");
-        // Version 3 can be opened using only the checkpoint at that version.
-        fs::remove_file(log.join("00000000000000000003.json")).unwrap();
-        assert_eq!(resolve(root, Some(3)).unwrap().0.version, 3);
-        for version in [2, 1, 0] {
-            let error = resolve(root, Some(version)).unwrap_err();
+        for timestamp in [2_000_000, 3_000_000] {
+            let error = resolve(root, None, Some(timestamp)).unwrap_err();
             assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT, "{error:?}");
         }
+
+        // Version 3 can be opened using only the checkpoint at that version.
+        fs::remove_file(log.join("00000000000000000003.json")).unwrap();
+        assert_eq!(resolve(root, Some(3), None).unwrap().0.version, 3);
+        for version in [2, 1, 0] {
+            let error = resolve(root, Some(version), None).unwrap_err();
+            assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT, "{error:?}");
+        }
+        // Cleanup may leave the checkpoint as the last published version.
+        fs::remove_file(log.join("00000000000000000004.json")).unwrap();
+        assert_eq!(resolve(root, None, None).unwrap().0.version, 3);
+        let error = resolve(root, Some(0), None).unwrap_err();
+        assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT, "{error:?}");
     }
 
     #[test]
@@ -252,19 +274,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("table");
         write_table(&root, "");
-        let host = TestHost::new();
-
-        let resolve = |version, timestamp_ms| {
-            schema_at(
-                host.host(),
-                &Request {
-                    table_uri: uri(&root),
-                    version,
-                    timestamp_ms,
-                    verbose: true,
-                },
-            )
-        };
+        let resolve = |version, timestamp_ms| resolve(&root, version, timestamp_ms);
         let (latest, schema) = resolve(None, None).unwrap();
         assert_eq!(latest.table_id, "5fba94ed-9794-4965-ba6e-6ee3c0d22af9");
         assert_eq!(latest.version, 1);
@@ -379,8 +389,11 @@ mod tests {
             include_str!("../../tests/fixtures/catalog-managed.jsonl"),
         );
         let root = Url::from_directory_path(dir.path()).unwrap();
-        let host = TestHost::new();
-        let storage = block_on(host.host().get_storage(root.as_str())).unwrap();
+        let host = local_host(root.as_str());
+        let vtable = host.host();
+        let storage =
+            block_on(unsafe { Host::from_raw(&vtable).unwrap() }.get_storage(root.as_str()))
+                .unwrap();
         let engine = HostEngine::new(storage, &root);
         let snapshot = Snapshot::builder_for(root.as_str())
             .with_max_catalog_version(0)
@@ -392,6 +405,7 @@ mod tests {
         for (version, timestamp_ms) in [
             (None, None),
             (Some(0), None),
+            (Some(1), None),
             (Some(99), None),
             (None, Some(1_000_000)),
         ] {
@@ -401,7 +415,7 @@ mod tests {
                 timestamp_ms,
                 ..Default::default()
             };
-            let error = unsafe { plan_schema(&host.vtable(), &request) }.unwrap_err();
+            let error = unsafe { plan_schema(&vtable, &request) }.unwrap_err();
             assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
             assert!(error.message().contains("Max catalog version is required"));
         }
@@ -410,41 +424,30 @@ mod tests {
     #[test]
     fn distinguishes_missing_malformed_and_unsupported_tables() {
         let dir = tempfile::tempdir().unwrap();
-        let host = TestHost::new();
-        let resolve = |root: &Path, timestamp_ms| {
-            schema_at(
-                host.host(),
-                &Request {
-                    table_uri: uri(root),
-                    timestamp_ms,
-                    ..Default::default()
-                },
-            )
-        };
         let missing = dir.path().join("missing");
         assert_eq!(
-            resolve(&missing, None).unwrap_err().kind(),
+            resolve(&missing, None, None).unwrap_err().kind(),
             FfiErrorKind::NOT_FOUND
         );
 
         let malformed = dir.path().join("malformed");
         write_commit(&malformed, 0, PROTOCOL);
         assert_eq!(
-            resolve(&malformed, None).unwrap_err().kind(),
+            resolve(&malformed, None, None).unwrap_err().kind(),
             FfiErrorKind::INVALID_ARGUMENT
         );
 
         let bad_json = dir.path().join("bad-json");
         write_commit(&bad_json, 0, "{");
         assert_eq!(
-            resolve(&bad_json, None).unwrap_err().kind(),
+            resolve(&bad_json, None, None).unwrap_err().kind(),
             FfiErrorKind::INVALID_ARGUMENT,
         );
 
         let ict = dir.path().join("ict");
         write_table(&ict, r#""delta.enableInCommitTimestamps":"true""#);
         assert_eq!(
-            resolve(&ict, Some(2_000_000)).unwrap_err().kind(),
+            resolve(&ict, None, Some(2_000_000)).unwrap_err().kind(),
             FfiErrorKind::INVALID_OPERATION
         );
     }
@@ -460,17 +463,8 @@ mod tests {
             log.join("00000000000000000002.json"),
         )
         .unwrap();
-        let host = TestHost::new();
-        for version in [None, Some(2)] {
-            let error = schema_at(
-                host.host(),
-                &Request {
-                    table_uri: uri(root),
-                    version,
-                    ..Default::default()
-                },
-            )
-            .unwrap_err();
+        for version in [None, Some(1), Some(2)] {
+            let error = resolve(root, version, None).unwrap_err();
             assert_eq!(error.kind(), FfiErrorKind::NOT_FOUND);
             assert!(error.message().contains("version 1"), "{}", error.message());
         }
@@ -479,22 +473,6 @@ mod tests {
     #[test]
     fn keeps_table_paths_with_url_escapes_distinct() {
         let dir = tempfile::tempdir().unwrap();
-        let resolve = |root: &Path, version| {
-            let table_uri = uri(root);
-            let storage = DeltaStorage::new(&table_uri, None).unwrap();
-            let host = HostCtx::new(Arc::new(storage));
-            unsafe {
-                plan_schema(
-                    &host.host(),
-                    &Request {
-                        table_uri,
-                        version,
-                        ..Default::default()
-                    },
-                )
-            }
-            .unwrap()
-        };
         for (encoded, decoded) in [
             ("t%20x", "t x"),
             ("%C3%A9", "é"),
@@ -506,14 +484,14 @@ mod tests {
             write_table(&encoded, "");
             write_table(&decoded, "");
             fs::remove_file(decoded.join("_delta_log/00000000000000000001.json")).unwrap();
-            let (latest, schema) = resolve(&encoded, None);
+            let (latest, schema) = resolve(&encoded, None, None).unwrap();
             assert_eq!(latest.version, 1, "{encoded:?}");
             assert_eq!(schema.field(1).name(), "payload", "{encoded:?}");
-            let (pinned, schema) = resolve(&encoded, Some(0));
+            let (pinned, schema) = resolve(&encoded, Some(0), None).unwrap();
             assert_eq!(pinned.version, 0, "{encoded:?}");
             assert_eq!(schema.fields().len(), 1, "{encoded:?}");
             assert_eq!(schema.field(0).name(), "part", "{encoded:?}");
-            let (sibling, schema) = resolve(&decoded, None);
+            let (sibling, schema) = resolve(&decoded, None, None).unwrap();
             assert_eq!(sibling.version, 0, "{decoded:?}");
             assert_eq!(schema.fields().len(), 1, "{decoded:?}");
         }
