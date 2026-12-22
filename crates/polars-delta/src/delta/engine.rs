@@ -1,5 +1,5 @@
 //! Run Kernel's default readers over the host store, with direct HTTP reads disabled.
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use delta_kernel::schema::SchemaRef;
@@ -10,6 +10,7 @@ use delta_kernel::{
 };
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
+use object_store::path::Path;
 use url::{Position, Url};
 
 use super::error::RefusedRead;
@@ -19,7 +20,7 @@ use super::store::HostStore;
 pub(super) struct HostEngine {
     evaluation: Arc<dyn EvaluationHandler>,
     json: Arc<dyn JsonHandler>,
-    storage: Arc<dyn StorageHandler>,
+    storage: Arc<HostOnly<dyn StorageHandler>>,
     parquet: Arc<dyn ParquetHandler>,
 }
 
@@ -39,13 +40,38 @@ impl HostEngine {
                 handler: engine.storage_handler(),
                 origin: Arc::clone(&origin),
                 storage: storage.clone(),
+                pin_search: None,
             }),
             parquet: Arc::new(HostOnly {
                 handler: engine.parquet_handler(),
                 origin,
                 storage,
+                pin_search: None,
             }),
         }
+    }
+
+    pub(super) fn for_pin(&self, log_root: &Url) -> Self {
+        Self {
+            evaluation: self.evaluation.clone(),
+            json: self.json.clone(),
+            storage: Arc::new(HostOnly {
+                handler: self.storage.handler.clone(),
+                origin: self.storage.origin.clone(),
+                storage: self.storage.storage.clone(),
+                pin_search: Some(PinSearch {
+                    log_root: log_root.clone(),
+                    log_prefix: Path::from_url_path(log_root.path()).ok(),
+                    previous_start: Mutex::default(),
+                    gap: OnceLock::new(),
+                }),
+            }),
+            parquet: self.parquet.clone(),
+        }
+    }
+
+    pub(super) fn pin_gap(&self) -> Option<u64> {
+        self.storage.pin_search.as_ref()?.gap.get().copied()
     }
 }
 
@@ -55,7 +81,7 @@ impl Engine for HostEngine {
     }
 
     fn storage_handler(&self) -> Arc<dyn StorageHandler> {
-        Arc::clone(&self.storage)
+        self.storage.clone()
     }
 
     fn json_handler(&self) -> Arc<dyn JsonHandler> {
@@ -82,6 +108,48 @@ struct HostOnly<T: ?Sized> {
     handler: Arc<T>,
     origin: Arc<str>,
     storage: Storage,
+    pin_search: Option<PinSearch>,
+}
+
+// Kernel's pinned builder lists consecutive, descending numeric windows when it has no
+// usable checkpoint hint. A window with no files cannot connect a newer pin to an older
+// replay base. Leave the ordinary listing and all checkpoint selection to Kernel.
+struct PinSearch {
+    log_root: Url,
+    log_prefix: Option<Path>,
+    previous_start: Mutex<Option<u64>>,
+    gap: OnceLock<u64>,
+}
+
+impl PinSearch {
+    fn is_past_window(&self, location: &Url, end: &str) -> bool {
+        if let Some(name) = location.as_str().strip_prefix(self.log_root.as_str()) {
+            return name >= end;
+        }
+
+        // Kernel reconstructs listing URLs from object keys, so a percent-encoded root
+        // can look different in a listing. Match the decoded directory, then compare
+        // the first child segment in the listing's URL spelling.
+        let Some(prefix) = &self.log_prefix else {
+            return false;
+        };
+        Path::from_url_path(location.path()).is_ok_and(|key| key.prefix_matches(prefix))
+            && location
+                .path_segments()
+                .and_then(|mut parts| parts.nth(prefix.parts_count()))
+                .is_some_and(|name| name >= end)
+    }
+
+    fn descending_window(&self, path: &Url) -> Option<(u64, u64)> {
+        let start = path
+            .as_str()
+            .strip_prefix(self.log_root.as_str())
+            .filter(|name| name.len() == 20 && name.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|name| name.parse::<u64>().ok());
+        let previous = std::mem::replace(&mut *self.previous_start.lock().unwrap(), start);
+        let (start, end) = (start?, previous?);
+        (start < end).then_some((start, end))
+    }
 }
 
 impl<T: ?Sized> HostOnly<T> {
@@ -100,7 +168,25 @@ impl<T: ?Sized> HostOnly<T> {
 impl StorageHandler for HostOnly<dyn StorageHandler> {
     fn list_from(&self, path: &Url) -> KernelResult<KernelResultIteratorStatic<FileMeta>> {
         self.check(path)?;
-        self.handler.list_from(path)
+        let files = self.handler.list_from(path)?;
+        let Some(search) = &self.pin_search else {
+            return Ok(files);
+        };
+        let Some((start, end)) = search.descending_window(path) else {
+            return Ok(files);
+        };
+        let mut files = files.peekable();
+        let end = format!("{end:020}");
+        let empty = match files.peek() {
+            None => true,
+            Some(Ok(file)) => search.is_past_window(&file.location, &end),
+            Some(Err(_)) => false,
+        };
+        if empty {
+            search.gap.get_or_init(|| start);
+            return Err(KernelError::MissingVersion(start));
+        }
+        Ok(Box::new(files))
     }
 
     fn read_files(&self, files: Vec<FileSlice>) -> KernelResult<KernelResultIteratorStatic<Bytes>> {
@@ -167,6 +253,38 @@ mod tests {
     use super::*;
     use crate::delta::error::from_kernel;
     use crate::delta::test_host::TestHost;
+
+    #[test]
+    fn pin_search_detects_a_gap_under_an_encoded_cloud_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("table");
+        let log = root.join("_delta_log");
+        std::fs::create_dir_all(&log).unwrap();
+        std::fs::write(log.join("00000000000004989960.json"), "{}").unwrap();
+
+        // Back the synthetic S3 origin with local callbacks. Kernel will rebuild the returned
+        // URL with "table" even though the requested log root spells it "%74able".
+        let local = Url::from_directory_path(dir.path().canonicalize().unwrap()).unwrap();
+        let root = Url::parse(&format!("s3://bucket{}%74able/", local.path())).unwrap();
+        let log = root.join("_delta_log/").unwrap();
+        let host = TestHost::with_listing_limit(2);
+        let storage = block_on(host.host().get_storage(local.as_str())).unwrap();
+        let engine = HostEngine::new(storage, &root).for_pin(&log);
+        let storage = engine.storage_handler();
+        let first = storage
+            .list_from(&log.join("00000000000004988961").unwrap())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(first.location.path().contains("/table/_delta_log/"));
+        let error = storage
+            .list_from(&log.join("00000000000004987961").unwrap())
+            .err()
+            .expect("empty interval must stop the search");
+        assert!(matches!(error, KernelError::MissingVersion(4_987_961)));
+        assert_eq!(engine.pin_gap(), Some(4_987_961));
+    }
 
     #[test]
     fn signed_urls_are_refused_before_reading() {

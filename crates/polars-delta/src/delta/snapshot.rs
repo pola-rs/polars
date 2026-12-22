@@ -1,6 +1,9 @@
 //! Resolve one Kernel snapshot over the host's storage.
 use delta_kernel::history_manager::{HistoryCommitType, get_earliest_commit, latest_version_as_of};
-use delta_kernel::log_segment_files::list_delta_log_from_storage;
+use delta_kernel::log_segment_files::{
+    group_checkpoint_parts, list_delta_log_from_storage, should_process_log_file,
+};
+use delta_kernel::path::{CheckpointInstance, LogPathFileType};
 use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::utils::try_parse_uri;
@@ -56,12 +59,11 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
     let engine = HostEngine::new(storage.clone(), &root);
 
     let start = std::time::Instant::now();
-    let snapshot_at = |version| {
-        let mut builder = Snapshot::builder_for(root.as_str());
-        if let Some(version) = version {
-            builder = builder.at_version(version);
-        }
-        with_read_refusal(builder.build(&engine), storage.refusal())
+    let latest_snapshot = || {
+        with_read_refusal(
+            Snapshot::builder_for(root.as_str()).build(&engine),
+            storage.refusal(),
+        )
     };
     let open_error = |error| from_kernel("cannot open the snapshot", error);
     // Resolve the same local path as the builder, after the host authorizes the request.
@@ -101,7 +103,30 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         open_error(error)
     };
     let open_pin = |version| {
-        snapshot_at(Some(version)).map_err(|error| pin_error(version, error, false, None))
+        let pinned = engine.for_pin(&log_root);
+        let result = with_read_refusal(
+            Snapshot::builder_for(root.as_str())
+                .at_version(version)
+                .build(&pinned),
+            storage.refusal(),
+        );
+        result.map_err(|error| {
+            if !catalog_required_or_read_refused(&error)
+                && let Some(gap) = pinned.pin_gap()
+            {
+                // Only diagnose the replay base after detecting a gap. Healthy pins avoid a
+                // second listing of their history.
+                return match with_read_refusal(
+                    has_base_before_gap(&engine, &log_root, gap),
+                    storage.refusal(),
+                ) {
+                    Ok(false) => missing_history(version),
+                    Ok(true) => open_error(error),
+                    Err(error) => open_error(error),
+                };
+            }
+            pin_error(version, error, false, None)
+        })
     };
     let mut snapshot = if let Some(requested) = version {
         // Kernel searches backward in fixed-size windows when opening a version without a
@@ -116,7 +141,7 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         } else {
             // Resolve the latest snapshot only on a miss. An unsupported protocol upgrade
             // must not affect an otherwise readable historical pin.
-            let latest = snapshot_at(None)
+            let latest = latest_snapshot()
                 .map_err(|error| from_kernel("cannot open the latest snapshot", error))?;
             match requested.cmp(&latest.version()) {
                 std::cmp::Ordering::Equal => latest,
@@ -137,7 +162,7 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
             }
         }
     } else {
-        snapshot_at(None).map_err(open_error)?
+        latest_snapshot().map_err(open_error)?
     };
     if let Some(timestamp) = request.timestamp_ms {
         if snapshot.table_properties().enable_in_commit_timestamps == Some(true) {
@@ -182,6 +207,47 @@ fn contains_version(engine: &HostEngine, log_root: &Url, version: u64) -> Kernel
         let file = file?;
         if file.is_commit() || file.is_checkpoint() {
             return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn has_base_before_gap(engine: &HostEngine, log_root: &Url, gap: u64) -> KernelResult<bool> {
+    let Some(end) = gap.checked_sub(1) else {
+        return Ok(false);
+    };
+    let storage = engine.storage_handler();
+    let mut files =
+        list_delta_log_from_storage(storage.as_ref(), log_root, 0, end, None)?.peekable();
+    while let Some(file) = files.next() {
+        let file = file?;
+        if file.version == 0 && file.file_type == LogPathFileType::Commit {
+            return Ok(true);
+        }
+        if file.is_checkpoint() && should_process_log_file(&file) {
+            let version = file.version;
+            let mut parts = vec![file];
+            while files
+                .peek()
+                .is_some_and(|file| file.as_ref().is_ok_and(|file| file.version == version))
+            {
+                let file = files.next().unwrap()?;
+                if file.is_checkpoint() && should_process_log_file(&file) {
+                    parts.push(file);
+                }
+            }
+            if group_checkpoint_parts(parts)
+                .iter()
+                .any(|(instance, parts)| {
+                    let expected = match instance {
+                        CheckpointInstance::MultiPart { num_parts } => *num_parts as usize,
+                        _ => 1,
+                    };
+                    parts.len() == expected
+                })
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
