@@ -26,6 +26,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
+use crate::binder::read_outer_name;
 use crate::catalog::CatalogSpellings;
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
@@ -2964,6 +2965,12 @@ fn classify_correlation_column(
     let (qualifier, name) = match expr {
         SQLExpr::Identifier(ident) => (None, ident.value.as_str()),
         SQLExpr::CompoundIdentifier(parts) => {
+            if let Some(name) = read_outer_name(parts) {
+                let name = name.value.as_str();
+                return Ok(outer_schema
+                    .contains(name)
+                    .then(|| (CorrelationSide::Outer, name.into())));
+            }
             // A relation of the outer query is outer (so same-named columns like
             // `o.id = c.id` resolve). Any other qualifier is not an outer column.
             let (side, q, len) = match inner.resolve_qualifier(parts)? {
@@ -3560,36 +3567,6 @@ pub(crate) fn select_relations(select: &Select, spellings: &CatalogSpellings) ->
         std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|join| &join.relation))
     });
     factor_relations(factors, spellings)
-}
-
-/// The query blocks of `query`, without those of its nested queries.
-fn block_selects(query: &Query) -> Vec<&Select> {
-    fn from_set_expr<'a>(body: &'a SetExpr, selects: &mut Vec<&'a Select>) {
-        match body {
-            SetExpr::Select(select) => selects.push(select),
-            SetExpr::SetOperation { left, right, .. } => {
-                from_set_expr(left, selects);
-                from_set_expr(right, selects);
-            },
-            _ => {},
-        }
-    }
-    let mut selects = Vec::new();
-    from_set_expr(&query.body, &mut selects);
-    selects
-}
-
-/// The FROM items of `tbl`, the items of its nested joins included.
-pub(crate) fn table_factors<'a>(tbl: &'a TableWithJoins, factors: &mut Vec<&'a TableFactor>) {
-    for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
-        factors.push(factor);
-        if let TableFactor::NestedJoin {
-            table_with_joins, ..
-        } = factor
-        {
-            table_factors(table_with_joins, factors);
-        }
-    }
 }
 
 /// The name of a SELECT item that is a column, maybe in parentheses, or has an alias.

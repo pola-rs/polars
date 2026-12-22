@@ -3295,7 +3295,7 @@ def test_lateral_nested_names() -> None:
         ) AS l
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [("match",)]
-    # ORDER BY reads the name of an item that reads no column, or a field of a path.
+    # ORDER BY reads an outer column before an item that SQL gives no name.
     query = """
     SELECT l.k FROM (VALUES (10)) AS o(len), LATERAL (
         SELECT d.k FROM (
@@ -3304,7 +3304,7 @@ def test_lateral_nested_names() -> None:
         ) AS d WHERE o.len > 0
     ) AS l
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
     query = """
     SELECT l.v FROM (VALUES (5)) AS o(price), LATERAL (
         SELECT d.v FROM (
@@ -3314,7 +3314,7 @@ def test_lateral_nested_names() -> None:
         ) AS d WHERE o.price > 0
     ) AS l
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
     # ORDER BY repeats a GROUP BY expression that reads the outer row.
     query = """
         SELECT l.* FROM (VALUES (-1)) AS o(n), LATERAL (
@@ -3344,15 +3344,14 @@ def test_lateral_nested_names() -> None:
         ) AS d WHERE o."unit-price" > 0
     ) AS l
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
-    # ORDER BY reads an item named after the outer column it reads.
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
     query = """
     SELECT l.v FROM (VALUES (7)) AS o(price), LATERAL (
         SELECT IF(active, o.price, 0), v FROM (VALUES (true, 1), (false, 2)) AS i(active, v)
         ORDER BY price, v LIMIT 1
     ) AS l
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
     # ORDER BY reads a field of a struct item, nested or not.
     for nested, item in [
         (True, "i.details.stats"),
@@ -3434,7 +3433,7 @@ def test_lateral_nested_names() -> None:
         ) AS d WHERE o."unit.price" > 0
     ) AS l
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
     # A CASE is named after its results, not its conditions.
     for item in (
         "CASE WHEN i.amount >= threshold THEN i.amount END",
@@ -3531,7 +3530,7 @@ def test_lateral_nested_names() -> None:
         (1, 7),
         (2, 7),
     ]
-    # HAVING of a set operation branch may read the name of an item.
+    # HAVING of a set operation branch reads the outer column, not the item.
     query = """
     SELECT l.val FROM (VALUES (2)) AS o(x), LATERAL (
         SELECT t.s.x FROM (VALUES ({'x': -1}), ({'x': 1})) AS t(s)
@@ -3539,7 +3538,7 @@ def test_lateral_nested_names() -> None:
         UNION ALL SELECT o.x
     ) AS l(val) ORDER BY 1
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,), (2,)]
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(-1,), (1,), (2,)]
     # A derived table reads the FROM items before it first.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1], "k": [9]}), "t": pl.DataFrame({"k": [5, 6]})},

@@ -43,6 +43,7 @@ use sqlparser::keywords::{self, Keyword};
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
+use crate::binder::read_outer_name;
 use crate::context::join_idents;
 use crate::copy::with_copy_options;
 use crate::dyn_visit::visit_expressions;
@@ -1381,6 +1382,9 @@ impl SQLExprVisitor<'_> {
     ///
     /// e.g. tbl.column, struct.field, tbl.struct.field (inc. nested struct fields)
     fn visit_compound_identifier(&mut self, idents: &[Ident]) -> PolarsResult<Expr> {
+        if let Some(ident) = read_outer_name(idents) {
+            return self.visit_identifier(ident);
+        }
         Ok(resolve_compound_identifier(self.ctx, idents, self.active_schema)?[0].clone())
     }
 

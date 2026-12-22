@@ -2710,19 +2710,6 @@ impl SQLContext {
         }
     }
 
-    /// Whether `name` names a relation of the FROM being planned, one before the relation
-    /// `before` if that is given.
-    pub(crate) fn is_active_relation(&self, name: &str, before: Option<&Ident>) -> bool {
-        let qualifier = [Ident::new(name)];
-        self.active_relations
-            .iter()
-            .filter(|relation| !relation.hidden)
-            .take_while(|relation| {
-                before.is_none_or(|before| relation.parts().last() != Some(&before.value))
-            })
-            .any(|relation| relation.named_by(&qualifier, false))
-    }
-
     /// Make the relations of `from` the ones a qualified column may name.
     pub(crate) fn set_active_relations(&mut self, from: &[TableWithJoins]) {
         self.active_relations = declared_relations(from, &self.catalog_spellings);

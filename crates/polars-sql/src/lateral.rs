@@ -34,6 +34,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
+use crate::binder::sql_name;
 use crate::functions::PolarsSQLFunctions;
 use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
@@ -237,7 +238,10 @@ impl VisitorMut for ReadDomain<'_> {
 fn name_outer_items(items: &mut [SelectItem], columns: &[DomainColumn]) {
     let names: Vec<Option<String>> = items
         .iter()
-        .map(|item| Some(item_name(item)?.value.clone()))
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(expr) => Some(sql_name(expr)?.value.clone()),
+            item => Some(item_name(item)?.value.clone()),
+        })
         .collect();
     for (i, item) in items.iter_mut().enumerate() {
         if let SelectItem::UnnamedExpr(expr) = item
@@ -369,11 +373,11 @@ fn zero_over_no_rows(ctx: &SQLContext, aggregate: &SQLExpr) -> bool {
 fn read_domain(from: &mut Vec<TableWithJoins>, domain_name: &Ident) {
     match from.first_mut() {
         None => from.push(TableWithJoins {
-            relation: table(domain_name),
+            relation: table_factor(domain_name),
             joins: vec![],
         }),
         Some(first) => {
-            let relation = std::mem::replace(&mut first.relation, table(domain_name));
+            let relation = std::mem::replace(&mut first.relation, table_factor(domain_name));
             first.joins.insert(
                 0,
                 Join {
@@ -386,7 +390,7 @@ fn read_domain(from: &mut Vec<TableWithJoins>, domain_name: &Ident) {
     }
 }
 
-fn table(name: &Ident) -> TableFactor {
+pub(crate) fn table_factor(name: &Ident) -> TableFactor {
     TableFactor::Table {
         name: ObjectName::from(vec![name.clone()]),
         alias: None,

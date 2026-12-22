@@ -20,16 +20,17 @@
 use std::cell::{OnceCell, RefCell};
 use std::ops::ControlFlow;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use polars_core::prelude::*;
 use polars_lazy::prelude::LazyFrame;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
     ExcludeSelectItem, Expr as SQLExpr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy, Query, Select,
-    SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetQuantifier, Statement,
-    TableAlias, TableFactor, TableObject, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions,
+    GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy,
+    Query, Select, SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
+    SetQuantifier, Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Visit,
+    VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::catalog::CatalogSpellings;
@@ -38,13 +39,16 @@ use crate::context::{
     rename_items,
 };
 use crate::lambda::field_access;
-use crate::lateral::series_call;
+use crate::lateral::{series_call, table_factor};
 use crate::sql_visitors::{ambiguous_column_err, has_column_selector, is_subquery_expr};
 use crate::subquery::{column_item_name, select_relations, strip_nested};
 use crate::subquery_pull_up::sql_function;
 use crate::{SQLContext, dyn_visit};
 
 /// The prefix of the aliases that the binder gives to relations.
+/// The qualifier of a column that no relation has (see [`outer_name`]).
+const OUTER: &str = "__POLARS_OUTER";
+
 const ALIAS_PREFIX: &str = "__POLARS_FROM_";
 
 impl SQLContext {
@@ -176,13 +180,16 @@ impl Columns {
         }
     }
 
-    /// Adds a column. Polars renames the second column of a name.
+    /// Adds a column. The second `k` of a SELECT is named `k:1`.
     fn add(&mut self, name: PlSmallStr, dtype: Option<DataType>) {
-        if self.named.contains_key(&name) {
-            self.unnamed = true;
-        } else {
-            self.named.insert(name, dtype);
-        }
+        let name = match self.named.contains_key(&name) {
+            false => name,
+            true => (1..)
+                .map(|n| format_pl_smallstr!("{name}:{n}"))
+                .find(|name| !self.named.contains_key(name))
+                .unwrap(),
+        };
+        self.named.insert(name, dtype);
     }
 
     /// Adds the columns of `other` that have no SQL name.
@@ -307,6 +314,8 @@ impl Items {
 #[derive(Default)]
 struct Block {
     from: FromItems,
+    /// Whether these are the clauses of a PIVOT or UNPIVOT, which is no query of its own.
+    is_pivot: bool,
     /// The names of all relations of its FROM.
     declared: Vec<RelationName>,
     items: Items,
@@ -428,7 +437,7 @@ impl Binder<'_> {
             }
         }
         let columns = self.set_expr(&mut query.body, query.order_by.as_mut())?;
-        self.own_exprs(&mut query.limit_clause)?;
+        self.own_exprs(&mut query.limit_clause, None)?;
         self.ctes.pop();
         Ok(columns)
     }
@@ -459,7 +468,7 @@ impl Binder<'_> {
                 }
             },
             SetExpr::Values(values) => {
-                self.own_exprs(&mut values.rows)?;
+                self.own_exprs(&mut values.rows, None)?;
                 LazyColumns::known(Columns::unknown())
             },
             SetExpr::Table(table) => {
@@ -476,7 +485,7 @@ impl Binder<'_> {
             },
         };
         if let Some(order_by) = order_by {
-            self.own_exprs(order_by)?;
+            self.own_exprs(order_by, Some(&columns))?;
         }
         Ok(columns)
     }
@@ -497,34 +506,37 @@ impl Binder<'_> {
         for item in &mut select.projection {
             self.exprs(item)?;
             self.qualified_wildcard(item);
-            if let SelectItem::ExprWithAlias { alias, .. } = item {
-                let name = alias.value.as_str().into();
-                self.blocks.last_mut().unwrap().items.aliases.insert(name);
-            }
+            let aliases = self.item_aliases(item);
+            let items = &mut self.blocks.last_mut().unwrap().items;
+            items.aliases.extend(aliases);
         }
         // HAVING reads a column of a query further out before an item without an alias.
         self.exprs(&mut select.having)?;
+        let mut names: Vec<&mut SQLExpr> = Vec::new();
+        if let GroupByExpr::Expressions(keys, _) = &mut select.group_by {
+            // So does a GROUP BY key that is more than a name.
+            for key in keys {
+                if matches!(strip_nested(key), SQLExpr::Identifier(_)) {
+                    names.push(key);
+                } else {
+                    self.exprs(key)?;
+                }
+            }
+        }
         let items = &mut self.blocks.last_mut().unwrap().items;
         for item in &select.projection {
-            match item {
-                SelectItem::UnnamedExpr(expr) => {
-                    let name = sql_name(expr);
-                    items
-                        .names
-                        .extend(name.map(|name| name.value.as_str().into()));
-                    items.inferred.extend(names_read(expr));
-                },
-                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
-                    let renamed = rename_items(options).iter();
-                    items
-                        .aliases
-                        .extend(renamed.map(|rename| rename.alias.value.as_str().into()));
-                },
-                _ => {},
+            if let SelectItem::UnnamedExpr(expr) = item {
+                let name = sql_name(expr);
+                items
+                    .names
+                    .extend(name.map(|name| name.value.as_str().into()));
+                items.inferred.extend(names_read(expr));
             }
         }
         self.exprs(&mut select.distinct)?;
-        self.exprs(&mut select.group_by)?;
+        for name in names {
+            self.exprs(name)?;
+        }
         self.exprs(&mut select.qualify)?;
         self.exprs(&mut select.named_window)?;
         if let Some(order_by) = order_by {
@@ -536,6 +548,30 @@ impl Binder<'_> {
             select.projection.clone(),
             select.flavor.clone(),
         )))
+    }
+
+    /// The names that `item` gives to columns: its alias, those of RENAME, or struct fields.
+    fn item_aliases(&self, item: &SelectItem) -> Vec<PlSmallStr> {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => vec![alias.value.as_str().into()],
+            SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                let fields = match item {
+                    SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(name),
+                        _,
+                    ) => self.wildcard_fields(self.from(), name),
+                    _ => None,
+                };
+                let fields = fields
+                    .iter()
+                    .flat_map(|fields| fields.iter_names().cloned());
+                let renamed = rename_items(options).iter();
+                fields
+                    .chain(renamed.map(|rename| rename.alias.value.as_str().into()))
+                    .collect()
+            },
+            _ => Vec::new(),
+        }
     }
 
     /// Adds the relations of `tbl` to the innermost block.
@@ -657,7 +693,31 @@ impl Binder<'_> {
             },
             TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
                 self.factor(table)?;
-                self.from_mut().relations.truncate(first_child);
+                let source = self.from_mut().relations.split_off(first_child);
+                let names = source.iter().filter_map(|relation| relation.name.clone());
+                self.blocks.push(Block {
+                    declared: names.collect(),
+                    from: FromItems {
+                        relations: source,
+                        ..Default::default()
+                    },
+                    is_pivot: true,
+                    ..Default::default()
+                });
+                let source = std::mem::replace(table.as_mut(), table_factor(&Ident::new(OUTER)));
+                let bound = match factor {
+                    // The other names are those of new columns.
+                    TableFactor::Unpivot { columns, .. } => self.exprs(columns),
+                    _ => self.exprs(factor),
+                };
+                self.blocks.pop();
+                let (TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. }) =
+                    factor
+                else {
+                    unreachable!()
+                };
+                **table = source;
+                bound?;
                 LazyColumns::new(Source::Table(Box::new(factor.clone())))
             },
             TableFactor::Table {
@@ -762,10 +822,25 @@ impl Binder<'_> {
         }
     }
 
-    /// Binds the nested queries of `node`, a clause that reads no relation itself.
-    fn own_exprs(&mut self, node: &mut impl VisitMut) -> PolarsResult<()> {
+    /// Binds `node`, a clause that reads `columns` and no relation.
+    fn own_exprs(
+        &mut self,
+        node: &mut (impl Visit + VisitMut),
+        columns: Option<&LazyColumns>,
+    ) -> PolarsResult<()> {
+        let mut items = Items::default();
+        if let Some(columns) = columns
+            && dyn_visit::visit_expressions(node, |e| match is_subquery_expr(e) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            })
+            .is_break()
+        {
+            items.aliases = self.columns(columns).named.keys().cloned().collect();
+        }
         self.blocks.push(Block {
             own_columns: true,
+            items,
             ..Default::default()
         });
         let result = self.exprs(node);
@@ -870,24 +945,31 @@ impl Binder<'_> {
                         columns.extend(&self.columns(&relation.columns));
                         found.extend(&with_options(columns, options));
                     },
-                    // The fields of a struct column.
-                    None => {
-                        let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
-                        let column = SQLExpr::CompoundIdentifier(parts.collect());
-                        match self.column_dtype(from, &column) {
-                            Some(DataType::Struct(fields)) => {
-                                for (name, dtype) in fields.iter() {
-                                    found.add(name.clone(), Some(dtype.clone()));
-                                }
-                            },
-                            _ => found.unknown = true,
-                        }
+                    None => match self.wildcard_fields(from, name) {
+                        Some(fields) => {
+                            for (name, dtype) in fields.iter() {
+                                found.add(name.clone(), Some(dtype.clone()));
+                            }
+                        },
+                        None => found.unknown = true,
                     },
                 },
                 _ => found.unknown = true,
             }
         }
         found
+    }
+
+    /// The fields that `name.*` selects, if `name` is a struct column of `from`.
+    fn wildcard_fields(&self, from: &FromItems, name: &ObjectName) -> Option<Arc<Schema>> {
+        if relation_of_wildcard(from, name).is_some() {
+            return None;
+        }
+        let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
+        match self.column_dtype(from, &SQLExpr::CompoundIdentifier(parts.collect()))? {
+            DataType::Struct(fields) => Some(fields),
+            _ => None,
+        }
     }
 
     /// The dtype of `expr`, if it is a column of `from` or a field of one, and it is known.
@@ -940,9 +1022,18 @@ impl Binder<'_> {
         }
         match relations.len() {
             0 => {
-                let suffixed = from.relations.iter().find_map(|relation| {
+                let mut relations = from.relations.iter().enumerate();
+                let suffixed = relations.find_map(|(i, relation)| {
                     let column = suffixed_column(name, relation)?;
-                    has_column_named(relation, column).then(|| (relation.clone(), column.into()))
+                    if from.keys.contains_key(column) {
+                        return None;
+                    }
+                    let is_second = || {
+                        let mut before = from.relations[..i].iter();
+                        before.any(|relation| has_column_named(relation, column))
+                    };
+                    (has_column_named(relation, column) && is_second())
+                        .then(|| (relation.clone(), column.into()))
                 });
                 match suffixed {
                     Some((relation, column)) => Found::Suffixed(relation, column),
@@ -999,7 +1090,10 @@ impl Binder<'_> {
                 },
                 Found::None => {},
             }
-            if is_own && block.items.has(name) || self.is_unknown(block) {
+            if block.items.has(name) {
+                return Ok((!is_own).then(|| outer_name(ident)));
+            }
+            if self.is_unknown(block) {
                 return Ok(None);
             }
         }
@@ -1035,8 +1129,19 @@ impl Binder<'_> {
     /// also qualifies a path into a struct column of the innermost block.
     fn bind_qualified(&mut self, parts: &[Ident], qualify: bool) -> Option<SQLExpr> {
         let innermost = self.blocks.len() - 1;
+        let is_pivot = self.blocks[innermost].is_pivot;
+        let is_nested = innermost > is_pivot as usize;
+        // The fields of a column of the block.
+        let own_path = |parts: &[Ident]| match parts {
+            _ if !is_nested => None,
+            [column] => Some(SQLExpr::Identifier(column.clone())),
+            [column, fields @ ..] => {
+                Some(field_access(SQLExpr::Identifier(column.clone()), fields))
+            },
+            [] => None,
+        };
         if self.blocks[innermost].own_columns {
-            return None;
+            return own_path(parts);
         }
         let root = parts[0].value.as_str();
         for depth in (0..self.blocks.len()).rev() {
@@ -1047,6 +1152,10 @@ impl Binder<'_> {
                 let [relation] = relations.as_slice() else {
                     return None;
                 };
+                // Its source is no relation of the query around it.
+                if is_own && is_pivot {
+                    return own_path(&parts[len..]);
+                }
                 let relation = (*relation).clone();
                 let is_hidden = !is_own && self.is_hidden(depth, &parts[..len + 1]);
                 return if relation.alias.is_some() || is_hidden {
@@ -1055,16 +1164,15 @@ impl Binder<'_> {
                     None
                 };
             }
-            // The fields of a column of the block.
-            let own_path = |innermost: usize| {
-                (innermost > 0)
-                    .then(|| field_access(SQLExpr::Identifier(parts[0].clone()), &parts[1..]))
-            };
             let relation = match self.find_column(block, root) {
                 Found::None => {
-                    let is_item = is_own && block.items.has(root);
+                    let is_item = block.items.has(root);
                     if (is_item || self.is_unknown(block)) && !self.is_relation(depth, parts) {
-                        return if is_item { own_path(innermost) } else { None };
+                        return match (is_item, is_own) {
+                            (false, _) => None,
+                            (true, true) => own_path(parts),
+                            (true, false) => Some(field_access(outer_name(&parts[0]), &parts[1..])),
+                        };
                     }
                     continue;
                 },
@@ -1082,7 +1190,7 @@ impl Binder<'_> {
                 continue;
             }
             return if is_own && !qualify {
-                own_path(innermost)
+                own_path(parts)
             } else {
                 self.outer_column(depth, &relation, parts)
             };
@@ -1135,7 +1243,14 @@ impl Binder<'_> {
                 return Some(bound);
             }
         }
-        if relation.can_alias && self.aliased.insert(relation.id) {
+        if !relation.can_alias {
+            return match column {
+                [column] => Some(outer_name(column)),
+                [column, fields @ ..] => Some(field_access(outer_name(column), fields)),
+                [] => None,
+            };
+        }
+        if self.aliased.insert(relation.id) {
             self.aliases_missing = true;
         }
         None
@@ -1290,6 +1405,20 @@ fn match_relations<'a>(
     Some((relations, len))
 }
 
+/// `name` as a column of the rows of a query further out that no relation there has, such as a
+/// SELECT item.
+fn outer_name(name: &Ident) -> SQLExpr {
+    SQLExpr::CompoundIdentifier(vec![Ident::new(OUTER), name.clone()])
+}
+
+/// The column `x` of the name that [`outer_name`] makes of `x`.
+pub(crate) fn read_outer_name(parts: &[Ident]) -> Option<&Ident> {
+    match parts {
+        [qualifier, name] if qualifier.value == OUTER => Some(name),
+        _ => None,
+    }
+}
+
 /// `k` if `name` is `k:relation`.
 fn suffixed_column<'a>(name: &'a str, relation: &Relation) -> Option<&'a str> {
     if !name.contains(':') {
@@ -1347,7 +1476,7 @@ fn with_options(mut columns: Columns, options: &WildcardAdditionalOptions) -> Co
 }
 
 /// The name of the column that SQL names `expr`, a SELECT item without an alias, after.
-fn sql_name(expr: &SQLExpr) -> Option<&Ident> {
+pub(crate) fn sql_name(expr: &SQLExpr) -> Option<&Ident> {
     match expr {
         SQLExpr::Nested(expr) | SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => {
             sql_name(expr)
