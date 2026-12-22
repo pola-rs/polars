@@ -8,7 +8,7 @@ use polars_arrow::offset::OffsetsBuffer;
 use polars_arrow::trusted_len::TrustMyLength;
 use polars_compute::rolling::QuantileMethod;
 use polars_compute::unique::{AmortizedUnique, amortized_unique_from_dtype};
-use polars_core::error::{PolarsResult, polars_bail};
+use polars_core::error::{PolarsResult, polars_bail, polars_ensure};
 use polars_core::frame::DataFrame;
 use polars_core::frame::group_by::aggregations::GroupQuantile;
 use polars_core::prelude::row_encode::encode_rows_unordered;
@@ -527,9 +527,10 @@ pub fn explode<'a>(
     assert_eq!(inputs.len(), 1);
     let mut ac = inputs[0].evaluate_on_groups(df, groups, state)?;
     ac.set_groups_for_undefined_agg_states();
+    let dtype = ac.agg_state().flat_dtype();
+    polars_ensure!(is_nested(dtype), SchemaMismatch: "unexpected non-explodable dtype: {dtype}");
 
     if matches!(ac.agg_state(), AggState::NotAggregated(_))
-        && is_nested(ac.agg_state().flat_dtype())
         && explode_slice_groups(&mut ac, options)?
     {
         return Ok(ac);

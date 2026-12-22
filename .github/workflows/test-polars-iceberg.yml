@@ -22,6 +22,8 @@ on:
       - crates/polars-iceberg-host/**
       - crates/polars-io-ext-ffi/**
       - crates/polars-io-ext-host/**
+      - crates/polars-plan/src/dsl/file_scan/*dataset*.rs
+      - crates/polars-plan/src/plans/optimizer/expand_datasets.rs
       - crates/polars-python/src/io/iceberg_plugin/**
       - crates/polars-sql/src/table_function*.rs
       - py-polars/polars-iceberg/**
@@ -233,7 +235,7 @@ jobs:
         env:
           POLARS_TEST_CLI: >-
             docker exec -e AWS_ENDPOINT_URL -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY
-            -e AWS_REGION polars-cli polars
+            -e AWS_REGION -e POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS polars-cli polars
         run: |
           pytest -n auto -m "not release and not benchmark and not docs" \
             --basetemp="$RUNNER_TEMP/iceberg/pytest" tests/unit/io/test_iceberg_cli.py \
