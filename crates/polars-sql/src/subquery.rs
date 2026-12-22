@@ -3666,8 +3666,6 @@ impl BlockColumns {
 struct ItemNames {
     /// The aliases, and the names wildcards rename columns to.
     aliases: PlHashSet<PlSmallStr>,
-    /// The names of the items that are a column.
-    columns: PlHashSet<PlSmallStr>,
     /// The columns and fields that items without an alias read, which may name them.
     read: PlHashSet<PlSmallStr>,
     /// Whether an item without an alias is another expression, which the planner names.
@@ -3696,10 +3694,7 @@ impl ItemNames {
                     );
                 },
                 SelectItem::UnnamedExpr(expr) => {
-                    match item_name(item) {
-                        Some(name) => _ = names.columns.insert(name.value.as_str().into()),
-                        None => names.unnamed = true,
-                    }
+                    names.unnamed |= item_name(item).is_none();
                     let _ = dyn_visit::visit_expressions(expr, |e| {
                         let name = match e {
                             SQLExpr::Identifier(ident) => Some(ident),
@@ -3880,11 +3875,8 @@ impl BlockScope {
             Clause::ReadsItems => {
                 items.any
                     || items.aliases.contains(name)
-                    || if qualified {
-                        items.read.contains(name)
-                    } else {
-                        items.unnamed || items.columns.contains(name)
-                    }
+                    || items.read.contains(name)
+                    || !qualified && items.unnamed
             },
         }
     }
@@ -3992,15 +3984,15 @@ pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
     }
 }
 
-/// A name that ORDER BY, GROUP BY, HAVING or DISTINCT ON read: an unqualified name, or the
-/// first part of a qualified name, which may be a SELECT item of struct type.
+/// A name that ORDER BY, GROUP BY or HAVING read: an unqualified name, or the first part of a
+/// qualified name, which may be a SELECT item of struct type.
 pub(crate) struct ClauseName {
     pub(crate) name: PlSmallStr,
     pub(crate) qualified: bool,
 }
 
-/// The names that `order_by`, and GROUP BY, HAVING and DISTINCT ON of `selects`, read.
-pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> Vec<ClauseName> {
+/// The names that `order_by`, and GROUP BY and HAVING of `select`, read.
+pub(crate) fn clause_names(order_by: Option<&OrderBy>, select: &Select) -> Vec<ClauseName> {
     let mut exprs: Vec<&SQLExpr> = Vec::new();
     if let Some(OrderBy {
         kind: OrderByKind::Expressions(order_exprs),
@@ -4009,15 +4001,10 @@ pub(crate) fn clause_names(order_by: Option<&OrderBy>, selects: &[&Select]) -> V
     {
         exprs.extend(order_exprs.iter().map(|e| &e.expr));
     }
-    for select in selects {
-        if let GroupByExpr::Expressions(keys, _) = &select.group_by {
-            exprs.extend(keys);
-        }
-        exprs.extend(&select.having);
-        if let Some(Distinct::On(on)) = &select.distinct {
-            exprs.extend(on);
-        }
+    if let GroupByExpr::Expressions(keys, _) = &select.group_by {
+        exprs.extend(keys);
     }
+    exprs.extend(&select.having);
     let mut names = Vec::new();
     for expr in exprs {
         let _ = dyn_visit::visit_expressions(expr, |e| {

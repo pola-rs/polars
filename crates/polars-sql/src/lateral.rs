@@ -68,8 +68,8 @@ struct LateralBlock {
     names: Vec<RelationName>,
     schema: Schema,
     aliases: Vec<Ident>,
-    /// The names of SELECT items that ORDER BY, GROUP BY, HAVING or DISTINCT ON read, and
-    /// those they read as the first part of a qualified name.
+    /// The names of SELECT items that ORDER BY, GROUP BY or HAVING read, and those they read
+    /// as the first part of a qualified name.
     item_names: Vec<Ident>,
     item_roots: Vec<Ident>,
     /// The number of `names` and of `schema` columns of the first `i` FROM items, for each `i`.
@@ -175,28 +175,75 @@ impl<'a> Inner<'a> {
     }
 }
 
+/// The names in scope where a visitor is in a query block of the derived table. A nested
+/// query reads an outer column by a name that reads nothing of the nested queries around it,
+/// nor of the derived table.
+struct LateralScope<'a> {
+    block: &'a LateralBlock,
+    clauses: Clauses,
+    nested: NestedScopes<'a>,
+}
+
+impl<'a> LateralScope<'a> {
+    fn new(
+        ctx: &'a SQLContext,
+        block: &'a LateralBlock,
+        clauses: Clauses,
+        unscoped: usize,
+    ) -> Self {
+        Self {
+            block,
+            clauses,
+            nested: NestedScopes::new(ctx, unscoped),
+        }
+    }
+
+    fn at_factor(&mut self, factor: &TableFactor) {
+        self.clauses.at_factor(factor);
+        self.nested.at_factor(factor);
+    }
+
+    fn at_expr(&mut self, expr: &SQLExpr) {
+        self.clauses.at_expr(expr);
+        self.nested.at_expr(expr);
+    }
+
+    /// The names of the derived table in scope here.
+    fn inner(&self) -> Inner<'a> {
+        Inner::at(self.block, self.clauses.current)
+    }
+
+    /// Whether `expr` is a column name that reads the outer row here.
+    fn reads_outer(&mut self, expr: &SQLExpr) -> bool {
+        if self.inner().binds(expr) {
+            return false;
+        }
+        match expr {
+            SQLExpr::Identifier(ident) => self.nested.is_outside_name(&ident.value),
+            SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
+            _ => false,
+        }
+    }
+}
+
 /// The columns the derived table reads outside its own relations, or `Break` if it reads the
 /// query in a way the rewrite can't keep: a window or ranking function, a column selector, or
 /// an aggregate of outer columns only, which aggregates the outer query. The `UNNEST` call
-/// `unnest` is kept. A nested query reads an outer column by a name that reads nothing of
-/// the nested queries around it, nor of the derived table.
+/// `unnest` is kept.
 struct OuterColumns<'a> {
     ctx: &'a SQLContext,
     outer_schema: &'a Schema,
     /// The name of the derived table, which is not in scope inside it.
     alias: &'a Ident,
-    block: &'a LateralBlock,
     unnest: Option<&'a SQLExpr>,
-    nested: NestedScopes<'a>,
-    clauses: Clauses,
+    scope: LateralScope<'a>,
     found: Vec<SQLExpr>,
-    item_names: ItemNames,
 }
 
-/// The names that ORDER BY, GROUP BY, HAVING or DISTINCT ON of the derived table read as
-/// outer columns, those of them they read as the first part of a qualified name, and the
-/// SELECT items that are one of those outer columns. These clauses read a SELECT item of the
-/// name first, so no other item may have the name.
+/// The names that ORDER BY, GROUP BY or HAVING of the derived table read as outer columns,
+/// those of them they read as the first part of a qualified name, and the SELECT items that
+/// are one of those outer columns. These clauses read a SELECT item of the name first, so no
+/// other item may have the name.
 #[derive(Default)]
 struct ItemNames {
     names: Vec<PlSmallStr>,
@@ -204,8 +251,8 @@ struct ItemNames {
     outer_items: Vec<usize>,
 }
 
-/// The names of the SELECT items that ORDER BY, GROUP BY, HAVING or DISTINCT ON of a query
-/// block read, and those they read as the first part of a qualified name.
+/// The names of the SELECT items that ORDER BY, GROUP BY or HAVING of a query block read, and
+/// those they read as the first part of a qualified name.
 #[derive(Clone, Default)]
 struct ItemsNamed {
     names: Vec<Ident>,
@@ -233,32 +280,25 @@ impl Visitor for OuterColumns<'_> {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        self.clauses.at_factor(factor);
-        self.nested.at_factor(factor);
+        self.scope.at_factor(factor);
         ControlFlow::Continue(())
     }
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.nested.enter(query);
-        if !self.nested.is_nested()
-            && let Some(selects) = query_blocks(&query.body)
-        {
-            self.item_names = self.item_names(query.order_by.as_ref(), &selects);
-        }
+        self.scope.nested.enter(query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.nested.leave();
+        self.scope.nested.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
-        self.clauses.at_expr(expr);
-        self.nested.at_expr(expr);
-        let inner = Inner::at(self.block, self.clauses.current);
-        if self.nested.is_nested() {
-            if !self.found.contains(expr) && self.reads_outer(expr) {
+        self.scope.at_expr(expr);
+        let inner = self.scope.inner();
+        if self.scope.nested.is_nested() {
+            if !self.found.contains(expr) && self.scope.reads_outer(expr) {
                 self.found.push(expr.clone());
             }
             return ControlFlow::Continue(());
@@ -303,35 +343,19 @@ impl Visitor for OuterColumns<'_> {
 }
 
 impl OuterColumns<'_> {
-    /// Whether `expr` is a column name that reads the outer row here.
-    fn reads_outer(&mut self, expr: &SQLExpr) -> bool {
-        match expr {
-            _ if Inner::at(self.block, self.clauses.current).binds(expr) => false,
-            _ if !self.nested.is_nested() => {
-                matches!(
-                    expr,
-                    SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)
-                )
-            },
-            SQLExpr::Identifier(ident) => self.nested.is_outside_name(&ident.value),
-            SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
-            _ => false,
-        }
-    }
-
-    /// The names that `order_by`, or GROUP BY, HAVING or DISTINCT ON of `selects`, read as
-    /// outer columns, and the SELECT items that are one of those outer columns.
-    fn item_names(&mut self, order_by: Option<&OrderBy>, selects: &[&Select]) -> ItemNames {
+    /// The names that `order_by`, or GROUP BY or HAVING of `select`, read as outer columns, and
+    /// the SELECT items that are one of those outer columns.
+    fn item_names(&mut self, order_by: Option<&OrderBy>, select: &Select) -> ItemNames {
         let mut item_names = ItemNames::default();
         let inner = Inner::at(
-            self.block,
+            self.scope.block,
             ClauseScope {
                 clause: Clause::ReadsItems,
                 start: 0,
-                end: self.block.preceding.len() - 1,
+                end: self.scope.block.preceding.len() - 1,
             },
         );
-        for clause in clause_names(order_by, selects) {
+        for clause in clause_names(order_by, select) {
             let name = clause.name;
             // The first part of a qualified name reads an outer relation before an alias.
             let is_bound = if clause.qualified {
@@ -354,11 +378,7 @@ impl OuterColumns<'_> {
                 item_names.names.push(name);
             }
         }
-        for (i, item) in selects
-            .iter()
-            .flat_map(|select| &select.projection)
-            .enumerate()
-        {
+        for (i, item) in select.projection.iter().enumerate() {
             if item_names
                 .names
                 .iter()
@@ -376,11 +396,13 @@ impl OuterColumns<'_> {
             return false;
         };
         match strip_nested(expr) {
-            expr @ SQLExpr::Identifier(ident) => ident.value == name && self.reads_outer(expr),
+            expr @ SQLExpr::Identifier(ident) => {
+                ident.value == name && self.scope.reads_outer(expr)
+            },
             expr @ SQLExpr::CompoundIdentifier(parts) => {
                 matches!(parts.as_slice(), [qualifier, column]
                     if column.value == name && !self.outer_schema.contains(&qualifier.value))
-                    && self.reads_outer(expr)
+                    && self.scope.reads_outer(expr)
             },
             _ => false,
         }
@@ -400,22 +422,19 @@ struct DomainColumn {
 /// [`OuterColumns`] found them.
 struct ReadDomain<'a> {
     columns: &'a [DomainColumn],
-    block: &'a LateralBlock,
-    nested: NestedScopes<'a>,
-    clauses: Clauses,
+    scope: LateralScope<'a>,
 }
 
 impl VisitorMut for ReadDomain<'_> {
     type Break = ();
 
     fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
-        self.clauses.at_factor(factor);
-        self.nested.at_factor(factor);
+        self.scope.at_factor(factor);
         ControlFlow::Continue(())
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        self.nested.enter(query);
+        self.scope.nested.enter(query);
         for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
             self.read_fields(select);
         }
@@ -436,13 +455,12 @@ impl VisitorMut for ReadDomain<'_> {
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
-        self.nested.leave();
+        self.scope.nested.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
-        self.clauses.at_expr(expr);
-        self.nested.at_expr(expr);
+        self.scope.at_expr(expr);
         if let Some(column) = self.replacement(expr) {
             *expr = column.column.clone();
         }
@@ -471,8 +489,7 @@ impl VisitorMut for ItemFields<'_, '_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
-        self.domain.clauses.at_expr(expr);
-        self.domain.nested.at_expr(expr);
+        self.domain.scope.at_expr(expr);
         if self.depth == 0
             && let Some(column) = self.domain.replacement(expr)
         {
@@ -502,32 +519,10 @@ impl<'a> ReadDomain<'a> {
         let _ = dyn_visit::visit_mut(&mut select.having, &mut fields);
     }
 
-    fn new(
-        ctx: &'a SQLContext,
-        columns: &'a [DomainColumn],
-        block: &'a LateralBlock,
-        clauses: Clauses,
-        unscoped: usize,
-    ) -> Self {
-        Self {
-            columns,
-            block,
-            nested: NestedScopes::new(ctx, unscoped),
-            clauses,
-        }
-    }
-
     /// The domain column that replaces `expr` here, if it reads an outer column.
     fn replacement(&mut self, expr: &SQLExpr) -> Option<&'a DomainColumn> {
         let column = self.columns.iter().find(|column| column.outer == *expr)?;
-        let outer = match expr {
-            _ if Inner::at(self.block, self.clauses.current).binds(expr) => false,
-            _ if !self.nested.is_nested() => true,
-            SQLExpr::Identifier(ident) => self.nested.is_outside_name(&ident.value),
-            SQLExpr::CompoundIdentifier(parts) => self.nested.is_outside(parts),
-            _ => false,
-        };
-        outer.then_some(column)
+        self.scope.reads_outer(expr).then_some(column)
     }
 }
 
@@ -1385,9 +1380,8 @@ impl SQLContext {
         for select in query_blocks_mut(&mut query.body)? {
             qualify_wildcard(select);
         }
-        let subquery = &query;
-        let selects = query_blocks(&subquery.body)?;
-        let order_by = subquery.order_by.as_ref().filter(|_| !is_set_operation);
+        let selects = query_blocks(&query.body)?;
+        let order_by = query.order_by.as_ref().filter(|_| !is_set_operation);
         let mut blocks = selects
             .iter()
             .map(|select| self.lateral_block(select, order_by, lf))
@@ -1417,24 +1411,25 @@ impl SQLContext {
                 ctx: self,
                 outer_schema: &left_schema,
                 alias: &alias.name,
-                block,
                 unnest,
-                nested: NestedScopes::new(self, if is_set_operation { 0 } else { 1 }),
-                clauses: block_clauses(select, order_by),
+                scope: LateralScope::new(
+                    self,
+                    block,
+                    block_clauses(select, order_by),
+                    if is_set_operation { 0 } else { 1 },
+                ),
                 found: Vec::new(),
-                item_names: ItemNames::default(),
             };
+            item_names_per_block.push(outer.item_names(order_by, select));
             let visited = if is_set_operation {
-                outer.item_names = outer.item_names(None, &[*select]);
                 dyn_visit::visit(*select, &mut outer)
             } else {
-                dyn_visit::visit(subquery, &mut outer)
+                dyn_visit::visit(&query, &mut outer)
             };
             if visited.is_break() {
                 return None;
             }
             found_per_block.push(outer.found);
-            item_names_per_block.push(outer.item_names);
         }
 
         let prefix = format!("__POLARS_LATERAL_{}", unique_column_name());
@@ -1551,7 +1546,6 @@ impl SQLContext {
             });
 
         // The derived table reads the domain table, and keeps the id of the outer values.
-        let mut query = subquery.clone();
         query.limit_clause = None;
         query.fetch = None;
         if is_set_operation {
@@ -1560,17 +1554,20 @@ impl SQLContext {
                 selects.into_iter().zip(&columns_per_block).zip(&blocks)
             {
                 let clauses = block_clauses(select, None);
-                let mut reader = ReadDomain::new(self, columns, block, clauses, 0);
+                let mut reader = ReadDomain {
+                    columns,
+                    scope: LateralScope::new(self, block, clauses, 0),
+                };
                 reader.read_fields(select);
                 let _ = dyn_visit::visit_mut(select, &mut reader);
             }
         } else {
-            let clauses =
-                block_clauses(query_blocks(&query.body)?.first()?, query.order_by.as_ref());
-            let _ = dyn_visit::visit_mut(
-                &mut query,
-                &mut ReadDomain::new(self, &columns_per_block[0], &blocks[0], clauses, 1),
-            );
+            let clauses = block_clauses(query.body.as_select()?, query.order_by.as_ref());
+            let mut reader = ReadDomain {
+                columns: &columns_per_block[0],
+                scope: LateralScope::new(self, &blocks[0], clauses, 1),
+            };
+            let _ = dyn_visit::visit_mut(&mut query, &mut reader);
         }
         let domain = if empty_group {
             self.aggregate_per_domain_row(
@@ -1608,7 +1605,7 @@ impl SQLContext {
                 );
             }
         }
-        // ORDER BY, GROUP BY, HAVING and DISTINCT ON read a SELECT item of the name first.
+        // ORDER BY, GROUP BY and HAVING read a SELECT item of the name first.
         let items_named = query_blocks(&query.body)?
             .into_iter()
             .zip(&item_names_per_block)
