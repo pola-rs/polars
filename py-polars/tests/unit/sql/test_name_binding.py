@@ -136,3 +136,317 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ctx.execute("SELECT * FROM o", eager=True),
             pl.DataFrame({"x": [1, 6], "v": [0, 5]}),
         )
+
+
+@pytest.mark.parametrize(
+    ("query", "columns", "expected"),
+    [
+        (
+            """
+            SELECT y FROM (VALUES (7)) o(y) WHERE EXISTS (SELECT 1 FROM (SELECT
+            * RENAME (x AS y, y AS z) FROM (VALUES (1,2)) t(x,y)) d WHERE y = 7)
+            """,
+            ["y"],
+            [],
+        ),
+        (
+            """
+            SELECT k, (SELECT k) AS v FROM ((VALUES (1)) a(k) FULL JOIN (VALUES
+            (2)) b(k) USING (k)) j FULL JOIN (VALUES (3)) c(k) USING (k) ORDER
+            BY 1
+            """,
+            ["k", "v"],
+            [(1, 1), (2, 2), (3, 3)],
+        ),
+        (
+            """
+            SELECT k, (SELECT k) AS v FROM (VALUES (1)) a(k) FULL JOIN ((VALUES
+            (2)) b(k) CROSS JOIN (VALUES (3)) c(z)) j USING (k) ORDER BY 1
+            """,
+            ["k", "v"],
+            [(1, 1), (2, 2)],
+        ),
+        (
+            """
+            SELECT k, (SELECT k) AS v FROM (VALUES (1)) a(k) JOIN (VALUES (1))
+            b(k) USING (k) RIGHT SEMI JOIN (VALUES (1)) c(k) USING (k) FULL JOIN
+            (VALUES (2)) d(k) USING (k) ORDER BY 1
+            """,
+            ["k", "v"],
+            [(1, 1), (2, 2)],
+        ),
+        (
+            """
+            WITH RECURSIVE t AS (SELECT 1 a UNION ALL BY NAME SELECT 2 b) SELECT
+            (SELECT b FROM t WHERE a IS NULL) AS v FROM (VALUES (7)) o(b)
+            """,
+            ["v"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT (SELECT s.x FROM (VALUES ({'x':1})) d(s)) v FROM (VALUES (7))
+            s(x)
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT s.x FROM (VALUES ({'x':1})) d(s)) v FROM (VALUES (7))
+            s(z)
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH t AS (SELECT {'x':1,'y':2} AS s) SELECT (SELECT a FROM (SELECT
+            s.* RENAME (x AS a) FROM t) d) v FROM (VALUES (7)) o(a)
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH t AS (SELECT {'x':1,'y':2} AS s) SELECT (SELECT x FROM (SELECT
+            s.* EXCLUDE (x) FROM t) d) v FROM (VALUES (7)) o(x)
+            """,
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (VALUES (1)) o(y)) AS a, (SELECT o.x FROM
+            (VALUES (2)) f(x)) AS b FROM (VALUES (5)) o(x)
+            """,
+            ["a", "b"],
+            [(5, 5)],
+        ),
+        (
+            """
+            SELECT v FROM (VALUES (3)) o("ALL"), LATERAL (SELECT v FROM (VALUES
+            (2),(1)) i(v) ORDER BY ALL LIMIT 1) d
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT v FROM (VALUES (2),(1)) i(v) ORDER BY ALL LIMIT 1) v
+            FROM (VALUES (3)) o("ALL")
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            "SELECT (SELECT x FROM (VALUES (1)) d) v FROM (VALUES (7)) o(x)",
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT COUNT(*)) d) v FROM (VALUES (7)) o(x)
+            """,
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT COLUMNS('y') FROM (VALUES (1)) i(y))
+            d) v FROM (VALUES (7)) o(x)
+            """,
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT * ILIKE 'y' FROM (VALUES (1)) i(y)) d)
+            v FROM (VALUES (7)) o(x)
+            """,
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT (SELECT n) v FROM (VALUES (2)) o(x) CROSS JOIN
+            generate_series(1,x) g(n) ORDER BY 1
+            """,
+            ["v"],
+            [(1,), (2,)],
+        ),
+        (
+            """
+            SELECT (SELECT n) v FROM (VALUES ([1,2])) o(xs) CROSS JOIN
+            UNNEST(xs) u(n) ORDER BY 1
+            """,
+            ["v"],
+            [(1,), (2,)],
+        ),
+        (
+            """
+            SELECT * FROM (VALUES (2)) o(x) CROSS JOIN generate_series(1,x) g(n)
+            CROSS JOIN generate_series(1,n) h(y) ORDER BY n,y
+            """,
+            ["x", "n", "y"],
+            [(2, 1, 1), (2, 2, 1), (2, 2, 2)],
+        ),
+        (
+            """
+            SELECT * FROM generate_series(1, (SELECT (SELECT n) FROM (VALUES
+            (2)) o(n))) g(i)
+            """,
+            ["i"],
+            [(1,), (2,)],
+        ),
+        (
+            """
+            WITH v AS (SELECT 'x' AS k, 3 AS y) SELECT (SELECT x) AS s FROM v
+            PIVOT (SUM(y) FOR k IN ('x')) AS p
+            """,
+            ["s"],
+            [(3,)],
+        ),
+        (
+            """
+            WITH src AS (SELECT 3 AS y) SELECT (SELECT v) AS s FROM src UNPIVOT
+            (v FOR n IN (y)) AS p
+            """,
+            ["s"],
+            [(3,)],
+        ),
+        (
+            """
+            SELECT (SELECT y FROM (SELECT 1 x EXCEPT BY NAME SELECT 2 x, 3 y) d)
+            v FROM (VALUES (7)) o(y)
+            """,
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT (SELECT y FROM (SELECT 1 x INTERSECT BY NAME SELECT 1 x, 3 y)
+            d) v FROM (VALUES (7)) o(y)
+            """,
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            WITH RECURSIVE t AS (SELECT 1 a UNION ALL SELECT 2 a ORDER BY a
+            LIMIT (SELECT (SELECT n) FROM (VALUES (1)) o(n))) SELECT * FROM t
+            """,
+            ["a"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH RECURSIVE t AS (SELECT 1 a UNION ALL SELECT 2 a ORDER BY
+            (SELECT (SELECT n) FROM (VALUES (2)) o(n)), a LIMIT 1) SELECT * FROM
+            t
+            """,
+            ["a"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT t.s.*, (SELECT z FROM (VALUES (4)) t(k)) v FROM (VALUES
+            ({'x':1},3)) t(s,z)
+            """,
+            ["x", "v"],
+            [(1, 3)],
+        ),
+        (
+            """
+            SELECT *, (SELECT y FROM (VALUES (0)) b(z)) v FROM (VALUES (1)) a(x)
+            CROSS JOIN (VALUES (2,3)) b(x,y)
+            """,
+            ["x", "x:b", "y", "v"],
+            [(1, 2, 3, 3)],
+        ),
+        (
+            """
+            SELECT "x:b", (SELECT y FROM (VALUES (0)) b(z)) v FROM (VALUES (1))
+            a(x) CROSS JOIN (VALUES (2,3)) b(x,y)
+            """,
+            ["x:b", "v"],
+            [(2, 3)],
+        ),
+        (
+            """
+            SELECT (SELECT "x:b") FROM (VALUES (1)) a(x) CROSS JOIN (VALUES (2))
+            b(x)
+            """,
+            ["x:b"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT k, (SELECT "k:b") v FROM (VALUES (1)) a(k) JOIN (VALUES (1))
+            b(k) USING (k)
+            """,
+            ["k", "v"],
+            [(1, 1)],
+        ),
+        (
+            """
+            SELECT *, (SELECT y FROM (VALUES (0)) b(z)) v FROM (VALUES (1)) a(x)
+            JOIN (VALUES (1,3)) b(x,y) ON a.x = b.x
+            """,
+            ["x", "x:b", "y", "v"],
+            [(1, 1, 3, 3)],
+        ),
+        (
+            """
+            SELECT *, (SELECT y FROM (VALUES (0)) b(z)) v FROM (VALUES (1))
+            a(x), (VALUES (1,3)) b(x,y) WHERE a.x = b.x
+            """,
+            ["x", "x:b", "y", "v"],
+            [(1, 1, 3, 3)],
+        ),
+        (
+            """
+            SELECT *, (SELECT y FROM (VALUES (0)) b(z)) v FROM (VALUES (1)) a(x)
+            FULL JOIN (VALUES (2,3)) b(x,y) USING (x) ORDER BY 1
+            """,
+            ["x", "x:b", "y", "v"],
+            [(1, None, None, None), (2, 2, 3, 3)],
+        ),
+        (
+            """
+            SELECT x, (SELECT n) v FROM (SELECT 2 AS x) AS o, LATERAL (SELECT x
+            + 1 AS n) AS l
+            """,
+            ["x", "v"],
+            [(2, 3)],
+        ),
+    ],
+)
+def test_columns_of_nested_query(
+    query: str, columns: list[str], expected: list[tuple[int, ...]]
+) -> None:
+    result = pl.SQLContext().execute(query, eager=True)
+    assert result.columns == columns
+    assert result.rows() == expected
+
+
+def test_outer_column_in_sql_expr() -> None:
+    expr = pl.sql_expr("""
+        EXISTS (
+            SELECT COUNT(*) FROM (VALUES (2)) AS o(n)
+            WHERE EXISTS (SELECT 1 FROM (VALUES (2)) AS z(x) WHERE x = n)
+        )
+    """)
+    assert pl.select(expr).item()
+
+
+def test_delete_keeps_row_that_renamed_column_does_not_match() -> None:
+    with pl.SQLContext(dst=pl.DataFrame({"y": [7]}), eager=True) as ctx:
+        ctx.execute("""
+            DELETE FROM dst WHERE EXISTS (
+                SELECT 1 FROM (
+                    SELECT * RENAME (x AS y, y AS z) FROM (VALUES (1, 2)) AS t(x, y)
+                ) AS d WHERE y = 7
+            )
+        """)
+        assert ctx.execute("SELECT * FROM dst").rows() == [(7,)]
