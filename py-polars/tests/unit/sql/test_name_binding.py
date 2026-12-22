@@ -657,6 +657,124 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["r"],
             [(2,), (2,)],
         ),
+        (
+            """
+            SELECT e FROM (VALUES ('a'),('b')) users(e) WHERE EXISTS (SELECT 1
+            FROM (SELECT * RENAME (email AS e) FROM (SELECT LOWER(email) FROM
+            (VALUES ('A')) t(email)) a) blocked WHERE e = users.e)
+            """,
+            ["e"],
+            [("a",)],
+        ),
+        (
+            """
+            SELECT p.id, l.id AS alternative FROM (VALUES (1),(2)) p(id),
+            LATERAL (SELECT id FROM UNNEST([1,2]) AS u(id) WHERE id <> p.id AND
+            EXISTS (SELECT 1 FROM (VALUES (1)) stock(product_id) WHERE
+            product_id = id)) l ORDER BY 1,2
+            """,
+            ["id", "alternative"],
+            [(2, 1)],
+        ),
+        (
+            """
+            SELECT p.id, l.id AS alternative FROM (VALUES (1),(2)) p(id),
+            LATERAL (SELECT id FROM (VALUES ([1,2])) a(xs) CROSS JOIN UNNEST(xs)
+            AS u(id) WHERE id <> p.id AND EXISTS (SELECT 1 FROM (VALUES (1))
+            stock(product_id) WHERE product_id = id)) l ORDER BY 1,2
+            """,
+            ["id", "alternative"],
+            [(2, 1)],
+        ),
+        (
+            """
+            SELECT * FROM (VALUES (1),(2)) p(id) WHERE EXISTS (SELECT 1 FROM
+            UNNEST([1,2]) AS u(id) WHERE (SELECT id)=1 AND id<>p.id) ORDER BY 1
+            """,
+            ["id"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT id, (SELECT price FROM (SELECT payload.price FROM (VALUES
+            (1,{'price':5}),(2,{'price':6})) events(customer_id,payload) WHERE
+            customer_id = c.id) d) AS price FROM (VALUES (1),(2)) c(id) ORDER BY
+            id
+            """,
+            ["id", "price"],
+            [(1, 5), (2, 6)],
+        ),
+        (
+            """
+            WITH events AS (SELECT ARRAY_AGG({'id':1}) AS customer) SELECT id,
+            hits FROM (VALUES (1),(2)) customer(id), LATERAL (SELECT COUNT(*) AS
+            hits FROM (SELECT * FROM events CROSS JOIN UNNEST(customer) AS
+            u(customer)) d WHERE d.customer.id = id) l ORDER BY 1
+            """,
+            ["id", "hits"],
+            [(1, 1), (2, 0)],
+        ),
+        (
+            """
+            WITH c AS (SELECT 2 k) SELECT id FROM ((WITH c AS (SELECT 2 k,9 id)
+            SELECT 1 AS id UNION ALL SELECT 2) ORDER BY EXISTS (SELECT 1 FROM c
+            WHERE k=id) DESC, id LIMIT 1) q
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT id FROM ((WITH c AS (SELECT 2 k,9 id) SELECT 1 AS id UNION
+            ALL SELECT 2) ORDER BY EXISTS (SELECT 1 FROM c WHERE k=id) DESC, id
+            LIMIT 1) q
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT id FROM (SELECT * EXCLUDE (event.id) FROM (VALUES (1,2))
+            t("event.id",id)) d LEFT JOIN (VALUES (1)) b(id) USING(id) WHERE
+            EXISTS (SELECT 1 FROM (VALUES (2)) c(k) WHERE k=id)
+            """,
+            ["id"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT id FROM (VALUES (1),(2)) o(id) WHERE EXISTS (SELECT 1 FROM
+            (SELECT 1 AS x) o(v) WHERE v=id)
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT p.id, l.id AS alternative FROM (VALUES (1),(2)) p(id),
+            LATERAL (SELECT id FROM generate_series(1,2) AS u(id) WHERE id <>
+            p.id AND EXISTS (SELECT 1 FROM (VALUES (1)) stock(product_id) WHERE
+            product_id = id)) l ORDER BY 1,2
+            """,
+            ["id", "alternative"],
+            [(2, 1)],
+        ),
+        (
+            """
+            SELECT n, (SELECT COUNT(*) FROM (VALUES (1),(1)) u(a) WHERE a = n) v
+            FROM UNNEST([1,2]) u(n) ORDER BY 1
+            """,
+            ["n", "v"],
+            [(1, 2), (2, 0)],
+        ),
+        (
+            """
+            SELECT l.r FROM (VALUES (1,2),(1,3)) s(k,s), LATERAL (SELECT s AS r
+            FROM (VALUES (3,3),(1,2)) o(b,s) WHERE 1 <= k) l ORDER BY 1
+            """,
+            ["r"],
+            [(2,), (2,), (3,), (3,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(

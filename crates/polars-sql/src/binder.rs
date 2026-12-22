@@ -1264,7 +1264,7 @@ impl Binder<'_> {
             if matches!(**last, TableFactor::UNNEST { .. }) {
                 let before = plan(before, wildcard())?;
                 let mut schema = plan(&planned.factors, wildcard())?.as_ref().clone();
-                schema.retain(|name, dtype| before.get(name) != Some(&*dtype));
+                schema.retain(|name, dtype| before.get(name) != Some(dtype));
                 return Some(Arc::new(schema));
             }
             let item = SelectItem::QualifiedWildcard(
