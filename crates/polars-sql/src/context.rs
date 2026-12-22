@@ -46,6 +46,7 @@ use crate::action::{
     AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
     TableEdit, Target,
 };
+use crate::binder::join_suffix;
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, CurrentCatalog, MergeClausePlan, MergePlan,
@@ -263,7 +264,8 @@ fn disambiguate_projection_cols(
                 for expr in exprs {
                     if let Some(name) = expr_output_name(&expr) {
                         if needs_suffix.contains(name) {
-                            let suffixed = format_pl_smallstr!("{}:{}", name, tbl_name);
+                            let suffixed =
+                                format_pl_smallstr!("{}{}", name, join_suffix(&tbl_name));
                             if schema.contains(suffixed.as_str()) {
                                 // RENAME can give a column the name of another one.
                                 let expr = match strip_outer_alias(&expr) {
@@ -1827,7 +1829,9 @@ impl SQLContext {
         self.expanded_macros = self.macros.expand(&mut stmt)?;
         self.catalog_spellings = self.rewrite_catalog_names(&mut stmt)?.1;
         desugar_quantified_subqueries(&mut stmt);
-        self.bind_statement(&mut stmt)?;
+        if let Some(bound) = self.bind_statement(&stmt)? {
+            stmt = bound;
+        }
         Ok(stmt)
     }
 
@@ -2140,8 +2144,8 @@ impl SQLContext {
         self.params = Arc::new(bound.unwrap_or_default());
         self.start_statement();
         let res = self
-            .bind_statement(&mut stmt)
-            .and_then(|()| run(self, &stmt))
+            .bind_statement(&stmt)
+            .and_then(|bound| run(self, bound.as_ref().unwrap_or(&stmt)))
             .inspect_err(|_| {
                 self.clear_statement_state();
             })?;
@@ -2305,12 +2309,11 @@ impl SQLContext {
         };
 
         self.start_statement();
-        let mut stmt = stmt.clone();
         std::mem::swap(&mut self.lp_arena, lp_arena);
         std::mem::swap(&mut self.expr_arena, expr_arena);
         let res = self
-            .bind_statement(&mut stmt)
-            .and_then(|()| self.execute_statement(&stmt))
+            .bind_statement(stmt)
+            .and_then(|bound| self.execute_statement(bound.as_ref().unwrap_or(stmt)))
             .map_err(|e| locate_in_statement(e, query));
         std::mem::swap(&mut self.lp_arena, lp_arena);
         std::mem::swap(&mut self.expr_arena, expr_arena);
@@ -2946,15 +2949,13 @@ impl SQLContext {
     /// Plan the view `key` against the current tables, in a context of its own.
     fn plan_view(&self, key: &str, view: &View) -> PolarsResult<LazyFrame> {
         let mut ctx = self.view_context(key);
-        let mut query = match self.macros.expanded(&view.query)? {
-            Some(mut query) => {
-                desugar_quantified_subqueries(&mut query);
-                query
-            },
-            None => view.query.clone(),
-        };
-        ctx.bind_query(&mut query)?;
-        let lf = ctx.execute_query(&query)?;
+        let mut expanded = self.macros.expanded(&view.query)?;
+        if let Some(query) = &mut expanded {
+            desugar_quantified_subqueries(query);
+        }
+        let query = expanded.as_ref().unwrap_or(&view.query);
+        let bound = ctx.bind_query(query)?;
+        let lf = ctx.execute_query(bound.as_ref().unwrap_or(query))?;
         let lf = ctx.rename_columns_from_table_alias(lf, &view.alias)?;
         lf.set_cached_arena(ctx.lp_arena, ctx.expr_arena);
         Ok(lf)
@@ -3110,11 +3111,12 @@ impl SQLContext {
         right_schema: &Schema,
         joined_schema: &Schema,
     ) -> PolarsResult<()> {
+        let suffix = join_suffix(r_name);
         let renamed: PlHashMap<String, String> = right_schema
             .iter_names()
             .filter(|name| left_schema.contains(name))
             .filter_map(|name| {
-                let aliased_name = format!("{name}:{r_name}");
+                let aliased_name = format!("{name}{suffix}");
                 joined_schema
                     .contains(aliased_name.as_str())
                     .then(|| (name.to_string(), aliased_name))
@@ -5429,12 +5431,13 @@ impl SQLContext {
                             .filter(|name| left_schema.contains(name))
                             .cloned()
                             .collect();
-                        let suffixed = shared.iter().map(|name| format!("{name}:{r_name}"));
+                        let suffix = join_suffix(&r_name);
+                        let suffixed = shared.iter().map(|name| format!("{name}{suffix}"));
                         let rf = rf.rename(&shared, suffixed, true);
                         concat_lf_horizontal([lf, rf], HConcatOptions::default())?
                     },
                     JoinOperator::CrossJoin(JoinConstraint::None) => {
-                        lf.cross_join(rf, Some(format_pl_smallstr!(":{}", r_name)))
+                        lf.cross_join(rf, Some(join_suffix(&r_name)))
                     },
                     JoinOperator::CrossJoin(constraint) => {
                         polars_bail!(
@@ -5488,7 +5491,7 @@ impl SQLContext {
         let schema = self.get_frame_schema(&mut lf)?;
         let mut exprs = Vec::new();
         for key in keys {
-            let right = format!("{key}:{r_name}");
+            let right = format!("{key}{}", join_suffix(&r_name));
             if !schema.contains(&key) || !schema.contains(&right) {
                 continue;
             }
@@ -7133,7 +7136,7 @@ impl SQLContext {
         };
         left_on.extend(extra_keys.0);
         right_on.extend(extra_keys.1);
-        let suffix = format!(":{}", tbl_right.name);
+        let suffix = join_suffix(&tbl_right.name);
         // `RANDOM()` in an inner join condition draws a value per joined row, so it filters the
         // joined rows, and the other conditions still pick how the join runs.
         let (mut random_predicates, predicates): (Vec<Expr>, Vec<Expr>) = predicates
@@ -8076,7 +8079,7 @@ impl SQLContext {
                 allow_eq,
                 check_sortedness: false,
             })))
-            .suffix(format!(":{}", tbl_right.name))
+            .suffix(join_suffix(&tbl_right.name))
             .coalesce(JoinCoalesce::KeepColumns)
             .finish()?;
         Ok(if has_by {
@@ -8268,8 +8271,7 @@ impl SQLContext {
                     false,
                 )?
             } else {
-                lf.clone()
-                    .cross_join(rf, Some(format_pl_smallstr!(":{}", r_name)))
+                lf.clone().cross_join(rf, Some(join_suffix(&r_name)))
             };
             if let Some((keys, _)) = lateral_keys {
                 *lf = lf.clone().drop(Selector::ByName {
@@ -10999,7 +11001,7 @@ fn process_join_predicate(
     tbl_left: &TableInfo,
     tbl_right: &TableInfo,
 ) -> PolarsResult<(Vec<Expr>, Vec<Expr>, Vec<Expr>)> {
-    let suffix = format!(":{}", tbl_right.name);
+    let suffix = join_suffix(&tbl_right.name);
     let conflicts = |name: &str| tbl_left.schema.contains(name) && tbl_right.schema.contains(name);
 
     let mut joined_schema = build_join_schema(tbl_left, tbl_right)?;

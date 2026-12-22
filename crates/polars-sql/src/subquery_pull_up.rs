@@ -804,8 +804,7 @@ fn try_move(
         return Ok(None);
     };
     // Dropping the projection of EXISTS must not change its rows, as `UNNEST` does.
-    if compare.is_none() && exists_aggregates(&y_ctx, y, select, &y_names, &y_schema) != Some(false)
-    {
+    if compare.is_none() && exists_aggregates(&y_ctx, y, select, &y_names) != Some(false) {
         return Ok(None);
     }
     // The compared operand may be a column of a query around `x`, which `x` then reads

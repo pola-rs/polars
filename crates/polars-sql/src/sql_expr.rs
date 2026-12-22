@@ -3296,6 +3296,9 @@ fn sql_expr_str(s: &str) -> PolarsResult<Expr> {
             polars_bail!(SQLInterface: "invalid expression (found unexpected token '{}')", token)
         },
     }
+    if let Some(bound) = ctx.bind_item(&expr).map_err(|e| complete_location(e, s))? {
+        expr = bound;
+    }
     let expr = match &expr {
         SelectItem::ExprWithAlias { expr, alias } => {
             let expr = parse_sql_expr(expr, &mut ctx, None).map_err(|e| complete_location(e, s))?;

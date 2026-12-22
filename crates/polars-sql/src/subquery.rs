@@ -26,7 +26,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
-use crate::binder::read_outer_name;
+use crate::binder::{join_suffix, read_outer_name};
 use crate::catalog::CatalogSpellings;
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
@@ -280,7 +280,7 @@ impl SQLContext {
             return Ok(None);
         };
         // An aggregating subquery is left to `try_decorrelate_exists_subquery`.
-        if exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema) != Some(false) {
+        if exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
             return Ok(None);
         }
         let Some(InnerWhere {
@@ -568,7 +568,7 @@ impl SQLContext {
             let mut rf = self.execute_from_statement(tbl_expr)?;
             let left_schema = self.get_frame_schema(&mut inner_lf)?;
             let right_schema = self.get_frame_schema(&mut rf)?;
-            inner_lf = inner_lf.cross_join(rf, Some(format_pl_smallstr!(":{r_name}")));
+            inner_lf = inner_lf.cross_join(rf, Some(join_suffix(&r_name)));
             let joined_schema = self.get_frame_schema(&mut inner_lf)?;
             let right_relations: Vec<String> =
                 declared_relations(std::slice::from_ref(tbl_expr), self.catalog_spellings())
@@ -993,18 +993,7 @@ impl SQLContext {
                     ctx.try_parse_inner_only_expr(&ob.expr, inner_names, inner_schema)
                 })?
                 else {
-                    // A name of the output may not be read as an outer column.
-                    let reads_alias = alias.is_some_and(|alias| {
-                        visit_expressions(&ob.expr, |e| match e {
-                            SQLExpr::Identifier(ident) if ident.value == alias.value => {
-                                ControlFlow::Break(())
-                            },
-                            _ => ControlFlow::Continue(()),
-                        })
-                        .is_break()
-                    });
-                    let reads_outer_only = !reads_alias
-                        && !reads_inner_column(&ob.expr, inner_names)
+                    let reads_outer_only = !reads_inner_column(&ob.expr, inner_names)
                         && !expr_contains_subquery(&ob.expr)
                         && matches!(
                             outer_ctx.try_parse_outer_only_expr(&ob.expr, outer_schema),
@@ -1305,7 +1294,7 @@ impl SQLContext {
         let Some((inner_names, inner_lf, inner_schema)) = ctx.resolve_subquery_from(select)? else {
             return Ok(None);
         };
-        if exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema) != Some(false) {
+        if exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
             return Ok(None);
         }
 
@@ -2055,7 +2044,7 @@ impl SQLContext {
         let Some((inner_names, inner_lf, inner_schema)) = ctx.resolve_subquery_from(select)? else {
             return Ok(false);
         };
-        match exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema) {
+        match exists_aggregates(&ctx, subquery, select, &inner_names) {
             Some(true) => {
                 // The rows are not read, but WHERE must still be valid.
                 if let Some(selection) = &select.selection {
@@ -2167,9 +2156,8 @@ impl SQLContext {
             };
             // The projection is replaced, so it must not change the number of rows.
             if !binds_to_inner_relation(having, &inner_names, &inner_schema)
-                || exists_aggregates(&ctx, &value, value_select, &inner_names, &inner_schema)
-                    != Some(true)
-                || exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema).is_none()
+                || exists_aggregates(&ctx, &value, value_select, &inner_names) != Some(true)
+                || exists_aggregates(&ctx, subquery, select, &inner_names).is_none()
             {
                 return Ok(None);
             }
@@ -2186,7 +2174,7 @@ impl SQLContext {
                 return Ok(None);
             }
             let mut ctx = self.isolated();
-            let Some((inner_names, _, inner_schema)) = ctx.resolve_subquery_from(select)? else {
+            let Some((inner_names, _, _)) = ctx.resolve_subquery_from(select)? else {
                 return Ok(None);
             };
             // A renamed or replaced wildcard column is an alias that WHERE may read.
@@ -2194,10 +2182,7 @@ impl SQLContext {
                 matches!(item, SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
                     if options.opt_replace.is_some() || options.opt_rename.is_some())
             });
-            if renames
-                || exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema)
-                    != Some(false)
-            {
+            if renames || exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
                 return Ok(None);
             }
             let (outer, rest): (Vec<&SQLExpr>, Vec<&SQLExpr>) = MintermIter::new(&selection)
@@ -2291,9 +2276,7 @@ impl SQLContext {
 
         let flag_name = format_pl_smallstr!("{prefix}exists");
         let uncorrelated_where = corr_preds.is_empty() && general.is_empty();
-        let Some(aggregates) =
-            exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema)
-        else {
+        let Some(aggregates) = exists_aggregates(&ctx, subquery, select, &inner_names) else {
             return Ok(None);
         };
         if aggregates {
@@ -3014,13 +2997,11 @@ pub(crate) fn exists_aggregates(
     query: &Query,
     select: &Select,
     inner_names: &[RelationName],
-    inner_schema: &Schema,
 ) -> Option<bool> {
     /// Whether the columns an aggregate call reads, outside of its subqueries, are inner
     /// or outer ones.
     struct Columns<'a> {
         inner_names: &'a [RelationName],
-        inner_schema: &'a Schema,
         query_depth: usize,
         inner: bool,
         outer: bool,
@@ -3042,10 +3023,9 @@ pub(crate) fn exists_aggregates(
         fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
             let is_inner = match expr {
                 _ if self.query_depth > 0 => return ControlFlow::Continue(()),
-                SQLExpr::Identifier(ident) => self.inner_schema.contains(&ident.value),
+                SQLExpr::Identifier(_) => true,
                 SQLExpr::CompoundIdentifier(parts) => {
                     match_qualifier(parts, self.inner_names.iter()).is_some()
-                        || self.inner_schema.contains(&parts[0].value)
                 },
                 _ => return ControlFlow::Continue(()),
             };
@@ -3061,7 +3041,6 @@ pub(crate) fn exists_aggregates(
     struct Aggregates<'a> {
         ctx: &'a SQLContext,
         inner_names: &'a [RelationName],
-        inner_schema: &'a Schema,
         query_depth: usize,
         local: bool,
         outer: bool,
@@ -3105,7 +3084,6 @@ pub(crate) fn exists_aggregates(
                     // in its arguments, its WITHIN GROUP order or its FILTER clause.
                     let mut columns = Columns {
                         inner_names: self.inner_names,
-                        inner_schema: self.inner_schema,
                         query_depth: 0,
                         inner: false,
                         outer: false,
@@ -3128,7 +3106,6 @@ pub(crate) fn exists_aggregates(
     let mut aggregates = Aggregates {
         ctx,
         inner_names,
-        inner_schema,
         query_depth: 0,
         local: false,
         outer: false,
@@ -3538,7 +3515,7 @@ impl<'a> Declared<'a> {
     /// Enters `query`, whose ORDER BY reads the relations of its only query block.
     pub(crate) fn enter_query(&mut self, query: &Query) {
         match query.body.as_ref() {
-            SetExpr::Select(select) => self.enter_select(select),
+            SetExpr::Select(select) if query.order_by.is_some() => self.enter_select(select),
             _ => self.scopes.push(Vec::new()),
         }
     }

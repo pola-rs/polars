@@ -41,7 +41,9 @@ use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, expr_references_any_column,
     has_column_selector, is_column_selector,
 };
-use crate::subquery::{eligible_query_block, from_only, is_correlated_subquery, strip_nested};
+use crate::subquery::{
+    eligible_query_block, from_only, is_correlated_subquery, select_relations, strip_nested,
+};
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::has_aggregate;
 
@@ -237,8 +239,7 @@ impl SQLContext {
             }
             Vec::new()
         } else {
-            // An error leaves the subquery to fail as it did.
-            self.isolated().resolve_subquery_from(select).ok()??.0
+            select_relations(select, self.catalog_spellings())
         };
         if reads_inner_column(item, &inner_names) {
             return None;
@@ -352,6 +353,11 @@ impl SQLContext {
             }
             items.push((name, expr));
         }
+        // A derived table that reads no query further out can be planned on its own.
+        if !is_correlated_subquery(derived, self.catalog_spellings()) {
+            return None;
+        }
+
         let (names, schema) = if derived_select.from.is_empty() {
             (Vec::new(), Arc::default())
         } else {
@@ -395,11 +401,6 @@ impl SQLContext {
             .is_break()
         });
         if reads_alias {
-            return None;
-        }
-
-        // A derived table that reads no query further out can be planned on its own.
-        if !is_correlated_subquery(derived, self.catalog_spellings()) {
             return None;
         }
 
