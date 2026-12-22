@@ -13,6 +13,18 @@ use crate::interned;
 use crate::prelude::*;
 use crate::py_modules::pl_utils;
 
+struct Fallible<T>(PyResult<T>);
+
+impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Fallible<T> {
+    type Target = T::Target;
+    type Output = T::Output;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        self.0?.into_pyobject(py).map_err(Into::into)
+    }
+}
+
 impl<'py> IntoPyObject<'py> for &Wrap<&StringChunked> {
     type Target = PyList;
     type Output = Bound<'py, Self::Target>;
@@ -66,17 +78,12 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DurationChunked> {
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let time_unit = self.0.time_unit();
-        let deltas = self
+        let iter = self
             .0
             .physical()
             .iter()
-            .map(|opt_v| {
-                opt_v
-                    .map(|v| elapsed_offset_to_timedelta(v, time_unit))
-                    .transpose()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        PyList::new(py, deltas)
+            .map(|opt_v| opt_v.map(|v| Fallible(elapsed_offset_to_timedelta(v, time_unit))));
+        PyList::new(py, iter)
     }
 }
 
@@ -88,17 +95,10 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DatetimeChunked> {
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let time_zone = self.0.time_zone().as_ref();
         let time_unit = self.0.time_unit();
-        let objects = self
-            .0
-            .physical()
-            .iter()
-            .map(|opt_v| {
-                opt_v
-                    .map(|v| datetime_to_py_object(py, v, time_unit, time_zone))
-                    .transpose()
-            })
-            .collect::<PyResult<Vec<_>>>()?;
-        PyList::new(py, objects)
+        let iter = self.0.physical().iter().map(|opt_v| {
+            opt_v.map(|v| Fallible(datetime_to_py_object(py, v, time_unit, time_zone)))
+        });
+        PyList::new(py, iter)
     }
 }
 
@@ -127,13 +127,12 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DateChunked> {
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        let dates = self
+        let iter = self
             .0
             .physical()
             .iter()
-            .map(|opt_v| opt_v.map(days_to_naive_date).transpose())
-            .collect::<PyResult<Vec<_>>>()?;
-        PyList::new(py, dates)
+            .map(|opt_v| opt_v.map(|v| Fallible(days_to_naive_date(v))));
+        PyList::new(py, iter)
     }
 }
 

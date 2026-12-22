@@ -2718,18 +2718,18 @@ def test_string_to_temporal_cast_unsupported() -> None:
         # outside years 1-9999 only after applying the offset
         (253402297200000, pl.Datetime("ms", "Asia/Kolkata"), ValueError),
         (-62135596800000, pl.Datetime("ms", "America/New_York"), ValueError),
-        # `TimeDelta`'s range is +/-i64::MAX ms
+        # the minimum i64 is one millisecond below chrono's TimeDelta range
         (-(2**63), pl.Duration("ms"), OverflowError),
     ],
 )
 def test_temporal_out_of_range_raises_on_conversion(
     value: int, dtype: PolarsDataType, exception: type[Exception]
 ) -> None:
-    s = pl.Series([value]).cast(dtype)
+    s = pl.Series([None, 0, value]).cast(dtype)
     with pytest.raises(exception, match="out of range"):
         s.to_list()
     with pytest.raises(exception, match="out of range"):
-        s[0]
+        s[-1]
 
 
 @pytest.mark.parametrize(
