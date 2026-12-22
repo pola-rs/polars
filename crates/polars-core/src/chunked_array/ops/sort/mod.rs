@@ -500,16 +500,50 @@ impl ChunkSort<BinaryType> for BinaryChunked {
 
 /// Sorts the row indices `idx` by their values in `arr`.
 fn arg_sort_binary(arr: &BinaryArray<i64>, idx: &mut [IdxSize], options: SortOptions) {
+    const PREFIX_LEN: usize = 16;
+
     // SAFETY: the indices are in bounds.
     let value = |i: IdxSize| unsafe { arr.value_unchecked(i as usize) };
+    let Some(&first) = idx.first() else {
+        return;
+    };
+    let first = value(first);
 
-    // The first bytes of each value are stored next to its row index, so that most comparisons
+    // The number of leading bytes all values share, and the length of the longest value.
+    let init = || (first.len(), first.len());
+    let measure = |(mut shared, max_len): (usize, usize), &i: &IdxSize| {
+        let v = value(i);
+        if !v.starts_with(&first[..shared]) {
+            shared = first.iter().zip(v).take_while(|(a, b)| a == b).count();
+        }
+        (shared, max_len.max(v.len()))
+    };
+    let (shared, max_len) = if options.multithreaded {
+        RAYON.install(|| {
+            idx.par_iter()
+                .fold(init, measure)
+                .reduce(init, |a, b| (a.0.min(b.0), a.1.max(b.1)))
+        })
+    } else {
+        idx.iter().fold(init(), measure)
+    };
+    if shared == max_len {
+        // All values are equal.
+        return;
+    }
+    let is_whole_value = max_len - shared < PREFIX_LEN;
+
+    // The bytes after the shared ones are stored next to the row index, so that most comparisons
     // don't read `arr`. They are padded with zeros, which keeps the order of values that differ.
     let with_prefix = |&i: &IdxSize| {
-        let v = value(i);
-        let len = v.len().min(16);
-        let mut prefix = [0; 16];
+        let v = &value(i)[shared..];
+        let len = v.len().min(PREFIX_LEN);
+        let mut prefix = [0; PREFIX_LEN];
         prefix[..len].copy_from_slice(&v[..len]);
+        if is_whole_value {
+            // Orders values that only differ in trailing zeros.
+            prefix[PREFIX_LEN - 1] = len as u8;
+        }
         let prefix = u128::from_be_bytes(prefix);
         // A `u128` would align the rows to 16 bytes.
         ([(prefix >> 64) as u64, prefix as u64], i)
@@ -521,7 +555,13 @@ fn arg_sort_binary(arr: &BinaryArray<i64>, idx: &mut [IdxSize], options: SortOpt
     };
 
     let cmp = |a: &([u64; 2], IdxSize), b: &([u64; 2], IdxSize)| {
-        a.0.cmp(&b.0).then_with(|| value(a.1).cmp(value(b.1)))
+        a.0.cmp(&b.0).then_with(|| {
+            if is_whole_value {
+                Ordering::Equal
+            } else {
+                value(a.1).cmp(value(b.1))
+            }
+        })
     };
     if options.maintain_order {
         sort_by_branch(&mut rows, options.descending, cmp, options.multithreaded);
@@ -529,8 +569,16 @@ fn arg_sort_binary(arr: &BinaryArray<i64>, idx: &mut [IdxSize], options: SortOpt
         sort_unstable_by_branch(&mut rows, options, cmp);
     }
 
-    for (i, row) in idx.iter_mut().zip(rows) {
-        *i = row.1;
+    if options.multithreaded {
+        RAYON.install(|| {
+            idx.par_iter_mut()
+                .zip(&rows)
+                .for_each(|(i, row)| *i = row.1)
+        });
+    } else {
+        for (i, row) in idx.iter_mut().zip(&rows) {
+            *i = row.1;
+        }
     }
 }
 
