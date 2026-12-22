@@ -44,7 +44,7 @@ impl<'a> utils::StateTranslation<'a, NullDecoder> for NullTranslation {
         _decoder: &NullDecoder,
         page: &'a DataPage,
         _dict: Option<&'a <NullDecoder as utils::Decoder>::Dict>,
-        _page_validity: Option<&Bitmap>,
+        _num_values: usize,
     ) -> ParquetResult<Self> {
         Ok(NullTranslation {
             num_rows: page.num_values(),

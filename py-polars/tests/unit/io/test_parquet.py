@@ -1658,119 +1658,67 @@ def test_null_array_dict_pages_18085() -> None:
     pl.read_parquet(f)
 
 
+def _encoded_parquet(
+    table: pa.Table, encoding: str, *, row_group_size: int | None = None
+) -> bytes:
+    f = io.BytesIO()
+    pq.write_table(
+        table,
+        f,
+        compression="none",
+        use_dictionary=False,
+        column_encoding=encoding,
+        write_statistics=False,
+        row_group_size=row_group_size,
+    )
+    return f.getvalue()
+
+
+DELTA_BYTE_ARRAY_ENCODINGS = ["DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"]
+
+
 @pytest.mark.slow
-@given(
-    df=dataframes(
-        min_size=1,
-        max_size=1000,
-        allowed_dtypes=[
-            pl.List,
-            pl.Float16,
-            pl.Float32,
-            pl.Float64,
+@pytest.mark.parametrize(
+    ("encoding", "allowed_dtypes"),
+    [
+        ("BYTE_STREAM_SPLIT", [pl.List, pl.Float16, pl.Float32, pl.Float64]),
+        (
+            "DELTA_BINARY_PACKED",
+            [
+                pl.List,
+                pl.Int8,
+                pl.Int16,
+                pl.Int32,
+                pl.Int64,
+                pl.UInt8,
+                pl.UInt16,
+                pl.UInt32,
+                pl.UInt64,
+            ],
+        ),
+        *[
+            (encoding, [pl.String, pl.Binary])
+            for encoding in DELTA_BYTE_ARRAY_ENCODINGS
         ],
-        allow_masked_out=False,  # PyArrow does not support this
-    ),
-    row_group_size=st.integers(min_value=10, max_value=1000),
+    ],
 )
-def test_byte_stream_split_encoding_roundtrip(
-    df: pl.DataFrame, row_group_size: int
+@given(data=st.data(), row_group_size=st.integers(min_value=10, max_value=1000))
+def test_parquet_encoding_roundtrip(
+    encoding: str,
+    allowed_dtypes: list[type[pl.DataType]],
+    data: st.DataObject,
+    row_group_size: int,
 ) -> None:
-    f = io.BytesIO()
-    pq.write_table(
-        df.to_arrow(),
-        f,
-        compression="NONE",
-        use_dictionary=False,
-        column_encoding="BYTE_STREAM_SPLIT",
-        write_statistics=False,
-        row_group_size=row_group_size,
+    df = data.draw(
+        dataframes(
+            min_size=1,
+            max_size=1000,
+            allowed_dtypes=allowed_dtypes,
+            allow_masked_out=False,  # PyArrow does not support masked-out list values.
+        )
     )
-
-    f.seek(0)
-    assert_frame_equal(pl.read_parquet(f), df)
-
-
-@pytest.mark.slow
-@given(
-    df=dataframes(
-        min_size=1,
-        max_size=1000,
-        allowed_dtypes=[
-            pl.List,
-            pl.Int8,
-            pl.Int16,
-            pl.Int32,
-            pl.Int64,
-            pl.UInt8,
-            pl.UInt16,
-            pl.UInt32,
-            pl.UInt64,
-        ],
-        allow_masked_out=False,  # PyArrow does not support this
-    ),
-    row_group_size=st.integers(min_value=10, max_value=1000),
-)
-def test_delta_encoding_roundtrip(df: pl.DataFrame, row_group_size: int) -> None:
-    f = io.BytesIO()
-    pq.write_table(
-        df.to_arrow(),
-        f,
-        compression="NONE",
-        use_dictionary=False,
-        column_encoding="DELTA_BINARY_PACKED",
-        write_statistics=False,
-        row_group_size=row_group_size,
-    )
-
-    f.seek(0)
-    assert_frame_equal(pl.read_parquet(f), df)
-
-
-@pytest.mark.slow
-@given(
-    df=dataframes(min_size=1, max_size=1000, allowed_dtypes=[pl.String, pl.Binary]),
-    row_group_size=st.integers(min_value=10, max_value=1000),
-)
-def test_delta_length_byte_array_encoding_roundtrip(
-    df: pl.DataFrame, row_group_size: int
-) -> None:
-    f = io.BytesIO()
-    pq.write_table(
-        df.to_arrow(),
-        f,
-        compression="NONE",
-        use_dictionary=False,
-        column_encoding="DELTA_LENGTH_BYTE_ARRAY",
-        write_statistics=False,
-        row_group_size=row_group_size,
-    )
-
-    f.seek(0)
-    assert_frame_equal(pl.read_parquet(f), df)
-
-
-@pytest.mark.slow
-@given(
-    df=dataframes(min_size=1, max_size=1000, allowed_dtypes=[pl.String, pl.Binary]),
-    row_group_size=st.integers(min_value=10, max_value=1000),
-)
-def test_delta_strings_encoding_roundtrip(
-    df: pl.DataFrame, row_group_size: int
-) -> None:
-    f = io.BytesIO()
-    pq.write_table(
-        df.to_arrow(),
-        f,
-        compression="NONE",
-        use_dictionary=False,
-        column_encoding="DELTA_BYTE_ARRAY",
-        write_statistics=False,
-        row_group_size=row_group_size,
-    )
-
-    f.seek(0)
-    assert_frame_equal(pl.read_parquet(f), df)
+    parquet = _encoded_parquet(df.to_arrow(), encoding, row_group_size=row_group_size)
+    assert_frame_equal(pl.read_parquet(parquet), df)
 
 
 EQUALITY_OPERATORS = ["__eq__", "__lt__", "__le__", "__gt__", "__ge__"]
@@ -2352,14 +2300,22 @@ def test_read_parquet_struct_chunk_shorter_than_row_group_raises(
 
 
 @pytest.mark.parametrize("dictionary", [False, True])
-@pytest.mark.parametrize("in_footer", [False, True])
-def test_read_parquet_negative_num_values_raises(
-    dictionary: bool, in_footer: bool, tmp_path: Path
+@pytest.mark.parametrize(
+    ("in_footer", "patch", "msg"),
+    [
+        # the first byte of the zigzag varints of -2000 (an i64), -1000 and 1023
+        (True, 0x9F, r"has a negative number of values \(-"),
+        (False, 0xCF, r"has a negative number of values \(-"),
+        (False, 0xFE, "has 1023 values, but its column chunk has 1000 left"),
+    ],
+)
+def test_read_parquet_invalid_num_values_raises(
+    dictionary: bool, in_footer: bool, patch: int, msg: str, tmp_path: Path
 ) -> None:
-    # Negate the i32 `num_values` in the header of the second page of a struct field or
+    # Patch the i32 `num_values` in the header of the second page of a struct field or
     # of a dictionary-encoded string column (whose page headers are read ahead to decide
     # whether to decode it as dictionary codes), or the i64 one of its column chunk.
-    path = tmp_path / "negative_num_values.parquet"
+    path = tmp_path / "invalid_num_values.parquet"
     values = [str(i % 4) if dictionary else {"a": i} for i in range(2000)]
     dtype = pa.string() if dictionary else pa.struct([("a", pa.int64())])
     data = _write_v1(
@@ -2375,17 +2331,18 @@ def test_read_parquet_negative_num_values_raises(
         path_in_schema = b"\x18\x01s" if dictionary else b"\x28\x01s\x01a"
         num_values = path_in_schema + b"\x15\x00\x16\xa0\x1f"
         assert data.count(num_values) == 1
-        data[data.index(num_values) + len(num_values) - 2] = 0x9F  # zigzag -> -2000
+        data[data.index(num_values) + len(num_values) - 2] = patch
     else:
         column = pq.ParquetFile(path).metadata.row_group(0).column(1)
         start = column.dictionary_page_offset if dictionary else column.data_page_offset
         end = start + column.total_compressed_size
         page_num_values = b"\x15\xd0\x0f"
         assert data.count(page_num_values, start, end) == 2
-        data[data.rindex(page_num_values, start, end) + 1] = 0xCF  # zigzag -> -1000
+        data[data.rindex(page_num_values, start, end) + 1] = patch
+
     path.write_bytes(data)
     name = "s" if dictionary else r"s\.a"
-    _assert_reads_raise(path, rf"column '{name}' has a negative number of values \(-")
+    _assert_reads_raise(path, rf"column '{name}' {msg}")
 
 
 @pytest.mark.parametrize(
@@ -2732,17 +2689,10 @@ def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
 
 
 def test_delta_binary_packed_short_page_raises() -> None:
-    f = io.BytesIO()
-    pq.write_table(
-        pa.table({"x": pa.array(range(100), pa.int64())}),
-        f,
-        compression="none",
-        use_dictionary=False,
-        column_encoding={"x": "DELTA_BINARY_PACKED"},
-        write_statistics=False,
-    )
     # The page header says 100 values; make its delta header say 50.
-    data = bytearray(f.getvalue())
+    data = bytearray(
+        _encoded_parquet(pa.table({"x": range(100)}), "DELTA_BINARY_PACKED")
+    )
     delta_header = bytes([0x80, 0x02, 0x04, 100])  # 256 values per block, 4 miniblocks
     assert data.count(delta_header) == 1
 
@@ -7577,7 +7527,7 @@ def test_write_list_null_count(data_page_size: int | None) -> None:
     assert statistics.null_count == statistics_pa.null_count == 4
 
 
-STRING_ENCODINGS = ["PLAIN", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"]
+STRING_ENCODINGS = ["PLAIN", *DELTA_BYTE_ARRAY_ENCODINGS]
 
 
 @pytest.mark.parametrize("encoding", STRING_ENCODINGS)
@@ -7664,7 +7614,7 @@ def test_strings_invalid_utf8(
         pl.read_parquet(f)
 
 
-@pytest.mark.parametrize("encoding", ["DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"])
+@pytest.mark.parametrize("encoding", DELTA_BYTE_ARRAY_ENCODINGS)
 @pytest.mark.parametrize("data_page_size", [256, None])
 def test_delta_strings_shared_prefixes(
     encoding: str, data_page_size: int | None
@@ -7718,16 +7668,9 @@ def test_delta_strings_shared_prefixes(
 def test_delta_strings_invalid_utf8_in_prefix() -> None:
     # The second value takes the first byte of the character of the first value.
     values = pa.array(["é".encode(), b"\xc3x"], pa.binary()).view(pa.string())
-    f = io.BytesIO()
-    pq.write_table(
-        pa.table({"s": values}),
-        f,
-        use_dictionary=False,
-        column_encoding="DELTA_BYTE_ARRAY",
-    )
-    f.seek(0)
+    data = _encoded_parquet(pa.table({"s": values}), "DELTA_BYTE_ARRAY")
     with pytest.raises(pl.exceptions.ComputeError, match=r"(?i)invalid utf-?8"):
-        pl.read_parquet(f)
+        pl.read_parquet(data)
 
 
 @pytest.mark.slow
@@ -7807,22 +7750,79 @@ print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 def test_delta_strings_corrupt_lengths(
     encoding: str, values: list[str], header: bytes, corrupt: int
 ) -> None:
-    f = io.BytesIO()
-    pq.write_table(
-        pa.table({"s": values}),
-        f,
-        compression="none",
-        use_dictionary=False,
-        column_encoding=encoding,
-        write_statistics=False,
-    )
-    data = bytearray(f.getvalue())
+    data = bytearray(_encoded_parquet(pa.table({"s": values}), encoding))
     # The header of the delta-encoded lengths ends with the first length.
     assert data.count(header) == 1
     data[data.index(header) + len(header) - 1] = corrupt
 
     with pytest.raises(pl.exceptions.ComputeError, match="does not match given length"):
         pl.read_parquet(io.BytesIO(data))
+
+
+@pytest.mark.parametrize(
+    # first value is zigzag-encoded: 7 is 0x0E, the length 1 is 0x02
+    ("encoding", "values", "first_value"),
+    [
+        ("DELTA_BINARY_PACKED", [7] * 200, 0x0E),
+        ("DELTA_LENGTH_BYTE_ARRAY", ["x"] * 200, 0x02),
+        # patch prefix lengths (all 0) rather than the suffix lengths (all 1)
+        ("DELTA_BYTE_ARRAY", [bytes([i]) for i in range(200)], 0x00),
+    ],
+)
+@pytest.mark.parametrize("with_nulls", [False, True])
+def test_delta_header_claims_more_values_than_page(
+    encoding: str, values: list[Any], first_value: int, with_nulls: bool
+) -> None:
+    if with_nulls:
+        values = [None if i % 4 == 0 else v for i, v in enumerate(values)]
+    df = pl.DataFrame({"a": values}).with_columns(
+        l=pl.concat_list("a"), s=pl.struct("a")
+    )
+
+    # delta header: <block size> <4 miniblocks> <value count> <first value>
+    count = df["a"].count()
+    header = bytes([0x04, (count & 0x7F) | 0x80, count >> 7, first_value])
+    data = _encoded_parquet(df.to_arrow(), encoding)
+    assert data.count(header) == df.width
+
+    # claim 257 values: with every bit width 0, they fit the blocks already written
+    data = data.replace(header, bytes([0x04, 0x81, 0x02, first_value]))
+    assert_frame_equal(pl.read_parquet(data), df)
+    assert_frame_equal(pl.scan_parquet(data).slice(40, 40).collect(), df.slice(40, 40))
+
+    expr = pl.col("a").is_not_null()
+    out = pl.scan_parquet(data, parallel="prefiltered").filter(expr).collect()
+    assert_frame_equal(out, df.filter(expr))
+
+
+@pytest.mark.parametrize(
+    "encoding", ["DELTA_BINARY_PACKED", *DELTA_BYTE_ARRAY_ENCODINGS]
+)
+def test_delta_header_claims_values_beyond_written_blocks(encoding: str) -> None:
+    integers = encoding == "DELTA_BINARY_PACKED"
+    values = [1] * 200 if integers else [bytes([i % 3]) for i in range(200)]
+    data = _encoded_parquet(pa.table({"a": values}), encoding)
+
+    # the first value or (suffix) length is 1, zigzag-encoded as 0x02
+    header = bytes([0x04, 0xC8, 0x01, 0x02])
+    assert data.count(header) == 1
+
+    # claim 600 values: they need three more blocks than the page has
+    data = data.replace(header, bytes([0x04, 0xD8, 0x04, 0x02]))
+    if integers:
+        # nothing follows an integer page's values, so it can stop short of the claim
+        df = pl.DataFrame({"a": values})
+        assert_frame_equal(pl.read_parquet(data), df)
+        assert_frame_equal(pl.scan_parquet(data).head(10).collect(), df.head(10))
+        return
+
+    # bytes 0-2 read as valid delta blocks, so the extra claimed blocks would
+    # consume the start of the string data
+    msg = "claims 600 values, but its page holds at most 200"
+    with pytest.raises(pl.exceptions.ComputeError, match=msg):
+        pl.read_parquet(data)
+    with pytest.raises(pl.exceptions.ComputeError, match=msg):
+        pl.scan_parquet(data).head(10).collect()
 
 
 @pytest.mark.write_disk

@@ -14,13 +14,20 @@ pub struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn try_new(values: &'a [u8]) -> ParquetResult<Self> {
-        let (prefix_lengths, values) = delta_bitpacked::Decoder::try_new(values)?;
-        let (suffix_lengths, values) = delta_bitpacked::Decoder::try_new(values)?;
+        Self::try_new_with_limit(values, None)
+    }
+
+    pub(crate) fn try_new_with_limit(
+        values: &'a [u8],
+        max_values: Option<usize>,
+    ) -> ParquetResult<Self> {
+        let (prefix_lengths, values) = delta_bitpacked::Decoder::try_new(values, max_values)?;
+        let (suffix_lengths, values) = delta_bitpacked::Decoder::try_new(values?, max_values)?;
 
         Ok(Self {
             prefix_lengths,
             suffix_lengths,
-            values,
+            values: values?,
         })
     }
 

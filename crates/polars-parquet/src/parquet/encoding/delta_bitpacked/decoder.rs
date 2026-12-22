@@ -216,8 +216,66 @@ fn gather_block<'a, G: DeltaGatherer>(
     Ok(values)
 }
 
+/// Skip the encoded miniblocks and return the following bytes and the last block's unused widths.
+/// Validate used bit widths up front so the decoder can rely on them when unpacking.
+fn skip_blocks(
+    mut values: &[u8],
+    mut remaining_miniblocks: usize,
+    num_miniblocks_per_block: usize,
+    values_per_miniblock: usize,
+) -> ParquetResult<(&[u8], &[u8])> {
+    let mut last_unused_widths: &[u8] = &[];
+    while remaining_miniblocks > 0 {
+        // Treat unused miniblocks in the last block as having zero width.
+        //
+        // Quoted from the specification:
+        //
+        // > If, in the last block, less than <number of miniblocks in a block> miniblocks
+        // > are needed to store the values, the bytes storing the bit widths of the
+        // > unneeded miniblocks are still present, their value should be zero, but readers
+        // > must accept arbitrary values as well. There are no additional padding bytes for
+        // > the miniblock bodies though, as if their bit widths were 0 (regardless of the
+        // > actual byte values). The reader knows when to stop reading by keeping track of
+        // > the number of values read.
+        let num_miniblocks = num_miniblocks_per_block.min(remaining_miniblocks);
+
+        // Block: <min delta> <list of bit widths of miniblocks> <miniblocks>
+        let (_, consumed) = zigzag_leb128::decode(values);
+        values = values
+            .get(consumed..)
+            .ok_or_else(|| ParquetError::oos("No min-delta value in delta encoding miniblock"))?;
+        let (bitwidths, packed) = values
+            .split_at_checked(num_miniblocks_per_block)
+            .ok_or_else(|| ParquetError::oos("Not enough bitwidths available in delta encoding"))?;
+        let (used, unused) = bitwidths.split_at(num_miniblocks);
+        last_unused_widths = unused;
+        let mut width_sum = 0usize;
+        for &width in used {
+            if width > MAX_BITWIDTH {
+                return Err(ParquetError::oos(format!(
+                    "Delta encoding miniblock with bitwidth {width} higher than maximum {MAX_BITWIDTH} bits",
+                )));
+            }
+            width_sum += usize::from(width);
+        }
+        values = width_sum
+            .checked_mul(values_per_miniblock / 8)
+            .and_then(|bytes| packed.get(bytes..))
+            .ok_or_else(|| {
+                ParquetError::oos("Not enough bytes for all bitpacked values in delta encoding")
+            })?;
+        remaining_miniblocks -= num_miniblocks;
+    }
+    Ok((values, last_unused_widths))
+}
+
 impl<'a> Decoder<'a> {
-    pub fn try_new(mut values: &'a [u8]) -> ParquetResult<(Self, &'a [u8])> {
+    /// Decode at most `max_values` of the values the header claims. The bytes that follow are an
+    /// error if the claimed values may end elsewhere, as the next stream's start is then unknown.
+    pub(crate) fn try_new(
+        mut values: &'a [u8],
+        max_values: Option<usize>,
+    ) -> ParquetResult<(Self, ParquetResult<&'a [u8]>)> {
         let header_err = || ParquetError::oos("Insufficient bytes for Delta encoding header");
 
         // header:
@@ -227,95 +285,52 @@ impl<'a> Decoder<'a> {
         let values_per_block = values_per_block as usize;
         values = values.get(consumed..).ok_or_else(header_err)?;
 
-        assert_eq!(values_per_block % 128, 0);
-
         let (num_miniblocks_per_block, consumed) = uleb128::decode(values);
         let num_miniblocks_per_block = num_miniblocks_per_block as usize;
         values = values.get(consumed..).ok_or_else(header_err)?;
 
-        let (total_count, consumed) = uleb128::decode(values);
-        let total_count = total_count as usize;
+        let (claimed_count, consumed) = uleb128::decode(values);
+        let claimed_count = claimed_count as usize;
         values = values.get(consumed..).ok_or_else(header_err)?;
 
         let (first_value, consumed) = zigzag_leb128::decode(values);
         values = values.get(consumed..).ok_or_else(header_err)?;
 
-        assert_eq!(values_per_block % num_miniblocks_per_block, 0);
-        assert_eq!((values_per_block / num_miniblocks_per_block) % 32, 0);
-
-        let values_per_miniblock = values_per_block / num_miniblocks_per_block;
-        assert_eq!(values_per_miniblock % 8, 0);
-
-        // We skip over all the values to determine where the slice stops.
-        //
-        // This also has the added benefit of error checking in advance, thus we can unwrap in
-        // other places.
-
-        let mut rem = values;
-        if total_count > 1 {
-            let mut num_values_left = total_count - 1;
-            while num_values_left > 0 {
-                // If the number of values does not need all the miniblocks anymore, we need to
-                // ignore the later miniblocks and regard them as having bitwidth = 0.
-                //
-                // Quoted from the specification:
-                //
-                // > If, in the last block, less than <number of miniblocks in a block> miniblocks
-                // > are needed to store the values, the bytes storing the bit widths of the
-                // > unneeded miniblocks are still present, their value should be zero, but readers
-                // > must accept arbitrary values as well. There are no additional padding bytes for
-                // > the miniblock bodies though, as if their bit widths were 0 (regardless of the
-                // > actual byte values). The reader knows when to stop reading by keeping track of
-                // > the number of values read.
-                let num_remaining_mini_blocks = usize::min(
-                    num_miniblocks_per_block,
-                    num_values_left.div_ceil(values_per_miniblock),
-                );
-
-                // block:
-                // <min delta> <list of bitwidths of miniblocks> <miniblocks>
-
-                let (_, consumed) = zigzag_leb128::decode(rem);
-                rem = rem.get(consumed..).ok_or_else(|| {
-                    ParquetError::oos("No min-delta value in delta encoding miniblock")
-                })?;
-
-                if rem.len() < num_miniblocks_per_block {
-                    return Err(ParquetError::oos(
-                        "Not enough bitwidths available in delta encoding",
-                    ));
-                }
-                if let Some(err_bitwidth) = rem
-                    .get(..num_remaining_mini_blocks)
-                    .expect("num_remaining_mini_blocks <= num_miniblocks_per_block")
-                    .iter()
-                    .copied()
-                    .find(|&bitwidth| bitwidth > MAX_BITWIDTH)
-                {
-                    return Err(ParquetError::oos(format!(
-                        "Delta encoding miniblock with bitwidth {err_bitwidth} higher than maximum {MAX_BITWIDTH} bits",
-                    )));
-                }
-
-                let num_bitpacking_bytes = rem[..num_remaining_mini_blocks]
-                    .iter()
-                    .copied()
-                    .map(|bitwidth| (bitwidth as usize * values_per_miniblock).div_ceil(8))
-                    .sum::<usize>();
-
-                rem = rem
-                    .get(num_miniblocks_per_block + num_bitpacking_bytes..)
-                    .ok_or_else(|| {
-                        ParquetError::oos(
-                            "Not enough bytes for all bitpacked values in delta encoding",
-                        )
-                    })?;
-
-                num_values_left = num_values_left.saturating_sub(values_per_block);
-            }
+        if values_per_block == 0
+            || values_per_block % 128 != 0
+            || num_miniblocks_per_block == 0
+            || !values_per_block.is_multiple_of(num_miniblocks_per_block)
+            || (values_per_block / num_miniblocks_per_block) % 32 != 0
+        {
+            return Err(ParquetError::oos("Invalid Delta encoding block dimensions"));
         }
+        let values_per_miniblock = values_per_block / num_miniblocks_per_block;
 
+        // The first value is in the header. Only subsequent deltas occupy miniblocks.
+        let total_count = claimed_count.min(max_values.unwrap_or(claimed_count));
+        let miniblocks_for = |count: usize| count.saturating_sub(1).div_ceil(values_per_miniblock);
+
+        let num_miniblocks = miniblocks_for(total_count);
+        let (rem, last_unused_widths) = skip_blocks(
+            values,
+            num_miniblocks,
+            num_miniblocks_per_block,
+            values_per_miniblock,
+        )?;
         let values = &values[..values.len() - rem.len()];
+
+        // Extra claimed values end at the same byte only if they fit the last block's unused
+        // miniblocks with zero width: a new block would need a header, a nonzero width a body.
+        let ends_agree = last_unused_widths
+            .get(..miniblocks_for(claimed_count) - num_miniblocks)
+            .is_some_and(|widths| widths.iter().all(|&width| width == 0));
+        let rem = if ends_agree {
+            Ok(rem)
+        } else {
+            Err(ParquetError::oos(format!(
+                "Delta encoding header claims {claimed_count} values, but its page holds at most {total_count}",
+            )))
+        };
 
         let decoder = Self {
             num_miniblocks_per_block,
@@ -731,6 +746,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_block_dimensions() {
+        for data in [
+            &[0, 4, 0, 0][..],
+            &[128, 1, 0, 0, 0],
+            &[129, 1, 4, 0, 0],
+            &[128, 1, 3, 0, 0],
+            &[128, 1, 8, 0, 0],
+        ] {
+            assert!(Decoder::try_new(data, Some(0)).is_err());
+        }
+    }
+
+    #[test]
     fn single_value() {
         // Generated by parquet-rs
         //
@@ -741,11 +769,11 @@ mod tests {
         // first_value: 2 <=z> 1
         let data = &[128, 1, 4, 1, 2];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(&r[..], &[1]);
-        assert_eq!(data.len() - rem.len(), 5);
+        assert_eq!(data.len() - rem.unwrap().len(), 5);
     }
 
     #[test]
@@ -762,12 +790,11 @@ mod tests {
         // bit_width: 0
         let data = &[128, 1, 4, 5, 2, 2, 0, 0, 0, 0];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(expected, r);
-
-        assert_eq!(data.len() - rem.len(), 10);
+        assert_eq!(data.len() - rem.unwrap().len(), 10);
     }
 
     #[test]
@@ -793,11 +820,11 @@ mod tests {
             1, 2, 3,
         ];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(expected, r);
-        assert_eq!(rem, &[1, 2, 3]);
+        assert_eq!(rem.unwrap(), &[1, 2, 3]);
     }
 
     #[test]
@@ -839,11 +866,19 @@ mod tests {
             -2, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50,
         ];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
+        let rem = rem.unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(&expected[..], &r[..]);
         assert_eq!(data.len() - rem.len(), data.len() - 3);
         assert_eq!(rem.len(), 3);
+
+        // The deltas of 33 values fill one miniblock: the second one's bit width is not 0.
+        for (max_values, ends_agree) in [(33, false), (34, true)] {
+            let (bounded, bounded_rem) = Decoder::try_new(data, Some(max_values)).unwrap();
+            assert_eq!(bounded.collect::<Vec<_>>().unwrap(), expected[..max_values]);
+            assert_eq!(bounded_rem.ok(), ends_agree.then_some(rem));
+        }
     }
 }
