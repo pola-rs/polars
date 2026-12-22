@@ -890,6 +890,18 @@ fn to_graph_rec<'a>(
             )
         },
 
+        Explode {
+            input,
+            columns,
+            options,
+        } => {
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::explode::ExplodeNode::new(columns.clone(), *options),
+                [(input_key, input.port)],
+            )
+        },
+
         GatherEvery { input, n, offset } => {
             let (n, offset) = (*n, *offset);
             let input_key = to_graph_rec(input.node, ctx)?;

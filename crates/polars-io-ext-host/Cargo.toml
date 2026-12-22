@@ -21,7 +21,7 @@ polars-utils = { workspace = true }
 bytes = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 object_store = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 walkdir = { version = "2", optional = true }
 
 [features]
@@ -35,7 +35,6 @@ delta = [
   "polars-io/io_plugin_ffi_common",
   "polars-core/dtype-struct",
   "polars-io-ext-ffi/delta",
-  "tokio/rt-multi-thread",
 ]
 
 [lints]
