@@ -23,6 +23,7 @@ use object_store::{
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 use url::Url;
 
+use super::error::RefusedRead;
 use crate::delta::host::Storage;
 
 /// Host storage as an object store rooted at `root` (`scheme://authority/`): a [`Path`] is the
@@ -94,15 +95,15 @@ fn not_supported(op: &str) -> object_store::Error {
     }
 }
 
-fn map_err(path: &Path, e: FfiError) -> object_store::Error {
+fn map_err(storage: &Storage, path: &Path, e: FfiError) -> object_store::Error {
     let msg = e.message();
-    if e.kind() == FfiErrorKind::NOT_FOUND {
-        object_store::Error::NotFound {
+    match e.kind() {
+        FfiErrorKind::NOT_FOUND => object_store::Error::NotFound {
             path: path.to_string(),
             source: msg.into(),
-        }
-    } else {
-        generic(format!("{}: {msg}", e.kind().name()))
+        },
+        FfiErrorKind::INVALID_ARGUMENT => generic(storage.record_refusal(RefusedRead::Host(msg))),
+        kind => generic(format!("{}: {msg}", kind.name())),
     }
 }
 
@@ -145,7 +146,7 @@ impl ObjectStore for HostStore {
             });
         }
         let url = self.url(location);
-        let err = |e| map_err(location, e);
+        let err = |e| map_err(&self.storage, location, e);
         let meta = |size| ObjectMeta {
             location: location.clone(),
             last_modified: DateTime::<Utc>::default(),
@@ -278,7 +279,7 @@ impl HostStore {
                 .storage
                 .list(&this.url(&prefix), after.as_deref())
                 .await)
-                .map_err(|e| map_err(&prefix, e))?;
+                .map_err(|e| map_err(&this.storage, &prefix, e))?;
             let mut metas = (entries.into_iter())
                 .map(|e| this.meta(e))
                 .collect::<object_store::Result<Vec<_>>>()?;
@@ -451,6 +452,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(names, ["B2", "a", "a2", "b", "c"]);
+        let prefix = base(&dir);
+        let after: Vec<_> = block_on(
+            store
+                .list_with_offset(Some(&prefix), &prefix.clone().join("a2"))
+                .map_ok(|m| m.location.filename().unwrap().to_string())
+                .try_collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(after, ["b", "c"]);
     }
 
     /// Lists `root` as Kernel's engine does, reads the listed object that `pick` selects through

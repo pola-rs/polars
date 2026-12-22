@@ -8479,23 +8479,31 @@ def test_scan_iceberg_fast_count(tmp_path: Path, reader_override: Any) -> None:
         == 3
     )
 
-    dfiles = [*tbl.scan().plan_files()]
-
-    assert len(dfiles) == 1
-
-    p = dfiles[0].file.file_path.removeprefix("file://")
-
-    # Overwrite the data file with one that has a different number of rows
-    pq.write_table(
+    # Replace the data file with one of 3 rows whose manifest entry claims 5.
+    tbl.delete()
+    tbl = _append_hand_built_data_file(
+        tbl,
         pa.Table.from_pydict(
             {"a": [0, 1, 2]},
             schema=schema_to_pyarrow(tbl.schema()),
         ),
-        p,
+        record_count=5,
     )
+    [task] = tbl.scan().plan_files()
+    p = task.file.file_path.removeprefix("file://")
 
     if reader_override == "pyiceberg":
         return
+
+    assert (
+        pl.scan_iceberg(
+            tbl, reader_override=reader_override, use_metadata_statistics=True
+        )
+        .select(pl.len())
+        .collect()
+        .item()
+        == 5
+    )
 
     # `use_metadata_statistics=False` should disable sourcing the row count from
     # Iceberg metadata.
