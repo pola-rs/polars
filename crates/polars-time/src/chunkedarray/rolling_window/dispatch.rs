@@ -6,7 +6,7 @@ use polars_arrow::temporal_conversions::MICROSECONDS_IN_DAY;
 use polars_arrow::types::NativeType;
 use polars_compute::rolling::no_nulls::RollingAggWindowNoNulls;
 use polars_compute::rolling::nulls::RollingAggWindowNulls;
-use polars_compute::rolling::{MeanWindow, SumWindow, no_nulls, nulls};
+use polars_compute::rolling::{ExactMeanWindow, MeanWindow, SumWindow, no_nulls, nulls};
 use polars_core::{with_match_physical_float_polars_type, with_match_physical_numeric_polars_type};
 use polars_defs::time::duration::ensure_duration_matches_dtype;
 use polars_defs::time::group_by::ClosedWindow;
@@ -38,8 +38,20 @@ fn with_float(s: &Series, f: impl FnOnce(&Series) -> PolarsResult<Series>) -> Po
     }
 }
 
+/// Gives the `Int64` ticks `ticks` the temporal dtype `dtype`. The ticks of a Date are
+/// microseconds, so it becomes a Datetime.
+fn from_ticks(ticks: Series, dtype: &DataType) -> PolarsResult<Series> {
+    match dtype {
+        DataType::Date => ticks.cast(&DataType::Datetime(TimeUnit::Microseconds, None)),
+        // Not `cast`, which drops the time zone without the `timezones` feature.
+        DataType::Datetime(tu, tz) => Ok(ticks.into_datetime(*tu, tz.clone())),
+        dt => ticks.cast(dt),
+    }
+}
+
 /// Runs `f` on the physical values of a temporal `s`, and casts its float result back to the
-/// temporal dtype. A Date becomes a Datetime, since the result can fall between days.
+/// temporal dtype, rounded to a whole tick: towards zero for a Duration, else down. A Date
+/// becomes a Datetime, since the result can fall between days.
 fn with_temporal(
     s: &Series,
     f: impl FnOnce(&Series) -> PolarsResult<Series>,
@@ -48,17 +60,16 @@ fn with_temporal(
     if !dtype.is_temporal() {
         return f(s);
     }
-    let out = f(&s.to_physical_repr())?;
-    match dtype {
-        DataType::Date => (out * MICROSECONDS_IN_DAY as f64)
-            .cast(&DataType::Int64)?
-            .cast(&DataType::Datetime(TimeUnit::Microseconds, None)),
-        // Not `cast`, which drops the time zone without the `timezones` feature.
-        DataType::Datetime(tu, tz) => {
-            Ok(out.cast(&DataType::Int64)?.into_datetime(*tu, tz.clone()))
-        },
-        dt => out.cast(&DataType::Int64)?.cast(dt),
+    let mut out = f(&s.to_physical_repr())?;
+    if matches!(dtype, DataType::Date) {
+        out = out * MICROSECONDS_IN_DAY as f64;
     }
+    let ca = out.f64()?;
+    let out = match dtype {
+        DataType::Duration(_) => ca.apply_values(f64::trunc),
+        _ => ca.apply_values(f64::floor),
+    };
+    from_ticks(out.cast(&DataType::Int64)?, dtype)
 }
 
 /// Whether a weighted rolling window over `s` has to cast it to a float first.
@@ -342,6 +353,64 @@ where
     Ok(windows.finish(Series::try_from((ca.name().clone(), out))?))
 }
 
+/// The exact rolling mean of the temporal `s`, computed on its `Int64` ticks as a float cannot
+/// hold them all. It is rounded to a whole tick like [`with_temporal`] does, and a Date, whose mean
+/// is in days, becomes a Datetime in microseconds.
+#[cfg(feature = "rolling_window")]
+fn rolling_mean_exact(s: &Series, options: RollingOptionsFixedWindow) -> PolarsResult<Series> {
+    let ticks = s.to_physical_repr().cast(&DataType::Int64)?;
+    let ca = ticks.i64()?;
+    let out = match s.dtype() {
+        DataType::Date => rolling_agg(
+            ca,
+            options,
+            &rolling::no_nulls::rolling_mean_exact::<true, MICROSECONDS_IN_DAY>,
+            &rolling::nulls::rolling_mean_exact::<true, MICROSECONDS_IN_DAY>,
+        ),
+        DataType::Duration(_) => rolling_agg(
+            ca,
+            options,
+            &rolling::no_nulls::rolling_mean_exact::<false, 1>,
+            &rolling::nulls::rolling_mean_exact::<false, 1>,
+        ),
+        _ => rolling_agg(
+            ca,
+            options,
+            &rolling::no_nulls::rolling_mean_exact::<true, 1>,
+            &rolling::nulls::rolling_mean_exact::<true, 1>,
+        ),
+    }?;
+    from_ticks(out, s.dtype())
+}
+
+/// The exact rolling mean of the temporal `s` based on `by`, see [`rolling_mean_exact`].
+#[cfg(feature = "rolling_window_by")]
+fn rolling_mean_by_exact(
+    s: &Series,
+    by: &Series,
+    options: RollingOptionsDynamicWindow,
+) -> PolarsResult<Series> {
+    let ticks = s.to_physical_repr().cast(&DataType::Int64)?;
+    let ca = ticks.i64()?;
+    let out = match s.dtype() {
+        DataType::Date => rolling_agg_by::<
+            Int64Type,
+            i64,
+            ExactMeanWindow<true, MICROSECONDS_IN_DAY>,
+            ExactMeanWindow<true, MICROSECONDS_IN_DAY>,
+        >(ca, by, options),
+        DataType::Duration(_) => {
+            rolling_agg_by::<Int64Type, i64, ExactMeanWindow<false, 1>, ExactMeanWindow<false, 1>>(
+                ca, by, options,
+            )
+        },
+        _ => rolling_agg_by::<Int64Type, i64, ExactMeanWindow<true, 1>, ExactMeanWindow<true, 1>>(
+            ca, by, options,
+        ),
+    }?;
+    from_ticks(out, s.dtype())
+}
+
 pub trait SeriesOpsTime: AsSeries {
     /// Apply a rolling mean to a Series based on another Series.
     #[cfg(feature = "rolling_window_by")]
@@ -350,12 +419,14 @@ pub trait SeriesOpsTime: AsSeries {
         by: &Series,
         options: RollingOptionsDynamicWindow,
     ) -> PolarsResult<Series> {
-        with_temporal(self.as_series(), |s| {
-            with_float(s, |s| {
-                with_match_physical_float_polars_type!(s.dtype(), |$T| {
-                    let ca: &ChunkedArray<$T> = s.as_ref().as_ref().as_ref();
-                    rolling_agg_by::<$T, _, MeanWindow<_>, MeanWindow<_>>(ca, by, options)
-                })
+        let s = self.as_series();
+        if s.dtype().is_temporal() {
+            return rolling_mean_by_exact(s, by, options);
+        }
+        with_float(s, |s| {
+            with_match_physical_float_polars_type!(s.dtype(), |$T| {
+                let ca: &ChunkedArray<$T> = s.as_ref().as_ref().as_ref();
+                rolling_agg_by::<$T, _, MeanWindow<_>, MeanWindow<_>>(ca, by, options)
             })
         })
     }
@@ -364,6 +435,10 @@ pub trait SeriesOpsTime: AsSeries {
     /// See: [`RollingAgg::rolling_mean`]
     #[cfg(feature = "rolling_window")]
     fn rolling_mean(&self, options: RollingOptionsFixedWindow) -> PolarsResult<Series> {
+        // Weights make the mean a weighted float sum.
+        if self.as_series().dtype().is_temporal() && options.weights.is_none() {
+            return rolling_mean_exact(self.as_series(), options);
+        }
         with_temporal(self.as_series(), |s| {
             with_float(s, |s| {
                 with_match_physical_float_polars_type!(s.dtype(), |$T| {
