@@ -47,7 +47,7 @@ use crate::sql_visitors::{
 };
 use crate::subquery::{column_item_name, select_relations, strip_nested};
 use crate::subquery_group_by::is_count_star;
-use crate::subquery_pull_up::{select_values, sql_function};
+use crate::subquery_pull_up::select_values;
 use crate::{SQLContext, dyn_visit};
 
 /// The qualifier of a column that no relation has (see [`Binder::outer_name`]).
@@ -238,6 +238,7 @@ impl Columns {
 
     /// Adds a column. The second `k` of a SELECT is named `k:1`.
     fn add(&mut self, name: PlSmallStr, dtype: Option<DataType>) {
+        self.unsure |= self.named.contains_key(&name);
         let name = match self.named.contains_key(&name) {
             false => name,
             true => (1..)
@@ -372,15 +373,22 @@ struct FromItems {
     keys: Keys,
 }
 
-type Keys = PlHashMap<PlSmallStr, Key>;
+impl FromItems {
+    /// Whether an `UNNEST` replaces the column `name` of the relations before it.
+    fn is_unnested(&self, name: &str) -> bool {
+        self.relations.iter().any(|relation| {
+            let TableFactor::UNNEST { array_exprs, .. } = &*relation.factor else {
+                return false;
+            };
+            array_exprs
+                .iter()
+                .any(|expr| column_item_name(expr).is_some_and(|column| column.value == name))
+        })
+    }
+}
 
 /// The relations that a USING or NATURAL key merges a column of.
-#[derive(Clone, Default)]
-struct Key {
-    members: Vec<usize>,
-    /// Those whose first non-null value is the key.
-    values: Vec<usize>,
-}
+type Keys = PlHashMap<PlSmallStr, Vec<usize>>;
 
 /// The SELECT items that a clause reads by name.
 #[derive(Default)]
@@ -419,19 +427,19 @@ enum Found {
     One(Relation),
     /// `k` of the relation for the name `k:relation`, which a join gives to the second `k`.
     Suffixed(Relation, PlSmallStr),
-    /// The first non-null value of the column in these relations.
+    /// The column that a join merges those of these relations into.
     Key(Vec<Relation>),
     Several(Vec<Relation>),
 }
 
 /// The CTEs of a WITH, the last one of a name first in scope.
-type Ctes = Vec<Cte>;
+type Ctes = Vec<Rc<Cte>>;
 
 #[derive(Clone)]
 struct Cte {
     name: String,
     /// The CTE, and whether its WITH is recursive.
-    ast: Option<(SQLCte, bool)>,
+    ast: Option<Rc<(SQLCte, bool)>>,
     columns: Rc<LazyColumns>,
 }
 
@@ -556,24 +564,25 @@ impl Binder<'_> {
                             Some(&cte.alias),
                             Some(self.planned_query(first)),
                         );
-                        self.last_ctes().push(Cte {
+                        self.last_ctes().push(Rc::new(Cte {
                             name: cte.alias.name.value.clone(),
                             ast: None,
                             columns: first,
-                        });
+                        }));
                         self.set_expr(right, None)?;
                         self.last_ctes().pop();
                         columns
                     },
                     _ => self.query(&mut cte.query)?,
                 };
-                let entry = Cte {
-                    name: cte.alias.name.value.clone(),
-                    ast: Some((cte.clone(), with.recursive)),
-                    columns: columns.clone(),
-                };
+                let name = cte.alias.name.value.clone();
+                let ast = Some(Rc::new((cte.clone(), with.recursive)));
                 let mut ctes = self.ctes.clone();
-                Rc::make_mut(ctes.last_mut().unwrap()).push(entry.clone());
+                Rc::make_mut(ctes.last_mut().unwrap()).push(Rc::new(Cte {
+                    name: name.clone(),
+                    ast: ast.clone(),
+                    columns: columns.clone(),
+                }));
                 let planned = Planned {
                     ctes,
                     factors: vec![Rc::new(table_factor(&cte.alias.name))],
@@ -582,7 +591,7 @@ impl Binder<'_> {
                 };
                 let columns =
                     LazyColumns::with_plan(Source::Query(columns), Some(&cte.alias), Some(planned));
-                self.last_ctes().push(Cte { columns, ..entry });
+                self.last_ctes().push(Rc::new(Cte { name, ast, columns }));
             }
         }
         let mut columns = self.set_expr(&mut query.body, query.order_by.as_mut())?;
@@ -818,16 +827,15 @@ impl Binder<'_> {
                 .iter()
                 .map(|(name, key)| (name.clone(), key.clone())),
         );
-        let (is_full, is_right, constraint) = match join_operator {
-            JoinOperator::FullOuter(constraint) => (true, false, constraint),
-            JoinOperator::Right(constraint) | JoinOperator::RightOuter(constraint) => {
-                (false, true, constraint)
-            },
-            JoinOperator::Join(constraint)
+        let constraint = match join_operator {
+            JoinOperator::FullOuter(constraint)
+            | JoinOperator::Right(constraint)
+            | JoinOperator::RightOuter(constraint)
+            | JoinOperator::Join(constraint)
             | JoinOperator::Inner(constraint)
             | JoinOperator::Left(constraint)
             | JoinOperator::LeftOuter(constraint)
-            | JoinOperator::AsOf { constraint, .. } => (false, false, constraint),
+            | JoinOperator::AsOf { constraint, .. } => constraint,
             _ => return keys,
         };
         let (left, right) = self.from().relations[start..].split_at(right - start);
@@ -862,21 +870,11 @@ impl Binder<'_> {
                     .find(|relation| has_column(relation, name))
                     .map(|relation| relation.id),
             };
-            let ids: Vec<usize> = id.into_iter().collect();
-            Key {
-                members: ids.clone(),
-                values: ids,
-            }
+            id.into_iter().collect()
         };
         for name in names {
-            let mut key = key_of(&name, left_keys, left);
-            let right_key = key_of(&name, right_keys, right);
-            key.members.extend(right_key.members);
-            if is_full {
-                key.values.extend(right_key.values);
-            } else if is_right {
-                key.values = right_key.values;
-            }
+            let mut key: Vec<usize> = key_of(&name, left_keys, left);
+            key.extend(key_of(&name, right_keys, right));
             keys.insert(name, key);
         }
         keys
@@ -1217,7 +1215,7 @@ impl Binder<'_> {
                 joins: joins.collect(),
             }];
             for ctes in planned.ctes.iter().rev() {
-                let ctes: Vec<_> = ctes.iter().filter_map(|cte| cte.ast.as_ref()).collect();
+                let ctes: Vec<_> = ctes.iter().filter_map(|cte| cte.ast.as_deref()).collect();
                 let names = ctes.iter().map(|(cte, _)| cte.alias.name.value.clone());
                 let names: Vec<String> = names.collect();
                 let mut read = referenced_ctes(&query, &names);
@@ -1286,6 +1284,7 @@ impl Binder<'_> {
         let mut found = Columns::default();
         for relation in from.relations.iter().filter(|relation| !relation.hidden) {
             let columns = self.columns(&relation.columns);
+            found.unsure |= relation.is_unnest_of_column();
             for (name, dtype) in &columns.named {
                 if !found.named.contains_key(name) {
                     found.add(name.clone(), dtype.clone());
@@ -1425,34 +1424,18 @@ impl Binder<'_> {
     ) -> Found {
         let from = &block.from;
         let has_column_named = |relation: &Relation, name: &str| {
-            !relation.hidden && columns(self, &relation.columns).named.contains_key(name)
+            !relation.hidden
+                && columns(self, &relation.columns).named.contains_key(name)
+                && (relation.is_unnest_of_column() || !from.is_unnested(name))
         };
         let has_column = |relation: &&Relation| has_column_named(relation, name);
         let mut relations: Vec<Relation> =
             from.relations.iter().filter(has_column).cloned().collect();
-        // `UNNEST` of a column may give its name to the new one, which replaces it.
-        if let Some(unnest) = relations.iter().rposition(Relation::is_unnest_of_column)
-            && relations.len() > 1
-        {
-            return Found::One(relations.swap_remove(unnest));
-        }
         if relations.len() > 1
             && let Some(key) = from.keys.get(name)
-            && relations
-                .iter()
-                .all(|relation| key.members.contains(&relation.id))
+            && relations.iter().all(|relation| key.contains(&relation.id))
         {
-            let mut values: Vec<Relation> = key
-                .values
-                .iter()
-                .filter_map(|id| relations.iter().find(|relation| relation.id == *id))
-                .cloned()
-                .collect();
-            return match values.len() {
-                0 => Found::Several(relations),
-                1 => Found::One(values.pop().unwrap()),
-                _ => Found::Key(values),
-            };
+            return Found::Key(relations);
         }
         match relations.len() {
             0 => {
@@ -1493,17 +1476,11 @@ impl Binder<'_> {
                     return Ok(self.outer_column(depth, &relation, &[column]));
                 },
                 Found::Suffixed(..) => return Ok(self.outer_name(depth, ident)),
-                Found::Key(relations) => {
-                    let columns: Option<Vec<FunctionArg>> = relations
-                        .iter()
-                        .map(|relation| {
-                            self.outer_column(depth, relation, std::slice::from_ref(ident))
-                        })
-                        .map(|column| Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(column?))))
-                        .collect();
-                    return Ok(
-                        columns.map(|args| SQLExpr::Function(sql_function("COALESCE", args)))
-                    );
+                Found::Key(_) => {
+                    return match is_own {
+                        true => Ok(None),
+                        false => Ok(self.outer_name(depth, ident)),
+                    };
                 },
                 // The planner reports an ambiguous name of the block itself.
                 Found::Several(_) if is_own => return Ok(None),
@@ -1538,7 +1515,11 @@ impl Binder<'_> {
                     } else {
                         columns.unnamed > 0
                     };
-                    if may_have && !relation.hidden {
+                    let is_planned = || {
+                        let schema = self.planned_schema(&relation.columns);
+                        schema.is_none_or(|schema| schema.contains(name))
+                    };
+                    if may_have && !relation.hidden && is_planned() {
                         relations.push(relation.clone());
                     }
                 }
@@ -1649,6 +1630,22 @@ impl Binder<'_> {
             } else {
                 self.outer_column(depth, &relation, parts)
             };
+        }
+        // A struct column that only Polars names.
+        for depth in (0..self.blocks.len()).rev() {
+            let from = &self.blocks[depth].from;
+            let relation = from.relations.iter().find(|relation| {
+                let dtype = || self.planned_schema(&relation.columns)?.get(root).cloned();
+                !relation.hidden
+                    && self.columns(&relation.columns).unnamed > 0
+                    && dtype().is_some_and(|dtype| dtype.is_struct())
+            });
+            if let Some(relation) = relation.cloned() {
+                return match depth == innermost {
+                    true => own_path(parts),
+                    false => self.outer_column(depth, &relation, parts),
+                };
+            }
         }
         None
     }

@@ -783,6 +783,88 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["xs", "v"],
             [(1, 2), (2, 0)],
         ),
+        (
+            """
+            WITH t AS (SELECT ARRAY_AGG({'id':1}) items), d AS (SELECT
+            UNNEST(items) FROM t) SELECT id FROM (VALUES (1),(3)) o(id) WHERE id
+            IN (SELECT items.id FROM d)
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT k, (SELECT k*k) AS v FROM (SELECT 50000::BIGINT k) a RIGHT
+            JOIN (SELECT 50000::INT k) b USING(k)
+            """,
+            ["k", "v"],
+            [(50000, 2500000000)],
+        ),
+        (
+            """
+            SELECT k, (SELECT k*k) AS v FROM (SELECT 50000::INT k) a LEFT JOIN
+            (SELECT 50000::BIGINT k) b USING(k)
+            """,
+            ["k", "v"],
+            [(50000, -1794967296)],
+        ),
+        (
+            """
+            SELECT k, (SELECT k*k) AS v FROM (SELECT 50000::INT k) a JOIN
+            (SELECT 50000::BIGINT k) b USING(k)
+            """,
+            ["k", "v"],
+            [(50000, -1794967296)],
+        ),
+        (
+            """
+            SELECT id, (SELECT id) AS v FROM (VALUES (1)) a(id) FULL JOIN
+            (VALUES (2)) b(id) USING(id) GROUP BY id ORDER BY 1
+            """,
+            ["id", "v"],
+            [(1, 1), (2, 2)],
+        ),
+        (
+            """
+            SELECT id, (SELECT id) AS v FROM (VALUES (1)) a(id) RIGHT JOIN
+            (VALUES (2)) b(id) USING(id) GROUP BY id ORDER BY 1
+            """,
+            ["id", "v"],
+            [(2, 2)],
+        ),
+        (
+            """
+            SELECT id, (SELECT COUNT(*) FROM (VALUES (1),(2),(2)) t(m) WHERE m =
+            id) AS v FROM (VALUES (1)) a(id) FULL JOIN (VALUES (2)) b(id)
+            USING(id) ORDER BY 1
+            """,
+            ["id", "v"],
+            [(1, 1), (2, 2)],
+        ),
+        (
+            """
+            SELECT id FROM (VALUES (1),(2)) o(id) WHERE EXISTS (SELECT 1 FROM
+            (VALUES ([1,3])) i(id) CROSS JOIN UNNEST(id) u(n) WHERE n=id)
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT len) AS v FROM (SELECT COUNT(*)) a CROSS JOIN (VALUES
+            (1)) b
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT "id:1" FROM (SELECT a.*, b.* FROM (SELECT 1 id) a
+            CROSS JOIN (SELECT 2 id) b) d) AS v FROM (SELECT 7 "id:1") o
+            """,
+            ["v"],
+            [(7,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(
