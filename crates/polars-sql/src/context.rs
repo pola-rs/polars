@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use chrono::{NaiveDateTime, SubsecRound};
 use polars_core::prelude::*;
-use polars_core::utils::match_struct_fields;
-#[cfg(feature = "asof_join")]
-use polars_core::utils::try_get_supertype;
+use polars_core::utils::{match_struct_fields, try_get_supertype};
 use polars_defs::expr::RoundMode;
 #[cfg(feature = "asof_join")]
 use polars_defs::join::{AsOfOptions, AsofStrategy};
@@ -2563,7 +2561,7 @@ impl SQLContext {
         self.register_ctes(query)?;
         self.validate_query(query)?;
 
-        let lf = self.process_query(&query.body, query)?;
+        let lf = self.process_query(&query.body, &query.order_by)?;
         self.process_limit_offset(lf, &query.limit_clause, &query.fetch)
     }
 
@@ -3159,27 +3157,30 @@ impl SQLContext {
         column_name.to_string()
     }
 
-    /// Clone `query` with `order_by` cleared, for passing to the operands of a set operation.
-    fn set_op_operand_query(query: &Query) -> Query {
-        let mut query = query.clone();
-        query.order_by = None;
-        query
+    // ORDER BY belongs to the whole set expression. A parenthesized query
+    // still applies its own clauses through execute_query.
+    fn process_set_operand(&mut self, expr: &SetExpr) -> PolarsResult<LazyFrame> {
+        self.execute_isolated(|ctx| ctx.process_query(expr, &None))
     }
 
-    fn process_query(&mut self, expr: &SetExpr, query: &Query) -> PolarsResult<LazyFrame> {
+    fn process_query(
+        &mut self,
+        expr: &SetExpr,
+        order_by: &Option<OrderBy>,
+    ) -> PolarsResult<LazyFrame> {
         match expr {
-            SetExpr::Select(select_stmt) => self.execute_select(select_stmt, query),
+            SetExpr::Select(select_stmt) => self.execute_select(select_stmt, order_by),
             SetExpr::Query(nested_query) => {
                 // The CTEs of a parenthesized query stay visible to the ORDER BY wrapping it.
                 let lf = self.execute_query(nested_query)?;
-                self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
+                self.process_order_by(lf, order_by, None, &OutputAliases::new())
             },
             SetExpr::SetOperation {
                 op: SetOperator::Union,
                 set_quantifier,
                 left,
                 right,
-            } => self.process_union(left, right, set_quantifier, query),
+            } => self.process_union(left, right, set_quantifier, order_by),
 
             #[cfg(feature = "semi_anti_join")]
             SetExpr::SetOperation {
@@ -3187,7 +3188,7 @@ impl SQLContext {
                 set_quantifier,
                 left,
                 right,
-            } => self.process_except_intersect(left, right, op, set_quantifier, query),
+            } => self.process_except_intersect(left, right, op, set_quantifier, order_by),
 
             SetExpr::Values(Values {
                 explicit_row: _,
@@ -3195,7 +3196,7 @@ impl SQLContext {
                 value_keyword: _,
             }) => {
                 let lf = self.process_values(rows.iter().map(|p| &p.content))?;
-                self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
+                self.process_order_by(lf, order_by, None, &OutputAliases::new())
             },
 
             SetExpr::Table(tbl) => {
@@ -3226,6 +3227,45 @@ impl SQLContext {
         }
     }
 
+    // Collect operations with the same column alignment and duplicate semantics.
+    // Popping the pending operands visits them in SQL order.
+    fn set_operands<'a>(
+        mut left: &'a SetExpr,
+        mut right: &'a SetExpr,
+        op: SetOperator,
+        quantifier: SetQuantifier,
+    ) -> (&'a SetExpr, &'a SetExpr, Vec<&'a SetExpr>) {
+        use SetQuantifier::{All, Distinct, None as ImplicitDistinct};
+        #[cfg(feature = "diagonal_concat")]
+        use SetQuantifier::{AllByName, ByName, DistinctByName};
+
+        let mut pending = Vec::new();
+        while let SetExpr::SetOperation {
+            op: inner_op,
+            set_quantifier,
+            left: inner_left,
+            right: inner_right,
+        } = left
+        {
+            let compatible = match (quantifier, *set_quantifier) {
+                (All, All) => op == SetOperator::Union,
+                #[cfg(feature = "diagonal_concat")]
+                (AllByName, AllByName) | (ByName | DistinctByName, ByName | DistinctByName) => {
+                    op == SetOperator::Union
+                },
+                (Distinct | ImplicitDistinct, Distinct | ImplicitDistinct) => true,
+                _ => false,
+            };
+            if op != *inner_op || !compatible {
+                break;
+            }
+            pending.push(right);
+            left = inner_left;
+            right = inner_right;
+        }
+        (left, right, pending)
+    }
+
     #[cfg(feature = "semi_anti_join")]
     fn process_except_intersect(
         &mut self,
@@ -3233,7 +3273,90 @@ impl SQLContext {
         right: &SetExpr,
         op: &SetOperator,
         quantifier: &SetQuantifier,
-        query: &Query,
+        order_by: &Option<OrderBy>,
+    ) -> PolarsResult<LazyFrame> {
+        let (first, second, mut pending) = Self::set_operands(left, right, *op, *quantifier);
+        let mut lf = self.process_set_operand(first)?;
+        let mut rf = self.process_set_operand(second)?;
+        if pending.is_empty() {
+            lf = self.combine_except_intersect(lf, rf, op, quantifier)?;
+        } else {
+            // Within a run of equal types, A EXCEPT B EXCEPT C can exclude
+            // B and C in one anti join. Intersections can use a balanced tree.
+            let mut rights = Vec::with_capacity(pending.len() + 1);
+            let mut schema = self.get_frame_schema(&mut lf)?;
+            loop {
+                let right_schema = self.get_frame_schema(&mut rf)?;
+                let same_types = schema.iter_values().eq(right_schema.iter_values());
+                if same_types {
+                    if schema.iter_names().ne(right_schema.iter_names()) {
+                        rf = rf.rename(right_schema.iter_names(), schema.iter_names(), true);
+                    }
+                    rights.push(rf);
+                } else {
+                    // Apply type conversions and width checks in the original order.
+                    if !rights.is_empty() {
+                        let rhs = self.combine_set_rights(std::mem::take(&mut rights), op)?;
+                        lf = self.combine_except_intersect(lf, rhs, op, quantifier)?;
+                    }
+                    lf = self.combine_except_intersect(lf, rf, op, quantifier)?;
+                }
+                let Some(next) = pending.pop() else { break };
+                rf = self.process_set_operand(next)?;
+                if !same_types {
+                    schema = self.get_frame_schema(&mut lf)?;
+                }
+            }
+            if !rights.is_empty() {
+                let rhs = self.combine_set_rights(rights, op)?;
+                lf = self.combine_except_intersect(lf, rhs, op, quantifier)?;
+            }
+        }
+        self.process_order_by(lf, order_by, None, &OutputAliases::new())
+    }
+
+    #[cfg(feature = "semi_anti_join")]
+    fn combine_set_rights(
+        &mut self,
+        mut frames: Vec<LazyFrame>,
+        op: &SetOperator,
+    ) -> PolarsResult<LazyFrame> {
+        if frames.len() == 1 {
+            return Ok(frames.pop().unwrap());
+        }
+        if *op == SetOperator::Except {
+            return concat(
+                frames,
+                UnionArgs {
+                    maintain_order: false,
+                    ..Default::default()
+                },
+            );
+        }
+        // Pair neighboring inputs to keep the join depth logarithmic.
+        while frames.len() > 1 {
+            let mut next = Vec::with_capacity(frames.len().div_ceil(2));
+            let mut inputs = frames.into_iter();
+            while let Some(lf) = inputs.next() {
+                next.push(match inputs.next() {
+                    Some(rf) => {
+                        self.combine_except_intersect(lf, rf, op, &SetQuantifier::Distinct)?
+                    },
+                    None => lf,
+                });
+            }
+            frames = next;
+        }
+        Ok(frames.pop().unwrap())
+    }
+
+    #[cfg(feature = "semi_anti_join")]
+    fn combine_except_intersect(
+        &mut self,
+        mut lf: LazyFrame,
+        mut rf: LazyFrame,
+        op: &SetOperator,
+        quantifier: &SetQuantifier,
     ) -> PolarsResult<LazyFrame> {
         let (join_type, op_name) = match op {
             SetOperator::Except => (JoinType::Anti, "EXCEPT"),
@@ -3241,11 +3364,6 @@ impl SQLContext {
             _ => unreachable!("process_except_intersect is only reached for EXCEPT/INTERSECT"),
         };
 
-        // Note: each side of the EXCEPT/INTERSECT operation should execute
-        // in isolation to prevent context state leakage between them
-        let operand_query = Self::set_op_operand_query(query);
-        let mut lf = self.execute_isolated(|ctx| ctx.process_query(left, &operand_query))?;
-        let mut rf = self.execute_isolated(|ctx| ctx.process_query(right, &operand_query))?;
         let lf_schema = self.get_frame_schema(&mut lf)?;
         let rf_schema = self.get_frame_schema(&mut rf)?;
 
@@ -3326,7 +3444,99 @@ impl SQLContext {
             }?;
             joined_tbl.unique(None, UniqueKeepStrategy::Any)
         };
-        self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
+        Ok(lf)
+    }
+
+    #[cfg(feature = "diagonal_concat")]
+    fn union_by_name(
+        &mut self,
+        inputs: Vec<LazyFrame>,
+        opts: UnionArgs,
+        distinct: bool,
+    ) -> PolarsResult<LazyFrame> {
+        let finish = |frames: Vec<LazyFrame>| -> PolarsResult<LazyFrame> {
+            let lf = concat_lf_diagonal(frames, opts)?;
+            Ok(if distinct {
+                lf.unique(None, UniqueKeepStrategy::Any)
+            } else {
+                lf
+            })
+        };
+        if inputs.len() == 2 {
+            return finish(inputs);
+        }
+
+        // A flat concat casts straight to the final type. Track intermediate
+        // conversions by name, including across inputs where a column is absent.
+        let mut columns: PlHashMap<PlSmallStr, (DataType, Vec<usize>)> = PlHashMap::default();
+        let mut frames = Vec::with_capacity(inputs.len());
+        let mut casts: Vec<PlHashMap<PlSmallStr, Expr>> = Vec::with_capacity(inputs.len());
+        let apply_casts = |frames: Vec<LazyFrame>, casts: Vec<PlHashMap<PlSmallStr, Expr>>| {
+            frames
+                .into_iter()
+                .zip(casts)
+                .map(|(frame, exprs)| {
+                    if exprs.is_empty() {
+                        frame
+                    } else {
+                        frame.with_columns(exprs.into_values().collect::<Vec<_>>())
+                    }
+                })
+                .collect()
+        };
+        for mut frame in inputs {
+            let schema = self.get_frame_schema(&mut frame)?;
+            // DISTINCT equates signed zeros. They become different strings if
+            // we cast before deduplicating the preceding rows.
+            if distinct
+                && frames.len() > 1
+                && schema.iter().any(|(name, dtype)| {
+                    dtype.leaf_dtype().is_string()
+                        && columns
+                            .get(name)
+                            .is_some_and(|(dt, _)| dt.leaf_dtype().is_float())
+                })
+            {
+                let prefix = finish(apply_casts(frames, casts))?;
+                frames = vec![prefix];
+                casts = vec![PlHashMap::default()];
+                for (_, indices) in columns.values_mut() {
+                    indices.clear();
+                    indices.push(0);
+                }
+            }
+            let i = frames.len();
+            casts.push(PlHashMap::default());
+            for (name, dtype) in schema.iter() {
+                let (common, indices) = columns
+                    .entry(name.clone())
+                    .or_insert_with(|| (dtype.clone(), Vec::new()));
+                if dtype != common {
+                    let st = try_get_supertype(common, dtype)?;
+                    let mut cast = |j: usize| {
+                        let expr = casts[j].remove(name).unwrap_or_else(|| col(name.clone()));
+                        let expr = if st.leaf_dtype().is_decimal() {
+                            expr.strict_cast(st.clone())
+                        } else {
+                            expr.cast(st.clone())
+                        };
+                        casts[j].insert(name.clone(), expr);
+                    };
+                    if st != *common {
+                        for &j in indices.iter() {
+                            cast(j);
+                        }
+                    }
+                    if st != *dtype {
+                        cast(i);
+                    }
+                    *common = st;
+                }
+                indices.push(i);
+            }
+            frames.push(frame);
+        }
+        finish(apply_casts(frames, casts))
     }
 
     fn process_union(
@@ -3334,41 +3544,30 @@ impl SQLContext {
         left: &SetExpr,
         right: &SetExpr,
         quantifier: &SetQuantifier,
-        query: &Query,
+        order_by: &Option<OrderBy>,
     ) -> PolarsResult<LazyFrame> {
-        let quantifier = *quantifier;
+        use SetQuantifier::{All, Distinct, None as ImplicitDistinct};
 
-        // Walk only the left spine of positional UNION ALL. Save right operands
-        // to process in SQL order after the innermost pair.
-        let (mut first, mut second) = (left, right);
-        let mut pending = Vec::new();
-        if matches!(quantifier, SetQuantifier::All) {
-            while let SetExpr::SetOperation {
-                op: SetOperator::Union,
-                set_quantifier: SetQuantifier::All,
-                left: inner_left,
-                right: inner_right,
-            } = first
-            {
-                pending.push(second);
-                first = inner_left;
-                second = inner_right;
-            }
-        }
-
-        // Plan each operand in isolation to avoid leaking context state.
-        let operand_query = Self::set_op_operand_query(query);
-        let mut lf = self.execute_isolated(|ctx| ctx.process_query(first, &operand_query))?;
-        let mut rf = self.execute_isolated(|ctx| ctx.process_query(second, &operand_query))?;
-
+        let (first, second, mut pending) =
+            Self::set_operands(left, right, SetOperator::Union, *quantifier);
+        let mut lf = self.process_set_operand(first)?;
+        let mut rf = self.process_set_operand(second)?;
         let opts = UnionArgs {
             parallel: true,
             to_supertypes: true,
             maintain_order: false,
             ..Default::default()
         };
-        let lf = match quantifier {
-            SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None => {
+        let lf = match *quantifier {
+            All | Distinct | ImplicitDistinct => {
+                let finish = |frames: Vec<LazyFrame>| -> PolarsResult<LazyFrame> {
+                    let lf = concat(frames, opts)?;
+                    Ok(if *quantifier == All {
+                        lf
+                    } else {
+                        lf.unique(None, UniqueKeepStrategy::Any)
+                    })
+                };
                 let mut schema = self.get_frame_schema(&mut lf)?;
                 let mut frames = Vec::with_capacity(pending.len() + 2);
                 frames.push(lf);
@@ -3378,43 +3577,43 @@ impl SQLContext {
                     if schema.len() != rf_schema.len() {
                         polars_bail!(SQLInterface: "UNION requires equal number of columns in each table (use 'UNION BY NAME' to combine mismatched tables)")
                     }
-                    // Positional UNION takes its output names from the first operand.
                     if schema.iter_names().ne(rf_schema.iter_names()) {
                         rf = rf.rename(rf_schema.iter_names(), schema.iter_names(), true);
+                    }
+
+                    // Finish the current run before widening. For example, an integer
+                    // in a decimal run must pass through decimal before becoming text.
+                    let widens = schema
+                        .iter_values()
+                        .zip(rf_schema.iter_values())
+                        .any(|(l, r)| l != r && !try_get_supertype(l, r).is_ok_and(|st| &st == l));
+                    if widens && frames.len() > 1 {
+                        frames = vec![finish(frames)?];
                     }
                     frames.push(rf);
 
                     let Some(next) = pending.pop() else {
                         break;
                     };
-                    // Plan the next right operand before checking the prefix schema.
-                    rf = self.execute_isolated(|ctx| ctx.process_query(next, &operand_query))?;
-
-                    // Preserve intermediate casts before introducing another dtype.
-                    // Equal-typed inputs need no schema check on the growing prefix.
-                    if schema.iter_values().ne(rf_schema.iter_values()) {
-                        let mut prefix = concat(frames, opts)?;
+                    // Preserve the binary planner's error order.
+                    rf = self.process_set_operand(next)?;
+                    if widens {
+                        let mut prefix = finish(frames)?;
                         schema = self.get_frame_schema(&mut prefix)?;
                         frames = vec![prefix];
                     }
                 }
-
-                let concatenated = concat(frames, opts);
-                match quantifier {
-                    SetQuantifier::Distinct | SetQuantifier::None => {
-                        concatenated.map(|lf| lf.unique(None, UniqueKeepStrategy::Any))
-                    },
-                    _ => concatenated,
-                }
+                finish(frames)
             },
-            // UNION ALL BY NAME
             #[cfg(feature = "diagonal_concat")]
-            SetQuantifier::AllByName => concat_lf_diagonal(vec![lf, rf], opts),
-            // UNION [DISTINCT] BY NAME
-            #[cfg(feature = "diagonal_concat")]
-            SetQuantifier::ByName | SetQuantifier::DistinctByName => {
-                let concatenated = concat_lf_diagonal(vec![lf, rf], opts);
-                concatenated.map(|lf| lf.unique(None, UniqueKeepStrategy::Any))
+            SetQuantifier::AllByName | SetQuantifier::ByName | SetQuantifier::DistinctByName => {
+                let mut frames = Vec::with_capacity(pending.len() + 2);
+                frames.push(lf);
+                frames.push(rf);
+                for operand in pending.into_iter().rev() {
+                    frames.push(self.process_set_operand(operand)?);
+                }
+                self.union_by_name(frames, opts, *quantifier != SetQuantifier::AllByName)
             },
             #[allow(unreachable_patterns)]
             _ => {
@@ -3422,7 +3621,7 @@ impl SQLContext {
             },
         }?;
 
-        self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
+        self.process_order_by(lf, order_by, None, &OutputAliases::new())
     }
 
     /// Process UNNEST as a lateral operation when it contains column references
@@ -5816,7 +6015,11 @@ impl SQLContext {
     }
 
     /// Execute the 'SELECT' part of the query.
-    fn execute_select(&mut self, select_stmt: &Select, query: &Query) -> PolarsResult<LazyFrame> {
+    fn execute_select(
+        &mut self,
+        select_stmt: &Select,
+        query_order_by: &Option<OrderBy>,
+    ) -> PolarsResult<LazyFrame> {
         let has_group_by = match &select_stmt.group_by {
             GroupByExpr::Expressions(exprs, _) => !exprs.is_empty(),
             GroupByExpr::All(_) => true,
@@ -5828,8 +6031,8 @@ impl SQLContext {
         let outer_scope = std::mem::replace(&mut self.group_scope, scope);
         let hoisted = self.hoist_outer_select_items(select_stmt);
         let select_stmt = hoisted.as_ref().unwrap_or(select_stmt);
-        let result = check_random_items(select_stmt, query)
-            .and_then(|_| self.execute_select_block(select_stmt, query));
+        let result = check_random_items(select_stmt, query_order_by)
+            .and_then(|_| self.execute_select_block(select_stmt, query_order_by));
         self.group_scope = outer_scope;
         result
     }
@@ -5837,7 +6040,7 @@ impl SQLContext {
     fn execute_select_block(
         &mut self,
         select_stmt: &Select,
-        query: &Query,
+        query_order_by: &Option<OrderBy>,
     ) -> PolarsResult<LazyFrame> {
         // Check that the statement doesn't contain unsupported SELECT clauses
         self.validate_select(select_stmt)?;
@@ -6182,7 +6385,7 @@ impl SQLContext {
                 is_new
             });
             // Literal keys do not split the groups. `GROUPING()` needs every key.
-            let order_by_exprs = match &query.order_by {
+            let order_by_exprs = match query_order_by {
                 Some(OrderBy {
                     kind: OrderByKind::Expressions(exprs),
                     ..
@@ -6274,7 +6477,7 @@ impl SQLContext {
                 .map(|p| Ok(p.to_field(&schema)?.name))
                 .collect::<PolarsResult<Vec<_>>>()?;
             let all_output_names: PlHashSet<&str> = names.iter().map(|n| n.as_str()).collect();
-            let have_order_by = query.order_by.is_some();
+            let have_order_by = query_order_by.is_some();
             // DISTINCT ON keys other than output names and ordinals read the input columns.
             let sort_frame = have_order_by
                 || distinct_on.iter().any(|k| {
@@ -6363,10 +6566,10 @@ impl SQLContext {
             }
             let n_selected = final_cols.len() - usize::from(qualify.is_some());
             let frame_keys = if sort_frame { distinct_on } else { &[] };
-            self.check_order_by_output_names(&query.order_by, frame_keys, &output_aliases)?;
+            self.check_order_by_output_names(query_order_by, frame_keys, &output_aliases)?;
             (lf, distinct_on_keys) = self.process_order_by_and_distinct_on(
                 lf,
-                &query.order_by,
+                query_order_by,
                 Some(&final_cols[..n_selected]),
                 &output_aliases,
                 frame_keys,
@@ -6421,7 +6624,7 @@ impl SQLContext {
                 grouping_sets,
                 &projections,
                 &schema,
-                &query.order_by,
+                query_order_by,
             )?;
             let (output_names, output_aliases, order_by);
             (lf, output_names, output_aliases, order_by) = self.process_group_by(
@@ -6431,7 +6634,7 @@ impl SQLContext {
                 &explicit_aliases,
                 having,
                 qualify.take().map(|e| (qualify_column.clone(), e)),
-                &query.order_by,
+                query_order_by,
                 grouping.as_ref(),
                 &subquery_names,
             )?;
@@ -6445,7 +6648,7 @@ impl SQLContext {
                 })
                 .collect();
             // Before the rewrite of ORDER BY items with aggregates, which hides their names.
-            self.check_order_by_output_names(&query.order_by, distinct_on, &output_aliases)?;
+            self.check_order_by_output_names(query_order_by, distinct_on, &output_aliases)?;
             // Keys stored under their own name; a renamed or computed key is reached by its
             // output name.
             let grouping_columns: PlHashSet<PlSmallStr> = group_by_keys
@@ -10963,7 +11166,7 @@ fn check_qualify(qualify: &SQLExpr, projection: &[SelectItem]) -> PolarsResult<(
 
 /// Every `RANDOM()` call is its own draw. A GROUP BY key or ORDER BY item that repeats a
 /// SELECT item could be read as that item, so these raise rather than draw again.
-fn check_random_items(select: &Select, query: &Query) -> PolarsResult<()> {
+fn check_random_items(select: &Select, order_by: &Option<OrderBy>) -> PolarsResult<()> {
     polars_ensure!(
         !contains_random(&select.group_by, false),
         SQLInterface: "RANDOM() in GROUP BY is not supported; group by a SELECT alias instead"
@@ -10971,7 +11174,7 @@ fn check_random_items(select: &Select, query: &Query) -> PolarsResult<()> {
     let Some(OrderBy {
         kind: OrderByKind::Expressions(order_by),
         ..
-    }) = &query.order_by
+    }) = order_by
     else {
         return Ok(());
     };
