@@ -3850,12 +3850,14 @@ def test_qualifier_reads_outer_relation_before_select_alias(nested: bool) -> Non
     """
     if nested:
         inner = f"SELECT d.v FROM ({inner}) AS d"
-    # The alias of the LATERAL subquery differs from the relation `L` only in case.
-    for relations in [
-        "(VALUES (1)) AS o(k)",
-        '(VALUES (3)) AS "L"(o), (VALUES (1)) AS o(k)',
+    # `L` differs from the alias of the LATERAL subquery only in case, and the other
+    # `l` is not visible outside `z`.
+    for before in [
+        "",
+        '(VALUES (3)) AS "L"(o), ',
+        "((VALUES (3)) AS l(o) CROSS JOIN (VALUES (0)) AS b(j)) AS z, ",
     ]:
-        query = f'SELECT v FROM {relations}, LATERAL ({inner}) AS "l"'
+        query = f'SELECT v FROM {before}(VALUES (1)) AS o(k), LATERAL ({inner}) AS "l"'
         assert pl.SQLContext().execute(query, eager=True).rows() == [(10,)]
 
 

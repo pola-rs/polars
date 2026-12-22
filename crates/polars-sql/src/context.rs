@@ -2657,11 +2657,13 @@ impl SQLContext {
     /// `before` if that is given.
     pub(crate) fn is_active_relation(&self, name: &str, before: Option<&Ident>) -> bool {
         let qualifier = [Ident::new(name)];
-        self.active_relations
+        let end = before.and_then(|before| {
+            self.active_relations
+                .iter()
+                .rposition(|relation| relation.parts().last() == Some(&before.value))
+        });
+        self.active_relations[..end.unwrap_or(self.active_relations.len())]
             .iter()
-            .take_while(|relation| {
-                before.is_none_or(|before| relation.parts().last() != Some(&before.value))
-            })
             .any(|relation| relation.named_by(&qualifier, false))
     }
 
