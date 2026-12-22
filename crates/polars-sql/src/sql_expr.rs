@@ -43,7 +43,7 @@ use sqlparser::keywords::{self, Keyword};
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
-use crate::binder::read_outer_name;
+use crate::binder::{is_bound_relation, read_outer_name};
 use crate::context::join_idents;
 use crate::copy::with_copy_options;
 use crate::dyn_visit::visit_expressions;
@@ -1313,38 +1313,12 @@ impl SQLExprVisitor<'_> {
                 .unknown_qualifier_err(subquery, self.active_schema)
                 .unwrap_or_else(unsupported));
         }
-        // An unqualified outer column makes the subquery correlated.
-        let outer_err = |e, this: &Self| {
-            if this.reads_outer_column(subquery) {
-                unsupported()
-            } else {
-                e
-            }
-        };
-        if self
-            .ctx
-            .exists_over_aggregate(subquery)
-            .map_err(|e| outer_err(e, self))?
-        {
+        if self.ctx.exists_over_aggregate(subquery)? {
             return Ok(lit(true));
         }
-        let lf = self
-            .execute_subquery(subquery)
-            .map_err(|e| outer_err(e, self))?;
+        let lf = self.execute_subquery(subquery)?;
         let lf = lf.select([len().gt(lit(0))]);
         Ok(reduced_subquery(lf, first().as_expr().item(true)))
-    }
-
-    /// Whether `subquery` names a column of the outer query without a qualifier.
-    fn reads_outer_column(&self, subquery: &Subquery) -> bool {
-        let Some(schema) = self.active_schema else {
-            return false;
-        };
-        visit_expressions(subquery, |e: &SQLExpr| match e {
-            SQLExpr::Identifier(ident) if schema.contains(&ident.value) => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
-        })
-        .is_break()
     }
 
     /// Whether `subquery` calls `UNNEST`, which can return no rows for an aggregate.
@@ -3881,37 +3855,44 @@ pub(crate) fn resolve_compound_identifier(
     }
 
     // resolve column/struct reference
-    let col_dtype: PolarsResult<(Expr, Option<&DataType>)> =
-        match (lf.is_none(), schema.get(&ident_root.value)) {
-            // root is a column/struct in schema (no table)
-            (true, Some(dtype)) => {
-                remaining_idents = idents.iter().skip(1);
-                Ok((col(ident_root.value.as_str()), Some(dtype)))
-            },
-            // root is not in schema and no table found
-            (true, None) => {
-                let hint = (1..idents.len())
-                    .rev()
-                    .find_map(|len| ctx.hidden_by_alias_hint(&join_idents(&idents[..len])))
-                    .unwrap_or_default();
+    let col_dtype: PolarsResult<(Expr, Option<&DataType>)> = match (
+        lf.is_none(),
+        schema.get(&ident_root.value),
+    ) {
+        // root is a column/struct in schema (no table)
+        (true, Some(dtype)) => {
+            remaining_idents = idents.iter().skip(1);
+            Ok((col(ident_root.value.as_str()), Some(dtype)))
+        },
+        // root is not in schema and no table found
+        (true, None) => {
+            let hint = (1..idents.len())
+                .rev()
+                .find_map(|len| ctx.hidden_by_alias_hint(&join_idents(&idents[..len])))
+                .unwrap_or_default();
+            polars_ensure!(
+                !is_bound_relation(ident_root),
+                SQLInterface: "a subquery that reads column '{}' of a query around it is not supported in this position",
+                idents[1]
+            );
+            polars_bail!(
+                SQLInterface: "no table or struct column named '{}' found{}",
+                ident_root, hint
+            )
+        },
+        // root is a table, resolve column from table schema
+        (false, _) => {
+            let relation = relation.as_deref().unwrap();
+            if let Some((_, col_name, dtype)) = schema.get_full(name) {
+                resolve_column(ctx, relation, col_name, dtype)
+            } else {
                 polars_bail!(
-                    SQLInterface: "no table or struct column named '{}' found{}",
-                    ident_root, hint
+                    SQLInterface: "no column named '{}' found in table '{}'",
+                    name, relation
                 )
-            },
-            // root is a table, resolve column from table schema
-            (false, _) => {
-                let relation = relation.as_deref().unwrap();
-                if let Some((_, col_name, dtype)) = schema.get_full(name) {
-                    resolve_column(ctx, relation, col_name, dtype)
-                } else {
-                    polars_bail!(
-                        SQLInterface: "no column named '{}' found in table '{}'",
-                        name, relation
-                    )
-                }
-            },
-        };
+            }
+        },
+    };
 
     // additional ident levels index into struct fields (eg: "df.col.field.nested_field")
     let (column, dtype) = col_dtype?;

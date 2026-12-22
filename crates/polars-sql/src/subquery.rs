@@ -902,10 +902,7 @@ impl SQLContext {
                 rest.push(conj);
             }
         }
-        // An unqualified outer column correlates the subquery as well.
-        if with_subquery.is_empty()
-            || (rest.is_empty() && !is_correlated_subquery(subquery, self.catalog_spellings()))
-        {
+        if with_subquery.is_empty() || !is_correlated_subquery(subquery, self.catalog_spellings()) {
             return Ok(Some(unchanged(inner_lf)));
         }
 

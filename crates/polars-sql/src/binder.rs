@@ -45,10 +45,10 @@ use crate::subquery::{column_item_name, select_relations, strip_nested};
 use crate::subquery_pull_up::sql_function;
 use crate::{SQLContext, dyn_visit};
 
-/// The prefix of the aliases that the binder gives to relations.
 /// The qualifier of a column that no relation has (see [`outer_name`]).
 const OUTER: &str = "__POLARS_OUTER";
 
+/// The prefix of the aliases that the binder gives to relations.
 const ALIAS_PREFIX: &str = "__POLARS_FROM_";
 
 impl SQLContext {
@@ -281,6 +281,10 @@ impl Relation {
             (None, Some(name)) => name.qualifier().iter().map(Ident::new).collect(),
             (None, None) => return None,
         };
+        // Errors point at the name as it is written.
+        for part in &mut parts {
+            part.span = column[0].span;
+        }
         parts.extend(column.iter().cloned());
         Some(SQLExpr::CompoundIdentifier(parts))
     }
@@ -1409,6 +1413,11 @@ fn match_relations<'a>(
 /// SELECT item.
 fn outer_name(name: &Ident) -> SQLExpr {
     SQLExpr::CompoundIdentifier(vec![Ident::new(OUTER), name.clone()])
+}
+
+/// Whether `name` is an alias that the binder gave to a relation.
+pub(crate) fn is_bound_relation(name: &Ident) -> bool {
+    name.value.starts_with(ALIAS_PREFIX)
 }
 
 /// The column `x` of the name that [`outer_name`] makes of `x`.
