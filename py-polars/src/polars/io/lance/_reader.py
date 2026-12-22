@@ -39,6 +39,22 @@ CX_TARGET_INFLIGHT_ROWS_KEY: object = object()
 TARGET_MORSEL_SIZE: int = 100_000
 
 
+def fragment_source_name(dataset_uri: str, fragment_id: int) -> str:
+    """
+    Name of the scan source for a fragment.
+
+    Starts with the URI of the dataset, so that the location of the source can be
+    seen from its name (e.g. that it is on cloud storage).
+    """
+    return f"{dataset_uri}#{fragment_id}"
+
+
+def fragment_id_from_source_name(source: str) -> int:
+    """Inverse of `fragment_source_name`."""
+    # The dataset URI can contain '#' as well, the fragment ID is after the last one.
+    return int(source.rpartition("#")[2])
+
+
 class LanceReaderBuilder(FileReaderBuilder):
     def __init__(
         self,
@@ -73,7 +89,7 @@ class LanceReaderBuilder(FileReaderBuilder):
     ) -> LanceFragmentReader:
         assert isinstance(source, str)
 
-        fragment_ids = [int(source)]
+        fragment_ids = [fragment_id_from_source_name(source)]
 
         return LanceFragmentReader(
             dataset=self.dataset,

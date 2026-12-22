@@ -7,7 +7,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from polars._utils.logging import eprint
-from polars.io.lance._reader import LanceReaderBuilder
+from polars.io.lance._reader import LanceReaderBuilder, fragment_source_name
 from polars.lazyframe.resolver._resolver import (
     LazyFrameResolver,
     ResolvedLazyFrameProps,
@@ -122,7 +122,11 @@ class LanceScanResolver(LazyFrameResolver):
             eprint("LanceScanResolver: serialize fragments")
 
         start_time = perf_counter()
-        fragment_ids = [f"{fragment.fragment_id}" for fragment in fragments]
+        dataset_uri = self.dataset_uri()
+        sources = [
+            fragment_source_name(dataset_uri, fragment.fragment_id)
+            for fragment in fragments
+        ]
         elapsed = perf_counter() - start_time
 
         if verbose:
@@ -164,7 +168,7 @@ class LanceScanResolver(LazyFrameResolver):
                     reduce(operator.and_, pushed_filters) if pushed_filters else None
                 ),
             ),
-            sources=fragment_ids,
+            sources=sources,
             schema=schema,
         )
 
