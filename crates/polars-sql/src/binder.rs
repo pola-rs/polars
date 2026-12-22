@@ -466,7 +466,7 @@ impl Binder<'_> {
                     &mut delete.from;
                 self.blocks.push(Block::default());
                 for tbl in from.iter_mut().chain(delete.using.iter_mut().flatten()) {
-                    self.from_item(tbl)?;
+                    self.bind_from_item(tbl)?;
                 }
                 self.exprs(&mut delete.selection)?;
                 self.blocks.pop();
@@ -481,7 +481,7 @@ impl Binder<'_> {
             },
             Statement::Update(update) => {
                 self.blocks.push(Block::default());
-                self.from_item(&mut update.table)?;
+                self.bind_from_item(&mut update.table)?;
                 self.exprs(&mut update.assignments)?;
                 self.exprs(&mut update.selection)?;
                 self.blocks.pop();
@@ -638,7 +638,7 @@ impl Binder<'_> {
             ..Default::default()
         });
         for tbl in &mut select.from {
-            self.from_item(tbl)?;
+            self.bind_from_item(tbl)?;
         }
         self.exprs(&mut select.selection)?;
         for item in &mut select.projection {
@@ -687,7 +687,7 @@ impl Binder<'_> {
         Ok(LazyColumns::new(Source::Select(
             from,
             select.projection.clone(),
-            select.flavor.clone(),
+            select.flavor,
         )))
     }
 
@@ -718,9 +718,9 @@ impl Binder<'_> {
     }
 
     /// Adds `tbl`, an item of a FROM, to the innermost block.
-    fn from_item(&mut self, tbl: &mut TableWithJoins) -> PolarsResult<()> {
+    fn bind_from_item(&mut self, tbl: &mut TableWithJoins) -> PolarsResult<()> {
         let keys = self.table_with_joins(tbl)?;
-        self.from_mut().keys.extend(keys);
+        self.current_from().keys.extend(keys);
         Ok(())
     }
 
@@ -741,7 +741,7 @@ impl Binder<'_> {
             let merged = self.merged_keys(join_operator, start, right, &keys, &right_keys);
             self.set_keys(&keys_before, &merged);
             self.exprs(join_operator)?;
-            let relations = &mut self.from_mut().relations;
+            let relations = &mut self.current_from().relations;
             keys = match join_keeps_inputs(join_operator) {
                 (true, true) => merged,
                 (true, false) => {
@@ -754,14 +754,14 @@ impl Binder<'_> {
                 },
             };
         }
-        self.from_mut().keys = keys_before;
+        self.current_from().keys = keys_before;
         Ok(keys)
     }
 
     fn set_keys(&mut self, before: &Keys, keys: &Keys) {
         let mut all = before.clone();
         all.extend(keys.iter().map(|(name, key)| (name.clone(), key.clone())));
-        self.from_mut().keys = all;
+        self.current_from().keys = all;
     }
 
     /// The keys of a join of the relations `start..right` with those from `right`, which have
@@ -860,7 +860,7 @@ impl Binder<'_> {
                 if alias.is_none() {
                     return Ok(keys);
                 }
-                let from = self.from_mut();
+                let from = self.current_from();
                 let relations = from.relations[first_child..].to_vec();
                 for relation in &mut from.relations[first_child..] {
                     relation.hidden = true;
@@ -869,7 +869,7 @@ impl Binder<'_> {
             },
             TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
                 self.factor(table)?;
-                let source = self.from_mut().relations.split_off(first_child);
+                let source = self.current_from().relations.split_off(first_child);
                 let names = source.iter().filter_map(|relation| relation.name.clone());
                 self.blocks.push(Block {
                     declared: names.collect(),
@@ -959,7 +959,7 @@ impl Binder<'_> {
             Source::Query(columns) if is_table => columns,
             source => LazyColumns::with_plan(source, table_alias.as_ref(), Some(planned)),
         };
-        self.from_mut().relations.push(Relation {
+        self.current_from().relations.push(Relation {
             id,
             name,
             alias,
@@ -1010,7 +1010,7 @@ impl Binder<'_> {
         &self.blocks.last().unwrap().from
     }
 
-    fn from_mut(&mut self) -> &mut FromItems {
+    fn current_from(&mut self) -> &mut FromItems {
         &mut self.blocks.last_mut().unwrap().from
     }
 

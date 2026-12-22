@@ -5491,7 +5491,7 @@ impl SQLContext {
         let schema = self.get_frame_schema(&mut lf)?;
         let mut exprs = Vec::new();
         for key in keys {
-            let right = format!("{key}{}", join_suffix(&r_name));
+            let right = format!("{key}{}", join_suffix(r_name));
             if !schema.contains(&key) || !schema.contains(&right) {
                 continue;
             }
