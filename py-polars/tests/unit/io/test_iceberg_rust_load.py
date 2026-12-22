@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -304,6 +305,7 @@ def _history(tmp_path: Path, **kwargs: Any) -> tuple[Any, list[int], list[dateti
 
 def test_rust_load_versions(
     tmp_path: Path,
+    s3: CountingS3,  # noqa: F811
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
     steps: list[str],
@@ -359,6 +361,22 @@ def test_rust_load_versions(
     created_at = datetime.fromtimestamp(created.timestamp_ms / 1000, UTC)
     with pytest.raises(ValueError, match=r"metadata file .* could not be read"):
         pl.scan_iceberg(path, as_of=created_at).collect()
+
+    # The signature of a URL is not shown.
+    url = f"{s3.endpoint}/old.json"
+    signed = f"{url}?sig=s3cr3t"
+    path = _edited(
+        tbl, lambda m: m["metadata-log"][0].update({"metadata-file": signed})
+    )
+    sources: list[Any] = [path, StaticTable.from_metadata(path)]
+    for source in sources:
+        capfd.readouterr()
+        with pytest.raises(ValueError, match=rf"{url} could not be read") as e:
+            pl.scan_iceberg(source, as_of=created_at).collect()
+        lines = traceback.format_exception(e.value)
+        assert not any(signed in line for line in lines)
+        log = capfd.readouterr().err.splitlines()
+        assert not any(signed in s for s in log if s.startswith("iceberg:"))
 
 
 @pytest.mark.parametrize("codec", ["deflate", "bzip2"])

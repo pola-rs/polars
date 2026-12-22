@@ -1,6 +1,7 @@
 //! The snapshot that a version of a table reads, chosen as `_time_travel.py` chooses it for
 //! tables that PyIceberg loads.
 use bytes::Bytes;
+use polars_error::PolarsError;
 use polars_plan::dsl::TableVersion;
 use serde::Deserialize;
 
@@ -168,24 +169,30 @@ fn as_of(
     let snapshot_id = if found + 1 == files.len() {
         history.current_snapshot_id()
     } else {
+        let shown = without_query(file);
         if polars_config::config().verbose() {
             eprintln!(
-                "iceberg: the table at {} is read from an older metadata file: {file}",
+                "iceberg: the table at {} is read from an older metadata file: {shown}",
                 at(micros)
             );
         }
         let then: TableMetadata = read(file)
             .and_then(|bytes| Ok(parse_json(&bytes)?))
             .map_err(|e| {
+                let reason = match e.into_polars() {
+                    e if shown == file => e.to_string(),
+                    // The text of the storage error has the whole URL.
+                    PolarsError::IO { error, .. } => error.kind().to_string(),
+                    _ => "invalid file or address".to_owned(),
+                };
                 HostError::InvalidInput(format!(
-                    "{unavailable}: metadata file {file} could not be read ({})",
-                    e.into_polars()
+                    "{unavailable}: metadata file {shown} could not be read ({reason})"
                 ))
             })?;
         // A table without a UUID can't tell its files from those of another table.
         if !then.is_logged_as(history, stamp) {
             return invalid(format!(
-                "{unavailable}: metadata file {file} does not match its log entry"
+                "{unavailable}: metadata file {shown} does not match its log entry"
             ));
         }
         then.current_snapshot_id()
@@ -202,6 +209,17 @@ fn as_of(
         ));
     }
     Ok(snapshot_id)
+}
+
+/// An HTTP(S) URL without its query and fragment, which may hold a signature. Another location is
+/// unchanged: its path can contain `?`.
+fn without_query(location: &str) -> &str {
+    let is_http = (location.split_once("://"))
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+    match location.find(['?', '#']) {
+        Some(end) if is_http => &location[..end],
+        _ => location,
+    }
 }
 
 fn invalid<T>(msg: String) -> HostResult<T> {

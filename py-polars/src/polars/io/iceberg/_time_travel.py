@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import re
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -111,9 +112,8 @@ def _snapshot_as_of(table: pyiceberg.table.Table, micros: int) -> int:
                 and then.snapshot_by_id(then.current_snapshot_id) is None
             )
         ):
-            msg = (
-                f"{unavailable}: metadata file {location} does not match its log entry"
-            )
+            shown = _without_query(location)
+            msg = f"{unavailable}: metadata file {shown} does not match its log entry"
             raise ValueError(msg)
         snapshot_id = then.current_snapshot_id
     if snapshot_id is None:
@@ -148,8 +148,17 @@ def _read_metadata(
             data = gzip.decompress(data)
         return TableMetadataUtil.parse_raw(data.decode())
     except Exception as e:
-        msg = f"{unavailable}: metadata file {location} could not be read ({type(e).__name__})"
-        raise ValueError(msg) from e
+        shown = _without_query(location)
+        msg = f"{unavailable}: metadata file {shown} could not be read ({type(e).__name__})"
+        # The error of the storage can have the whole URL.
+        raise ValueError(msg) from (e if shown == location else None)
+
+
+def _without_query(location: str) -> str:
+    """An HTTP(S) URL without its query and fragment, which may hold a signature."""
+    if location.lower().startswith(("http://", "https://")):
+        return re.split(r"[?#]", location, maxsplit=1)[0]
+    return location
 
 
 def _at(micros: int) -> datetime | str:
