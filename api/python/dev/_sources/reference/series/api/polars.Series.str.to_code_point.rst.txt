@@ -1,0 +1,6 @@
+﻿polars.Series.str.to_code_point
+===============================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Series.str.to_code_point

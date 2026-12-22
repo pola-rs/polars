@@ -1,0 +1,6 @@
+﻿polars.Expr.union.match
+=======================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Expr.union.match

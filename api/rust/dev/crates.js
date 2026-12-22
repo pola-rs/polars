@@ -1,0 +1,2 @@
+window.ALL_CRATES = [{"c":"polars"},{"c":"polars_core"},{"c":"polars_io"},{"c":"polars_lazy"},{"c":"polars_ops"},{"c":"polars_sql"},{"c":"polars_time"},{"c":"polars_utils"}];
+//{"start":21,"fragment_lengths":[14,20,18,20,19,19,20,21]}

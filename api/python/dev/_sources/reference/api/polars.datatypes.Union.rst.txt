@@ -1,0 +1,43 @@
+﻿polars.datatypes.Union
+======================
+
+.. currentmodule:: polars.datatypes
+
+.. autoclass:: Union
+
+   
+   .. automethod:: __init__
+
+   
+   .. rubric:: Methods
+
+   .. autosummary::
+   
+      ~Union.__init__
+      ~Union.base_type
+      ~Union.from_python
+      ~Union.is_
+      ~Union.is_decimal
+      ~Union.is_extension
+      ~Union.is_float
+      ~Union.is_integer
+      ~Union.is_nested
+      ~Union.is_numeric
+      ~Union.is_object
+      ~Union.is_signed_integer
+      ~Union.is_temporal
+      ~Union.is_unsigned_integer
+      ~Union.to_dtype_expr
+      ~Union.to_python
+   
+   
+
+   
+   
+   .. rubric:: Attributes
+
+   .. autosummary::
+   
+      ~Union.fields
+   
+   
