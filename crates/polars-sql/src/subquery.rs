@@ -20,9 +20,9 @@ use polars_utils::aliases::PlHashSet;
 use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr, Ident,
-    LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderBy, OrderByKind, Query, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
+    AccessExpr, BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr,
+    Ident, LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderBy, OrderByKind, Query,
+    Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor, TableWithJoins,
     UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
@@ -3625,7 +3625,7 @@ struct BlockScope {
     from_clauses: Vec<Select>,
     /// The relation each FROM item declares.
     names: Vec<Option<RelationName>>,
-    items: ItemNames,
+    items: BlockItems,
     /// Whether the query, or a nested query around it, has CTEs. A CTE may hide the table
     /// of a name, so the columns are not known.
     has_ctes: bool,
@@ -3663,9 +3663,11 @@ impl BlockColumns {
 
 /// The names that the SELECT items of a [`BlockScope`] have or may have.
 #[derive(Default)]
-struct ItemNames {
+struct BlockItems {
     /// The aliases, and the names wildcards rename columns to.
     aliases: PlHashSet<PlSmallStr>,
+    /// The names of the items that are a column or field.
+    columns: PlHashSet<PlSmallStr>,
     /// The columns and fields that items without an alias read, which may name them.
     read: PlHashSet<PlSmallStr>,
     /// Whether an item without an alias is another expression, which the planner names.
@@ -3674,7 +3676,7 @@ struct ItemNames {
     any: bool,
 }
 
-impl ItemNames {
+impl BlockItems {
     /// The names of `items`, a query over the relations `relations`.
     fn new<'a>(
         items: impl Iterator<Item = &'a SelectItem>,
@@ -3694,7 +3696,10 @@ impl ItemNames {
                     );
                 },
                 SelectItem::UnnamedExpr(expr) => {
-                    names.unnamed |= item_name(item).is_none();
+                    match sql_item_name(expr) {
+                        Some(name) => _ = names.columns.insert(name.value.as_str().into()),
+                        None => names.unnamed = true,
+                    }
                     let _ = dyn_visit::visit_expressions(expr, |e| {
                         let name = match e {
                             SQLExpr::Identifier(ident) => Some(ident),
@@ -3746,7 +3751,7 @@ impl BlockScope {
             .iter()
             .map(|factor| Some(relation_name(factor)?.spelled(factor, spellings)))
             .collect();
-        let items = ItemNames::new(selects.iter().flat_map(|select| &select.projection), &names);
+        let items = BlockItems::new(selects.iter().flat_map(|select| &select.projection), &names);
         let mut clauses = Clauses::new(factors.len());
         for (select, range) in selects.iter().zip(ranges) {
             let block_factors = range.clone().map(|index| (index, factors[index]));
@@ -3860,6 +3865,7 @@ impl BlockScope {
         }
         // Without a column of the name, the joins add one only by renaming.
         name.contains(':')
+            && visible.len() > 1
             && self.clauses.current.clause != Clause::From
             && self
                 .joined_columns(ctx)
@@ -3873,11 +3879,15 @@ impl BlockScope {
         match self.clauses.current.clause {
             Clause::From | Clause::OwnColumns | Clause::Condition => false,
             Clause::Item => items.aliases.contains(name),
-            Clause::ReadsItems => {
+            clause @ (Clause::Having | Clause::ReadsItems) => {
                 items.any
                     || items.aliases.contains(name)
-                    || items.read.contains(name)
-                    || !qualified && items.unnamed
+                    || if qualified {
+                        items.read.contains(name)
+                    } else {
+                        items.columns.contains(name)
+                            || items.unnamed && clause == Clause::ReadsItems
+                    }
             },
         }
     }
@@ -3980,6 +3990,22 @@ pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
             SQLExpr::Identifier(ident) => Some(ident),
             SQLExpr::CompoundIdentifier(parts) => parts.last(),
             _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The name in SQL of a SELECT item `expr` without an alias: that of its column or field.
+pub(crate) fn sql_item_name(expr: &SQLExpr) -> Option<&Ident> {
+    match expr {
+        SQLExpr::Identifier(ident) => Some(ident),
+        SQLExpr::CompoundIdentifier(parts) => parts.last(),
+        SQLExpr::CompoundFieldAccess { access_chain, .. } => match access_chain.last() {
+            Some(AccessExpr::Dot(SQLExpr::Identifier(ident))) => Some(ident),
+            _ => None,
+        },
+        SQLExpr::Nested(expr) | SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => {
+            sql_item_name(expr)
         },
         _ => None,
     }

@@ -5,8 +5,9 @@
 //!   operation reads only the columns of its result.
 //! - WHERE and join conditions read the columns of the FROM items.
 //! - A SELECT item also reads the aliases of SELECT items.
-//! - ORDER BY, GROUP BY, HAVING, DISTINCT ON, QUALIFY and WINDOW read SELECT items by any
-//!   name they have.
+//! - HAVING also reads SELECT items that are a column or field.
+//! - ORDER BY, GROUP BY, DISTINCT ON, QUALIFY and WINDOW read SELECT items by any name they
+//!   have, also one that only the planner gives them.
 use polars_core::prelude::PlHashMap;
 use sqlparser::ast::{Expr as SQLExpr, OrderBy, Select, TableFactor, TableWithJoins, Visit};
 
@@ -23,7 +24,8 @@ pub(crate) enum Clause {
     Condition,
     /// A SELECT item.
     Item,
-    /// A clause that reads the SELECT items.
+    Having,
+    /// A clause that reads the SELECT items by any name.
     ReadsItems,
 }
 
@@ -91,7 +93,7 @@ impl Clauses {
         let reads_items = scope(Clause::ReadsItems);
         self.add(&select.distinct, reads_items);
         self.add(&select.group_by, reads_items);
-        self.add(&select.having, reads_items);
+        self.add(&select.having, scope(Clause::Having));
         self.add(&select.qualify, reads_items);
         self.add(&select.named_window, reads_items);
     }

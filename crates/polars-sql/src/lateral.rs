@@ -42,7 +42,7 @@ use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
     NestedScopes, clause_names, derived_column_names, literal_count, literal_row_range,
-    row_indexed_once, strip_nested, table_factors,
+    row_indexed_once, sql_item_name, strip_nested, table_factors,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -72,6 +72,8 @@ struct LateralBlock {
     /// as the first part of a qualified name.
     item_names: Vec<Ident>,
     item_roots: Vec<Ident>,
+    /// The names of `item_names` that HAVING reads.
+    having_names: Vec<Ident>,
     /// The number of `names` and of `schema` columns of the first `i` FROM items, for each `i`.
     preceding: Vec<(usize, usize)>,
     empty_group: bool,
@@ -130,6 +132,7 @@ impl<'a> Inner<'a> {
         let (aliases, item_names, item_roots): (&[_], &[_], &[_]) = match scope.clause {
             Clause::From | Clause::OwnColumns | Clause::Condition => (&[], &[], &[]),
             Clause::Item => (&block.aliases, &[], &[]),
+            Clause::Having => (&block.aliases, &block.having_names, &block.item_roots),
             Clause::ReadsItems => (&block.aliases, &block.item_names, &block.item_roots),
         };
         Self {
@@ -256,6 +259,8 @@ struct ItemNames {
 struct ItemsNamed {
     names: Vec<Ident>,
     roots: Vec<Ident>,
+    /// The names of the items that are a column or field, the only ones that HAVING reads.
+    columns: Vec<Ident>,
 }
 
 impl ItemNames {
@@ -271,6 +276,7 @@ impl ItemNames {
         ItemsNamed {
             names: idents(&self.names),
             roots: idents(&self.roots),
+            columns: Vec::new(),
         }
     }
 }
@@ -506,7 +512,8 @@ impl<'a> ReadDomain<'a> {
             domain: self,
             depth: 0,
         };
-        // GROUP BY and HAVING read the same as the SELECT items, so that they repeat them.
+        // GROUP BY and HAVING read the same fields as the SELECT items, so that they repeat
+        // them.
         for item in &mut select.projection {
             if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
                 let _ = dyn_visit::visit_mut(expr, &mut fields);
@@ -1260,6 +1267,7 @@ impl SQLContext {
             aliases,
             item_names: Vec::new(),
             item_roots: Vec::new(),
+            having_names: Vec::new(),
             preceding,
             empty_group,
         })
@@ -1288,6 +1296,14 @@ impl SQLContext {
                 };
             }
         }
+        let columns: Vec<Ident> = select
+            .projection
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::UnnamedExpr(expr) => sql_item_name(expr).cloned(),
+                _ => None,
+            })
+            .collect();
         let mut probe = query.clone();
         probe.order_by = None;
         *probe.body = SetExpr::Select(Box::new(select));
@@ -1298,7 +1314,10 @@ impl SQLContext {
             .insert(domain_name.value.clone(), domain.clone());
         let mut lf = ctx.execute_query(&probe)?;
         let schema = ctx.get_frame_schema(&mut lf)?;
-        Ok(item_names.named(|name| schema.contains(name)))
+        Ok(ItemsNamed {
+            columns,
+            ..item_names.named(|name| schema.contains(name))
+        })
     }
 
     /// The inputs of the join of `lf` with `relation`, a derived table that reads columns of
@@ -1380,7 +1399,7 @@ impl SQLContext {
             qualify_wildcard(select);
         }
         let selects = query_blocks(&query.body)?;
-        let order_by = query.order_by.as_ref().filter(|_| !is_set_operation);
+        let order_by = query.order_by.as_ref();
         let mut blocks = selects
             .iter()
             .map(|select| self.lateral_block(select, order_by, lf))
@@ -1389,6 +1408,17 @@ impl SQLContext {
             for (block, named) in blocks.iter_mut().zip(item_names) {
                 block.item_names = named.names.clone();
                 block.item_roots = named.roots.clone();
+                block.having_names = named
+                    .names
+                    .iter()
+                    .filter(|name| {
+                        named
+                            .columns
+                            .iter()
+                            .any(|column| column.value == name.value)
+                    })
+                    .cloned()
+                    .collect();
             }
         }
         // An empty group yields a row for an outer row without inner rows.

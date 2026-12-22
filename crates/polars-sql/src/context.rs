@@ -2657,13 +2657,12 @@ impl SQLContext {
     /// `before` if that is given.
     pub(crate) fn is_active_relation(&self, name: &str, before: Option<&Ident>) -> bool {
         let qualifier = [Ident::new(name)];
-        let end = before.and_then(|before| {
-            self.active_relations
-                .iter()
-                .rposition(|relation| relation.parts().last() == Some(&before.value))
-        });
-        self.active_relations[..end.unwrap_or(self.active_relations.len())]
+        self.active_relations
             .iter()
+            .filter(|relation| !relation.hidden)
+            .take_while(|relation| {
+                before.is_none_or(|before| relation.parts().last() != Some(&before.value))
+            })
             .any(|relation| relation.named_by(&qualifier, false))
     }
 
@@ -9994,10 +9993,18 @@ fn qualifier_names(relation: &str, qualifier: &str) -> bool {
 /// A relation's name in scope, in the parts `FROM` wrote: an alias or a quoted `"a.b"` is one
 /// part, `tpch.lineitem` two. A catalog table, whose name is rewritten to its full name, is also
 /// known by the name written for it at that place.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct RelationName {
     parts: Vec<String>,
     written: Option<Vec<String>>,
+    /// Whether the alias of a join in parentheses hides the relation in SQL.
+    hidden: bool,
+}
+
+impl PartialEq for RelationName {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts == other.parts && self.written == other.written
+    }
 }
 
 impl RelationName {
@@ -10005,6 +10012,7 @@ impl RelationName {
         Self {
             parts,
             written: None,
+            hidden: false,
         }
     }
 
@@ -10293,7 +10301,11 @@ pub(crate) fn factor_relations<'a>(
             names.extend(
                 children
                     .into_iter()
-                    .filter(|child| Some(child) != name.as_ref()),
+                    .filter(|child| Some(child) != name.as_ref())
+                    .map(|child| RelationName {
+                        hidden: child.hidden || name.is_some(),
+                        ..child
+                    }),
             );
         }
     }

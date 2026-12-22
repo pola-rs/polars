@@ -3882,3 +3882,37 @@ def test_qualifier_in_order_by_of_nested_set_operation() -> None:
     ) AS l
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [(20,)]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_having_does_not_read_planner_name_of_item(nested: bool) -> None:
+    # The planner names the first item `x`.
+    inner = """
+        SELECT x - SUM(i.v), i.v FROM (VALUES (1), (3)) AS i(v)
+        GROUP BY i.v HAVING x - SUM(i.v) > 0
+    """
+    if nested:
+        inner = f"SELECT d.v FROM ({inner}) AS d"
+    query = f"SELECT l.v FROM (VALUES (2)) AS o(x), LATERAL ({inner}) AS l"
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
+
+
+def test_select_alias_before_relation_hidden_by_join_alias() -> None:
+    query = """
+    SELECT l.v FROM ((VALUES (1)) AS a(x) CROSS JOIN (VALUES (9)) AS p(k)) AS z, LATERAL (
+        SELECT d.v FROM (
+            SELECT s AS p, v FROM (VALUES ({'k': 2}, 10), ({'k': 1}, 20)) AS i(s, v)
+            ORDER BY p.k, v LIMIT 1
+        ) AS d WHERE z.x > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(20,)]
+
+
+def test_outer_name_with_colon_in_nested_query() -> None:
+    query = """
+    SELECT l.v FROM (VALUES (7, 1)) AS o("a:b", x), LATERAL (
+        SELECT e.v FROM (SELECT "a:b" + d.k AS v FROM (SELECT o.x AS k) AS d) AS e
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(8,)]
