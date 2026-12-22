@@ -420,6 +420,114 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["x", "v"],
             [(2, 3)],
         ),
+        (
+            """
+            SELECT x FROM (VALUES (7)) o(x) WHERE EXISTS (SELECT 1 FROM
+            ((VALUES(1)) a(m) CROSS JOIN (VALUES(2)) b(n)) j(x,y) WHERE x=7)
+            """,
+            ["x"],
+            [],
+        ),
+        (
+            """
+            SELECT (SELECT a.k FROM ((VALUES(1)) a(k) CROSS JOIN (VALUES(3))
+            b(z)) j) v FROM (VALUES(7)) a(k)
+            """,
+            ["v"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT x, y+x, COLUMNS('z') FROM
+            (VALUES(1,2,3)) i(x,y,z)) d) v FROM (VALUES(7)) o(x)
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH t AS (SELECT 1 y,2 x) SELECT (SELECT x FROM t UNPIVOT (v FOR n
+            IN (y))) v FROM (VALUES(7)) o(x)
+            """,
+            ["v"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT (SELECT ordinality FROM (VALUES([2])) a(xs) CROSS JOIN
+            UNNEST(xs) WITH ORDINALITY u(y)) v FROM (VALUES(7)) o(ordinality)
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT s.x FROM (VALUES({'x':1})) a(s) NATURAL FULL JOIN
+            (VALUES({'x':1})) b(s)) v FROM (VALUES(7)) s(x)
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT x FROM (VALUES(7)) o(x) WHERE EXISTS(SELECT 1 FROM (SELECT
+            s.* FROM (SELECT s FROM (VALUES({'a':1})) t(s) UNION ALL SELECT
+            {'x':2}) u) d WHERE x=7)
+            """,
+            ["x"],
+            [],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT * RENAME ("k:b" AS x) FROM (VALUES(1))
+            a(k) JOIN (VALUES(1)) b(k) USING(k)) d) v FROM (VALUES(7)) o(x)
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT "x_SUM(t.v)" FROM (VALUES('x',1)) t(k,v)
+            PIVOT(SUM(t.v), MAX(t.v) FOR k IN ('x'))) v FROM (VALUES(7))
+            o("x_SUM(t.v)")
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH RECURSIVE t AS (SELECT COLUMNS('n') FROM (VALUES(1)) a(n) UNION
+            ALL SELECT (SELECT n)+1 FROM t WHERE n<2) SELECT * FROM t ORDER BY 1
+            """,
+            ["n"],
+            [(1,), (2,)],
+        ),
+        (
+            """
+            SELECT n FROM (SELECT COLUMNS('n') FROM (VALUES(2)) t(n) UNION ALL
+            SELECT 1 ORDER BY EXISTS(SELECT 1 FROM (VALUES(1)) d(x) WHERE x=n)
+            DESC LIMIT 1) q
+            """,
+            ["n"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT l.v FROM (VALUES(7)) o(x), LATERAL (SELECT {'x':y} a,a.*,v
+            FROM (VALUES(2,1),(1,2)) i(y,v) ORDER BY x LIMIT 1) l
+            """,
+            ["v"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT o.x, l.jan FROM (VALUES (1)) o(x), LATERAL (SELECT p.jan FROM
+            (VALUES('jan',1)) t(k,v) PIVOT(SUM(t.v) FOR t.k IN ('jan')) p WHERE
+            p.jan = o.x) l
+            """,
+            ["x", "jan"],
+            [(1, 1)],
+        ),
     ],
 )
 def test_columns_of_nested_query(

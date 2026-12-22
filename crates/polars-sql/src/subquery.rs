@@ -3535,12 +3535,22 @@ impl<'a> Declared<'a> {
     }
 }
 
-/// The names of the relations of the FROM of `select`.
+/// The names of the relations of the FROM of `select`, and of the sources of its PIVOTs.
 pub(crate) fn select_relations(select: &Select, spellings: &CatalogSpellings) -> Vec<RelationName> {
-    let factors = select.from.iter().flat_map(|tbl| {
-        std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|join| &join.relation))
-    });
-    factor_relations(factors, spellings)
+    let mut factors = Vec::new();
+    for tbl in &select.from {
+        for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
+            factors.push(factor);
+            // The clauses of a PIVOT read its source.
+            let mut factor = factor;
+            while let TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } = factor
+            {
+                factor = table;
+                factors.push(factor);
+            }
+        }
+    }
+    factor_relations(factors.into_iter(), spellings)
 }
 
 /// The name of a SELECT item that is a column, maybe in parentheses, or has an alias.
