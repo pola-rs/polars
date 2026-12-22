@@ -3,7 +3,6 @@ use polars_arrow::array::PrimitiveArray;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::types::{AlignedBytes, NativeType};
-use polars_utils::vec::with_cast_mut_vec;
 
 use super::super::utils;
 use super::{
@@ -340,7 +339,7 @@ where
         &mut self,
         mut state: utils::State<'_, Self>,
         decoded: &mut Self::DecodedState,
-        filter: Option<Filter>,
+        mut filter: Option<Filter>,
         _chunks: &mut Vec<Self::Output>,
     ) -> ParquetResult<()> {
         match state.translation {
@@ -379,8 +378,10 @@ where
             },
             StateTranslation::DeltaBinaryPacked(mut decoder) => {
                 let dfn = self.0.decoder;
-                let decode = |v: i64| dfn.decode(v.as_());
                 let num_values = decoder.len();
+                if let Some(Filter::Mask(mask)) = &mut filter {
+                    mask.take_trailing_zeros();
+                }
 
                 // Without nulls, rows from the start of the page are decoded straight into the output.
                 let num_leading_rows = match (&filter, &state.page_validity) {
@@ -398,7 +399,7 @@ where
                             "expected at least {num_rows} values in delta-encoded page, found {num_values}"
                         )));
                     }
-                    decoder.collect_n(&mut decoded.0, num_rows, decode)?;
+                    decoder.collect_n(&mut decoded.0, num_rows, |v| dfn.decode(v.as_()))?;
                     if state.is_optional {
                         decoded.1.extend_constant(num_rows, true);
                     }
@@ -418,38 +419,18 @@ where
                         .as_ref()
                         .map_or(num_values, |f| f.max_offset(num_values)),
                 };
-                let mut values = Vec::with_capacity(num_needed);
-                decoder.collect_n(&mut values, num_needed, decode)?;
-
-                // If not aligned for the target type, fall back to unspecialized decoding.
-                if std::mem::align_of::<T>() != std::mem::align_of::<T::AlignedBytes>() {
-                    let mut iter = values.into_iter();
-                    return unspecialized_decode(
-                        page_validity.as_ref().map_or(num_values, Bitmap::len),
-                        || {
-                            iter.next()
-                                .ok_or_else(|| ParquetError::oos("short delta page"))
-                        },
-                        filter,
-                        page_validity,
-                        state.is_optional,
-                        &mut decoded.1,
-                        &mut decoded.0,
-                    );
-                }
-                let values =
-                    ArrayChunks::<T::AlignedBytes>::new(bytemuck::cast_slice(&values)).unwrap();
-
-                with_cast_mut_vec::<T, T::AlignedBytes, _, _>(&mut decoded.0, |target| {
-                    super::plain::decode_aligned_bytes_dispatch(
-                        values,
-                        state.is_optional,
-                        page_validity.as_ref(),
-                        filter,
-                        &mut decoded.1,
-                        target,
-                    )
-                })
+                let mut values = Vec::<P>::with_capacity(num_needed);
+                decoder.collect_n(&mut values, num_needed, |v| v.as_())?;
+                super::plain::decode(
+                    bytemuck::cast_slice(&values),
+                    state.is_optional,
+                    page_validity.as_ref(),
+                    filter,
+                    &mut decoded.1,
+                    &mut self.0.intermediate,
+                    &mut decoded.0,
+                    dfn,
+                )
             },
         }
     }
