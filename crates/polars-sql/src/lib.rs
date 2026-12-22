@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 mod action;
 mod catalog;
+mod clause_scope;
 mod context;
 mod copy;
 mod datetime_template;

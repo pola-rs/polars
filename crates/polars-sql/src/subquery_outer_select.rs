@@ -570,7 +570,13 @@ impl Visitor for OuterReads<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        self.nested.at_factor(factor);
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+        self.nested.at_expr(expr);
         let outer = match expr {
             SQLExpr::Identifier(ident) => {
                 !self.nested.is_nested() && !self.schema.contains(&ident.value)

@@ -3739,3 +3739,251 @@ def test_nested_correlated_function_aggregate_31464(aggregate: str) -> None:
         engines=["in-memory", "streaming"],
         expected={"id": [1]},
     )
+
+
+@pytest.mark.parametrize(
+    "subquery",
+    [
+        # WHERE and ORDER BY read the outer `x`, as no SELECT item has the name.
+        "SELECT COUNT(*) FROM (SELECT i.v FROM i WHERE i.k = x ORDER BY x, v LIMIT 1) AS d",
+        # ORDER BY reads the alias, which is not in scope in a join condition.
+        "SELECT MAX(x) FROM (SELECT i.v AS x FROM i JOIN j ON j.k = x ORDER BY x LIMIT 2) AS d",
+        # A FROM item doesn't read its own columns, nor those of later FROM items.
+        "SELECT MAX(e.x) FROM (SELECT * FROM (SELECT x) AS d) AS e",
+        "SELECT MAX(d.a) FROM (SELECT d.a FROM (SELECT x AS a) AS d CROSS JOIN (SELECT 9 AS x) AS e) AS d",
+        # A FROM item reads those before it, at every depth.
+        "SELECT SUM(e.a) FROM (SELECT d.a FROM i CROSS JOIN LATERAL (SELECT i.v + x AS a) AS d) AS e",
+        "SELECT SUM(e.a) FROM (SELECT d.a FROM i AS o CROSS JOIN LATERAL (SELECT o.k AS a) AS d WHERE o.v > x) AS e",
+    ],
+)
+def test_nested_names_are_scoped_by_clause(subquery: str) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 4]}),
+        "i": pl.DataFrame({"k": [1, 2, 3], "v": [8, 9, 1]}),
+        "j": pl.DataFrame({"k": [1, 2]}),
+    }
+    assert_sql_matches(
+        frames,
+        query=f"SELECT o.x, ({subquery}) AS r FROM o ORDER BY o.x",
+        compare_with="duckdb",
+    )
+
+
+@pytest.mark.parametrize(
+    ("derived", "expected"),
+    [
+        # A FROM item in a join in parentheses reads the FROM items before it.
+        (
+            "SELECT a FROM (p CROSS JOIN LATERAL (SELECT x AS a) AS d) AS n WHERE o.x > 0",
+            [2],
+        ),
+        # The expressions of a pivot name its own columns.
+        (
+            "SELECT t.x AS a FROM q UNPIVOT (x FOR name IN (z)) AS t WHERE o.x > 0",
+            [8],
+        ),
+        (
+            "SELECT t.jan AS a FROM r PIVOT (SUM(x) FOR m IN (1 AS jan)) AS t WHERE o.x > 0",
+            [9],
+        ),
+        (
+            "SELECT t.x AS a FROM r PIVOT (SUM(x) FOR m IN (1 AS jan)) UNPIVOT (x FOR m IN (jan)) AS t WHERE o.x > 0",
+            [9],
+        ),
+        # `o.k` is a column of the outer table, not a field of the SELECT item `o`.
+        (
+            "SELECT i.s AS o, i.v AS a FROM i WHERE o.k > 0 ORDER BY o.k, i.v LIMIT 1",
+            [10],
+        ),
+        # `p.k` is a field of the SELECT item `p`: table `p` is not in the query.
+        (
+            "SELECT i.s AS p, i.v AS a FROM i WHERE o.x > 0 ORDER BY p.k, i.v LIMIT 1",
+            [20],
+        ),
+        # The name of the derived table `l` is not in scope inside it.
+        (
+            "SELECT i.s AS l, i.v AS a FROM i WHERE o.x > 0 ORDER BY l.k, i.v LIMIT 1",
+            [20],
+        ),
+        # Each query block has its own FROM items.
+        (
+            "SELECT (SELECT MAX(a) FROM (SELECT x AS a UNION ALL SELECT p.x FROM p) AS d) AS a",
+            [2],
+        ),
+    ],
+)
+def test_lateral_reads_from_items_in_scope(derived: str, expected: list[int]) -> None:
+    ctx = pl.SQLContext(
+        o=pl.DataFrame(
+            {"x": [1], "k": [1], "o": [0], "p": [{"k": 0}], "l": [{"k": 0}]}
+        ),
+        r=pl.DataFrame({"m": [1], "x": [9]}),
+        p=pl.DataFrame({"x": [2]}),
+        q=pl.DataFrame({"z": [8]}),
+        i=pl.DataFrame({"s": [{"k": 2}, {"k": 1}], "v": [10, 20]}),
+        eager=True,
+    )
+    df = ctx.execute(f"SELECT l.a FROM o, LATERAL ({derived}) AS l")
+    assert_frame_equal(df, pl.DataFrame({"a": expected}))
+
+
+def test_where_does_not_read_select_alias_of_outer_name() -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [1, 2, 4]}),
+        "i": pl.DataFrame({"k": [1, 2, 3], "v": [8, 9, 1]}),
+    }
+    for query in [
+        "SELECT o.x, l.x AS v FROM o, LATERAL (SELECT i.v AS x FROM i WHERE i.k = x) AS l ORDER BY o.x",
+        "SELECT o.x, (SELECT MAX(d.x) FROM (SELECT i.v AS x FROM i WHERE i.k = x) AS d) AS v FROM o WHERE x < 3 ORDER BY x",
+    ]:
+        assert pl.SQLContext(frames, eager=True).execute(query).rows() == [
+            (1, 8),
+            (2, 9),
+        ]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_qualifier_reads_outer_relation_before_select_alias(nested: bool) -> None:
+    inner = """
+        SELECT i.s AS o, i.v FROM (VALUES ({'k': 2}, 10), ({'k': 1}, 20)) AS i(s, v)
+        WHERE o.k > 0 ORDER BY o.k, i.v LIMIT 1
+    """
+    if nested:
+        inner = f"SELECT d.v FROM ({inner}) AS d"
+    # `L` differs from the alias of the LATERAL subquery only in case, and the other
+    # `l` is not visible outside `z`.
+    for before in [
+        "",
+        '(VALUES (3)) AS "L"(o), ',
+        "((VALUES (3)) AS l(o) CROSS JOIN (VALUES (0)) AS b(j)) AS z, ",
+    ]:
+        query = f'SELECT v FROM {before}(VALUES (1)) AS o(k), LATERAL ({inner}) AS "l"'
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(10,)]
+
+
+def test_lateral_alias_not_in_its_own_scope() -> None:
+    query = """
+    SELECT l.v FROM (VALUES (1, {'k': 0})) AS o(x, l), LATERAL (
+        SELECT d.v FROM (SELECT {'k': 2} AS l, l.k AS v) AS d WHERE o.x > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+
+
+def test_qualifier_in_order_by_of_nested_set_operation() -> None:
+    # `o.k` reads the result of the UNION, as its ORDER BY reads nothing else.
+    query = """
+    WITH t(x, k) AS (VALUES (1, 5))
+    SELECT l.v FROM t AS o, LATERAL (
+        SELECT d.v FROM (
+            SELECT {'k': 2} AS o, 10 AS v UNION ALL SELECT {'k': 1} AS o, 20 AS v
+            ORDER BY o.k, v LIMIT 1
+        ) AS d WHERE x > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(20,)]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_having_does_not_read_planner_name_of_item(nested: bool) -> None:
+    # The planner names the first item `x`.
+    inner = """
+        SELECT x - SUM(i.v), i.v FROM (VALUES (1), (3)) AS i(v)
+        GROUP BY i.v HAVING x - SUM(i.v) > 0
+    """
+    if nested:
+        inner = f"SELECT d.v FROM ({inner}) AS d"
+    query = f"SELECT l.v FROM (VALUES (2)) AS o(x), LATERAL ({inner}) AS l"
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
+
+
+def test_select_alias_before_relation_hidden_by_join_alias() -> None:
+    query = """
+    SELECT l.v FROM ((VALUES (1)) AS a(x) CROSS JOIN (VALUES (9)) AS p(k)) AS z, LATERAL (
+        SELECT d.v FROM (
+            SELECT s AS p, v FROM (VALUES ({'k': 2}, 10), ({'k': 1}, 20)) AS i(s, v)
+            ORDER BY p.k, v LIMIT 1
+        ) AS d WHERE z.x > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(20,)]
+
+
+def test_outer_name_with_colon_in_nested_query() -> None:
+    for join in ["", "CROSS JOIN (VALUES (2)) AS t(j)"]:
+        query = f"""
+        SELECT l.v FROM (VALUES (7, 1)) AS o("a:b", x), LATERAL (
+            SELECT e.v FROM (
+                SELECT "a:b" + d.k AS v FROM (SELECT o.x AS k) AS d {join}
+            ) AS e
+        ) AS l
+        """
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(8,)]
+
+
+@pytest.mark.parametrize("item", ["x::int", "o.x::int", "x", "o.x", "o.x * 0"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_having_reads_outer_column_not_item_of_it(item: str, nested: bool) -> None:
+    # The outer relation also has a column of its own name.
+    inner = f"""
+        SELECT {item}, i.k FROM (VALUES (1)) AS i(k)
+        GROUP BY i.k HAVING x > 2 AND x < 2.5
+    """
+    if nested:
+        inner = f"SELECT d.k FROM ({inner}) AS d"
+    query = f"SELECT l.k FROM (VALUES (2.1, 0)) AS o(x, o), LATERAL ({inner}) AS l"
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        # `x` of WHERE, GROUP BY and HAVING is the outer column, not the item.
+        (
+            "SELECT (o.s).x AS f, (o.s).x WHERE x > 0 GROUP BY (o.s).x HAVING x > 0",
+            [(-5,)],
+        ),
+        (
+            "SELECT (i.s).x AS f, (i.s).x FROM i WHERE x > 0 GROUP BY (i.s).x HAVING COUNT(*) <= x",
+            [(-5,), (4,)],
+        ),
+        ("SELECT COUNT(*) AS f, o.x FROM i WHERE x > 0 GROUP BY i.k % x", [(1,), (2,)]),
+        ("SELECT COUNT(*) AS f, o.x FROM i GROUP BY x", [(3,), (3,)]),
+    ],
+)
+def test_group_by_and_having_read_outer_column(
+    subquery: str, expected: list[tuple[int]]
+) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [2, -1], "o": [0, 0], "s": [{"x": -5}, {"x": 4}]}),
+        "i": pl.DataFrame({"k": [1, 3, 2], "s": [{"x": -5}, {"x": 4}, {"x": 4}]}),
+    }
+    query = f"SELECT l.f FROM o, LATERAL ({subquery}) AS l ORDER BY l.f"
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == expected
+
+
+@pytest.mark.parametrize(
+    "clause", ["GROUP BY public.posts.id", "HAVING public.posts.id > 0"]
+)
+def test_lateral_schema_name_is_also_a_column(clause: str) -> None:
+    posts = pl.DataFrame({"id": [1, 2], "public": [True, False]})
+    query = f"""
+    SELECT posts.id, l.public, l.n FROM public.posts, LATERAL (
+        SELECT public.posts.public, COUNT(*) AS n
+        FROM (VALUES (1), (1), (2)) AS i(post_id)
+        WHERE i.post_id = public.posts.id {clause}
+    ) AS l ORDER BY posts.id
+    """
+    result = pl.SQLContext({"public.posts": posts}).execute(query, eager=True)
+    assert result.rows() == [(1, True, 2), (2, False, 1)]
+
+
+def test_lateral_join_condition_reads_column_that_join_alias_renames() -> None:
+    query = """
+    SELECT o.x, l.x AS y FROM (VALUES (1), (2)) AS o(x), LATERAL (
+        SELECT t.a AS x
+        FROM ((VALUES (1), (2)) AS r(x) JOIN (VALUES (2)) AS s(b) ON x = s.b) AS t(a, b)
+        WHERE t.a = o.x
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2, 2)]
