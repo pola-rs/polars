@@ -667,6 +667,10 @@ pub(super) fn drop_nans(s: Column) -> PolarsResult<Column> {
 
 #[cfg(feature = "round_series")]
 pub(super) fn clip(s: &[Column], has_min: bool, has_max: bool) -> PolarsResult<Column> {
+    if s[0].dtype().is_null() {
+        let name = s[0].name().clone();
+        return Ok(Column::full_null(name, broadcast_len(s)?, &DataType::Null));
+    }
     match (has_min, has_max) {
         (true, true) => polars_ops::series::clip(
             s[0].as_materialized_series(),
