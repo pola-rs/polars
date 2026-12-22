@@ -2,16 +2,14 @@
 
 use std::str::FromStr;
 
-use chrono::{
-    Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone as _,
-};
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveTime, TimeDelta, TimeZone as _};
 use chrono_tz::Tz;
 use polars::datatypes::TimeUnit;
 use polars_core::datatypes::TimeZone;
 use polars_core::utils::polars_arrow::temporal_conversions::date32_to_date_opt;
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::types::PyAnyMethods;
-use pyo3::{Bound, IntoPyObjectExt, PyAny, PyErr, PyResult, Python, intern};
+use pyo3::{Bound, IntoPyObject, IntoPyObjectExt, PyAny, PyErr, PyResult, Python, intern};
 
 use crate::error::PyPolarsErr;
 use crate::py_modules::pl_utils;
@@ -51,66 +49,65 @@ pub fn days_to_naive_date(days: i32) -> PyResult<NaiveDate> {
         .ok_or_else(|| PyValueError::new_err(format!("date out of range: {days}d")))
 }
 
-/// Convert time-units-since-epoch to a (UTC) datetime, raising `ValueError` beyond Python's range.
-pub fn timestamp_to_naive_datetime(
-    since_epoch: i64,
-    time_unit: TimeUnit,
-) -> PyResult<NaiveDateTime> {
-    time_unit
-        .timestamp_to_datetime_opt(since_epoch)
-        .filter(in_python_range)
-        .ok_or_else(|| datetime_out_of_range(since_epoch, time_unit))
-}
-
 /// Convert nanoseconds-since-midnight to a more structured object.
 pub fn nanos_since_midnight_to_naivetime(nanos_since_midnight: i64) -> NaiveTime {
     NaiveTime::MIN + TimeDelta::nanoseconds(nanos_since_midnight)
 }
 
-/// Convert a datetime to a Python `datetime`, raising `ValueError` if its local time is beyond
-/// Python's range.
+fn local_datetime_to_py<'py>(
+    py: Python<'py>,
+    dt: impl Datelike + IntoPyObject<'py>,
+    v: i64,
+    tu: TimeUnit,
+) -> PyResult<Bound<'py, PyAny>> {
+    if !in_python_range(&dt) {
+        return Err(datetime_out_of_range(v, tu));
+    }
+    dt.into_bound_py_any(py)
+}
+
+/// Convert a timestamp to a Python `datetime`, checking the year in local time.
 pub fn datetime_to_py_object<'py>(
     py: Python<'py>,
     v: i64,
     tu: TimeUnit,
     tz: Option<&TimeZone>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    // (being within Python's range keeps UTC offsets clear of chrono's range limits)
-    let naive_datetime = timestamp_to_naive_datetime(v, tu)?;
-    if let Some(time_zone) = tz {
-        if let Ok(tz) = Tz::from_str(time_zone) {
-            if naive_datetime.year() >= 2100 {
-                // chrono-tz does not support dates after 2100
-                // https://github.com/chronotope/chrono-tz/issues/135
-                pl_utils(py)
-                    .bind(py)
-                    .getattr(intern!(py, "to_py_datetime"))?
-                    .call1((v, tu.to_ascii(), time_zone.as_str()))
-                    // (Python raises OverflowError for local times beyond its range)
-                    .map_err(|err| {
-                        if err.is_instance_of::<PyOverflowError>(py) {
-                            datetime_out_of_range(v, tu)
-                        } else {
-                            err
-                        }
-                    })
-            } else {
-                let datetime = tz.from_utc_datetime(&naive_datetime);
-                if !in_python_range(&datetime) {
-                    return Err(datetime_out_of_range(v, tu));
-                }
-                datetime.into_bound_py_any(py)
-            }
-        } else if let Ok(tz) = FixedOffset::from_str(time_zone) {
-            let datetime = tz.from_utc_datetime(&naive_datetime);
-            if !in_python_range(&datetime) {
-                return Err(datetime_out_of_range(v, tu));
-            }
-            datetime.into_bound_py_any(py)
-        } else {
-            Err(PyPolarsErr::Other(format!("Could not parse timezone: {time_zone}")).into())
+    let utc = tu
+        .timestamp_to_datetime_opt(v)
+        .ok_or_else(|| datetime_out_of_range(v, tu))?;
+    let Some(time_zone) = tz else {
+        return local_datetime_to_py(py, utc, v, tu);
+    };
+    // Allow one day for the offset, staying clear of chrono's own range limits.
+    if !in_python_range(&utc)
+        && !matches!(
+            (utc.year(), utc.month(), utc.day()),
+            (0, 12, 31) | (10000, 1, 1)
+        )
+    {
+        return Err(datetime_out_of_range(v, tu));
+    }
+    if let Ok(tz) = Tz::from_str(time_zone) {
+        if utc.year() >= 2100 {
+            // chrono-tz does not support dates after 2100
+            // https://github.com/chronotope/chrono-tz/issues/135
+            return pl_utils(py)
+                .bind(py)
+                .getattr(intern!(py, "to_py_datetime"))?
+                .call1((v, tu.to_ascii(), time_zone.as_str()))
+                .map_err(|err| {
+                    if err.is_instance_of::<PyOverflowError>(py) {
+                        datetime_out_of_range(v, tu)
+                    } else {
+                        err
+                    }
+                });
         }
+        local_datetime_to_py(py, tz.from_utc_datetime(&utc), v, tu)
+    } else if let Ok(tz) = FixedOffset::from_str(time_zone) {
+        local_datetime_to_py(py, tz.from_utc_datetime(&utc), v, tu)
     } else {
-        naive_datetime.into_bound_py_any(py)
+        Err(PyPolarsErr::Other(format!("Could not parse timezone: {time_zone}")).into())
     }
 }

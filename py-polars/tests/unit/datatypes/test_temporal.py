@@ -2704,19 +2704,18 @@ def test_string_to_temporal_cast_unsupported() -> None:
 @pytest.mark.parametrize(
     ("value", "dtype", "exception"),
     [
-        # beyond chrono's range (about +/-262k years)
+        # beyond chrono's range, or at its minimum with a negative offset
         (2**31 - 1, pl.Date, ValueError),
         (-(2**31), pl.Date, ValueError),
         (2**62, pl.Datetime("ms"), ValueError),
         (-(2**62), pl.Datetime("ms", "UTC"), ValueError),
-        # chrono's minimum datetime (the UTC offset moves local time beyond it)
         (-8334601228800000, pl.Datetime("ms", "America/New_York"), ValueError),
-        # beyond Python's range (years 1-9999): 0000-12-31, 10000-01-01T00:00Z
+        # outside years 1-9999 in UTC
         (-719163, pl.Date, ValueError),
         (2932897, pl.Date, ValueError),
         (253402300800000, pl.Datetime("ms"), ValueError),
         (253402300800000, pl.Datetime("ms", "Asia/Kolkata"), ValueError),
-        # beyond Python's range in local time only: 9999-12-31T23:00Z, 0001-01-01T00:00Z
+        # outside years 1-9999 only after applying the offset
         (253402297200000, pl.Datetime("ms", "Asia/Kolkata"), ValueError),
         (-62135596800000, pl.Datetime("ms", "America/New_York"), ValueError),
         # `TimeDelta`'s range is +/-i64::MAX ms
@@ -2736,65 +2735,60 @@ def test_temporal_out_of_range_raises_on_conversion(
 @pytest.mark.parametrize(
     ("value", "dtype", "expected"),
     [
-        (-719162, pl.Date, date(1, 1, 1)),
-        (2932896, pl.Date, date(9999, 12, 31)),
-        (-62135596800000, pl.Datetime("ms"), datetime(1, 1, 1)),
-        (
-            253402300799999,
-            pl.Datetime("ms"),
-            datetime(9999, 12, 31, 23, 59, 59, 999000),
-        ),
-        (-62135596800000, pl.Datetime("ms", "UTC"), datetime(1, 1, 1, tzinfo=UTC)),
-        # local 9999-12-31T23:59:59.999+05:30
+        (-719162, pl.Date, "0001-01-01"),
+        (2932896, pl.Date, "9999-12-31"),
+        (-62135596800000, pl.Datetime("ms"), "0001-01-01T00:00:00"),
+        (253402300799999, pl.Datetime("ms"), "9999-12-31T23:59:59.999000"),
+        (-62135596800000, pl.Datetime("ms", "UTC"), "0001-01-01T00:00:00+00:00"),
+        # the corresponding UTC years are 0 and 10000
+        (-62135600400000, pl.Datetime("ms", "Etc/GMT-1"), "0001-01-01T00:00:00+01:00"),
+        (253402300800000, pl.Datetime("ms", "Etc/GMT+1"), "9999-12-31T23:00:00-01:00"),
         (
             253402280999999,
             pl.Datetime("ms", "Asia/Kolkata"),
-            datetime(9999, 12, 31, 18, 29, 59, 999000, tzinfo=UTC),
+            "9999-12-31T23:59:59.999000+05:30",
         ),
-        # local 0001-01-01T00:03:58 (New York's LMT offset is -04:56:02)
         (
             -62135578800000,
             pl.Datetime("ms", "America/New_York"),
-            datetime(1, 1, 1, 5, tzinfo=UTC),
+            "0001-01-01T00:03:58-04:56:02",
         ),
     ],
 )
 def test_temporal_at_python_range_limits_converts(
-    value: int, dtype: PolarsDataType, expected: date
+    value: int, dtype: PolarsDataType, expected: str
 ) -> None:
-    s = pl.Series([value]).cast(dtype)
-    assert s[0] == expected
-    assert s.to_list() == [expected]
+    s = pl.Series([None, value]).cast(dtype)
+    null, result = s.to_list()
+    assert null is None
+    assert result.isoformat() == s[-1].isoformat() == expected
 
 
 @pytest.mark.parametrize(
-    ("time_zone", "valid", "invalid"),
+    ("time_zone", "valid_iso", "invalid"),
     [
-        # beyond chrono's range, chrono's maximum datetime (local time is then beyond
-        # it), and 9999-12-31T23:00Z (local 10000-01-01T04:30, beyond Python's range)
+        # chrono and python year limits at each fixed offset
         (
             "+05:30",
-            datetime(
-                9999, 12, 31, 23, 59, 59, 999000, tzinfo=timezone(timedelta(hours=5.5))
-            ),
+            "9999-12-31T23:59:59.999+05:30",
             [2**62, 8210266876799999, 253402297200000],
         ),
-        # (as above, mirrored at the minimum)
         (
             "-05:30",
-            datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=-5.5))),
+            "0001-01-01T00:00-05:30",
             [-(2**62), -8334601228800000, -62135596800000],
         ),
     ],
 )
 def test_fixed_offset_datetime_out_of_range_raises_on_conversion(
     time_zone: str,
-    valid: datetime,
+    valid_iso: str,
     invalid: list[int],
     plmonkeypatch: PlMonkeyPatch,
 ) -> None:
     # fixed offsets have no `Etc/GMT` form, so are only accepted from Arrow when set
     plmonkeypatch.setenv("POLARS_IGNORE_TIMEZONE_PARSE_ERROR", "1")
+    valid = datetime.fromisoformat(valid_iso)
     valid_ms = (valid - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1)
     s = pl.Series(pa.array([valid_ms, *invalid], pa.timestamp("ms", tz=time_zone)))
     assert s[0] == valid
