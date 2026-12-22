@@ -6,7 +6,7 @@ use polars_io_ext_ffi::delta_v1::{self, ListEntry, StorageHandle};
 
 pub type PluginResult<T> = Result<T, FfiError>;
 
-/// Access to the host for the duration of one `plan` or `dv_masks` call.
+/// Access to the host for the duration of one `plan` call.
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
     vtable: &'a delta_v1::Host,

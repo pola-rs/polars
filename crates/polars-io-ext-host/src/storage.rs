@@ -7,6 +7,8 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::path::Path;
 use object_store::{GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt};
+#[cfg(feature = "delta")]
+use polars_error::to_compute_err;
 use polars_error::{PolarsError, PolarsResult, polars_bail};
 use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
 use polars_utils::aliases::PlHashMap;
@@ -14,6 +16,9 @@ use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
 use crate::object_path;
 use crate::path::is_local;
+
+#[cfg(feature = "delta")]
+mod confinement;
 
 /// The storage of one table, shared across plugin calls.
 ///
@@ -25,6 +30,8 @@ pub struct TableStorage {
     store: tokio::sync::OnceCell<Arc<StableStore>>,
     e_tags: Mutex<EntityTags>,
     error_store_name: &'static str,
+    #[cfg(feature = "delta")]
+    confined: bool,
 }
 
 #[derive(Default)]
@@ -60,7 +67,15 @@ impl TableStorage {
             store: tokio::sync::OnceCell::new(),
             e_tags: Default::default(),
             error_store_name,
+            #[cfg(feature = "delta")]
+            confined: false,
         })
+    }
+
+    #[cfg(feature = "delta")]
+    pub(crate) fn confine_to_root(mut self) -> Self {
+        self.confined = true;
+        self
     }
 
     /// Compare range responses for the same key to detect object replacement.
@@ -95,6 +110,12 @@ impl TableStorage {
         let authority = &url.as_str()[..url.authority_end_position()];
         let table_authority = &self.table_url.as_str()[..self.table_url.authority_end_position()];
         if authority != table_authority {
+            #[cfg(feature = "delta")]
+            if self.confined {
+                return Err(crate::error::storage_refusal(
+                    "storage URL's scheme or authority differs from the Delta table's".to_owned(),
+                ));
+            }
             polars_bail!(ComputeError: "storage requested for {url}, whose scheme or authority differs from the table's");
         }
         Ok(())
@@ -104,7 +125,21 @@ impl TableStorage {
     pub fn check_url(&self, url: &str) -> PolarsResult<()> {
         let url = PlRefPath::new(url);
         let url = url.to_absolute_path()?;
-        self.check_location(&url)
+        self.check_location(&url)?;
+        #[cfg(feature = "delta")]
+        if self.confined {
+            if is_local(&url) {
+                // The table may not exist. Its first read will report that as NOT_FOUND.
+                if self.table_url.as_str().trim_end_matches('/')
+                    != url.as_str().trim_end_matches('/')
+                {
+                    confinement::check_local_url(&self.table_url, &url)?;
+                }
+            } else {
+                confinement::check_cloud_path(&self.table_url, &url, true)?;
+            }
+        }
+        Ok(())
     }
 
     async fn resolve(&self, url: &str, is_list: bool) -> PolarsResult<Option<Resolved>> {
@@ -116,9 +151,13 @@ impl TableStorage {
         } else {
             url
         };
+        let is_local = is_local(&url);
+        #[cfg(feature = "delta")]
+        if self.confined && !is_local {
+            confinement::check_cloud_path(&self.table_url, &url, is_list)?;
+        }
         let CloudLocation { prefix, .. } = CloudLocation::new(url.clone(), false)?;
         let is_http = matches!(url.scheme(), Some(CloudScheme::Http | CloudScheme::Https));
-        let is_local = is_local(&url);
         // On an HTTP origin the empty key addresses the root. CloudLocation also returns an
         // empty prefix for URLs that need their own store. Reject those instead of reading root.
         if is_http
@@ -127,7 +166,16 @@ impl TableStorage {
         {
             polars_bail!(ComputeError: "storage URL cannot be addressed on the table's HTTP origin: {url}");
         }
-        let path = match object_path(&url, &prefix) {
+        let canonicalizes_local =
+            cfg!(unix) && is_local && prefix.split('/').any(|part| part == "..");
+        #[cfg(feature = "delta")]
+        let canonicalizes_local = canonicalizes_local || (is_local && self.confined);
+        #[cfg(feature = "delta")]
+        let confined_path =
+            (self.confined && is_local).then(|| confinement::local_file_key(&self.table_url, &url));
+        #[cfg(not(feature = "delta"))]
+        let confined_path: Option<PolarsResult<Path>> = None;
+        let path = match confined_path.unwrap_or_else(|| object_path(&url, &prefix)) {
             Err(PolarsError::IO { error, .. })
                 if is_list && is_local && error.kind() == std::io::ErrorKind::NotFound =>
             {
@@ -141,10 +189,15 @@ impl TableStorage {
                 && !prefix.starts_with('/')
                 && prefix.strip_suffix('/') == Some(path.as_ref()))
         {
+            #[cfg(feature = "delta")]
+            if self.confined {
+                return Err(crate::error::storage_refusal(
+                    "storage URL cannot be addressed without changing its object key".to_owned(),
+                ));
+            }
             polars_bail!(ComputeError: "storage URL cannot be addressed without changing its object key: {url}");
         }
-        let canonicalized_url =
-            (cfg!(unix) && is_local && prefix.split('/').any(|part| part == "..")).then_some(url);
+        let canonicalized_url = canonicalizes_local.then_some(url);
         let store = self
             .store
             .get_or_try_init(|| async {
@@ -223,6 +276,24 @@ impl TableStorage {
 
     /// List objects after an optional offset key.
     pub async fn list(&self, prefix: &str, after: Option<&Path>) -> PolarsResult<Vec<ObjectMeta>> {
+        #[cfg(feature = "delta")]
+        if self.confined {
+            let url = PlRefPath::new(prefix);
+            if is_local(&url) {
+                let url = url.to_absolute_path()?.into_owned();
+                self.check_location(&url)?;
+                let table_url = self.table_url.clone();
+                let after = after.cloned();
+                return tokio::task::spawn_blocking(move || {
+                    confinement::local_list(&table_url, &url, after.as_ref())
+                })
+                .await
+                .map_err(to_compute_err)?;
+            }
+            if let Some(after) = after {
+                confinement::check_cloud_key(&self.table_url, after)?;
+            }
+        }
         let Some(loc) = self.resolve(prefix, true).await? else {
             return Ok(Vec::new());
         };

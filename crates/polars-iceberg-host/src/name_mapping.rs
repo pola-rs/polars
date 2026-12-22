@@ -4,14 +4,16 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io::Read;
 use std::marker::PhantomData;
+use std::sync::Arc;
 
-use bytes::Bytes;
 use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_str::PlSmallStr;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+
+use crate::host::MetadataFile;
 
 /// Names by field ID.
 pub type FieldNames = PlHashMap<u32, Vec<PlSmallStr>>;
@@ -21,22 +23,26 @@ pub enum NameMapping {
     /// The caller has read it. `None` if the table has none or an invalid one.
     Given(Option<FieldNames>),
     /// Read it from the table metadata file.
-    FromMetadata,
+    FromMetadata(Arc<MetadataFile>),
 }
 
 impl NameMapping {
-    /// The mapping of the table with its metadata file at `location`, which holds `metadata`.
-    pub(crate) fn resolve(
-        self,
-        location: &str,
-        metadata: Option<&Bytes>,
-    ) -> PolarsResult<Option<FieldNames>> {
+    /// The file that the planner has to read before [`NameMapping::resolve`].
+    pub(crate) fn metadata_file(&self) -> Option<Arc<MetadataFile>> {
+        match self {
+            Self::Given(_) => None,
+            Self::FromMetadata(file) => Some(file.clone()),
+        }
+    }
+
+    pub(crate) fn resolve(self) -> PolarsResult<Option<FieldNames>> {
         match self {
             Self::Given(names) => Ok(names),
-            Self::FromMetadata => metadata
+            Self::FromMetadata(file) => file
+                .bytes()
                 .ok_or_else(|| polars_err!(ComputeError: "the planner did not read the file"))
                 .and_then(|bytes| from_metadata(bytes, MAX_METADATA_BYTES))
-                .map_err(|e| e.wrap_msg(|msg| format!("{msg}: {location}"))),
+                .map_err(|e| e.wrap_msg(|msg| format!("{msg}: {}", file.location()))),
         }
     }
 }
@@ -111,11 +117,11 @@ fn check_is_table(metadata: &Metadata) -> PolarsResult<()> {
     Ok(())
 }
 
-/// The error for the metadata file at `location` if it is that of a view.
-pub(crate) fn view_error(location: &str, bytes: &[u8]) -> Option<PolarsError> {
-    let metadata = parse_metadata(bytes, MAX_METADATA_BYTES).ok()?;
+/// The error for the metadata file of a view.
+pub(crate) fn view_error(file: &MetadataFile) -> Option<PolarsError> {
+    let metadata = parse_metadata(file.bytes()?, MAX_METADATA_BYTES).ok()?;
     let error = check_is_table(&metadata).err()?;
-    Some(error.wrap_msg(|msg| format!("{msg}: {location}")))
+    Some(error.wrap_msg(|msg| format!("{msg}: {}", file.location())))
 }
 
 /// The name mapping in the bytes of a table metadata file.

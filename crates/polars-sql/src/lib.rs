@@ -51,7 +51,6 @@ pub use params::QueryParams;
 pub use resolver::register_sql_resolver;
 pub use show::ShowPattern;
 pub use sql_expr::sql_expr;
-pub use table_functions::{ReadIcebergFn, set_read_iceberg};
 pub use time_travel::VersionSpec;
 
 polars_utils::define_unique_column_name!("SQL");

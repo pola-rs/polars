@@ -3071,7 +3071,7 @@ dependencies = [
  "polars-iceberg",
  "polars-iceberg-host",
  "polars-ooc",
- "polars-sql",
+ "polars-plan",
  "recursive",
  "signal-hook",
  "sqlparser",
@@ -3323,6 +3323,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-ffi-common"
+version = "0.55.1"
+
+[[package]]
 name = "polars-iceberg"
 version = "0.2.0"
 dependencies = [
@@ -3356,6 +3360,7 @@ dependencies = [
  "polars-config",
  "polars-core",
  "polars-error",
+ "polars-iceberg",
  "polars-io",
  "polars-io-ext-ffi",
  "polars-io-ext-host",
@@ -3450,12 +3455,15 @@ dependencies = [
  "bytes",
  "futures",
  "object_store",
+ "polars-arrow",
  "polars-async",
+ "polars-core",
  "polars-error",
  "polars-io",
  "polars-io-ext-ffi",
  "polars-utils",
  "tokio",
+ "walkdir",
 ]
 
 [[package]]
@@ -3744,6 +3752,7 @@ dependencies = [
  "polars-iceberg-host",
  "polars-io",
  "polars-io-ext-ffi",
+ "polars-io-ext-host",
  "polars-lazy",
  "polars-mem-engine",
  "polars-observer",
