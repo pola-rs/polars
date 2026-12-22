@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures::future::Either;
 use futures::stream::FuturesUnordered;
@@ -15,7 +15,6 @@ use polars_parquet::read::expr::{ParquetColumnExpr, ParquetScalar, SpecializedPa
 use polars_utils::IdxSize;
 use tokio::sync::Semaphore;
 
-use super::passes::Passes;
 use super::row_group_data_fetch::{ReadStats, RowGroupDataFetcher, row_groups_to_read};
 use super::row_group_decode::{
     DynamicConjunct, PredicateColumn, RowGroupDecoder, Source, projected_field_at_output_index,
@@ -654,7 +653,7 @@ impl ParquetReadImpl {
             } else if !predicate_columns.is_empty() && !rest_field_indices.is_empty() {
                 passes.push(Vec::new());
             }
-            Passes::new(passes, predicate_columns.len())
+            Mutex::new(Arc::new(passes))
         });
 
         if use_prefiltered && self.verbose {

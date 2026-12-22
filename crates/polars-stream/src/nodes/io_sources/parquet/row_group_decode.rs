@@ -55,6 +55,9 @@ pub(super) struct PredicateColumn {
 pub(super) struct DynamicConjunct {
     pub(super) predicate: Arc<dyn PhysicalIoExpr>,
     pub(super) source: Arc<dyn DynamicPredicateSource>,
+    /// Set once the conjunct was seen filtering rows, so the next row group
+    /// measures it on every row.
+    activated: AtomicBool,
     measured: Mutex<Selectivity>,
     bypassed: AtomicBool,
 }
@@ -67,6 +70,7 @@ impl DynamicConjunct {
         Self {
             predicate,
             source,
+            activated: AtomicBool::new(false),
             measured: Mutex::new(Selectivity::default()),
             bypassed: AtomicBool::new(false),
         }
@@ -74,6 +78,11 @@ impl DynamicConjunct {
 
     fn is_active(&self) -> bool {
         !self.bypassed.load(Ordering::Relaxed) && self.source.filters_rows()
+    }
+
+    /// Whether the conjunct filters rows and was not seen doing so before.
+    fn newly_active(&self) -> bool {
+        self.source.filters_rows() && !self.activated.swap(true, Ordering::Relaxed)
     }
 
     /// Count the rows an evaluation saw and kept.
@@ -855,14 +864,15 @@ impl RowGroupDecoder {
 
         let mut row_group_data = Arc::new(row_group_data);
         let projection_height = row_group_data.row_group_metadata.num_rows();
-        let mut passes = self.passes.planned.lock().unwrap().clone();
+        let mut passes = self.passes.lock().unwrap().clone();
         // A conjunct that just started filtering rows is measured on every row
         // of this row group.
         let newly_active: Vec<usize> = (0..self.predicate_columns.len())
             .filter(|&c| {
-                let dynamic = &self.predicate_columns[c].dynamic;
-                let num_active = dynamic.iter().filter(|d| d.source.filters_rows()).count();
-                self.passes.newly_active(c, num_active)
+                self.predicate_columns[c]
+                    .dynamic
+                    .iter()
+                    .any(|d| d.newly_active())
             })
             .collect();
         if !newly_active.is_empty() {
@@ -870,7 +880,7 @@ impl RowGroupDecoder {
                 eprintln!("[ParquetFileReader]: Dynamic predicate started filtering rows");
             }
             passes = Arc::new(promote(&passes, &newly_active));
-            *self.passes.planned.lock().unwrap() = passes.clone();
+            *self.passes.lock().unwrap() = passes.clone();
         }
 
         let use_decode_filters = !row_group_data
@@ -1056,7 +1066,7 @@ impl RowGroupDecoder {
                     .collect();
                 eprintln!("[ParquetFileReader]: Predicate passes: {names:?}");
             }
-            *self.passes.planned.lock().unwrap() = Arc::new(next_passes);
+            *self.passes.lock().unwrap() = Arc::new(next_passes);
         }
 
         // The row index, `predicate_field_indices`, then the other columns.
