@@ -39,7 +39,7 @@ impl Spillable for DataFrame {
         }
         writer
             .finish(&mut df)
-            .unwrap_or_else(|e| panic!("failed to encode spill file for '{context_id}': {e}",));
+            .unwrap_or_else(|e| panic!("failed to encode spill file for '{context_id}': {e:#}",));
 
         // Do file creation / writing on tokio.
         let file = ASYNC
@@ -81,7 +81,7 @@ impl Spillable for DataFrame {
                     panic!("failed to open spill file {:?}: {e}", path.display())
                 });
                 let df = IpcStreamReader::new(file).finish().unwrap_or_else(|e| {
-                    panic!("failed to read spill file {:?}: {e}", path.display())
+                    panic!("failed to read spill file {:?}: {e:#}", path.display())
                 });
                 // This thread may not allocate again for a while, so count the frame now.
                 crate::global_alloc::flush_local_drift();

@@ -34,9 +34,8 @@ pub trait LazyFileListReader: Clone {
                     .with_rechunk(false)
                     .finish_no_glob()
                     .map_err(|e| {
-                        polars_err!(
-                            ComputeError: "error while reading {}: {}", path, e
-                        )
+                        e.with_kind(PolarsErrorKind::ComputeError)
+                            .context(format!("error while reading {path}"))
                     })
             })
             .collect::<PolarsResult<Vec<_>>>()?;

@@ -1078,7 +1078,10 @@ def test_create_catalog_table_as_select_fails_location_suffix(
                 "AS SELECT CAST(v AS INT) AS x FROM lineitem"
             )
         assert (other / "keep").exists()
-        assert exc.value.__notes__[0].startswith("data files may remain under '")
+        assert any(
+            note.startswith("data files may remain under '")
+            for note in exc.value.__notes__
+        )
 
 
 @pytest.mark.write_disk
@@ -1991,9 +1994,10 @@ def test_create_catalog_table_as_select_without_staged_create_fails(
     # the table created for a failing query is dropped again
     with pytest.raises(InvalidOperationError) as exc:
         ctx.execute("CREATE TABLE t AS SELECT CAST(v AS INT) AS x FROM lineitem")
-    assert exc.value.__notes__ == [
-        "table 't' could not be created: catalog table 'tpch.t'"
-    ]
+    assert (
+        exc.value.__notes__[-1]
+        == "table 't' could not be created: catalog table 'tpch.t'"
+    )
     assert not lake.table_exists(("tpch", "t"))
     assert not table_files(tmp_path, "tpch", "t")
 

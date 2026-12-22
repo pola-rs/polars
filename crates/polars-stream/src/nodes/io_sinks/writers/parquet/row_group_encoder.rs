@@ -317,7 +317,7 @@ impl RowGroupEncoder {
                                                 encode_page_iter.map(|result| {
                                                     result.map_err(|e| {
                                                         ParquetError::FeatureNotSupported(format!(
-                                                            "reraised in polars: {e}",
+                                                            "reraised in polars: {e:#}",
                                                         ))
                                                     })
                                                 }),

@@ -75,7 +75,7 @@ fn value_err(e: impl std::fmt::Display) -> PyErr {
 }
 
 fn polars_err_to_py(e: polars_error::PolarsError) -> PyErr {
-    value_err(e)
+    value_err(e.report())
 }
 
 /// Returns the PyCapsule of the contract with the given plugin ID.

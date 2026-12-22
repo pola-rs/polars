@@ -1207,8 +1207,8 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<ApproxQuantileMethod> {
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let s = ob.extract::<PyBackedStr>()?;
-        let parsed =
-            ApproxQuantileMethod::from_str(&s).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let parsed = ApproxQuantileMethod::from_str(&s)
+            .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
         Ok(Wrap(parsed))
     }
 }

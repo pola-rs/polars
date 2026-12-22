@@ -1,6 +1,5 @@
 use std::fmt::Display;
 use std::ops::Range;
-use std::sync::Arc;
 use std::time::Instant;
 
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
@@ -31,7 +30,16 @@ pub struct PolarsObjectStoreError {
 
 impl Display for PolarsObjectStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "object-store error: {}", self.source)?;
+        let mut causes = std::iter::successors(std::error::Error::source(self), |e| e.source());
+        match &self.source {
+            // Users are shown the Polars error itself, e.g. of a credential provider.
+            object_store::Error::Generic { store, .. }
+                if causes.any(|error| error.is::<PolarsError>()) =>
+            {
+                write!(f, "object-store error: {store} failed")?
+            },
+            source => write!(f, "object-store error: {source}")?,
+        }
         if !self.base_url.as_str().is_empty() {
             write!(f, " (path: {})", self.base_url)?;
         }
@@ -98,10 +106,7 @@ impl From<PolarsObjectStoreError> for std::io::Error {
 
 impl From<PolarsObjectStoreError> for PolarsError {
     fn from(value: PolarsObjectStoreError) -> Self {
-        PolarsError::IO {
-            error: Arc::new(value.into()),
-            msg: None,
-        }
+        std::io::Error::from(value).into()
     }
 }
 
@@ -216,12 +221,9 @@ mod inner {
                         .await
                         .map_err(|e| {
                             let url = self.inner.builder.path();
-                            e.wrap_msg(|e| {
-                                format!(
-                                    "attempt to rebuild object store failed: {e} \
-                                     (store built for: {url})"
-                                )
-                            })
+                            e.context(format!(
+                                "attempt to rebuild object store failed (store built for: {url})"
+                            ))
                         })?;
             }
 
@@ -263,7 +265,7 @@ mod inner {
                 let store = self.rebuild_inner(&store).await.map_err(|e| {
                     // The failing request first, then the rebuild error.
                     let orig_err = self.error_context(path).attach_err_info(orig_err);
-                    e.wrap_msg(|e| format!("{orig_err}; {e}"))
+                    e.context(format!("{:#}", PolarsError::from(orig_err)))
                 })?;
                 Cow::Owned(store)
             } else {
@@ -279,13 +281,12 @@ mod inner {
                 {
                     // Note: This error is intended for Python audiences. The logic for retrieving
                     // these keys exist only on the Python side.
-                    e.wrap_msg(|e| {
-                        format!(
-                            "{e}; note: if you are using Python, consider setting \
-POLARS_AUTO_USE_AZURE_STORAGE_ACCOUNT_KEY=1 if you would like polars to try to retrieve \
-and use the storage account keys from Azure CLI to authenticate"
-                        )
-                    })
+                    e.with_hint(
+                        "if you are using Python, consider setting \
+                        POLARS_AUTO_USE_AZURE_STORAGE_ACCOUNT_KEY=1 if you would like polars to \
+                        try to retrieve and use the storage account keys from Azure CLI to \
+                        authenticate",
+                    )
                 } else {
                     e
                 }
@@ -696,7 +697,7 @@ impl PolarsObjectStore {
 
                     if config::verbose() {
                         eprintln!(
-                            "[PolarsObjectStore]: suffix range request rejected ({e}), \
+                            "[PolarsObjectStore]: suffix range request rejected ({e:#}), \
                             falling back to head + range request"
                         );
                     }
@@ -927,7 +928,7 @@ impl PolarsObjectStore {
 /// Whether the error is about the suffix range rather than the object. Azure rejects them
 /// client-side, backends ignoring the header answer 200 instead of 206, strict ones answer 416.
 fn is_suffix_range_rejection(err: &PolarsError) -> bool {
-    let msg = err.to_string();
+    let msg = format!("{err:#}");
 
     msg.contains("does not support suffix range requests")
         || msg.contains("Received non-partial response")

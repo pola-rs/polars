@@ -378,12 +378,11 @@ pub fn parse_ndjson(
                 Ok(s.map_err(|e| dt.json_union_context(e, name))?.into_column())
             })
             .collect::<PolarsResult<_>>()
-            .map_err(|e| match e {
+            .map_err(|e| match e.kind() {
                 // Nested types raise SchemaMismatch instead of ComputeError, we map it back here to
                 // be consistent.
-                PolarsError::ComputeError(..) => e,
-                PolarsError::SchemaMismatch(e) => PolarsError::ComputeError(e),
-                e => e,
+                PolarsErrorKind::SchemaMismatch => e.with_kind(PolarsErrorKind::ComputeError),
+                _ => e,
             })?,
     )
 }

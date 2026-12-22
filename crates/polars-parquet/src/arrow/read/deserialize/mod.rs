@@ -72,7 +72,7 @@ pub fn create_list(
         },
         ArrowDataType::FixedSizeList(_, _) => Ok(Box::new(
             FixedSizeListArray::try_new(dtype, length, values, validity)
-                .map_err(|e| ParquetError::oos(e.to_string()))?,
+                .map_err(|e| ParquetError::oos(format!("{e:#}")))?,
         )),
         _ => unreachable!(),
     }

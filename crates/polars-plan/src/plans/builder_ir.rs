@@ -50,7 +50,7 @@ impl<'a> IRBuilder<'a> {
         conversion_optimizer.fill_scratch(b.lp_arena.get(b.root).exprs(), b.expr_arena);
         conversion_optimizer
             .optimize_exprs(b.expr_arena, b.lp_arena, b.root, false)
-            .with_context(|| format!("optimizing '{ir_name}' failed"))?;
+            .map_err(|e| e.with_plan_node(format!("optimizing '{ir_name}' failed")))?;
 
         Ok(b)
     }

@@ -1,6 +1,6 @@
 use num_traits::pow::Pow;
 use num_traits::{Float, One, ToPrimitive, Zero};
-use polars_core::error::{PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_core::error::{PolarsErrorKind, PolarsResult, polars_bail, polars_ensure};
 use polars_core::prelude::arity::{broadcast_binary_elementwise, unary_elementwise_values};
 use polars_core::prelude::{
     ChunkApply, ChunkedArray, Column, DataType, IntoColumn, PolarsFloatType, PolarsIntegerType,
@@ -140,11 +140,12 @@ fn pow_on_series(base: &Column, exponent: &Column) -> PolarsResult<Column> {
                 }
             } else {
                 let ca = base.$native_type().unwrap();
-                let exponent = exponent.strict_cast(&DataType::UInt32).map_err(|err| polars_err!(
-                    InvalidOperation:
-                    "{}\n\nHint: if you were trying to raise an integer to a negative integer power, please cast your base or exponent to float first.",
-                    err
-                ))?;
+                let exponent = exponent.strict_cast(&DataType::UInt32).map_err(|err| {
+                    err.with_kind(PolarsErrorKind::InvalidOperation).with_hint(
+                        "if you were trying to raise an integer to a negative integer power, \
+                        please cast your base or exponent to float first.",
+                    )
+                })?;
                 pow_to_uint_dtype(ca, exponent.u32().unwrap())
             }
         })

@@ -465,5 +465,5 @@ fn export_schema(fields: Vec<Field>) -> ArrowSchema {
 }
 
 fn polars_err_to_ffi(e: PolarsError) -> FfiError {
-    FfiError::new(FfiErrorKind::OTHER, e.to_string())
+    FfiError::new(FfiErrorKind::OTHER, e.report())
 }

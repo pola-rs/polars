@@ -4,7 +4,6 @@ pub use Compression as AvroCompression;
 pub use polars_arrow::io::avro::avro_schema::file::Compression;
 use polars_arrow::io::avro::avro_schema::{self};
 use polars_arrow::io::avro::write;
-use polars_core::error::to_compute_err;
 use polars_core::prelude::*;
 
 use crate::shared::{SerWriter, schema_to_arrow_checked};
@@ -67,8 +66,7 @@ where
         let schema = schema_to_arrow_checked(df.schema(), CompatLevel::oldest(), "avro")?;
         let record = write::to_record(&schema, self.name.clone())?;
 
-        avro_schema::write::write_metadata(&mut self.writer, record.clone(), self.compression)
-            .map_err(to_compute_err)?;
+        avro_schema::write::write_metadata(&mut self.writer, record.clone(), self.compression)?;
 
         // Slicing list children to their offsets avoids converting and serializing unused values.
         let df = DataFrame::new(
@@ -93,11 +91,9 @@ where
                 avro_schema::file::Block::new(chunk.arrays()[0].len(), std::mem::take(&mut data));
             write::serialize(&mut serializers, &mut block);
             let _was_compressed =
-                avro_schema::write::compress(&mut block, &mut compressed_block, self.compression)
-                    .map_err(to_compute_err)?;
+                avro_schema::write::compress(&mut block, &mut compressed_block, self.compression)?;
 
-            avro_schema::write::write_block(&mut self.writer, &compressed_block)
-                .map_err(to_compute_err)?;
+            avro_schema::write::write_block(&mut self.writer, &compressed_block)?;
             // reuse block for next iteration.
             data = block.data;
             data.clear();

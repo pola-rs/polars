@@ -27,7 +27,7 @@ impl PyLazyFrame {
         let plan = self.ldf.read().logical_plan.clone();
         py.enter_polars(|| {
             plan.serialize_json_into(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(|err| ComputeError::new_err(format!("{err:#}")))
         })
     }
 
@@ -62,7 +62,7 @@ impl PyLazyFrame {
 
         let lp = py.enter_polars(|| {
             DslPlan::deserialize_json_from_str(json)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(|err| ComputeError::new_err(format!("{err:#}")))
         })?;
         Ok(LazyFrame::from(lp).into())
     }

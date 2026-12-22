@@ -202,7 +202,7 @@ impl std::fmt::Display for ResolverExplainHeadingDisplay<'_> {
         let indent = self.indent;
         let name = match self.resolver.name() {
             Ok(x) => x,
-            Err(e) => PlSmallStr::from_string(format!("(error: {e})")),
+            Err(e) => PlSmallStr::from_string(format!("(error: {e:#})")),
         };
         let n_cached_resolves = { self.resolved_dsl.lock().unwrap().len() };
         write!(

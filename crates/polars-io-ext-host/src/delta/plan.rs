@@ -3,7 +3,7 @@ use std::sync::Arc;
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::{array, ffi};
 use polars_core::prelude::{DataFrame, Schema, Series};
-use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
+use polars_error::{PolarsError, PolarsErrorKind, PolarsResult, polars_ensure, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io::io_plugin_ffi::{ffi_err_to_polars, import_struct_schema};
 use polars_io_ext_ffi::common::{ArrowArrayStream, FfiError, FfiErrorKind};
@@ -105,19 +105,17 @@ fn plan_error(error: FfiError, io_kind: Option<std::io::ErrorKind>) -> PlanError
         FfiErrorKind::INVALID_ARGUMENT => {
             PlanError::MalformedTable(format!("{PLUGIN_NAME}: {}", error.message()))
         },
-        FfiErrorKind::NOT_FOUND | FfiErrorKind::IO => PlanError::Polars(PolarsError::IO {
-            error: Arc::new(std::io::Error::new(
-                io_kind.unwrap_or_else(|| {
-                    if kind == FfiErrorKind::NOT_FOUND {
-                        std::io::ErrorKind::NotFound
-                    } else {
-                        std::io::ErrorKind::Other
-                    }
-                }),
-                format!("{PLUGIN_NAME}: {}", error.message()),
-            )),
-            msg: None,
-        }),
+        FfiErrorKind::NOT_FOUND | FfiErrorKind::IO => {
+            let io_kind = io_kind.unwrap_or_else(|| {
+                if kind == FfiErrorKind::NOT_FOUND {
+                    std::io::ErrorKind::NotFound
+                } else {
+                    std::io::ErrorKind::Other
+                }
+            });
+            let message = format!("{PLUGIN_NAME}: {}", error.message());
+            PlanError::Polars(PolarsError::new(PolarsErrorKind::IO(io_kind), message))
+        },
         _ => PlanError::Polars(ffi_err_to_polars(error, PLUGIN_NAME)),
     }
 }
@@ -147,7 +145,6 @@ fn import_files(stream: ArrowArrayStream) -> PolarsResult<DataFrame> {
 #[cfg(test)]
 mod tests {
     use polars_arrow::datatypes::Field;
-    use polars_error::PolarsErrorKind;
     use polars_io_ext_ffi::common::{ArrowSchema, FfiResult, FfiStr};
     use polars_io_ext_ffi::delta_v1::{FfiRequest, Host, Output, Plugin};
 

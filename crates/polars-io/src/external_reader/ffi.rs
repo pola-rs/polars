@@ -2,7 +2,7 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use polars_error::{PolarsResult, polars_err};
+use polars_error::{PolarsContext, PolarsResult};
 use polars_io_ext_ffi::common::{FfiBuf, FfiSlice};
 use polars_io_ext_ffi::file_reader_v1::{BuilderHandle, Capabilities, Plugin};
 use polars_utils::aliases::PlIndexMap;
@@ -33,9 +33,8 @@ impl FfiFileReaderBuilder {
         package: PlSmallStr,
         handle: BuilderHandle,
     ) -> PolarsResult<Self> {
-        let plugin = file_reader_v1(&package).map_err(|e| {
-            e.wrap_msg(|m| format!("{m} (a file reader builder of {package} was leaked)"))
-        })?;
+        let plugin = file_reader_v1(&package)
+            .with_context(|| format!("a file reader builder of {package} was leaked"))?;
         Ok(Self {
             package,
             plugin,
@@ -165,7 +164,7 @@ mod _serde {
             use serde::de::Error;
             let s = PackageBytes::deserialize(deserializer)?;
             Self::deserialize_bytes(s.package, &s.bytes)
-                .map_err(|e| D::Error::custom(polars_err!(ComputeError: "{e}")))
+                .map_err(|e| D::Error::custom(format!("{e:#}")))
         }
     }
 }

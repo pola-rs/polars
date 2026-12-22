@@ -153,7 +153,7 @@ mod _serde_impls {
             use serde::ser::Error;
             let bytes = self
                 .try_serialize_to_bytes()
-                .map_err(|e| S::Error::custom(e.to_string()))?;
+                .map_err(|e| S::Error::custom(format!("{e:#}")))?;
 
             Vec::<u8>::serialize(&bytes, serializer)
         }
@@ -166,7 +166,7 @@ mod _serde_impls {
         {
             use serde::de::Error;
             deserialize_map_bytes(deserializer, |bytes| {
-                Self::try_deserialize_bytes(&bytes).map_err(|e| D::Error::custom(e.to_string()))
+                Self::try_deserialize_bytes(&bytes).map_err(|e| D::Error::custom(format!("{e:#}")))
             })?
         }
     }
@@ -204,7 +204,7 @@ mod serde_wrap {
             let dumped = self
                 .0
                 .try_serialize_to_bytes()
-                .map_err(|e| S::Error::custom(e.to_string()))?;
+                .map_err(|e| S::Error::custom(format!("{e:#}")))?;
 
             serializer.serialize_bytes(dumped.as_slice())
         }
@@ -220,7 +220,7 @@ mod serde_wrap {
             deserialize_map_bytes(deserializer, |bytes| {
                 T::try_deserialize_bytes(bytes.as_ref())
                     .map(Self)
-                    .map_err(|e| D::Error::custom(e.to_string()))
+                    .map_err(|e| D::Error::custom(format!("{e:#}")))
             })?
         }
     }

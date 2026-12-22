@@ -11,6 +11,7 @@ use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::sync_channel;
 
+use polars::error::ErrorAttachment;
 use polars::error::abort::{QueryAborted, catch_polars_abort, try_raise_polars_abort};
 use polars::prelude::{
     DataFrame, DslPlan, Engine, FileWriteFormat, LazyFrame, PlanCallback, PolarsError,
@@ -288,10 +289,10 @@ where
         match engine.join() {
             Ok(Ok(ran)) => {
                 printed?;
-                ran.map_err(without_sink_context)
+                ran.map_err(without_sink_node)
                     .map_err(|error| match limited {
                         // The preview's limit, not the statement's.
-                        true => without_context(error, "'slice'"),
+                        true => without_plan_node(error, "'slice'"),
                         false => error,
                     })?;
             },
@@ -325,26 +326,24 @@ where
     };
     plan.sink(SinkDestination::File { target }, format, sink_args)?
         .collect_with_engine(Engine::Streaming)
-        .map_err(without_sink_context)?;
+        .map_err(without_sink_node)?;
     printer.event(Event::StatementEnd)?;
     Ok(())
 }
 
 /// Errors name the plan nodes they passed through. The outermost one is the batch sink that
 /// `stream` adds, which is not part of the statement.
-fn without_sink_context(error: PolarsError) -> PolarsError {
-    without_context(error, "'sink'")
+fn without_sink_node(error: PolarsError) -> PolarsError {
+    without_plan_node(error, "'sink'")
 }
 
-/// `error` without an outermost `context`, from a plan node the CLI added.
-fn without_context(error: PolarsError, context: &str) -> PolarsError {
-    match error {
-        PolarsError::Context { error, msg } if &*msg == context => *error,
-        PolarsError::Attached { error, attachment } => {
-            without_context(*error, context).with_attachment(*attachment)
-        },
-        error => error,
-    }
+/// `error` without the name of the outermost plan node, if that is `node`, which the CLI added.
+fn without_plan_node(error: PolarsError, node: &str) -> PolarsError {
+    let mut outermost = true;
+    error.retain_attachments(|attachment| match attachment {
+        ErrorAttachment::PlanNode(name) => !(std::mem::take(&mut outermost) && name == node),
+        _ => true,
+    })
 }
 
 fn panic_message(panic: &(dyn Any + Send)) -> &str {
@@ -361,7 +360,7 @@ fn panic_message(panic: &(dyn Any + Send)) -> &str {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use polars::prelude::{DataType, IDX_DTYPE, IntoLazy, df, polars_bail};
+    use polars::prelude::{DataType, IDX_DTYPE, IntoLazy, df, polars_bail, polars_err};
 
     use super::*;
 
@@ -458,6 +457,21 @@ mod tests {
             run_captured(&format!("{sql}; SELECT 1")).0,
             exit_code::FAILURE
         );
+    }
+
+    #[test]
+    fn outermost_sink_node_removed() {
+        let error = || {
+            polars_err!(ComputeError: "x")
+                .with_plan_node("'sink'")
+                .context("c")
+                .with_plan_node("'select'")
+        };
+        let without = without_sink_node(error().with_plan_node("'sink'"));
+        assert_eq!(without.plan_nodes(), ["'sink'", "'select'"]);
+        // The outermost node is not the CLI's.
+        let without = without_sink_node(error());
+        assert_eq!(without.plan_nodes(), ["'sink'", "'select'"]);
     }
 
     #[test]

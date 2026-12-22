@@ -603,8 +603,12 @@ q = pl.scan_parquet(
 try:
     q.collect()
 except ConnectionRefusedError as e:
-    assert "Caused by:" in str(e), e
-    assert "tcp connect error" in str(e), e
+    causes = []
+    cause = e.__cause__
+    while cause is not None:
+        causes.append(str(cause))
+        cause = cause.__cause__
+    assert any("tcp connect error" in c for c in causes), causes
 else:
     raise AssertionError
 """,
@@ -632,7 +636,12 @@ def test_cloud_timeout_error() -> None:
         with pytest.raises(TimeoutError, match="after 1 retries") as exc:
             q.collect()
 
-    assert "operation timed out" in str(exc.value)
+    causes = []
+    cause = exc.value.__cause__
+    while cause is not None:
+        causes.append(str(cause))
+        cause = cause.__cause__
+    assert any("operation timed out" in c for c in causes), causes
 
 
 @pytest.mark.slow

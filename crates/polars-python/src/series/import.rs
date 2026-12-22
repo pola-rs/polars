@@ -103,7 +103,7 @@ pub(crate) fn open_stream_capsule(
             ArrowArrayStream::empty(),
         ));
         ArrowArrayStreamReader::try_new(stream_ptr)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+            .map_err(|err| PyValueError::new_err(format!("{err:#}")))
     }
 }
 

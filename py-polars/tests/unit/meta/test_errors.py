@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import re
+import traceback
 from datetime import date, datetime, time, tzinfo
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -879,21 +880,102 @@ def test_planning_error_names_expression(
     lf = pl.LazyFrame({"a": [1, 2], "b": [1, 2]})
     with pytest.raises(error) as exc:
         query(lf).collect_schema()
-    msg = str(exc.value)
-    assert f"This error occurred in the following expression:\n\t{inner}\n" in msg
-    assert f"while evaluating this larger expression:\n\t{outer}\n" in msg
+    assert (
+        f"This error occurred in the following expression:\n\t{inner}\n"
+        f"while evaluating this larger expression:\n\t{outer}"
+    ) in [note.strip("\n") for note in exc.value.__notes__]
 
 
 def test_planning_error_shows_the_plan_until_the_failure() -> None:
     lf = pl.LazyFrame({"a": [1, 2]}).select(pl.col("nope"))
     with pytest.raises(ColumnNotFoundError) as exc:
         lf.collect()
-    msg = str(exc.value)
-    assert msg.startswith('unable to find column "nope"; valid columns: ["a"]\n\n')
+    assert str(exc.value) == 'unable to find column "nope"; valid columns: ["a"]'
 
-    plan = msg.index("Resolved plan until failure:\n\n\t---> FAILED HERE RESOLVING ")
-    expr = msg.index(
-        'This error occurred in the following expression:\n\tcol("nope")\n'
+    plan, expr, stack = (note.strip("\n") for note in exc.value.__notes__)
+    assert plan.startswith(
+        "Resolved plan until failure:\n\n\t---> FAILED HERE RESOLVING 'select' <---\n"
     )
-    stack = msg.index("This error occurred with the following context stack:\n")
-    assert plan < expr < stack
+    assert expr == 'This error occurred in the following expression:\n\tcol("nope")'
+    assert stack.startswith("This error occurred with the following context stack:\n")
+
+
+def test_context_is_joined_into_the_message() -> None:
+    a = pl.DataFrame({"a": [1, 2], "b": [1, 2]})
+    with pytest.raises(SchemaError, match=r"^failed to vstack column 'a': .+"):
+        a.vstack(pl.DataFrame({"a": ["x"], "b": [1]}))
+
+
+def test_python_exception_keeps_its_identity() -> None:
+    original = ZeroDivisionError("boom")
+
+    def fail(_: pl.Series) -> pl.Series:
+        raise original
+
+    lf = pl.LazyFrame({"a": [1]}).select(
+        pl.col("a").map_batches(fail, return_dtype=pl.Int64)
+    )
+    for _ in range(2):
+        with pytest.raises(ZeroDivisionError) as exc:
+            lf.collect()
+        assert exc.value is original
+    notes = getattr(original, "__notes__", [])
+    assert len(set(notes)) == len(notes)
+
+
+def _notes(error: BaseException) -> list[str]:
+    return [note.strip("\n") for note in getattr(error, "__notes__", [])]
+
+
+def test_python_exception_notes_added_once() -> None:
+    original = ConnectionError("down")
+
+    def fail(_: int) -> int:
+        raise original
+
+    df = pl.DataFrame({"a": [1]})
+    for _ in range(2):
+        with pytest.raises(ConnectionError) as exc:
+            df.select(pl.col("a").map_elements(fail, return_dtype=pl.Int64))
+        assert exc.value is original
+    assert _notes(original) == [
+        'This error occurred in the following expression:\n\tcol("a").python_udf()'
+    ]
+
+
+def test_nested_error_names_the_path() -> None:
+    original = ValueError("no creds")
+
+    def creds() -> None:
+        raise original
+
+    with pytest.raises(ValueError) as exc:
+        pl.scan_parquet(
+            "s3://bucket/x.parquet",
+            credential_provider=creds,  # type: ignore[arg-type]
+            storage_options={
+                "endpoint_url": "http://127.0.0.1:1",
+                "aws_region": "us-east-1",
+            },
+        ).collect()
+    assert exc.value is original
+    assert _notes(original)[0] == (
+        "object-store error: credential-provider-aws failed (path: s3://bucket/x.parquet)"
+    )
+
+
+def test_expression_named_once() -> None:
+    lf = pl.LazyFrame({"a": [1]}).select(
+        pl.col("a").bin_intervals([1, None], labels=["a", "b", "c"])
+    )
+    with pytest.raises(ComputeError) as exc:
+        lf.collect()
+    assert str(exc.value) == "breakpoints cannot contain nulls"
+
+
+def test_notes_separated_by_blank_lines() -> None:
+    with pytest.raises(ColumnNotFoundError) as exc:
+        pl.LazyFrame({"a": [1]}).select("b").collect()
+    text = "".join(traceback.format_exception_only(exc.value))
+    assert "\n\nThis error occurred in the following expression:" in text
+    assert "\n\nThis error occurred with the following context stack:" in text

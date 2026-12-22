@@ -2344,18 +2344,21 @@ pub(crate) fn join_suffix(relation: &str) -> PlSmallStr {
 
 /// `error` with the relations named as the statement names them.
 pub(crate) fn with_written_names(error: PolarsError) -> PolarsError {
-    let is_bound = |msg: &str| msg.contains(ALIAS_PREFIX.as_str()) || msg.contains(OUTER.as_str());
-    if !is_bound(&error.to_string()) {
+    let msg = format!("{error:#}");
+    if !msg.contains(ALIAS_PREFIX.as_str()) && !msg.contains(OUTER.as_str()) {
         return error;
     }
-    error.wrap_msg(|msg| {
-        let mut parts = msg.split(ALIAS_PREFIX.as_str());
-        let mut written = parts.next().unwrap_or_default().to_string();
-        for part in parts {
-            written.push_str(part.split_once(':').map_or(part, |(_, name)| name));
-        }
-        written.replace(&format!("{}.", *OUTER), "")
-    })
+    let mut parts = msg.split(ALIAS_PREFIX.as_str());
+    let mut written = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        written.push_str(part.split_once(':').map_or(part, |(_, name)| name));
+    }
+    let written = written.replace(&format!("{}.", *OUTER), "");
+    let attachments: Vec<_> = error.attachments().cloned().collect();
+    attachments.into_iter().rev().fold(
+        PolarsError::new(error.kind(), written),
+        PolarsError::with_attachment,
+    )
 }
 
 /// Whether `name` is an alias that the binder gave to a relation.

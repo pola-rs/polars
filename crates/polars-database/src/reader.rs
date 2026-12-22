@@ -282,25 +282,20 @@ impl Shared {
         if let Some(limit) = session.text_size_limit()
             && let Err(e) = self.text_size.get_or_init(|| {
                 crate::database::planner::check_mssql_text_size(limit, &self.config)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| format!("{e:#}"))
             })
         {
             polars_bail!(InvalidOperation: "{e}");
         }
         let checked = self.volatility.get_or_init(|| {
-            check_unplanned_volatility(session.as_mut(), &self.config).map_err(|e| match e {
-                PolarsError::InvalidOperation(msg) => msg.to_string(),
-                e => e.to_string(),
-            })
+            check_unplanned_volatility(session.as_mut(), &self.config).map_err(|e| format!("{e:#}"))
         });
         if let Err(e) = checked {
             polars_bail!(InvalidOperation: "{e}");
         }
         let unwrappable = self.unwrappable.get_or_init(|| {
-            check_unwrappable_conversions(session.as_mut(), &self.config).map_err(|e| match e {
-                PolarsError::InvalidOperation(msg) => msg.to_string(),
-                e => e.to_string(),
-            })
+            check_unwrappable_conversions(session.as_mut(), &self.config)
+                .map_err(|e| format!("{e:#}"))
         });
         if let Err(e) = unwrappable {
             polars_bail!(InvalidOperation: "{e}");
@@ -311,10 +306,7 @@ impl Shared {
             &self.resolution_baseline,
         )?;
         let zone = self.session_zone.get_or_init(|| {
-            check_mysql_session_zone(session.as_mut(), &self.config).map_err(|e| match e {
-                PolarsError::InvalidOperation(msg) => msg.to_string(),
-                e => e.to_string(),
-            })
+            check_mysql_session_zone(session.as_mut(), &self.config).map_err(|e| format!("{e:#}"))
         });
         if let Err(e) = zone {
             polars_bail!(InvalidOperation: "{e}");
@@ -536,7 +528,7 @@ impl PartitionReader {
                 &self.shared.config,
                 out_of_range_date_hint(e),
             )
-            .context(self.context().into())
+            .context(self.context())
         })?;
         // A cancel that came as the statement started may have found nothing to stop.
         if cancelled {
@@ -641,7 +633,7 @@ impl PartitionReader {
             && let Err(e) = cancel()
             && polars_core::config::verbose()
         {
-            eprintln!("[scan_database]: cancelling a statement failed: {e}");
+            eprintln!("[scan_database]: cancelling a statement failed: {e:#}");
         }
     }
 
@@ -928,19 +920,17 @@ impl PartitionStream {
 /// Python's `datetime` holds years 1..9999 only: a Python driver fails on an Oracle BC
 /// date with a bare `ValueError`. Says which values and what to do.
 fn out_of_range_date_hint(e: PolarsError) -> PolarsError {
-    let msg = e.to_string();
+    let msg = format!("{e:#}");
     if !(msg.contains("year must be in 1..9999")
         || (msg.contains("year") && msg.contains("is out of range")))
     {
         return e;
     }
-    e.wrap_msg(|m| {
-        format!(
-            "{m}\n\nthe result has a date or timestamp outside years 1..9999 (e.g. a BC \
+    e.with_hint(
+        "the result has a date or timestamp outside years 1..9999 (e.g. a BC \
             date), which the Python driver can't convert; read the column as text in a query \
-            (e.g. Oracle TO_CHAR(col, 'SYYYY-MM-DD HH24:MI:SS')), or with another driver"
-        )
-    })
+            (e.g. Oracle TO_CHAR(col, 'SYYYY-MM-DD HH24:MI:SS')), or with another driver",
+    )
 }
 
 impl Iterator for PartitionStream {
@@ -970,7 +960,7 @@ impl Iterator for PartitionStream {
                     &self.shared.config,
                     out_of_range_date_hint(e),
                 )
-                .context(self.context.clone().into());
+                .context(self.context.clone());
                 *self.error.lock().unwrap() = Some(e.clone());
                 Some(Err(e))
             },
@@ -1013,7 +1003,7 @@ impl Drop for PartitionStream {
                 && let Err(e) = cancel()
                 && polars_core::config::verbose()
             {
-                eprintln!("[scan_database]: cancelling a statement failed: {e}");
+                eprintln!("[scan_database]: cancelling a statement failed: {e:#}");
             }
             drop(batches);
             drop(session);

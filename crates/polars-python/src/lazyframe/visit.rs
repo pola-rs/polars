@@ -1,6 +1,5 @@
 use std::sync::{Arc, Mutex};
 
-use polars::prelude::PolarsError;
 use polars::prelude::python_dsl::PythonScanSource;
 use polars_plan::plans::{ExprToIRContext, IR, ToFieldContext, to_expr_ir};
 use polars_plan::prelude::expr_ir::ExprIR;

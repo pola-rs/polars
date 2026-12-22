@@ -793,7 +793,7 @@ pub(crate) fn py_object_to_any_value(
             }
 
             let (dtype, _n_dtypes) = any_values_to_supertype_and_n_dtypes(&avs)
-                .map_err(|e| PyTypeError::new_err(e.to_string()))?;
+                .map_err(|e| PyTypeError::new_err(format!("{e:#}")))?;
             let s = Series::from_any_values_and_dtype(PlSmallStr::EMPTY, &avs, &dtype, strict)
                 .map_err(construction_error)?;
             Ok(AnyValue::List(s))

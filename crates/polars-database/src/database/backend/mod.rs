@@ -320,18 +320,15 @@ pub fn open_session(
             match session.execute_update(stmt.sql) {
                 Ok(()) => {},
                 Err(e) if stmt.required => {
-                    return Err(e.context(
-                        format!(
-                            "session setup '{}' failed; the {dialect} queries rely on it",
-                            stmt.sql
-                        )
-                        .into(),
-                    ));
+                    return Err(e.context(format!(
+                        "session setup '{}' failed; the {dialect} queries rely on it",
+                        stmt.sql
+                    )));
                 },
                 Err(e) => {
                     if polars_core::config::verbose() {
                         eprintln!(
-                            "[scan_database]: session setup '{}' failed, skipped: {e}",
+                            "[scan_database]: session setup '{}' failed, skipped: {e:#}",
                             stmt.sql
                         );
                     }
@@ -365,7 +362,9 @@ fn mssql_session_limits(
     if ours {
         let sql = format!("SET ROWCOUNT 0; SET TEXTSIZE {MSSQL_MAX_TEXTSIZE}");
         session.execute_update(&sql).map_err(|e| {
-            e.context(format!("session setup '{sql}' failed; the scan relies on it").into())
+            e.context(format!(
+                "session setup '{sql}' failed; the scan relies on it"
+            ))
         })?;
         return Ok(session);
     }
@@ -528,8 +527,7 @@ pub fn is_transient(error: &polars_error::PolarsError) -> bool {
     }
     // Drivers echo their input (a DSN, which holds `connect_timeout=`; a value or name):
     // URIs are dropped, and the keywords below are phrases that input rarely holds.
-    let msg = error
-        .to_string()
+    let msg = format!("{error:#}")
         .to_ascii_lowercase()
         .split_whitespace()
         .filter(|w| !w.contains("://"))
@@ -621,7 +619,7 @@ pub const RETRY_BACKOFF_MS: [u64; 3] = [100, 500, 2000];
 pub fn retry_wait(attempt: usize, error: &polars_error::PolarsError) {
     if polars_core::config::verbose() {
         eprintln!(
-            "[scan_database]: retrying in {}ms after: {error}",
+            "[scan_database]: retrying in {}ms after: {error:#}",
             RETRY_BACKOFF_MS[attempt]
         );
     }
@@ -643,15 +641,12 @@ pub fn open_session_with_retries(
                 attempt += 1;
             },
             Err(e) => {
-                return Err(e.context(
-                    format!(
-                        "connecting to {} via {} ({} attempts)",
-                        spec.target,
-                        backend.choice().kind,
-                        attempt + 1
-                    )
-                    .into(),
-                ));
+                return Err(e.context(format!(
+                    "connecting to {} via {} ({} attempts)",
+                    spec.target,
+                    backend.choice().kind,
+                    attempt + 1
+                )));
             },
         }
     }

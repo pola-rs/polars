@@ -163,7 +163,7 @@ pub fn attach_dataset_scan_statistics(
         expand_datasets_early(root, ir_arena, expr_arena, EarlyExpansion::StatisticsOnly)
         && config::verbose()
     {
-        eprintln!("attach_dataset_scan_statistics(): {err}");
+        eprintln!("attach_dataset_scan_statistics(): {err:#}");
     }
 }
 
@@ -225,7 +225,7 @@ pub(super) fn expand_datasets_early(
             Ok(ir) => ir,
             Err(err) if statistics_only => {
                 if config::verbose() {
-                    eprintln!("expand_datasets_early(): no statistics: {err}");
+                    eprintln!("expand_datasets_early(): no statistics: {err:#}");
                 }
                 return Ok(());
             },
@@ -1151,7 +1151,7 @@ impl Debug for ExpandedDataset {
             statistics_columns,
             expanded_dsl: &match expanded_dsl.display() {
                 Ok(v) => v.to_string(),
-                Err(e) => e.to_string(),
+                Err(e) => format!("{e:#}"),
             },
             filter: if filter.is_some() || table_filter.is_some() {
                 "Some(<redacted>)"

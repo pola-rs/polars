@@ -1529,8 +1529,8 @@ mod test {
                     .err()
                     .unwrap();
                 assert!(
-                    err.to_string().contains(message),
-                    "{depth}: expected `{message}`, got `{err}`"
+                    format!("{err:#}").contains(message),
+                    "{depth}: expected `{message}`, got `{err:#}`"
                 );
             }
         }

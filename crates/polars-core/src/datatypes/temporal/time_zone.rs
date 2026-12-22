@@ -65,16 +65,13 @@ impl TimeZone {
                         if std::env::var("POLARS_IGNORE_TIMEZONE_PARSE_ERROR").as_deref() == Ok("1")
                         {
                             if config::verbose() {
-                                eprintln!("WARN: {err}")
+                                eprintln!("WARN: {err:#}")
                             }
                         } else {
-                            return Err(err.wrap_msg(|s| {
-                                format!(
-                                    "{s}\n\nIf you would like to forcibly disable \
-                                    timezone validation, set \
-                                    POLARS_IGNORE_TIMEZONE_PARSE_ERROR=1.",
-                                )
-                            }));
+                            return Err(err.with_hint(
+                                "set POLARS_IGNORE_TIMEZONE_PARSE_ERROR=1 to disable timezone \
+                                validation",
+                            ));
                         }
                     },
                 }

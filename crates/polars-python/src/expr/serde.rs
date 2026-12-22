@@ -18,7 +18,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_compact_into(&mut bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+                .map_err(|e| PyPolarsErr::Other(format!("{e:#}")))
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -27,7 +27,7 @@ impl PyExpr {
         let bytes = state.extract::<PyBackedBytes>()?;
         self.inner = state.py().enter_polars(|| {
             Expr::deserialize_compact_from(&mut &*bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+                .map_err(|e| PyPolarsErr::Other(format!("{e:#}")))
         })?;
         Ok(())
     }
@@ -38,7 +38,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_binary_into(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(|err| ComputeError::new_err(format!("{err:#}")))
         })
     }
 
@@ -49,7 +49,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_json_into(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(|err| ComputeError::new_err(format!("{err:#}")))
         })
     }
 
@@ -59,7 +59,7 @@ impl PyExpr {
         let mut reader = BufReader::new(get_file_like(py_f, false)?);
         let expr = py.enter_polars(|| {
             Expr::deserialize_binary_from(&mut reader)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(|err| ComputeError::new_err(format!("{err:#}")))
         })?;
         Ok(expr.into())
     }

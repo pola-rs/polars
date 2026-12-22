@@ -64,7 +64,7 @@ impl PyThen {
         py.enter_polars(|| {
             self.inner
                 .serialize_compact_into(&mut bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+                .map_err(|e| PyPolarsErr::Other(format!("{e:#}")))
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -73,7 +73,7 @@ impl PyThen {
         let bytes = state.extract::<PyBackedBytes>()?;
         self.inner = state.py().enter_polars(|| {
             dsl::Then::deserialize_compact_from(&mut &*bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+                .map_err(|e| PyPolarsErr::Other(format!("{e:#}")))
         })?;
         Ok(())
     }
@@ -105,7 +105,7 @@ impl PyChainedThen {
         py.enter_polars(|| {
             self.inner
                 .serialize_compact_into(&mut bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+                .map_err(|e| PyPolarsErr::Other(format!("{e:#}")))
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -114,7 +114,7 @@ impl PyChainedThen {
         let bytes = state.extract::<PyBackedBytes>()?;
         self.inner = state.py().enter_polars(|| {
             dsl::ChainedThen::deserialize_compact_from(&mut &*bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+                .map_err(|e| PyPolarsErr::Other(format!("{e:#}")))
         })?;
         Ok(())
     }

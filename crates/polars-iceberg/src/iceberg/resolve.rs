@@ -327,7 +327,7 @@ pub async fn resolve(
                 match array {
                     Ok(array) => files.constants.push((*field_id, array)),
                     Err(e) => constant_errors
-                        .push((*field_id, format!("failed to load partition values: {e}"))),
+                        .push((*field_id, format!("failed to load partition values: {e:#}"))),
                 }
             },
             Err(msg) => constant_errors.push((*field_id, msg.clone())),
@@ -838,7 +838,7 @@ fn fill_absent(
         start = end;
     }
     let refs: Vec<&dyn Array> = parts.iter().map(|a| a.as_ref()).collect();
-    concatenate(&refs).map_err(|e| e.to_string())
+    concatenate(&refs).map_err(|e| format!("{e:#}"))
 }
 
 /// `{name}_nc`, `{name}_min`, `{name}_max` for one filter column. Mirrors

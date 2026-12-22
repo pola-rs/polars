@@ -12,7 +12,7 @@ fn quote_get_kwargs() -> proc_macro2::TokenStream {
     let kwargs = match pyo3_polars::derive::_parse_kwargs(kwargs)  {
         Ok(value) => value,
         Err(err) => {
-            let err = polars_error::polars_err!(InvalidOperation: "could not parse kwargs: '{}'\n\nCheck: registration of kwargs in the plugin.", err);
+            let err = polars_error::polars_err!(InvalidOperation: "could not parse kwargs: '{:#}'\n\nCheck: registration of kwargs in the plugin.", err);
             pyo3_polars::derive::_update_last_error(err);
             return;
         }

@@ -11,7 +11,7 @@ use polars_core::frame::DataFrame;
 use polars_core::prelude::{BooleanChunked, DataType, NamedFrom};
 use polars_core::schema::Schema;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
-use polars_error::{PolarsResult, feature_gated, polars_bail, polars_err};
+use polars_error::{PolarsContext, PolarsResult, feature_gated, polars_bail, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
 use polars_io::utils::byte_source::{ByteSource, DynByteSourceBuilder};
@@ -428,12 +428,9 @@ impl DeletionFilesProvider {
                                         let puffin_bytes = fetch_bytes_handle.await.unwrap()?;
                                         load_iceberg_puffin_deletes(puffin_bytes, as_opened)
                                             .map_err(|e| {
-                                                e.wrap_msg(|m| {
-                                                    format!(
-                                                        "iceberg: deletion vector file {}: {m}",
-                                                        err_path
-                                                    )
-                                                })
+                                                e.context(format!(
+                                                    "iceberg: deletion vector file {err_path}"
+                                                ))
                                             })
                                     })
                                     .await?
@@ -999,8 +996,7 @@ impl PuffinDeletionVectors<DeletionVectorBytes> {
             );
             positions.to_keep_mask()
         };
-        let bitmap = mask()
-            .map_err(|e| e.wrap_msg(|m| format!("iceberg: deletion vector file {dv_path}: {m}")))?;
+        let bitmap = mask().with_context(|| format!("iceberg: deletion vector file {dv_path}"))?;
 
         // Also trigger the bitcount to reduce blocking later down.
         bitmap.unset_bits();

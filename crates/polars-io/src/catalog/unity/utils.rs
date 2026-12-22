@@ -10,15 +10,11 @@ pub(super) async fn do_request(request: reqwest::RequestBuilder) -> PolarsResult
     let resp_bytes = resp.bytes().await.map_err(to_compute_err)?;
 
     opt_err.map_err(|e| {
-        to_compute_err(e).wrap_msg(|e| {
-            let body = String::from_utf8_lossy(&resp_bytes);
-
-            format!(
-                "error: {}, response body: {}",
-                e,
-                TruncateErrorDetail(&body)
-            )
-        })
+        let body = String::from_utf8_lossy(&resp_bytes);
+        to_compute_err(e).context(format!(
+            "request failed, response body: {}",
+            TruncateErrorDetail(&body)
+        ))
     })?;
 
     Ok(resp_bytes)

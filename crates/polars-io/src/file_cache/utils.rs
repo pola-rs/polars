@@ -1,7 +1,7 @@
 use std::sync::{Arc, LazyLock};
 use std::time::UNIX_EPOCH;
 
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::PolarsResult;
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
@@ -149,13 +149,9 @@ async fn init_entries_from_uri_list_impl(
     } else {
         let mut out = Vec::with_capacity(uri_list.len());
         for uri in uri_list {
-            let uri = tokio::fs::canonicalize(uri.as_str()).await.map_err(|err| {
-                let msg = Some(format!("{}: {}", err, uri).into());
-                PolarsError::IO {
-                    error: err.into(),
-                    msg,
-                }
-            })?;
+            let uri = tokio::fs::canonicalize(uri.as_str())
+                .await
+                .map_err(|err| polars_utils::io::_limit_path_len_io_err(uri.as_std_path(), err))?;
             let uri = PlRefPath::try_from_pathbuf(uri)?;
 
             out.push(FILE_CACHE.init_entry(

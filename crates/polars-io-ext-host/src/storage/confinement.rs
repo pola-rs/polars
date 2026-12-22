@@ -2,7 +2,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
 
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -65,10 +64,7 @@ fn local_key(path: &FsPath) -> PolarsResult<Path> {
 }
 
 fn local_error(error: std::io::Error, path: &FsPath) -> PolarsError {
-    PolarsError::IO {
-        msg: Some(format!("{error}: {}", path.display()).into()),
-        error: Arc::new(error),
-    }
+    polars_utils::io::_limit_path_len_io_err(path, error)
 }
 
 fn logical_local_key(url: &PlRefPath) -> PolarsResult<Path> {

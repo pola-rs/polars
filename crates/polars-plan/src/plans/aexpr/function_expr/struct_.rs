@@ -97,7 +97,10 @@ impl IRStructFunction {
                         .iter_field_refs()
                         .map(|fld| {
                             let name = fld.name();
-                            let new_name = function.call(name.clone()).map_err(|e| polars_err!(ComputeError: "'name.map_fields' produced an error: {e}."))?;
+                            let new_name = function.call(name.clone()).map_err(|e| {
+                                e.with_kind(PolarsErrorKind::ComputeError)
+                                    .context("'name.map_fields' produced an error")
+                            })?;
                             Ok(Field::new(new_name, fld.dtype().clone()))
                         })
                         .collect::<PolarsResult<Vec<_>>>()?;

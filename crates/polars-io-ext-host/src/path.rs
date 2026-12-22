@@ -1,6 +1,4 @@
-use std::sync::Arc;
-
-use polars_error::{PolarsError, PolarsResult, polars_err};
+use polars_error::{PolarsResult, polars_err};
 use polars_io::cloud::object_path_from_str;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 
@@ -21,10 +19,8 @@ pub fn object_path(url: &PlRefPath, prefix: &str) -> PolarsResult<object_store::
 fn resolve_local_path(path: &str) -> PolarsResult<String> {
     #[cfg(unix)]
     if path.split('/').any(|s| s == "..") {
-        let resolved = std::fs::canonicalize(path).map_err(|e| PolarsError::IO {
-            msg: Some(format!("{e}: {path}").into()),
-            error: Arc::new(e),
-        })?;
+        let resolved = std::fs::canonicalize(path)
+            .map_err(|e| polars_utils::io::_limit_path_len_io_err(path.as_ref(), e))?;
         return resolved
             .into_os_string()
             .into_string()

@@ -44,7 +44,7 @@ impl PyDataFrame {
             self.df
                 .read()
                 .serialize_into_json(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(|err| ComputeError::new_err(format!("{err:#}")))
         })
     }
 
@@ -58,7 +58,7 @@ impl PyDataFrame {
             let mmap_read: ReaderBytes = (&mut mmap_bytes_r).into();
             let bytes = mmap_read.deref();
             let df = DataFrame::deserialize_from_json(bytes)
-                .map_err(|err| ComputeError::new_err(err.to_string()))?;
+                .map_err(|err| ComputeError::new_err(format!("{err:#}")))?;
             PyResult::Ok(df.into())
         })
     }

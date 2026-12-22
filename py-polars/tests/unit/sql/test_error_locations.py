@@ -36,10 +36,7 @@ def test_error_location(query: str, error: type[Exception], location: str) -> No
     other = pl.DataFrame({"b": [1]})
     with pytest.raises(error) as exc:
         pl.sql(query, eager=True)
-    message = str(exc.value)
-    assert f"\n\n{location}" in message
-    plan = message.find("Resolved plan")
-    assert plan == -1 or message.index(location) < plan
+    assert exc.value.__notes__[0].lstrip("\n").startswith(location)
 
 
 def test_error_location_on_a_long_line() -> None:
@@ -47,7 +44,7 @@ def test_error_location_on_a_long_line() -> None:
     columns = ", ".join(f"a AS c{i}" for i in range(40))
     with pytest.raises(SQLInterfaceError) as exc:
         pl.sql(f"SELECT {columns}, LEN(s), {columns} FROM df", eager=True)
-    line, caret = str(exc.value).split("\n\n")[1].split("\n")[1:3]
+    line, caret = exc.value.__notes__[0].lstrip("\n").split("\n")[1:3]
     assert line.startswith("LINE 1: ...")
     assert line.endswith("...")
     assert len(line) <= len("LINE 1: ") + 106
@@ -57,10 +54,7 @@ def test_error_location_on_a_long_line() -> None:
 def test_error_hint() -> None:
     with pytest.raises(SQLInterfaceError) as exc:
         pl.sql("SELECT LEN('x')", eager=True)
-    message = str(exc.value)
     # The location, then the hint, then the plan.
-    location = message.index("\n\nSQL at line 1, column 8:")
-    hint = message.index("\n\nHint: use LENGTH instead")
-    plan = message.find("Resolved plan")
-    assert location < hint
-    assert plan == -1 or hint < plan
+    location, hint, *_ = (note.lstrip("\n") for note in exc.value.__notes__)
+    assert location.startswith("SQL at line 1, column 8:")
+    assert hint == "Hint: use LENGTH instead"

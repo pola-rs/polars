@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use futures::TryStreamExt;
 use object_store::path::Path;
-use polars_error::{PolarsResult, polars_bail, polars_err};
+use polars_error::{PolarsContext, PolarsResult, polars_bail, polars_err};
 use polars_utils::pl_path::{CloudScheme, PlPath, PlRefPath};
 use polars_utils::pl_str::PlSmallStr;
 use regex::Regex;
@@ -263,7 +263,7 @@ pub async fn glob(
         })
         .await
         // Name the glob.
-        .map_err(|e| e.wrap_msg(|e| format!("listing glob {url} failed: {e}")))?;
+        .with_context(|| format!("listing glob {url} failed"))?;
 
     locations.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(locations

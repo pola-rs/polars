@@ -146,12 +146,12 @@ pub type ParquetResult<T> = std::result::Result<T, ParquetError>;
 
 impl From<ParquetError> for polars_error::PolarsError {
     fn from(e: ParquetError) -> polars_error::PolarsError {
-        polars_error::PolarsError::ComputeError(format!("parquet: {e}").into())
+        polars_error::to_compute_err(e).context("parquet")
     }
 }
 
 impl From<polars_error::PolarsError> for ParquetError {
     fn from(e: polars_error::PolarsError) -> ParquetError {
-        ParquetError::OutOfSpec(format!("OOM: {e}"))
+        ParquetError::OutOfSpec(format!("OOM: {e:#}"))
     }
 }

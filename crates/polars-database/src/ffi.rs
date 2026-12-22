@@ -7,7 +7,7 @@ use std::sync::Arc;
 use polars_arrow::datatypes::{ArrowDataType, Field as ArrowField};
 use polars_arrow::ffi as arrow_ffi;
 use polars_core::prelude::*;
-use polars_error::{PolarsError, PolarsResult, polars_bail};
+use polars_error::{PolarsError, PolarsErrorKind, PolarsResult, polars_bail};
 use polars_io_ext_ffi::common::{ArrowSchema, FfiError, FfiErrorKind, FfiResult};
 
 use crate::PACKAGE_NAME;
@@ -38,34 +38,25 @@ pub unsafe fn release_handle<T>(ptr: *const c_void) {
     drop(unsafe { Arc::from_raw(ptr as *const T) });
 }
 
-/// The kind and message of a Polars error. The message has no kind prefix: the host raises the
-/// error as the same kind, which adds it.
-fn flatten_error(e: &PolarsError) -> (FfiErrorKind, String) {
-    use PolarsError as E;
-    match e {
-        E::Context { error, msg } => {
-            let (kind, inner) = flatten_error(error);
-            (kind, format!("{inner}: {msg}"))
-        },
-        E::Attached { .. } => flatten_error(&e.clone().inline_attachments()),
-        E::ColumnNotFound(m) => (FfiErrorKind::COLUMN_NOT_FOUND, m.to_string()),
-        E::ComputeError(m) => (FfiErrorKind::COMPUTE, m.to_string()),
-        E::InvalidOperation(m) => (FfiErrorKind::INVALID_OPERATION, m.to_string()),
-        E::SchemaMismatch(m) => (FfiErrorKind::SCHEMA_MISMATCH, m.to_string()),
-        E::ShapeMismatch(m) => (FfiErrorKind::SHAPE_MISMATCH, m.to_string()),
-        E::NoData(m) => (FfiErrorKind::NO_DATA, m.to_string()),
-        E::OutOfBounds(m) => (FfiErrorKind::OUT_OF_BOUNDS, m.to_string()),
-        E::Duplicate(m) => (FfiErrorKind::DUPLICATE, m.to_string()),
-        E::SQLInterface(m) => (FfiErrorKind::SQL_INTERFACE, m.to_string()),
-        E::SQLSyntax(m) => (FfiErrorKind::SQL_SYNTAX, m.to_string()),
-        E::IO { .. } => (FfiErrorKind::IO, e.to_string()),
-        e => (FfiErrorKind::OTHER, e.to_string()),
-    }
-}
-
+/// The kind of a Polars error, and its text. The text is the message of the error and of its
+/// causes, followed by the notes.
 pub fn to_ffi_error(e: &PolarsError) -> FfiError {
-    let (kind, msg) = flatten_error(e);
-    FfiError::new(kind, msg)
+    use PolarsErrorKind as K;
+    let kind = match e.reported_kind() {
+        K::ColumnNotFound => FfiErrorKind::COLUMN_NOT_FOUND,
+        K::ComputeError => FfiErrorKind::COMPUTE,
+        K::InvalidOperation => FfiErrorKind::INVALID_OPERATION,
+        K::SchemaMismatch => FfiErrorKind::SCHEMA_MISMATCH,
+        K::ShapeMismatch => FfiErrorKind::SHAPE_MISMATCH,
+        K::NoData => FfiErrorKind::NO_DATA,
+        K::OutOfBounds => FfiErrorKind::OUT_OF_BOUNDS,
+        K::Duplicate => FfiErrorKind::DUPLICATE,
+        K::SQLInterface => FfiErrorKind::SQL_INTERFACE,
+        K::SQLSyntax => FfiErrorKind::SQL_SYNTAX,
+        K::IO(_) => FfiErrorKind::IO,
+        _ => FfiErrorKind::OTHER,
+    };
+    FfiError::new(kind, e.report())
 }
 
 /// The plugin's Polars has a config of its own: follow the host's settings, which Polars'
@@ -136,4 +127,31 @@ pub fn struct_field_to_schema(field: &ArrowField) -> PolarsResult<Schema> {
         polars_bail!(ComputeError: "expected an Arrow struct schema, got {:?}", field.dtype());
     };
     Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_error_has_kind_and_report() {
+        let error = polars_err!(ColumnNotFound: "x")
+            .context("outer")
+            .with_hint("h");
+        let ffi = to_ffi_error(&error);
+        assert_eq!(ffi.kind(), FfiErrorKind::COLUMN_NOT_FOUND);
+        assert_eq!(ffi.message(), "outer: x\n\nHint: h");
+    }
+
+    #[test]
+    fn ffi_error_of_nested_error() {
+        let nested = polars_err!(NoData: "no token").with_hint("log in");
+        let error = PolarsError::from_error(
+            PolarsErrorKind::ComputeError,
+            std::io::Error::other(std::io::Error::other(nested)),
+        );
+        let ffi = to_ffi_error(&error);
+        assert_eq!(ffi.kind(), FfiErrorKind::NO_DATA);
+        assert_eq!(ffi.message(), "no token\n\nHint: log in");
+    }
 }

@@ -377,14 +377,11 @@ where
                     if unions.is_empty() {
                         return e;
                     }
-                    e.context(
-                        format!(
-                            "the schema has union columns ({}); in JSON a union is an object \
-                             whose only key is its variant, e.g. {{\"<variant>\": value}}",
-                            unions.join(", ")
-                        )
-                        .into(),
-                    )
+                    e.with_hint(format!(
+                        "the schema has union columns ({}); {}",
+                        unions.join(", "),
+                        DataType::JSON_UNION_HINT
+                    ))
                 };
                 let arr = polars_json::json::deserialize(
                     json_value,

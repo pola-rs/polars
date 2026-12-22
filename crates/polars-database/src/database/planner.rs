@@ -647,7 +647,7 @@ pub fn resolve_scan(
         }
         let blocker = match &facts {
             Ok(facts) => wrap_blocker(facts, dialect).map(PlSmallStr::from),
-            Err(e) => Some(format!("the query could not be inspected: {e}").into()),
+            Err(e) => Some(format!("the query could not be inspected: {e:#}").into()),
         };
         query = QueryDiscovery {
             wrappable: blocker.is_none(),
@@ -2167,7 +2167,7 @@ pub(crate) fn explain_sqlite_error(config: &DatabaseScanConfig, err: PolarsError
     if config.dialect != DialectName::Sqlite {
         return err;
     }
-    let text = err.to_string();
+    let text = format!("{err:#}");
     // On a connection the user opened, the driver's own frame of a batch holding a blob next to
     // numbers fails before the batch is checked (`check_sqlite_blobs`).
     let mixed = text.contains("supertype") && text.contains("binary");
@@ -2190,13 +2190,13 @@ pub(crate) fn explain_sqlite_error(config: &DatabaseScanConfig, err: PolarsError
     if blobs.is_empty() {
         return err;
     }
-    polars_err!(
-        ComputeError:
-        "{err}\n\nIf the query itself doesn't fail, the column(s) {} are read as Binary, \
+    err.with_kind(PolarsErrorKind::ComputeError)
+        .with_hint(format!(
+            "If the query itself doesn't fail, the column(s) {} are read as Binary, \
         but hold a value that isn't a blob (a number or text): drivers would read it as \
         text, as NULL or rounded. {SQLITE_BLOB_ADVICE}",
-        blobs.join(", ")
-    )
+            blobs.join(", ")
+        ))
 }
 
 /// The columns of a SQLite scan that [`decode_sqlite_reals`] decodes.
@@ -3393,14 +3393,13 @@ fn discover_schema(
         let connectorx_array = |e: PolarsError| {
             if matches!(backend, BackendKind::ConnectorX)
                 && dialect == DialectName::Clickhouse
-                && e.to_string()
-                    .contains("column types must match schema types")
+                && format!("{e:#}").contains("column types must match schema types")
             {
                 polars_err!(
                     InvalidOperation:
                     "ConnectorX can't read an array of decimals from ClickHouse (a column of \
                     this query's result): leave it out of the query, or pin another driver, \
-                    e.g. driver=\"adbc\" or \"clickhouse_connect\" ({e})"
+                    e.g. driver=\"adbc\" or \"clickhouse_connect\" ({e:#})"
                 )
             } else {
                 e
@@ -3435,7 +3434,7 @@ fn discover_schema(
                     InvalidOperation:
                     "the schema of this query can't be found without running it, which the \
                     read would then do again; pass schema=..., or write the query so that \
-                    it can go inside a derived table: {e}"
+                    it can go inside a derived table: {e:#}"
                 ),
             }
         },
@@ -3567,7 +3566,9 @@ fn discover_schema(
             Err(e) if sample_types && !classes => {
                 let sql = render(class_items())?;
                 if verbose() {
-                    eprintln!("[scan_database]: the sample failed ({e}); typing by classes: {sql}");
+                    eprintln!(
+                        "[scan_database]: the sample failed ({e:#}); typing by classes: {sql}"
+                    );
                 }
                 classes = true;
                 session.query(&sql)?

@@ -104,7 +104,7 @@ pub fn compress(
         CompressionOptions::Zstd(level) => {
             let level = level.map(|v| v.compression_level()).unwrap_or_default();
             polars_utils::compression::zstd::compress(input_buf, output_buf, level)
-                .map_err(|e| ParquetError::InvalidParameter(e.to_string()))
+                .map_err(|e| ParquetError::InvalidParameter(format!("{e:#}")))
         },
         #[cfg(not(feature = "zstd"))]
         CompressionOptions::Zstd(_) => Err(ParquetError::FeatureNotActive(
@@ -141,7 +141,7 @@ pub fn decompress(
             output_buf.truncate(start);
             output_buf.reserve(output_len);
             let written = polars_utils::compression::zstd::decompress(input_buf, output_buf)
-                .map_err(|e| ParquetError::oos(e.to_string()))?;
+                .map_err(|e| ParquetError::oos(format!("{e:#}")))?;
             if written != output_len {
                 return Err(ParquetError::oos(
                     "zstd decompressed size does not match the page size",

@@ -124,7 +124,7 @@ impl QueryObserver for PolarsCloudObserver {
         polars_utils::python_stack::attach(|py| {
             let _ = self
                 .observer
-                .call_method1(py, "on_query_failed", (self.query_id, err.to_string()))
+                .call_method1(py, "on_query_failed", (self.query_id, err.report()))
                 .inspect_err(|err| {
                     eprintln!("[PolarsCloudObserver]: on_query_failed failed: {err}");
                 });

@@ -264,9 +264,8 @@ pub(crate) fn construction_error(err: PolarsError) -> PyErr {
     if err.kind() == PolarsErrorKind::InvalidOperation {
         return PyPolarsErr::from(err).into();
     }
-    PyTypeError::new_err(format!(
-        "{err}\n\nHint: Try setting `strict=False` to allow passing data with mixed types."
-    ))
+    let err = err.with_hint("Try setting `strict=False` to allow passing data with mixed types.");
+    PyTypeError::new_err(err.report())
 }
 
 #[pymethods]

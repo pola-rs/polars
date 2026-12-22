@@ -46,7 +46,7 @@ fn resolve_reading(ctx: &mut SQLContext, query: &str, rows: &DataFrame) -> SqlAc
 fn resolve_error(ctx: &mut SQLContext, query: &str, params: &QueryParams) -> String {
     match ctx.resolve(query, vec![], params) {
         Ok(_) => panic!("{query}: resolved"),
-        Err(e) => e.to_string(),
+        Err(e) => e.report(),
     }
 }
 
@@ -384,7 +384,7 @@ fn resolve_context_changes_unapplied() {
 fn execute_error(ctx: &mut SQLContext, query: &str) -> String {
     match ctx.execute(query) {
         Ok(_) => panic!("{query}: executed"),
-        Err(e) => e.to_string(),
+        Err(e) => e.report(),
     }
 }
 
