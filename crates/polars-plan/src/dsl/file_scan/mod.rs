@@ -32,6 +32,11 @@ pub(crate) use field_selection::insert_merged;
 pub use field_selection::{FieldSelection, ScanFieldSelection};
 mod dataset;
 pub use dataset::Dataset;
+mod table_dataset;
+pub use table_dataset::{
+    OpenTableFn, PinnedTable, ScanRequest, ScanResponse, TableDataset, TableFormat,
+    TableOpenOptions, TableScanProvider,
+};
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -84,6 +89,10 @@ pub enum FileScanDsl {
         dataset_object: Arc<python_dataset::PythonDatasetProvider>,
     },
 
+    TableDataset {
+        table: Arc<TableDataset>,
+    },
+
     #[cfg(feature = "scan_lines")]
     Lines {
         name: PlSmallStr,
@@ -108,6 +117,24 @@ pub enum FileScanDsl {
 const _: () = {
     assert!(std::mem::size_of::<FileScanIR>() <= 80);
 };
+
+/// The largest of `sizes`, the footer read sizes of IPC scans. `None` stands for the default
+/// size, and is returned if the default is the largest.
+#[cfg(feature = "ipc")]
+fn largest_footer_read_size(
+    sizes: impl Iterator<Item = Option<std::num::NonZeroUsize>>,
+) -> Option<std::num::NonZeroUsize> {
+    let default = polars_io::configs::cloud_footer_read_size();
+    let mut largest: Option<std::num::NonZeroUsize> = None;
+    let mut any_default = false;
+    for size in sizes {
+        match size {
+            Some(size) => largest = largest.max(Some(size)),
+            None => any_default = true,
+        }
+    }
+    largest.filter(|size| !any_default || size.get() > default)
+}
 
 /// Footer metadata retained per scan source.
 ///
@@ -345,9 +372,22 @@ pub enum FileScanIR {
         options: IpcScanOptions,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
         metadata: Option<Arc<polars_arrow::io::ipc::read::FileMetadata>>,
+        /// Size in bytes of the first request for a file's footer, read from the end of the file.
+        /// Applies to every file of the scan.
+        ///
+        /// A footer larger than this takes a second request. If the size covers the whole file,
+        /// that one request also serves the record batches, and no further request is made.
+        /// Values below 10, the size of the footer length plus the magic bytes, are raised to 10.
+        ///
+        /// Has no effect on a source that is already in memory or memory-mapped. `None` uses
+        /// `POLARS_CLOUD_FOOTER_READ_SIZE`, which defaults to 256 KiB.
+        ///
+        /// Scans that are read as one take the largest size of them: a first request that is
+        /// too large costs bytes, one that is too small costs a second request per file.
+        #[cfg_attr(feature = "serde", serde(default))]
+        footer_read_size: Option<std::num::NonZeroUsize>,
     },
 
-    #[strum(serialize = "PythonDataset")]
     Dataset {
         dataset: Dataset,
         cached_ir: Arc<Mutex<Option<ExpandedDataset>>>,
@@ -374,6 +414,14 @@ pub enum FileScanIR {
 }
 
 impl FileScanIR {
+    /// The kind of scan in a printed plan.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Dataset { dataset, .. } => dataset.scan_name(),
+            scan => scan.into(),
+        }
+    }
+
     pub fn flags(&self) -> ScanFlags {
         match self {
             #[cfg(feature = "csv")]
@@ -477,7 +525,24 @@ impl FileScanIR {
                     bytes_per_source: bytes.map(Buffer::from),
                 }
             },
-            // Csv and NDJson have no per-source state, Ipc `metadata` belongs to source 0.
+            #[cfg(feature = "ipc")]
+            Self::Ipc {
+                options, metadata, ..
+            } => Self::Ipc {
+                options: options.clone(),
+                // `metadata` belongs to source 0.
+                metadata: metadata.clone(),
+                footer_read_size: largest_footer_read_size(parts.iter().map(|(scan_type, _)| {
+                    let Self::Ipc {
+                        footer_read_size, ..
+                    } = scan_type
+                    else {
+                        unreachable!()
+                    };
+                    *footer_read_size
+                })),
+            },
+            // Csv and NDJson have no per-source state.
             _ => first.clone(),
         }
     }
@@ -512,6 +577,7 @@ impl FileScanIR {
             Self::Ipc {
                 options: _,
                 metadata,
+                footer_read_size: _,
             } => {
                 if first_file_dropped {
                     *metadata = None;
@@ -1223,6 +1289,7 @@ mod _file_scan_eq_hash {
         Ipc {
             options: &'a polars_io::prelude::IpcScanOptions,
             metadata: Option<usize>,
+            footer_read_size: Option<std::num::NonZeroUsize>,
         },
 
         Dataset {
@@ -1276,9 +1343,14 @@ mod _file_scan_eq_hash {
                 },
 
                 #[cfg(feature = "ipc")]
-                FileScanIR::Ipc { options, metadata } => FileScanEqHashWrap::Ipc {
+                FileScanIR::Ipc {
+                    options,
+                    metadata,
+                    footer_read_size,
+                } => FileScanEqHashWrap::Ipc {
                     options,
                     metadata: metadata.as_ref().map(arc_as_ptr),
+                    footer_read_size: *footer_read_size,
                 },
 
                 FileScanIR::Dataset { dataset, cached_ir } => FileScanEqHashWrap::Dataset {
@@ -1626,5 +1698,33 @@ impl CastColumnsPolicy {
         }
 
         mismatch_err("")
+    }
+}
+
+#[cfg(all(test, feature = "ipc"))]
+mod footer_read_size_tests {
+    use std::num::NonZeroUsize;
+
+    use super::largest_footer_read_size;
+
+    #[test]
+    fn largest_footer_read_size_of_scans() {
+        let size = |bytes| Some(NonZeroUsize::new(bytes).unwrap());
+        let default = polars_io::configs::cloud_footer_read_size();
+
+        assert_eq!(
+            largest_footer_read_size([size(4096), size(64), size(8192)].into_iter()),
+            size(8192)
+        );
+        // The default is larger than the set sizes, so it stays in use.
+        assert_eq!(
+            largest_footer_read_size([size(4096), None].into_iter()),
+            None
+        );
+        assert_eq!(
+            largest_footer_read_size([None, size(default + 1)].into_iter()),
+            size(default + 1)
+        );
+        assert_eq!(largest_footer_read_size([None, None].into_iter()), None);
     }
 }

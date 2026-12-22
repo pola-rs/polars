@@ -37,7 +37,7 @@ use sqlparser::ast::{
     SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, Set, SetExpr, SetOperator,
     SetQuantifier, Spanned, SqlOption, Statement, TableAlias, TableAliasColumnDef, TableFactor,
     TableObject, TableWithJoins, Truncate, TruncateTableTarget, UnaryOperator as SQLUnaryOperator,
-    Update, Value as SQLValue, ValueWithSpan, Values, Visitor, VisitorMut,
+    Update, Use, Value as SQLValue, ValueWithSpan, Values, Visitor, VisitorMut,
     WildcardAdditionalOptions, WindowSpec, WindowType, With,
 };
 use sqlparser::tokenizer::Token;
@@ -48,11 +48,12 @@ use crate::action::{
 };
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
-    CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
-    PartitionOverwrite, RewrittenName, alter_table_column, alter_table_properties, call_parts,
-    create_schema_options, create_table_columns, create_table_options, create_table_partitioning,
-    display_name, hint_unsupported_part, name_parts, name_position, refuse_at_alias,
-    refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
+    CatalogSpellings, CatalogStatement, CatalogTable, CurrentCatalog, MergeClausePlan, MergePlan,
+    MergeSourcePlan, PartitionOverwrite, RewrittenName, alter_table_column, alter_table_properties,
+    ambiguous_name_error, call_parts, create_schema_options, create_table_columns,
+    create_table_options, create_table_partitioning, display_name, hint_unsupported_part,
+    name_parts, name_position, partition_entries, refuse_at_alias, refuse_at_name,
+    rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
@@ -457,6 +458,8 @@ pub struct SQLContext {
     views: Arc<RwLock<PlHashMap<String, Arc<View>>>>,
     /// The plans of the views the current statement reads, shared by all its contexts.
     view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
+    /// The tables that the current statement reads by path, shared by all its contexts.
+    table_datasets: Arc<Mutex<PlHashMap<PlRefPath, Arc<TableDataset>>>>,
     /// The views being planned, outermost first.
     views_in_progress: Vec<String>,
     pub(crate) function_registry: Arc<dyn FunctionRegistry>,
@@ -523,7 +526,7 @@ pub struct SQLContext {
     expanded_macros: bool,
     /// What `INSERT OVERWRITE` of a catalog table replaces (`SET partition_overwrite`).
     partition_overwrite: PartitionOverwrite,
-    /// Whether the context runs one statement, which a `SET` would not outlive.
+    /// Whether the context runs one statement, which a `SET` or `USE` would not outlive.
     single_statement: bool,
 }
 
@@ -586,6 +589,7 @@ impl Default for SQLContext {
             macros: Default::default(),
             expanded_macros: false,
             view_frames: Default::default(),
+            table_datasets: Default::default(),
             views_in_progress: Default::default(),
             cte_map: Default::default(),
             table_aliases: Default::default(),
@@ -694,6 +698,22 @@ impl SQLContext {
         self.catalogs.set_default(name)
     }
 
+    /// The default catalog and the current namespace, which names without them refer to.
+    pub fn current_catalog(&self) -> Option<(String, Option<Vec<String>>)> {
+        let current = self.catalogs.current()?;
+        Some((current.catalog.clone(), current.namespace.clone()))
+    }
+
+    /// Set the default catalog and the current namespace, as [`SQLContext::current_catalog`] gave
+    /// them; `None` for none.
+    pub fn set_current_catalog(
+        &mut self,
+        current: Option<(String, Option<Vec<String>>)>,
+    ) -> PolarsResult<()> {
+        self.catalogs
+            .set_current(current.map(|(catalog, namespace)| CurrentCatalog { catalog, namespace }))
+    }
+
     /// Detach a catalog (exact name, else ignoring case), returning the name it had.
     pub fn unregister_catalog(&mut self, name: &str) -> Option<String> {
         self.catalogs.unregister(name)
@@ -766,7 +786,9 @@ impl SQLContext {
         let stmt = match iceberg_alter::parse_single_statement_or_alter(query)? {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => {
-                return Ok(Parsed::Catalog(self.catalog_iceberg_alter(&alter)?, None));
+                let statement = self.catalog_iceberg_alter(&alter)?;
+                self.check_unambiguous(&statement)?;
+                return Ok(Parsed::Catalog(statement, None));
             },
             Err(OtherStatement::Macro(stmt)) => return Ok(Parsed::Macro(stmt)),
         };
@@ -785,7 +807,11 @@ impl SQLContext {
         let statement = take_write_version(&mut described)
             .and_then(|branch| {
                 let statement = self.describe_catalog_statement(&described)?;
-                with_write_branch(statement, branch)
+                let statement = with_write_branch(statement, branch)?;
+                statement
+                    .iter()
+                    .try_for_each(|s| self.check_unambiguous(s))?;
+                Ok(statement)
             })
             .map_err(|e| locate_in_expanded(e, expanded, query))?;
         let Some(statement) = statement else {
@@ -1261,6 +1287,7 @@ impl SQLContext {
                 if_exists,
             } => self.macros.drop(&name, table, if_exists)?,
             ContextEdit::SetPartitionOverwrite(mode) => self.partition_overwrite = mode,
+            ContextEdit::Use(parts) => self.catalogs.use_name(&parts)?,
             ContextEdit::Nothing => {},
         }
         Ok(())
@@ -1282,12 +1309,14 @@ impl SQLContext {
                 columns,
                 query: _,
                 overwrite,
+                partition,
             } => CatalogAction::Write {
                 name,
                 table,
                 columns,
                 rows: Box::new(self.plan_catalog_source(source, sql)?),
                 overwrite,
+                partition,
             },
             CatalogStatement::CreateTable {
                 name,
@@ -1783,7 +1812,18 @@ impl SQLContext {
     fn parse_catalog_dml_keeping_clock(&mut self, query: &str) -> PolarsResult<Statement> {
         let mut stmt = parse_single_statement(query)?;
         // The written branch is scanned under the table's name.
-        take_write_version(&mut stmt)?;
+        let version = take_write_version(&mut stmt)?;
+        if let (Some(version), Statement::Delete(_) | Statement::Update(_)) = (version, &stmt)
+            && (self.catalog_tables.keys())
+                .any(|name| !matches!(self.registered_table_key(name), Ok(None)))
+        {
+            // A registered table has that name, so the branch is scanned under its versioned name.
+            stmt = parse_single_statement(query)?;
+            let tables = std::mem::take(&mut self.catalog_tables).into_iter();
+            self.catalog_tables = tables
+                .map(|(name, lf)| (format!("{name}.{}", version.marker()), lf))
+                .collect();
+        }
         self.expanded_macros = self.macros.expand(&mut stmt)?;
         self.catalog_spellings = self.rewrite_catalog_names(&mut stmt)?.1;
         desugar_quantified_subqueries(&mut stmt);
@@ -2273,11 +2313,12 @@ impl SQLContext {
         Ok(res?.logical_plan)
     }
 
-    /// Give the statement about to be planned its own clock and view plans, which its nested
-    /// contexts share.
+    /// Give the statement about to be planned its own clock, view plans and tables, which its
+    /// nested contexts share.
     fn start_statement(&mut self) {
         self.statement_time = Default::default();
         self.view_frames = Default::default();
+        self.table_datasets = Default::default();
     }
 
     fn clear_statement_state(&mut self) {
@@ -2285,6 +2326,7 @@ impl SQLContext {
         self.cte_map.clear();
         self.params = Default::default();
         self.view_frames = Default::default();
+        self.table_datasets = Default::default();
         self.catalog_tables.clear();
         self.catalog_names.clear();
         self.catalog_spellings.clear();
@@ -2296,6 +2338,15 @@ impl SQLContext {
         self.named_windows.clear();
         // a failed statement may not have restored it
         self.group_scope = Default::default();
+    }
+
+    /// The Iceberg table with its metadata file at `path`, which a statement opens once.
+    pub(crate) fn iceberg_table(&self, path: PlRefPath) -> Arc<TableDataset> {
+        let mut datasets = self.table_datasets.lock().unwrap();
+        datasets
+            .entry(path.clone())
+            .or_insert_with(|| Arc::new(TableDataset::iceberg(path, TableOpenOptions::default())))
+            .clone()
     }
 
     /// The value of the query parameter `placeholder` that has no SQL literal form.
@@ -2343,7 +2394,7 @@ impl SQLContext {
         self
     }
 
-    /// Refuse a `SET`, as the context runs one statement.
+    /// Refuse `SET` and `USE`, as the context runs one statement.
     pub fn set_single_statement(&mut self) {
         self.single_statement = true;
     }
@@ -2367,6 +2418,7 @@ impl SQLContext {
             table_map: Arc::new(RwLock::new(self.table_map.read().unwrap().clone())),
             views: self.views.clone(),
             view_frames: self.view_frames.clone(),
+            table_datasets: self.table_datasets.clone(),
             views_in_progress: self.views_in_progress.clone(),
             macros: self.macros.clone(),
             expanded_macros: self.expanded_macros,
@@ -2456,6 +2508,16 @@ impl SQLContext {
                 ContextEdit::SetPartitionOverwrite(partition_overwrite_of(set)?),
                 df! { "Response" => [set.to_string()] }?.lazy(),
             )),
+            Statement::Use(Use::Object(name)) => {
+                let parts = name_parts(name).filter(|parts| parts.iter().all(|p| !p.is_empty()));
+                let Some(parts) = parts else {
+                    polars_bail!(SQLInterface: "invalid name '{}' in USE", name)
+                };
+                Ok(ContextChange::responding(
+                    ContextEdit::Use(parts),
+                    df! { "Response" => [stmt.to_string()] }?.lazy(),
+                ))
+            },
             _ => unreachable!("`statement_kind` gives no other statement a context change"),
         }
     }
@@ -2542,6 +2604,13 @@ impl SQLContext {
                 polars_ensure!(
                     !self.single_statement,
                     SQLInterface: "`SET` has no effect here, as the context runs one statement; use it with `SQLContext.execute`"
+                );
+                StatementKind::Context
+            },
+            Statement::Use(Use::Object(_)) => {
+                polars_ensure!(
+                    !self.single_statement,
+                    SQLInterface: "`USE` has no effect here, as the context runs one statement; use it with `SQLContext.execute`"
                 );
                 StatementKind::Context
             },
@@ -2890,6 +2959,7 @@ impl SQLContext {
             table_map: self.table_map.clone(),
             views: self.views.clone(),
             view_frames: self.view_frames.clone(),
+            table_datasets: self.table_datasets.clone(),
             views_in_progress,
             macros: self.macros.clone(),
             function_registry: self.function_registry.clone(),
@@ -4015,6 +4085,26 @@ impl SQLContext {
         Ok(Some((tbl, table)))
     }
 
+    /// Refuse a change of a catalog table whose dotted name a registered table has, as a read
+    /// does. With a time travel clause, the name is the catalog table's alone.
+    fn check_unambiguous(&self, statement: &CatalogStatement) -> PolarsResult<()> {
+        let (CatalogStatement::DropTable { name, table, .. }
+        | CatalogStatement::AlterTable { name, table, .. }
+        | CatalogStatement::Insert { name, table, .. }
+        | CatalogStatement::Delete { name, table, .. }
+        | CatalogStatement::Update { name, table, .. }
+        | CatalogStatement::Merge { name, table, .. }
+        | CatalogStatement::Truncate { name, table, .. }) = statement
+        else {
+            return Ok(());
+        };
+        let full_name = table.full_name();
+        if table.branch.is_none() && self.registered_table_key(&full_name.join("."))?.is_some() {
+            return Err(ambiguous_name_error(name, &full_name));
+        }
+        Ok(())
+    }
+
     /// The catalog statement of an `ALTER TABLE`, if its name resolves to a catalog table.
     fn catalog_alter_table(&self, alter: &AlterTable) -> PolarsResult<Option<CatalogStatement>> {
         let Some((name, table)) = self.catalog_change_target(&alter.name)? else {
@@ -4176,12 +4266,27 @@ impl SQLContext {
         let Some(source) = insert_source(insert, outer)? else {
             polars_bail!(SQLInterface: "`INSERT ... DEFAULT VALUES` is not supported")
         };
+        let partition = partition_entries(insert)?;
+        if !partition.is_empty() {
+            polars_ensure!(
+                insert.columns.is_empty(),
+                SQLInterface: "a column list with `PARTITION (...)` is not supported; leave it out and give the other columns in table order"
+            );
+            let valueless = partition.iter().find(|entry| entry.value.is_none());
+            if let (Some(entry), PartitionOverwrite::Static) = (valueless, self.partition_overwrite)
+            {
+                polars_bail!(
+                    SQLInterface: "`PARTITION ({})` without a value needs `SET partition_overwrite = 'dynamic'`; static mode takes a value for each entry", entry.column
+                );
+            }
+        }
         Ok(Some(CatalogStatement::Insert {
             name: tbl,
             table,
             columns: insert_columns(insert)?,
             query: catalog_query_sql(&source)?,
             overwrite: insert.overwrite.then_some(self.partition_overwrite),
+            partition,
         }))
     }
 
@@ -4204,6 +4309,10 @@ impl SQLContext {
         let Some(query) = insert_source(insert, outer)? else {
             polars_bail!(SQLInterface: "`INSERT ... DEFAULT VALUES` is not supported")
         };
+        polars_ensure!(
+            insert.partitioned.is_none(),
+            SQLInterface: "`{} ... PARTITION (...)` is supported only for catalog tables", statement
+        );
         // A VALUES list reads no table, so its rows are computed when the change is applied.
         let reads_no_table = match query.body.as_ref() {
             SetExpr::Values(values) => !values
@@ -4704,8 +4813,8 @@ impl SQLContext {
     }
 
     /// The catalog statement of a `CALL [<catalog>.]system.<procedure>(...)`. The `table`
-    /// argument is a table of the procedure's catalog: `'ns.t'`, or `'t'` in the catalog's
-    /// default namespace.
+    /// argument is a table of the procedure's catalog: `'ns.t'`, or `'t'` in the current namespace
+    /// for the default catalog, in the `default_namespace` for another one.
     fn catalog_call(&self, function: &Function) -> PolarsResult<CatalogStatement> {
         let CallParts {
             name: parts,
@@ -12496,15 +12605,10 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
     for (found, clause) in refused {
         polars_ensure!(!found, SQLInterface: "{} is not supported", clause);
     }
-    if insert.partitioned.is_some() {
-        let hint = match insert.overwrite {
-            true => {
-                "; on a catalog table, `SET partition_overwrite = 'dynamic'` makes `INSERT OVERWRITE` replace only the partitions written"
-            },
-            false => "",
-        };
-        polars_bail!(SQLInterface: "`{} ... PARTITION (...)` is not supported{}", statement, hint);
-    }
+    polars_ensure!(
+        insert.partitioned.is_none() || insert.overwrite,
+        SQLInterface: "`INSERT ... PARTITION (...)` is not supported; give the partition columns in the query"
+    );
     polars_ensure!(
         insert.after_columns.is_empty()
             && insert.output.is_none()
