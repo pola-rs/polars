@@ -121,8 +121,13 @@ pub fn _iceberg_plugin_files_for_testing(
 /// Why the statistics of a table with a name mapping can be those of other columns, or `None`.
 /// Workaround for reused column names (#30689).
 #[pyfunction]
-pub fn _iceberg_reused_name(mapping: &str, schemas: Vec<String>) -> Option<String> {
-    polars_iceberg_host::find_reused_name(mapping, schemas.iter().map(|s| s.as_str()))
+pub fn _iceberg_reused_name(
+    mapping: &str,
+    schemas: Vec<String>,
+    read_schema: &str,
+) -> Option<String> {
+    let schemas = schemas.iter().map(|s| s.as_str());
+    polars_iceberg_host::find_reused_name(mapping, schemas, read_schema)
         .map(|reused| reused.to_string())
 }
 

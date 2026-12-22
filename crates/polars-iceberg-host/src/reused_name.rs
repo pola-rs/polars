@@ -4,7 +4,7 @@
 //! after the upstream fix.
 use std::fmt;
 
-use polars_utils::aliases::{InitHashMaps, PlHashMap};
+use polars_utils::aliases::{InitHashMaps, PlHashMap, PlHashSet};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
@@ -43,10 +43,12 @@ impl fmt::Display for ReusedName {
 }
 
 /// Looks for a [`ReusedName`] in a table with the name mapping `mapping`, given all its `schemas`
-/// (both JSON). `None` also if they can't be read, and if the environment allows reused names.
+/// (all JSON). Only for a field that `read_schema` still has: the statistics of others are not
+/// used. `None` also if they can't be read, and if the environment allows reused names.
 pub fn find_reused_name<'a>(
     mapping: &str,
     schemas: impl IntoIterator<Item = &'a str>,
+    read_schema: &str,
 ) -> Option<ReusedName> {
     if std::env::var(ALLOW_VAR).is_ok_and(|v| v == "1") {
         return None;
@@ -54,7 +56,9 @@ pub fn find_reused_name<'a>(
     let mapping: Vec<Object<MappedField>> = parse(mapping)?;
     let mut mapped = PlHashMap::new();
     add_names(&mapping, None, &mut mapped);
-    (schemas.into_iter()).find_map(|schema| find_in_type(&parse(schema)?, None, &mapped))
+    let mut read_ids = PlHashSet::new();
+    add_ids(&parse(read_schema)?, &mut read_ids);
+    (schemas.into_iter()).find_map(|schema| find_in_type(&parse(schema)?, None, &mapped, &read_ids))
 }
 
 /// Without the recursion limit of `serde_json`, which nested columns can exceed.
@@ -77,19 +81,35 @@ fn add_names<'a>(fields: &'a [Object<MappedField>], parent: Option<i64>, out: &m
     }
 }
 
-fn find_in_type(ty: &Type, parent: Option<i64>, mapped: &MappedIds) -> Option<ReusedName> {
+fn add_ids(ty: &Type, out: &mut PlHashSet<i64>) {
+    if let Type::Struct { fields } = ty {
+        for field in fields {
+            out.insert(field.id);
+            add_ids(&field.ty, out);
+        }
+    }
+}
+
+fn find_in_type(
+    ty: &Type,
+    parent: Option<i64>,
+    mapped: &MappedIds,
+    read_ids: &PlHashSet<i64>,
+) -> Option<ReusedName> {
     let Type::Struct { fields } = ty else {
         return None;
     };
     fields
         .iter()
         .find_map(|field| match mapped.get(&(parent, field.name.as_str())) {
-            Some(&mapped_id) if mapped_id != field.id => Some(ReusedName {
-                name: field.name.clone(),
-                mapped_id,
-                schema_id: field.id,
-            }),
-            _ => find_in_type(&field.ty, Some(field.id), mapped),
+            Some(&mapped_id) if mapped_id != field.id && read_ids.contains(&field.id) => {
+                Some(ReusedName {
+                    name: field.name.clone(),
+                    mapped_id,
+                    schema_id: field.id,
+                })
+            },
+            _ => find_in_type(&field.ty, Some(field.id), mapped, read_ids),
         })
 }
 
@@ -120,8 +140,12 @@ mod tests {
         let long =
             |id: i64, name: &str| format!(r#"{{"id": {id}, "name": "{name}", "type": "long"}}"#);
         let find = |mapping: &str, schemas: &[String]| {
-            find_reused_name(mapping, schemas.iter().map(|s| s.as_str()))
-                .map(|r| (r.name, r.mapped_id, r.schema_id))
+            find_reused_name(
+                mapping,
+                schemas.iter().map(|s| s.as_str()),
+                schemas.last().unwrap(),
+            )
+            .map(|r| (r.name, r.mapped_id, r.schema_id))
         };
 
         let names = r#"[{"field-id": 1, "names": ["b"]}, {"field-id": 2, "names": ["a"]}]"#;

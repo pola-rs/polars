@@ -542,7 +542,7 @@ def name_mapping_by_field_id(tbl: Table) -> dict[int, list[str]] | None:
     return out
 
 
-def reused_name_reason(tbl: Table) -> str | None:
+def reused_name_reason(tbl: Table, read_schema: pyiceberg.schema.Schema) -> str | None:
     """
     Why file statistics of `tbl` can be those of other columns, with hints, or None.
 
@@ -560,7 +560,7 @@ def reused_name_reason(tbl: Table) -> str | None:
         return None
 
     schemas = [schema.model_dump_json() for schema in tbl.metadata.schemas]
-    return plr._iceberg_reused_name(mapping, schemas)
+    return plr._iceberg_reused_name(mapping, schemas, read_schema.model_dump_json())
 
 
 def filter_for_pyiceberg_reader(

@@ -11716,6 +11716,37 @@ def test_scan_iceberg_reused_name_in_name_mapping_30689(
 
 
 @pytest.mark.write_disk
+def test_scan_iceberg_dropped_name_in_name_mapping_30689(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()), NestedField(2, "b", LongType())
+        ),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [1, 2], "b": [1, 2]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    snapshot_id = tbl.current_snapshot().snapshot_id
+    with tbl.update_schema(allow_incompatible_changes=True) as update:
+        update.delete_column("a")
+    with tbl.update_schema() as update:
+        update.add_column("a", LongType())
+    tbl = catalog.load_table(tbl.name())
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    message = "not using file statistics"
+    capfd.readouterr()
+    assert pl.scan_iceberg(tbl).filter(pl.col("b") > 5).collect().is_empty()
+    assert message not in capfd.readouterr().err
+    # The old schema has the dropped field.
+    lf = pl.scan_iceberg(tbl, snapshot_id=snapshot_id)
+    assert lf.filter(pl.col("a").is_null()).collect().height == 2
+    assert message in capfd.readouterr().err
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
     from polars.io.iceberg.functions import _scan_iceberg_files
 
