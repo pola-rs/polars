@@ -77,8 +77,8 @@ def scan_iceberg(
         Scan the snapshot that was current on the main branch at this time, with its
         schema. A time without a time zone is in UTC, a date is its midnight, and a
         time in the future gives the current snapshot. The time is looked up in the
-        table's metadata log: earlier times are refused (see the table property
-        `write.metadata.previous-versions-max`).
+        table's snapshot log. It is refused if its snapshot has expired. If the log may
+        miss expired snapshots at that time, one older metadata file is read to check.
 
         .. warning::
             This functionality is considered **unstable**. It may be changed

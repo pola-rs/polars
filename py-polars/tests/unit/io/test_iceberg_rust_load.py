@@ -348,31 +348,27 @@ def test_rust_load_versions(
         f"snapshot {ids[2]}, current then, has expired"
     )
 
-    # A ref reads no other metadata file, a time the one current then.
+    # Only a time before a rollback reads another metadata file.
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     capfd.readouterr()
     pl.scan_iceberg(path, ref="t0").collect()
     pl.scan_iceberg(path, as_of=times[0]).collect()
+    pl.scan_iceberg(path, as_of=times[1]).collect()
     reads = [line for line in capfd.readouterr().err.splitlines() if "older" in line]
     assert len(reads) == 1
-    assert reads[0].endswith(tbl.metadata.metadata_log[1].metadata_file)
-    created = tbl.metadata.metadata_log[0]
-    _local(created.metadata_file).unlink()
-    created_at = datetime.fromtimestamp(created.timestamp_ms / 1000, UTC)
-    with pytest.raises(ValueError, match=r"metadata file .* could not be read"):
-        pl.scan_iceberg(path, as_of=created_at).collect()
+    assert reads[0].endswith(tbl.metadata.metadata_log[2].metadata_file)
 
     # The signature of a URL is not shown.
     url = f"{s3.endpoint}/old.json"
     signed = f"{url}?sig=s3cr3t"
     path = _edited(
-        tbl, lambda m: m["metadata-log"][0].update({"metadata-file": signed})
+        tbl, lambda m: m["metadata-log"][2].update({"metadata-file": signed})
     )
     sources: list[Any] = [path, StaticTable.from_metadata(path)]
     for source in sources:
         capfd.readouterr()
         with pytest.raises(ValueError, match=rf"{url} could not be read") as e:
-            pl.scan_iceberg(source, as_of=created_at).collect()
+            pl.scan_iceberg(source, as_of=times[1]).collect()
         lines = traceback.format_exception(e.value)
         assert not any(signed in line for line in lines)
         log = capfd.readouterr().err.splitlines()

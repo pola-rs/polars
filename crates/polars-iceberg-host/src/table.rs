@@ -146,8 +146,8 @@ impl IcebergTable {
         )
     }
 
-    /// The table at `version`, from the same metadata file. Reads an older metadata file for a
-    /// time. Blocking.
+    /// The table at `version`, from the same metadata file. A time can read an older metadata
+    /// file. Blocking.
     pub fn at(
         &self,
         version: &TableVersion,

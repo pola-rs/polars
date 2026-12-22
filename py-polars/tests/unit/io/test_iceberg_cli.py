@@ -438,10 +438,14 @@ def test_cli_read_iceberg_versions(
     )
     assert sorted(out.rows()) == [(0, 0), (1, None)]
 
-    # Planning holds the only blocking thread while the older metadata file is read.
+    # Before a rollback, a time reads an older metadata file. Planning holds the only
+    # blocking thread meanwhile.
+    before = tbl.history()[-1].timestamp_ms
+    tbl.manage_snapshots().rollback_to_snapshot(first).commit()
     monkeypatch.setenv("POLARS_MAX_BLOCKING_THREAD_COUNT", "1")
-    out = query(f"SELECT count(*) AS n FROM {scan}, as_of => TIMESTAMP '{stamp}')")
-    assert out.item() == 1
+    then = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=before)
+    scan = f"read_iceberg('{tbl.metadata_location}', as_of => '{then.isoformat()}')"
+    assert query(f"SELECT count(*) AS n FROM {scan}").item() == 2
 
 
 def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:

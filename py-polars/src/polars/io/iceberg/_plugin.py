@@ -218,7 +218,7 @@ def open_table(
         raise LoadedRefusal(msg, table.metadata_bytes())
     if kind == "timestamp":
         assert isinstance(value, int)
-        # After the check: a time reads an older metadata file.
+        # After the check: a time can read an older metadata file.
         table = table.at(
             timestamp=value, **table_storage(metadata_location, user_storage_options)
         )

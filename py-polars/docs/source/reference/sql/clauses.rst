@@ -260,16 +260,20 @@ branches are made with :ref:`ALTER TABLE <alter_table>`.
   nested namespaces needs the relative form, with the table's namespace as the current one.
 * ``[FOR] TIMESTAMP AS OF <ts>``, ``FOR SYSTEM_TIME AS OF <ts>`` or
   ``AT (TIMESTAMP => <ts>)``: the snapshot current on the main branch at that time, by
-  the commit times in the table's metadata log. A time without a time zone is UTC. For
-  a UTC offset, use ``TIMESTAMPTZ '...'`` or a string.
+  the table's snapshot log (``made_current_at`` in ``<table>$history``). A time without a
+  time zone is UTC. For a UTC offset, use ``TIMESTAMPTZ '...'`` or a string.
 
 Every spelling means the same. A branch is read with the table's current schema, the
 one writes to it use. A snapshot id, a tag or a time is read with the schema of its
-snapshot. A time is refused when its snapshot has expired, or when it is older than the
-metadata log (``write.metadata.previous-versions-max``). Only reads can travel: a
-``MERGE`` that reads its own table as of a version uses those rows as they were, so it
-can bring back deleted rows or overwrite newer values. On the table a write changes,
-``FOR VERSION AS OF '<branch>'`` names the branch written (see :ref:`INSERT <insert>`).
+snapshot. A time is refused when its snapshot has expired, or when it is before the first
+entry of the snapshot log. Before a rollback, an expiry, a replaced table or a branch that
+was published later, one older metadata file can be read to check. A time that needs a file
+older than the metadata log is refused (``write.metadata.previous-versions-max``).
+
+Only reads can travel: a ``MERGE`` that reads its own table as of a version uses those rows
+as they were, so it can bring back deleted rows or overwrite newer values. On the table a
+write changes, ``FOR VERSION AS OF '<branch>'`` names the branch written (see
+:ref:`INSERT <insert>`).
 
 On a catalog table, an alias that starts with ``@`` (``orders @audit``) needs ``AS``, and a
 name with ``@`` (``orders@audit``) needs quotes (``"orders@audit"``), as ``@`` names a branch
