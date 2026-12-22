@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 import polars as pl
 from polars.exceptions import SQLInterfaceError
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -528,6 +533,130 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["x", "jan"],
             [(1, 1)],
         ),
+        (
+            """
+            SELECT id FROM (VALUES (7)) dst(id) WHERE EXISTS (SELECT 1 FROM
+            (SELECT ROW_NUMBER() OVER (ORDER BY id), COLUMNS('id') FROM
+            (VALUES(1,2)) t(id,ts)) d WHERE id=dst.id)
+            """,
+            ["id"],
+            [],
+        ),
+        (
+            """
+            SELECT id, hits FROM (VALUES(1),(2)) customer(id), LATERAL (SELECT
+            COUNT(*) AS hits FROM (VALUES({'id':1})) events(customer) WHERE
+            events.customer.id=id) e ORDER BY id
+            """,
+            ["id", "hits"],
+            [(1, 1), (2, 0)],
+        ),
+        (
+            """
+            SELECT id FROM (VALUES(1,10),(2,20)) t(id,jan) UNPIVOT(amount FOR
+            month IN (jan)) p LEFT JOIN (VALUES(1)) b(id) USING(id) WHERE EXISTS
+            (SELECT 1 FROM (VALUES(2)) c(customer_id) WHERE customer_id=id)
+            """,
+            ["id"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT x FROM (SELECT * RENAME ("k:b" AS x) FROM (VALUES(1),(2))
+            a(k) JOIN (VALUES(1),(2)) b(k) USING(k)) d LEFT JOIN (VALUES(1))
+            c(x) USING (x) WHERE EXISTS (SELECT 1 FROM (VALUES(2)) e(m) WHERE
+            m=x)
+            """,
+            ["x"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT id FROM (VALUES(1),(2)) c(id) WHERE EXISTS (SELECT 1 FROM
+            (VALUES(1,10,20)) t(customer_id,jan,feb) UNPIVOT(amount FOR month IN
+            (jan,feb)) p WHERE customer_id=id)
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT id FROM (VALUES(1),(2)) c(id) WHERE EXISTS (SELECT 1 FROM
+            (VALUES(1,'jan',20)) t(customer_id,m,v) PIVOT(SUM(v) FOR m IN
+            ('jan')) p WHERE customer_id=id)
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT x FROM (VALUES(7)) s(x) WHERE EXISTS (SELECT 1 FROM (SELECT s
+            FROM (VALUES(NULL)) t(s) UNION ALL SELECT {'x':2}) u WHERE s.x=7)
+            """,
+            ["x"],
+            [],
+        ),
+        (
+            """
+            SELECT * FROM (SELECT ABS(x) FROM (VALUES(2)) a(x) UNION ALL SELECT
+            1 ORDER BY EXISTS (SELECT 1 FROM (VALUES(1)) d(k) WHERE k=x) DESC
+            LIMIT 1) q
+            """,
+            ["x"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT * FROM (SELECT COUNT(*) FROM (VALUES(2),(3)) a(x) UNION ALL
+            SELECT 1 ORDER BY EXISTS (SELECT 1 FROM (VALUES(1)) d(k) WHERE
+            k=len) DESC LIMIT 1) q
+            """,
+            ["len"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT n FROM (VALUES([1,2])) a(xs) FULL JOIN (VALUES([1,2])) b(xs)
+            USING(xs) CROSS JOIN UNNEST(xs) u(n) WHERE EXISTS (SELECT 1 FROM
+            (VALUES(1)) d(k) WHERE k=n)
+            """,
+            ["n"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH z AS (SELECT 1 AS x) SELECT (SELECT x FROM (VALUES(3)) i(k)
+            CROSS JOIN (VALUES(4)) a(m)) AS v FROM z
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT x FROM (VALUES(7)) o(x) WHERE EXISTS (SELECT * RENAME (k AS
+            z) FROM (VALUES(7)) i(k) WHERE k=x AND EXISTS(SELECT 1))
+            """,
+            ["x"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT k FROM (VALUES (1),(NULL)) o(k) WHERE EXISTS (SELECT 1 FROM
+            (SELECT s.* FROM ((VALUES (1,2,2)) s(a,b,k) CROSS JOIN (VALUES
+            (2,{'a':1,'b':1})) t4(b,s)) t2) d WHERE k = 1)
+            """,
+            ["k"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT l.r FROM (VALUES (2,1),(2,1)) s(b,s), LATERAL (SELECT b AS r
+            FROM (SELECT s+1 FROM (VALUES (3,{'a':2,'b':2})) t2(k,s)) t1 WHERE b
+            >= 1) l
+            """,
+            ["r"],
+            [(2,), (2,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(
@@ -558,3 +687,13 @@ def test_delete_keeps_row_that_renamed_column_does_not_match() -> None:
             )
         """)
         assert ctx.execute("SELECT * FROM dst").rows() == [(7,)]
+
+
+def test_column_aliases_of_file_path(tmp_path: Path) -> None:
+    path = tmp_path / "prices.csv"
+    path.write_text("a,b\nx,60\n")
+    query = f"""
+        SELECT price FROM (VALUES (7), (60)) AS o(price)
+        WHERE price IN (SELECT price FROM '{path}' AS p(name, price))
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(60,)]

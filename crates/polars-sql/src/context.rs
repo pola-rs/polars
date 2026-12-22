@@ -2788,7 +2788,10 @@ impl SQLContext {
     }
 
     /// The path of `name`, if `FROM` reads it as a file and not as a table.
-    fn quoted_file_path<'a>(&self, name: &'a ObjectName) -> PolarsResult<Option<&'a str>> {
+    pub(crate) fn quoted_file_path<'a>(
+        &self,
+        name: &'a ObjectName,
+    ) -> PolarsResult<Option<&'a str>> {
         Ok(match quoted_path(name) {
             Some(path)
                 if PolarsTableFunctions::reads_path(path)

@@ -2174,15 +2174,9 @@ impl SQLContext {
                 return Ok(None);
             }
             let mut ctx = self.isolated();
-            let Some((inner_names, _, _)) = ctx.resolve_subquery_from(select)? else {
-                return Ok(None);
-            };
-            // A renamed or replaced wildcard column is an alias that WHERE may read.
-            let renames = select.projection.iter().any(|item| {
-                matches!(item, SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
-                    if options.opt_replace.is_some() || options.opt_rename.is_some())
-            });
-            if renames || exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
+            let inner_names = select_relations(select, self.catalog_spellings());
+            ctx.set_active_relations(&select.from);
+            if exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
                 return Ok(None);
             }
             let (outer, rest): (Vec<&SQLExpr>, Vec<&SQLExpr>) = MintermIter::new(&selection)
