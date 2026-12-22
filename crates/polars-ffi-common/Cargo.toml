@@ -1,0 +1,14 @@
+[package]
+name = "polars-ffi-common"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+description = "Polars-agnostic #[repr(C)] types shared by the FFI contracts of Polars."
+
+[dependencies]
+
+[lints]
+workspace = true
