@@ -1066,6 +1066,7 @@ class PyLazyFrame:
         check_extension: bool,
         sink_options: Any,
     ) -> PyLazyFrame: ...
+    def sink_memory(self, maintain_order: bool) -> PyLazyFrame: ...
     def sink_batches(
         self,
         function: Callable[[PyDataFrame], bool],

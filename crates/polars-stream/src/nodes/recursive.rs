@@ -44,7 +44,9 @@ impl RecursiveStep {
         let mut expr_arena = self.expr_arena.clone();
         let root = ir_arena.add(IR::Sink {
             input: self.root,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         });
         let query = crate::StreamingQuery::build(
             root,

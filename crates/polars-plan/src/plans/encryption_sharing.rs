@@ -53,7 +53,7 @@ impl IRPlan {
                     SinkTypeIR::Partitioned(options) => {
                         share_encryption(&mut options.file_format, &mut sharing)
                     },
-                    SinkTypeIR::Memory | SinkTypeIR::Callback(_) => {},
+                    SinkTypeIR::Memory { .. } | SinkTypeIR::Callback(_) => {},
                 },
                 _ => {},
             }
