@@ -3,6 +3,7 @@ use delta_kernel::history_manager::{HistoryCommitType, get_earliest_commit, late
 use delta_kernel::log_segment_files::list_delta_log_from_storage;
 use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
+use delta_kernel::utils::try_parse_uri;
 use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
 use futures::executor::block_on;
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
@@ -63,7 +64,16 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
         with_read_refusal(builder.build(&engine), storage.refusal())
     };
     let open_error = |error| from_kernel("cannot open the snapshot", error);
-    let log_root = root.join("_delta_log/").expect("validated table root");
+    // Resolve the same local path as the builder, after the host authorizes the request.
+    // Keep the original URL for the storage handle's origin checks.
+    let log_root =
+        if root.scheme() == "file" && (version.is_some() || request.timestamp_ms.is_some()) {
+            try_parse_uri(root.as_str()).map_err(open_error)?
+        } else {
+            root.clone()
+        }
+        .join("_delta_log/")
+        .expect("validated table root");
     let pin_error = |version, error, absent, later_checkpoint: Option<u64>| {
         if absent || missing_protocol_or_metadata(&error) {
             // A surviving JSON commit may lack protocol and metadata after log cleanup.

@@ -270,6 +270,34 @@ mod tests {
     }
 
     #[test]
+    fn local_snapshot_pins_accept_an_empty_path_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("table");
+        write_table(&root, "");
+        let table_uri = format!("{}//table/", uri(dir.path()));
+        let host = local_host(&table_uri);
+        for (version, timestamp_ms, expected) in [
+            (None, None, 1),
+            (Some(0), None, 0),
+            (None, Some(1_000_000), 0),
+        ] {
+            let (header, _) = unsafe {
+                plan_schema(
+                    &host.host(),
+                    &Request {
+                        table_uri: table_uri.clone(),
+                        version,
+                        timestamp_ms,
+                        ..Default::default()
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(header.version, expected);
+        }
+    }
+
+    #[test]
     fn schema_header_matches_the_requested_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("table");
