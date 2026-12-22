@@ -20,6 +20,7 @@ import polars as pl
 from polars.exceptions import ArgumentRemovedError, ComputeError
 from polars.io.cloud._utils import _is_aws_cloud
 from polars.testing import assert_frame_equal
+from tests.unit.conftest import full_error_text
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:
@@ -446,7 +447,7 @@ def test_scan_ndjson_http_extra_key_error_omits_query_29330() -> None:
         with pytest.raises(pl.exceptions.ComputeError) as exc:
             pl.scan_ndjson(url, infer_schema_length=1).collect()
     assert f"in file '{endpoint}/a.ndjson'," in str(exc.value)
-    assert "secret" not in str(exc.value)
+    assert "secret" not in full_error_text(exc.value)
 
 
 @pytest.mark.slow
@@ -517,7 +518,7 @@ def test_scan_http_same_host_error(
     # Both URLs share the host's store: the error scan reuses a pooled connection.
     assert {port for port, _ in requests[n:]} & {port for port, _ in requests[:n]}
     # The error names the failing URL, not the one the host's store was built for.
-    assert "a.parquet" not in str(exc.value)
+    assert "a.parquet" not in full_error_text(exc.value)
     # The error is retried on that store, not after rebuilding it and dropping its pool.
     # Ports can't show this: the retry may open a new connection before the pooled one
     # is returned.

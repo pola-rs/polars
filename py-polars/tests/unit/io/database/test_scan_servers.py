@@ -44,6 +44,7 @@ import pytest
 import polars as pl
 import polars.selectors as cs
 from polars.testing import assert_frame_equal
+from tests.unit.conftest import full_error_text
 from tests.unit.io.database._scan_corpus import (
     CORPUS_MODES,
     FULL,
@@ -5046,7 +5047,7 @@ def test_adbc_connect_errors_scrub_query_passwords() -> None:
             pl.scan_database(
                 "SELECT 1 AS x", f"{base}{sep}{key}=Sekr3tPw%zz", driver="adbc"
             ).collect()
-        assert "Sekr3tPw" not in str(e.value), key
+        assert "Sekr3tPw" not in full_error_text(e.value), key
 
 
 @needs_postgres

@@ -298,3 +298,18 @@ def time_func(func: Callable[[], Any], *, iterations: int = 3) -> float:
         times = [min(times)]
 
     return min(times)
+
+
+def full_error_text(error: BaseException) -> str:
+    """The messages and notes of `error` and of the exceptions that led to it."""
+    texts = []
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        texts += [str(current), *getattr(current, "__notes__", [])]
+        pending += [current.__cause__, current.__context__]
+    return "\n".join(texts)
