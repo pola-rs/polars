@@ -2102,3 +2102,30 @@ def test_sort_scalar_in_group_30325(expr: pl.Expr, engine: EngineType) -> None:
                     q.collect(engine=engine, optimizations=opts),
                     expected.collect(engine=engine, optimizations=opts),
                 )
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("maintain_order", [False, True])
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_sort_row_encoded_shared_prefix(
+    descending: bool, maintain_order: bool, engine: EngineType
+) -> None:
+    # Keys that are equal, or that only differ in length or after their first 16 bytes.
+    p = "x" * 20
+    keys = ["", "\0", "\0\0", "a", "a\0", p, p + "\0", p + "a", p + "b"]
+    rows = [(k, i) for i in (2, 1, 2) for k in keys[::2] + keys[1::2]]
+    df = pl.DataFrame(rows, schema=["k", "i"], orient="row").with_row_index()
+
+    by = ["k", "i"]
+    q = df.lazy().sort(by, descending=descending, maintain_order=maintain_order)
+    if not maintain_order:
+        q = q.select(by)
+
+    # Python's sort is stable, also when reversed.
+    expected = pl.DataFrame(
+        sorted(df.rows(), key=lambda r: r[1:], reverse=descending),
+        schema=df.schema,
+        orient="row",
+    )
+    result = q.collect(engine=engine)
+    assert_frame_equal(result, expected.select(result.columns))

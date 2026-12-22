@@ -498,6 +498,42 @@ impl ChunkSort<BinaryType> for BinaryChunked {
     }
 }
 
+/// Sorts the row indices `idx` by their values in `arr`.
+fn arg_sort_binary(arr: &BinaryArray<i64>, idx: &mut [IdxSize], options: SortOptions) {
+    // SAFETY: the indices are in bounds.
+    let value = |i: IdxSize| unsafe { arr.value_unchecked(i as usize) };
+
+    // The first bytes of each value are stored next to its row index, so that most comparisons
+    // don't read `arr`. They are padded with zeros, which keeps the order of values that differ.
+    let with_prefix = |&i: &IdxSize| {
+        let v = value(i);
+        let len = v.len().min(16);
+        let mut prefix = [0; 16];
+        prefix[..len].copy_from_slice(&v[..len]);
+        let prefix = u128::from_be_bytes(prefix);
+        // A `u128` would align the rows to 16 bytes.
+        ([(prefix >> 64) as u64, prefix as u64], i)
+    };
+    let mut rows: Vec<([u64; 2], IdxSize)> = if options.multithreaded {
+        RAYON.install(|| idx.par_iter().map(with_prefix).collect())
+    } else {
+        idx.iter().map(with_prefix).collect()
+    };
+
+    let cmp = |a: &([u64; 2], IdxSize), b: &([u64; 2], IdxSize)| {
+        a.0.cmp(&b.0).then_with(|| value(a.1).cmp(value(b.1)))
+    };
+    if options.maintain_order {
+        sort_by_branch(&mut rows, options.descending, cmp, options.multithreaded);
+    } else {
+        sort_unstable_by_branch(&mut rows, options, cmp);
+    }
+
+    for (i, row) in idx.iter_mut().zip(rows) {
+        *i = row.1;
+    }
+}
+
 impl ChunkSort<BinaryOffsetType> for BinaryOffsetChunked {
     fn sort_with(&self, mut options: SortOptions) -> BinaryOffsetChunked {
         options.multithreaded &= RAYON.current_num_threads() > 1;
@@ -594,35 +630,14 @@ impl ChunkSort<BinaryOffsetType> for BinaryOffsetChunked {
         let arr = ca.downcast_as_array();
         let mut idx = (0..(arr.len() as IdxSize)).collect::<Vec<_>>();
 
-        let argsort = |args| {
-            if options.maintain_order {
-                sort_by_branch(
-                    args,
-                    options.descending,
-                    |a, b| unsafe {
-                        let a = arr.value_unchecked(*a as usize);
-                        let b = arr.value_unchecked(*b as usize);
-                        a.tot_cmp(&b)
-                    },
-                    options.multithreaded,
-                );
-            } else {
-                sort_unstable_by_branch(args, options, |a, b| unsafe {
-                    let a = arr.value_unchecked(*a as usize);
-                    let b = arr.value_unchecked(*b as usize);
-                    a.tot_cmp(&b)
-                });
-            }
-        };
-
         if self.null_count() == 0 {
-            argsort(&mut idx);
+            arg_sort_binary(arr, &mut idx, options);
             IdxCa::from_vec(self.name().clone(), idx)
         } else {
             // This branch (almost?) never gets called as the row-encoding also encodes nulls.
             let (partitioned_part, validity) =
                 partition_nulls(&mut idx, arr.validity().cloned(), options);
-            argsort(partitioned_part);
+            arg_sort_binary(arr, partitioned_part, options);
             IdxCa::with_chunk(
                 self.name().clone(),
                 IdxArr::from_data_default(idx.into(), validity),
