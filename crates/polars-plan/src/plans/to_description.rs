@@ -338,7 +338,7 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
                 });
 
             IrPropsDescription::Scan {
-                scan_type: <&str>::from(scan_type.as_ref()).to_string(),
+                scan_type: scan_type.name().to_string(),
                 num_sources: sources.len(),
                 first_source: sources
                     .first()

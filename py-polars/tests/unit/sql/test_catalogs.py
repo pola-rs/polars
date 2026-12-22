@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
 import io
 import json
 import os
@@ -2339,11 +2340,154 @@ def test_scope_exit_restores_default_catalog(lake: CountingCatalog) -> None:
         assert lineitem_rows() == 1
     assert lineitem_rows() == 2
 
-    # a default moved to a catalog attached before the scope stays
+    # a default moved to a catalog attached before the scope is restored
     ctx.register_catalog("other", lake, default_namespace="CH0010")
     with ctx:
         ctx.register_catalog("other", lake, default_namespace="CH0010", default=True)
-    assert lineitem_rows() == 1
+        assert lineitem_rows() == 1
+    assert lineitem_rows() == 2
+
+
+@pytest.mark.write_disk
+def test_use(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake, default=False)
+    with pytest.raises(SQLInterfaceError, match="'tpch' is not an attached catalog"):
+        ctx.execute("USE tpch.x")
+
+    def rows(name: str) -> int:
+        return int(ctx.execute(f"SELECT COUNT(*) FROM {name}", eager=True).item())
+
+    assert ctx.execute("USE lake", eager=True).rows() == [("USE lake",)]
+    assert rows("lineitem") == 2
+    # applies at `execute`, also for a lazy result
+    assert isinstance(ctx.execute("USE Lake.CH0010;"), pl.LazyFrame)
+    assert rows("lineitem") == rows("lake.lineitem") == 1
+    assert rows("tpch.lineitem") == 2
+    current = ctx.execute("SHOW SCHEMAS", eager=True).filter("current")
+    assert current["schema_name"].to_list() == ["CH0010"]
+    ctx.execute("USE tpch")
+    assert rows("lineitem") == 2
+    ctx.execute("USE CH0010")
+    assert rows("lineitem") == 1
+
+    # a catalog name wins over a namespace, and `lake` still has its default namespace
+    ctx.register_catalog("CH0010", lake)
+    ctx.execute("USE CH0010")
+    assert rows("lake.lineitem") == 2
+    ctx.execute("CALL lake.system.rewrite_manifests('lineitem')")
+    assert lake.loads[-1] == ("tpch", "lineitem")
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows("lineitem")
+
+    with pytest.raises(SQLInterfaceError, match="invalid name"):
+        ctx.execute('USE lake.""')
+    with pytest.raises(SQLInterfaceError, match="statement can be parsed at a time"):
+        ctx.execute("USE lake; SELECT 1")
+
+
+@pytest.mark.write_disk
+def test_use_then_write(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    tpch, upper = lake.list_tables("tpch"), lake.list_tables("CH0010")
+    ctx.execute("CREATE TABLE t AS SELECT 1 AS x")
+    ctx.execute("USE lake.CH0010")
+    ctx.execute("CREATE TABLE t AS SELECT 2 AS x")
+    ctx.execute("INSERT INTO lake.t VALUES (3)")
+    assert table_rows(lake, "CH0010", "t") == [(2,), (3,)]
+    ctx.execute("DROP TABLE lake.t")
+    assert lake.list_tables("CH0010") == upper
+    assert sorted(lake.list_tables("tpch")) == sorted([*tpch, ("tpch", "t")])
+    assert table_rows(lake, "tpch", "t") == [(1,)]
+
+
+@pytest.mark.write_disk
+def test_change_of_ambiguous_catalog_table(lake: CountingCatalog) -> None:
+    # refused as a read is: a registered table has the catalog table's dotted name
+    ctx = lake_ctx(lake)
+    ctx.register("lake.tpch.lineitem", pl.LazyFrame({"k": [0], "v": ["local"]}))
+    location = lake.load_table("tpch.lineitem").metadata_location
+    for query in [
+        "DROP TABLE lineitem",
+        "DROP TABLE IF EXISTS tpch.lineitem",
+        "TRUNCATE TABLE lake.lineitem",
+        "INSERT INTO tpch.lineitem VALUES (3, 'c')",
+        "ALTER TABLE lineitem DROP COLUMN v",
+        "ALTER TABLE lineitem CREATE BRANCH dev",
+        "MERGE INTO lineitem FOR VERSION AS OF 'main' USING (SELECT 1 AS n) AS s "
+        "ON k = n WHEN MATCHED THEN DELETE",
+    ]:
+        with pytest.raises(SQLInterfaceError, match="also the name of a registered"):
+            ctx.execute(query)
+    assert lake.load_table("tpch.lineitem").metadata_location == location
+
+    # accepted as a read is: a version names the catalog table only
+    for name in ["lineitem FOR VERSION AS OF 'main'", "lineitem.branch_main"]:
+        ctx.execute(f"INSERT INTO {name} VALUES (3, 'c'), (4, 'd')")
+        ctx.execute(f"DELETE FROM {name} WHERE k < 4")
+        ctx.execute(f"UPDATE {name} SET v = 'u' WHERE k = 4")
+        rows = ctx.execute(f"SELECT * FROM {name}", eager=True).rows()
+        assert rows == table_rows(lake, "tpch", "lineitem") == [(4, "u")]
+        ctx.execute(f"TRUNCATE TABLE {name}")
+        assert table_rows(lake, "tpch", "lineitem") == []
+
+
+@pytest.mark.write_disk
+def test_use_in_load_table(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = lake_ctx(lake)
+    load_table = lake.load_table
+
+    def use_and_load(identifier: Any) -> Any:
+        monkeypatch.undo()
+        ctx.execute("USE CH0010")
+        return load_table(identifier)
+
+    monkeypatch.setattr(lake, "load_table", use_and_load)
+    ctx.execute("INSERT OVERWRITE lineitem SELECT * FROM lineitem")
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b")]
+    # `USE` applies from the next statement
+    assert ctx.execute("SELECT v FROM lineitem", eager=True).item() == "upper"
+
+
+@pytest.mark.write_disk
+def test_use_in_scope(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake, default=False)
+
+    def rows() -> int:
+        return int(ctx.execute("SELECT COUNT(*) FROM lineitem", eager=True).item())
+
+    with ctx:
+        ctx.execute("USE lake.CH0010")
+        with ctx:
+            ctx.execute("USE tpch")
+            assert rows() == 2
+        assert rows() == 1
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
+
+    # another catalog that took the name is not the default
+    ctx.execute("USE lake")
+    with ctx:
+        ctx.register_catalog(
+            "lake", lake, default_namespace="tpch", storage_options={"a": "b"}
+        )
+        assert rows() == 2
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
+
+    # also if the same config object was changed
+    config = pl.io.iceberg.IcebergCatalogConfig.from_catalog(lake)
+    ctx.register_catalog("lake", config)
+    ctx.execute("USE lake.tpch")
+    with ctx:
+        assert rows() == 2
+    assert rows() == 2
+    with ctx:
+        config.properties["a"] = "b"
+        ctx.register_catalog("lake", config)
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
 
 
 @pytest.mark.write_disk
@@ -4986,8 +5130,8 @@ def test_set_unsupported(query: str) -> None:
         pl.SQLContext().execute(query)
 
 
-def test_set_one_statement_context() -> None:
-    query = "SET partition_overwrite = 'dynamic'"
+@pytest.mark.parametrize("query", ["SET partition_overwrite = 'dynamic'", "USE lake"])
+def test_one_statement_context(query: str) -> None:
     for run in (pl.sql, pl.DataFrame().sql, pl.LazyFrame().sql):
         with pytest.raises(SQLInterfaceError, match="has no effect"):
             run(query)
@@ -6072,12 +6216,16 @@ def test_merge_catalog_table_deletes_whole_file(
 
 @pytest.mark.write_disk
 @pytest.mark.usefixtures("planner")
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
 def test_delete_catalog_table_merge_on_read(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
     ctx.execute(
         "ALTER TABLE orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')"
     )
-    # copy-on-write, as UPDATE: no delete files
+    # a delete file, then every live row: the file goes
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         ctx.execute("DELETE FROM orders WHERE k = 1")
@@ -8562,7 +8710,7 @@ def test_catalog_ref_suffix_table_wins(
     monkeypatch.setattr(lake, "table_exists", unavailable)
     with pytest.raises(ServerError) as raised:
         ctx.execute("SELECT * FROM lake.tpch.t.branch_dev", eager=True)
-    assert "default_namespace 'tpch'" in raised.value.__notes__[-1]
+    assert "after `USE lake.tpch`" in raised.value.__notes__[-1]
 
 
 @pytest.mark.write_disk
@@ -12174,3 +12322,36 @@ def test_call_rewrite_data_files_equality_delete_threshold(
     # The snapshot before the rewrite still applies the delete.
     old = ctx.execute(f"SELECT * FROM e VERSION AS OF {before} ORDER BY k", eager=True)
     assert old.rows() == [(1, "a"), (3, "c"), (4, "d")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
+def test_delete_merge_on_read(lake: CountingCatalog, planner: str) -> None:
+    from pyiceberg.manifest import ManifestContent
+
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k INT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        "ALTER TABLE t SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "DELETE FROM t WHERE k IN (1, 3)",
+        "DELETE FROM t.branch_dev WHERE v = 'd'",
+    ]:
+        ctx.execute(statement)
+
+    assert ctx.execute("SELECT k FROM t ORDER BY k", eager=True).rows() == [(2,), (4,)]
+    query = "SELECT k FROM t.branch_dev ORDER BY k"
+    assert ctx.execute(query, eager=True).rows() == [(1,), (2,), (3,)]
+    table = lake.load_table(("tpch", "t"))
+    for ref in ["main", "dev"]:
+        snapshot = table.snapshot_by_name(ref)
+        assert snapshot is not None
+        assert snapshot.summary is not None
+        assert snapshot.summary.operation.value == "delete"
+        contents = [m.content for m in snapshot.manifests(table.io)]
+        assert contents.count(ManifestContent.DELETES) == 1
+    assert table_rows(lake, "tpch", "t") == [(2, "b"), (4, "d")]
