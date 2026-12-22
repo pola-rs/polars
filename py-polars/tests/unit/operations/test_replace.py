@@ -89,6 +89,7 @@ def test_replace_categorical_absent_old_adds_no_categories(
     absent, unused, new = (f"{name}-{uuid4()}" for name in ("absent", "unused", "new"))
     enum_old = pl.Series([absent, "a"], dtype=pl.Enum([absent, "a"]))
     cat_old = enum_old.cast(pl.Categorical(pl.Categories.random()))
+    pl.Series([f"seed_{i}" for i in range(20)], dtype=dtype)
     known_absent = pl.Series(["known_absent"], dtype=dtype)
 
     for expr, expected in [
@@ -99,6 +100,7 @@ def test_replace_categorical_absent_old_adds_no_categories(
         (pl.col("s").replace(enum_old, [unused, "b"]), ["b", "b"]),
         (pl.col("s").replace(cat_old, [unused, "b"]), ["b", "b"]),
         (pl.col("s").replace(known_absent, unused), ["a", "b"]),
+        (pl.col("s").replace(["known_absent", "a"], [unused, "b"]), ["b", "b"]),
         (pl.col("s").replace(None, unused), ["a", "b"]),
     ]:
         result = lf.select(expr).collect(engine=engine)

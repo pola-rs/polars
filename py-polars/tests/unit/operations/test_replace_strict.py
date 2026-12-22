@@ -161,6 +161,7 @@ def test_replace_strict_categorical_absent_old_adds_no_categories(
     lf = pl.LazyFrame({"s": ["a", "b", None]}, schema={"s": dtype})
     lf_null = pl.LazyFrame({"s": [None, None]}, schema={"s": dtype})
     lf_one = pl.LazyFrame({"s": ["a"]}, schema={"s": dtype})
+    lf_one_null = pl.LazyFrame({"s": ["a", None]}, schema={"s": dtype})
 
     per_row = pl.Series(["unused", "b", "a"])
     replace = pl.col("s").replace_strict
@@ -186,6 +187,12 @@ def test_replace_strict_categorical_absent_old_adds_no_categories(
         result = frame.select(expr).collect(engine=engine)
         assert result["s"].to_list() == expected
         assert result.schema == {"s": out_dtype}
+
+    for nested_dtype in (pl.List(pl.Int64), pl.Array(pl.Int64, 1)):
+        expr = replace(["a", "x"], [[1], [2]], return_dtype=nested_dtype)
+        result = lf_one_null.select(expr).collect(engine=engine)
+        assert result["s"].to_list() == [[1], None]
+        assert result.schema == {"s": nested_dtype}
 
     for expr in [replace({"x": "ignored", "a": "b"}), replace_cat("x", "ignored")]:
         with pytest.raises(InvalidOperationError, match="incomplete mapping"):

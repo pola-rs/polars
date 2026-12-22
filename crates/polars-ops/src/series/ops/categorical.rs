@@ -28,8 +28,22 @@ pub fn to_known_categories(ca: &StringChunked, dtype: &DataType) -> PolarsResult
 pub fn categories_present(s: &Series, keys: &Series) -> PolarsResult<BooleanChunked> {
     with_match_categorical_physical_type!(s.dtype().cat_physical()?, |$C| {
         let keys = keys.cat::<$C>()?.physical();
-        // Per category id up to the largest key: 1 for a key, 2 once it's found.
-        let mut state = vec![0u8; keys.max().map_or(0, |id| id.as_cat() as usize + 1)];
+        let size = keys.max().map_or(0, |id| id.as_cat() as usize + 1);
+        // Shared category ids can be large even when only a few keys are present.
+        if size > keys.len().saturating_mul(8) {
+            let mut missing: PlHashSet<_> = keys.iter().flatten().map(|id| id.as_cat()).collect();
+            for id in s.cat::<$C>()?.physical().iter().flatten() {
+                missing.remove(&id.as_cat());
+                if missing.is_empty() {
+                    break;
+                }
+            }
+            let has_nulls = s.has_nulls();
+            let found = keys.iter().map(|id| id.map_or(has_nulls, |id| !missing.contains(&id.as_cat())));
+            return Ok(found.map(Some).collect_ca(keys.name().clone()));
+        }
+        // Per category id: 1 for a key, 2 once it's found.
+        let mut state = vec![0u8; size];
         keys.iter().flatten().for_each(|id| state[id.as_cat() as usize] = 1);
         let mut missing = keys.len() - keys.null_count();
         'scan: for arr in s.cat::<$C>()?.physical().downcast_iter() {

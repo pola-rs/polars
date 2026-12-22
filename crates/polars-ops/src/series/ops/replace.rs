@@ -7,17 +7,17 @@ use polars_error::polars_ensure;
 use crate::frame::join::*;
 use crate::prelude::*;
 
-const REPLACE_EXPLODE_OPTIONS: ExplodeOptions = ExplodeOptions {
-    empty_as_null: false,
-    keep_nulls: true,
-};
-
-fn find_output_length(
+fn prepare_replacements(
     fnname: &str,
-    items: impl IntoIterator<Item = (&'static str, usize)>,
-) -> PolarsResult<usize> {
+    s: &Series,
+    old: &ListChunked,
+    new: &ListChunked,
+    default: Option<&Series>,
+) -> PolarsResult<(Series, Series)> {
     let mut length = 1;
-    for (argument_idx, (argument, l)) in items.into_iter().enumerate() {
+    let items = [("self", s.len()), ("old", old.len()), ("new", new.len())];
+    let default = default.map(|s| ("default", s.len()));
+    for (argument_idx, (argument, l)) in items.into_iter().chain(default).enumerate() {
         if l != 1 {
             if l != length && length != 1 {
                 polars_bail!(
@@ -31,23 +31,20 @@ fn find_output_length(
             length = l;
         }
     }
-    Ok(length)
+    polars_ensure!(
+        old.len() == 1 && new.len() == 1,
+        nyi = "`{fnname}` with a replacement pattern per row"
+    );
+    let options = ExplodeOptions {
+        empty_as_null: false,
+        keep_nulls: true,
+    };
+    Ok((old.explode(options)?, new.explode(options)?))
 }
 
 /// Replace values by different values of the same data type.
 pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult<Series> {
-    find_output_length(
-        "replace",
-        [("self", s.len()), ("old", old.len()), ("new", new.len())],
-    )?;
-
-    polars_ensure!(
-        old.len() == 1 && new.len() == 1,
-        nyi = "`replace` with a replacement pattern per row"
-    );
-
-    let old = old.explode(REPLACE_EXPLODE_OPTIONS)?;
-    let new = new.explode(REPLACE_EXPLODE_OPTIONS)?;
+    let (old, new) = prepare_replacements("replace", s, old, new, None)?;
 
     validate_old(&old)?;
     let (old, new) = drop_unused_keys(s, old, new, Some(s.dtype()), CastOptions::Strict)?;
@@ -76,23 +73,7 @@ pub fn replace_or_default(
     default: &Series,
     return_dtype: Option<DataType>,
 ) -> PolarsResult<Series> {
-    find_output_length(
-        "replace_strict",
-        [
-            ("self", s.len()),
-            ("old", old.len()),
-            ("new", new.len()),
-            ("default", default.len()),
-        ],
-    )?;
-
-    polars_ensure!(
-        old.len() == 1 && new.len() == 1,
-        nyi = "`replace_strict` with a replacement pattern per row"
-    );
-
-    let old = old.explode(REPLACE_EXPLODE_OPTIONS)?;
-    let new = new.explode(REPLACE_EXPLODE_OPTIONS)?;
+    let (old, new) = prepare_replacements("replace_strict", s, old, new, Some(default))?;
 
     polars_ensure!(
         default.len() == s.len() || default.len() == 1,
@@ -133,18 +114,7 @@ pub fn replace_strict(
     new: &ListChunked,
     return_dtype: Option<DataType>,
 ) -> PolarsResult<Series> {
-    find_output_length(
-        "replace_strict",
-        [("self", s.len()), ("old", old.len()), ("new", new.len())],
-    )?;
-
-    polars_ensure!(
-        old.len() == 1 && new.len() == 1,
-        nyi = "`replace_strict` with a replacement pattern per row"
-    );
-
-    let old = old.explode(REPLACE_EXPLODE_OPTIONS)?;
-    let new = new.explode(REPLACE_EXPLODE_OPTIONS)?;
+    let (old, new) = prepare_replacements("replace_strict", s, old, new, None)?;
 
     if old.is_empty() {
         polars_ensure!(
@@ -273,13 +243,12 @@ fn replace_by_single_strict(s: &Series, old: &Series, new: &Series) -> PolarsRes
     let mask = get_replacement_mask(s, old)?;
     ensure_all_replaced(&mask, s, old.null_count() > 0, true)?;
 
-    let mut out = new.new_from_index(0, s.len());
-
-    // Transfer validity from `mask` to `out`.
-    if mask.null_count() > 0 {
-        out = out.zip_with(&mask, &Series::new_null(PlSmallStr::EMPTY, s.len()))?
-    }
-    Ok(out)
+    let out = new.new_from_index(0, s.len());
+    Ok(if let Some(validity) = mask.rechunk_validity() {
+        out.mask(&validity)
+    } else {
+        out
+    })
 }
 
 /// Get a boolean mask of which values in the original Series will be replaced.
