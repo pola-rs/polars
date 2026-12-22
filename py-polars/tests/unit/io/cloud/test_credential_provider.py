@@ -5,6 +5,7 @@ import sys
 import threading
 import uuid
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -1272,6 +1273,8 @@ def test_sql_reads_aws_profile_through_boto3(
     s3.on_request = lambda environ: logins.add(environ.get("HTTP_AUTHORIZATION", ""))
 
     s3.client.put_object_acl(Bucket=bucket, Key="f.parquet", ACL="public-read")
+    local = tmp_path / "local.parquet"
+    pl.DataFrame({"a": [1]}).write_parquet(local)
     path = f"s3://{bucket}/f.parquet"
     url = f"https://{bucket}.s3.us-east-1.amazonaws.com/f.parquet"
     for paths, expected in [
@@ -1280,6 +1283,8 @@ def test_sql_reads_aws_profile_through_boto3(
         (f"['{path}', '{url}']", [1, 1]),
         # The last one is a plain web address, read without a login.
         (f"['{url}', '{s3.endpoint}/{bucket}/f.parquet']", [1, 1]),
+        (f"['{path}', '{local.as_uri()}']", [1, 1]),
+        (f"['{local.as_uri()}', '{path}']", [1, 1]),
     ]:
         logins.clear()
         sql = f"SELECT * FROM read_parquet({paths})"
@@ -1299,14 +1304,44 @@ def test_sql_reads_aws_profile_through_boto3(
     assert pl.SQLContext().execute(sql, eager=True)["a"].to_list() == [1]
 
 
+def test_sql_takes_s3_endpoint_from_region_of_url(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    pytest.importorskip("boto3")
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        plmonkeypatch.delenv(name)
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_ACCESS_KEY_ID", "x")
+    plmonkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "x")
+    plmonkeypatch.setenv("AWS_REGION", "us-east-1")
+    # No request leaves the machine.
+    plmonkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    plmonkeypatch.setenv("POLARS_CLOUD_MAX_RETRIES", "0")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    for other in ["", "'s3://{}/f.parquet', "]:
+        bucket = f"b{uuid.uuid4().hex}"
+        url = f"https://{bucket}.s3.eu-west-1.amazonaws.com/f.parquet"
+        paths = f"[{other.format(bucket)}'{url}']"
+        with pytest.raises(OSError):
+            pl.sql(f"SELECT * FROM read_parquet({paths})", eager=True)
+        err = capfd.readouterr().err
+        assert "Resolved endpoint_url: https://s3.eu-west-1.amazonaws.com" in err
+
+
 def test_sql_keeps_error_of_failed_login(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
+    pytest.importorskip("boto3")
     exceptions = pytest.importorskip("botocore.exceptions")
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        plmonkeypatch.delenv(name)
     plmonkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "absent"))
     plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
     plmonkeypatch.setenv("AWS_PROFILE", "undefined")
-    path = "s3://bucket/f.parquet"
+    path = f"s3://b{uuid.uuid4().hex}/f.parquet"
     with pytest.raises(exceptions.ProfileNotFound):
         pl.scan_parquet(path).collect()
     # An exception that takes no message, so it cannot name the statement.
@@ -1365,7 +1400,7 @@ def test_sql_uses_custom_default_credential_provider(
         # A query that has no use for the provider pickles.
         for sql in [
             "SELECT * FROM t",
-            "SELECT * FROM read_csv('local.csv')",
+            "SELECT * FROM read_csv('local.csv', null_values => 's3://none')",
             "SELECT * FROM read_csv('https://example.com/f.csv')",
         ]:
             pickle.dumps(ctx.execute(sql))
@@ -1386,3 +1421,51 @@ def test_sql_uses_custom_default_credential_provider(
             ctx.execute(sql, params=params, eager=True)
             assert logins, sql
             assert all("Credential=custom-key/" in login for login in logins), sql
+
+
+@pytest.mark.parametrize("cloud", ["azure", "azure host", "google"])
+def test_sql_uses_storage_key_of_environment(
+    cloud: str, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    pytest.importorskip("google.auth" if cloud == "google" else "azure.identity")
+    logins: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            logins.append(self.headers.get("Authorization", ""))
+            self.send_error(404)
+
+        do_GET = do_HEAD
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    for name in [n for n in os.environ if n.startswith(("AZURE_", "GOOGLE_"))]:
+        plmonkeypatch.delenv(name)
+    name = f"n{uuid.uuid4().hex[:12]}"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        if cloud != "google":
+            path = f"az://{name}/f.parquet"
+            if cloud == "azure host":
+                path = f"abfss://c@{name}.blob.core.windows.net/f.parquet"
+            login = f"SharedKey {name}:"
+            plmonkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", name)
+            plmonkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "a2V5")
+            plmonkeypatch.setenv("AZURE_STORAGE_ENDPOINT", url)
+            plmonkeypatch.setenv("AZURE_ALLOW_HTTP", "true")
+        else:
+            path = f"gs://{name}/f.parquet"
+            login = "Bearer env-token"
+            plmonkeypatch.setenv("GOOGLE_BEARER_TOKEN", "env-token")
+            plmonkeypatch.setenv("GOOGLE_BASE_URL", url)
+            plmonkeypatch.setenv("GOOGLE_ALLOW_HTTP", "true")
+        with pytest.raises(FileNotFoundError):
+            pl.sql(f"SELECT * FROM read_parquet('{path}')", eager=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert logins
+    assert all(sent.startswith(login) for sent in logins)

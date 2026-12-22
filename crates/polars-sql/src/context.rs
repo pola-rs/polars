@@ -2257,9 +2257,12 @@ impl SQLContext {
 
         // A custom provider may not pickle, so a query that has no use for it leaves it out.
         let mut default_credential_provider = self.default_credential_provider.clone();
-        if !takes_credential_provider(&stmt) {
-            default_credential_provider =
-                default_credential_provider.map(DefaultCredentialProvider::without_provider);
+        if default_credential_provider
+            .as_ref()
+            .is_some_and(DefaultCredentialProvider::is_custom)
+            && !takes_credential_provider(&stmt)
+        {
+            default_credential_provider = Some(DefaultCredentialProvider::Disabled);
         }
         desugar_quantified_subqueries(&mut stmt);
         DslPlan::SQL {
@@ -9986,9 +9989,9 @@ fn expand_exprs(expr: Expr, schema: &Arc<Schema>) -> Vec<Expr> {
 
 /// Whether `stmt` reads an AWS, Azure or GCS path, through a table function or in single quotes.
 fn takes_credential_provider(stmt: &Statement) -> bool {
-    /// Looks for such a path in the arguments of a table function.
-    struct Arguments;
-    impl Visitor for Arguments {
+    /// Looks for such a path in the path argument of a table function.
+    struct PathArgument;
+    impl Visitor for PathArgument {
         type Break = ();
 
         fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<()> {
@@ -10011,7 +10014,10 @@ fn takes_credential_provider(stmt: &Statement) -> bool {
                     args: Some(TableFunctionArgs { args, .. }),
                     ..
                 }
-                | TableFactor::Function { args, .. } => dyn_visit::visit(args, &mut Arguments),
+                | TableFactor::Function { args, .. } => args
+                    .iter()
+                    .filter(|arg| matches!(arg, FunctionArg::Unnamed(_)))
+                    .try_for_each(|arg| dyn_visit::visit(arg, &mut PathArgument)),
                 TableFactor::Table { name, .. } => match quoted_path(name) {
                     Some(path) if DefaultCredentialProvider::is_for(&PlRefPath::new(path)) => {
                         ControlFlow::Break(())

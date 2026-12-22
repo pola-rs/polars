@@ -63,11 +63,10 @@ impl AutoInitConfig {
     pub fn for_path(path: &str) -> Option<Self> {
         let (scheme, after_scheme) = path.split_once("://")?;
         match scheme {
-            "s3" | "s3a" => Some(Self::aws()),
+            "s3" | "s3a" => Some(Self::aws(None)),
             #[cfg(feature = "aws")]
             "http" | "https" => crate::path_utils::s3_virtual_hosted_parts(after_scheme)
-                .is_some()
-                .then(Self::aws),
+                .map(|(_, region, _)| Self::aws(Some(region.into()))),
             "az" | "azure" | "adl" | "abfs" | "abfss" => {
                 // The account of `{container}@{account}.dfs.core.windows.net`.
                 let host = after_scheme.split('/').next().unwrap_or_default();
@@ -86,12 +85,12 @@ impl AutoInitConfig {
         }
     }
 
-    fn aws() -> Self {
+    fn aws(region: Option<PlSmallStr>) -> Self {
         Self::Aws {
             profile_name: None,
             region_name: None,
             auto_init_unhandled_key: None,
-            storage_options: BTreeMap::from([(PlSmallStr::from_static("region"), None)]),
+            storage_options: BTreeMap::from([(PlSmallStr::from_static("region"), region)]),
         }
     }
 }

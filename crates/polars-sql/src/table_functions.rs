@@ -681,17 +681,27 @@ pub(crate) fn scan_cloud_options(
     default_credential_provider: &Option<DefaultCredentialProvider>,
     paths: &[PlRefPath],
 ) -> PolarsResult<Option<CloudOptions>> {
-    // Paths of different clouds get no options, as one set cannot fit them all. A plain web
-    // address fits any set, as it takes no credentials.
-    let fits = |first: &PlRefPath, path: &PlRefPath| {
-        let cloud_type = CloudType::from_path(path);
-        cloud_type == Some(CloudType::Http) || cloud_type == CloudType::from_path(first)
+    // Paths of different clouds get no options, as one set cannot fit them all. A local path or
+    // a plain web address fits any set, as it takes no credentials.
+    let cloud_of = |path: &PlRefPath| {
+        CloudType::from_path(path).filter(|t| !matches!(t, CloudType::File | CloudType::Http))
     };
-    match paths {
-        [first, rest @ ..] if rest.iter().all(|path| fits(first, path)) => {
-            path_cloud_options(default_credential_provider, first)
-        },
-        _ => Ok(None),
+    let mut clouds = paths.iter().filter_map(cloud_of);
+    let first = clouds.next();
+    if clouds.any(|cloud| Some(cloud) != first) {
+        return Ok(None);
+    }
+    // The `https://` form of an S3 path gives the region of all.
+    let has_region = |path: &&PlRefPath| {
+        matches!(path.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
+            && cloud_of(path).is_some()
+    };
+    let path = (paths.iter().find(has_region))
+        .or_else(|| paths.iter().find(|path| cloud_of(path).is_some()))
+        .or(paths.first());
+    match path {
+        Some(path) => path_cloud_options(default_credential_provider, path),
+        None => Ok(None),
     }
 }
 

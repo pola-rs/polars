@@ -147,13 +147,9 @@ impl DefaultCredentialProvider {
         }
     }
 
-    /// The same for a query without a path that takes the provider.
-    pub fn without_provider(self) -> Self {
-        match self {
-            #[cfg(feature = "cloud")]
-            Self::Provider(_) => Self::Disabled,
-            other => other,
-        }
+    /// Whether this is a provider of the caller, which may not pickle.
+    pub fn is_custom(&self) -> bool {
+        !matches!(self, Self::Disabled | Self::Auto)
     }
 
     /// The options of `path`, as a Python scan with default arguments gets them.
@@ -167,7 +163,9 @@ impl DefaultCredentialProvider {
             let auto_init = AutoInitConfig::for_path(path.as_str());
             let provider = match self {
                 Self::Disabled => None,
-                Self::Auto => auto_init.map(PlCredentialProvider::AutoInit),
+                Self::Auto => auto_init
+                    .filter(|config| !env_has_storage_login(config))
+                    .map(PlCredentialProvider::AutoInit),
                 Self::Provider(provider) => auto_init.map(|_| provider.clone()),
             };
             let options = CloudOptions::from_untyped_config(
@@ -182,6 +180,73 @@ impl DefaultCredentialProvider {
             Ok(None)
         }
     }
+}
+
+/// Whether the environment has a login or endpoint for `config` that is lost with Python's provider.
+#[cfg(feature = "cloud")]
+fn env_has_storage_login(config: &AutoInitConfig) -> bool {
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    fn vars<K: std::str::FromStr>(prefix: &str) -> impl Iterator<Item = (K, String)> {
+        std::env::vars_os().filter_map(move |(key, value)| {
+            let key = key.to_str().filter(|key| key.starts_with(prefix))?;
+            let key = key.to_ascii_lowercase().parse().ok()?;
+            Some((key, value.into_string().ok().filter(|v| !v.is_empty())?))
+        })
+    }
+
+    match config {
+        #[cfg(feature = "aws")]
+        AutoInitConfig::Aws { .. } => vars("AWS_").any(|(key, value)| match key {
+            AmazonS3ConfigKey::SkipSignature => is_true(&value),
+            _ => false,
+        }),
+        #[cfg(feature = "azure")]
+        AutoInitConfig::Azure {
+            storage_account, ..
+        } => {
+            let has =
+                |key: AzureConfigKey| vars("AZURE_").any(|(k, _): (AzureConfigKey, _)| k == key);
+            // A key of another account does not fit. The path may give the whole host.
+            let fits = vars("AZURE_").all(|(key, value)| match (key, storage_account) {
+                (AzureConfigKey::AccountName, Some(account)) => {
+                    account.split('.').next() == Some(value.as_str())
+                },
+                _ => true,
+            });
+            let has_service_principal = has(AzureConfigKey::ClientId)
+                && has(AzureConfigKey::AuthorityId)
+                && (has(AzureConfigKey::ClientSecret) || has(AzureConfigKey::FederatedTokenFile));
+            has_service_principal
+                || vars("AZURE_").any(|(key, value)| match key {
+                    AzureConfigKey::AccessKey | AzureConfigKey::SasKey => fits,
+                    AzureConfigKey::Token | AzureConfigKey::MsiResourceId => true,
+                    AzureConfigKey::UseEmulator => is_true(&value),
+                    _ => false,
+                })
+        },
+        #[cfg(feature = "gcp")]
+        AutoInitConfig::Gcp {} => {
+            std::env::var_os("SERVICE_ACCOUNT").is_some_and(|path| !path.is_empty())
+                || vars("GOOGLE_").any(|(key, value)| match key {
+                    GoogleConfigKey::ServiceAccount
+                    | GoogleConfigKey::ServiceAccountKey
+                    | GoogleConfigKey::BearerToken
+                    | GoogleConfigKey::BaseUrl => true,
+                    GoogleConfigKey::SkipSignature => is_true(&value),
+                    _ => false,
+                })
+        },
+        _ => false,
+    }
+}
+
+/// As object_store parses it.
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn is_true(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes" | "y"
+    )
 }
 
 impl CloudOptions {
@@ -599,13 +664,7 @@ impl CloudOptions {
         // Options win over the environment.
         let option =
             |key: AmazonS3ConfigKey| from_options(key).or_else(|| builder.get_config_value(&key));
-        // As object_store parses it.
-        let unsigned = option(AmazonS3ConfigKey::SkipSignature).is_some_and(|v| {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes" | "y"
-            )
-        });
+        let unsigned = option(AmazonS3ConfigKey::SkipSignature).is_some_and(|v| is_true(&v));
         let endpoint_set = option(AmazonS3ConfigKey::Endpoint).is_some()
             || option(AmazonS3ConfigKey::S3Endpoint).is_some();
         if !provider_signs && !unsigned {
