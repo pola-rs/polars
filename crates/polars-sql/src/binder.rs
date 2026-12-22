@@ -272,7 +272,6 @@ struct LazyColumns {
     names: Vec<PlSmallStr>,
     planned: Option<Planned>,
     columns: OnceCell<Rc<Columns>>,
-    checked: OnceCell<Rc<Columns>>,
 }
 
 /// A FROM item that the planner can tell the columns of, where the query itself doesn't.
@@ -318,7 +317,6 @@ impl LazyColumns {
                 .collect(),
             planned,
             columns: OnceCell::new(),
-            checked: OnceCell::new(),
         })
     }
 
@@ -398,7 +396,8 @@ struct Items {
     aliases: PlHashSet<PlSmallStr>,
     /// The names that SQL gives to items without an alias.
     names: PlHashSet<PlSmallStr>,
-    /// Those of items that are a column of a query further out.
+    /// Those of items that are a column of a query further out, maybe in a cast. It is the same
+    /// for all rows, so the cast doesn't change an order or a group.
     outer: PlHashMap<PlSmallStr, SQLExpr>,
     /// The names that Polars may give to items without an alias.
     inferred: PlHashSet<PlSmallStr>,
@@ -723,12 +722,17 @@ impl Binder<'_> {
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(expr) = item {
                 let name = sql_name(expr);
+                let mut column = strip_nested(expr);
+                while let SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } = column {
+                    column = strip_nested(expr);
+                }
                 if let Some(name) = name
-                    && let SQLExpr::CompoundIdentifier(parts) = strip_nested(expr)
+                    && let SQLExpr::CompoundIdentifier(parts) = column
                     && match_relations(&block.from, parts, true).is_none()
                 {
-                    let column = strip_nested(expr).clone();
-                    items.outer.insert(name.value.as_str().into(), column);
+                    items
+                        .outer
+                        .insert(name.value.as_str().into(), column.clone());
                 }
                 items
                     .names
@@ -856,9 +860,15 @@ impl Binder<'_> {
             _ => return keys,
         };
         let (left, right) = self.from().relations[start..].split_at(right - start);
-        let has_column = |relation: &Relation, name: &PlSmallStr| {
-            self.columns(&relation.columns).named.contains_key(name)
+        // The names of the columns, also of those that only Polars names.
+        let names_of = |relation: &Relation| -> Vec<PlSmallStr> {
+            let columns = self.columns(&relation.columns);
+            match self.planned_schema(&relation.columns) {
+                Some(schema) if columns.unnamed > 0 => schema.iter_names_cloned().collect(),
+                _ => columns.named.keys().cloned().collect(),
+            }
         };
+        let has_column = |relation: &Relation, name: &PlSmallStr| names_of(relation).contains(name);
         fn visible(relations: &[Relation]) -> impl Iterator<Item = &Relation> {
             relations.iter().filter(|relation| !relation.hidden)
         }
@@ -868,10 +878,7 @@ impl Binder<'_> {
                 .filter_map(|name| Some(name.0.last()?.as_ident()?.value.as_str().into()))
                 .collect(),
             JoinConstraint::Natural => visible(left)
-                .flat_map(|relation| {
-                    let columns = self.columns(&relation.columns);
-                    columns.named.keys().cloned().collect::<Vec<_>>()
-                })
+                .flat_map(names_of)
                 .filter(|name| visible(right).any(|relation| has_column(relation, name)))
                 .collect(),
             _ => return keys,
@@ -969,7 +976,13 @@ impl Binder<'_> {
                 } else {
                     self.own_exprs(factor, None)?;
                 }
-                Source::Table(Box::new(factor.clone()))
+                match series_call(factor) {
+                    Some(series) => Source::Known(Rc::new(Columns {
+                        named: [(series.column_name(), None)].into_iter().collect(),
+                        ..Default::default()
+                    })),
+                    None => Source::Table(Box::new(factor.clone())),
+                }
             },
         };
         let name = relation_name(factor).map(|name| name.spelled(factor, self.spellings));
@@ -1089,7 +1102,7 @@ impl Binder<'_> {
     ) -> PolarsResult<()> {
         let mut items = Items::default();
         if let Some(columns) = columns {
-            let found = self.checked_columns(columns);
+            let found = self.columns(columns);
             items.aliases = found.named.keys().cloned().collect();
             items.inferred = match self.planned_schema(columns) {
                 Some(schema) => schema.iter_names_cloned().collect(),
@@ -1182,26 +1195,6 @@ impl Binder<'_> {
             }
         }
         columns.columns.get_or_init(|| Rc::new(found)).clone()
-    }
-
-    /// As [`Self::columns`], as the planner tells them if the query seems to tell others.
-    fn checked_columns(&self, columns: &LazyColumns) -> Rc<Columns> {
-        let checked = columns.checked.get_or_init(|| {
-            let listed = self.columns(columns);
-            if columns.aliased().is_some() {
-                return listed;
-            }
-            match self.planned_schema(columns) {
-                Some(schema)
-                    if schema.len() != listed.named.len() + listed.unnamed
-                        || !listed.named.keys().all(|name| schema.contains(name)) =>
-                {
-                    Rc::new(Columns::from_planned(&schema, &listed))
-                },
-                _ => listed,
-            }
-        });
-        checked.clone()
     }
 
     /// The schema that the planner gives `columns`, if they can be planned without the queries
@@ -1401,22 +1394,10 @@ impl Binder<'_> {
 
     /// The relations of `block` that have the column `name`.
     fn find_column(&self, block: &Block, name: &str) -> Found {
-        match self.find_listed_column(block, name, Self::columns) {
-            Found::None => self.find_listed_column(block, name, Self::checked_columns),
-            found => found,
-        }
-    }
-
-    fn find_listed_column(
-        &self,
-        block: &Block,
-        name: &str,
-        columns: impl Fn(&Self, &LazyColumns) -> Rc<Columns>,
-    ) -> Found {
         let from = &block.from;
         let has_column = |i: usize, relation: &Relation| {
             !relation.hidden
-                && columns(self, &relation.columns).named.contains_key(name)
+                && self.columns(&relation.columns).named.contains_key(name)
                 && !from.is_unnested(i, name)
         };
         let mut relations: Vec<Relation> = from
@@ -1567,12 +1548,7 @@ impl Binder<'_> {
                     None
                 };
             }
-            let found = if self.is_relation(depth, parts) {
-                self.find_listed_column(block, root, Self::columns)
-            } else {
-                self.find_column(block, root)
-            };
-            let relation = match found {
+            let relation = match self.find_column(block, root) {
                 Found::None => {
                     let is_item = block.items.has(root);
                     if (is_item || self.is_unknown(block)) && !self.is_relation(depth, parts) {
@@ -1591,12 +1567,15 @@ impl Binder<'_> {
                 Found::Suffixed(..) if is_own && !self.is_relation(depth, parts) => {
                     return own_path(parts);
                 },
+                Found::Key(relations) if !is_own => {
+                    if self.has_struct(&relations, root) || !self.is_relation(depth, parts) {
+                        let key = self.outer_name(depth, &parts[0])?;
+                        return Some(field_access(key, &parts[1..]));
+                    }
+                    continue;
+                },
                 Found::Key(relations) | Found::Several(relations) if is_own => {
-                    let is_struct = relations.iter().any(|relation| {
-                        let dtype = self.dtype_of(relation, root).flatten();
-                        dtype.is_some_and(|dtype| dtype.is_struct())
-                    });
-                    if is_struct || !self.is_relation(depth, parts) {
+                    if self.has_struct(&relations, root) || !self.is_relation(depth, parts) {
                         return own_path(parts);
                     }
                     continue;
@@ -1639,6 +1618,14 @@ impl Binder<'_> {
             }
         }
         None
+    }
+
+    /// Whether the column `name` of one of `relations` is a struct.
+    fn has_struct(&self, relations: &[Relation], name: &str) -> bool {
+        relations.iter().any(|relation| {
+            let dtype = self.dtype_of(relation, name).flatten();
+            dtype.is_some_and(|dtype| dtype.is_struct())
+        })
     }
 
     /// Whether `parts` is qualified by a relation of a block around the one at `depth`.

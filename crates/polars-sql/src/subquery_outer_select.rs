@@ -387,12 +387,10 @@ impl SQLContext {
         // An item may read the alias of another one, which is not kept.
         let reads_alias = items.iter().any(|(own_name, expr)| {
             visit_expressions(*expr, |e| {
-                let name = match e {
-                    SQLExpr::Identifier(ident) => ident,
-                    SQLExpr::CompoundIdentifier(parts) => &parts[0],
-                    _ => return ControlFlow::Continue(()),
-                };
-                if name.value != *own_name && aliases.contains(&name.value.as_str()) {
+                if let SQLExpr::Identifier(name) = e
+                    && name.value != *own_name
+                    && aliases.contains(&name.value.as_str())
+                {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())

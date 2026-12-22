@@ -942,6 +942,72 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["v"],
             [(2,)],
         ),
+        (
+            """
+            SELECT l.* FROM (VALUES (5,1),(9,2)) o(id,x), LATERAL (SELECT id,
+            generate_series FROM generate_series(1,x)) l ORDER BY 1,2
+            """,
+            ["id", "generate_series"],
+            [(5, 1), (9, 1), (9, 2)],
+        ),
+        (
+            """
+            SELECT l.* FROM (VALUES (5,1),(9,2)) o(id,x), LATERAL (SELECT id,
+            generate_series FROM generate_series(1,x) g) l ORDER BY 1,2
+            """,
+            ["id", "generate_series"],
+            [(5, 1), (9, 1), (9, 2)],
+        ),
+        (
+            """
+            SELECT l.* FROM (VALUES (5,1),(9,2)) o(id,x), LATERAL (SELECT id,
+            range FROM range(0,x)) l ORDER BY 1,2
+            """,
+            ["id", "range"],
+            [(5, 0), (9, 0), (9, 1)],
+        ),
+        (
+            """
+            SELECT x FROM (SELECT 7 x) s WHERE EXISTS (SELECT 1 FROM (SELECT
+            {'x':1} s) a JOIN (SELECT {'x':1} s) b USING(s) WHERE (SELECT
+            s.x)=7)
+            """,
+            ["x"],
+            [],
+        ),
+        (
+            """
+            SELECT x FROM (SELECT 7 x) s WHERE EXISTS (SELECT 1 FROM (SELECT
+            {'x':1} s) a JOIN (SELECT {'x':1} s) b USING(s) WHERE (SELECT
+            s.x)=1)
+            """,
+            ["x"],
+            [(7,)],
+        ),
+        (
+            """
+            SELECT column_0, (SELECT column_0) v FROM (VALUES(1)) a NATURAL FULL
+            JOIN (VALUES(2)) b ORDER BY 1
+            """,
+            ["column_0", "v"],
+            [(1, 1), (2, 2)],
+        ),
+        (
+            """
+            SELECT (SELECT x::INT FROM (SELECT 1 k) i WHERE k=x ORDER BY x LIMIT
+            1) v FROM (SELECT 1 x) o
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT id FROM (SELECT id, k AS o FROM (SELECT 2 k) t) d) v
+            FROM (SELECT 7 id) o
+            """,
+            ["v"],
+            [(7,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(

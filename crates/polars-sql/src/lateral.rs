@@ -528,6 +528,14 @@ pub(crate) fn series_call(relation: &TableFactor) -> Option<SeriesCall<'_>> {
 }
 
 impl SeriesCall<'_> {
+    /// The name of its column.
+    pub(crate) fn column_name(&self) -> PlSmallStr {
+        let column = self.alias.and_then(|alias| alias.columns.first());
+        column
+            .map_or(self.function_name.as_str(), |c| c.name.value.as_str())
+            .into()
+    }
+
     /// The call as the derived table `(SELECT UNNEST(f(args)) AS c) AS name(column)`, and its
     /// `UNNEST` call. Without a name, both are named after the function, as when the arguments
     /// are constant.
