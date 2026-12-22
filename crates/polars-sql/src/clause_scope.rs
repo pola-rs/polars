@@ -24,6 +24,7 @@ pub(crate) enum Clause {
     Condition,
     /// A SELECT item.
     Item,
+    GroupBy,
     Having,
     /// A clause that reads the SELECT items by any name.
     ReadsItems,
@@ -92,7 +93,7 @@ impl Clauses {
         self.add(&select.projection, scope(Clause::Item));
         let reads_items = scope(Clause::ReadsItems);
         self.add(&select.distinct, reads_items);
-        self.add(&select.group_by, reads_items);
+        self.add(&select.group_by, scope(Clause::GroupBy));
         self.add(&select.having, scope(Clause::Having));
         self.add(&select.qualify, reads_items);
         self.add(&select.named_window, reads_items);

@@ -3878,14 +3878,13 @@ impl BlockScope {
         match self.clauses.current.clause {
             Clause::From | Clause::OwnColumns | Clause::Condition => false,
             Clause::Item => items.aliases.contains(name),
-            clause @ (Clause::Having | Clause::ReadsItems) => {
+            clause @ (Clause::GroupBy | Clause::Having | Clause::ReadsItems) => {
                 items.any
                     || items.aliases.contains(name)
                     || if qualified {
                         items.read.contains(name)
                     } else {
-                        items.columns.contains(name)
-                            || items.unnamed && clause == Clause::ReadsItems
+                        items.columns.contains(name) || items.unnamed && clause != Clause::Having
                     }
             },
         }

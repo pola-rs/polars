@@ -3933,3 +3933,30 @@ def test_having_reads_outer_column_not_item_of_it(item: str, nested: bool) -> No
         inner = f"SELECT d.k FROM ({inner}) AS d"
     query = f"SELECT l.k FROM (VALUES (2.1, 0)) AS o(x, o), LATERAL ({inner}) AS l"
     assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        # `x` of WHERE, GROUP BY and HAVING is the outer column, not the item.
+        (
+            "SELECT (o.s).x AS f, (o.s).x WHERE x > 0 GROUP BY (o.s).x HAVING x > 0",
+            [(-5,)],
+        ),
+        (
+            "SELECT (i.s).x AS f, (i.s).x FROM i WHERE x > 0 GROUP BY (i.s).x HAVING COUNT(*) <= x",
+            [(-5,), (4,)],
+        ),
+        ("SELECT COUNT(*) AS f, o.x FROM i WHERE x > 0 GROUP BY i.k % x", [(1,), (2,)]),
+        ("SELECT COUNT(*) AS f, o.x FROM i GROUP BY x", [(3,), (3,)]),
+    ],
+)
+def test_group_by_and_having_read_outer_column(
+    subquery: str, expected: list[tuple[int]]
+) -> None:
+    frames = {
+        "o": pl.DataFrame({"x": [2, -1], "o": [0, 0], "s": [{"x": -5}, {"x": 4}]}),
+        "i": pl.DataFrame({"k": [1, 3, 2], "s": [{"x": -5}, {"x": 4}, {"x": 4}]}),
+    }
+    query = f"SELECT l.f FROM o, LATERAL ({subquery}) AS l ORDER BY l.f"
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == expected
