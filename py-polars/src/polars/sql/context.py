@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import importlib.util
 import re
@@ -8,6 +9,7 @@ from collections.abc import Mapping
 from typing import (
     TYPE_CHECKING,
     Generic,
+    NoReturn,
     overload,
 )
 
@@ -139,8 +141,10 @@ class SQLContext(Generic[FrameType]):
     _ctxt: PySQLContext
     _eager_execution: Final[bool]
     _tables_scope_stack: list[set[str]]
-    # Attached catalogs and the default catalog on scope entry.
-    _catalogs_scope_stack: list[tuple[set[str], str | None]]
+    # On scope entry: the catalogs, the default catalog and the current namespace.
+    _catalogs_scope_stack: list[
+        tuple[dict[str, Any], tuple[str, list[str] | None] | None]
+    ]
     # Attached catalogs by name: config (or the catalog name to resolve), instance
     # (if known) and storage options.
     _catalogs: dict[
@@ -384,7 +388,7 @@ class SQLContext(Generic[FrameType]):
         self._tables_scope_stack.append(set(self.tables()))
         self._catalogs_scope_stack = getattr(self, "_catalogs_scope_stack", [])
         self._catalogs_scope_stack.append(
-            (set(self._catalogs), self._ctxt.default_catalog())
+            (dict(self._catalogs), self._ctxt.current_catalog())
         )
         return self
 
@@ -397,7 +401,9 @@ class SQLContext(Generic[FrameType]):
         """
         Unregister any tables and catalogs created within the given scope on exit.
 
-        If that detaches the default catalog, the default on scope entry is restored.
+        The default catalog and the current namespace on scope entry are restored. If
+        that catalog was unregistered or registered again within the scope, there is no
+        default catalog.
 
         See Also
         --------
@@ -407,14 +413,17 @@ class SQLContext(Generic[FrameType]):
         self.unregister(
             names=(set(self.tables()) - self._tables_scope_stack.pop()),
         )
-        attached, entry_default = self._catalogs_scope_stack.pop()
-        detached = set(self._catalogs) - attached
-        detaches_default = self._ctxt.default_catalog() in detached
-        for name in detached:
+        attached, current = self._catalogs_scope_stack.pop()
+        for name in set(self._catalogs) - set(attached):
             self._ctxt.unregister_catalog(name)
             del self._catalogs[name]
-        if detaches_default and entry_default in self._catalogs:
-            self._ctxt.set_default_catalog(entry_default)
+        # Registered again, it can be another catalog, also with the same config object.
+        if (
+            current is not None
+            and self._catalogs.get(current[0]) is not attached[current[0]]
+        ):
+            current = None
+        self._ctxt.set_current_catalog(current)
 
     def __repr__(self) -> str:
         n_tables = len(self.tables())
@@ -626,7 +635,11 @@ class SQLContext(Generic[FrameType]):
             if params is not None:
                 msg = "query parameters are not supported in a statement that changes a catalog table"
                 raise SQLInterfaceError(msg)
-            return self._execute_catalog_statement(stmt, query, probes)._ldf
+            # A `USE` in the code of a catalog applies from the next statement.
+            pinned = copy.copy(self)
+            pinned._ctxt = self._ctxt.with_own_catalogs()
+            pinned._catalogs = dict(self._catalogs)
+            return pinned._execute_catalog_statement(stmt, query, probes)._ldf
 
         return self._ctxt.execute_with_catalog_tables(
             query, self._catalog_scans(query, probes, target), params
@@ -993,7 +1006,8 @@ class SQLContext(Generic[FrameType]):
             catalog refer to it. At most one catalog is the default; a later default
             replaces it. `False` never removes the default: re-registering the
             default catalog keeps it the default, and re-registering another
-            catalog leaves it. Only `unregister_catalog` leaves no default.
+            catalog leaves it. Becoming or staying the default makes
+            `default_namespace` the current namespace, also after a `USE`.
         storage_options
             Options for the storage of the catalog's tables, as for
             :func:`scan_iceberg`; `CREATE TABLE ... AS` also writes the rows with
@@ -1058,15 +1072,19 @@ class SQLContext(Generic[FrameType]):
         :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>`.
 
         Catalogs attached inside a `with SQLContext()` block are detached on exit,
-        like the tables registered there. If that detaches the default catalog, the
-        default catalog on entry is restored.
+        like the tables registered there. The default catalog and the current namespace
+        on entry are restored. If that catalog was unregistered or registered again
+        within the block, there is no default catalog.
+
+        `USE <catalog>.<namespace>` sets the default catalog and the current namespace.
+        See :ref:`USE <use>`.
 
         A serialized query plan over catalog tables can contain the catalog's
         properties and the storage options, which may include credentials: treat
         serialized plans as secret.
 
-        `SQLContext` is not thread-safe: do not register catalogs or tables while
-        another thread executes a query on the same context.
+        `SQLContext` is not thread-safe: do not register catalogs or tables, or run
+        `USE`, while another thread executes a query on the same context.
 
         Examples
         --------
@@ -1932,8 +1950,8 @@ def _probe_ref_suffix(
         error.add_note(
             f"to use {kind} '{name}' of table "
             f"'{_display_name([catalog_name, *parent])}', name it relative to the "
-            f"default namespace ({base}.{kind}_{name}, with the catalog registered "
-            f"with default_namespace '{_display_name(namespace)}'), or read it with "
+            f"current namespace ({base}.{kind}_{name}, after "
+            f"`USE {_sql_name([catalog_name, *namespace])}`), or read it with "
             f"FOR VERSION AS OF '{name}'"
         )
         raise
@@ -2088,11 +2106,13 @@ def _delete_catalog_table(
 
     Data files whose rows all match are dropped. If a file matches only partly, the
     candidate files are read and those with a match replaced, in one commit, by files
-    with the other rows (copy-on-write, as `UPDATE`).
+    with the other rows (copy-on-write, as `UPDATE`), or given position delete files
+    (`write.delete.mode=merge-on-read`).
     """
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.io.iceberg._delete import _delete_rows
+    from polars.io.iceberg._row_delta import merge_on_read
 
     name = stmt["name"]
     full_name = _display_name([stmt["catalog"], *stmt["identifier"]])
@@ -2112,6 +2132,7 @@ def _delete_catalog_table(
             f"yet: catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
+    by_position = merge_on_read(table, "delete")
     response = (
         f"DELETE FROM {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
     )
@@ -2131,6 +2152,7 @@ def _delete_catalog_table(
             storage_options,
             refused=refused,
             unknown=unknown,
+            merge_on_read=by_position,
         )
     return response
 
@@ -3562,7 +3584,15 @@ def _insert_catalog_table(
     source = lf.collect_schema()
     target = scan_iceberg(table).collect_schema()
     required = {f.name for f in table.schema().fields if f.required}
-    columns = stmt["columns"] or list(target)
+    static = _partition_values(table, target, stmt["partition"], name)
+    columns = stmt["columns"] or [c for c in target if c not in static]
+    if static and not columns:
+        # A query without columns has no rows in Polars, so its rows are unknown.
+        msg = (
+            f"every column of table '{name}' has a `PARTITION` value, so the query "
+            "gives no columns; write the rows with DELETE and INSERT INTO instead"
+        )
+        raise InvalidOperationError(msg)
     for i, column in enumerate(columns):
         if column not in target:
             msg = f"column '{column}' not found in table '{name}'; column names are case-sensitive"
@@ -3576,7 +3606,9 @@ def _insert_catalog_table(
             f"query gives {len(source)}"
         )
         raise SQLInterfaceError(msg)
-    if omitted := [c for c in target if c in required and c not in columns]:
+    if omitted := [
+        c for c in target if c in required and c not in columns and c not in static
+    ]:
         msg = f"column '{omitted[0]}' of table '{name}' is NOT NULL and has no value"
         raise InvalidOperationError(msg)
     if stmt["overwrite"] == "dynamic" and stmt["columns"]:
@@ -3602,6 +3634,9 @@ def _insert_catalog_table(
     }
     rounded, exprs = [], []
     for column, dtype in target.items():
+        if column in static:
+            exprs.append(lit(static[column], dtype=dtype).alias(column))
+            continue
         if column not in values:
             exprs.append(lit(None, dtype=dtype).alias(column))
             continue
@@ -3619,12 +3654,25 @@ def _insert_catalog_table(
         exprs.append(nth(len(rounded) - 1).cast(dtype, strict=True))
     # cast in a step of its own, so that a value that does not fit is reported by column
     rows = lf.select(rounded)
+    overwrite_filter = None
+    if static and stmt["overwrite"] == "static":
+        from pyiceberg.expressions import And, EqualTo, IsNull, Reference
+
+        # Exact values, as a catalog filter: it also covers decimal columns.
+        terms: list[pyiceberg.expressions.BooleanExpression] = [
+            IsNull(Reference(c))  # type: ignore[call-arg]
+            if v is None
+            else EqualTo(Reference(c), v)  # type: ignore[call-arg]
+            for c, v in static.items()
+        ]
+        overwrite_filter = terms[0] if len(terms) == 1 else And(*terms)
     try:
         _write_rows(
             base,
             rows.select(exprs),
             "overwrite" if stmt["overwrite"] else "append",
             storage_options,
+            overwrite_filter=overwrite_filter,
             partition_overwrite=("dynamic" if stmt["overwrite"] == "dynamic" else None),
         )
     except CommitStateUnknownException as error:
@@ -3641,6 +3689,208 @@ def _insert_catalog_table(
         )
         raise
     return response
+
+
+_ISO_TIMESTAMP = re.compile(
+    r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?"
+    r"(Z|[+-]\d{2}(?::?\d{2})?)?)?"
+)
+_ISO_TIME = re.compile(r"(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?")
+_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _partition_values(
+    table: pyiceberg.table.Table,
+    target: Schema,
+    entries: list[tuple[str, str | None, str | None]],
+    name: str,
+) -> dict[str, Any]:
+    """The values of the entries of `PARTITION (...)` that have one, by column.
+
+    A column must be the source of an identity field of the table's partition spec. A
+    value must be exactly a value of the column's type: nothing is rounded or truncated.
+    """
+    from pyiceberg.transforms import IdentityTransform
+
+    from polars.datatypes import Datetime, Float32, Float64
+    from polars.exceptions import ColumnNotFoundError, InvalidOperationError
+
+    schema = table.schema()
+    sources = {
+        f.source_id
+        for f in table.spec().fields
+        if isinstance(f.transform, IdentityTransform)
+    }
+    identity = {f.name for f in schema.fields if f.field_id in sources}
+    required = {f.name for f in schema.fields if f.required}
+    values: dict[str, Any] = {}
+    for column, kind, text in entries:
+        if column not in target:
+            msg = f"column '{column}' not found in table '{name}'; column names are case-sensitive"
+            if same := [c for c in target if c.lower() == column.lower()]:
+                msg += f" (did you mean '{same[0]}'?)"
+            raise ColumnNotFoundError(msg)
+        dtype = target[column]
+        if column not in identity:
+            msg = (
+                f"column '{column}' of table '{name}' is not the column of an "
+                "identity partition field; `PARTITION` takes only those"
+            )
+            raise InvalidOperationError(msg)
+        if dtype in (Float32, Float64) or (
+            isinstance(dtype, Datetime) and dtype.time_unit == "ns"
+        ):
+            msg = f"`PARTITION` does not support column '{column}' of type {dtype}"
+            raise InvalidOperationError(msg)
+        if kind is None:
+            continue
+        if kind == "null":
+            if column in required:
+                msg = f"column '{column}' of table '{name}' is NOT NULL"
+                raise InvalidOperationError(msg)
+            values[column] = None
+            continue
+        assert text is not None
+        values[column] = _partition_value(kind, text, dtype, column)
+    return values
+
+
+def _partition_value(kind: str, text: str, dtype: PolarsDataType, column: str) -> Any:
+    """The value of `column` that a `PARTITION` literal gives, exactly, or an error."""
+    from datetime import UTC, datetime, time, timedelta, timezone
+    from decimal import Context, InvalidOperation
+    from decimal import Decimal as PyDecimal
+
+    from polars.datatypes import (
+        Boolean,
+        Date,
+        Datetime,
+        Decimal,
+        Int32,
+        Int64,
+        String,
+        Time,
+    )
+    from polars.exceptions import InvalidOperationError
+
+    def refuse(reason: str) -> NoReturn:
+        if kind == "number":
+            literal = text
+        elif kind == "string":
+            literal = f"'{text}'"
+        elif kind == "boolean":
+            literal = text.upper()
+        else:
+            literal = f"{kind.upper()} '{text}'"
+        msg = f"`PARTITION ({column} = {literal})`: {reason}"
+        raise InvalidOperationError(msg)
+
+    if dtype in (Int32, Int64) or isinstance(dtype, Decimal):
+        if kind not in ("number", "string") or not _NUMBER.fullmatch(text):
+            refuse(f"not a number of type {dtype}")
+        # A context of its own: the caller's traps and precision do not apply.
+        context = Context(prec=80, traps=[InvalidOperation])
+        try:
+            number = PyDecimal(text, context=context)
+        except InvalidOperation:
+            refuse(f"out of the range of {dtype}")
+        if dtype in (Int32, Int64):
+            bits = 32 if dtype == Int32 else 64
+            if number != number.to_integral_value(context=context):
+                refuse(f"not an integer, and {dtype} takes integers")
+            if not -(2 ** (bits - 1)) <= number < 2 ** (bits - 1):
+                refuse(f"out of the range of {dtype}")
+            return int(number)
+        assert isinstance(dtype, Decimal)
+        scale = dtype.scale
+        try:
+            unit = PyDecimal(1).scaleb(-scale, context=context)
+            exact = number.quantize(unit, context=context)
+        except InvalidOperation:
+            refuse(f"out of the range of {dtype}")
+        if exact != number:
+            refuse(f"has more than {scale} decimals, which {dtype} would round")
+        if len(exact.as_tuple().digits) > (dtype.precision or 38):
+            refuse(f"out of the range of {dtype}")
+        return exact
+    if dtype == String:
+        if kind != "string":
+            refuse("not a string; write it in quotes")
+        return text
+    if dtype == Boolean:
+        if kind != "boolean":
+            refuse("not a boolean; write TRUE or FALSE")
+        return text == "true"
+    if dtype == Time:
+        if kind not in ("string", "time"):
+            refuse(f"not a value of type {dtype}")
+        if not (match := _ISO_TIME.fullmatch(text)):
+            refuse("not an ISO time of day")
+        hour, minute, second, fraction = match.groups()
+        fraction = fraction or ""
+        if fraction[6:].strip("0"):
+            refuse("finer than microseconds, which the column would round")
+        try:
+            return time(
+                int(hour),
+                int(minute),
+                int(second or 0),
+                int(fraction[:6].ljust(6, "0")),
+            )
+        except ValueError:
+            refuse("not a valid time of day")
+    if dtype != Date and not (isinstance(dtype, Datetime) and dtype.time_unit != "ns"):
+        refuse(f"`PARTITION` does not support a column of type {dtype}")
+    if kind not in ("string", "date", "timestamp", "timestamptz"):
+        refuse(f"not a value of type {dtype}")
+    if not (match := _ISO_TIMESTAMP.fullmatch(text)):
+        refuse("not an ISO date or timestamp, with a UTC offset such as +02:00 if any")
+    day, hour, minute, second, fraction, offset = match.groups()
+    if kind == "date" and hour is not None:
+        refuse("a date has no time of day")
+    fraction = fraction or ""
+    if fraction[6:].strip("0"):
+        refuse("finer than microseconds, which the column would round")
+    try:
+        value = datetime.fromisoformat(
+            f"{day} {hour or '00'}:{minute or '00'}:{second or '00'}"
+            f".{fraction[:6].ljust(6, '0')}"
+        )
+    except ValueError:
+        refuse("not a valid date or timestamp")
+    if offset is not None and kind == "timestamp":
+        refuse(f"a UTC offset needs TIMESTAMPTZ '{text}'")
+    if dtype == Date:
+        if kind == "timestamptz" or offset is not None:
+            refuse("a timestamp with a time zone is not a date")
+        if value.time() != datetime.min.time():
+            refuse("a timestamp is a date only at midnight")
+        return value.date()
+    assert isinstance(dtype, Datetime)
+    if dtype.time_zone is None:
+        if offset is not None or kind == "timestamptz":
+            refuse(
+                f"column '{column}' has no time zone; write TIMESTAMP '<timestamp>' "
+                "without a UTC offset"
+            )
+        return value
+    if offset is None:
+        refuse(
+            f"column '{column}' has a time zone; give the UTC offset, as in "
+            f"TIMESTAMPTZ '{text}{'' if hour else ' 00:00:00'}+00:00'"
+        )
+    delta = timedelta()
+    if offset != "Z":
+        digits = offset[1:].replace(":", "")
+        hours, minutes = int(digits[:2]), int(digits[2:] or 0)
+        if hours > 23 or minutes > 59:
+            refuse("not a valid UTC offset")
+        delta = timedelta(hours=hours, minutes=minutes)
+        delta = -delta if offset[0] == "-" else delta
+    try:
+        return value.replace(tzinfo=timezone(delta)).astimezone(UTC)
+    except OverflowError:
+        refuse("out of the range of timestamps")
 
 
 def _rounded(expr: Expr, source: PolarsDataType, target: PolarsDataType) -> Expr | None:

@@ -33,8 +33,8 @@ HTTPS and cloud reads use the system's root certificates; a minimal container im
   with options through `read_parquet`, `read_csv`, `read_ndjson` and `read_ipc`.
 - **Iceberg tables:** the current snapshot, with `read_iceberg` (or `iceberg_scan`) and the path or
   URL of the table's metadata file:
-  `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` and `LIMIT` do
-  not reduce the manifests that are read.
+  `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` skips data
+  files by their statistics; all manifests are read.
 - **Locations:** local files and globs, S3 and S3-compatible stores, Azure, Google Cloud Storage,
   HTTP(S) and public Hugging Face repositories (`hf://`, except for Iceberg tables).
 - **Credentials:** keys in the environment, AWS profiles from `~/.aws` as the AWS CLI reads them
