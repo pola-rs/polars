@@ -6,8 +6,9 @@ use polars::sql::{
     QueryParams, SQLContext, SqlAction, TableContents, VersionSpec, extract_table_identifiers,
 };
 use polars_io::cloud::DefaultCredentialProvider;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{IntoPyDict, PyDict, PyList, PyTuple};
 
 use crate::conversion::Wrap;
@@ -102,27 +103,16 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyDefaultCredentialProvider {
     type Error = PyErr;
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
-        #[cfg(feature = "cloud")]
-        {
-            use crate::io::cloud_options::credential_provider_from_python_builder;
-
-            if ob.is_none() {
-                return Ok(Self(Some(DefaultCredentialProvider::Disabled)));
-            }
-            let provider = match ob.extract::<pyo3::pybacked::PyBackedStr>() {
-                Ok(s) if &*s == "auto" => DefaultCredentialProvider::Auto,
-                _ => DefaultCredentialProvider::Provider(credential_provider_from_python_builder(
-                    ob.py(),
-                    ob.to_owned().unbind(),
-                )?),
-            };
-            Ok(Self(Some(provider)))
-        }
-        #[cfg(not(feature = "cloud"))]
-        {
-            let _ = ob;
-            Ok(Self(None))
-        }
+        let provider = match ob.extract::<Option<PyBackedStr>>()?.as_deref() {
+            None => DefaultCredentialProvider::Disabled,
+            Some("auto") => DefaultCredentialProvider::Auto,
+            Some(v) => {
+                return Err(PyValueError::new_err(format!(
+                    "`default_credential_provider` must be 'auto' or None, got {v}"
+                )));
+            },
+        };
+        Ok(Self(Some(provider)))
     }
 }
 

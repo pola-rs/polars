@@ -120,7 +120,7 @@ impl Default for CloudOptions {
 }
 
 /// The credential provider of scans and sinks that name none, before their paths are known.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub enum DefaultCredentialProvider {
@@ -128,30 +128,10 @@ pub enum DefaultCredentialProvider {
     Disabled,
     /// As `credential_provider="auto"` in Python: a provider for each path, from the path.
     Auto,
-    /// The same provider for every AWS, Azure and GCS path.
-    #[cfg(feature = "cloud")]
-    Provider(PlCredentialProvider),
+    // TODO: A custom provider, whose function must not run under the lock of the SQL context.
 }
 
 impl DefaultCredentialProvider {
-    /// Whether a scan of `path` takes the provider: an AWS, Azure or GCS path.
-    pub fn is_for(path: &PlRefPath) -> bool {
-        #[cfg(feature = "cloud")]
-        {
-            AutoInitConfig::for_path(path.as_str()).is_some()
-        }
-        #[cfg(not(feature = "cloud"))]
-        {
-            let _ = path;
-            false
-        }
-    }
-
-    /// Whether this is a provider of the caller, which may not pickle.
-    pub fn is_custom(&self) -> bool {
-        !matches!(self, Self::Disabled | Self::Auto)
-    }
-
     /// The options of `path`, as a Python scan with default arguments gets them.
     pub fn cloud_options(&self, path: &PlRefPath) -> PolarsResult<Option<CloudOptions>> {
         #[cfg(feature = "cloud")]
@@ -160,13 +140,11 @@ impl DefaultCredentialProvider {
                 return Ok(None);
             };
             // A provider only for AWS, Azure and GCS paths, as in Python.
-            let auto_init = AutoInitConfig::for_path(path.as_str());
             let provider = match self {
                 Self::Disabled => None,
-                Self::Auto => auto_init
+                Self::Auto => AutoInitConfig::for_path(path.as_str())
                     .filter(|config| !env_has_storage_login(config))
                     .map(PlCredentialProvider::AutoInit),
-                Self::Provider(provider) => auto_init.map(|_| provider.clone()),
             };
             let options = CloudOptions::from_untyped_config(
                 Some(scheme),
@@ -197,7 +175,8 @@ fn env_has_storage_login(config: &AutoInitConfig) -> bool {
     match config {
         #[cfg(feature = "aws")]
         AutoInitConfig::Aws { .. } => vars("AWS_").any(|(key, value)| match key {
-            AmazonS3ConfigKey::SkipSignature => is_true(&value),
+            AmazonS3ConfigKey::MetadataEndpoint => true,
+            AmazonS3ConfigKey::SkipSignature | AmazonS3ConfigKey::S3Express => is_true(&value),
             _ => false,
         }),
         #[cfg(feature = "azure")]
@@ -219,8 +198,10 @@ fn env_has_storage_login(config: &AutoInitConfig) -> bool {
             has_service_principal
                 || vars("AZURE_").any(|(key, value)| match key {
                     AzureConfigKey::AccessKey | AzureConfigKey::SasKey => fits,
-                    AzureConfigKey::Token | AzureConfigKey::MsiResourceId => true,
-                    AzureConfigKey::UseEmulator => is_true(&value),
+                    AzureConfigKey::Token
+                    | AzureConfigKey::MsiResourceId
+                    | AzureConfigKey::CredentialType => true,
+                    AzureConfigKey::UseEmulator | AzureConfigKey::UseAzureCli => is_true(&value),
                     _ => false,
                 })
         },

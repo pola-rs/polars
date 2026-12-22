@@ -37,9 +37,9 @@ use sqlparser::ast::{
     ObjectType, OrderBy, OrderByKind, OutputClause, Query, RenameSelectItem, SchemaName, Select,
     SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, Set, SetExpr, SetOperator,
     SetQuantifier, Spanned, SqlOption, Statement, TableAlias, TableAliasColumnDef, TableFactor,
-    TableFunctionArgs, TableObject, TableWithJoins, Truncate, TruncateTableTarget,
-    UnaryOperator as SQLUnaryOperator, Update, Use, Value as SQLValue, ValueWithSpan, Values,
-    Visitor, VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType, With,
+    TableObject, TableWithJoins, Truncate, TruncateTableTarget, UnaryOperator as SQLUnaryOperator,
+    Update, Use, Value as SQLValue, ValueWithSpan, Values, Visitor, VisitorMut,
+    WildcardAdditionalOptions, WindowSpec, WindowType, With,
 };
 use sqlparser::tokenizer::Token;
 
@@ -2255,21 +2255,12 @@ impl SQLContext {
             })
             .collect();
 
-        // A custom provider may not pickle, so a query that has no use for it leaves it out.
-        let mut default_credential_provider = self.default_credential_provider.clone();
-        if default_credential_provider
-            .as_ref()
-            .is_some_and(DefaultCredentialProvider::is_custom)
-            && !takes_credential_provider(&stmt)
-        {
-            default_credential_provider = Some(DefaultCredentialProvider::Disabled);
-        }
         desugar_quantified_subqueries(&mut stmt);
         DslPlan::SQL {
             query: Arc::new(query.to_owned()),
             relations,
             catalog_tables,
-            default_credential_provider,
+            default_credential_provider: self.default_credential_provider,
             cached_stmt: CachedSqlStatement::new(Arc::new(stmt)),
         }
     }
@@ -2455,7 +2446,7 @@ impl SQLContext {
             function_registry: self.function_registry.clone(),
             custom_function_registry: self.custom_function_registry,
             allow_file_reads: self.allow_file_reads,
-            default_credential_provider: self.default_credential_provider.clone(),
+            default_credential_provider: self.default_credential_provider,
             catalogs: self.catalogs.clone(),
             catalog_tables: self.catalog_tables.clone(),
             catalog_names: self.catalog_names.clone(),
@@ -2990,7 +2981,7 @@ impl SQLContext {
             function_registry: self.function_registry.clone(),
             custom_function_registry: self.custom_function_registry,
             allow_file_reads: self.allow_file_reads,
-            default_credential_provider: self.default_credential_provider.clone(),
+            default_credential_provider: self.default_credential_provider,
             statement_time: self.statement_time.clone(),
             ..Default::default()
         }
@@ -9985,50 +9976,6 @@ fn expand_exprs(expr: Expr, schema: &Arc<Schema>) -> Vec<Expr> {
             .collect::<Vec<_>>(),
         _ => vec![expr],
     }
-}
-
-/// Whether `stmt` reads an AWS, Azure or GCS path, through a table function or in single quotes.
-fn takes_credential_provider(stmt: &Statement) -> bool {
-    /// Looks for such a path in the path argument of a table function.
-    struct PathArgument;
-    impl Visitor for PathArgument {
-        type Break = ();
-
-        fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<()> {
-            let text = value.value.clone().into_string();
-            match text.is_some_and(|text| DefaultCredentialProvider::is_for(&PlRefPath::new(text)))
-            {
-                true => ControlFlow::Break(()),
-                false => ControlFlow::Continue(()),
-            }
-        }
-    }
-
-    struct Tables;
-    impl Visitor for Tables {
-        type Break = ();
-
-        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            match factor {
-                TableFactor::Table {
-                    args: Some(TableFunctionArgs { args, .. }),
-                    ..
-                }
-                | TableFactor::Function { args, .. } => args
-                    .iter()
-                    .filter(|arg| matches!(arg, FunctionArg::Unnamed(_)))
-                    .try_for_each(|arg| dyn_visit::visit(arg, &mut PathArgument)),
-                TableFactor::Table { name, .. } => match quoted_path(name) {
-                    Some(path) if DefaultCredentialProvider::is_for(&PlRefPath::new(path)) => {
-                        ControlFlow::Break(())
-                    },
-                    _ => ControlFlow::Continue(()),
-                },
-                _ => ControlFlow::Continue(()),
-            }
-        }
-    }
-    dyn_visit::visit(stmt, &mut Tables).is_break()
 }
 
 /// The text of a name that is one part in single quotes.

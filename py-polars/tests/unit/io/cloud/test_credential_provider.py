@@ -1367,60 +1367,49 @@ def test_sql_plan_keeps_default_credential_provider(
 
 
 @pytest.mark.write_disk
-def test_sql_uses_custom_default_credential_provider(
-    s3: CountingS3, plmonkeypatch: PlMonkeyPatch
+def test_sql_statements_use_default_credential_provider(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    for name in [name for name in os.environ if name.startswith("AWS_")]:
-        plmonkeypatch.delenv(name)
-    plmonkeypatch.setenv("AWS_ENDPOINT_URL", s3.endpoint)
-    plmonkeypatch.setenv("AWS_REGION", "us-east-1")
-    bucket = f"b{uuid.uuid4().hex}"
-    s3.client.create_bucket(Bucket=bucket)
+    bucket = _process_profile_bucket(s3, tmp_path, plmonkeypatch)
     s3.client.put_object(Bucket=bucket, Key="f.csv", Body=b"a\n1\n")
-    f = io.BytesIO()
-    pl.DataFrame({"a": [1]}).write_parquet(f)
-    s3.client.put_object(Bucket=bucket, Key="f.data", Body=f.getvalue())
     logins: list[str] = []
-    s3.on_request = lambda environ: logins.append(environ["HTTP_AUTHORIZATION"])
-
-    class Provider:
-        def __init__(self) -> None:
-            self.lock = threading.Lock()  # Cannot be pickled.
-
-        def __call__(self) -> pl.CredentialProviderFunctionReturn:
-            return {
-                "aws_access_key_id": "custom-key",
-                "aws_secret_access_key": "x",
-            }, None
-
+    s3.on_request = lambda environ: logins.append(environ.get("HTTP_AUTHORIZATION", ""))
     csv = f"read_csv('s3://{bucket}/f.csv')"
     ctx = pl.SQLContext(t=pl.LazyFrame(schema={"a": pl.Int64}))
+    ctx.execute(f"CREATE VIEW v AS SELECT * FROM {csv}")
+    for sql in [
+        f"SELECT * FROM 's3://{bucket}/f.csv'",
+        f"SELECT * FROM t WHERE a IN (SELECT a FROM {csv})",
+        f"WITH c AS (SELECT * FROM {csv}) SELECT * FROM c",
+        f"SELECT * FROM t UNION ALL SELECT * FROM {csv}",
+        "SELECT * FROM v",
+        f"SELECT * FROM {csv} WHERE a = $1",
+        f"COPY t FROM 's3://{bucket}/f.csv' (HEADER)",
+        f"COPY t FROM 's3://{bucket}/f.parquet' (FORMAT parquet)",
+        f"COPY (SELECT 1 AS a) TO 's3://{bucket}/out.parquet'",
+    ]:
+        logins.clear()
+        ctx.execute(sql, params=[1] if "$1" in sql else None, eager=True)
+        assert logins, sql
+        assert all("Credential=process-key/" in login for login in logins), sql
+
+
+@pytest.mark.write_disk
+def test_sql_leaves_out_custom_default_credential_provider(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    bucket = _process_profile_bucket(s3, tmp_path, plmonkeypatch)
+
+    def provider() -> pl.CredentialProviderFunctionReturn:
+        pytest.fail("not used by SQL")
+
     with pl.Config() as config_context:
-        config_context.set_default_credential_provider(Provider())
-        # A query that has no use for the provider pickles.
-        for sql in [
-            "SELECT * FROM t",
-            "SELECT * FROM read_csv('local.csv', null_values => 's3://none')",
-            "SELECT * FROM read_csv('https://example.com/f.csv')",
-        ]:
-            pickle.dumps(ctx.execute(sql))
-        ctx.execute(f"CREATE VIEW v AS SELECT * FROM {csv}")
-        for sql in [
-            f"SELECT * FROM 's3://{bucket}/f.csv'",
-            f"SELECT * FROM t WHERE a IN (SELECT a FROM {csv})",
-            f"WITH c AS (SELECT * FROM {csv}) SELECT * FROM c",
-            f"SELECT * FROM t UNION ALL SELECT * FROM {csv}",
-            "SELECT * FROM v",
-            f"SELECT * FROM {csv} WHERE a = $1",
-            f"COPY t FROM 's3://{bucket}/f.csv' (HEADER)",
-            f"COPY t FROM 's3://{bucket}/f.data' (FORMAT parquet)",
-            f"COPY (SELECT 1 AS a) TO 's3://{bucket}/out.parquet'",
-        ]:
-            logins.clear()
-            params = [1] if "$1" in sql else None
-            ctx.execute(sql, params=params, eager=True)
-            assert logins, sql
-            assert all("Credential=custom-key/" in login for login in logins), sql
+        config_context.set_default_credential_provider(provider)
+        lf = pl.SQLContext().execute(f"SELECT * FROM 's3://{bucket}/f.parquet'")
+        pickled = pickle.dumps(lf)
+        # As with None, not as with "auto".
+        with pytest.raises(ComputeError, match="`credential_process`"):
+            pickle.loads(pickled).collect()
 
 
 @pytest.mark.parametrize("cloud", ["azure", "azure host", "google"])

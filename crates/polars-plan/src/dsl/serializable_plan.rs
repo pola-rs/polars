@@ -419,7 +419,7 @@ fn convert_dsl_plan_to_serializable_plan(
             cached_stmt: _,
         } => SP::SQL {
             query: query.clone(),
-            default_credential_provider: default_credential_provider.clone(),
+            default_credential_provider: *default_credential_provider,
             relations: relations
                 .iter()
                 .map(|(name, plan)| (name.clone(), dsl_plan_key_from_ref(plan, arenas)))
@@ -711,7 +711,7 @@ fn try_convert_serializable_plan_to_dsl_plan(
             default_credential_provider,
         } => Ok(DP::SQL {
             query: query.clone(),
-            default_credential_provider: default_credential_provider.clone(),
+            default_credential_provider: *default_credential_provider,
             relations: relations
                 .iter()
                 .map(|(name, key)| {

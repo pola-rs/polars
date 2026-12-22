@@ -255,7 +255,7 @@ impl Clone for DslPlan {
             Self::MergeSorted { input_left, input_right, key, maintain_order } => Self::MergeSorted { input_left: input_left.clone(), input_right: input_right.clone(), key: key.clone(), maintain_order: *maintain_order },
             Self::Recursive { anchor, step, id, round_local_caches } => Self::Recursive { anchor: anchor.clone(), step: step.clone(), id: *id, round_local_caches: round_local_caches.clone() },
             Self::WorkingTable { id, schema } => Self::WorkingTable { id: *id, schema: schema.clone() },
-            Self::SQL { query, relations, catalog_tables, default_credential_provider, cached_stmt } => Self::SQL { query: query.clone(), relations: relations.clone(), catalog_tables: catalog_tables.clone(), default_credential_provider: default_credential_provider.clone(), cached_stmt: cached_stmt.clone() },
+            Self::SQL { query, relations, catalog_tables, default_credential_provider, cached_stmt } => Self::SQL { query: query.clone(), relations: relations.clone(), catalog_tables: catalog_tables.clone(), default_credential_provider: *default_credential_provider, cached_stmt: cached_stmt.clone() },
             Self::IR {node, dsl, version, opt_flags} => Self::IR {node: *node, dsl: dsl.clone(), version: *version, opt_flags: *opt_flags},
             Self::Resolver { resolver, resolver_schema, resolved_cache } => Self::Resolver { resolver: resolver.clone(), resolver_schema: resolver_schema.clone(), resolved_cache: resolved_cache.clone() },
         }

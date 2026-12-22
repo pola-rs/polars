@@ -622,7 +622,7 @@ class SQLContext(Generic[FrameType]):
     def _execute_with_catalogs(
         self,
         query: str,
-        provider: Any,
+        provider: str | None,
         params: list[Any] | dict[str, Any] | None = None,
         probes: _RefProbes | None = None,
         target: tuple[list[str], pyiceberg.table.Table] | None = None,
@@ -809,7 +809,7 @@ class SQLContext(Generic[FrameType]):
         query: str,
         probes: _RefProbes,
         target: tuple[list[str], pyiceberg.table.Table] | None,
-        provider: Any,
+        provider: str | None,
     ) -> LazyFrame:
         """
         The rows that `query`, a catalog `INSERT` or `CREATE TABLE ... AS`, writes.
@@ -823,7 +823,7 @@ class SQLContext(Generic[FrameType]):
         return wrap_ldf(action["rows"])
 
     def _execute_catalog_statement(
-        self, stmt: dict[str, Any], query: str, probes: _RefProbes, provider: Any
+        self, stmt: dict[str, Any], query: str, probes: _RefProbes, provider: str | None
     ) -> LazyFrame:
         """Perform the statement of `query` that `catalog_statement` returned."""
         from pyiceberg.exceptions import NoSuchNamespaceError
@@ -935,7 +935,7 @@ class SQLContext(Generic[FrameType]):
         storage_options: StorageOptionsDict | None,
         probes: _RefProbes,
         ref: _CatalogRef | None,
-        provider: Any,
+        provider: str | None,
     ) -> str:
         """Perform the `MERGE` of `query` on its table, returning the response."""
         full_name = [stmt["catalog"], *stmt["identifier"]]
