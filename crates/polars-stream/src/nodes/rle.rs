@@ -21,8 +21,6 @@ use crate::graph::PortState;
 use crate::morsel::{Morsel, MorselSeq, SourceToken};
 use crate::pipe::{RecvPort, SendPort};
 
-/// Finds the runs of each morsel in parallel, then joins the runs that cross morsel boundaries in
-/// order.
 pub struct RleNode {
     name: PlSmallStr,
     dtype: DataType,

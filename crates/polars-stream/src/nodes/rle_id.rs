@@ -19,8 +19,6 @@ use crate::pipe::{RecvPort, SendPort};
 use crate::utils::morsel_distributor::morsel_distributor;
 use crate::{DEFAULT_DISTRIBUTOR_BUFFER_SIZE, DEFAULT_LINEARIZER_BUFFER_SIZE};
 
-/// Finds the runs of each morsel in parallel, numbers them in order, then writes the run ids in
-/// parallel again.
 pub struct RleIdNode {
     index: IdxSize,
     dtype: DataType,
