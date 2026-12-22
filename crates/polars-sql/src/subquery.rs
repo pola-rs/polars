@@ -3753,7 +3753,8 @@ impl BlockScope {
             clauses.add_select(select, range.start, range.end, block_factors);
         }
         if let Some(order_by) = &query.order_by {
-            clauses.add_order_by(order_by);
+            let is_set_operation = matches!(*query.body, SetExpr::SetOperation { .. });
+            clauses.add_order_by(order_by, is_set_operation);
         }
         Self {
             clauses,
@@ -3827,7 +3828,7 @@ impl BlockScope {
     /// is named `name:relation` after the join, the relation depending on the join order.
     fn may_have_column(&mut self, ctx: &SQLContext, name: &str, is_struct: bool) -> bool {
         let visible = self.visible();
-        if self.clauses.current.clause == Clause::Pivot {
+        if self.clauses.current.clause == Clause::OwnColumns {
             return true;
         }
         if visible.is_empty() {
@@ -3870,7 +3871,7 @@ impl BlockScope {
     fn may_read_item(&self, name: &str, qualified: bool) -> bool {
         let items = &self.items;
         match self.clauses.current.clause {
-            Clause::From | Clause::Pivot | Clause::Condition => false,
+            Clause::From | Clause::OwnColumns | Clause::Condition => false,
             Clause::Item => items.aliases.contains(name),
             Clause::ReadsItems => {
                 items.any

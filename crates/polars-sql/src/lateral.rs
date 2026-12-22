@@ -120,7 +120,7 @@ struct Inner<'a> {
     item_names: &'a [Ident],
     item_roots: &'a [Ident],
     /// Whether every name is one of the derived table.
-    is_pivot: bool,
+    only_own: bool,
 }
 
 impl<'a> Inner<'a> {
@@ -128,7 +128,7 @@ impl<'a> Inner<'a> {
     fn at(block: &'a LateralBlock, scope: ClauseScope) -> Self {
         let (name_count, column_count) = block.preceding[scope.end];
         let (aliases, item_names, item_roots): (&[_], &[_], &[_]) = match scope.clause {
-            Clause::From | Clause::Pivot | Clause::Condition => (&[], &[], &[]),
+            Clause::From | Clause::OwnColumns | Clause::Condition => (&[], &[], &[]),
             Clause::Item => (&block.aliases, &[], &[]),
             Clause::ReadsItems => (&block.aliases, &block.item_names, &block.item_roots),
         };
@@ -139,7 +139,7 @@ impl<'a> Inner<'a> {
             aliases,
             item_names,
             item_roots,
-            is_pivot: scope.clause == Clause::Pivot,
+            only_own: scope.clause == Clause::OwnColumns,
         }
     }
 
@@ -159,7 +159,7 @@ impl<'a> Inner<'a> {
 
     fn binds(&self, expr: &SQLExpr) -> bool {
         match expr {
-            _ if self.is_pivot => true,
+            _ if self.only_own => true,
             SQLExpr::Identifier(ident) => {
                 self.has_column(&ident.value)
                     || self.aliases.iter().any(|a| a.value == ident.value)
@@ -551,7 +551,7 @@ fn block_clauses(select: &Select, order_by: Option<&OrderBy>) -> Clauses {
     let mut clauses = Clauses::new(count);
     clauses.add_select(select, 0, count, indexed);
     if let Some(order_by) = order_by {
-        clauses.add_order_by(order_by);
+        clauses.add_order_by(order_by, false);
     }
     clauses
 }

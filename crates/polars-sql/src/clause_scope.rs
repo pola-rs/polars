@@ -1,7 +1,8 @@
 //! The clause of a query block that a visitor is in, which decides the names in scope:
 //!
 //! - A FROM item reads the FROM items before it.
-//! - The expressions of a PIVOT or UNPIVOT read only its own columns.
+//! - The expressions of a PIVOT or UNPIVOT read only its own columns, and ORDER BY of a set
+//!   operation reads only the columns of its result.
 //! - WHERE and join conditions read the columns of the FROM items.
 //! - A SELECT item also reads the aliases of SELECT items.
 //! - ORDER BY, GROUP BY, HAVING, DISTINCT ON, QUALIFY and WINDOW read SELECT items by any
@@ -15,8 +16,9 @@ use crate::macros::root_exprs;
 pub(crate) enum Clause {
     /// A FROM item.
     From,
-    /// The expressions of a PIVOT or UNPIVOT, not its input table.
-    Pivot,
+    /// The expressions of a PIVOT or UNPIVOT, not its input table, or ORDER BY of a set
+    /// operation.
+    OwnColumns,
     /// WHERE or a join condition.
     Condition,
     /// A SELECT item.
@@ -75,7 +77,7 @@ impl Clauses {
             self.add_pivots(
                 factor,
                 ClauseScope {
-                    clause: Clause::Pivot,
+                    clause: Clause::OwnColumns,
                     ..scope
                 },
             );
@@ -94,10 +96,14 @@ impl Clauses {
         self.add(&select.named_window, reads_items);
     }
 
-    /// Adds the ORDER BY of the query blocks.
-    pub(crate) fn add_order_by(&mut self, order_by: &OrderBy) {
+    /// Adds the ORDER BY of the query block, or of the set operation.
+    pub(crate) fn add_order_by(&mut self, order_by: &OrderBy, is_set_operation: bool) {
         let scope = ClauseScope {
-            clause: Clause::ReadsItems,
+            clause: if is_set_operation {
+                Clause::OwnColumns
+            } else {
+                Clause::ReadsItems
+            },
             ..self.current
         };
         self.add(order_by, scope);

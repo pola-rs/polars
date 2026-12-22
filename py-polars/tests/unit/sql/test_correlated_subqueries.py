@@ -3850,8 +3850,13 @@ def test_qualifier_reads_outer_relation_before_select_alias(nested: bool) -> Non
     """
     if nested:
         inner = f"SELECT d.v FROM ({inner}) AS d"
-    query = f"SELECT l.v FROM (VALUES (1)) AS o(k), LATERAL ({inner}) AS l"
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(10,)]
+    # The alias of the LATERAL subquery differs from the relation `L` only in case.
+    for relations in [
+        "(VALUES (1)) AS o(k)",
+        '(VALUES (3)) AS "L"(o), (VALUES (1)) AS o(k)',
+    ]:
+        query = f'SELECT v FROM {relations}, LATERAL ({inner}) AS "l"'
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(10,)]
 
 
 def test_lateral_alias_not_in_its_own_scope() -> None:
@@ -3861,3 +3866,17 @@ def test_lateral_alias_not_in_its_own_scope() -> None:
     ) AS l
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+
+
+def test_qualifier_in_order_by_of_nested_set_operation() -> None:
+    # `o.k` reads the result of the UNION, as its ORDER BY reads nothing else.
+    query = """
+    WITH t(x, k) AS (VALUES (1, 5))
+    SELECT l.v FROM t AS o, LATERAL (
+        SELECT d.v FROM (
+            SELECT {'k': 2} AS o, 10 AS v UNION ALL SELECT {'k': 1} AS o, 20 AS v
+            ORDER BY o.k, v LIMIT 1
+        ) AS d WHERE x > 0
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(20,)]
