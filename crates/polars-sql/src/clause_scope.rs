@@ -17,8 +17,8 @@ use crate::macros::root_exprs;
 pub(crate) enum Clause {
     /// A FROM item.
     From,
-    /// The expressions of a PIVOT or UNPIVOT, not its input table, or ORDER BY of a set
-    /// operation.
+    /// The expressions of a PIVOT or UNPIVOT, not its input table, ORDER BY of a set
+    /// operation, or a join condition in a join whose alias renames its columns.
     OwnColumns,
     /// WHERE or a join condition.
     Condition,
@@ -118,10 +118,20 @@ impl Clauses {
         }
         for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
             if let TableFactor::NestedJoin {
-                table_with_joins, ..
+                table_with_joins,
+                alias,
             } = factor
             {
-                self.add_join_conditions(table_with_joins, scope);
+                // The FROM items only have the columns that the alias names.
+                let renames = alias
+                    .as_ref()
+                    .is_some_and(|alias| !alias.columns.is_empty());
+                let clause = if renames {
+                    Clause::OwnColumns
+                } else {
+                    scope.clause
+                };
+                self.add_join_conditions(table_with_joins, ClauseScope { clause, ..scope });
             }
         }
     }

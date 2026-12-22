@@ -1467,13 +1467,13 @@ impl SQLContext {
                     })
                     .cloned()
                     .collect();
-                block.item_roots = named.roots.clone();
                 // A name that is also read elsewhere is the outer column, but ORDER BY reads
                 // a column or field of the name first.
                 block.item_names = named.names.clone();
                 if read_elsewhere {
                     block.order_by_names = columns;
                 } else {
+                    block.item_roots = named.roots.clone();
                     block.order_by_names = named.names.clone();
                     block.group_by_names = named.names.clone();
                     block.having_names = columns;

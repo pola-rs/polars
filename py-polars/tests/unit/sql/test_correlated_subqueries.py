@@ -3960,3 +3960,30 @@ def test_group_by_and_having_read_outer_column(
     }
     query = f"SELECT l.f FROM o, LATERAL ({subquery}) AS l ORDER BY l.f"
     assert pl.SQLContext(frames).execute(query, eager=True).rows() == expected
+
+
+@pytest.mark.parametrize(
+    "clause", ["GROUP BY public.posts.id", "HAVING public.posts.id > 0"]
+)
+def test_lateral_schema_name_is_also_a_column(clause: str) -> None:
+    posts = pl.DataFrame({"id": [1, 2], "public": [True, False]})
+    query = f"""
+    SELECT posts.id, l.public, l.n FROM public.posts, LATERAL (
+        SELECT public.posts.public, COUNT(*) AS n
+        FROM (VALUES (1), (1), (2)) AS i(post_id)
+        WHERE i.post_id = public.posts.id {clause}
+    ) AS l ORDER BY posts.id
+    """
+    result = pl.SQLContext({"public.posts": posts}).execute(query, eager=True)
+    assert result.rows() == [(1, True, 2), (2, False, 1)]
+
+
+def test_lateral_join_condition_reads_column_that_join_alias_renames() -> None:
+    query = """
+    SELECT o.x, l.x AS y FROM (VALUES (1), (2)) AS o(x), LATERAL (
+        SELECT t.a AS x
+        FROM ((VALUES (1), (2)) AS r(x) JOIN (VALUES (2)) AS s(b) ON x = s.b) AS t(a, b)
+        WHERE t.a = o.x
+    ) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2, 2)]
