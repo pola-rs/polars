@@ -654,43 +654,61 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    pub(crate) fn collect_n<E: std::fmt::Debug + Extend<i64>>(
+    /// Extends `target` with the next `n` values, each mapped by `f`.
+    pub(crate) fn collect_n<T: std::fmt::Debug>(
         &mut self,
-        e: &mut E,
+        target: &mut Vec<T>,
         n: usize,
+        f: impl Fn(i64) -> T,
     ) -> ParquetResult<()> {
-        struct ExtendGatherer<'a, E: std::fmt::Debug + Extend<i64>>(
-            std::marker::PhantomData<&'a E>,
-        );
+        struct ExtendGatherer<F>(F);
 
-        impl<'a, E: std::fmt::Debug + Extend<i64>> DeltaGatherer for ExtendGatherer<'a, E> {
-            type Target = (usize, &'a mut E);
+        impl<T: std::fmt::Debug, F: Fn(i64) -> T> DeltaGatherer for ExtendGatherer<F> {
+            type Target = Vec<T>;
 
             fn target_len(&self, target: &Self::Target) -> usize {
-                target.0
+                target.len()
             }
 
             fn target_reserve(&self, _target: &mut Self::Target, _n: usize) {}
 
             fn gather_one(&mut self, target: &mut Self::Target, v: i64) -> ParquetResult<()> {
-                target.1.extend(Some(v));
-                target.0 += 1;
+                target.push((self.0)(v));
+                Ok(())
+            }
+
+            fn gather_slice(
+                &mut self,
+                target: &mut Self::Target,
+                slice: &[i64],
+            ) -> ParquetResult<()> {
+                target.extend(slice.iter().map(|&v| (self.0)(v)));
+                Ok(())
+            }
+
+            fn gather_constant(
+                &mut self,
+                target: &mut Self::Target,
+                v: i64,
+                delta: i64,
+                num_repeats: usize,
+            ) -> ParquetResult<()> {
+                target.extend(
+                    (0..num_repeats)
+                        .map(|i| (self.0)(v.wrapping_add((i as i64).wrapping_mul(delta)))),
+                );
                 Ok(())
             }
         }
 
-        let mut gatherer = ExtendGatherer(std::marker::PhantomData);
-        let mut target = (0, e);
-
-        self.gather_n_into(&mut target, n, &mut gatherer)
+        self.gather_n_into(target, n, &mut ExtendGatherer(f))
     }
 
-    pub(crate) fn collect<E: std::fmt::Debug + Extend<i64> + Default>(
-        mut self,
-    ) -> ParquetResult<E> {
-        let mut e = E::default();
-        self.collect_n(&mut e, self.len())?;
-        Ok(e)
+    #[cfg(test)]
+    pub(crate) fn collect<E: FromIterator<i64>>(mut self) -> ParquetResult<E> {
+        let mut values = Vec::with_capacity(self.len());
+        self.collect_n(&mut values, self.len(), |v| v)?;
+        Ok(values.into_iter().collect())
     }
 
     pub fn len(&self) -> usize {

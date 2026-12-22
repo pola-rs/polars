@@ -1,7 +1,9 @@
+use num_traits::AsPrimitive;
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::types::{AlignedBytes, NativeType};
+use polars_utils::vec::with_cast_mut_vec;
 
 use super::super::utils;
 use super::{
@@ -9,7 +11,7 @@ use super::{
     PrimitiveDecoder, UnitDecoderFunction,
 };
 use crate::parquet::encoding::{Encoding, byte_stream_split, delta_bitpacked, hybrid_rle};
-use crate::parquet::error::ParquetResult;
+use crate::parquet::error::{ParquetError, ParquetResult};
 use crate::parquet::page::{DataPage, DictPage, split_buffer, split_plain_buffer_values};
 use crate::parquet::types::{NativeType as ParquetNativeType, decode};
 use crate::read::Filter;
@@ -375,25 +377,63 @@ where
                     &mut decoded.0,
                 )
             },
-            StateTranslation::DeltaBinaryPacked(decoder) => {
-                let num_rows = decoder.len();
-                let values = decoder.collect::<Vec<i64>>()?;
+            StateTranslation::DeltaBinaryPacked(mut decoder) => {
+                let dfn = self.0.decoder;
+                let decode = |v: i64| dfn.decode(v.as_());
+                let num_values = decoder.len();
 
-                let mut i = 0;
-                unspecialized_decode(
-                    num_rows,
-                    || {
-                        use num_traits::AsPrimitive;
-                        let value = values[i];
-                        i += 1;
-                        Ok(self.0.decoder.decode(value.as_()))
-                    },
-                    filter,
-                    state.page_validity,
-                    state.is_optional,
-                    &mut decoded.1,
-                    &mut decoded.0,
-                )
+                // Without nulls, rows from the start of the page are decoded straight into the
+                // output.
+                let num_leading_rows = match (&filter, &state.page_validity) {
+                    (None, None) => Some(num_values),
+                    (Some(Filter::Range(rows)), None) if rows.start == 0 => Some(rows.end),
+                    // A mask without unset bits selects its first rows (eg: the leaf values of a
+                    // nested column without nulls).
+                    (Some(Filter::Mask(rows)), None) if rows.unset_bits() == 0 => Some(rows.len()),
+                    _ => None,
+                };
+                if let Some(num_rows) = num_leading_rows {
+                    // The decoder stops at its last value, so a short page would give a short
+                    // column.
+                    if num_rows > num_values {
+                        return Err(ParquetError::oos(format!(
+                            "expected at least {num_rows} values in delta-encoded page, found {num_values}"
+                        )));
+                    }
+                    decoder.collect_n(&mut decoded.0, num_rows, decode)?;
+                    if state.is_optional {
+                        decoded.1.extend_constant(num_rows, true);
+                    }
+                    return Ok(());
+                }
+
+                // Otherwise the values are decoded in bulk, and the rows taken from them as from a
+                // plain page. The values after the last row the filter reaches are not needed.
+                let page_validity = dictionary_encoded::constrain_page_validity(
+                    num_values,
+                    state.page_validity.as_ref(),
+                    filter.as_ref(),
+                );
+                let num_needed = match &page_validity {
+                    Some(validity) => validity.set_bits(),
+                    None => filter
+                        .as_ref()
+                        .map_or(num_values, |f| f.max_offset(num_values)),
+                };
+                let mut values = Vec::with_capacity(num_needed);
+                decoder.collect_n(&mut values, num_needed, decode)?;
+                let values =
+                    ArrayChunks::<T::AlignedBytes>::new(bytemuck::cast_slice(&values)).unwrap();
+                with_cast_mut_vec::<T, T::AlignedBytes, _, _>(&mut decoded.0, |target| {
+                    super::plain::decode_aligned_bytes_dispatch(
+                        values,
+                        state.is_optional,
+                        page_validity.as_ref(),
+                        filter,
+                        &mut decoded.1,
+                        target,
+                    )
+                })
             },
         }
     }

@@ -2575,6 +2575,218 @@ def test_delta_length_byte_array_prefiltering(df: pl.DataFrame) -> None:
     assert_frame_equal(result, df.filter(expr))
 
 
+def _assert_delta_matches_plain(
+    tbl: pa.Table,
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]],
+    leaf: str = "x",
+) -> None:
+    files = []
+    for encoding in ("DELTA_BINARY_PACKED", "PLAIN"):
+        f = io.BytesIO()
+        pq.write_table(
+            tbl,
+            f,
+            compression="none",
+            use_dictionary=False,
+            column_encoding={"k": "PLAIN", leaf: encoding},
+            store_decimal_as_integer=True,
+            # Pages and row groups end inside miniblocks.
+            data_page_size=512,
+            row_group_size=700,
+        )
+        f.seek(0)
+        files.append(f)
+
+    for query in queries:
+        for engine in ("in-memory", "streaming"):
+            delta, plain = (
+                query(pl.scan_parquet(f, parallel="prefiltered")).collect(engine=engine)
+                for f in files
+            )
+            assert_frame_equal(delta, plain)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "low", "high"),
+    [
+        (pa.int8(), -(2**7), 2**7 - 1),
+        (pa.int16(), -(2**15), 2**15 - 1),
+        (pa.int32(), -(2**31), 2**31 - 1),
+        (pa.int64(), -(2**63), 2**63 - 1),
+        (pa.uint8(), 0, 2**8 - 1),
+        (pa.uint16(), 0, 2**16 - 1),
+        (pa.uint32(), 0, 2**32 - 1),
+        (pa.uint64(), 0, 2**64 - 1),
+        (pa.date32(), -(10**6), 10**6),
+        (pa.date64(), -(10**11), 10**11),
+        (pa.timestamp("us"), -(2**55), 2**55),
+        (pa.decimal128(9, 2), -(10**7) + 1, 10**7 - 1),
+        (pa.decimal128(18, 3), -(10**15) + 1, 10**15 - 1),
+    ],
+)
+@pytest.mark.parametrize("null_probability", [0.0, 0.2])
+def test_delta_binary_packed_read(
+    dtype: pa.DataType, low: int, high: int, null_probability: float
+) -> None:
+    n = 2_000
+    rng = np.random.default_rng(0)
+
+    # Values over the full range give wrapping deltas and bit widths up to the
+    # full width; the two runs have constant deltas (bit width 0 miniblocks).
+    values = rng.integers(low, high, n, dtype=np.uint64 if high > 2**63 else np.int64)
+    values[500:700] = low + np.arange(200, dtype=values.dtype)
+    values[1000:1200] = high - np.arange(200, dtype=values.dtype)
+
+    x = pa.array(values, mask=rng.random(n) < null_probability)
+    if dtype == pa.date32():
+        x = x.cast(pa.int32())
+    elif pa.types.is_decimal(dtype):
+        # pyarrow only casts integers to decimals that hold every integer.
+        x = x.cast(pa.decimal128(38, dtype.scale))
+
+    # Without nulls the column is required.
+    field = pa.field("x", dtype, nullable=null_probability > 0)
+    tbl = pa.table({"k": np.arange(n), "x": x.cast(dtype)})
+    tbl = tbl.cast(tbl.schema.set(1, field))
+
+    x_sorted = pl.Series(tbl["x"]).sort()
+    median = pl.lit(x_sorted[n // 2], dtype=x_sorted.dtype)
+    _assert_delta_matches_plain(
+        tbl,
+        [
+            lambda lf: lf,
+            # Slices start and stop inside pages and miniblocks.
+            lambda lf: lf.slice(37, 1_000),
+            lambda lf: lf.slice(0, 1_234),
+            lambda lf: lf.filter(pl.col("k") % 3 == 0),
+            lambda lf: lf.filter(pl.col("x") > median),
+        ],
+    )
+
+
+@pytest.mark.parametrize("dtype", [pl.Int32, pl.Int64])
+@pytest.mark.parametrize("step", [0, 1, -7, 2**20])
+@pytest.mark.parametrize("null_probability", [0.0, 0.2])
+def test_delta_binary_packed_constant_deltas(
+    dtype: pl.DataType, step: int, null_probability: float
+) -> None:
+    n = 2_000
+    rng = np.random.default_rng(0)
+    info = np.iinfo(np.int32 if dtype == pl.Int32 else np.int64)
+
+    # Every miniblock has bit width 0, and the values wrap around after 100 steps.
+    start = info.max - 100 * step if step > 0 else info.min - 100 * step
+    valid = rng.random(n) >= null_probability
+    with np.errstate(over="ignore"):
+        values = (start + step * (np.cumsum(valid) - 1)).astype(info.dtype)
+
+    df = pl.DataFrame(
+        {"k": np.arange(n), "x": pl.Series(values).set(pl.Series(~valid), None)}
+    )
+    f = io.BytesIO()
+    pq.write_table(
+        df.to_arrow(),
+        f,
+        compression="none",
+        use_dictionary=False,
+        column_encoding={"k": "PLAIN", "x": "DELTA_BINARY_PACKED"},
+        row_group_size=700,
+    )
+
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda lf: lf,
+        lambda lf: lf.slice(0, 77),
+        lambda lf: lf.slice(150, 1_000),
+        lambda lf: lf.filter(pl.col("k") % 3 == 0),
+        lambda lf: lf.filter(pl.col("x") > values[n // 2]),
+    ]
+    for query in queries:
+        for engine in ("in-memory", "streaming"):
+            f.seek(0)
+            result = query(pl.scan_parquet(f, parallel="prefiltered"))
+            assert_frame_equal(
+                result.collect(engine=engine), query(df.lazy()).collect()
+            )
+
+
+@pytest.mark.parametrize("nested", ["list", "struct"])
+@pytest.mark.parametrize("null_probability", [0.0, 0.2])
+def test_delta_binary_packed_nested(nested: str, null_probability: float) -> None:
+    n = 2_000
+    rng = np.random.default_rng(0)
+    if nested == "list":
+        offsets = np.concatenate([[0], np.cumsum(rng.integers(0, 6, n))])
+        num_items = int(offsets[-1])
+        items = pa.array(
+            rng.integers(-(2**62), 2**62, num_items),
+            mask=rng.random(num_items) < null_probability,
+        )
+        mask = pa.array(rng.random(n) < null_probability)
+        x = pa.ListArray.from_arrays(pa.array(offsets, pa.int32()), items, mask=mask)
+        leaf = "x.list.element"
+    else:
+        a = pa.array(
+            rng.integers(-(2**62), 2**62, n), mask=rng.random(n) < null_probability
+        )
+        mask = pa.array(rng.random(n) < null_probability)
+        x = pa.StructArray.from_arrays([a], names=["a"], mask=mask)
+        leaf = "x.a"
+
+    _assert_delta_matches_plain(
+        pa.table({"k": np.arange(n), "x": x}),
+        [
+            lambda lf: lf,
+            # The leaf values end inside a page, and start at or inside it.
+            lambda lf: lf.head(1_234),
+            lambda lf: lf.slice(37, 1_000),
+            lambda lf: lf.filter(pl.col("k") % 3 == 0),
+        ],
+        leaf,
+    )
+
+
+def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
+    n = 2_000
+    # Null structs only on the first page: the leaf has no validity on later pages.
+    a = pa.array(np.random.default_rng(0).integers(-(2**62), 2**62, n))
+    mask = pa.array([i < 50 and i % 3 == 0 for i in range(n)])
+    x = pa.StructArray.from_arrays(
+        [a], fields=[pa.field("a", pa.int64(), nullable=False)], mask=mask
+    )
+    _assert_delta_matches_plain(
+        pa.table({"k": np.arange(n), "x": x}),
+        [
+            lambda lf: lf,
+            lambda lf: lf.slice(37, 1_000),
+            lambda lf: lf.filter(pl.col("k") % 3 == 0),
+        ],
+        "x.a",
+    )
+
+
+def test_delta_binary_packed_short_page_raises() -> None:
+    f = io.BytesIO()
+    pq.write_table(
+        pa.table({"x": pa.array(range(100), pa.int64())}),
+        f,
+        compression="none",
+        use_dictionary=False,
+        column_encoding={"x": "DELTA_BINARY_PACKED"},
+        write_statistics=False,
+    )
+    # The page header says 100 values; make its delta header say 50.
+    data = bytearray(f.getvalue())
+    delta_header = bytes([0x80, 0x02, 0x04, 100])  # 256 values per block, 4 miniblocks
+    assert data.count(delta_header) == 1
+
+    data[data.index(delta_header) + 3] = 50
+    with pytest.raises(
+        pl.exceptions.ComputeError,
+        match="expected at least 100 values in delta-encoded page, found 50",
+    ):
+        pl.read_parquet(bytes(data))
+
+
 def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
     rows = 10
     ts = [None if i == 1 else i for i in range(rows)]
@@ -2590,7 +2802,6 @@ def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
         data_page_size=1,
         write_batch_size=5,
     )
-
     f.seek(0)
     result = (
         pl.scan_parquet(f, parallel="prefiltered")
