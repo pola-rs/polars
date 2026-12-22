@@ -865,6 +865,83 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["v"],
             [(7,)],
         ),
+        (
+            """
+            SELECT id FROM (SELECT MAX(id) FROM (VALUES (1),(2)) t(id)) a LEFT
+            JOIN (SELECT 1 id) b USING(id) WHERE EXISTS (SELECT 1 FROM (SELECT 2
+            k) i WHERE k=id)
+            """,
+            ["id"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT id FROM (VALUES (1),(7)) o(id) WHERE EXISTS (SELECT 1 FROM
+            (SELECT [1,2] id) t CROSS JOIN UNNEST(id) u(item) JOIN (SELECT 1 id)
+            p ON item=p.id WHERE id=o.id) ORDER BY 1
+            """,
+            ["id"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT xs FROM (VALUES ([[1,2],[3]])) a(xs) CROSS JOIN UNNEST(xs)
+            u(xs) CROSS JOIN UNNEST(xs) w(xs) WHERE EXISTS (SELECT 1 FROM
+            (VALUES (1),(3)) t(k) WHERE k = xs) ORDER BY 1
+            """,
+            ["xs"],
+            [(1,), (3,)],
+        ),
+        (
+            """
+            SELECT (SELECT len FROM (SELECT COUNT(*)) i) v FROM (SELECT ABS(len)
+            FROM (SELECT 7 len) t) o
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH T AS (SELECT 1 x), t AS (SELECT 2 k) SELECT (SELECT k FROM T)
+            AS v FROM (SELECT 7 k) o
+            """,
+            ["v"],
+            [(2,)],
+        ),
+        (
+            """
+            WITH t AS (SELECT 1 x), t AS (SELECT x, COUNT(*) FROM t GROUP BY x)
+            SELECT (SELECT len FROM t) AS v FROM (SELECT 7 k) o
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT 1 k) i WHERE k=x ORDER BY x LIMIT 1) v
+            FROM (SELECT 1 x) o
+            """,
+            ["v"],
+            [(1,)],
+        ),
+        (
+            """
+            WITH RECURSIVE t AS (SELECT 1 n UNION ALL SELECT n+1 FROM t WHERE n
+            < 3), z AS (SELECT * RENAME (n AS m) FROM t) SELECT (SELECT COUNT(*)
+            FROM z WHERE m <= k) v FROM (SELECT 2 k) o
+            """,
+            ["v"],
+            [(2,)],
+        ),
+        (
+            """
+            WITH t AS (SELECT 1 k) SELECT (SELECT s FROM (WITH t AS (SELECT k +
+            1 AS j, k FROM t) SELECT * RENAME (j AS s) FROM t) q WHERE q.k =
+            o.k) v FROM t o
+            """,
+            ["v"],
+            [(2,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(

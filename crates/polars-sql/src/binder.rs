@@ -98,7 +98,7 @@ impl SQLContext {
             ctx: RefCell::new(ctx),
             spellings: self.catalog_spellings(),
             blocks: Vec::new(),
-            ctes: Vec::new(),
+            ctes: None,
             tables: PlHashMap::new(),
             relation_count: 0,
             aliased: PlHashSet::new(),
@@ -277,7 +277,7 @@ struct LazyColumns {
 
 /// A FROM item that the planner can tell the columns of, where the query itself doesn't.
 struct Planned {
-    ctes: Vec<Rc<Ctes>>,
+    ctes: Ctes,
     /// The FROM items before it, which it may read, and the item.
     factors: Vec<Rc<TableFactor>>,
     name: Option<ObjectName>,
@@ -374,9 +374,9 @@ struct FromItems {
 }
 
 impl FromItems {
-    /// Whether an `UNNEST` replaces the column `name` of the relations before it.
-    fn is_unnested(&self, name: &str) -> bool {
-        self.relations.iter().any(|relation| {
+    /// Whether an `UNNEST` after the relation at `idx` replaces its column `name`.
+    fn is_unnested(&self, idx: usize, name: &str) -> bool {
+        self.relations[idx + 1..].iter().any(|relation| {
             let TableFactor::UNNEST { array_exprs, .. } = &*relation.factor else {
                 return false;
             };
@@ -398,6 +398,8 @@ struct Items {
     aliases: PlHashSet<PlSmallStr>,
     /// The names that SQL gives to items without an alias.
     names: PlHashSet<PlSmallStr>,
+    /// Those of items that are a column of a query further out.
+    outer: PlHashMap<PlSmallStr, SQLExpr>,
     /// The names that Polars may give to items without an alias.
     inferred: PlHashSet<PlSmallStr>,
 }
@@ -432,15 +434,16 @@ enum Found {
     Several(Vec<Relation>),
 }
 
-/// The CTEs of a WITH, the last one of a name first in scope.
-type Ctes = Vec<Rc<Cte>>;
+/// The CTEs in scope, the nearest one first.
+type Ctes = Option<Rc<Cte>>;
 
-#[derive(Clone)]
 struct Cte {
     name: String,
-    /// The CTE, and whether its WITH is recursive.
+    /// The bound CTE, and whether its WITH is recursive. `None` for the recursive operand of the
+    /// CTE itself.
     ast: Option<Rc<(SQLCte, bool)>>,
     columns: Rc<LazyColumns>,
+    next: Ctes,
 }
 
 struct Binder<'a> {
@@ -448,7 +451,7 @@ struct Binder<'a> {
     spellings: &'a CatalogSpellings,
     /// The blocks around the expression, the innermost last.
     blocks: Vec<Block>,
-    ctes: Vec<Rc<Ctes>>,
+    ctes: Ctes,
     tables: PlHashMap<ObjectName, Rc<LazyColumns>>,
     relation_count: usize,
     /// The relations that need an alias.
@@ -528,8 +531,8 @@ impl Binder<'_> {
         }
     }
 
-    fn last_ctes(&mut self) -> &mut Ctes {
-        Rc::make_mut(self.ctes.last_mut().unwrap())
+    fn visible_ctes(ctes: &Ctes) -> impl Iterator<Item = &Cte> {
+        std::iter::successors(ctes.as_deref(), |cte| cte.next.as_deref())
     }
 
     /// Binds `query`, and returns its columns.
@@ -544,7 +547,7 @@ impl Binder<'_> {
         query: &mut Query,
         order_by: Option<&mut OrderBy>,
     ) -> PolarsResult<Rc<LazyColumns>> {
-        self.ctes.push(Default::default());
+        let ctes = self.ctes.clone();
         if let Some(with) = &mut query.with {
             let count = with.cte_tables.len();
             let (order, reads_itself) = match with.recursive {
@@ -564,34 +567,40 @@ impl Binder<'_> {
                             Some(&cte.alias),
                             Some(self.planned_query(first)),
                         );
-                        self.last_ctes().push(Rc::new(Cte {
+                        let next = self.ctes.clone();
+                        self.ctes = Some(Rc::new(Cte {
                             name: cte.alias.name.value.clone(),
                             ast: None,
                             columns: first,
+                            next: next.clone(),
                         }));
                         self.set_expr(right, None)?;
-                        self.last_ctes().pop();
+                        self.ctes = next;
                         columns
                     },
                     _ => self.query(&mut cte.query)?,
                 };
                 let name = cte.alias.name.value.clone();
                 let ast = Some(Rc::new((cte.clone(), with.recursive)));
-                let mut ctes = self.ctes.clone();
-                Rc::make_mut(ctes.last_mut().unwrap()).push(Rc::new(Cte {
-                    name: name.clone(),
-                    ast: ast.clone(),
-                    columns: columns.clone(),
-                }));
                 let planned = Planned {
-                    ctes,
+                    ctes: Some(Rc::new(Cte {
+                        name: name.clone(),
+                        ast: ast.clone(),
+                        columns: columns.clone(),
+                        next: self.ctes.clone(),
+                    })),
                     factors: vec![Rc::new(table_factor(&cte.alias.name))],
                     name: None,
                     schema: OnceCell::new(),
                 };
                 let columns =
                     LazyColumns::with_plan(Source::Query(columns), Some(&cte.alias), Some(planned));
-                self.last_ctes().push(Rc::new(Cte { name, ast, columns }));
+                self.ctes = Some(Rc::new(Cte {
+                    name,
+                    ast,
+                    columns,
+                    next: self.ctes.take(),
+                }));
             }
         }
         let mut columns = self.set_expr(&mut query.body, query.order_by.as_mut())?;
@@ -599,7 +608,7 @@ impl Binder<'_> {
         if let Some(order_by) = order_by {
             columns = self.output_order_by(order_by, columns, || Ok(query.clone()))?;
         }
-        self.ctes.pop();
+        self.ctes = ctes;
         Ok(columns)
     }
 
@@ -709,10 +718,18 @@ impl Binder<'_> {
                 }
             }
         }
-        let items = &mut self.blocks.last_mut().unwrap().items;
+        let block = self.blocks.last_mut().unwrap();
+        let items = &mut block.items;
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(expr) = item {
                 let name = sql_name(expr);
+                if let Some(name) = name
+                    && let SQLExpr::CompoundIdentifier(parts) = strip_nested(expr)
+                    && match_relations(&block.from, parts, true).is_none()
+                {
+                    let column = strip_nested(expr).clone();
+                    items.outer.insert(name.value.as_str().into(), column);
+                }
                 items
                     .names
                     .extend(name.map(|name| name.value.as_str().into()));
@@ -1019,16 +1036,9 @@ impl Binder<'_> {
         if let [part] = name.0.as_slice()
             && let Some(ident) = part.as_ident()
         {
-            for ctes in self.ctes.iter().rev() {
-                let exact = ctes.iter().rev().find(|cte| cte.name == ident.value);
-                let ignoring_case = || {
-                    ctes.iter()
-                        .rev()
-                        .find(|cte| cte.name.eq_ignore_ascii_case(&ident.value))
-                };
-                if let Some(cte) = exact.or_else(ignoring_case) {
-                    return cte.columns.clone();
-                }
+            let mut ctes = Self::visible_ctes(&self.ctes);
+            if let Some(cte) = ctes.find(|cte| cte.name.eq_ignore_ascii_case(&ident.value)) {
+                return cte.columns.clone();
             }
         }
         if let Some(columns) = self.tables.get(name) {
@@ -1214,31 +1224,12 @@ impl Binder<'_> {
                 relation: first.as_ref().clone(),
                 joins: joins.collect(),
             }];
-            for ctes in planned.ctes.iter().rev() {
-                let ctes: Vec<_> = ctes.iter().filter_map(|cte| cte.ast.as_deref()).collect();
-                let names = ctes.iter().map(|(cte, _)| cte.alias.name.value.clone());
-                let names: Vec<String> = names.collect();
-                let mut read = referenced_ctes(&query, &names);
-                let mut unvisited: Vec<usize> = read.iter().copied().collect();
-                while let Some(idx) = unvisited.pop() {
-                    for idx in referenced_ctes(&ctes[idx].0.query, &names) {
-                        if read.insert(idx) {
-                            unvisited.push(idx);
-                        }
-                    }
-                }
-                if read.is_empty() {
-                    continue;
-                }
-                let ctes = ctes
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| read.contains(idx));
-                let ctes = ctes.map(|(_, cte)| *cte);
+            for (recursive, mut cte_tables) in read_ctes(&planned.ctes, &query)? {
+                cte_tables.reverse();
                 query.with = Some(With {
                     with_token: AttachedToken::empty(),
-                    recursive: ctes.clone().any(|(_, recursive)| *recursive),
-                    cte_tables: ctes.map(|(cte, _)| cte.clone()).collect(),
+                    recursive,
+                    cte_tables,
                 });
                 let mut outer = select_values::<&str>([]).ok()?;
                 *outer.body = SetExpr::Query(Box::new(query));
@@ -1423,16 +1414,19 @@ impl Binder<'_> {
         columns: impl Fn(&Self, &LazyColumns) -> Rc<Columns>,
     ) -> Found {
         let from = &block.from;
-        let has_column_named = |relation: &Relation, name: &str| {
+        let has_column = |i: usize, relation: &Relation| {
             !relation.hidden
                 && columns(self, &relation.columns).named.contains_key(name)
-                && (relation.is_unnest_of_column() || !from.is_unnested(name))
+                && !from.is_unnested(i, name)
         };
-        let has_column = |relation: &&Relation| has_column_named(relation, name);
-        let mut relations: Vec<Relation> =
-            from.relations.iter().filter(has_column).cloned().collect();
-        if relations.len() > 1
-            && let Some(key) = from.keys.get(name)
+        let mut relations: Vec<Relation> = from
+            .relations
+            .iter()
+            .enumerate()
+            .filter(|(i, relation)| has_column(*i, relation))
+            .map(|(_, relation)| relation.clone())
+            .collect();
+        if let Some(key) = from.keys.get(name)
             && relations.iter().all(|relation| key.contains(&relation.id))
         {
             return Found::Key(relations);
@@ -1494,7 +1488,7 @@ impl Binder<'_> {
             }
             if block.items.has(name) {
                 return match is_own {
-                    true => Ok(None),
+                    true => Ok(block.items.outer.get(name).cloned()),
                     false => Ok(self.outer_name(depth, ident)),
                 };
             }
@@ -1502,27 +1496,24 @@ impl Binder<'_> {
                 return Ok(None);
             }
         }
-        // A name that only Polars gives, or that is not known here.
+        // A name that only Polars gives. `exact` leaves out columns that can't be planned here.
         for exact in [true, false] {
             for depth in (0..self.blocks.len()).rev() {
                 let block = &self.blocks[depth];
                 let is_own = depth == innermost;
-                let mut relations = Vec::new();
-                for relation in &block.from.relations {
+                let has_column = |relation: &&Relation| {
                     let columns = self.columns(&relation.columns);
-                    let may_have = if exact {
-                        columns.inferred.contains(name)
-                    } else {
-                        columns.unnamed > 0
-                    };
-                    let is_planned = || {
-                        let schema = self.planned_schema(&relation.columns);
-                        schema.is_none_or(|schema| schema.contains(name))
-                    };
-                    if may_have && !relation.hidden && is_planned() {
-                        relations.push(relation.clone());
+                    if relation.hidden || columns.unnamed == 0 {
+                        return false;
                     }
-                }
+                    match self.planned_schema(&relation.columns) {
+                        Some(schema) => exact && schema.contains(name),
+                        None if exact => columns.inferred.contains(name),
+                        None => true,
+                    }
+                };
+                let relations = block.from.relations.iter();
+                let relations: Vec<Relation> = relations.filter(has_column).cloned().collect();
                 if is_own && (!relations.is_empty() || block.items.inferred.contains(name)) {
                     return Ok(None);
                 }
@@ -2050,6 +2041,36 @@ fn table_alias(factor: &TableFactor) -> Option<&TableAlias> {
         | TableFactor::Unpivot { alias, .. } => alias.as_ref(),
         _ => None,
     }
+}
+
+/// The CTEs of `ctes` that `query` reads, the nearest one first, as the WITHs that define them.
+/// `None` if one of them is not known yet.
+fn read_ctes(ctes: &Ctes, query: &Query) -> Option<Vec<(bool, Vec<SQLCte>)>> {
+    let names: Vec<String> = Binder::visible_ctes(ctes)
+        .map(|cte| cte.name.to_ascii_lowercase())
+        .collect();
+    let read_by = |query: &Query| {
+        referenced_ctes(query, &names)
+            .into_iter()
+            .map(|i| &names[i])
+    };
+    let mut read: PlHashSet<&String> = read_by(query).collect();
+    let mut withs: Vec<(bool, Vec<SQLCte>)> = Vec::new();
+    for (cte, name) in Binder::visible_ctes(ctes).zip(&names) {
+        if !read.remove(name) {
+            continue;
+        }
+        let (ast, recursive) = cte.ast.as_deref()?;
+        read.extend(read_by(&ast.query));
+        let is_named = |other: &SQLCte| other.alias.name.value.eq_ignore_ascii_case(name);
+        match withs.last_mut() {
+            Some((last, ctes)) if last == recursive && !ctes.iter().any(is_named) => {
+                ctes.push(ast.clone())
+            },
+            _ => withs.push((*recursive, vec![ast.clone()])),
+        }
+    }
+    Some(withs)
 }
 
 fn contains_subquery(node: &impl Visit) -> bool {
