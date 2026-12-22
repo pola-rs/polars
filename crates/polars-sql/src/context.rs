@@ -51,8 +51,9 @@ use crate::catalog::{
     CatalogSpellings, CatalogStatement, CatalogTable, MergeClausePlan, MergePlan, MergeSourcePlan,
     PartitionOverwrite, RewrittenName, alter_table_column, alter_table_properties, call_parts,
     create_schema_options, create_table_columns, create_table_options, create_table_partitioning,
-    display_name, hint_unsupported_part, name_parts, name_position, refuse_at_alias,
-    refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
+    display_name, hint_unsupported_part, name_parts, name_position, partition_entries,
+    refuse_at_alias, refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order,
+    table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
@@ -457,6 +458,8 @@ pub struct SQLContext {
     views: Arc<RwLock<PlHashMap<String, Arc<View>>>>,
     /// The plans of the views the current statement reads, shared by all its contexts.
     view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
+    /// The tables that the current statement reads by path, shared by all its contexts.
+    table_datasets: Arc<Mutex<PlHashMap<PlRefPath, Arc<TableDataset>>>>,
     /// The views being planned, outermost first.
     views_in_progress: Vec<String>,
     pub(crate) function_registry: Arc<dyn FunctionRegistry>,
@@ -586,6 +589,7 @@ impl Default for SQLContext {
             macros: Default::default(),
             expanded_macros: false,
             view_frames: Default::default(),
+            table_datasets: Default::default(),
             views_in_progress: Default::default(),
             cte_map: Default::default(),
             table_aliases: Default::default(),
@@ -1282,12 +1286,14 @@ impl SQLContext {
                 columns,
                 query: _,
                 overwrite,
+                partition,
             } => CatalogAction::Write {
                 name,
                 table,
                 columns,
                 rows: Box::new(self.plan_catalog_source(source, sql)?),
                 overwrite,
+                partition,
             },
             CatalogStatement::CreateTable {
                 name,
@@ -2273,11 +2279,12 @@ impl SQLContext {
         Ok(res?.logical_plan)
     }
 
-    /// Give the statement about to be planned its own clock and view plans, which its nested
-    /// contexts share.
+    /// Give the statement about to be planned its own clock, view plans and tables, which its
+    /// nested contexts share.
     fn start_statement(&mut self) {
         self.statement_time = Default::default();
         self.view_frames = Default::default();
+        self.table_datasets = Default::default();
     }
 
     fn clear_statement_state(&mut self) {
@@ -2285,6 +2292,7 @@ impl SQLContext {
         self.cte_map.clear();
         self.params = Default::default();
         self.view_frames = Default::default();
+        self.table_datasets = Default::default();
         self.catalog_tables.clear();
         self.catalog_names.clear();
         self.catalog_spellings.clear();
@@ -2296,6 +2304,15 @@ impl SQLContext {
         self.named_windows.clear();
         // a failed statement may not have restored it
         self.group_scope = Default::default();
+    }
+
+    /// The Iceberg table with its metadata file at `path`, which a statement opens once.
+    pub(crate) fn iceberg_table(&self, path: PlRefPath) -> Arc<TableDataset> {
+        let mut datasets = self.table_datasets.lock().unwrap();
+        datasets
+            .entry(path.clone())
+            .or_insert_with(|| Arc::new(TableDataset::iceberg(path, TableOpenOptions::default())))
+            .clone()
     }
 
     /// The value of the query parameter `placeholder` that has no SQL literal form.
@@ -2367,6 +2384,7 @@ impl SQLContext {
             table_map: Arc::new(RwLock::new(self.table_map.read().unwrap().clone())),
             views: self.views.clone(),
             view_frames: self.view_frames.clone(),
+            table_datasets: self.table_datasets.clone(),
             views_in_progress: self.views_in_progress.clone(),
             macros: self.macros.clone(),
             expanded_macros: self.expanded_macros,
@@ -2890,6 +2908,7 @@ impl SQLContext {
             table_map: self.table_map.clone(),
             views: self.views.clone(),
             view_frames: self.view_frames.clone(),
+            table_datasets: self.table_datasets.clone(),
             views_in_progress,
             macros: self.macros.clone(),
             function_registry: self.function_registry.clone(),
@@ -4176,12 +4195,27 @@ impl SQLContext {
         let Some(source) = insert_source(insert, outer)? else {
             polars_bail!(SQLInterface: "`INSERT ... DEFAULT VALUES` is not supported")
         };
+        let partition = partition_entries(insert)?;
+        if !partition.is_empty() {
+            polars_ensure!(
+                insert.columns.is_empty(),
+                SQLInterface: "a column list with `PARTITION (...)` is not supported; leave it out and give the other columns in table order"
+            );
+            let valueless = partition.iter().find(|entry| entry.value.is_none());
+            if let (Some(entry), PartitionOverwrite::Static) = (valueless, self.partition_overwrite)
+            {
+                polars_bail!(
+                    SQLInterface: "`PARTITION ({})` without a value needs `SET partition_overwrite = 'dynamic'`; static mode takes a value for each entry", entry.column
+                );
+            }
+        }
         Ok(Some(CatalogStatement::Insert {
             name: tbl,
             table,
             columns: insert_columns(insert)?,
             query: catalog_query_sql(&source)?,
             overwrite: insert.overwrite.then_some(self.partition_overwrite),
+            partition,
         }))
     }
 
@@ -4204,6 +4238,10 @@ impl SQLContext {
         let Some(query) = insert_source(insert, outer)? else {
             polars_bail!(SQLInterface: "`INSERT ... DEFAULT VALUES` is not supported")
         };
+        polars_ensure!(
+            insert.partitioned.is_none(),
+            SQLInterface: "`{} ... PARTITION (...)` is supported only for catalog tables", statement
+        );
         // A VALUES list reads no table, so its rows are computed when the change is applied.
         let reads_no_table = match query.body.as_ref() {
             SetExpr::Values(values) => !values
@@ -12496,15 +12534,10 @@ fn insert_source(insert: &Insert, outer: Option<&Query>) -> PolarsResult<Option<
     for (found, clause) in refused {
         polars_ensure!(!found, SQLInterface: "{} is not supported", clause);
     }
-    if insert.partitioned.is_some() {
-        let hint = match insert.overwrite {
-            true => {
-                "; on a catalog table, `SET partition_overwrite = 'dynamic'` makes `INSERT OVERWRITE` replace only the partitions written"
-            },
-            false => "",
-        };
-        polars_bail!(SQLInterface: "`{} ... PARTITION (...)` is not supported{}", statement, hint);
-    }
+    polars_ensure!(
+        insert.partitioned.is_none() || insert.overwrite,
+        SQLInterface: "`INSERT ... PARTITION (...)` is not supported; give the partition columns in the query"
+    );
     polars_ensure!(
         insert.after_columns.is_empty()
             && insert.output.is_none()

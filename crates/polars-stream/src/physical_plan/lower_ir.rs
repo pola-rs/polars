@@ -5,7 +5,9 @@ use polars_arrow::array::{MutableBinaryViewArray, Utf8ViewArray};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_async::executor::ALLOW_RAYON_THREADS;
 use polars_core::frame::{DataFrame, UniqueKeepStrategy};
-use polars_core::prelude::{DataType, IntoColumn, PlHashMap, PlHashSet, SortMultipleOptions};
+use polars_core::prelude::{
+    DataType, ExplodeOptions, IntoColumn, PlHashMap, PlHashSet, SortMultipleOptions,
+};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::series::Series;
@@ -158,6 +160,28 @@ pub fn build_row_idx_stream(
     };
     let with_row_idx_node_key = phys_sm.insert(PhysNode::new(Arc::new(output_schema), kind));
     PhysStream::first(with_row_idx_node_key)
+}
+
+pub fn build_explode_stream(
+    input: PhysStream,
+    columns: Arc<[PlSmallStr]>,
+    options: ExplodeOptions,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+) -> PolarsResult<PhysStream> {
+    let function = FunctionIR::Explode {
+        columns: columns.clone(),
+        options,
+        schema: Default::default(),
+    };
+    let output_schema = function.schema(input.output_schema(phys_sm))?.into_owned();
+    let kind = PhysNodeKind::Explode {
+        input,
+        columns,
+        options,
+    };
+    Ok(PhysStream::first(
+        phys_sm.insert(PhysNode::new(output_schema, kind)),
+    ))
 }
 
 /// Adds a row index as the last sort key, so that a top-k node (which is not stable) keeps the
@@ -633,6 +657,16 @@ fn lower_ir_inner(
                     input: phys_input,
                     name,
                     offset,
+                },
+
+                FunctionIR::Explode {
+                    columns,
+                    options,
+                    schema: _,
+                } => PhysNodeKind::Explode {
+                    input: phys_input,
+                    columns,
+                    options,
                 },
 
                 function if function.is_streamable() => {
