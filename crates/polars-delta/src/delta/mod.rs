@@ -8,7 +8,10 @@ use self::host::{Host, PluginResult};
 
 mod engine;
 mod error;
+mod files;
 mod host;
+
+pub use self::files::FilePlan;
 mod snapshot;
 mod store;
 #[cfg(test)]
@@ -30,8 +33,34 @@ pub unsafe fn plan_schema(
 }
 
 fn schema_at(host: Host<'_>, request: &Request) -> PluginResult<(OutputHeader, Schema)> {
-    let snapshot = snapshot::open(host, request)?;
-    let header = snapshot::header(&snapshot)?;
+    let opened = snapshot::open(host, request)?;
+    snapshot_schema(&opened.snapshot)
+}
+
+/// Open the requested snapshot and replay its file metadata once.
+///
+/// # Safety
+/// The host callbacks, context and storage handles must satisfy the requirements of
+/// [`plan_schema`].
+pub unsafe fn plan_files(host: &delta_v1::Host, request: &Request) -> PluginResult<FilePlan> {
+    let host = unsafe { Host::from_raw(host)? };
+    let opened = snapshot::open(host, request)?;
+    let (header, schema) = snapshot_schema(&opened.snapshot)?;
+    let (file_schema, batches) = opened.files(&header, &|message| {
+        if request.verbose {
+            host.log(&message);
+        }
+    })?;
+    Ok(FilePlan {
+        header,
+        schema,
+        file_schema,
+        batches,
+    })
+}
+
+fn snapshot_schema(snapshot: &delta_kernel::Snapshot) -> PluginResult<(OutputHeader, Schema)> {
+    let header = snapshot::header(snapshot)?;
     let schema = snapshot
         .schema()
         .as_ref()

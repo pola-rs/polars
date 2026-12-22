@@ -18,9 +18,15 @@ use super::error::{
     catalog_required_or_read_refused, from_kernel, missing_protocol_or_metadata,
     no_recreatable_commit, with_read_refusal,
 };
-use super::host::{Host, PluginResult};
+use super::host::{Host, PluginResult, Storage};
 
-pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRef> {
+pub(super) struct OpenedSnapshot {
+    pub snapshot: SnapshotRef,
+    pub engine: HostEngine,
+    pub storage: Storage,
+}
+
+pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnapshot> {
     if request.version.is_some() && request.timestamp_ms.is_some() {
         return Err(FfiError::new(
             FfiErrorKind::OTHER,
@@ -198,7 +204,11 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<SnapshotRe
             start.elapsed().as_secs_f64() * 1e3,
         ));
     }
-    Ok(snapshot)
+    Ok(OpenedSnapshot {
+        snapshot,
+        engine,
+        storage,
+    })
 }
 
 fn contains_version(engine: &HostEngine, log_root: &Url, version: u64) -> KernelResult<bool> {
