@@ -46,7 +46,7 @@ use crate::action::{
     AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
     TableEdit, Target,
 };
-use crate::binder::join_suffix;
+use crate::binder::{is_outer_name, join_suffix};
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, CurrentCatalog, MergeClausePlan, MergePlan,
@@ -10142,8 +10142,9 @@ pub(crate) fn match_qualifier<'a>(
     idents: &[Ident],
     relations: impl Iterator<Item = &'a RelationName> + Clone,
 ) -> Option<(Vec<&'a RelationName>, usize)> {
-    (1..idents.len()).rev().find_map(|len| {
-        let qualifier = &idents[..len];
+    let start = is_outer_name(idents) as usize;
+    (start + 1..idents.len()).rev().find_map(|len| {
+        let qualifier = &idents[start..len];
         let matches: Vec<&RelationName> = relations
             .clone()
             .filter(|relation| relation.named_by(qualifier, false))

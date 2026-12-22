@@ -2173,10 +2173,8 @@ impl SQLContext {
             if !MintermIter::new(&selection).any(expr_contains_subquery) {
                 return Ok(None);
             }
-            let mut ctx = self.isolated();
             let inner_names = select_relations(select, self.catalog_spellings());
-            ctx.set_active_relations(&select.from);
-            if exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
+            if exists_aggregates(self, subquery, select, &inner_names) != Some(false) {
                 return Ok(None);
             }
             let (outer, rest): (Vec<&SQLExpr>, Vec<&SQLExpr>) = MintermIter::new(&selection)
@@ -2941,9 +2939,12 @@ fn classify_correlation_column(
         SQLExpr::CompoundIdentifier(parts) => {
             if let Some(name) = read_outer_name(parts) {
                 let name = name.value.as_str();
-                return Ok(outer_schema
-                    .contains(name)
-                    .then(|| (CorrelationSide::Outer, name.into())));
+                let (side, schema) = if inner.resolve_qualifier(parts)?.is_some() {
+                    (CorrelationSide::Inner, inner_schema)
+                } else {
+                    (CorrelationSide::Outer, outer_schema)
+                };
+                return Ok(schema.contains(name).then(|| (side, name.into())));
             }
             // A relation of the outer query is outer (so same-named columns like
             // `o.id = c.id` resolve). Any other qualifier is not an outer column.
