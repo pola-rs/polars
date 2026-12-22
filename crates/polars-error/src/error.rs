@@ -181,7 +181,7 @@ impl PolarsError {
     #[cold]
     #[track_caller]
     pub fn new(kind: PolarsErrorKind, message: impl Into<Cow<'static, str>>) -> Self {
-        Self::from_error(kind, Text(message.into()))
+        Self::from_arc(kind, Arc::new(Text(message.into())))
     }
 
     /// As [`Self::new`], with the message as the result of `format_args!`.
@@ -201,9 +201,15 @@ impl PolarsError {
     #[cold]
     #[track_caller]
     pub fn from_error(kind: PolarsErrorKind, error: impl Error + Send + Sync + 'static) -> Self {
+        Self::from_arc(kind, Arc::new(error))
+    }
+
+    #[cold]
+    #[track_caller]
+    fn from_arc(kind: PolarsErrorKind, error: Arc<dyn Error + Send + Sync>) -> Self {
         let mut error = Self {
             kind,
-            error: Arc::new(error),
+            error,
             extra: None,
         };
         match &*ERROR_STRATEGY {
@@ -286,41 +292,9 @@ impl PolarsError {
         report
     }
 
-    /// The outermost `PolarsError` inside an error of another library that this error wraps,
-    /// e.g. an error of a credential provider inside one of the object store.
-    pub fn nested(&self) -> Option<&PolarsError> {
-        self.innermost_layer().find_cause()
-    }
-
-    /// The kind to show to users: that of the innermost [`Self::nested`] error, if there is one.
-    pub fn reported_kind(&self) -> PolarsErrorKind {
-        self.nested()
-            .map_or(self.kind, |nested| nested.reported_kind())
-    }
-
-    /// [`Self::layers`], followed by those of the [`Self::nested`] errors.
-    fn all_layers(&self) -> impl Iterator<Item = &PolarsError> {
-        std::iter::successors(Some(self), |error| error.nested()).flat_map(|error| error.layers())
-    }
-
     /// The outermost error of type `T` that this error wraps, directly or through other errors.
     pub fn find_cause<T: Error + 'static>(&self) -> Option<&T> {
-        let mut next: Option<&(dyn Error + 'static)> = Some(self.error.as_ref());
-        while let Some(error) = next {
-            if let Some(found) = error.downcast_ref() {
-                return Some(found);
-            }
-            next = if let Some(error) = error.downcast_ref::<PolarsError>() {
-                Some(error.error.as_ref())
-            } else if let Some(inner) = error.downcast_ref::<io::Error>().and_then(|e| e.get_ref())
-            {
-                // `io::Error::source` skips the error that it wraps.
-                Some(inner)
-            } else {
-                error.source()
-            };
-        }
-        None
+        find_cause(self.error.as_ref())
     }
 
     #[cold]
@@ -343,9 +317,9 @@ impl PolarsError {
         self.with_attachment(ErrorAttachment::PlanNode(node.into()))
     }
 
-    /// The attachments of all [`Self::layers`] and of [`Self::nested`] errors, outermost first.
+    /// The attachments of all [`Self::layers`], outermost first.
     pub fn attachments(&self) -> impl Iterator<Item = &ErrorAttachment> {
-        self.all_layers()
+        self.layers()
             .filter_map(|error| error.extra.as_ref())
             .flat_map(|extra| extra.attachments.iter().rev())
     }
@@ -401,8 +375,6 @@ impl PolarsError {
     }
 
     /// Keeps the attachments for which `keep` returns true. It is called for the outermost first.
-    ///
-    /// [`Self::nested`] errors keep all their attachments.
     pub fn retain_attachments<F: FnMut(&ErrorAttachment) -> bool>(mut self, mut keep: F) -> Self {
         self.retain_attachments_impl(&mut keep);
         self
@@ -414,12 +386,7 @@ impl PolarsError {
             extra.attachments.retain(|attachment| keep(attachment));
             extra.attachments.reverse();
         }
-        if let Some(context) =
-            Arc::get_mut(&mut self.error).and_then(|error| error.downcast_mut::<Context>())
-        {
-            context.source.retain_attachments_impl(keep);
-        } else if let Some(context) = self.error.downcast_ref::<Context>() {
-            // Another clone of this error shares the context.
+        if let Some(context) = self.error.downcast_ref::<Context>() {
             let mut context = context.clone();
             context.source.retain_attachments_impl(keep);
             self.error = Arc::new(context);
@@ -427,8 +394,8 @@ impl PolarsError {
     }
 
     /// The Rust backtrace of the innermost error, captured if `POLARS_BACKTRACE_IN_ERR` is set.
-    pub fn backtrace(&self) -> Option<&Backtrace> {
-        self.all_layers()
+    pub(crate) fn backtrace(&self) -> Option<&Backtrace> {
+        self.layers()
             .filter_map(|error| error.extra.as_ref()?.backtrace.as_deref())
             .last()
     }
@@ -436,6 +403,25 @@ impl PolarsError {
     fn extra_mut(&mut self) -> &mut Extra {
         self.extra.get_or_insert_default()
     }
+}
+
+/// `error` or the outermost of its causes that has type `T`.
+pub fn find_cause<'a, T: Error + 'static>(error: &'a (dyn Error + 'static)) -> Option<&'a T> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(found) = error.downcast_ref() {
+            return Some(found);
+        }
+        next = if let Some(error) = error.downcast_ref::<PolarsError>() {
+            Some(error.error.as_ref())
+        } else if let Some(inner) = error.downcast_ref::<io::Error>().and_then(|e| e.get_ref()) {
+            // `io::Error::source` skips the error that it wraps.
+            Some(inner)
+        } else {
+            error.source()
+        };
+    }
+    None
 }
 
 impl Error for PolarsError {
@@ -562,22 +548,16 @@ mod tests {
     }
 
     #[test]
-    fn nested_in_foreign_error() {
-        let inner = PolarsError::from(io::Error::from(io::ErrorKind::TimedOut))
-            .context("token")
-            .with_hint("log in");
-        let error = PolarsError::from_error(
-            PolarsErrorKind::ComputeError,
-            io::Error::other(io::Error::other(inner)),
-        )
-        .context("reading a.parquet");
-        let nested = error.nested().unwrap();
-        assert_eq!(nested.to_string(), "token");
-        let io_error: &io::Error = nested.find_cause().unwrap();
-        assert_eq!(io_error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(error.kind(), PolarsErrorKind::ComputeError);
-        assert_eq!(error.reported_kind(), nested.kind());
-        assert_eq!(error.hints(), ["log in"]);
+    fn cause_inside_io_errors() {
+        let inner = PolarsError::from(io::Error::from(io::ErrorKind::TimedOut)).context("token");
+        let error = io::Error::other(io::Error::other(inner));
+        let found: &PolarsError = find_cause(&error).unwrap();
+        assert_eq!(found.to_string(), "token");
+        let error = PolarsError::from_error(PolarsErrorKind::ComputeError, error);
+        assert_eq!(
+            error.find_cause::<PolarsError>().unwrap().to_string(),
+            "token"
+        );
     }
 
     #[test]
@@ -640,8 +620,7 @@ mod tests {
                 "This error occurred with the following context stack:\n\t[1] 'select'",
             ]
         );
-        let without_hints = error.notes_where(|a| !matches!(a, ErrorAttachment::Hint(_)));
-        assert_eq!(without_hints, error.notes()[1..]);
+        assert_eq!(error.details(), error.notes()[1..]);
     }
 
     #[test]

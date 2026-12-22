@@ -26,7 +26,7 @@ from polars.exceptions import (
     StructFieldNotFoundError,
 )
 from polars.testing import assert_frame_equal
-from tests.unit.conftest import TEMPORAL_DTYPES
+from tests.unit.conftest import TEMPORAL_DTYPES, error_notes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -883,7 +883,7 @@ def test_planning_error_names_expression(
     assert (
         f"This error occurred in the following expression:\n\t{inner}\n"
         f"while evaluating this larger expression:\n\t{outer}"
-    ) in [note.strip("\n") for note in exc.value.__notes__]
+    ) in error_notes(exc.value)
 
 
 def test_planning_error_shows_the_plan_until_the_failure() -> None:
@@ -892,7 +892,7 @@ def test_planning_error_shows_the_plan_until_the_failure() -> None:
         lf.collect()
     assert str(exc.value) == 'unable to find column "nope"; valid columns: ["a"]'
 
-    plan, expr, stack = (note.strip("\n") for note in exc.value.__notes__)
+    plan, expr, stack = error_notes(exc.value)
     assert plan.startswith(
         "Resolved plan until failure:\n\n\t---> FAILED HERE RESOLVING 'select' <---\n"
     )
@@ -906,27 +906,6 @@ def test_context_is_joined_into_the_message() -> None:
         a.vstack(pl.DataFrame({"a": ["x"], "b": [1]}))
 
 
-def test_python_exception_keeps_its_identity() -> None:
-    original = ZeroDivisionError("boom")
-
-    def fail(_: pl.Series) -> pl.Series:
-        raise original
-
-    lf = pl.LazyFrame({"a": [1]}).select(
-        pl.col("a").map_batches(fail, return_dtype=pl.Int64)
-    )
-    for _ in range(2):
-        with pytest.raises(ZeroDivisionError) as exc:
-            lf.collect()
-        assert exc.value is original
-    notes = getattr(original, "__notes__", [])
-    assert len(set(notes)) == len(notes)
-
-
-def _notes(error: BaseException) -> list[str]:
-    return [note.strip("\n") for note in getattr(error, "__notes__", [])]
-
-
 def test_python_exception_notes_added_once() -> None:
     original = ConnectionError("down")
 
@@ -938,7 +917,7 @@ def test_python_exception_notes_added_once() -> None:
         with pytest.raises(ConnectionError) as exc:
             df.select(pl.col("a").map_elements(fail, return_dtype=pl.Int64))
         assert exc.value is original
-    assert _notes(original) == [
+    assert error_notes(original) == [
         'This error occurred in the following expression:\n\tcol("a").python_udf()'
     ]
 
@@ -959,7 +938,7 @@ def test_nested_error_names_the_path() -> None:
             },
         ).collect()
     assert exc.value is original
-    assert _notes(original)[0] == (
+    assert error_notes(original)[0] == (
         "object-store error: credential-provider-aws failed (path: s3://bucket/x.parquet)"
     )
 
@@ -987,4 +966,4 @@ def test_predicate_error_through_parquet_reader() -> None:
     f.seek(0)
     with pytest.raises(InvalidOperationError, match=r"^conversion from `str`") as exc:
         pl.scan_parquet(f).filter(pl.col("a").cast(pl.Int64) > 0).collect()
-    assert 'col("a").strict_cast(Int64)' in _notes(exc.value)[0]
+    assert 'col("a").strict_cast(Int64)' in error_notes(exc.value)[0]

@@ -18,6 +18,7 @@ pub use boolean_to::*;
 #[cfg(feature = "dtype-decimal")]
 pub use decimal_to::*;
 use polars_arrow::bitmap::{Bitmap, MutableBitmap};
+use polars_error::polars_err;
 pub mod temporal;
 use binview_to::{binview_to_dictionary, utf8view_to_dictionary, view_to_binary};
 pub use binview_to::{binview_to_fixed_size_list_dyn, binview_to_primitive_dyn};
@@ -506,21 +507,19 @@ pub fn cast(
             Ok(cast_large_to_list(array.as_any().downcast_ref().unwrap(), to_type).boxed())
         },
 
-        (_, List(_)) => {
-            polars_bail!(
-                InvalidOperation:
-                "casting from {from_type:?} to list type is not supported\n\
-                Hint: Use pl.list(expr) to turn the {from_type:?} column into a column of single-element lists."
-            );
-        },
+        (_, List(_)) => Err(polars_err!(
+            InvalidOperation: "casting from {from_type:?} to list type is not supported"
+        )
+        .with_hint(format!(
+            "Use pl.list(expr) to turn the {from_type:?} column into a column of single-element lists."
+        ))),
 
-        (_, LargeList(_)) if from_type != &LargeBinary => {
-            polars_bail!(
-                InvalidOperation:
-                "casting from {from_type:?} to list type is not supported\n\
-                Hint: Use pl.list(expr) to turn the {from_type:?} column into a column of single-element lists."
-            );
-        },
+        (_, LargeList(_)) if from_type != &LargeBinary => Err(polars_err!(
+            InvalidOperation: "casting from {from_type:?} to list type is not supported"
+        )
+        .with_hint(format!(
+            "Use pl.list(expr) to turn the {from_type:?} column into a column of single-element lists."
+        ))),
 
         (Utf8View, _) => {
             let arr = array.as_any().downcast_ref::<Utf8ViewArray>().unwrap();

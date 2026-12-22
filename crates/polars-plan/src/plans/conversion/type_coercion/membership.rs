@@ -139,10 +139,7 @@ See https://github.com/pola-rs/polars/issues/22149 for more information."
     let type_left_materialized = type_left.materialize_unknown(false)?;
     let Some(type_other_inner) = type_other.inner_dtype() else {
         let err = polars_err!(InvalidOperation: "'{op}' cannot check for {type_left_materialized:?} values in {type_other:?} data.").with_hint(format!("container dtype ({type_other:?}) must be nested"));
-        return Err(match map_hint(form, &type_other, None) {
-            None => err,
-            Some(hint) => err.with_hint(hint),
-        });
+        return Err(with_map_hint(err, form, &type_other, None));
     };
 
     resolve_needle(
@@ -152,12 +149,7 @@ See https://github.com/pola-rs/polars/issues/22149 for more information."
         op,
         &type_other,
     )
-    .map_err(
-        |err| match map_hint(form, &type_other, Some(type_other_inner)) {
-            None => err,
-            Some(hint) => err.with_hint(hint),
-        },
-    )
+    .map_err(|err| with_map_hint(err, form, &type_other, Some(type_other_inner)))
 }
 
 /// Resolve membership compatibility and coercion from operand dtypes alone.
@@ -319,19 +311,20 @@ fn with_inner(container: &DataType, inner: DataType) -> DataType {
 
 /// Point an `is_in` on a Map at the Map namespace.
 #[cfg(feature = "is_in")]
-fn map_hint(
+fn with_map_hint(
+    err: PolarsError,
     form: MembershipForm,
     container: &DataType,
     element: Option<&DataType>,
-) -> Option<&'static str> {
+) -> PolarsError {
     #[cfg(feature = "dtype-map")]
     if !form.is_contains()
         && (matches!(container, DataType::Map(..)) || matches!(element, Some(DataType::Map(..))))
     {
-        return Some("use `map.contains_key` to search a Map by its keys");
+        return err.with_hint("use `map.contains_key` to search a Map by its keys");
     }
     let _ = (form, container, element);
-    None
+    err
 }
 
 /// Apply membership or Map lookup casts chosen by `resolve`.

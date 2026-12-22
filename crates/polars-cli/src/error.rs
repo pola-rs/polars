@@ -1,4 +1,4 @@
-use polars::error::{ErrorAttachment, PolarsErrorKind, SqlLocationKind};
+use polars::error::{PolarsErrorKind, SqlLocationKind};
 use polars::prelude::PolarsError;
 
 use crate::script::{Script, Statement};
@@ -77,14 +77,7 @@ impl ErrorRecord {
             location = source_location(LocationKind::Exact, start, end, script);
         }
 
-        let details = error
-            .notes_where(|a| {
-                !matches!(
-                    a,
-                    ErrorAttachment::SqlLocation(_) | ErrorAttachment::Hint(_)
-                )
-            })
-            .join("\n\n");
+        let details = error.details().join("\n\n");
 
         Self {
             class: class_of(error),
@@ -193,7 +186,7 @@ fn token_width(line: &str, column: usize) -> usize {
 /// The class name of an error, named as the exceptions of Python Polars are.
 fn class_of(error: &PolarsError) -> &'static str {
     use PolarsErrorKind::*;
-    match error.reported_kind() {
+    match error.kind() {
         AssertionError => "AssertionError",
         ColumnNotFound => "ColumnNotFoundError",
         Duplicate => "DuplicateError",

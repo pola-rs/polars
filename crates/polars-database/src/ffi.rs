@@ -42,7 +42,7 @@ pub unsafe fn release_handle<T>(ptr: *const c_void) {
 /// causes, followed by the notes.
 pub fn to_ffi_error(e: &PolarsError) -> FfiError {
     use PolarsErrorKind as K;
-    let kind = match e.reported_kind() {
+    let kind = match e.kind() {
         K::ColumnNotFound => FfiErrorKind::COLUMN_NOT_FOUND,
         K::ComputeError => FfiErrorKind::COMPUTE,
         K::InvalidOperation => FfiErrorKind::INVALID_OPERATION,
@@ -141,17 +141,5 @@ mod tests {
         let ffi = to_ffi_error(&error);
         assert_eq!(ffi.kind(), FfiErrorKind::COLUMN_NOT_FOUND);
         assert_eq!(ffi.message(), "outer: x\n\nHint: h");
-    }
-
-    #[test]
-    fn ffi_error_of_nested_error() {
-        let nested = polars_err!(NoData: "no token").with_hint("log in");
-        let error = PolarsError::from_error(
-            PolarsErrorKind::ComputeError,
-            std::io::Error::other(std::io::Error::other(nested)),
-        );
-        let ffi = to_ffi_error(&error);
-        assert_eq!(ffi.kind(), FfiErrorKind::NO_DATA);
-        assert_eq!(ffi.message(), "no token\n\nHint: log in");
     }
 }

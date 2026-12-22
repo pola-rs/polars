@@ -25,7 +25,7 @@ impl std::convert::From<PyPolarsErr> for PyErr {
             }
             use PolarsErrorKind as K;
             let message = err.report();
-            match err.reported_kind() {
+            match err.kind() {
                 K::AssertionError => PyAssertionError::new_err(message),
                 K::ComputeError => ComputeError::new_err(message),
                 K::NoData => NoDataError::new_err(message),

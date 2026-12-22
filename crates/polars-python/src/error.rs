@@ -82,9 +82,8 @@ impl From<PyPolarsErr> for PyErr {
 /// The class follows the kind of `err`, and the message joins the messages of its Polars layers.
 /// The errors of other libraries that caused it are its `__cause__` chain.
 ///
-/// If a Python exception caused `err`, that same exception is returned instead. So is the
-/// exception of a Polars error inside an error of another library, e.g. an error of a credential
-/// provider inside one of the object store. The messages above it are then added as one note.
+/// If a Python exception caused `err`, that same exception is returned instead. The messages above
+/// it are then added as one note.
 ///
 /// [`PolarsError::notes`] are added as notes in both cases.
 fn polars_err_to_py(py: Python<'_>, err: &PolarsError) -> PyErr {
@@ -116,11 +115,7 @@ fn to_exception(
     new: NewException<'_>,
     notes: &mut Vec<String>,
 ) -> PyErr {
-    let original = match err.nested() {
-        Some(nested) => Some(to_exception(py, nested, new, notes)),
-        None => err.py_err().map(|original| original.clone_ref(py)),
-    };
-    match original {
+    match err.py_err().map(|original| original.clone_ref(py)) {
         Some(original) => {
             let mut messages: Vec<_> = err.layers().map(|layer| layer.to_string()).collect();
             // The root adds nothing if it wraps the Python exception directly.

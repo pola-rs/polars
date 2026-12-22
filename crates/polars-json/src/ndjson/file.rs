@@ -17,9 +17,11 @@ fn read_rows<R: BufRead>(reader: &mut R, rows: &mut [String], limit: usize) -> P
     for row in rows.iter_mut() {
         loop {
             row.clear();
-            let _ = reader
-                .read_line(row)
-                .map_err(|e| polars_err!(ComputeError: "{e} at line {row_number}"))?;
+            let _ = reader.read_line(row).map_err(|e| {
+                PolarsError::from(e)
+                    .with_kind(PolarsErrorKind::ComputeError)
+                    .context(format!("could not read line {row_number}"))
+            })?;
             if row.is_empty() {
                 break;
             }
@@ -91,7 +93,7 @@ fn parse_value<'a>(scratch: &'a mut Vec<u8>, val: &[u8]) -> PolarsResult<Borrowe
     scratch.extend_from_slice(val);
     // 0 because it is row by row
 
-    simd_json::to_borrowed_value(scratch).map_err(|e| polars_err!(ComputeError: "{e}"))
+    simd_json::to_borrowed_value(scratch).map_err(to_compute_err)
 }
 
 /// Infers the [`ArrowDataType`] from an NDJSON file, optionally only using `number_of_rows` rows.

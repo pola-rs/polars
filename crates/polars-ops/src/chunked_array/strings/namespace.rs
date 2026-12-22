@@ -9,6 +9,7 @@ use polars_compute::utf8::{byte_to_char_idx, utf8view_len_chars};
 use polars_core::prelude::arity::*;
 #[cfg(feature = "string_normalize")]
 use polars_defs::expr::UnicodeForm;
+use polars_error::to_compute_err;
 use polars_utils::cache::LruCache;
 use polars_utils::regex_cache::{compile_regex, with_regex_cache};
 use regex::{Regex, Replacer};
@@ -609,7 +610,7 @@ pub trait StringNameSpaceImpl: AsString {
                     .map(|m| byte_to_char_idx(s.as_bytes(), m.start()) as u32)
             })),
             Err(_) if !strict => Ok(UInt32Chunked::full_null(ca.name().clone(), ca.len())),
-            Err(e) => Err(polars_err!(ComputeError: "Invalid regular expression: {e}")),
+            Err(e) => Err(to_compute_err(e).context("Invalid regular expression")),
         }
     }
 

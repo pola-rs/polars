@@ -23,53 +23,43 @@ pub enum ErrorAttachment {
 impl PolarsError {
     /// The attachments and the backtrace as text for users, one entry per subject.
     pub fn notes(&self) -> Vec<String> {
-        self.notes_where(|_| true)
+        let mut notes = Vec::new();
+        notes.extend(self.sql_location().and_then(|location| location.note()));
+        notes.extend(self.hints().iter().map(|hint| format!("Hint: {hint}")));
+        notes.extend(self.details());
+        notes
     }
 
-    /// As [`Self::notes`], for the attachments for which `keep` returns true.
-    pub fn notes_where(&self, keep: impl Fn(&ErrorAttachment) -> bool) -> Vec<String> {
-        let mut location = None;
-        let mut hints: Vec<&str> = Vec::new();
-        let mut plans = Vec::new();
-        let mut expressions: Vec<&str> = Vec::new();
-        let mut nodes = String::new();
-        let mut n_nodes = 0;
-        for attachment in self.select_attachments(|a| keep(a).then_some(a)) {
-            match attachment {
-                ErrorAttachment::SqlLocation(value) => {
-                    location.get_or_insert(value);
-                },
-                ErrorAttachment::Hint(hint) if hints.contains(&hint.as_ref()) => {},
-                ErrorAttachment::Hint(hint) => hints.push(hint),
-                ErrorAttachment::ResolvedPlan { node, plan } => plans.push(format!(
-                    "Resolved plan until failure:\n\n\t---> FAILED HERE RESOLVING {node} <---\n{plan}"
-                )),
-                ErrorAttachment::Expression(expr) => expressions.push(expr),
-                ErrorAttachment::PlanNode(node) => {
-                    n_nodes += 1;
-                    write!(nodes, "\n\t[{n_nodes}] {node}").unwrap();
-                },
-            }
-        }
+    /// [`Self::notes`] without the SQL location and the hints.
+    pub fn details(&self) -> Vec<String> {
+        let mut notes = self.select_attachments(|attachment| match attachment {
+            ErrorAttachment::ResolvedPlan { node, plan } => Some(format!(
+                "Resolved plan until failure:\n\n\t---> FAILED HERE RESOLVING {node} <---\n{plan}"
+            )),
+            _ => None,
+        });
 
-        let mut notes = Vec::new();
-        notes.extend(location.and_then(|location| location.note()));
-        notes.extend(hints.iter().map(|hint| format!("Hint: {hint}")));
-        notes.extend(plans);
-        if let [inner, ..] = expressions[..] {
+        if let [inner, larger @ ..] = &self.expressions()[..] {
             let mut note = format!("This error occurred in the following expression:\n\t{inner}");
-            let outer = expressions[expressions.len() - 1];
-            if outer != inner {
-                note.push_str("\nwhile evaluating this larger expression:\n\t");
-                note.push_str(outer);
+            if let Some(outer) = larger.last().filter(|outer| *outer != inner) {
+                write!(
+                    note,
+                    "\nwhile evaluating this larger expression:\n\t{outer}"
+                )
+                .unwrap();
             }
             notes.push(note);
         }
+
+        let nodes = self.plan_nodes();
         if !nodes.is_empty() {
-            notes.push(format!(
-                "This error occurred with the following context stack:{nodes}"
-            ));
+            let mut note = "This error occurred with the following context stack:".to_string();
+            for (i, node) in nodes.iter().enumerate() {
+                write!(note, "\n\t[{}] {node}", i + 1).unwrap();
+            }
+            notes.push(note);
         }
+
         if let Some(backtrace) = self.backtrace() {
             notes.push(format!("Rust backtrace:\n{backtrace}"));
         }

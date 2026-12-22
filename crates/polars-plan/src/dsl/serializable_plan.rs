@@ -488,10 +488,9 @@ impl TryFrom<&SerializableDslPlan> for DslPlan {
 
     fn try_from(ser_dsl_plan: &SerializableDslPlan) -> Result<Self, Self::Error> {
         let mut arenas = DeserializeArenas::default();
-        let root = ser_dsl_plan
-            .dsl_plans
-            .get(ser_dsl_plan.root)
-            .ok_or(polars_err!(ComputeError: "Could not find root DslPlan in serialized plan"))?;
+        let root = ser_dsl_plan.dsl_plans.get(ser_dsl_plan.root).ok_or_else(
+            || polars_err!(ComputeError: "Could not find root DslPlan in serialized plan"),
+        )?;
         try_convert_serializable_plan_to_dsl_plan(root, ser_dsl_plan, &mut arenas)
     }
 }
@@ -751,9 +750,11 @@ fn get_dataframe(
     if let Some(df) = arenas.dataframes.get(key) {
         Ok(df.0.clone())
     } else {
-        let df = ser_dsl_plan.dataframes.get(key).ok_or(polars_err!(
-            ComputeError: "Could not find DataFrame at index {:?} in serialized plan", key
-        ))?;
+        let df = ser_dsl_plan.dataframes.get(key).ok_or_else(|| {
+            polars_err!(
+                ComputeError: "Could not find DataFrame at index {:?} in serialized plan", key
+            )
+        })?;
         arenas.dataframes.insert(key, df.clone());
         Ok(df.0.clone())
     }
@@ -767,9 +768,11 @@ fn get_dsl_plan(
     if let Some(dsl_plan) = arenas.dsl_plans.get(key) {
         Ok(dsl_plan.clone())
     } else {
-        let node = ser_dsl_plan.dsl_plans.get(key).ok_or(polars_err!(
-            ComputeError: "Could not find DslPlan node at index {:?} in serialized plan", key
-        ))?;
+        let node = ser_dsl_plan.dsl_plans.get(key).ok_or_else(|| {
+            polars_err!(
+                ComputeError: "Could not find DslPlan node at index {:?} in serialized plan", key
+            )
+        })?;
         let dsl_plan = try_convert_serializable_plan_to_dsl_plan(node, ser_dsl_plan, arenas)?;
         let arc_dsl_plan = Arc::new(dsl_plan);
         arenas.dsl_plans.insert(key, arc_dsl_plan.clone());

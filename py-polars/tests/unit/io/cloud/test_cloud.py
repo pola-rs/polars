@@ -636,12 +636,7 @@ def test_cloud_timeout_error() -> None:
         with pytest.raises(TimeoutError, match="after 1 retries") as exc:
             q.collect()
 
-    causes = []
-    cause = exc.value.__cause__
-    while cause is not None:
-        causes.append(str(cause))
-        cause = cause.__cause__
-    assert any("operation timed out" in c for c in causes), causes
+    assert "operation timed out" in full_error_text(exc.value)
 
 
 @pytest.mark.slow

@@ -248,6 +248,17 @@ pub struct Shared {
     aborted: AtomicBool,
 }
 
+/// Runs `check` if `outcome` is empty. A failure is an invalid operation error, each time.
+fn check_once<T>(
+    outcome: &OnceLock<PolarsResult<T>>,
+    check: impl FnOnce() -> PolarsResult<T>,
+) -> PolarsResult<()> {
+    match outcome.get_or_init(check) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation)),
+    }
+}
+
 impl Shared {
     fn new(config: Arc<DatabaseScanConfig>) -> Self {
         *LIVE_SCANS.lock().unwrap() += 1;
@@ -279,36 +290,25 @@ impl Shared {
             &self.config.options.connection,
             self.config.dialect,
         )?;
-        if let Some(limit) = session.text_size_limit()
-            && let Err(e) = self.text_size.get_or_init(|| {
+        if let Some(limit) = session.text_size_limit() {
+            check_once(&self.text_size, || {
                 crate::database::planner::check_mssql_text_size(limit, &self.config)
-            })
-        {
-            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
+            })?;
         }
-        let checked = self
-            .volatility
-            .get_or_init(|| check_unplanned_volatility(session.as_mut(), &self.config));
-        if let Err(e) = checked {
-            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
-        }
-        let unwrappable = self
-            .unwrappable
-            .get_or_init(|| check_unwrappable_conversions(session.as_mut(), &self.config));
-        if let Err(e) = unwrappable {
-            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
-        }
+        check_once(&self.volatility, || {
+            check_unplanned_volatility(session.as_mut(), &self.config)
+        })?;
+        check_once(&self.unwrappable, || {
+            check_unwrappable_conversions(session.as_mut(), &self.config)
+        })?;
         crate::database::planner::check_resolution(
             session.as_mut(),
             &self.config,
             &self.resolution_baseline,
         )?;
-        let zone = self
-            .session_zone
-            .get_or_init(|| check_mysql_session_zone(session.as_mut(), &self.config));
-        if let Err(e) = zone {
-            return Err(e.clone().with_kind(PolarsErrorKind::InvalidOperation));
-        }
+        check_once(&self.session_zone, || {
+            check_mysql_session_zone(session.as_mut(), &self.config)
+        })?;
         Ok(session)
     }
 

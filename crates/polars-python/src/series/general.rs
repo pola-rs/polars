@@ -112,7 +112,7 @@ impl PySeries {
         let av = match s.get(index) {
             Ok(v) => v,
             Err(e) if e.kind() == PolarsErrorKind::OutOfBounds => {
-                return Err(PyIndexError::new_err(e.to_string()));
+                return Err(crate::error::polars_err_as::<PyIndexError>(e));
             },
             Err(e) => return Err(PyPolarsErr::from(e).into()),
         };

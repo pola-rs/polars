@@ -39,7 +39,7 @@ pub fn deserialize_iter<'a>(
         guide: Option<&TapeGuide>,
         allow_extra_fields_in_struct: bool,
     ) -> PolarsResult<Box<dyn Array>> {
-        let parse_err = |e| polars_err!(ComputeError: "json parsing error: '{e}'");
+        let parse_err = |e| to_compute_err(e).context("json parsing error");
         let out = match guide {
             Some(guide) => {
                 let tape = simd_json::to_tape(s).map_err(parse_err)?;

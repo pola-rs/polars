@@ -1,16 +1,15 @@
 use std::io::{BufReader, BufWriter};
 
 use polars::lazy::prelude::Expr;
-use polars_error::PolarsErrorKind;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::PyExpr;
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::exceptions::ComputeError;
 use crate::file::get_file_like;
-use crate::utils::{EnterPolarsExt, to_py_err};
+use crate::utils::EnterPolarsExt;
 
 #[pymethods]
 impl PyExpr {
@@ -38,7 +37,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_binary_into(&mut writer)
-                .map_err(|err| to_py_err(err.with_kind(PolarsErrorKind::ComputeError)))
+                .map_err(polars_err_as::<ComputeError>)
         })
     }
 
@@ -49,7 +48,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_json_into(&mut writer)
-                .map_err(|err| to_py_err(err.with_kind(PolarsErrorKind::ComputeError)))
+                .map_err(polars_err_as::<ComputeError>)
         })
     }
 
@@ -59,7 +58,7 @@ impl PyExpr {
         let mut reader = BufReader::new(get_file_like(py_f, false)?);
         let expr = py.enter_polars(|| {
             Expr::deserialize_binary_from(&mut reader)
-                .map_err(|err| to_py_err(err.with_kind(PolarsErrorKind::ComputeError)))
+                .map_err(polars_err_as::<ComputeError>)
         })?;
         Ok(expr.into())
     }

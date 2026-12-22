@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::fmt::{Display, Write};
 use std::ops::Range;
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use polars_buffer::Buffer;
 use polars_core::config;
 use polars_core::prelude::{InitHashMaps, PlHashMap};
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::{PolarsError, PolarsResult, find_cause};
 use polars_utils::pl_path::PlRefPath;
 use tokio::io::AsyncWriteExt;
 
@@ -30,16 +30,7 @@ pub struct PolarsObjectStoreError {
 
 impl Display for PolarsObjectStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut causes = std::iter::successors(std::error::Error::source(self), |e| e.source());
-        match &self.source {
-            // Users are shown the Polars error itself, e.g. of a credential provider.
-            object_store::Error::Generic { store, .. }
-                if causes.any(|error| error.is::<PolarsError>()) =>
-            {
-                write!(f, "object-store error: {store} failed")?
-            },
-            source => write!(f, "object-store error: {source}")?,
-        }
+        write!(f, "object-store error: {}", self.source)?;
         if !self.base_url.as_str().is_empty() {
             write!(f, " (path: {})", self.base_url)?;
         }
@@ -99,6 +90,18 @@ pub fn io_error_kind_from_source(error: &(dyn std::error::Error + 'static)) -> s
 
 impl From<PolarsObjectStoreError> for std::io::Error {
     fn from(value: PolarsObjectStoreError) -> Self {
+        // An error of a credential provider keeps its kind, its attachments and its message.
+        if let Some(error) = find_cause::<PolarsError>(&value.source) {
+            let store = match &value.source {
+                object_store::Error::Generic { store, .. } => *store,
+                _ => "request",
+            };
+            let mut message = format!("object-store error: {store} failed");
+            if !value.base_url.as_str().is_empty() {
+                write!(message, " (path: {})", value.base_url).unwrap();
+            }
+            return error.clone().context(message).into();
+        }
         let kind = object_store_error_kind(&value.source);
         std::io::Error::new(kind, value)
     }

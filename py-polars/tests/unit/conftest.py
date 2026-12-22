@@ -313,3 +313,8 @@ def full_error_text(error: BaseException) -> str:
         texts += [str(current), *getattr(current, "__notes__", [])]
         pending += [current.__cause__, current.__context__]
     return "\n".join(texts)
+
+
+def error_notes(error: BaseException) -> list[str]:
+    """The notes of `error`, without the blank lines that Polars puts between them."""
+    return [note.strip("\n") for note in getattr(error, "__notes__", [])]
