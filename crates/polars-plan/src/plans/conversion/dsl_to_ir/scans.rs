@@ -44,6 +44,11 @@ pub(super) async fn dsl_to_ir(
     if is_not_cached {
         let unified_scan_args = unified_scan_args_box.as_mut();
 
+        if matches!(&*scan_type, FileScanDsl::TableDataset { .. }) {
+            // A `key=value` in the path of a table does not add a column.
+            unified_scan_args.hive_options = HiveOptions::new_disabled();
+        }
+
         if let Some(hive_schema) = unified_scan_args.hive_options.schema.as_deref() {
             match unified_scan_args.hive_options.enabled {
                 // Enable hive_partitioning if it is unspecified but a non-empty hive_schema given
@@ -62,7 +67,10 @@ pub(super) async fn dsl_to_ir(
         let sources_before_expansion = &sources;
 
         let mut bytes_per_source = unified_scan_args.source_sizes.clone();
-        let sources = if !unified_scan_args.expand_paths {
+        let sources = if let FileScanDsl::TableDataset { table } = &*scan_type {
+            // Not a file to read, but no source at all would be an empty scan.
+            ScanSources::Paths(Buffer::from_owner([table.path().clone()]))
+        } else if !unified_scan_args.expand_paths {
             sources.clone()
         } else {
             match &*scan_type {
@@ -91,6 +99,7 @@ pub(super) async fn dsl_to_ir(
                     // so we just give a dummy path here.
                     ScanSources::Paths(Buffer::from_owner([PlRefPath::new("PL_PY_DSET")]))
                 },
+                FileScanDsl::TableDataset { .. } => unreachable!(),
                 #[cfg(feature = "scan_lines")]
                 FileScanDsl::Lines { .. } => sources.expand_paths(unified_scan_args).await?,
                 FileScanDsl::ExpandedPaths { .. } => {
@@ -267,6 +276,37 @@ pub(super) async fn dsl_to_ir(
     }
 
     Ok(())
+}
+
+/// `schema` is called on a blocking thread.
+async fn dataset_file_info(
+    dataset: Dataset,
+    schema: impl FnOnce() -> PolarsResult<Arc<Schema>> + Send + 'static,
+    unified_scan_args: &UnifiedScanArgs,
+    exact_row_count: Option<u64>,
+) -> PolarsResult<(FileInfo, FileScanIR)> {
+    use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
+
+    let mut schema = AbortOnDropHandle(ASYNC.spawn_blocking(schema))
+        .await
+        .unwrap()?;
+    let reader_schema = schema.clone();
+
+    if let Some(row_index) = &unified_scan_args.row_index {
+        insert_row_index_to_schema(Arc::make_mut(&mut schema), row_index.name.clone())?;
+    }
+
+    Ok((
+        FileInfo {
+            schema,
+            reader_schema: Some(Either::Right(reader_schema)),
+            stats: exact_row_count.map_or_else(ScanStats::unknown, ScanStats::exact_rows),
+        },
+        FileScanIR::Dataset {
+            dataset,
+            cached_ir: Default::default(),
+        },
+    ))
 }
 
 pub(super) fn insert_row_index_to_schema(
@@ -2326,42 +2366,22 @@ impl SourcesToFileInfo {
             .context(failed_here!(ndjson scan))?,
             #[cfg(feature = "python")]
             FileScanDsl::PythonDataset { dataset_object } => async {
-                use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
-
                 if crate::dsl::DATASET_PROVIDER_VTABLE.get().is_none() {
                     polars_bail!(ComputeError: "DATASET_PROVIDER_VTABLE (python) not initialized")
                 };
-
-                let mut schema =
-                    {
-                        let dataset_object = Arc::clone(&dataset_object);
-                        AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-                            dataset_object.schema(&py_scan_resolve_threadpool)
-                        }))
-                        .await
-                        .unwrap()?
-                    };
-                let reader_schema = schema.clone();
-
-                if let Some(row_index) = &unified_scan_args.row_index {
-                    insert_row_index_to_schema(Arc::make_mut(&mut schema), row_index.name.clone())?;
-                }
-
-                PolarsResult::Ok((
-                    FileInfo {
-                        schema,
-                        reader_schema: Some(either::Either::Right(reader_schema)),
-                        stats: exact_row_count
-                            .map_or_else(ScanStats::unknown, ScanStats::exact_rows),
-                    },
-                    FileScanIR::Dataset {
-                        dataset: Dataset::Python(dataset_object),
-                        cached_ir: Default::default(),
-                    },
-                ))
+                let dataset = Dataset::Python(Arc::clone(&dataset_object));
+                let schema = move || dataset_object.schema(&py_scan_resolve_threadpool);
+                dataset_file_info(dataset, schema, unified_scan_args, exact_row_count).await
             }
             .await
             .context(failed_here!(python dataset scan))?,
+            FileScanDsl::TableDataset { table } => {
+                let dataset = Dataset::Table(Arc::clone(&table));
+                let schema = move || Ok(table.open()?.schema());
+                dataset_file_info(dataset, schema, unified_scan_args, exact_row_count)
+                    .await
+                    .context(failed_here!(table scan))?
+            },
             #[cfg(feature = "scan_lines")]
             FileScanDsl::Lines { name } => {
                 let schema = Arc::new(Schema::from_iter([(name.clone(), DataType::String)]));
