@@ -2492,7 +2492,7 @@ def reduce(
 ) -> PyExpr: ...
 def repeat(value: PyExpr, n: PyExpr, dtype: Any | None = None) -> PyExpr: ...
 def spearman_rank_corr(a: PyExpr, b: PyExpr, propagate_nans: bool) -> PyExpr: ...
-def sql_expr(sql: str) -> PyExpr: ...
+def sql_expr(sql: str, default_credential_provider: Any) -> PyExpr: ...
 
 # functions.aggregations
 def all_horizontal(exprs: Sequence[PyExpr]) -> PyExpr: ...
@@ -2832,7 +2832,10 @@ class PySQLContext:
     def with_own_catalogs(self) -> PySQLContext: ...
     def set_single_statement(self) -> None: ...
     def execute(
-        self, query: str, params: pylist[Any] | dict[str, Any] | None = None
+        self,
+        query: str,
+        default_credential_provider: Any = ...,
+        params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
     def get_tables(self) -> pylist[str]: ...
     def register(self, name: str, lf: PyLazyFrame) -> None: ...
@@ -2851,29 +2854,43 @@ class PySQLContext:
         self,
         query: str,
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: Any,
         params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
     def resolve(
         self,
         query: str,
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: Any,
         params: pylist[Any] | dict[str, Any] | None = None,
     ) -> tuple[str, Any]: ...
     def catalog_delete_predicate(
-        self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: Any,
     ) -> PyExpr: ...
-    def catalog_call_predicate(self, condition: str, lf: PyLazyFrame) -> PyExpr: ...
+    def catalog_call_predicate(
+        self, condition: str, lf: PyLazyFrame, default_credential_provider: Any
+    ) -> PyExpr: ...
     def catalog_update_plan(
-        self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: Any,
     ) -> tuple[PyExpr, pylist[tuple[str, PyExpr]]]: ...
     def catalog_merge_source(
-        self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: Any,
     ) -> tuple[PyLazyFrame, pylist[tuple[str, PyExpr]]]: ...
     def catalog_merge_plan(
         self,
         query: str,
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
         source: PyLazyFrame,
+        default_credential_provider: Any,
     ) -> tuple[
         PyLazyFrame,
         PyLazyFrame,

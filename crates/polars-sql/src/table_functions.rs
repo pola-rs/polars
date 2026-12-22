@@ -3,6 +3,7 @@ use std::str::FromStr;
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
 use polars_core::prelude::{DataFrame, PolarsError, PolarsResult, polars_bail, polars_ensure};
+use polars_io::cloud::{CloudOptions, CloudType, DefaultCredentialProvider};
 use polars_io::path_utils::decode_file_uri_paths;
 #[cfg(feature = "csv")]
 use polars_lazy::prelude::LazyCsvReader;
@@ -256,15 +257,25 @@ impl PolarsTableFunctions {
         );
         let (name, lf): (String, LazyFrame) = match self {
             #[cfg(feature = "csv")]
-            PolarsTableFunctions::ReadCsv => self.read_csv(args)?,
+            PolarsTableFunctions::ReadCsv => {
+                self.read_csv(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "parquet")]
-            PolarsTableFunctions::ReadParquet => self.read_parquet(args)?,
+            PolarsTableFunctions::ReadParquet => {
+                self.read_parquet(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "ipc")]
-            PolarsTableFunctions::ReadIpc => self.read_ipc(args)?,
+            PolarsTableFunctions::ReadIpc => {
+                self.read_ipc(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "json")]
-            PolarsTableFunctions::ReadJson => self.read_json(args)?,
+            PolarsTableFunctions::ReadJson => {
+                self.read_json(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "json")]
-            PolarsTableFunctions::ReadNdjson => self.read_ndjson(args)?,
+            PolarsTableFunctions::ReadNdjson => {
+                self.read_ndjson(args, &ctx.default_credential_provider)?
+            },
             PolarsTableFunctions::ReadIceberg { name } => read_iceberg(name, args, ctx)?,
             PolarsTableFunctions::GenerateSeries => return self.series(args, ctx, true),
             PolarsTableFunctions::Range => return self.series(args, ctx, false),
@@ -310,7 +321,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "csv")]
-    fn read_csv(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_csv(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::csv::read::{CsvEncoding, NullValues};
@@ -327,7 +342,9 @@ impl PolarsTableFunctions {
 
         let has_header = options.bool("has_header")?.unwrap_or(true);
         let schema = options.schema("schema")?;
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
         let mut reader = LazyCsvReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
             .with_has_header(has_header)
             .with_try_parse_dates(options.bool("try_parse_dates")?.unwrap_or(true))
             // As in Python: an empty file only errors when there is no schema to return.
@@ -448,7 +465,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "parquet")]
-    fn read_parquet(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_parquet(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::HiveOptions;
@@ -501,6 +522,7 @@ impl PolarsTableFunctions {
                 .unwrap_or_default(),
             include_file_paths: options.string("include_file_paths")?.map(Into::into),
             cache: true,
+            cloud_options: scan_cloud_options(default_credential_provider, &paths)?,
             ..Default::default()
         };
         let sources = ScanSources::Paths(paths.into());
@@ -511,7 +533,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "ipc")]
-    fn read_ipc(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_ipc(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::HiveOptions;
@@ -537,6 +563,7 @@ impl PolarsTableFunctions {
                 try_parse_dates: options.bool("try_parse_hive_dates")?.unwrap_or(true),
             },
             include_file_paths: options.string("include_file_paths")?.map(Into::into),
+            cloud_options: scan_cloud_options(default_credential_provider, &paths)?,
             ..Default::default()
         };
         let lf = LazyFrame::scan_ipc_sources(
@@ -547,7 +574,11 @@ impl PolarsTableFunctions {
         Ok((name, lf))
     }
     #[cfg(feature = "json")]
-    fn read_json(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_json(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use polars_lazy::frame::LazyFileListReader;
         use polars_lazy::prelude::LazyJsonLineReader;
 
@@ -558,12 +589,19 @@ impl PolarsTableFunctions {
             if args.len() > 1 { " (for options, use `read_ndjson`)" } else { "" }
         );
         let (name, paths) = self.get_file_paths_from_arg("read_json", &args[0])?;
-        let lf = LazyJsonLineReader::new_paths(paths.into()).finish()?;
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
+        let lf = LazyJsonLineReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
+            .finish()?;
         Ok((name, lf))
     }
 
     #[cfg(feature = "json")]
-    fn read_ndjson(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_ndjson(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_lazy::frame::LazyFileListReader;
@@ -577,7 +615,9 @@ impl PolarsTableFunctions {
         )?;
         let (name, paths) = self.get_file_paths_from_arg("read_ndjson", path_arg)?;
 
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
         let mut reader = LazyJsonLineReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
             .with_schema(options.schema("schema")?.map(Arc::new))
             .with_schema_overwrite(options.schema("schema_overrides")?.map(Arc::new));
         if let Some(n) = options.nullable_positive_usize("infer_schema_length")? {
@@ -624,6 +664,45 @@ impl PolarsTableFunctions {
             SQLSyntax:
             "expected a valid file path as a single-quoted string, or a list of them; found: {}", arg,
         )
+    }
+}
+
+/// The cloud options of a scan of `paths`.
+#[cfg_attr(
+    not(any(
+        feature = "csv",
+        feature = "parquet",
+        feature = "ipc",
+        feature = "json"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn scan_cloud_options(
+    default_credential_provider: &Option<DefaultCredentialProvider>,
+    paths: &[PlRefPath],
+) -> PolarsResult<Option<CloudOptions>> {
+    // Paths of different clouds get no options, as one set cannot fit them all. A plain web
+    // address fits any set, as it takes no credentials.
+    let fits = |first: &PlRefPath, path: &PlRefPath| {
+        let cloud_type = CloudType::from_path(path);
+        cloud_type == Some(CloudType::Http) || cloud_type == CloudType::from_path(first)
+    };
+    match paths {
+        [first, rest @ ..] if rest.iter().all(|path| fits(first, path)) => {
+            path_cloud_options(default_credential_provider, first)
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The cloud options of `path`: none if the caller set no default provider.
+pub(crate) fn path_cloud_options(
+    default_credential_provider: &Option<DefaultCredentialProvider>,
+    path: &PlRefPath,
+) -> PolarsResult<Option<CloudOptions>> {
+    match default_credential_provider {
+        Some(provider) => provider.cloud_options(path),
+        None => Ok(None),
     }
 }
 

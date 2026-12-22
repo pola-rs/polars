@@ -1,10 +1,11 @@
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 use polars::prelude::{PlHashMap, PlSmallStr, Scalar};
 use polars::sql::{
     CallArg, CatalogAction, CatalogAlter, CatalogPartitionField, CatalogRefKind, CatalogRefMode,
     CatalogStatement, CatalogTable, PartitionEntry, PartitionLiteral, PartitionOverwrite,
     QueryParams, SQLContext, SqlAction, TableContents, VersionSpec, extract_table_identifiers,
 };
+use polars_io::cloud::DefaultCredentialProvider;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict, PyList, PyTuple};
@@ -94,6 +95,49 @@ pub struct PySQLContext {
     pub context: RwLock<SQLContext>,
 }
 
+/// Python's default credential provider, taken by a SQL statement.
+pub struct PyDefaultCredentialProvider(pub Option<DefaultCredentialProvider>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for PyDefaultCredentialProvider {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        #[cfg(feature = "cloud")]
+        {
+            use crate::io::cloud_options::credential_provider_from_python_builder;
+
+            if ob.is_none() {
+                return Ok(Self(Some(DefaultCredentialProvider::Disabled)));
+            }
+            let provider = match ob.extract::<pyo3::pybacked::PyBackedStr>() {
+                Ok(s) if &*s == "auto" => DefaultCredentialProvider::Auto,
+                _ => DefaultCredentialProvider::Provider(credential_provider_from_python_builder(
+                    ob.py(),
+                    ob.to_owned().unbind(),
+                )?),
+            };
+            Ok(Self(Some(provider)))
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            let _ = ob;
+            Ok(Self(None))
+        }
+    }
+}
+
+impl PySQLContext {
+    /// The context, set to the credential provider of the statement it plans.
+    fn context_for(
+        &self,
+        default_credential_provider: PyDefaultCredentialProvider,
+    ) -> RwLockWriteGuard<'_, SQLContext> {
+        let mut context = self.context.write();
+        context.set_default_credential_provider(default_credential_provider.0);
+        context
+    }
+}
+
 impl Clone for PySQLContext {
     fn clone(&self) -> Self {
         Self {
@@ -121,87 +165,86 @@ impl PySQLContext {
     }
 
     /// A context with the same tables and views, and its own catalogs.
-    pub fn with_own_catalogs(&self) -> Self {
-        self.clone()
+    pub fn with_own_catalogs(&self, py: Python<'_>) -> Self {
+        py.detach(|| self.clone())
     }
 
     /// Refuse `SET` and `USE`, as the context runs one statement.
-    pub fn set_single_statement(&self) {
-        self.context.write().set_single_statement();
+    pub fn set_single_statement(&self, py: Python<'_>) {
+        py.detach(|| self.context.write().set_single_statement());
     }
 
     /// Execute a SQL query in the current SQLContext.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, default_credential_provider=PyDefaultCredentialProvider(None), params=None))]
     pub fn execute(
         &self,
         py: Python<'_>,
         query: &str,
+        default_credential_provider: PyDefaultCredentialProvider,
         params: Option<Wrap<QueryParams>>,
     ) -> PyResult<PyLazyFrame> {
         let params = params.map(|p| p.0).unwrap_or_default();
-        py.enter_polars(|| self.context.write().execute_with_params(query, &params))
-            .map(Into::into)
+        py.enter_polars(|| {
+            self.context_for(default_credential_provider)
+                .execute_with_params(query, &params)
+        })
+        .map(Into::into)
     }
 
     /// Get a list of table names registered in the current SQLContext.
-    pub fn get_tables(&self) -> PyResult<Vec<String>> {
-        Ok(self.context.read().get_tables())
+    pub fn get_tables(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        Ok(py.detach(|| self.context.read().get_tables()))
     }
 
     /// Register a table in the current SQLContext.
-    pub fn register(&self, name: &str, lf: PyLazyFrame) {
-        self.context.write().register(name, lf.ldf.into_inner())
+    pub fn register(&self, py: Python<'_>, name: &str, lf: PyLazyFrame) {
+        let lf = lf.ldf.into_inner();
+        py.detach(|| self.context.write().register(name, lf))
     }
 
     /// Unregister a table from the current SQLContext.
-    pub fn unregister(&self, name: &str) {
-        self.context.write().unregister(name)
+    pub fn unregister(&self, py: Python<'_>, name: &str) {
+        py.detach(|| self.context.write().unregister(name))
     }
 
     /// Attach a catalog: table names resolve against it (see `SQLContext::register_catalog`).
     #[pyo3(signature = (name, default_namespace, default))]
     pub fn register_catalog(
         &self,
+        py: Python<'_>,
         name: &str,
         default_namespace: Option<Vec<String>>,
         default: bool,
     ) -> PyResult<()> {
-        self.context
-            .write()
-            .register_catalog(name, default_namespace, default)
-            .map_err(PyPolarsErr::from)?;
-        Ok(())
+        py.enter_polars(|| {
+            self.context
+                .write()
+                .register_catalog(name, default_namespace, default)
+        })
     }
 
     /// The default catalog and the current namespace.
-    pub fn current_catalog(&self) -> Option<(String, Option<Vec<String>>)> {
-        self.context.read().current_catalog()
+    pub fn current_catalog(&self, py: Python<'_>) -> Option<(String, Option<Vec<String>>)> {
+        py.detach(|| self.context.read().current_catalog())
     }
 
     /// Set the default catalog and the current namespace, as `current_catalog` gave them.
     pub fn set_current_catalog(
         &self,
+        py: Python<'_>,
         current: Option<(String, Option<Vec<String>>)>,
     ) -> PyResult<()> {
-        self.context
-            .write()
-            .set_current_catalog(current)
-            .map_err(PyPolarsErr::from)?;
-        Ok(())
+        py.enter_polars(|| self.context.write().set_current_catalog(current))
     }
 
     /// Detach a catalog, returning the name it was attached under.
-    pub fn unregister_catalog(&self, name: &str) -> Option<String> {
-        self.context.write().unregister_catalog(name)
+    pub fn unregister_catalog(&self, py: Python<'_>, name: &str) -> Option<String> {
+        py.detach(|| self.context.write().unregister_catalog(name))
     }
 
     /// The catalog tables a query reads, once per table and version.
     pub fn catalog_tables(&self, py: Python<'_>, query: &str) -> PyResult<Vec<PyCatalogRead>> {
-        let reads = self
-            .context
-            .read()
-            .catalog_tables(query)
-            .map_err(PyPolarsErr::from)?;
+        let reads = py.enter_polars(|| self.context.read().catalog_tables(query))?;
         reads
             .into_iter()
             .map(|read| {
@@ -229,11 +272,7 @@ impl PySQLContext {
         py: Python<'py>,
         query: &str,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
-        let stmt = self
-            .context
-            .read()
-            .catalog_statement(query)
-            .map_err(PyPolarsErr::from)?;
+        let stmt = py.enter_polars(|| self.context.read().catalog_statement(query))?;
         let Some(stmt) = stmt else {
             return Ok(None);
         };
@@ -241,12 +280,13 @@ impl PySQLContext {
     }
 
     /// Execute a query with the scans of the catalog tables it reads, by full name.
-    #[pyo3(signature = (query, tables, params=None))]
+    #[pyo3(signature = (query, tables, default_credential_provider, params=None))]
     pub fn execute_with_catalog_tables(
         &self,
         py: Python<'_>,
         query: &str,
         tables: Vec<(Vec<String>, PyLazyFrame)>,
+        default_credential_provider: PyDefaultCredentialProvider,
         params: Option<Wrap<QueryParams>>,
     ) -> PyResult<PyLazyFrame> {
         let tables = tables
@@ -255,8 +295,7 @@ impl PySQLContext {
             .collect();
         let params = params.map(|p| p.0).unwrap_or_default();
         py.enter_polars(|| {
-            self.context
-                .write()
+            self.context_for(default_credential_provider)
                 .execute_with_catalog_tables(query, tables, &params)
         })
         .map(Into::into)
@@ -265,12 +304,13 @@ impl PySQLContext {
     /// What a query does, resolved without running it (see `SQLContext::resolve`): ("rows", lf),
     /// ("write_file", lf), ("context", None) or ("catalog", dict). The dict is shaped as by
     /// `catalog_action_dict`. `execute` makes context changes.
-    #[pyo3(signature = (query, tables, params=None))]
+    #[pyo3(signature = (query, tables, default_credential_provider, params=None))]
     pub fn resolve<'py>(
         &self,
         py: Python<'py>,
         query: &str,
         tables: Vec<(Vec<String>, PyLazyFrame)>,
+        default_credential_provider: PyDefaultCredentialProvider,
         params: Option<Wrap<QueryParams>>,
     ) -> PyResult<Bound<'py, PyTuple>> {
         let tables = tables
@@ -278,7 +318,10 @@ impl PySQLContext {
             .map(|(key, lf)| (key, lf.ldf.into_inner()))
             .collect();
         let params = params.map(|p| p.0).unwrap_or_default();
-        let action = py.enter_polars(|| self.context.write().resolve(query, tables, &params))?;
+        let action = py.enter_polars(|| {
+            self.context_for(default_credential_provider)
+                .resolve(query, tables, &params)
+        })?;
         let (kind, payload) = match action {
             SqlAction::Rows(lf) => ("rows", PyLazyFrame::from(lf).into_pyobject(py)?.into_any()),
             SqlAction::WriteFile(lf) => (
@@ -298,13 +341,17 @@ impl PySQLContext {
         py: Python<'_>,
         query: &str,
         tables: Vec<(Vec<String>, PyLazyFrame)>,
+        default_credential_provider: PyDefaultCredentialProvider,
     ) -> PyResult<PyExpr> {
         let tables = tables
             .into_iter()
             .map(|(full_name, lf)| (full_name, lf.ldf.into_inner()))
             .collect();
-        py.enter_polars(|| self.context.write().catalog_delete_predicate(query, tables))
-            .map(Into::into)
+        py.enter_polars(|| {
+            self.context_for(default_credential_provider)
+                .catalog_delete_predicate(query, tables)
+        })
+        .map(Into::into)
     }
 
     /// The predicate of the `where` argument of a `CALL`, planned against the scan of its table.
@@ -313,10 +360,14 @@ impl PySQLContext {
         py: Python<'_>,
         condition: &str,
         lf: PyLazyFrame,
+        default_credential_provider: PyDefaultCredentialProvider,
     ) -> PyResult<PyExpr> {
         let lf = lf.ldf.into_inner();
-        py.enter_polars(|| self.context.write().catalog_call_predicate(condition, lf))
-            .map(Into::into)
+        py.enter_polars(|| {
+            self.context_for(default_credential_provider)
+                .catalog_call_predicate(condition, lf)
+        })
+        .map(Into::into)
     }
 
     /// The predicate of the rows a catalog `UPDATE` changes and the value of each `SET` column,
@@ -326,13 +377,16 @@ impl PySQLContext {
         py: Python<'_>,
         query: &str,
         tables: Vec<(Vec<String>, PyLazyFrame)>,
+        default_credential_provider: PyDefaultCredentialProvider,
     ) -> PyResult<(PyExpr, Vec<(String, PyExpr)>)> {
         let tables = tables
             .into_iter()
             .map(|(full_name, lf)| (full_name, lf.ldf.into_inner()))
             .collect();
-        let (predicate, values) =
-            py.enter_polars(|| self.context.write().catalog_update_plan(query, tables))?;
+        let (predicate, values) = py.enter_polars(|| {
+            self.context_for(default_credential_provider)
+                .catalog_update_plan(query, tables)
+        })?;
         Ok((
             predicate.into(),
             values.into_iter().map(|(c, e)| (c, e.into())).collect(),
@@ -346,12 +400,16 @@ impl PySQLContext {
         py: Python<'_>,
         query: &str,
         tables: Vec<(Vec<String>, PyLazyFrame)>,
+        default_credential_provider: PyDefaultCredentialProvider,
     ) -> PyResult<(PyLazyFrame, Vec<(String, PyExpr)>)> {
         let tables = tables
             .into_iter()
             .map(|(full_name, lf)| (full_name, lf.ldf.into_inner()))
             .collect();
-        let plan = py.enter_polars(|| self.context.write().catalog_merge_source(query, tables))?;
+        let plan = py.enter_polars(|| {
+            self.context_for(default_credential_provider)
+                .catalog_merge_source(query, tables)
+        })?;
         Ok((
             plan.source.into(),
             plan.keys.into_iter().map(|(c, e)| (c, e.into())).collect(),
@@ -368,6 +426,7 @@ impl PySQLContext {
         query: &str,
         tables: Vec<(Vec<String>, PyLazyFrame)>,
         source: PyLazyFrame,
+        default_credential_provider: PyDefaultCredentialProvider,
     ) -> PyResult<(
         PyLazyFrame,
         PyLazyFrame,
@@ -380,8 +439,7 @@ impl PySQLContext {
             .collect();
         let source = source.ldf.into_inner();
         let plan = py.enter_polars(|| {
-            self.context
-                .write()
+            self.context_for(default_credential_provider)
                 .catalog_merge_plan(query, tables, source)
         })?;
         let clauses = |clauses: Vec<polars::sql::MergeClausePlan>| {

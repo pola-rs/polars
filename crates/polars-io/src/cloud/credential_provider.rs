@@ -58,6 +58,44 @@ pub enum AutoInitConfig {
     },
 }
 
+impl AutoInitConfig {
+    /// The config Python's `credential_provider="auto"` builds for `path`, if AWS, Azure or GCS.
+    pub fn for_path(path: &str) -> Option<Self> {
+        let (scheme, after_scheme) = path.split_once("://")?;
+        match scheme {
+            "s3" | "s3a" => Some(Self::aws()),
+            #[cfg(feature = "aws")]
+            "http" | "https" => crate::path_utils::s3_virtual_hosted_parts(after_scheme)
+                .is_some()
+                .then(Self::aws),
+            "az" | "azure" | "adl" | "abfs" | "abfss" => {
+                // The account of `{container}@{account}.dfs.core.windows.net`.
+                let host = after_scheme.split('/').next().unwrap_or_default();
+                let storage_account = host
+                    .split_once('@')
+                    .and_then(|(_, rest)| rest.split(".dfs.core.windows.net").next())
+                    .filter(|account| !account.is_empty())
+                    .map(PlSmallStr::from);
+                Some(Self::Azure {
+                    tenant_id: None,
+                    storage_account,
+                })
+            },
+            "gs" | "gcs" | "gcp" => Some(Self::Gcp {}),
+            _ => None,
+        }
+    }
+
+    fn aws() -> Self {
+        Self::Aws {
+            profile_name: None,
+            region_name: None,
+            auto_init_unhandled_key: None,
+            storage_options: BTreeMap::from([(PlSmallStr::from_static("region"), None)]),
+        }
+    }
+}
+
 impl PlCredentialProvider {
     /// Accepts a function that returns (credential, expiry time as seconds since UNIX_EPOCH)
     ///

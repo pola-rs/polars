@@ -165,7 +165,7 @@ impl OptPyCloudOptions<'_> {
 /// Auto-initialized providers are passed as their plain config, so that query plans do not
 /// contain Python objects for them.
 #[cfg(feature = "cloud")]
-fn credential_provider_from_python_builder(
+pub(crate) fn credential_provider_from_python_builder(
     py: Python<'_>,
     builder: Py<PyAny>,
 ) -> PyResult<polars_io::cloud::credential_provider::PlCredentialProvider> {

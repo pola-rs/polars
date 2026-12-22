@@ -13,6 +13,7 @@ use polars_defs::expr::RoundMode;
 use polars_defs::join::{AsOfOptions, AsofStrategy};
 use polars_defs::join::{JoinArgs, JoinCoalesce, JoinType, MaintainOrderJoin};
 use polars_error::SqlLocationKind;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_lazy::prelude::*;
 use polars_plan::dsl::function_expr::StructFunction;
 use polars_plan::plans::visitor::TreeWalker;
@@ -36,9 +37,9 @@ use sqlparser::ast::{
     ObjectType, OrderBy, OrderByKind, OutputClause, Query, RenameSelectItem, SchemaName, Select,
     SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, Set, SetExpr, SetOperator,
     SetQuantifier, Spanned, SqlOption, Statement, TableAlias, TableAliasColumnDef, TableFactor,
-    TableObject, TableWithJoins, Truncate, TruncateTableTarget, UnaryOperator as SQLUnaryOperator,
-    Update, Use, Value as SQLValue, ValueWithSpan, Values, Visitor, VisitorMut,
-    WildcardAdditionalOptions, WindowSpec, WindowType, With,
+    TableFunctionArgs, TableObject, TableWithJoins, Truncate, TruncateTableTarget,
+    UnaryOperator as SQLUnaryOperator, Update, Use, Value as SQLValue, ValueWithSpan, Values,
+    Visitor, VisitorMut, WildcardAdditionalOptions, WindowSpec, WindowType, With,
 };
 use sqlparser::tokenizer::Token;
 
@@ -102,7 +103,7 @@ use crate::subquery::{
     is_correlated_subquery, quantified_as_exists, row_indexed_once,
 };
 use crate::subquery_pull_up::{NESTED_PREFIX, builtin_aggregate_call, select_values};
-use crate::table_functions::{PolarsTableFunctions, expand_home_dir};
+use crate::table_functions::{PolarsTableFunctions, expand_home_dir, path_cloud_options};
 use crate::time_travel::{
     VersionSpec, is_version_part, refuse_write_versions, split_version, take_write_version,
     unversioned_key, with_version,
@@ -470,6 +471,8 @@ pub struct SQLContext {
     pub(crate) allow_file_reads: bool,
     /// Whether SQL may write files and URLs, through `COPY`.
     allow_file_writes: bool,
+    /// The credential provider of the paths the current statement reads or writes.
+    pub(crate) default_credential_provider: Option<DefaultCredentialProvider>,
     file_writes_disabled_by: Option<String>,
     pub(crate) lp_arena: Arena<IR>,
     pub(crate) expr_arena: Arena<AExpr>,
@@ -584,6 +587,7 @@ impl Default for SQLContext {
             allow_file_reads: true,
             allow_file_writes: true,
             file_writes_disabled_by: None,
+            default_credential_provider: None,
             table_map: Default::default(),
             views: Default::default(),
             macros: Default::default(),
@@ -2251,11 +2255,18 @@ impl SQLContext {
             })
             .collect();
 
+        // A custom provider may not pickle, so a query that has no use for it leaves it out.
+        let mut default_credential_provider = self.default_credential_provider.clone();
+        if !takes_credential_provider(&stmt) {
+            default_credential_provider =
+                default_credential_provider.map(DefaultCredentialProvider::without_provider);
+        }
         desugar_quantified_subqueries(&mut stmt);
         DslPlan::SQL {
             query: Arc::new(query.to_owned()),
             relations,
             catalog_tables,
+            default_credential_provider,
             cached_stmt: CachedSqlStatement::new(Arc::new(stmt)),
         }
     }
@@ -2399,6 +2410,16 @@ impl SQLContext {
         self.single_statement = true;
     }
 
+    /// Set the credential provider of the paths the next statements read or write.
+    ///
+    /// Without one, the store builder finds the credentials.
+    pub fn set_default_credential_provider(
+        &mut self,
+        default_credential_provider: Option<DefaultCredentialProvider>,
+    ) {
+        self.default_credential_provider = default_credential_provider;
+    }
+
     /// Get the function registry of the SQLContext
     pub fn registry(&self) -> &Arc<dyn FunctionRegistry> {
         &self.function_registry
@@ -2431,6 +2452,7 @@ impl SQLContext {
             function_registry: self.function_registry.clone(),
             custom_function_registry: self.custom_function_registry,
             allow_file_reads: self.allow_file_reads,
+            default_credential_provider: self.default_credential_provider.clone(),
             catalogs: self.catalogs.clone(),
             catalog_tables: self.catalog_tables.clone(),
             catalog_names: self.catalog_names.clone(),
@@ -2965,6 +2987,7 @@ impl SQLContext {
             function_registry: self.function_registry.clone(),
             custom_function_registry: self.custom_function_registry,
             allow_file_reads: self.allow_file_reads,
+            default_credential_provider: self.default_credential_provider.clone(),
             statement_time: self.statement_time.clone(),
             ..Default::default()
         }
@@ -3926,11 +3949,17 @@ impl SQLContext {
             }
         }
         let format = copy::write_format(Some(path), options, legacy_options)?;
-        let target = SinkTarget::Path(expand_home_dir(PlRefPath::new(path))?);
+        let path = expand_home_dir(PlRefPath::new(path))?;
+        let cloud_options =
+            path_cloud_options(&self.default_credential_provider, &path)?.map(Arc::new);
+        let target = SinkTarget::Path(path);
         self.execute_query(query)?.sink(
             SinkDestination::File { target },
             format,
-            UnifiedSinkArgs::default(),
+            UnifiedSinkArgs {
+                cloud_options,
+                ..Default::default()
+            },
         )
     }
 
@@ -4508,7 +4537,13 @@ impl SQLContext {
             })
             .collect();
         // Another format keeps the columns of the file, by position.
-        let rows = match copy::read_rows(path, &schema, options, legacy_options)? {
+        let rows = match copy::read_rows(
+            path,
+            &schema,
+            options,
+            legacy_options,
+            &self.default_credential_provider,
+        )? {
             (_, Some(rows)) => rows,
             (format, None) => PolarsTableFunctions::read_as(format, path, self)?,
         };
@@ -9949,7 +9984,47 @@ fn expand_exprs(expr: Expr, schema: &Arc<Schema>) -> Vec<Expr> {
     }
 }
 
-/// Render an `ObjectName` (dot-separated identifier parts) back to a string.
+/// Whether `stmt` reads an AWS, Azure or GCS path, through a table function or in single quotes.
+fn takes_credential_provider(stmt: &Statement) -> bool {
+    /// Looks for such a path in the arguments of a table function.
+    struct Arguments;
+    impl Visitor for Arguments {
+        type Break = ();
+
+        fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<()> {
+            let text = value.value.clone().into_string();
+            match text.is_some_and(|text| DefaultCredentialProvider::is_for(&PlRefPath::new(text)))
+            {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            }
+        }
+    }
+
+    struct Tables;
+    impl Visitor for Tables {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            match factor {
+                TableFactor::Table {
+                    args: Some(TableFunctionArgs { args, .. }),
+                    ..
+                }
+                | TableFactor::Function { args, .. } => dyn_visit::visit(args, &mut Arguments),
+                TableFactor::Table { name, .. } => match quoted_path(name) {
+                    Some(path) if DefaultCredentialProvider::is_for(&PlRefPath::new(path)) => {
+                        ControlFlow::Break(())
+                    },
+                    _ => ControlFlow::Continue(()),
+                },
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    dyn_visit::visit(stmt, &mut Tables).is_break()
+}
+
 /// The text of a name that is one part in single quotes.
 fn quoted_path(name: &ObjectName) -> Option<&str> {
     match name.0.as_slice() {
@@ -9961,6 +10036,7 @@ fn quoted_path(name: &ObjectName) -> Option<&str> {
     }
 }
 
+/// Render an `ObjectName` (dot-separated identifier parts) back to a string.
 pub(crate) fn object_name_to_string(name: &ObjectName) -> String {
     name.0
         .iter()

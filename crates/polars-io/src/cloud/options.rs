@@ -28,7 +28,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "cloud")]
-use super::credential_provider::PlCredentialProvider;
+use super::credential_provider::{AutoInitConfig, PlCredentialProvider};
 #[cfg(feature = "cloud")]
 use crate::cloud::ObjectStoreErrorContext;
 #[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
@@ -116,6 +116,71 @@ pub struct CloudOptions {
 impl Default for CloudOptions {
     fn default() -> Self {
         Self::default_static_ref().clone()
+    }
+}
+
+/// The credential provider of scans and sinks that name none, before their paths are known.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum DefaultCredentialProvider {
+    /// No provider: the store builder finds the credentials.
+    Disabled,
+    /// As `credential_provider="auto"` in Python: a provider for each path, from the path.
+    Auto,
+    /// The same provider for every AWS, Azure and GCS path.
+    #[cfg(feature = "cloud")]
+    Provider(PlCredentialProvider),
+}
+
+impl DefaultCredentialProvider {
+    /// Whether a scan of `path` takes the provider: an AWS, Azure or GCS path.
+    pub fn is_for(path: &PlRefPath) -> bool {
+        #[cfg(feature = "cloud")]
+        {
+            AutoInitConfig::for_path(path.as_str()).is_some()
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// The same for a query without a path that takes the provider.
+    pub fn without_provider(self) -> Self {
+        match self {
+            #[cfg(feature = "cloud")]
+            Self::Provider(_) => Self::Disabled,
+            other => other,
+        }
+    }
+
+    /// The options of `path`, as a Python scan with default arguments gets them.
+    pub fn cloud_options(&self, path: &PlRefPath) -> PolarsResult<Option<CloudOptions>> {
+        #[cfg(feature = "cloud")]
+        {
+            let Some(scheme) = path.scheme() else {
+                return Ok(None);
+            };
+            // A provider only for AWS, Azure and GCS paths, as in Python.
+            let auto_init = AutoInitConfig::for_path(path.as_str());
+            let provider = match self {
+                Self::Disabled => None,
+                Self::Auto => auto_init.map(PlCredentialProvider::AutoInit),
+                Self::Provider(provider) => auto_init.map(|_| provider.clone()),
+            };
+            let options = CloudOptions::from_untyped_config(
+                Some(scheme),
+                std::iter::empty::<(&str, &str)>(),
+            )?;
+            Ok(Some(options.with_credential_provider(provider)))
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            let _ = path;
+            Ok(None)
+        }
     }
 }
 
@@ -305,6 +370,17 @@ impl CloudType {
 
             CloudScheme::Ext(scheme) => Self::Ext(scheme),
         }
+    }
+
+    /// The type of `path`, which for the `https://` form of an S3 path is that of S3.
+    pub fn from_path(path: &PlRefPath) -> Option<Self> {
+        #[cfg(feature = "aws")]
+        if matches!(path.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
+            && crate::path_utils::s3_virtual_hosted_parts(path.strip_scheme()).is_some()
+        {
+            return Some(Self::Aws);
+        }
+        path.scheme().map(Self::from_cloud_scheme)
     }
 
     /// Whether Polars writes to paths of this type.
