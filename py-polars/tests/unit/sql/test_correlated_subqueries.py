@@ -3378,14 +3378,14 @@ def test_lateral_nested_names() -> None:
             {"s": [{"stats": {"price": 9}}, {"stats": {"price": 3}}], "v": [1, 2]}
         ),
     }
-    for nested, expected in [
+    for derived, expected in [
         ("SELECT (i.s).x, i.v FROM i ORDER BY x DESC, v DESC LIMIT 1", [(2,)]),
         ("SELECT DISTINCT ON (x) i.s.x, i.v FROM i ORDER BY v", [(1,), (3,)]),
         ("SELECT s.*, v FROM w ORDER BY stats.price, v LIMIT 1", [(2,)]),
     ]:
         query = f"""
         SELECT l.v FROM (VALUES (5, {{'price': 5}})) AS o(x, stats), LATERAL (
-            SELECT d.v FROM ({nested}) AS d WHERE o.x > 0
+            SELECT d.v FROM ({derived}) AS d WHERE o.x > 0
         ) AS l ORDER BY 1
         """
         assert (
@@ -3554,9 +3554,9 @@ def test_lateral_nested_names() -> None:
     assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(7,)]
     # The planner renames the later of the outer and inner items of the same name.
     frames["o"] = pl.DataFrame({"k": [9]})
-    for items, expected in [("o.k, t.k", 9), ("t.k, o.k", 1), ("o.k AS k, t.k", 9)]:
+    for items, value in [("o.k, t.k", 9), ("t.k, o.k", 1), ("o.k AS k, t.k", 9)]:
         query = f"SELECT l.v FROM o, LATERAL (SELECT d.k AS v FROM (SELECT {items} FROM t) AS d) AS l"
-        assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(expected,)]
+        assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(value,)]
     # An outer column read by a nested query keeps its name.
     assert_sql_matches(
         {"o": pl.DataFrame({"x": [1, 2]})},
