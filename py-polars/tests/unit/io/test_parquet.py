@@ -2575,13 +2575,13 @@ def test_delta_length_byte_array_prefiltering(df: pl.DataFrame) -> None:
     assert_frame_equal(result, df.filter(expr))
 
 
-def _assert_delta_matches_plain(
+def _assert_delta_matches_reference(
     tbl: pa.Table,
     queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]],
     leaf: str = "x",
+    expected: pl.DataFrame | None = None,
 ) -> None:
-    files = []
-    for encoding in ("DELTA_BINARY_PACKED", "PLAIN"):
+    def scan(encoding: str) -> pl.LazyFrame:
         f = io.BytesIO()
         pq.write_table(
             tbl,
@@ -2590,20 +2590,21 @@ def _assert_delta_matches_plain(
             use_dictionary=False,
             column_encoding={"k": "PLAIN", leaf: encoding},
             store_decimal_as_integer=True,
-            # Pages and row groups end inside miniblocks.
+            # ensure pages are split within row groups
             data_page_size=512,
             row_group_size=700,
+            write_batch_size=64,
         )
-        f.seek(0)
-        files.append(f)
+        return pl.scan_parquet(f.getvalue(), parallel="prefiltered")
 
+    delta = scan("DELTA_BINARY_PACKED")
+    reference = expected.lazy() if expected is not None else scan("PLAIN")
     for query in queries:
         for engine in ("in-memory", "streaming"):
-            delta, plain = (
-                query(pl.scan_parquet(f, parallel="prefiltered")).collect(engine=engine)
-                for f in files
+            assert_frame_equal(
+                query(delta).collect(engine=engine),
+                query(reference).collect(engine=engine),
             )
-            assert_frame_equal(delta, plain)
 
 
 @pytest.mark.parametrize(
@@ -2651,7 +2652,7 @@ def test_delta_binary_packed_read(
 
     x_sorted = pl.Series(tbl["x"]).sort()
     median = pl.lit(x_sorted[n // 2], dtype=x_sorted.dtype)
-    _assert_delta_matches_plain(
+    _assert_delta_matches_reference(
         tbl,
         [
             lambda lf: lf,
@@ -2680,19 +2681,8 @@ def test_delta_binary_packed_constant_deltas(
     with np.errstate(over="ignore"):
         values = (start + step * (np.cumsum(valid) - 1)).astype(info.dtype)
 
-    df = pl.DataFrame(
-        {"k": np.arange(n), "x": pl.Series(values).set(pl.Series(~valid), None)}
-    )
-    f = io.BytesIO()
-    pq.write_table(
-        df.to_arrow(),
-        f,
-        compression="none",
-        use_dictionary=False,
-        column_encoding={"k": "PLAIN", "x": "DELTA_BINARY_PACKED"},
-        row_group_size=700,
-    )
-
+    x = pl.Series(values).set(pl.Series(~valid), None)
+    df = pl.DataFrame({"k": np.arange(n), "x": x})
     queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
         lambda lf: lf,
         lambda lf: lf.slice(0, 77),
@@ -2700,13 +2690,7 @@ def test_delta_binary_packed_constant_deltas(
         lambda lf: lf.filter(pl.col("k") % 3 == 0),
         lambda lf: lf.filter(pl.col("x") > values[n // 2]),
     ]
-    for query in queries:
-        for engine in ("in-memory", "streaming"):
-            f.seek(0)
-            result = query(pl.scan_parquet(f, parallel="prefiltered"))
-            assert_frame_equal(
-                result.collect(engine=engine), query(df.lazy()).collect()
-            )
+    _assert_delta_matches_reference(df.to_arrow(), queries, expected=df)
 
 
 @pytest.mark.parametrize("nested", ["list", "struct"])
@@ -2732,7 +2716,7 @@ def test_delta_binary_packed_nested(nested: str, null_probability: float) -> Non
         x = pa.StructArray.from_arrays([a], names=["a"], mask=mask)
         leaf = "x.a"
 
-    _assert_delta_matches_plain(
+    _assert_delta_matches_reference(
         pa.table({"k": np.arange(n), "x": x}),
         [
             lambda lf: lf,
@@ -2753,7 +2737,7 @@ def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
     x = pa.StructArray.from_arrays(
         [a], fields=[pa.field("a", pa.int64(), nullable=False)], mask=mask
     )
-    _assert_delta_matches_plain(
+    _assert_delta_matches_reference(
         pa.table({"k": np.arange(n), "x": x}),
         [
             lambda lf: lf,
