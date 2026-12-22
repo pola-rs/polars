@@ -2577,9 +2577,12 @@ def test_delta_length_byte_array_prefiltering(df: pl.DataFrame) -> None:
 
 def _assert_delta_matches_reference(
     tbl: pa.Table,
-    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]],
     leaf: str = "x",
     expected: pl.DataFrame | None = None,
+    *,
+    predicate: pl.Expr | None = None,
+    offset: int = 37,
+    prefix: int = 1_234,
 ) -> None:
     def scan(encoding: str) -> pl.LazyFrame:
         f = io.BytesIO()
@@ -2599,6 +2602,15 @@ def _assert_delta_matches_reference(
 
     delta = scan("DELTA_BINARY_PACKED")
     reference = expected.lazy() if expected is not None else scan("PLAIN")
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda lf: lf,
+        lambda lf: lf.head(prefix),
+        lambda lf: lf.slice(offset, 1_000),
+        lambda lf: lf.filter(pl.col("k") % 3 == 0),
+    ]
+    if predicate is not None:
+        queries.append(lambda lf: lf.filter(predicate))
+
     for query in queries:
         for engine in ("in-memory", "streaming"):
             assert_frame_equal(
@@ -2652,17 +2664,7 @@ def test_delta_binary_packed_read(
 
     x_sorted = pl.Series(tbl["x"]).sort()
     median = pl.lit(x_sorted[n // 2], dtype=x_sorted.dtype)
-    _assert_delta_matches_reference(
-        tbl,
-        [
-            lambda lf: lf,
-            # Slices start and stop inside pages and miniblocks.
-            lambda lf: lf.slice(37, 1_000),
-            lambda lf: lf.slice(0, 1_234),
-            lambda lf: lf.filter(pl.col("k") % 3 == 0),
-            lambda lf: lf.filter(pl.col("x") > median),
-        ],
-    )
+    _assert_delta_matches_reference(tbl, predicate=pl.col("x") > median)
 
 
 @pytest.mark.parametrize("dtype", [pl.Int32, pl.Int64])
@@ -2683,14 +2685,13 @@ def test_delta_binary_packed_constant_deltas(
 
     x = pl.Series(values).set(pl.Series(~valid), None)
     df = pl.DataFrame({"k": np.arange(n), "x": x})
-    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
-        lambda lf: lf,
-        lambda lf: lf.slice(0, 77),
-        lambda lf: lf.slice(150, 1_000),
-        lambda lf: lf.filter(pl.col("k") % 3 == 0),
-        lambda lf: lf.filter(pl.col("x") > values[n // 2]),
-    ]
-    _assert_delta_matches_reference(df.to_arrow(), queries, expected=df)
+    _assert_delta_matches_reference(
+        df.to_arrow(),
+        expected=df,
+        offset=150,
+        prefix=77,
+        predicate=pl.col("x") > values[n // 2],
+    )
 
 
 @pytest.mark.parametrize("nested", ["list", "struct"])
@@ -2716,17 +2717,7 @@ def test_delta_binary_packed_nested(nested: str, null_probability: float) -> Non
         x = pa.StructArray.from_arrays([a], names=["a"], mask=mask)
         leaf = "x.a"
 
-    _assert_delta_matches_reference(
-        pa.table({"k": np.arange(n), "x": x}),
-        [
-            lambda lf: lf,
-            # The leaf values end inside a page, and start at or inside it.
-            lambda lf: lf.head(1_234),
-            lambda lf: lf.slice(37, 1_000),
-            lambda lf: lf.filter(pl.col("k") % 3 == 0),
-        ],
-        leaf,
-    )
+    _assert_delta_matches_reference(pa.table({"k": np.arange(n), "x": x}), leaf)
 
 
 def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
@@ -2737,15 +2728,7 @@ def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
     x = pa.StructArray.from_arrays(
         [a], fields=[pa.field("a", pa.int64(), nullable=False)], mask=mask
     )
-    _assert_delta_matches_reference(
-        pa.table({"k": np.arange(n), "x": x}),
-        [
-            lambda lf: lf,
-            lambda lf: lf.slice(37, 1_000),
-            lambda lf: lf.filter(pl.col("k") % 3 == 0),
-        ],
-        "x.a",
-    )
+    _assert_delta_matches_reference(pa.table({"k": np.arange(n), "x": x}), "x.a")
 
 
 def test_delta_binary_packed_short_page_raises() -> None:

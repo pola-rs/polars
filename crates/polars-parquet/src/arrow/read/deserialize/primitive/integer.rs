@@ -383,31 +383,7 @@ where
                     mask.take_trailing_zeros();
                 }
 
-                // Without nulls, rows from the start of the page are decoded straight into the output.
-                let num_leading_rows = match (&filter, &state.page_validity) {
-                    (None, None) => Some(num_values),
-                    (Some(Filter::Range(rows)), None) if rows.start == 0 => Some(rows.end),
-                    // A mask without unset bits selects its first rows (eg: the leaf values of a
-                    // nested column without nulls).
-                    (Some(Filter::Mask(rows)), None) if rows.unset_bits() == 0 => Some(rows.len()),
-                    _ => None,
-                };
-                if let Some(num_rows) = num_leading_rows {
-                    // The decoder stops at its last value, so a short page would give a short column.
-                    if num_rows > num_values {
-                        return Err(ParquetError::oos(format!(
-                            "expected at least {num_rows} values in delta-encoded page, found {num_values}"
-                        )));
-                    }
-                    decoder.collect_n(&mut decoded.0, num_rows, |v| dfn.decode(v.as_()))?;
-                    if state.is_optional {
-                        decoded.1.extend_constant(num_rows, true);
-                    }
-                    return Ok(());
-                }
-
-                // Otherwise the values are decoded in bulk, and the rows taken from them as from a
-                // plain page. The values after the last row the filter reaches are not needed.
+                // Decode only the values reached by the filter.
                 let page_validity = dictionary_encoded::constrain_page_validity(
                     num_values,
                     state.page_validity.as_ref(),
@@ -419,8 +395,45 @@ where
                         .as_ref()
                         .map_or(num_values, |f| f.max_offset(num_values)),
                 };
+                if num_needed > num_values {
+                    return Err(ParquetError::oos(format!(
+                        "expected at least {num_needed} values in delta-encoded page, found {num_values}"
+                    )));
+                }
+
+                // A null-free prefix can be decoded straight into the output.
+                if page_validity.is_none()
+                    && Filter::opt_num_rows(&filter, num_values) == num_needed
+                {
+                    decoder.collect_n(&mut decoded.0, num_needed, |v| dfn.decode(v.as_()))?;
+                    if state.is_optional {
+                        decoded.1.extend_constant(num_needed, true);
+                    }
+                    return Ok(());
+                }
+
                 let mut values = Vec::<P>::with_capacity(num_needed);
                 decoder.collect_n(&mut values, num_needed, |v| v.as_())?;
+                // Note: plain decoding casts the output vector or expands nulls into a
+                // physical-width scratch vector; place converted or misaligned values
+                // directly in the output to avoid the extra copy.
+                if !D::CAN_TRANSMUTE || align_of::<T>() != align_of::<T::AlignedBytes>() {
+                    let num_rows = page_validity.as_ref().map_or(num_needed, Bitmap::len);
+                    let mut values = values.into_iter();
+                    return unspecialized_decode(
+                        num_rows,
+                        || {
+                            values.next().map(|v| dfn.decode(v)).ok_or_else(|| {
+                                ParquetError::oos("not enough values in delta-encoded page")
+                            })
+                        },
+                        filter,
+                        page_validity,
+                        state.is_optional,
+                        &mut decoded.1,
+                        &mut decoded.0,
+                    );
+                }
                 super::plain::decode(
                     bytemuck::cast_slice(&values),
                     state.is_optional,
