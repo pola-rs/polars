@@ -3910,9 +3910,26 @@ def test_select_alias_before_relation_hidden_by_join_alias() -> None:
 
 
 def test_outer_name_with_colon_in_nested_query() -> None:
-    query = """
-    SELECT l.v FROM (VALUES (7, 1)) AS o("a:b", x), LATERAL (
-        SELECT e.v FROM (SELECT "a:b" + d.k AS v FROM (SELECT o.x AS k) AS d) AS e
-    ) AS l
+    for join in ["", "CROSS JOIN (VALUES (2)) AS t(j)"]:
+        query = f"""
+        SELECT l.v FROM (VALUES (7, 1)) AS o("a:b", x), LATERAL (
+            SELECT e.v FROM (
+                SELECT "a:b" + d.k AS v FROM (SELECT o.x AS k) AS d {join}
+            ) AS e
+        ) AS l
+        """
+        assert pl.SQLContext().execute(query, eager=True).rows() == [(8,)]
+
+
+@pytest.mark.parametrize("item", ["x::int", "o.x::int", "x", "o.x", "o.x * 0"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_having_reads_outer_column_not_item_of_it(item: str, nested: bool) -> None:
+    # The outer relation also has a column of its own name.
+    inner = f"""
+        SELECT {item}, i.k FROM (VALUES (1)) AS i(k)
+        GROUP BY i.k HAVING x > 2 AND x < 2.5
     """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(8,)]
+    if nested:
+        inner = f"SELECT d.k FROM ({inner}) AS d"
+    query = f"SELECT l.k FROM (VALUES (2.1, 0)) AS o(x, o), LATERAL ({inner}) AS l"
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]

@@ -3696,7 +3696,7 @@ impl BlockItems {
                     );
                 },
                 SelectItem::UnnamedExpr(expr) => {
-                    match sql_item_name(expr) {
+                    match column_item_name(expr) {
                         Some(name) => _ = names.columns.insert(name.value.as_str().into()),
                         None => names.unnamed = true,
                     }
@@ -3865,11 +3865,10 @@ impl BlockScope {
         }
         // Without a column of the name, the joins add one only by renaming.
         name.contains(':')
-            && visible.len() > 1
             && self.clauses.current.clause != Clause::From
             && self
                 .joined_columns(ctx)
-                .is_none_or(|columns| columns.contains(name, is_struct))
+                .is_some_and(|columns| columns.contains(name, is_struct))
     }
 
     /// Whether the current clause may read a SELECT item by the unqualified name `name`, or
@@ -3995,17 +3994,14 @@ pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
     }
 }
 
-/// The name in SQL of a SELECT item `expr` without an alias: that of its column or field.
-pub(crate) fn sql_item_name(expr: &SQLExpr) -> Option<&Ident> {
-    match expr {
+/// The name of the column or field that a SELECT item `expr` without an alias is.
+pub(crate) fn column_item_name(expr: &SQLExpr) -> Option<&Ident> {
+    match strip_nested(expr) {
         SQLExpr::Identifier(ident) => Some(ident),
         SQLExpr::CompoundIdentifier(parts) => parts.last(),
         SQLExpr::CompoundFieldAccess { access_chain, .. } => match access_chain.last() {
             Some(AccessExpr::Dot(SQLExpr::Identifier(ident))) => Some(ident),
             _ => None,
-        },
-        SQLExpr::Nested(expr) | SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => {
-            sql_item_name(expr)
         },
         _ => None,
     }

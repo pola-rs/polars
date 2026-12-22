@@ -41,8 +41,8 @@ use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
-    NestedScopes, clause_names, derived_column_names, literal_count, literal_row_range,
-    row_indexed_once, sql_item_name, strip_nested, table_factors,
+    NestedScopes, clause_names, column_item_name, derived_column_names, literal_count,
+    literal_row_range, row_indexed_once, strip_nested, table_factors,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -259,7 +259,8 @@ struct ItemNames {
 struct ItemsNamed {
     names: Vec<Ident>,
     roots: Vec<Ident>,
-    /// The names of the items that are a column or field, the only ones that HAVING reads.
+    /// The names of the items that are a column or field of the query block, the only ones
+    /// that HAVING reads.
     columns: Vec<Ident>,
 }
 
@@ -1296,11 +1297,14 @@ impl SQLContext {
                 };
             }
         }
+        let reads_domain = |expr: &SQLExpr| matches!(strip_nested(expr), SQLExpr::CompoundIdentifier(parts) if parts[0] == *domain_name);
         let columns: Vec<Ident> = select
             .projection
             .iter()
             .filter_map(|item| match item {
-                SelectItem::UnnamedExpr(expr) => sql_item_name(expr).cloned(),
+                SelectItem::UnnamedExpr(expr) if !reads_domain(expr) => {
+                    column_item_name(expr).cloned()
+                },
                 _ => None,
             })
             .collect();
