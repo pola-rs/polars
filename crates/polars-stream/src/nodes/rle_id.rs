@@ -86,23 +86,18 @@ impl ComputeNode for RleIdNode {
                     }
 
                     let consume_token = morsel.take_consume_token();
-                    let mut ends = None;
-                    let morsel = morsel
-                        .try_map(|df| {
-                            assert_eq!(df.width(), 1);
-                            let column = &df[0];
-                            let first = column.get(0)?.into_static();
-                            let last = column.get(column.len() - 1)?.into_static();
-                            ends = Some((first, last));
+                    let df = morsel.df().await;
+                    assert_eq!(df.width(), 1);
+                    let column = &df[0];
+                    let first = column.get(0)?.into_static();
+                    let last = column.get(column.len() - 1)?.into_static();
 
-                            let mut lengths = Vec::new();
-                            polars_ops::series::rle_lengths(column, &mut lengths)?;
-                            let lengths =
-                                IdxCa::from_vec(column.name().clone(), lengths).into_column();
-                            PolarsResult::Ok(lengths.into_frame())
-                        })
-                        .await?;
-                    let (first, last) = ends.unwrap();
+                    let mut lengths = Vec::new();
+                    polars_ops::series::rle_lengths(column, &mut lengths)?;
+                    lengths.shrink_to_fit();
+                    let lengths = IdxCa::from_vec(column.name().clone(), lengths);
+                    drop(df);
+                    morsel.set_df(lengths.into_column().into_frame());
 
                     if inserter
                         .insert(Priority(Reverse(morsel.seq()), (morsel, first, last)))

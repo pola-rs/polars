@@ -125,30 +125,26 @@ impl ComputeNode for RleNode {
                     }
 
                     let consume_token = morsel.take_consume_token();
-                    let mut lengths = Vec::new();
-                    let mut ends = None;
-                    let morsel = morsel
-                        .try_map(|df| {
-                            assert_eq!(df.width(), 1);
-                            let column = &df[0];
-                            let first = column.get(0)?.into_static();
-                            let last = column.get(column.len() - 1)?.into_static();
-                            ends = Some((first, last));
-                            polars_ops::series::rle_lengths(column, &mut lengths)?;
+                    let df = morsel.df().await;
+                    assert_eq!(df.width(), 1);
+                    let column = &df[0];
+                    let first = column.get(0)?.into_static();
+                    let last = column.get(column.len() - 1)?.into_static();
 
-                            let idxs = idxs.get();
-                            let mut start = 0;
-                            for length in &lengths {
-                                idxs.push(start);
-                                start += length;
-                            }
-                            let values = unsafe { column.take_slice_unchecked(idxs) };
-                            let values =
-                                values.with_name(PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME));
-                            PolarsResult::Ok(values.into_frame())
-                        })
-                        .await?;
-                    let (first, last) = ends.unwrap();
+                    let mut lengths = Vec::new();
+                    polars_ops::series::rle_lengths(column, &mut lengths)?;
+                    lengths.shrink_to_fit();
+
+                    let idxs = idxs.get();
+                    let mut start = 0;
+                    for length in &lengths {
+                        idxs.push(start);
+                        start += length;
+                    }
+                    let values = unsafe { column.take_slice_unchecked(idxs) }
+                        .with_name(PlSmallStr::from_static(RLE_VALUE_COLUMN_NAME));
+                    drop(df);
+                    morsel.set_df(values.into_frame());
 
                     if inserter
                         .insert(Priority(
