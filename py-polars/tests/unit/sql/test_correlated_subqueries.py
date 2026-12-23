@@ -2232,16 +2232,18 @@ def test_correlated_subquery_general_condition_rejected(condition: str) -> None:
 
 
 @pytest.mark.parametrize("condition", ["cid = o.k", "cid = o.k + 1"])
-def test_correlated_in_subquery_aggregate_rejected(condition: str) -> None:
+def test_correlated_in_subquery_aggregate_of_lists(condition: str) -> None:
     frames = {
         "o": pl.DataFrame({"k": [0, 1, 2], "xs": [[20, 30], [10], []]}),
         "i": pl.DataFrame({"cid": [1, 2, 2], "v": [10, 20, 30]}),
     }
-    with pytest.raises(pl.exceptions.SQLInterfaceError):
-        pl.SQLContext(frames).execute(
-            f"SELECT xs IN (SELECT ARRAY_AGG(v) FROM i WHERE {condition}) FROM o",
-            eager=True,
-        )
+    assert_sql_matches(
+        frames=frames,
+        query=f"SELECT k, xs IN (SELECT ARRAY_AGG(v) FROM i WHERE {condition}) AS r FROM o",
+        compare_with="duckdb",
+        check_row_order=False,
+        engines=ENGINES,
+    )
 
 
 @pytest.mark.slow
@@ -4017,9 +4019,12 @@ def test_scalar_subquery_joined_to_outer_rows(subquery: str) -> None:
     "predicate",
     [
         "EXISTS (SELECT g FROM i GROUP BY g HAVING COUNT(*) > o.v)",
+        "EXISTS (SELECT MAX(k) FROM i HAVING COUNT(*) > o.v + 2)",
         "EXISTS (SELECT k FROM i WHERE g = o.v OFFSET 1)",
         "EXISTS (SELECT o.v FROM e UNION ALL SELECT o.v WHERE o.v > 1)",
         "v IN (SELECT g + o.id - 1 FROM i GROUP BY g)",
+        "v IN (SELECT MAX(k + o.v) - 7 FROM i)",
+        "v IN (SELECT COUNT(*) FROM i HAVING COUNT(*) > o.v + 2)",
         "v IN (SELECT g FROM i UNION ALL SELECT o.id)",
         "v IN (SELECT k - o.id FROM e GROUP BY k)",
         "s IN (SELECT s FROM i GROUP BY s HAVING COUNT(*) < o.v)",

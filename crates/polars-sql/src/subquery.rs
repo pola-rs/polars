@@ -2044,6 +2044,8 @@ impl SQLContext {
         if !is_correlated_subquery(subquery, self.catalog_spellings()) {
             return Ok(None);
         }
+        let mut subquery = subquery.clone();
+        self.name_aggregates(&mut subquery);
         // An aggregate over the rows of the subquery has one row for each outer row.
         let column = unique_column_name();
         let over_rows = |value: SQLExpr, columns: &[&str]| {
@@ -2069,7 +2071,7 @@ impl SQLContext {
             SQLExpr::Function(sql_function(name, vec![FunctionArg::Unnamed(arg)]))
         };
         Ok(match kind {
-            SubqueryKind::Scalar => self.scalar_lateral_join(lf, subquery),
+            SubqueryKind::Scalar => self.scalar_lateral_join(lf, &subquery),
             SubqueryKind::Exists => {
                 let has_rows = SQLExpr::BinaryOp {
                     left: Box::new(call("COUNT", FunctionArgExpr::Wildcard)),

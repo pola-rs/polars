@@ -672,6 +672,26 @@ impl SQLContext {
             .map(|lf| lf.with_columns(fills))
     }
 
+    /// Names the items of `query` that aggregate without GROUP BY, which an aggregate per outer
+    /// row needs. Other items keep the name that Polars gives them, which ORDER BY may read.
+    pub(crate) fn name_aggregates(&self, query: &mut Query) {
+        for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
+            if !matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty()) {
+                continue;
+            }
+            for item in &mut select.projection {
+                if let SelectItem::UnnamedExpr(expr) = item
+                    && has_aggregate(self, expr)
+                {
+                    *item = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: Ident::new(unique_column_name()),
+                    };
+                }
+            }
+        }
+    }
+
     /// `subquery`, a scalar subquery of the query over `lf`, joined to `lf` as a LEFT JOIN
     /// LATERAL, and the column of its value. It raises if an outer row has several values.
     pub(crate) fn scalar_lateral_join(
@@ -685,22 +705,9 @@ impl SQLContext {
         let one_row =
             aggregate || matches!(literal_row_range(subquery)?, Some((_, count)) if count <= 1);
         let name = format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name());
-        // An aggregate per outer row needs a name. Other items keep theirs, which ORDER BY
-        // may read.
-        let mut subquery = subquery.clone();
-        if aggregate && let SetExpr::Select(select) = subquery.body.as_mut() {
-            if let [item] = select.projection.as_mut_slice()
-                && let SelectItem::UnnamedExpr(expr) = item
-            {
-                *item = SelectItem::ExprWithAlias {
-                    expr: expr.clone(),
-                    alias: Ident::new(name.as_str()),
-                };
-            }
-        }
         let relation = TableFactor::Derived {
             lateral: true,
-            subquery: Box::new(subquery),
+            subquery: Box::new(subquery.clone()),
             alias: Some(TableAlias {
                 explicit: true,
                 name: Ident::new(name.as_str()),
