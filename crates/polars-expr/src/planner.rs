@@ -510,10 +510,12 @@ fn create_physical_expr_inner(
                 AExpr::StructField(_) => true,
                 _ => false,
             };
+            let has_struct_field =
+                |node: Node| expr_arena.iter(node).any(|(_, ae)| is_struct_field(ae));
             let filter_columns = |arm: Node| {
                 let can_filter = is_elementwise_rec(arm, expr_arena)
                     && !matches!(expr_arena.get(arm), AExpr::Column(_) | AExpr::Literal(_))
-                    && !expr_arena.iter(arm).any(|(_, ae)| is_struct_field(ae));
+                    && !has_struct_field(arm);
                 if can_filter {
                     aexpr_to_leaf_names(arm, expr_arena)
                 } else {
@@ -554,7 +556,11 @@ fn create_physical_expr_inner(
                 truthy_filter_columns,
                 falsy_filter_columns,
                 always_filter,
-                always_filter && is_elementwise_rec(expression, expr_arena),
+                // Grouped evaluation only populates `with_fields_ac`, which the row-wise
+                // path of `StructField` does not read.
+                always_filter
+                    && is_elementwise_rec(expression, expr_arena)
+                    && !has_struct_field(expression),
                 arm_height(truthy),
                 arm_height(falsy),
                 output_dtype,
