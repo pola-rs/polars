@@ -4,6 +4,8 @@ use polars_core::utils::try_get_supertype;
 use polars_defs::join::{JoinArgs, JoinCoalesce, JoinType};
 use polars_error::polars_ensure;
 
+#[cfg(feature = "dtype-categorical")]
+use super::categorical::categories_present;
 use crate::frame::join::*;
 use crate::prelude::*;
 
@@ -56,11 +58,7 @@ pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult
     let old = old.strict_cast(dtype)?;
     let new = new.strict_cast(dtype)?;
 
-    if new.len() == 1 {
-        replace_by_single(s, &old, &new, s)
-    } else {
-        replace_by_multiple(s, old, new, s)
-    }
+    replace_values(s, old, new, Some(s))
 }
 
 /// Replace all values by different values.
@@ -98,11 +96,7 @@ pub fn replace_or_default(
     let old = old.strict_cast(s.dtype())?;
     let new = new.cast(&return_dtype)?;
 
-    if new.len() == 1 {
-        replace_by_single(s, &old, &new, default)
-    } else {
-        replace_by_multiple(s, old, new, default)
-    }
+    replace_values(s, old, new, Some(default))
 }
 
 /// Replace all values by different values.
@@ -142,11 +136,7 @@ pub fn replace_strict(
         None => new,
     };
 
-    if new.len() == 1 {
-        replace_by_single_strict(s, &old, &new)
-    } else {
-        replace_by_multiple_strict(s, old, new)
-    }
+    replace_values(s, old, new, None)
 }
 
 /// Validate the `old` input.
@@ -181,14 +171,21 @@ fn drop_unused_keys(
             DataType::Null | DataType::String | DataType::Categorical(..) | DataType::Enum(..)
         )
     {
-        let known = to_known_categories(old.cast(&DataType::String)?.str()?, s.dtype())?;
-        let mut kept = &known.is_not_null() | &old.is_null();
+        let may_add = new_dtype.is_some_and(|dt| cast_may_add_categories(new.dtype(), dt));
+        let known = if old.dtype() == s.dtype() {
+            old.clone()
+        } else {
+            to_known_categories(old.cast(&DataType::String)?.str()?, s.dtype())?
+        };
         // Keys absent from `s` are only dropped if casting `new` can add categories. Otherwise
         // `new` is cast before any of it is dropped, so that all of its values are checked.
-        let may_add = new_dtype.is_some_and(|dt| cast_may_add_categories(new.dtype(), dt));
-        if may_add {
-            kept = &kept & &categories_present(s, &known)?;
-        }
+        let known_keys = || &known.is_not_null() | &old.is_null();
+        let kept = match (known.null_count() > old.null_count(), may_add) {
+            (false, false) => return Ok((known, new)),
+            (false, true) => categories_present(s, &known)?,
+            (true, false) => known_keys(),
+            (true, true) => &known_keys() & &categories_present(s, &known)?,
+        };
         if kept.all() {
             return Ok((known, new));
         }
@@ -208,18 +205,47 @@ fn drop_unused_keys(
     Ok((old, new))
 }
 
-// Fast path for replacing by a single value
-fn replace_by_single(
+/// Dispatches between a single replacement and a join. An absent default means strict mode.
+fn replace_values(
     s: &Series,
-    old: &Series,
-    new: &Series,
-    default: &Series,
+    old: Series,
+    new: Series,
+    default: Option<&Series>,
 ) -> PolarsResult<Series> {
-    let mut mask = get_replacement_mask(s, old)?;
-    if old.null_count() > 0 {
-        mask = mask.fill_null_with_values(true)?;
+    if new.len() == 1 {
+        let mut mask = get_replacement_mask(s, &old)?;
+        if let Some(default) = default {
+            if old.has_nulls() {
+                mask = mask.fill_null_with_values(true)?;
+            }
+            return zip_with_default(&new, &mask, default);
+        }
+        ensure_all_replaced(&mask, s, old.has_nulls(), true)?;
+        return Ok(mask.rechunk_validity().map_or_else(
+            || new.new_from_index(0, s.len()),
+            |validity| new.mask(&validity),
+        ));
     }
-    zip_with_default(new, &mask, default)
+
+    validate_new(&new, &old)?;
+    let old_has_null = old.has_nulls();
+    let add_mask = default.is_none() || new.has_nulls();
+    let joined = join_replacer(s, old, new, add_mask)?;
+    let replaced = joined["__POLARS_REPLACE_NEW"].as_materialized_series();
+    if default.is_some() && !replaced.has_nulls() {
+        return Ok(replaced.clone());
+    }
+    let mask = if add_mask {
+        joined["__POLARS_REPLACE_MASK"].bool()?
+    } else {
+        &replaced.is_not_null()
+    };
+    if let Some(default) = default {
+        zip_with_default(replaced, mask, default)
+    } else {
+        ensure_all_replaced(mask, s, old_has_null, false)?;
+        Ok(replaced.clone())
+    }
 }
 
 /// Takes `new` where `mask` is true, else (false or null) `default`. If that cast could add
@@ -238,19 +264,6 @@ fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> Po
     new.zip_with(mask, &default)
 }
 
-/// Fast path for replacing by a single value in strict mode
-fn replace_by_single_strict(s: &Series, old: &Series, new: &Series) -> PolarsResult<Series> {
-    let mask = get_replacement_mask(s, old)?;
-    ensure_all_replaced(&mask, s, old.null_count() > 0, true)?;
-
-    let out = new.new_from_index(0, s.len());
-    Ok(if let Some(validity) = mask.rechunk_validity() {
-        out.mask(&validity)
-    } else {
-        out
-    })
-}
-
 /// Get a boolean mask of which values in the original Series will be replaced.
 ///
 /// Null values are propagated to the mask.
@@ -264,46 +277,6 @@ fn get_replacement_mask(s: &Series, old: &Series) -> PolarsResult<BooleanChunked
         let old = old.implode()?;
         is_in(s, &old.into_series(), false)
     }
-}
-
-/// General case for replacing by multiple values
-fn replace_by_multiple(
-    s: &Series,
-    old: Series,
-    new: Series,
-    default: &Series,
-) -> PolarsResult<Series> {
-    validate_new(&new, &old)?;
-
-    let add_mask = new.null_count() > 0;
-    let joined = join_replacer(s, old, new, add_mask)?;
-
-    let replaced = joined["__POLARS_REPLACE_NEW"].as_materialized_series();
-
-    if replaced.null_count() == 0 {
-        return Ok(replaced.clone());
-    }
-
-    let mask = if add_mask {
-        joined["__POLARS_REPLACE_MASK"].bool()?.clone()
-    } else {
-        replaced.is_not_null()
-    };
-    zip_with_default(replaced, &mask, default)
-}
-
-/// General case for replacing by multiple values in strict mode
-fn replace_by_multiple_strict(s: &Series, old: Series, new: Series) -> PolarsResult<Series> {
-    validate_new(&new, &old)?;
-
-    let old_has_null = old.null_count() > 0;
-    let joined = join_replacer(s, old, new, true)?;
-
-    let replaced = &joined["__POLARS_REPLACE_NEW"];
-    let mask = joined["__POLARS_REPLACE_MASK"].bool()?;
-    ensure_all_replaced(mask, s, old_has_null, false)?;
-
-    Ok(replaced.as_materialized_series().clone())
 }
 
 fn join_replacer(s: &Series, old: Series, new: Series, mask: bool) -> PolarsResult<DataFrame> {
