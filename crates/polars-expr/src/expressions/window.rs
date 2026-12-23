@@ -157,7 +157,7 @@ impl WindowExpr {
         //
         // [0, 3, 1, 2]
         //
-        // take by arg_sorted indexes and voila groups mapped
+        // take by arg_sorted indices and voila groups mapped
         // [0, 1, 2, 3]
 
         if flattened.len() != df.height() {
