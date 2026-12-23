@@ -85,23 +85,28 @@ pub fn replace_or_default(
     return_dtype: Option<DataType>,
 ) -> PolarsResult<Series> {
     let (old, new) = prepare_replacements("replace_strict", s, old, new, Some(default))?;
+    let had_keys = !old.is_empty();
 
     polars_ensure!(
         default.len() == s.len() || default.len() == 1,
         InvalidOperation: "`default` input for `replace_strict` must have the same length as the input or have length 1"
     );
 
-    let return_dtype = match return_dtype {
+    let mut return_dtype = match return_dtype {
         Some(dtype) => dtype,
         None => try_get_supertype(new.dtype(), default.dtype())?,
     };
-    let default = if cast_may_add_categories(default.dtype(), &return_dtype) {
-        default
-    } else {
+    let cast_default = !cast_may_add_categories(default.dtype(), &return_dtype);
+    let default = if cast_default {
         &default.cast(&return_dtype)?
+    } else {
+        default
     };
     let (old, new) = cast_replacements(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
     if old.is_empty() {
+        if had_keys && cast_default {
+            return_dtype = try_get_supertype(new.dtype(), default.dtype())?;
+        }
         if s.is_empty() {
             return Ok(Series::new_empty(s.name().clone(), &return_dtype));
         }
@@ -255,6 +260,11 @@ fn replace_values(
 /// Takes `new` where `mask` is true, else (false or null) `default`. If that cast could add
 /// categories, only the `default` values used are cast to `new`'s dtype.
 fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> PolarsResult<Series> {
+    if new.len() == 1 && new.dtype().is_list() && default.len() == 1 && default.has_nulls() {
+        // Avoid broadcasting a list into rows where the default is null.
+        let nulls = Series::full_null(default.name().clone(), mask.len(), default.dtype());
+        return new.zip_with(mask, &nulls);
+    }
     if !cast_may_add_categories(default.dtype(), new.dtype()) {
         return new.zip_with(mask, default);
     }

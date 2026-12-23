@@ -187,6 +187,9 @@ def test_replace_strict_used_categories() -> None:
         expr = replace(["a", "x"], [[1], [2]], return_dtype=nested_dtype)
         check(lf_one_null, expr, [[1], None], nested_dtype)
 
+    expr = replace(["x", "y"], [[1.2], [2.3]], default=[1], return_dtype=pl.List)
+    check(lf_one, expr, [[1.0]], pl.List(pl.Float64))
+
     for expr in [replace({"x": "ignored", "a": "b"}), replace_cat("x", "ignored")]:
         with pytest.raises(InvalidOperationError, match="incomplete mapping"):
             lf.select(expr).collect()
@@ -258,11 +261,16 @@ def test_replace_strict_empty_mapping_default() -> None:
 
 def test_replace_strict_pruned_list_with_nulls() -> None:
     # Slicing keeps "a" in the mapping. Pruning "x" leaves one replacement.
-    s = pl.Series(["a", None, None], dtype=pl.Categorical(pl.Categories.random()))
-    payload = list(range(256))
-    result = s[1:].replace_strict(["a", "x"], [payload, payload])
-    assert result.to_list() == [None, None]
+    s = pl.Series(["a"] + [None] * 99, dtype=pl.Categorical(pl.Categories.random()))
+    payload = list(range(2048))
+    old, new = ["a", "x"], [payload, payload]
+    result = s[1:].replace_strict(old, new)
+    assert result.to_list() == [None] * 99
     assert result.estimated_size() < len(payload) * 8
+
+    result = s.replace_strict(old, new, default=None)
+    assert result.to_list() == [payload] + [None] * 99
+    assert result.estimated_size() < len(payload) * 16
 
 
 def test_replace_strict_single_replacement_with_nulls() -> None:
