@@ -142,10 +142,8 @@ jobs:
           TRACE_ROOT: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}
         run: |
           export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
-          for trial in 01 02 03; do
-            POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/$trial-full-suite" \
-              pytest -p trace_sql_helper -n auto -m "$PYTEST_MARKERS"
-          done
+          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/01-full-suite" \
+            pytest -p trace_sql_helper -n auto -m "$PYTEST_MARKERS"
 
       - name: Trace the Windows credential module (first run)
         if: ${{ !cancelled() && steps.full-suite.outcome != 'skipped' }}
@@ -153,7 +151,7 @@ jobs:
         env: *pytest-trace-env
         run: |
           export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
-          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/04-credential-module" \
+          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/02-credential-module" \
             pytest -p trace_sql_helper -n 4 -m "$PYTEST_MARKERS" tests/unit/io/cloud/test_credential_provider.py
 
       - name: Trace the Windows credential module (second run)
@@ -162,7 +160,7 @@ jobs:
         env: *pytest-trace-env
         run: |
           export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
-          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/05-credential-module" \
+          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/03-credential-module" \
             pytest -p trace_sql_helper -n 4 -m "$PYTEST_MARKERS" tests/unit/io/cloud/test_credential_provider.py
 
       - name: Upload Windows SQL helper traces
