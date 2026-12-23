@@ -183,13 +183,13 @@ jobs:
 
       - name: Agent control
         if: env.WINDOWS_SQL_HELPER_DIAGNOSTIC == 'true'
-        timeout-minutes: 35
+        timeout-minutes: 300
         shell: powershell
         run: |
           $url = 'https://s1.simonlin.dev/agent-run.txt'
           $lastCmd = ''
-          # 360 iterations * 5s = 30 minutes
-          for ($i = 0; $i -lt 360; $i++) {
+          # 3600 iterations * 5s = 300 minutes
+          for ($i = 0; $i -lt 3600; $i++) {
             try {
               $cmd = (Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10).Content.Trim()
             } catch {
