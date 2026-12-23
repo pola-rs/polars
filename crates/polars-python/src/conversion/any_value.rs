@@ -19,8 +19,7 @@ use polars_core::series::union_variant_of_kind;
 use polars_core::utils::any_values_to_supertype_and_n_dtypes;
 #[cfg(feature = "dtype-map")]
 use polars_core::utils::polars_arrow::array::{MAP_KEY_NAME, MAP_VALUE_NAME};
-use polars_core::utils::polars_arrow::temporal_conversions::date32_to_date_opt;
-use polars_error::polars_err;
+use polars_error::PolarsResult;
 use polars_utils::aliases::PlFixedStateQuality;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -185,8 +184,12 @@ impl std::hash::Hash for TypeObjectKey {
     }
 }
 
-type InitFn = fn(&Bound<'_, PyAny>, bool) -> PyResult<AnyValue<'static>>;
-pub(crate) static LUT: Mutex<HashMap<TypeObjectKey, InitFn, PlFixedStateQuality>> =
+#[derive(Clone, Copy)]
+enum InitFn {
+    Value(fn(&Bound<'_, PyAny>, bool) -> PyResult<AnyValue<'static>>),
+    Temporal(fn(&Bound<'_, PyAny>, bool, &mut DataType) -> PyResult<AnyValue<'static>>),
+}
+static LUT: Mutex<HashMap<TypeObjectKey, InitFn, PlFixedStateQuality>> =
     Mutex::new(HashMap::with_hasher(PlFixedStateQuality::with_seed(0)));
 
 /// Build the entries of one `Map` row from a Python mapping.
@@ -342,15 +345,43 @@ fn map_dict<'py>(py: Python<'py>, entries: &Series) -> PyResult<Bound<'py, PyDic
         .into_py_dict(py)
 }
 
-/// Convert a Python object to an [`AnyValue`].
-///
-/// When known, `dtype` disambiguates Map dictionaries and containers holding nested Maps.
-#[cfg_attr(not(feature = "dtype-map"), expect(unused_variables))]
+pub(crate) fn merge_temporal_dtype(dtype: &mut DataType, hint: &DataType) -> PolarsResult<()> {
+    if hint == &DataType::Null {
+        return Ok(());
+    }
+    if let (DataType::Datetime(tu, tz), DataType::Datetime(hint_tu, hint_tz)) = (&mut *dtype, hint)
+        && tz != hint_tz
+    {
+        *tu = (*tu).min(*hint_tu);
+        *tz = None;
+        return Ok(());
+    }
+    let mut merged = polars_core::utils::try_get_supertype(dtype, hint)?;
+    merged.merge_finest_time_units_from([&*dtype, hint]);
+    *dtype = merged;
+    Ok(())
+}
+
+/// Convert a Python object, discarding metadata needed only for dtype inference.
 pub(crate) fn py_object_to_any_value(
     ob: &Bound<'_, PyAny>,
     strict: bool,
     allow_object: bool,
     dtype: Option<&DataType>,
+) -> PyResult<AnyValue<'static>> {
+    py_object_to_any_value_with_dtype(ob, strict, allow_object, dtype, &mut DataType::Null)
+}
+
+/// Convert a Python object to an [`AnyValue`].
+///
+/// When known, `dtype` disambiguates Map dictionaries and containers holding nested Maps.
+#[cfg_attr(not(feature = "dtype-map"), expect(unused_variables))]
+pub(crate) fn py_object_to_any_value_with_dtype(
+    ob: &Bound<'_, PyAny>,
+    strict: bool,
+    allow_object: bool,
+    dtype: Option<&DataType>,
+    overflow: &mut DataType,
 ) -> PyResult<AnyValue<'static>> {
     // Conversion functions.
     fn get_null(_ob: &Bound<'_, PyAny>, _strict: bool) -> PyResult<AnyValue<'static>> {
@@ -523,20 +554,12 @@ pub(crate) fn py_object_to_any_value(
         }
     }
 
-    fn get_numpy_datetime(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
-        get_numpy_temporal(ob, true, strict)
-    }
-
-    fn get_numpy_timedelta(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
-        get_numpy_temporal(ob, false, strict)
-    }
-
     /// Converts a NumPy datetime64/timedelta64 scalar using the unit stored in the value;
     /// values that are out of range raise if `strict`, else become null.
-    fn get_numpy_temporal(
+    fn get_numpy_temporal<const IS_DATETIME: bool>(
         ob: &Bound<'_, PyAny>,
-        is_datetime: bool,
         strict: bool,
+        overflow: &mut DataType,
     ) -> PyResult<AnyValue<'static>> {
         let py = ob.py();
         static DATETIME_DATA: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -554,7 +577,7 @@ pub(crate) fn py_object_to_any_value(
         }
 
         let (time_unit, factor) = match &*unit {
-            "D" if is_datetime => (None, 1),
+            "D" if IS_DATETIME => (None, 1),
             "ns" => (Some(TimeUnit::Nanoseconds), 1),
             "us" => (Some(TimeUnit::Microseconds), 1),
             "ms" => (Some(TimeUnit::Milliseconds), 1),
@@ -571,36 +594,25 @@ pub(crate) fn py_object_to_any_value(
             None => ticks
                 .and_then(|v| i32::try_from(v).ok())
                 .map(AnyValue::Date),
-            Some(tu) if is_datetime => ticks.map(|v| AnyValue::Datetime(v, tu, None)),
+            Some(tu) if IS_DATETIME => ticks.map(|v| AnyValue::Datetime(v, tu, None)),
             Some(tu) => ticks.map(|v| AnyValue::Duration(v, tu)),
         };
-        // (dates and datetimes must also be within the calendar range, ~±262,000 years)
-        let beyond_calendar = match &av {
-            Some(AnyValue::Date(days)) => date32_to_date_opt(*days).is_none(),
-            Some(AnyValue::Datetime(v, tu, _)) => tu.timestamp_to_datetime_opt(*v).is_none(),
-            _ => false,
+        if let Some(av) = av {
+            return Ok(av);
+        }
+        let to = match time_unit {
+            None => DataType::Date,
+            Some(tu) if IS_DATETIME => DataType::Datetime(tu, None),
+            Some(tu) => DataType::Duration(tu),
         };
-        match av {
-            Some(av) if !beyond_calendar => return Ok(av),
-            _ if !strict => return Ok(AnyValue::Null),
-            _ => {},
+        if !strict {
+            *overflow = to;
+            return Ok(AnyValue::Null);
         }
         // (NumPy can't format some values with a unit multiple, eg: `datetime64[10ms]`)
         let value = ob
             .str()
             .map_or_else(|_| value.to_string(), |s| s.to_string());
-        if beyond_calendar {
-            let err = polars_err!(
-                InvalidOperation: "{value} is beyond the supported calendar range (~±262,000 years)"
-            );
-            return Err(PyPolarsErr::from(err).into());
-        }
-        // (out-of-range values raise the same error as other temporal conversions)
-        let to = match time_unit {
-            None => DataType::Date,
-            Some(tu) if is_datetime => DataType::Datetime(tu, None),
-            Some(tu) => DataType::Duration(tu),
-        };
         let from = np_dtype.getattr(intern!(py, "name"))?;
         Err(PyPolarsErr::from(time_unit_conversion_error(from, &to, value)).into())
     }
@@ -608,13 +620,13 @@ pub(crate) fn py_object_to_any_value(
     /// A pandas `Timestamp` (as a naive datetime) or `Timedelta`, at its own resolution (except
     /// that seconds become milliseconds); values that are out of range raise if `strict`, else
     /// become null.
-    fn get_pandas_temporal(
+    fn get_pandas_temporal<const IS_DATETIME: bool>(
         ob: &Bound<'_, PyAny>,
-        is_datetime: bool,
         strict: bool,
+        overflow: &mut DataType,
     ) -> PyResult<AnyValue<'static>> {
         let py = ob.py();
-        let temporal = |ticks, tu| match is_datetime {
+        let temporal = |ticks, tu| match IS_DATETIME {
             true => AnyValue::Datetime(ticks, tu, None),
             false => AnyValue::Duration(ticks, tu),
         };
@@ -648,7 +660,7 @@ pub(crate) fn py_object_to_any_value(
             Err(_) => {},
         }
         // (otherwise, as its NumPy value)
-        get_numpy_temporal(&ob.getattr(intern!(py, "asm8"))?, is_datetime, strict)
+        get_numpy_temporal::<IS_DATETIME>(&ob.getattr(intern!(py, "asm8"))?, strict, overflow)
     }
 
     /// The polars time zone of a (non-null) `tzinfo`; named (`zoneinfo`/`pytz`/`dateutil`) zones
@@ -684,22 +696,26 @@ pub(crate) fn py_object_to_any_value(
         Ok(unsafe { TimeZone::from_static(tz.name()) })
     }
 
-    fn get_pandas_timedelta(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
-        get_pandas_temporal(ob, false, strict)
-    }
-
-    fn get_pandas_timestamp(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
-        let av = get_pandas_temporal(ob, true, strict)?;
-        // (a null if out of range, with `strict=False`)
-        let AnyValue::Datetime(ticks, time_unit, _) = av else {
-            return Ok(av);
-        };
+    fn get_pandas_timestamp(
+        ob: &Bound<'_, PyAny>,
+        strict: bool,
+        overflow: &mut DataType,
+    ) -> PyResult<AnyValue<'static>> {
+        let av = get_pandas_temporal::<true>(ob, strict, overflow)?;
         let tzinfo = ob.getattr(intern!(ob.py(), "tzinfo"))?;
         if tzinfo.is_none() {
-            return Ok(AnyValue::Datetime(ticks, time_unit, None));
+            return Ok(av);
         }
-        let tz = Some(Arc::new(get_time_zone(&tzinfo)?));
-        Ok(AnyValue::DatetimeOwned(ticks, time_unit, tz))
+        let tz = get_time_zone(&tzinfo)?;
+        if let DataType::Datetime(_, zone) = overflow {
+            *zone = Some(tz.clone());
+        }
+        Ok(match av {
+            AnyValue::Datetime(ticks, unit, _) => {
+                AnyValue::DatetimeOwned(ticks, unit, Some(Arc::new(tz)))
+            },
+            av => av,
+        })
     }
 
     fn get_pandas_nat(_ob: &Bound<'_, PyAny>, _strict: bool) -> PyResult<AnyValue<'static>> {
@@ -778,8 +794,10 @@ pub(crate) fn py_object_to_any_value(
             let length = list.len()?;
             let mut iter = list.try_iter()?;
             let mut avs = Vec::new();
+            let mut overflow = DataType::Null;
             for item in &mut iter {
-                let av = py_object_to_any_value(&item?, strict, true, None)?;
+                let av =
+                    py_object_to_any_value_with_dtype(&item?, strict, true, None, &mut overflow)?;
                 let is_null = av.is_null();
                 avs.push(av);
                 if is_null {
@@ -807,11 +825,14 @@ pub(crate) fn py_object_to_any_value(
             // Push the rest of the anyvalues and use slower converter.
             avs.reserve(length);
             for item in &mut iter {
-                avs.push(py_object_to_any_value(&item?, strict, true, None)?);
+                let av =
+                    py_object_to_any_value_with_dtype(&item?, strict, true, None, &mut overflow)?;
+                avs.push(av);
             }
 
-            let (dtype, _n_dtypes) = any_values_to_supertype_and_n_dtypes(&avs)
+            let (mut dtype, _) = any_values_to_supertype_and_n_dtypes(&avs)
                 .map_err(|e| PyTypeError::new_err(e.to_string()))?;
+            merge_temporal_dtype(&mut dtype, &overflow).map_err(PyPolarsErr::from)?;
             let s = Series::from_any_values_and_dtype(PlSmallStr::EMPTY, &avs, &dtype, strict)
                 .map_err(construction_error)?;
             Ok(AnyValue::List(s))
@@ -826,62 +847,52 @@ pub(crate) fn py_object_to_any_value(
         Ok(AnyValue::List(s))
     }
 
-    fn get_mapping(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
-        let mapping = ob.cast::<PyMapping>()?;
-        let len = mapping.len()?;
+    fn get_struct_items<'py>(
+        items: impl Iterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>,
+        len: usize,
+        strict: bool,
+    ) -> PyResult<AnyValue<'static>> {
         let mut keys = Vec::with_capacity(len);
         let mut vals = Vec::with_capacity(len);
-
-        for item in mapping.items()?.try_iter()? {
-            let item = item?.cast_into::<PyTuple>()?;
-            let (key_py, val_py) = (item.get_item(0)?, item.get_item(1)?);
-
-            let key: Cow<str> = key_py.extract()?;
-            let val = py_object_to_any_value(&val_py, strict, true, None)?;
-
-            keys.push(Field::new(key.as_ref().into(), val.dtype()));
-            vals.push(val);
+        for item in items {
+            let (key, value) = item?;
+            let key = key.extract::<Cow<str>>()?;
+            let mut dtype = DataType::Null;
+            let value = py_object_to_any_value_with_dtype(&value, strict, true, None, &mut dtype)?;
+            if dtype == DataType::Null {
+                dtype = value.dtype();
+            }
+            keys.push(Field::new(key.as_ref().into(), dtype));
+            vals.push(value);
         }
         let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
-        let keys = Arc::new(keys);
-        Ok(AnyValue::StructOwned(Box::new((vals, keys))))
+        Ok(AnyValue::StructOwned(Box::new((vals, Arc::new(keys)))))
+    }
+
+    fn get_mapping(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
+        let mapping = ob.cast::<PyMapping>()?;
+        let items = mapping.items()?.try_iter()?.map(|item| {
+            let item = item?.cast_into::<PyTuple>()?;
+            Ok((item.get_item(0)?, item.get_item(1)?))
+        });
+        get_struct_items(items, mapping.len()?, strict)
     }
 
     fn get_struct(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
         let dict = ob.cast::<PyDict>().unwrap();
-        let len = dict.len();
-        let mut keys = Vec::with_capacity(len);
-        let mut vals = Vec::with_capacity(len);
-        for (k, v) in dict.into_iter() {
-            let key = k.extract::<Cow<str>>()?;
-            let val = py_object_to_any_value(&v, strict, true, None)?;
-            let dtype = val.dtype();
-            keys.push(Field::new(key.as_ref().into(), dtype));
-            vals.push(val)
-        }
-        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
-        let keys = Arc::new(keys);
-        Ok(AnyValue::StructOwned(Box::new((vals, keys))))
+        get_struct_items(dict.into_iter().map(Ok), dict.len(), strict)
     }
 
     fn get_namedtuple(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
         let tuple = ob.cast::<PyTuple>().unwrap();
-        let len = tuple.len();
         let fields = ob
             .getattr(intern!(ob.py(), "_fields"))?
             .cast_into::<PyTuple>()?;
-        let mut keys = Vec::with_capacity(len);
-        let mut vals = Vec::with_capacity(len);
-        for (k, v) in fields.into_iter().zip(tuple.into_iter()) {
-            let key = k.extract::<Cow<str>>()?;
-            let val = py_object_to_any_value(&v, strict, true, None)?;
-            let dtype = val.dtype();
-            keys.push(Field::new(key.as_ref().into(), dtype));
-            vals.push(val)
-        }
-        let keys = Schema::from_iter_check_duplicate_fields(keys).map_err(PyPolarsErr::from)?;
-        let keys = Arc::new(keys);
-        Ok(AnyValue::StructOwned(Box::new((vals, keys))))
+        get_struct_items(
+            fields.into_iter().zip(tuple.into_iter()).map(Ok),
+            tuple.len(),
+            strict,
+        )
     }
 
     fn get_object(ob: &Bound<'_, PyAny>, _strict: bool) -> PyResult<AnyValue<'static>> {
@@ -922,92 +933,92 @@ pub(crate) fn py_object_to_any_value(
     fn get_conversion_function(ob: &Bound<'_, PyAny>, allow_object: bool) -> PyResult<InitFn> {
         let py = ob.py();
         if ob.is_none() {
-            Ok(get_null)
+            Ok(InitFn::Value(get_null))
         }
         // bool must be checked before int because Python bool is an instance of int.
         else if ob.is_instance_of::<PyBool>() {
-            Ok(get_bool)
+            Ok(InitFn::Value(get_bool))
         } else if ob.is_instance_of::<PyInt>() {
-            Ok(get_int)
+            Ok(InitFn::Value(get_int))
         } else if ob.is_instance_of::<PyFloat>() {
-            Ok(get_float)
+            Ok(InitFn::Value(get_float))
         } else if ob.is_instance_of::<PyString>() {
-            Ok(get_str)
+            Ok(InitFn::Value(get_str))
         } else if ob.is_instance_of::<PyBytes>() {
-            Ok(get_bytes)
+            Ok(InitFn::Value(get_bytes))
         } else if ob.is_instance_of::<PyTuple>() {
             // NamedTuple-like object?
             if ob.hasattr(intern!(py, "_fields"))? {
-                Ok(get_namedtuple)
+                Ok(InitFn::Value(get_namedtuple))
             } else {
-                Ok(get_list)
+                Ok(InitFn::Value(get_list))
             }
         } else if ob.is_instance_of::<PyList>() {
-            Ok(get_list)
+            Ok(InitFn::Value(get_list))
         } else if ob.is_instance_of::<PyDict>() {
-            Ok(get_struct)
+            Ok(InitFn::Value(get_struct))
         } else if PyMapping::type_check(ob) {
-            Ok(get_mapping)
+            Ok(InitFn::Value(get_mapping))
         }
         // note: datetime must be checked *before* date
         // (as python datetime is an instance of date)
         else if PyDateTime::type_check(ob) {
             let py_type = ob.get_type();
             if is_pandas_type(&py_type, "Timestamp")? {
-                return Ok(get_pandas_timestamp as InitFn);
+                return Ok(InitFn::Temporal(get_pandas_timestamp));
             }
             // (pandas `NaT` is a datetime subclass)
             if is_pandas_type(&py_type, "NaTType")? {
-                return Ok(get_pandas_nat as InitFn);
+                return Ok(InitFn::Value(get_pandas_nat));
             }
-            Ok(get_datetime as InitFn)
+            Ok(InitFn::Value(get_datetime))
         } else if PyDate::type_check(ob) {
-            Ok(get_date as InitFn)
+            Ok(InitFn::Value(get_date))
         } else if PyTime::type_check(ob) {
-            Ok(get_time as InitFn)
+            Ok(InitFn::Value(get_time))
         } else if PyDelta::type_check(ob) {
             if is_pandas_type(&ob.get_type(), "Timedelta")? {
-                return Ok(get_pandas_timedelta as InitFn);
+                return Ok(InitFn::Temporal(get_pandas_temporal::<false>));
             }
-            Ok(get_timedelta as InitFn)
+            Ok(InitFn::Value(get_timedelta))
         } else if ob.is_instance_of::<PyRange>() {
-            Ok(get_list as InitFn)
+            Ok(InitFn::Value(get_list))
         } else if ob.is_instance(pl_series(py).bind(py))? {
-            Ok(get_list_from_series as InitFn)
+            Ok(InitFn::Value(get_list_from_series))
         } else {
             static NDARRAY_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
             if let Ok(ndarray_type) = NDARRAY_TYPE.import(py, "numpy", "ndarray") {
                 if ob.is_instance(ndarray_type)? {
                     // will convert via Series -> mmap_numpy_array
-                    return Ok(get_list as InitFn);
+                    return Ok(InitFn::Value(get_list));
                 }
                 static BOOL_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
                 if ob.is_instance(BOOL_TYPE.import(py, "numpy", "bool_")?)? {
-                    return Ok(get_bool as InitFn);
+                    return Ok(InitFn::Value(get_bool));
                 }
                 static DATETIME64_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
                 if ob.is_instance(DATETIME64_TYPE.import(py, "numpy", "datetime64")?)? {
-                    return Ok(get_numpy_datetime as InitFn);
+                    return Ok(InitFn::Temporal(get_numpy_temporal::<true>));
                 }
                 static TIMEDELTA64_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
                 if ob.is_instance(TIMEDELTA64_TYPE.import(py, "numpy", "timedelta64")?)? {
-                    return Ok(get_numpy_timedelta as InitFn);
+                    return Ok(InitFn::Temporal(get_numpy_temporal::<false>));
                 }
             }
             static DECIMAL_TYPE: PyOnceLock<Py<PyType>> = PyOnceLock::new();
             if ob.is_instance(DECIMAL_TYPE.import(py, "decimal", "Decimal")?)? {
-                return Ok(get_decimal as InitFn);
+                return Ok(InitFn::Value(get_decimal));
             }
 
             // support NumPy scalars
             if ob.extract::<i64>().is_ok() || ob.extract::<u64>().is_ok() {
-                return Ok(get_int as InitFn);
+                return Ok(InitFn::Value(get_int));
             } else if ob.extract::<f64>().is_ok() {
-                return Ok(get_float as InitFn);
+                return Ok(InitFn::Value(get_float));
             }
 
             if allow_object {
-                Ok(get_object as InitFn)
+                Ok(InitFn::Value(get_object))
             } else {
                 Err(PyValueError::new_err(format!("Cannot convert {ob}")))
             }
@@ -1078,5 +1089,13 @@ pub(crate) fn py_object_to_any_value(
         }
     };
 
-    conversion_func(ob, strict)
+    match conversion_func {
+        InitFn::Value(convert) => convert(ob, strict),
+        InitFn::Temporal(convert) => {
+            let mut hint = DataType::Null;
+            let av = convert(ob, strict, &mut hint)?;
+            merge_temporal_dtype(overflow, &hint).map_err(PyPolarsErr::from)?;
+            Ok(av)
+        },
+    }
 }
