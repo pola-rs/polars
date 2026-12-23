@@ -49,6 +49,7 @@ unsafe impl FfiSafe for u16 {}
 unsafe impl FfiSafe for u32 {}
 unsafe impl FfiSafe for u64 {}
 unsafe impl FfiSafe for u128 {}
+unsafe impl FfiSafe for usize {}
 unsafe impl FfiSafe for i8 {}
 unsafe impl FfiSafe for i16 {}
 unsafe impl FfiSafe for i32 {}
