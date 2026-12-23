@@ -1658,9 +1658,7 @@ def test_null_array_dict_pages_18085() -> None:
     pl.read_parquet(f)
 
 
-def _encoded_parquet(
-    table: pa.Table, encoding: str, *, row_group_size: int | None = None
-) -> bytes:
+def _encoded_parquet(table: pa.Table, encoding: str, **options: Any) -> bytes:
     f = io.BytesIO()
     pq.write_table(
         table,
@@ -1669,7 +1667,7 @@ def _encoded_parquet(
         use_dictionary=False,
         column_encoding=encoding,
         write_statistics=False,
-        row_group_size=row_group_size,
+        **options,
     )
     return f.getvalue()
 
@@ -7834,14 +7832,24 @@ def test_delta_header_claims_values_beyond_written_blocks(encoding: str) -> None
         pl.scan_parquet(data).head(10).collect()
 
 
-def test_nested_null_page_with_unknown_encoding() -> None:
+@pytest.mark.parametrize(
+    ("data_page_version", "encoding"),
+    [
+        # `num_values` 3, `encoding` PLAIN
+        ("1.0", b"\x2c\x15\x06\x15\x00"),
+        # `num_values` 3, `num_nulls` 3, `num_rows` 3, `encoding` PLAIN
+        ("2.0", b"\x5c\x15\x06\x15\x06\x15\x06\x15\x00"),
+    ],
+)
+def test_nested_null_page_with_unknown_encoding(
+    data_page_version: str, encoding: bytes
+) -> None:
     table = pa.table({"a": pa.array([[None], [], [None]], pa.list_(pa.null()))})
-    data = _encoded_parquet(table, "PLAIN")
+    data = _encoded_parquet(table, "PLAIN", data_page_version=data_page_version)
 
     # Encoding ID 10 is unsupported, but the nested Null decoder only needs row counts.
-    page_header = b"\x2c\x15\x06\x15\x00\x15\x06\x15\x06"
-    assert data.count(page_header) == 1
-    data = data.replace(page_header, page_header.replace(b"\x15\x00", b"\x15\x14"))
+    assert data.count(encoding) == 1
+    data = data.replace(encoding, encoding[:-1] + b"\x14")
     assert_frame_equal(pl.read_parquet(data), pl.DataFrame(table))
 
 

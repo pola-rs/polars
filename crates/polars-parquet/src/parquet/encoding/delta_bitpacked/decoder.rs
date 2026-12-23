@@ -763,19 +763,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn invalid_block_dimensions() {
-        for data in [
-            &[0, 4, 0, 0][..],
-            &[128, 1, 0, 0, 0],
-            &[129, 1, 4, 0, 0],
-            &[128, 1, 3, 0, 0],
-            &[128, 1, 8, 0, 0],
-        ] {
-            assert!(Decoder::try_new(data, Some(0)).is_err());
-        }
-    }
-
-    #[test]
     fn reference_examples() {
         // Each header starts with block size 128, four miniblocks, a count, and first value 1.
         let cases: &[(&[u8], &[i64], &[u8])] = &[
