@@ -26,7 +26,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
-use crate::binder::{join_suffix, read_outer_name};
+use crate::binder::{join_suffix, read_outer_name, sql_name};
 use crate::catalog::CatalogSpellings;
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
@@ -941,12 +941,13 @@ impl SQLContext {
     // its first values. The sort keys are pushed onto `row_columns`, to be computed
     // per inner row. A key that is a column of the outer query (`outer_ctx` over
     // `outer_schema`) is the same for all values of an outer row, and is skipped.
-    // `None` for any other order that isn't read from the inner row alone.
+    // `None` for any other order that isn't read from the inner row alone. `item` is the
+    // SELECT item that gives the values.
     #[allow(clippy::too_many_arguments)]
     fn try_first_row_order(
         &mut self,
         subquery: &Query,
-        alias: Option<&Ident>,
+        item: &SelectItem,
         values: Expr,
         prefix: &str,
         inner_names: &[RelationName],
@@ -974,7 +975,14 @@ impl SQLContext {
             let expr = strip_nested(&ob.expr);
             // The output column, by name or by position. A number in parentheses is no position.
             let is_output = match expr {
-                SQLExpr::Identifier(ident) => alias.is_some_and(|a| a.value == ident.value),
+                SQLExpr::Identifier(ident) => match item {
+                    SelectItem::ExprWithAlias { alias, .. } => alias.value == ident.value,
+                    SelectItem::UnnamedExpr(item) => {
+                        !inner_schema.contains(&ident.value)
+                            && sql_name(item).is_some_and(|name| name.value == ident.value)
+                    },
+                    _ => false,
+                },
                 SQLExpr::Value(ValueWithSpan {
                     value: SQLValue::Number(n, _),
                     ..
@@ -1676,13 +1684,9 @@ impl SQLContext {
                 let values = col(value_name.clone());
                 row_columns.push(proj_expr.alias(value_name));
                 if first_row {
-                    let alias = match &select.projection[0] {
-                        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
-                        _ => None,
-                    };
                     let Some(ordered) = ctx.try_first_row_order(
                         subquery,
-                        alias,
+                        &select.projection[0],
                         values,
                         &prefix,
                         &inner_names,
@@ -1920,14 +1924,10 @@ impl SQLContext {
         let value = match row_range {
             None => value,
             Some((offset, len)) => {
-                let alias = match &select.projection[0] {
-                    SelectItem::ExprWithAlias { alias, .. } => Some(alias),
-                    _ => None,
-                };
                 let mut keys: Vec<Expr> = Vec::new();
                 let Some(ordered) = ctx.try_first_row_order(
                     subquery,
-                    alias,
+                    &select.projection[0],
                     value,
                     &prefix,
                     &inner_names,

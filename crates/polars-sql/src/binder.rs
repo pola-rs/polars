@@ -178,11 +178,14 @@ fn reads_other_queries(node: &impl Visit) -> bool {
     dyn_visit::visit(node, &mut Finder).is_break()
 }
 
+/// The dtype of a column whose dtype is not known.
+const UNKNOWN: DataType = DataType::Unknown(UnknownKind::Any);
+
 /// The columns of a relation or query.
 #[derive(Default)]
 struct Columns {
-    /// The columns with a name that SQL gives, and their dtypes, if known.
-    named: PlIndexMap<PlSmallStr, Option<DataType>>,
+    /// The columns with a name that SQL gives. A dtype that is not known is `Unknown`.
+    named: Arc<Schema>,
     /// The names that Polars may give to the other columns.
     inferred: PlHashSet<PlSmallStr>,
     /// How many columns only Polars names.
@@ -194,14 +197,17 @@ struct Columns {
 }
 
 impl Columns {
-    fn from_schema(schema: &Schema) -> Self {
+    fn from_schema(named: Arc<Schema>) -> Self {
         Self {
-            named: schema
-                .iter()
-                .map(|(name, dtype)| (name.clone(), Some(dtype.clone())))
-                .collect(),
+            named,
             ..Default::default()
         }
+    }
+
+    /// Columns with these names, whose dtypes are not known.
+    fn from_names(names: impl IntoIterator<Item = PlSmallStr>) -> Self {
+        let named: Schema = names.into_iter().map(|name| (name, UNKNOWN)).collect();
+        Self::from_schema(Arc::new(named))
     }
 
     /// The `count` columns of a VALUES.
@@ -216,15 +222,16 @@ impl Columns {
     }
 
     /// The columns `schema`, where `listed` is what the query tells about them.
-    fn from_planned(schema: &Schema, listed: &Self) -> Self {
+    fn from_planned(schema: Arc<Schema>, listed: &Self) -> Self {
+        let count = schema.len();
         let mut found = Self::from_schema(schema);
         if listed.unknown {
             return found;
         }
         let mut inferred = listed.inferred.clone();
-        inferred.retain(|name| !listed.named.contains_key(name));
-        found.named.retain(|name, _| !inferred.contains(name));
-        found.unnamed = schema.len() - found.named.len();
+        inferred.retain(|name| !listed.named.contains(name));
+        Arc::make_mut(&mut found.named).retain(|name, _| !inferred.contains(name));
+        found.unnamed = count - found.named.len();
         found.inferred = inferred;
         found
     }
@@ -237,16 +244,16 @@ impl Columns {
     }
 
     /// Adds a column. The second `k` of a SELECT is named `k:1`.
-    fn add(&mut self, name: PlSmallStr, dtype: Option<DataType>) {
-        self.unsure |= self.named.contains_key(&name);
-        let name = match self.named.contains_key(&name) {
+    fn add(&mut self, name: PlSmallStr, dtype: DataType) {
+        self.unsure |= self.named.contains(&name);
+        let name = match self.named.contains(&name) {
             false => name,
             true => (1..)
                 .map(|n| format_pl_smallstr!("{name}:{n}"))
-                .find(|name| !self.named.contains_key(name))
+                .find(|name| !self.named.contains(name))
                 .unwrap(),
         };
-        self.named.insert(name, dtype);
+        Arc::make_mut(&mut self.named).with_column(name, dtype);
     }
 
     /// Adds the columns of `other` that have no SQL name.
@@ -258,8 +265,12 @@ impl Columns {
     }
 
     fn extend(&mut self, other: &Self) {
-        for (name, dtype) in &other.named {
-            self.add(name.clone(), dtype.clone());
+        if self.named.is_empty() {
+            self.named = other.named.clone();
+        } else {
+            for (name, dtype) in other.named.iter() {
+                self.add(name.clone(), dtype.clone());
+            }
         }
         self.add_unnamed(other);
     }
@@ -324,10 +335,8 @@ impl LazyColumns {
     fn aliased(&self) -> Option<Columns> {
         let is_unnest = matches!(&self.source, Source::Table(factor)
             if matches!(**factor, TableFactor::UNNEST { .. }));
-        (!self.names.is_empty() && !is_unnest).then(|| Columns {
-            named: self.names.iter().map(|name| (name.clone(), None)).collect(),
-            ..Default::default()
-        })
+        (!self.names.is_empty() && !is_unnest)
+            .then(|| Columns::from_names(self.names.iter().cloned()))
     }
 }
 
@@ -394,6 +403,8 @@ struct Items {
     /// Whether there are items whose names are not known.
     unknown: bool,
     aliases: PlHashSet<PlSmallStr>,
+    /// Those of items that are known not to be a struct, so that they have no fields.
+    scalars: PlHashSet<PlSmallStr>,
     /// The names that SQL gives to items without an alias.
     names: PlHashSet<PlSmallStr>,
     /// Those of items that are a column of a query further out, maybe in a cast. It is the same
@@ -700,7 +711,14 @@ impl Binder<'_> {
             self.exprs(item)?;
             self.qualified_wildcard(item);
             let aliases = self.item_aliases(item);
+            let scalar = match item {
+                SelectItem::ExprWithAlias { expr, alias } if self.is_scalar(expr) => Some(alias),
+                _ => None,
+            };
             let items = &mut self.blocks.last_mut().unwrap().items;
+            items
+                .scalars
+                .extend(scalar.map(|alias| PlSmallStr::from(alias.value.as_str())));
             items.unknown |= aliases.is_none();
             items.aliases.extend(aliases.into_iter().flatten());
         }
@@ -722,10 +740,7 @@ impl Binder<'_> {
         for item in &select.projection {
             if let SelectItem::UnnamedExpr(expr) = item {
                 let name = sql_name(expr);
-                let mut column = strip_nested(expr);
-                while let SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } = column {
-                    column = strip_nested(expr);
-                }
+                let column = strip_casts(expr);
                 if let Some(name) = name
                     && let SQLExpr::CompoundIdentifier(parts) = column
                     && match_relations(&block.from, parts, true).is_none()
@@ -770,9 +785,12 @@ impl Binder<'_> {
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 options,
             ) if relation_of_wildcard(self.from(), name).is_none() => {
+                if options.opt_ilike.is_some() {
+                    return None;
+                }
                 let columns = self.struct_columns(self.from(), name)?;
                 let columns = with_options(columns, options);
-                return Some(columns.named.into_keys().collect());
+                return Some(columns.named.iter_names_cloned().collect());
             },
             SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => options,
             _ => return Some(Vec::new()),
@@ -870,13 +888,13 @@ impl Binder<'_> {
                 Some(schema) => schema.iter_names_cloned().collect(),
                 None => {
                     let columns = self.columns(&relation.columns);
-                    columns.named.keys().cloned().collect()
+                    columns.named.iter_names_cloned().collect()
                 },
             }
         };
         let has_column = |relation: &Relation, name: &PlSmallStr| match planned(relation) {
             Some(schema) => schema.contains(name),
-            None => self.columns(&relation.columns).named.contains_key(name),
+            None => self.columns(&relation.columns).named.contains(name),
         };
         fn visible(relations: &[Relation]) -> impl Iterator<Item = &Relation> {
             relations.iter().filter(|relation| !relation.hidden)
@@ -987,10 +1005,9 @@ impl Binder<'_> {
                     self.own_exprs(factor, None)?;
                 }
                 match series_call(factor) {
-                    Some(series) => Source::Known(Rc::new(Columns {
-                        named: [(series.column_name(), None)].into_iter().collect(),
-                        ..Default::default()
-                    })),
+                    Some(series) => {
+                        Source::Known(Rc::new(Columns::from_names([series.column_name()])))
+                    },
                     None => Source::Table(Box::new(factor.clone())),
                 }
             },
@@ -1113,7 +1130,7 @@ impl Binder<'_> {
         let mut items = Items::default();
         if let Some(columns) = columns {
             let found = self.columns(columns);
-            items.aliases = found.named.keys().cloned().collect();
+            items.aliases = found.named.iter_names_cloned().collect();
             items.inferred = match self.planned_schema(columns) {
                 Some(schema) => schema.iter_names_cloned().collect(),
                 None => found.inferred.clone(),
@@ -1142,7 +1159,7 @@ impl Binder<'_> {
                 .map_or_else(
                     // The planner reports the error.
                     |_| Columns::unknown(),
-                    |schema| Columns::from_schema(&schema),
+                    Columns::from_schema,
                 )
         };
         let mut found = match &columns.source {
@@ -1176,15 +1193,18 @@ impl Binder<'_> {
                 let mut found = Columns::default();
                 found.extend(&self.columns(left));
                 // The operands may have other dtypes.
-                found.named.values_mut().for_each(|dtype| *dtype = None);
+                let named = Arc::make_mut(&mut found.named);
+                named.iter_values_mut().for_each(|dtype| *dtype = UNKNOWN);
                 found
             },
             Source::ByName(left, right) => {
                 let mut found = Columns::default();
                 for operand in [left, right] {
                     let columns = self.columns(operand);
-                    let names = columns.named.keys().cloned();
-                    found.named.extend(names.map(|name| (name, None)));
+                    let named = Arc::make_mut(&mut found.named);
+                    for name in columns.named.iter_names_cloned() {
+                        named.with_column(name, UNKNOWN);
+                    }
                     found.add_unnamed(&columns);
                 }
                 found
@@ -1192,16 +1212,9 @@ impl Binder<'_> {
         };
         if found.unknown || found.unsure {
             if let Some(schema) = self.planned_schema(columns) {
-                found = Columns::from_planned(&schema, &found);
+                found = Columns::from_planned(schema, &found);
             } else if found.unknown && !columns.names.is_empty() {
-                found = Columns {
-                    named: columns
-                        .names
-                        .iter()
-                        .map(|name| (name.clone(), None))
-                        .collect(),
-                    ..Default::default()
-                };
+                found = Columns::from_names(columns.names.iter().cloned());
             }
         }
         columns.columns.get_or_init(|| Rc::new(found)).clone()
@@ -1279,8 +1292,12 @@ impl Binder<'_> {
         for relation in from.relations.iter().filter(|relation| !relation.hidden) {
             let columns = self.columns(&relation.columns);
             found.unsure |= relation.is_unnest_of_column();
-            for (name, dtype) in &columns.named {
-                if !found.named.contains_key(name) {
+            if found.named.is_empty() {
+                found.extend(&columns);
+                continue;
+            }
+            for (name, dtype) in columns.named.iter() {
+                if !found.named.contains(name) {
                     found.add(name.clone(), dtype.clone());
                     continue;
                 }
@@ -1314,10 +1331,16 @@ impl Binder<'_> {
                     if let Some(name) = name {
                         found.add(name.value.as_str().into(), self.known_dtype(from, expr));
                     }
-                    if name.is_none() || column_item_name(expr).is_none() {
+                    if column_item_name(strip_casts(expr)).is_none() {
                         found.unnamed += 1;
                         found.inferred.extend(names_read(expr));
                     }
+                },
+                // The planner matches the names.
+                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
+                    if options.opt_ilike.is_some() =>
+                {
+                    found.unknown = true
                 },
                 SelectItem::Wildcard(options) => {
                     found.extend(&with_options(self.wildcard_columns(from), options));
@@ -1347,7 +1370,7 @@ impl Binder<'_> {
     fn struct_columns(&self, from: &FromItems, name: &ObjectName) -> Option<Columns> {
         let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
         match self.column_dtype(from, &SQLExpr::CompoundIdentifier(parts.collect()))? {
-            DataType::Struct(fields) => Some(Columns::from_schema(&fields)),
+            DataType::Struct(fields) => Some(Columns::from_schema(fields)),
             _ => None,
         }
     }
@@ -1355,7 +1378,7 @@ impl Binder<'_> {
     /// The dtype of the column `name` of `relation`, if it has the column, and if it is known.
     fn dtype_of(&self, relation: &Relation, name: &str) -> Option<Option<DataType>> {
         let dtype = self.columns(&relation.columns).named.get(name)?.clone();
-        Some(dtype.or_else(|| {
+        Some(Some(dtype).filter(|dtype| !dtype.is_unknown()).or_else(|| {
             let schema = self.planned_schema(&relation.columns)?;
             schema.get(name).cloned()
         }))
@@ -1366,11 +1389,12 @@ impl Binder<'_> {
         Self::dtype_in(from, expr, |relation, name| self.dtype_of(relation, name))
     }
 
-    /// As [`Self::column_dtype`], without planning the relations.
-    fn known_dtype(&self, from: &FromItems, expr: &SQLExpr) -> Option<DataType> {
-        Self::dtype_in(from, expr, |relation, name| {
-            self.columns(&relation.columns).named.get(name).cloned()
-        })
+    /// As [`Self::column_dtype`], without planning the relations. `Unknown` if it is not known.
+    fn known_dtype(&self, from: &FromItems, expr: &SQLExpr) -> DataType {
+        let dtype = Self::dtype_in(from, expr, |relation, name| {
+            Some(self.columns(&relation.columns).named.get(name).cloned())
+        });
+        dtype.unwrap_or(UNKNOWN)
     }
 
     fn dtype_in(
@@ -1410,7 +1434,7 @@ impl Binder<'_> {
             let key = relation.name.as_ref()?.key();
             let column = name.strip_suffix(key.as_str())?.strip_suffix(':')?;
             let has_column = |relation: &Relation| {
-                !relation.hidden && self.columns(&relation.columns).named.contains_key(column)
+                !relation.hidden && self.columns(&relation.columns).named.contains(column)
             };
             (has_column(relation) && from.relations[..i].iter().any(has_column))
                 .then(|| (relation.clone(), column.into()))
@@ -1422,7 +1446,7 @@ impl Binder<'_> {
         let from = &block.from;
         let has_column = |i: usize, relation: &Relation| {
             !relation.hidden
-                && self.columns(&relation.columns).named.contains_key(name)
+                && self.columns(&relation.columns).named.contains(name)
                 && !from.is_unnested(i, name)
         };
         let mut relations: Vec<Relation> = from
@@ -1575,7 +1599,7 @@ impl Binder<'_> {
             }
             let relation = match self.find_column(block, root) {
                 Found::None => {
-                    let is_item = block.items.has(root);
+                    let is_item = block.items.has(root) && !block.items.scalars.contains(root);
                     if (is_item || self.is_unknown(block)) && !self.is_relation(depth, parts) {
                         return match (is_item, is_own) {
                             (false, _) => None,
@@ -1645,6 +1669,17 @@ impl Binder<'_> {
         None
     }
 
+    /// Whether `expr`, a SELECT item, is known not to be a struct.
+    fn is_scalar(&self, expr: &SQLExpr) -> bool {
+        match strip_nested(expr) {
+            SQLExpr::Value(_) => true,
+            expr => {
+                let dtype = self.column_dtype(self.from(), expr);
+                dtype.is_some_and(|dtype| !dtype.is_struct())
+            },
+        }
+    }
+
     /// Whether the column `name` of one of `relations` is a struct.
     fn has_struct(&self, relations: &[Relation], name: &str) -> bool {
         relations.iter().any(|relation| {
@@ -1676,7 +1711,7 @@ impl Binder<'_> {
                 || block.from.relations.iter().any(|relation| {
                     let columns = self.columns(&relation.columns);
                     !relation.hidden
-                        && (columns.named.contains_key(name) || columns.inferred.contains(name))
+                        && (columns.named.contains(name) || columns.inferred.contains(name))
                 })
         })
     }
@@ -1985,42 +2020,48 @@ fn relation_of_wildcard<'a>(from: &'a FromItems, name: &ObjectName) -> Option<&'
 fn with_options(mut columns: Columns, options: &WildcardAdditionalOptions) -> Columns {
     // They may name a column that only Polars names.
     columns.unsure |= columns.unnamed > 0 && *options != WildcardAdditionalOptions::default();
-    let mut excluded: Vec<String> = match &options.opt_exclude {
-        Some(ExcludeSelectItem::Single(name)) => vec![object_name_to_string(name)],
+    let mut excluded: PlHashSet<String> = match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => {
+            [object_name_to_string(name)].into_iter().collect()
+        },
         Some(ExcludeSelectItem::Multiple(names)) => {
             names.iter().map(object_name_to_string).collect()
         },
-        None => Vec::new(),
+        None => PlHashSet::new(),
     };
     if let Some(except) = &options.opt_except {
-        excluded.push(except.first_element.value.clone());
+        excluded.insert(except.first_element.value.clone());
         excluded.extend(except.additional_elements.iter().map(|e| e.value.clone()));
     }
-    for name in &excluded {
-        columns.named.shift_remove(name.as_str());
+    if !excluded.is_empty() {
+        Arc::make_mut(&mut columns.named).retain(|name, _| !excluded.contains(name.as_str()));
     }
-    if options.opt_ilike.is_some() {
-        return Columns::unknown();
-    }
-    for replaced in options
-        .opt_replace
-        .iter()
-        .flat_map(|replace| &replace.items)
-    {
-        if let Some(dtype) = columns.named.get_mut(replaced.column_name.value.as_str()) {
-            *dtype = None;
+    if let Some(replace) = &options.opt_replace {
+        let named = Arc::make_mut(&mut columns.named);
+        for item in &replace.items {
+            named.set_dtype(item.column_name.value.as_str(), UNKNOWN);
         }
     }
-    for (name, dtype) in std::mem::take(&mut columns.named) {
-        let rename = rename_items(options)
-            .iter()
-            .find(|rename| rename.ident.value == name.as_str());
-        columns.add(
-            rename.map_or(name, |rename| rename.alias.value.as_str().into()),
-            dtype,
-        );
+    let renamed: PlHashMap<&str, &Ident> = rename_items(options)
+        .iter()
+        .map(|rename| (rename.ident.value.as_str(), &rename.alias))
+        .collect();
+    if !renamed.is_empty() {
+        for (name, dtype) in std::mem::take(&mut columns.named).iter() {
+            let alias = renamed.get(name.as_str());
+            let name = alias.map_or_else(|| name.clone(), |alias| alias.value.as_str().into());
+            columns.add(name, dtype.clone());
+        }
     }
     columns
+}
+
+/// `expr` without parentheses, casts and collations around it, which keep the name of a column.
+fn strip_casts(expr: &SQLExpr) -> &SQLExpr {
+    match strip_nested(expr) {
+        SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => strip_casts(expr),
+        expr => expr,
+    }
 }
 
 /// The name of the column that SQL names `expr`, a SELECT item without an alias, after.

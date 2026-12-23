@@ -1039,6 +1039,63 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["v"],
             [(1,)],
         ),
+        (
+            """
+            SELECT (SELECT s.x FROM (SELECT 1 id, {'x':2} s) i WHERE id=o.k
+            ORDER BY x LIMIT 1) v FROM (SELECT 1 k, 7 x) o
+            """,
+            ["v"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT (SELECT s.x FROM (SELECT 1 id, 3 x, {'x':2} s UNION ALL
+            SELECT 1, 1, {'x':5}) i WHERE id=o.k ORDER BY x LIMIT 1) v FROM
+            (SELECT 1 k) o
+            """,
+            ["v"],
+            [(5,)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT 2 AS x, x.k AS
+            r) l
+            """,
+            ["x", "r"],
+            [(2, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT z AS x, x.k AS
+            r FROM (SELECT 2 z) i) l
+            """,
+            ["x", "r"],
+            [(2, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT {'k':4} AS x,
+            x.k AS r) l
+            """,
+            ["x", "r"],
+            [({"k": 4}, 4)],
+        ),
+        (
+            """
+            SELECT (SELECT k FROM (SELECT * EXCLUDE (x) RENAME (y AS k) FROM
+            (SELECT 1 x, 2 y) i) d) v FROM (SELECT 7 k, 8 x) o
+            """,
+            ["v"],
+            [(2,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT * EXCLUDE (x) FROM (SELECT 1 x, 2 y)
+            i) d) v FROM (SELECT 7 k, 8 x) o
+            """,
+            ["v"],
+            [(8,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(
