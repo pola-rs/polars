@@ -860,15 +860,24 @@ impl Binder<'_> {
             _ => return keys,
         };
         let (left, right) = self.from().relations[start..].split_at(right - start);
-        // The names of the columns, also of those that only Polars names.
+        // The planner also knows the names that only Polars gives.
+        let planned = |relation: &Relation| match self.columns(&relation.columns).unnamed {
+            0 => None,
+            _ => self.planned_schema(&relation.columns),
+        };
         let names_of = |relation: &Relation| -> Vec<PlSmallStr> {
-            let columns = self.columns(&relation.columns);
-            match self.planned_schema(&relation.columns) {
-                Some(schema) if columns.unnamed > 0 => schema.iter_names_cloned().collect(),
-                _ => columns.named.keys().cloned().collect(),
+            match planned(relation) {
+                Some(schema) => schema.iter_names_cloned().collect(),
+                None => {
+                    let columns = self.columns(&relation.columns);
+                    columns.named.keys().cloned().collect()
+                },
             }
         };
-        let has_column = |relation: &Relation, name: &PlSmallStr| names_of(relation).contains(name);
+        let has_column = |relation: &Relation, name: &PlSmallStr| match planned(relation) {
+            Some(schema) => schema.contains(name),
+            None => self.columns(&relation.columns).named.contains_key(name),
+        };
         fn visible(relations: &[Relation]) -> impl Iterator<Item = &Relation> {
             relations.iter().filter(|relation| !relation.hidden)
         }
