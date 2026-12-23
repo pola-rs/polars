@@ -530,7 +530,7 @@ pub(crate) fn sql_function(name: &str, args: Vec<FunctionArg>) -> Function {
 }
 
 /// `query` as a derived table named `name`.
-fn derived_table(query: Query, name: &str) -> TableWithJoins {
+pub(crate) fn derived_table(query: Query, name: &str) -> TableWithJoins {
     TableWithJoins {
         relation: TableFactor::Derived {
             lateral: false,

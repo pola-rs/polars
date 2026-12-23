@@ -122,7 +122,8 @@ def test_ambiguous_outer_column(frames: dict[str, pl.DataFrame]) -> None:
 
 def test_error_names_the_outer_column(frames: dict[str, pl.DataFrame]) -> None:
     query = """
-    SELECT (SELECT k + v FROM i ORDER BY k LIMIT 1) FROM (SELECT x, v FROM o)
+    SELECT (SELECT ROW_NUMBER() OVER (ORDER BY k + v) FROM i LIMIT 1)
+    FROM (SELECT x, v FROM o)
     """
     with pytest.raises(SQLInterfaceError, match="reads column 'v' of a query around"):
         pl.SQLContext(frames).execute(query, eager=True)

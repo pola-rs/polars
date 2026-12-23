@@ -34,13 +34,14 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
+use crate::context::CORRELATED_COL_PREFIX;
 use crate::functions::PolarsSQLFunctions;
 use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
-    Declared, is_correlated_subquery, item_name, literal_count, literal_row_range,
-    row_indexed_once, select_relations, sql_name, strip_nested,
+    Declared, item_name, literal_count, literal_row_range, row_indexed_once, select_relations,
+    sql_name, strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -450,19 +451,6 @@ fn qualify_wildcard(select: &mut Select) {
     select.projection.splice(index..=index, items);
 }
 
-/// Whether a derived table among the FROM items of `select`, not a LATERAL one, reads a query
-/// or FROM item around it.
-fn reads_outside_in_from(ctx: &SQLContext, select: &Select) -> bool {
-    select
-        .from
-        .iter()
-        .flat_map(|tbl| std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)))
-        .any(|factor| {
-            matches!(factor, TableFactor::Derived { lateral: false, subquery, .. }
-                if is_correlated_subquery(subquery, ctx.catalog_spellings()))
-        })
-}
-
 /// A call of `generate_series` or `range` in FROM, which may read the relations before it.
 pub(crate) struct SeriesCall<'a> {
     function_name: String,
@@ -684,37 +672,31 @@ impl SQLContext {
             .map(|lf| lf.with_columns(fills))
     }
 
-    /// `subquery`, a scalar subquery of the query over `lf` that has at most one row, joined
-    /// to `lf` as a LEFT JOIN LATERAL, and the column of its value. Only for a subquery with
-    /// a derived table that reads this query, which the other lowerings of a scalar subquery
-    /// don't read; `None` for any other.
+    /// `subquery`, a scalar subquery of the query over `lf`, joined to `lf` as a LEFT JOIN
+    /// LATERAL, and the column of its value. It raises if an outer row has several values.
     pub(crate) fn scalar_lateral_join(
         &mut self,
         lf: &LazyFrame,
         subquery: &Query,
     ) -> Option<(LazyFrame, PlSmallStr)> {
-        let SetExpr::Select(select) = subquery.body.as_ref() else {
-            return None;
-        };
-        let aggregate = matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
-            && builtin_aggregate_call(self, &select.projection).is_some();
+        let aggregate = matches!(subquery.body.as_ref(), SetExpr::Select(select)
+            if matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
+                && builtin_aggregate_call(self, &select.projection).is_some());
         let one_row =
             aggregate || matches!(literal_row_range(subquery)?, Some((_, count)) if count <= 1);
-        if !one_row || select.projection.len() != 1 || !reads_outside_in_from(self, select) {
-            return None;
-        }
-        let name = format_pl_smallstr!("__POLARS_SCALAR_{}", unique_column_name());
+        let name = format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name());
         // An aggregate per outer row needs a name. Other items keep theirs, which ORDER BY
         // may read.
         let mut subquery = subquery.clone();
-        let SetExpr::Select(select) = subquery.body.as_mut() else {
-            unreachable!()
-        };
-        if aggregate && let SelectItem::UnnamedExpr(expr) = &select.projection[0] {
-            select.projection[0] = SelectItem::ExprWithAlias {
-                expr: expr.clone(),
-                alias: Ident::new(name.as_str()),
-            };
+        if aggregate && let SetExpr::Select(select) = subquery.body.as_mut() {
+            if let [item] = select.projection.as_mut_slice()
+                && let SelectItem::UnnamedExpr(expr) = item
+            {
+                *item = SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: Ident::new(name.as_str()),
+                };
+            }
         }
         let relation = TableFactor::Derived {
             lateral: true,
@@ -741,6 +723,12 @@ impl SQLContext {
             keys: [left_key, right_key],
             ..
         } = lateral?;
+        let right = match one_row {
+            true => right,
+            false => right
+                .group_by([col(right_key.clone())])
+                .agg([col(name.clone()).item(true)]),
+        };
         let joined = left
             .join_builder()
             .with(right)

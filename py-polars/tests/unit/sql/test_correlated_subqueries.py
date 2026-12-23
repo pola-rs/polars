@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import polars as pl
+from polars.exceptions import SQLInterfaceError, SQLSyntaxError
 from polars.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
@@ -1616,6 +1617,11 @@ def test_correlated_scalar_subquery_ignores_unmatched_groups() -> None:
         # A subquery in the condition of an inner join.
         "SELECT a.id, (SELECT MAX(d.y) FROM d JOIN b ON b.id = (SELECT MIN(c.b_id) FROM c WHERE c.id = a.id) WHERE d.x <= b.id * 4) AS m FROM a",
         "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b JOIN c ON c.b_id = b.id AND c.id = (SELECT d.x FROM d WHERE d.x = a.id))",
+        # Not moved into the query around them, but joined to the outer rows.
+        "SELECT a.id FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.id NOT IN (SELECT c.b_id FROM c WHERE c.b_id = a.id))",
+        "SELECT a.id FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.id = (SELECT COUNT(*) FROM c WHERE c.b_id = a.id))",
+        "SELECT a.id, (SELECT c.id FROM c WHERE c.b_id = a.id ORDER BY c.id LIMIT 1 OFFSET 1) AS x FROM a",
+        "SELECT a.id, (SELECT c.id FROM c WHERE c.b_id = a.id ORDER BY c.id * a.v LIMIT 1) AS x FROM a",
     ],
 )
 def test_correlated_subquery_reading_query_further_out(query: str) -> None:
@@ -1631,10 +1637,6 @@ def test_correlated_subquery_reading_query_further_out(query: str) -> None:
 @pytest.mark.parametrize(
     "query",
     [
-        # Read a query further out, but are not moved into the query around them.
-        "SELECT a.id FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.id NOT IN (SELECT c.b_id FROM c WHERE c.b_id = a.id))",
-        "SELECT a.id FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.id = (SELECT COUNT(*) FROM c WHERE c.b_id = a.id))",
-        "SELECT a.id FROM a WHERE a.id IN (SELECT b.id FROM b WHERE b.id < (SELECT c.b_id FROM c WHERE c.b_id = a.id))",
         # `a.b.id` is a struct field of `a`, not a column of the joined `b`.
         "SELECT a.id FROM a JOIN b ON a.id < (SELECT c.id FROM c WHERE c.b_id = a.b.id)",
         # The relations inside an aliased nested join are not resolved by name.
@@ -1644,10 +1646,6 @@ def test_correlated_subquery_reading_query_further_out(query: str) -> None:
         "SELECT d.x FROM (a JOIN b ON a.id = b.id) AS r JOIN d ON b.id = (SELECT MIN(c.b_id) FROM c WHERE c.id <= r.id + d.x)",
         # A `b` declared deeper does not make the `b` of the subquery around it visible.
         "SELECT d.x FROM (a JOIN b ON a.id = b.id) AS r JOIN d ON d.x = (SELECT MIN(c.id) FROM c WHERE c.b_id = b.id AND c.id <= r.id + d.x AND EXISTS (SELECT 1 FROM c AS b WHERE b.id > 0))",
-        # Only `LIMIT 1` is supported, with an order read from the inner row.
-        "SELECT a.id, (SELECT c.id FROM c WHERE c.b_id = a.id ORDER BY c.id LIMIT 2) FROM a",
-        "SELECT a.id, (SELECT c.id FROM c WHERE c.b_id = a.id ORDER BY c.id LIMIT 1 OFFSET 1) FROM a",
-        "SELECT a.id, (SELECT c.id FROM c WHERE c.b_id = a.id ORDER BY c.id * a.v LIMIT 1) FROM a",
         # An aggregate that is unnested gives several rows.
         "SELECT a.id, (SELECT UNNEST(ARRAY_AGG(c.id)) FROM c WHERE c.b_id = a.id) FROM a",
         "SELECT a.id, (SELECT UNNEST(ARRAY_AGG(c.id)) FROM c WHERE c.b_id = a.id LIMIT 1) FROM a",
@@ -1701,6 +1699,24 @@ def _nested_frames() -> dict[str, pl.DataFrame]:
         # A count over the rows of `b` that the subquery keeps.
         "SELECT a.id, (SELECT COUNT(*) FROM b WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.id AND c.v > 5)) AS n FROM a",
         "SELECT a.id FROM a WHERE EXISTS (SELECT COUNT(*) FROM b WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.id AND c.v > 5))",
+        # An aggregate in the order makes EXISTS see one row.
+        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.id ORDER BY COUNT(*))) AS n FROM a",
+        # The outer column is read in a join.
+        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE EXISTS (SELECT 1 FROM c JOIN d ON d.k = a.id WHERE c.k = a.id)) AS n FROM a",
+        # The derived table declares no `a`.
+        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.v IN (SELECT (SELECT a.id FROM (SELECT MIN(k) AS k FROM d)) FROM c WHERE c.k = a.id)) AS n FROM a",
+        # A filter other than an equality repeats no rows.
+        "SELECT a.id, (SELECT COUNT(*) FROM d WHERE EXISTS (SELECT 1 FROM c WHERE c.k = d.k AND c.v > a.id)) AS n FROM a",
+        # The condition of an outer join reads the outer row.
+        "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b LEFT JOIN d ON d.k = (SELECT c.k FROM c WHERE c.v = a.id * 10))",
+        # `a.id` in the condition reads the outer `a`, not the one joined after it.
+        "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b JOIN d ON d.k = (SELECT c.k FROM c WHERE c.v = a.id) JOIN d AS a ON a.k = d.k)",
+        # The value is only computed for the rows that the filter keeps.
+        "SELECT a.id, EXISTS (SELECT 1 FROM d WHERE d.k IN (SELECT ROW_NUMBER() OVER () FROM c WHERE c.v < a.id)) AS z FROM a",
+        "SELECT a.id, EXISTS (SELECT 1 FROM d WHERE d.k IN (SELECT CAST(c.p AS INT) FROM c WHERE c.v < a.id)) AS z FROM a",
+        "SELECT a.id, EXISTS (SELECT 1 FROM d WHERE CAST(d.v AS VARCHAR) IN (SELECT SUBSTRING(c.p FROM 1 FOR c.v - 15) FROM c WHERE c.v < a.id * 10)) AS z FROM a",
+        # No column of the innermost FROM is read.
+        "SELECT a.id, EXISTS (SELECT 1 FROM b WHERE EXISTS (SELECT 1 FROM d WHERE a.id > b.v)) AS z FROM a",
     ],
 )
 def test_correlated_subquery_reading_query_further_out_scopes(query: str) -> None:
@@ -1718,30 +1734,11 @@ def test_correlated_subquery_reading_query_further_out_scopes(query: str) -> Non
     [
         # A window function in the order would see the rows of every key.
         "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.v = (SELECT c.v FROM c WHERE c.k = a.id ORDER BY ROW_NUMBER() OVER (PARTITION BY c.p ORDER BY c.v), c.v LIMIT 1)) AS n FROM a",
-        # An aggregate in the order makes EXISTS see one row.
-        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE EXISTS (SELECT 1 FROM c WHERE c.k = a.id ORDER BY COUNT(*))) AS n FROM a",
-        # The outer column is read in a join of the moved subquery.
-        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE EXISTS (SELECT 1 FROM c JOIN d ON d.k = a.id WHERE c.k = a.id)) AS n FROM a",
-        # The unnamed derived table declares no `a`, and can't read the outer one.
-        "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.v IN (SELECT (SELECT a.id FROM (SELECT MIN(k) AS k FROM d)) FROM c WHERE c.k = a.id)) AS n FROM a",
-        # A count would see the rows that a filter other than an equality repeats.
-        "SELECT a.id, (SELECT COUNT(*) FROM d WHERE EXISTS (SELECT 1 FROM c WHERE c.k = d.k AND c.v > a.id)) AS n FROM a",
-        # The condition of an outer join keeps its subquery.
-        "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b LEFT JOIN d ON d.k = (SELECT c.k FROM c WHERE c.v = a.id * 10))",
-        # In WHERE, `a.id` would read the `a` joined after the condition.
-        "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b JOIN d ON d.k = (SELECT c.k FROM c WHERE c.v = a.id) JOIN d AS a ON a.k = d.k)",
-        # A row number, or a scalar subquery with several rows, sees the repeated rows.
+        # A row number sees the repeated rows.
         "SELECT a.id, 3 IN (SELECT ROW_NUMBER() OVER () FROM d WHERE EXISTS (SELECT 1 FROM c WHERE c.v < a.id * 10)) AS z FROM a",
-        "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM d WHERE d.k = (SELECT c.k FROM c WHERE c.v < a.id * 10))",
-        # The value would be computed before the filter that reads `a` drops rows.
-        "SELECT a.id, EXISTS (SELECT 1 FROM d WHERE d.k IN (SELECT ROW_NUMBER() OVER () FROM c WHERE c.v < a.id)) AS z FROM a",
-        "SELECT a.id, EXISTS (SELECT 1 FROM d WHERE d.k IN (SELECT CAST(c.p AS INT) FROM c WHERE c.v < a.id)) AS z FROM a",
-        "SELECT a.id, EXISTS (SELECT 1 FROM d WHERE CAST(d.v AS VARCHAR) IN (SELECT SUBSTRING(c.p FROM 1 FOR c.v - 15) FROM c WHERE c.v < a.id * 10)) AS z FROM a",
         # A row number would count the rows of every key.
         "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.v = (SELECT ROW_NUMBER() FROM c WHERE c.k = a.id)) AS n FROM a",
         "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.v = (SELECT c.v FROM c WHERE c.k = a.id ORDER BY ROW_NUMBER() % 2, c.v LIMIT 1)) AS n FROM a",
-        # The moved subquery would have no columns, and so no rows.
-        "SELECT a.id, EXISTS (SELECT 1 FROM b WHERE EXISTS (SELECT 1 FROM d WHERE a.id > b.v)) AS z FROM a",
         # The dropped ORDER BY of a subquery without FROM must still be checked.
         "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM d WHERE d.k = (SELECT a.id ORDER BY CAST('bad' AS INT)))",
     ],
@@ -1764,21 +1761,21 @@ def test_correlated_subquery_reading_query_further_out_exists_ignores_projection
 
 
 @pytest.mark.parametrize(
-    ("inner", "outer", "moves"),
+    ("inner", "outer"),
     [
-        (pl.Int64, pl.Int64, True),
-        (pl.UInt64, pl.Int64, True),
-        (pl.Int64, pl.UInt64, True),
-        (pl.UInt64, pl.Int128, True),
-        (pl.Int32, pl.Int64, True),
-        (pl.Float32, pl.Float64, True),
+        (pl.Int64, pl.Int64),
+        (pl.UInt64, pl.Int64),
+        (pl.Int64, pl.UInt64),
+        (pl.UInt64, pl.Int128),
+        (pl.Int32, pl.Int64),
+        (pl.Float32, pl.Float64),
         # The cast merges distinct values of the subquery.
-        (pl.UInt128, pl.Int64, False),
-        (pl.Int64, pl.Float64, False),
+        (pl.UInt128, pl.Int64),
+        (pl.Int64, pl.Float64),
     ],
 )
 def test_correlated_subquery_reading_query_further_out_key_dtypes(
-    inner: pl.DataType, outer: pl.DataType, moves: bool
+    inner: pl.DataType, outer: pl.DataType
 ) -> None:
     ctx = pl.SQLContext(
         a=pl.DataFrame({"id": [1, 2]}, schema={"id": outer}),
@@ -1788,10 +1785,6 @@ def test_correlated_subquery_reading_query_further_out_key_dtypes(
         ),
     )
     query = "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.v IN (SELECT c.v FROM c WHERE c.k = a.id)) AS n FROM a ORDER BY a.id"
-    if not moves:
-        with pytest.raises(pl.exceptions.SQLInterfaceError):
-            ctx.execute(query).collect()
-        return
     assert ctx.execute(query).collect()["n"].to_list() == [1, 0]
 
 
@@ -1803,8 +1796,7 @@ def test_correlated_subquery_reading_query_further_out_lossy_value() -> None:
         c=pl.DataFrame({"k": [1, 1], "v": [2**53, 2**53 + 1]}),
     )
     query = "SELECT a.id, (SELECT COUNT(*) FROM b WHERE b.v IN (SELECT c.v FROM c WHERE c.k = a.id)) AS n FROM a"
-    with pytest.raises(pl.exceptions.SQLInterfaceError):
-        ctx.execute(query).collect()
+    assert ctx.execute(query, eager=True).rows() == [(1, 1)]
 
 
 def test_correlated_subquery_reading_query_further_out_lossy_derived_value() -> None:
@@ -2396,8 +2388,9 @@ def test_correlated_subquery_inner_subquery_filter_reads_outer(query: str) -> No
         "d": pl.DataFrame({"k": [1]}),
         "e": pl.DataFrame({"ek": [1, 2]}),
     }
-    with pytest.raises(pl.exceptions.SQLInterfaceError):
-        pl.SQLContext(frames).execute(query, eager=True)
+    assert_sql_matches(
+        frames=frames, query=query, compare_with="duckdb", check_row_order=False
+    )
 
 
 @pytest.mark.parametrize(
@@ -2457,6 +2450,33 @@ def test_correlated_subquery_inner_subquery_filter_reads_outer(query: str) -> No
             SELECT DISTINCT MAX(c.x) FROM c WHERE c.nk = n.k AND c.ck = n.j
             GROUP BY c.ck
         ) AS m FROM n
+        """,
+        # Correlation other than equalities.
+        """
+        SELECT n.k, (
+            SELECT SUM(c.x) FROM c WHERE c.nk < n.k GROUP BY c.nk ORDER BY c.nk LIMIT 1
+        ) AS s FROM n
+        """,
+        "SELECT n.k FROM n WHERE EXISTS (SELECT c.ck FROM c WHERE c.nk = x + n.k GROUP BY c.ck)",
+        "SELECT n.k FROM n WHERE 1 IN (SELECT c.ck FROM c WHERE c.nk = x - n.k GROUP BY c.ck)",
+        # An outer column in GROUP BY, HAVING, or a SELECT item that aggregates.
+        "SELECT n.k, (SELECT SUM(c.x) + n.j FROM c GROUP BY n.k) AS s FROM n",
+        """
+        SELECT n.k, (
+            SELECT COUNT(*) FROM c GROUP BY c.ck > n.j ORDER BY 1 DESC LIMIT 1
+        ) AS s FROM n
+        """,
+        """
+        SELECT n.k FROM n WHERE 1 IN (
+            SELECT c.ck FROM c WHERE c.nk = n.k GROUP BY c.ck HAVING SUM(c.x) > n.k
+        )
+        """,
+        "SELECT n.k, (SELECT MAX(c.x) FROM c HAVING COUNT(*) > n.j + 5) AS m FROM n",
+        # A SELECT alias in HAVING.
+        """
+        SELECT n.k FROM n WHERE 1 IN (
+            SELECT c.ck AS s FROM c WHERE c.nk = n.k GROUP BY c.ck HAVING s > 0
+        )
         """,
     ],
 )
@@ -2542,35 +2562,8 @@ def test_correlated_subquery_group_by_bindings(query: str) -> None:
     [
         # More than one group for an outer row.
         "SELECT n.k, (SELECT SUM(c.x) FROM c WHERE c.nk = n.k GROUP BY c.ck) FROM n",
-        # Correlation other than equalities.
-        "SELECT n.k, (SELECT SUM(c.x) FROM c WHERE c.nk < n.k GROUP BY c.nk) FROM n",
-        # An outer column in HAVING.
-        """
-        SELECT n.k FROM n WHERE 1 IN (
-            SELECT c.ck FROM c WHERE c.nk = n.k GROUP BY c.ck HAVING SUM(c.x) > n.k
-        )
-        """,
-        # A SELECT alias in HAVING.
-        """
-        SELECT n.k FROM n WHERE 1 IN (
-            SELECT c.ck AS s FROM c WHERE c.nk = n.k GROUP BY c.ck HAVING s > 0
-        )
-        """,
         # A correlation column that is not grouped.
         "SELECT n.k, (SELECT MAX(c.nk) + c.nk FROM c WHERE c.nk = n.k GROUP BY c.ck) FROM n",
-        # Distinct inner values that equal one outer value.
-        "SELECT n.f, (SELECT c.ck FROM c WHERE c.nk = n.f GROUP BY c.ck LIMIT 1) FROM n",
-        # An operand reading both the subquery and the outer query.
-        """
-        SELECT n.k, (
-            SELECT c.ck FROM c WHERE c.nk = x + n.k GROUP BY c.ck ORDER BY c.ck LIMIT 1
-        ) FROM n
-        """,
-        "SELECT n.k FROM n WHERE 1 IN (SELECT c.ck FROM c WHERE c.nk = x + n.k GROUP BY c.ck)",
-        """
-        SELECT n.k FROM n
-        WHERE EXISTS (SELECT c.ck FROM c WHERE c.nk = x + n.k GROUP BY c.ck)
-        """,
         # HAVING reads a column that is not grouped, or an alias that is also a column.
         "SELECT n.k, (SELECT MAX(c.x) FROM c WHERE c.nk = n.k GROUP BY c.ck HAVING c.nk = 1) FROM n",
         """
@@ -2660,6 +2653,37 @@ def test_correlated_in_subquery_on_its_correlation_key(op: str) -> None:
         )
         """,
         "SELECT n.k, (SELECT c.ck FROM c WHERE c.nk = n.k ORDER BY c.ck LIMIT (1)) AS top FROM n",
+        """
+        SELECT n.k, (
+            SELECT c.ck FROM c WHERE c.nk = n.k ORDER BY CAST(n.j AS INT), c.ck LIMIT 1
+        ) AS top FROM n
+        """,
+        "SELECT n.k, (SELECT c.ck FROM c ORDER BY n.j, c.x NULLS LAST LIMIT 1) AS top FROM n",
+        # An ORDER BY key reading both the subquery and the outer query, or the output.
+        """
+        SELECT n.k FROM n WHERE n.k IN (
+            SELECT c.ck FROM c WHERE c.nk = n.k ORDER BY c.ck * (n.k - 2), c.ck LIMIT 1
+        )
+        """,
+        "SELECT n.k, (SELECT c.ck FROM c ORDER BY ABS(c.ck - n.j), c.ck LIMIT 1) AS top FROM n",
+        """
+        SELECT n.k, (
+            SELECT c.ck AS i FROM c WHERE c.nk = n.k ORDER BY i + 1 DESC LIMIT 1
+        ) AS top FROM n
+        """,
+        # A limit of the distinct values.
+        """
+        SELECT n.k FROM n WHERE n.k IN (
+            SELECT DISTINCT c.ck FROM c WHERE c.nk = n.k ORDER BY c.ck LIMIT 1
+        )
+        """,
+        # A constant, which is not one value per inner row.
+        """
+        SELECT n.k FROM n WHERE 1 IN (
+            SELECT 1 FROM c WHERE c.nk = n.k LIMIT 1 OFFSET 1
+        )
+        """,
+        "SELECT n.k FROM n WHERE 1 IN (SELECT NULL FROM c WHERE c.nk < n.k LIMIT 1)",
     ],
 )
 def test_correlated_subquery_limit(query: str) -> None:
@@ -2687,18 +2711,6 @@ def test_correlated_subquery_limit(query: str) -> None:
 @pytest.mark.parametrize(
     "query",
     [
-        # A limit of the distinct values.
-        """
-        SELECT n.k FROM n WHERE n.k IN (
-            SELECT DISTINCT c.ck FROM c WHERE c.nk = n.k ORDER BY c.ck LIMIT 1
-        )
-        """,
-        # An ORDER BY key reading both the subquery and the outer query.
-        """
-        SELECT n.k FROM n WHERE n.k IN (
-            SELECT c.ck FROM c WHERE c.nk = n.k ORDER BY c.x + n.k LIMIT 1
-        )
-        """,
         # A limit that isn't a literal count, or is too large.
         """
         SELECT n.k FROM n WHERE n.k IN (
@@ -2727,29 +2739,7 @@ def test_correlated_subquery_limit(query: str) -> None:
             SELECT c.ck FROM c WHERE c.nk = n.k ORDER BY ROW_NUMBER() % 2, c.x LIMIT 1
         )
         """,
-        # A constant, which is not one value per inner row.
-        """
-        SELECT n.k FROM n WHERE 1 IN (
-            SELECT 1 FROM c WHERE c.nk = n.k LIMIT 1 OFFSET 1
-        )
-        """,
-        "SELECT n.k FROM n WHERE 1 IN (SELECT NULL FROM c WHERE c.nk < n.k LIMIT 1)",
-        # ORDER BY keys that read the output, or aren't a column of the outer query.
-        """
-        SELECT n.k, (
-            SELECT c.x FROM c WHERE c.nk = n.k ORDER BY CAST(n.j AS INT), c.x LIMIT 1
-        ) FROM n
-        """,
-        """
-        SELECT n.k, (
-            SELECT c.x AS j FROM c WHERE c.nk = n.k ORDER BY j + 1 DESC LIMIT 1
-        ) FROM n
-        """,
-        """
-        SELECT n.k, (
-            SELECT c.x FROM c WHERE c.nk = n.k ORDER BY RANDOM() + n.k LIMIT 1
-        ) FROM n
-        """,
+        # An ORDER BY key that aggregates over the outer query.
         """
         SELECT n.k, (
             SELECT c.x FROM c WHERE c.nk = n.k ORDER BY SUM(n.k) LIMIT 1
@@ -2849,17 +2839,13 @@ def test_nested_subquery_reading_outermost_query() -> None:
     """
     assert ctx.execute(query, eager=True).rows() == [(1,)]
 
-    # Not supported yet: `a` is the outermost relation, which the error must not
-    # report as unknown.
     query = """
         SELECT a.id, (
             SELECT max(c.id) FROM c WHERE EXISTS (SELECT 1 FROM d WHERE d.id > a.id)
         ) AS m
         FROM t AS a
     """
-    with pytest.raises(pl.exceptions.SQLInterfaceError) as exc:
-        ctx.execute(query, eager=True)
-    assert "named 'a'" not in str(exc.value)
+    assert sorted(ctx.execute(query, eager=True).rows(), key=str) == [(1, 3), (2, None)]
 
 
 @pytest.mark.parametrize(
@@ -2908,6 +2894,16 @@ def test_nested_subquery_reading_outermost_query() -> None:
             """,
             [(1, 5), (2, 7), (3, 8), (4, None)],
         ),
+        # `u.k` reads the outer `u`, not the relation of the derived table.
+        (
+            """
+            SELECT o.a, (
+                SELECT MAX(s.x) FROM (SELECT x FROM u WHERE u.k = o.a) AS s
+                WHERE s.x > u.k
+            ) AS r FROM t AS o CROSS JOIN (SELECT 5 AS k) AS u
+            """,
+            [(1, 6), (2, 7), (3, 8), (4, None)],
+        ),
     ],
 )
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
@@ -2925,12 +2921,6 @@ def test_scalar_subquery_derived_table_reads_outer(
 @pytest.mark.parametrize(
     "query",
     [
-        # `u.k` reads the outer `u`, not the relation of the derived table.
-        """
-        SELECT o.a, (
-            SELECT MAX(s.x) FROM (SELECT x FROM u WHERE u.k = o.a) AS s WHERE s.x > u.k
-        ) AS r FROM t AS o CROSS JOIN (SELECT 5 AS k) AS u
-        """,
         # An item that is not read must still resolve.
         "SELECT a, (SELECT COUNT(*) FROM (SELECT o.b AS v FROM u) AS d) AS r FROM t AS o",
         # The selector reads the columns of the derived table.
@@ -3997,3 +3987,125 @@ def test_lateral_join_condition_reads_column_that_join_alias_renames() -> None:
     ) AS l
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [(2, 2)]
+
+
+@pytest.mark.parametrize(
+    "subquery",
+    [
+        "SELECT MAX(k + o.v) FROM i",
+        "SELECT CASE WHEN COUNT(*) > o.v THEN o.s ELSE 'z' END FROM i",
+        "SELECT k + o.v FROM i WHERE g = 2",
+        "SELECT o.v FROM e",
+        "SELECT COUNT(*) + o.v FROM e",
+        "SELECT COUNT(y.k) FROM i AS x LEFT JOIN i AS y ON x.g = y.g AND y.k > o.v + 2",
+        "SELECT MIN(k) FROM (SELECT k FROM i WHERE g = o.v UNION ALL SELECT o.v) AS t",
+        "SELECT SUM(k * o.v) FROM i WHERE k > (SELECT MIN(k) + o.v FROM i WHERE g = o.v)",
+    ],
+)
+def test_scalar_subquery_joined_to_outer_rows(subquery: str) -> None:
+    assert_sql_matches(
+        frames=_outer_and_inner_frames(),
+        query=f"SELECT id, ({subquery}) AS r FROM o",
+        compare_with="duckdb",
+        check_row_order=False,
+        check_dtypes=False,
+        engines=ENGINES,
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "EXISTS (SELECT g FROM i GROUP BY g HAVING COUNT(*) > o.v)",
+        "EXISTS (SELECT k FROM i WHERE g = o.v OFFSET 1)",
+        "EXISTS (SELECT o.v FROM e UNION ALL SELECT o.v WHERE o.v > 1)",
+        "v IN (SELECT g + o.id - 1 FROM i GROUP BY g)",
+        "v IN (SELECT g FROM i UNION ALL SELECT o.id)",
+        "v IN (SELECT k - o.id FROM e GROUP BY k)",
+        "s IN (SELECT s FROM i GROUP BY s HAVING COUNT(*) < o.v)",
+        "NULL IN (SELECT k + o.v FROM i GROUP BY k)",
+    ],
+)
+def test_predicate_subquery_joined_to_outer_rows(predicate: str) -> None:
+    for query in [
+        f"SELECT id, {predicate} AS r FROM o",
+        f"SELECT id, NOT {predicate} AS r FROM o",
+        f"SELECT id FROM o WHERE NOT {predicate}",
+    ]:
+        assert_sql_matches(
+            frames=_outer_and_inner_frames(),
+            query=query,
+            compare_with="duckdb",
+            check_row_order=False,
+            engines=ENGINES,
+        )
+
+
+def _outer_and_inner_frames() -> dict[str, pl.DataFrame]:
+    return {
+        "o": pl.DataFrame(
+            {"id": [1, 2, 3, 4], "v": [3, 3, None, 1], "s": ["a", "b", "a", None]}
+        ),
+        "i": pl.DataFrame(
+            {
+                "k": [5, 4, 7, 6, None],
+                "g": [1, 1, 2, 3, 3],
+                "s": ["a", "b", "a", None, "c"],
+            }
+        ),
+        "e": pl.DataFrame(schema={"k": pl.Int64}),
+    }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT v, (SELECT MAX(k + o.v) FROM i) AS r, COUNT(*) AS n FROM o GROUP BY v",
+        "SELECT * FROM o WHERE (SELECT MAX(k + o.v) FROM i) > 8",
+        "SELECT v FROM o GROUP BY v HAVING (SELECT SUM(k + o.v) FROM i) > 26",
+    ],
+)
+def test_joined_subquery_column_is_hidden(query: str) -> None:
+    assert_sql_matches(
+        frames=_outer_and_inner_frames(),
+        query=query,
+        compare_with="duckdb",
+        check_row_order=False,
+        check_dtypes=False,
+        engines=ENGINES,
+    )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT (SELECT k + o.v FROM i) AS r FROM o",
+        "SELECT (SELECT k FROM i WHERE g = o.v - 2 LIMIT 2) AS r FROM o",
+        "SELECT (SELECT SUM(k) FROM i GROUP BY g > o.v) AS r FROM o",
+        "SELECT id FROM o WHERE id IN (SELECT g FROM i WHERE g < (SELECT k FROM i WHERE g = o.v - 2))",
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_joined_subquery_with_several_rows(query: str, engine: EngineType) -> None:
+    lf = pl.SQLContext(_outer_and_inner_frames()).execute(query)
+    with pytest.raises(pl.exceptions.ComputeError, match="single value"):
+        lf.collect(engine=engine)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT (SELECT k, g FROM i WHERE k > o.v + g LIMIT 1) AS r FROM o",
+        "SELECT v IN (SELECT k, g FROM i WHERE k > o.v + g) AS r FROM o",
+        "SELECT (SELECT k FROM i ORDER BY o.nope, k LIMIT 1) AS r FROM o",
+        "SELECT (SELECT k FROM i ORDER BY ABS(o.v, 0), k LIMIT 1) AS r FROM o",
+        # The nearest `o` has no column `v`.
+        "SELECT (SELECT (SELECT k FROM i ORDER BY o.v, k LIMIT 1) FROM i AS o LIMIT 1) AS r FROM o",
+        "SELECT (SELECT STRING_AGG(s, o.s) FROM i) AS r FROM o",
+        # A window function would see the rows of every outer row.
+        "SELECT (SELECT ROW_NUMBER() OVER (ORDER BY k + o.v) FROM i LIMIT 1) AS r FROM o",
+    ],
+)
+def test_joined_subquery_errors(query: str) -> None:
+    with pytest.raises((SQLInterfaceError, SQLSyntaxError)):
+        pl.SQLContext(_outer_and_inner_frames()).execute(query, eager=True)

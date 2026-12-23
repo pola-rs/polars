@@ -20,10 +20,11 @@ use polars_utils::aliases::PlHashSet;
 use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    AccessExpr, BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr,
-    Ident, LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select,
-    SelectItem, SetExpr, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator,
-    Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
+    AccessExpr, BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, FunctionArg,
+    FunctionArgExpr, GroupByExpr, Ident, LimitClause, NamedWindowDefinition, NamedWindowExpr,
+    OrderByKind, Query, Select, SelectItem, SetExpr, TableAliasColumnDef, TableFactor,
+    TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, Visit,
+    VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
 use crate::binder::{join_suffix, read_outer_name};
@@ -47,7 +48,9 @@ use crate::sql_visitors::{
     is_subquery_expr,
 };
 use crate::subquery_outer_select::{calls_query_function, reads_inner_column, when_then};
-use crate::subquery_pull_up::{ReadAs, ScopeColumns, has_aggregate};
+use crate::subquery_pull_up::{
+    ReadAs, ScopeColumns, derived_table, has_aggregate, select_values, sql_function,
+};
 use crate::{SQLContext, col, unique_column_name};
 
 impl SQLContext {
@@ -535,12 +538,16 @@ impl SQLContext {
     // Resolve the subquery's FROM (relations, possibly with joins) into the inner
     // LazyFrame, its schema, and the set of relation names/aliases used to
     // classify qualified correlation columns. Also checks the SELECT and WHERE
-    // for unqualified columns that are ambiguous between the joined relations.
+    // for unqualified columns that are ambiguous between the joined relations. `None` if
+    // the FROM reads a query around the subquery.
     #[allow(clippy::type_complexity)]
     pub(crate) fn resolve_subquery_from(
         &mut self,
         select: &Select,
     ) -> PolarsResult<Option<(Vec<RelationName>, LazyFrame, Arc<Schema>)>> {
+        if from_reads_outer(select, self.catalog_spellings()) {
+            return Ok(None);
+        }
         let from = select.from.as_slice();
         let Some(inner_names) = from
             .iter()
@@ -2021,17 +2028,66 @@ impl SQLContext {
             )?
         };
 
-        // An outer row with no matching inner rows joins to null, which is the
-        // empty candidate set rather than an unknown one.
-        let set = col(set_name.clone());
-        let is_in = sql_in_membership(
-            sql_is_in(needle, set.clone()),
-            set.clone(),
-            set.clone().is_null().or(set.list().len().eq(lit(0u32))),
-        );
-        // The boolean replaces the candidate list in place.
-        let joined = joined.with_columns([is_in.alias(set_name.clone())]);
-        Ok(Some((joined, set_name)))
+        Ok(Some((with_membership(joined, needle, &set_name), set_name)))
+    }
+
+    /// Joins the value of `subquery`, a correlated subquery that the rewrites above don't support,
+    /// to each row of `lf`, as a LATERAL join does. Returns the column of the value, or `None` if
+    /// a LATERAL join doesn't support the subquery either.
+    fn try_join_subquery(
+        &mut self,
+        lf: &LazyFrame,
+        outer_schema: &Schema,
+        subquery: &Query,
+        kind: &SubqueryKind,
+    ) -> PolarsResult<Option<(LazyFrame, PlSmallStr)>> {
+        if !is_correlated_subquery(subquery, self.catalog_spellings()) {
+            return Ok(None);
+        }
+        // An aggregate over the rows of the subquery has one row for each outer row.
+        let column = unique_column_name();
+        let over_rows = |value: SQLExpr, columns: &[&str]| {
+            let mut query = select_values([(value, column.as_str())])?;
+            let SetExpr::Select(select) = query.body.as_mut() else {
+                unreachable!()
+            };
+            let mut table = derived_table(subquery.clone(), &column);
+            if let TableFactor::Derived {
+                alias: Some(alias), ..
+            } = &mut table.relation
+            {
+                alias.columns = columns
+                    .iter()
+                    .copied()
+                    .map(TableAliasColumnDef::from_name)
+                    .collect();
+            }
+            select.from = vec![table];
+            PolarsResult::Ok(query)
+        };
+        let call = |name: &str, arg: FunctionArgExpr| {
+            SQLExpr::Function(sql_function(name, vec![FunctionArg::Unnamed(arg)]))
+        };
+        Ok(match kind {
+            SubqueryKind::Scalar => self.scalar_lateral_join(lf, subquery),
+            SubqueryKind::Exists => {
+                let has_rows = SQLExpr::BinaryOp {
+                    left: Box::new(call("COUNT", FunctionArgExpr::Wildcard)),
+                    op: SQLBinaryOperator::Gt,
+                    right: Box::new(SQLExpr::value(SQLValue::Number("0".into(), false))),
+                };
+                self.scalar_lateral_join(lf, &over_rows(has_rows, &[])?)
+            },
+            SubqueryKind::In(lhs) => {
+                let Some(needle) = self.try_parse_outer_only_expr(lhs, outer_schema)? else {
+                    return Ok(None);
+                };
+                let value = SQLExpr::Identifier(Ident::new(column.as_str()));
+                let values = call("ARRAY_AGG", FunctionArgExpr::Expr(value));
+                self.scalar_lateral_join(lf, &over_rows(values, &[column.as_str()])?)
+                    .map(|(joined, name)| (with_membership(joined, needle, &name), name))
+            },
+        })
     }
 
     /// Whether the uncorrelated `subquery` aggregates without `GROUP BY`, and so returns
@@ -3457,6 +3513,22 @@ pub(crate) fn visit_foreign_qualifiers(
     spellings: &CatalogSpellings,
     f: impl FnMut(&[Ident]) -> ControlFlow<()>,
 ) {
+    let _ = visit_outer_columns(query, Declared::new(spellings), f);
+}
+
+/// Whether the FROM of `select` reads a query around it.
+fn from_reads_outer(select: &Select, spellings: &CatalogSpellings) -> bool {
+    let mut declared = Declared::new(spellings);
+    declared.enter_select(select);
+    visit_outer_columns(&select.from, declared, |_| ControlFlow::Break(())).is_break()
+}
+
+/// Call `f` on each qualified column that `node` reads from a query around those of `declared`.
+fn visit_outer_columns(
+    node: &impl Visit,
+    declared: Declared,
+    f: impl FnMut(&[Ident]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     struct Foreign<'a, F>(Declared<'a>, F);
 
     impl<F: FnMut(&[Ident]) -> ControlFlow<()>> Visitor for Foreign<'_, F> {
@@ -3490,7 +3562,7 @@ pub(crate) fn visit_foreign_qualifiers(
         }
     }
 
-    let _ = dyn_visit::visit(query, &mut Foreign(Declared::new(spellings), f));
+    dyn_visit::visit(node, &mut Foreign(declared, f))
 }
 
 /// The relations of the queries that a visitor is in. A qualified name that names none of them
@@ -3846,10 +3918,11 @@ impl CorrelatedLowering<'_> {
                 subquery,
             )?,
         };
-        // A derived table of the subquery may read the outer row, as a LATERAL join does.
-        let lowered = match (lowered, &kind) {
-            (None, SubqueryKind::Scalar) => self.ctx.scalar_lateral_join(&self.lf, subquery),
-            (lowered, _) => lowered,
+        let lowered = match lowered {
+            None => self
+                .ctx
+                .try_join_subquery(&self.lf, self.outer_schema, original, &kind)?,
+            lowered => lowered,
         };
         let Some((new_lf, name)) = lowered else {
             return Ok(None);
@@ -3947,6 +4020,19 @@ impl VisitorMut for CorrelatedLowering<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// `lf` with its column `set_name`, the values of an `IN` subquery for each row as a list,
+/// replaced by whether `needle` is in them.
+fn with_membership(lf: LazyFrame, needle: Expr, set_name: &PlSmallStr) -> LazyFrame {
+    // A row without values may have a NULL, which is the empty set rather than an unknown one.
+    let set = col(set_name.clone());
+    let is_in = sql_in_membership(
+        sql_is_in(needle, set.clone()),
+        set.clone(),
+        set.clone().is_null().or(set.list().len().eq(lit(0u32))),
+    );
+    lf.with_columns([is_in.alias(set_name.clone())])
 }
 
 // Whether an expression is elementwise: one value per row, from that row alone.

@@ -26,6 +26,7 @@ use polars_plan::plans::{
     DynLiteralValue, LiteralValue, RowEncodingOutputType, RowEncodingVariant,
 };
 use polars_plan::prelude::StrptimeOptions;
+use polars_plan::utils::has_expr;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::version::get_polars_lib_version;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -3557,10 +3558,11 @@ impl SQLFunctionVisitor<'_> {
                 if is_distinct && is_group_concat {
                     polars_bail!(SQLSyntax: "DISTINCT is only supported with a single argument in '{}'", self.func.name)
                 }
-                (
-                    sql_expr,
-                    parse_sql_expr(sep_sql_expr, self.ctx, self.active_schema)?,
-                )
+                let separator = parse_sql_expr(sep_sql_expr, self.ctx, self.active_schema)?;
+                if has_expr(&separator, |e| matches!(e, Expr::Column(_))) {
+                    polars_bail!(SQLInterface: "the separator of '{}' must be a constant (found `{}`)", self.func.name, sep_sql_expr)
+                }
+                (sql_expr, separator)
             },
             _ => polars_bail!(
                 SQLSyntax: "STRING_AGG expects 1-2 arguments (found {})",
