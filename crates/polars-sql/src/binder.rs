@@ -2207,7 +2207,7 @@ fn read_ctes(ctes: &Ctes, query: &Query) -> Option<Vec<(bool, Vec<SQLCte>)>> {
             .map(|i| &names[i])
     };
     let mut read: PlHashSet<&String> = read_by(query).collect();
-    let mut withs: Vec<(bool, Vec<SQLCte>)> = Vec::new();
+    let mut with_clauses: Vec<(bool, Vec<SQLCte>)> = Vec::new();
     for (cte, name) in Binder::visible_ctes(ctes).zip(&names) {
         if !read.remove(name) {
             continue;
@@ -2215,14 +2215,14 @@ fn read_ctes(ctes: &Ctes, query: &Query) -> Option<Vec<(bool, Vec<SQLCte>)>> {
         let (ast, recursive) = cte.ast.as_deref()?;
         read.extend(read_by(&ast.query));
         let is_named = |other: &SQLCte| other.alias.name.value.eq_ignore_ascii_case(name);
-        match withs.last_mut() {
+        match with_clauses.last_mut() {
             Some((last, ctes)) if last == recursive && !ctes.iter().any(is_named) => {
                 ctes.push(ast.clone())
             },
-            _ => withs.push((*recursive, vec![ast.clone()])),
+            _ => with_clauses.push((*recursive, vec![ast.clone()])),
         }
     }
-    Some(withs)
+    Some(with_clauses)
 }
 
 /// Whether `order_by` is `ORDER BY ALL`.
