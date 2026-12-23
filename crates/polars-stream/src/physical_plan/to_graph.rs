@@ -1303,6 +1303,10 @@ fn to_graph_rec<'a>(
                                 | IRAggExpr::FirstNonNull(_)
                                 | IRAggExpr::Last(_)
                                 | IRAggExpr::LastNonNull(_)
+                                | IRAggExpr::Implode {
+                                    maintain_order: true,
+                                    ..
+                                }
                         )
                     );
                     let (reduction, input_nodes) =

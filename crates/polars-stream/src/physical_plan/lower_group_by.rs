@@ -18,7 +18,7 @@ use polars_plan::plans::{
     AExpr, CanonicalExprId, CanonicalExprMap, IR, IRAggExpr, IRFunctionExpr, write_group_by,
 };
 use polars_plan::prelude::*;
-use polars_plan::utils::rename_columns;
+use polars_plan::utils::{has_aexpr, rename_columns};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
@@ -233,7 +233,7 @@ fn replace_elementwise_components(
     } else {
         let aexpr = expr_arena.get(expr).clone();
         let mut inputs = Vec::new();
-        aexpr.inputs_rev(&mut inputs);
+        aexpr.inputs_rev_strict(&mut inputs);
         inputs.reverse();
 
         for input in &mut inputs {
@@ -448,6 +448,14 @@ fn try_lower_elementwise_scalar_agg_expr(
         } => {
             // @TODO: Reflect the lowering result of `expr` into the respective
             // StructField lowering calls.
+            let reads_field = |ae: &AExpr| matches!(ae, AExpr::StructField(_));
+            if evaluation
+                .iter()
+                .any(|e| has_aexpr(e.node(), expr_arena, reads_field))
+            {
+                return None;
+            }
+
             let (expr, evaluation, variant) = (*expr, evaluation.clone(), *variant);
             let expr = lower_rec!(expr)?;
 
@@ -692,10 +700,7 @@ fn try_lower_elementwise_scalar_agg_expr(
                 | IRAggExpr::Var(..)
                 | IRAggExpr::Std(..)
                 | IRAggExpr::Count { .. }
-                | IRAggExpr::Implode {
-                    maintain_order: false,
-                    ..
-                } => Some(replace_agg_uniq!(expr)),
+                | IRAggExpr::Implode { .. } => Some(replace_agg_uniq!(expr)),
                 IRAggExpr::NUnique(uniq_input) => {
                     // `drop_nulls().n_unique()` is the count of the non-null unique values.
                     let (uniq_input, include_nulls) = match expr_arena.get(*uniq_input) {
@@ -769,11 +774,7 @@ fn try_lower_elementwise_scalar_agg_expr(
                     let count_node = expr_arena.add(AExpr::Agg(count));
                     Some(replace_agg_uniq!(count_node))
                 },
-                IRAggExpr::Median(..)
-                | IRAggExpr::Implode {
-                    maintain_order: true,
-                    ..
-                } => None, // TODO: allow all aggregates,
+                IRAggExpr::Median(..) => None, // TODO: allow all aggregates,
             }
         },
         AExpr::Len => {

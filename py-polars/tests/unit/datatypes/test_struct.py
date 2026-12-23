@@ -2203,6 +2203,18 @@ def test_struct_with_fields_group_by(
             pl.field("x").reverse(),
             pl.DataFrame({"g": [10, 20], "s": [{"x": 10}, {"x": 30}]}),
         ),
+        (
+            pl.field("x").sum().alias("y"),
+            pl.DataFrame(
+                {"g": [10, 20], "s": [{"x": 10, "y": 10}, {"x": 30, "y": 30}]}
+            ),
+        ),
+        (
+            pl.field("x").implode().alias("y"),
+            pl.DataFrame(
+                {"g": [10, 20], "s": [{"x": 10, "y": [10]}, {"x": 30, "y": [30]}]}
+            ),
+        ),
     ],
 )
 @pytest.mark.parametrize("maintain_order", [False, True])
@@ -2968,3 +2980,14 @@ def test_struct_constructor_keys_missing_in_first_value_21314() -> None:
     ):
         with pytest.raises(TypeError, match="unexpected value"):
             pl.Series(values)
+
+
+def test_struct_with_fields_group_by_first() -> None:
+    lf = pl.LazyFrame({"g": [10, 10, 20], "s": [{"x": 10}, {"x": 20}, {"x": 30}]})
+    out = (
+        lf.group_by("g")
+        .agg(pl.col("s").struct.with_fields(pl.field("x").reverse()).first())
+        .collect()
+    )
+    expected = pl.DataFrame({"g": [10, 20], "s": [{"x": 20}, {"x": 30}]})
+    assert_frame_equal(out, expected, check_row_order=False)
