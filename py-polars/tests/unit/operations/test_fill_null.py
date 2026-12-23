@@ -43,16 +43,14 @@ def test_fill_null_enum_values(engine: EngineType) -> None:
         schema={"s": dtype, "f": pl.String},
     )
 
-    # only the values that fill a null should be in the Enum.
+    # Only values used to fill a null need to be in the Enum.
+    fill_null = pl.col("s").fill_null
     for fill in ["c", pl.col("f")]:
-        result = lf.select(pl.col("s").fill_null(fill)).collect(engine=engine)
+        result = lf.select(fill_null(fill)).collect(engine=engine)
         assert_frame_equal(result, pl.DataFrame({"s": ["a", "c"]}, schema={"s": dtype}))
 
-    with pytest.raises(
-        InvalidOperationError,
-        match="conversion from `str` to `enum` failed",
-    ):
-        lf.select(pl.col("s").fill_null("absent")).collect(engine=engine)
+    with pytest.raises(InvalidOperationError, match="from `str` to `enum` failed"):
+        lf.select(fill_null("absent")).collect(engine=engine)
 
     s = pl.Series(["a", "b"], dtype=dtype)
     assert_series_equal(s.fill_null("absent"), s)
@@ -77,24 +75,17 @@ def test_fill_null_categorical_adds_only_used_values(
         scalar=s.fill_null(pl.col("scalar")),
         literal=s.fill_null(used_literal),
     ).collect(engine=engine)
-    assert result.to_dict(as_series=False) == {
-        "column": ["a", used_column],
-        "scalar": ["a", scalar],
-        "literal": ["a", used_literal],
-    }
     assert result.schema == {"column": dtype, "scalar": dtype, "literal": dtype}
+    assert result.rows() == [("a", "a", "a"), (used_column, scalar, used_literal)]
     assert all(value in cats for value in (used_column, used_literal, scalar))
     assert all(value not in cats for value in (unused_column, unused_literal))
 
 
 def test_fill_null_categorical_scalar_with_string_series() -> None:
     dtype = pl.Categorical(pl.Categories.random())
-    result = pl.select(
-        pl.lit(None, dtype=dtype).fill_null(pl.lit(pl.Series(["x", "y"])))
-    )
-    assert_series_equal(
-        result.to_series(), pl.Series("literal", ["x", "y"], dtype=dtype)
-    )
+    expr = pl.lit(None, dtype=dtype).fill_null(pl.lit(pl.Series(["x", "y"])))
+    expected = pl.Series("literal", ["x", "y"], dtype=dtype)
+    assert_series_equal(pl.select(expr).to_series(), expected)
 
 
 def test_fill_null_categorical_full_categories_raises() -> None:

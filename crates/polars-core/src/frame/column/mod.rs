@@ -1481,6 +1481,8 @@ impl Column {
             } else {
                 Self::full_null(self.name().clone(), self.len(), self.dtype())
             }
+        } else if let Self::Dictionary(d) = self {
+            d.mask(validity).into_column()
         } else {
             Column::from(self.as_materialized_series().mask(validity))
         }

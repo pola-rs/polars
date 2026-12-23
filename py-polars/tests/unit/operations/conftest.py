@@ -1,18 +1,14 @@
 from __future__ import annotations
 
-from typing import cast
-
 import pytest
 
 import polars as pl
 
 
-@pytest.fixture(
-    params=[
-        pytest.param(pl.Categories.random, id="own"),
-        pytest.param(pl.Categories, id="global"),
-        pytest.param(lambda: pl.Categories.random(physical=pl.UInt8), id="uint8"),
-    ]
-)
+@pytest.fixture(params=["own", "global", "uint8"])
 def category_mapping(request: pytest.FixtureRequest) -> pl.Categories:
-    return cast("pl.Categories", request.param())
+    if request.param == "global":
+        return pl.Categories()
+    if request.param == "uint8":
+        return pl.Categories.random(physical=pl.UInt8)
+    return pl.Categories.random()

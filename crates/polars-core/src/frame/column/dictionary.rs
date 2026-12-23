@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use polars_arrow::array::{Array, MutableBinaryViewArray, Utf8ViewArray};
+use polars_arrow::bitmap::Bitmap;
 use polars_buffer::Buffer;
 use polars_error::{PolarsResult, polars_ensure};
 use polars_utils::aliases::{InitHashMaps, PlHashMap, PlRandomState};
@@ -414,6 +415,11 @@ impl DictionaryColumn {
         Ok(self.with_order_kept(self.codes.filter(filter)?))
     }
 
+    pub(super) fn mask(&self, validity: &Bitmap) -> Self {
+        let codes = self.codes.clone().into_series().mask(validity);
+        self.with_codes(codes.u32().unwrap().clone())
+    }
+
     /// # Safety
     /// The indices must be in bounds.
     pub unsafe fn take_unchecked(&self, indices: &IdxCa) -> Self {
@@ -588,7 +594,7 @@ impl DictionaryColumn {
         // `slot_of(code, next)` is the position of `code`, `next` if it is new.
         fn assign(
             codes: &[u32],
-            validity: Option<&polars_arrow::bitmap::Bitmap>,
+            validity: Option<&Bitmap>,
             max_used: usize,
             mut slot_of: impl FnMut(u32, u32) -> u32,
         ) -> Option<(Vec<IdxSize>, Vec<u32>)> {
@@ -684,7 +690,7 @@ impl DictionaryColumn {
                 row_slots
                     .iter()
                     .map(|s| unsafe { ov.get_bit_unchecked(*s as usize) })
-                    .collect::<polars_arrow::bitmap::Bitmap>()
+                    .collect::<Bitmap>()
             });
             let dict = SharedDictionary::new(out.clone().with_validity(None));
             let codes =
@@ -1001,6 +1007,18 @@ mod test {
         let d = out.as_dictionary_column().expect("stays coded");
         assert_eq!(d.dict().len(), 5);
         assert_eq!(out.str().unwrap().get(8), Some("value-21"));
+    }
+
+    #[test]
+    fn mask_keeps_dictionary_codes() {
+        let col = dict_column(&["bad", "1"], &[Some(0), Some(1), None, Some(1)]);
+        let masked = col
+            .into_column()
+            .mask(&Bitmap::from([false, true, true, true]));
+        let d = masked.as_dictionary_column().unwrap();
+        assert_eq!(d.used_codes(1).unwrap().0, [1]);
+        let out = masked.strict_cast(&DataType::Int64).unwrap();
+        assert_eq!(out.null_count(), 2);
     }
 
     #[test]

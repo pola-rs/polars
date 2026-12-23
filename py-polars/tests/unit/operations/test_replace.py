@@ -85,6 +85,7 @@ def test_replace_categorical_absent_old_adds_no_categories(
     cats = category_mapping
     dtype = pl.Categorical(cats)
     lf = pl.LazyFrame({"s": ["a", "b"]}, schema={"s": dtype})
+    replace = pl.col("s").replace
 
     absent, unused, new = (f"{name}-{uuid4()}" for name in ("absent", "unused", "new"))
     enum_old = pl.Series([absent, "a"], dtype=pl.Enum([absent, "a"]))
@@ -93,33 +94,31 @@ def test_replace_categorical_absent_old_adds_no_categories(
     known_absent = pl.Series(["known_absent"], dtype=dtype)
 
     for expr, expected in [
-        (pl.col("s").replace("a", new), [new, "b"]),
-        (pl.col("s").replace(absent, unused), ["a", "b"]),
-        (pl.col("s").replace([absent, "b"], "a"), ["a", "a"]),
-        (pl.col("s").replace([absent, "a"], [unused, "b"]), ["b", "b"]),
-        (pl.col("s").replace(enum_old, [unused, "b"]), ["b", "b"]),
-        (pl.col("s").replace(cat_old, [unused, "b"]), ["b", "b"]),
-        (pl.col("s").replace(known_absent, unused), ["a", "b"]),
-        (pl.col("s").replace(["known_absent", "a"], [unused, "b"]), ["b", "b"]),
-        (pl.col("s").replace(None, unused), ["a", "b"]),
+        (replace("a", new), [new, "b"]),
+        (replace(absent, unused), ["a", "b"]),
+        (replace([absent, "b"], "a"), ["a", "a"]),
+        (replace([absent, "a"], [unused, "b"]), ["b", "b"]),
+        (replace(enum_old, [unused, "b"]), ["b", "b"]),
+        (replace(cat_old, [unused, "b"]), ["b", "b"]),
+        (replace(known_absent, unused), ["a", "b"]),
+        (replace(["known_absent", "a"], [unused, "b"]), ["b", "b"]),
+        (replace(None, unused), ["a", "b"]),
     ]:
         result = lf.select(expr).collect(engine=engine)
         assert_frame_equal(result, pl.DataFrame({"s": expected}, schema={"s": dtype}))
 
-    lfr = lf.select(pl.col("s").replace([absent, "a"], ["x", "y", "z"]))
-    with pytest.raises(InvalidOperationError, match="must have the same length"):
-        lfr.collect(engine=engine)
+    with pytest.raises(InvalidOperationError, match="same length"):
+        lf.select(replace([absent, "a"], ["x", "y", "z"])).collect(engine=engine)
 
+    # An unmatched key still requires a valid `new` value.
     with pytest.raises(ComputeError, match="to cat is not supported"):
-        # `new` values are still checked when their keys can't match.
-        lf.select(pl.col("s").replace(absent, 5)).collect(engine=engine)
+        lf.select(replace(absent, 5)).collect(engine=engine)
 
+    expr = pl.col("s").replace_strict(
+        {"a": "x", "b": "x", absent: "bad"}, return_dtype=pl.Enum(["x"])
+    )
     with pytest.raises(InvalidOperationError, match="from `str` to `enum` failed"):
-        lf.select(
-            pl.col("s").replace_strict(
-                {"a": "x", "b": "x", absent: "bad"}, return_dtype=pl.Enum(["x"])
-            )
-        ).collect(engine=engine)
+        lf.select(expr).collect(engine=engine)
 
     assert absent not in cats
     assert unused not in cats
@@ -128,10 +127,11 @@ def test_replace_categorical_absent_old_adds_no_categories(
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 def test_replace_enum_absent_old_raises(engine: EngineType) -> None:
     lf = pl.LazyFrame({"s": ["a", "b"]}, schema={"s": pl.Enum(["a", "b", "c"])})
+    replace = pl.col("s").replace
     for expr in [
-        pl.col("s").replace("absent", "a"),
-        pl.col("s").replace(["absent", "b"], "a"),
-        pl.col("s").replace({"absent": "a", "b": "a"}),
+        replace("absent", "a"),
+        replace(["absent", "b"], "a"),
+        replace({"absent": "a", "b": "a"}),
         pl.col("s").replace_strict({"absent": "x", "a": "y", "b": "z"}, default="d"),
     ]:
         with pytest.raises(

@@ -160,39 +160,38 @@ def test_replace_strict_categorical_absent_old_adds_no_categories(
 
     lf = pl.LazyFrame({"s": ["a", "b", None]}, schema={"s": dtype})
     lf_null = pl.LazyFrame({"s": [None, None]}, schema={"s": dtype})
-    lf_one = pl.LazyFrame({"s": ["a"]}, schema={"s": dtype})
+    lf_one = lf.head(1)
     lf_one_null = pl.LazyFrame({"s": ["a", None]}, schema={"s": dtype})
 
     per_row = pl.Series(["unused", "b", "a"])
     replace = pl.col("s").replace_strict
     replace_cat = partial(replace, return_dtype=dtype)
 
-    cases: list[tuple[pl.LazyFrame, pl.Expr, list[Any], PolarsDataType]] = [
-        (lf, replace({"x": "1", "a": "2", "b": "3"}), ["2", "3", None], pl.String),
-        (lf, replace({"x": "1", "y": "2"}, default="0"), ["0", "0", "0"], pl.String),
-        (lf, replace_cat({"x": "y", "a": "b", "b": "a"}), ["b", "a", None], dtype),
-        (lf, replace_cat({"x": "y", "a": "b"}, default="a"), ["b", "a", "a"], dtype),
-        (lf, replace_cat("x", "y", default="a"), ["a", "a", "a"], dtype),
-        (lf_null, replace_cat("x", "y"), [None, None], dtype),
-        (lf_one, replace_cat({"a": "a", "x": "unused"}, default="x"), ["a"], dtype),
-        (lf, replace_cat({"a": "a"}, default=per_row), ["a", "b", "a"], dtype),
-        (
-            lf,
-            replace_cat({"a": None, "b": "a"}, default=per_row),
-            [None, "a", "a"],
-            dtype,
-        ),
-    ]
-    for frame, expr, expected, out_dtype in cases:
+    def check(
+        frame: pl.LazyFrame,
+        expr: pl.Expr,
+        expected: list[Any],
+        out_dtype: PolarsDataType = dtype,
+    ) -> None:
         result = frame.select(expr).collect(engine=engine)
         assert result["s"].to_list() == expected
         assert result.schema == {"s": out_dtype}
 
+    check(lf, replace({"x": "1", "a": "2", "b": "3"}), ["2", "3", None], pl.String)
+    check(lf, replace({"x": "1", "y": "2"}, default="0"), ["0"] * 3, pl.String)
+    check(lf, replace_cat({"x": "y", "a": "b", "b": "a"}), ["b", "a", None])
+    check(lf, replace_cat({"x": "y", "a": "b"}, default="a"), ["b", "a", "a"])
+    check(lf, replace_cat("x", "y", default="a"), ["a"] * 3)
+    check(lf, replace_cat({"a": "a"}, default=per_row), ["a", "b", "a"])
+    check(lf, replace_cat({"a": None, "b": "a"}, default=per_row), [None, "a", "a"])
+    check(lf_one, replace_cat({"a": "a", "x": "unused"}, default="x"), ["a"])
+    check(lf_null, replace_cat("x", "y"), [None, None])
+    for mapping in ({}, {"a": "x"}):
+        check(lf.head(0), replace_cat(mapping, default="unused"), [])
+
     for nested_dtype in (pl.List(pl.Int64), pl.Array(pl.Int64, 1)):
         expr = replace(["a", "x"], [[1], [2]], return_dtype=nested_dtype)
-        result = lf_one_null.select(expr).collect(engine=engine)
-        assert result["s"].to_list() == [[1], None]
-        assert result.schema == {"s": nested_dtype}
+        check(lf_one_null, expr, [[1], None], nested_dtype)
 
     for expr in [replace({"x": "ignored", "a": "b"}), replace_cat("x", "ignored")]:
         with pytest.raises(InvalidOperationError, match="incomplete mapping"):
@@ -205,8 +204,7 @@ def test_replace_strict_categorical_absent_old_adds_no_categories(
     assert colliding.replace_strict({"a": 1, "b": 2}).to_list() == [1, 2]
 
     out = pl.Series("__POLARS_REPLACE_NEW", [None], dtype=dtype).replace_strict("x", 5)
-    assert out.to_list() == [None]
-    assert out.dtype == pl.Int32
+    assert_series_equal(out, pl.Series("__POLARS_REPLACE_NEW", [None], dtype=pl.Int32))
     assert cats.to_series().to_list() == ["a", "b"]
 
     # Nested `new` values, and an unused `default`, are still cast and checked in full.
@@ -263,6 +261,30 @@ def test_replace_strict_empty_mapping_default() -> None:
     result = df.select(pl.col("int").replace_strict(mapping, default=pl.lit("A")))
     expected = pl.DataFrame({"int": ["A", "A", "A", "A"]})
     assert_frame_equal(result, expected)
+
+
+def test_replace_strict_empty_with_full_categories() -> None:
+    dtype = pl.Categorical(pl.Categories.random(physical=pl.UInt8))
+    empty = pl.Series([str(i) for i in range(255)], dtype=dtype).clear()
+    replace = partial(empty.replace_strict, default="unused", return_dtype=dtype)
+    assert_series_equal(replace({}), empty)
+    with pytest.raises(InvalidOperationError, match="duplicates"):
+        replace(["0", "0"], "1")
+
+
+def test_replace_strict_pruned_list_with_nulls() -> None:
+    # Slicing keeps "a" in the mapping. Pruning "x" leaves one replacement.
+    s = pl.Series(["a", None, None], dtype=pl.Categorical(pl.Categories.random()))
+    payload = list(range(256))
+    result = s[1:].replace_strict(["a", "x"], [payload, payload])
+    assert result.to_list() == [None, None]
+    assert result.estimated_size() < len(payload) * 8
+
+
+def test_replace_strict_single_replacement_with_nulls() -> None:
+    result = pl.Series([1, None, 1]).replace_strict(1, 7)
+    assert result.to_list() == [7, None, 7]
+    assert result.n_unique() == 2
 
 
 def test_replace_strict_int_to_int_df() -> None:

@@ -41,14 +41,25 @@ fn prepare_replacements(
         empty_as_null: false,
         keep_nulls: true,
     };
-    Ok((old.explode(options)?, new.explode(options)?))
+    let old = old.explode(options)?;
+    let new = new.explode(options)?;
+    // Check the original mapping before dropping any keys and their paired values.
+    if !old.is_empty() {
+        polars_ensure!(
+            old.n_unique()? == old.len(),
+            InvalidOperation: "`old` input for `replace` must not contain duplicates"
+        );
+        polars_ensure!(
+            new.len() == 1 || new.len() == old.len(),
+            InvalidOperation: "`new` input for `replace` must have the same length as `old` or have length 1"
+        );
+    }
+    Ok((old, new))
 }
 
 /// Replace values by different values of the same data type.
 pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult<Series> {
     let (old, new) = prepare_replacements("replace", s, old, new, None)?;
-
-    validate_old(&old)?;
     let (old, new) = drop_unused_keys(s, old, new, Some(s.dtype()), CastOptions::Strict)?;
     if old.is_empty() {
         return Ok(s.clone());
@@ -77,7 +88,6 @@ pub fn replace_or_default(
         default.len() == s.len() || default.len() == 1,
         InvalidOperation: "`default` input for `replace_strict` must have the same length as the input or have length 1"
     );
-    validate_old(&old)?;
 
     let return_dtype = match return_dtype {
         Some(dtype) => dtype,
@@ -90,6 +100,9 @@ pub fn replace_or_default(
     };
     let (old, new) = drop_unused_keys(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
     if old.is_empty() {
+        if s.is_empty() {
+            return Ok(Series::new_empty(s.name().clone(), &return_dtype));
+        }
         return default.cast(&return_dtype)?.broadcast_owned_to(s.len());
     }
 
@@ -117,7 +130,6 @@ pub fn replace_strict(
         );
         return Ok(s.clone());
     }
-    validate_old(&old)?;
 
     // Extra check because strict_cast is too permissive, e.g. allows string -> struct cast.
     if old.dtype().can_cast_to(s.dtype()) != Some(true) {
@@ -137,15 +149,6 @@ pub fn replace_strict(
     };
 
     replace_values(s, old, new, None)
-}
-
-/// Validate the `old` input.
-fn validate_old(old: &Series) -> PolarsResult<()> {
-    polars_ensure!(
-        old.n_unique()? == old.len(),
-        InvalidOperation: "`old` input for `replace` must not contain duplicates"
-    );
-    Ok(())
 }
 
 /// Whether a cast can add categories. False for nested dtypes, which are cast in full to check them.
@@ -197,7 +200,6 @@ fn drop_unused_keys(
             // A single `new` value is only kept while a key is.
             new.slice(0..usize::from(kept.any()))
         } else {
-            validate_new(&new, &old)?;
             new.filter(&kept)?
         };
         return Ok((known.filter(&kept)?, new));
@@ -221,13 +223,14 @@ fn replace_values(
             return zip_with_default(&new, &mask, default);
         }
         ensure_all_replaced(&mask, s, old.has_nulls(), true)?;
-        return Ok(mask.rechunk_validity().map_or_else(
-            || new.new_from_index(0, s.len()),
-            |validity| new.mask(&validity),
-        ));
+        if !mask.has_nulls() {
+            return Ok(new.new_from_index(0, s.len()));
+        }
+        // Broadcasting before masking would copy even large lists into null rows.
+        let nulls = Series::full_null(new.name().clone(), s.len(), new.dtype());
+        return new.zip_with(&mask, &nulls);
     }
 
-    validate_new(&new, &old)?;
     let old_has_null = old.has_nulls();
     let add_mask = default.is_none() || new.has_nulls();
     let joined = join_replacer(s, old, new, add_mask)?;
@@ -310,15 +313,6 @@ fn join_replacer(s: &Series, old: Series, new: Series, mask: bool) -> PolarsResu
         )
 }
 
-/// Validate the `new` input.
-fn validate_new(new: &Series, old: &Series) -> PolarsResult<()> {
-    polars_ensure!(
-        new.len() == old.len(),
-        InvalidOperation: "`new` input for `replace` must have the same length as `old` or have length 1"
-    );
-    Ok(())
-}
-
 /// Ensure that all values were replaced.
 fn ensure_all_replaced(
     mask: &BooleanChunked,
@@ -326,17 +320,9 @@ fn ensure_all_replaced(
     old_has_null: bool,
     check_all: bool,
 ) -> PolarsResult<()> {
-    let nulls_check = if old_has_null {
-        mask.null_count() == 0
-    } else {
-        mask.null_count() == s.null_count()
-    };
-    // Checking booleans is only relevant for the 'replace_by_single' path.
-    let bools_check = !check_all || mask.all();
-
-    let all_replaced = bools_check && nulls_check;
+    let expected_nulls = if old_has_null { 0 } else { s.null_count() };
     polars_ensure!(
-        all_replaced,
+        mask.null_count() == expected_nulls && (!check_all || mask.all()),
         InvalidOperation: "incomplete mapping specified for `replace_strict`\n\nHint: Pass a `default` value to set unmapped values."
     );
     Ok(())
