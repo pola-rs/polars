@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 import gc
+import heapq
 from itertools import count
 import os
 from pathlib import Path
@@ -10,8 +11,9 @@ import sys
 import tempfile
 import threading
 import time
-from types import FrameType, GeneratorType
+from types import CellType, FrameType, GeneratorType, TracebackType
 from unittest.mock import patch
+from weakref import ref
 
 try:
     import pytest
@@ -198,7 +200,7 @@ class WindowsHandleTrace:
                     )
                 return result
 
-            self.handle_type_id = id(TracedHandle)
+            self.handle_type = ref(TracedHandle)
             with (
                 patch.object(subprocess, "Handle", TracedHandle),
                 patch.object(subprocess.Popen, "_make_inheritable", duplicate),
@@ -239,50 +241,208 @@ class WindowsHandleTrace:
                     )
             self.flushed = end
 
-    def inspect_gc(self):
-        tracked_ids = {
-            (value, identity)
-            for _, original, original_id, duplicate, duplicate_id in self.pairs
-            for value, identity in ((original, original_id), (duplicate, duplicate_id))
-            if identity is not None
-        }
-        observations = []
-        objects = gc.get_objects()
-        for obj in objects:
+    def find_writers(self, process):
+        # CPython duplicates stdin, stdout, stderr in this order.
+        if id(process) != self.popen_id or len(self.pairs) != 3:
+            return None
+        handle_type = self.handle_type()
+        if handle_type is None:
+            return None
+        for frame in gc.get_objects():
             if (
-                id(type(obj)) == self.handle_type_id
-                and (int(obj), getattr(obj, "trace_id", None)) in tracked_ids
+                type(frame) is not FrameType
+                or frame.f_code is not self.get_handles_code
             ):
-                referrers = sorted(
-                    {
-                        referrer_name(ref)
-                        for ref in gc.get_referrers(obj)
-                        if ref is not objects
-                    }
-                )
-                observations.append(
-                    f"gc-handle value={int(obj)} id={obj.trace_id} "
-                    f"closed={obj.closed} referrers={','.join(referrers) or '-'}"
-                )
-            elif (
-                type(obj) is FrameType
-                and obj.f_code is self.get_handles_code
-                and id(obj.f_locals.get("self")) == self.popen_id
+                continue
+            local = frame.f_locals
+            if local.get("self") is not process:
+                continue
+            close_fds = local.get("err_close_fds")
+            if type(close_fds) is not list:
+                continue
+            writers = []
+            for index, name in ((1, "c2pwrite"), (2, "errwrite")):
+                _, value, trace_id, dup_value, dup_id = self.pairs[index]
+                duplicate = local.get(name)
+                if not (
+                    type(duplicate) is handle_type
+                    and duplicate.trace_id == dup_id
+                    and int(duplicate) == dup_value
+                    and duplicate.closed
+                ):
+                    break
+                matches = [
+                    fd
+                    for fd in close_fds
+                    if type(fd) is handle_type
+                    and fd.trace_id == trace_id
+                    and int(fd) == value
+                ]
+                if len(matches) != 1:
+                    break
+                writers.append(matches[0])
+            if len(writers) == 2 and writers[0] is not writers[1]:
+                return frame, close_fds, *writers
+        return None
+
+    def inspect_writers(self, process):
+        match = self.find_writers(process)
+        if match is None:
+            return None, ["writer-match found=False"]
+        frame, close_fds, stdout, stderr = match
+        identity = tuple(map(id, match))
+        observations = [
+            f"writer-match frame_id={id(frame)} list_id={id(close_fds)} "
+            f"stdout_id={stdout.trace_id} stdout_open={not stdout.closed} "
+            f"stderr_id={stderr.trace_id} stderr_open={not stderr.closed} "
+            f"frame_trace_present={frame.f_trace is not None}"
+        ]
+        observations.extend(referrer_graph(frame, close_fds, id(match)))
+        return identity, observations
+
+    def probe_stall(self, process, done, mark):
+        identity, observations = self.inspect_writers(process)
+        for observation in observations:
+            mark(observation)
+        # The inspection returns only IDs and log strings. Drop every inspection
+        # reference before collecting so diagnostic objects cannot keep pipes open.
+        mark(f"gc-collect-begin enabled={gc.isenabled()} debug_flags={gc.get_debug()}")
+        collected = gc.collect()
+        mark(f"gc-collect-end collected={collected}")
+        self.flush(mark)
+        match = self.find_writers(process) if identity is not None else None
+        if match is None or tuple(map(id, match)) != identity:
+            mark("writer-post-gc same_match=False")
+            return
+
+        frame, close_fds, stdout, stderr = match
+        mark(
+            f"writer-post-gc same_match=True stdout_open={not stdout.closed} "
+            f"stderr_open={not stderr.closed}"
+        )
+        stdout_reader = process.stdout_thread
+        stderr_reader = process.stderr_thread
+        if (
+            stdout.closed
+            or stderr.closed
+            or not stdout_reader.is_alive()
+            or not stderr_reader.is_alive()
+            or process.poll() != 0
+            or done.is_set()
+        ):
+            return
+
+        for name, writer, reader in (
+            ("stderr", stderr, stderr_reader),
+            ("stdout", stdout, stdout_reader),
+        ):
+            if (
+                done.is_set()
+                or writer.closed
+                or not reader.is_alive()
+                or frame.f_locals.get("err_close_fds") is not close_fds
+                or not any(fd is writer for fd in close_fds)
             ):
-                observations.append(f"gc-frame code=_get_handles id={id(obj)}")
-        return observations
+                mark(f"writer-probe-skipped stream={name}")
+                return
+            try:
+                writer.Close()
+            except OSError:
+                mark(f"writer-probe-close-error stream={name}")
+                return
+            self.flush(mark)
+            reader.join(timeout=1)
+            mark(
+                f"writer-probe-after-close stream={name} "
+                f"stdout_reader_alive={stdout_reader.is_alive()} "
+                f"stderr_reader_alive={stderr_reader.is_alive()}"
+            )
 
 
-def referrer_name(ref):
-    if type(ref) is FrameType:
-        name = ref.f_code.co_name
-    elif type(ref) is GeneratorType:
-        name = ref.gi_code.co_name
-    else:
-        name = type(ref).__name__
+def safe_type_name(obj_type):
+    name = type.__dict__["__name__"].__get__(obj_type, type)
     return (
         name if name.isascii() and name.isidentifier() and len(name) <= 64 else "other"
     )
+
+
+def node_label(obj):
+    obj_type = type(obj)
+    label = f"type={safe_type_name(obj_type)} id={id(obj)}"
+    line = None
+    if obj_type is FrameType:
+        frame = obj
+    elif obj_type is TracebackType:
+        frame = obj.tb_frame
+        line = obj.tb_lineno
+    elif obj_type is GeneratorType:
+        frame = obj.gi_frame
+    else:
+        frame = None
+    if frame is not None:
+        code = frame.f_code.co_name
+        if code.isascii() and code.isidentifier() and len(code) <= 64:
+            label += f" code={code}"
+        label += f" line={frame.f_lineno if line is None else line}"
+    return label
+
+
+def referrer_graph(frame, close_fds, match_id):
+    # The pending heap stores IDs only. Ignore the map that owns the pending
+    # objects and all diagnostic frames above this call.
+    pending = {id(frame): frame, id(close_fds): close_fds}
+    diagnostic = {id(pending), match_id}
+    diagnostic_frame = sys._getframe(1)
+    while diagnostic_frame is not None:
+        diagnostic.add(id(diagnostic_frame))
+        diagnostic_frame = diagnostic_frame.f_back
+    seen = set(pending)
+    queue = [(0, 0, id(frame)), (0, 0, id(close_fds))]
+    heapq.heapify(queue)
+    deadline = time.monotonic() + 10
+    scans = 0
+    edges = 0
+    observations = []
+    while queue and scans < 32 and edges < 128 and time.monotonic() < deadline:
+        _, depth, identity = heapq.heappop(queue)
+        node = pending.pop(identity)
+        if depth == 12:
+            continue
+        scans += 1
+        referrers = gc.get_referrers(node)
+        for parent in referrers:
+            if time.monotonic() >= deadline or edges >= 128:
+                break
+            parent_id = id(parent)
+            if parent_id in diagnostic:
+                continue
+            parent_type = type(parent)
+            if parent_type is FrameType or parent_type is TracebackType:
+                priority = 0
+            elif (
+                parent_type is CellType
+                or parent_type is GeneratorType
+                or issubclass(parent_type, BaseException)
+            ):
+                priority = 1
+            elif any(
+                parent_type is container
+                for container in (dict, list, tuple, set, frozenset)
+            ):
+                priority = 2
+            else:
+                priority = 3
+            observations.append(
+                f"gc-edge depth={depth + 1} from_id={identity} {node_label(parent)}"
+            )
+            edges += 1
+            if parent_id not in seen:
+                seen.add(parent_id)
+                pending[parent_id] = parent
+                heapq.heappush(queue, (priority, depth + 1, parent_id))
+        del referrers
+    observations.append(f"gc-graph-end scans={scans} edges={edges}")
+    return observations
 
 
 @contextmanager
@@ -334,6 +494,13 @@ def trace_provider(mark, worker_pid):
             def communicate(*args, **kwargs):
                 del process.communicate
                 done = threading.Event()
+                sample_log_lock = threading.Lock()
+                sample_log_open = True
+
+                def sample_mark(event):
+                    with sample_log_lock:
+                        if sample_log_open:
+                            snapshot(event)
 
                 def sample():
                     captured_windows_state = False
@@ -344,12 +511,12 @@ def trace_provider(mark, worker_pid):
                         stderr = getattr(process, "stderr_thread", None)
                         stdout_alive = stdout.is_alive() if stdout else None
                         stderr_alive = stderr.is_alive() if stderr else None
-                        snapshot(
+                        sample_mark(
                             f"waiting poll={poll} stdout_reader_alive={stdout_alive} "
                             f"stderr_reader_alive={stderr_alive}"
                         )
                         if handles:
-                            handles.flush(snapshot)
+                            handles.flush(sample_mark)
                             if (
                                 poll == 0
                                 and stdout_alive
@@ -357,34 +524,47 @@ def trace_provider(mark, worker_pid):
                                 and not captured_gc
                             ):
                                 captured_gc = True
-                                observations = handles.inspect_gc()
-                                for observation in observations:
-                                    snapshot(observation)
-                                snapshot(
-                                    f"gc-collect-begin retained={len(observations)}"
+                                handles.probe_stall(process, done, sample_mark)
+                            if (
+                                not captured_windows_state
+                                and not done.is_set()
+                                and (
+                                    not captured_gc
+                                    or (stdout is not None and stdout.is_alive())
+                                    or (stderr is not None and stderr.is_alive())
                                 )
-                                collected = gc.collect()
-                                snapshot(f"gc-collect-end collected={collected}")
-                                handles.flush(snapshot)
-                            if not captured_windows_state:
+                            ):
                                 captured_windows_state = True
-                                snapshot("windows-snapshot-begin")
-                                windows_snapshot(process.pid, worker_pid, snapshot)
+                                sample_mark("windows-snapshot-begin")
+                                windows_snapshot(process.pid, worker_pid, sample_mark)
 
-                threading.Thread(target=sample, daemon=True).start()
-                mark(f"communicate-begin {label}")
+                def sample_safely():
+                    try:
+                        sample()
+                    except BaseException as exc:
+                        sample_mark(f"sampler-error type={safe_type_name(type(exc))}")
+
+                sampler = threading.Thread(target=sample_safely, daemon=True)
+                sampler.start()
+                snapshot("communicate-begin")
+                succeeded = False
                 try:
                     result = original_communicate(*args, **kwargs)
-                except BaseException:
-                    mark(f"communicate-error {label}")
-                    raise
-                else:
-                    mark(f"communicate-end {label} returncode={process.returncode}")
+                    succeeded = True
                     return result
                 finally:
                     done.set()
-                    if handles:
+                    sampler.join(timeout=25)
+                    with sample_log_lock:
+                        sample_log_open = False
+                    if sampler.is_alive():
+                        snapshot("sampler-join-timeout")
+                    elif handles:
                         handles.flush(snapshot)
+                    if succeeded:
+                        snapshot(f"communicate-end returncode={process.returncode}")
+                    else:
+                        snapshot("communicate-error")
 
             process.communicate = communicate
             return process

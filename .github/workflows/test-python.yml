@@ -149,9 +149,25 @@ jobs:
           path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/boto3-control/*.log
           if-no-files-found: error
 
+      - name: Trace retained setup frame (positive control)
+        id: retained-frame
+        if: &after-setup ${{ !cancelled() && steps.boto3-control.outcome != 'skipped' }}
+        timeout-minutes: 2
+        env:
+          POLARS_SQL_HELPER_TRACE_DIR: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/retained-frame
+        run: python ../.github/scripts/trace_boto_control.py --retain-setup-frame
+
+      - name: Upload retained setup frame traces
+        if: ${{ !cancelled() && steps.retained-frame.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-sql-retained-frame-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/retained-frame/*.log
+          if-no-files-found: error
+
       - name: Trace Windows pytest prefix (attempt 1)
         id: pytest-prefix-1
-        if: &after-setup ${{ !cancelled() && steps.boto3-control.outcome != 'skipped' }}
+        if: *after-setup
         timeout-minutes: 12
         env:
           POLARS_TIMEOUT_MS: 60000
