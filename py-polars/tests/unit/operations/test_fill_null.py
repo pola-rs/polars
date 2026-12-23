@@ -36,6 +36,17 @@ def test_fill_null_categorical_scalar_with_string_series() -> None:
     assert_series_equal(pl.select(expr).to_series(), expected)
 
 
+def test_fill_enum_in_unselected_ternary_branch() -> None:
+    frame = pl.LazyFrame({"f": ["ok", "invalid"] * 256})
+    fill = pl.lit(None, dtype=pl.Enum(["ok"])).fill_null(pl.col("f"))
+    expr = pl.when(pl.col("f") == "ok").then(fill)
+    for engine in ("in-memory", "streaming"):
+        assert (
+            frame.select(expr).collect(engine=engine).to_series().to_list()
+            == ["ok", None] * 256
+        )
+
+
 def test_fill_null_static_schema_4843() -> None:
     df1 = pl.DataFrame(
         {

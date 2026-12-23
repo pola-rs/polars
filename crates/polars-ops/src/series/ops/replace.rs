@@ -1,6 +1,5 @@
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
-use polars_core::series::arithmetic::coerce_lhs_rhs;
 use polars_core::utils::try_get_supertype;
 use polars_defs::join::{JoinArgs, JoinType};
 use polars_error::polars_ensure;
@@ -79,7 +78,7 @@ pub fn replace_or_default(
     return_dtype: Option<DataType>,
 ) -> PolarsResult<Series> {
     let (old, new) = prepare_replacements("replace_strict", s, old, new, Some(default))?;
-    let had_keys = !old.is_empty();
+    // A scalar zip coerces the replacement with the default even when no key matches.
     let was_multi = new.len() > 1;
 
     polars_ensure!(
@@ -97,28 +96,22 @@ pub fn replace_or_default(
     } else {
         default
     };
-    let (old, new) = cast_replacements(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
-    if s.is_empty() && had_keys && was_multi {
-        return Ok(Series::new_empty(s.name().clone(), new.dtype()));
+    if old.is_empty() {
+        if s.is_empty() && !cast_default {
+            return Ok(Series::new_empty(s.name().clone(), &return_dtype));
+        }
+        return default.cast(&return_dtype)?.broadcast_owned_to(s.len());
     }
+    let (old, new) = cast_replacements(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
     if was_multi && new.len() == 1 && new.dtype() != default.dtype() {
         let mask = s.equal_missing(&old)?;
         match mask.num_trues() {
-            0 => {},
+            0 => return replace_values(s, old.clear(), new.clear(), Some(default)),
             n if n == s.len() && !new.has_nulls() => return new.broadcast_owned_to(n),
             _ => return zip_with_default(&new, &mask, default),
         }
-    } else if !old.is_empty() {
-        return replace_values(s, old, new, Some(default));
     }
-    if had_keys && cast_default {
-        let default = coerce_lhs_rhs(&new.clear(), default)?.1.into_owned();
-        return default.broadcast_owned_to(s.len());
-    }
-    if s.is_empty() && !cast_default {
-        return Ok(Series::new_empty(s.name().clone(), &return_dtype));
-    }
-    default.cast(&return_dtype)?.broadcast_owned_to(s.len())
+    replace_values(s, old, new, Some(default))
 }
 
 /// Replace all values by different values.
@@ -171,11 +164,12 @@ fn cast_replacements(
     if old.is_empty() {
         return Ok((old, new));
     }
-    let old = if cast_may_add_categories(old.dtype(), s.dtype()) {
-        old
-    } else {
-        old.strict_cast(s.dtype())?
-    };
+    let old =
+        if cfg!(feature = "dtype-categorical") && cast_may_add_categories(old.dtype(), s.dtype()) {
+            old
+        } else {
+            old.strict_cast(s.dtype())?
+        };
     polars_ensure!(
         old.n_unique()? == old.len(),
         InvalidOperation: "`old` input for `replace` must not contain duplicates"
@@ -207,7 +201,7 @@ fn cast_replacements(
         }
         let old = known.filter(&kept)?;
         let filter = |new: Series| match new.len() {
-            1 if old.is_empty() => Ok(new.clear()),
+            1 if old.is_empty() && may_add => Ok(new.clear()),
             1 => Ok(new),
             _ => new.filter(&kept),
         };
@@ -230,11 +224,8 @@ fn replace_values(
     default: Option<&Series>,
 ) -> PolarsResult<Series> {
     if new.len() == 1 {
-        let mut mask = get_replacement_mask(s, &old)?;
+        let mask = get_replacement_mask(s, &old)?;
         if let Some(default) = default {
-            if old.has_nulls() {
-                mask = mask.fill_null_with_values(true)?;
-            }
             return zip_with_default(&new, &mask, default);
         }
         ensure_all_replaced(&mask, s, old.has_nulls())?;
@@ -292,16 +283,15 @@ fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> Po
 
 /// Get a boolean mask of which values in the original Series will be replaced.
 ///
-/// Null values are propagated to the mask.
+/// Null values propagate unless `old` explicitly contains a null key.
 fn get_replacement_mask(s: &Series, old: &Series) -> PolarsResult<BooleanChunked> {
-    if old.null_count() == old.len() {
+    if old.len() == 1 && old.has_nulls() {
         // Fast path for when users are using `replace(None, ...)` instead of `fill_null`.
         Ok(s.is_null())
     } else if old.len() == 1 {
         Ok(s.equal(old)?)
     } else {
-        let old = old.implode()?;
-        is_in(s, &old.into_series(), false)
+        is_in(s, &old.implode()?.into_series(), old.has_nulls())
     }
 }
 

@@ -381,7 +381,12 @@ impl AExpr {
                     _ => false,
                 },
                 #[cfg(feature = "replace")]
-                IRFunctionExpr::ReplaceStrict { .. } => true,
+                IRFunctionExpr::Replace | IRFunctionExpr::ReplaceStrict { .. } => true,
+                #[cfg(feature = "dtype-categorical")]
+                IRFunctionExpr::FillNull => match arena.get(input[1].node()) {
+                    AExpr::Literal(lv) if lv.is_scalar() => lv.extract_str().is_some(),
+                    _ => true,
+                },
                 #[cfg(feature = "dtype-decimal")]
                 IRFunctionExpr::DecimalArith { .. } => true,
                 IRFunctionExpr::TruncArith(_) => true,

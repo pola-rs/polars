@@ -229,6 +229,14 @@ def test_replace_used_categories(cats: pl.Categories) -> None:
         result = lf.select(expr).collect()
         assert_frame_equal(result, pl.DataFrame({"s": expected}, schema={"s": dtype}))
 
+    guarded = pl.LazyFrame({"s": ["a", "b"] * 256}, schema={"s": dtype})
+    expr = pl.when(pl.col("s") == "a").then(replace("b", unused))
+    for engine in ("in-memory", "streaming"):
+        assert (
+            guarded.select(expr).collect(engine=engine)["s"].to_list()
+            == ["a", None] * 256
+        )
+
     # Unmatched keys still require a valid mapping.
     with pytest.raises(InvalidOperationError, match="same length"):
         lf.select(replace([absent, "a"], ["x", "y", "z"])).collect()

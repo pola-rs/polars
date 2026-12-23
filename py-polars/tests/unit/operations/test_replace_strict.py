@@ -189,6 +189,8 @@ def test_replace_strict_used_categories() -> None:
     check(lf_one, replace_cat({"a": "a", "x": "unused"}, default="x"), ["a"])
     nulls = pl.LazyFrame({"s": [None, None]}, schema={"s": dtype})
     check(nulls, replace_cat("x", "y"), [None, None])
+    check(nulls, replace(["x", None], 9), [9, 9], pl.Int32())
+    check(nulls, replace(["a", None], 9), [9, 9], pl.Int32())
     for mapping in ({}, {"a": "x"}):
         check(lf.head(0), replace_cat(mapping, default="unused"), [])
 
@@ -304,19 +306,22 @@ def test_replace_strict_pruned_lists() -> None:
         assert result.to_list() == [payload] + [None] * 99
         assert result.estimated_size() < len(payload) * 16
 
-    with pytest.raises(
-        InvalidOperationError,
-        match=r"conversion from `decimal\[38,0\]` to `decimal\[38,1\]` failed",
-    ):
-        s.head(1).replace_strict(
-            {"x": [Decimal("0.1")]}, default=[Decimal("1e37")], return_dtype=pl.List
-        )
+    for new, default in (("0.1", "1e37"), ("1e37", "0.1")):
+        with pytest.raises(
+            InvalidOperationError,
+            match=r"conversion from `decimal\[38,0\]` to `decimal\[38,1\]` failed",
+        ):
+            s.head(1).replace_strict(
+                {"x": [Decimal(new)]}, default=[Decimal(default)], return_dtype=pl.List
+            )
 
 
 def test_replace_strict_single_replacement_with_nulls() -> None:
-    result = pl.Series([1, None, 1]).replace_strict(1, 7)
+    s = pl.Series([1, None, 1])
+    result = s.replace_strict(1, 7)
     assert result.to_list() == [7, None, 7]
     assert result.n_unique() == 2
+    assert s.replace_strict([1, None], 7).to_list() == [7] * 3
 
 
 def test_replace_strict_int_to_int_df() -> None:
