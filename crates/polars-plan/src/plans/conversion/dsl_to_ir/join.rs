@@ -2,7 +2,7 @@ use either::Either;
 use polars_arrow::legacy::error::PolarsResult;
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::error::feature_gated;
-use polars_core::utils::{get_numeric_upcast_supertype_lossless, try_get_supertype};
+use polars_core::utils::{get_numeric_upcast_supertype_lossless, get_supertype, try_get_supertype};
 use polars_defs::join::JoinValidation;
 use polars_utils::format_pl_smallstr;
 use polars_utils::itertools::Itertools;
@@ -306,10 +306,11 @@ pub fn resolve_join(
         let ltype = get_dtype!(lnode, &schema_left)?;
         let rtype = get_dtype!(rnode, &schema_right)?;
 
-        let cast_to = get_numeric_upcast_supertype_lossless(&ltype, &rtype);
-        #[cfg(feature = "dtype-extension")]
-        let cast_to =
-            cast_to.or_else(|| ltype.is_equivalent_extension(&rtype).then(|| ltype.clone()));
+        let cast_to = get_numeric_upcast_supertype_lossless(&ltype, &rtype).or_else(|| {
+            (ltype.is_extension() && rtype.is_extension() && ltype != rtype)
+                .then(|| get_supertype(&ltype, &rtype))
+                .flatten()
+        });
 
         if let Some(dtype) = cast_to {
             // We use overflowing cast to allow better optimization as we are casting to a known

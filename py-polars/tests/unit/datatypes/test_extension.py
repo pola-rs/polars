@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import io
 import pickle
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -227,12 +227,7 @@ def test_ext_concat_27512() -> None:
 
 
 class LengthExtension(pl.datatypes.BaseExtension):
-    """
-    A length with unit as metadata.
-
-    The idea here is that "m" and "metre" are the same unit, just written
-    differently, so they should be able to be combined.
-    """
+    """A length with a unit; "m", "metre" and "meter" mean the same."""
 
     def __init__(self, unit: str | None) -> None:
         super().__init__(name="testing.length", storage=pl.Float64, metadata=unit)
@@ -243,53 +238,184 @@ class LengthExtension(pl.datatypes.BaseExtension):
     ) -> LengthExtension:
         return cls(metadata)
 
-    def ext_equivalence_key(self) -> str | None:
-        unit = self.ext_metadata()
-        return "m" if unit == "metre" else unit
+    def ext_canonicalize(self) -> LengthExtension:
+        return M if self.ext_metadata() in ("metre", "meter") else self
 
 
 pl.register_extension_type("testing.length", LengthExtension)
 
 M = LengthExtension("m")
 METRE = LengthExtension("metre")
+METER = LengthExtension("meter")
 KM = LengthExtension("km")
 
 
-@pytest.mark.parametrize(
+def _coalesce(a: pl.Series, b: pl.Series) -> pl.Series:
+    # Columns, because a list literal is cast to the type of the other side.
+    df = pl.DataFrame({"a": a, "b": b})
+    return df.select(pl.coalesce("a", "b")).to_series()
+
+
+def _when_then(a: pl.Series, b: pl.Series) -> pl.Series:
+    df = pl.DataFrame({"a": a, "b": b, "mask": [True, False]})
+    return df.select(pl.when("mask").then("a").otherwise("b")).to_series()
+
+
+def _concat_relaxed(a: pl.Series, b: pl.Series) -> pl.Series:
+    return pl.concat([a.to_frame(), b.to_frame()], how="vertical_relaxed").to_series()
+
+
+def _concat_relaxed_streaming(a: pl.Series, b: pl.Series) -> pl.Series:
+    lf = pl.concat([a.to_frame().lazy(), b.to_frame().lazy()], how="vertical_relaxed")
+    return lf.collect(engine="streaming").to_series()
+
+
+def _full_join(a: pl.Series, b: pl.Series) -> pl.Series:
+    df = a.to_frame().join(b.to_frame(), on="x", how="full", coalesce=True)
+    return df.to_series()
+
+
+COMBINE_OPS = pytest.mark.parametrize(
     ("op", "expected"),
     [
-        (lambda a, b: pl.concat([a, b]), [1.0, None, 1.0, 2.0]),
-        (
-            lambda a, b: (
-                pl.concat([a.to_frame().lazy(), b.to_frame().lazy()])
-                .collect(engine="streaming")
-                .to_series()
-            ),
-            [1.0, None, 1.0, 2.0],
-        ),
-        (lambda a, b: a.to_frame().join(b.to_frame(), on="x").to_series(), [1.0]),
-        (lambda a, b: pl.select(pl.coalesce(a, b)).to_series(), [1.0, 2.0]),
-        (lambda a, b: a.fill_null(b), [1.0, 2.0]),
+        (_coalesce, [1.0, 2.0]),
+        (_when_then, [1.0, 2.0]),
+        (_concat_relaxed, [1.0, None, 1.0, 2.0]),
+        (_concat_relaxed_streaming, [1.0, None, 1.0, 2.0]),
+        (_full_join, [1.0, 2.0, None]),
     ],
 )
-def test_extension_equivalent_metadata(
-    op: Callable[[pl.Series, pl.Series], pl.Series], expected: list[float | None]
+
+
+@COMBINE_OPS
+@pytest.mark.parametrize(
+    ("left", "right", "result_dtype"),
+    [
+        (METRE, METER, M),
+        (METER, METRE, M),
+        (M, METRE, M),
+        (METRE, M, M),
+        (METRE, METRE, METRE),
+    ],
+)
+def test_extension_canonical_supertype(
+    op: Callable[[pl.Series, pl.Series], pl.Series],
+    expected: list[float | None],
+    left: LengthExtension,
+    right: LengthExtension,
+    result_dtype: LengthExtension,
 ) -> None:
-    a = pl.Series("x", [1.0, None], M)
-    b = pl.Series("x", [1.0, 2.0], METRE)
+    a = pl.Series("x", [1.0, None], left)
+    b = pl.Series("x", [1.0, 2.0], right)
 
     result = op(a, b)
 
+    assert result.dtype == result_dtype
+    values = result.ext.storage()
+    if op is _full_join:  # Does not guarantee an order.
+        values = values.sort(nulls_last=True)
+    assert values.to_list() == expected
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+def test_extension_canonical_join_keeps_key_dtypes(how: JoinStrategy) -> None:
+    left = pl.DataFrame({"x": [1.0, 2.0], "l": [10, 20]}, schema_overrides={"x": METRE})
+    right = pl.DataFrame({"y": [2.0, 1.0], "r": [2, 1]}, schema_overrides={"y": METER})
+
+    result = left.join(right, left_on="x", right_on="y", how=how, coalesce=False)
+
+    assert result.schema == {"x": METRE, "l": pl.Int64, "y": METER, "r": pl.Int64}
+    assert result.select("l", "r").sort("l").rows() == [(10, 1), (20, 2)]
+
+
+def test_extension_canonical_fill_null() -> None:
+    a = pl.Series("x", [1.0, None], METRE)
+    b = pl.Series("x", [1.0, 2.0], METER)
+
+    with pytest.warns(DeprecationWarning, match="supertype"):
+        result = a.fill_null(b)
+
     assert result.dtype == M
-    assert result.ext.storage().to_list() == expected
+    assert result.ext.storage().to_list() == [1.0, 2.0]
 
 
-def test_extension_non_equivalent_metadata() -> None:
-    a = pl.Series("x", [1.0], M)
-    b = pl.Series("x", [1.0], KM)
+def test_extension_canonical_strict_paths_raise() -> None:
+    a = pl.Series("x", [1.0], METRE)
+    b = pl.Series("x", [1.0], METER)
+
     with pytest.raises(pl.exceptions.SchemaError):
         pl.concat([a, b])
     with pytest.raises(pl.exceptions.SchemaError):
+        pl.concat([a.to_frame(), b.to_frame()])
+    with pytest.raises(pl.exceptions.SchemaError):
+        a.append(b)
+    with pytest.raises(pl.exceptions.SchemaError):
+        a.extend(b)
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        a.to_frame("a").select(pl.col("a").index_of(pl.lit(b).first()))
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_extension_canonical_cast(strict: bool) -> None:
+    s = pl.Series("x", [1.0, None], METRE)
+
+    result = s.cast(M, strict=strict)
+    assert result.dtype == M
+    assert result.ext.storage().to_list() == [1.0, None]
+
+    with pytest.raises(pl.exceptions.ComputeError, match="cannot cast extension"):
+        s.cast(METER, strict=strict)
+    with pytest.raises(pl.exceptions.ComputeError, match="cannot cast extension"):
+        result.cast(METRE, strict=strict)
+
+
+def test_extension_different_canonical_raises() -> None:
+    a = pl.Series("x", [1.0], M)
+    b = pl.Series("x", [1.0], KM)
+
+    for how in ("vertical", "vertical_relaxed"):
+        with pytest.raises(pl.exceptions.SchemaError):
+            pl.concat([a.to_frame(), b.to_frame()], how=how)  # type: ignore[arg-type]
+    with pytest.raises(pl.exceptions.SchemaError):
         a.to_frame().join(b.to_frame(), on="x")
     with pytest.raises(pl.exceptions.SchemaError):
-        pl.select(pl.coalesce(a, b))
+        _coalesce(a, b)
+
+
+def test_extension_canonical_different_storage_raises() -> None:
+    class AnyStorage(pl.datatypes.BaseExtension):
+        def ext_canonicalize(self) -> AnyStorage:
+            return AnyStorage(self.ext_name(), self.ext_storage(), "canonical")
+
+    name = "testing.any_storage"
+    pl.register_extension_type(name, AnyStorage)
+    try:
+        a = pl.Series("x", [1.0], AnyStorage(name, pl.Float64, "a"))
+        b = pl.Series("x", [1], AnyStorage(name, pl.Int64, "b"))
+
+        with pytest.raises(pl.exceptions.SchemaError):
+            _coalesce(a, b)
+        with pytest.raises(pl.exceptions.ComputeError, match="cannot cast extension"):
+            a.cast(AnyStorage(name, pl.Int64, "canonical"))
+        a.cast(AnyStorage(name, pl.Float64, "canonical"))
+    finally:
+        pl.unregister_extension_type(name)
+
+
+@pytest.mark.parametrize(
+    ("nest", "value"),
+    [
+        (pl.List, [1.0, None]),
+        (lambda dtype: pl.Array(dtype, 2), [1.0, None]),
+        (lambda dtype: pl.Struct({"f": dtype}), {"f": 1.0}),
+    ],
+)
+def test_extension_canonical_nested(
+    nest: Callable[[PolarsDataType], PolarsDataType], value: Any
+) -> None:
+    a = pl.Series("x", [value, None], nest(METRE))
+    b = pl.Series("x", [None, value], nest(METER))
+
+    for result in (_coalesce(a, b), _coalesce(b, a)):
+        assert result.dtype == nest(M)
+        assert result.to_list() == [value, value]

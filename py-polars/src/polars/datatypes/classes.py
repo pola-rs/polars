@@ -1533,18 +1533,50 @@ class BaseExtension(DataType):
         """Returns the metadata for this extension type."""
         return self._metadata
 
-    def ext_equivalence_key(self) -> str | None:
+    def ext_canonicalize(self) -> BaseExtension:
         """
-        Return the key used to check if instances of this type are equivalent.
+        Return the canonical form of this extension type.
 
-        Defaults to the metadata.
+        Defaults to the instance itself. Override this if different metadata can
+        mean the same thing, e.g. a unit spelled as `"m"` or as `"metre"`.
 
-        If instances have the same name, storage, and key, they can be combined.
-        The result gets the type of the first (left) one.
-        Override this if different metadata can mean the same thing,
-        e.g. PROJJSON and proj strings for geo types.
+        Instances with different metadata stay different data types,
+        but can be combined in an operation that uses a shared supertype, such as
+        :func:`polars.coalesce`. The output supertype would be the canonical form.
+        A column can of course also be explicitly cast to its canonical type,
+        as it holds the same information (but in a different format).
+
+        Implementations must guarantee the following (as they are not checked):
+
+        * Instances with equal canonical forms must be interchangeable.
+          Storage values have the same meaning as the original under the canonical form.
+        * The canonical form of a canonical form is itself.
+
+        Only the metadata and the string representation of the returned canonicalized
+        instance are used; the name and storage are those of the original.
+
+        This function is called whenever Polars creates an instance of the data type,
+        so it must be cheap and must not raise.
+        Return `self` if the metadata cannot be interpreted.
+
+        Examples
+        --------
+        >>> class Length(pl.BaseExtension):
+        ...     def __init__(self, unit: str) -> None:
+        ...         super().__init__("example.length", pl.Float64, unit)
+        ...
+        ...     @classmethod
+        ...     def ext_from_params(cls, name, storage, metadata):
+        ...         return cls(metadata)
+        ...
+        ...     def ext_canonicalize(self):
+        ...         return Length("m") if self.ext_metadata() == "metre" else self
+        >>> Length("metre") == Length("m")
+        False
+        >>> Length("metre").ext_canonicalize() == Length("m")
+        True
         """
-        return self.ext_metadata()
+        return self
 
     def _string_repr(self) -> str:
         """

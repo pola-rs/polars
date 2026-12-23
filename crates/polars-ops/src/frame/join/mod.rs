@@ -243,13 +243,6 @@ pub trait DataFrameJoinOps: IntoDf {
             }
         }
 
-        #[cfg(feature = "dtype-extension")]
-        for (l, r) in selected_left.iter().zip(selected_right.iter_mut()) {
-            if l.dtype() != r.dtype() && l.dtype().is_equivalent_extension(r.dtype()) {
-                *r = r.cast(l.dtype())?;
-            }
-        }
-
         if let Some((l, r)) = selected_left
             .iter()
             .zip(&selected_right)

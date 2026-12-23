@@ -575,10 +575,11 @@ pub fn get_supertype_with_options(
                     _ => Some(Unknown(UnknownKind::Any))
                 }
             },
-            // The two are equivalent but not the same.
-            // The left type wins because that is what the result would be relabelled to.
             #[cfg(feature = "dtype-extension")]
-            (Extension(..), Extension(..)) if l.is_equivalent_extension(r) => Some(l.clone()),
+            (Extension(l_typ, l_storage), Extension(r_typ, r_storage)) if l_storage == r_storage => {
+                let canonical = l_typ.canonicalize();
+                (canonical == r_typ.canonicalize()).then(|| Extension(canonical, l_storage.clone()))
+            },
             _ => None,
         }
     }
