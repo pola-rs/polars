@@ -19,7 +19,6 @@ use polars_core::series::union_variant_of_kind;
 use polars_core::utils::any_values_to_supertype_and_n_dtypes;
 #[cfg(feature = "dtype-map")]
 use polars_core::utils::polars_arrow::array::{MAP_KEY_NAME, MAP_VALUE_NAME};
-use polars_core::utils::polars_arrow::temporal_conversions::date32_to_date;
 use polars_utils::aliases::PlFixedStateQuality;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -33,7 +32,8 @@ use pyo3::types::{
 use pyo3::{IntoPyObjectExt, PyTypeCheck, intern};
 
 use super::datetime::{
-    datetime_to_py_object, elapsed_offset_to_timedelta, nanos_since_midnight_to_naivetime,
+    datetime_to_py_object, days_to_naive_date, elapsed_offset_to_timedelta,
+    nanos_since_midnight_to_naivetime,
 };
 use super::{ObjectValue, Wrap, struct_dict};
 use crate::error::PyPolarsErr;
@@ -99,10 +99,7 @@ pub(crate) fn any_value_into_py_object<'py>(
         AnyValue::CategoricalOwned(cat, map) | AnyValue::EnumOwned(cat, map) => unsafe {
             map.cat_to_str_unchecked(cat).into_bound_py_any(py)
         },
-        AnyValue::Date(v) => {
-            let date = date32_to_date(v);
-            date.into_bound_py_any(py)
-        },
+        AnyValue::Date(v) => days_to_naive_date(v)?.into_bound_py_any(py),
         AnyValue::Datetime(v, time_unit, time_zone) => {
             datetime_to_py_object(py, v, time_unit, time_zone)
         },
@@ -110,8 +107,7 @@ pub(crate) fn any_value_into_py_object<'py>(
             datetime_to_py_object(py, v, time_unit, time_zone.as_ref().map(AsRef::as_ref))
         },
         AnyValue::Duration(v, time_unit) => {
-            let time_delta = elapsed_offset_to_timedelta(v, time_unit);
-            time_delta.into_bound_py_any(py)
+            elapsed_offset_to_timedelta(v, time_unit)?.into_bound_py_any(py)
         },
         AnyValue::Time(v) => nanos_since_midnight_to_naivetime(v).into_bound_py_any(py),
         AnyValue::Array(v, _) | AnyValue::List(v) => PySeries::new(v).to_list(py),

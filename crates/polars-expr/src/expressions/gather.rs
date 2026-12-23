@@ -1,3 +1,4 @@
+use polars_arrow::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::arity::unary_elementwise_values;
 use polars_core::prelude::*;
@@ -14,6 +15,70 @@ pub struct GatherExpr {
     pub(crate) expr: Expr,
     pub(crate) returns_scalar: bool,
     pub(crate) null_on_oob: bool,
+}
+
+/// Gathers `idx` from the lists of `ca` in one pass over all groups. Returns `None` if there is at
+/// most one group, there are nulls, an index is out of bounds or the values are nested or Object.
+fn gather_flat(ca: &ListChunked, idx: &ListChunked) -> Option<ListChunked> {
+    let physical = ca.inner_dtype().to_physical();
+    if ca.len() <= 1
+        || physical.is_nested()
+        || physical.is_object()
+        || ca.len() != idx.len()
+        || ca.has_nulls()
+        || idx.has_nulls()
+    {
+        return None;
+    }
+    let ca = ca.rechunk();
+    let idx = idx
+        .trim_lists_to_normalized_offsets()
+        .unwrap_or_else(|| idx.clone())
+        .rechunk()
+        .into_owned();
+    let idx_values = idx.get_inner();
+    let values = ca.get_inner();
+    if idx_values.has_nulls() || values.len() > IdxSize::MAX as usize {
+        return None;
+    }
+    let idx_values = idx_values.idx().unwrap().downcast_as_array().values();
+
+    let mut flat_idx = Vec::with_capacity(idx_values.len());
+    let mut has_empty = false;
+    for ((start, len), (idx_start, idx_len)) in ca
+        .downcast_as_array()
+        .offsets()
+        .offset_and_length_iter()
+        .zip(idx.downcast_as_array().offsets().offset_and_length_iter())
+    {
+        has_empty |= idx_len == 0;
+        let mut in_bounds = true;
+        flat_idx.extend(idx_values[idx_start..idx_start + idx_len].iter().map(|i| {
+            in_bounds &= *i < len as IdxSize;
+            (start as IdxSize).wrapping_add(*i)
+        }));
+        if !in_bounds {
+            return None;
+        }
+    }
+    let values = values.chunks()[0].as_ref();
+    let mut builder = make_builder(values.dtype());
+    builder.reserve(flat_idx.len());
+    // Copy long strings, so that the output doesn't keep all strings of the input in memory.
+    // SAFETY: every index is within its list, and the values keep their dtype.
+    let taken = unsafe {
+        builder.gather_extend(values, &flat_idx, ShareStrategy::Never);
+        Series::from_chunks_and_dtype_unchecked(
+            ca.name().clone(),
+            vec![builder.freeze()],
+            ca.inner_dtype(),
+        )
+    };
+    let mut out = idx.with_inner_values(&taken);
+    if !has_empty {
+        out.set_fast_explode();
+    }
+    Some(out)
 }
 
 impl PhysicalExpr for GatherExpr {
@@ -120,8 +185,13 @@ impl PhysicalExpr for GatherExpr {
             })?
         };
 
-        let taken = if !self.null_on_oob && idx.inner_dtype() == &IDX_DTYPE {
-            // Fast path: all indices are positive.
+        let taken = if !self.null_on_oob
+            && idx.inner_dtype() == &IDX_DTYPE
+            && let Some(taken) = gather_flat(&ac_list, &idx)
+        {
+            taken.with_name(ac.get_values().name().clone())
+        } else if !self.null_on_oob && idx.inner_dtype() == &IDX_DTYPE {
+            // All indices are positive.
             ac_list
                 .amortized_iter()
                 .zip(idx.amortized_iter())

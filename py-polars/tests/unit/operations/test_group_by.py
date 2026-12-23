@@ -4063,3 +4063,24 @@ def test_group_by_keys_without_input_columns_31324() -> None:
     assert_frame_equal(
         q.collect(), pl.DataFrame(schema={"k": pl.Int64, "x": pl.List(pl.Int32)})
     )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "start"),
+    [(pl.Float16, 2048.0), (pl.Float32, 2.0**24), (pl.Float64, 2.0**24)],
+)
+def test_group_by_sum_float_31713(dtype: PolarsDataType, start: float) -> None:
+    # In Float16/Float32, adding 1.0 to `start` one at a time rounds back down.
+    df = pl.DataFrame(
+        {
+            "g": [0] * 1001 + [1, 1],
+            "x": [start] + [1.0] * 1000 + [None, 2.0],
+        },
+        schema={"g": pl.Int32, "x": dtype},
+    )
+    out = df.group_by("g").agg(pl.col("x").sum()).sort("g")
+    expected = pl.DataFrame(
+        {"g": [0, 1], "x": [start + 1000.0, 2.0]},
+        schema={"g": pl.Int32, "x": dtype},
+    )
+    assert_frame_equal(out, expected)

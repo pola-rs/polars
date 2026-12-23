@@ -8479,23 +8479,31 @@ def test_scan_iceberg_fast_count(tmp_path: Path, reader_override: Any) -> None:
         == 3
     )
 
-    dfiles = [*tbl.scan().plan_files()]
-
-    assert len(dfiles) == 1
-
-    p = dfiles[0].file.file_path.removeprefix("file://")
-
-    # Overwrite the data file with one that has a different number of rows
-    pq.write_table(
+    # Replace the data file with one of 3 rows whose manifest entry claims 5.
+    tbl.delete()
+    tbl = _append_hand_built_data_file(
+        tbl,
         pa.Table.from_pydict(
             {"a": [0, 1, 2]},
             schema=schema_to_pyarrow(tbl.schema()),
         ),
-        p,
+        record_count=5,
     )
+    [task] = tbl.scan().plan_files()
+    p = task.file.file_path.removeprefix("file://")
 
     if reader_override == "pyiceberg":
         return
+
+    assert (
+        pl.scan_iceberg(
+            tbl, reader_override=reader_override, use_metadata_statistics=True
+        )
+        .select(pl.len())
+        .collect()
+        .item()
+        == 5
+    )
 
     # `use_metadata_statistics=False` should disable sourcing the row count from
     # Iceberg metadata.
@@ -14277,3 +14285,43 @@ def test_scan_iceberg_row_lineage_equality_deletes_without_first_row_id(
     assert q.select("k").collect().rows() == [(1,), (3,)]
     assert q.select(lineage_column).collect().rows() == [(None,), (None,)]
     assert q.head(99).collect().rows() == expect
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("unsigned", "signed", "overflow"),
+    [(pl.UInt32, pl.Int32, 2**31), (pl.UInt64, pl.Int64, 2**63)],
+)
+def test_scan_iceberg_unsigned_parquet_fields(
+    tmp_path: Path, unsigned: pl.DataType, signed: pl.DataType, overflow: int
+) -> None:
+    # PyIceberg maps Arrow uint32/uint64 to Iceberg int/long but writes the
+    # Parquet field as unsigned.
+    catalog = SqlCatalog(
+        "default",
+        uri=f"sqlite:///{tmp_path / 'iceberg_catalog.sqlite'}",
+        warehouse=format_file_uri_iceberg(tmp_path),
+    )
+    catalog.create_namespace("ns")
+
+    df = pl.DataFrame({"a": [1, 2, None]}, schema={"a": unsigned})
+    tbl = catalog.create_table("ns.t", schema=df.to_arrow().schema)
+    tbl.append(df.to_arrow())
+
+    expected = df.cast(signed)
+    q = pl.scan_iceberg(tbl)
+    assert q.collect_schema() == {"a": signed}
+    assert_frame_equal(q.collect(), expected)
+    assert_frame_equal(q.filter(pl.col("a") > 1).collect(), expected.slice(1, 1))
+
+    # PyIceberg can't write stats for this, so add a stats-less file directly.
+    path = tmp_path / "overflow.parquet"
+    pq.write_table(
+        pl.DataFrame({"a": [overflow]}, schema={"a": unsigned}).to_arrow(),
+        path,
+        write_statistics=False,
+    )
+    tbl.add_files([str(path)])
+
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        pl.scan_iceberg(tbl).collect()

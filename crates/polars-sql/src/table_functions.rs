@@ -1,14 +1,14 @@
 use std::str::FromStr;
-use std::sync::OnceLock;
 
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
 use polars_core::prelude::{DataFrame, PolarsError, PolarsResult, polars_bail, polars_ensure};
+use polars_io::cloud::{CloudOptions, CloudType, DefaultCredentialProvider};
 use polars_io::path_utils::decode_file_uri_paths;
 #[cfg(feature = "csv")]
 use polars_lazy::prelude::LazyCsvReader;
 use polars_lazy::prelude::{IntoLazy, LazyFrame};
-use polars_plan::dsl::DslPlan;
+use polars_plan::dsl::{DslBuilder, TableFormat};
 use polars_plan::utils::expr_to_leaf_column_names_iter;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use sqlparser::ast::{
@@ -24,20 +24,6 @@ use crate::subquery::strip_nested;
 use crate::table_function_args::TableFunctionOptions;
 #[cfg(feature = "csv")]
 use crate::table_function_args::{DtypeOverrides, StringValues};
-
-/// Plans a scan of the Iceberg table with its metadata file at an absolute path or a URL.
-pub type ReadIcebergFn = fn(&str) -> PolarsResult<DslPlan>;
-
-static READ_ICEBERG: OnceLock<ReadIcebergFn> = OnceLock::new();
-
-/// Makes `read_iceberg` available in every [`SQLContext`] of the process: a query can be planned
-/// in another context than the one that it was given to. Returns `false` if a function was set
-/// already (which is kept).
-#[doc(hidden)]
-#[must_use]
-pub fn set_read_iceberg(scan: ReadIcebergFn) -> bool {
-    READ_ICEBERG.set(scan).is_ok()
-}
 
 /// Table functions that are supported by Polars
 #[allow(clippy::enum_variant_names)]
@@ -83,8 +69,8 @@ pub(crate) enum PolarsTableFunctions {
     /// ```sql
     /// SELECT * FROM read_iceberg('path/to/table/metadata/00002-<uuid>.metadata.json')
     /// ```
+    /// Available if the process can open Iceberg tables.
     ReadIceberg {
-        scan: ReadIcebergFn,
         /// The name that the query uses.
         name: &'static str,
     },
@@ -106,8 +92,8 @@ impl FromStr for PolarsTableFunctions {
 
     #[allow(unreachable_code)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some(scan) = READ_ICEBERG.get() {
-            let function = |name| Ok(Self::ReadIceberg { scan: *scan, name });
+        if TableFormat::Iceberg.can_open() {
+            let function = |name| Ok(Self::ReadIceberg { name });
             match s.to_lowercase().as_str() {
                 "read_iceberg" => return function("read_iceberg"),
                 "iceberg_scan" => return function("iceberg_scan"),
@@ -271,16 +257,26 @@ impl PolarsTableFunctions {
         );
         let (name, lf): (String, LazyFrame) = match self {
             #[cfg(feature = "csv")]
-            PolarsTableFunctions::ReadCsv => self.read_csv(args)?,
+            PolarsTableFunctions::ReadCsv => {
+                self.read_csv(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "parquet")]
-            PolarsTableFunctions::ReadParquet => self.read_parquet(args)?,
+            PolarsTableFunctions::ReadParquet => {
+                self.read_parquet(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "ipc")]
-            PolarsTableFunctions::ReadIpc => self.read_ipc(args)?,
+            PolarsTableFunctions::ReadIpc => {
+                self.read_ipc(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "json")]
-            PolarsTableFunctions::ReadJson => self.read_json(args)?,
+            PolarsTableFunctions::ReadJson => {
+                self.read_json(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "json")]
-            PolarsTableFunctions::ReadNdjson => self.read_ndjson(args)?,
-            PolarsTableFunctions::ReadIceberg { scan, name } => read_iceberg(name, args, *scan)?,
+            PolarsTableFunctions::ReadNdjson => {
+                self.read_ndjson(args, &ctx.default_credential_provider)?
+            },
+            PolarsTableFunctions::ReadIceberg { name } => read_iceberg(name, args, ctx)?,
             PolarsTableFunctions::GenerateSeries => return self.series(args, ctx, true),
             PolarsTableFunctions::Range => return self.series(args, ctx, false),
         };
@@ -325,7 +321,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "csv")]
-    fn read_csv(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_csv(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::csv::read::{CsvEncoding, NullValues};
@@ -342,7 +342,9 @@ impl PolarsTableFunctions {
 
         let has_header = options.bool("has_header")?.unwrap_or(true);
         let schema = options.schema("schema")?;
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
         let mut reader = LazyCsvReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
             .with_has_header(has_header)
             .with_try_parse_dates(options.bool("try_parse_dates")?.unwrap_or(true))
             // As in Python: an empty file only errors when there is no schema to return.
@@ -463,7 +465,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "parquet")]
-    fn read_parquet(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_parquet(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::HiveOptions;
@@ -516,6 +522,7 @@ impl PolarsTableFunctions {
                 .unwrap_or_default(),
             include_file_paths: options.string("include_file_paths")?.map(Into::into),
             cache: true,
+            cloud_options: scan_cloud_options(default_credential_provider, &paths)?,
             ..Default::default()
         };
         let sources = ScanSources::Paths(paths.into());
@@ -526,7 +533,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "ipc")]
-    fn read_ipc(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_ipc(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::HiveOptions;
@@ -552,6 +563,7 @@ impl PolarsTableFunctions {
                 try_parse_dates: options.bool("try_parse_hive_dates")?.unwrap_or(true),
             },
             include_file_paths: options.string("include_file_paths")?.map(Into::into),
+            cloud_options: scan_cloud_options(default_credential_provider, &paths)?,
             ..Default::default()
         };
         let lf = LazyFrame::scan_ipc_sources(
@@ -562,7 +574,11 @@ impl PolarsTableFunctions {
         Ok((name, lf))
     }
     #[cfg(feature = "json")]
-    fn read_json(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_json(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use polars_lazy::frame::LazyFileListReader;
         use polars_lazy::prelude::LazyJsonLineReader;
 
@@ -573,12 +589,19 @@ impl PolarsTableFunctions {
             if args.len() > 1 { " (for options, use `read_ndjson`)" } else { "" }
         );
         let (name, paths) = self.get_file_paths_from_arg("read_json", &args[0])?;
-        let lf = LazyJsonLineReader::new_paths(paths.into()).finish()?;
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
+        let lf = LazyJsonLineReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
+            .finish()?;
         Ok((name, lf))
     }
 
     #[cfg(feature = "json")]
-    fn read_ndjson(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_ndjson(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_lazy::frame::LazyFileListReader;
@@ -592,7 +615,9 @@ impl PolarsTableFunctions {
         )?;
         let (name, paths) = self.get_file_paths_from_arg("read_ndjson", path_arg)?;
 
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
         let mut reader = LazyJsonLineReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
             .with_schema(options.schema("schema")?.map(Arc::new))
             .with_schema_overwrite(options.schema("schema_overrides")?.map(Arc::new));
         if let Some(n) = options.nullable_positive_usize("infer_schema_length")? {
@@ -642,6 +667,55 @@ impl PolarsTableFunctions {
     }
 }
 
+/// The cloud options of a scan of `paths`.
+#[cfg_attr(
+    not(any(
+        feature = "csv",
+        feature = "parquet",
+        feature = "ipc",
+        feature = "json"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn scan_cloud_options(
+    default_credential_provider: &Option<DefaultCredentialProvider>,
+    paths: &[PlRefPath],
+) -> PolarsResult<Option<CloudOptions>> {
+    // Paths of different clouds get no options, as one set cannot fit them all. A local path or
+    // a plain web address fits any set, as it takes no credentials.
+    let cloud_of = |path: &PlRefPath| {
+        CloudType::from_path(path).filter(|t| !matches!(t, CloudType::File | CloudType::Http))
+    };
+    let mut clouds = paths.iter().filter_map(cloud_of);
+    let first = clouds.next();
+    if clouds.any(|cloud| Some(cloud) != first) {
+        return Ok(None);
+    }
+    // The `https://` form of an S3 path gives the region of all.
+    let has_region = |path: &&PlRefPath| {
+        matches!(path.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
+            && cloud_of(path).is_some()
+    };
+    let path = (paths.iter().find(has_region))
+        .or_else(|| paths.iter().find(|path| cloud_of(path).is_some()))
+        .or(paths.first());
+    match path {
+        Some(path) => path_cloud_options(default_credential_provider, path),
+        None => Ok(None),
+    }
+}
+
+/// The cloud options of `path`: none if the caller set no default provider.
+pub(crate) fn path_cloud_options(
+    default_credential_provider: &Option<DefaultCredentialProvider>,
+    path: &PlRefPath,
+) -> PolarsResult<Option<CloudOptions>> {
+    match default_credential_provider {
+        Some(provider) => provider.cloud_options(path),
+        None => Ok(None),
+    }
+}
+
 /// The path that a string literal gives.
 fn path_literal(expr: &SQLExpr) -> Option<PlRefPath> {
     match strip_nested(expr) {
@@ -656,7 +730,7 @@ fn path_literal(expr: &SQLExpr) -> Option<PlRefPath> {
 fn read_iceberg(
     function: &'static str,
     args: &[SQLFunctionArg],
-    scan: ReadIcebergFn,
+    ctx: &SQLContext,
 ) -> PolarsResult<(String, LazyFrame)> {
     let (arg, _) = TableFunctionOptions::parse(function, args, &[], READ_ICEBERG_EXCLUDED_OPTIONS)?;
     let path = match arg {
@@ -685,17 +759,8 @@ fn read_iceberg(
         decode_file_uri_paths(&[path], false)[0].clone()
     };
     let path = expand_home_dir(path)?.to_absolute_path()?.into_owned();
-    let plan = scan(path.as_str()).map_err(|e| {
-        // Such as the directory of the table.
-        if name.contains(".metadata.json") {
-            e
-        } else {
-            e.with_hint(
-                "give the path of a table metadata file, such as 't/metadata/v2.metadata.json'",
-            )
-        }
-    })?;
-    Ok((name, plan.into()))
+    let scan = DslBuilder::scan_table(ctx.iceberg_table(path)).build();
+    Ok((name, scan.into()))
 }
 
 /// The path with a leading `~` replaced by the home directory. The Python API does this before
@@ -935,7 +1000,7 @@ impl PolarsTableFunctions {
             "generate_series",
             "range",
         ];
-        if READ_ICEBERG.get().is_some() {
+        if TableFormat::Iceberg.can_open() {
             keywords.extend(["read_iceberg", "iceberg_scan"]);
         }
         keywords

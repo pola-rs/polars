@@ -495,6 +495,22 @@ pub(crate) fn select_values<S: Into<String>>(
     Ok(*query)
 }
 
+/// `body` as a query without other clauses.
+pub(crate) fn query_of(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    }
+}
+
 /// The call `<name>(<args>)`.
 pub(crate) fn sql_function(name: &str, args: Vec<FunctionArg>) -> Function {
     Function {
@@ -804,8 +820,7 @@ fn try_move(
         return Ok(None);
     };
     // Dropping the projection of EXISTS must not change its rows, as `UNNEST` does.
-    if compare.is_none() && exists_aggregates(&y_ctx, y, select, &y_names, &y_schema) != Some(false)
-    {
+    if compare.is_none() && exists_aggregates(&y_ctx, y, select, &y_names) != Some(false) {
         return Ok(None);
     }
     // The compared operand may be a column of a query around `x`, which `x` then reads
@@ -1077,9 +1092,8 @@ fn visit_columns<E>(expr: &SQLExpr, f: impl FnMut(&SQLExpr) -> ControlFlow<E>) -
 }
 
 /// The scope in `chain` (innermost first) that a column binds to: the first one with a
-/// relation the qualifier names, or with a struct column of the qualifier's name. An
-/// unqualified column, and one no scope binds, is left to the innermost scope. `None` for
-/// a column that its relation doesn't have.
+/// relation the qualifier names. An unqualified column, and one no scope binds, is left to
+/// the innermost scope. `None` for a column that its relation doesn't have.
 fn bind(chain: &[Scope<'_>], column: &SQLExpr) -> PolarsResult<Option<Binding>> {
     let SQLExpr::CompoundIdentifier(parts) = column else {
         return Ok(Some(Binding::Local));
@@ -1117,14 +1131,7 @@ impl Scope<'_> {
                 },
             ));
         }
-        let is_struct =
-            |schema: &Schema| matches!(schema.get(&parts[0].value), Some(DataType::Struct(_)));
-        let has_struct = match self.columns {
-            ScopeColumns::None => false,
-            ScopeColumns::Frame(schema) => is_struct(schema),
-            ScopeColumns::Join(left, right) => is_struct(&left.schema) || is_struct(&right.schema),
-        };
-        Ok(has_struct.then_some(Found::Field))
+        Ok(None)
     }
 
     fn column_dtype(&self, relation: &str, column: &str) -> Option<DataType> {
@@ -1498,6 +1505,14 @@ pub(crate) fn builtin_aggregate_call(
     node: &(impl Visit + ?Sized),
 ) -> Option<String> {
     first_aggregate_call(ctx, node, |f| f.is_ok_and(|f| f.is_builtin_aggregate()))
+}
+
+/// Whether `node` calls a user-defined or unknown function outside of its subqueries.
+pub(crate) fn calls_unknown_function(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> bool {
+    first_aggregate_call(ctx, node, |f| {
+        matches!(f, Ok(PolarsSQLFunctions::Udf(_)) | Err(_))
+    })
+    .is_some()
 }
 
 /// Whether `node` calls an aggregate outside of its subqueries. A function that isn't

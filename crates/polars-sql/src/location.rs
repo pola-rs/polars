@@ -1,6 +1,8 @@
 use polars_error::{ErrorAttachment, PolarsError, SqlLocation, SqlLocationKind, SqlPosition};
 use sqlparser::tokenizer::{Location, Span};
 
+use crate::binder::with_written_names;
+
 /// Attaches `span` unless a more precise location is attached.
 pub(crate) fn locate(error: PolarsError, kind: SqlLocationKind, span: Span) -> PolarsError {
     if error.sql_location().is_some() || span.start.line == 0 {
@@ -31,6 +33,7 @@ pub(crate) fn at_statement(error: PolarsError) -> PolarsError {
 
 /// `complete_location`, or the statement when nothing more precise is known.
 pub(crate) fn locate_in_statement(error: PolarsError, sql: &str) -> PolarsError {
+    let error = with_written_names(error);
     match error.sql_location() {
         Some(_) => complete_location(error, sql),
         None => error.with_attachment(ErrorAttachment::SqlLocation(SqlLocation::statement(sql))),
@@ -39,6 +42,7 @@ pub(crate) fn locate_in_statement(error: PolarsError, sql: &str) -> PolarsError 
 
 /// Fills in the text of the located line from the statement `sql`.
 pub(crate) fn complete_location(error: PolarsError, sql: &str) -> PolarsError {
+    let error = with_written_names(error);
     let location = match error.sql_location() {
         Some(location)
             if location.line.is_empty() && location.kind == SqlLocationKind::Statement =>

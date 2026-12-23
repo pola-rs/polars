@@ -257,7 +257,7 @@ impl<'a> IRDotDisplay<'a> {
                 output_schema: _,
                 maintain_order: _,
             } => {
-                let name: &str = (&**scan_type).into();
+                let name = scan_type.name();
                 let path = ScanSourcesDisplay(sources);
                 let with_columns = unified_scan_args
                     .projection

@@ -281,37 +281,39 @@ pub(crate) fn check_ambiguous_column(
         .map(|(t, _)| t.as_str())
         .collect();
 
-    if !tables.is_empty() {
-        tables.push(base_table_name);
-        tables.sort();
-        if tables.windows(2).any(|w| w[0] == w[1]) {
-            polars_bail!(
-                SQLInterface: "ambiguous reference to column {} (a relation appears more than once in FROM; give each an alias)",
-                maybe_quote(col, true)
-            );
-        }
-        let col_hint = maybe_quote(col, false);
-        // Quote each part of a relation's name, so `"a.b"` keeps its quotes and `s.t` has none.
-        let hints = tables.iter().map(|t| {
-            let qualifier = match relations.iter().find(|r| r.key() == *t) {
-                Some(relation) => {
-                    let parts: Vec<String> = relation
-                        .parts()
-                        .iter()
-                        .map(|p| maybe_quote(p, false))
-                        .collect();
-                    parts.join(".")
-                },
-                None => maybe_quote(t, false),
-            };
-            format!("{qualifier}.{col_hint}")
-        });
-        polars_bail!(
-            SQLInterface: "ambiguous reference to column {} (use one of: {})",
-            maybe_quote(col, true), hints.collect::<Vec<_>>().join(", ")
+    if tables.is_empty() {
+        return Ok(());
+    }
+    tables.push(base_table_name);
+    // A relation's name in parts, so `"a.b"` keeps its quotes and `s.t` has none.
+    let parts_of = |table: &str| match relations.iter().find(|r| r.key() == table) {
+        Some(relation) => relation.parts().to_vec(),
+        None => vec![table.to_string()],
+    };
+    Err(ambiguous_column_err(
+        col,
+        tables.into_iter().map(parts_of).collect(),
+    ))
+}
+
+/// The error for the column name `col` that the relations `tables`, named in parts, all have.
+pub(crate) fn ambiguous_column_err(col: &str, mut tables: Vec<Vec<String>>) -> PolarsError {
+    tables.sort_by_key(|parts| parts.join("."));
+    if tables.windows(2).any(|w| w[0] == w[1]) {
+        return polars_err!(
+            SQLInterface: "ambiguous reference to column {} (a relation appears more than once in FROM; give each an alias)",
+            maybe_quote(col, true)
         );
     }
-    Ok(())
+    let col_hint = maybe_quote(col, false);
+    let hints = tables.iter().map(|parts| {
+        let parts: Vec<String> = parts.iter().map(|p| maybe_quote(p, false)).collect();
+        format!("{}.{col_hint}", parts.join("."))
+    });
+    polars_err!(
+        SQLInterface: "ambiguous reference to column {} (use one of: {})",
+        maybe_quote(col, true), hints.collect::<Vec<_>>().join(", ")
+    )
 }
 
 /// Check a SQL expression for unqualified references to columns that
@@ -695,6 +697,43 @@ pub(crate) fn is_column_selector(expr: &SQLExpr) -> bool {
     }
 }
 
+/// Whether the output columns of `expr` depend on the columns it can select. A column selector in
+/// a nested query or in a `COUNT` does not matter.
+pub(crate) fn selects_columns(expr: &SQLExpr) -> bool {
+    #[derive(Default)]
+    struct SelectorFinder {
+        query_depth: usize,
+    }
+
+    impl SQLVisitor for SelectorFinder {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+            let is_count = matches!(expr, SQLExpr::Function(func) if func
+                .name
+                .0[0]
+                .as_ident()
+                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("count")));
+            if self.query_depth == 0 && !is_count && is_column_selector(expr) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    dyn_visit::visit(expr, &mut SelectorFinder::default()).is_break()
+}
+
 // ---------------------------------------------------------------------------
 // ColumnRefFinder
 // ---------------------------------------------------------------------------
@@ -810,7 +849,16 @@ pub(crate) fn is_subquery_expr(expr: &SQLExpr) -> bool {
 
 /// Check if a SQL expression contains a subquery, in any of its forms.
 pub(crate) fn expr_contains_subquery(expr: &SQLExpr) -> bool {
-    expr_contains(expr, is_subquery_expr)
+    contains_subquery(expr)
+}
+
+/// As [`expr_contains_subquery`], for any part of a query.
+pub(crate) fn contains_subquery(node: &impl Visit) -> bool {
+    visit_expressions(node, |e| match is_subquery_expr(e) {
+        true => ControlFlow::Break(()),
+        false => ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// Check if a SQL expression contains a scalar subquery (`(SELECT ...)` used as
