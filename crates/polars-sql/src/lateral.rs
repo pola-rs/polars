@@ -38,10 +38,10 @@ use crate::context::CORRELATED_COL_PREFIX;
 use crate::functions::PolarsSQLFunctions;
 use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
-use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
+use crate::sql_visitors::{expr_contains_subquery, is_column_selector, selects_columns};
 use crate::subquery::{
-    Declared, item_name, literal_count, literal_row_range, row_indexed_once, select_relations,
-    sql_name, strip_nested,
+    Declared, column_item_name, item_name, literal_count, literal_row_range, row_indexed_once,
+    select_relations, sql_name, strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -91,6 +91,25 @@ fn query_blocks_mut(body: &mut SetExpr) -> Option<Vec<&mut Select>> {
             Some(selects)
         },
         _ => None,
+    }
+}
+
+/// Gives the SELECT items of `query` that SQL doesn't name after a column a name of their own.
+/// ORDER BY would otherwise read `ABS(k)` as `k`, and an aggregate per outer row needs a name.
+pub(crate) fn name_items(query: &mut Query) {
+    for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
+        for item in &mut select.projection {
+            if let SelectItem::UnnamedExpr(expr) = item
+                && column_item_name(expr).is_none()
+                && !selects_columns(expr)
+            {
+                let alias = sql_name(expr).cloned();
+                *item = SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: alias.unwrap_or_else(|| Ident::new(unique_column_name())),
+                };
+            }
+        }
     }
 }
 
@@ -672,26 +691,6 @@ impl SQLContext {
             .map(|lf| lf.with_columns(fills))
     }
 
-    /// Names the items of `query` that aggregate without GROUP BY, which an aggregate per outer
-    /// row needs. Other items keep the name that Polars gives them, which ORDER BY may read.
-    pub(crate) fn name_aggregates(&self, query: &mut Query) {
-        for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
-            if !matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty()) {
-                continue;
-            }
-            for item in &mut select.projection {
-                if let SelectItem::UnnamedExpr(expr) = item
-                    && has_aggregate(self, expr)
-                {
-                    *item = SelectItem::ExprWithAlias {
-                        expr: expr.clone(),
-                        alias: Ident::new(unique_column_name()),
-                    };
-                }
-            }
-        }
-    }
-
     /// `subquery`, a scalar subquery of the query over `lf`, joined to `lf` as a LEFT JOIN
     /// LATERAL, and the column of its value. It raises if an outer row has several values.
     pub(crate) fn scalar_lateral_join(
@@ -702,8 +701,8 @@ impl SQLContext {
         let aggregate = matches!(subquery.body.as_ref(), SetExpr::Select(select)
             if matches!(&select.group_by, GroupByExpr::Expressions(keys, _) if keys.is_empty())
                 && builtin_aggregate_call(self, &select.projection).is_some());
-        let one_row =
-            aggregate || matches!(literal_row_range(subquery)?, Some((_, count)) if count <= 1);
+        let one_row = aggregate
+            || matches!(literal_row_range(subquery), Some(Some((_, count))) if count <= 1);
         let name = format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name());
         let relation = TableFactor::Derived {
             lateral: true,

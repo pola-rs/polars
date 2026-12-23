@@ -3997,6 +3997,9 @@ def test_lateral_join_condition_reads_column_that_join_alias_renames() -> None:
         "SELECT MAX(k + o.v) FROM i",
         "SELECT CASE WHEN COUNT(*) > o.v THEN o.s ELSE 'z' END FROM i",
         "SELECT k + o.v FROM i WHERE g = 2",
+        # ORDER BY reads the column, not the item that Polars names after it.
+        "SELECT ABS(k - o.v - 3) FROM i ORDER BY k LIMIT 1",
+        "SELECT k FROM i WHERE k <= o.v + 2 ORDER BY k OFFSET 1",
         "SELECT o.v FROM e",
         "SELECT COUNT(*) + o.v FROM e",
         "SELECT COUNT(y.k) FROM i AS x LEFT JOIN i AS y ON x.g = y.g AND y.k > o.v + 2",
@@ -4107,6 +4110,11 @@ def test_joined_subquery_with_several_rows(query: str, engine: EngineType) -> No
         # The nearest `o` has no column `v`.
         "SELECT (SELECT (SELECT k FROM i ORDER BY o.v, k LIMIT 1) FROM i AS o LIMIT 1) AS r FROM o",
         "SELECT (SELECT STRING_AGG(s, o.s) FROM i) AS r FROM o",
+        # Outer rows with the same `v` would share one random value.
+        "SELECT (SELECT k FROM i ORDER BY RANDOM() + o.v LIMIT 1) AS r FROM o",
+        # The count would see the rows before they are grouped.
+        "SELECT v FROM o GROUP BY v HAVING COUNT(*) IN (SELECT g FROM i WHERE g <> o.v)",
+        "SELECT v FROM o GROUP BY v HAVING COUNT(*) IN (SELECT g FROM i GROUP BY g HAVING g <> o.v)",
         # A window function would see the rows of every outer row.
         "SELECT (SELECT ROW_NUMBER() OVER (ORDER BY k + o.v) FROM i LIMIT 1) AS r FROM o",
     ],

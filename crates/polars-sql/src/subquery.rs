@@ -40,6 +40,7 @@ use crate::group_context::{
     ValueOverNoRows, has_marked_aggregate, marked_over_no_rows, strip_aggregate_marks,
 };
 use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
+use crate::lateral::name_items;
 use crate::sql_expr::{
     order_by_sort_options, parse_sql_expr, reduced_subquery, sql_in_membership, sql_is_in,
 };
@@ -2041,11 +2042,14 @@ impl SQLContext {
         subquery: &Query,
         kind: &SubqueryKind,
     ) -> PolarsResult<Option<(LazyFrame, PlSmallStr)>> {
-        if !is_correlated_subquery(subquery, self.catalog_spellings()) {
+        // Outer rows with the same values share one value, which `RANDOM()` must not do.
+        if !is_correlated_subquery(subquery, self.catalog_spellings())
+            || contains_random(subquery, true)
+        {
             return Ok(None);
         }
         let mut subquery = subquery.clone();
-        self.name_aggregates(&mut subquery);
+        name_items(&mut subquery);
         // An aggregate over the rows of the subquery has one row for each outer row.
         let column = unique_column_name();
         let over_rows = |value: SQLExpr, columns: &[&str]| {
@@ -3886,6 +3890,10 @@ impl CorrelatedLowering<'_> {
                 .find(|(q, bound, _)| *bound == kind && q == subquery)
         {
             return Ok(Some(name.clone()));
+        }
+        // An aggregate would see the rows before they are grouped.
+        if matches!(&kind, SubqueryKind::In(lhs) if has_aggregate(self.ctx, lhs.as_ref())) {
+            return Ok(None);
         }
         let read_as = match kind {
             SubqueryKind::Scalar => ReadAs::Value,
