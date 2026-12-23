@@ -27,12 +27,12 @@ use polars_lazy::prelude::LazyFrame;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    Cte as SQLCte, DataType as SQLDataType, Expr as SQLExpr, FromTable, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator,
-    ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectFlavor,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement,
-    TableAlias, TableFactor, TableObject, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
-    WildcardAdditionalOptions, With,
+    Cte as SQLCte, Expr as SQLExpr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy,
+    OrderByExpr, OrderByKind, Query, Select, SelectFlavor, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
+    TableFactor, TableObject, TableWithJoins, Value as SQLValue, Visit, VisitMut, Visitor,
+    VisitorMut, WildcardAdditionalOptions, With,
 };
 
 use crate::catalog::CatalogSpellings;
@@ -45,7 +45,9 @@ use crate::lateral::{series_call, table_factor};
 use crate::sql_visitors::{
     ambiguous_column_err, contains_subquery, has_column_selector, is_subquery_expr, referenced_ctes,
 };
-use crate::subquery::{column_item_name, select_relations, sql_name, strip_nested};
+use crate::subquery::{
+    column_item_name, select_relations, sql_name, strip_nested, visit_foreign_qualifiers,
+};
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
@@ -419,9 +421,8 @@ struct Items {
     unknown: bool,
     /// The names of the items that have one in SQL.
     names: PlHashSet<PlSmallStr>,
-    /// Those of items with an alias that may be known not to be a struct: if the column is none,
-    /// or for sure without one.
-    scalars: PlHashMap<PlSmallStr, Option<SQLExpr>>,
+    /// The items with an alias.
+    aliased: Vec<SelectItem>,
     /// Those of items that are a column of a query further out, maybe in a cast. It is the same
     /// for all rows, so the cast doesn't change an order or a group.
     outer: PlHashMap<PlSmallStr, SQLExpr>,
@@ -713,23 +714,8 @@ impl Binder<'_> {
             }
             let aliases = self.item_aliases(item);
             let items = &mut self.blocks.last_mut().unwrap().items;
-            if let SelectItem::ExprWithAlias { expr, alias } = item {
-                let column = match strip_nested(expr) {
-                    SQLExpr::Value(_) | SQLExpr::UnaryOp { .. } | SQLExpr::BinaryOp { .. } => {
-                        Some(None)
-                    },
-                    SQLExpr::Cast { data_type, .. } => {
-                        let is_struct =
-                            matches!(data_type, SQLDataType::Struct(..) | SQLDataType::Custom(..));
-                        (!is_struct).then_some(None)
-                    },
-                    column @ (SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)) => {
-                        Some(Some(column.clone()))
-                    },
-                    _ => None,
-                };
-                let name = PlSmallStr::from(alias.value.as_str());
-                items.scalars.extend(column.map(|column| (name, column)));
+            if matches!(item, SelectItem::ExprWithAlias { .. }) {
+                items.aliased.push(item.clone());
             }
             items.unknown |= aliases.is_none();
             items.names.extend(aliases.into_iter().flatten());
@@ -1218,45 +1204,70 @@ impl Binder<'_> {
         has_unnamed.then(|| self.planned_schema(columns)).flatten()
     }
 
-    /// The schema that the planner gives `columns`, if they can be planned without the queries
-    /// around them.
-    fn planned_schema(&self, columns: &LazyColumns) -> Option<Arc<Schema>> {
-        let planned = columns.planned.as_ref()?;
-        let plan = |factors: &[Rc<TableFactor>], item: SelectItem| {
-            let (first, others) = factors.split_first()?;
+    /// The schema that the planner gives `items` over `factors`. A column of the queries around
+    /// them is an error, or `NULL` with `outer_as_null`.
+    fn plan(
+        &self,
+        ctes: &Ctes,
+        factors: &[Rc<TableFactor>],
+        items: Vec<SelectItem>,
+        outer_as_null: bool,
+    ) -> Option<Arc<Schema>> {
+        let mut query = select_values::<&str>([]).ok()?;
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            unreachable!()
+        };
+        select.projection = items;
+        if let Some((first, others)) = factors.split_first() {
             let joins = others.iter().map(|factor| Join {
                 relation: factor.as_ref().clone(),
                 global: false,
                 join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
             });
-            let mut query = select_values::<&str>([]).ok()?;
-            let SetExpr::Select(select) = query.body.as_mut() else {
-                unreachable!()
-            };
-            select.projection = vec![item];
             select.from = vec![TableWithJoins {
                 relation: first.as_ref().clone(),
                 joins: joins.collect(),
             }];
-            for (recursive, mut cte_tables) in read_ctes(&planned.ctes, &query)? {
-                cte_tables.reverse();
-                query.with = Some(With {
-                    with_token: AttachedToken::empty(),
-                    recursive,
-                    cte_tables,
-                });
-                query = query_of(SetExpr::Query(Box::new(query)));
-            }
-            let mut ctx = self.ctx.borrow_mut();
-            let mut frame = ctx
-                .execute_isolated(|ctx| {
-                    ctx.strict_relations = true;
-                    ctx.execute_query(&query)
-                })
-                .ok()?;
-            ctx.get_frame_schema(&mut frame).ok()
+        }
+        for (recursive, mut cte_tables) in read_ctes(ctes, &query)? {
+            cte_tables.reverse();
+            query.with = Some(With {
+                with_token: AttachedToken::empty(),
+                recursive,
+                cte_tables,
+            });
+            query = query_of(SetExpr::Query(Box::new(query)));
+        }
+        if outer_as_null {
+            let mut outer: Vec<Vec<Ident>> = Vec::new();
+            visit_foreign_qualifiers(&query, self.spellings, |parts| {
+                outer.push(parts.to_vec());
+                ControlFlow::Continue(())
+            });
+            let _ = dyn_visit::visit_expressions_mut(&mut query, |expr| {
+                if matches!(expr, SQLExpr::CompoundIdentifier(parts) if outer.contains(parts)) {
+                    *expr = SQLExpr::value(SQLValue::Null);
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        let mut ctx = self.ctx.borrow_mut();
+        let mut frame = ctx
+            .execute_isolated(|ctx| {
+                ctx.strict_relations = true;
+                ctx.execute_query(&query)
+            })
+            .ok()?;
+        ctx.get_frame_schema(&mut frame).ok()
+    }
+
+    /// The schema that the planner gives `columns`, if they can be planned without the queries
+    /// around them.
+    fn planned_schema(&self, columns: &LazyColumns) -> Option<Arc<Schema>> {
+        let planned = columns.planned.as_ref()?;
+        let plan = |factors: &[Rc<TableFactor>], item: SelectItem| {
+            self.plan(&planned.ctes, factors, vec![item], false)
         };
-        let wildcard = || SelectItem::Wildcard(WildcardAdditionalOptions::default());
         let plan_after_others = || {
             let (last, before) = planned.factors.split_last()?;
             // `UNNEST` adds its columns to the relation before it.
@@ -1379,25 +1390,15 @@ impl Binder<'_> {
         })
     }
 
-    /// The dtype that the planner gives the column `name`. Where a query can't be planned, its
-    /// relations may be.
+    /// The dtype that the planner gives the column `name`, also if the query reads the queries
+    /// around it.
     fn planned_dtype(&self, columns: &LazyColumns, name: &str) -> Option<DataType> {
-        if let Some(schema) = self.planned_schema(columns) {
-            return schema.get(name).cloned();
-        }
-        match &columns.source {
-            Source::Query(query) if columns.names.is_empty() => self.planned_dtype(query, name),
-            Source::Select(from, items) => {
-                let mut items = items.iter().filter_map(|item| match item {
-                    SelectItem::ExprWithAlias { expr, alias } => Some((alias, expr)),
-                    SelectItem::UnnamedExpr(expr) => Some((column_item_name(expr)?, expr)),
-                    _ => None,
-                });
-                let (_, expr) = items.find(|(item, _)| item.value == name)?;
-                self.column_dtype(from, expr)
-            },
-            _ => None,
-        }
+        let schema = self.planned_schema(columns).or_else(|| {
+            let planned = columns.planned.as_ref()?;
+            let last = planned.factors.last().map(std::slice::from_ref)?;
+            self.plan(&planned.ctes, last, vec![wildcard()], true)
+        })?;
+        schema.get(name).filter(|dtype| !dtype.is_null()).cloned()
     }
 
     /// The dtype of `expr`, if it is a column of `from` or a field of one, and it is known.
@@ -1684,14 +1685,14 @@ impl Binder<'_> {
     /// Whether the SELECT item `name` of `block` is known not to be a struct, so that it has no
     /// fields.
     fn is_scalar_item(&self, block: &Block, name: &str) -> bool {
-        match block.items.scalars.get(name) {
-            Some(Some(column)) => {
-                let dtype = self.column_dtype(&block.from, column);
-                dtype.is_some_and(|dtype| !dtype.is_struct())
-            },
-            Some(None) => true,
-            None => false,
-        }
+        let relations = block.from.relations.iter();
+        let factors: Vec<_> = relations
+            .filter(|relation| !relation.hidden)
+            .map(|relation| relation.factor.clone())
+            .collect();
+        let schema = self.plan(&self.ctes, &factors, block.items.aliased.clone(), true);
+        let dtype = schema.as_ref().and_then(|schema| schema.get(name));
+        dtype.is_some_and(|dtype| !dtype.is_struct() && !dtype.is_null())
     }
 
     /// Whether the column `name` of one of `relations` is a struct.
@@ -1982,6 +1983,10 @@ fn relation_of_wildcard<'a>(from: &'a FromItems, name: &ObjectName) -> Option<&'
         (relations, len) if len + 1 == parts.len() => relations.first().copied(),
         _ => None,
     }
+}
+
+fn wildcard() -> SelectItem {
+    SelectItem::Wildcard(WildcardAdditionalOptions::default())
 }
 
 /// `columns` of a wildcard with `options`.

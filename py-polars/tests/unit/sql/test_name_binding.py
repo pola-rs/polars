@@ -1121,6 +1121,82 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["x", "r"],
             [(3, 9)],
         ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT {'k':5} + 1 AS
+            x, x.k AS r) l
+            """,
+            ["x", "r"],
+            [({"k": 6}, 6)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT ABS(-2) AS x,
+            x.k AS r) l
+            """,
+            ["x", "r"],
+            [(2, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT COUNT(*) AS x,
+            x.k AS r) l
+            """,
+            ["x", "r"],
+            [(1, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT 2 AS y, y+1 AS
+            x, x.k AS r) l
+            """,
+            ["y", "x", "r"],
+            [(2, 3, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x, 1 z) o, LATERAL (SELECT o.z + a
+            AS x, x.k AS r FROM (SELECT 3 a) i) l
+            """,
+            ["x", "r"],
+            [(4, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'x':7} foo, 1 k) o, LATERAL (SELECT foo.x,
+            d.foo.x AS y FROM (SELECT foo, s AS foo FROM (SELECT 1 foo, {'x':5}
+            s) a WHERE o.k=1) d) l
+            """,
+            ["x", "y"],
+            [(5, 5)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT 7 x, 1 k) foo, LATERAL (SELECT foo.x FROM
+            (SELECT s FROM (SELECT 1 a) a CROSS JOIN (SELECT {'x':5} s) b WHERE
+            foo.k = 1) d(foo)) l
+            """,
+            ["x"],
+            [(5,)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT 7 x, 1 k) foo, LATERAL (SELECT foo.x FROM
+            (SELECT s AS foo, foo.k AS z FROM (SELECT 1 a) a CROSS JOIN (SELECT
+            {'x':5} s) b) d) l
+            """,
+            ["x"],
+            [(5,)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT 7 x, 1 k) foo, LATERAL (SELECT foo.x FROM
+            (SELECT s AS foo FROM (SELECT 1 a) a JOIN (SELECT {'x':5} s, 1 k) b
+            ON b.k = foo.k) d) l
+            """,
+            ["x"],
+            [(5,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(
