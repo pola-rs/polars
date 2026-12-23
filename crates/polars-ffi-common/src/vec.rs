@@ -33,7 +33,7 @@ impl<T: FfiSafe> FfiVec<T> {
     /// Moves the elements into a `Vec` allocated by this side, reusing the buffer if this side
     /// allocated it.
     pub fn into_vec(mut self) -> Vec<T> {
-        if std::ptr::eq(self.alloc, &GLOBAL_ALLOC) {
+        if uses_global_alloc(&self) {
             let this = ManuallyDrop::new(self);
             return unsafe { Vec::from_raw_parts(this.ptr.as_ptr(), this.len, this.capacity) };
         }
@@ -47,6 +47,11 @@ impl<T: FfiSafe> FfiVec<T> {
         self.len = 0;
         vec
     }
+}
+
+/// Whether this library allocated the buffer of `vec`, so that `into_vec` can reuse it.
+pub fn uses_global_alloc<T: FfiSafe>(vec: &FfiVec<T>) -> bool {
+    std::ptr::eq(vec.alloc, &GLOBAL_ALLOC)
 }
 
 impl<T: FfiSafe> From<Vec<T>> for FfiVec<T> {

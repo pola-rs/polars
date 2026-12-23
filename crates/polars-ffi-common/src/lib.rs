@@ -5,6 +5,7 @@
 
 mod alloc;
 mod arc;
+mod buffer;
 mod future;
 mod option;
 mod result;
@@ -23,6 +24,7 @@ use std::sync::atomic::{
 };
 
 pub use arc::{FfiArc, FfiWeak};
+pub use buffer::FfiBuffer;
 pub use future::FfiFuture;
 pub use option::FfiOption;
 pub use result::FfiResult;
