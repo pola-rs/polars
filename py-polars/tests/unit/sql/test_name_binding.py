@@ -1078,7 +1078,7 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             x.k AS r) l
             """,
             ["x", "r"],
-            [({"k": 4}, 4)],
+            [({"k": 4}, 9)],
         ),
         (
             """
@@ -1127,7 +1127,7 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             x, x.k AS r) l
             """,
             ["x", "r"],
-            [({"k": 6}, 6)],
+            [({"k": 6}, 9)],
         ),
         (
             """
@@ -1196,6 +1196,71 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             """,
             ["x"],
             [(5,)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT x.k, i.x.k AS
+            u FROM (SELECT o.x + 1 x) i) l
+            """,
+            ["k", "u"],
+            [(10, 10)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT 7 x, 1 k) foo, LATERAL (SELECT foo.x,
+            d.foo.x AS y FROM (SELECT k AS foo FROM (SELECT foo.k FROM (SELECT
+            {'x':5} k) foo) t WHERE foo.k = 1) d) l
+            """,
+            ["x", "y"],
+            [(5, 5)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x, 2 z) o, LATERAL (SELECT o.z + o.z
+            AS x, x.k AS r) l
+            """,
+            ["x", "r"],
+            [(4, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT NULL AS x, x.k
+            AS r) l
+            """,
+            ["x", "r"],
+            [(None, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x, {'k':5} s) o, LATERAL (SELECT
+            (o.s).k AS y, 2 AS x, x.k AS r) l
+            """,
+            ["y", "x", "r"],
+            [(5, 2, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT z AS x, x.k AS
+            r FROM (SELECT 2 z) a JOIN (SELECT 2 z) b USING (z)) l
+            """,
+            ["x", "r"],
+            [(2, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT z + 1 AS x,
+            x.k AS r FROM (SELECT 2 z) a NATURAL JOIN (SELECT 2 z) b) l
+            """,
+            ["x", "r"],
+            [(3, 9)],
+        ),
+        (
+            """
+            SELECT p AS info, info.k AS c FROM (SELECT 1 id, {'k':3} p) e WHERE
+            id IN (SELECT 1)
+            """,
+            ["info", "c"],
+            [({"k": 3}, 3)],
         ),
     ],
 )

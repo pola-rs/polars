@@ -519,7 +519,7 @@ pub struct SQLContext {
     pub(crate) select_aliases: PlHashMap<PlSmallStr, Expr>,
     /// The values of the current statement's parameters that have no SQL literal form, by
     /// placeholder (see `bind_params`).
-    params: Arc<PlHashMap<PlSmallStr, Scalar>>,
+    pub(crate) params: Arc<PlHashMap<PlSmallStr, Scalar>>,
     /// The number of lambdas around the expression being parsed.
     pub(crate) lambda_depth: usize,
     macros: Macros,

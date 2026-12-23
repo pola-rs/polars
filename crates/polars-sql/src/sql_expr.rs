@@ -2868,7 +2868,11 @@ impl SQLExprVisitor<'_> {
             SQLValue::Placeholder(p) if let Some(depth) = element_depth(p) => {
                 lambda_element(depth, self.ctx.lambda_depth)?
             },
-            SQLValue::Placeholder(p) => param_lit(self.ctx.param(p)?.value().clone().into_static()),
+            SQLValue::Placeholder(p) => match self.ctx.param(p)? {
+                // The value doesn't tell the dtype of a null.
+                param if param.is_null() => param.clone().lit(),
+                param => param_lit(param.value().clone().into_static()),
+            },
             other => {
                 polars_bail!(SQLInterface: "value `{}` is not a supported literal type", other)
             },

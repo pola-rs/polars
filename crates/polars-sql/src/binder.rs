@@ -16,6 +16,9 @@
 //! 3. a column whose name SQL doesn't give, but Polars does (`v` of `SELECT ABS(v)`), the
 //!    nearest first.
 //!
+//! A path `x.f` that no relation `x` qualifies reads the struct columns `x` in that order too, but
+//! a SELECT item `x` after the columns of the queries around it.
+//!
 //! A name that is none of these is left to the planner, which reports it.
 use std::cell::{OnceCell, RefCell};
 use std::ops::ControlFlow;
@@ -45,9 +48,7 @@ use crate::lateral::{series_call, table_factor};
 use crate::sql_visitors::{
     ambiguous_column_err, contains_subquery, has_column_selector, is_subquery_expr, referenced_ctes,
 };
-use crate::subquery::{
-    column_item_name, select_relations, sql_name, strip_nested, visit_foreign_qualifiers,
-};
+use crate::subquery::{Declared, column_item_name, select_relations, sql_name, strip_nested};
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
@@ -290,20 +291,26 @@ struct LazyColumns {
 
 /// A FROM item that the planner can tell the columns of, where the query itself doesn't.
 struct Planned {
+    /// The relations of the queries around it that it may read have a lower id.
+    id: usize,
     ctes: Ctes,
     /// The FROM items before it, which it may read, and the item.
     factors: Vec<Rc<TableFactor>>,
     name: Option<ObjectName>,
     schema: OnceCell<Option<Arc<Schema>>>,
+    /// The schema of an item that reads the queries around it.
+    correlated_schema: OnceCell<Option<Arc<Schema>>>,
 }
 
 impl Planned {
-    fn new(ctes: Ctes, factors: Vec<Rc<TableFactor>>, name: Option<ObjectName>) -> Self {
+    fn new(id: usize, ctes: Ctes, factors: Vec<Rc<TableFactor>>, name: Option<ObjectName>) -> Self {
         Self {
+            id,
             ctes,
             factors,
             name,
             schema: OnceCell::new(),
+            correlated_schema: OnceCell::new(),
         }
     }
 }
@@ -421,8 +428,6 @@ struct Items {
     unknown: bool,
     /// The names of the items that have one in SQL.
     names: PlHashSet<PlSmallStr>,
-    /// The items with an alias.
-    aliased: Vec<SelectItem>,
     /// Those of items that are a column of a query further out, maybe in a cast. It is the same
     /// for all rows, so the cast doesn't change an order or a group.
     outer: PlHashMap<PlSmallStr, SQLExpr>,
@@ -542,7 +547,12 @@ impl Binder<'_> {
             alias: None,
             sample: None,
         };
-        Planned::new(self.ctes.clone(), vec![Rc::new(table)], None)
+        Planned::new(
+            self.relation_count,
+            self.ctes.clone(),
+            vec![Rc::new(table)],
+            None,
+        )
     }
 
     fn visible_ctes(ctes: &Ctes) -> impl Iterator<Item = &Cte> {
@@ -602,7 +612,7 @@ impl Binder<'_> {
                     next: self.ctes.clone(),
                 }));
                 let factors = vec![Rc::new(table_factor(&cte.alias.name))];
-                let planned = Planned::new(ctes, factors, None);
+                let planned = Planned::new(self.relation_count, ctes, factors, None);
                 let columns =
                     LazyColumns::with_plan(Source::Query(columns), Some(&cte.alias), Some(planned));
                 self.ctes = Some(Rc::new(Cte {
@@ -714,9 +724,6 @@ impl Binder<'_> {
             }
             let aliases = self.item_aliases(item);
             let items = &mut self.blocks.last_mut().unwrap().items;
-            if matches!(item, SelectItem::ExprWithAlias { .. }) {
-                items.aliased.push(item.clone());
-            }
             items.unknown |= aliases.is_none();
             items.names.extend(aliases.into_iter().flatten());
         }
@@ -1044,7 +1051,7 @@ impl Binder<'_> {
                     .chain([factor.clone()])
                     .collect();
                 let qualifier = qualifier(alias.as_ref(), name.as_ref()).map(ObjectName::from);
-                let planned = Planned::new(self.ctes.clone(), factors, qualifier);
+                let planned = Planned::new(id, self.ctes.clone(), factors, qualifier);
                 LazyColumns::with_plan(source, table_alias.as_ref(), Some(planned))
             },
         };
@@ -1204,31 +1211,31 @@ impl Binder<'_> {
         has_unnamed.then(|| self.planned_schema(columns)).flatten()
     }
 
-    /// The schema that the planner gives `items` over `factors`. A column of the queries around
-    /// them is an error, or `NULL` with `outer_as_null`.
+    /// The schema that the planner gives `item` over `factors`. A column of the queries around them
+    /// is an error, or has the dtype that it has there if `outer_before` is the id that the
+    /// relations of those queries are below.
     fn plan(
         &self,
         ctes: &Ctes,
         factors: &[Rc<TableFactor>],
-        items: Vec<SelectItem>,
-        outer_as_null: bool,
+        item: SelectItem,
+        outer_before: Option<usize>,
     ) -> Option<Arc<Schema>> {
+        let (first, others) = factors.split_first()?;
+        let joins = others.iter().map(|factor| Join {
+            relation: factor.as_ref().clone(),
+            global: false,
+            join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
+        });
         let mut query = select_values::<&str>([]).ok()?;
         let SetExpr::Select(select) = query.body.as_mut() else {
             unreachable!()
         };
-        select.projection = items;
-        if let Some((first, others)) = factors.split_first() {
-            let joins = others.iter().map(|factor| Join {
-                relation: factor.as_ref().clone(),
-                global: false,
-                join_operator: JoinOperator::CrossJoin(JoinConstraint::None),
-            });
-            select.from = vec![TableWithJoins {
-                relation: first.as_ref().clone(),
-                joins: joins.collect(),
-            }];
-        }
+        select.projection = vec![item];
+        select.from = vec![TableWithJoins {
+            relation: first.as_ref().clone(),
+            joins: joins.collect(),
+        }];
         for (recursive, mut cte_tables) in read_ctes(ctes, &query)? {
             cte_tables.reverse();
             query.with = Some(With {
@@ -1238,23 +1245,26 @@ impl Binder<'_> {
             });
             query = query_of(SetExpr::Query(Box::new(query)));
         }
-        if outer_as_null {
-            let mut outer: Vec<Vec<Ident>> = Vec::new();
-            visit_foreign_qualifiers(&query, self.spellings, |parts| {
-                outer.push(parts.to_vec());
-                ControlFlow::Continue(())
-            });
-            let _ = dyn_visit::visit_expressions_mut(&mut query, |expr| {
-                if matches!(expr, SQLExpr::CompoundIdentifier(parts) if outer.contains(parts)) {
-                    *expr = SQLExpr::value(SQLValue::Null);
-                }
-                ControlFlow::<()>::Continue(())
-            });
+        let mut outer = PlHashMap::new();
+        if let Some(before) = outer_before {
+            let mut visitor = OuterAsParams {
+                binder: self,
+                declared: Declared::new(self.spellings),
+                before,
+                params: outer,
+            };
+            if dyn_visit::visit_mut(&mut query, &mut visitor).is_break() {
+                return None;
+            }
+            outer = visitor.params;
         }
         let mut ctx = self.ctx.borrow_mut();
         let mut frame = ctx
             .execute_isolated(|ctx| {
                 ctx.strict_relations = true;
+                if !outer.is_empty() {
+                    Arc::make_mut(&mut ctx.params).extend(outer);
+                }
                 ctx.execute_query(&query)
             })
             .ok()?;
@@ -1266,7 +1276,7 @@ impl Binder<'_> {
     fn planned_schema(&self, columns: &LazyColumns) -> Option<Arc<Schema>> {
         let planned = columns.planned.as_ref()?;
         let plan = |factors: &[Rc<TableFactor>], item: SelectItem| {
-            self.plan(&planned.ctes, factors, vec![item], false)
+            self.plan(&planned.ctes, factors, item, None)
         };
         let plan_after_others = || {
             let (last, before) = planned.factors.split_last()?;
@@ -1395,10 +1405,34 @@ impl Binder<'_> {
     fn planned_dtype(&self, columns: &LazyColumns, name: &str) -> Option<DataType> {
         let schema = self.planned_schema(columns).or_else(|| {
             let planned = columns.planned.as_ref()?;
-            let last = planned.factors.last().map(std::slice::from_ref)?;
-            self.plan(&planned.ctes, last, vec![wildcard()], true)
+            let schema = planned.correlated_schema.get_or_init(|| {
+                let last = planned.factors.last().map(std::slice::from_ref)?;
+                self.plan(&planned.ctes, last, wildcard(), Some(planned.id))
+            });
+            schema.clone()
         })?;
-        schema.get(name).filter(|dtype| !dtype.is_null()).cloned()
+        schema.get(name).cloned()
+    }
+
+    /// The dtype of the column `parts` of a query around the one that reads it, in a relation with
+    /// an id below `before`.
+    fn outer_dtype(&self, parts: &[Ident], before: usize) -> Option<DataType> {
+        let is_outer_name = is_outer_name(parts);
+        let parts = &parts[is_outer_name as usize..];
+        self.blocks.iter().rev().find_map(|block| {
+            let (relations, len) = match_relations(&block.from, parts, true)?;
+            let is_before = |relation: &&Relation| relation.id < before;
+            let relation = relations.into_iter().find(is_before)?;
+            let (name, fields) = parts[len..].split_first()?;
+            let dtype = match is_outer_name {
+                false => self.dtype_of(relation, &name.value)??,
+                true => {
+                    let mut relations = block.from.relations.iter().filter(is_before);
+                    relations.find_map(|relation| self.dtype_of(relation, &name.value))??
+                },
+            };
+            field_dtype(dtype, fields)
+        })
     }
 
     /// The dtype of `expr`, if it is a column of `from` or a field of one, and it is known.
@@ -1430,16 +1464,10 @@ impl Binder<'_> {
             _ => return None,
         };
         let (name, fields) = path.split_first()?;
-        let mut dtype = relations
+        let dtype = relations
             .into_iter()
             .find_map(|relation| dtype_of(relation, name.value.as_str()))??;
-        for name in fields {
-            let DataType::Struct(fields) = dtype else {
-                return None;
-            };
-            dtype = fields.get(name.value.as_str())?.clone();
-        }
-        Some(dtype)
+        field_dtype(dtype, fields)
     }
 
     /// The relation and column that the name `k:relation` reads, which a join gives to the
@@ -1595,6 +1623,8 @@ impl Binder<'_> {
             return own_path(parts);
         }
         let root = parts[0].value.as_str();
+        // The nearest block with a SELECT item of the name, which is read if there is no column.
+        let mut item_depth = None;
         for depth in (0..self.blocks.len()).rev() {
             let block = &self.blocks[depth];
             let is_own = depth == innermost;
@@ -1613,17 +1643,11 @@ impl Binder<'_> {
             }
             let relation = match self.find_column(block, root) {
                 Found::None => {
-                    let is_item =
-                        block.items.names.contains(root) && !self.is_scalar_item(block, root);
-                    if (is_item || self.is_unknown(block)) && !self.is_relation(depth, parts) {
-                        return match (is_item, is_own) {
-                            (false, _) => None,
-                            (true, true) => own_path(parts),
-                            (true, false) => {
-                                let column = self.outer_name(depth, &parts[0])?;
-                                Some(field_access(column, &parts[1..]))
-                            },
-                        };
+                    if block.items.names.contains(root) {
+                        item_depth = item_depth.or(Some(depth));
+                    }
+                    if self.is_unknown(block) && !self.is_relation(depth, parts) {
+                        break;
                     }
                     continue;
                 },
@@ -1632,14 +1656,14 @@ impl Binder<'_> {
                     return own_path(parts);
                 },
                 Found::Key(relations) if !is_own => {
-                    if self.has_struct(&relations, root) || !self.is_relation(depth, parts) {
+                    if !self.is_relation(depth, parts) || self.has_struct(&relations, root) {
                         let key = self.outer_name(depth, &parts[0])?;
                         return Some(field_access(key, &parts[1..]));
                     }
                     continue;
                 },
                 Found::Key(relations) | Found::Several(relations) if is_own => {
-                    if self.has_struct(&relations, root) || !self.is_relation(depth, parts) {
+                    if !self.is_relation(depth, parts) || self.has_struct(&relations, root) {
                         return own_path(parts);
                     }
                     continue;
@@ -1647,11 +1671,7 @@ impl Binder<'_> {
                 Found::Suffixed(..) | Found::Key(_) | Found::Several(_) => continue,
             };
             // Only a struct column has fields.
-            let is_struct = match self.dtype_of(&relation, root) {
-                Some(Some(dtype)) => dtype.is_struct(),
-                _ => !self.is_relation(depth, parts),
-            };
-            if !is_struct {
+            if !self.has_fields(depth, &relation, parts) {
                 continue;
             }
             return if is_own && !qualify {
@@ -1664,6 +1684,13 @@ impl Binder<'_> {
             } else {
                 self.outer_column(depth, &relation, parts)
             };
+        }
+        if let Some(depth) = item_depth {
+            if depth == innermost {
+                return own_path(parts);
+            }
+            let item = self.outer_name(depth, &parts[0])?;
+            return Some(field_access(item, &parts[1..]));
         }
         // A struct column that only Polars names.
         for depth in (0..self.blocks.len()).rev() {
@@ -1682,17 +1709,31 @@ impl Binder<'_> {
         None
     }
 
-    /// Whether the SELECT item `name` of `block` is known not to be a struct, so that it has no
-    /// fields.
-    fn is_scalar_item(&self, block: &Block, name: &str) -> bool {
-        let relations = block.from.relations.iter();
-        let factors: Vec<_> = relations
-            .filter(|relation| !relation.hidden)
-            .map(|relation| relation.factor.clone())
-            .collect();
-        let schema = self.plan(&self.ctes, &factors, block.items.aliased.clone(), true);
-        let dtype = schema.as_ref().and_then(|schema| schema.get(name));
-        dtype.is_some_and(|dtype| !dtype.is_struct() && !dtype.is_null())
+    /// Whether `relation` of the block at `depth` has fields in its column `parts[0]`. It is not
+    /// planned if no block further out has the name.
+    fn has_fields(&self, depth: usize, relation: &Relation, parts: &[Ident]) -> bool {
+        let name = parts[0].value.as_str();
+        match self.columns(&relation.columns).named.get(name) {
+            Some(dtype) if !dtype.is_unknown() => return dtype.is_struct(),
+            _ if !self.is_named_outside(depth, parts) => return true,
+            _ => {},
+        }
+        match self.dtype_of(relation, name) {
+            Some(Some(dtype)) => dtype.is_struct(),
+            _ => !self.is_relation(depth, parts),
+        }
+    }
+
+    /// Whether a block around the one at `depth` may have a relation, column or SELECT item that
+    /// `parts` starts with.
+    fn is_named_outside(&self, depth: usize, parts: &[Ident]) -> bool {
+        let name = parts[0].value.as_str();
+        self.is_relation(depth, parts)
+            || self.blocks[..depth].iter().any(|block| {
+                block.items.names.contains(name)
+                    || self.is_unknown(block)
+                    || !matches!(self.find_column(block, name), Found::None)
+            })
     }
 
     /// Whether the column `name` of one of `relations` is a struct.
@@ -1909,6 +1950,57 @@ impl VisitorMut for ExprBinder<'_, '_> {
     }
 }
 
+/// Replaces the columns that a query reads from the queries around it by parameters, whose values
+/// are nulls of the same dtype. It stops at a column whose dtype is not known.
+struct OuterAsParams<'a, 'b> {
+    binder: &'a Binder<'b>,
+    declared: Declared<'a>,
+    /// The id that the relations of the queries around it are below.
+    before: usize,
+    params: PlHashMap<PlSmallStr, Scalar>,
+}
+
+impl VisitorMut for OuterAsParams<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.declared.enter_query(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.declared.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.declared.enter_select(select);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _select: &mut Select) -> ControlFlow<()> {
+        self.declared.leave();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
+        if !self.declared.is_outer(expr) {
+            return ControlFlow::Continue(());
+        }
+        let SQLExpr::CompoundIdentifier(parts) = expr else {
+            unreachable!()
+        };
+        let Some(dtype) = self.binder.outer_dtype(parts, self.before) else {
+            return ControlFlow::Break(());
+        };
+        let param = format!("${OUTER}_{}", self.params.len());
+        self.params
+            .insert(param.as_str().into(), Scalar::null(dtype));
+        *expr = SQLExpr::value(SQLValue::Placeholder(param));
+        ControlFlow::Continue(())
+    }
+}
+
 /// The relations of `from` that qualify `parts` (see `match_qualifier`). `all` includes those
 /// that the alias of a join hides.
 fn match_relations<'a>(
@@ -1983,6 +2075,17 @@ fn relation_of_wildcard<'a>(from: &'a FromItems, name: &ObjectName) -> Option<&'
         (relations, len) if len + 1 == parts.len() => relations.first().copied(),
         _ => None,
     }
+}
+
+/// The dtype of the field `fields` of a column of `dtype`.
+fn field_dtype(mut dtype: DataType, fields: &[Ident]) -> Option<DataType> {
+    for name in fields {
+        let DataType::Struct(fields) = dtype else {
+            return None;
+        };
+        dtype = fields.get(name.value.as_str())?.clone();
+    }
+    Some(dtype)
 }
 
 fn wildcard() -> SelectItem {
