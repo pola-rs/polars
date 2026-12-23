@@ -1368,11 +1368,41 @@ def test_nested_query_reads_select_alias_without_from(
     assert pl.SQLContext().execute(query, eager=True).rows() == expected
 
 
-@pytest.mark.parametrize("wildcard", ["*", "COLUMNS(*)"])
-def test_wildcard_without_from(wildcard: str) -> None:
-    query = f"SELECT {wildcard}, 1 AS x, (SELECT x) AS r"
+@pytest.mark.parametrize("item", ["*", "* EXCLUDE (z)"])
+def test_wildcard_without_from(item: str) -> None:
+    query = f"SELECT {item}, 1 AS x, (SELECT x) AS r"
     df = pl.SQLContext().execute(query, eager=True)
     assert df.to_dict(as_series=False) == {"x": [1], "r": [1]}
+
+
+@pytest.mark.parametrize("item", ["COLUMNS(*)", "COLUMNS(*) + 1 AS n"])
+def test_column_selector_without_from(item: str) -> None:
+    query = f"SELECT {item}, 1 AS x, (SELECT x) AS r"
+    with pytest.raises(SQLInterfaceError, match="needs a FROM clause"):
+        pl.SQLContext().execute(query, eager=True)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "*",
+        "COUNT(*) AS n",
+        "COUNT(*) + 1 AS n",
+        "COUNT(*) FILTER (WHERE TRUE) AS n",
+        "(SELECT COUNT(*))",
+        "(SELECT COUNT(*)) AS n",
+        "(SELECT COUNT(*) FROM (SELECT 1 AS q) t) + 1",
+        "(SELECT COLUMNS(*) FROM (SELECT 1 AS q) t)",
+        "EXISTS (SELECT * FROM (SELECT 1 AS q) t)",
+    ],
+)
+def test_alias_without_from_beside_wildcard(item: str) -> None:
+    query = f"""
+        SELECT l.r
+        FROM (VALUES (9, 1)) AS a(x, v),
+        LATERAL (SELECT a.v AS x, (SELECT x) AS r, {item}) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,)]
 
 
 @pytest.mark.parametrize(

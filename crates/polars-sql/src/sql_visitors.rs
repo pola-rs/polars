@@ -697,6 +697,43 @@ pub(crate) fn is_column_selector(expr: &SQLExpr) -> bool {
     }
 }
 
+/// Whether the output columns of `expr` depend on the columns it can select. A column selector in
+/// a nested query or in a `COUNT` does not matter.
+pub(crate) fn selects_columns(expr: &SQLExpr) -> bool {
+    #[derive(Default)]
+    struct SelectorFinder {
+        query_depth: usize,
+    }
+
+    impl SQLVisitor for SelectorFinder {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.query_depth -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+            let is_count = matches!(expr, SQLExpr::Function(func) if func
+                .name
+                .0[0]
+                .as_ident()
+                .is_some_and(|ident| ident.value.eq_ignore_ascii_case("count")));
+            if self.query_depth == 0 && !is_count && is_column_selector(expr) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    dyn_visit::visit(expr, &mut SelectorFinder::default()).is_break()
+}
+
 // ---------------------------------------------------------------------------
 // ColumnRefFinder
 // ---------------------------------------------------------------------------

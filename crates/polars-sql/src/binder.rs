@@ -50,10 +50,9 @@ use crate::lambda::field_access;
 use crate::lateral::{series_call, table_factor};
 use crate::sql_expr::to_sql_interface_err;
 use crate::sql_visitors::{
-    ambiguous_column_err, contains_subquery, has_column_selector, is_subquery_expr, referenced_ctes,
+    ambiguous_column_err, contains_subquery, is_subquery_expr, referenced_ctes, selects_columns,
 };
 use crate::subquery::{Declared, column_item_name, select_relations, sql_name, strip_nested};
-use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
 
@@ -732,16 +731,22 @@ impl Binder<'_> {
         select: &mut Select,
         order_by: Option<&mut OrderBy>,
     ) -> PolarsResult<Rc<LazyColumns>> {
-        // A `*` or `COLUMNS(*)` would select the column of the row.
-        let has_wildcard = |item: &SelectItem| match item {
-            SelectItem::Wildcard(_) => true,
-            SelectItem::UnnamedExpr(expr) => has_column_selector(expr) && !is_count_star(expr),
-            _ => false,
-        };
-        let needs_row = select.from.is_empty() && !select.projection.iter().any(has_wildcard);
-        let single_row_id = needs_row.then_some(self.relation_count);
+        let single_row_id = select.from.is_empty().then_some(self.relation_count);
         if let Some(id) = single_row_id {
             if self.aliased.contains(&id) {
+                // Without a FROM a `*` has no columns. It must not select the column of the row.
+                let is_wildcard = |item: &SelectItem| matches!(item, SelectItem::Wildcard(_));
+                select.projection.retain(|item| !is_wildcard(item));
+                for item in &select.projection {
+                    if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } =
+                        item
+                    {
+                        polars_ensure!(
+                            !selects_columns(expr),
+                            SQLInterface: "a column selector needs a FROM clause: {}", expr
+                        );
+                    }
+                }
                 select.from.push(single_row()?);
             } else {
                 self.relation_count += 1;
@@ -1386,9 +1391,7 @@ impl Binder<'_> {
                 SelectItem::ExprWithAlias { expr, alias } => {
                     found.add(alias.value.as_str().into(), self.known_dtype(from, expr))
                 },
-                SelectItem::UnnamedExpr(expr)
-                    if has_column_selector(expr) && !is_count_star(expr) =>
-                {
+                SelectItem::UnnamedExpr(expr) if selects_columns(expr) => {
                     match self.selector_columns(from, item, ctes) {
                         Some(columns) => found.extend(&columns),
                         None => found.unknown = true,
