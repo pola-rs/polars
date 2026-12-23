@@ -1,9 +1,9 @@
 use std::ops::ControlFlow;
 
 use polars_error::PolarsResult;
-#[expect(clippy::disallowed_types)] // We don't iterate over it.
-use polars_utils::aliases::PlHashSet;
 use polars_utils::aliases::{InitHashMaps, PlIndexMap, PlIndexSet};
+#[allow(clippy::disallowed_types)] // We don't iterate over these.
+use polars_utils::aliases::{PlHashMap, PlHashSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::unique_id::UniqueId;
@@ -154,9 +154,19 @@ pub(crate) fn set_cache_states(
     let mut predicates_scratch = vec![];
     #[expect(clippy::disallowed_types)] // We don't iterate over it.
     let mut walked_cache_ids = PlHashSet::new();
-
-    scratch.clear();
-    stack.clear();
+    #[expect(clippy::disallowed_types)] // We don't iterate over it.
+    let mut outer_cache_ids = PlHashSet::new();
+    // Remember each cache's reference count and upper predicates across passes so a
+    // subsequent pass only re-processes caches whose upper context changed (e.g. an outer
+    // cache was removed or pushed/narrowed predicates onto a nested inner cache).
+    #[expect(clippy::disallowed_types)] // We don't iterate over it.
+    let mut prev_cache_states: PlHashMap<UniqueId, (usize, PlIndexMap<Expr, u32>)> =
+        PlHashMap::new();
+    let caches_in_recursive_steps = if has_recursive {
+        caches_in_recursive_steps(root, lp_arena)
+    } else {
+        Default::default()
+    };
 
     #[derive(Default)]
     struct Value {
@@ -170,7 +180,6 @@ pub(crate) fn set_cache_states(
         predicate_union: PlIndexMap<Expr, u32>,
         streaming: bool,
     }
-    let mut cache_schema_and_children = PlIndexMap::new();
 
     // Stack frame
     #[derive(Default, Clone)]
@@ -179,151 +188,183 @@ pub(crate) fn set_cache_states(
         cache_id: Option<UniqueId>,
         parent: TwoParents,
     }
-    let init = Frame {
-        current: root,
-        ..Default::default()
-    };
 
-    stack.push(init);
+    let mut visit_stack = vec![];
+    let mut edges_scratch = vec![];
 
-    // Create the indexmap entries in topological graph order.
-    ir_graph_traversal(
-        root,
-        &mut FnVisitors::new(
-            || streaming,
-            |key, storage: &mut Arena<IR>, edges| {
-                let streaming = streaming || edges.outputs().iter().any(|x| *x);
+    loop {
+        scratch.clear();
+        stack.clear();
+        walked_cache_ids.clear();
+        outer_cache_ids.clear();
+        visit_stack.clear();
+        edges_scratch.clear();
 
-                match storage.get(key) {
-                    IR::Sink { .. } => {
+        let mut cache_schema_and_children = PlIndexMap::new();
+
+        let init = Frame {
+            current: root,
+            ..Default::default()
+        };
+        stack.push(init);
+
+        // Create the indexmap entries in topological graph order.
+        ir_graph_traversal(
+            root,
+            &mut FnVisitors::new(
+                || streaming,
+                |key, storage: &mut Arena<IR>, edges| {
+                    let streaming = streaming || edges.outputs().iter().any(|x| *x);
+
+                    match storage.get(key) {
+                        IR::Sink { .. } => {
+                            edges.inputs().for_each_mut(|x| *x = true);
+                        },
+                        IR::Cache { input: _, id } => {
+                            cache_schema_and_children.insert(
+                                *id,
+                                Value {
+                                    streaming,
+                                    ..Default::default()
+                                },
+                            );
+                        },
+                        _ => {},
+                    }
+
+                    if streaming {
                         edges.inputs().for_each_mut(|x| *x = true);
-                    },
-                    IR::Cache { input: _, id } => {
-                        cache_schema_and_children.insert(
-                            *id,
-                            Value {
-                                streaming,
-                                ..Default::default()
-                            },
-                        );
-                    },
-                    _ => {},
+                    }
+
+                    ControlFlow::Continue(SubtreeVisit::Visit)
+                },
+                |_, _, _| ControlFlow::<()>::Continue(()),
+            ),
+            &mut visit_stack,
+            &mut edges_scratch,
+            lp_arena,
+        )
+        .continue_value()
+        .unwrap();
+
+        if cache_schema_and_children.is_empty() {
+            break;
+        }
+
+        // # First traversal.
+        // Collect the union of columns per cache id.
+        // And find the cache parents.
+        while let Some(mut frame) = stack.pop() {
+            let lp = lp_arena.get(frame.current);
+            lp.copy_inputs(scratch);
+
+            if let IR::Cache { input, id, .. } = lp {
+                if let Some(outer_id) = frame.cache_id {
+                    outer_cache_ids.insert(outer_id);
                 }
 
-                if streaming {
-                    edges.inputs().for_each_mut(|x| *x = true);
-                }
+                // Projection pushdown has already run and blocked on cache nodes
+                // the pushed down columns are projected just above this cache
+                // if there were no pushed down column, we just take the current
+                // nodes schema
+                // we never want to naively take parents, as a join or aggregate for instance
+                // change the schema
 
-                ControlFlow::Continue(SubtreeVisit::Visit)
-            },
-            |_, _, _| ControlFlow::<()>::Continue(()),
-        ),
-        &mut vec![],
-        &mut vec![],
-        lp_arena,
-    )
-    .continue_value()
-    .unwrap();
+                let v = cache_schema_and_children.get_mut(id).unwrap();
+                v.children.push(*input);
+                v.parents.push(frame.parent);
+                v.cache_nodes.push(frame.current);
 
-    // # First traversal.
-    // Collect the union of columns per cache id.
-    // And find the cache parents.
-    while let Some(mut frame) = stack.pop() {
-        let lp = lp_arena.get(frame.current);
-        lp.copy_inputs(scratch);
+                let mut found_required_columns = false;
 
-        if let IR::Cache { input, id, .. } = lp {
-            // Projection pushdown has already run and blocked on cache nodes
-            // the pushed down columns are projected just above this cache
-            // if there were no pushed down column, we just take the current
-            // nodes schema
-            // we never want to naively take parents, as a join or aggregate for instance
-            // change the schema
-
-            let v = cache_schema_and_children.get_mut(id).unwrap();
-            v.children.push(*input);
-            v.parents.push(frame.parent);
-            v.cache_nodes.push(frame.current);
-
-            let mut found_required_columns = false;
-
-            for parent_node in frame.parent.into_iter().flatten() {
-                let keep_going = get_upper_projections(
-                    parent_node,
-                    lp_arena,
-                    expr_arena,
-                    &mut names_scratch,
-                    &mut found_required_columns,
-                );
-                if !names_scratch.is_empty() {
-                    v.names_union.extend(names_scratch.drain(..));
-                }
-                // We stop early as we want to find the first projection node above the cache.
-                if !keep_going {
-                    break;
-                }
-            }
-
-            for parent_node in frame.parent.into_iter().flatten() {
-                let keep_going = get_upper_predicates(
-                    parent_node,
-                    lp_arena,
-                    expr_arena,
-                    &mut predicates_scratch,
-                );
-                if !predicates_scratch.is_empty() {
-                    for pred in predicates_scratch.drain(..) {
-                        let count = v.predicate_union.entry(pred).or_insert(0);
-                        *count += 1;
+                for parent_node in frame.parent.into_iter().flatten() {
+                    let keep_going = get_upper_projections(
+                        parent_node,
+                        lp_arena,
+                        expr_arena,
+                        &mut names_scratch,
+                        &mut found_required_columns,
+                    );
+                    if !names_scratch.is_empty() {
+                        v.names_union.extend(names_scratch.drain(..));
+                    }
+                    // We stop early as we want to find the first projection node above the cache.
+                    if !keep_going {
+                        break;
                     }
                 }
-                // We stop early as we want to find the first predicate node above the cache.
-                if !keep_going {
-                    break;
+
+                for parent_node in frame.parent.into_iter().flatten() {
+                    let keep_going = get_upper_predicates(
+                        parent_node,
+                        lp_arena,
+                        expr_arena,
+                        &mut predicates_scratch,
+                    );
+                    if !predicates_scratch.is_empty() {
+                        for pred in predicates_scratch.drain(..) {
+                            let count = v.predicate_union.entry(pred).or_insert(0);
+                            *count += 1;
+                        }
+                    }
+                    // We stop early as we want to find the first predicate node above the cache.
+                    if !keep_going {
+                        break;
+                    }
                 }
-            }
 
-            // There was no explicit projection and we must take
-            // all columns
-            if !found_required_columns {
-                let schema = lp.schema(lp_arena);
-                v.names_union.extend(schema.iter_names_cloned());
-            }
-            frame.cache_id = Some(*id);
+                // There was no explicit projection and we must take
+                // all columns
+                if !found_required_columns {
+                    let schema = lp.schema(lp_arena);
+                    v.names_union.extend(schema.iter_names_cloned());
+                }
+                frame.cache_id = Some(*id);
 
-            if !walked_cache_ids.insert(*id) {
-                scratch.clear();
-                continue;
-            }
-        };
+                if !walked_cache_ids.insert(*id) {
+                    scratch.clear();
+                    continue;
+                }
+            };
 
-        // Shift parents.
-        frame.parent[1] = frame.parent[0];
-        frame.parent[0] = Some(frame.current);
-        for n in scratch.iter() {
-            let mut new_frame = frame.clone();
-            new_frame.current = *n;
-            stack.push(new_frame);
+            // Shift parents.
+            frame.parent[1] = frame.parent[0];
+            frame.parent[0] = Some(frame.current);
+            for n in scratch.iter() {
+                let mut new_frame = frame.clone();
+                new_frame.current = *n;
+                stack.push(new_frame);
+            }
+            scratch.clear();
         }
-        scratch.clear();
-    }
 
-    // # Second pass.
-    // we create a subtree where we project the columns
-    // just before the cache. Then we do another projection pushdown
-    // and finally remove that last projection and stitch the subplan
-    // back to the cache node again
-    if !cache_schema_and_children.is_empty() {
-        let caches_in_recursive_steps = if has_recursive {
-            caches_in_recursive_steps(root, lp_arena)
-        } else {
-            Default::default()
-        };
+        // # Second pass.
+        // we create a subtree where we project the columns
+        // just before the cache. Then we do another projection pushdown
+        // and finally remove that last projection and stitch the subplan
+        // back to the cache node again
+        let has_nested_caches = !outer_cache_ids.is_empty();
+        let mut rerun = false;
         let mut pred_pd =
             PredicatePushDown::new(pushdown_maintain_errors, streaming, partition_hive, hooks);
         // rev() the iter to visit/optimize the caches below the current cache before the current cache,
         // otherwise we get `IR::Invalid` as predicate pd `take()`s from the IR arena.
+        // If an outer cache contains nested caches, optimizing or removing it can expose new
+        // predicates above those inner caches, so another iteration revisits any whose upper
+        // context changed.
         for (cache_id, v) in cache_schema_and_children.into_iter().rev() {
+            if let Some((prev_len, prev_preds)) = prev_cache_states.get(&cache_id)
+                && *prev_len == v.cache_nodes.len()
+                && *prev_preds == v.predicate_union
+            {
+                continue;
+            }
+            if has_nested_caches {
+                prev_cache_states
+                    .insert(cache_id, (v.cache_nodes.len(), v.predicate_union.clone()));
+            }
+            let has_nested_children = outer_cache_ids.contains(&cache_id);
+
             pred_pd.streaming = v.streaming;
             // The shared subplan, narrowed and optimized, once the cost check built it.
             let mut shared_input = None;
@@ -343,9 +384,9 @@ pub(crate) fn set_cache_states(
             // pushdown probe alone when the plan carries no row estimates.
             //
             // Only the cache id under consideration is deleted from the copies. Caches nested
-            // below it have their own predicates and get their own decision in a later iteration;
-            // deleting them here would duplicate their subplan without any of them ever having
-            // been evaluated.
+            // below it have their own predicates and get their own decision in the next iteration
+            // once `rerun` re-traverses the updated plan; deleting them here would duplicate their
+            // subplan without any of them ever having been evaluated.
             // A cache read in the step of a recursive query is kept, so all its readers in a
             // round see the same values.
             if v.predicate_union.len() > 1 && !caches_in_recursive_steps.contains(&cache_id) {
@@ -438,6 +479,10 @@ pub(crate) fn set_cache_states(
                     for (node, lp) in replacements {
                         lp_arena.replace(node, lp);
                     }
+                    if has_nested_children {
+                        prev_cache_states.remove(&cache_id);
+                        rerun = true;
+                    }
                     continue;
                 }
 
@@ -521,6 +566,14 @@ pub(crate) fn set_cache_states(
 
                     lp_arena.replace(filter_node, new_lp);
                 }
+
+                if has_nested_caches {
+                    // The parent filter moved below this cache, leaving none above it.
+                    prev_cache_states.insert(cache_id, (v.cache_nodes.len(), PlIndexMap::new()));
+                }
+                if has_nested_children {
+                    rerun = true;
+                }
             } else {
                 let input = match shared_input {
                     Some(input) => input,
@@ -542,7 +595,14 @@ pub(crate) fn set_cache_states(
                     };
                     *cache_input = input;
                 }
+                if has_nested_children {
+                    rerun = true;
+                }
             }
+        }
+
+        if !rerun {
+            break;
         }
     }
     Ok(())

@@ -1888,7 +1888,12 @@ def test_cspe_cache_removal_keeps_nested_caches(
     )
 
 
-def test_cspe_nested_cache_does_not_block_pushable_filters() -> None:
+@pytest.mark.parametrize("enable_nested_cspe", [False, True])
+def test_cspe_nested_cache_does_not_block_pushable_filters(
+    plmonkeypatch: PlMonkeyPatch, enable_nested_cspe: bool
+) -> None:
+    plmonkeypatch.setenv("POLARS_ALLOW_NESTED_CSPE", "1" if enable_nested_cspe else "0")
+
     buffer = io.BytesIO()
     pl.DataFrame({"a": range(100), "b": range(100)}).write_parquet(buffer)
 
@@ -1898,8 +1903,6 @@ def test_cspe_nested_cache_does_not_block_pushable_filters() -> None:
     q = pl.concat([outer.filter(pl.col("a") > 90), outer.filter(pl.col("a") < 5)])
 
     # Both predicates must be pushed down all the way to the parquet scan.
-    # Currently, with POLARS_ALLOW_NESTED_CSPE=1, we only cache the unfiltered scan,
-    # which is why this is disabled by default (DEFAULT_ALLOW_NESTED_CSPE == false).
     plan = q.explain()
     assert "FILTER" not in plan, plan
     assert plan.count('SELECTION: col("a") > 90') == 1, plan

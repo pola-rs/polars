@@ -369,3 +369,307 @@ fn test_cse_prune_scan_filter_difference() -> PolarsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_nested_cspe_predicate_pushdown_28860() -> PolarsResult<()> {
+    unsafe { std::env::set_var("POLARS_ALLOW_NESTED_CSPE", "1") };
+    polars_config::config().reload_env_var("POLARS_ALLOW_NESTED_CSPE");
+
+    let lf = scan_foods_ipc();
+    let inner = lf.select([col("category"), col("calories")]);
+    let outer = concat(
+        &[inner.clone(), inner],
+        UnionArgs {
+            rechunk: false,
+            parallel: false,
+            ..Default::default()
+        },
+    )?;
+    let q = concat(
+        &[
+            outer.clone().filter(col("calories").gt(lit(150))),
+            outer.filter(col("calories").lt(lit(50))),
+        ],
+        UnionArgs {
+            rechunk: false,
+            parallel: false,
+            ..Default::default()
+        },
+    )?
+    .with_comm_subplan_elim(true);
+
+    let (mut expr_arena, mut lp_arena) = get_arenas();
+    let lp = q.clone().optimize(&mut lp_arena, &mut expr_arena)?;
+
+    let plan_str = format!(
+        "{}",
+        IRPlanRef {
+            lp_top: lp,
+            lp_arena: &lp_arena,
+            expr_arena: &expr_arena,
+        }
+        .display()
+    );
+    let has_filter = lp_arena
+        .iter(lp)
+        .any(|(_, ir)| matches!(ir, IR::Filter { .. }));
+    assert!(
+        !has_filter,
+        "expected all filters pushed to scans under nested CSPE, got:\n{plan_str}"
+    );
+    assert_eq!(
+        plan_str
+            .matches("SELECTION: col(\"calories\") > 150")
+            .count(),
+        1,
+        "{plan_str}"
+    );
+    assert_eq!(
+        plan_str
+            .matches("SELECTION: col(\"calories\") < 50")
+            .count(),
+        1,
+        "{plan_str}"
+    );
+    assert!(predicate_at_scan(q.clone()));
+
+    let with_cspe = q.clone().collect()?;
+    let without_cspe = q.with_comm_subplan_elim(false).collect()?;
+    assert!(with_cspe.equals_missing(&without_cspe));
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_cspe_three_levels_predicate_pushdown_28860() -> PolarsResult<()> {
+    unsafe { std::env::set_var("POLARS_ALLOW_NESTED_CSPE", "1") };
+    polars_config::config().reload_env_var("POLARS_ALLOW_NESTED_CSPE");
+
+    let lf = scan_foods_ipc();
+    let l1 = lf.select([col("category"), col("calories")]);
+    let l2 = concat(&[l1.clone(), l1], UnionArgs::default())?;
+    let l3 = concat(&[l2.clone(), l2], UnionArgs::default())?;
+    let q = concat(
+        &[
+            l3.clone().filter(col("calories").gt(lit(150))),
+            l3.filter(col("calories").lt(lit(50))),
+        ],
+        UnionArgs::default(),
+    )?
+    .with_comm_subplan_elim(true);
+
+    let (mut expr_arena, mut lp_arena) = get_arenas();
+    let lp = q.clone().optimize(&mut lp_arena, &mut expr_arena)?;
+
+    assert!(
+        !lp_arena
+            .iter(lp)
+            .any(|(_, ir)| matches!(ir, IR::Filter { .. })),
+        "expected filters pushed past 3 levels of nested CSPE, got:\n{}",
+        IRPlanRef {
+            lp_top: lp,
+            lp_arena: &lp_arena,
+            expr_arena: &expr_arena,
+        }
+        .display()
+    );
+    assert!(predicate_at_scan(q.clone()));
+
+    let with_cspe = q.clone().collect()?;
+    let without_cspe = q.with_comm_subplan_elim(false).collect()?;
+    assert!(with_cspe.equals_missing(&without_cspe));
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_cspe_identical_predicate_pushdown_28860() -> PolarsResult<()> {
+    unsafe { std::env::set_var("POLARS_ALLOW_NESTED_CSPE", "1") };
+    polars_config::config().reload_env_var("POLARS_ALLOW_NESTED_CSPE");
+
+    let lf = scan_foods_ipc();
+    let inner = lf.select([col("category"), col("calories")]);
+    let outer = concat(&[inner.clone(), inner], UnionArgs::default())?;
+    let q = concat(
+        &[
+            outer.clone().filter(col("calories").gt(lit(150))),
+            outer.filter(col("calories").gt(lit(150))),
+        ],
+        UnionArgs::default(),
+    )?
+    .with_comm_subplan_elim(true);
+
+    let (mut expr_arena, mut lp_arena) = get_arenas();
+    let lp = q.clone().optimize(&mut lp_arena, &mut expr_arena)?;
+
+    assert!(
+        !lp_arena
+            .iter(lp)
+            .any(|(_, ir)| matches!(ir, IR::Filter { .. })),
+        "expected shared filter pushed past nested caches to scan, got:\n{}",
+        IRPlanRef {
+            lp_top: lp,
+            lp_arena: &lp_arena,
+            expr_arena: &expr_arena,
+        }
+        .display()
+    );
+    assert!(predicate_at_scan(q.clone()));
+
+    let with_cspe = q.clone().collect()?;
+    let without_cspe = q.with_comm_subplan_elim(false).collect()?;
+    assert!(with_cspe.equals_missing(&without_cspe));
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_cspe_shared_parent_predicate_pushdown_28860() -> PolarsResult<()> {
+    unsafe { std::env::set_var("POLARS_ALLOW_NESTED_CSPE", "1") };
+    polars_config::config().reload_env_var("POLARS_ALLOW_NESTED_CSPE");
+
+    let lf = scan_foods_ipc();
+    let inner = lf.select([col("category"), col("calories")]);
+    let outer = concat(&[inner.clone(), inner], UnionArgs::default())?;
+    let q = concat(&[outer.clone(), outer], UnionArgs::default())?
+        .filter(col("calories").gt(lit(150)))
+        .with_comm_subplan_elim(true);
+
+    let (mut expr_arena, mut lp_arena) = get_arenas();
+    let lp = q.clone().optimize(&mut lp_arena, &mut expr_arena)?;
+
+    assert!(
+        !lp_arena
+            .iter(lp)
+            .any(|(_, ir)| matches!(ir, IR::Filter { .. })),
+        "expected identical parent filter pushed past nested caches to scan, got:\n{}",
+        IRPlanRef {
+            lp_top: lp,
+            lp_arena: &lp_arena,
+            expr_arena: &expr_arena,
+        }
+        .display()
+    );
+    assert!(predicate_at_scan(q.clone()));
+
+    let with_cspe = q.clone().collect()?;
+    let without_cspe = q.with_comm_subplan_elim(false).collect()?;
+    assert!(with_cspe.equals_missing(&without_cspe));
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_cspe_narrowing_pushdown_terminates_28860() -> PolarsResult<()> {
+    unsafe { std::env::set_var("POLARS_ALLOW_NESTED_CSPE", "1") };
+    polars_config::config().reload_env_var("POLARS_ALLOW_NESTED_CSPE");
+
+    let lf = scan_foods_ipc();
+    let inner = lf.select([col("category"), col("calories")]);
+    let outer = concat(&[inner.clone(), inner], UnionArgs::default())?
+        .group_by([col("category")])
+        .agg([col("calories").sum().alias("total_cal")]);
+    let q = concat(
+        &[
+            outer.clone().filter(
+                col("category")
+                    .eq(lit("fruit"))
+                    .and(col("total_cal").gt(lit(0))),
+            ),
+            outer.filter(
+                col("category")
+                    .eq(lit("vegetables"))
+                    .and(col("total_cal").gt(lit(0))),
+            ),
+        ],
+        UnionArgs::default(),
+    )?
+    .with_comm_subplan_elim(true);
+
+    let (mut expr_arena, mut lp_arena) = get_arenas();
+    let lp = q.clone().optimize(&mut lp_arena, &mut expr_arena)?;
+    assert!(
+        predicate_at_scan(q.clone()),
+        "expected narrowed category predicate pushed into scan past inner cache, got:\n{}",
+        IRPlanRef {
+            lp_top: lp,
+            lp_arena: &lp_arena,
+            expr_arena: &expr_arena,
+        }
+        .display()
+    );
+
+    let with_cspe = q.clone().collect()?;
+    let without_cspe = q.with_comm_subplan_elim(false).collect()?;
+    assert!(with_cspe.equals_missing(&without_cspe));
+
+    Ok(())
+}
+
+#[test]
+fn test_nested_cspe_cache_removal_keeps_partially_filtered_inner_cache_28860() -> PolarsResult<()> {
+    unsafe { std::env::set_var("POLARS_ALLOW_NESTED_CSPE", "1") };
+    polars_config::config().reload_env_var("POLARS_ALLOW_NESTED_CSPE");
+
+    let src = df![
+        "k" => ["a", "b"],
+        "cat" => ["5", "7"],
+        "from" => [1, 2],
+        "to" => [3, 4],
+    ]?
+    .lazy();
+    let base = src
+        .clone()
+        .join(
+            src.clone().select([col("k"), col("to").alias("t2")]),
+            [col("k")],
+            [col("k")],
+            JoinArgs::new(JoinType::Inner),
+        )?
+        .join(
+            src.select([col("k"), col("from").alias("f2")]),
+            [col("k")],
+            [col("k")],
+            JoinArgs::new(JoinType::Inner),
+        )?;
+    let branches: Vec<LazyFrame> = ["5", "7"]
+        .into_iter()
+        .map(|c| {
+            base.clone()
+                .filter(col("cat").eq(lit(c)))
+                .select([col("k"), col("from"), col("to")])
+        })
+        .collect();
+    let q = concat(
+        &[
+            branches[0]
+                .clone()
+                .select([col("k"), col("from").alias("v")]),
+            branches[0].clone().select([col("k"), col("to").alias("v")]),
+            branches[1]
+                .clone()
+                .select([col("k"), col("from").alias("v")]),
+            branches[1].clone().select([col("k"), col("to").alias("v")]),
+        ],
+        UnionArgs::default(),
+    )?
+    .with_comm_subplan_elim(true)
+    .with_row_estimate(false);
+
+    let (mut expr_arena, mut lp_arena) = get_arenas();
+    let lp = q.clone().optimize(&mut lp_arena, &mut expr_arena)?;
+    let distinct_caches: BTreeSet<_> = lp_arena
+        .iter(lp)
+        .filter_map(|(_, ir)| match ir {
+            IR::Cache { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(distinct_caches.len(), 3);
+
+    let with_cspe = q.clone().collect()?;
+    let without_cspe = q.with_comm_subplan_elim(false).collect()?;
+    assert!(with_cspe.equals_missing(&without_cspe));
+
+    Ok(())
+}
