@@ -141,6 +141,8 @@ pub(crate) enum ContextEdit {
         if_exists: bool,
     },
     SetPartitionOverwrite(PartitionOverwrite),
+    /// `USE`, with the name parts as written.
+    Use(Vec<String>),
     /// No change, e.g. for `CREATE TABLE IF NOT EXISTS` of a table that exists.
     Nothing,
 }

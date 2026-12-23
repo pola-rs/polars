@@ -59,6 +59,8 @@ Table Operations
      - Remove all data from a table without actually deleting it.
    * - :ref:`UPDATE <update>`
      - Change rows of a table.
+   * - :ref:`USE <use>`
+     - Set the default catalog and the current namespace.
 
 
 .. _alter_table:
@@ -166,8 +168,10 @@ Run a procedure on a table of a catalog attached with
 * Arguments are given in order, or by name as ``name => value``.
 * Argument values are literals: strings, integers, booleans, ``NULL``, ``map('k', 'v')``,
   ``array('a', 'b')`` or ``array(1, 2)``.
-* The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'``, or
-  ``'t'`` in the catalog's default namespace. It may start with the catalog's name.
+* The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'`` or
+  ``'t'``. It may start with the catalog's name. ``'t'`` is a table in the current namespace
+  (see :ref:`USE <use>`) for the default catalog, and in the ``default_namespace`` for another
+  catalog.
 
 **add_files**
 
@@ -1023,7 +1027,8 @@ SHOW SCHEMAS
 Lists the schemas (namespaces) of the catalogs attached with
 :meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
 catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
-unqualified table names resolve to, which is the ``default_namespace`` of the default catalog.
+unqualified table names resolve to: the ``default_namespace`` of the default catalog, or the
+namespace that :ref:`USE <use>` set.
 
 On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. Use
 ``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
@@ -1183,3 +1188,36 @@ or partition spec.
 
     UPDATE orders SET status = 'shipped' WHERE id = 42
     UPDATE lake.sales.orders SET (qty, amount) = (qty + 1, amount * 2) WHERE region = 'EU'
+
+.. _use:
+
+USE
+---
+Set the catalog and namespace that table names without them refer to. This replaces the default
+catalog set with :meth:`SQLContext.register_catalog`.
+
+.. code-block:: sql
+
+    USE <catalog>
+    USE <catalog>.<namespace>
+    USE <namespace>
+
+* ``USE <catalog>`` sets the default catalog. The current namespace becomes the
+  ``default_namespace`` it has from :meth:`SQLContext.register_catalog`.
+* ``USE <namespace>`` keeps the default catalog. The name of an attached catalog is read as
+  that catalog.
+* After ``USE lake.sales``, both ``orders`` and ``lake.orders`` refer to ``lake.sales.orders``,
+  in reads and in writes. Registered tables and CTEs come first. If a registered table is
+  called ``lake.sales.orders``, the short names are refused, also with ``IF EXISTS``. With
+  ``FOR VERSION AS OF``, they refer to the catalog table, except in ``MERGE``.
+* The namespace is not looked up: a wrong name shows when a table is used.
+* Leaving a ``with`` block of the context restores the default catalog and the current
+  namespace from before it. If that catalog was unregistered or registered again within the
+  block, there is no default catalog.
+
+**Example:**
+
+.. code-block:: python
+
+    ctx.execute("USE lake.sales")
+    ctx.execute("SELECT * FROM orders")

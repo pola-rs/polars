@@ -1,12 +1,14 @@
 //! Safe wrappers around the host functions of `delta.v1`.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use polars_io_ext_ffi::common::{FfiBuf, FfiError, FfiErrorKind, FfiOption, FfiStr};
 use polars_io_ext_ffi::delta_v1::{self, ListEntry, StorageHandle};
 
+use super::error::RefusedRead;
+
 pub type PluginResult<T> = Result<T, FfiError>;
 
-/// Access to the host for the duration of one `plan` or `dv_masks` call.
+/// Access to the host for the duration of one `plan` call.
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
     vtable: &'a delta_v1::Host,
@@ -41,6 +43,7 @@ impl<'a> Host<'a> {
         Ok(Storage(Arc::new(StorageInner {
             vtable: *self.vtable,
             handle,
+            refusal: OnceLock::new(),
         })))
     }
 
@@ -53,6 +56,7 @@ impl<'a> Host<'a> {
 struct StorageInner {
     vtable: delta_v1::Host,
     handle: StorageHandle,
+    refusal: OnceLock<RefusedRead>,
 }
 
 impl Drop for StorageInner {
@@ -67,6 +71,15 @@ impl Drop for StorageInner {
 pub struct Storage(Arc<StorageInner>);
 
 impl Storage {
+    pub(super) fn record_refusal(&self, refusal: RefusedRead) -> RefusedRead {
+        self.0.refusal.get_or_init(|| refusal.clone());
+        refusal
+    }
+
+    pub(super) fn refusal(&self) -> Option<&RefusedRead> {
+        self.0.refusal.get()
+    }
+
     fn vtable(&self) -> &delta_v1::Host {
         &self.0.vtable
     }

@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 mod action;
 mod catalog;
+mod clause_scope;
 mod context;
 mod copy;
 mod datetime_template;
@@ -50,7 +51,7 @@ pub use copy::CopyToStdout;
 pub use params::QueryParams;
 pub use resolver::register_sql_resolver;
 pub use show::ShowPattern;
-pub use sql_expr::sql_expr;
+pub use sql_expr::{sql_expr, sql_expr_with_default_credential_provider};
 pub use time_travel::VersionSpec;
 
 polars_utils::define_unique_column_name!("SQL");

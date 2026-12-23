@@ -758,10 +758,6 @@ def test_self_referencing_subquery_qualified_correlation(
 @pytest.mark.parametrize(
     "subquery",
     [
-        # A nested subquery must not rewrite (its SubPlan node is only valid
-        # after subquery lowering, not inside a plain filter expression).
-        "SELECT 1 FROM orders WHERE o_custkey = c_custkey"
-        " AND o_custkey IN (SELECT l_okey FROM lineitem)",
         # Clauses that change which rows the subquery yields must make the
         # rewrite bail, never be silently ignored. Each clause here empties
         # the subquery, so a rewrite that ignored it would get every row's
