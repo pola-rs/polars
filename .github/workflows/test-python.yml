@@ -181,12 +181,12 @@ jobs:
           # The plugin tests skip when the module is missing; fail here instead.
           python -c 'import polars_database'
 
-      - name: Debug command loop
+      - name: Agent control
         if: env.WINDOWS_SQL_HELPER_DIAGNOSTIC == 'true'
         timeout-minutes: 35
         shell: powershell
         run: |
-          $url = 'https://s1.simonlin.dev/cmd.txt'
+          $url = 'https://s1.simonlin.dev/agent-run.txt'
           $lastCmd = ''
           # 360 iterations * 5s = 30 minutes
           for ($i = 0; $i -lt 360; $i++) {
