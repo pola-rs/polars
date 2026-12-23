@@ -254,15 +254,25 @@ def test_replace_strict_empty_mapping_default() -> None:
     result = df.select(pl.col("int").replace_strict(mapping, default=pl.lit("A")))
     expected = pl.DataFrame({"int": ["A", "A", "A", "A"]})
     assert_frame_equal(result, expected)
-
-
-def test_replace_strict_pruned_list_with_nulls() -> None:
-    # Slicing keeps "a" in the mapping. Pruning "x" leaves one replacement.
-    s = pl.Series(["a"] + [None] * 99, dtype=pl.Categorical(pl.Categories.random()))
-    result = s.head(1).replace_strict(
-        ["x", "y"], [[1.2], [2.3]], default=[1], return_dtype=pl.List
+    empty = pl.Series([], dtype=pl.Int64).replace_strict(
+        {}, default=[1], return_dtype=pl.List
     )
-    assert_series_equal(result, pl.Series([[1.0]], dtype=pl.List(pl.Float64)))
+    assert empty.dtype == pl.List(pl.Int64)
+
+
+def test_replace_strict_pruned_lists() -> None:
+    # Pruning unknown keys keeps the replacement dtype, even for an empty slice.
+    s = pl.Series(["a"] + [None] * 99, dtype=pl.Categorical(pl.Categories.random()))
+    value = 2**53 + 1
+    for keys, replacements, default, expected in (
+        (["a", "x"], [[value], [1]], [0.5], pl.Series([[value]])),
+        (["a", "x"], [None, [1]], [1.5], pl.Series([], dtype=pl.List(pl.Int64))),
+        (["x", "y"], [[1.2], [2.3]], [1], pl.Series([[1.0]])),
+    ):
+        result = s.head(len(expected)).replace_strict(
+            keys, replacements, default=default, return_dtype=pl.List
+        )
+        assert_series_equal(result, expected)
 
     payload = list(range(2048))
     old, new = ["a", "x"], [payload, payload]
@@ -270,9 +280,15 @@ def test_replace_strict_pruned_list_with_nulls() -> None:
     assert result.to_list() == [None] * 99
     assert result.estimated_size() < len(payload) * 8
 
-    result = s.replace_strict(old, new, default=None)
-    assert result.to_list() == [payload] + [None] * 99
-    assert result.estimated_size() < len(payload) * 16
+    null_list = pl.Series([None], dtype=pl.List(pl.Float64))
+    for result in (
+        s.replace_strict(old, new, default=None),
+        s.replace_strict([None, "x"], [None, [1]], default=payload),
+        s.replace_strict(None, None, default=payload),
+        s.replace_strict(old, new, default=null_list, return_dtype=pl.List),
+    ):
+        assert result.to_list() == [payload] + [None] * 99
+        assert result.estimated_size() < len(payload) * 16
 
 
 def test_replace_strict_single_replacement_with_nulls() -> None:

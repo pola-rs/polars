@@ -5,7 +5,7 @@ use polars_defs::join::{JoinArgs, JoinType};
 use polars_error::polars_ensure;
 
 #[cfg(feature = "dtype-categorical")]
-use super::categorical::categories_present;
+use super::categorical::{categories_present, to_known_categories};
 use crate::frame::join::*;
 use crate::prelude::*;
 
@@ -86,6 +86,7 @@ pub fn replace_or_default(
 ) -> PolarsResult<Series> {
     let (old, new) = prepare_replacements("replace_strict", s, old, new, Some(default))?;
     let had_keys = !old.is_empty();
+    let was_multi = new.len() > 1;
 
     polars_ensure!(
         default.len() == s.len() || default.len() == 1,
@@ -103,16 +104,28 @@ pub fn replace_or_default(
         default
     };
     let (old, new) = cast_replacements(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
+    if s.is_empty() && had_keys && was_multi {
+        return Ok(Series::new_empty(s.name().clone(), new.dtype()));
+    }
     if old.is_empty() {
         if had_keys && cast_default {
             return_dtype = try_get_supertype(new.dtype(), default.dtype())?;
         }
-        if s.is_empty() {
+        if s.is_empty() && !cast_default {
             return Ok(Series::new_empty(s.name().clone(), &return_dtype));
         }
         return default.cast(&return_dtype)?.broadcast_owned_to(s.len());
     }
 
+    // A fully matched join would return the replacement without coercing it to the default.
+    if was_multi
+        && new.len() == 1
+        && new.dtype() != default.dtype()
+        && !new.has_nulls()
+        && s.equal_missing(&old)?.all()
+    {
+        return new.broadcast_owned_to(s.len());
+    }
     replace_values(s, old, new, Some(default))
 }
 
@@ -228,7 +241,7 @@ fn replace_values(
             }
             return zip_with_default(&new, &mask, default);
         }
-        ensure_all_replaced(&mask, s, old.has_nulls(), true)?;
+        ensure_all_replaced(&mask, s, old.has_nulls())?;
         if !mask.has_nulls() {
             return Ok(new.new_from_index(0, s.len()));
         }
@@ -238,10 +251,10 @@ fn replace_values(
     }
 
     let old_has_null = old.has_nulls();
-    let add_mask = default.is_none() || new.has_nulls();
+    let add_mask = new.has_nulls();
     let joined = join_replacer(s, old, new, add_mask)?;
     let replaced = joined[VALUE.as_str()].as_materialized_series();
-    if default.is_some() && !replaced.has_nulls() {
+    if !replaced.has_nulls() {
         return Ok(replaced.clone());
     }
     let mask = if add_mask {
@@ -252,7 +265,7 @@ fn replace_values(
     if let Some(default) = default {
         zip_with_default(replaced, mask, default)
     } else {
-        ensure_all_replaced(mask, s, old_has_null, false)?;
+        ensure_all_replaced(mask, s, old_has_null)?;
         Ok(replaced.clone())
     }
 }
@@ -260,10 +273,13 @@ fn replace_values(
 /// Takes `new` where `mask` is true, else (false or null) `default`. If that cast could add
 /// categories, only the `default` values used are cast to `new`'s dtype.
 fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> PolarsResult<Series> {
-    if new.len() == 1 && new.dtype().is_list() && default.len() == 1 && default.has_nulls() {
-        // Avoid broadcasting a list into rows where the default is null.
-        let nulls = Series::full_null(default.name().clone(), mask.len(), default.dtype());
-        return new.zip_with(mask, &nulls);
+    if new.len() == 1 && new.dtype().is_list() && default.len() == 1 {
+        if default.has_nulls() {
+            return new.zip_with(mask, &default.new_from_index(0, mask.len()));
+        }
+        if new.has_nulls() {
+            return new.new_from_index(0, mask.len()).zip_with(mask, default);
+        }
     }
     if !cast_may_add_categories(default.dtype(), new.dtype()) {
         return new.zip_with(mask, default);
@@ -310,15 +326,10 @@ fn join_replacer(s: &Series, old: Series, new: Series, mask: bool) -> PolarsResu
 }
 
 /// Ensure that all values were replaced.
-fn ensure_all_replaced(
-    mask: &BooleanChunked,
-    s: &Series,
-    old_has_null: bool,
-    check_all: bool,
-) -> PolarsResult<()> {
+fn ensure_all_replaced(mask: &BooleanChunked, s: &Series, old_has_null: bool) -> PolarsResult<()> {
     let expected_nulls = if old_has_null { 0 } else { s.null_count() };
     polars_ensure!(
-        mask.null_count() == expected_nulls && (!check_all || mask.all()),
+        mask.num_trues() == s.len() - expected_nulls,
         InvalidOperation: "incomplete mapping specified for `replace_strict`\n\nHint: Pass a `default` value to set unmapped values."
     );
     Ok(())

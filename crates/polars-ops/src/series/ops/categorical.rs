@@ -1,6 +1,7 @@
 #[cfg(feature = "replace")]
 use polars_arrow::array::Array;
 use polars_core::prelude::*;
+#[cfg(feature = "replace")]
 use polars_core::with_match_categorical_physical_type;
 
 /// Maps each string to its category in `mapping`, without adding any: a string with no category
@@ -17,7 +18,8 @@ pub(super) fn lookup_categories<T: PolarsCategoricalType>(
 
 /// Converts strings to the Categorical or Enum `dtype` without adding categories: a string with
 /// no category becomes null.
-pub fn to_known_categories(ca: &StringChunked, dtype: &DataType) -> PolarsResult<Series> {
+#[cfg(feature = "replace")]
+pub(super) fn to_known_categories(ca: &StringChunked, dtype: &DataType) -> PolarsResult<Series> {
     with_match_categorical_physical_type!(dtype.cat_physical()?, |$C| {
         let cats = lookup_categories::<$C>(ca, dtype.cat_mapping()?, None);
         Ok(CategoricalChunked::<$C>::from_cats_and_dtype(cats, dtype.clone()).into_series())

@@ -9,6 +9,8 @@ use polars_utils::total_ord::{ToTotalOrd, TotalEq, TotalHash};
 use self::binary::{BinaryLookup, RowEncodedLookup};
 use self::primitive::{PrimitiveLookup, PrimitiveProbe};
 use self::row_encode::_get_rows_encoded_ca_unordered;
+#[cfg(feature = "dtype-categorical")]
+use super::categorical::lookup_categories;
 
 mod binary;
 mod primitive;
@@ -598,7 +600,7 @@ where
                 // A string without a category must not read as a null element, so it maps to
                 // an id no category has: the physical type always leaves its maximum unused.
                 let absent = <T::Native as num_traits::Bounded>::max_value();
-                Ok(super::lookup_categories::<T>(s.str()?, mapping, Some(absent)).into_series())
+                Ok(lookup_categories::<T>(s.str()?, mapping, Some(absent)).into_series())
             }) as _
         },
         (DataType::Categorical(lcats, _), DataType::Categorical(rcats, _)) => {
