@@ -1,0 +1,56 @@
+use polars_core::prelude::Field;
+use polars_plan::type_system::{Resolution, native_mul, shadow};
+use pyo3::prelude::*;
+use pyo3::types::PyList;
+
+use crate::conversion::Wrap;
+use crate::error::PyPolarsErr;
+use crate::{PyDataType, PySchema};
+
+fn outcome(py: Python<'_>, resolution: Resolution) -> PyResult<(&'static str, Bound<'_, PyAny>)> {
+    Ok(match resolution {
+        Resolution::Typed(dtype) => ("Typed", Wrap(dtype).into_pyobject(py)?),
+        Resolution::Unsupported(reason) => ("Unsupported", reason.into_pyobject(py)?.into_any()),
+    })
+}
+
+#[pyfunction]
+pub fn _resolve_native_mul(
+    py: Python<'_>,
+    left: PyDataType,
+    right: PyDataType,
+) -> PyResult<(&'static str, Bound<'_, PyAny>)> {
+    outcome(py, native_mul(&left.0, &right.0))
+}
+
+type PyTrace<'py> = (
+    Bound<'py, PyAny>,
+    Bound<'py, PyList>,
+    Vec<(&'static str, PySchema)>,
+);
+
+#[pyfunction]
+pub fn _trace_native_mul<'py>(
+    py: Python<'py>,
+    collect: &Bound<'py, PyAny>,
+) -> PyResult<PyTrace<'py>> {
+    let (result, trace) = shadow::observe(|| collect.call0());
+    let result = result?;
+    let calls = PyList::empty(py);
+    let column =
+        |f: Field| -> PyResult<_> { Ok((f.name.to_string(), Wrap(f.dtype).into_pyobject(py)?)) };
+    for call in trace.products {
+        calls.append((
+            call.output.as_str(),
+            call.left.map(column).transpose()?,
+            call.right.map(column).transpose()?,
+            outcome(py, call.resolution)?,
+        ))?;
+    }
+    let optimized = trace
+        .optimized
+        .into_iter()
+        .map(|(engine, fields)| Ok((engine, Wrap(fields.map_err(PyPolarsErr::from)?))))
+        .collect::<PyResult<_>>()?;
+    Ok((result, calls, optimized))
+}

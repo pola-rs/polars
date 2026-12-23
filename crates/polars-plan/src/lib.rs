@@ -13,6 +13,8 @@ pub mod frame;
 pub mod plans;
 pub mod prelude;
 pub mod traversal;
+#[cfg(feature = "type-system")]
+pub mod type_system;
 pub mod utils;
 
 polars_utils::define_unique_column_name!("PLAN");

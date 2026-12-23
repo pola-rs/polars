@@ -437,6 +437,9 @@ pub fn optimize(
 
     prune_parquet_metadata(root, ir_arena, expr_arena);
 
+    #[cfg(feature = "type-system")]
+    crate::type_system::shadow::optimized(root, opt_flags, ir_arena, expr_arena);
+
     // During debug we check if the optimizations have not modified the final schema.
     #[cfg(debug_assertions)]
     {

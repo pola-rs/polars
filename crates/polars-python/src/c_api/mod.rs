@@ -449,6 +449,13 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(testing::assert_schema_equal_py))
         .unwrap();
+    #[cfg(feature = "type-system")]
+    {
+        m.add_wrapped(wrap_pyfunction!(testing::_resolve_native_mul))
+            .unwrap();
+        m.add_wrapped(wrap_pyfunction!(testing::_trace_native_mul))
+            .unwrap();
+    }
 
     // Exceptions - Errors
     m.add("PolarsError", py.get_type::<exceptions::PolarsError>())

@@ -506,6 +506,8 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     ctxt.opt_flags,
                 ),
             )?;
+            #[cfg(feature = "type-system")]
+            crate::type_system::shadow::projection(&exprs, &eirs, &input_schema, ctxt.expr_arena);
             ctxt.conversion_optimizer
                 .fill_scratch(&eirs, ctxt.expr_arena);
 

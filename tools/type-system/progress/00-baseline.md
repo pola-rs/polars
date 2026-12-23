@@ -160,3 +160,12 @@ done
 
 Rerun on a fresh build from `main` before closing 0. The full Polars unit suite and
 DuckDB/PostgreSQL comparisons have not run. No Rust rule, planner change or new semantic decision.
+
+## Clean checkout
+
+On `dancsi/type-system` at `b828adfec4e2dc8d44a3c6dc42b881d162aa3067` (`origin/main`), the only
+local changes were the 17 files under `tools/type-system/`. With
+`make requirements PYTHON=python3.14` and `CARGO_PRIMARY_PACKAGE=1 make build` (CPython 3.14.11,
+Polars 2.2.0, local `rt32`, no Spark frontend), the focused command above passed **682 tests on each
+engine**. No expectation changed. The upstream subset and Spark capture/replay were not rerun as
+part of this clean baseline.
