@@ -19,6 +19,7 @@ use polars_core::prelude::*;
 use polars_core::utils::{any_values_to_supertype, try_get_supertype};
 use polars_defs::time::duration::Duration;
 use polars_error::SqlLocationKind;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_lazy::prelude::*;
 use polars_plan::constants::get_literal_name;
 use polars_plan::dsl::functions::{DurationArgs, duration};
@@ -3286,11 +3287,23 @@ impl SQLExprVisitor<'_> {
 /// # }
 /// ```
 pub fn sql_expr<S: AsRef<str>>(s: S) -> PolarsResult<Expr> {
-    sql_expr_str(s.as_ref())
+    sql_expr_str(s.as_ref(), None)
 }
 
-fn sql_expr_str(s: &str) -> PolarsResult<Expr> {
+/// As [`sql_expr`], with the credential provider of the paths its subqueries read.
+pub fn sql_expr_with_default_credential_provider<S: AsRef<str>>(
+    s: S,
+    default_credential_provider: Option<DefaultCredentialProvider>,
+) -> PolarsResult<Expr> {
+    sql_expr_str(s.as_ref(), default_credential_provider)
+}
+
+fn sql_expr_str(
+    s: &str,
+    default_credential_provider: Option<DefaultCredentialProvider>,
+) -> PolarsResult<Expr> {
     let mut ctx = SQLContext::new();
+    ctx.set_default_credential_provider(default_credential_provider);
 
     // `sql_expr` should only translate expressions, not statements or clauses
     let (mut ast, taken) = sql_parser(s)?;

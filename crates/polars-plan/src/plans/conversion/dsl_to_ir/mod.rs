@@ -957,6 +957,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             query,
             relations,
             catalog_tables,
+            default_credential_provider,
             cached_stmt,
         } => {
             let resolver = crate::dsl::get_sql_resolver().ok_or_else(|| {
@@ -970,6 +971,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                 &query,
                 relations,
                 catalog_tables,
+                default_credential_provider,
                 cached_stmt.get(),
                 ctxt.lp_arena,
                 ctxt.expr_arena,
