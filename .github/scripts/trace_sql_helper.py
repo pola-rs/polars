@@ -125,6 +125,69 @@ def windows_snapshot(launcher_pid, worker_pid, mark):
         mark(f"windows-snapshot-end returncode={result.returncode}")
 
 
+class DeallocationSentinel:
+    __slots__ = ("__weakref__",)
+
+
+class WindowsDeallocationTrace:
+    def __init__(self):
+        import ctypes
+
+        self.probes = []
+        self.skipped_launches = 0
+        self.stack_limits = ctypes.windll.kernel32.GetCurrentThreadStackLimits
+        # PULONG_PTR points to an unsigned pointer-sized integer.
+        self.stack_limits.argtypes = [ctypes.POINTER(ctypes.c_size_t)] * 2
+        self.stack_limits.restype = None
+
+    def sample(self, phase, mark, helper=None):
+        import ctypes
+
+        if helper is not None and helper > 8:
+            self.skipped_launches += 1
+            return
+        location = f"phase={phase} helper={helper if helper is not None else '-'}"
+        tid = threading.get_native_id()
+        low = ctypes.c_size_t()
+        high = ctypes.c_size_t()
+        self.stack_limits(ctypes.byref(low), ctypes.byref(high))
+        sentinel = DeallocationSentinel()
+        destroyed = []
+
+        def record(_):
+            destroyed.append((time.monotonic_ns(), threading.get_native_id()))
+
+        sentinel_ref = ref(sentinel, record)
+        del sentinel
+        event = destroyed[0] if destroyed else None
+        # Keep the callback registered through test end, without reading the referent.
+        self.probes.append((location, sentinel_ref, destroyed, event is not None))
+        outcome = (
+            f"destroyed_ns={event[0]} destroyed_tid={event[1]}"
+            if event is not None
+            else "destroyed_ns=- destroyed_tid=-"
+        )
+        mark(
+            f"deallocation {location} tid={tid} stack_low={low.value:#x} "
+            f"stack_high={high.value:#x} immediate={event is not None} {outcome}"
+        )
+
+    def finish(self, mark):
+        self.sample("test-end", mark)
+        for location, _, destroyed, immediate in self.probes:
+            if not immediate:
+                event = destroyed[0] if destroyed else None
+                if event is None:
+                    mark(f"deallocation-pending {location} observed_at=test-end")
+                else:
+                    mark(
+                        f"deallocation-delayed {location} destroyed_ns={event[0]} "
+                        f"destroyed_tid={event[1]} observed_at=test-end"
+                    )
+        if self.skipped_launches:
+            mark(f"deallocation-launch-limit skipped={self.skipped_launches}")
+
+
 # Serialize changes to subprocess's Windows class attributes across traced launches.
 _launch_lock = threading.Lock()
 
@@ -446,7 +509,7 @@ def referrer_graph(frame, close_fds, match_id):
 
 
 @contextmanager
-def trace_provider(mark, worker_pid):
+def trace_provider(mark, worker_pid, deallocation=None):
     """Trace matching botocore credential processes, writing diagnostic lines via mark."""
     from botocore.credentials import ProcessProvider
 
@@ -470,7 +533,8 @@ def trace_provider(mark, worker_pid):
                 return original_popen(argv, *args, **kwargs)
 
             helper_count += 1
-            label = f"helper={helper_count}"
+            helper = helper_count
+            label = f"helper={helper}"
 
             def snapshot(event):
                 mark(f"{event} {label}")
@@ -479,6 +543,8 @@ def trace_provider(mark, worker_pid):
             snapshot("launch-begin")
             try:
                 with handles.instrument() if handles else nullcontext():
+                    if deallocation is not None:
+                        deallocation.sample("pre-popen", mark, helper)
                     process = original_popen(argv, *args, **kwargs)
             except BaseException:
                 snapshot("launch-error")
@@ -604,10 +670,15 @@ def pytest_runtest_call(item):
             pass
 
     mark(f"test-begin test={test} worker_pid={worker_pid}")
+    deallocation = WindowsDeallocationTrace() if os.name == "nt" else None
+    if deallocation is not None:
+        deallocation.sample("test-entry", mark)
     try:
-        with trace_provider(mark, worker_pid):
+        with trace_provider(mark, worker_pid, deallocation):
             return (yield)
     finally:
+        if deallocation is not None:
+            deallocation.finish(mark)
         mark("test-end")
 
 
