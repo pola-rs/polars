@@ -34,14 +34,13 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 
-use crate::binder::sql_name;
 use crate::functions::PolarsSQLFunctions;
 use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector};
 use crate::subquery::{
     Declared, is_correlated_subquery, item_name, literal_count, literal_row_range,
-    row_indexed_once, select_relations, strip_nested,
+    row_indexed_once, select_relations, sql_name, strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;

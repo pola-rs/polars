@@ -495,6 +495,22 @@ pub(crate) fn select_values<S: Into<String>>(
     Ok(*query)
 }
 
+/// `body` as a query without other clauses.
+pub(crate) fn query_of(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    }
+}
+
 /// The call `<name>(<args>)`.
 pub(crate) fn sql_function(name: &str, args: Vec<FunctionArg>) -> Function {
     Function {

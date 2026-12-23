@@ -27,27 +27,27 @@ use polars_lazy::prelude::LazyFrame;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    Cte as SQLCte, ExcludeSelectItem, Expr as SQLExpr, FromTable, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
-    ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectFlavor, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
-    TableFactor, TableObject, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
+    Cte as SQLCte, DataType as SQLDataType, Expr as SQLExpr, FromTable, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator,
+    ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectFlavor,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement,
+    TableAlias, TableFactor, TableObject, TableWithJoins, Visit, VisitMut, Visitor, VisitorMut,
     WildcardAdditionalOptions, With,
 };
 
 use crate::catalog::CatalogSpellings;
 use crate::context::{
-    RelationName, join_keeps_inputs, match_qualifier, object_name_to_string, recursive_cte_order,
-    relation_name, rename_items,
+    RelationName, excluded_names, join_keeps_inputs, match_qualifier, recursive_cte_order,
+    relation_name, rename_items, wildcard_parts,
 };
 use crate::lambda::field_access;
 use crate::lateral::{series_call, table_factor};
 use crate::sql_visitors::{
-    ambiguous_column_err, has_column_selector, is_subquery_expr, referenced_ctes,
+    ambiguous_column_err, contains_subquery, has_column_selector, is_subquery_expr, referenced_ctes,
 };
-use crate::subquery::{column_item_name, select_relations, strip_nested};
+use crate::subquery::{column_item_name, select_relations, sql_name, strip_nested};
 use crate::subquery_group_by::is_count_star;
-use crate::subquery_pull_up::select_values;
+use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
 
 /// The qualifier of a column that no relation has (see [`Binder::outer_name`]).
@@ -102,15 +102,14 @@ impl SQLContext {
             tables: PlHashMap::new(),
             relation_count: 0,
             aliased: PlHashSet::new(),
-            aliases_missing: false,
         };
         // A relation that turns out to need an alias gets it the next time around.
         let bound = loop {
             let mut bound = node.clone();
             binder.relation_count = 0;
-            binder.aliases_missing = false;
+            let aliased = binder.aliased.len();
             let result = bind(&mut binder, &mut bound);
-            if result.is_err() || !binder.aliases_missing {
+            if result.is_err() || binder.aliased.len() == aliased {
                 break result.map(|()| Some(bound));
             }
         };
@@ -182,14 +181,14 @@ fn reads_other_queries(node: &impl Visit) -> bool {
 const UNKNOWN: DataType = DataType::Unknown(UnknownKind::Any);
 
 /// The columns of a relation or query.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Columns {
     /// The columns with a name that SQL gives. A dtype that is not known is `Unknown`.
     named: Arc<Schema>,
     /// The names that Polars may give to the other columns.
     inferred: PlHashSet<PlSmallStr>,
-    /// How many columns only Polars names.
-    unnamed: usize,
+    /// Whether there are columns that only Polars names.
+    has_unnamed: bool,
     /// Whether the columns are not known.
     unknown: bool,
     /// Whether the planner may name some of them in another way.
@@ -216,7 +215,7 @@ impl Columns {
             inferred: (0..count)
                 .map(|i| format_pl_smallstr!("column_{i}"))
                 .collect(),
-            unnamed: count,
+            has_unnamed: count > 0,
             ..Default::default()
         }
     }
@@ -231,8 +230,10 @@ impl Columns {
         let mut inferred = listed.inferred.clone();
         inferred.retain(|name| !listed.named.contains(name));
         Arc::make_mut(&mut found.named).retain(|name, _| !inferred.contains(name));
-        found.unnamed = count - found.named.len();
-        found.inferred = inferred;
+        if found.named.len() < count {
+            found.has_unnamed = true;
+            found.inferred = inferred;
+        }
         found
     }
 
@@ -256,10 +257,10 @@ impl Columns {
         Arc::make_mut(&mut self.named).with_column(name, dtype);
     }
 
-    /// Adds the columns of `other` that have no SQL name.
-    fn add_unnamed(&mut self, other: &Self) {
+    /// Adds what is known of `other`, except for its named columns.
+    fn extend_unnamed(&mut self, other: &Self) {
         self.inferred.extend(other.inferred.iter().cloned());
-        self.unnamed += other.unnamed;
+        self.has_unnamed |= other.has_unnamed;
         self.unknown |= other.unknown;
         self.unsure |= other.unsure;
     }
@@ -272,7 +273,7 @@ impl Columns {
                 self.add(name.clone(), dtype.clone());
             }
         }
-        self.add_unnamed(other);
+        self.extend_unnamed(other);
     }
 }
 
@@ -294,6 +295,17 @@ struct Planned {
     schema: OnceCell<Option<Arc<Schema>>>,
 }
 
+impl Planned {
+    fn new(ctes: Ctes, factors: Vec<Rc<TableFactor>>, name: Option<ObjectName>) -> Self {
+        Self {
+            ctes,
+            factors,
+            name,
+            schema: OnceCell::new(),
+        }
+    }
+}
+
 enum Source {
     Known(Rc<Columns>),
     /// Columns that only the planner knows.
@@ -305,13 +317,12 @@ enum Source {
     /// The table of `TABLE t`.
     Named(ObjectName),
     /// The FROM items, and the SELECT items over them.
-    Select(FromItems, Vec<SelectItem>, SelectFlavor),
-    /// The FROM items of a join with an alias.
-    Join(FromItems),
-    /// The first operand of a set operation, which gives the names.
-    SetOperation(Rc<LazyColumns>),
-    /// The operands of a set operation by name.
-    ByName(Rc<LazyColumns>, Rc<LazyColumns>),
+    Select(FromItems, Vec<SelectItem>),
+    /// The FROM items of `*`, or of a join with an alias.
+    Wildcard(FromItems),
+    /// The operands of a set operation that give the names: the first one, or both if it is by
+    /// name.
+    SetOperation(Rc<LazyColumns>, Option<Rc<LazyColumns>>),
 }
 
 impl LazyColumns {
@@ -359,17 +370,21 @@ struct Relation {
 impl Relation {
     /// The name that qualifies its columns.
     fn qualifier(&self) -> Option<Vec<Ident>> {
-        match (&self.alias, &self.name) {
-            (Some(alias), _) => Some(vec![alias.clone()]),
-            (None, Some(name)) => Some(name.qualifier().iter().map(Ident::new).collect()),
-            (None, None) => None,
-        }
+        qualifier(self.alias.as_ref(), self.name.as_ref())
     }
 
     /// Whether it is an `UNNEST` of a column, which adds its columns to the relation before it.
     fn is_unnest_of_column(&self) -> bool {
         matches!(&*self.factor, TableFactor::UNNEST { array_exprs, .. }
             if !array_exprs.iter().all(|e| matches!(strip_nested(e), SQLExpr::Array(_))))
+    }
+}
+
+/// The name that qualifies the columns of a relation with this alias of the binder and this name.
+fn qualifier(alias: Option<&Ident>, name: Option<&RelationName>) -> Option<Vec<Ident>> {
+    match alias {
+        Some(alias) => Some(vec![alias.clone()]),
+        None => Some(name?.qualifier().iter().map(Ident::new).collect()),
     }
 }
 
@@ -402,22 +417,16 @@ type Keys = PlHashMap<PlSmallStr, Vec<usize>>;
 struct Items {
     /// Whether there are items whose names are not known.
     unknown: bool,
-    aliases: PlHashSet<PlSmallStr>,
-    /// Those of items that are known not to be a struct, so that they have no fields.
-    scalars: PlHashSet<PlSmallStr>,
-    /// The names that SQL gives to items without an alias.
+    /// The names of the items that have one in SQL.
     names: PlHashSet<PlSmallStr>,
+    /// Those of items with an alias that may be known not to be a struct: if the column is none,
+    /// or for sure without one.
+    scalars: PlHashMap<PlSmallStr, Option<SQLExpr>>,
     /// Those of items that are a column of a query further out, maybe in a cast. It is the same
     /// for all rows, so the cast doesn't change an order or a group.
     outer: PlHashMap<PlSmallStr, SQLExpr>,
     /// The names that Polars may give to items without an alias.
     inferred: PlHashSet<PlSmallStr>,
-}
-
-impl Items {
-    fn has(&self, name: &str) -> bool {
-        self.aliases.contains(name) || self.names.contains(name)
-    }
 }
 
 /// A query block around the expression that is being bound, as its current clause sees it.
@@ -464,9 +473,8 @@ struct Binder<'a> {
     ctes: Ctes,
     tables: PlHashMap<ObjectName, Rc<LazyColumns>>,
     relation_count: usize,
-    /// The relations that need an alias.
+    /// The relations that need an alias. One that is added gets it the next time around.
     aliased: PlHashSet<usize>,
-    aliases_missing: bool,
 }
 
 impl Binder<'_> {
@@ -533,12 +541,7 @@ impl Binder<'_> {
             alias: None,
             sample: None,
         };
-        Planned {
-            ctes: self.ctes.clone(),
-            factors: vec![Rc::new(table)],
-            name: None,
-            schema: OnceCell::new(),
-        }
+        Planned::new(self.ctes.clone(), vec![Rc::new(table)], None)
     }
 
     fn visible_ctes(ctes: &Ctes) -> impl Iterator<Item = &Cte> {
@@ -570,8 +573,7 @@ impl Binder<'_> {
                     // The recursive operand reads the columns of the other one.
                     SetExpr::SetOperation { left, right, .. } if reads_itself[idx] => {
                         let columns = self.set_expr(left, None)?;
-                        let mut first = select_values::<&str>([])?;
-                        first.body = left.clone();
+                        let first = query_of(left.as_ref().clone());
                         let first = LazyColumns::with_plan(
                             Source::Query(columns.clone()),
                             Some(&cte.alias),
@@ -592,17 +594,14 @@ impl Binder<'_> {
                 };
                 let name = cte.alias.name.value.clone();
                 let ast = Some(Rc::new((cte.clone(), with.recursive)));
-                let planned = Planned {
-                    ctes: Some(Rc::new(Cte {
-                        name: name.clone(),
-                        ast: ast.clone(),
-                        columns: columns.clone(),
-                        next: self.ctes.clone(),
-                    })),
-                    factors: vec![Rc::new(table_factor(&cte.alias.name))],
-                    name: None,
-                    schema: OnceCell::new(),
-                };
+                let ctes = Some(Rc::new(Cte {
+                    name: name.clone(),
+                    ast: ast.clone(),
+                    columns: columns.clone(),
+                    next: self.ctes.clone(),
+                }));
+                let factors = vec![Rc::new(table_factor(&cte.alias.name))];
+                let planned = Planned::new(ctes, factors, None);
                 let columns =
                     LazyColumns::with_plan(Source::Query(columns), Some(&cte.alias), Some(planned));
                 self.ctes = Some(Rc::new(Cte {
@@ -616,7 +615,7 @@ impl Binder<'_> {
         let mut columns = self.set_expr(&mut query.body, query.order_by.as_mut())?;
         self.own_exprs(&mut query.limit_clause, None)?;
         if let Some(order_by) = order_by {
-            columns = self.output_order_by(order_by, columns, || Ok(query.clone()))?;
+            columns = self.output_order_by(order_by, columns, || query.clone())?;
         }
         self.ctes = ctes;
         Ok(columns)
@@ -644,9 +643,9 @@ impl Binder<'_> {
                     | SetQuantifier::DistinctByName
                         if *op == SetOperator::Union =>
                     {
-                        LazyColumns::new(Source::ByName(left, right))
+                        LazyColumns::new(Source::SetOperation(left, Some(right)))
                     },
-                    _ => LazyColumns::new(Source::SetOperation(left)),
+                    _ => LazyColumns::new(Source::SetOperation(left, None)),
                 }
             },
             SetExpr::Values(values) => {
@@ -670,11 +669,7 @@ impl Binder<'_> {
         let Some(order_by) = order_by else {
             return Ok(columns);
         };
-        self.output_order_by(order_by, columns, || {
-            let mut query = select_values::<&str>([])?;
-            *query.body = body.clone();
-            Ok(query)
-        })
+        self.output_order_by(order_by, columns, || query_of(body.clone()))
     }
 
     /// Binds `order_by`, which reads the output `columns` of `query`.
@@ -682,13 +677,13 @@ impl Binder<'_> {
         &mut self,
         order_by: &mut OrderBy,
         columns: Rc<LazyColumns>,
-        query: impl FnOnce() -> PolarsResult<Query>,
+        query: impl FnOnce() -> Query,
     ) -> PolarsResult<Rc<LazyColumns>> {
         if !contains_subquery(order_by) {
             self.own_exprs(order_by, None)?;
             return Ok(columns);
         }
-        let planned = self.planned_query(query()?);
+        let planned = self.planned_query(query());
         let columns = LazyColumns::with_plan(Source::Query(columns), None, Some(planned));
         self.own_exprs(order_by, Some(&columns))?;
         Ok(columns)
@@ -709,18 +704,35 @@ impl Binder<'_> {
         self.exprs(&mut select.selection)?;
         for item in &mut select.projection {
             self.exprs(item)?;
-            self.qualified_wildcard(item);
+            if let SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) = item
+            {
+                self.wildcard_name(name);
+            }
             let aliases = self.item_aliases(item);
-            let scalar = match item {
-                SelectItem::ExprWithAlias { expr, alias } if self.is_scalar(expr) => Some(alias),
-                _ => None,
-            };
             let items = &mut self.blocks.last_mut().unwrap().items;
-            items
-                .scalars
-                .extend(scalar.map(|alias| PlSmallStr::from(alias.value.as_str())));
+            if let SelectItem::ExprWithAlias { expr, alias } = item {
+                let column = match strip_nested(expr) {
+                    SQLExpr::Value(_) | SQLExpr::UnaryOp { .. } | SQLExpr::BinaryOp { .. } => {
+                        Some(None)
+                    },
+                    SQLExpr::Cast { data_type, .. } => {
+                        let is_struct =
+                            matches!(data_type, SQLDataType::Struct(..) | SQLDataType::Custom(..));
+                        (!is_struct).then_some(None)
+                    },
+                    column @ (SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)) => {
+                        Some(Some(column.clone()))
+                    },
+                    _ => None,
+                };
+                let name = PlSmallStr::from(alias.value.as_str());
+                items.scalars.extend(column.map(|column| (name, column)));
+            }
             items.unknown |= aliases.is_none();
-            items.aliases.extend(aliases.into_iter().flatten());
+            items.names.extend(aliases.into_iter().flatten());
         }
         // HAVING reads a column of a query further out before an item without an alias.
         self.exprs(&mut select.having)?;
@@ -767,11 +779,12 @@ impl Binder<'_> {
             self.exprs(order_by)?;
         }
         let from = self.blocks.pop().unwrap().from;
-        Ok(LazyColumns::new(Source::Select(
-            from,
-            select.projection.clone(),
-            select.flavor,
-        )))
+        let has_no_items =
+            select.projection.is_empty() && select.flavor == SelectFlavor::FromFirstNoSelect;
+        Ok(LazyColumns::new(match has_no_items {
+            true => Source::Wildcard(from),
+            false => Source::Select(from, select.projection.clone()),
+        }))
     }
 
     /// The names that `item` gives to columns: its alias, those of RENAME, or struct fields.
@@ -878,13 +891,8 @@ impl Binder<'_> {
             _ => return keys,
         };
         let (left, right) = self.from().relations[start..].split_at(right - start);
-        // The planner also knows the names that only Polars gives.
-        let planned = |relation: &Relation| match self.columns(&relation.columns).unnamed {
-            0 => None,
-            _ => self.planned_schema(&relation.columns),
-        };
         let names_of = |relation: &Relation| -> Vec<PlSmallStr> {
-            match planned(relation) {
+            match self.unnamed_schema(&relation.columns) {
                 Some(schema) => schema.iter_names_cloned().collect(),
                 None => {
                     let columns = self.columns(&relation.columns);
@@ -892,10 +900,11 @@ impl Binder<'_> {
                 },
             }
         };
-        let has_column = |relation: &Relation, name: &PlSmallStr| match planned(relation) {
-            Some(schema) => schema.contains(name),
-            None => self.columns(&relation.columns).named.contains(name),
-        };
+        let has_column =
+            |relation: &Relation, name: &PlSmallStr| match self.unnamed_schema(&relation.columns) {
+                Some(schema) => schema.contains(name),
+                None => self.columns(&relation.columns).named.contains(name),
+            };
         fn visible(relations: &[Relation]) -> impl Iterator<Item = &Relation> {
             relations.iter().filter(|relation| !relation.hidden)
         }
@@ -954,7 +963,7 @@ impl Binder<'_> {
                 for relation in &mut from.relations[first_child..] {
                     relation.hidden = true;
                 }
-                Source::Join(FromItems { relations, keys })
+                Source::Wildcard(FromItems { relations, keys })
             },
             TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } => {
                 self.factor(table)?;
@@ -969,19 +978,23 @@ impl Binder<'_> {
                     is_pivot: true,
                     ..Default::default()
                 });
-                let source = std::mem::replace(table.as_mut(), table_factor(&Ident::new(OUTER)));
                 let bound = match factor {
                     // The other names are those of new columns.
                     TableFactor::Unpivot { columns, .. } => self.exprs(columns),
-                    _ => self.exprs(factor),
+                    TableFactor::Pivot {
+                        aggregate_functions,
+                        value_column,
+                        value_source,
+                        default_on_null,
+                        ..
+                    } => self
+                        .exprs(aggregate_functions)
+                        .and_then(|()| self.exprs(value_column))
+                        .and_then(|()| self.exprs(value_source))
+                        .and_then(|()| self.exprs(default_on_null)),
+                    _ => unreachable!(),
                 };
                 self.blocks.pop();
-                let (TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. }) =
-                    factor
-                else {
-                    unreachable!()
-                };
-                **table = source;
                 bound?;
                 Source::Unknown
             },
@@ -1039,23 +1052,13 @@ impl Binder<'_> {
             Source::Query(columns) if is_table => columns,
             source => {
                 let before = self.from().relations.iter();
-                let planned = Planned {
-                    ctes: self.ctes.clone(),
-                    factors: before
-                        .filter(|relation| !relation.hidden)
-                        .map(|relation| relation.factor.clone())
-                        .chain([factor.clone()])
-                        .collect(),
-                    name: match (&alias, &name) {
-                        (Some(alias), _) => Some(ObjectName::from(vec![alias.clone()])),
-                        (None, Some(name)) => {
-                            let parts = name.qualifier().iter().map(Ident::new);
-                            Some(ObjectName::from(parts.collect::<Vec<_>>()))
-                        },
-                        (None, None) => None,
-                    },
-                    schema: OnceCell::new(),
-                };
+                let factors = before
+                    .filter(|relation| !relation.hidden)
+                    .map(|relation| relation.factor.clone())
+                    .chain([factor.clone()])
+                    .collect();
+                let qualifier = qualifier(alias.as_ref(), name.as_ref()).map(ObjectName::from);
+                let planned = Planned::new(self.ctes.clone(), factors, qualifier);
                 LazyColumns::with_plan(source, table_alias.as_ref(), Some(planned))
             },
         };
@@ -1114,6 +1117,7 @@ impl Binder<'_> {
             &mut ExprBinder {
                 binder: self,
                 query_depth: 0,
+                qualify: false,
             },
         ) {
             ControlFlow::Break(err) => Err(err),
@@ -1130,8 +1134,8 @@ impl Binder<'_> {
         let mut items = Items::default();
         if let Some(columns) = columns {
             let found = self.columns(columns);
-            items.aliases = found.named.iter_names_cloned().collect();
-            items.inferred = match self.planned_schema(columns) {
+            items.names = found.named.iter_names_cloned().collect();
+            items.inferred = match self.unnamed_schema(columns) {
                 Some(schema) => schema.iter_names_cloned().collect(),
                 None => found.inferred.clone(),
             };
@@ -1170,9 +1174,7 @@ impl Binder<'_> {
                 if !query.unknown && !query.unsure {
                     return query;
                 }
-                let mut found = Columns::default();
-                found.extend(&query);
-                found
+                query.as_ref().clone()
             },
             Source::Table(factor) => {
                 let mut ctx = self.ctx.borrow_mut();
@@ -1184,28 +1186,18 @@ impl Binder<'_> {
                 let table = ctx.get_named_table(name);
                 schema_of(table, &mut ctx)
             },
-            Source::Select(from, items, SelectFlavor::FromFirstNoSelect) if items.is_empty() => {
-                self.wildcard_columns(from)
-            },
-            Source::Select(from, items, _) => self.select_columns(from, items),
-            Source::Join(from) => self.wildcard_columns(from),
-            Source::SetOperation(left) => {
+            Source::Select(from, items) => self.select_columns(from, items),
+            Source::Wildcard(from) => self.wildcard_columns(from),
+            Source::SetOperation(left, right) => {
                 let mut found = Columns::default();
-                found.extend(&self.columns(left));
-                // The operands may have other dtypes.
-                let named = Arc::make_mut(&mut found.named);
-                named.iter_values_mut().for_each(|dtype| *dtype = UNKNOWN);
-                found
-            },
-            Source::ByName(left, right) => {
-                let mut found = Columns::default();
-                for operand in [left, right] {
+                for operand in std::iter::once(left).chain(right) {
                     let columns = self.columns(operand);
+                    // Another operand may give the column another dtype.
                     let named = Arc::make_mut(&mut found.named);
                     for name in columns.named.iter_names_cloned() {
                         named.with_column(name, UNKNOWN);
                     }
-                    found.add_unnamed(&columns);
+                    found.extend_unnamed(&columns);
                 }
                 found
             },
@@ -1218,6 +1210,12 @@ impl Binder<'_> {
             }
         }
         columns.columns.get_or_init(|| Rc::new(found)).clone()
+    }
+
+    /// The schema of `columns`, if there are columns that only Polars names, and it can be planned.
+    fn unnamed_schema(&self, columns: &LazyColumns) -> Option<Arc<Schema>> {
+        let has_unnamed = self.columns(columns).has_unnamed;
+        has_unnamed.then(|| self.planned_schema(columns)).flatten()
     }
 
     /// The schema that the planner gives `columns`, if they can be planned without the queries
@@ -1247,9 +1245,7 @@ impl Binder<'_> {
                     recursive,
                     cte_tables,
                 });
-                let mut outer = select_values::<&str>([]).ok()?;
-                *outer.body = SetExpr::Query(Box::new(query));
-                query = outer;
+                query = query_of(SetExpr::Query(Box::new(query)));
             }
             let mut ctx = self.ctx.borrow_mut();
             let mut frame = ctx
@@ -1305,11 +1301,11 @@ impl Binder<'_> {
                 if !from.keys.contains_key(name)
                     && let Some(relation) = &relation.name
                 {
-                    let name = format_pl_smallstr!("{name}:{}", relation.key());
+                    let name = format_pl_smallstr!("{name}{}", join_suffix(&relation.key()));
                     found.add(name, dtype.clone());
                 }
             }
-            found.add_unnamed(&columns);
+            found.extend_unnamed(&columns);
         }
         found
     }
@@ -1332,7 +1328,7 @@ impl Binder<'_> {
                         found.add(name.value.as_str().into(), self.known_dtype(from, expr));
                     }
                     if column_item_name(strip_casts(expr)).is_none() {
-                        found.unnamed += 1;
+                        found.has_unnamed = true;
                         found.inferred.extend(names_read(expr));
                     }
                 },
@@ -1350,8 +1346,7 @@ impl Binder<'_> {
                     options,
                 ) => match relation_of_wildcard(from, name) {
                     Some(relation) => {
-                        let mut columns = Columns::default();
-                        columns.extend(&self.columns(&relation.columns));
+                        let columns = self.columns(&relation.columns).as_ref().clone();
                         found.extend(&with_options(columns, options));
                     },
                     None => match self.struct_columns(from, name) {
@@ -1378,10 +1373,31 @@ impl Binder<'_> {
     /// The dtype of the column `name` of `relation`, if it has the column, and if it is known.
     fn dtype_of(&self, relation: &Relation, name: &str) -> Option<Option<DataType>> {
         let dtype = self.columns(&relation.columns).named.get(name)?.clone();
-        Some(Some(dtype).filter(|dtype| !dtype.is_unknown()).or_else(|| {
-            let schema = self.planned_schema(&relation.columns)?;
-            schema.get(name).cloned()
-        }))
+        Some(match dtype.is_unknown() {
+            true => self.planned_dtype(&relation.columns, name),
+            false => Some(dtype),
+        })
+    }
+
+    /// The dtype that the planner gives the column `name`. Where a query can't be planned, its
+    /// relations may be.
+    fn planned_dtype(&self, columns: &LazyColumns, name: &str) -> Option<DataType> {
+        if let Some(schema) = self.planned_schema(columns) {
+            return schema.get(name).cloned();
+        }
+        match &columns.source {
+            Source::Query(query) if columns.names.is_empty() => self.planned_dtype(query, name),
+            Source::Select(from, items) => {
+                let mut items = items.iter().filter_map(|item| match item {
+                    SelectItem::ExprWithAlias { expr, alias } => Some((alias, expr)),
+                    SelectItem::UnnamedExpr(expr) => Some((column_item_name(expr)?, expr)),
+                    _ => None,
+                });
+                let (_, expr) = items.find(|(item, _)| item.value == name)?;
+                self.column_dtype(from, expr)
+            },
+            _ => None,
+        }
     }
 
     /// The dtype of `expr`, if it is a column of `from` or a field of one, and it is known.
@@ -1392,7 +1408,8 @@ impl Binder<'_> {
     /// As [`Self::column_dtype`], without planning the relations. `Unknown` if it is not known.
     fn known_dtype(&self, from: &FromItems, expr: &SQLExpr) -> DataType {
         let dtype = Self::dtype_in(from, expr, |relation, name| {
-            Some(self.columns(&relation.columns).named.get(name).cloned())
+            let columns = self.columns(&relation.columns);
+            columns.named.get(name).cloned().map(Some)
         });
         dtype.unwrap_or(UNKNOWN)
     }
@@ -1431,8 +1448,8 @@ impl Binder<'_> {
             return None;
         }
         from.relations.iter().enumerate().find_map(|(i, relation)| {
-            let key = relation.name.as_ref()?.key();
-            let column = name.strip_suffix(key.as_str())?.strip_suffix(':')?;
+            let suffix = join_suffix(&relation.name.as_ref()?.key());
+            let column = name.strip_suffix(suffix.as_str())?;
             let has_column = |relation: &Relation| {
                 !relation.hidden && self.columns(&relation.columns).named.contains(column)
             };
@@ -1516,7 +1533,7 @@ impl Binder<'_> {
                 },
                 Found::None => {},
             }
-            if block.items.has(name) {
+            if block.items.names.contains(name) {
                 return match is_own {
                     true => Ok(block.items.outer.get(name).cloned()),
                     false => Ok(self.outer_name(depth, ident)),
@@ -1533,7 +1550,7 @@ impl Binder<'_> {
                 let is_own = depth == innermost;
                 let has_column = |relation: &&Relation| {
                     let columns = self.columns(&relation.columns);
-                    if relation.hidden || columns.unnamed == 0 {
+                    if relation.hidden || !columns.has_unnamed {
                         return false;
                     }
                     match self.planned_schema(&relation.columns) {
@@ -1569,13 +1586,9 @@ impl Binder<'_> {
         let is_pivot = self.blocks[innermost].is_pivot;
         let is_nested = innermost > is_pivot as usize;
         // The fields of a column of the block.
-        let own_path = |parts: &[Ident]| match parts {
-            _ if !is_nested => None,
-            [column] => Some(SQLExpr::Identifier(column.clone())),
-            [column, fields @ ..] => {
-                Some(field_access(SQLExpr::Identifier(column.clone()), fields))
-            },
-            [] => None,
+        let own_path = |parts: &[Ident]| {
+            let (column, fields) = parts.split_first().filter(|_| is_nested)?;
+            Some(field_access(SQLExpr::Identifier(column.clone()), fields))
         };
         if self.blocks[innermost].own_columns {
             return own_path(parts);
@@ -1599,7 +1612,8 @@ impl Binder<'_> {
             }
             let relation = match self.find_column(block, root) {
                 Found::None => {
-                    let is_item = block.items.has(root) && !block.items.scalars.contains(root);
+                    let is_item =
+                        block.items.names.contains(root) && !self.is_scalar_item(block, root);
                     if (is_item || self.is_unknown(block)) && !self.is_relation(depth, parts) {
                         return match (is_item, is_own) {
                             (false, _) => None,
@@ -1654,10 +1668,8 @@ impl Binder<'_> {
         for depth in (0..self.blocks.len()).rev() {
             let from = &self.blocks[depth].from;
             let relation = from.relations.iter().find(|relation| {
-                let dtype = || self.planned_schema(&relation.columns)?.get(root).cloned();
-                !relation.hidden
-                    && self.columns(&relation.columns).unnamed > 0
-                    && dtype().is_some_and(|dtype| dtype.is_struct())
+                let dtype = || self.unnamed_schema(&relation.columns)?.get(root).cloned();
+                !relation.hidden && dtype().is_some_and(|dtype| dtype.is_struct())
             });
             if let Some(relation) = relation.cloned() {
                 return match depth == innermost {
@@ -1669,14 +1681,16 @@ impl Binder<'_> {
         None
     }
 
-    /// Whether `expr`, a SELECT item, is known not to be a struct.
-    fn is_scalar(&self, expr: &SQLExpr) -> bool {
-        match strip_nested(expr) {
-            SQLExpr::Value(_) => true,
-            expr => {
-                let dtype = self.column_dtype(self.from(), expr);
+    /// Whether the SELECT item `name` of `block` is known not to be a struct, so that it has no
+    /// fields.
+    fn is_scalar_item(&self, block: &Block, name: &str) -> bool {
+        match block.items.scalars.get(name) {
+            Some(Some(column)) => {
+                let dtype = self.column_dtype(&block.from, column);
                 dtype.is_some_and(|dtype| !dtype.is_struct())
             },
+            Some(None) => true,
+            None => false,
         }
     }
 
@@ -1707,7 +1721,7 @@ impl Binder<'_> {
     /// name that it qualifies as one of its fields.
     fn has_column_inside(&self, depth: usize, name: &str) -> bool {
         self.blocks[depth + 1..].iter().any(|block| {
-            block.items.has(name)
+            block.items.names.contains(name)
                 || block.from.relations.iter().any(|relation| {
                     let columns = self.columns(&relation.columns);
                     !relation.hidden
@@ -1736,15 +1750,11 @@ impl Binder<'_> {
     ) -> Option<SQLExpr> {
         let Some(mut parts) = self.qualifier(depth, relation) else {
             if relation.can_alias && !relation.is_unnest_of_column() {
-                self.add_alias(relation);
+                self.aliased.insert(relation.id);
                 return None;
             }
             let (name, fields) = column.split_first()?;
-            let name = self.outer_name(depth, name)?;
-            return Some(match fields {
-                [] => name,
-                fields => field_access(name, fields),
-            });
+            return Some(field_access(self.outer_name(depth, name)?, fields));
         };
         // Errors point at the name as it is written.
         for part in &mut parts {
@@ -1785,13 +1795,6 @@ impl Binder<'_> {
         .then_some(qualifier)
     }
 
-    /// Lets `relation` get an alias the next time around.
-    fn add_alias(&mut self, relation: &Relation) {
-        if self.aliased.insert(relation.id) {
-            self.aliases_missing = true;
-        }
-    }
-
     /// `name` as a column of the block at `depth` that no relation there has, such as a SELECT
     /// item. A relation of the block tells which block it is.
     fn outer_name(&mut self, depth: usize, name: &Ident) -> Option<SQLExpr> {
@@ -1804,27 +1807,18 @@ impl Binder<'_> {
             .find_map(|relation| self.qualifier(depth, relation))
         {
             parts.extend(qualifier);
-        } else if let Some(relation) = relations.find(|relation| relation.can_alias).cloned() {
-            self.add_alias(&relation);
+        } else if let Some(relation) = relations.find(|relation| relation.can_alias) {
+            self.aliased.insert(relation.id);
             return None;
         }
         parts.push(name.clone());
         Some(SQLExpr::CompoundIdentifier(parts))
     }
 
-    /// Writes the alias that the binder gave to the relation of `item`, if it is a wildcard.
-    fn qualified_wildcard(&self, item: &mut SelectItem) {
-        if let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) =
-            item
-        {
-            self.object_name(name);
-        }
-    }
-
-    /// `name.*` may also be the fields of a struct column of the relation.
-    fn object_name(&self, name: &mut ObjectName) {
-        let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
-        let mut parts: Vec<Ident> = parts.chain([Ident::new("*")]).collect();
+    /// Writes the alias that the binder gave to the relation of `name.*`, which may also be the
+    /// fields of a struct column of the relation.
+    fn wildcard_name(&self, name: &mut ObjectName) {
+        let mut parts = wildcard_parts(name);
         if let Some((relations, len)) = match_relations(self.from(), &parts, true)
             && let [relation] = relations.as_slice()
             && let Some(alias) = &relation.alias
@@ -1836,17 +1830,20 @@ impl Binder<'_> {
     }
 }
 
-/// Binds the names in the expressions of a clause, and the queries nested in them.
+/// Binds the names in the expressions of a clause, and the queries nested in them. With `qualify`
+/// it qualifies the names, and leaves the queries as they are.
 struct ExprBinder<'a, 'b> {
     binder: &'a mut Binder<'b>,
     query_depth: usize,
+    qualify: bool,
 }
 
 impl VisitorMut for ExprBinder<'_, '_> {
     type Break = PolarsError;
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<PolarsError> {
-        if self.query_depth == 0
+        if !self.qualify
+            && self.query_depth == 0
             && let Err(err) = self.binder.query(query)
         {
             return ControlFlow::Break(err);
@@ -1861,7 +1858,7 @@ impl VisitorMut for ExprBinder<'_, '_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<PolarsError> {
-        if self.query_depth > 0 {
+        if self.qualify || self.query_depth > 0 {
             return ControlFlow::Continue(());
         }
         match expr {
@@ -1869,9 +1866,10 @@ impl VisitorMut for ExprBinder<'_, '_> {
             SQLExpr::AnyOp { left, right, .. } | SQLExpr::AllOp { left, right, .. }
                 if matches!(**right, SQLExpr::Subquery(_)) =>
             {
-                let mut qualify = QualifyNames {
+                let mut qualify = ExprBinder {
                     binder: self.binder,
                     query_depth: 0,
+                    qualify: true,
                 };
                 dyn_visit::visit_mut(left.as_mut(), &mut qualify)?;
             },
@@ -1880,7 +1878,7 @@ impl VisitorMut for ExprBinder<'_, '_> {
                     for arg in &mut list.args {
                         if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name)) = arg
                         {
-                            self.binder.object_name(name);
+                            self.binder.wildcard_name(name);
                         }
                     }
                 }
@@ -1894,49 +1892,20 @@ impl VisitorMut for ExprBinder<'_, '_> {
         if self.query_depth > 0 {
             return ControlFlow::Continue(());
         }
-        bind_expr(self.binder, expr, false)
-    }
-}
-
-/// Qualifies the names outside of nested queries.
-struct QualifyNames<'a, 'b> {
-    binder: &'a mut Binder<'b>,
-    query_depth: usize,
-}
-
-impl VisitorMut for QualifyNames<'_, '_> {
-    type Break = PolarsError;
-
-    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<PolarsError> {
-        self.query_depth += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<PolarsError> {
-        self.query_depth -= 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<PolarsError> {
-        if self.query_depth > 0 {
-            return ControlFlow::Continue(());
+        let bound = match expr {
+            SQLExpr::Identifier(ident) => self.binder.bind_name(ident, self.qualify),
+            SQLExpr::CompoundIdentifier(parts) => {
+                Ok(self.binder.bind_qualified(parts, self.qualify))
+            },
+            _ => Ok(None),
+        };
+        match bound {
+            Ok(Some(bound)) => *expr = bound,
+            Ok(None) => {},
+            Err(err) => return ControlFlow::Break(err),
         }
-        bind_expr(self.binder, expr, true)
+        ControlFlow::Continue(())
     }
-}
-
-fn bind_expr(binder: &mut Binder, expr: &mut SQLExpr, qualify: bool) -> ControlFlow<PolarsError> {
-    let bound = match expr {
-        SQLExpr::Identifier(ident) => binder.bind_name(ident, qualify),
-        SQLExpr::CompoundIdentifier(parts) => Ok(binder.bind_qualified(parts, qualify)),
-        _ => Ok(None),
-    };
-    match bound {
-        Ok(Some(bound)) => *expr = bound,
-        Ok(None) => {},
-        Err(err) => return ControlFlow::Break(err),
-    }
-    ControlFlow::Continue(())
 }
 
 /// The relations of `from` that qualify `parts` (see `match_qualifier`). `all` includes those
@@ -2008,8 +1977,7 @@ pub(crate) fn is_outer_name(parts: &[Ident]) -> bool {
 }
 
 fn relation_of_wildcard<'a>(from: &'a FromItems, name: &ObjectName) -> Option<&'a Relation> {
-    let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
-    let parts: Vec<Ident> = parts.chain([Ident::new("*")]).collect();
+    let parts = wildcard_parts(name);
     match match_relations(from, &parts, false)? {
         (relations, len) if len + 1 == parts.len() => relations.first().copied(),
         _ => None,
@@ -2019,20 +1987,8 @@ fn relation_of_wildcard<'a>(from: &'a FromItems, name: &ObjectName) -> Option<&'
 /// `columns` of a wildcard with `options`.
 fn with_options(mut columns: Columns, options: &WildcardAdditionalOptions) -> Columns {
     // They may name a column that only Polars names.
-    columns.unsure |= columns.unnamed > 0 && *options != WildcardAdditionalOptions::default();
-    let mut excluded: PlHashSet<String> = match &options.opt_exclude {
-        Some(ExcludeSelectItem::Single(name)) => {
-            [object_name_to_string(name)].into_iter().collect()
-        },
-        Some(ExcludeSelectItem::Multiple(names)) => {
-            names.iter().map(object_name_to_string).collect()
-        },
-        None => PlHashSet::new(),
-    };
-    if let Some(except) = &options.opt_except {
-        excluded.insert(except.first_element.value.clone());
-        excluded.extend(except.additional_elements.iter().map(|e| e.value.clone()));
-    }
+    columns.unsure |= columns.has_unnamed && *options != WildcardAdditionalOptions::default();
+    let excluded = excluded_names(options);
     if !excluded.is_empty() {
         Arc::make_mut(&mut columns.named).retain(|name, _| !excluded.contains(name.as_str()));
     }
@@ -2061,25 +2017,6 @@ fn strip_casts(expr: &SQLExpr) -> &SQLExpr {
     match strip_nested(expr) {
         SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => strip_casts(expr),
         expr => expr,
-    }
-}
-
-/// The name of the column that SQL names `expr`, a SELECT item without an alias, after.
-pub(crate) fn sql_name(expr: &SQLExpr) -> Option<&Ident> {
-    match expr {
-        SQLExpr::Nested(expr) | SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => {
-            sql_name(expr)
-        },
-        SQLExpr::Case {
-            else_result: Some(expr),
-            ..
-        } => sql_name(expr),
-        SQLExpr::Subquery(query) => match query.body.as_select()?.projection.as_slice() {
-            [SelectItem::ExprWithAlias { alias, .. }] => Some(alias),
-            [SelectItem::UnnamedExpr(expr)] => sql_name(expr),
-            _ => None,
-        },
-        expr => column_item_name(expr),
     }
 }
 
@@ -2141,14 +2078,6 @@ fn read_ctes(ctes: &Ctes, query: &Query) -> Option<Vec<(bool, Vec<SQLCte>)>> {
         }
     }
     Some(withs)
-}
-
-fn contains_subquery(node: &impl Visit) -> bool {
-    dyn_visit::visit_expressions(node, |e| match is_subquery_expr(e) {
-        true => ControlFlow::Break(()),
-        false => ControlFlow::Continue(()),
-    })
-    .is_break()
 }
 
 /// Whether `order_by` is `ORDER BY ALL`.

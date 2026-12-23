@@ -812,7 +812,16 @@ pub(crate) fn is_subquery_expr(expr: &SQLExpr) -> bool {
 
 /// Check if a SQL expression contains a subquery, in any of its forms.
 pub(crate) fn expr_contains_subquery(expr: &SQLExpr) -> bool {
-    expr_contains(expr, is_subquery_expr)
+    contains_subquery(expr)
+}
+
+/// As [`expr_contains_subquery`], for any part of a query.
+pub(crate) fn contains_subquery(node: &impl Visit) -> bool {
+    visit_expressions(node, |e| match is_subquery_expr(e) {
+        true => ControlFlow::Break(()),
+        false => ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// Check if a SQL expression contains a scalar subquery (`(SELECT ...)` used as

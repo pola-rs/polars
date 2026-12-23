@@ -1096,6 +1096,31 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["v"],
             [(8,)],
         ),
+        (
+            """
+            SELECT l.* FROM (SELECT 7 x, 1 k) foo, LATERAL (SELECT foo.x FROM
+            (SELECT s AS foo FROM (SELECT 1 a) a CROSS JOIN (SELECT {'x':5} s) b
+            WHERE foo.k = 1) d) l
+            """,
+            ["x"],
+            [(5,)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT CAST(2 AS INT)
+            AS x, x.k AS r) l
+            """,
+            ["x", "r"],
+            [(2, 9)],
+        ),
+        (
+            """
+            SELECT l.* FROM (SELECT {'k':9} x) o, LATERAL (SELECT 2+1 AS x, x.k
+            AS r) l
+            """,
+            ["x", "r"],
+            [(3, 9)],
+        ),
     ],
 )
 def test_columns_of_nested_query(

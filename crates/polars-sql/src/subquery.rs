@@ -26,7 +26,7 @@ use sqlparser::ast::{
     Value as SQLValue, ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
-use crate::binder::{join_suffix, read_outer_name, sql_name};
+use crate::binder::{join_suffix, read_outer_name};
 use crate::catalog::CatalogSpellings;
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
@@ -2066,7 +2066,8 @@ impl SQLContext {
         }
     }
 
-    /// Whether `expr` reads no column of the inner relations `inner_names`: none outside of its subqueries, which each plan on their own.
+    /// Whether `expr` reads no column of the inner relations `inner_names`: none outside of its
+    /// subqueries, which each plan on their own.
     fn reads_no_inner_column(&self, expr: &SQLExpr, inner_names: &[RelationName]) -> bool {
         struct Parts<'a> {
             inner_names: &'a [RelationName],
@@ -3571,6 +3572,25 @@ pub(crate) fn column_item_name(expr: &SQLExpr) -> Option<&Ident> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The name of the column that SQL names `expr`, a SELECT item without an alias, after.
+pub(crate) fn sql_name(expr: &SQLExpr) -> Option<&Ident> {
+    match expr {
+        SQLExpr::Nested(expr) | SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => {
+            sql_name(expr)
+        },
+        SQLExpr::Case {
+            else_result: Some(expr),
+            ..
+        } => sql_name(expr),
+        SQLExpr::Subquery(query) => match query.body.as_select()?.projection.as_slice() {
+            [SelectItem::ExprWithAlias { alias, .. }] => Some(alias),
+            [SelectItem::UnnamedExpr(expr)] => sql_name(expr),
+            _ => None,
+        },
+        expr => column_item_name(expr),
     }
 }
 

@@ -3216,15 +3216,7 @@ impl SQLContext {
                 SelectItem::QualifiedWildcard(
                     SelectItemQualifiedWildcardKind::ObjectName(name),
                     _,
-                ) => {
-                    let parts = name
-                        .0
-                        .iter()
-                        .filter_map(|p| p.as_ident().cloned())
-                        .chain([Ident::new("*")])
-                        .collect();
-                    check_expr(&SQLExpr::CompoundIdentifier(parts))?
-                },
+                ) => check_expr(&SQLExpr::CompoundIdentifier(wildcard_parts(name)))?,
                 _ => {},
             }
         }
@@ -9816,17 +9808,11 @@ impl SQLContext {
 
     fn process_qualified_wildcard(
         &mut self,
-        ObjectName(idents): &ObjectName,
+        name: &ObjectName,
         options: &WildcardAdditionalOptions,
         schema: &Schema,
     ) -> PolarsResult<Vec<Expr>> {
-        let mut idents_with_wildcard: Vec<Ident> = idents
-            .iter()
-            .filter_map(|p| p.as_ident().cloned())
-            .collect();
-        idents_with_wildcard.push(Ident::new("*"));
-
-        let mut exprs = resolve_compound_identifier(self, &idents_with_wildcard, Some(schema))?;
+        let mut exprs = resolve_compound_identifier(self, &wildcard_parts(name), Some(schema))?;
         exprs.retain(|e| !matches!(e, Expr::Column(name) if is_using_left_key(name)));
         self.process_wildcard_additional_options(exprs, options, schema)
     }
@@ -9846,24 +9832,8 @@ impl SQLContext {
             polars_bail!(SQLInterface: "EXCLUDE and ILIKE wildcard options cannot be used together")
         }
 
-        // SELECT * EXCLUDE
-        let mut exclude = PlHashSet::new();
-        if let Some(items) = &options.opt_exclude {
-            match items {
-                ExcludeSelectItem::Single(name) => {
-                    exclude.insert(object_name_to_string(name));
-                },
-                ExcludeSelectItem::Multiple(names) => {
-                    exclude.extend(names.iter().map(object_name_to_string));
-                },
-            };
-        }
-
-        // SELECT * EXCEPT
-        if let Some(items) = &options.opt_except {
-            exclude.insert(items.first_element.value.clone());
-            exclude.extend(items.additional_elements.iter().map(|i| i.value.clone()));
-        }
+        // SELECT * EXCLUDE, SELECT * EXCEPT
+        let exclude = excluded_names(options);
 
         // SELECT * ILIKE
         let ilike = options.opt_ilike.as_ref().map(|item| {
@@ -10002,13 +9972,7 @@ fn item_aliases(
     };
     let from_qualifier = match item {
         SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
-            let mut idents: Vec<Ident> = name
-                .0
-                .iter()
-                .filter_map(|p| p.as_ident().cloned())
-                .collect();
-            idents.push(Ident::new("*"));
-            qualifier_holds(&idents)
+            qualifier_holds(&wildcard_parts(name))
         },
         _ => false,
     };
@@ -10026,6 +9990,31 @@ fn item_aliases(
             (rename.alias.value.as_str(), holds)
         })
         .collect())
+}
+
+/// The names of `name.*`, with the wildcard as the last one.
+pub(crate) fn wildcard_parts(name: &ObjectName) -> Vec<Ident> {
+    let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
+    parts.chain([Ident::new("*")]).collect()
+}
+
+/// The names in `EXCLUDE` and `EXCEPT` of a wildcard.
+pub(crate) fn excluded_names(options: &WildcardAdditionalOptions) -> PlHashSet<String> {
+    let mut names = PlHashSet::new();
+    match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => {
+            names.insert(object_name_to_string(name));
+        },
+        Some(ExcludeSelectItem::Multiple(excluded)) => {
+            names.extend(excluded.iter().map(object_name_to_string));
+        },
+        None => {},
+    }
+    if let Some(except) = &options.opt_except {
+        names.insert(except.first_element.value.clone());
+        names.extend(except.additional_elements.iter().map(|e| e.value.clone()));
+    }
+    names
 }
 
 /// The `RENAME` items of a wildcard.
