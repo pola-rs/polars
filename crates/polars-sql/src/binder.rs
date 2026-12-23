@@ -21,9 +21,10 @@
 //!
 //! A name that is none of these is left to the planner, which reports it.
 use std::cell::{OnceCell, RefCell};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::ControlFlow;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use polars_core::prelude::*;
 use polars_lazy::prelude::LazyFrame;
@@ -56,11 +57,18 @@ use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
 
+/// `name` with a part that is random for each process, so that a statement can't have the same
+/// name.
+fn internal_name(name: &str) -> String {
+    static TOKEN: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0));
+    format!("{name}_{:016x}", *TOKEN)
+}
+
 /// The qualifier of a column that no relation has (see [`Binder::outer_name`]).
-const OUTER: &str = "__POLARS_OUTER:";
+static OUTER: LazyLock<String> = LazyLock::new(|| internal_name("__POLARS_OUTER"));
 
 /// The prefix of the aliases that the binder gives to relations.
-const ALIAS_PREFIX: &str = "__POLARS_FROM_";
+static ALIAS_PREFIX: LazyLock<String> = LazyLock::new(|| internal_name("__POLARS_FROM"));
 
 impl SQLContext {
     /// `stmt` with the columns bound that its nested queries read from the queries around them,
@@ -399,8 +407,9 @@ impl Relation {
 
 /// A FROM item with one row, for a query without a FROM.
 fn single_row() -> PolarsResult<TableWithJoins> {
+    let name = internal_name("__POLARS_ROW");
     Parser::new(&GenericDialect)
-        .try_with_sql("(VALUES (1)) AS __POLARS_ROW(__POLARS_ROW)")
+        .try_with_sql(&format!("(VALUES (1)) AS {name}({name})"))
         .and_then(|mut parser| parser.parse_table_and_joins())
         .map_err(to_sql_interface_err)
 }
@@ -409,14 +418,7 @@ fn single_row() -> PolarsResult<TableWithJoins> {
 fn qualifier(alias: Option<&Ident>, name: Option<&RelationName>) -> Option<Vec<Ident>> {
     match alias {
         Some(alias) => Some(vec![alias.clone()]),
-        None => {
-            let ident = |part: &String| match part.contains(':') {
-                // Without quotes it could be the reserved qualifier.
-                true => Ident::with_quote('"', part),
-                false => Ident::new(part),
-            };
-            Some(name?.qualifier().iter().map(ident).collect())
-        },
+        None => Some(name?.qualifier().iter().map(Ident::new).collect()),
     }
 }
 
@@ -730,8 +732,12 @@ impl Binder<'_> {
         select: &mut Select,
         order_by: Option<&mut OrderBy>,
     ) -> PolarsResult<Rc<LazyColumns>> {
-        // A `*` would select the column of the row.
-        let has_wildcard = |item| matches!(item, &SelectItem::Wildcard(_));
+        // A `*` or `COLUMNS(*)` would select the column of the row.
+        let has_wildcard = |item: &SelectItem| match item {
+            SelectItem::Wildcard(_) => true,
+            SelectItem::UnnamedExpr(expr) => has_column_selector(expr) && !is_count_star(expr),
+            _ => false,
+        };
         let needs_row = select.from.is_empty() && !select.projection.iter().any(has_wildcard);
         let single_row_id = needs_row.then_some(self.relation_count);
         if let Some(id) = single_row_id {
@@ -1058,7 +1064,7 @@ impl Binder<'_> {
         let can_alias = factor_alias(factor).is_some();
         let alias = (self.aliased.contains(&id) && can_alias).then(|| {
             let written = name.as_ref().map_or(String::new(), RelationName::key);
-            let ident = Ident::new(format!("{ALIAS_PREFIX}{id}:{written}"));
+            let ident = Ident::new(format!("{}_{id}:{written}", *ALIAS_PREFIX));
             let alias = factor_alias(factor).unwrap();
             match alias {
                 Some(alias) => alias.name = ident.clone(),
@@ -1430,10 +1436,7 @@ impl Binder<'_> {
     ) -> Option<Columns> {
         let relations = from.relations.iter().filter(|relation| !relation.hidden);
         let factors: Vec<_> = relations.map(|relation| relation.factor.clone()).collect();
-        let first = from.relations.first()?.id;
-        let schema = self
-            .plan(ctes, &factors, item.clone(), None)
-            .or_else(|| self.plan(ctes, &factors, item.clone(), Some(first)))?;
+        let schema = self.plan(ctes, &factors, item.clone(), None)?;
         let mut listed = self.wildcard_columns(from);
         listed.unknown = true;
         let mut found = Columns::from_planned(schema, &listed);
@@ -1911,7 +1914,7 @@ impl Binder<'_> {
     /// `name` as a column of the block at `depth` that no relation there has, such as a SELECT
     /// item. A relation of the block tells which block it is.
     fn outer_name(&mut self, depth: usize, name: &Ident) -> Option<SQLExpr> {
-        let mut parts = vec![Ident::new(OUTER)];
+        let mut parts = vec![Ident::new(OUTER.as_str())];
         let relations = self.blocks[depth].from.relations.iter();
         let mut relations =
             relations.filter(|relation| !relation.hidden && !relation.is_unnest_of_column());
@@ -2065,7 +2068,7 @@ impl VisitorMut for OuterAsParams<'_, '_> {
         let Some(dtype) = self.binder.outer_dtype(parts, self.before) else {
             return ControlFlow::Break(());
         };
-        let param = format!("${OUTER}_{}", self.params.len());
+        let param = format!("${}_{}", *OUTER, self.params.len());
         self.params
             .insert(param.as_str().into(), Scalar::null(dtype));
         *expr = SQLExpr::value(SQLValue::Placeholder(param));
@@ -2103,30 +2106,30 @@ fn match_relations<'a>(
 
 /// The suffix that a join gives to the columns of `relation` that the other input has too.
 pub(crate) fn join_suffix(relation: &str) -> PlSmallStr {
-    let name = relation.strip_prefix(ALIAS_PREFIX);
+    let name = relation.strip_prefix(ALIAS_PREFIX.as_str());
     let written = name.and_then(|name| Some(name.split_once(':')?.1));
     format_pl_smallstr!(":{}", written.unwrap_or(relation))
 }
 
 /// `error` with the relations named as the statement names them.
 pub(crate) fn with_written_names(error: PolarsError) -> PolarsError {
-    let is_bound = |msg: &str| msg.contains(ALIAS_PREFIX) || msg.contains(OUTER);
+    let is_bound = |msg: &str| msg.contains(ALIAS_PREFIX.as_str()) || msg.contains(OUTER.as_str());
     if !is_bound(&error.to_string()) {
         return error;
     }
     error.wrap_msg(|msg| {
-        let mut parts = msg.split(ALIAS_PREFIX);
+        let mut parts = msg.split(ALIAS_PREFIX.as_str());
         let mut written = parts.next().unwrap_or_default().to_string();
         for part in parts {
             written.push_str(part.split_once(':').map_or(part, |(_, name)| name));
         }
-        written.replace(&format!("{OUTER}."), "")
+        written.replace(&format!("{}.", *OUTER), "")
     })
 }
 
 /// Whether `name` is an alias that the binder gave to a relation.
 pub(crate) fn is_bound_relation(name: &Ident) -> bool {
-    name.value.starts_with(ALIAS_PREFIX)
+    name.value.starts_with(ALIAS_PREFIX.as_str())
 }
 
 /// The column that `parts` reads, if it is one of a query further out that no relation there has
@@ -2136,9 +2139,9 @@ pub(crate) fn read_outer_name(parts: &[Ident]) -> Option<&Ident> {
 }
 
 /// Whether `parts` starts with the reserved qualifier. A relation of the query that has the
-/// column may follow. A statement can only write the same name in quotes, because of its colon.
+/// column may follow.
 pub(crate) fn is_outer_name(parts: &[Ident]) -> bool {
-    parts[0].quote_style.is_none() && parts[0].value == OUTER
+    parts[0].value == *OUTER
 }
 
 fn relation_of_wildcard<'a>(from: &'a FromItems, name: &ObjectName) -> Option<&'a Relation> {

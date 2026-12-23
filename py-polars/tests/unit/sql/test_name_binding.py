@@ -1368,8 +1368,10 @@ def test_nested_query_reads_select_alias_without_from(
     assert pl.SQLContext().execute(query, eager=True).rows() == expected
 
 
-def test_wildcard_without_from() -> None:
-    df = pl.SQLContext().execute("SELECT *, 1 AS x, (SELECT x) AS r", eager=True)
+@pytest.mark.parametrize("wildcard", ["*", "COLUMNS(*)"])
+def test_wildcard_without_from(wildcard: str) -> None:
+    query = f"SELECT {wildcard}, 1 AS x, (SELECT x) AS r"
+    df = pl.SQLContext().execute(query, eager=True)
     assert df.to_dict(as_series=False) == {"x": [1], "r": [1]}
 
 
@@ -1459,3 +1461,28 @@ def test_relation_with_internal_name(name: str, query: str, expected: int) -> No
         eager=True,
     )
     assert ctx.execute(query.format(t=name)).rows() == [(expected,)]
+
+
+@pytest.mark.parametrize("name", ["q", *(f"__POLARS_FROM_{i}:a" for i in range(3))])
+def test_relation_with_name_like_an_internal_alias(name: str) -> None:
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"x": [1, 4]}),
+        b=pl.DataFrame({"z": [3]}),
+        c=pl.DataFrame({"x": [4]}),
+        eager=True,
+    )
+    # The first subquery hides the relation `a` from its own names.
+    hides_a = "EXISTS (SELECT 1 FROM b AS a WHERE x > 0)"
+    for alias in [name, name.lower()]:
+        reads_a = f'EXISTS (SELECT 1 FROM c AS "{alias}" WHERE a.x = 4)'
+        assert ctx.execute(f"SELECT * FROM a WHERE {hides_a} AND {reads_a}").rows() == [
+            (4,)
+        ]
+        assert ctx.execute(
+            f'WITH "{alias}" AS (SELECT 4 AS x) SELECT * FROM a WHERE {hides_a} '
+            f'AND EXISTS (SELECT 1 FROM "{alias}" WHERE a.x = 4)'
+        ).rows() == [(4,)]
+    df = ctx.execute(f'SELECT * FROM a JOIN c AS "{name}" ON a.x = "{name}".x')
+    assert df.columns == ["x", f"x:{name}"]
+    ctx.execute(f"DELETE FROM a WHERE {hides_a} AND {reads_a}")
+    assert ctx.execute("SELECT x FROM a").rows() == [(1,)]
