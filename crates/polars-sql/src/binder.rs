@@ -30,20 +30,20 @@ use polars_lazy::prelude::LazyFrame;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    Cte as SQLCte, Expr as SQLExpr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, OrderBy,
-    OrderByExpr, OrderByKind, Query, Select, SelectFlavor, SelectItem,
-    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
-    TableFactor, TableObject, TableWithJoins, Value as SQLValue, Visit, VisitMut, Visitor,
-    VisitorMut, WildcardAdditionalOptions, With,
+    Cte as SQLCte, Expr as SQLExpr, ExprWithAlias, FromTable, FunctionArg, FunctionArgExpr,
+    FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
+    ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PivotValueSource, Query, Select,
+    SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
+    Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Value as SQLValue, Visit,
+    VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, With,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
 use crate::catalog::CatalogSpellings;
 use crate::context::{
-    RelationName, excluded_names, join_keeps_inputs, match_qualifier, recursive_cte_order,
-    relation_name, rename_items, wildcard_parts,
+    RelationName, excluded_names, ilike_pattern, join_keeps_inputs, match_qualifier,
+    recursive_cte_order, relation_name, rename_items, wildcard_parts,
 };
 use crate::lambda::field_access;
 use crate::lateral::{series_call, table_factor};
@@ -57,7 +57,7 @@ use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
 
 /// The qualifier of a column that no relation has (see [`Binder::outer_name`]).
-const OUTER: &str = "__POLARS_OUTER";
+const OUTER: &str = "__POLARS_OUTER:";
 
 /// The prefix of the aliases that the binder gives to relations.
 const ALIAS_PREFIX: &str = "__POLARS_FROM_";
@@ -186,7 +186,8 @@ fn reads_other_queries(node: &impl Visit) -> bool {
 /// The dtype of a column whose dtype is not known.
 const UNKNOWN: DataType = DataType::Unknown(UnknownKind::Any);
 
-/// The columns of a relation or query.
+/// The columns of a relation or query. A name is either given by SQL, or only by Polars. Only the
+/// first kind hides a column of a query further out.
 #[derive(Clone, Default)]
 struct Columns {
     /// The columns with a name that SQL gives. A dtype that is not known is `Unknown`.
@@ -226,17 +227,19 @@ impl Columns {
         }
     }
 
-    /// The columns `schema`, where `listed` is what the query tells about them.
+    /// The columns `schema`, where `listed` is what the query tells about them. A name that it
+    /// doesn't list is one that only Polars gives.
     fn from_planned(schema: Arc<Schema>, listed: &Self) -> Self {
-        let count = schema.len();
+        let is_named = |name: &PlSmallStr| {
+            listed.named.contains(name) || (listed.unknown && !listed.inferred.contains(name))
+        };
+        let inferred: PlHashSet<PlSmallStr> = schema
+            .iter_names_cloned()
+            .filter(|name| !is_named(name))
+            .collect();
         let mut found = Self::from_schema(schema);
-        if listed.unknown {
-            return found;
-        }
-        let mut inferred = listed.inferred.clone();
-        inferred.retain(|name| !listed.named.contains(name));
-        Arc::make_mut(&mut found.named).retain(|name, _| !inferred.contains(name));
-        if found.named.len() < count {
+        if !inferred.is_empty() {
+            Arc::make_mut(&mut found.named).retain(|name, _| !inferred.contains(name));
             found.has_unnamed = true;
             found.inferred = inferred;
         }
@@ -328,10 +331,12 @@ enum Source {
     Table(Box<TableFactor>),
     /// The table of `TABLE t`.
     Named(ObjectName),
-    /// The FROM items, and the SELECT items over them.
-    Select(FromItems, Vec<SelectItem>),
+    /// The FROM items, the SELECT items over them, and the CTEs that they read.
+    Select(FromItems, Vec<SelectItem>, Ctes),
     /// The FROM items of `*`, or of a join with an alias.
     Wildcard(FromItems),
+    /// The FROM items of a PIVOT or UNPIVOT, and the names that it gives.
+    Pivot(FromItems, Vec<PlSmallStr>),
     /// The operands of a set operation that give the names: the first one, or both if it is by
     /// name.
     SetOperation(Rc<LazyColumns>, Option<Rc<LazyColumns>>),
@@ -801,7 +806,7 @@ impl Binder<'_> {
             select.projection.is_empty() && select.flavor == SelectFlavor::FromFirstNoSelect;
         Ok(LazyColumns::new(match has_no_items {
             true => Source::Wildcard(from),
-            false => Source::Select(from, select.projection.clone()),
+            false => Source::Select(from, select.projection.clone(), self.ctes.clone()),
         }))
     }
 
@@ -816,9 +821,6 @@ impl Binder<'_> {
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 options,
             ) if relation_of_wildcard(self.from(), name).is_none() => {
-                if options.opt_ilike.is_some() {
-                    return None;
-                }
                 let columns = self.struct_columns(self.from(), name)?;
                 let columns = with_options(columns, options);
                 return Some(columns.named.iter_names_cloned().collect());
@@ -987,12 +989,14 @@ impl Binder<'_> {
                 self.factor(table)?;
                 let source = self.current_from().relations.split_off(first_child);
                 let names = source.iter().filter_map(|relation| relation.name.clone());
+                let declared = names.collect();
+                let from = FromItems {
+                    relations: source,
+                    ..Default::default()
+                };
                 self.blocks.push(Block {
-                    declared: names.collect(),
-                    from: FromItems {
-                        relations: source,
-                        ..Default::default()
-                    },
+                    declared,
+                    from: from.clone(),
                     is_pivot: true,
                     ..Default::default()
                 });
@@ -1014,7 +1018,7 @@ impl Binder<'_> {
                 };
                 self.blocks.pop();
                 bound?;
-                Source::Unknown
+                Source::Pivot(from, pivot_names(factor))
             },
             TableFactor::Table {
                 name, args: None, ..
@@ -1204,8 +1208,14 @@ impl Binder<'_> {
                 let table = ctx.get_named_table(name);
                 schema_of(table, &mut ctx)
             },
-            Source::Select(from, items) => self.select_columns(from, items),
+            Source::Select(from, items, ctes) => self.select_columns(from, items, ctes),
             Source::Wildcard(from) => self.wildcard_columns(from),
+            Source::Pivot(from, names) => {
+                let mut source = self.wildcard_columns(from);
+                source.inferred.retain(|name| !names.contains(name));
+                source.unknown = true;
+                source
+            },
             Source::SetOperation(left, right) => {
                 let mut found = Columns::default();
                 for operand in std::iter::once(left).chain(right) {
@@ -1356,7 +1366,7 @@ impl Binder<'_> {
         found
     }
 
-    fn select_columns(&self, from: &FromItems, items: &[SelectItem]) -> Columns {
+    fn select_columns(&self, from: &FromItems, items: &[SelectItem], ctes: &Ctes) -> Columns {
         let mut found = Columns::default();
         for item in items {
             match item {
@@ -1366,7 +1376,10 @@ impl Binder<'_> {
                 SelectItem::UnnamedExpr(expr)
                     if has_column_selector(expr) && !is_count_star(expr) =>
                 {
-                    found.unknown = true
+                    match self.selector_columns(from, item, ctes) {
+                        Some(columns) => found.extend(&columns),
+                        None => found.unknown = true,
+                    }
                 },
                 SelectItem::UnnamedExpr(expr) => {
                     let name = sql_name(expr);
@@ -1377,12 +1390,6 @@ impl Binder<'_> {
                         found.has_unnamed = true;
                         found.inferred.extend(names_read(expr));
                     }
-                },
-                // The planner matches the names.
-                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
-                    if options.opt_ilike.is_some() =>
-                {
-                    found.unknown = true
                 },
                 SelectItem::Wildcard(options) => {
                     found.extend(&with_options(self.wildcard_columns(from), options));
@@ -1404,6 +1411,27 @@ impl Binder<'_> {
             }
         }
         found
+    }
+
+    /// The columns of `item`, which has a column selector such as `COLUMNS('a.*')`. They have the
+    /// names of the columns that it selects.
+    fn selector_columns(
+        &self,
+        from: &FromItems,
+        item: &SelectItem,
+        ctes: &Ctes,
+    ) -> Option<Columns> {
+        let relations = from.relations.iter().filter(|relation| !relation.hidden);
+        let factors: Vec<_> = relations.map(|relation| relation.factor.clone()).collect();
+        let first = from.relations.first()?.id;
+        let schema = self
+            .plan(ctes, &factors, item.clone(), None)
+            .or_else(|| self.plan(ctes, &factors, item.clone(), Some(first)))?;
+        let mut listed = self.wildcard_columns(from);
+        listed.unknown = true;
+        let mut found = Columns::from_planned(schema, &listed);
+        found.unsure = true;
+        Some(found)
     }
 
     /// The columns that `name.*` selects, where `name` is no relation of `from` but may be a
@@ -2137,6 +2165,10 @@ fn with_options(mut columns: Columns, options: &WildcardAdditionalOptions) -> Co
     if !excluded.is_empty() {
         Arc::make_mut(&mut columns.named).retain(|name, _| !excluded.contains(name.as_str()));
     }
+    if let Some(pattern) = ilike_pattern(options) {
+        Arc::make_mut(&mut columns.named).retain(|name, _| pattern.is_match(name));
+        columns.inferred.retain(|name| pattern.is_match(name));
+    }
     if let Some(replace) = &options.opt_replace {
         let named = Arc::make_mut(&mut columns.named);
         for item in &replace.items {
@@ -2148,10 +2180,21 @@ fn with_options(mut columns: Columns, options: &WildcardAdditionalOptions) -> Co
         .map(|rename| (rename.ident.value.as_str(), &rename.alias))
         .collect();
     if !renamed.is_empty() {
-        for (name, dtype) in std::mem::take(&mut columns.named).iter() {
+        let named = std::mem::take(&mut columns.named);
+        for (name, dtype) in named.iter() {
             let alias = renamed.get(name.as_str());
             let name = alias.map_or_else(|| name.clone(), |alias| alias.value.as_str().into());
             columns.add(name, dtype.clone());
+        }
+        // The alias is a name that SQL gives, also to a column that only Polars names. The planner
+        // tells whether there is such a column.
+        if columns.unsure {
+            for (name, alias) in renamed {
+                if !named.contains(name) {
+                    columns.inferred.remove(name);
+                    columns.add(alias.value.as_str().into(), UNKNOWN);
+                }
+            }
         }
     }
     columns
@@ -2179,6 +2222,33 @@ fn names_read(expr: &SQLExpr) -> Vec<PlSmallStr> {
         ControlFlow::<()>::Continue(())
     });
     names
+}
+
+/// The names that a PIVOT or UNPIVOT gives to its new columns.
+fn pivot_names(factor: &TableFactor) -> Vec<PlSmallStr> {
+    let aliases = |exprs: &[ExprWithAlias]| -> Vec<PlSmallStr> {
+        let aliases = exprs.iter().filter_map(|expr| expr.alias.as_ref());
+        aliases.map(|alias| alias.value.as_str().into()).collect()
+    };
+    match factor {
+        TableFactor::Pivot {
+            aggregate_functions,
+            value_source,
+            ..
+        } => {
+            let mut names = aliases(aggregate_functions);
+            if let PivotValueSource::List(values) = value_source {
+                names.extend(aliases(values));
+            }
+            names
+        },
+        TableFactor::Unpivot { value, name, .. } => {
+            let mut names = names_read(value);
+            names.push(name.value.as_str().into());
+            names
+        },
+        _ => Vec::new(),
+    }
 }
 
 fn table_alias(factor: &TableFactor) -> Option<&TableAlias> {

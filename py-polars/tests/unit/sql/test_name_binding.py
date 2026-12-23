@@ -1371,3 +1371,64 @@ def test_nested_query_reads_select_alias_without_from(
 def test_wildcard_without_from() -> None:
     df = pl.SQLContext().execute("SELECT *, 1 AS x, (SELECT x) AS r", eager=True)
     assert df.to_dict(as_series=False) == {"x": [1], "r": [1]}
+
+
+@pytest.mark.parametrize(
+    "derived",
+    [
+        "SELECT ABS(x), z FROM t",
+        "SELECT ABS(x), * ILIKE 'z' FROM t",
+        "SELECT ABS(x), t.* ILIKE 'z' FROM t",
+        "SELECT ABS(x), COLUMNS('z') FROM t",
+        "SELECT * FROM (SELECT ABS(x), * ILIKE 'z' FROM t) AS e",
+        "SELECT * ILIKE '%' FROM (SELECT ABS(x), z FROM t) AS e",
+        "SELECT COLUMNS('.*') FROM (SELECT ABS(x), z FROM t) AS e",
+        "SELECT ABS(x), s.* ILIKE 'z' FROM (SELECT x, {'z': z} AS s FROM t) AS e",
+        """
+        SELECT * FROM (SELECT ABS(x), z, 'z' AS b FROM t)
+        PIVOT (SUM(z) FOR b IN ('z' AS z)) AS p
+        """,
+        "SELECT * FROM (SELECT ABS(x), z FROM t) UNPIVOT (v FOR n IN (z)) AS p",
+        # There is no `b` to rename.
+        "SELECT * RENAME (b AS x) FROM (SELECT z FROM t) AS e",
+        "SELECT * RENAME (b AS x) FROM (SELECT ABS(z) FROM t) AS e",
+    ],
+)
+def test_name_of_polars_does_not_hide_outer_column(derived: str) -> None:
+    frames = {"t": pl.DataFrame({"x": [3], "z": [1]}), "o": pl.DataFrame({"x": [3, 5]})}
+    ctx = pl.SQLContext(frames, eager=True)
+    query = f"SELECT x, (SELECT x FROM ({derived}) AS d) AS r FROM o ORDER BY x"
+    assert ctx.execute(query).rows() == [(3, 3), (5, 5)]
+    ctx.execute(
+        f"DELETE FROM o WHERE EXISTS (SELECT 1 FROM ({derived}) AS d WHERE x = 3)"
+    )
+    assert ctx.execute("SELECT x FROM o").rows() == [(5,)]
+
+
+@pytest.mark.parametrize(
+    "derived",
+    [
+        "SELECT ABS(z), * ILIKE 'x' FROM t",
+        "SELECT ABS(z), COLUMNS('x') FROM t",
+        "SELECT * RENAME (z AS x) FROM (SELECT ABS(z) FROM (SELECT 3 AS z) AS f) AS e",
+        """
+        SELECT * FROM (SELECT ABS(z), x AS v, 'b' AS b FROM t)
+        PIVOT (SUM(v) FOR b IN ('b' AS x)) AS p
+        """,
+        "SELECT * FROM (SELECT ABS(z), x AS v FROM t) UNPIVOT (x FOR n IN (v)) AS p",
+    ],
+)
+def test_name_of_sql_hides_outer_column(derived: str) -> None:
+    query = f"""
+    WITH t(x, z) AS (VALUES (3, 1))
+    SELECT (SELECT x FROM ({derived}) AS d) AS r FROM (VALUES (5)) AS o(x)
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(3,)]
+
+
+def test_relation_with_name_of_outer_qualifier() -> None:
+    query = """
+    SELECT __POLARS_OUTER.x FROM (VALUES (1)) AS a(x)
+    CROSS JOIN (VALUES (2)) AS __POLARS_OUTER(x)
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]

@@ -9836,12 +9836,7 @@ impl SQLContext {
         let exclude = excluded_names(options);
 
         // SELECT * ILIKE
-        let ilike = options.opt_ilike.as_ref().map(|item| {
-            let rx = regex::escape(item.pattern.as_str())
-                .replace('%', ".*")
-                .replace('_', ".");
-            polars_utils::regex_cache::compile_regex(format!("^(?is){rx}$").as_str()).unwrap()
-        });
+        let ilike = ilike_pattern(options);
 
         // Each column keeps its name in the wildcard, also after a rename, so
         // `RENAME (a AS b, b AS c)` renames the input `b` and not the renamed `a`.
@@ -9996,6 +9991,15 @@ fn item_aliases(
 pub(crate) fn wildcard_parts(name: &ObjectName) -> Vec<Ident> {
     let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
     parts.chain([Ident::new("*")]).collect()
+}
+
+/// The pattern that the columns of a wildcard match, if it has an `ILIKE`.
+pub(crate) fn ilike_pattern(options: &WildcardAdditionalOptions) -> Option<regex::Regex> {
+    let item = options.opt_ilike.as_ref()?;
+    let rx = regex::escape(item.pattern.as_str())
+        .replace('%', ".*")
+        .replace('_', ".");
+    Some(polars_utils::regex_cache::compile_regex(format!("^(?is){rx}$").as_str()).unwrap())
 }
 
 /// The names in `EXCLUDE` and `EXCEPT` of a wildcard.
