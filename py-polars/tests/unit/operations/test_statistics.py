@@ -359,3 +359,83 @@ def test_spearman_corr_constant_column_29315() -> None:
 def test_pearson_corr_zero_column_29315(n: int) -> None:
     df = pl.DataFrame({"col1": [0.0] * n, "col2": list(range(n))})
     assert math.isnan(df.select(pl.corr("col1", "col2")).item())
+
+
+def test_skew_kurtosis_chunk_invariance_24960() -> None:
+    s = pl.Series("a", [0.0, 1.1288e103], dtype=pl.Float64)
+    chunked = pl.concat([s[:1], s[1:]], rechunk=False)
+    assert chunked.n_chunks() == 2
+    assert s.skew() == 0.0
+    assert chunked.skew() == 0.0
+
+    base = pl.Series("a", [0.0, 1.0, 1.0, 4.0, 2.0], dtype=pl.Float64)
+    expected_skew = base.skew()
+    expected_kurt = base.kurtosis()
+
+    for scale in (1e-300, 1e78, 1e103, 1e305):
+        scaled = base * scale
+        scaled_chunked = pl.concat([scaled[:2], scaled[2:]], rechunk=False)
+        assert scaled.skew() == pytest.approx(expected_skew)
+        assert scaled_chunked.skew() == pytest.approx(expected_skew)
+        assert scaled.kurtosis() == pytest.approx(expected_kurt)
+        assert scaled_chunked.kurtosis() == pytest.approx(expected_kurt)
+
+    assert_series_equal(
+        (base * 1e103).rolling_skew(window_size=4),
+        base.rolling_skew(window_size=4),
+    )
+    assert_series_equal(
+        (base * 1e78).rolling_kurtosis(window_size=4),
+        base.rolling_kurtosis(window_size=4),
+    )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_skew_kurtosis_lazy_and_group_by_scale_invariance_24960(
+    engine: EngineType,
+) -> None:
+    base = pl.Series("a", [0.0, 1.0, 1.0, 4.0, 2.0], dtype=pl.Float64)
+    expected_skew = base.skew()
+    expected_kurt = base.kurtosis()
+
+    for scale in (1e-300, 1e78, 1e103, 1e305):
+        scaled = base * scale
+        scaled_chunked = pl.concat([scaled[:2], scaled[2:]], rechunk=False)
+
+        lf = pl.LazyFrame({"g": [1, 1, 1, 1, 1], "a": scaled_chunked})
+        out = lf.select(
+            skew=pl.col("a").skew(),
+            kurt=pl.col("a").kurtosis(),
+        ).collect(engine=engine)
+        assert out["skew"].item() == pytest.approx(expected_skew)
+        assert out["kurt"].item() == pytest.approx(expected_kurt)
+
+        gb_slice = (
+            lf.group_by("g")
+            .agg(
+                skew=pl.col("a").skew(),
+                kurt=pl.col("a").kurtosis(),
+            )
+            .collect(engine=engine)
+        )
+        assert gb_slice["skew"].item() == pytest.approx(expected_skew)
+        assert gb_slice["kurt"].item() == pytest.approx(expected_kurt)
+
+        interleaved_vals = [x for v in scaled.to_list() for x in (v, v)]
+        lf_idx = pl.LazyFrame(
+            {
+                "g": [1, 2] * len(base),
+                "a": pl.Series("a", interleaved_vals, dtype=pl.Float64),
+            }
+        )
+        gb_idx = (
+            lf_idx.group_by("g")
+            .agg(
+                skew=pl.col("a").skew(),
+                kurt=pl.col("a").kurtosis(),
+            )
+            .sort("g")
+            .collect(engine=engine)
+        )
+        assert gb_idx["skew"].to_list() == pytest.approx([expected_skew, expected_skew])
+        assert gb_idx["kurt"].to_list() == pytest.approx([expected_kurt, expected_kurt])
