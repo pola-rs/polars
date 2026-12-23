@@ -226,17 +226,7 @@ fn skip_blocks(
 ) -> ParquetResult<(&[u8], &[u8])> {
     let mut last_unused_widths: &[u8] = &[];
     while remaining_miniblocks > 0 {
-        // Treat unused miniblocks in the last block as having zero width.
-        //
-        // Quoted from the specification:
-        //
-        // > If, in the last block, less than <number of miniblocks in a block> miniblocks
-        // > are needed to store the values, the bytes storing the bit widths of the
-        // > unneeded miniblocks are still present, their value should be zero, but readers
-        // > must accept arbitrary values as well. There are no additional padding bytes for
-        // > the miniblock bodies though, as if their bit widths were 0 (regardless of the
-        // > actual byte values). The reader knows when to stop reading by keeping track of
-        // > the number of values read.
+        // The last block may have arbitrary widths for unused miniblocks, but no bodies for them.
         let num_miniblocks = num_miniblocks_per_block.min(remaining_miniblocks);
 
         // Block: <min delta> <list of bit widths of miniblocks> <miniblocks>
@@ -270,12 +260,24 @@ fn skip_blocks(
 }
 
 impl<'a> Decoder<'a> {
-    /// Decode at most `max_values` of the values the header claims. The bytes that follow are an
-    /// error if the claimed values may end elsewhere, as the next stream's start is then unknown.
+    /// Decode at most `max_values` of an embedded stream, whose end must be unambiguous.
     pub(crate) fn try_new(
+        values: &'a [u8],
+        max_values: Option<usize>,
+    ) -> ParquetResult<(Self, &'a [u8])> {
+        Self::try_new_inner(values, max_values, false)
+    }
+
+    /// A page can stop at its value count, but clamping must not leave encoded bytes behind.
+    pub(crate) fn try_new_page(values: &'a [u8], num_values: usize) -> ParquetResult<Self> {
+        Self::try_new_inner(values, Some(num_values), true).map(|(decoder, _)| decoder)
+    }
+
+    fn try_new_inner(
         mut values: &'a [u8],
         max_values: Option<usize>,
-    ) -> ParquetResult<(Self, ParquetResult<&'a [u8]>)> {
+        page: bool,
+    ) -> ParquetResult<(Self, &'a [u8])> {
         let header_err = || ParquetError::oos("Insufficient bytes for Delta encoding header");
 
         // header:
@@ -329,18 +331,23 @@ impl<'a> Decoder<'a> {
         )?;
         let values = &values[..values.len() - rem.len()];
 
-        // Extra claimed values end at the same byte only if they fit the last block's unused
-        // miniblocks with zero width: a new block would need a header, a nonzero width a body.
-        let ends_agree = last_unused_widths
-            .get(..miniblocks_for(claimed_count) - num_miniblocks)
-            .is_some_and(|widths| widths.iter().all(|&width| width == 0));
-        let rem = if ends_agree {
-            Ok(rem)
-        } else {
-            Err(ParquetError::oos(format!(
+        if claimed_count > total_count && page && !rem.is_empty() {
+            return Err(ParquetError::oos(
+                "Trailing bytes in delta-encoded integer page",
+            ));
+        }
+        // Embedded streams need a proven end to locate the next stream. Extra claimed values
+        // end at the same byte only if they fit unused miniblocks with zero width.
+        if claimed_count > total_count
+            && !page
+            && !last_unused_widths
+                .get(..miniblocks_for(claimed_count) - num_miniblocks)
+                .is_some_and(|widths| widths.iter().all(|&width| width == 0))
+        {
+            return Err(ParquetError::oos(format!(
                 "Delta encoding header claims {claimed_count} values, but its page holds at most {total_count}",
-            )))
-        };
+            )));
+        }
 
         let decoder = Self {
             num_miniblocks_per_block,
@@ -789,7 +796,7 @@ mod tests {
         for &(data, expected, remainder) in cases {
             let (decoder, rem) = Decoder::try_new(data, None).unwrap();
             assert_eq!(decoder.collect::<Vec<_>>().unwrap(), expected);
-            assert_eq!(rem.unwrap(), remainder);
+            assert_eq!(rem, remainder);
         }
     }
 
@@ -816,56 +823,26 @@ mod tests {
 
     #[test]
     fn multiple_miniblocks() {
-        #[rustfmt::skip]
-        let data = &[
-            // Header: [128, 1, 4, 65, 100]
-            128, 1, // block size <=u> 128
-            4,      // number of mini-blocks <=u> 4
-            65,     // number of elements <=u> 65
-            100,    // first_value <=z> 50
+        // First value 50, then two miniblocks with deltas -4 and +4.
+        // The unused third width 255 is permitted by the format.
+        let mut data = vec![128, 1, 4, 65, 100, 7, 3, 4, 255, 0];
+        data.extend([0; 12]);
+        data.extend([0x88; 16]);
+        data.extend([1, 2, 3]); // trailing bytes
 
-            // Block 1 header: [7, 3, 4, 0, 0]
-            7,            // min_delta <=z> -4
-            3, 4, 255, 0, // bit_widths (255 should not be used as only two miniblocks are needed)
+        let mut expected = vec![50];
+        expected.extend((1..=32).map(|i| 50 - 4 * i));
+        expected.extend((1..=32).map(|i| -78 + 4 * i));
 
-            // 32 3-bit values of 0 for mini-block 1 (12 bytes)
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        let (decoder, rem) = Decoder::try_new(&data, None).unwrap();
+        assert_eq!(decoder.collect::<Vec<_>>().unwrap(), expected);
+        assert_eq!(rem, &[1, 2, 3]);
 
-            // 32 4-bit values of 8 for mini-block 2 (16 bytes)
-            0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
-            0x88, 0x88,
-
-            // these should not be consumed
-            1, 2, 3,
-        ];
-
-        #[rustfmt::skip]
-        let expected = [
-            // First value
-            50,
-
-            // Mini-block 1: 32 deltas of -4
-            46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2, -2, -6, -10, -14, -18, -22, -26, -30, -34,
-            -38, -42, -46, -50, -54, -58, -62, -66, -70, -74, -78,
-
-            // Mini-block 2: 32 deltas of 4
-            -74, -70, -66, -62, -58, -54, -50, -46, -42, -38, -34, -30, -26, -22, -18, -14, -10, -6,
-            -2, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50,
-        ];
-
-        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
-        let rem = rem.unwrap();
-        let r = decoder.collect::<Vec<_>>().unwrap();
-
-        assert_eq!(&expected[..], &r[..]);
-        assert_eq!(data.len() - rem.len(), data.len() - 3);
-        assert_eq!(rem.len(), 3);
-
-        // The deltas of 33 values fill one miniblock: the second one's bit width is not 0.
-        for (max_values, ends_agree) in [(33, false), (34, true)] {
-            let (bounded, bounded_rem) = Decoder::try_new(data, Some(max_values)).unwrap();
-            assert_eq!(bounded.collect::<Vec<_>>().unwrap(), expected[..max_values]);
-            assert_eq!(bounded_rem.ok(), ends_agree.then_some(rem));
-        }
+        // The deltas of 33 values fill one miniblock; the next one has a nonzero width.
+        assert!(Decoder::try_new(&data, Some(33)).is_err());
+        assert!(Decoder::try_new_page(&data[..data.len() - rem.len()], 33).is_err());
+        let (bounded, bounded_rem) = Decoder::try_new(&data, Some(34)).unwrap();
+        assert_eq!(bounded.collect::<Vec<_>>().unwrap(), expected[..34]);
+        assert_eq!(bounded_rem, rem);
     }
 }

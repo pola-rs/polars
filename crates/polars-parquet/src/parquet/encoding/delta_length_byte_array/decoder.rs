@@ -18,7 +18,7 @@ impl<'a> Decoder<'a> {
         let (lengths, values) = delta_bitpacked::Decoder::try_new(values, max_values)?;
         Ok(Self {
             lengths,
-            values: values?,
+            values,
             #[cfg(test)]
             offset: 0,
         })

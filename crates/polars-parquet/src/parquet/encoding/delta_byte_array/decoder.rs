@@ -22,12 +22,12 @@ impl<'a> Decoder<'a> {
         max_values: Option<usize>,
     ) -> ParquetResult<Self> {
         let (prefix_lengths, values) = delta_bitpacked::Decoder::try_new(values, max_values)?;
-        let (suffix_lengths, values) = delta_bitpacked::Decoder::try_new(values?, max_values)?;
+        let (suffix_lengths, values) = delta_bitpacked::Decoder::try_new(values, max_values)?;
 
         Ok(Self {
             prefix_lengths,
             suffix_lengths,
-            values: values?,
+            values,
         })
     }
 

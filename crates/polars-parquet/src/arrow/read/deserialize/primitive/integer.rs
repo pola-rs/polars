@@ -64,7 +64,7 @@ where
             (Encoding::DeltaBinaryPacked, _) => {
                 let values = split_buffer(page)?.values;
                 Ok(Self::DeltaBinaryPacked(
-                    delta_bitpacked::Decoder::try_new(values, Some(num_values))?.0,
+                    delta_bitpacked::Decoder::try_new_page(values, num_values)?,
                 ))
             },
             _ => Err(utils::not_implemented(page)),

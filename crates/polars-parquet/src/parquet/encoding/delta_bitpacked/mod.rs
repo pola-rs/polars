@@ -42,7 +42,7 @@ mod tests {
             encode(data.iter().copied(), &mut buffer, 1);
             let (iter, rem) = Decoder::try_new(&buffer, None)?;
             assert_eq!(iter.collect::<Vec<_>>()?, data);
-            assert!(rem?.is_empty());
+            assert!(rem.is_empty());
         }
 
         Ok(())

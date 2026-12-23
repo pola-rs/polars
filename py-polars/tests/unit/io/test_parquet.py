@@ -2688,20 +2688,29 @@ def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
     _assert_delta_matches_reference(pa.table({"k": np.arange(n), "x": x}), "x.a")
 
 
-def test_delta_binary_packed_short_page_raises() -> None:
-    # The page header says 100 values; make its delta header say 50.
-    data = bytearray(
-        _encoded_parquet(pa.table({"x": range(100)}), "DELTA_BINARY_PACKED")
-    )
-    delta_header = bytes([0x80, 0x02, 0x04, 100])  # 256 values per block, 4 miniblocks
-    assert data.count(delta_header) == 1
+@pytest.mark.parametrize(
+    ("values", "bad_count", "message"),
+    [
+        (
+            list(range(100)),
+            50,
+            "expected at least 100 values in delta-encoded page, found 50",
+        ),
+        ([7, 7, 8], 0x83, "Trailing bytes in delta-encoded integer page"),
+    ],
+)
+def test_delta_binary_packed_corrupt_count_raises(
+    values: list[int], bad_count: int, message: str
+) -> None:
+    # Block size 256, four miniblocks, then the count. The second case extends
+    # the count varint so it consumes the first value and misaligns the block.
+    data = _encoded_parquet(pa.table({"x": values}), "DELTA_BINARY_PACKED")
+    header = bytes([0x80, 0x02, 0x04, len(values)])
+    assert data.count(header) == 1
+    data = data.replace(header, header[:-1] + bytes([bad_count]))
 
-    data[data.index(delta_header) + 3] = 50
-    with pytest.raises(
-        pl.exceptions.ComputeError,
-        match="expected at least 100 values in delta-encoded page, found 50",
-    ):
-        pl.read_parquet(bytes(data))
+    with pytest.raises(pl.exceptions.ComputeError, match=message):
+        pl.read_parquet(data)
 
 
 def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
