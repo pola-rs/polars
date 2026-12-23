@@ -253,7 +253,7 @@ is_first_distinct = ["polars-expr/is_first_distinct", "polars-stream?/is_first_d
 is_last_distinct = ["polars-expr/is_last_distinct"]
 is_between = ["polars-expr/is_between"]
 is_close = ["polars-expr/is_close"]
-is_unique = ["polars-expr/is_unique"]
+is_unique = ["polars-expr/is_unique", "polars-stream?/is_unique"]
 cross_join = ["polars-plan/cross_join", "polars-ops/cross_join"]
 asof_join = [
   "polars-plan/asof_join",

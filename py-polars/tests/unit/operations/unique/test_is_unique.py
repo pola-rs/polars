@@ -138,3 +138,19 @@ def test_is_duplicated_null() -> None:
     s = pl.Series([None, None, None])
     expected = pl.Series([True, True, True], dtype=pl.Boolean)
     assert_series_equal(s.is_duplicated(), expected)
+
+
+def test_is_unique_is_duplicated_streaming_31728() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, None, 1, None, 3]})
+    q = lf.select(u=pl.col("a").is_unique(), d=pl.col("a").is_duplicated())
+
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert plan is not None
+    assert "is_unique" not in plan
+    assert "is_duplicated" not in plan
+
+    unique = [False, True, False, False, False, True]
+    assert q.collect(engine="streaming").to_dict(as_series=False) == {
+        "u": unique,
+        "d": [not u for u in unique],
+    }
