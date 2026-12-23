@@ -26,8 +26,8 @@ use std::ops::ControlFlow;
 use polars_core::prelude::*;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, CaseWhen, Distinct, Expr as SQLExpr, GroupByExpr, Ident,
-    Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins,
+    AccessExpr, BinaryOperator as SQLBinaryOperator, CaseWhen, Distinct, Expr as SQLExpr,
+    GroupByExpr, Ident, Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins,
     UnaryOperator as SQLUnaryOperator, Value as SQLValue, VisitorMut, WildcardAdditionalOptions,
 };
 
@@ -42,7 +42,8 @@ use crate::sql_visitors::{
     has_column_selector, is_column_selector,
 };
 use crate::subquery::{
-    eligible_query_block, from_only, is_correlated_subquery, select_relations, strip_nested,
+    column_item_name, eligible_query_block, from_only, is_correlated_subquery, select_relations,
+    strip_nested,
 };
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::has_aggregate;
@@ -339,9 +340,9 @@ impl SQLContext {
                 SelectItem::UnnamedExpr(expr @ SQLExpr::Identifier(ident)) => {
                     (ident.value.as_str(), expr)
                 },
-                SelectItem::UnnamedExpr(expr @ SQLExpr::CompoundIdentifier(parts)) => {
-                    (parts.last()?.value.as_str(), expr)
-                },
+                SelectItem::UnnamedExpr(
+                    expr @ (SQLExpr::CompoundIdentifier(_) | SQLExpr::CompoundFieldAccess { .. }),
+                ) => (column_item_name(expr)?.value.as_str(), expr),
                 _ => return None,
             };
             // A column's type, not a literal's, decides the type of the item.
@@ -502,6 +503,12 @@ fn is_plain_column_expr(expr: &SQLExpr) -> bool {
         | SQLExpr::IsNotNull(expr) => is_plain_column_expr(expr),
         SQLExpr::BinaryOp { left, right, .. } => {
             is_plain_column_expr(left) && is_plain_column_expr(right)
+        },
+        SQLExpr::CompoundFieldAccess { root, access_chain } => {
+            is_plain_column_expr(root)
+                && access_chain
+                    .iter()
+                    .all(|access| matches!(access, AccessExpr::Dot(SQLExpr::Identifier(_))))
         },
         _ => false,
     }

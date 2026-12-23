@@ -877,10 +877,11 @@ impl Binder<'_> {
                 .iter()
                 .filter_map(|name| Some(name.0.last()?.as_ident()?.value.as_str().into()))
                 .collect(),
-            JoinConstraint::Natural => visible(left)
-                .flat_map(names_of)
-                .filter(|name| visible(right).any(|relation| has_column(relation, name)))
-                .collect(),
+            JoinConstraint::Natural => {
+                let right: PlHashSet<PlSmallStr> = visible(right).flat_map(names_of).collect();
+                let left = visible(left).flat_map(names_of);
+                left.filter(|name| right.contains(name)).collect()
+            },
             _ => return keys,
         };
         let key_of = |name: &PlSmallStr, keys: &Keys, relations: &[Relation]| {
@@ -1292,7 +1293,7 @@ impl Binder<'_> {
         for item in items {
             match item {
                 SelectItem::ExprWithAlias { expr, alias } => {
-                    found.add(alias.value.as_str().into(), self.column_dtype(from, expr))
+                    found.add(alias.value.as_str().into(), self.known_dtype(from, expr))
                 },
                 SelectItem::UnnamedExpr(expr)
                     if has_column_selector(expr) && !is_count_star(expr) =>
@@ -1302,7 +1303,7 @@ impl Binder<'_> {
                 SelectItem::UnnamedExpr(expr) => {
                     let name = sql_name(expr);
                     if let Some(name) = name {
-                        found.add(name.value.as_str().into(), self.column_dtype(from, expr));
+                        found.add(name.value.as_str().into(), self.known_dtype(from, expr));
                     }
                     if name.is_none() || column_item_name(expr).is_none() {
                         found.unnamed += 1;
@@ -1353,6 +1354,21 @@ impl Binder<'_> {
 
     /// The dtype of `expr`, if it is a column of `from` or a field of one, and it is known.
     fn column_dtype(&self, from: &FromItems, expr: &SQLExpr) -> Option<DataType> {
+        Self::dtype_in(from, expr, |relation, name| self.dtype_of(relation, name))
+    }
+
+    /// As [`Self::column_dtype`], without planning the relations.
+    fn known_dtype(&self, from: &FromItems, expr: &SQLExpr) -> Option<DataType> {
+        Self::dtype_in(from, expr, |relation, name| {
+            self.columns(&relation.columns).named.get(name).cloned()
+        })
+    }
+
+    fn dtype_in(
+        from: &FromItems,
+        expr: &SQLExpr,
+        dtype_of: impl Fn(&Relation, &str) -> Option<Option<DataType>>,
+    ) -> Option<DataType> {
         let all = || from.relations.iter().collect::<Vec<_>>();
         let (relations, path) = match strip_nested(expr) {
             SQLExpr::Identifier(name) => (all(), std::slice::from_ref(name)),
@@ -1365,7 +1381,7 @@ impl Binder<'_> {
         let (name, fields) = path.split_first()?;
         let mut dtype = relations
             .into_iter()
-            .find_map(|relation| self.dtype_of(relation, name.value.as_str()))??;
+            .find_map(|relation| dtype_of(relation, name.value.as_str()))??;
         for name in fields {
             let DataType::Struct(fields) = dtype else {
                 return None;
@@ -1715,7 +1731,8 @@ impl Binder<'_> {
             matches!(
                 match_relations(&self.blocks[depth].from, &parts, true),
                 Some((relations, _)) if relations.len() == 1
-            )
+            ) && match_qualifier(&parts, self.blocks[depth].declared.iter())
+                .is_none_or(|(relations, _)| relations.len() == 1)
         };
         (relation.alias.is_some()
             || (is_unique()
@@ -1911,6 +1928,22 @@ pub(crate) fn join_suffix(relation: &str) -> PlSmallStr {
     let name = relation.strip_prefix(ALIAS_PREFIX);
     let written = name.and_then(|name| Some(name.split_once(':')?.1));
     format_pl_smallstr!(":{}", written.unwrap_or(relation))
+}
+
+/// `error` with the relations named as the statement names them.
+pub(crate) fn with_written_names(error: PolarsError) -> PolarsError {
+    let is_bound = |msg: &str| msg.contains(ALIAS_PREFIX) || msg.contains(OUTER);
+    if !is_bound(&error.to_string()) {
+        return error;
+    }
+    error.wrap_msg(|msg| {
+        let mut parts = msg.split(ALIAS_PREFIX);
+        let mut written = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            written.push_str(part.split_once(':').map_or(part, |(_, name)| name));
+        }
+        written.replace(&format!("{OUTER}."), "")
+    })
 }
 
 /// Whether `name` is an alias that the binder gave to a relation.

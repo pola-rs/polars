@@ -1008,6 +1008,37 @@ def test_outer_column_in_view_and_dml(frames: dict[str, pl.DataFrame]) -> None:
             ["v"],
             [(7,)],
         ),
+        (
+            """
+            SELECT * FROM range(1,3) CROSS JOIN range(0,range) ORDER BY 1,2
+            """,
+            ["range", "range:range"],
+            [(1, 0), (2, 0), (2, 1)],
+        ),
+        (
+            """
+            SELECT * FROM generate_series(1,2) CROSS JOIN
+            generate_series(1,generate_series) ORDER BY 1,2
+            """,
+            ["generate_series", "generate_series:generate_series"],
+            [(1, 1), (2, 1), (2, 2)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT s.x) d) v FROM (SELECT {'x':1} s) a
+            FULL JOIN (SELECT {'x':2} s) b USING(s) ORDER BY 1
+            """,
+            ["v"],
+            [(1,), (2,)],
+        ),
+        (
+            """
+            SELECT (SELECT x FROM (SELECT s.x) d) v FROM (SELECT {'x':1} s) a
+            ORDER BY 1
+            """,
+            ["v"],
+            [(1,)],
+        ),
     ],
 )
 def test_columns_of_nested_query(
@@ -1048,3 +1079,13 @@ def test_column_aliases_of_file_path(tmp_path: Path) -> None:
         WHERE price IN (SELECT price FROM '{path}' AS p(name, price))
     """
     assert pl.SQLContext().execute(query, eager=True).rows() == [(60,)]
+
+
+def test_ambiguous_column_error_names_relations_as_written() -> None:
+    query = """
+        SELECT id, (SELECT x FROM (SELECT 1 AS k) AS a) AS v
+        FROM (SELECT 1 AS id, 11 AS x) AS a CROSS JOIN (SELECT 2 AS id) AS b
+    """
+    with pytest.raises(SQLInterfaceError, match="ambiguous reference") as exc:
+        pl.SQLContext().execute(query, eager=True)
+    assert "__POLARS" not in str(exc.value)
