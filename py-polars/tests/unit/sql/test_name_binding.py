@@ -1426,9 +1426,36 @@ def test_name_of_sql_hides_outer_column(derived: str) -> None:
     assert pl.SQLContext().execute(query, eager=True).rows() == [(3,)]
 
 
-def test_relation_with_name_of_outer_qualifier() -> None:
-    query = """
-    SELECT __POLARS_OUTER.x FROM (VALUES (1)) AS a(x)
-    CROSS JOIN (VALUES (2)) AS __POLARS_OUTER(x)
-    """
-    assert pl.SQLContext().execute(query, eager=True).rows() == [(2,)]
+@pytest.mark.parametrize(
+    "name", ["__POLARS_OUTER", '"__POLARS_OUTER:"', '"__POLARS_FROM_0:a"']
+)
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT {t}.x FROM a CROSS JOIN b AS {t}", 2),
+        ("SELECT {t}.* FROM a CROSS JOIN b AS {t}", 2),
+        ("SELECT {t}.k FROM (SELECT {{'k': 3}} AS {t}, 4 AS k) AS s", 3),
+        (
+            "SELECT (SELECT MAX(v) FROM i WHERE k = {t}.x) AS r FROM a CROSS JOIN b AS {t}",
+            20,
+        ),
+        ("SELECT (SELECT MAX({t}.v) FROM i AS {t} WHERE {t}.k = a.x) AS r FROM a", 10),
+        (
+            "SELECT l.r FROM a CROSS JOIN b AS {t}, LATERAL (SELECT {t}.x + 1 AS r) AS l",
+            3,
+        ),
+        (
+            "SELECT (SELECT y FROM (SELECT {t}.x AS y) AS d) AS r FROM a CROSS JOIN b AS {t}",
+            2,
+        ),
+        ("SELECT l.r FROM b AS {t}, LATERAL (SELECT 7 AS x, (SELECT x) AS r) AS l", 7),
+    ],
+)
+def test_relation_with_internal_name(name: str, query: str, expected: int) -> None:
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"x": [1]}),
+        b=pl.DataFrame({"x": [2]}),
+        i=pl.DataFrame({"k": [1, 2], "v": [10, 20]}),
+        eager=True,
+    )
+    assert ctx.execute(query.format(t=name)).rows() == [(expected,)]

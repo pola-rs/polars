@@ -409,7 +409,14 @@ fn single_row() -> PolarsResult<TableWithJoins> {
 fn qualifier(alias: Option<&Ident>, name: Option<&RelationName>) -> Option<Vec<Ident>> {
     match alias {
         Some(alias) => Some(vec![alias.clone()]),
-        None => Some(name?.qualifier().iter().map(Ident::new).collect()),
+        None => {
+            let ident = |part: &String| match part.contains(':') {
+                // Without quotes it could be the reserved qualifier.
+                true => Ident::with_quote('"', part),
+                false => Ident::new(part),
+            };
+            Some(name?.qualifier().iter().map(ident).collect())
+        },
     }
 }
 
@@ -2129,9 +2136,9 @@ pub(crate) fn read_outer_name(parts: &[Ident]) -> Option<&Ident> {
 }
 
 /// Whether `parts` starts with the reserved qualifier. A relation of the query that has the
-/// column may follow.
+/// column may follow. A statement can only write the same name in quotes, because of its colon.
 pub(crate) fn is_outer_name(parts: &[Ident]) -> bool {
-    parts[0].value == OUTER
+    parts[0].quote_style.is_none() && parts[0].value == OUTER
 }
 
 fn relation_of_wildcard<'a>(from: &'a FromItems, name: &ObjectName) -> Option<&'a Relation> {
