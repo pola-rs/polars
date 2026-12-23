@@ -1,5 +1,6 @@
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
+use polars_core::series::arithmetic::coerce_lhs_rhs;
 use polars_core::utils::try_get_supertype;
 use polars_defs::join::{JoinArgs, JoinType};
 use polars_error::polars_ensure;
@@ -49,17 +50,10 @@ fn prepare_replacements(
     };
     let old = old.explode(options)?;
     let new = new.explode(options)?;
-    // Check the original mapping before dropping any keys and their paired values.
-    if !old.is_empty() {
-        polars_ensure!(
-            old.n_unique()? == old.len(),
-            InvalidOperation: "`old` input for `replace` must not contain duplicates"
-        );
-        polars_ensure!(
-            new.len() == 1 || new.len() == old.len(),
-            InvalidOperation: "`new` input for `replace` must have the same length as `old` or have length 1"
-        );
-    }
+    polars_ensure!(
+        old.is_empty() || new.len() == 1 || new.len() == old.len(),
+        InvalidOperation: "`new` input for `replace` must have the same length as `old` or have length 1"
+    );
     Ok((old, new))
 }
 
@@ -93,7 +87,7 @@ pub fn replace_or_default(
         InvalidOperation: "`default` input for `replace_strict` must have the same length as the input or have length 1"
     );
 
-    let mut return_dtype = match return_dtype {
+    let return_dtype = match return_dtype {
         Some(dtype) => dtype,
         None => try_get_supertype(new.dtype(), default.dtype())?,
     };
@@ -107,26 +101,24 @@ pub fn replace_or_default(
     if s.is_empty() && had_keys && was_multi {
         return Ok(Series::new_empty(s.name().clone(), new.dtype()));
     }
-    if old.is_empty() {
-        if had_keys && cast_default {
-            return_dtype = try_get_supertype(new.dtype(), default.dtype())?;
+    if was_multi && new.len() == 1 && new.dtype() != default.dtype() {
+        let mask = s.equal_missing(&old)?;
+        match mask.num_trues() {
+            0 => {},
+            n if n == s.len() && !new.has_nulls() => return new.broadcast_owned_to(n),
+            _ => return zip_with_default(&new, &mask, default),
         }
-        if s.is_empty() && !cast_default {
-            return Ok(Series::new_empty(s.name().clone(), &return_dtype));
-        }
-        return default.cast(&return_dtype)?.broadcast_owned_to(s.len());
+    } else if !old.is_empty() {
+        return replace_values(s, old, new, Some(default));
     }
-
-    // A fully matched join would return the replacement without coercing it to the default.
-    if was_multi
-        && new.len() == 1
-        && new.dtype() != default.dtype()
-        && !new.has_nulls()
-        && s.equal_missing(&old)?.all()
-    {
-        return new.broadcast_owned_to(s.len());
+    if had_keys && cast_default {
+        let default = coerce_lhs_rhs(&new.clear(), default)?.1.into_owned();
+        return default.broadcast_owned_to(s.len());
     }
-    replace_values(s, old, new, Some(default))
+    if s.is_empty() && !cast_default {
+        return Ok(Series::new_empty(s.name().clone(), &return_dtype));
+    }
+    default.cast(&return_dtype)?.broadcast_owned_to(s.len())
 }
 
 /// Replace all values by different values.
@@ -179,18 +171,22 @@ fn cast_replacements(
     if old.is_empty() {
         return Ok((old, new));
     }
+    let old = if cast_may_add_categories(old.dtype(), s.dtype()) {
+        old
+    } else {
+        old.strict_cast(s.dtype())?
+    };
+    polars_ensure!(
+        old.n_unique()? == old.len(),
+        InvalidOperation: "`old` input for `replace` must not contain duplicates"
+    );
     let cast_new = |new: Series| match new_dtype {
         Some(dtype) => new.cast_with_options(dtype, options),
         None => Ok(new),
     };
 
     #[cfg(feature = "dtype-categorical")]
-    if s.dtype().is_categorical()
-        && matches!(
-            old.dtype(),
-            DataType::Null | DataType::String | DataType::Categorical(..) | DataType::Enum(..)
-        )
-    {
+    if s.dtype().is_categorical() {
         let may_add = new_dtype.is_some_and(|dt| cast_may_add_categories(new.dtype(), dt));
         let known = if old.dtype() == s.dtype() {
             old.clone()
@@ -223,7 +219,7 @@ fn cast_replacements(
         return Ok((old, new));
     }
 
-    Ok((old.strict_cast(s.dtype())?, cast_new(new)?))
+    Ok((old, cast_new(new)?))
 }
 
 /// Dispatches between a single replacement and a join. An absent default means strict mode.

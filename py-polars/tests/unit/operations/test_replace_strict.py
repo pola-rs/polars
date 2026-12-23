@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import partial
 from typing import Any
 
@@ -15,6 +16,15 @@ def test_replace_strict_incomplete_mapping() -> None:
 
     with pytest.raises(InvalidOperationError, match="incomplete mapping"):
         lf.select(pl.col("a").replace_strict({2: 200, 3: 300})).collect()
+
+
+def test_replace_strict_keys_collide_after_cast() -> None:
+    for values in ([1, 2], [1]):
+        with pytest.raises(InvalidOperationError, match="duplicates"):
+            pl.Series(values).replace_strict([1.1, 1.2], [10, 20])
+
+    with pytest.raises(InvalidOperationError, match="duplicates"):
+        pl.Series([1]).replace_strict([1.1, 1.2], [10, 20], default=0)
 
 
 def test_replace_strict_incomplete_mapping_null_raises() -> None:
@@ -191,6 +201,9 @@ def test_replace_strict_used_categories() -> None:
         with pytest.raises(InvalidOperationError, match="incomplete mapping"):
             lf.select(expr).collect()
 
+    with pytest.raises(InvalidOperationError, match="duplicates"):
+        lf_one.select(replace(["x", "x"], [1, 2], default=0)).collect()
+
     colliding = pl.Series("__POLARS_REPLACE_MASK", ["a", "b"], dtype=dtype)
     with pytest.raises(InvalidOperationError, match="incomplete mapping"):
         colliding.head(1).replace_strict("x", 5)
@@ -268,6 +281,7 @@ def test_replace_strict_pruned_lists() -> None:
         (["a", "x"], [[value], [1]], [0.5], pl.Series([[value]])),
         (["a", "x"], [None, [1]], [1.5], pl.Series([], dtype=pl.List(pl.Int64))),
         (["x", "y"], [[1.2], [2.3]], [1], pl.Series([[1.0]])),
+        ([None, "x"], [[[1]], [[2]]], ["d"], pl.Series([["d"]])),
     ):
         result = s.head(len(expected)).replace_strict(
             keys, replacements, default=default, return_dtype=pl.List
@@ -289,6 +303,14 @@ def test_replace_strict_pruned_lists() -> None:
     ):
         assert result.to_list() == [payload] + [None] * 99
         assert result.estimated_size() < len(payload) * 16
+
+    with pytest.raises(
+        InvalidOperationError,
+        match=r"conversion from `decimal\[38,0\]` to `decimal\[38,1\]` failed",
+    ):
+        s.head(1).replace_strict(
+            {"x": [Decimal("0.1")]}, default=[Decimal("1e37")], return_dtype=pl.List
+        )
 
 
 def test_replace_strict_single_replacement_with_nulls() -> None:
