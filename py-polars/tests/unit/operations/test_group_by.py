@@ -2191,7 +2191,6 @@ def test_group_by_any_all(expr: Callable[[pl.Expr], pl.Expr]) -> None:
     s=series(
         name="f",
         dtype=pl.Float64(),
-        allow_chunks=False,  # bug: See #24960
     )
 )
 def test_group_by_skew_kurtosis(s: pl.Series) -> None:
