@@ -469,58 +469,51 @@ pub(super) fn arg_where(s: &mut [Column]) -> PolarsResult<Column> {
 /// first column. Will use binary search if possible, as an optimization.
 pub(super) fn index_of(s: &mut [Column]) -> PolarsResult<Column> {
     use polars_core::series::IsSorted;
-    use polars_ops::series::index_of as index_of_op;
-    let series = if let Column::Scalar(ref sc) = s[0] {
-        // We only care about the first value:
-        &sc.as_single_value_series()
-    } else {
-        s[0].as_materialized_series()
-    };
+    use polars_ops::series::{SearchSortedSide, index_of as index_of_op, search_sorted};
 
+    let series = s[0].as_materialized_series_maintain_scalar();
     let needle_s = &s[1];
     polars_ensure!(
         needle_s.len() == 1,
         InvalidOperation: "needle of `index_of` can only contain a single value, found {} values",
         needle_s.len()
     );
-    let needle = Scalar::new(
-        needle_s.dtype().clone(),
-        needle_s.get(0).unwrap().into_static(),
-    );
-
-    let is_sorted_flag = series.is_sorted_flag();
-    let result = match is_sorted_flag {
-        // If the Series is sorted, we can use an optimized binary search to
-        // find the value.
-        IsSorted::Ascending | IsSorted::Descending if !needle.is_null() => {
-            use polars_ops::series::SearchSortedSide;
-
-            polars_ops::series::search_sorted(
-                series,
-                needle_s.as_materialized_series(),
-                SearchSortedSide::Left,
-                IsSorted::Descending == is_sorted_flag,
-            )?
-            .get(0)
-            .and_then(|idx| {
-                // search_sorted() gives an index even if it's not an exact
-                // match! So we want to make sure it actually found the value.
-                if series.get(idx as usize).ok()? == needle.as_any_value() {
-                    Some(idx as usize)
-                } else {
-                    None
-                }
-            })
-        },
-        _ => index_of_op(series, needle)?,
+    // A cast would register a missing string. Only a real null can match a null.
+    #[cfg(feature = "dtype-categorical")]
+    let needle_s = if needle_s.dtype().is_string()
+        && let DataType::Categorical(_, map) | DataType::Enum(_, map) = series.dtype()
+    {
+        let value = match needle_s.get(0)?.extract_str() {
+            None => AnyValue::Null,
+            Some(s) => match map.get_cat(s) {
+                None => return Ok(Column::full_null(series.name().clone(), 1, &IDX_DTYPE)),
+                Some(id) if series.dtype().is_enum() => AnyValue::EnumOwned(id, map.clone()),
+                Some(id) => AnyValue::CategoricalOwned(id, map.clone()),
+            },
+        };
+        &Scalar::new(series.dtype().clone(), value).into_column(PlSmallStr::EMPTY)
+    } else {
+        needle_s
     };
-
-    let av = match result {
-        None => AnyValue::Null,
-        Some(idx) => AnyValue::from(idx as IdxSize),
+    let needle = needle_s.get(0)?;
+    let sorted = series.is_sorted_flag();
+    let result = if sorted != IsSorted::Not && !needle.is_null() {
+        // The insertion point is only a match if it holds the needle.
+        search_sorted(
+            &series,
+            needle_s.as_materialized_series(),
+            SearchSortedSide::Left,
+            sorted == IsSorted::Descending,
+        )?
+        .get(0)
+        .map(|i| i as usize)
+        .filter(|&i| series.get(i).is_ok_and(|v| v == needle))
+    } else {
+        let needle = Scalar::new(needle_s.dtype().clone(), needle.into_static());
+        index_of_op(&series, needle)?
     };
-    let scalar = Scalar::new(IDX_DTYPE, av);
-    Ok(Column::new_scalar(series.name().clone(), scalar, 1))
+    let index = Scalar::new(IDX_DTYPE, result.map(|i| i as IdxSize).into());
+    Ok(index.into_column(series.name().clone()))
 }
 
 #[cfg(feature = "search_sorted")]
