@@ -201,7 +201,8 @@ const UNKNOWN: DataType = DataType::Unknown(UnknownKind::Any);
 struct Columns {
     /// The columns with a name that SQL gives. A dtype that is not known is `Unknown`.
     named: Arc<Schema>,
-    /// The names that Polars may give to the other columns, if there are any.
+    /// The names that Polars may give to the other columns. `None` if SQL names all columns, empty
+    /// if there are others but their names are not known.
     unnamed: Option<PlHashSet<PlSmallStr>>,
     certainty: Certainty,
 }
