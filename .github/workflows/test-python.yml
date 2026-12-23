@@ -56,9 +56,12 @@ defaults:
 
 jobs:
   test-python:
-    if: ${{ !github.event.pull_request.draft && github.event_name != 'push' }}
+    if: >-
+      ${{ !github.event.pull_request.draft && github.event_name != 'push' &&
+      github.event.pull_request.number != 31226 }}
     runs-on: ${{ matrix.os }}
     env: &test-python-env
+      WINDOWS_SQL_HELPER_DIAGNOSTIC: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 31226 }}
       POLARS_IDEAL_MORSEL_SIZE: ${{ matrix.ideal_morsel_size }}
       # Slow tests are prohibitively slow with a tiny morsel size; PRs run them on 3.14 only.
       EXTRA_PYTEST_MARKERS: ${{ (matrix.ideal_morsel_size < 10 || (github.event_name == 'pull_request' && matrix.python-version != '3.14')) && ' and not slow' || '' }}
@@ -182,70 +185,41 @@ jobs:
           python tests/docs/run_doctest.py
           pytest tests/docs/test_user_guide.py -m docs
 
-      - name: Diagnose the Windows SQL credential helper
-        id: windows-sql-helper-focused
-        continue-on-error: true
-        if: >-
-          github.event_name == 'pull_request' && github.event.pull_request.number == 31226 &&
-          matrix.os == 'windows-latest' && matrix.python-version == '3.14' && !matrix.variant
+      # Temporary diagnostic for PR 31226's Windows-only test slot.
+      - name: Diagnose Windows SQL credential helper waits
+        if: env.WINDOWS_SQL_HELPER_DIAGNOSTIC == 'true'
         timeout-minutes: 15
         env:
           POLARS_TIMEOUT_MS: 60000
-          POLARS_SQL_HELPER_TRACE_DIR: ${{ runner.temp }}/polars-sql-helper-focused-${{ github.run_attempt }}
+          TRACE_ROOT: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}
         run: |
           export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
           credential_tests=tests/unit/io/cloud/test_credential_provider.py
+          markers="not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS"
           status=0
-          pytest -n auto -p trace_sql_helper -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" "$credential_tests" || status=$?
-          repeated_files=()
-          for ((i = 0; i < 12; i++)); do
-            repeated_files+=("$credential_tests")
+          POLARS_SQL_HELPER_TRACE_PREFIX=1 POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/01-suite-prefix" \
+            pytest -n auto -p trace_sql_helper -m "$markers" || status=$?
+          for trial in 02 03; do
+            POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/$trial-credential-module" \
+              pytest -n 4 -p trace_sql_helper -m "$markers" "$credential_tests" || status=$?
           done
-          # loadgroup coalesces identical node IDs.
-          pytest -n auto --dist=load -p trace_sql_helper --keep-duplicates -m "" \
-            -k test_sql_statements_use_default_credential_provider "${repeated_files[@]}" || status=$?
           exit "$status"
 
-      - name: Upload focused Windows SQL helper logs
-        id: windows-sql-helper-focused-upload
-        continue-on-error: true
-        if: >-
-          !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.number == 31226 &&
-          matrix.os == 'windows-latest' && matrix.python-version == '3.14' && !matrix.variant
+      - name: Upload Windows SQL helper traces
+        if: "!cancelled() && env.WINDOWS_SQL_HELPER_DIAGNOSTIC == 'true'"
         uses: actions/upload-artifact@v7
         with:
-          name: windows-sql-helper-focused-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/polars-sql-helper-focused-${{ github.run_attempt }}/*.log
+          name: windows-sql-helper-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/**/*.log
           if-no-files-found: error
 
       - name: Run tests
-        if: github.event_name != 'push' && matrix.python-version != '3.15t' && !matrix.variant
+        if: >-
+          github.event_name != 'push' && matrix.python-version != '3.15t' && !matrix.variant &&
+          env.WINDOWS_SQL_HELPER_DIAGNOSTIC != 'true'
         env:
           POLARS_TIMEOUT_MS: 60000
-          TRACE_WINDOWS_SQL_HELPER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 31226 && matrix.os == 'windows-latest' && matrix.python-version == '3.14' }}
-          POLARS_SQL_HELPER_TRACE_DIR: ${{ runner.temp }}/polars-sql-helper-suite-${{ github.run_attempt }}
-        run: |
-          pytest_options=()
-          if [[ "$TRACE_WINDOWS_SQL_HELPER" == true ]]; then
-            export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
-            pytest_options+=(-p trace_sql_helper)
-          fi
-          pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" "${pytest_options[@]}"
-
-      - name: Upload suite Windows SQL helper logs
-        if: >-
-          !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.number == 31226 &&
-          matrix.os == 'windows-latest' && matrix.python-version == '3.14' && !matrix.variant
-        uses: actions/upload-artifact@v7
-        with:
-          name: windows-sql-helper-suite-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/polars-sql-helper-suite-${{ github.run_attempt }}/*.log
-
-      - name: Report Windows SQL credential diagnostic failures
-        if: >-
-          !cancelled() && (steps.windows-sql-helper-focused.outcome == 'failure' ||
-          steps.windows-sql-helper-focused-upload.outcome == 'failure')
-        run: exit 1
+        run: pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS"
 
       # Tests interop against the minimum supported GeoPolars (lower bound)
       - name: Get GeoPolars version
@@ -284,7 +258,9 @@ jobs:
         run: pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" tests/unit/io/
 
       - name: Run tests multiscan force empty capabilities
-        if: github.event_name != 'push' && matrix.python-version != '3.15t' && !matrix.variant
+        if: >-
+          github.event_name != 'push' && matrix.python-version != '3.15t' && !matrix.variant &&
+          env.WINDOWS_SQL_HELPER_DIAGNOSTIC != 'true'
         env:
           POLARS_FORCE_EMPTY_READER_CAPABILITIES: 1
           POLARS_TIMEOUT_MS: 60000
@@ -320,9 +296,23 @@ jobs:
           uv pip install $(grep -E '^(numpy|pandas|pyarrow|pydantic|hypothesis|pytest|pytest-xdist)([<>=!~]|$)' requirements-dev.txt)
           pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" tests/unit/constructors tests/unit/operations/test_comparison.py
 
+  test-python-windows-sql-helper:
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 31226
+    runs-on: ${{ matrix.os }}
+    env: *test-python-env
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            python-version: '3.14'
+            ideal_morsel_size: 100000
+            variant: null
+
+    steps: *test-python-steps
+
   # A job-level `if` cannot see the matrix, so draft PRs get their own job reusing the steps above.
   test-python-draft:
-    if: ${{ github.event.pull_request.draft }}
+    if: github.event.pull_request.draft && github.event.pull_request.number != 31226
     runs-on: ${{ matrix.os }}
     env: *test-python-env
     strategy:
