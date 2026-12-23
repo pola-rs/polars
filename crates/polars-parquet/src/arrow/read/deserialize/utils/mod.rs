@@ -15,10 +15,9 @@ use polars_utils::pl_str::PlSmallStr;
 use self::filter::Filter;
 use super::dictionary_encoded::append_validity;
 use super::{BasicDecompressor, InitNested, NestedState, PredicateFilter};
-use crate::parquet::encoding::Encoding;
 use crate::parquet::encoding::hybrid_rle::{self, HybridRleChunk, HybridRleDecoder};
 use crate::parquet::error::{ParquetError, ParquetResult};
-use crate::parquet::page::{DataPage, DictPage, split_buffer};
+use crate::parquet::page::{DataPage, DictPage, FormatEncoding, split_buffer};
 use crate::parquet::schema::Repetition;
 use crate::read::expr::{ParquetScalar, SpecializedParquetColumnExpr};
 
@@ -79,8 +78,10 @@ impl<'a, D: Decoder> State<'a, D> {
         // leave out of page_validity. Other encodings only need an upper bound.
         let max_def_level = page.descriptor.max_def_level as u16;
         let is_delta = matches!(
-            page.encoding(),
-            Encoding::DeltaBinaryPacked | Encoding::DeltaLengthByteArray | Encoding::DeltaByteArray
+            page.header().encoding(),
+            FormatEncoding::DELTA_BINARY_PACKED
+                | FormatEncoding::DELTA_LENGTH_BYTE_ARRAY
+                | FormatEncoding::DELTA_BYTE_ARRAY
         );
         let num_values = if is_delta && max_def_level > 0 {
             def_levels

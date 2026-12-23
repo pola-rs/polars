@@ -7825,6 +7825,17 @@ def test_delta_header_claims_values_beyond_written_blocks(encoding: str) -> None
         pl.scan_parquet(data).head(10).collect()
 
 
+def test_nested_null_page_with_unknown_encoding() -> None:
+    table = pa.table({"a": pa.array([[None], [], [None]], pa.list_(pa.null()))})
+    data = _encoded_parquet(table, "PLAIN")
+
+    # Encoding ID 10 is unsupported, but the nested Null decoder only needs row counts.
+    page_header = b"\x2c\x15\x06\x15\x00\x15\x06\x15\x06"
+    assert data.count(page_header) == 1
+    data = data.replace(page_header, page_header.replace(b"\x15\x00", b"\x15\x14"))
+    assert_frame_equal(pl.read_parquet(data), pl.DataFrame(table))
+
+
 @pytest.mark.write_disk
 @pytest.mark.parametrize("defer_cached_reads", ["1", "0"])
 @pytest.mark.parametrize("row_group_sizes", [[0, 2], [2, 0], [2, 0, 2]])
