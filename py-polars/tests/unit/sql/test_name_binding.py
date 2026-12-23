@@ -1312,3 +1312,36 @@ def test_ambiguous_column_error_names_relations_as_written() -> None:
     with pytest.raises(SQLInterfaceError, match="ambiguous reference") as exc:
         pl.SQLContext().execute(query, eager=True)
     assert "__POLARS" not in str(exc.value)
+
+
+def test_field_of_outer_struct_or_select_alias() -> None:
+    # The outer `x` has no fields, so `x.k` reads the SELECT item.
+    query = """
+    SELECT l.r FROM (SELECT 1 AS x) AS o, LATERAL (SELECT {'k': 4} AS x, x.k AS r) AS l
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(4,)]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "x.x",
+        "{'k': -x.v} AS x",
+        "{'k': x.v} AS x ORDER BY x.v",
+        "{'k': 5} AS x WHERE x.len > 0",
+    ],
+)
+def test_column_of_unknown_dtype_with_name_of_outer_relation(item: str) -> None:
+    def query(column: str) -> str:
+        return f"""
+        SELECT l.* FROM (
+            SELECT 9 AS k, 5 AS v, {{'k': 5}} AS x, COUNT(*) FROM (SELECT 1) AS t
+        ) AS x, LATERAL (SELECT {column}.k FROM (SELECT {item}) AS i) AS l
+        """
+
+    with pytest.raises(SQLInterfaceError, match=r"ambiguous reference `x\.k`"):
+        pl.SQLContext().execute(query("x"), eager=True)
+    expected = -5 if "-x.v" in item else 5
+    for column in ["(x)", "i.x"]:
+        df = pl.SQLContext().execute(query(column), eager=True)
+        assert df.rows() == [(expected,)]

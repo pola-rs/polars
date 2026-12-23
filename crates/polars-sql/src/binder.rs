@@ -1610,7 +1610,7 @@ impl Binder<'_> {
 
     /// The bound form of the qualified name `parts`, or `None` to leave it as it is. `qualify`
     /// also qualifies a path into a struct column of the innermost block.
-    fn bind_qualified(&mut self, parts: &[Ident], qualify: bool) -> Option<SQLExpr> {
+    fn bind_qualified(&mut self, parts: &[Ident], qualify: bool) -> PolarsResult<Option<SQLExpr>> {
         let innermost = self.blocks.len() - 1;
         let is_pivot = self.blocks[innermost].is_pivot;
         let is_nested = innermost > is_pivot as usize;
@@ -1620,7 +1620,7 @@ impl Binder<'_> {
             Some(field_access(SQLExpr::Identifier(column.clone()), fields))
         };
         if self.blocks[innermost].own_columns {
-            return own_path(parts);
+            return Ok(own_path(parts));
         }
         let root = parts[0].value.as_str();
         // The nearest block with a SELECT item of the name, which is read if there is no column.
@@ -1631,15 +1631,14 @@ impl Binder<'_> {
             if let Some((relations, len)) = match_relations(&block.from, parts, false) {
                 // The planner reports an ambiguous qualifier.
                 let [relation] = relations.as_slice() else {
-                    return None;
+                    return Ok(None);
                 };
                 let relation = (*relation).clone();
                 let is_hidden = !is_own && self.is_hidden(depth, &parts[..len + 1]);
-                return if relation.alias.is_some() || is_hidden {
-                    self.outer_column(depth, &relation, &parts[len..])
-                } else {
-                    None
-                };
+                return Ok(match relation.alias.is_some() || is_hidden {
+                    true => self.outer_column(depth, &relation, &parts[len..]),
+                    false => None,
+                });
             }
             let relation = match self.find_column(block, root) {
                 Found::None => {
@@ -1653,28 +1652,29 @@ impl Binder<'_> {
                 },
                 Found::One(relation) => relation,
                 Found::Suffixed(..) if is_own && !self.is_relation(depth, parts) => {
-                    return own_path(parts);
+                    return Ok(own_path(parts));
                 },
                 Found::Key(relations) if !is_own => {
-                    if !self.is_relation(depth, parts) || self.has_struct(&relations, root) {
-                        let key = self.outer_name(depth, &parts[0])?;
-                        return Some(field_access(key, &parts[1..]));
+                    if self.has_fields(depth, &relations, parts, true)? {
+                        let key = self.outer_name(depth, &parts[0]);
+                        return Ok(key.map(|key| field_access(key, &parts[1..])));
                     }
                     continue;
                 },
                 Found::Key(relations) | Found::Several(relations) if is_own => {
-                    if !self.is_relation(depth, parts) || self.has_struct(&relations, root) {
-                        return own_path(parts);
+                    if self.has_fields(depth, &relations, parts, true)? {
+                        return Ok(own_path(parts));
                     }
                     continue;
                 },
                 Found::Suffixed(..) | Found::Key(_) | Found::Several(_) => continue,
             };
             // Only a struct column has fields.
-            if !self.has_fields(depth, &relation, parts) {
+            let relations = std::slice::from_ref(&relation);
+            if !self.has_fields(depth, relations, parts, item_depth.is_none())? {
                 continue;
             }
-            return if is_own && !qualify {
+            return Ok(if is_own && !qualify {
                 match own_path(parts) {
                     Some(path) if !relation.is_unnest_of_column() => {
                         Some(self.own_column(&relation, parts).unwrap_or(path))
@@ -1683,14 +1683,14 @@ impl Binder<'_> {
                 }
             } else {
                 self.outer_column(depth, &relation, parts)
-            };
+            });
         }
         if let Some(depth) = item_depth {
             if depth == innermost {
-                return own_path(parts);
+                return Ok(own_path(parts));
             }
-            let item = self.outer_name(depth, &parts[0])?;
-            return Some(field_access(item, &parts[1..]));
+            let item = self.outer_name(depth, &parts[0]);
+            return Ok(item.map(|item| field_access(item, &parts[1..])));
         }
         // A struct column that only Polars names.
         for depth in (0..self.blocks.len()).rev() {
@@ -1700,28 +1700,47 @@ impl Binder<'_> {
                 !relation.hidden && dtype().is_some_and(|dtype| dtype.is_struct())
             });
             if let Some(relation) = relation.cloned() {
-                return match depth == innermost {
+                return Ok(match depth == innermost {
                     true => own_path(parts),
                     false => self.outer_column(depth, &relation, parts),
-                };
+                });
             }
         }
-        None
+        Ok(None)
     }
 
-    /// Whether `relation` of the block at `depth` has fields in its column `parts[0]`. It is not
-    /// planned if no block further out has the name.
-    fn has_fields(&self, depth: usize, relation: &Relation, parts: &[Ident]) -> bool {
+    /// Whether the column `parts[0]`, which `relations` of the block at `depth` have, has fields. The
+    /// relations are not planned for it if `is_only`, so if no SELECT item has the name, and no
+    /// block further out has it either.
+    fn has_fields(
+        &self,
+        depth: usize,
+        relations: &[Relation],
+        parts: &[Ident],
+        is_only: bool,
+    ) -> PolarsResult<bool> {
         let name = parts[0].value.as_str();
-        match self.columns(&relation.columns).named.get(name) {
-            Some(dtype) if !dtype.is_unknown() => return dtype.is_struct(),
-            _ if !self.is_named_outside(depth, parts) => return true,
-            _ => {},
+        let mut is_known = true;
+        for relation in relations {
+            let columns = self.columns(&relation.columns);
+            let dtype = match columns.named.get(name) {
+                Some(dtype) if !dtype.is_unknown() => Some(dtype.clone()),
+                _ if is_only && !self.is_named_outside(depth, parts) => return Ok(true),
+                _ => self.dtype_of(relation, name).flatten(),
+            };
+            match dtype {
+                Some(dtype) if dtype.is_struct() => return Ok(true),
+                Some(_) => {},
+                None => is_known = false,
+            }
         }
-        match self.dtype_of(relation, name) {
-            Some(Some(dtype)) => dtype.is_struct(),
-            _ => !self.is_relation(depth, parts),
-        }
+        polars_ensure!(
+            is_known || !self.is_relation(depth, parts),
+            SQLInterface:
+            "ambiguous reference `{}`: `{name}` is a column and also a relation of a query around it; use `({name}).{}` for the column, or another alias for the relation",
+            SQLExpr::CompoundIdentifier(parts.to_vec()), parts[1]
+        );
+        Ok(!is_known)
     }
 
     /// Whether a block around the one at `depth` may have a relation, column or SELECT item that
@@ -1734,14 +1753,6 @@ impl Binder<'_> {
                     || self.is_unknown(block)
                     || !matches!(self.find_column(block, name), Found::None)
             })
-    }
-
-    /// Whether the column `name` of one of `relations` is a struct.
-    fn has_struct(&self, relations: &[Relation], name: &str) -> bool {
-        relations.iter().any(|relation| {
-            let dtype = self.dtype_of(relation, name).flatten();
-            dtype.is_some_and(|dtype| dtype.is_struct())
-        })
     }
 
     /// Whether `parts` is qualified by a relation of a block around the one at `depth`.
@@ -1936,9 +1947,7 @@ impl VisitorMut for ExprBinder<'_, '_> {
         }
         let bound = match expr {
             SQLExpr::Identifier(ident) => self.binder.bind_name(ident, self.qualify),
-            SQLExpr::CompoundIdentifier(parts) => {
-                Ok(self.binder.bind_qualified(parts, self.qualify))
-            },
+            SQLExpr::CompoundIdentifier(parts) => self.binder.bind_qualified(parts, self.qualify),
             _ => Ok(None),
         };
         match bound {
