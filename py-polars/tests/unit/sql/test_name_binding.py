@@ -1345,3 +1345,29 @@ def test_column_of_unknown_dtype_with_name_of_outer_relation(item: str) -> None:
     for column in ["(x)", "i.x"]:
         df = pl.SQLContext().execute(query(column), eager=True)
         assert df.rows() == [(expected,)]
+
+
+@pytest.mark.parametrize(
+    ("derived", "expected"),
+    [
+        ("SELECT a.v AS x, (SELECT x) AS r", [(1, 1), (2, 2)]),
+        ("SELECT a.v AS x, 7 AS y, (SELECT x + y) AS r WHERE a.v > 1", [(2, 7, 9)]),
+        (
+            "SELECT a.v AS x, (SELECT x) AS r UNION ALL SELECT a.v + 5 AS x, (SELECT x) AS r",
+            [(1, 1), (2, 2), (6, 6), (7, 7)],
+        ),
+    ],
+)
+def test_nested_query_reads_select_alias_without_from(
+    derived: str, expected: list[tuple[int, ...]]
+) -> None:
+    query = f"""
+    SELECT l.* FROM (VALUES (9, 1), (8, 2)) AS a(x, v), LATERAL ({derived}) AS l
+    ORDER BY l.x
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == expected
+
+
+def test_wildcard_without_from() -> None:
+    df = pl.SQLContext().execute("SELECT *, 1 AS x, (SELECT x) AS r", eager=True)
+    assert df.to_dict(as_series=False) == {"x": [1], "r": [1]}

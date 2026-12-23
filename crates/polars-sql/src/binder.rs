@@ -37,6 +37,8 @@ use sqlparser::ast::{
     TableFactor, TableObject, TableWithJoins, Value as SQLValue, Visit, VisitMut, Visitor,
     VisitorMut, WildcardAdditionalOptions, With,
 };
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser;
 
 use crate::catalog::CatalogSpellings;
 use crate::context::{
@@ -45,6 +47,7 @@ use crate::context::{
 };
 use crate::lambda::field_access;
 use crate::lateral::{series_call, table_factor};
+use crate::sql_expr::to_sql_interface_err;
 use crate::sql_visitors::{
     ambiguous_column_err, contains_subquery, has_column_selector, is_subquery_expr, referenced_ctes,
 };
@@ -389,6 +392,14 @@ impl Relation {
     }
 }
 
+/// A FROM item with one row, for a query without a FROM.
+fn single_row() -> PolarsResult<TableWithJoins> {
+    Parser::new(&GenericDialect)
+        .try_with_sql("(VALUES (1)) AS __POLARS_ROW(__POLARS_ROW)")
+        .and_then(|mut parser| parser.parse_table_and_joins())
+        .map_err(to_sql_interface_err)
+}
+
 /// The name that qualifies the columns of a relation with this alias of the binder and this name.
 fn qualifier(alias: Option<&Ident>, name: Option<&RelationName>) -> Option<Vec<Ident>> {
     match alias {
@@ -439,6 +450,8 @@ struct Items {
 #[derive(Default)]
 struct Block {
     from: FromItems,
+    /// The id of the relation that a query without a FROM gets if a nested query reads its items.
+    single_row_id: Option<usize>,
     /// Whether these are the clauses of a PIVOT or UNPIVOT, which is no query of its own.
     is_pivot: bool,
     /// The names of all relations of its FROM.
@@ -705,8 +718,20 @@ impl Binder<'_> {
         select: &mut Select,
         order_by: Option<&mut OrderBy>,
     ) -> PolarsResult<Rc<LazyColumns>> {
+        // A `*` would select the column of the row.
+        let has_wildcard = |item| matches!(item, &SelectItem::Wildcard(_));
+        let needs_row = select.from.is_empty() && !select.projection.iter().any(has_wildcard);
+        let single_row_id = needs_row.then_some(self.relation_count);
+        if let Some(id) = single_row_id {
+            if self.aliased.contains(&id) {
+                select.from.push(single_row()?);
+            } else {
+                self.relation_count += 1;
+            }
+        }
         self.blocks.push(Block {
             declared: select_relations(select, self.spellings),
+            single_row_id,
             ..Default::default()
         });
         for tbl in &mut select.from {
@@ -1862,6 +1887,9 @@ impl Binder<'_> {
             parts.extend(qualifier);
         } else if let Some(relation) = relations.find(|relation| relation.can_alias) {
             self.aliased.insert(relation.id);
+            return None;
+        } else if let Some(id) = self.blocks[depth].single_row_id {
+            self.aliased.insert(id);
             return None;
         }
         parts.push(name.clone());
