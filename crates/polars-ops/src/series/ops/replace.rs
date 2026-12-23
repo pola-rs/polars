@@ -1,13 +1,17 @@
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 use polars_core::utils::try_get_supertype;
-use polars_defs::join::{JoinArgs, JoinCoalesce, JoinType};
+use polars_defs::join::{JoinArgs, JoinType};
 use polars_error::polars_ensure;
 
 #[cfg(feature = "dtype-categorical")]
 use super::categorical::categories_present;
 use crate::frame::join::*;
 use crate::prelude::*;
+
+const KEY: PlSmallStr = PlSmallStr::from_static("__POLARS_REPLACE_OLD");
+const VALUE: PlSmallStr = PlSmallStr::from_static("__POLARS_REPLACE_NEW");
+const MATCHED: PlSmallStr = PlSmallStr::from_static("__POLARS_REPLACE_MASK");
 
 fn prepare_replacements(
     fnname: &str,
@@ -16,21 +20,23 @@ fn prepare_replacements(
     new: &ListChunked,
     default: Option<&Series>,
 ) -> PolarsResult<(Series, Series)> {
-    let mut length = 1;
-    let items = [("self", s.len()), ("old", old.len()), ("new", new.len())];
-    let default = default.map(|s| ("default", s.len()));
-    for (argument_idx, (argument, l)) in items.into_iter().chain(default).enumerate() {
-        if l != 1 {
-            if l != length && length != 1 {
-                polars_bail!(
-                    length_mismatch = fnname,
-                    l,
-                    length,
-                    argument = argument,
-                    argument_idx = argument_idx
-                );
-            }
-            length = l;
+    let mut length = s.len();
+    let args = [
+        ("old", old.len()),
+        ("new", new.len()),
+        ("default", default.map_or(1, |d| d.len())),
+    ];
+    for (i, (name, len)) in args.into_iter().enumerate() {
+        if length == 1 {
+            length = len;
+        } else if len != 1 && len != length {
+            polars_bail!(
+                length_mismatch = fnname,
+                len,
+                length,
+                argument = name,
+                argument_idx = i + 1
+            );
         }
     }
     polars_ensure!(
@@ -60,14 +66,10 @@ fn prepare_replacements(
 /// Replace values by different values of the same data type.
 pub fn replace(s: &Series, old: &ListChunked, new: &ListChunked) -> PolarsResult<Series> {
     let (old, new) = prepare_replacements("replace", s, old, new, None)?;
-    let (old, new) = drop_unused_keys(s, old, new, Some(s.dtype()), CastOptions::Strict)?;
+    let (old, new) = cast_replacements(s, old, new, Some(s.dtype()), CastOptions::Strict)?;
     if old.is_empty() {
         return Ok(s.clone());
     }
-
-    let dtype = s.dtype();
-    let old = old.strict_cast(dtype)?;
-    let new = new.strict_cast(dtype)?;
 
     replace_values(s, old, new, Some(s))
 }
@@ -93,21 +95,18 @@ pub fn replace_or_default(
         Some(dtype) => dtype,
         None => try_get_supertype(new.dtype(), default.dtype())?,
     };
-    let default = &if cast_may_add_categories(default.dtype(), &return_dtype) {
-        default.clone()
+    let default = if cast_may_add_categories(default.dtype(), &return_dtype) {
+        default
     } else {
-        default.cast(&return_dtype)?
+        &default.cast(&return_dtype)?
     };
-    let (old, new) = drop_unused_keys(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
+    let (old, new) = cast_replacements(s, old, new, Some(&return_dtype), CastOptions::NonStrict)?;
     if old.is_empty() {
         if s.is_empty() {
             return Ok(Series::new_empty(s.name().clone(), &return_dtype));
         }
         return default.cast(&return_dtype)?.broadcast_owned_to(s.len());
     }
-
-    let old = old.strict_cast(s.dtype())?;
-    let new = new.cast(&return_dtype)?;
 
     replace_values(s, old, new, Some(default))
 }
@@ -140,14 +139,7 @@ pub fn replace_strict(
         )
     }
 
-    let (old, new) = drop_unused_keys(s, old, new, return_dtype.as_ref(), CastOptions::Strict)?;
-    let old = old.strict_cast(s.dtype())?;
-
-    let new = match return_dtype {
-        Some(dtype) => new.strict_cast(&dtype)?,
-        None => new,
-    };
-
+    let (old, new) = cast_replacements(s, old, new, return_dtype.as_ref(), CastOptions::Strict)?;
     replace_values(s, old, new, None)
 }
 
@@ -158,15 +150,22 @@ fn cast_may_add_categories(from: &DataType, to: &DataType) -> bool {
         && (from.is_string() || from.is_categorical() || from.is_enum())
 }
 
-/// Drops the keys that can't match a Categorical `s`, with their paired `new` values.
-#[cfg_attr(not(feature = "dtype-categorical"), allow(unused_variables))]
-fn drop_unused_keys(
+/// Cast a mapping without adding unused categories or skipping validation of other values.
+fn cast_replacements(
     s: &Series,
     old: Series,
     new: Series,
     new_dtype: Option<&DataType>,
     options: CastOptions,
 ) -> PolarsResult<(Series, Series)> {
+    if old.is_empty() {
+        return Ok((old, new));
+    }
+    let cast_new = |new: Series| match new_dtype {
+        Some(dtype) => new.cast_with_options(dtype, options),
+        None => Ok(new),
+    };
+
     #[cfg(feature = "dtype-categorical")]
     if s.dtype().is_categorical()
         && matches!(
@@ -180,31 +179,33 @@ fn drop_unused_keys(
         } else {
             to_known_categories(old.cast(&DataType::String)?.str()?, s.dtype())?
         };
-        // Keys absent from `s` are only dropped if casting `new` can add categories. Otherwise
-        // `new` is cast before any of it is dropped, so that all of its values are checked.
+        // Unknown strings map to null, but an original null key can still match.
+        let has_unknown = known.null_count() > old.null_count();
         let known_keys = || &known.is_not_null() | &old.is_null();
-        let kept = match (known.null_count() > old.null_count(), may_add) {
-            (false, false) => return Ok((known, new)),
-            (false, true) => categories_present(s, &known)?,
+        let kept = match (has_unknown, may_add) {
+            (false, false) => return Ok((known, cast_new(new)?)),
             (true, false) => known_keys(),
-            (true, true) => &known_keys() & &categories_present(s, &known)?,
+            (_, true) if !has_unknown || !s.has_nulls() => categories_present(s, &known)?,
+            (_, true) => &known_keys() & &categories_present(s, &known)?,
         };
         if kept.all() {
-            return Ok((known, new));
+            return Ok((known, cast_new(new)?));
         }
-        let new = match new_dtype {
-            Some(dtype) if !may_add => new.cast_with_options(dtype, options)?,
-            _ => new,
+        let old = known.filter(&kept)?;
+        let filter = |new: Series| match new.len() {
+            1 if old.is_empty() => Ok(new.clear()),
+            1 => Ok(new),
+            _ => new.filter(&kept),
         };
-        let new = if new.len() == 1 {
-            // A single `new` value is only kept while a key is.
-            new.slice(0..usize::from(kept.any()))
+        let new = if may_add {
+            cast_new(filter(new)?)?
         } else {
-            new.filter(&kept)?
+            filter(cast_new(new)?)?
         };
-        return Ok((known.filter(&kept)?, new));
+        return Ok((old, new));
     }
-    Ok((old, new))
+
+    Ok((old.strict_cast(s.dtype())?, cast_new(new)?))
 }
 
 /// Dispatches between a single replacement and a join. An absent default means strict mode.
@@ -234,12 +235,12 @@ fn replace_values(
     let old_has_null = old.has_nulls();
     let add_mask = default.is_none() || new.has_nulls();
     let joined = join_replacer(s, old, new, add_mask)?;
-    let replaced = joined["__POLARS_REPLACE_NEW"].as_materialized_series();
+    let replaced = joined[VALUE.as_str()].as_materialized_series();
     if default.is_some() && !replaced.has_nulls() {
         return Ok(replaced.clone());
     }
     let mask = if add_mask {
-        joined["__POLARS_REPLACE_MASK"].bool()?
+        joined[MATCHED.as_str()].bool()?
     } else {
         &replaced.is_not_null()
     };
@@ -254,17 +255,17 @@ fn replace_values(
 /// Takes `new` where `mask` is true, else (false or null) `default`. If that cast could add
 /// categories, only the `default` values used are cast to `new`'s dtype.
 fn zip_with_default(new: &Series, mask: &BooleanChunked, default: &Series) -> PolarsResult<Series> {
-    let mut default = default.clone();
-    if cast_may_add_categories(default.dtype(), new.dtype()) {
-        let unused = Series::full_null(default.name().clone(), 1, default.dtype());
-        if default.len() > 1 {
-            default = unused.zip_with(mask, &default)?;
-        } else if mask.all_kleene() == Some(true) {
-            default = unused;
-        }
-        default = default.cast(new.dtype())?;
+    if !cast_may_add_categories(default.dtype(), new.dtype()) {
+        return new.zip_with(mask, default);
     }
-    new.zip_with(mask, &default)
+    let used = if default.len() > 1 {
+        &Series::full_null(default.name().clone(), 1, default.dtype()).zip_with(mask, default)?
+    } else if mask.all_kleene() == Some(true) {
+        return Ok(new.broadcast_to(mask.len())?.into_owned());
+    } else {
+        default
+    };
+    new.zip_with(mask, &used.cast(new.dtype())?)
 }
 
 /// Get a boolean mask of which values in the original Series will be replaced.
@@ -283,34 +284,19 @@ fn get_replacement_mask(s: &Series, old: &Series) -> PolarsResult<BooleanChunked
 }
 
 fn join_replacer(s: &Series, old: Series, new: Series, mask: bool) -> PolarsResult<DataFrame> {
-    let old = old.with_name(PlSmallStr::from_static("__POLARS_REPLACE_OLD"));
-    let new = new.with_name(PlSmallStr::from_static("__POLARS_REPLACE_NEW"));
-
     let len = old.len();
-    let mut cols = vec![old.into(), new.into()];
+    let mut cols = vec![old.with_name(KEY).into(), new.with_name(VALUE).into()];
     if mask {
-        cols.push(Column::new_scalar(
-            PlSmallStr::from_static("__POLARS_REPLACE_MASK"),
-            true.into(),
-            len,
-        ));
+        cols.push(Column::new_scalar(MATCHED, true.into(), len));
     }
     let replacer = DataFrame::new(len, cols)?;
-    s.clone()
-        .with_name(PlSmallStr::from_static("__POLARS_REPLACE_OLD"))
-        .into_frame()
-        .join(
-            &replacer,
-            ["__POLARS_REPLACE_OLD"],
-            ["__POLARS_REPLACE_OLD"],
-            JoinArgs {
-                how: JoinType::Left,
-                coalesce: JoinCoalesce::CoalesceColumns,
-                nulls_equal: true,
-                ..Default::default()
-            },
-            None,
-        )
+    let input = s.clone().with_name(KEY).into_frame();
+    let args = JoinArgs {
+        how: JoinType::Left,
+        nulls_equal: true,
+        ..Default::default()
+    };
+    input.join(&replacer, [KEY], [KEY], args, None)
 }
 
 /// Ensure that all values were replaced.

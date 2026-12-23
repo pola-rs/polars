@@ -10,7 +10,7 @@ import uuid
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError, SchemaError
+from polars.exceptions import ComputeError, InvalidOperationError, SchemaError
 from polars.testing import assert_frame_equal, assert_series_equal
 
 CATS = [
@@ -148,6 +148,123 @@ def test_cat_overflow() -> None:
     assert_series_equal(str_s, cat_s.cast(pl.String))
     with pytest.raises(ComputeError):
         pl.Series(["boom"], dtype=pl.Categorical(c))
+
+    s = pl.Series([None], dtype=cat_s.dtype)
+    assert s.fill_null("0").item() == "0"
+    with pytest.raises(ComputeError, match="more categories than the maximum"):
+        s.fill_null("new")
+
+    # An empty input still validates the mapping, but never uses the default.
+    empty = cat_s.clear()
+    result = empty.replace_strict({}, default="unused", return_dtype=cat_s.dtype)
+    assert_series_equal(result, empty)
+    with pytest.raises(InvalidOperationError, match="duplicates"):
+        empty.replace_strict(
+            ["0", "0"], "1", default="unused", return_dtype=cat_s.dtype
+        )
+
+
+@pytest.mark.parametrize("cats", [None, *CATS])
+def test_index_of_absent_string(cats: pl.Categories | None) -> None:
+    dtype = pl.Enum(["a", "b", "c"]) if cats is None else pl.Categorical(cats)
+    absent = str(uuid.uuid4())
+    s = pl.Series("s", ["c", "b", None, "a"], dtype=dtype)[1:]
+    lf = s.to_frame().lazy().with_columns(needle=pl.lit(absent))
+    index_of = pl.col("s").index_of
+    result = lf.select(
+        missing=index_of(pl.col("needle").first()),
+        missing_literal=index_of(absent),
+        known_but_absent=index_of("c"),
+        present=index_of("a"),
+        null=index_of(pl.lit(None, dtype=pl.String)),
+    ).collect()
+    assert result.row(0) == (None, None, None, 2, 1)
+    assert s.index_of(absent) is None
+    if cats is not None:
+        assert "c" in cats
+        assert absent not in cats
+
+
+@pytest.mark.parametrize("cats", CATS)
+def test_fill_null_used_categories(cats: pl.Categories) -> None:
+    dtype = pl.Categorical(cats)
+    unused, used, skipped, literal, scalar = (str(uuid.uuid4()) for _ in range(5))
+    lf = pl.LazyFrame(
+        {"s": ["a", None], "f": [unused, used]}, schema={"s": dtype, "f": pl.String}
+    ).with_columns(scalar=pl.lit(scalar))
+    fill = pl.col("s").fill_null
+    result = lf.select(
+        column=fill(pl.col("f")).fill_null(skipped),
+        scalar=fill(pl.col("scalar")),
+        literal=fill(literal),
+    ).collect()
+    assert result.dtypes == [dtype] * 3
+    assert result.rows() == [("a", "a", "a"), (used, scalar, literal)]
+    assert all(value in cats for value in (used, scalar, literal))
+    assert unused not in cats
+    assert skipped not in cats
+
+
+@pytest.mark.parametrize("cats", CATS)
+def test_replace_used_categories(cats: pl.Categories) -> None:
+    dtype = pl.Categorical(cats)
+    lf = pl.LazyFrame({"s": ["a", "b"]}, schema={"s": dtype})
+    replace = pl.col("s").replace
+    absent, unused, new = (str(uuid.uuid4()) for _ in range(3))
+    enum_old = pl.Series([absent, "a"], dtype=pl.Enum([absent, "a"]))
+    cat_old = enum_old.cast(pl.Categorical(pl.Categories.random()))
+    # Spread the known keys apart to exercise sparse category IDs.
+    known = pl.Series([str(i) for i in range(20)] + ["known"], dtype=dtype)[-1:]
+    for expr, expected in [
+        (replace("a", new), [new, "b"]),
+        (replace(absent, unused), ["a", "b"]),
+        (replace([absent, "b"], "a"), ["a", "a"]),
+        (replace([absent, "a"], [unused, "b"]), ["b", "b"]),
+        (replace(enum_old, [unused, "b"]), ["b", "b"]),
+        (replace(cat_old, [unused, "b"]), ["b", "b"]),
+        (replace(known, unused), ["a", "b"]),
+        (replace(["known", "a"], [unused, "b"]), ["b", "b"]),
+        (replace(None, unused), ["a", "b"]),
+    ]:
+        result = lf.select(expr).collect()
+        assert_frame_equal(result, pl.DataFrame({"s": expected}, schema={"s": dtype}))
+
+    # Unmatched keys still require a valid mapping.
+    with pytest.raises(InvalidOperationError, match="same length"):
+        lf.select(replace([absent, "a"], ["x", "y", "z"])).collect()
+    with pytest.raises(ComputeError, match="to cat is not supported"):
+        lf.select(replace(absent, 5)).collect()
+    expr = pl.col("s").replace_strict(
+        {"a": "x", "b": "x", absent: "bad"}, return_dtype=pl.Enum(["x"])
+    )
+    with pytest.raises(InvalidOperationError, match="from `str` to `enum` failed"):
+        lf.select(expr).collect()
+    assert absent not in cats
+    assert unused not in cats
+
+
+def test_enum_string_literals() -> None:
+    dtype = pl.Enum(["a", "b", "c"])
+    lf = pl.LazyFrame(
+        {"s": ["a", None], "f": ["absent", "c"]}, schema_overrides={"s": dtype}
+    )
+    s = pl.col("s")
+    for fill in ["c", pl.col("f")]:
+        result = lf.select(s.fill_null(fill)).collect()
+        assert_frame_equal(result, pl.DataFrame({"s": ["a", "c"]}, schema={"s": dtype}))
+
+    for expr in [
+        s.fill_null("absent"),
+        s.replace("absent", "a"),
+        s.replace(["absent", "b"], "a"),
+        s.replace({"absent": "a", "b": "a"}),
+        s.replace_strict({"absent": "x", "a": "y", "b": "z"}, default="d"),
+    ]:
+        with pytest.raises(InvalidOperationError, match="from `str` to `enum` failed"):
+            lf.select(expr).collect()
+
+    full = pl.Series(["a", "b"], dtype=dtype)
+    assert_series_equal(full.fill_null("absent"), full)
 
 
 def test_global_categories_gc() -> None:

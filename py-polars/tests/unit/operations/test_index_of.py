@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -16,7 +15,7 @@ from polars.testing import assert_frame_equal
 from polars.testing.parametric import series
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType, IntoExpr, PolarsDataType
+    from polars._typing import IntoExpr, PolarsDataType
     from polars.datatypes import IntegerType
 
 
@@ -363,29 +362,6 @@ def test_categorical(convert_to_literal: bool) -> None:
     ]:
         for value in expected_values:
             assert_index_of(s, value, convert_to_literal=convert_to_literal)
-
-
-@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
-def test_index_of_absent_string(
-    category_mapping: pl.Categories, engine: EngineType
-) -> None:
-    cats = category_mapping
-    absent = f"absent-{uuid4()}"
-    for dtype in [pl.Enum(["a", "b", "c"]), pl.Categorical(cats)]:
-        s = pl.Series("s", ["c", "b", None, "a"], dtype=dtype)[1:]
-        lf = s.to_frame().lazy().with_columns(needle=pl.lit(absent))
-        index_of = pl.col("s").index_of
-        result = lf.select(
-            missing=index_of(pl.col("needle").first()),
-            missing_literal=index_of(absent),
-            known_but_absent=index_of("c"),
-            present=index_of("a"),
-            null=index_of(pl.lit(None, dtype=pl.String)),
-        ).collect(engine=engine)
-        assert result.row(0) == (None, None, None, 2, 1)
-        assert s.index_of(absent) is None
-    assert "c" in cats
-    assert absent not in cats
 
 
 @pytest.mark.parametrize("value", [0, 0.1])

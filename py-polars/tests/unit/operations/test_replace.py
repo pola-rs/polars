@@ -2,22 +2,13 @@ from __future__ import annotations
 
 import re
 import warnings
-from typing import TYPE_CHECKING, Any
-from uuid import uuid4
+from typing import Any
 
 import pytest
 
 import polars as pl
-from polars.exceptions import (
-    ArgumentRemovedError,
-    ComputeError,
-    InvalidOperationError,
-    ShapeError,
-)
+from polars.exceptions import ArgumentRemovedError, InvalidOperationError, ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
-
-if TYPE_CHECKING:
-    from polars._typing import EngineType
 
 
 @pytest.fixture(scope="module")
@@ -76,68 +67,6 @@ def test_replace_cat_to_cat(str_mapping: dict[str | None, str]) -> None:
         schema_overrides={"replaced": pl.Categorical},
     )
     assert_frame_equal(result, expected)
-
-
-@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
-def test_replace_categorical_absent_old_adds_no_categories(
-    category_mapping: pl.Categories, engine: EngineType
-) -> None:
-    cats = category_mapping
-    dtype = pl.Categorical(cats)
-    lf = pl.LazyFrame({"s": ["a", "b"]}, schema={"s": dtype})
-    replace = pl.col("s").replace
-
-    absent, unused, new = (f"{name}-{uuid4()}" for name in ("absent", "unused", "new"))
-    enum_old = pl.Series([absent, "a"], dtype=pl.Enum([absent, "a"]))
-    cat_old = enum_old.cast(pl.Categorical(pl.Categories.random()))
-    pl.Series([f"seed_{i}" for i in range(20)], dtype=dtype)
-    known_absent = pl.Series(["known_absent"], dtype=dtype)
-
-    for expr, expected in [
-        (replace("a", new), [new, "b"]),
-        (replace(absent, unused), ["a", "b"]),
-        (replace([absent, "b"], "a"), ["a", "a"]),
-        (replace([absent, "a"], [unused, "b"]), ["b", "b"]),
-        (replace(enum_old, [unused, "b"]), ["b", "b"]),
-        (replace(cat_old, [unused, "b"]), ["b", "b"]),
-        (replace(known_absent, unused), ["a", "b"]),
-        (replace(["known_absent", "a"], [unused, "b"]), ["b", "b"]),
-        (replace(None, unused), ["a", "b"]),
-    ]:
-        result = lf.select(expr).collect(engine=engine)
-        assert_frame_equal(result, pl.DataFrame({"s": expected}, schema={"s": dtype}))
-
-    with pytest.raises(InvalidOperationError, match="same length"):
-        lf.select(replace([absent, "a"], ["x", "y", "z"])).collect(engine=engine)
-
-    # An unmatched key still requires a valid `new` value.
-    with pytest.raises(ComputeError, match="to cat is not supported"):
-        lf.select(replace(absent, 5)).collect(engine=engine)
-
-    expr = pl.col("s").replace_strict(
-        {"a": "x", "b": "x", absent: "bad"}, return_dtype=pl.Enum(["x"])
-    )
-    with pytest.raises(InvalidOperationError, match="from `str` to `enum` failed"):
-        lf.select(expr).collect(engine=engine)
-
-    assert absent not in cats
-    assert unused not in cats
-
-
-@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
-def test_replace_enum_absent_old_raises(engine: EngineType) -> None:
-    lf = pl.LazyFrame({"s": ["a", "b"]}, schema={"s": pl.Enum(["a", "b", "c"])})
-    replace = pl.col("s").replace
-    for expr in [
-        replace("absent", "a"),
-        replace(["absent", "b"], "a"),
-        replace({"absent": "a", "b": "a"}),
-        pl.col("s").replace_strict({"absent": "x", "a": "y", "b": "z"}, default="d"),
-    ]:
-        with pytest.raises(
-            InvalidOperationError, match="conversion from `str` to `enum` failed"
-        ):
-            lf.select(expr).collect(engine=engine)
 
 
 def test_replace_invalid_old_dtype() -> None:

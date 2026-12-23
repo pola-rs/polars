@@ -34,6 +34,7 @@ pub(super) fn categories_present(s: &Series, keys: &Series) -> PolarsResult<Bool
             (min.as_cat() as usize, (max.as_cat() - min.as_cat()) as usize + 1)
         });
         let physical = s.cat::<$C>()?.physical();
+        let has_nulls = s.has_nulls();
         // Shared category ids can be far apart even when only a few keys are present.
         if size > keys.len().saturating_mul(8) {
             let mut missing: PlHashSet<_> = keys.iter().flatten().map(|id| id.as_cat()).collect();
@@ -42,7 +43,6 @@ pub(super) fn categories_present(s: &Series, keys: &Series) -> PolarsResult<Bool
                     break;
                 }
             }
-            let has_nulls = s.has_nulls();
             let found = keys.iter().map(|id| id.map_or(has_nulls, |id| !missing.contains(&id.as_cat())));
             return Ok(found.map(Some).collect_ca(keys.name().clone()));
         }
@@ -64,7 +64,6 @@ pub(super) fn categories_present(s: &Series, keys: &Series) -> PolarsResult<Bool
                 }
             }
         }
-        let has_nulls = s.has_nulls();
         let found = keys.iter().map(|id| id.map_or(has_nulls, |id| state[id.as_cat() as usize - offset] == 2));
         Ok(found.map(Some).collect_ca(keys.name().clone()))
     })
