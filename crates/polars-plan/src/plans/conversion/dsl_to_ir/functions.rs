@@ -1041,7 +1041,12 @@ pub(super) fn convert_functions(
         #[cfg(feature = "round_series")]
         F::Round { decimals, mode } => I::Round { decimals, mode },
         #[cfg(feature = "dtype-decimal")]
-        F::DecimalArith { op, scale } => I::DecimalArith { op, scale },
+        F::DecimalArith { op, scale } => I::DecimalArith {
+            op,
+            scale,
+            #[cfg(feature = "type-system")]
+            guard_overflow: true,
+        },
         F::Sql(function) => {
             let output_name = e[0].output_name().clone();
             return Ok((

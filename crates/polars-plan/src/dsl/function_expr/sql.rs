@@ -43,6 +43,21 @@ pub enum SqlBinaryOp {
     GtEq,
 }
 
+#[cfg(feature = "dtype-decimal")]
+impl SqlBinaryOp {
+    pub(crate) fn decimal_mul_scale(left: usize, right: usize) -> PolarsResult<usize> {
+        use polars_compute::decimal::DEC128_MAX_PREC;
+
+        let scale = left + right;
+        polars_ensure!(
+            scale <= DEC128_MAX_PREC,
+            InvalidOperation: "numeric value out of range: multiplication result scale {} exceeds {}",
+            scale, DEC128_MAX_PREC
+        );
+        Ok(scale)
+    }
+}
+
 impl Display for SqlFunction {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         use SqlBinaryOp as B;

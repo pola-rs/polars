@@ -382,6 +382,12 @@ impl AExpr {
                 },
                 #[cfg(feature = "replace")]
                 IRFunctionExpr::ReplaceStrict { .. } => true,
+                #[cfg(all(feature = "dtype-decimal", feature = "type-system"))]
+                IRFunctionExpr::DecimalArith {
+                    op: DecimalArithOp::Mul,
+                    guard_overflow: false,
+                    ..
+                } => false,
                 #[cfg(feature = "dtype-decimal")]
                 IRFunctionExpr::DecimalArith { .. } => true,
                 IRFunctionExpr::TruncArith(_) => true,

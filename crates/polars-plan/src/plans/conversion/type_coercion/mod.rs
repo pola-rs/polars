@@ -8,6 +8,8 @@ mod functions;
 #[cfg(any(feature = "is_in", feature = "dtype-map"))]
 mod membership;
 
+#[cfg(feature = "type-system")]
+pub(crate) use binary::binary_with_casts;
 use binary::process_binary;
 #[cfg(all(
     feature = "range",

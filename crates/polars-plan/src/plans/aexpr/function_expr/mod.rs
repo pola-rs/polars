@@ -323,6 +323,9 @@ pub enum IRFunctionExpr {
     DecimalArith {
         op: DecimalArithOp,
         scale: usize,
+        /// Whether conditionals must mask unselected rows; the kernel always checks overflow.
+        #[cfg(feature = "type-system")]
+        guard_overflow: bool,
     },
     TruncArith(TruncArithOp),
     RaiseError,
@@ -736,9 +739,16 @@ impl Hash for IRFunctionExpr {
                 mode.hash(state);
             },
             #[cfg(feature = "dtype-decimal")]
-            DecimalArith { op, scale } => {
+            DecimalArith {
+                op,
+                scale,
+                #[cfg(feature = "type-system")]
+                guard_overflow,
+            } => {
                 op.hash(state);
                 scale.hash(state);
+                #[cfg(feature = "type-system")]
+                guard_overflow.hash(state);
             },
             TruncArith(op) => op.hash(state),
             RaiseError => {},

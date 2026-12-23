@@ -5,11 +5,11 @@ criteria. Update this log and the relevant milestone note as work proceeds. Give
 its [own file](../decisions/README.md), update the [index](../DECISIONS.md) and cite the ID here or
 in the note, including provisional choices and when to revisit them.
 
-| Milestone                            | State       | Evidence and next action                                                                |
-| ------------------------------------ | ----------- | --------------------------------------------------------------------------------------- |
-| 0. Baseline                          | Reproduced  | [Clean build](00-baseline.md#clean-checkout): 682 focused tests passed per engine.      |
-| 1. Arithmetic and core expressions   | In progress | [1A: native multiplication](01a-native-mul.md) in shadow only. No planner consumer yet. |
-| 2–6. Nested values through migration | Not started | Revisit after the three-personality arithmetic review.                                  |
+| Milestone                            | State       | Evidence and next action                                                                    |
+| ------------------------------------ | ----------- | ------------------------------------------------------------------------------------------- |
+| 0. Baseline                          | Reproduced  | [Clean build](00-baseline.md#clean-checkout): 682 focused tests passed per engine.          |
+| 1. Arithmetic and core expressions   | In progress | [1A: shadow](01a-native-mul.md), [1B: opt-in native and SQL consumer](01b-mul-consumer.md). |
+| 2–6. Nested values through migration | Not started | Revisit after the three-personality arithmetic review.                                      |
 
 From the repository root, build with
 `CARGO_PRIMARY_PACKAGE=1 make build ARGS='--features polars-python/type-system'`, then run

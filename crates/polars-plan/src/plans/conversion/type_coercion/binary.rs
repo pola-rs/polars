@@ -463,6 +463,11 @@ pub(super) fn process_binary(
 
     unpack!(early_escape(&type_left, &type_right));
 
+    #[cfg(feature = "type-system")]
+    if op == Operator::Multiply {
+        crate::type_system::consumer::record("binary coercion");
+    }
+
     #[cfg(feature = "dtype-decimal")]
     if let Some(ae) = process_decimal_binary(
         expr_arena,
@@ -508,11 +513,24 @@ pub(super) fn process_binary(
         &type_right,
     )?);
 
-    // Only cast if the type is not already the super type.
-    // this can prevent an expensive flattening and subsequent aggregation
-    // in a group_by context. To be able to cast the groups need to be
-    // flattened
-    let new_node_left = if type_left != st {
+    Ok(Some(binary_with_casts(
+        (node_left, &type_left),
+        op,
+        (node_right, &type_right),
+        st,
+        expr_arena,
+    )))
+}
+
+pub(crate) fn binary_with_casts(
+    (node_left, type_left): (Node, &DataType),
+    op: Operator,
+    (node_right, type_right): (Node, &DataType),
+    st: DataType,
+    expr_arena: &mut Arena<AExpr>,
+) -> AExpr {
+    // Even a redundant cast can force flattening and re-aggregation in a group.
+    let new_node_left = if type_left != &st {
         expr_arena.add(AExpr::Cast {
             expr: node_left,
             dtype: st.clone(),
@@ -521,7 +539,7 @@ pub(super) fn process_binary(
     } else {
         node_left
     };
-    let new_node_right = if type_right != st {
+    let new_node_right = if type_right != &st {
         expr_arena.add(AExpr::Cast {
             expr: node_right,
             dtype: st,
@@ -531,11 +549,11 @@ pub(super) fn process_binary(
         node_right
     };
 
-    Ok(Some(AExpr::BinaryExpr {
+    AExpr::BinaryExpr {
         left: new_node_left,
         op,
         right: new_node_right,
-    }))
+    }
 }
 
 pub(super) enum CmpLiteralRhsRewrite {

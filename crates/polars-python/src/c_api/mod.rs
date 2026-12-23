@@ -451,9 +451,11 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         .unwrap();
     #[cfg(feature = "type-system")]
     {
-        m.add_wrapped(wrap_pyfunction!(testing::_resolve_native_mul))
+        m.add_wrapped(wrap_pyfunction!(testing::_resolve_mul))
             .unwrap();
         m.add_wrapped(wrap_pyfunction!(testing::_trace_native_mul))
+            .unwrap();
+        m.add_wrapped(wrap_pyfunction!(testing::_with_mul_consumer))
             .unwrap();
     }
 

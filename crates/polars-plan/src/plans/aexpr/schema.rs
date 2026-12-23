@@ -677,6 +677,14 @@ fn get_arithmetic_field(
     // further right_type is only determined when needed.
     let mut left_field = left_ae.to_field_impl(ctx)?;
     let right_field = right_ae.to_field_impl(ctx)?;
+    #[cfg(feature = "type-system")]
+    if op == Operator::Multiply && crate::type_system::consumer::enabled() {
+        // The shared lowering has already widened both signed inputs to the result type.
+        if left_field.dtype.is_signed_integer() && left_field.dtype == right_field.dtype {
+            return Ok(left_field);
+        }
+        crate::type_system::consumer::record("field promotion");
+    }
     #[cfg(feature = "dtype-struct")]
     if let (DataType::Struct(fields), numeric) | (numeric, DataType::Struct(fields)) =
         (&left_field.dtype, &right_field.dtype)

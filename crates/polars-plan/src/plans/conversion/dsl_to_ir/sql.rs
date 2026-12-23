@@ -4,6 +4,8 @@ use polars_core::utils::try_get_supertype;
 
 use super::*;
 use crate::plans::AExprBuilder;
+#[cfg(feature = "type-system")]
+use crate::type_system::consumer::{self, Product};
 
 pub(super) fn lower_sql_function(
     function: SqlFunction,
@@ -51,6 +53,13 @@ fn lower_binary(
     mut e: Vec<ExprIR>,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<Node> {
+    #[cfg(feature = "type-system")]
+    if op == SqlBinaryOp::Mul {
+        if let Some(node) = consumer::lower_mul(Product::Sql(&mut e), ctx)? {
+            return Ok(node);
+        }
+        consumer::record("sql fallback");
+    }
     let left = e[0].dtype(ctx.schema, ctx.arena)?.clone();
     let right = e[1].dtype(ctx.schema, ctx.arena)?.clone();
     adapt_decimal_literal(&mut e[0], &right, ctx)?;
@@ -318,21 +327,17 @@ fn decimal_arith(
         if !(dec1 || dec2) {
             return Ok(None);
         }
-        let max_prec = polars_compute::decimal::DEC128_MAX_PREC;
         let (op, scale) = match op {
-            SqlBinaryOp::Mul => {
-                let scale = s1 + s2;
-                polars_ensure!(
-                    scale <= max_prec,
-                    InvalidOperation: "numeric value out of range: multiplication result scale {} exceeds {}",
-                    scale, max_prec
-                );
-                (DecimalArithOp::Mul, scale)
-            },
+            SqlBinaryOp::Mul => (DecimalArithOp::Mul, SqlBinaryOp::decimal_mul_scale(s1, s2)?),
             SqlBinaryOp::Div => (DecimalArithOp::Div, s1.max((s1 + 6).min(12))),
             _ => unreachable!(),
         };
-        Ok(Some(IRFunctionExpr::DecimalArith { op, scale }))
+        Ok(Some(IRFunctionExpr::DecimalArith {
+            op,
+            scale,
+            #[cfg(feature = "type-system")]
+            guard_overflow: true,
+        }))
     }
     #[cfg(not(feature = "dtype-decimal"))]
     {

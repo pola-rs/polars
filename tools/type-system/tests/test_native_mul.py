@@ -19,7 +19,7 @@ UNSUPPORTED_PAIR = ("Unsupported", "expected two signed integers or two decimals
 @pytest.mark.parametrize(("left", "right"), product(SIGNED, repeat=2))
 def test_signed_rule(left, right):
     expected = SIGNED[max(SIGNED.index(left), SIGNED.index(right))]
-    assert pl._plr._resolve_native_mul(left, right) == ("Typed", expected)
+    assert pl._plr._resolve_mul("native", left, right) == ("Typed", expected)
 
 
 @pytest.mark.resolver_only
@@ -34,7 +34,7 @@ def test_signed_rule(left, right):
     ],
 )
 def test_decimal_rule(left, right, expected):
-    assert pl._plr._resolve_native_mul(left, right) == ("Typed", expected)
+    assert pl._plr._resolve_mul("native", left, right) == ("Typed", expected)
 
 
 @pytest.mark.resolver_only
@@ -50,7 +50,7 @@ def test_decimal_rule(left, right, expected):
     ],
 )
 def test_unsupported_rule(left, right):
-    assert pl._plr._resolve_native_mul(left, right) == UNSUPPORTED_PAIR
+    assert pl._plr._resolve_mul("native", left, right) == UNSUPPORTED_PAIR
 
 
 @pytest.mark.parametrize(
