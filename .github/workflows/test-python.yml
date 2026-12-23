@@ -134,39 +134,73 @@ jobs:
           # The plugin tests skip when the module is missing; fail here instead.
           python -c 'import polars_database'
 
-      - name: Trace full Windows test suite
-        id: full-suite
-        timeout-minutes: 60
-        env: &pytest-trace-env
-          POLARS_TIMEOUT_MS: 60000
-          TRACE_ROOT: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}
-        run: |
-          export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
-          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/01-full-suite" \
-            pytest -p trace_sql_helper -n auto -m "$PYTEST_MARKERS"
+      - name: Trace standalone boto3 control
+        id: boto3-control
+        timeout-minutes: 4
+        env:
+          POLARS_SQL_HELPER_TRACE_DIR: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/boto3-control
+        run: python ../.github/scripts/trace_boto_control.py
 
-      - name: Trace the Windows credential module (first run)
-        if: ${{ !cancelled() && steps.full-suite.outcome != 'skipped' }}
-        timeout-minutes: 8
-        env: *pytest-trace-env
-        run: |
-          export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
-          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/02-credential-module" \
-            pytest -p trace_sql_helper -n 4 -m "$PYTEST_MARKERS" tests/unit/io/cloud/test_credential_provider.py
-
-      - name: Trace the Windows credential module (second run)
-        if: ${{ !cancelled() && steps.full-suite.outcome != 'skipped' }}
-        timeout-minutes: 8
-        env: *pytest-trace-env
-        run: |
-          export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
-          POLARS_SQL_HELPER_TRACE_DIR="$TRACE_ROOT/03-credential-module" \
-            pytest -p trace_sql_helper -n 4 -m "$PYTEST_MARKERS" tests/unit/io/cloud/test_credential_provider.py
-
-      - name: Upload Windows SQL helper traces
-        if: ${{ !cancelled() && steps.full-suite.outcome != 'skipped' }}
+      - name: Upload boto3 control traces
+        if: ${{ !cancelled() && steps.boto3-control.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
-          name: windows-sql-helper-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/**/*.log
+          name: windows-sql-boto3-control-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/boto3-control/*.log
+          if-no-files-found: error
+
+      - name: Trace Windows pytest prefix (attempt 1)
+        id: pytest-prefix-1
+        if: &after-setup ${{ !cancelled() && steps.boto3-control.outcome != 'skipped' }}
+        timeout-minutes: 12
+        env:
+          POLARS_TIMEOUT_MS: 60000
+          POLARS_SQL_HELPER_TRACE_PREFIX: '1'
+          POLARS_SQL_HELPER_TRACE_DIR: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/pytest-prefix-1
+        run: &pytest-prefix-run |
+          export PYTHONPATH="$(cygpath -aw ../.github/scripts)${PYTHONPATH:+;$PYTHONPATH}"
+          pytest -p trace_sql_helper -n auto -m "$PYTEST_MARKERS"
+
+      - name: Upload pytest prefix traces (attempt 1)
+        if: ${{ !cancelled() && steps.pytest-prefix-1.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-sql-pytest-prefix-1-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/pytest-prefix-1/*.log
+          if-no-files-found: error
+
+      - name: Trace Windows pytest prefix (attempt 2)
+        id: pytest-prefix-2
+        if: *after-setup
+        timeout-minutes: 12
+        env:
+          POLARS_TIMEOUT_MS: 60000
+          POLARS_SQL_HELPER_TRACE_PREFIX: '1'
+          POLARS_SQL_HELPER_TRACE_DIR: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/pytest-prefix-2
+        run: *pytest-prefix-run
+
+      - name: Upload pytest prefix traces (attempt 2)
+        if: ${{ !cancelled() && steps.pytest-prefix-2.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-sql-pytest-prefix-2-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/pytest-prefix-2/*.log
+          if-no-files-found: error
+
+      - name: Trace Windows pytest prefix (attempt 3)
+        id: pytest-prefix-3
+        if: *after-setup
+        timeout-minutes: 12
+        env:
+          POLARS_TIMEOUT_MS: 60000
+          POLARS_SQL_HELPER_TRACE_PREFIX: '1'
+          POLARS_SQL_HELPER_TRACE_DIR: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/pytest-prefix-3
+        run: *pytest-prefix-run
+
+      - name: Upload pytest prefix traces (attempt 3)
+        if: ${{ !cancelled() && steps.pytest-prefix-3.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-sql-pytest-prefix-3-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/polars-sql-helper-${{ github.run_attempt }}/pytest-prefix-3/*.log
           if-no-files-found: error
