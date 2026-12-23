@@ -3891,8 +3891,10 @@ impl CorrelatedLowering<'_> {
         {
             return Ok(Some(name.clone()));
         }
-        // An aggregate would see the rows before they are grouped.
-        if matches!(&kind, SubqueryKind::In(lhs) if has_aggregate(self.ctx, lhs.as_ref())) {
+        // An aggregate or window function would see the rows before they are grouped.
+        if matches!(&kind, SubqueryKind::In(lhs)
+            if has_aggregate(self.ctx, lhs.as_ref()) || expr_has_window_functions(lhs))
+        {
             return Ok(None);
         }
         let read_as = match kind {
