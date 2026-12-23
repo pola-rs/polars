@@ -236,7 +236,7 @@ impl SQLContext {
             if filters_rows {
                 return None;
             }
-            (Vec::new(), SchemaRef::default())
+            (Vec::new(), Arc::default())
         } else {
             // An error leaves the subquery to fail as it did.
             let (names, _, schema) = self.isolated().resolve_subquery_from(select).ok()??;
@@ -355,7 +355,7 @@ impl SQLContext {
             items.push((name, expr));
         }
         let (names, schema) = if derived_select.from.is_empty() {
-            (Vec::new(), SchemaRef::default())
+            (Vec::new(), Arc::default())
         } else {
             let from = from_only(derived_select);
             let (names, _, schema) = self.isolated().resolve_subquery_from(&from).ok()??;
@@ -570,7 +570,13 @@ impl Visitor for OuterReads<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        self.nested.at_factor(factor);
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+        self.nested.at_expr(expr);
         let outer = match expr {
             SQLExpr::Identifier(ident) => {
                 !self.nested.is_nested() && !self.schema.contains(&ident.value)

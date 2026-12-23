@@ -439,6 +439,12 @@ DEFAULT_CREDENTIAL_PROVIDER: CredentialProviderFunction | Literal["auto"] | None
 )
 
 
+def _default_credential_provider() -> Literal["auto"] | None:
+    """The default provider, as a SQL statement takes it. It uses no custom one."""
+    # TODO: Support a custom provider in SQL.
+    return "auto" if isinstance(DEFAULT_CREDENTIAL_PROVIDER, str) else None
+
+
 # Client options of the GCS store (without the `google_` prefix), beyond
 # `AUTOINIT_IGNORED_KEYS`.
 _GCP_CLIENT_KEYS: Final[frozenset[str]] = AUTOINIT_IGNORED_KEYS | {

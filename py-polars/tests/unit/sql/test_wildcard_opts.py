@@ -154,7 +154,13 @@ def test_select_replace(
     expected: list[tuple[Any]],
     df: pl.DataFrame,
 ) -> None:
-    for order_by in ("", "ORDER BY ID DESC", "ORDER BY -ID ASC"):
+    # Inside an expression, `ID` reads the input column (in ascending order in `df`).
+    res = df.sql(f"SELECT * REPLACE {replacements} FROM self ORDER BY -ID ASC")
+    assert_frame_equal(
+        res, df.sql(f"SELECT * REPLACE {replacements} FROM self").reverse()
+    )
+
+    for order_by in ("", "ORDER BY ID DESC"):
         res = df.sql(f"SELECT * REPLACE {replacements} FROM self {order_by}")
         if not order_by:
             res = res.sort(check_cols[-1], descending=True)

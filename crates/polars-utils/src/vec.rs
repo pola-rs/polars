@@ -1,6 +1,6 @@
-use bytemuck::Pod;
+use std::mem::DropGuard;
 
-use crate::with_drop::WithDrop;
+use bytemuck::Pod;
 
 /// Re-uses the memory for a vec while clearing it. Allows casting the type of
 /// the vec at the same time. The stdlib specializes collect() to re-use the
@@ -38,7 +38,7 @@ pub fn with_cast_mut_vec<T: Pod, U: Pod, R, F: FnOnce(&mut Vec<U>) -> R>(
     v: &mut Vec<T>,
     f: F,
 ) -> R {
-    let mut vu = WithDrop::new(bytemuck::cast_vec::<T, U>(core::mem::take(v)), |vu| {
+    let mut vu = DropGuard::new(bytemuck::cast_vec::<T, U>(core::mem::take(v)), |vu| {
         *v = bytemuck::cast_vec::<U, T>(vu)
     });
     f(&mut vu)

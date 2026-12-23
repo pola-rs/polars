@@ -1,5 +1,5 @@
 //! Host side of the generic I/O plugin contracts of `polars_io_ext_ffi`:
-//! `polars.io_plugin.file_reader.v1` (see [`crate::external_reader::ffi`]) and
+//! `polars.io_plugin.file_reader.v1` (see `crate::external_reader::ffi`) and
 //! `polars.io_plugin.lazyframe_resolver.v1` (the `Ffi` DSL resolver of `polars-plan`).
 //!
 //! Plugins are found by Python package name through `polars_io_ext_ffi::registry`, whose locator
@@ -9,9 +9,11 @@ use polars_arrow::ffi;
 use polars_core::prelude::*;
 use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err};
 pub use polars_io_ext_ffi::common::{ArrowSchema, FfiError, FfiErrorKind};
+#[cfg(feature = "io_plugin_ffi")]
 use polars_io_ext_ffi::{file_reader_v1, lazyframe_resolver_v1, registry};
 
 /// The `file_reader.v1` contract of `package`.
+#[cfg(feature = "io_plugin_ffi")]
 pub fn file_reader_v1(package: &str) -> PolarsResult<&'static file_reader_v1::Plugin> {
     // SAFETY: the plugin ID fixes the struct type.
     unsafe { registry::lookup(package, file_reader_v1::ID) }
@@ -19,6 +21,7 @@ pub fn file_reader_v1(package: &str) -> PolarsResult<&'static file_reader_v1::Pl
 }
 
 /// The `lazyframe_resolver.v1` contract of `package`.
+#[cfg(feature = "io_plugin_ffi")]
 pub fn lazyframe_resolver_v1(
     package: &str,
 ) -> PolarsResult<&'static lazyframe_resolver_v1::Plugin> {
@@ -75,9 +78,5 @@ pub fn import_struct_schema(schema: ArrowSchema, package: &str) -> PolarsResult<
             "{package} returned a non-struct schema: {:?}", field.dtype
         )
     };
-    // (`Field::from` unwraps a time zone it can't read: an error for a plugin's)
-    for f in fields.iter() {
-        DataType::check_arrow_time_zones(&f.dtype)?;
-    }
-    Ok(fields.iter().map(Field::from).collect())
+    Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from))
 }

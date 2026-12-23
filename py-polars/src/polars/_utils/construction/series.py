@@ -45,6 +45,7 @@ from polars.datatypes import (
     String,
     Struct,
     Time,
+    Union,
     Unknown,
     dtype_to_py_type,
     is_polars_dtype,
@@ -217,6 +218,16 @@ def sequence_to_pyseries(
         msg = "Map requires a key and a value type, e.g. `pl.Map(pl.String, pl.Int64)`"
         raise TypeError(msg)
 
+    elif isinstance(dtype, Union):
+        # Python values carry no variant; each goes to the only variant of its kind.
+        return PySeries.new_from_any_values_and_dtype(
+            name, values, dtype, strict=strict
+        )
+
+    elif dtype == Union:
+        msg = 'Union requires its variants, e.g. `pl.Union({"i": pl.Int64, "s": pl.String})`'
+        raise TypeError(msg)
+
     elif dtype == Struct:
         # This is very bad. Goes via rows? And needs to do outer nullability separate.
         # It also has two data passes.
@@ -337,6 +348,8 @@ def sequence_to_pyseries(
                 pyseries_list = [
                     None
                     if value is None
+                    else value._s
+                    if isinstance(value, pl.Series) and value.dtype == inner_dtype
                     else sequence_to_pyseries(
                         "",
                         value,
@@ -352,7 +365,7 @@ def sequence_to_pyseries(
                     name, values, dtype, strict=strict
                 )
             if dtype != pyseries.dtype():
-                pyseries = pyseries.cast(dtype, strict=False, wrap_numerical=False)
+                pyseries = pyseries.cast(dtype, strict=strict, wrap_numerical=False)
             return pyseries
 
     elif python_dtype == pl.Series:

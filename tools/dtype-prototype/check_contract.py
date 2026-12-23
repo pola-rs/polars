@@ -26,7 +26,9 @@ def test_recursive_diagnostic_boundaries():
     target = pl.Struct({"x": pl.List(pl.Decimal(2, 3))})
     with pytest.raises(ValueError, match=r'target\.field\["x"\]\.element: .*decimal'):
         resolve("cast", [pl.Null], target=target)
-    dup = pl.Struct([pl.Field("x", pl.Int32), pl.Field("x", pl.Int16)])
+    # Struct rejects duplicates at construction, but the field list remains mutable.
+    dup = pl.Struct({"x": pl.Int32})
+    dup.fields.append(pl.Field("x", pl.Int16))
     with pytest.raises(
         ValueError, match=r'operand\[0\]\.element\.field\["x"\]: duplicate'
     ):

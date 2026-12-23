@@ -30,9 +30,7 @@ pub(super) fn expand(root: &Expr, schema: &Schema) -> Option<Vec<Node>> {
     } else {
         "by_name"
     };
-    let names = selection.bind(fields.iter().map(|f| f.name()), |name| {
-        fields.iter().any(|f| f.name() == name)
-    })?;
+    let names = selection.bind(fields.iter_names(), |name| fields.contains(name))?;
     if names.is_empty() {
         return None;
     }

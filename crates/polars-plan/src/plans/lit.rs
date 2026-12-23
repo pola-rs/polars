@@ -1,7 +1,5 @@
 use std::hash::{Hash, Hasher};
 
-#[cfg(feature = "dtype-datetime")]
-use chrono::Datelike;
 #[cfg(feature = "temporal")]
 use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime};
 use polars_core::CHEAP_SERIES_HASH_LIMIT;
@@ -587,23 +585,10 @@ impl Literal for Null {
 }
 
 #[cfg(feature = "dtype-datetime")]
-fn in_nanoseconds_window(ndt: &NaiveDateTime) -> bool {
-    // ~584 year around 1970
-    !(ndt.year() > 2554 || ndt.year() < 1386)
-}
-
-#[cfg(feature = "dtype-datetime")]
 impl Literal for NaiveDateTime {
     fn lit(self) -> Expr {
-        if in_nanoseconds_window(&self) {
-            Expr::Literal(
-                Scalar::new_datetime(
-                    self.and_utc().timestamp_nanos_opt().unwrap(),
-                    TimeUnit::Nanoseconds,
-                    None,
-                )
-                .into(),
-            )
+        if let Some(value) = self.and_utc().timestamp_nanos_opt() {
+            Expr::Literal(Scalar::new_datetime(value, TimeUnit::Nanoseconds, None).into())
         } else {
             Expr::Literal(
                 Scalar::new_datetime(

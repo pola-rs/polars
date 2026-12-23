@@ -52,11 +52,12 @@ impl ListBuilderTrait for AnonymousOwnedListBuilder {
         let slf = std::mem::take(self);
         let inner_dtype_physical = inner_dtype
             .as_ref()
-            .map(|dt| dt.to_physical().to_arrow(CompatLevel::newest()));
+            .map(|dt| dt.to_physical_arrow(CompatLevel::newest()));
         let arr = slf.builder.finish(inner_dtype_physical.as_ref()).unwrap();
 
         let list_dtype_logical = match inner_dtype {
-            None => DataType::from_arrow_dtype(arr.dtype()),
+            // The chunks come from Series, so their struct field names are unique.
+            None => DataType::from_arrow_dtype(arr.dtype()).unwrap(),
             Some(dt) => DataType::List(Box::new(dt)),
         };
 

@@ -1,11 +1,11 @@
 use std::pin::Pin;
-#[cfg(feature = "python")]
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "python")]
+use futures::future::BoxFuture;
 use polars_buffer::Buffer;
 use polars_core::runtime::ASYNC;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
@@ -34,7 +34,7 @@ fn py_dsl_resolver_vtable() -> &'static PyDslResolverVTable {
 }
 
 pub struct PyDslResolverVTable {
-    pub extract_schema: fn(py: Python<'_>, schema: Py<PyAny>) -> PolarsResult<SchemaRef>,
+    pub extract_schema: fn(py: Python<'_>, schema: Py<PyAny>) -> PolarsResult<Arc<Schema>>,
     pub to_py_plexpr: fn(py: Python<'_>, expr: Expr) -> Py<PyAny>,
     pub extract_py_resolved_dsl:
         fn(py: Python<'_>, py_resolved_node: Py<PyAny>) -> PolarsResult<ResolvedDsl>,
@@ -173,7 +173,7 @@ impl DslResolverTrait for PythonDslResolver {
         #[cfg(feature = "python")] py_dsl_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,
-    ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<SchemaRef>> + Send>>> {
+    ) -> PolarsResult<BoxFuture<'static, PolarsResult<Arc<Schema>>>> {
         let schema_fn = Python::attach(|py| self.resolver.getattr(py, "schema"))?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
@@ -194,7 +194,7 @@ impl DslResolverTrait for PythonDslResolver {
         filters_eir: Buffer<ExprIR>,
         existing_resolved_version_key: Option<PlSmallStr>,
         expr_arena: &Arena<AExpr>,
-        resolver_schema: SchemaRef,
+        resolver_schema: Arc<Schema>,
         #[cfg(feature = "python")] py_dsl_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,

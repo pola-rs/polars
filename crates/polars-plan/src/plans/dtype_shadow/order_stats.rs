@@ -219,7 +219,7 @@ pub(super) fn infer(
                 return Err(invalid("value and count fields must have distinct names").at("name"));
             }
             let count = if *normalize { Float64 } else { IDX_DTYPE };
-            Ok(Struct(vec![
+            Ok(DataType::new_struct([
                 Field::new(field.clone(), dt.clone()),
                 Field::new(name.clone(), count),
             ]))

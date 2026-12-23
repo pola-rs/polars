@@ -1,3 +1,4 @@
+use std::mem::DropGuard;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
@@ -6,7 +7,6 @@ use polars_async::executor::{self, JoinHandle, TaskPriority};
 use polars_config::config;
 use polars_utils::relaxed_cell::RelaxedCell;
 use polars_utils::total_ord::TotalOrd;
-use polars_utils::with_drop::WithDrop;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore as AsyncSemaphore};
 
 // How much worse than the best achieved (sample) score are we willing to look
@@ -234,7 +234,7 @@ impl MemoryManager {
         )>,
         mut on_spawn: impl FnMut(JoinHandle<()>),
     ) {
-        let successful_spill = Arc::new(WithDrop::new(
+        let successful_spill = Arc::new(DropGuard::new(
             (AtomicBool::new(false), ctx.clone()),
             move |(success, weak_ctx)| {
                 if !success.load(Ordering::Relaxed) {

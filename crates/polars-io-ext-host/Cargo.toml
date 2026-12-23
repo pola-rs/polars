@@ -1,0 +1,41 @@
+[package]
+name = "polars-io-ext-host"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+publish = false
+repository = { workspace = true }
+description = "Host utilities for Polars I/O plugins."
+
+[dependencies]
+polars-arrow = { workspace = true, optional = true }
+polars-async = { workspace = true }
+polars-core = { workspace = true, optional = true }
+polars-error = { workspace = true }
+polars-io = { workspace = true, features = ["cloud"] }
+polars-io-ext-ffi = { workspace = true }
+polars-utils = { workspace = true }
+
+bytes = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+object_store = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+walkdir = { version = "2", optional = true }
+
+[features]
+default = []
+table-storage = ["dep:bytes", "dep:futures", "tokio/sync"]
+delta = [
+  "table-storage",
+  "dep:polars-arrow",
+  "dep:polars-core",
+  "dep:walkdir",
+  "polars-io/io_plugin_ffi_common",
+  "polars-core/dtype-struct",
+  "polars-io-ext-ffi/delta",
+]
+
+[lints]
+workspace = true

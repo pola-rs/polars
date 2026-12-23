@@ -3,7 +3,6 @@
 //!
 //! The handshake (`_polars_io_plugin_ids`, `_capsule(id)`) is shared by all Polars I/O plugins
 //! and never changes (see `polars_io_ext_ffi`).
-use std::ffi::CStr;
 use std::ptr::NonNull;
 
 use polars_io_ext_ffi::PluginId;
@@ -25,23 +24,10 @@ fn _capsule<'py>(py: Python<'py>, id: &str) -> PyResult<Bound<'py, PyCapsule>> {
     };
     let plugin: NonNull<std::ffi::c_void> = match plugin_id {
         PluginId::IcebergV1 => NonNull::from(&crate::iceberg::PLUGIN_V1).cast(),
+        PluginId::IcebergV2 => NonNull::from(&crate::iceberg::PLUGIN_V2).cast(),
     };
     // SAFETY: The struct is a static; the extension module is never unloaded.
     unsafe { PyCapsule::new_with_pointer(py, plugin, plugin_id.name()) }
-}
-
-/// Returns a capsule with the `iceberg.v1` contract under a different name, for testing the
-/// refusal of unknown IDs by Polars.
-#[pyfunction]
-fn _capsule_for_testing<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyCapsule>> {
-    let name: &'static CStr = Box::leak(
-        std::ffi::CString::new(name)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?
-            .into_boxed_c_str(),
-    );
-    unsafe {
-        PyCapsule::new_with_pointer(py, NonNull::from(&crate::iceberg::PLUGIN_V1).cast(), name)
-    }
 }
 
 /// The module name must match `module-name` of the wheel (see `pyproject.toml`).
@@ -59,6 +45,5 @@ fn polars_iceberg(m: &Bound<'_, PyModule>) -> PyResult<()> {
         PyTuple::new(m.py(), PLUGIN_IDS.iter().map(|id| id.as_str()))?,
     )?;
     m.add_function(wrap_pyfunction!(_capsule, m)?)?;
-    m.add_function(wrap_pyfunction!(_capsule_for_testing, m)?)?;
     Ok(())
 }

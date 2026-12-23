@@ -2,7 +2,7 @@
 use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::prelude::{DataType, PlSmallStr, sum_output_dtype};
 #[cfg(feature = "dtype-struct")]
-use polars_core::prelude::{Field, IDX_DTYPE, PlIndexSet};
+use polars_core::prelude::{IDX_DTYPE, Schema};
 use polars_core::utils::materialize_dyn_int;
 use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported};
 use serde_json::{Value, json};
@@ -163,16 +163,15 @@ fn named_fields(
     if names.len() != n {
         return Err(malformed("struct names do not match operands"));
     }
-    let mut seen = PlIndexSet::default();
-    let mut fields = Vec::with_capacity(n);
+    let mut fields = Schema::with_capacity(n);
     for (i, name) in names.iter().enumerate() {
         let name = name
             .as_ref()
             .ok_or_else(|| unsupported("original field name is unknown").operand(i))?;
-        if !seen.insert(name.as_str()) {
+        if fields.contains(name) {
             return Err(invalid("duplicate struct field name").operand(i));
         }
-        fields.push(Field::new(name.clone(), field_dtype(i)?));
+        fields.with_column(name.clone(), field_dtype(i)?);
     }
-    Ok(DataType::Struct(fields))
+    Ok(DataType::Struct(fields.into()))
 }

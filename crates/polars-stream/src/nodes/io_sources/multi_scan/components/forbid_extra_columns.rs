@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
+use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
-use polars_core::schema::{Schema, SchemaRef};
 use polars_error::PolarsResult;
 use polars_plan::dsl::{ColumnMapping, ExtraColumnsPolicy};
 
@@ -8,7 +10,7 @@ use crate::nodes::io_sources::multi_scan::components::errors::extra_column_err;
 #[derive(Debug, Clone)]
 pub enum ForbidExtraColumns {
     /// Full file schema in the IR.
-    Plain(SchemaRef),
+    Plain(Arc<Schema>),
     /// Full iceberg file schema in the IR.
     Iceberg(IcebergSchemaRef),
 }
@@ -16,7 +18,7 @@ pub enum ForbidExtraColumns {
 impl ForbidExtraColumns {
     pub fn opt_new(
         extra_columns_policy: &ExtraColumnsPolicy,
-        full_file_schema: &SchemaRef,
+        full_file_schema: &Arc<Schema>,
         column_mapping: Option<&ColumnMapping>,
     ) -> Option<Self> {
         if matches!(extra_columns_policy, ExtraColumnsPolicy::Ignore) {

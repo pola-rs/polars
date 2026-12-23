@@ -1,5 +1,5 @@
 use polars_compute::decimal::{DEC128_MAX_PREC, i128_to_dec128};
-use polars_core::prelude::{DataType, Field};
+use polars_core::prelude::{DataType, Schema};
 use polars_core::utils::get_time_units;
 use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported, validate_concrete};
 
@@ -87,8 +87,8 @@ fn null_shape_of(element: &DataType, needle: &DataType) -> bool {
         (Struct(a), Struct(b)) => {
             a.len() == b.len()
                 && a.iter()
-                    .zip(b)
-                    .all(|(a, b)| a.name() == b.name() && null_shape_of(a.dtype(), b.dtype()))
+                    .zip(b.iter())
+                    .all(|((left, a), (right, b))| left == right && null_shape_of(a, b))
         },
         _ => false,
     }
@@ -171,19 +171,17 @@ fn concat_element(a: &DataType, b: &DataType) -> Result<DataType, Diagnostic> {
                 List(element)
             }
         },
-        (Struct(a), Struct(b))
-            if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name() == b.name()) =>
-        {
-            let fields: Result<_, Diagnostic> = a
+        (Struct(a), Struct(b)) if a.iter_names().eq(b.iter_names()) => {
+            let fields: Result<Schema, Diagnostic> = a
                 .iter()
-                .zip(b)
-                .map(|(a, b)| {
-                    let dtype = concat_element(a.dtype(), b.dtype())
-                        .map_err(|e| e.at(format!("field[{:?}]", a.name())))?;
-                    Ok(Field::new(a.name().clone(), dtype))
+                .zip(b.iter_values())
+                .map(|((name, a), b)| {
+                    let dtype =
+                        concat_element(a, b).map_err(|e| e.at(format!("field[{name:?}]")))?;
+                    Ok((name.clone(), dtype))
                 })
                 .collect();
-            Struct(fields?)
+            Struct(fields?.into())
         },
         _ => return Err(unsupported("concat_list element coercion is not covered")),
     };

@@ -1743,7 +1743,12 @@ def test_struct_field_list_eval_17356() -> None:
                     {"name": "Alice", "age": 65, "car": "Volvo"},
                 ],
             ]
-        }
+        },
+        schema={
+            "items": pl.List(
+                pl.Struct({"name": pl.String, "age": pl.Int64, "car": pl.String})
+            )
+        },
     )
 
     assert df.select(
@@ -1755,7 +1760,7 @@ def test_struct_field_list_eval_17356() -> None:
     ).to_dict(as_series=False) == {
         "items": [
             [{"name": "JOHN", "age": 30, "car": "Mazda"}],
-            [{"name": "ALICE", "age": 65, "car": "Mazda"}],
+            [{"name": "ALICE", "age": 65, "car": "Volvo"}],
         ],
     }
 
@@ -2593,6 +2598,17 @@ def test_struct_eval_non_elementwise() -> None:
         {"s": [{"x": 10, "a": 3}, {"x": 30, "a": 2}, {"x": 60, "a": 1}]}
     )
     assert_frame_equal(out, expected)
+
+
+def test_struct_duplicate_field_names_raise() -> None:
+    with pytest.raises(DuplicateError, match="multiple fields with name 'a'"):
+        pl.Struct([pl.Field("a", pl.Int64), pl.Field("a", pl.String)])
+
+    lf = pl.LazyFrame({"s": [{"a": 1, "b": 2}]})
+    with pytest.raises(DuplicateError, match="multiple fields with name 'a'"):
+        lf.select(pl.col.s.struct.rename_fields(["a", "a"])).collect_schema()
+    with pytest.raises(DuplicateError, match="multiple fields with name 'z'"):
+        lf.select(pl.col.s.name.map_fields(lambda _: "z")).collect_schema()
 
 
 def test_struct_eval_raises_on_duplicate_field() -> None:

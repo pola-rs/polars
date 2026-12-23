@@ -39,6 +39,14 @@ impl fmt::Display for TreeFmtAExpr<'_> {
                 return f.write_char(')');
             },
             AExpr::Column(name) | AExpr::EvalColumn(name) => return write!(f, "col({name})"),
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(input) => {
+                return match input {
+                    UnionMatchCapture::Column(name) => write!(f, "col({name})"),
+                    UnionMatchCapture::Field(name) => write!(f, "field({name})"),
+                    UnionMatchCapture::Element => f.write_str("element()"),
+                };
+            },
             #[cfg(feature = "dtype-struct")]
             AExpr::StructField(name) => return write!(f, "field({name})"),
             AExpr::Literal(lv) => return write!(f, "lit({lv:?})"),
@@ -84,6 +92,8 @@ impl fmt::Display for TreeFmtAExpr<'_> {
             AExpr::Eval { .. } => "list.eval",
             #[cfg(feature = "dtype-struct")]
             AExpr::StructEval { variant, .. } => variant.to_name(),
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch { .. } => "union.match",
             AExpr::Function { function, .. } => return write!(f, "function: {function}"),
             #[cfg(feature = "dynamic_group_by")]
             AExpr::Rolling { .. } => "rolling",

@@ -1,9 +1,9 @@
 //! Native Iceberg scan planning plugin for Polars, released as the Python package
 //! `polars-iceberg`.
 //!
-//! Polars loads it through the contract `polars.io_plugin.iceberg.v1` of `polars_io_ext_ffi`; the
-//! planner lives in [`iceberg`]. With the `python` feature, [`python`] builds the extension
-//! module that exposes the contract as a PyCapsule.
+//! Polars loads it through the contracts `polars.io_plugin.iceberg.v1` and `.v2` of
+//! `polars_io_ext_ffi`; the planner lives in [`iceberg`]. With the `python` feature, [`python`]
+//! builds the extension module that exposes the contracts as PyCapsules.
 use std::any::Any;
 use std::panic::AssertUnwindSafe;
 

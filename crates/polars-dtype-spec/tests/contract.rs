@@ -47,10 +47,10 @@ fn native_caller_matches_the_python_contract_cases() {
     );
 
     let list = List(Box::new(Int16));
-    let record = Struct(vec![Field::new("x".into(), list.clone())]);
+    let record = DataType::new_struct([Field::new("x".into(), list.clone())]);
     check(Operation::Field("x".into()), &[Typed(record)], list);
     let nested = |a| {
-        List(Box::new(Struct(vec![
+        List(Box::new(DataType::new_struct([
             Field::new("a".into(), a),
             Field::new("b".into(), Int32),
         ])))
@@ -82,7 +82,12 @@ fn distinguish_unknown_null_malformed_metadata_and_rejection() {
     use DataType::*;
     use Operand::Typed;
 
-    let nested = |dt| List(Box::new(Struct(vec![Field::new("a".into(), dt)])));
+    let nested = |dt| List(Box::new(DataType::new_struct([Field::new("a".into(), dt)])));
+    // Duplicate names are rejected before the dtype can reach the resolver.
+    assert!(
+        DataType::try_new_struct([Field::new("v".into(), Int32), Field::new("v".into(), Int16),])
+            .is_err()
+    );
     let cases = [
         (
             Operation::ConcatArray,
@@ -100,15 +105,6 @@ fn distinguish_unknown_null_malformed_metadata_and_rejection() {
             "target.element.field[\"a\"]: invalid decimal precision or scale",
         ),
         (
-            Operation::ConcatArray,
-            vec![Typed(nested(Struct(vec![
-                Field::new("v".into(), Int32),
-                Field::new("v".into(), Int16),
-            ])))],
-            DiagnosticKind::Malformed,
-            "operand[0].element.field[\"a\"].field[\"v\"]: duplicate struct field",
-        ),
-        (
             Operation::Covariance,
             vec![Typed(Unknown(Default::default()))],
             DiagnosticKind::Malformed,
@@ -116,10 +112,10 @@ fn distinguish_unknown_null_malformed_metadata_and_rejection() {
         ),
         (
             Operation::Cast {
-                target: nested(Struct(vec![Field::new("b".into(), Null)])),
+                target: nested(DataType::new_struct([Field::new("b".into(), Null)])),
                 strict: true,
             },
-            vec![Typed(nested(Struct(vec![])))],
+            vec![Typed(nested(DataType::new_struct([])))],
             DiagnosticKind::Invalid,
             "target.element.field[\"a\"]: strict cast requires the same ordered fields",
         ),

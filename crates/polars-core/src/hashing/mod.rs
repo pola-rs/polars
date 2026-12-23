@@ -1,9 +1,7 @@
-mod identity;
 pub(crate) mod vector_hasher;
 
-use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::hash::Hash;
 
-pub use identity::*;
 pub use vector_hasher::*;
 
 // We must strike a balance between cache

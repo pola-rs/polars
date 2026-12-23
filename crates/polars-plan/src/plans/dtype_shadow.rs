@@ -149,8 +149,8 @@ fn describe(d: &DataType) -> Value {
         List(inner) if inner.is_primitive_numeric() => json!(format!("List({inner:?})")),
         List(inner) => json!({"List": describe(inner)}),
         Array(inner, width) => json!({"Array": [describe(inner), width]}),
-        Struct(fields) => json!({"Struct": fields.iter().map(|f|
-            json!([f.name().as_str(), describe(f.dtype())])).collect::<Vec<_>>()}),
+        Struct(fields) => json!({"Struct": fields.iter().map(|(name, dtype)|
+            json!([name.as_str(), describe(dtype)])).collect::<Vec<_>>()}),
         Decimal(p, s) => json!({"Decimal": [p, s]}),
         Duration(unit) => json!({"Duration": unit.to_ascii()}),
         Datetime(unit, tz) => {
@@ -589,6 +589,8 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
                 },
                 // Outside the currently observed families. Keep this explicit: a new DSL
                 // operation must either acquire a rule or be recorded as unobserved.
+                #[cfg(feature = "dtype-union")]
+                F::UnionExpr(_) => None,
                 F::Sql(_) | F::FoldHorizontal { .. } | F::ReduceHorizontal { .. } => None,
                 F::Mm3Hash | F::RaiseError | F::ToPhysical | F::RowEncode { .. } => {
                     Some(representation_node(function, args))
@@ -747,6 +749,8 @@ fn call(expr: &Expr, scope: Binding<'_>, depth: usize) -> Option<Node> {
         Expr::Field(_) => None,
         #[cfg(feature = "dtype-struct")]
         Expr::StructEval { .. } => evaluation::call(expr, scope, depth),
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch { .. } => None,
         #[cfg(feature = "dynamic_group_by")]
         Expr::Rolling { .. } => window::call(expr, scope, depth),
         Expr::Over { .. } => window::call(expr, scope, depth),
@@ -991,7 +995,7 @@ fn comparable(d: &DataType) -> bool {
     match d {
         Unknown(_) => false,
         Array(inner, _) | List(inner) => comparable(inner),
-        Struct(fields) => fields.iter().all(|f| comparable(f.dtype())),
+        Struct(fields) => fields.iter_values().all(comparable),
         #[cfg(feature = "dtype-map")]
         Map(k, v) => comparable(k) && comparable(v),
         _ => {

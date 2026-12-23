@@ -24,6 +24,7 @@ DTYPE_SOURCE = Path("crates/polars-core/src/datatypes/dtype.rs")
 EXCLUDED = {
     "Object": "outside built-in metadata admission",
     "Extension": "outside trusted built-in metadata admission",
+    "Union": "variant metadata not yet admitted by the shadow checker",
     "Unknown": "not a concrete constructor",
 }
 # Slice policy, not a second operation inventory.

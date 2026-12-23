@@ -1631,7 +1631,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                         )];
                         max_horizontal_inputs
                             .push(ExprIR::from_column_name(name.clone(), self.expr_arena));
-                        new_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
+                        new_output_schema.with_column(name.clone(), DataType::IDX_DTYPE);
 
                         let select_ir_node = storage.add(IR::Select {
                             input: *input_ir_node,
@@ -1976,7 +1976,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     for (name, selection) in predicate_selection.drain(..) {
                         Arc::make_mut(&mut scan_projected_schema)
-                            .insert(name.clone(), scan_schema.get(&name).unwrap().clone());
+                            .with_column(name.clone(), scan_schema.get(&name).unwrap().clone());
                         if select_fields {
                             scan_selection.insert_merged(name, selection);
                         }
@@ -2591,8 +2591,7 @@ fn scan_supports_field_selection(
         // Expanded after projection pushdown (`pl.scan_delta`, `pl.scan_iceberg`), keeping the
         // field selection; an expansion that can't read it is narrowed after the scan
         // (`narrow_expanded_dataset_scan`).
-        #[cfg(feature = "python")]
-        FileScanIR::PythonDataset { .. } => true,
+        FileScanIR::Dataset { .. } => true,
         _ => false,
     }
 }
@@ -2600,7 +2599,6 @@ fn scan_supports_field_selection(
 /// After a dataset scan at `node` is expanded: if the expanded source can't read the field
 /// selection made for it (e.g. a Python scan fallback), the selection is cleared and the scan's
 /// output narrowed by a `select` above it, keeping the pruned dtypes the plan was made with.
-#[cfg(feature = "python")]
 pub(super) fn narrow_expanded_dataset_scan(
     node: Node,
     ir_arena: &mut Arena<IR>,
@@ -2617,7 +2615,7 @@ pub(super) fn narrow_expanded_dataset_scan(
         return;
     };
     if unified_scan_args.field_selection.is_none()
-        || (!matches!(scan_type.as_ref(), FileScanIR::PythonDataset { .. })
+        || (!matches!(scan_type.as_ref(), FileScanIR::Dataset { .. })
             && scan_supports_field_selection(scan_type, unified_scan_args))
     {
         return;
@@ -2701,6 +2699,23 @@ fn set_scan_projection(
         Arc::make_mut(&mut file_info.schema).shift_remove(&name);
     }
 
+    if let Some(name) = unified_scan_args
+        .file_row_position
+        .take_if(|name| !projection_schema.contains(name))
+    {
+        Arc::make_mut(&mut file_info.schema).shift_remove(&name);
+    }
+
+    if let Some(file_ids) = (unified_scan_args.source_metadata.file_ids.as_ref())
+        .filter(|f| !projection_schema.contains(&f.name))
+    {
+        Arc::make_mut(&mut file_info.schema).shift_remove(&file_ids.name);
+    }
+
+    // Unread lineage names stay in the schema: they can name file columns.
+    (unified_scan_args.source_metadata).retain_columns(|name| projection_schema.contains(name));
+
+    let unread: Vec<&PlSmallStr> = unified_scan_args.unread_derived_columns().collect();
     unified_scan_args.projection = Some(
         projection_schema
             .iter_names()
@@ -2717,7 +2732,7 @@ fn set_scan_projection(
                     return false;
                 }
 
-                true
+                !unread.contains(name)
             })
             .cloned()
             .collect(),
@@ -2733,7 +2748,7 @@ fn small_dummy_column(name: PlSmallStr, height: usize) -> Column {
     // Prefer 0-field struct if possible, as it doesn't need validity allocation when
     // materialized.
     #[cfg(feature = "dtype-struct")]
-    let dtype = DataType::Struct(Vec::new());
+    let dtype = DataType::Struct(Default::default());
     #[cfg(not(feature = "dtype-struct"))]
     let dtype = DataType::Null;
 
@@ -2779,6 +2794,8 @@ fn extract_len_nodes(
 
             // References the data of the input frame.
             AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => return false,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructField(_) => return false,
 
@@ -2787,6 +2804,8 @@ fn extract_len_nodes(
             AExpr::Eval { .. } | AExpr::Over { .. } => return false,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructEval { .. } => return false,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch { .. } => return false,
             #[cfg(feature = "dynamic_group_by")]
             AExpr::Rolling { .. } => return false,
 

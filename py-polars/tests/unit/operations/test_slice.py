@@ -380,7 +380,7 @@ def test_slice_pushdown_pushes_past_fallible(
     base_query: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Ensure baseline fails
-    with pytest.raises(ComputeError, match="index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="index is out of bounds"):
         base_query.collect()
 
     q = base_query.head(1)
@@ -388,7 +388,7 @@ def test_slice_pushdown_pushes_past_fallible(
     plan = q.explain()
     assert plan.index("BARRIER") > plan.index("SLICE") > plan.index("MARKER")
 
-    with pytest.raises(ComputeError, match="index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="index is out of bounds"):
         q.collect()
 
     # We allow slice 0 to pass fallible

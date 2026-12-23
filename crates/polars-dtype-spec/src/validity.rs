@@ -1,5 +1,5 @@
 use polars_compute::decimal::dec128_verify_prec_scale;
-use polars_core::prelude::{DataType, InitHashMaps, PlHashSet, TimeZone};
+use polars_core::prelude::{DataType, TimeZone};
 
 use super::{Diagnostic, DiagnosticKind, Operation, Resolution, malformed, unsupported};
 
@@ -38,16 +38,9 @@ fn validate_metadata(dtype: &DataType, all_builtins: bool) -> Result<(), Diagnos
         Array(inner, _) | List(inner) => {
             validate_metadata(inner, all_builtins).map_err(|e| e.at("element"))
         },
-        Struct(fields) => {
-            let mut names = PlHashSet::with_capacity(fields.len());
-            for f in fields {
-                if !names.insert(f.name()) {
-                    return Err(malformed("duplicate struct field").field(f.name()));
-                }
-                validate_metadata(f.dtype(), all_builtins).map_err(|e| e.field(f.name()))?;
-            }
-            Ok(())
-        },
+        Struct(fields) => fields.iter().try_for_each(|(name, dtype)| {
+            validate_metadata(dtype, all_builtins).map_err(|e| e.field(name))
+        }),
         Decimal(p, s) => dec128_verify_prec_scale(*p, *s)
             .map_err(|_| malformed("invalid decimal precision or scale")),
         Boolean

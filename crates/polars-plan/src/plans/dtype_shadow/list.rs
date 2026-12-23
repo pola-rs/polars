@@ -127,12 +127,9 @@ fn infer_list(
         #[cfg(feature = "list_to_struct")]
         (L::ToStruct(names), []) => {
             super::check_field_names(names)?;
-            Ok(Struct(
-                names
-                    .iter()
-                    .map(|name| polars_core::prelude::Field::new(name.clone(), inner.clone()))
-                    .collect(),
-            ))
+            Ok(DataType::new_struct(names.iter().map(|name| {
+                polars_core::prelude::Field::new(name.clone(), inner.clone())
+            })))
         },
         #[cfg(feature = "dtype-map")]
         (L::ToMap, []) => inner

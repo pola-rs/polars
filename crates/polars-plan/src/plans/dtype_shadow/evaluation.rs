@@ -1,6 +1,6 @@
-use polars_core::prelude::{DataType, PlSmallStr, Schema};
 #[cfg(feature = "dtype-struct")]
-use polars_core::prelude::{Field, PlIndexMap};
+use polars_core::prelude::PlIndexSet;
+use polars_core::prelude::{DataType, PlSmallStr, Schema};
 use polars_dtype_spec::{
     Diagnostic, DiagnosticKind, Operand, invalid, unsupported, validate_concrete,
 };
@@ -22,7 +22,7 @@ pub(super) enum Binding<'a> {
     },
     #[cfg(feature = "dtype-struct")]
     Fields {
-        fields: &'a [Field],
+        fields: &'a Schema,
         frame_columns: Option<&'a Schema>,
     },
 }
@@ -88,14 +88,14 @@ pub(super) fn binding(expr: &Expr, scope: Binding<'_>) -> Option<Node> {
             let [name] = names.as_ref() else {
                 return Some(Node::gap("multiple field bindings need expansion"));
             };
-            let field = fields.iter().find(|f| f.name() == name);
+            let field = fields.get(name);
             Some(Node {
                 name: Some(name.clone()),
                 single: true,
-                operand: field.map(|f| Operand::Typed(f.dtype().clone())),
+                operand: field.cloned().map(Operand::Typed),
                 description: match field {
-                    Some(f) => {
-                        json!({"binding": "field", "field": name.as_str(), "dtype": describe(f.dtype())})
+                    Some(dtype) => {
+                        json!({"binding": "field", "field": name.as_str(), "dtype": describe(dtype)})
                     },
                     None => json!({
                         "binding": "field",
@@ -468,28 +468,24 @@ fn struct_eval(
                 .iter()
                 .map(|expr| scoped_body(expr, scope, depth + 1).0),
         );
-        let mut selected = PlIndexMap::default();
+        let mut output = if variant == StructEvalVariant::WithFields {
+            fields.as_ref().clone()
+        } else {
+            Schema::with_capacity(bodies.len())
+        };
+        let mut selected = PlIndexSet::default();
         for (i, body) in bodies.iter().enumerate() {
             let dtype = dtype(body, i + 1)?;
             let name = body
                 .name
                 .as_ref()
                 .ok_or_else(|| unsupported("scoped field has no name"))?;
-            if selected.insert(name, dtype).is_some() {
+            if !selected.insert(name) {
                 return Err(invalid("duplicate field name in struct evaluation").operand(i + 1));
             }
+            output.with_column(name.clone(), dtype.clone());
         }
-        let mut output = PlIndexMap::default();
-        if variant == StructEvalVariant::WithFields {
-            output.extend(fields.iter().map(|f| (f.name(), f.dtype())));
-        }
-        output.extend(selected);
-        Ok(DataType::Struct(
-            output
-                .into_iter()
-                .map(|(name, dtype)| Field::new(name.clone(), dtype.clone()))
-                .collect(),
-        ))
+        Ok(DataType::Struct(output.into()))
     })();
     finish(variant.to_name(), json!({}), payload, bodies, output)
 }

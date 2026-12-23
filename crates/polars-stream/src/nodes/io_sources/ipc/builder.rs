@@ -1,14 +1,16 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use polars_arrow::io::ipc::read::FileMetadata;
 use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::config;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 #[cfg(feature = "ipc")]
 use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
+use polars_io::configs::cloud_footer_read_size;
 use polars_io::ipc::IpcScanOptions;
 use polars_plan::dsl::{ScanFieldSelection, ScanSource};
 #[cfg(feature = "ipc")]
@@ -25,11 +27,14 @@ use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::Reader
 pub struct IpcReaderBuilder {
     pub first_metadata: Option<Arc<FileMetadata>>,
     pub options: Arc<IpcScanOptions>,
+    /// Bytes to read from the end of a file in the first request for its footer. `None` uses
+    /// `POLARS_CLOUD_FOOTER_READ_SIZE`.
+    pub footer_read_size: Option<NonZeroUsize>,
     /// Struct fields to read of the columns not read whole.
     pub field_selection: Option<Arc<ScanFieldSelection>>,
     /// The full schema of the scan, set with `field_selection`. The pruned struct columns are
     /// checked against it as if read whole, so that the cast policies raise as they would then.
-    pub scan_schema: Option<SchemaRef>,
+    pub scan_schema: Option<Arc<Schema>>,
     pub pipeline_budget: std::sync::OnceLock<PipelineBudget>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
@@ -41,6 +46,7 @@ impl std::fmt::Debug for IpcReaderBuilder {
         f.debug_struct("IpcBuilder")
             .field("first_metadata", &self.first_metadata)
             .field("options", &self.options)
+            .field("footer_read_size", &self.footer_read_size)
             .field("field_selection", &self.field_selection)
             .field("scan_schema", &self.scan_schema)
             .field("pipeline_budget", &self.pipeline_budget)
@@ -57,7 +63,13 @@ impl FileReaderBuilder for IpcReaderBuilder {
     fn reader_capabilities(&self) -> PolarsResult<ReaderCapabilities> {
         use ReaderCapabilities as RC;
 
-        Ok(RC::ROW_INDEX | RC::PRE_SLICE | RC::UNORDERED_FILES)
+        let mut capabilities = RC::ROW_INDEX | RC::PRE_SLICE | RC::UNORDERED_FILES;
+        // The reader only uses a predicate to skip whole record batches by the footer
+        // statistics. It does not filter rows within the record batches it reads, hence partial.
+        if self.options.use_footer_statistics {
+            capabilities |= RC::PARTIAL_FILTER;
+        }
+        Ok(capabilities)
     }
 
     fn set_execution_state(&self, execution_state: &crate::execute::StreamingExecutionState) {
@@ -122,6 +134,9 @@ impl FileReaderBuilder for IpcReaderBuilder {
             scan_source,
             cloud_options,
             config,
+            footer_read_size: self
+                .footer_read_size
+                .map_or_else(cloud_footer_read_size, NonZeroUsize::get),
             field_selection: self.field_selection.clone(),
             scan_schema: self.scan_schema.clone(),
             metadata,

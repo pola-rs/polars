@@ -148,17 +148,11 @@ pub(super) fn infer(f: &StringFunction, inputs: &[Operand]) -> Result<DataType, 
             // The DSL caches a dtype, but it is derived from the regex and not the contract.
             let regex = polars_utils::regex_cache::compile_regex(pat)
                 .map_err(|_| invalid("invalid capture regex").at("pattern"))?;
-            Ok(Struct(
-                regex
-                    .capture_names()
-                    .enumerate()
-                    .skip(1)
-                    .map(|(i, name)| {
-                        let name = name.map_or_else(|| i.to_string().into(), Into::into);
-                        Field::new(name, String)
-                    })
-                    .collect(),
-            ))
+            DataType::try_new_struct(regex.capture_names().enumerate().skip(1).map(|(i, name)| {
+                let name = name.map_or_else(|| i.to_string().into(), Into::into);
+                Field::new(name, String)
+            }))
+            .map_err(|_| invalid("duplicate capture field name").at("pattern"))
         },
         #[cfg(feature = "string_to_integer")]
         S::ToInteger { dtype, .. } => {
@@ -337,7 +331,7 @@ fn split_fields(width: usize) -> Result<DataType, Diagnostic> {
     for i in 0..width {
         fields.push(Field::new(format!("field_{i}").into(), DataType::String));
     }
-    Ok(DataType::Struct(fields))
+    Ok(DataType::new_struct(fields))
 }
 
 fn check_format(operand: &Operand, spec: Option<&str>) -> Result<(), Diagnostic> {
@@ -390,8 +384,8 @@ fn json_target(dtype: &DataType) -> Result<(), Diagnostic> {
         #[cfg(feature = "dtype-array")]
         Array(inner, _) => json_target(inner).map_err(|e| e.at("element")),
         #[cfg(feature = "dtype-struct")]
-        Struct(fields) => fields.iter().try_for_each(|f| {
-            json_target(f.dtype()).map_err(|e| e.at(format!("field[{:?}]", f.name())))
+        Struct(fields) => fields.iter().try_for_each(|(name, dtype)| {
+            json_target(dtype).map_err(|e| e.at(format!("field[{name:?}]")))
         }),
         Null | Boolean | String | Date | Time | Datetime(..) | Duration(_) => Ok(()),
         #[cfg(feature = "dtype-decimal")]

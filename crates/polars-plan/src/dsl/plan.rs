@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use join::JoinCondition;
 #[cfg(feature = "pivot")]
 use polars_core::frame::PivotColumnNaming;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_utils::arena::Node;
 #[cfg(feature = "serde")]
 use polars_utils::pl_serialize;
@@ -59,7 +60,7 @@ pub enum DslPlan {
     /// In memory DataFrame
     DataFrameScan {
         df: Arc<DataFrame>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     /// Polars' `select` operation, this can mean projection, but also full data access.
     Select {
@@ -75,7 +76,7 @@ pub enum DslPlan {
         aggs: Vec<Expr>,
         maintain_order: bool,
         options: Arc<GroupbyOptions>,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
     },
     /// Join operation
     Join {
@@ -102,7 +103,7 @@ pub enum DslPlan {
         /// The schema to match to.
         ///
         /// This is also always the output schema.
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
 
         per_column: Arc<[MatchToSchemaPerColumn]>,
 
@@ -110,7 +111,7 @@ pub enum DslPlan {
     },
     PipeWithSchema {
         input: Arc<[DslPlan]>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
         /// Output of `callback`, so that converting this plan again does not need to convert the
         /// inputs and call `callback` again.
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
@@ -187,7 +188,7 @@ pub enum DslPlan {
     /// The rows of the round before, inside the `step` of the `Recursive` with this `id`.
     WorkingTable {
         id: UniqueId,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     /// A SQL query that is resolved during DSL -> IR conversion.
     SQL {
@@ -197,6 +198,8 @@ pub enum DslPlan {
         /// The catalog tables the query reads: the name the query wrote, the table's full name
         /// (catalog, namespace, table) and its scan.
         catalog_tables: Vec<crate::dsl::SqlCatalogTable>,
+        /// The credential provider of the paths the query reads or writes.
+        default_credential_provider: Option<DefaultCredentialProvider>,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
         cached_stmt: crate::dsl::CachedSqlStatement,
     },
@@ -211,7 +214,7 @@ pub enum DslPlan {
     },
     Resolver {
         resolver: Arc<DslResolver>,
-        resolver_schema: Arc<Mutex<Option<SchemaRef>>>,
+        resolver_schema: Arc<Mutex<Option<Arc<Schema>>>>,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip, default))]
         resolved_cache: Arc<Mutex<PlIndexMap<ResolveDslArgs, ResolvedDsl>>>,
     },
@@ -252,7 +255,7 @@ impl Clone for DslPlan {
             Self::MergeSorted { input_left, input_right, key, maintain_order } => Self::MergeSorted { input_left: input_left.clone(), input_right: input_right.clone(), key: key.clone(), maintain_order: *maintain_order },
             Self::Recursive { anchor, step, id, round_local_caches } => Self::Recursive { anchor: anchor.clone(), step: step.clone(), id: *id, round_local_caches: round_local_caches.clone() },
             Self::WorkingTable { id, schema } => Self::WorkingTable { id: *id, schema: schema.clone() },
-            Self::SQL { query, relations, catalog_tables, cached_stmt } => Self::SQL { query: query.clone(), relations: relations.clone(), catalog_tables: catalog_tables.clone(), cached_stmt: cached_stmt.clone() },
+            Self::SQL { query, relations, catalog_tables, default_credential_provider, cached_stmt } => Self::SQL { query: query.clone(), relations: relations.clone(), catalog_tables: catalog_tables.clone(), default_credential_provider: *default_credential_provider, cached_stmt: cached_stmt.clone() },
             Self::IR {node, dsl, version, opt_flags} => Self::IR {node: *node, dsl: dsl.clone(), version: *version, opt_flags: *opt_flags},
             Self::Resolver { resolver, resolver_schema, resolved_cache } => Self::Resolver { resolver: resolver.clone(), resolver_schema: resolver_schema.clone(), resolved_cache: resolved_cache.clone() },
         }
@@ -451,6 +454,7 @@ impl DslPlan {
 
         // Wrapper so we get DslPlan in the $defs.
         #[derive(schemars::JsonSchema)]
+        #[allow(dead_code)]
         struct DslPlanWrapper(DslPlan);
 
         let mut schema = SchemaSettings::default()

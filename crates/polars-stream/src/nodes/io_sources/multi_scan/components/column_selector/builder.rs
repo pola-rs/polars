@@ -1,5 +1,5 @@
 use polars_core::chunked_array::cast::CastOptions;
-use polars_core::prelude::{Column, DataType, InitHashMaps, IntoColumn as _, PlHashMap, PlHashSet};
+use polars_core::prelude::{Column, DataType, IntoColumn as _, PlHashSet};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{IcebergColumn, IcebergColumnType, LIST_ELEMENT_DEFAULT_ID};
@@ -91,63 +91,30 @@ impl ColumnSelectorBuilder {
                 return mismatch_err("");
             };
 
-            // Construct index lookups. We don't construct a full schema here to avoid recursive
-            // cloning of nested DataTypes.
-            let mut target_fields_lookup: PlHashMap<&str, usize> =
-                PlHashMap::with_capacity(target_fields.len());
-            let mut incoming_fields_lookup: PlHashMap<&str, usize> =
-                PlHashMap::with_capacity(target_fields.len());
-
-            for (i, field) in target_fields.iter().enumerate() {
-                if target_fields_lookup.contains_key(field.name.as_str()) {
-                    polars_bail!(
-                        ComputeError:
-                        "duplicate struct field '{}'",
-                        &field.name,
-                    )
-                }
-
-                target_fields_lookup.insert(field.name.as_str(), i);
-            }
-
-            for (i, field) in incoming_fields.iter().enumerate() {
-                if incoming_fields_lookup.contains_key(field.name.as_str()) {
-                    polars_bail!(
-                        ComputeError:
-                        "duplicate struct field '{}'",
-                        &field.name,
-                    )
-                }
-
-                incoming_fields_lookup.insert(field.name.as_str(), i);
-            }
-
             if matches!(
                 &self.cast_columns_policy.extra_struct_fields,
                 ExtraColumnsPolicy::Raise
             ) && let Some(extra_field) = incoming_fields
-                .iter()
-                .find(|x| !target_fields_lookup.contains_key(x.name().as_str()))
+                .iter_names()
+                .find(|name| !target_fields.contains(name))
             {
                 return mismatch_err(&format!(
-                    "encountered extra struct field: {}, \
+                    "encountered extra struct field: {extra_field}, \
                     hint: specify this field in the schema, or pass \
                     cast_options=pl.ScanCastOptions(extra_struct_fields='ignore')",
-                    extra_field.name(),
                 ));
             }
 
             let mut field_selectors: Vec<ColumnSelector> = Vec::with_capacity(target_fields.len());
             let mut is_input_passthrough = incoming_fields.len() == target_fields.len();
 
-            for (output_index, output_field) in target_fields.iter().enumerate() {
-                let selector = if let Some(incoming_index) = incoming_fields_lookup
-                    .get(output_field.name().as_str())
-                    .copied()
+            for (output_index, output_field) in target_fields.iter_field_refs().enumerate() {
+                let selector = if let Some((incoming_index, _, incoming_field_dtype)) =
+                    incoming_fields.get_full(output_field.name())
                 {
                     self.attach_transforms(
                         ColumnSelector::Position(incoming_index),
-                        incoming_fields[incoming_index].dtype(),
+                        incoming_field_dtype,
                         output_field.dtype(),
                         output_field.name().as_str(),
                     )?
@@ -273,7 +240,7 @@ impl ColumnSelectorBuilder {
             };
 
             // Mirrors what `should_cast_column` does for non-streaming scans.
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
+            let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
 
@@ -300,6 +267,23 @@ impl ColumnSelectorBuilder {
             }
 
             return Ok(selector);
+        }
+
+        // A union only widens, which never turns a value null.
+        #[cfg(feature = "dtype-union")]
+        if target_dtype.is_union() {
+            return if incoming_dtype == target_dtype {
+                Ok(input_selector)
+            } else if incoming_dtype.widens_to(target_dtype) {
+                Ok(ColumnTransform::Cast {
+                    dtype: target_dtype.clone(),
+                    options: CastOptions::NonStrict,
+                    preserves_null_count: true,
+                }
+                .into_selector(input_selector))
+            } else {
+                mismatch_err("Union variants do not widen to the target's")
+            };
         }
 
         // Eq here should be cheap as we have intercepted all nested types above.
@@ -565,13 +549,16 @@ impl ColumnSelectorBuilder {
                                 MissingColumnsPolicy::Insert => {
                                     ColumnSelector::Constant(Box::new((
                                         output_column.name.clone(),
-                                        iceberg_default_value_provider
+                                        match iceberg_default_value_provider
                                             .map(|x| build_iceberg_default_value(x, output_column))
                                             .transpose()?
                                             .flatten()
-                                            .unwrap_or_else(|| {
-                                                Scalar::null(output_column.type_.to_polars_dtype())
-                                            }),
+                                        {
+                                            Some(default) => default,
+                                            None => {
+                                                Scalar::null(output_column.type_.to_polars_dtype()?)
+                                            },
+                                        },
                                     )))
                                 },
                                 MissingColumnsPolicy::Raise => {
@@ -675,11 +662,11 @@ impl ColumnSelectorBuilder {
                             return mismatch_err("physical ID mismatch for map values column");
                         }
 
-                        let incoming_key_dtype = incoming_key.type_.to_polars_dtype();
-                        let target_key_dtype = target_key.type_.to_polars_dtype();
+                        let incoming_key_dtype = incoming_key.type_.to_polars_dtype()?;
+                        let target_key_dtype = target_key.type_.to_polars_dtype()?;
 
                         let Ok(cast_key) =
-                            incoming_key_dtype.matches_schema_type(&target_key_dtype)
+                            incoming_key_dtype.matches_map_key_type(&target_key_dtype)
                         else {
                             return mismatch_err("Map key types are not castable");
                         };
@@ -697,7 +684,7 @@ impl ColumnSelectorBuilder {
 
                         if cast_key {
                             selector = ColumnTransform::Cast {
-                                dtype: target_column.type_.to_polars_dtype(),
+                                dtype: target_column.type_.to_polars_dtype()?,
                                 options: CastOptions::NonStrict,
                                 // Conservative.
                                 preserves_null_count: false,
@@ -718,6 +705,21 @@ impl ColumnSelectorBuilder {
                     else {
                         return mismatch_err("");
                     };
+
+                    // Iceberg has no unsigned types, but PyIceberg writes Arrow uint32/uint64
+                    // as unsigned Parquet fields of an int/long column. Values that don't fit
+                    // are invalid, so cast strictly.
+                    if matches!(
+                        (incoming_dtype, target_dtype),
+                        (DataType::UInt32, DataType::Int32) | (DataType::UInt64, DataType::Int64)
+                    ) {
+                        return Ok(ColumnTransform::Cast {
+                            dtype: target_dtype.clone(),
+                            options: CastOptions::Strict,
+                            preserves_null_count: true,
+                        }
+                        .into_selector(input_selector));
+                    }
 
                     // Primitive type defers to the native `attach_transforms()` function.
                     self.attach_transforms(
@@ -844,7 +846,7 @@ pub fn build_iceberg_default_value_impl(
                     assert_eq!(default.len(), 1);
                     default.with_name(field.name.clone())
                 } else {
-                    Column::full_null(field.name.clone(), 1, &field.type_.to_polars_dtype())
+                    Column::full_null(field.name.clone(), 1, &field.type_.to_polars_dtype()?)
                 });
             }
 

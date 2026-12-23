@@ -1,11 +1,10 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_ooc::{LeastRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
 
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::SourceToken;
 
 enum ReverseState {
@@ -27,10 +26,10 @@ pub struct ReverseNode {
 }
 
 impl ReverseNode {
-    pub fn new(task_metrics: Option<Arc<TaskMetricAggregator>>) -> ReverseNode {
+    pub fn new(metrics: &NodeMetricsRegistry) -> ReverseNode {
         ReverseNode {
             state: ReverseState::Buffering(Buffer::default()),
-            spill_ctx: LeastRecentSpillContext::new("reverse".into(), task_metrics),
+            spill_ctx: metrics.spill_context("reverse".into(), LeastRecentSpillContext::new),
         }
     }
 }

@@ -87,8 +87,8 @@ pub trait Utf8JsonPathImpl: AsString {
             .take(number_of_rows.unwrap_or(ca.len()));
 
         polars_json::ndjson::infer_iter(values_iter)
-            .map(|d| DataType::from_arrow_dtype(&d))
             .map_err(|e| polars_err!(ComputeError: "error inferring JSON: {}", e))
+            .and_then(|d| DataType::from_arrow_dtype(&d))
     }
 
     /// Extracts a typed-JSON value for each row in the StringChunked
@@ -101,7 +101,7 @@ pub trait Utf8JsonPathImpl: AsString {
         // Ignore extra fields instead of erroring if the dtype was explicitly given.
         let allow_extra_fields_in_struct = dtype.is_some();
         let decode_dtype = match &dtype {
-            // Decode enums, categoricals and maps as their decode dtype, and rebuild later.
+            // Decode enums, categoricals, maps and unions as their decode dtype, and rebuild later.
             Some(dt) => dt.json_decode_dtype(),
             None => ca.json_infer(infer_schema_len)?,
         };
@@ -121,10 +121,14 @@ pub trait Utf8JsonPathImpl: AsString {
             ca.len(),
             allow_extra_fields_in_struct,
         )
-        .map_err(|e| polars_err!(ComputeError: "error deserializing JSON: {}", e))?;
-        let s = Series::try_from((PlSmallStr::EMPTY, array))?;
-        match dtype {
-            Some(dt) => s.from_json_decoded(&dt, false),
+        .map_err(|e| polars_err!(ComputeError: "error deserializing JSON: {}", e));
+        let union_context = |e| match &dtype {
+            Some(dt) => dt.json_union_context(e, ""),
+            None => e,
+        };
+        let s = Series::try_from((PlSmallStr::EMPTY, array.map_err(union_context)?))?;
+        match &dtype {
+            Some(dt) => s.from_json_decoded(dt, false).map_err(union_context),
             None => Ok(s),
         }
     }
@@ -193,8 +197,8 @@ mod tests {
         );
         let ca = s.str().unwrap();
 
-        let inner_dtype = DataType::Struct(vec![Field::new("c".into(), DataType::Int64)]);
-        let expected_dtype = DataType::Struct(vec![
+        let inner_dtype = DataType::new_struct([Field::new("c".into(), DataType::Int64)]);
+        let expected_dtype = DataType::new_struct(vec![
             Field::new("a".into(), DataType::Int64),
             Field::new("b".into(), DataType::List(Box::new(inner_dtype))),
         ]);

@@ -191,8 +191,8 @@ fn null_shape_matches(element: &DataType, needle: &DataType) -> bool {
             ef.len() == nf.len()
                 && ef
                     .iter()
-                    .zip(nf)
-                    .all(|(e, n)| e.name() == n.name() && null_shape_matches(e.dtype(), n.dtype()))
+                    .zip(nf.iter())
+                    .all(|((a, e), (b, n))| a == b && null_shape_matches(e, n))
         },
         _ => false,
     }

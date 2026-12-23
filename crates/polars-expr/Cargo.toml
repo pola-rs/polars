@@ -61,6 +61,7 @@ dtype-full = [
   "dtype-i128",
   "dtype-i8",
   "dtype-map",
+  "dtype-union",
   "dtype-struct",
   "dtype-time",
   "dtype-u16",
@@ -81,12 +82,13 @@ dtype-i16 = ["polars-plan/dtype-i16"]
 dtype-i8 = ["polars-plan/dtype-i8"]
 dtype-i128 = ["polars-plan/dtype-i128", "polars-ops/dtype-i128"]
 dtype-map = ["polars-plan/dtype-map", "polars-ops/dtype-map"]
+dtype-union = ["polars-plan/dtype-union", "polars-ops/dtype-union", "dtype-categorical"]
 dtype-struct = ["polars-plan/dtype-struct", "polars-ops/dtype-struct"]
 dtype-time = ["polars-plan/dtype-time", "polars-time/dtype-time", "temporal"]
 dtype-u128 = ["polars-plan/dtype-u128", "polars-ops/dtype-u128"]
 dtype-u16 = ["polars-plan/dtype-u16"]
 dtype-u8 = ["polars-plan/dtype-u8"]
-dtype-f16 = ["polars-plan/dtype-f16"]
+dtype-f16 = ["polars-plan/dtype-f16", "polars-ops/dtype-f16"]
 
 # operations
 approx_unique = ["polars-plan/approx_unique", "polars-ops/approx_unique"]
@@ -167,7 +169,6 @@ bitwise = ["polars-core/bitwise", "polars-plan/bitwise", "polars-ops/bitwise"]
 round_series = ["polars-plan/round_series", "polars-ops/round_series"]
 dynamic_group_by = ["polars-plan/dynamic_group_by", "polars-time", "temporal", "chrono-tz"]
 propagate_nans = ["polars-plan/propagate_nans", "polars-ops/propagate_nans"]
-allow_unused = []
 
 [lints]
 workspace = true

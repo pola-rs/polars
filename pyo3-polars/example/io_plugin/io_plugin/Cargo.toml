@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 polars = { workspace = true, features = ["full"] }
 polars-arrow = { workspace = true, default-features = false }
-polars-python = { workspace = true, features = ["full", "allow_unused"] }
+polars-python = { workspace = true, features = ["full"] }
 pyo3 = { workspace = true, features = [] }
 pyo3-polars = { workspace = true, features = ["derive", "lazy"] }
 rand = { version = "0.10.1", features = [] }

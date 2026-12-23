@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use polars_core::prelude::{DataType, Field, FrozenCategories};
+use polars_core::prelude::{DataType, FrozenCategories, Schema};
 use polars_dtype_spec::{DiagnosticKind, Operand, Operation};
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -60,7 +60,7 @@ fn exact_dtype(input: &Bound<'_, PyAny>, path: impl Display) -> PyResult<Option<
             }));
         },
         "Struct" => {
-            let mut fields = Vec::new();
+            let mut fields = Schema::default();
             let mut concrete = true;
             for field in input.getattr("fields")?.try_iter()? {
                 let field = field?;
@@ -73,9 +73,11 @@ fn exact_dtype(input: &Bound<'_, PyAny>, path: impl Display) -> PyResult<Option<
                     concrete = false;
                     continue;
                 };
-                fields.push(Field::new(name.into(), dt.0));
+                fields.try_insert(name.as_str().into(), dt.0).map_err(|_| {
+                    PyValueError::new_err(format!("{path}.field[{name:?}]: duplicate struct field"))
+                })?;
             }
-            return Ok(concrete.then(|| PyDataType(DataType::Struct(fields))));
+            return Ok(concrete.then(|| PyDataType(DataType::Struct(fields.into()))));
         },
         "Categorical"
             if !input

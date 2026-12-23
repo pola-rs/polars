@@ -5,7 +5,7 @@ from typing import Any, Literal, TypeAlias, overload
 
 from numpy.typing import NDArray
 
-from polars._typing import ArrowSchemaExportable
+from polars._typing import ArrowSchemaExportable, RowLineageColumns
 from polars.io.delta._sink import DeltaSinkState
 from polars.io.iceberg._sink import IcebergSinkState
 from polars.io.scan_options._options import ScanOptions
@@ -2114,6 +2114,14 @@ class PyExpr:
     def map_contains_key(self, key: PyExpr) -> PyExpr: ...
     def map_get(self, key: PyExpr) -> PyExpr: ...
 
+    # union
+    def union_tag(self) -> PyExpr: ...
+    def union_field(self, name: str) -> PyExpr: ...
+    def union_value(self, variant: str, dtype: PyDataTypeExpr | None) -> PyExpr: ...
+    def union_match(
+        self, arms: Sequence[tuple[str, PyExpr]], default: PyExpr | None
+    ) -> PyExpr: ...
+
     # extension
     def ext_to(self, dtype: PyDataTypeExpr) -> PyExpr: ...
     def ext_storage(self) -> PyExpr: ...
@@ -2190,6 +2198,8 @@ class PySelector:
     def struct_() -> PySelector: ...
     @staticmethod
     def map() -> PySelector: ...
+    @staticmethod
+    def union_dtype() -> PySelector: ...
     @staticmethod
     def integer() -> PySelector: ...
     @staticmethod
@@ -2482,7 +2492,7 @@ def reduce(
 ) -> PyExpr: ...
 def repeat(value: PyExpr, n: PyExpr, dtype: Any | None = None) -> PyExpr: ...
 def spearman_rank_corr(a: PyExpr, b: PyExpr, propagate_nans: bool) -> PyExpr: ...
-def sql_expr(sql: str) -> PyExpr: ...
+def sql_expr(sql: str, default_credential_provider: str | None) -> PyExpr: ...
 
 # functions.aggregations
 def all_horizontal(exprs: Sequence[PyExpr]) -> PyExpr: ...
@@ -2524,6 +2534,18 @@ def _parquet_metadata_pruned_json(
     path: str, projection: pylist[str], predicate: pylist[str]
 ) -> str: ...
 
+class _DeltaMalformedTableError(ComputeError): ...
+
+def _delta_plugin_plan(
+    *,
+    table_uri: str,
+    version: int | None,
+    timestamp_ms: int | None,
+    storage_options: Any,
+    verbose: bool,
+    credential_provider: Any | None = None,
+) -> tuple[dict[str, Any], dict[str, DataType], PyDataFrame]: ...
+
 # I/O plugin IDs (capsule names) this build can call.
 _IO_PLUGIN_IDS: pylist[str]
 
@@ -2548,7 +2570,19 @@ def _iceberg_plugin_scan(
     cast_options: Any,
     metadata_cache: PyIcebergMetadataFileCache | None,
     metadata_cache_scope: str | None,
+    schema_id: int | None = None,
+    row_lineage: RowLineageColumns | None = None,
 ) -> PyLazyFrame: ...
+
+# Testing only: the `files` rows of an `iceberg.v2` plan.
+def _iceberg_plugin_files_for_testing(
+    capsule: Any,
+    *,
+    metadata_location: str,
+    snapshot_id: int | None,
+    row_filter: str | None,
+    filter_columns: pylist[str] | None,
+) -> PyDataFrame: ...
 
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
@@ -2795,8 +2829,13 @@ class PyCatalogRead:
 class PySQLContext:
     @staticmethod
     def new(allow_file_reads: bool, allow_file_writes: bool) -> PySQLContext: ...
+    def with_own_catalogs(self) -> PySQLContext: ...
+    def set_single_statement(self) -> None: ...
     def execute(
-        self, query: str, params: pylist[Any] | dict[str, Any] | None = None
+        self,
+        query: str,
+        default_credential_provider: str | None = ...,
+        params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
     def get_tables(self) -> pylist[str]: ...
     def register(self, name: str, lf: PyLazyFrame) -> None: ...
@@ -2804,8 +2843,10 @@ class PySQLContext:
     def register_catalog(
         self, name: str, default_namespace: pylist[str] | None, default: bool
     ) -> None: ...
-    def default_catalog(self) -> str | None: ...
-    def set_default_catalog(self, name: str) -> None: ...
+    def current_catalog(self) -> tuple[str, pylist[str] | None] | None: ...
+    def set_current_catalog(
+        self, current: tuple[str, pylist[str] | None] | None
+    ) -> None: ...
     def unregister_catalog(self, name: str) -> str | None: ...
     def catalog_tables(self, query: str) -> pylist[PyCatalogRead]: ...
     def catalog_statement(self, query: str) -> dict[str, Any] | None: ...
@@ -2813,23 +2854,43 @@ class PySQLContext:
         self,
         query: str,
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
         params: pylist[Any] | dict[str, Any] | None = None,
     ) -> PyLazyFrame: ...
+    def resolve(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> tuple[str, Any]: ...
     def catalog_delete_predicate(
-        self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
     ) -> PyExpr: ...
-    def catalog_call_predicate(self, condition: str, lf: PyLazyFrame) -> PyExpr: ...
+    def catalog_call_predicate(
+        self, condition: str, lf: PyLazyFrame, default_credential_provider: str | None
+    ) -> PyExpr: ...
     def catalog_update_plan(
-        self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
     ) -> tuple[PyExpr, pylist[tuple[str, PyExpr]]]: ...
     def catalog_merge_source(
-        self, query: str, tables: pylist[tuple[pylist[str], PyLazyFrame]]
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
     ) -> tuple[PyLazyFrame, pylist[tuple[str, PyExpr]]]: ...
     def catalog_merge_plan(
         self,
         query: str,
         tables: pylist[tuple[pylist[str], PyLazyFrame]],
         source: PyLazyFrame,
+        default_credential_provider: str | None,
     ) -> tuple[
         PyLazyFrame,
         PyLazyFrame,

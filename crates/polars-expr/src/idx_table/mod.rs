@@ -19,6 +19,9 @@ pub trait IdxTable: Any + Send + Sync {
     /// Reserves space for the given number additional keys.
     fn reserve(&mut self, additional: usize);
 
+    /// The size of a hash table slot, in bytes.
+    fn slot_bytes(&self) -> usize;
+
     /// Returns the number of unique keys in this IdxTable.
     fn num_keys(&self) -> IdxSize;
 

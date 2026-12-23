@@ -1186,6 +1186,44 @@ def test_extract() -> None:
     assert_frame_equal(out, expected)
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"https?://([^/]+)/.*$",
+        r"^https?://(?P<host>[^/]+)/(p)?.*?$",
+        r"(?s)https?://([^/]+)/.*$",
+        r"^(a)|b.*$",
+        r"(?:a*)?(a*)b.*$",
+    ],
+)
+@pytest.mark.parametrize("group_index", [0, 1, 2, 3])
+def test_extract_pattern_matching_to_end(pattern: str, group_index: int) -> None:
+    values = [
+        "http://a.com/x",
+        "say http://b.org/y z",
+        "http://c.net/p\nq",
+        "a\nhttp://d.nl/x",
+        "abc",
+        None,
+    ]
+    df = pl.DataFrame({"s": values, "pattern": pattern})
+    result = df.select(
+        literal=pl.col("s").str.extract(pattern, group_index),
+        # A pattern per row is matched as a whole.
+        per_row=pl.col("s").str.extract(pl.col("pattern"), group_index),
+    )
+    assert_series_equal(result["literal"], result["per_row"], check_names=False)
+    if group_index == 1 and pattern.startswith("http"):
+        assert result["literal"].to_list() == [
+            "a.com",
+            "b.org",
+            None,
+            "d.nl",
+            None,
+            None,
+        ]
+
+
 def test_extract_binary() -> None:
     df = pl.DataFrame({"foo": ["aron", "butler", "charly", "david"]})
     out = df.filter(pl.col("foo").str.extract("^(a)", 1) == "a").to_series()
@@ -2927,6 +2965,17 @@ def test_find_many_null_patterns_broadcast() -> None:
         },
     )
     assert_frame_equal(out.collect(), expected)
+
+    null_str = pl.lit(None, dtype=pl.String)
+    result = df.select(
+        e=null_str.str.extract_many(pl.col("s").str.split("")),
+        f=null_str.str.find_many(pl.col("s").str.split("")),
+    )
+    expected = pl.DataFrame(
+        {"e": [None, None], "f": [None, None]},
+        schema={"e": pl.List(pl.String), "f": pl.List(pl.UInt32)},
+    )
+    assert_frame_equal(result, expected)
 
 
 def test_str_extract_and_split_per_row_pattern() -> None:

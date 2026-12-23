@@ -1,10 +1,6 @@
-use polars_core::prelude::{DataType, Field};
+use polars_core::prelude::DataType;
 
 use super::{Diagnostic, Resolution, invalid, unsupported};
-
-fn named_dtype<'a>(fields: &'a [Field], name: &str) -> Option<&'a DataType> {
-    fields.iter().find(|f| f.name() == name).map(Field::dtype)
-}
 
 pub(super) fn field(dtype: &DataType, name: &str) -> Resolution {
     if name == "*" || (name.starts_with('^') && name.ends_with('$')) {
@@ -13,7 +9,8 @@ pub(super) fn field(dtype: &DataType, name: &str) -> Resolution {
     let DataType::Struct(fields) = dtype else {
         return Err(invalid("struct.field requires a struct").operand(0));
     };
-    named_dtype(fields, name)
+    fields
+        .get(name)
         .cloned()
         .ok_or_else(|| invalid("missing struct field").field(name).operand(0))
 }
@@ -32,17 +29,12 @@ pub(super) fn check_cast(
             check_cast(a, b, strict).map_err(|e| e.at("element"))
         },
         (Struct(src), Struct(dst)) => {
-            if strict
-                && !src
-                    .iter()
-                    .map(|f| f.name())
-                    .eq(dst.iter().map(|f| f.name()))
-            {
+            if strict && !src.iter_names().eq(dst.iter_names()) {
                 return Err(invalid("strict cast requires the same ordered fields"));
             }
-            for out in dst {
-                if let Some(input) = named_dtype(src, out.name()) {
-                    check_cast(input, out.dtype(), strict).map_err(|e| e.field(out.name()))?;
+            for (name, out) in dst.iter() {
+                if let Some(input) = src.get(name) {
+                    check_cast(input, out, strict).map_err(|e| e.field(name))?;
                 }
             }
             Ok(())

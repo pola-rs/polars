@@ -138,12 +138,11 @@ pub(super) fn infer(f: &F, inputs: &[Operand]) -> Result<DataType, Diagnostic> {
             if source != expected {
                 return Err(invalid("input dtype does not match the row layout").operand(0));
             }
-            Ok(Struct(
+            Ok(DataType::new_struct(
                 fields
                     .iter()
                     .zip(dtypes)
-                    .map(|((name, _), dt)| Field::new(name.clone(), dt))
-                    .collect(),
+                    .map(|((name, _), dt)| Field::new(name.clone(), dt)),
             ))
         },
         #[cfg(feature = "reinterpret")]
@@ -344,8 +343,8 @@ fn builtin(dt: &DataType) -> Result<(), Diagnostic> {
         #[cfg(feature = "dtype-array")]
         Array(inner, _) => builtin(inner).map_err(|e| e.at("element")),
         #[cfg(feature = "dtype-struct")]
-        Struct(fields) => fields.iter().try_for_each(|f| {
-            builtin(f.dtype()).map_err(|e| e.at(format!("field[{:?}]", f.name())))
+        Struct(fields) => fields.iter().try_for_each(|(name, dtype)| {
+            builtin(dtype).map_err(|e| e.at(format!("field[{name:?}]")))
         }),
         #[cfg(feature = "dtype-categorical")]
         Categorical(..) | Enum(..) => Ok(()),

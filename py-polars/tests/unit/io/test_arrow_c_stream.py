@@ -184,3 +184,11 @@ def test_scan_arrow_c_stream_multiple_dtypes() -> None:
         "str_col": pl.String,
         "bool_col": pl.Boolean,
     }
+
+
+def test_scan_arrow_c_stream_repeated_column_name_raises() -> None:
+    schema = pa.schema([("a", pa.int64()), ("a", pa.string())])
+    batches = [pa.record_batch([[1, 2], ["x", "y"]], schema=schema)]
+    reader = pa.RecordBatchReader.from_batches(schema, batches)
+    with pytest.raises(pl.exceptions.DuplicateError, match="'a'"):
+        pl.scan_arrow_c_stream(reader).collect_schema()

@@ -281,11 +281,17 @@ fn project_predicate(p: &Predicate, idx: usize, transform: &Transform) -> Bound 
 
     let apply_all =
         |f: &dyn Fn(&Lit) -> Option<Lit>| p.lits.iter().map(f).collect::<Option<Vec<_>>>();
+    // Strict integer bounds move one unit inward first, as in Java's `ProjectionUtil`.
+    let inward = |l: &Lit| match (p.op, l) {
+        (Op::Lt, Lit::Int(v)) => v.checked_sub(1).map(Lit::Int),
+        (Op::Gt, Lit::Int(v)) => v.checked_add(1).map(Lit::Int),
+        _ => Some(l.clone()),
+    };
 
     match transform {
         Transform::Identity => with(p.op, p.lits.clone(), p.ty.clone()),
         Transform::Year | Transform::Month | Transform::Day | Transform::Hour => {
-            let t = |l: &Lit| temporal(transform, &p.ty, l);
+            let t = |l: &Lit| inward(l).and_then(|l| temporal(transform, &p.ty, &l));
             let Some(lits) = apply_all(&t) else {
                 return Bound::True;
             };
@@ -301,7 +307,6 @@ fn project_predicate(p: &Predicate, idx: usize, transform: &Transform) -> Bound 
                 Lit::Int(v) if fix_negative && *v < 0 => Some(Lit::Int(v + 1)),
                 _ => None,
             };
-            // Transforms are monotonic (floor), so `x < v` implies `t(x) <= t(v)`.
             match p.op {
                 Op::Lt | Op::LtEq => {
                     let lits = lits.iter().map(|l| bumped(l).unwrap_or_else(|| l.clone()));
@@ -325,7 +330,7 @@ fn project_predicate(p: &Predicate, idx: usize, transform: &Transform) -> Bound 
             }
         },
         Transform::Truncate(width) => {
-            let t = |l: &Lit| truncate(*width, l);
+            let t = |l: &Lit| inward(l).and_then(|l| truncate(*width, &l));
             let (op, lits) = match p.op {
                 Op::Lt | Op::LtEq => (Op::LtEq, apply_all(&t)),
                 Op::Gt | Op::GtEq => (Op::GtEq, apply_all(&t)),
@@ -671,8 +676,8 @@ fn datum_to_lit(d: &Datum, ty: &PrimitiveType) -> Option<Lit> {
         (Datum::Float(v), _) => Lit::Float(f64::from(*v)),
         (Datum::Double(v), _) => Lit::Float(*v),
         (Datum::String(s), P::String) => Lit::Str(s.clone()),
-        (Datum::Bytes(b), P::Decimal { .. }) => decode_bound(b, ty)?,
-        (Datum::Bytes(b), _) => Lit::Bytes(b.clone()),
+        (Datum::Bytes(b) | Datum::Fixed(b), P::Decimal { .. }) => decode_bound(b, ty)?,
+        (Datum::Bytes(b) | Datum::Fixed(b), _) => Lit::Bytes(b.clone()),
         // A UUID in an Avro `string` is in its text form.
         (Datum::String(s), P::Uuid) => Lit::Bytes(parse_uuid(s)?),
         (Datum::String(s), _) => Lit::Bytes(s.as_bytes().to_vec()),
@@ -968,6 +973,7 @@ mod tests {
                 lower_bound: Some(lower),
                 upper_bound: Some(upper),
             }],
+            first_row_id: None,
         }
     }
 

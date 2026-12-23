@@ -1,6 +1,4 @@
 use polars_core::prelude::{DataType, Schema};
-#[cfg(feature = "dtype-struct")]
-use polars_core::prelude::{Field, InitHashMaps, PlIndexSet};
 use polars_dtype_spec::{Diagnostic, Operand, invalid, unsupported, validate_concrete};
 use polars_utils::unitvec;
 use serde_json::{Value, json};
@@ -81,17 +79,16 @@ fn infer(
                     "dtype expression exceeds its struct field budget",
                 ));
             }
-            let mut names = PlIndexSet::with_capacity(fields.len());
-            let mut out = Vec::with_capacity(fields.len());
+            let mut out = Schema::with_capacity(fields.len());
             for (name, target) in fields {
                 charge(depth + 1, name.len(), budget)?;
-                if !names.insert(name) {
+                if out.contains(name) {
                     return Err(invalid("dtype expression has a duplicate struct field"));
                 }
                 let dtype = infer(target, schema, self_dtype, depth + 1, budget)?;
-                out.push(Field::new(name.clone(), dtype));
+                out.with_column(name.clone(), dtype);
             }
-            Ok(DataType::Struct(out))
+            Ok(DataType::Struct(out.into()))
         },
         #[cfg(not(feature = "dtype-array"))]
         D::WrapInArray(..) => Err(unsupported("array dtype expression needs dtype-array")),
@@ -163,9 +160,7 @@ fn struct_projection(dtype: DataType, op: &StructDataTypeExpr) -> Result<DataTyp
         return Err(invalid("field dtype projection requires a struct"));
     };
     let field = match op {
-        StructDataTypeExpr::FieldDataTypeByName(name) => {
-            fields.into_iter().find(|field| field.name() == name)
-        },
+        StructDataTypeExpr::FieldDataTypeByName(name) => fields.get(name),
         StructDataTypeExpr::FieldDataTypeByIndex(i) => {
             let magnitude = usize::try_from(i.unsigned_abs()).ok();
             let index = magnitude.and_then(|m| {
@@ -175,11 +170,11 @@ fn struct_projection(dtype: DataType, op: &StructDataTypeExpr) -> Result<DataTyp
                     Some(m)
                 }
             });
-            index.and_then(|i| fields.into_iter().nth(i))
+            index.and_then(|i| fields.get_at_index(i).map(|(_, dt)| dt))
         },
     };
     field
-        .map(|field| field.dtype)
+        .cloned()
         .ok_or_else(|| invalid("requested field is absent from the struct dtype"))
 }
 

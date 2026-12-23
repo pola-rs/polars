@@ -37,9 +37,9 @@ class C42CoverageTest(unittest.TestCase):
         empty = self.summary("empty.json", {})
         data = missing_coverage(self.rows, [empty])
         self.assertEqual(data["historic_c0_dsl_operation_paths"], 456)
-        self.assertEqual(data["source_union_dsl_operation_paths"], 456)
-        self.assertEqual(data["in_scope"]["operation_paths"], 437)
-        self.assertEqual(data["in_scope"]["missing_count"], 437)
+        self.assertEqual(data["source_union_dsl_operation_paths"], 460)
+        self.assertEqual(data["in_scope"]["operation_paths"], 441)
+        self.assertEqual(data["in_scope"]["missing_count"], 441)
         self.assertEqual(
             data["scope_delta"],
             {"sql_only": 16, "opaque_callbacks": 1, "extension_trust_gated": 2},
@@ -48,6 +48,8 @@ class C42CoverageTest(unittest.TestCase):
         self.assertIn(EXTENSION, data["extension_trust_gated"])
         self.assertNotIn("Expr.Alias", data["excluded"]["plugin_or_callback"])
         self.assertIn("Expr.Over", data["in_scope"]["missing"])
+        self.assertIn("Expr.UnionMatch", data["in_scope"]["missing"])
+        self.assertIn("Expr.Function.UnionExpr.Tag", data["in_scope"]["missing"])
 
         updated = [
             {**row, "kind": "excluded", "reason": "opaque rolling callback"}
@@ -57,7 +59,7 @@ class C42CoverageTest(unittest.TestCase):
         ]
         reclassified = missing_coverage(updated, [empty])
         self.assertEqual(reclassified["historic_c0_dsl_operation_paths"], 456)
-        self.assertEqual(reclassified["source_union_dsl_operation_paths"], 455)
+        self.assertEqual(reclassified["source_union_dsl_operation_paths"], 459)
         self.assertEqual(reclassified["in_scope"], data["in_scope"])
 
     def test_union_ignores_duplicate_witnesses_and_excluded_paths(self):
@@ -84,7 +86,7 @@ class C42CoverageTest(unittest.TestCase):
         data = missing_coverage(self.rows, [left, right])
         eligible = data["in_scope"]
         self.assertEqual(eligible["paths_with_three_way"], 2)
-        self.assertEqual(eligible["missing_count"], 435)
+        self.assertEqual(eligible["missing_count"], 439)
         self.assertEqual(eligible["reported_without_three_way"], [SUM, EQ, "Expr.Cast"])
         statuses = eligible["missing_with_outcome"]
         self.assertEqual(statuses["plan-only"], [EQ])

@@ -458,6 +458,11 @@ impl Debug for Series {
                 let dt = format!("{}", self.dtype());
                 format_array!(f, self.ext().unwrap(), &dt, self.name(), "Series")
             },
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(_) => {
+                let dt = format!("{}", self.dtype());
+                format_array!(f, self.union().unwrap(), &dt, self.name(), "Series")
+            },
             dt => panic!("{dt:?} not impl"),
         }
     }
@@ -1187,8 +1192,12 @@ impl Display for AnyValue<'_> {
             AnyValue::StringOwned(v) => write!(f, "{}", format_args!("\"{v}\"")),
             AnyValue::Binary(d) => format_blob(f, d),
             AnyValue::BinaryOwned(d) => format_blob(f, d),
+            // (dates beyond chrono's range have no calendar form, so show the raw days)
             #[cfg(feature = "dtype-date")]
-            AnyValue::Date(v) => write!(f, "{}", date32_to_date(*v)),
+            AnyValue::Date(v) => match date32_to_date_opt(*v) {
+                Some(date) => write!(f, "{date}"),
+                None => write!(f, "{v}d"),
+            },
             #[cfg(feature = "dtype-datetime")]
             AnyValue::Datetime(v, tu, tz) => fmt_datetime(f, *v, *tu, *tz),
             #[cfg(feature = "dtype-datetime")]
@@ -1227,6 +1236,10 @@ impl Display for AnyValue<'_> {
             },
             #[cfg(feature = "dtype-struct")]
             AnyValue::StructOwned(payload) => fmt_struct(f, &payload.0),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::Union(_, v, _) => Display::fmt(v, f),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::UnionOwned(v) => Display::fmt(&v.1, f),
             #[cfg(feature = "dtype-decimal")]
             AnyValue::Decimal(v, _prec, scale) => fmt_decimal(f, *v, *scale),
         }

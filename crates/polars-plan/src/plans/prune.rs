@@ -145,6 +145,15 @@ impl<'a> CopyContext<'a> {
         if let AExpr::Eval { evaluation, .. } = &mut dst_expr {
             *evaluation = self.copy_expr(*evaluation);
         }
+        #[cfg(feature = "dtype-union")]
+        if let AExpr::UnionMatch { arms, default, .. } = &mut dst_expr {
+            for arm in arms.iter_mut() {
+                *arm = self.copy_expr(*arm);
+            }
+            if let Some(default) = default {
+                *default = self.copy_expr(*default);
+            }
+        }
         #[cfg(feature = "dtype-struct")]
         if let AExpr::StructEval { evaluation, .. } = &mut dst_expr {
             for e in evaluation.iter_mut() {

@@ -1,10 +1,11 @@
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use futures::FutureExt;
 use polars_arrow::array::builder::ShareStrategy;
 use polars_core::config;
 use polars_core::frame::builder::DataFrameBuilder;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_expr::idx_table::IdxTable;
 use polars_ooc::{MostRecentSpillContext, memory_manager};
 use polars_utils::IdxSize;
@@ -25,6 +26,7 @@ use crate::nodes::joins::BufferedStream;
 use crate::nodes::joins::flush::{BuildPlan, BuildTarget, JoinPartition};
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
 use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
+use crate::nodes::joins::utils::reserved_keys;
 
 #[derive(Default)]
 pub struct LocalBuilder {
@@ -52,15 +54,15 @@ pub struct PartitionBuilder {
 }
 
 impl PartitionBuilder {
-    /// Reserves room for a quarter more keys than `estimated_keys`.
+    /// Reserves room for the `reserved_keys` of `estimated_keys`.
     pub fn new(
         index: usize,
         table: &dyn IdxTable,
-        payload_schema: SchemaRef,
+        payload_schema: Arc<Schema>,
         estimated_keys: usize,
     ) -> Self {
         let mut table = table.new_empty();
-        table.reserve(estimated_keys * 5 / 4);
+        table.reserve(reserved_keys(estimated_keys));
         Self {
             index,
             table,
@@ -221,6 +223,7 @@ impl BuildState {
             stats.add(&local.stats);
         }
         stats.estimated_keys = sketch.estimate() as u64;
+        stats.slot_bytes = table.slot_bytes();
 
         // Rows without a hash (null keys) never match. Ordered joins keep them in the tables to
         // emit them as unmatched rows in order; unordered joins keep them as frames of their own.
@@ -234,10 +237,10 @@ impl BuildState {
             NullRows::Skip
         };
 
-        let table_bytes = stats.all_tables_bytes(null_rows_in_tables);
+        let table_bytes = stats.all_tables_bytes(null_rows_in_tables, state.num_pipelines);
         let table_rows = stats.table_rows(null_rows_in_tables);
         let spill_ctx =
-            MostRecentSpillContext::new("equi-join-partition".into(), state.task_metrics.clone());
+            state.spill_context("equi-join-partition".into(), MostRecentSpillContext::new);
         let plan = BuildPlan::new(table_bytes, table_rows, unordered, spill_ctx, tuning, state);
         let num_partitions = plan.num_partitions;
         let partitioner = HashPartitioner::new(num_partitions, 0);

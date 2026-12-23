@@ -38,7 +38,7 @@ pub fn check_is_valid_struct_cast(
                     r_fields.len(),
                 )));
             }
-            for (l, r) in Iterator::zip(l_fields.iter(), r_fields.iter()) {
+            for (l, r) in Iterator::zip(l_fields.iter_field_refs(), r_fields.iter_field_refs()) {
                 if l.name() != r.name() {
                     return Err(err(&format!(
                         "structs field name mismatch: {} vs {}",
@@ -70,39 +70,43 @@ pub fn check_is_valid_struct_cast(
 /// matched by name.
 ///
 /// Matched fields keep their `input_dtype` dtype and missing fields get their `output_dtype`
-/// dtype. A struct with fields that are not in `output_dtype` is left as is. A non-strict cast to
-/// the result, followed by a strict cast to `output_dtype`, aligns struct fields by name while
-/// value conversions stay strict.
-pub fn match_struct_fields(input_dtype: &DataType, output_dtype: &DataType) -> DataType {
+/// dtype. A struct with fields that are not in `output_dtype` loses them if `drop_extra_fields`,
+/// and is left as is otherwise. A non-strict cast to the result, followed by a strict cast to
+/// `output_dtype`, aligns struct fields by name while value conversions stay strict.
+pub fn match_struct_fields(
+    input_dtype: &DataType,
+    output_dtype: &DataType,
+    drop_extra_fields: bool,
+) -> DataType {
     use DataType as D;
 
+    let recurse = |l: &DataType, r: &DataType| match_struct_fields(l, r, drop_extra_fields);
     match (input_dtype, output_dtype) {
         #[cfg(feature = "dtype-struct")]
         (D::Struct(l_fields), D::Struct(r_fields)) => {
-            if !l_fields
-                .iter()
-                .all(|l| r_fields.iter().any(|r| r.name() == l.name()))
-            {
+            if !drop_extra_fields && !l_fields.iter_names().all(|l| r_fields.contains(l)) {
                 return input_dtype.clone();
             }
-            let fields =
+            D::Struct(
                 r_fields
-                    .iter()
-                    .map(|r| match l_fields.iter().find(|l| l.name() == r.name()) {
-                        Some(l) => {
-                            Field::new(r.name().clone(), match_struct_fields(l.dtype(), r.dtype()))
-                        },
-                        None => r.clone(),
-                    });
-            D::Struct(fields.collect())
+                    .map_values(|r| match l_fields.get(r.name()) {
+                        Some(l) => recurse(l, r.dtype()),
+                        None => r.dtype().clone(),
+                    })
+                    .into(),
+            )
         },
-        (D::List(l), D::List(r)) => D::List(Box::new(match_struct_fields(l, r))),
+        (D::List(l), D::List(r)) => D::List(Box::new(recurse(l, r))),
         #[cfg(feature = "dtype-array")]
         (D::Array(l, width), D::Array(r, _) | D::List(r)) => {
-            D::Array(Box::new(match_struct_fields(l, r)), *width)
+            D::Array(Box::new(recurse(l, r)), *width)
         },
         #[cfg(feature = "dtype-array")]
-        (D::List(l), D::Array(r, _)) => D::List(Box::new(match_struct_fields(l, r))),
+        (D::List(l), D::Array(r, _)) => D::List(Box::new(recurse(l, r))),
+        #[cfg(feature = "dtype-map")]
+        (D::Map(l_key, l_value), D::Map(_, r_value)) => {
+            D::Map(l_key.clone(), Box::new(recurse(l_value, r_value)))
+        },
         _ => input_dtype.clone(),
     }
 }
@@ -183,8 +187,8 @@ pub fn handle_array_casting_failures(input: &dyn Array, output: &dyn Array) -> P
     polars_bail!(
         InvalidOperation:
         "conversion from `{}` to `{}` failed for {} out of {} values: {}",
-        DataType::from_arrow(input.dtype(), None),
-        DataType::from_arrow(output.dtype(), None),
+        DataType::from_arrow(input.dtype(), None)?,
+        DataType::from_arrow(output.dtype(), None)?,
         num_failures,
         input.len(),
         Series::try_from((PlSmallStr::EMPTY, failures))?,

@@ -96,10 +96,10 @@ fn check_pair(
         },
         #[cfg(feature = "dtype-struct")]
         (Struct(src), Struct(dst)) => {
-            for field in dst {
-                if let Some(input) = src.iter().find(|f| f.name() == field.name()) {
-                    check_pair(input.dtype(), field.dtype(), options)
-                        .map_err(|e| e.at(format!("field[{:?}]", field.name())))?;
+            for (name, field) in dst.iter() {
+                if let Some(input) = src.get(name) {
+                    check_pair(input, field, options)
+                        .map_err(|e| e.at(format!("field[{name:?}]")))?;
                 }
             }
             Ok(())

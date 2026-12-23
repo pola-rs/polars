@@ -1,4 +1,4 @@
-use polars_core::prelude::{DataType, Field, PlIndexSet};
+use polars_core::prelude::{DataType, PlIndexSet, Schema};
 use polars_dtype_spec::{Diagnostic, Operand, invalid, malformed, unsupported};
 use polars_utils::format_pl_smallstr;
 use serde_json::{Value, json};
@@ -40,23 +40,22 @@ pub(super) fn infer(f: &StructFunction, inputs: &[Operand]) -> Result<DataType, 
     let Operand::Typed(DataType::Struct(fields)) = receiver else {
         return Err(invalid("expected Struct receiver").operand(0));
     };
-    let fields = match f {
+    let fields: Schema = match f {
         RenameFields(names) => {
             if names.len() != fields.len() {
                 return Err(invalid("rename requires one name per field").at("names"));
             }
             super::check_field_names(names)?;
             fields
-                .iter()
+                .iter_values()
                 .zip(names.iter())
-                .map(|(f, name)| Field::new(name.clone(), f.dtype().clone()))
+                .map(|(dtype, name)| (name.clone(), dtype.clone()))
                 .collect()
         },
         Drop(names, strict) => {
             if *strict {
-                let present = fields.iter().map(Field::name).collect::<PlIndexSet<_>>();
                 for name in names.iter() {
-                    if !present.contains(name) {
+                    if !fields.contains(name) {
                         return Err(invalid("cannot drop missing struct field")
                             .at(format!("field[{name:?}]"))
                             .at("names"));
@@ -66,33 +65,23 @@ pub(super) fn infer(f: &StructFunction, inputs: &[Operand]) -> Result<DataType, 
             let dropped = names.iter().collect::<PlIndexSet<_>>();
             fields
                 .iter()
-                .filter(|f| !dropped.contains(f.name()))
-                .cloned()
+                .filter(|(name, _)| !dropped.contains(*name))
+                .map(|(name, dtype)| (name.clone(), dtype.clone()))
                 .collect()
         },
         PrefixFields(prefix) => fields
             .iter()
-            .map(|f| {
-                Field::new(
-                    format_pl_smallstr!("{prefix}{}", f.name()),
-                    f.dtype().clone(),
-                )
-            })
+            .map(|(name, dtype)| (format_pl_smallstr!("{prefix}{name}"), dtype.clone()))
             .collect(),
         SuffixFields(suffix) => fields
             .iter()
-            .map(|f| {
-                Field::new(
-                    format_pl_smallstr!("{}{suffix}", f.name()),
-                    f.dtype().clone(),
-                )
-            })
+            .map(|(name, dtype)| (format_pl_smallstr!("{name}{suffix}"), dtype.clone()))
             .collect(),
         #[cfg(feature = "json")]
         JsonEncode => unreachable!(),
         FieldByName(_) | SelectFields(_) | MapFieldNames(_) => unreachable!(),
     };
-    Ok(DataType::Struct(fields))
+    Ok(DataType::Struct(fields.into()))
 }
 
 #[cfg(feature = "json")]

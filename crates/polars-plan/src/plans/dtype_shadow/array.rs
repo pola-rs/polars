@@ -184,18 +184,15 @@ fn array_to_struct(
             return Err(invalid("field name count must equal the array width"));
         }
         super::check_field_names(names)?;
-        Ok(DataType::Struct(
+        Ok(DataType::new_struct(
             names
                 .iter()
-                .map(|name| Field::new(name.clone(), element.clone()))
-                .collect(),
+                .map(|name| Field::new(name.clone(), element.clone())),
         ))
     } else {
-        Ok(DataType::Struct(
-            (0..width)
-                .map(|i| Field::new(format!("field_{i}").into(), element.clone()))
-                .collect(),
-        ))
+        Ok(DataType::new_struct((0..width).map(|i| {
+            Field::new(format!("field_{i}").into(), element.clone())
+        })))
     }
 }
 

@@ -1,18 +1,20 @@
 # Type system implementation tracker
 
-**Status: 437/437 built-in expression paths witnessed on both engine affinities. Dtype-domain
-coverage is not complete.** Every in-scope path has a real query where the independent rule, planner
-field, and returned dtype agree. SQL-only expressions (16), the rolling callback (1), and extension
-contracts (2) are tracked separately from the [456 original DSL operation paths](milestones/C0.md).
-The IR inventory is not added to this denominator. Production inference is unchanged.
+**Status after merging `main` at `33fcde1d2b`: 437/441 built-in expression paths witnessed on both
+engine affinities.** All 437 previous paths still have a query where the independent rule, planner
+field and returned dtype agree. The four new Union operations (`Field`, `Tag`, `Value` and
+`UnionMatch`) are in scope but unobserved. Union metadata is not yet admitted by the 29-constructor
+slice. The [original DSL inventory](milestones/C0.md) had 456 paths; the current 460 include 16
+SQL-only expressions, one rolling callback and two extension contracts tracked separately. The IR
+inventory is not added to this denominator. Production inference is unchanged.
 
-| Same-build validation                                               |                  Streaming affinity |                  In-memory affinity |
-| ------------------------------------------------------------------- | ----------------------------------: | ----------------------------------: |
-| Strict focused suite (D47)                                          | 1,456 passed, 8 skipped, 17 xfailed | 1,457 passed, 8 skipped, 16 xfailed |
-| Strict replay of unchanged Polars unit tests                        |                           37 passed |                           37 passed |
-| Distinct paths witnessed in the union                               |                                 437 |                                 437 |
-| Separate observer-off/on execution controls                         |                            3 passed |                            3 passed |
-| Verified direct-column constructor cells ([D37](milestones/D37.md)) |                             203/203 |                             203/203 |
+| Same-build validation                                               |                   Streaming affinity |                   In-memory affinity |
+| ------------------------------------------------------------------- | -----------------------------------: | -----------------------------------: |
+| Strict focused suite                                                | 1,456 passed, 14 skipped, 17 xfailed | 1,457 passed, 14 skipped, 16 xfailed |
+| Strict replay of `unit-witnesses.txt` with all markers              |                            36 passed |                            36 passed |
+| Distinct paths witnessed in the union                               |                                  437 |                                  437 |
+| Separate observer-off/on execution controls                         |                             3 passed |                             3 passed |
+| Verified direct-column constructor cells ([D37](milestones/D37.md)) |                              203/203 |                              203/203 |
 
 [C42](milestones/C42.md) defines the count; [C44](milestones/C44.md), [C45](milestones/C45.md),
 [C43](milestones/C43.md) and [C46](milestones/C46.md) close the final missing statistics, list,

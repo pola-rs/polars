@@ -281,7 +281,7 @@ pub(super) fn infer(f: &FunctionExpr, inputs: &[Operand]) -> Result<DataType, Di
                 ));
             }
             fields.push(Field::new("count".into(), IDX_DTYPE));
-            Ok(Struct(fields))
+            Ok(DataType::new_struct(fields))
         },
         #[cfg(feature = "cutqcut")]
         (
@@ -347,7 +347,7 @@ pub(super) fn infer(f: &FunctionExpr, inputs: &[Operand]) -> Result<DataType, Di
                 return Err(unsupported("run equality of this dtype is not covered").operand(0));
             }
             if matches!(f, RLE) {
-                Ok(Struct(vec![
+                Ok(DataType::new_struct([
                     Field::new("len".into(), IDX_DTYPE),
                     Field::new("value".into(), dt.clone()),
                 ]))
@@ -391,7 +391,7 @@ fn enum_labels(labels: &[PlSmallStr], n_bins: usize) -> Result<DataType, Diagnos
 #[cfg(feature = "cutqcut")]
 fn cut_dtype(category: DataType, include_breaks: bool) -> DataType {
     if include_breaks {
-        DataType::Struct(vec![
+        DataType::new_struct([
             Field::new("breakpoint".into(), DataType::Float64),
             Field::new("category".into(), category),
         ])
@@ -427,7 +427,7 @@ fn infer_bin(dt: &DataType, options: &BinOptions) -> Result<DataType, Diagnostic
         Some(labels) => enum_labels(labels, n_bins)?,
     };
     Ok(if options.include_intervals {
-        DataType::Struct(vec![
+        DataType::new_struct([
             Field::new("bin".into(), bin),
             Field::new("left".into(), dt.clone()),
             Field::new("right".into(), dt.clone()),

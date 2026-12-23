@@ -74,9 +74,9 @@ pub(super) fn bound_metadata(dtype: &DataType, depth: usize, budget: &mut usize)
         Array(inner, _) => bound_metadata(inner, depth + 1, budget)?,
         #[cfg(feature = "dtype-struct")]
         Struct(fields) => {
-            for field in fields {
-                *budget = budget.checked_sub(field.name().len())?;
-                bound_metadata(field.dtype(), depth + 1, budget)?;
+            for (name, dtype) in fields.iter() {
+                *budget = budget.checked_sub(name.len())?;
+                bound_metadata(dtype, depth + 1, budget)?;
             }
         },
         #[cfg(feature = "dtype-map")]

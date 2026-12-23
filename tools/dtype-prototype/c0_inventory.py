@@ -54,6 +54,7 @@ NON_NAMESPACES = {
     "RowEncodingVariant",
     "Selector",
     "UnicodeForm",
+    "UnionMatchCapture",
     "WindowMapping",
 }
 EXCLUDED = {
@@ -89,6 +90,7 @@ DEFERRED_FORMS = {
     "AExpr.Element": "evaluation scope",
     "AExpr.EvalColumn": "evaluation scope",
     "AExpr.StructField": "struct evaluation scope",
+    "AExpr.UnionMatchInput": "union match scope",
 }
 DEFERRED_OPS = {
     "Expr.DataTypeFunction": "dtype expressions and metadata evaluation",
@@ -101,7 +103,7 @@ DEFERRED_OPS = {
     **{
         f"{root}.{form}": "scope and shape dependent"
         for root in ROOTS
-        for form in ("Over", "Rolling", "Eval", "StructEval")
+        for form in ("Over", "Rolling", "Eval", "StructEval", "UnionMatch")
     },
 }
 

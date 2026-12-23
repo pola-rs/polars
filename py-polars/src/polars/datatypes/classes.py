@@ -16,6 +16,7 @@ from polars._utils.expired import (
     raise_for_removed_attributes,
     removed_parameters,
 )
+from polars.exceptions import DuplicateError
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
     import polars._plr as plr
@@ -1334,6 +1335,20 @@ class Field:
         return f"{class_name}({self.name!r}, {self.dtype})"
 
 
+def _parse_fields(fields: Sequence[Field] | SchemaDict) -> list[Field]:
+    """The uniquely named fields of a Struct or the variants of a Union."""
+    if isinstance(fields, Mapping):
+        return [Field(name, dtype) for name, dtype in fields.items()]
+    fields = list(fields)
+    names = set()
+    for fld in fields:
+        if fld.name in names:
+            msg = f"multiple fields with name '{fld.name}' found"
+            raise DuplicateError(msg)
+        names.add(fld.name)
+    return fields
+
+
 class Struct(NestedType):
     """
     Struct composite type.
@@ -1375,10 +1390,7 @@ class Struct(NestedType):
     fields: list[Field]
 
     def __init__(self, fields: Sequence[Field] | SchemaDict) -> None:
-        if isinstance(fields, Mapping):
-            self.fields = [Field(name, dtype) for name, dtype in fields.items()]
-        else:
-            self.fields = list(fields)
+        self.fields = _parse_fields(fields)
 
     def __eq__(self, other: PolarsDataType) -> bool:  # type: ignore[override]
         # The comparison allows comparing objects to classes, and specific
@@ -1410,6 +1422,71 @@ class Struct(NestedType):
     def to_schema(self) -> OrderedDict[str, PolarsDataType]:
         """Return Struct dtype as a schema dict."""
         return OrderedDict(self)
+
+
+class Union(NestedType):
+    """
+    Tagged union type: each value belongs to exactly one of the named variants.
+
+    .. warning::
+        This functionality is considered **unstable**. It may be changed at any
+        point without it being considered a breaking change.
+
+    Parameters
+    ----------
+    fields
+        The variants of the union, with unique names. Can be either a sequence of
+        Field objects or a mapping of variant names to data types.
+
+    Examples
+    --------
+    >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})
+    >>> dtype
+    Union({'i': Int64, 's': String})
+
+    A Python value goes to the only variant of its kind, such as the integer
+    variant for an `int`. When there is none or more than one, build the union
+    with :func:`union_value`.
+
+    >>> pl.Series("u", [1, "a", None], dtype=dtype).union.tag().to_list()
+    ['i', 's', None]
+
+    A union column is also read from an Arrow dense union:
+
+    >>> import pyarrow as pa
+    >>> arr = pa.UnionArray.from_dense(
+    ...     pa.array([0, 1, 0], type=pa.int8()),
+    ...     pa.array([0, 0, 1], type=pa.int32()),
+    ...     [pa.array([1, 2]), pa.array(["a"])],
+    ...     ["i", "s"],
+    ... )
+    >>> pl.Series("u", arr).to_list()
+    [1, 'a', 2]
+    """
+
+    fields: list[Field]
+
+    def __init__(self, fields: Sequence[Field] | SchemaDict) -> None:
+        self.fields = _parse_fields(fields)
+
+    def __eq__(self, other: PolarsDataType) -> bool:  # type: ignore[override]
+        if isclass(other) and issubclass(other, Union):
+            return True
+        elif isinstance(other, Union):
+            return self.fields == other.fields
+        else:
+            return False
+
+    def __hash__(self) -> int:
+        return hash((self.__class__, tuple(self.fields)))
+
+    def __iter__(self) -> Iterator[tuple[str, PolarsDataType]]:
+        for fld in self.fields:
+            yield fld.name, fld.dtype
+
+    def __repr__(self) -> str:
+        class_name = self.__class__.__name__
+        return f"{class_name}({dict(self)})"
 
 
 class BaseExtension(DataType):

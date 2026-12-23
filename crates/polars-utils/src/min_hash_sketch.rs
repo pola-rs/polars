@@ -64,6 +64,6 @@ impl MinHashSketch {
             nonempty += (entry.count > 0) as u64;
             total += entry.count as u64;
         }
-        (nonempty > 0).then(|| nonempty as f64 / total as f64)
+        (nonempty > 0).then_some(nonempty as f64 / total as f64)
     }
 }

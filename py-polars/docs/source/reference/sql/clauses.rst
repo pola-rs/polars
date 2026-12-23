@@ -138,7 +138,10 @@ with ``ORDER BY``, this keeps the first row per group according to the given ord
 
 .. note::
 
-   ``DISTINCT ON`` only supports column names (not arbitrary expressions).
+   ``DISTINCT ON`` expressions follow the rules of ``ORDER BY`` items: an output name or
+   ordinal refers to that output, any other expression to the input columns. Aggregates
+   are not supported as keys; in an aggregate query, a key must be an output name, an
+   ordinal, or an expression over columns named in ``GROUP BY``.
 
 **Example:**
 
@@ -252,9 +255,9 @@ branches are made with :ref:`ALTER TABLE <alter_table>`.
   snapshot id, a string a branch or tag.
 * ``<table>.branch_<name>`` or ``<table>.tag_<name>`` as the table name: that branch or
   tag. A table of that name comes first. The table part resolves as any table name, so
-  ``orders.branch_audit`` is a branch of ``orders`` in the default namespace. Columns are
+  ``orders.branch_audit`` is a branch of ``orders`` in the current namespace. Columns are
   qualified by the last part (``branch_audit.id``), or by an alias. A catalog that rejects
-  nested namespaces needs the relative form, with the table's namespace as the default.
+  nested namespaces needs the relative form, with the table's namespace as the current one.
 * ``[FOR] TIMESTAMP AS OF <ts>``, ``FOR SYSTEM_TIME AS OF <ts>`` or
   ``AT (TIMESTAMP => <ts>)``: the snapshot current on the main branch at that time, by
   the commit times in the table's metadata log. A time without a time zone is UTC. For

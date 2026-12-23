@@ -80,8 +80,8 @@ fn null_key_shape(key: &DataType, needle: &DataType) -> bool {
         (Struct(k), Struct(n)) => {
             k.len() == n.len()
                 && k.iter()
-                    .zip(n)
-                    .all(|(k, n)| k.name() == n.name() && null_key_shape(k.dtype(), n.dtype()))
+                    .zip(n.iter())
+                    .all(|((a, k), (b, n))| a == b && null_key_shape(k, n))
         },
         _ => false,
     }
@@ -95,13 +95,9 @@ pub(super) fn struct_field(name: &str, inputs: &[Operand]) -> Result<DataType, D
     let Operand::Typed(DataType::Struct(fields)) = receiver else {
         return Err(invalid("expected Struct receiver").operand(0));
     };
-    fields
-        .iter()
-        .find(|f| f.name() == name)
-        .map(|f| f.dtype().clone())
-        .ok_or_else(|| {
-            invalid("missing struct field")
-                .at(format!("field[{name:?}]"))
-                .operand(0)
-        })
+    fields.get(name).cloned().ok_or_else(|| {
+        invalid("missing struct field")
+            .at(format!("field[{name:?}]"))
+            .operand(0)
+    })
 }
