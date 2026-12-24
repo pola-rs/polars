@@ -15,6 +15,7 @@ use serde_json::Value as JsonValue;
 use crate::iceberg::arrow_types::value_dtype;
 use crate::iceberg::avro::Datum;
 use crate::iceberg::error::{IcebergResult, err_invalid_data, err_not_implemented};
+use crate::iceberg::manifest::DataFile;
 use crate::iceberg::spec::{PrimitiveType, Type};
 
 const MICROS_TO_NANOS: i64 = 1000;
@@ -53,6 +54,27 @@ pub fn bounds_supported(current: &Type, all_types: &[&Type]) -> bool {
         && all_types
             .iter()
             .all(|t| t.as_primitive().is_some_and(allowed))
+}
+
+/// The upper bound of a column, to skip the file by. A timestamp on a whole millisecond is raised
+/// to the end of it.
+// TODO: remove once Microsoft Fabric OneLake stops truncating the upper bounds in its Iceberg
+// metadata of Delta tables to milliseconds (#31660). `scan_delta` widens the
+// statistics of the Delta log, which are truncated too.
+pub fn skipping_upper_bound<'a>(
+    file: &'a DataFile,
+    field_id: i32,
+    ty: &PrimitiveType,
+) -> Option<Cow<'a, [u8]>> {
+    let bound = file.upper_bound(field_id)?;
+    if matches!(ty, PrimitiveType::Timestamp | PrimitiveType::Timestamptz)
+        && let Ok(bytes) = <[u8; 8]>::try_from(bound)
+        && let us = i64::from_le_bytes(bytes)
+        && us % 1000 == 0
+    {
+        return Some(Cow::Owned(us.saturating_add(999).to_le_bytes().to_vec()));
+    }
+    Some(Cow::Borrowed(bound))
 }
 
 /// Decode bounds of a field whose bounds are supported (see [`bounds_supported`]).
