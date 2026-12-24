@@ -48,7 +48,7 @@ impl Serialize for Series {
 
         serializer.serialize_bytes(
             self.serialize_to_bytes()
-                .map_err(S::Error::custom)?
+                .map_err(|e| S::Error::custom(format!("{e:#}")))?
                 .as_slice(),
         )
     }
@@ -64,7 +64,7 @@ impl<'de> Deserialize<'de> for Series {
             let mut reader = std::io::Cursor::new(v);
             Self::deserialize_from_reader(&mut reader)
         })?
-        .map_err(D::Error::custom)
+        .map_err(|e| D::Error::custom(format!("{e:#}")))
     }
 }
 

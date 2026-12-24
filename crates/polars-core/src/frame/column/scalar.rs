@@ -552,8 +552,9 @@ mod serde_impl {
         {
             use serde::de::Error;
 
-            SerializeWrap::deserialize(deserializer)
-                .and_then(|x| ScalarColumn::try_from(x).map_err(D::Error::custom))
+            SerializeWrap::deserialize(deserializer).and_then(|x| {
+                ScalarColumn::try_from(x).map_err(|e| D::Error::custom(format!("{e:#}")))
+            })
         }
     }
 }

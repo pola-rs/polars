@@ -18,7 +18,7 @@ impl<'a> Deserialize<'a> for DataType {
 
         SerializableDataType::deserialize(deserializer)?
             .try_into()
-            .map_err(D::Error::custom)
+            .map_err(|e| D::Error::custom(format!("{e:#}")))
     }
 }
 

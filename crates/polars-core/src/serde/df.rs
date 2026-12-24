@@ -166,7 +166,7 @@ impl Serialize for DataFrame {
         let mut bytes = vec![];
         self.clone()
             .serialize_into_writer(&mut bytes)
-            .map_err(S::Error::custom)?;
+            .map_err(|e| S::Error::custom(format!("{e:#}")))?;
 
         serializer.serialize_bytes(bytes.as_slice())
     }
@@ -182,7 +182,7 @@ impl<'de> Deserialize<'de> for DataFrame {
             let mut reader = std::io::Cursor::new(v);
             Self::deserialize_from_reader(&mut reader)
         })?
-        .map_err(D::Error::custom)
+        .map_err(|e| D::Error::custom(format!("{e:#}")))
     }
 }
 

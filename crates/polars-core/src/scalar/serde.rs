@@ -37,7 +37,7 @@ impl Serialize for Scalar {
         S: Serializer,
     {
         SerializableScalar::try_from(self.clone())
-            .map_err(serde::ser::Error::custom)?
+            .map_err(|e| serde::ser::Error::custom(format!("{e:#}")))?
             .serialize(serializer)
     }
 }
@@ -49,7 +49,7 @@ impl<'a> Deserialize<'a> for Scalar {
         D: Deserializer<'a>,
     {
         SerializableScalar::deserialize(deserializer)
-            .and_then(|v| Self::try_from(v).map_err(serde::de::Error::custom))
+            .and_then(|v| Self::try_from(v).map_err(|e| serde::de::Error::custom(format!("{e:#}"))))
     }
 }
 

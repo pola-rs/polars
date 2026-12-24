@@ -816,7 +816,7 @@ mod _serde_impl {
                 .as_ref()
                 .clone()
                 .serialize_into_writer(&mut bytes)
-                .map_err(S::Error::custom)?;
+                .map_err(|e| S::Error::custom(format!("{e:#}")))?;
 
             serializer.collect_seq(bytes.chunks(max_byte_slice_len()))
         }
@@ -838,7 +838,7 @@ mod _serde_impl {
 
             result
                 .map(|x| DataFrameSerdeWrap(Arc::new(x)))
-                .map_err(D::Error::custom)
+                .map_err(|e| D::Error::custom(format!("{e:#}")))
         }
     }
 }
