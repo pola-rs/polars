@@ -15,12 +15,8 @@ impl PyLazyFrame {
     fn serialize_binary(&self, py: Python<'_>, py_f: Py<PyAny>) -> PyResult<()> {
         let file = get_file_like(py_f, true)?;
         let writer = BufWriter::new(file);
-        py.enter_polars(|| {
-            self.ldf
-                .read()
-                .logical_plan
-                .serialize_versioned(writer, Default::default())
-        })
+        let plan = self.ldf.read().logical_plan.clone();
+        py.enter_polars(|| plan.serialize_versioned(writer, Default::default()))
     }
 
     /// Serialize into a JSON string.
@@ -28,11 +24,9 @@ impl PyLazyFrame {
     fn serialize_json(&self, py: Python<'_>, py_f: Py<PyAny>) -> PyResult<()> {
         let file = get_file_like(py_f, true)?;
         let mut writer = BufWriter::new(file);
+        let plan = self.ldf.read().logical_plan.clone();
         py.enter_polars(|| {
-            self.ldf
-                .read()
-                .logical_plan
-                .serialize_json_into(&mut writer)
+            plan.serialize_json_into(&mut writer)
                 .map_err(|err| ComputeError::new_err(err.to_string()))
         })
     }
