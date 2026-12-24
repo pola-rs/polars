@@ -58,9 +58,10 @@ impl<'a> utils::StateTranslation<'a, BinViewDecoder> for StateTranslation<'a> {
             },
             (Encoding::DeltaByteArray, _) => {
                 let values = split_buffer(page)?.values;
-                Ok(Self::DeltaBytes(
-                    delta_byte_array::Decoder::try_new_with_limit(values, Some(num_values))?,
-                ))
+                Ok(Self::DeltaBytes(delta_byte_array::Decoder::try_new(
+                    values,
+                    Some(num_values),
+                )?))
             },
             _ => Err(utils::not_implemented(page)),
         }

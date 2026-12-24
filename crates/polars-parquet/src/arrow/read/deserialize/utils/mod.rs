@@ -32,11 +32,13 @@ pub(crate) struct State<'a, D: Decoder> {
 pub(crate) trait StateTranslation<'a, D: Decoder>: Sized {
     type PlainDecoder;
 
+    /// `num_values` is an upper bound on the page's non-null values. Delta encodings cap their
+    /// headers at it, so they need the exact count.
     fn new(
         decoder: &D,
         page: &'a DataPage,
         dict: Option<&'a D::Dict>,
-        num_values: usize, // an upper bound on the values the page encodes
+        num_values: usize,
     ) -> ParquetResult<Self>;
     fn num_rows(&self) -> usize;
 }
@@ -74,15 +76,17 @@ impl<'a, D: Decoder> State<'a, D> {
         mut page_validity: Option<Bitmap>,
         def_levels: &[u16],
     ) -> ParquetResult<Self> {
-        // Delta headers are checked against all the page's non-null leaves, which a range can
-        // leave out of page_validity. Other encodings only need an upper bound.
         let max_def_level = page.descriptor.max_def_level as u16;
+        // Match the raw encoding, as `page.encoding()` panics on IDs that the Null decoder ignores.
         let is_delta = matches!(
             page.header().encoding(),
             FormatEncoding::DELTA_BINARY_PACKED
                 | FormatEncoding::DELTA_LENGTH_BYTE_ARRAY
                 | FormatEncoding::DELTA_BYTE_ARRAY
         );
+        // Delta headers are checked against all the page's non-null leaves, which a range can
+        // leave out of page_validity. Without a nullable level, every leaf has a value and
+        // `def_levels` may be left empty.
         let num_values = if is_delta && max_def_level > 0 {
             def_levels
                 .iter()

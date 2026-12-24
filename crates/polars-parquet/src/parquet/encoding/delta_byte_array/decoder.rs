@@ -13,14 +13,7 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    pub fn try_new(values: &'a [u8]) -> ParquetResult<Self> {
-        Self::try_new_with_limit(values, None)
-    }
-
-    pub(crate) fn try_new_with_limit(
-        values: &'a [u8],
-        max_values: Option<usize>,
-    ) -> ParquetResult<Self> {
+    pub fn try_new(values: &'a [u8], max_values: Option<usize>) -> ParquetResult<Self> {
         let (prefix_lengths, values) = delta_bitpacked::Decoder::try_new(values, max_values)?;
         let (suffix_lengths, values) = delta_bitpacked::Decoder::try_new(values, max_values)?;
 
@@ -56,7 +49,7 @@ mod tests {
             1, 2, 3,
         ];
 
-        let decoder = Decoder::try_new(data)?;
+        let decoder = Decoder::try_new(data, None)?;
         assert_eq!(decoder.prefix_lengths.collect::<Vec<i64>>()?, [0, 0]);
         assert_eq!(decoder.suffix_lengths.collect::<Vec<i64>>()?, [5, 5]);
         assert_eq!(decoder.values, b"HelloWorld\x01\x02\x03");
@@ -76,7 +69,7 @@ mod tests {
         ];
 
         // "Hello", then "Helicopter" as the first 3 bytes of "Hello" and "icopter".
-        let decoder = Decoder::try_new(data)?;
+        let decoder = Decoder::try_new(data, None)?;
         assert_eq!(decoder.prefix_lengths.collect::<Vec<i64>>()?, [0, 3]);
         assert_eq!(decoder.suffix_lengths.collect::<Vec<i64>>()?, [5, 7]);
         assert_eq!(decoder.values, b"Helloicopter\x01\x02\x03");
