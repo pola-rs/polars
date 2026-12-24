@@ -11,6 +11,7 @@ mod filter;
 mod host;
 pub mod metadata_cache;
 mod name_mapping;
+mod reused_name;
 mod table;
 mod v1;
 mod v2;
@@ -25,6 +26,7 @@ pub use self::filter::pruning_filter;
 pub use self::host::MetadataFile;
 use self::metadata_cache::ScopedMetadataCache;
 pub use self::name_mapping::{FieldNames, NameMapping};
+pub use self::reused_name::{ReusedNames, find_reused_names};
 pub use self::table::open_table;
 pub use self::v2::files_for_testing;
 

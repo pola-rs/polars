@@ -28,7 +28,8 @@ flate2 = { workspace = true, features = ["zlib-rs"] }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde_stacker = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]

@@ -3922,6 +3922,7 @@ dependencies = [
  "polars-utils",
  "serde",
  "serde_json",
+ "serde_stacker",
  "tokio",
 ]
 
