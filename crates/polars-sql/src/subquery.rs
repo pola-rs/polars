@@ -23,8 +23,9 @@ use sqlparser::ast::{
     AccessExpr, BinaryOperator as SQLBinaryOperator, DataType as SQLDataType, Distinct,
     Expr as SQLExpr, Fetch, FunctionArg, FunctionArgExpr, GroupByExpr, Ident, LimitClause,
     NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select, SelectItem, SetExpr,
-    TableAliasColumnDef, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator,
-    Value as SQLValue, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
+    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, TrimWhereField,
+    UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, Visit, VisitMut, Visitor,
+    VisitorMut, WindowSpec, WindowType,
 };
 
 use crate::binder::{join_suffix, read_outer_name};
@@ -3672,42 +3673,72 @@ pub(crate) fn sql_name(expr: &SQLExpr) -> Option<&Ident> {
     }
 }
 
-/// The name that SQL gives to `expr`, a SELECT item without an alias: that of a column or function.
+/// The name that SQL gives to `expr`, a SELECT item without an alias. A cast of an expression
+/// without a name is named after its type.
 pub(crate) fn output_name(expr: &SQLExpr) -> Option<PlSmallStr> {
+    fn type_name(expr: &SQLExpr) -> Option<PlSmallStr> {
+        let name = match expr {
+            SQLExpr::Nested(expr) | SQLExpr::Collate { expr, .. } => return type_name(expr),
+            SQLExpr::Cast { data_type, .. } => match data_type {
+                SQLDataType::Date => "date",
+                SQLDataType::Text => "text",
+                SQLDataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => "time",
+                SQLDataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+                    "timestamp"
+                },
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(name.into())
+    }
+    column_or_function_name(expr).or_else(|| type_name(expr))
+}
+
+/// The name that SQL gives to `expr` and to a cast of it.
+fn column_or_function_name(expr: &SQLExpr) -> Option<PlSmallStr> {
     if let Some(name) = sql_name(expr) {
         return Some(name.value.as_str().into());
     }
     let name = match expr {
-        SQLExpr::Nested(expr) | SQLExpr::Collate { expr, .. } => return output_name(expr),
-        SQLExpr::Cast {
-            expr, data_type, ..
-        } => {
-            return output_name(expr).or_else(|| match data_type {
-                SQLDataType::Date => Some("date".into()),
-                SQLDataType::Text => Some("text".into()),
-                SQLDataType::Time(..) => Some("time".into()),
-                SQLDataType::Timestamp(..) => Some("timestamp".into()),
-                _ => None,
-            });
-        },
-        SQLExpr::Case {
+        SQLExpr::Nested(expr)
+        | SQLExpr::Cast { expr, .. }
+        | SQLExpr::Collate { expr, .. }
+        | SQLExpr::CompoundFieldAccess { root: expr, .. }
+        | SQLExpr::Case {
             else_result: Some(expr),
             ..
-        } => return output_name(expr),
-        SQLExpr::Subquery(query) => match query.body.as_select()?.projection.as_slice() {
-            [SelectItem::UnnamedExpr(expr)] => return output_name(expr),
-            _ => return None,
+        } => return column_or_function_name(expr),
+        SQLExpr::Subquery(query) => {
+            let name = match query.body.as_select().map(|s| s.projection.as_slice()) {
+                Some([SelectItem::UnnamedExpr(expr)]) => output_name(expr),
+                _ => None,
+            };
+            // A cast doesn't name a subquery after its type.
+            return Some(name.unwrap_or_else(|| "?column?".into()));
         },
         SQLExpr::Function(function) => {
             let name = &function.name.0.last()?.as_ident()?.value;
             return Some(name.to_lowercase().into());
         },
+        SQLExpr::Array(_) => "array",
+        SQLExpr::AtTimeZone { .. } => "timezone",
         SQLExpr::Ceil { .. } => "ceil",
+        SQLExpr::Exists { negated: false, .. } => "exists",
         SQLExpr::Extract { .. } => "extract",
         SQLExpr::Floor { .. } => "floor",
         SQLExpr::Overlay { .. } => "overlay",
         SQLExpr::Position { .. } => "position",
+        SQLExpr::Substring {
+            shorthand: true, ..
+        } => "substr",
         SQLExpr::Substring { .. } => "substring",
+        SQLExpr::Trim { trim_where, .. } => match trim_where {
+            Some(TrimWhereField::Leading) => "ltrim",
+            Some(TrimWhereField::Trailing) => "rtrim",
+            _ => "btrim",
+        },
+        SQLExpr::Tuple(_) => "row",
         _ => return None,
     };
     Some(name.into())

@@ -4156,6 +4156,38 @@ def test_order_by_function_name_in_subquery(subquery: str, expected: int) -> Non
     assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(expected,)]
 
 
+@pytest.mark.parametrize(
+    ("item", "name", "is_name"),
+    [
+        ("(k + 1)::text", "text", True),
+        ("(k + 1)::int::text", "text", True),
+        ("(CASE WHEN k = 1 THEN '4' ELSE (k + 1)::text END)::text", "text", True),
+        ("(SELECT (k + 1)::text)::text", "text", True),
+        ("(k + 1)::text::int", "text", False),
+        ("CASE WHEN k = 1 THEN '2' ELSE (k + 1)::text END", "text", False),
+        ("(SELECT k + 1)::text", "text", False),
+        ("ABS(k + 1)::text", "text", False),
+        ("TRIM(s)::text", "text", False),
+        ("a[1]::text", "text", False),
+        ("(d AT TIME ZONE 'UTC')::date", "date", False),
+        ("SUBSTR(s, 1, 1)", "substr", True),
+        ("SUBSTR(s, 1, 1)", "substring", False),
+        ("SUBSTRING(s, 1, 1)", "substring", True),
+        ("SUBSTRING(s FROM 1 FOR 1)", "substring", True),
+        ("SUBSTRING(s, 1, 1)", "substr", False),
+    ],
+)
+def test_order_by_name_of_cast_in_subquery(item: str, name: str, is_name: bool) -> None:
+    # The column `name` has the opposite order of the item.
+    i = pl.DataFrame(
+        {"k": [1, 3], "s": ["a", "b"], "a": [[1], [3]], name: [2, 1]}
+    ).with_columns(d=pl.datetime(2020, 1, "k"))
+    ctx = pl.SQLContext(i=i, eager=True)
+    result = ctx.execute(f"SELECT (SELECT {item} FROM i ORDER BY {name} LIMIT 1) AS r")
+    expected = ctx.execute(f"SELECT {item} AS r FROM i WHERE k = {1 if is_name else 3}")
+    assert result.rows() == expected.rows()
+
+
 def test_order_by_function_name_after_wildcard() -> None:
     frames = {
         "o": pl.DataFrame({"v": [3], "abs": [1]}),
