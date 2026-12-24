@@ -38,7 +38,7 @@ use sqlparser::ast::{
     SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, Set, SetExpr, SetOperator,
     SetQuantifier, Spanned, SqlOption, Statement, TableAlias, TableAliasColumnDef, TableFactor,
     TableObject, TableWithJoins, Truncate, TruncateTableTarget, UnaryOperator as SQLUnaryOperator,
-    Update, Use, Value as SQLValue, ValueWithSpan, Values, Visitor, VisitorMut,
+    Update, Use, Value as SQLValue, ValueWithSpan, Values, Visit, Visitor, VisitorMut,
     WildcardAdditionalOptions, WindowSpec, WindowType, With,
 };
 use sqlparser::tokenizer::Token;
@@ -95,7 +95,7 @@ use crate::sql_expr::{
 };
 use crate::sql_visitors::{
     QualifyExpression, TableIdentifierCollector, alias_reads, check_ambiguous_column,
-    check_for_ambiguous_column_refs, collect_grouping_calls, contains_random,
+    check_for_ambiguous_column_refs, collect_grouping_calls, contains_random, draws_random_per_row,
     expr_contains_scalar_subquery, expr_contains_subquery, expr_has_window_functions,
     expr_references_any_column, expr_refers_to_table, referenced_ctes, sql_expr_cols_all_in_schema,
 };
@@ -2962,6 +2962,30 @@ impl SQLContext {
         names.iter().any(|name| match self.find_view(name) {
             Ok(Some((key, view))) => seen.insert(key) && self.view_reads(&view, matches, seen),
             _ => false,
+        })
+    }
+
+    /// Whether `node`, or a view it reads, calls `RANDOM()`, other than in an uncorrelated
+    /// subquery expression, which is evaluated once.
+    pub(crate) fn draws_random(&self, node: &(impl Visit + ?Sized)) -> bool {
+        if contains_random(node, true) && draws_random_per_row(node, &self.catalog_spellings) {
+            return true;
+        }
+        if self.views.read().unwrap().is_empty() {
+            return false;
+        }
+        let mut collector = TableIdentifierCollector {
+            include_schema: true,
+            ..Default::default()
+        };
+        let _ = dyn_visit::visit(node, &mut collector);
+        let reads_random = |query: &Query, _: &[String]| contains_random(query, true);
+        let mut seen = PlHashSet::new();
+        collector.tables.iter().any(|name| {
+            // A CTE hides a view, and runs once.
+            !matches!(get_ignoring_case(&self.cte_map, name), Ok(Some(_)))
+                && matches!(self.find_view(name), Ok(Some((_, view)))
+                if self.view_reads(&view, &reads_random, &mut seen))
         })
     }
 
@@ -5938,7 +5962,7 @@ impl SQLContext {
         let outer_scope = std::mem::replace(&mut self.group_scope, scope);
         let hoisted = self.hoist_outer_select_items(select_stmt);
         let select_stmt = hoisted.as_ref().unwrap_or(select_stmt);
-        let result = check_random_items(select_stmt, query)
+        let result = check_random_items(self, select_stmt, query)
             .and_then(|_| self.execute_select_block(select_stmt, query));
         self.group_scope = outer_scope;
         result
@@ -6955,26 +6979,43 @@ impl SQLContext {
                 kept
             };
 
-            let Some(parsed_residual) = lowered_residuals
-                .iter()
-                .map(|e| parse_sql_expr(e, self, Some(&*schema)))
-                .reduce(|a, b| Ok(a?.and(b?)))
-            else {
+            // `RANDOM()` reads the row index, so a filter with it can't move below a join. The other
+            // conjuncts run first, so that they can.
+            let (random, plain): (Vec<_>, Vec<_>) = lowered_residuals.iter().partition(|e| {
+                filter_mode == FilterMode::KeepTrue && contains_random(e.as_ref(), false)
+            });
+            let mut filter_expressions = Vec::with_capacity(2);
+            for conjuncts in [plain, random] {
+                let Some(parsed) = conjuncts
+                    .iter()
+                    .map(|e| parse_sql_expr(e, self, Some(&*schema)))
+                    .reduce(|a, b| Ok(a?.and(b?)))
+                else {
+                    continue;
+                };
+                let mut parsed = parsed?;
+                if parsed.clone().meta().has_multiple_outputs() {
+                    parsed = all_horizontal([parsed])?;
+                }
+                filter_expressions.push(parsed);
+            }
+            if filter_expressions.is_empty() {
                 // Every conjunct was rewritten to a join; nothing left to filter.
                 return Ok(lf);
-            };
-            let mut filter_expression = parsed_residual?;
-            self.reject_grouping_in_where(n_grouping_calls)?;
-            if filter_expression.clone().meta().has_multiple_outputs() {
-                filter_expression = all_horizontal([filter_expression])?;
             }
+            self.reject_grouping_in_where(n_grouping_calls)?;
             let mut placeholders;
-            (lf, placeholders) =
-                self.process_subqueries(lf, vec![&mut filter_expression], SubqueryShape::Scalar)?;
-            lf = match filter_mode {
-                FilterMode::KeepTrue => lf.filter(filter_expression),
-                FilterMode::RemoveTrue => lf.remove(filter_expression),
-            };
+            (lf, placeholders) = self.process_subqueries(
+                lf,
+                filter_expressions.iter_mut().collect(),
+                SubqueryShape::Scalar,
+            )?;
+            for filter_expression in filter_expressions {
+                lf = match filter_mode {
+                    FilterMode::KeepTrue => lf.filter(filter_expression),
+                    FilterMode::RemoveTrue => lf.remove(filter_expression),
+                };
+            }
 
             // Flag and placeholder columns exist only for the filter above. A SELECT
             // projects them away afterwards, but a DELETE returns this frame as-is.
@@ -7427,6 +7468,10 @@ impl SQLContext {
         for conjunct in flatten_and_conditions(expr) {
             if !expr_contains_subquery(conjunct) {
                 residual.push(conjunct.clone());
+                continue;
+            }
+            if can_defer && self.has_subquery_per_outer_row(conjunct) {
+                deferred.push(conjunct.clone());
                 continue;
             }
             let (subqueries_read_left, subqueries_read_right) = if can_defer {
@@ -9546,25 +9591,24 @@ impl SQLContext {
                         e
                     }
                 };
+                let mut having = having
+                    .map(|having| strip_aggregate_marks(splitter.read_keys_per_group(having)));
+                let mut aggregates = splitter.aggregates.into_exprs();
+                lf = draw_random_before_grouping(
+                    lf,
+                    aggregates.iter_mut().chain(having.as_mut()),
+                    &schema_before,
+                )?;
                 let mut group_by = lf.group_by(group_by_keys);
                 if !has_column_key {
                     // That select returns a row even when there are no input rows.
                     group_by = group_by.having(len().gt(lit(0)));
                 }
                 match having {
-                    Some(having) => group_by.having(in_groups(strip_aggregate_marks(
-                        splitter.read_keys_per_group(having),
-                    ))),
+                    Some(having) => group_by.having(in_groups(having)),
                     None => group_by,
                 }
-                .agg(
-                    splitter
-                        .aggregates
-                        .into_exprs()
-                        .into_iter()
-                        .map(in_groups)
-                        .collect::<Vec<_>>(),
-                )
+                .agg(aggregates.into_iter().map(in_groups).collect::<Vec<_>>())
             },
             Some(grouping) => {
                 // HAVING runs on the combined rows, where it can also see `GROUPING()`.
@@ -9574,11 +9618,16 @@ impl SQLContext {
                         splitter.hoist(having)
                     })
                     .transpose()?;
-                let aggregation_projection = splitter.aggregates.into_exprs();
+                let mut aggregation_projection = splitter.aggregates.into_exprs();
                 let agg_names = aggregation_projection
                     .iter()
                     .map(|e| Ok(e.to_field(&schema_before)?.name))
                     .collect::<PolarsResult<Vec<_>>>()?;
+                lf = draw_random_before_grouping(
+                    lf,
+                    aggregation_projection.iter_mut(),
+                    &schema_before,
+                )?;
                 let aggregated =
                     grouping.aggregate(lf, &key_schema, &aggregation_projection, &agg_names)?;
                 match having {
@@ -11090,19 +11139,23 @@ fn check_qualify(qualify: &SQLExpr, projection: &[SelectItem]) -> PolarsResult<(
     Ok(())
 }
 
-/// Every `RANDOM()` call is its own draw. A GROUP BY key or ORDER BY item that repeats a
-/// SELECT item could be read as that item, so these raise rather than draw again.
-fn check_random_items(select: &Select, query: &Query) -> PolarsResult<()> {
+/// Every `RANDOM()` call is its own draw. A GROUP BY key, or an ORDER BY or DISTINCT ON item that
+/// repeats a SELECT item, could be read as that item, so these raise rather than draw again.
+fn check_random_items(ctx: &SQLContext, select: &Select, query: &Query) -> PolarsResult<()> {
     polars_ensure!(
         !contains_random(&select.group_by, false),
         SQLInterface: "RANDOM() in GROUP BY is not supported; group by a SELECT alias instead"
     );
-    let Some(OrderBy {
-        kind: OrderByKind::Expressions(order_by),
-        ..
-    }) = &query.order_by
-    else {
-        return Ok(());
+    let order_by = match &query.order_by {
+        Some(OrderBy {
+            kind: OrderByKind::Expressions(order_by),
+            ..
+        }) => order_by.as_slice(),
+        _ => &[],
+    };
+    let distinct_on = match &select.distinct {
+        Some(Distinct::On(keys)) => keys.as_slice(),
+        _ => &[],
     };
     let key = |e: &SQLExpr| {
         let mut e = e;
@@ -11111,8 +11164,10 @@ fn check_random_items(select: &Select, query: &Query) -> PolarsResult<()> {
         }
         e.to_string().to_lowercase()
     };
-    for item in order_by.iter().filter(|e| contains_random(&e.expr, false)) {
-        let item_key = key(&item.expr);
+    let is_drawn = |e: &SQLExpr| contains_random(e, false) || ctx.has_subquery_per_outer_row(e);
+    let items = order_by.iter().map(|item| &item.expr).chain(distinct_on);
+    for item in items.filter(|e| is_drawn(e)) {
+        let item_key = key(item);
         let repeats_select_item = select.projection.iter().any(|p| match p {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
                 key(e) == item_key
@@ -11121,10 +11176,46 @@ fn check_random_items(select: &Select, query: &Query) -> PolarsResult<()> {
         });
         polars_ensure!(
             !repeats_select_item,
-            SQLInterface: "RANDOM() in an ORDER BY item that repeats a SELECT item is not supported; order by its alias instead"
+            SQLInterface: "RANDOM() in an ORDER BY or DISTINCT ON item that repeats a SELECT item is not supported; use its alias instead"
         );
     }
     Ok(())
+}
+
+/// Stores the values of each `RANDOM()` in `exprs`, which run per group, in a column of `lf`.
+/// They depend on the row index, which starts at 0 in every group. `schema` is that of `lf`.
+fn draw_random_before_grouping<'a>(
+    lf: LazyFrame,
+    exprs: impl Iterator<Item = &'a mut Expr>,
+    schema: &Schema,
+) -> PolarsResult<LazyFrame> {
+    let mut draws: Vec<(Expr, PlSmallStr)> = Vec::new();
+    for expr in exprs {
+        if !has_expr(expr, is_random) {
+            continue;
+        }
+        let name = expr.to_field(schema)?.name;
+        let drawn = std::mem::take(expr).map_expr(|e| {
+            if !is_random(&e) {
+                return e;
+            }
+            let column = match draws.iter().find(|(draw, _)| *draw == e) {
+                Some((_, column)) => column.clone(),
+                None => {
+                    let column = unique_column_name();
+                    draws.push((e, column.clone()));
+                    column
+                },
+            };
+            col(column)
+        });
+        *expr = drawn.alias(name);
+    }
+    if draws.is_empty() {
+        return Ok(lf);
+    }
+    let draws: Vec<Expr> = draws.into_iter().map(|(e, name)| e.alias(name)).collect();
+    Ok(lf.with_columns(draws))
 }
 
 /// Whether `expr` yields one value independent of any input frame.

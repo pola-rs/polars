@@ -20,6 +20,9 @@
 //! ```
 //!
 //! A count over no rows is 0, so a NULL count after that join becomes 0.
+//!
+//! Rows of `l` with the same value may not share the values that `RANDOM()` draws, so with
+//! `RANDOM()` in the derived table `dom` holds every row of `l`.
 use std::ops::ControlFlow;
 
 use polars_core::prelude::*;
@@ -40,8 +43,8 @@ use crate::group_context::ValueOverNoRows;
 use crate::positional_join::is_positional_join;
 use crate::sql_visitors::{expr_contains_subquery, is_column_selector, selects_columns};
 use crate::subquery::{
-    Declared, column_item_name, item_name, literal_count, literal_row_range, row_indexed_once,
-    select_relations, sql_name, strip_nested,
+    Declared, column_item_name, is_correlated_subquery, item_name, literal_count,
+    literal_row_range, row_indexed_once, select_relations, sql_name, strip_nested,
 };
 use crate::subquery_group_by::{is_aggregate_call, is_count_star};
 use crate::subquery_outer_select::calls_query_function;
@@ -864,6 +867,29 @@ impl SQLContext {
         Some(empty_group)
     }
 
+    /// Whether a relation of `from` calls `RANDOM()` but reads no other relation, so that all rows
+    /// joined with it share the values it draws. The domain table joins the first FROM item, so
+    /// the joins of the others do not see it.
+    fn draws_once(&self, from: &TableWithJoins, is_first: bool) -> bool {
+        if !is_first
+            && from
+                .joins
+                .iter()
+                .any(|join| self.draws_random(&join.join_operator))
+        {
+            return true;
+        }
+        std::iter::once(&from.relation)
+            .chain(from.joins.iter().map(|join| &join.relation))
+            .any(|relation| match relation {
+                TableFactor::Derived { subquery, .. } => {
+                    self.draws_random(subquery)
+                        && !is_correlated_subquery(subquery, self.catalog_spellings())
+                },
+                relation => self.draws_random(relation),
+            })
+    }
+
     /// The inputs of the join of `lf` with `relation`, a derived table that reads columns of
     /// `lf` (see the module docs), or `None` if it has another shape.
     pub(crate) fn lateral_join(
@@ -942,6 +968,16 @@ impl SQLContext {
             _ => false,
         };
 
+        let per_row = self.draws_random(&query);
+        if per_row
+            && selects.iter().any(|select| {
+                let mut from = select.from.iter().enumerate();
+                from.any(|(i, from)| self.draws_once(from, i == 0))
+            })
+        {
+            return None;
+        }
+
         // The domain and the left input must see the same rows.
         let mut lf = lf.clone().cache();
         let left_schema = self.get_frame_schema(&mut lf).ok()?;
@@ -1018,18 +1054,22 @@ impl SQLContext {
         let values: Vec<PlSmallStr> = (0..outer_exprs.len())
             .map(|i| format_pl_smallstr!("{prefix}_V{i}"))
             .collect();
-        let domain = row_indexed_once(
-            lf.clone()
-                .select(
-                    outer_exprs
-                        .iter()
-                        .zip(&values)
-                        .map(|(e, name)| e.clone().alias(name.clone()))
-                        .collect::<Vec<_>>(),
-                )
-                .unique(None, UniqueKeepStrategy::Any),
-            id.clone(),
-        )
+        let mut outer_values: Vec<Expr> = outer_exprs
+            .iter()
+            .zip(&values)
+            .map(|(e, name)| e.clone().alias(name.clone()))
+            .collect();
+        let domain = if per_row {
+            lf = row_indexed_once(lf, left_key.clone());
+            outer_values.push(col(left_key.clone()).alias(id.clone()));
+            lf.clone().select(outer_values)
+        } else {
+            let distinct = lf
+                .clone()
+                .select(outer_values)
+                .unique(None, UniqueKeepStrategy::Any);
+            row_indexed_once(distinct, id.clone())
+        }
         .with_columns(
             values
                 .iter()
@@ -1041,34 +1081,37 @@ impl SQLContext {
                 })
                 .collect::<Vec<_>>(),
         );
-        let left = lf
-            .join_builder()
-            .with(
-                domain.clone().select(
+        let left = if per_row {
+            lf
+        } else {
+            lf.join_builder()
+                .with(
+                    domain.clone().select(
+                        values
+                            .iter()
+                            .map(|name| col(name.clone()))
+                            .chain(std::iter::once(col(id.clone()).alias(left_key.clone())))
+                            .collect::<Vec<_>>(),
+                    ),
+                )
+                .left_on(outer_exprs)
+                .right_on(
                     values
                         .iter()
                         .map(|name| col(name.clone()))
-                        .chain(std::iter::once(col(id.clone()).alias(left_key.clone())))
                         .collect::<Vec<_>>(),
-                ),
-            )
-            .left_on(outer_exprs)
-            .right_on(
-                values
-                    .iter()
-                    .map(|name| col(name.clone()))
-                    .collect::<Vec<_>>(),
-            )
-            .how(JoinType::Left)
-            .join_nulls(true)
-            .coalesce(JoinCoalesce::KeepColumns)
-            .maintain_order(MaintainOrderJoin::Left)
-            .finish()
-            .ok()?
-            .drop(Selector::ByName {
-                names: values.iter().cloned().collect(),
-                strict: true,
-            });
+                )
+                .how(JoinType::Left)
+                .join_nulls(true)
+                .coalesce(JoinCoalesce::KeepColumns)
+                .maintain_order(MaintainOrderJoin::Left)
+                .finish()
+                .ok()?
+                .drop(Selector::ByName {
+                    names: values.iter().cloned().collect(),
+                    strict: true,
+                })
+        };
 
         // The derived table reads the domain table, and keeps the id of the outer values.
         query.limit_clause = None;

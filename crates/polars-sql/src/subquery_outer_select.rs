@@ -197,6 +197,10 @@ impl SQLContext {
         let SetExpr::Select(select) = subquery.body.as_ref() else {
             return None;
         };
+        // Without the item, the subquery may read no outer column and then draws once.
+        if !select.from.is_empty() && self.draws_random(subquery) {
+            return None;
+        }
         let [SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }] =
             select.projection.as_slice()
         else {
