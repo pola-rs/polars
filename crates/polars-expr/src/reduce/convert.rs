@@ -20,7 +20,7 @@ use crate::reduce::extension::new_storage_reduction;
 use crate::reduce::first_last::{new_first_reduction, new_item_reduction, new_last_reduction};
 use crate::reduce::first_last_nonnull::{new_first_nonnull_reduction, new_last_nonnull_reduction};
 use crate::reduce::has_nulls::HasNullsReduce;
-use crate::reduce::implode::new_unordered_implode_reduction;
+use crate::reduce::implode::{new_ordered_implode_reduction, new_unordered_implode_reduction};
 use crate::reduce::is_empty::IsEmptyReduce;
 use crate::reduce::mean::new_mean_reduction;
 use crate::reduce::min_max::{new_max_reduction, new_min_reduction, null_if_has_nulls};
@@ -157,9 +157,12 @@ pub fn into_reduction(
                     _ => (new_unordered_implode_reduction(get_dt(*input)?), *input),
                 }
             },
+            IRAggExpr::Implode {
+                input,
+                maintain_order: true,
+            } => (new_ordered_implode_reduction(get_dt(*input)?), *input),
             IRAggExpr::NUnique(input) => (new_n_unique_reduction(get_dt(*input)?), *input),
             IRAggExpr::Median(_) => todo!(),
-            IRAggExpr::Implode { .. } => todo!(),
         },
         AExpr::Len => {
             if let Some(first_column) = schema.iter_names().next() {

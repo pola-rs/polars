@@ -173,6 +173,11 @@ impl TakeChunked for Series {
                 let ca = self.binary().unwrap();
                 take_chunked_unchecked_binview(ca, by, sorted, avoid_sharing).into_series()
             },
+            BinaryOffset => {
+                let ca = self.binary_offset().unwrap();
+                ca.take_chunked_unchecked(by, sorted, avoid_sharing)
+                    .into_series()
+            },
             String => {
                 let ca = self.str().unwrap();
                 take_chunked_unchecked_binview(ca, by, sorted, avoid_sharing).into_series()
