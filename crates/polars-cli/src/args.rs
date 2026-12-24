@@ -42,9 +42,17 @@ const READERS: [&str; 4] = ["read_csv", "read_parquet", "read_ndjson", "read_ipc
 /// The help on `read_iceberg`.
 const HELP_ICEBERG: &str = "
 An Iceberg table is read with read_iceberg, given the path or URL of its
-metadata file. It reads the current snapshot of that file and has no options.
+metadata file. It reads the current snapshot of that file, or one of:
+  snapshot_id => <id>, ref => '<branch or tag>', as_of => TIMESTAMP '<time>'
 The name iceberg_scan is accepted too.
   polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json')\"
+  polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json', ref => 'audit')\"
+
+ATTACH makes the tables of an Iceberg REST catalog readable as c.<schema>.<table>,
+with the storage credentials of the environment. USE sets the current schema, and
+DETACH removes the catalog. Only catalogs without a login can be attached.
+  polars -c \"ATTACH 'demo' AS c (TYPE iceberg, URI 'http://localhost:8181/catalog');
+    SELECT * FROM c.sales.orders\"
 ";
 
 /// The help after the list of each reader's options.
@@ -65,7 +73,7 @@ The --format option sets how results are written:
   a later row; it says when it stopped early.
 - table: every row and column, held in memory; values over 10,000 characters
   are cut.
-- csv, ndjson: every row, as text.
+- csv, ndjson: every row, as text; csv has no nested columns.
 - parquet, arrow-stream: one binary file, so only the last statement may
   return rows.
 Both preview and table print DESCRIBE and EXPLAIN in full.

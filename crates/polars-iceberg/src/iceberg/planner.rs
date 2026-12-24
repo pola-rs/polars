@@ -172,6 +172,13 @@ pub struct PlanOptions {
     pub contract: Contract,
 }
 
+impl PlanOptions {
+    /// The row filter is always false, as in a request for the schema.
+    fn matches_nothing(&self) -> bool {
+        self.pruner.as_ref().is_some_and(|p| p.matches_nothing())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PlanStats {
     pub manifests: usize,
@@ -194,6 +201,9 @@ pub async fn plan_files(
     let Some(snapshot) = resolved.snapshot else {
         return Ok(Plan::empty());
     };
+    if options.matches_nothing() {
+        return Ok(Plan::empty());
+    }
 
     let manifests = read_manifest_list(storage, snapshot).await?;
     plan_manifests(storage, table, manifests, options, |_| true).await
@@ -230,6 +240,10 @@ async fn plan_incremental(
             "Starting snapshot (exclusive) {from} is not a parent ancestor of end snapshot {}",
             to_snapshot.snapshot_id
         )));
+    }
+
+    if options.matches_nothing() {
+        return Ok(Plan::empty());
     }
 
     let append_snapshots: Vec<&Snapshot> = table

@@ -1,7 +1,7 @@
 //! Host side of the Iceberg I/O plugin (`polars_iceberg`), see `polars_io_ext_ffi`.
 //!
 //! [`scan`] plans an Iceberg scan with the plugin and returns it as a parquet scan. [`open_table`]
-//! opens a table for the dataset scans of `polars_plan`.
+//! opens a table for the dataset scans of `polars_plan`, and [`IcebergTable`] one for Python.
 #![cfg(feature = "parquet")]
 
 mod convert;
@@ -10,11 +10,15 @@ mod error;
 mod filter;
 mod host;
 pub mod metadata_cache;
+mod metadata_tables;
 mod name_mapping;
 mod reused_name;
 mod table;
 mod v1;
 mod v2;
+mod version;
+
+use std::sync::Arc;
 
 use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
@@ -25,9 +29,10 @@ pub use self::error::{HostError, HostResult};
 pub use self::filter::pruning_filter;
 pub use self::host::MetadataFile;
 use self::metadata_cache::ScopedMetadataCache;
-pub use self::name_mapping::{FieldNames, NameMapping};
+pub use self::metadata_tables::{metadata_table, metadata_table_schema};
+pub use self::name_mapping::FieldNames;
 pub use self::reused_name::{ReusedNames, find_reused_names};
-pub use self::table::open_table;
+pub use self::table::{IcebergTable, ScanSettings, open_table};
 pub use self::v2::files_for_testing;
 
 /// Iceberg plugin IDs this Polars can call, oldest first. Removing an ID drops support for
@@ -79,7 +84,10 @@ pub struct ScanOptions {
     /// Cache through which immutable metadata files are read.
     pub metadata_cache: Option<ScopedMetadataCache>,
     pub cast_columns_policy: CastColumnsPolicy,
-    pub name_mapping: NameMapping,
+    /// The table metadata file, if it is read or kept by the caller.
+    pub metadata_file: Option<Arc<MetadataFile>>,
+    /// `None` if the table has none or an invalid one.
+    pub name_mapping: Option<FieldNames>,
     pub row_lineage: Option<LineageColumns>,
 }
 

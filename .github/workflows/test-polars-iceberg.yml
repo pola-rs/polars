@@ -233,9 +233,10 @@ jobs:
 
       - name: Compare the CLI with Python Polars
         env:
+          # Pass on the variables that are set when a test starts the CLI.
           POLARS_TEST_CLI: >-
-            docker exec -e AWS_ENDPOINT_URL -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY
-            -e AWS_REGION -e POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS polars-cli polars
+            bash -c 'exec docker exec $(compgen -e | grep -E "^(AWS|POLARS)_" | sed "s/^/-e /")
+            polars-cli polars "$@"' polars
         run: |
           pytest -n auto -m "not release and not benchmark and not docs" \
             --basetemp="$RUNNER_TEMP/iceberg/pytest" tests/unit/io/test_iceberg_cli.py \

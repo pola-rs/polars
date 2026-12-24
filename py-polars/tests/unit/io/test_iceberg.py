@@ -12326,6 +12326,35 @@ def test_mm3_hash_null_and_unsupported() -> None:
         pl.LazyFrame({"a": [1.0]}).select(pl.col("a")._mm3_hash()).collect_schema()
 
 
+def _local_path(path: str) -> Path | None:
+    """`None` if `path` is not local."""
+    if path.startswith("file://") or "://" not in path:
+        local = Path(path.removeprefix("file://"))
+        local.parent.mkdir(parents=True, exist_ok=True)
+        return local
+    return None
+
+
+def _write_table_file(tbl: Any, path: str, data: bytes) -> int:
+    """Returns the size."""
+    if (local := _local_path(path)) is not None:
+        local.write_bytes(data)
+    else:
+        with tbl.io.new_output(path).create(overwrite=True) as f:
+            f.write(data)
+    return len(data)
+
+
+def _write_parquet_file(tbl: Any, path: str, table: Any) -> int:
+    """Returns the size."""
+    if (local := _local_path(path)) is not None:
+        pq.write_table(table, local)
+        return local.stat().st_size
+    buffer = io.BytesIO()
+    pq.write_table(table, buffer)
+    return _write_table_file(tbl, path, buffer.getvalue())
+
+
 def _add_position_deletes(
     tbl: Any,
     deletes: dict[str, list[int]],
@@ -12370,7 +12399,6 @@ def _add_position_deletes(
     import uuid
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
     from pyiceberg.avro.file import AvroOutputFile
     from pyiceberg.manifest import (
         DataFile,
@@ -12441,7 +12469,6 @@ def _add_position_deletes(
         assert not single_delete_file
         for data_path, positions in deletes.items():
             path = f"{tbl.location()}/data/dv-{uuid.uuid4()}.puffin"
-            local_path = path.removeprefix("file://")
             stale = (stale_deletion_vectors or {}).get(data_path)
             blobs = [
                 *([_deletion_vector_blob(stale)] if stale is not None else []),
@@ -12487,7 +12514,7 @@ def _add_position_deletes(
                     b"PFA1",
                 ]
             )
-            Path(local_path).write_bytes(puffin)
+            _write_table_file(tbl, path, puffin)
             data_file = DataFile.from_args(
                 _table_format_version=3,
                 content=DataFileContent.POSITION_DELETES,
@@ -12506,14 +12533,14 @@ def _add_position_deletes(
 
     for group in groups:
         path = f"{tbl.location()}/data/delete-{uuid.uuid4()}.parquet"
-        local_path = path.removeprefix("file://")
         rows = [(p, pos) for p in sorted(group) for pos in group[p]]
-        pq.write_table(
+        size = _write_parquet_file(
+            tbl,
+            path,
             pa.table(
                 {"file_path": [p for p, _ in rows], "pos": [pos for _, pos in rows]},
                 schema=delete_schema,
             ),
-            local_path,
         )
         assert not (referenced_data_file and single_delete_file)
         data_file = DataFile.from_args(
@@ -12533,7 +12560,7 @@ def _add_position_deletes(
             file_format=FileFormat.PARQUET if file_format is None else file_format,
             partition=Record() if partition is None else partition,
             record_count=len(rows),
-            file_size_in_bytes=Path(local_path).stat().st_size,
+            file_size_in_bytes=size,
             lower_bounds={
                 **({path_field_id: min(group).encode()} if path_bounds else {}),
                 **{i: lo for i, (lo, _) in (row_bounds or {}).items()},
@@ -12750,7 +12777,6 @@ def _add_equality_deletes(
     """
     import uuid
 
-    import pyarrow.parquet as pq
     from pyiceberg.avro.file import AvroOutputFile
     from pyiceberg.io.pyarrow import schema_to_pyarrow
     from pyiceberg.manifest import (
@@ -12806,10 +12832,7 @@ def _add_equality_deletes(
     def write(t: Any, name: str) -> tuple[str, int]:
         schema = schema_to_pyarrow(tbl.schema().select(*t.column_names))
         path = f"{tbl.location()}/data/{name}-{uuid.uuid4()}.parquet"
-        local = path.removeprefix("file://")
-        Path(local).parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(t.cast(schema), local)
-        return path, Path(local).stat().st_size
+        return path, _write_parquet_file(tbl, path, t.cast(schema))
 
     def manifest(
         writer_cls: Any, files: list[Any], existing: bool = False, of_spec: Any = None
@@ -14011,9 +14034,7 @@ def test_scan_iceberg_equality_deletes_join_runtime_filter(
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_row_lineage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_scan_iceberg_row_lineage(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
     from pyiceberg.avro.file import AvroFile, AvroOutputFile
     from pyiceberg.manifest import MANIFEST_LIST_FILE_SCHEMAS, ManifestFile
 
@@ -14021,7 +14042,7 @@ def test_scan_iceberg_row_lineage(
         tmp_path, schema=IcebergSchema(NestedField(1, "id", LongType()))
     )
     tbl.append(pa.table({"id": [10, 20, 30]}))
-    available = _lineage_plugin(monkeypatch)
+    available = _lineage_plugin(plmonkeypatch)
     with pytest.raises(ValueError, match="requires an Iceberg v3"):
         pl.scan_iceberg(tbl, row_lineage=True).collect()
 
@@ -14237,16 +14258,16 @@ def _lineage_table(
     return str(location)
 
 
-def _lineage_plugin(monkeypatch: pytest.MonkeyPatch) -> bool:
+def _lineage_plugin(plmonkeypatch: PlMonkeyPatch) -> bool:
     """Require the plugin planner. False if the plugin cannot plan row lineage."""
     plugin = pytest.importorskip("polars_iceberg")
-    monkeypatch.setenv("POLARS_ICEBERG_PLANNER", "plugin")
+    plmonkeypatch.setenv("POLARS_ICEBERG_PLANNER", "plugin")
     return "polars.io_plugin.iceberg.v2" in plugin._polars_io_plugin_ids
 
 
 @pytest.mark.write_disk
 def test_scan_iceberg_row_lineage_inheritance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # DELETED does not use up IDs, a stored first row ID is kept, and the EXISTING
     # entry of file "c" has no data sequence number.
@@ -14266,7 +14287,7 @@ def test_scan_iceberg_row_lineage_inheritance(
         },
         [("append", [("m", 100)])],
     )
-    available = _lineage_plugin(monkeypatch)
+    available = _lineage_plugin(plmonkeypatch)
     q = pl.scan_iceberg(location, row_lineage=True)
     if not available:
         with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
@@ -14298,7 +14319,7 @@ def test_scan_iceberg_row_lineage_inheritance(
 
 @pytest.mark.write_disk
 def test_scan_iceberg_row_lineage_upgrade_range(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Lists 1 and 2 model pre-upgrade lists without first row IDs. List 3 assigns
     # them, list 4 keeps them.
@@ -14323,7 +14344,7 @@ def test_scan_iceberg_row_lineage_upgrade_range(
         q = pl.scan_iceberg(location, row_lineage=True, **kwargs)
         return q.collect().sort("v").rows()
 
-    if not _lineage_plugin(monkeypatch):
+    if not _lineage_plugin(plmonkeypatch):
         with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
             rows()
         return
@@ -14339,7 +14360,7 @@ def test_scan_iceberg_row_lineage_upgrade_range(
 
 @pytest.mark.write_disk
 def test_scan_iceberg_row_lineage_range_rules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     files = {"a": [10], "b": [20], "c": [30]}
 
@@ -14399,7 +14420,7 @@ def test_scan_iceberg_row_lineage_range_rules(
             ("append", [("m4", 101)]),
         ],
     )
-    if not _lineage_plugin(monkeypatch):
+    if not _lineage_plugin(plmonkeypatch):
         with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
             rows(delete)
         return
@@ -14413,7 +14434,7 @@ def test_scan_iceberg_row_lineage_range_rules(
 
 @pytest.mark.write_disk
 def test_scan_iceberg_row_lineage_readded_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # File "x" is appended in partition 1, removed, and appended again in partition 2.
     location = _lineage_table(
@@ -14432,7 +14453,7 @@ def test_scan_iceberg_row_lineage_readded_file(
         partitions={"m1": 1, "m2": 1, "m3": 2},
     )
     q = pl.scan_iceberg(location, row_lineage=True, to_snapshot_id_inclusive=3)
-    if not _lineage_plugin(monkeypatch):
+    if not _lineage_plugin(plmonkeypatch):
         with pytest.raises(NotImplementedError, match=r"iceberg\.v2"):
             q.collect()
         return
@@ -14453,12 +14474,12 @@ def test_scan_iceberg_row_lineage_readded_file(
 @pytest.mark.parametrize("lineage_column", ["_row_id", "_last_updated_sequence_number"])
 def test_scan_iceberg_row_lineage_equality_deletes_without_first_row_id(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    plmonkeypatch: PlMonkeyPatch,
     key_id: int,
     stored_type: Any,
     lineage_column: str,
 ) -> None:
-    if not _lineage_plugin(monkeypatch):
+    if not _lineage_plugin(plmonkeypatch):
         pytest.skip("requires plugin contract iceberg.v2")
     # The data file also stores `k` under a lineage field ID. A delete keyed on that ID
     # is malformed, and only a historical schema holding the ID makes the planner

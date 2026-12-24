@@ -5,10 +5,16 @@ Used by `IcebergScanResolver` in place of PyIceberg's `plan_files()`. Selected b
 `POLARS_ICEBERG_PLANNER`: `plugin` requires the plugin, `pyiceberg` never uses it, and
 unset uses it when available, otherwise falls back to PyIceberg with a
 `PerformanceWarning`. Unless the plugin is required, tables with features it does not
-support (e.g. equality deletes, before `iceberg.v2`) are planned with PyIceberg. The
-plugin is called through the minimal FFI contract of the newest plugin ID shared by this
-Polars (`plr._IO_PLUGIN_IDS`) and the plugin (`polars_iceberg._polars_io_plugin_ids`);
-see `polars-io-ext-ffi`.
+support (e.g. equality deletes, before `iceberg.v2`) are planned with PyIceberg.
+
+With `iceberg.v2` the plugin also loads tables given as the path of a metadata file
+(`open_table`), without PyIceberg. With `pyiceberg-load`, PyIceberg loads these tables
+and the plugin still plans the scans when it can. This value is temporary, until
+PyIceberg no longer loads such tables.
+
+The plugin is called through the minimal FFI contract of the newest plugin ID shared by
+this Polars (`plr._IO_PLUGIN_IDS`) and the plugin
+(`polars_iceberg._polars_io_plugin_ids`); see `polars-io-ext-ffi`.
 
 The handshake (`_polars_io_plugin_ids`, `_capsule(id)`) never changes. Plugin IDs end
 in `.v<N>`, which only orders them for error messages.
@@ -17,6 +23,8 @@ in `.v<N>`, which only orders them for error messages.
 from __future__ import annotations
 
 import os
+import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from polars._utils.logging import eprint, verbose
@@ -40,7 +48,9 @@ if TYPE_CHECKING:
     import pyiceberg.table
 
     from polars import LazyFrame
+    from polars._plr import PyIcebergTable
     from polars._typing import RowLineageColumns, StorageOptionsDict
+    from polars.io.iceberg._time_travel import TableVersion
 
 # Python distribution name of the plugin, as used with pip.
 PLUGIN_PACKAGE_NAME = "polars_iceberg"
@@ -53,6 +63,9 @@ _MIN_PLUGIN_VERSION: dict[str, str] = {
 }
 
 PLANNER_ENV_VAR = "POLARS_ICEBERG_PLANNER"
+# PyIceberg loads the tables, the plugin plans the scans when it can.
+_PYICEBERG_LOAD = "pyiceberg-load"
+_IO_IMPL = "py-io-impl"
 # Testing only: passed to the plugin as `testing_fail` (values defined by the plugin).
 _TESTING_FAIL_ENV_VAR = "POLARS_ICEBERG_PLUGIN_TESTING_FAIL"
 
@@ -68,7 +81,7 @@ def use_plugin_planner() -> bool:
     """
     planner = _planner()
 
-    if planner:
+    if planner and planner != _PYICEBERG_LOAD:
         return planner == "plugin"
 
     import polars._plr as plr
@@ -105,14 +118,134 @@ def plugin_planner_required() -> bool:
 def _planner() -> str | None:
     planner = os.getenv(PLANNER_ENV_VAR)
 
-    if planner not in (None, "", "plugin", "pyiceberg"):
+    values = ("plugin", "pyiceberg", _PYICEBERG_LOAD)
+    if planner not in (None, "", *values):
         msg = (
             f"iceberg: unknown value for {PLANNER_ENV_VAR}: "
-            f"'{planner}', expected one of ('plugin', 'pyiceberg')"
+            f"'{planner}', expected one of {values}"
         )
         raise ValueError(msg)
 
     return planner or None
+
+
+def plugin_loads_tables() -> bool:
+    """Whether the plugin loads tables given as the path of a metadata file."""
+    if _planner() in ("pyiceberg", _PYICEBERG_LOAD):
+        return False
+
+    import polars._plr as plr
+
+    if not hasattr(plr, "PyIcebergTable"):
+        return False
+    try:
+        plugin_id, _ = _shared_plugin_id(plr._IO_PLUGIN_IDS)
+    # Reported by `use_plugin_planner` or `plugin_scan`.
+    except Exception:
+        return False
+    return _id_version(plugin_id) > 1
+
+
+def plugin_plans_schema_ids() -> bool:
+    """Whether the plugin plans a snapshot with another schema than its own."""
+    plugin_id, _ = _shared_plugin_id(_plr()._IO_PLUGIN_IDS)
+    return _id_version(plugin_id) > 1
+
+
+def local_without_dot_dot(location: str) -> str:
+    """A local path or `file:` URI with its `..` segments applied by the filesystem."""
+    prefix = m.group() if (m := re.match(r"file:(//)?", location)) else ""
+    path = location.removeprefix(prefix)
+    if (
+        ".." not in re.split(r"[/\\]", path)
+        or (prefix and not Path(path).is_absolute())
+        or (not prefix and "://" in path)
+    ):
+        return location
+    return prefix + str(Path(path).resolve())
+
+
+class LoadedRefusal(NotImplementedError):
+    """PyIceberg has to load a table that the plugin read."""
+
+    def __init__(self, msg: str, metadata_bytes: bytes) -> None:
+        super().__init__(msg)
+        self.metadata_bytes = metadata_bytes
+
+
+def open_table(
+    metadata_location: str,
+    *,
+    snapshot_id: int | None,
+    schema_id: int | None,
+    version: TableVersion | None,
+    user_storage_options: StorageOptionsDict | None,
+) -> PyIcebergTable | None:
+    """
+    Load the table of a metadata file with the plugin. None if the plugin is broken.
+
+    The snapshot is `snapshot_id` read with schema `schema_id`, or the one of a `ref`
+    or `timestamp` version. Raises `NotImplementedError` if PyIceberg has to load it.
+    """
+    if snapshot_id is not None and not -(2**63) <= snapshot_id < 2**63:
+        msg = f"iceberg snapshot ID not found: {snapshot_id}"
+        raise ValueError(msg)
+
+    plr = _plr()
+    try:
+        capsule = _plugin_capsule(plr._IO_PLUGIN_IDS)
+    # Reported by `use_plugin_planner` or `plugin_scan`.
+    except Exception:
+        return None
+    kind, value = version or (None, None)
+    assert kind in (None, "ref", "timestamp")
+    table = plr.PyIcebergTable(
+        capsule,
+        metadata_location=metadata_location,
+        snapshot_id=snapshot_id,
+        schema_id=schema_id,
+        ref=str(value) if kind == "ref" else None,
+        **table_storage(metadata_location, user_storage_options),
+    )
+
+    # PyIceberg also configures storage from the table's own properties.
+    user, own = user_storage_options or {}, table.properties()
+    if own.get(_IO_IMPL) or (
+        _storage_options(user, metadata_location, user_storage_options)
+        != _storage_options({**user, **own}, metadata_location, user_storage_options)
+    ):
+        msg = "iceberg: unsupported: storage settings in the table properties"
+        raise LoadedRefusal(msg, table.metadata_bytes())
+    if kind == "timestamp":
+        assert isinstance(value, int)
+        # After the check: a time can read an older metadata file.
+        table = table.at(
+            timestamp=value, **table_storage(metadata_location, user_storage_options)
+        )
+    return table
+
+
+def table_storage(
+    metadata_location: str, user_storage_options: StorageOptionsDict | None
+) -> dict[str, Any]:
+    """Storage and cache arguments of `PyIcebergTable`, from the current environment."""
+    storage_options = _storage_options(
+        user_storage_options or {}, metadata_location, user_storage_options
+    )
+    metadata_cache = get_metadata_file_cache()
+    scope = (
+        plugin_storage_scope(None, user_storage_options)
+        if metadata_cache.enabled
+        else None
+    )
+    return {
+        "storage_options": storage_options or None,
+        "credential_provider": _init_credential_provider_builder(
+            "auto", metadata_location, storage_options, "scan_iceberg"
+        ),
+        "metadata_cache": metadata_cache.plugin_cache() if scope is not None else None,
+        "metadata_cache_scope": scope,
+    }
 
 
 def plugin_scan(
@@ -153,11 +286,11 @@ def plugin_scan(
         msg = f"iceberg: unsupported: custom PyIceberg FileIO ({file_io_class})"
         raise NotImplementedError(msg)
 
-    metadata_location = tbl.metadata_location
-    if metadata_location is None:
+    if tbl.metadata_location is None:
         # E.g. loaded from a REST catalog that does not return it.
         msg = "iceberg: unsupported: table without a metadata location"
         raise NotImplementedError(msg)
+    metadata_location = tbl.metadata_location
 
     storage_options = _storage_options(
         tbl.io.properties, metadata_location, user_storage_options
@@ -570,6 +703,12 @@ def _plugin_capsule(supported_ids: list[str]) -> Any:
 
 def _plugin_id_and_capsule(supported_ids: list[str]) -> tuple[str, Any]:
     """The newest plugin ID shared by Polars and the plugin, and its capsule."""
+    plugin_id, module = _shared_plugin_id(supported_ids)
+    return plugin_id, module._capsule(plugin_id)
+
+
+def _shared_plugin_id(supported_ids: list[str]) -> tuple[str, Any]:
+    """The newest plugin ID shared by Polars and the plugin, and the plugin's module."""
     try:
         import polars_iceberg
     except ModuleNotFoundError as e:
@@ -588,8 +727,7 @@ def _plugin_id_and_capsule(supported_ids: list[str]) -> tuple[str, Any]:
             _incompatible_message(supported_ids, plugin_ids, polars_iceberg)
         )
 
-    plugin_id = max(shared, key=_id_version)
-    return plugin_id, polars_iceberg._capsule(plugin_id)
+    return max(shared, key=_id_version), polars_iceberg
 
 
 # Object store keys of catalog-provided credentials

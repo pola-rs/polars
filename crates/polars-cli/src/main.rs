@@ -152,7 +152,7 @@ fn read_script(input: Input) -> Result<Script, clap::Error> {
             Ok(text) => Ok(Script::new(text)),
             Err(error) => Err(usage_error(
                 ErrorKind::Io,
-                format!("cannot read '{}': {error}", path.display()),
+                format!("cannot read '{}': {error}", shown(&path.to_string_lossy())),
             )),
         },
         Input::Stdin => {
@@ -200,7 +200,21 @@ fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> clap::Error 
     Args::command().error(kind, message)
 }
 
+/// `arg`, unless it is SQL that may hold a secret.
+fn shown(arg: &str) -> &str {
+    match polars::sql::may_hold_secret(arg) {
+        true => "<SQL>",
+        false => arg,
+    }
+}
+
 fn report(mut error: clap::Error) -> u8 {
+    for kind in [ContextKind::InvalidArg, ContextKind::InvalidValue] {
+        if let Some(ContextValue::String(arg)) = error.get(kind) {
+            let arg = ContextValue::String(shown(arg).to_string());
+            error.insert(kind, arg);
+        }
+    }
     // The old `polars-cli` (up to 0.9.0) took the query as its argument.
     if error.kind() == ErrorKind::UnknownArgument {
         if let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg) {
