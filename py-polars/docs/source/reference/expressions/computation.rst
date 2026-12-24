@@ -52,6 +52,7 @@ Computation
     Expr.log
     Expr.log10
     Expr.log1p
+    Expr.log2
     Expr.mode
     Expr.n_unique
     Expr.pct_change

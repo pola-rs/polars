@@ -535,13 +535,59 @@ def test_exp_log1p_invalid_dtype_29102(s: pl.Series) -> None:
 )
 def test_log_invalid_dtype_29189(s: pl.Series) -> None:
     lf = pl.LazyFrame([s])
-    q = lf.select(pl.col("a").log())
 
-    with pytest.raises(InvalidOperationError):
-        q.collect_schema()
+    for expr in (pl.col("a").log(), pl.col("a").log2(), pl.col("a").log10()):
+        q = lf.select(expr)
 
-    with pytest.raises(InvalidOperationError):
-        q.collect()
+        with pytest.raises(InvalidOperationError):
+            q.collect_schema()
+
+        with pytest.raises(InvalidOperationError):
+            q.collect()
+
+
+@pytest.mark.parametrize(
+    ("dtype_in", "dtype_out"),
+    [
+        (pl.Int32, pl.Float64),
+        (pl.UInt64, pl.Float64),
+        (pl.Decimal(10, 2), pl.Float64),
+        (pl.Float16, pl.Float16),
+        (pl.Float32, pl.Float32),
+        (pl.Float64, pl.Float64),
+    ],
+)
+def test_log2_log10_exact_31358(
+    dtype_in: PolarsDataType, dtype_out: PolarsDataType
+) -> None:
+    lf = pl.LazyFrame(
+        {"a": [1, 2, 4, 8, None], "b": [1, 10, 100, 1000, None]},
+        schema={"a": dtype_in, "b": dtype_in},
+    )
+    q = lf.select(pl.col("a").log2(), pl.col("b").log10())
+    expected = pl.DataFrame(
+        {"a": [0, 1, 2, 3, None], "b": [0, 1, 2, 3, None]},
+        schema={"a": dtype_out, "b": dtype_out},
+    )
+    assert q.collect_schema() == expected.schema
+    assert_frame_equal(q.collect(), expected, check_exact=True)
+
+
+def test_log2_exact_large_31358() -> None:
+    s = pl.Series([2.0**29, 2.0**31])
+    assert_series_equal(s.log2(), pl.Series([29.0, 31.0]), check_exact=True)
+
+
+def test_log_default_base() -> None:
+    s = pl.Series([1.0, math.e, 10.0, 0.0, -1.0, None])
+    expected = pl.Series([0.0, 1.0, math.log(10.0), -math.inf, math.nan, None])
+    assert_series_equal(s.log(), expected)
+    assert_series_equal(s.log(None), expected)
+
+    # Dividing by the logarithm of a Float32 `e` gives a different result.
+    s = pl.Series([2.0], dtype=pl.Float32)
+    expected = pl.Series([math.log(2.0)], dtype=pl.Float32)
+    assert_series_equal(s.log(), expected, check_exact=True)
 
 
 def test_log_invalid_base_dtype_29189() -> None:

@@ -1797,7 +1797,6 @@ impl SQLFunctionVisitor<'_> {
     /// `ARRAY_AGG` or `STRING_AGG` (see [`split_aggregate_order_by`]).
     pub(crate) fn visit_function(&mut self, order_by: &[OrderByExpr]) -> PolarsResult<Expr> {
         use PolarsSQLFunctions::*;
-        use polars_lazy::prelude::Literal;
 
         let function_name = PolarsSQLFunctions::try_from_sql(self.func, self.ctx)?;
         let function = self.func;
@@ -1856,9 +1855,6 @@ impl SQLFunctionVisitor<'_> {
             return self.visit_window_value(&function_name);
         }
 
-        let log_with_base =
-            |e: Expr, base: f64| e.log(LiteralValue::Dyn(DynLiteralValue::Float(base)).lit());
-
         match function_name {
             // ----
             // Bitwise functions
@@ -1892,14 +1888,14 @@ impl SQLFunctionVisitor<'_> {
                 _ => Ok(factorial(n)),
             }),
             Floor => self.visit_unary(Expr::floor),
-            Ln => self.visit_unary(|e| log_with_base(e, std::f64::consts::E)),
+            Ln => self.visit_unary(Expr::ln),
             Log => match extract_args(function)?.len() {
-                1 => self.visit_unary(|e| log_with_base(e, 10.0)),
+                1 => self.visit_unary(Expr::log10),
                 _ => self.visit_binary(Expr::log),
             },
-            Log10 => self.visit_unary(|e| log_with_base(e, 10.0)),
+            Log10 => self.visit_unary(Expr::log10),
             Log1p => self.visit_unary(Expr::log1p),
-            Log2 => self.visit_unary(|e| log_with_base(e, 2.0)),
+            Log2 => self.visit_unary(Expr::log2),
             Pi => self.visit_nullary(Expr::pi),
             Random => self.visit_nullary(random),
             Mod => self.visit_binary(|e1, e2| sql_binary(e1, SqlBinaryOp::Rem, e2)),
