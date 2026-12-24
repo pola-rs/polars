@@ -55,7 +55,7 @@ use crate::sql_visitors::{
 use crate::subquery::{
     Declared, column_item_name, output_name, select_relations, sql_name, strip_nested,
 };
-use crate::subquery_pull_up::{query_of, select_values};
+use crate::subquery_pull_up::{query_of, select_values, sql_function};
 use crate::{SQLContext, dyn_visit};
 
 /// `name` with a part that is random for each process, so that a statement can't have the same
@@ -817,16 +817,23 @@ impl Binder<'_> {
             }
         }
         // ORDER BY and DISTINCT ON read the name of an item before a column.
+        let computed = self.computed_names(&select.projection);
         if let Some(Distinct::On(keys)) = &mut select.distinct {
             for key in keys {
                 self.name_to_position(key, &select.projection, false)?;
+                self.name_to_column(key, &select.projection, &computed)?;
             }
         }
         if let Some(order_by) = order_by.as_deref_mut()
+            && let is_all = is_order_by_all(order_by)
             && let OrderByKind::Expressions(keys) = &mut order_by.kind
         {
             for key in keys {
                 self.name_to_position(&mut key.expr, &select.projection, false)?;
+                // After DISTINCT only the items can be read.
+                if !is_all && !matches!(select.distinct, Some(Distinct::Distinct)) {
+                    self.name_to_column(&mut key.expr, &select.projection, &computed)?;
+                }
             }
         }
         let block = self.blocks.last_mut().unwrap();
@@ -919,6 +926,112 @@ impl Binder<'_> {
             SQLInterface: "`{}` is the name of a SELECT item after a wildcard; give the item an alias", ident
         );
         *key = SQLExpr::value(SQLValue::Number((idx + 1).to_string(), false));
+        Ok(())
+    }
+
+    /// The names that Polars may give to those of `items`, of a nested query, that are neither a
+    /// column nor have an alias.
+    fn computed_names(&self, items: &[SelectItem]) -> PlHashSet<PlSmallStr> {
+        if self.blocks.len() == 1 {
+            return PlHashSet::new();
+        }
+        items
+            .iter()
+            .filter_map(|item| match item {
+                SelectItem::UnnamedExpr(expr) if column_item_name(expr).is_none() => Some(expr),
+                _ => None,
+            })
+            .flat_map(names_read)
+            .collect()
+    }
+
+    /// Binds `key`, a clause of a nested query, to its column if it is only a name that Polars, but
+    /// not SQL, may give to one of `items`. `computed` holds the names from `computed_names`.
+    fn name_to_column(
+        &mut self,
+        key: &mut SQLExpr,
+        items: &[SelectItem],
+        computed: &PlHashSet<PlSmallStr>,
+    ) -> PolarsResult<()> {
+        let SQLExpr::Identifier(ident) = strip_nested(key) else {
+            return Ok(());
+        };
+        let ident = ident.clone();
+        let name = ident.value.as_str();
+        let depth = self.blocks.len() - 1;
+        let block = &self.blocks[depth];
+        // SQL names a CASE and an operator like the last two.
+        if !computed.contains(name)
+            || block.items.unknown
+            || block.items.names.contains(name)
+            || matches!(name, "case" | "?column?")
+        {
+            return Ok(());
+        }
+        // A wildcard may give an unnamed column that SQL names like this.
+        let relations = &block.from.relations;
+        if relations
+            .iter()
+            .any(|relation| self.columns(&relation.columns).may_be_unnamed(name))
+        {
+            return Ok(());
+        }
+        // SQL reads a name without quotes in lower case.
+        let is_name = |n: PlSmallStr| {
+            n == name || (ident.quote_style.is_none() && n.eq_ignore_ascii_case(name))
+        };
+        // An item that is a column with this name, which a join may give to several relations.
+        let mut column = None;
+        let mut relation = None;
+        for item in items {
+            match item {
+                SelectItem::UnnamedExpr(expr) if output_name(expr).is_some_and(is_name) => {
+                    match strip_nested(expr) {
+                        expr @ (SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)) => {
+                            column.get_or_insert(expr);
+                        },
+                        _ => return Ok(()),
+                    }
+                },
+                SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options) => {
+                    if let Some(replace) = &options.opt_replace
+                        && replace.items.iter().any(|r| r.column_name.value == name)
+                    {
+                        return Ok(());
+                    }
+                    if let SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(wildcard),
+                        _,
+                    ) = item
+                        && let Some(found) = relation_of_wildcard(&block.from, wildcard)
+                        && let columns = self.columns(&found.columns)
+                        && columns.named.contains(name)
+                        && with_options(Columns::clone(&columns), options)
+                            .named
+                            .contains(name)
+                    {
+                        relation.get_or_insert_with(|| found.clone());
+                    }
+                },
+                _ => {},
+            }
+        }
+        let bound = if let Some(column @ SQLExpr::CompoundIdentifier(_)) = column {
+            Some(column.clone())
+        } else if let Some(relation) = relation {
+            self.outer_column(depth, &relation, std::slice::from_ref(&ident))
+        } else if let Found::Key(_) = self.find_column(block, name) {
+            // Not only a name, so that it is no item.
+            let args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                SQLExpr::Identifier(ident),
+            ))];
+            Some(SQLExpr::Function(sql_function("COALESCE", args)))
+        } else {
+            self.bind_name(&ident, true)?
+        };
+        if let Some(bound) = bound {
+            *key = bound;
+        }
         Ok(())
     }
 

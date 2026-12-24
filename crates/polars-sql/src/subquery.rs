@@ -3686,6 +3686,16 @@ pub(crate) fn output_name(expr: &SQLExpr) -> Option<PlSmallStr> {
                 SQLDataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
                     "timestamp"
                 },
+                SQLDataType::Bool | SQLDataType::Boolean => "bool",
+                SQLDataType::SmallInt(_) | SQLDataType::Int2(_) => "int2",
+                SQLDataType::Int(_) | SQLDataType::Integer(_) | SQLDataType::Int4(_) => "int4",
+                SQLDataType::BigInt(_) | SQLDataType::Int8(_) => "int8",
+                SQLDataType::Real | SQLDataType::Float4 => "float4",
+                SQLDataType::Double(_) | SQLDataType::DoublePrecision | SQLDataType::Float8 => {
+                    "float8"
+                },
+                SQLDataType::Decimal(_) | SQLDataType::Numeric(_) => "numeric",
+                SQLDataType::Varchar(_) => "varchar",
                 _ => return None,
             },
             _ => return None,
