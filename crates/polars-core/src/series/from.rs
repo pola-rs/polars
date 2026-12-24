@@ -231,7 +231,8 @@ impl Series {
                 Ok(BinaryChunked::from_chunks(name, chunks).into_series())
             },
             ArrowDataType::List(_) | ArrowDataType::LargeList(_) => {
-                let (chunks, dtype) = to_physical_and_dtype(chunks, md)?;
+                let (chunks, dtype) =
+                    to_physical_and_dtype(chunks, md).map_err(|e| e.into_polars(&name))?;
                 unsafe {
                     Ok(
                         ListChunked::from_chunks_and_dtype_unchecked(name, chunks, dtype)
@@ -241,7 +242,8 @@ impl Series {
             },
             #[cfg(feature = "dtype-array")]
             ArrowDataType::FixedSizeList(_, _) => {
-                let (chunks, dtype) = to_physical_and_dtype(chunks, md)?;
+                let (chunks, dtype) =
+                    to_physical_and_dtype(chunks, md).map_err(|e| e.into_polars(&name))?;
                 unsafe {
                     Ok(
                         ArrayChunked::from_chunks_and_dtype_unchecked(name, chunks, dtype)
@@ -513,7 +515,8 @@ impl Series {
 
             #[cfg(feature = "dtype-struct")]
             ArrowDataType::Struct(_) => {
-                let (chunks, dtype) = to_physical_and_dtype(chunks, md)?;
+                let (chunks, dtype) =
+                    to_physical_and_dtype(chunks, md).map_err(|e| e.into_polars(&name))?;
 
                 unsafe {
                     let mut ca =
@@ -545,7 +548,8 @@ impl Series {
                     .collect::<Vec<_>>();
 
                 let (phys_struct_arrays, entries_dtype) =
-                    to_physical_and_dtype(struct_arrays, field.metadata.as_deref())?;
+                    to_physical_and_dtype(struct_arrays, field.metadata.as_deref())
+                        .map_err(|e| e.into_polars(&name))?;
 
                 #[cfg(feature = "dtype-map")]
                 let map_dtype = entries_dtype.map_from_positional_entries_dtype();
@@ -623,6 +627,7 @@ impl Series {
                 let (chunks, dtype) =
                     crate::chunked_array::union_::union_from_arrow(chunks, |children, field| {
                         to_physical_and_dtype(children, field.metadata.as_deref())
+                            .map_err(|e| e.in_field(&field.name).into_polars(&name))
                     })?;
                 Ok(Series::from_chunks_and_dtype_unchecked(
                     name, chunks, &dtype,
@@ -704,6 +709,47 @@ fn rename_map_entries(entries: &mut ArrayRef) {
     value.name = MAP_VALUE_NAME;
 }
 
+/// An error in converting an Arrow array, and the nested values it happened in.
+struct ConversionError {
+    /// The path below the converted array, e.g. `[].z` for field `z` of the items of a list.
+    /// Empty for the array itself.
+    path: String,
+    error: PolarsError,
+}
+
+impl From<PolarsError> for ConversionError {
+    fn from(error: PolarsError) -> Self {
+        Self {
+            path: String::new(),
+            error,
+        }
+    }
+}
+
+impl ConversionError {
+    fn in_items(mut self) -> Self {
+        self.path.insert_str(0, "[]");
+        self
+    }
+
+    fn in_field(mut self, name: &str) -> Self {
+        self.path = format!(".{name}{}", self.path);
+        self
+    }
+
+    /// `column` is the name of the converted array.
+    fn into_polars(self, column: &str) -> PolarsError {
+        if self.path.is_empty() {
+            return self.error;
+        }
+        let path = format!("{column}{}", self.path);
+        // A Series without a name.
+        let path = path.trim_start_matches('.');
+        self.error
+            .context(format!("could not convert '{path}' from Arrow"))
+    }
+}
+
 /// Converts to physical types and bubbles up the correct [`DataType`].
 ///
 /// Errors propagate from the nested logical imports, e.g. a malformed `Map` child.
@@ -711,7 +757,7 @@ fn rename_map_entries(entries: &mut ArrayRef) {
 unsafe fn to_physical_and_dtype(
     arrays: Vec<ArrayRef>,
     md: Option<&Metadata>,
-) -> PolarsResult<(Vec<ArrayRef>, DataType)> {
+) -> Result<(Vec<ArrayRef>, DataType), ConversionError> {
     match arrays[0].dtype() {
         ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 => {
             let chunks = cast_chunks(&arrays, &DataType::String, CastOptions::NonStrict).unwrap();
@@ -757,7 +803,8 @@ unsafe fn to_physical_and_dtype(
                 .collect::<Vec<_>>();
 
             let (converted_values, dtype) =
-                to_physical_and_dtype(values, field.metadata.as_deref())?;
+                to_physical_and_dtype(values, field.metadata.as_deref())
+                    .map_err(ConversionError::in_items)?;
 
             let arrays = arrays
                 .iter()
@@ -786,7 +833,8 @@ unsafe fn to_physical_and_dtype(
                 .collect::<Vec<_>>();
 
             let (converted_values, dtype) =
-                to_physical_and_dtype(values, field.metadata.as_deref())?;
+                to_physical_and_dtype(values, field.metadata.as_deref())
+                    .map_err(ConversionError::in_items)?;
 
             let arrays = arrays
                 .iter()
@@ -816,7 +864,7 @@ unsafe fn to_physical_and_dtype(
                     for (value, field) in arr.values().iter().zip(_fields.iter()) {
                         let (mut value, dtype) =
                             to_physical_and_dtype(vec![value.clone()], field.metadata.as_deref())
-                                .with_context(|| format!("field '{}'", field.name))?;
+                                .map_err(|e| e.in_field(&field.name))?;
                         values.push(value.pop().unwrap());
                         dtypes.push(dtype);
                     }

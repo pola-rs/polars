@@ -167,7 +167,7 @@ impl DeletionVectorBlob {
     /// Decodes the blob's bytes, checking its `cardinality` property when present.
     pub fn decode<'a>(&self, bytes: &'a [u8]) -> PolarsResult<RoaringPositions<'a>> {
         self.decode_impl(bytes)
-            .with_context(|| format!("blob at offset {}", self.offset))
+            .with_context(|| format!("invalid deletion vector at offset {}", self.offset))
     }
 
     fn decode_impl<'a>(&self, bytes: &'a [u8]) -> PolarsResult<RoaringPositions<'a>> {

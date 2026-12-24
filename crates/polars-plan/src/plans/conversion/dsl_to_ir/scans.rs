@@ -2375,13 +2375,13 @@ impl SourcesToFileInfo {
                 dataset_file_info(dataset, schema, unified_scan_args, exact_row_count).await
             }
             .await
-            .with_operation(failed_here!(python dataset scan))?,
+            .operation(failed_here!(python dataset scan))?,
             FileScanDsl::TableDataset { table } => {
                 let dataset = Dataset::Table(Arc::clone(&table));
                 let schema = move || Ok(table.open()?.schema());
                 dataset_file_info(dataset, schema, unified_scan_args, exact_row_count)
                     .await
-                    .with_operation(failed_here!(table scan))?
+                    .operation(failed_here!(table scan))?
             },
             #[cfg(feature = "scan_lines")]
             FileScanDsl::Lines { name } => {

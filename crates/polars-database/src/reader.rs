@@ -526,7 +526,7 @@ impl PartitionReader {
                 &self.shared.config,
                 out_of_range_date_hint(e),
             )
-            .context(self.context())
+            .with_operation(self.context())
         })?;
         // A cancel that came as the statement started may have found nothing to stop.
         if cancelled {
@@ -958,7 +958,7 @@ impl Iterator for PartitionStream {
                     &self.shared.config,
                     out_of_range_date_hint(e),
                 )
-                .context(self.context.clone());
+                .with_operation(self.context.clone());
                 *self.error.lock().unwrap() = Some(e.clone());
                 Some(Err(e))
             },

@@ -276,7 +276,7 @@ impl EqualityDeletes {
                 },
             )
             .await
-            .with_context(|| format!("iceberg equality delete keys of {data_path}"))
+            .with_context(|| format!("could not apply Iceberg equality deletes to '{data_path}'"))
         };
         let (maps, ()) = futures::try_join!(
             self.group_maps(&groups, &cloud_options, num_pipelines),
@@ -395,7 +395,12 @@ impl EqualityDeletes {
             },
         )
         .await
-        .with_context(|| format!("iceberg equality delete file {}", file.path))?;
+        .with_context(|| {
+            format!(
+                "could not read Iceberg equality delete file '{}'",
+                file.path
+            )
+        })?;
         Ok((file.data_sequence_number, encoded))
     }
 

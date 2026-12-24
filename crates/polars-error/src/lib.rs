@@ -23,7 +23,7 @@ pub mod python_stack;
 #[cfg(feature = "regex")]
 impl From<regex::Error> for PolarsError {
     fn from(err: regex::Error) -> Self {
-        to_compute_err(err).context("regex error")
+        to_compute_err(err).context("invalid regex")
     }
 }
 
@@ -48,7 +48,7 @@ impl From<polars_arrow_format::ipc::planus::Error> for PolarsError {
 
 impl From<TryReserveError> for PolarsError {
     fn from(value: TryReserveError) -> Self {
-        to_compute_err(value).context("OOM")
+        to_compute_err(value).context("could not allocate memory")
     }
 }
 

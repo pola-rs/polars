@@ -100,6 +100,9 @@ pub enum PolarsErrorKind {
 /// assert_eq!(error.operations(), ["max_horizontal"]);
 /// ```
 ///
+/// Prefer a context to an error type of your own with a `PolarsError` as its source: the hints and
+/// expressions of that source would not be shown.
+///
 /// Wrap an error of another library with [`to_compute_err`](crate::to_compute_err), or with
 /// [`Self::from_error`] for another kind.
 ///

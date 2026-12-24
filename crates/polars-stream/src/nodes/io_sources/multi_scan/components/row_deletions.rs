@@ -429,7 +429,7 @@ impl DeletionFilesProvider {
                                         load_iceberg_puffin_deletes(puffin_bytes, as_opened)
                                             .map_err(|e| {
                                                 e.context(format!(
-                                                    "iceberg: deletion vector file {err_path}"
+                                                    "could not read Iceberg deletion vector file '{err_path}'"
                                                 ))
                                             })
                                     })
@@ -996,7 +996,8 @@ impl PuffinDeletionVectors<DeletionVectorBytes> {
             );
             positions.to_keep_mask()
         };
-        let bitmap = mask().with_context(|| format!("iceberg: deletion vector file {dv_path}"))?;
+        let bitmap = mask()
+            .with_context(|| format!("could not read Iceberg deletion vector file '{dv_path}'"))?;
 
         // Also trigger the bitcount to reduce blocking later down.
         bitmap.unset_bits();

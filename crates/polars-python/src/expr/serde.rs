@@ -57,8 +57,7 @@ impl PyExpr {
     fn deserialize_binary(py: Python<'_>, py_f: Py<PyAny>) -> PyResult<PyExpr> {
         let mut reader = BufReader::new(get_file_like(py_f, false)?);
         let expr = py.enter_polars(|| {
-            Expr::deserialize_binary_from(&mut reader)
-                .map_err(polars_err_as::<ComputeError>)
+            Expr::deserialize_binary_from(&mut reader).map_err(polars_err_as::<ComputeError>)
         })?;
         Ok(expr.into())
     }

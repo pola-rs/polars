@@ -1178,7 +1178,7 @@ pub(super) fn convert_functions(
                                     input_breaks.strict_cast(&input_dtype)?
                                 };
 
-                            IntervalSpec::from_breaks(breaks)?
+                            IntervalSpec::from_breaks(breaks).operation(name)?
                         },
                     },
                     right_closed,
