@@ -22,7 +22,7 @@ pub use self::error::{HostError, HostResult};
 pub use self::host::MetadataFile;
 use self::metadata_cache::ScopedMetadataCache;
 pub use self::name_mapping::{FieldNames, NameMapping};
-pub use self::reused_name::{ReusedName, find_reused_name};
+pub use self::reused_name::{ReusedNames, find_reused_names};
 pub use self::table::open_table;
 pub use self::v2::files_for_testing;
 

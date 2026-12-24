@@ -21,17 +21,30 @@ pub struct ReusedName {
     schema_id: i64,
 }
 
-impl fmt::Display for ReusedName {
+/// The [`ReusedName`]s of a table: at least one.
+#[derive(Debug, PartialEq)]
+pub struct ReusedNames(Vec<ReusedName>);
+
+impl ReusedNames {
+    /// The fields whose statistics and partition values can be those of another column.
+    pub fn field_ids(&self) -> impl Iterator<Item = i64> {
+        self.0
+            .iter()
+            .flat_map(|name| [name.mapped_id, name.schema_id])
+    }
+}
+
+impl fmt::Display for ReusedNames {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
+        let ReusedName {
             name,
             mapped_id,
             schema_id,
-        } = self;
+        } = &self.0[0];
         write!(
             f,
             "the table's name mapping assigns the name '{name}' to field {mapped_id}, but one of \
-            its schemas to field {schema_id}: file statistics can be those of another column \
+            its schemas to field {schema_id}: their file statistics can be those of another column \
             (#30689)\n\
             hint: check that the columns hold the right values, rewrite all data files, and \
             remove the table property 'schema.name-mapping.default' once no snapshot or branch \
@@ -42,23 +55,39 @@ impl fmt::Display for ReusedName {
     }
 }
 
-/// Looks for a [`ReusedName`] in a table with the name mapping `mapping`, given all its `schemas`
-/// (all JSON). Only for a field that `read_schema` still has: the statistics of others are not
-/// used. `None` also if they can't be read, and if the environment allows reused names.
-pub fn find_reused_name<'a>(
+/// The names of a table with the name mapping `mapping` that are reused, given all its `schemas`
+/// (all JSON). Only those that can affect a field of `read_schema`. `None` also if they can't be
+/// read, and if the environment allows reused names.
+pub fn find_reused_names<'a>(
     mapping: &str,
     schemas: impl IntoIterator<Item = &'a str>,
     read_schema: &str,
-) -> Option<ReusedName> {
+) -> Option<ReusedNames> {
     if std::env::var(ALLOW_VAR).is_ok_and(|v| v == "1") {
         return None;
     }
     let mapping: Vec<Object<MappedField>> = parse(mapping)?;
     let mut mapped = PlHashMap::new();
     add_names(&mapping, None, &mut mapped);
-    let mut read_ids = PlHashSet::new();
-    add_ids(&parse(read_schema)?, &mut read_ids);
-    (schemas.into_iter()).find_map(|schema| find_in_type(&parse(schema)?, None, &mapped, &read_ids))
+    let read_schema: Type = parse(read_schema)?;
+    let mut read_names = PlHashMap::new();
+    add_field_names(&read_schema, &mut read_names);
+    let schemas: Vec<Type> = schemas.into_iter().filter_map(parse).collect();
+    let mut names = PlHashMap::new();
+    schemas.iter().for_each(|s| add_field_names(s, &mut names));
+    // What a file has for `id` is not of the column with the name. It can have something for
+    // `mapped_id` too, if that field had another name before. Not after dropping a column and
+    // adding it again.
+    let affects = |id: i64, mapped_id: i64| {
+        read_names.contains_key(&id)
+            || read_names.contains_key(&mapped_id)
+                && names.get(&mapped_id).is_some_and(|names| names.len() > 1)
+    };
+    let mut out = vec![];
+    for schema in &schemas {
+        find_in_type(schema, None, &mapped, &affects, &mut out);
+    }
+    (!out.is_empty()).then_some(ReusedNames(out))
 }
 
 /// Without the recursion limit of `serde_json`, which nested columns can exceed.
@@ -81,11 +110,12 @@ fn add_names<'a>(fields: &'a [Object<MappedField>], parent: Option<i64>, out: &m
     }
 }
 
-fn add_ids(ty: &Type, out: &mut PlHashSet<i64>) {
+/// All names per field ID.
+fn add_field_names<'a>(ty: &'a Type, out: &mut PlHashMap<i64, PlHashSet<&'a str>>) {
     if let Type::Struct { fields } = ty {
         for field in fields {
-            out.insert(field.id);
-            add_ids(&field.ty, out);
+            out.entry(field.id).or_default().insert(&field.name);
+            add_field_names(&field.ty, out);
         }
     }
 }
@@ -94,23 +124,27 @@ fn find_in_type(
     ty: &Type,
     parent: Option<i64>,
     mapped: &MappedIds,
-    read_ids: &PlHashSet<i64>,
-) -> Option<ReusedName> {
+    affects: &impl Fn(i64, i64) -> bool,
+    out: &mut Vec<ReusedName>,
+) {
     let Type::Struct { fields } = ty else {
-        return None;
+        return;
     };
-    fields
-        .iter()
-        .find_map(|field| match mapped.get(&(parent, field.name.as_str())) {
-            Some(&mapped_id) if mapped_id != field.id && read_ids.contains(&field.id) => {
-                Some(ReusedName {
+    for field in fields {
+        match mapped.get(&(parent, field.name.as_str())) {
+            Some(&mapped_id) if mapped_id != field.id && affects(field.id, mapped_id) => {
+                let reused = ReusedName {
                     name: field.name.clone(),
                     mapped_id,
                     schema_id: field.id,
-                })
+                };
+                if !out.contains(&reused) {
+                    out.push(reused);
+                }
             },
-            _ => find_in_type(&field.ty, Some(field.id), mapped, read_ids),
-        })
+            _ => find_in_type(&field.ty, Some(field.id), mapped, affects, out),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -140,12 +174,14 @@ mod tests {
         let long =
             |id: i64, name: &str| format!(r#"{{"id": {id}, "name": "{name}", "type": "long"}}"#);
         let find = |mapping: &str, schemas: &[String]| {
-            find_reused_name(
-                mapping,
-                schemas.iter().map(|s| s.as_str()),
-                schemas.last().unwrap(),
+            let read_schema = schemas.last().unwrap();
+            find_reused_names(mapping, schemas.iter().map(|s| s.as_str()), read_schema).map(
+                |ReusedNames(names)| {
+                    assert_eq!(names.len(), 1);
+                    let name = names.into_iter().next().unwrap();
+                    (name.name, name.mapped_id, name.schema_id)
+                },
             )
-            .map(|r| (r.name, r.mapped_id, r.schema_id))
         };
 
         let names = r#"[{"field-id": 1, "names": ["b"]}, {"field-id": 2, "names": ["a"]}]"#;
@@ -155,6 +191,19 @@ mod tests {
             find(names, &[schema(&long(1, "a")), now]),
             Some(("a".into(), 2, 1))
         );
+
+        // `a` is dropped. Then `b` gets its name, or a new column.
+        let names = r#"[{"field-id": 2, "names": ["b", "a"]}]"#;
+        let both = schema(&[long(1, "a"), long(2, "b")].join(","));
+        let b = schema(&long(2, "b"));
+        let renamed = schema(&long(2, "a"));
+        assert_eq!(
+            find(names, &[both.clone(), b.clone(), renamed]),
+            Some(("a".into(), 2, 1))
+        );
+        let names = r#"[{"field-id": 2, "names": ["b"]}, {"field-id": 3, "names": ["a"]}]"#;
+        let added = schema(&[long(2, "b"), long(3, "a")].join(","));
+        assert_eq!(find(names, &[both, b, added]), None);
 
         // In a struct, next to a column with the same name.
         let names = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["s"], "fields": [

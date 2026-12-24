@@ -542,9 +542,11 @@ def name_mapping_by_field_id(tbl: Table) -> dict[int, list[str]] | None:
     return out
 
 
-def reused_name_reason(tbl: Table, read_schema: pyiceberg.schema.Schema) -> str | None:
+def reused_name_fields(
+    tbl: Table, read_schema: pyiceberg.schema.Schema
+) -> tuple[pyiceberg.schema.Schema, str] | None:
     """
-    Why file statistics of `tbl` can be those of other columns, with hints, or None.
+    The part of the schema whose file statistics can be those of other columns, and why.
 
     Workaround for reused column names (#30689), see `reused_name.rs` in
     `polars-iceberg-host`.
@@ -553,6 +555,8 @@ def reused_name_reason(tbl: Table, read_schema: pyiceberg.schema.Schema) -> str 
     if not mapping:
         return None
 
+    from pyiceberg.schema import prune_columns
+
     import polars._plr as plr
 
     # absent in builds without cloud support
@@ -560,7 +564,41 @@ def reused_name_reason(tbl: Table, read_schema: pyiceberg.schema.Schema) -> str 
         return None
 
     schemas = [schema.model_dump_json() for schema in tbl.metadata.schemas]
-    return plr._iceberg_reused_name(mapping, schemas, read_schema.model_dump_json())
+    reused = plr._iceberg_reused_name(mapping, schemas, read_schema.model_dump_json())
+    if reused is None:
+        return None
+    field_ids, reason = reused
+    schema_ids = {schema.schema_id for schema in tbl.metadata.schemas}
+    if len(schema_ids) <= max(schema_ids):
+        # A removed schema can have had the name on another field.
+        return read_schema, reason
+    return prune_columns(read_schema, set(field_ids)), reason
+
+
+def filter_without_fields(
+    expr: pyiceberg.expressions.BooleanExpression,
+    schema: pyiceberg.schema.Schema,
+    left_out: pyiceberg.schema.Schema,
+) -> pyiceberg.expressions.BooleanExpression | None:
+    """The part of a filter on fields of `schema` that are not `left_out`, or None."""
+    from pyiceberg.expressions import AlwaysTrue, And, Or, UnboundPredicate
+    from pyiceberg.expressions.visitors import rewrite_not
+
+    def visit(
+        e: pyiceberg.expressions.BooleanExpression,
+    ) -> pyiceberg.expressions.BooleanExpression:
+        if isinstance(e, (And, Or)):
+            return type(e)(visit(e.left), visit(e.right))
+        if isinstance(e, UnboundPredicate):
+            name = e.term.name  # type: ignore[attr-defined]
+            if name in left_out_names or name not in names:
+                return AlwaysTrue()
+        return e
+
+    names, left_out_names = set(schema.column_names), set(left_out.column_names)
+    # Negations are pushed down first: `not true` would skip every file.
+    out = visit(rewrite_not(expr))
+    return None if isinstance(out, AlwaysTrue) else out
 
 
 def filter_for_pyiceberg_reader(
