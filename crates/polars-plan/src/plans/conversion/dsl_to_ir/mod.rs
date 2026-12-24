@@ -85,7 +85,17 @@ pub fn to_alp(
         recursions: Vec::new(),
     };
 
-    match to_alp_impl(lp, &mut ctxt) {
+    let result = if std::env::var("POLARS_PIPE_FORCE_GROW").is_ok_and(|value| value == "1") {
+        let stack_size = recursive::get_stack_allocation_size();
+        recursive::__impl::stacker::maybe_grow(usize::MAX, stack_size, || {
+            eprintln!("PIPE_GROW stack_size={stack_size}");
+            to_alp_impl(lp, &mut ctxt)
+        })
+    } else {
+        to_alp_impl(lp, &mut ctxt)
+    };
+
+    match result {
         Ok(root) => {
             validate_sinks(root, ctxt.lp_arena)?;
             Ok(root)
