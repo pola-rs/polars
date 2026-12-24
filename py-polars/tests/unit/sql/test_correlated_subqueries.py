@@ -4125,8 +4125,44 @@ def test_joined_subquery_errors(query: str) -> None:
         pl.SQLContext(_outer_and_inner_frames()).execute(query, eager=True)
 
 
-def test_joined_subquery_order_by_function_name() -> None:
-    # SQL names the item `abs`, which ORDER BY reads before the column `abs`.
-    frames = {"o": pl.DataFrame({"v": [3]}), "i": pl.DataFrame({"abs": [1, 3]})}
-    query = "SELECT (SELECT ABS(abs - o.v) FROM i ORDER BY abs LIMIT 1) AS r FROM o"
-    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(0,)]
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        # SQL names the item after its function, and a name on its own reads that first.
+        ("SELECT ABS(abs - o.v) FROM i ORDER BY abs LIMIT 1", 0),
+        ("SELECT ABS(abs - o.v) FROM i ORDER BY (abs) LIMIT 1", 0),
+        ("SELECT (ABS(abs - o.v)) FROM i ORDER BY abs LIMIT 1", 0),
+        ("SELECT ABS(abs - o.v)::int FROM i ORDER BY abs LIMIT 1", 0),
+        ("SELECT CASE WHEN o.v = 0 THEN 9 ELSE ABS(abs - o.v) END FROM i ORDER BY abs LIMIT 1", 0),
+        ("SELECT FLOOR(k - o.v) FROM i ORDER BY floor DESC LIMIT 1", 3),
+        ("SELECT COUNT(*) FROM i GROUP BY k ORDER BY count DESC LIMIT 1", 2),
+        ("SELECT COUNT(*) FROM i WHERE k > o.v - 3 GROUP BY k ORDER BY count DESC, k LIMIT 1", 2),
+        ("SELECT FLOOR(k - 4) FROM i GROUP BY floor ORDER BY 1 DESC LIMIT 1", 2),
+        # Within an expression it reads a column.
+        ("SELECT ABS(abs - o.v) FROM i ORDER BY abs + 1 LIMIT 1", 2),
+        ("SELECT ABS(abs - o.v) FROM i ORDER BY abs::int LIMIT 1", 2),
+        ("SELECT COUNT(*) FROM i WHERE k > o.v - 3 GROUP BY k ORDER BY count + 1, k LIMIT 1", 1),
+        # An alias replaces the name of the function.
+        ("SELECT ABS(abs - o.v) AS a FROM i ORDER BY abs LIMIT 1", 2),
+    ],
+)  # fmt: skip
+def test_order_by_function_name_in_subquery(subquery: str, expected: int) -> None:
+    # The columns of `o` with these names must not be read.
+    frames = {
+        "o": pl.DataFrame({"v": [3], "count": [1], "floor": [1]}),
+        "i": pl.DataFrame({"k": [2, 6, 6], "abs": [1, 3, 5]}),
+    }
+    query = f"SELECT ({subquery}) AS r FROM o"
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [(expected,)]
+
+
+def test_order_by_function_name_after_wildcard() -> None:
+    frames = {
+        "o": pl.DataFrame({"v": [3], "abs": [1]}),
+        "i": pl.DataFrame({"k": [1, 3]}),
+    }
+    query = "SELECT l.* FROM o, LATERAL (SELECT i.*, ABS(k - o.v){} FROM i ORDER BY abs LIMIT 1) l"
+    ctx = pl.SQLContext(frames, eager=True)
+    with pytest.raises(SQLInterfaceError, match="give the item an alias"):
+        ctx.execute(query.format(""))
+    assert ctx.execute(query.format(" AS abs")).rows() == [(3, 0)]

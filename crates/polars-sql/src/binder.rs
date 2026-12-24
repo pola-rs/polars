@@ -31,9 +31,9 @@ use polars_lazy::prelude::LazyFrame;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    Cte as SQLCte, Expr as SQLExpr, ExprWithAlias, FromTable, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
-    ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PivotValueSource, Query, Select,
+    Cte as SQLCte, Distinct, Expr as SQLExpr, ExprWithAlias, FromTable, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator,
+    ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PivotValueSource, Query, Select,
     SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
     Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Value as SQLValue, Visit,
     VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, With,
@@ -52,7 +52,9 @@ use crate::sql_expr::to_sql_interface_err;
 use crate::sql_visitors::{
     ambiguous_column_err, contains_subquery, is_subquery_expr, referenced_ctes, selects_columns,
 };
-use crate::subquery::{Declared, column_item_name, select_relations, sql_name, strip_nested};
+use crate::subquery::{
+    Declared, column_item_name, output_name, select_relations, sql_name, strip_nested,
+};
 use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
 
@@ -729,7 +731,7 @@ impl Binder<'_> {
     fn select(
         &mut self,
         select: &mut Select,
-        order_by: Option<&mut OrderBy>,
+        mut order_by: Option<&mut OrderBy>,
     ) -> PolarsResult<Rc<LazyColumns>> {
         let single_row_id = select.from.is_empty().then_some(self.relation_count);
         if let Some(id) = single_row_id {
@@ -788,6 +790,19 @@ impl Binder<'_> {
                 }
             }
         }
+        // ORDER BY and DISTINCT ON read the name of an item before a column.
+        if let Some(Distinct::On(keys)) = &mut select.distinct {
+            for key in keys {
+                self.name_to_position(key, &select.projection, false)?;
+            }
+        }
+        if let Some(order_by) = order_by.as_deref_mut()
+            && let OrderByKind::Expressions(keys) = &mut order_by.kind
+        {
+            for key in keys {
+                self.name_to_position(&mut key.expr, &select.projection, false)?;
+            }
+        }
         let block = self.blocks.last_mut().unwrap();
         let items = &mut block.items;
         for item in &select.projection {
@@ -810,6 +825,7 @@ impl Binder<'_> {
         }
         self.exprs(&mut select.distinct)?;
         for name in names {
+            self.name_to_position(name, &select.projection, true)?;
             self.exprs(name)?;
         }
         self.exprs(&mut select.qualify)?;
@@ -826,6 +842,58 @@ impl Binder<'_> {
             true => Source::Wildcard(from),
             false => Source::Select(from, select.projection.clone(), self.ctes.clone()),
         }))
+    }
+
+    /// Replaces `key`, a clause of a nested query, by a position if it is only the name that SQL
+    /// gives to one of `items` without an alias. Polars may name such an item in another way.
+    /// `columns_first` keeps the name of a column of the FROM.
+    fn name_to_position(
+        &self,
+        key: &mut SQLExpr,
+        items: &[SelectItem],
+        columns_first: bool,
+    ) -> PolarsResult<()> {
+        let SQLExpr::Identifier(ident) = strip_nested(key) else {
+            return Ok(());
+        };
+        if self.blocks.len() == 1 {
+            return Ok(());
+        }
+        let name = ident.value.as_str();
+        let mut found: Option<(usize, &SQLExpr)> = None;
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } if alias.value == name => return Ok(()),
+                SelectItem::UnnamedExpr(expr) if output_name(expr).is_some_and(|n| n == name) => {
+                    // The name of a column is right as it is, that of several items is ambiguous.
+                    if column_item_name(expr).is_some() || found.is_some_and(|(_, e)| e != expr) {
+                        return Ok(());
+                    }
+                    found.get_or_insert((idx, expr));
+                },
+                _ => {},
+            }
+        }
+        let Some((idx, _)) = found else {
+            return Ok(());
+        };
+        let has_position = items[..idx].iter().all(|item| match item {
+            SelectItem::ExprWithAlias { .. } => true,
+            SelectItem::UnnamedExpr(expr) => !selects_columns(expr),
+            _ => false,
+        });
+        if columns_first || !has_position {
+            let block = self.blocks.last().unwrap();
+            if !matches!(self.find_column(block, name), Found::None) || self.is_unknown(block) {
+                return Ok(());
+            }
+        }
+        polars_ensure!(
+            has_position,
+            SQLInterface: "`{}` is the name of a SELECT item after a wildcard; give the item an alias", ident
+        );
+        *key = SQLExpr::value(SQLValue::Number((idx + 1).to_string(), false));
+        Ok(())
     }
 
     /// The names that `item` gives to columns: its alias, those of RENAME, or struct fields.

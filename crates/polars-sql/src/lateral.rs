@@ -96,34 +96,16 @@ fn query_blocks_mut(body: &mut SetExpr) -> Option<Vec<&mut Select>> {
 
 /// Gives the SELECT items of `query` that SQL doesn't name after a column a name of their own.
 /// ORDER BY would otherwise read `ABS(k)` as `k`, and an aggregate per outer row needs a name.
-/// SQL names `ABS(k)` itself `abs`, which only matters if ORDER BY reads that name.
 pub(crate) fn name_items(query: &mut Query) {
-    let order_names: PlHashSet<String> = match query.order_by.as_ref().map(|o| &o.kind) {
-        Some(OrderByKind::Expressions(exprs)) => exprs
-            .iter()
-            .filter_map(|o| match &o.expr {
-                SQLExpr::Identifier(ident) => Some(ident.value.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => PlHashSet::new(),
-    };
     for select in query_blocks_mut(&mut query.body).into_iter().flatten() {
         for item in &mut select.projection {
             if let SelectItem::UnnamedExpr(expr) = item
                 && column_item_name(expr).is_none()
                 && !selects_columns(expr)
             {
-                let alias = sql_name(expr).cloned().or_else(|| match expr {
-                    SQLExpr::Function(f) => {
-                        let name = f.name.0.last()?.as_ident()?.value.to_lowercase();
-                        order_names.contains(&name).then(|| Ident::new(name))
-                    },
-                    _ => None,
-                });
                 *item = SelectItem::ExprWithAlias {
                     expr: expr.clone(),
-                    alias: alias.unwrap_or_else(|| Ident::new(unique_column_name())),
+                    alias: Ident::new(unique_column_name()),
                 };
             }
         }

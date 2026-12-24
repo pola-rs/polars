@@ -20,11 +20,11 @@ use polars_utils::aliases::PlHashSet;
 use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    AccessExpr, BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, FunctionArg,
-    FunctionArgExpr, GroupByExpr, Ident, LimitClause, NamedWindowDefinition, NamedWindowExpr,
-    OrderByKind, Query, Select, SelectItem, SetExpr, TableAliasColumnDef, TableFactor,
-    TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, Visit,
-    VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
+    AccessExpr, BinaryOperator as SQLBinaryOperator, DataType as SQLDataType, Distinct,
+    Expr as SQLExpr, Fetch, FunctionArg, FunctionArgExpr, GroupByExpr, Ident, LimitClause,
+    NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select, SelectItem, SetExpr,
+    TableAliasColumnDef, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator,
+    Value as SQLValue, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
 use crate::binder::{join_suffix, read_outer_name};
@@ -3670,6 +3670,47 @@ pub(crate) fn sql_name(expr: &SQLExpr) -> Option<&Ident> {
         },
         expr => column_item_name(expr),
     }
+}
+
+/// The name that SQL gives to `expr`, a SELECT item without an alias: that of a column or function.
+pub(crate) fn output_name(expr: &SQLExpr) -> Option<PlSmallStr> {
+    if let Some(name) = sql_name(expr) {
+        return Some(name.value.as_str().into());
+    }
+    let name = match expr {
+        SQLExpr::Nested(expr) | SQLExpr::Collate { expr, .. } => return output_name(expr),
+        SQLExpr::Cast {
+            expr, data_type, ..
+        } => {
+            return output_name(expr).or_else(|| match data_type {
+                SQLDataType::Date => Some("date".into()),
+                SQLDataType::Text => Some("text".into()),
+                SQLDataType::Time(..) => Some("time".into()),
+                SQLDataType::Timestamp(..) => Some("timestamp".into()),
+                _ => None,
+            });
+        },
+        SQLExpr::Case {
+            else_result: Some(expr),
+            ..
+        } => return output_name(expr),
+        SQLExpr::Subquery(query) => match query.body.as_select()?.projection.as_slice() {
+            [SelectItem::UnnamedExpr(expr)] => return output_name(expr),
+            _ => return None,
+        },
+        SQLExpr::Function(function) => {
+            let name = &function.name.0.last()?.as_ident()?.value;
+            return Some(name.to_lowercase().into());
+        },
+        SQLExpr::Ceil { .. } => "ceil",
+        SQLExpr::Extract { .. } => "extract",
+        SQLExpr::Floor { .. } => "floor",
+        SQLExpr::Overlay { .. } => "overlay",
+        SQLExpr::Position { .. } => "position",
+        SQLExpr::Substring { .. } => "substring",
+        _ => return None,
+    };
+    Some(name.into())
 }
 
 /// `select` without its projection and WHERE.
