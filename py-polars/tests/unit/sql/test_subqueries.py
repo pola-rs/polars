@@ -942,8 +942,6 @@ def test_quantified_subquery_correlated(
 @pytest.mark.parametrize(
     "query",
     [
-        # `b` would read the subquery's own column
-        "SELECT a FROM t1 WHERE b > ALL (SELECT x.b FROM t1 AS x WHERE x.a < t1.a)",
         "SELECT a FROM t1 WHERE t1.b > ALL (SELECT MAX(x.b) FROM t1 AS x WHERE x.a < t1.a)",
         "SELECT a FROM t1 WHERE NOT t1.b > ALL (SELECT x.b FROM t1 AS x WHERE x.a < t1.a)",
         "SELECT t1.b > ANY (SELECT x.b FROM t1 AS x WHERE x.a < t1.a) FROM t1",

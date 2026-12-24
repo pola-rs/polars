@@ -47,6 +47,7 @@ use crate::action::{
     AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
     TableEdit, Target,
 };
+use crate::binder::{is_outer_name, join_suffix};
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, CurrentCatalog, MergeClausePlan, MergePlan,
@@ -264,7 +265,8 @@ fn disambiguate_projection_cols(
                 for expr in exprs {
                     if let Some(name) = expr_output_name(&expr) {
                         if needs_suffix.contains(name) {
-                            let suffixed = format_pl_smallstr!("{}:{}", name, tbl_name);
+                            let suffixed =
+                                format_pl_smallstr!("{}{}", name, join_suffix(&tbl_name));
                             if schema.contains(suffixed.as_str()) {
                                 // RENAME can give a column the name of another one.
                                 let expr = match strip_outer_alias(&expr) {
@@ -458,7 +460,7 @@ pub struct SQLContext {
     /// The views, by name. A view is planned again by each statement that reads it.
     views: Arc<RwLock<PlHashMap<String, Arc<View>>>>,
     /// The plans of the views the current statement reads, shared by all its contexts.
-    view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
+    pub(crate) view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
     /// The tables that the current statement reads by path, shared by all its contexts.
     table_datasets: Arc<Mutex<PlHashMap<PlRefPath, Arc<TableDataset>>>>,
     /// The views being planned, outermost first.
@@ -520,7 +522,7 @@ pub struct SQLContext {
     pub(crate) select_aliases: PlHashMap<PlSmallStr, Expr>,
     /// The values of the current statement's parameters that have no SQL literal form, by
     /// placeholder (see `bind_params`).
-    params: Arc<PlHashMap<PlSmallStr, Scalar>>,
+    pub(crate) params: Arc<PlHashMap<PlSmallStr, Scalar>>,
     /// The number of lambdas around the expression being parsed.
     pub(crate) lambda_depth: usize,
     macros: Macros,
@@ -1831,6 +1833,9 @@ impl SQLContext {
         self.expanded_macros = self.macros.expand(&mut stmt)?;
         self.catalog_spellings = self.rewrite_catalog_names(&mut stmt)?.1;
         desugar_quantified_subqueries(&mut stmt);
+        if let Some(bound) = self.bind_statement(&stmt)? {
+            stmt = bound;
+        }
         Ok(stmt)
     }
 
@@ -2142,9 +2147,12 @@ impl SQLContext {
         self.catalog_spellings = catalog_spellings;
         self.params = Arc::new(bound.unwrap_or_default());
         self.start_statement();
-        let res = run(self, &stmt).inspect_err(|_| {
-            self.clear_statement_state();
-        })?;
+        let res = self
+            .bind_statement(&stmt)
+            .and_then(|bound| run(self, bound.as_ref().unwrap_or(&stmt)))
+            .inspect_err(|_| {
+                self.clear_statement_state();
+            })?;
         let lp_arena = std::mem::take(&mut self.lp_arena);
         let expr_arena = std::mem::take(&mut self.expr_arena);
         self.clear_statement_state();
@@ -2309,7 +2317,8 @@ impl SQLContext {
         std::mem::swap(&mut self.lp_arena, lp_arena);
         std::mem::swap(&mut self.expr_arena, expr_arena);
         let res = self
-            .execute_statement(stmt)
+            .bind_statement(stmt)
+            .and_then(|bound| self.execute_statement(bound.as_ref().unwrap_or(stmt)))
             .map_err(|e| locate_in_statement(e, query));
         std::mem::swap(&mut self.lp_arena, lp_arena);
         std::mem::swap(&mut self.expr_arena, expr_arena);
@@ -2720,19 +2729,6 @@ impl SQLContext {
         }
     }
 
-    /// Whether `name` names a relation of the FROM being planned, one before the relation
-    /// `before` if that is given.
-    pub(crate) fn is_active_relation(&self, name: &str, before: Option<&Ident>) -> bool {
-        let qualifier = [Ident::new(name)];
-        self.active_relations
-            .iter()
-            .filter(|relation| !relation.hidden)
-            .take_while(|relation| {
-                before.is_none_or(|before| relation.parts().last() != Some(&before.value))
-            })
-            .any(|relation| relation.named_by(&qualifier, false))
-    }
-
     /// Make the relations of `from` the ones a qualified column may name.
     pub(crate) fn set_active_relations(&mut self, from: &[TableWithJoins]) {
         self.active_relations = declared_relations(from, &self.catalog_spellings);
@@ -2808,7 +2804,10 @@ impl SQLContext {
     }
 
     /// The path of `name`, if `FROM` reads it as a file and not as a table.
-    fn quoted_file_path<'a>(&self, name: &'a ObjectName) -> PolarsResult<Option<&'a str>> {
+    pub(crate) fn quoted_file_path<'a>(
+        &self,
+        name: &'a ObjectName,
+    ) -> PolarsResult<Option<&'a str>> {
         Ok(match quoted_path(name) {
             Some(path)
                 if PolarsTableFunctions::reads_path(path)
@@ -2822,7 +2821,7 @@ impl SQLContext {
 
     /// The frame of the CTE, registered table, view or catalog table `name`, with its name as
     /// written.
-    fn get_named_table(&self, name: &ObjectName) -> PolarsResult<(String, LazyFrame)> {
+    pub(crate) fn get_named_table(&self, name: &ObjectName) -> PolarsResult<(String, LazyFrame)> {
         self.get_unlocated_named_table(name)
             .map_err(|e| locate(e, SqlLocationKind::Exact, name.span()))
     }
@@ -2969,11 +2968,13 @@ impl SQLContext {
     /// Plan the view `key` against the current tables, in a context of its own.
     fn plan_view(&self, key: &str, view: &View) -> PolarsResult<LazyFrame> {
         let mut ctx = self.view_context(key);
-        let expanded = self.macros.expanded(&view.query)?.map(|mut query| {
-            desugar_quantified_subqueries(&mut query);
-            query
-        });
-        let lf = ctx.execute_query(expanded.as_ref().unwrap_or(&view.query))?;
+        let mut expanded = self.macros.expanded(&view.query)?;
+        if let Some(query) = &mut expanded {
+            desugar_quantified_subqueries(query);
+        }
+        let query = expanded.as_ref().unwrap_or(&view.query);
+        let bound = ctx.bind_query(query)?;
+        let lf = ctx.execute_query(bound.as_ref().unwrap_or(query))?;
         let lf = ctx.rename_columns_from_table_alias(lf, &view.alias)?;
         lf.set_cached_arena(ctx.lp_arena, ctx.expr_arena);
         Ok(lf)
@@ -3130,11 +3131,12 @@ impl SQLContext {
         right_schema: &Schema,
         joined_schema: &Schema,
     ) -> PolarsResult<()> {
+        let suffix = join_suffix(r_name);
         let renamed: PlHashMap<String, String> = right_schema
             .iter_names()
             .filter(|name| left_schema.contains(name))
             .filter_map(|name| {
-                let aliased_name = format!("{name}:{r_name}");
+                let aliased_name = format!("{name}{suffix}");
                 joined_schema
                     .contains(aliased_name.as_str())
                     .then(|| (name.to_string(), aliased_name))
@@ -3231,15 +3233,7 @@ impl SQLContext {
                 SelectItem::QualifiedWildcard(
                     SelectItemQualifiedWildcardKind::ObjectName(name),
                     _,
-                ) => {
-                    let parts = name
-                        .0
-                        .iter()
-                        .filter_map(|p| p.as_ident().cloned())
-                        .chain([Ident::new("*")])
-                        .collect();
-                    check_expr(&SQLExpr::CompoundIdentifier(parts))?
-                },
+                ) => check_expr(&SQLExpr::CompoundIdentifier(wildcard_parts(name)))?,
                 _ => {},
             }
         }
@@ -5461,12 +5455,13 @@ impl SQLContext {
                             .filter(|name| left_schema.contains(name))
                             .cloned()
                             .collect();
-                        let suffixed = shared.iter().map(|name| format!("{name}:{r_name}"));
+                        let suffix = join_suffix(&r_name);
+                        let suffixed = shared.iter().map(|name| format!("{name}{suffix}"));
                         let rf = rf.rename(&shared, suffixed, true);
                         concat_lf_horizontal([lf, rf], HConcatOptions::default())?
                     },
                     JoinOperator::CrossJoin(JoinConstraint::None) => {
-                        lf.cross_join(rf, Some(format_pl_smallstr!(":{}", r_name)))
+                        lf.cross_join(rf, Some(join_suffix(&r_name)))
                     },
                     JoinOperator::CrossJoin(constraint) => {
                         polars_bail!(
@@ -5520,7 +5515,7 @@ impl SQLContext {
         let schema = self.get_frame_schema(&mut lf)?;
         let mut exprs = Vec::new();
         for key in keys {
-            let right = format!("{key}:{r_name}");
+            let right = format!("{key}{}", join_suffix(r_name));
             if !schema.contains(&key) || !schema.contains(&right) {
                 continue;
             }
@@ -7165,7 +7160,7 @@ impl SQLContext {
         };
         left_on.extend(extra_keys.0);
         right_on.extend(extra_keys.1);
-        let suffix = format!(":{}", tbl_right.name);
+        let suffix = join_suffix(&tbl_right.name);
         // `RANDOM()` in an inner join condition draws a value per joined row, so it filters the
         // joined rows, and the other conditions still pick how the join runs.
         let (mut random_predicates, predicates): (Vec<Expr>, Vec<Expr>) = predicates
@@ -8108,7 +8103,7 @@ impl SQLContext {
                 allow_eq,
                 check_sortedness: false,
             })))
-            .suffix(format!(":{}", tbl_right.name))
+            .suffix(join_suffix(&tbl_right.name))
             .coalesce(JoinCoalesce::KeepColumns)
             .finish()?;
         Ok(if has_by {
@@ -8300,8 +8295,7 @@ impl SQLContext {
                     false,
                 )?
             } else {
-                lf.clone()
-                    .cross_join(rf, Some(format_pl_smallstr!(":{}", r_name)))
+                lf.clone().cross_join(rf, Some(join_suffix(&r_name)))
             };
             if let Some((keys, _)) = lateral_keys {
                 *lf = lf.clone().drop(Selector::ByName {
@@ -9843,17 +9837,11 @@ impl SQLContext {
 
     fn process_qualified_wildcard(
         &mut self,
-        ObjectName(idents): &ObjectName,
+        name: &ObjectName,
         options: &WildcardAdditionalOptions,
         schema: &Schema,
     ) -> PolarsResult<Vec<Expr>> {
-        let mut idents_with_wildcard: Vec<Ident> = idents
-            .iter()
-            .filter_map(|p| p.as_ident().cloned())
-            .collect();
-        idents_with_wildcard.push(Ident::new("*"));
-
-        let mut exprs = resolve_compound_identifier(self, &idents_with_wildcard, Some(schema))?;
+        let mut exprs = resolve_compound_identifier(self, &wildcard_parts(name), Some(schema))?;
         exprs.retain(|e| !matches!(e, Expr::Column(name) if is_using_left_key(name)));
         self.process_wildcard_additional_options(exprs, options, schema)
     }
@@ -9873,32 +9861,11 @@ impl SQLContext {
             polars_bail!(SQLInterface: "EXCLUDE and ILIKE wildcard options cannot be used together")
         }
 
-        // SELECT * EXCLUDE
-        let mut exclude = PlHashSet::new();
-        if let Some(items) = &options.opt_exclude {
-            match items {
-                ExcludeSelectItem::Single(name) => {
-                    exclude.insert(object_name_to_string(name));
-                },
-                ExcludeSelectItem::Multiple(names) => {
-                    exclude.extend(names.iter().map(object_name_to_string));
-                },
-            };
-        }
-
-        // SELECT * EXCEPT
-        if let Some(items) = &options.opt_except {
-            exclude.insert(items.first_element.value.clone());
-            exclude.extend(items.additional_elements.iter().map(|i| i.value.clone()));
-        }
+        // SELECT * EXCLUDE, SELECT * EXCEPT
+        let exclude = excluded_names(options);
 
         // SELECT * ILIKE
-        let ilike = options.opt_ilike.as_ref().map(|item| {
-            let rx = regex::escape(item.pattern.as_str())
-                .replace('%', ".*")
-                .replace('_', ".");
-            polars_utils::regex_cache::compile_regex(format!("^(?is){rx}$").as_str()).unwrap()
-        });
+        let ilike = ilike_pattern(options);
 
         // Each column keeps its name in the wildcard, also after a rename, so
         // `RENAME (a AS b, b AS c)` renames the input `b` and not the renamed `a`.
@@ -10029,13 +9996,7 @@ fn item_aliases(
     };
     let from_qualifier = match item {
         SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
-            let mut idents: Vec<Ident> = name
-                .0
-                .iter()
-                .filter_map(|p| p.as_ident().cloned())
-                .collect();
-            idents.push(Ident::new("*"));
-            qualifier_holds(&idents)
+            qualifier_holds(&wildcard_parts(name))
         },
         _ => false,
     };
@@ -10053,6 +10014,40 @@ fn item_aliases(
             (rename.alias.value.as_str(), holds)
         })
         .collect())
+}
+
+/// The names of `name.*`, with the wildcard as the last one.
+pub(crate) fn wildcard_parts(name: &ObjectName) -> Vec<Ident> {
+    let parts = name.0.iter().filter_map(ObjectNamePart::as_ident).cloned();
+    parts.chain([Ident::new("*")]).collect()
+}
+
+/// The pattern that the columns of a wildcard match, if it has an `ILIKE`.
+pub(crate) fn ilike_pattern(options: &WildcardAdditionalOptions) -> Option<regex::Regex> {
+    let item = options.opt_ilike.as_ref()?;
+    let rx = regex::escape(item.pattern.as_str())
+        .replace('%', ".*")
+        .replace('_', ".");
+    Some(polars_utils::regex_cache::compile_regex(format!("^(?is){rx}$").as_str()).unwrap())
+}
+
+/// The names in `EXCLUDE` and `EXCEPT` of a wildcard.
+pub(crate) fn excluded_names(options: &WildcardAdditionalOptions) -> PlHashSet<String> {
+    let mut names = PlHashSet::new();
+    match &options.opt_exclude {
+        Some(ExcludeSelectItem::Single(name)) => {
+            names.insert(object_name_to_string(name));
+        },
+        Some(ExcludeSelectItem::Multiple(excluded)) => {
+            names.extend(excluded.iter().map(object_name_to_string));
+        },
+        None => {},
+    }
+    if let Some(except) = &options.opt_except {
+        names.insert(except.first_element.value.clone());
+        names.extend(except.additional_elements.iter().map(|e| e.value.clone()));
+    }
+    names
 }
 
 /// The `RENAME` items of a wildcard.
@@ -10125,6 +10120,11 @@ impl RelationName {
         self.parts.join(".")
     }
 
+    /// The parts that qualify a column of the relation, which leave out its version.
+    pub(crate) fn qualifier(&self) -> &[String] {
+        split_version(&self.parts).0
+    }
+
     /// Add the name the statement wrote at `factor` for this catalog table.
     pub(crate) fn spelled(mut self, factor: &TableFactor, spellings: &CatalogSpellings) -> Self {
         if let TableFactor::Table {
@@ -10164,8 +10164,9 @@ pub(crate) fn match_qualifier<'a>(
     idents: &[Ident],
     relations: impl Iterator<Item = &'a RelationName> + Clone,
 ) -> Option<(Vec<&'a RelationName>, usize)> {
-    (1..idents.len()).rev().find_map(|len| {
-        let qualifier = &idents[..len];
+    let start = is_outer_name(idents) as usize;
+    (start + 1..idents.len()).rev().find_map(|len| {
+        let qualifier = &idents[start..len];
         let matches: Vec<&RelationName> = relations
             .clone()
             .filter(|relation| relation.named_by(qualifier, false))
@@ -11026,7 +11027,7 @@ fn process_join_predicate(
     tbl_left: &TableInfo,
     tbl_right: &TableInfo,
 ) -> PolarsResult<(Vec<Expr>, Vec<Expr>, Vec<Expr>)> {
-    let suffix = format!(":{}", tbl_right.name);
+    let suffix = join_suffix(&tbl_right.name);
     let conflicts = |name: &str| tbl_left.schema.contains(name) && tbl_right.schema.contains(name);
 
     let mut joined_schema = build_join_schema(tbl_left, tbl_right)?;
@@ -11399,7 +11400,7 @@ pub fn extract_table_identifiers(
 /// The order to register the CTEs of a `WITH RECURSIVE` in, where a CTE may read any other,
 /// and whether each CTE reads itself. Each CTE comes after the other CTEs it reads; CTEs that
 /// read each other are not supported.
-fn recursive_cte_order(with: &With) -> PolarsResult<(Vec<usize>, Vec<bool>)> {
+pub(crate) fn recursive_cte_order(with: &With) -> PolarsResult<(Vec<usize>, Vec<bool>)> {
     let names: Vec<String> = with
         .cte_tables
         .iter()

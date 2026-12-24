@@ -26,10 +26,9 @@ use std::ops::ControlFlow;
 use polars_core::prelude::*;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, CaseWhen, Distinct, Expr as SQLExpr, GroupByExpr, Ident,
-    Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins,
-    UnaryOperator as SQLUnaryOperator, Value as SQLValue, Visitor, VisitorMut,
-    WildcardAdditionalOptions,
+    AccessExpr, BinaryOperator as SQLBinaryOperator, CaseWhen, Distinct, Expr as SQLExpr,
+    GroupByExpr, Ident, Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins,
+    UnaryOperator as SQLUnaryOperator, Value as SQLValue, VisitorMut, WildcardAdditionalOptions,
 };
 
 use crate::SQLContext;
@@ -42,7 +41,10 @@ use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, expr_references_any_column,
     has_column_selector, is_column_selector,
 };
-use crate::subquery::{NestedScopes, eligible_query_block, from_only, strip_nested};
+use crate::subquery::{
+    column_item_name, eligible_query_block, from_only, is_correlated_subquery, select_relations,
+    strip_nested,
+};
 use crate::subquery_group_by::is_count_star;
 use crate::subquery_pull_up::has_aggregate;
 
@@ -226,7 +228,7 @@ impl SQLContext {
             return None;
         }
 
-        let (inner_names, inner_schema) = if select.from.is_empty() {
+        let inner_names = if select.from.is_empty() {
             // Without FROM only a plain `SELECT f` is moved: it has exactly one row.
             let filters_rows = select.selection.is_some()
                 || select.having.is_some()
@@ -236,13 +238,11 @@ impl SQLContext {
             if filters_rows {
                 return None;
             }
-            (Vec::new(), Arc::default())
+            Vec::new()
         } else {
-            // An error leaves the subquery to fail as it did.
-            let (names, _, schema) = self.isolated().resolve_subquery_from(select).ok()??;
-            (names, schema)
+            select_relations(select, self.catalog_spellings())
         };
-        if reads_inner_column(item, &inner_names, &inner_schema) {
+        if reads_inner_column(item, &inner_names) {
             return None;
         }
 
@@ -340,9 +340,9 @@ impl SQLContext {
                 SelectItem::UnnamedExpr(expr @ SQLExpr::Identifier(ident)) => {
                     (ident.value.as_str(), expr)
                 },
-                SelectItem::UnnamedExpr(expr @ SQLExpr::CompoundIdentifier(parts)) => {
-                    (parts.last()?.value.as_str(), expr)
-                },
+                SelectItem::UnnamedExpr(
+                    expr @ (SQLExpr::CompoundIdentifier(_) | SQLExpr::CompoundFieldAccess { .. }),
+                ) => (column_item_name(expr)?.value.as_str(), expr),
                 _ => return None,
             };
             // A column's type, not a literal's, decides the type of the item.
@@ -354,6 +354,11 @@ impl SQLContext {
             }
             items.push((name, expr));
         }
+        // A derived table that reads no query further out can be planned on its own.
+        if !is_correlated_subquery(derived, self.catalog_spellings()) {
+            return None;
+        }
+
         let (names, schema) = if derived_select.from.is_empty() {
             (Vec::new(), Arc::default())
         } else {
@@ -383,12 +388,10 @@ impl SQLContext {
         // An item may read the alias of another one, which is not kept.
         let reads_alias = items.iter().any(|(own_name, expr)| {
             visit_expressions(*expr, |e| {
-                let name = match e {
-                    SQLExpr::Identifier(ident) => ident,
-                    SQLExpr::CompoundIdentifier(parts) => &parts[0],
-                    _ => return ControlFlow::Continue(()),
-                };
-                if name.value != *own_name && aliases.contains(&name.value.as_str()) {
+                if let SQLExpr::Identifier(name) = e
+                    && name.value != *own_name
+                    && aliases.contains(&name.value.as_str())
+                {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -397,22 +400,6 @@ impl SQLContext {
             .is_break()
         });
         if reads_alias {
-            return None;
-        }
-
-        // Only a derived table that reads a column or relation it does not declare, rather
-        // than a field of one of its struct columns, could not be planned on its own.
-        let reads_outer = |expr: &SQLExpr| {
-            let mut outer = OuterReads {
-                names: &names,
-                schema: &schema,
-                nested: NestedScopes::new(self, 0),
-            };
-            dyn_visit::visit(expr, &mut outer).is_break()
-        };
-        if !items.iter().any(|(_, expr)| reads_outer(expr))
-            && !derived_select.selection.as_ref().is_some_and(reads_outer)
-        {
             return None;
         }
 
@@ -445,7 +432,7 @@ impl SQLContext {
         if has_aggregate(self, merged_select.as_ref())
             && items
                 .iter()
-                .any(|(_, expr)| !reads_inner_column(expr, &names, &schema))
+                .any(|(_, expr)| !reads_inner_column(expr, &names))
         {
             return None;
         }
@@ -517,6 +504,12 @@ fn is_plain_column_expr(expr: &SQLExpr) -> bool {
         SQLExpr::BinaryOp { left, right, .. } => {
             is_plain_column_expr(left) && is_plain_column_expr(right)
         },
+        SQLExpr::CompoundFieldAccess { root, access_chain } => {
+            is_plain_column_expr(root)
+                && access_chain
+                    .iter()
+                    .all(|access| matches!(access, AccessExpr::Dot(SQLExpr::Identifier(_))))
+        },
         _ => false,
     }
 }
@@ -544,55 +537,6 @@ fn is_inner_column(expr: &SQLExpr, names: &[RelationName], schema: &Schema) -> b
                 && schema.contains(&parts[1].value)
         },
         _ => false,
-    }
-}
-
-/// Breaks on a column that is read outside the relations `names`, whose columns are
-/// `schema`: an unqualified name they don't have, or a qualified name of another relation
-/// that is not a field of one of their struct columns. In a nested query, only a qualified
-/// name that reads nothing of the nested queries around it counts.
-struct OuterReads<'a> {
-    names: &'a [RelationName],
-    schema: &'a Schema,
-    nested: NestedScopes<'a>,
-}
-
-impl Visitor for OuterReads<'_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        self.nested.enter(query);
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-        self.nested.leave();
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-        self.nested.at_factor(factor);
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
-        self.nested.at_expr(expr);
-        let outer = match expr {
-            SQLExpr::Identifier(ident) => {
-                !self.nested.is_nested() && !self.schema.contains(&ident.value)
-            },
-            SQLExpr::CompoundIdentifier(parts) => {
-                match_qualifier(parts, self.names.iter()).is_none()
-                    && !self.schema.contains(&parts[0].value)
-                    && self.nested.is_outside(parts)
-            },
-            _ => false,
-        };
-        if outer {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
     }
 }
 
@@ -651,21 +595,14 @@ impl VisitorMut for ReadItems<'_> {
     }
 }
 
-/// Whether `expr` reads a column of the relations `inner_names`, whose columns are
-/// `inner_schema`. An unqualified name binds to them when they have it; a qualified one
-/// when its qualifier names one of them or its first part is one of their (struct)
-/// columns.
-pub(crate) fn reads_inner_column(
-    expr: &SQLExpr,
-    inner_names: &[RelationName],
-    inner_schema: &Schema,
-) -> bool {
+/// Whether `expr`, a part of a subquery over the relations `inner_names`, reads one of their
+/// columns: any but a qualified one of another relation.
+pub(crate) fn reads_inner_column(expr: &SQLExpr, inner_names: &[RelationName]) -> bool {
     visit_expressions(expr, |e| {
         let inner = match e {
-            SQLExpr::Identifier(ident) => inner_schema.contains(&ident.value),
+            SQLExpr::Identifier(_) => true,
             SQLExpr::CompoundIdentifier(parts) => {
                 match_qualifier(parts, inner_names.iter()).is_some()
-                    || inner_schema.contains(&parts[0].value)
             },
             _ => false,
         };
