@@ -582,7 +582,7 @@ impl PhysicalExpr for WindowExpr {
         // broadcast if required
         for col in group_by_columns.iter_mut() {
             col.broadcast_in_place_to(df.height())
-                .context("partition_by")?;
+                .operation("partition_by")?;
         }
 
         let gb = GroupBy::new(df, group_by_columns.clone(), groups, Some(apply_columns));

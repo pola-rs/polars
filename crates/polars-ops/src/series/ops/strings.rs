@@ -28,7 +28,7 @@ pub fn str_format(
     assert!(!cs.is_empty()); // Checked at IR construction
 
     let output_name = cs[0].name().clone();
-    let output_length = broadcast_len(cs.iter()).context("str.format")?;
+    let output_length = broadcast_len(cs.iter()).operation("str.format")?;
 
     let mut validity = None;
     let mut num_scalar_inputs = 0;

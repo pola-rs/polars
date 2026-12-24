@@ -967,3 +967,10 @@ def test_predicate_error_through_parquet_reader() -> None:
     with pytest.raises(InvalidOperationError, match=r"^conversion from `str`") as exc:
         pl.scan_parquet(f).filter(pl.col("a").cast(pl.Int64) > 0).collect()
     assert 'col("a").strict_cast(Int64)' in error_notes(exc.value)[0]
+
+
+def test_function_name_in_note_not_message() -> None:
+    a, b = pl.Series([1, 2]), pl.Series([1, 2, 3])
+    with pytest.raises(ShapeError, match=r"^can't compute broadcast length") as exc:
+        pl.select(pl.max_horizontal(a, b))
+    assert any("[1] max_horizontal" in note for note in exc.value.__notes__)

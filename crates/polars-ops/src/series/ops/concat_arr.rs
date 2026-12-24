@@ -21,7 +21,7 @@ pub fn concat_arr(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
     let inner_dtype = inner_dtype.as_ref();
     let width = *width;
 
-    let output_height = broadcast_len(args.iter()).context("concat_arr")?;
+    let output_height = broadcast_len(args.iter()).operation("concat_arr")?;
     let mut calculated_width = 0;
     // If there is a `Array` column with a single NULL, the output will be entirely NULL.
     let mut return_all_null = false;

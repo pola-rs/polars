@@ -292,7 +292,7 @@ where
                 ran.map_err(without_sink_node)
                     .map_err(|error| match limited {
                         // The preview's limit, not the statement's.
-                        true => without_plan_node(error, "'slice'"),
+                        true => without_operation(error, "'slice'"),
                         false => error,
                     })?;
             },
@@ -334,14 +334,14 @@ where
 /// Errors name the plan nodes they passed through. The outermost one is the batch sink that
 /// `stream` adds, which is not part of the statement.
 fn without_sink_node(error: PolarsError) -> PolarsError {
-    without_plan_node(error, "'sink'")
+    without_operation(error, "'sink'")
 }
 
 /// `error` without the name of the outermost plan node, if that is `node`, which the CLI added.
-fn without_plan_node(error: PolarsError, node: &str) -> PolarsError {
+fn without_operation(error: PolarsError, node: &str) -> PolarsError {
     let mut outermost = true;
     error.retain_attachments(|attachment| match attachment {
-        ErrorAttachment::PlanNode(name) => !(std::mem::take(&mut outermost) && name == node),
+        ErrorAttachment::Operation(name) => !(std::mem::take(&mut outermost) && name == node),
         _ => true,
     })
 }
@@ -463,15 +463,15 @@ mod tests {
     fn outermost_sink_node_removed() {
         let error = || {
             polars_err!(ComputeError: "x")
-                .with_plan_node("'sink'")
+                .with_operation("'sink'")
                 .context("c")
-                .with_plan_node("'select'")
+                .with_operation("'select'")
         };
-        let without = without_sink_node(error().with_plan_node("'sink'"));
-        assert_eq!(without.plan_nodes(), ["'sink'", "'select'"]);
+        let without = without_sink_node(error().with_operation("'sink'"));
+        assert_eq!(without.operations(), ["'sink'", "'select'"]);
         // The outermost node is not the CLI's.
         let without = without_sink_node(error());
-        assert_eq!(without.plan_nodes(), ["'sink'", "'select'"]);
+        assert_eq!(without.operations(), ["'sink'", "'select'"]);
     }
 
     #[test]

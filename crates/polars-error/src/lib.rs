@@ -60,7 +60,8 @@ impl From<Infallible> for PolarsError {
 
 /// Adds to the error of a result what was being done.
 pub trait PolarsContext<T> {
-    /// Wraps the error in one of the same kind with message `ctx`, which says what was being done.
+    /// Wraps the error in one of the same kind with message `ctx`, which says what was being done
+    /// or what failed. Use [`Self::operation`] if you only have a name.
     fn context(self, ctx: &'static str) -> PolarsResult<T>;
 
     /// Like [`Self::context`]. `f` builds the message, and is only called for an error.
@@ -68,8 +69,9 @@ pub trait PolarsContext<T> {
     where
         F: FnOnce() -> String;
 
-    /// Attaches the name of the plan node that was being processed.
-    fn plan_node(self, node: impl Into<Cow<'static, str>>) -> PolarsResult<T>;
+    /// Attaches the name of the function or plan node that was running. It is not part of the
+    /// message, see [`PolarsError::notes`].
+    fn operation(self, operation: impl Into<Cow<'static, str>>) -> PolarsResult<T>;
 }
 
 impl<T> PolarsContext<T> for PolarsResult<T> {
@@ -84,8 +86,8 @@ impl<T> PolarsContext<T> for PolarsResult<T> {
         self.map_err(|e| e.context(f()))
     }
 
-    fn plan_node(self, node: impl Into<Cow<'static, str>>) -> PolarsResult<T> {
-        self.map_err(|e| e.with_plan_node(node))
+    fn operation(self, operation: impl Into<Cow<'static, str>>) -> PolarsResult<T> {
+        self.map_err(|e| e.with_operation(operation))
     }
 }
 

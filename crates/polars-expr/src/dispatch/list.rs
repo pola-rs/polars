@@ -234,7 +234,7 @@ fn slice_arg(c: &Column) -> PolarsResult<Int64Chunked> {
 }
 
 pub(super) fn concat(s: &mut [Column]) -> PolarsResult<Column> {
-    let broadcast_len = broadcast_len(s.iter()).context("list concat")?;
+    let broadcast_len = broadcast_len(s.iter()).operation("list concat")?;
     let mut first = std::mem::take(&mut s[0]);
     let other = &s[1..];
 

@@ -293,7 +293,7 @@ impl PyExpr {
             .bin(BinOptions {
                 method: BinMethod::Intervals {
                     spec: DslIntervalSpec::from_count(n_bins)
-                        .context("bin_intervals")
+                        .operation("bin_intervals")
                         .map_err(PyPolarsErr::from)?,
                     right_closed,
                 },
@@ -318,7 +318,7 @@ impl PyExpr {
             .bin(BinOptions {
                 method: BinMethod::Quantiles {
                     spec: FractionSpec::from_fractions(quantiles)
-                        .context("bin_quantiles")
+                        .operation("bin_quantiles")
                         .map_err(PyPolarsErr::from)?,
                     right_closed,
                 },
@@ -343,7 +343,7 @@ impl PyExpr {
             .bin(BinOptions {
                 method: BinMethod::Quantiles {
                     spec: FractionSpec::from_count(n_bins)
-                        .context("bin_quantiles")
+                        .operation("bin_quantiles")
                         .map_err(PyPolarsErr::from)?,
                     right_closed,
                 },
@@ -367,7 +367,7 @@ impl PyExpr {
             .bin(BinOptions {
                 method: BinMethod::Ranks {
                     spec: FractionSpec::from_fractions(ranks)
-                        .context("bin_ranks")
+                        .operation("bin_ranks")
                         .map_err(PyPolarsErr::from)?,
                 },
                 labels: labels.map(strings_to_pl_smallstr),
@@ -390,7 +390,7 @@ impl PyExpr {
             .bin(BinOptions {
                 method: BinMethod::Ranks {
                     spec: FractionSpec::from_count(n_bins)
-                        .context("bin_ranks")
+                        .operation("bin_ranks")
                         .map_err(PyPolarsErr::from)?,
                 },
                 labels: labels.map(strings_to_pl_smallstr),

@@ -21,7 +21,7 @@ fn broadcast_args<'a, 'b, T: PolarsDataType>(
 where
     ChunkedArray<T>: ChunkExpandAtIndex<T>,
 {
-    let len = broadcast_len([ca.len(), by.len()]).context("repeat_by")?;
+    let len = broadcast_len([ca.len(), by.len()]).operation("repeat_by")?;
     Ok((ca.broadcast_to(len)?, by.broadcast_to(len)?))
 }
 
@@ -76,7 +76,7 @@ fn repeat_by_binary(ca: &BinaryChunked, by: &IdxCa) -> PolarsResult<ListChunked>
 
 fn repeat_by_null(ca: &NullChunked, by: &IdxCa) -> PolarsResult<ListChunked> {
     // All values are null, so only the repeat counts have to be broadcast.
-    let len = broadcast_len([ca.len(), by.len()]).context("repeat_by")?;
+    let len = broadcast_len([ca.len(), by.len()]).operation("repeat_by")?;
     let by = by.broadcast_to(len)?;
 
     let arr_length = by.iter().flatten().map(|x| x as usize).sum();

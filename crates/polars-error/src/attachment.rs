@@ -9,8 +9,8 @@ use crate::{PolarsError, SqlLocation};
 pub enum ErrorAttachment {
     /// The expression that failed, or a larger one it is part of.
     Expression(Cow<'static, str>),
-    /// The name of the plan node that was being processed.
-    PlanNode(Cow<'static, str>),
+    /// The function or plan node that was running.
+    Operation(Cow<'static, str>),
     /// The plan as far as it was resolved when the error happened.
     ResolvedPlan {
         node: String,
@@ -51,11 +51,11 @@ impl PolarsError {
             notes.push(note);
         }
 
-        let nodes = self.plan_nodes();
-        if !nodes.is_empty() {
+        let operations = self.operations();
+        if !operations.is_empty() {
             let mut note = "This error occurred with the following context stack:".to_string();
-            for (i, node) in nodes.iter().enumerate() {
-                write!(note, "\n\t[{}] {node}", i + 1).unwrap();
+            for (i, operation) in operations.iter().enumerate() {
+                write!(note, "\n\t[{}] {operation}", i + 1).unwrap();
             }
             notes.push(note);
         }

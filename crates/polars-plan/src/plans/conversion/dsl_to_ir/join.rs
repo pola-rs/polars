@@ -77,10 +77,10 @@ pub fn resolve_join(
 
     let owned = Arc::unwrap_or_clone;
     let mut input_left = input_left.map_right(Ok).right_or_else(|input| {
-        to_alp_impl(owned(input), ctxt).plan_node(failed_here!(join left))
+        to_alp_impl(owned(input), ctxt).operation(failed_here!(join left))
     })?;
     let mut input_right = input_right.map_right(Ok).right_or_else(|input| {
-        to_alp_impl(owned(input), ctxt).plan_node(failed_here!(join right))
+        to_alp_impl(owned(input), ctxt).operation(failed_here!(join right))
     })?;
 
     let schema_left = ctxt.lp_arena.get(input_left).schema(ctxt.lp_arena);
@@ -171,12 +171,12 @@ pub fn resolve_join(
         .fill_scratch(&left_on, ctxt.expr_arena);
     ctxt.conversion_optimizer
         .optimize_exprs(ctxt.expr_arena, ctxt.lp_arena, input_left, true)
-        .plan_node("'join' failed")?;
+        .operation("'join' failed")?;
     ctxt.conversion_optimizer
         .fill_scratch(&right_on, ctxt.expr_arena);
     ctxt.conversion_optimizer
         .optimize_exprs(ctxt.expr_arena, ctxt.lp_arena, input_right, true)
-        .plan_node("'join' failed")?;
+        .operation("'join' failed")?;
 
     // Re-evaluate because of mutable borrows earlier.
     let schema_left = ctxt.lp_arena.get(input_left).schema(ctxt.lp_arena);
@@ -453,7 +453,7 @@ pub fn resolve_join(
     };
 
     let join_schema = det_join_schema(&schema_left, &schema_right, &options)
-        .plan_node(failed_here!(join schema resolving))?;
+        .operation(failed_here!(join schema resolving))?;
 
     let ir = IR::Join {
         input_left,
@@ -519,9 +519,9 @@ fn resolve_join_where(
     }
     check_join_keys(&predicates)?;
     let input_left =
-        to_alp_impl(Arc::unwrap_or_clone(input_left), ctxt).plan_node(failed_here!(join left))?;
+        to_alp_impl(Arc::unwrap_or_clone(input_left), ctxt).operation(failed_here!(join left))?;
     let input_right =
-        to_alp_impl(Arc::unwrap_or_clone(input_right), ctxt).plan_node(failed_here!(join right))?;
+        to_alp_impl(Arc::unwrap_or_clone(input_right), ctxt).operation(failed_here!(join right))?;
 
     let schema_left = ctxt
         .lp_arena
@@ -631,7 +631,7 @@ fn resolve_join_where(
     // Outer predicates are stored on the join, so they read its output schema.
     ctxt.conversion_optimizer
         .optimize_exprs(ctxt.expr_arena, ctxt.lp_arena, last_node, !is_inner)
-        .plan_node("'join_where' failed")?;
+        .operation("'join_where' failed")?;
 
     Ok((last_node, join_node))
 }

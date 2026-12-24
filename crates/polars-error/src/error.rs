@@ -88,6 +88,18 @@ pub enum PolarsErrorKind {
 /// assert!(error.find_cause::<std::io::Error>().is_some());
 /// ```
 ///
+/// A context is a message that makes sense by itself, not only a name. Attach the name of the
+/// function or plan node that was running with [`Self::with_operation`]. It is shown after the
+/// message.
+///
+/// ```
+/// use polars_error::polars_err;
+///
+/// let error = polars_err!(ShapeMismatch: "lengths 2 and 3 differ").with_operation("max_horizontal");
+/// assert_eq!(format!("{error:#}"), "lengths 2 and 3 differ");
+/// assert_eq!(error.operations(), ["max_horizontal"]);
+/// ```
+///
 /// Wrap an error of another library with [`to_compute_err`](crate::to_compute_err), or with
 /// [`Self::from_error`] for another kind.
 ///
@@ -312,9 +324,9 @@ impl PolarsError {
         self.with_attachment(ErrorAttachment::Expression(expr.into()))
     }
 
-    /// Attaches the name of the plan node that was being processed.
-    pub fn with_plan_node(self, node: impl Into<Cow<'static, str>>) -> Self {
-        self.with_attachment(ErrorAttachment::PlanNode(node.into()))
+    /// Attaches the name of the function or plan node that was running.
+    pub fn with_operation(self, operation: impl Into<Cow<'static, str>>) -> Self {
+        self.with_attachment(ErrorAttachment::Operation(operation.into()))
     }
 
     /// The attachments of all [`Self::layers`], outermost first.
@@ -356,10 +368,10 @@ impl PolarsError {
         })
     }
 
-    /// The names of the plan nodes that were being processed, innermost first.
-    pub fn plan_nodes(&self) -> Vec<&str> {
+    /// The names of the functions and plan nodes that were running, innermost first.
+    pub fn operations(&self) -> Vec<&str> {
         self.select_attachments(|attachment| match attachment {
-            ErrorAttachment::PlanNode(node) => Some(node.as_ref()),
+            ErrorAttachment::Operation(operation) => Some(operation.as_ref()),
             _ => None,
         })
     }
@@ -493,14 +505,14 @@ mod tests {
 
     #[test]
     fn display_without_causes() {
-        let error = root().context("max_horizontal");
-        assert_eq!(error.to_string(), "max_horizontal");
-        assert_eq!(format!("{error:#}"), "max_horizontal: 2 != 3");
+        let error = root().context("could not concat");
+        assert_eq!(error.to_string(), "could not concat");
+        assert_eq!(format!("{error:#}"), "could not concat: 2 != 3");
     }
 
     #[test]
     fn context_keeps_kind_and_source() {
-        let error = root().context("max_horizontal");
+        let error = root().context("could not concat");
         assert_eq!(error.kind(), PolarsErrorKind::ShapeMismatch);
         assert_eq!(error.source().unwrap().to_string(), "2 != 3");
         assert_eq!(error.innermost_layer().to_string(), "2 != 3");
@@ -605,7 +617,7 @@ mod tests {
     #[test]
     fn notes_order() {
         let error = root()
-            .with_plan_node("'select'")
+            .with_operation("'select'")
             .with_expression("a")
             .with_hint("cast it")
             .context("outer")
