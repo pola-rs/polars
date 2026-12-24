@@ -157,6 +157,10 @@ const DEFAULT_DISABLE_HTTP_RATE_LIMIT: bool = false;
 const HTTP_SKIP_SYSTEM_CERTIFICATES: &str = "POLARS_HTTP_SKIP_SYSTEM_CERTIFICATES";
 const DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES: bool = false;
 
+/// Max number of cached S3, Azure, GCS and external object stores; 0 disables the cache.
+const OBJECT_STORE_CACHE_SIZE: &str = "POLARS_OBJECT_STORE_CACHE_SIZE";
+const DEFAULT_OBJECT_STORE_CACHE_SIZE: u64 = 64;
+
 /// Max number of cached per-origin HTTP object stores; 0 disables the cache.
 const HTTP_STORE_CACHE_SIZE: &str = "POLARS_HTTP_STORE_CACHE_SIZE";
 const DEFAULT_HTTP_STORE_CACHE_SIZE: u64 = 256;
@@ -254,6 +258,7 @@ static KNOWN_OPTIONS: &[&str] = &[
     NUMA_MOCK_REGIONS,
     DISABLE_HTTP_RATE_LIMIT,
     HTTP_SKIP_SYSTEM_CERTIFICATES,
+    OBJECT_STORE_CACHE_SIZE,
     HTTP_STORE_CACHE_SIZE,
     DIRECT_IO,
     FILE_READ_CONCURRENCY,
@@ -308,6 +313,7 @@ pub struct Config {
     numa_mock_regions: AtomicU64,
     disable_http_rate_limit: AtomicBool,
     http_skip_system_certificates: AtomicBool,
+    object_store_cache_size: AtomicU64,
     http_store_cache_size: AtomicU64,
     direct_io: AtomicBool,
     file_read_concurrency: AtomicU64,
@@ -389,6 +395,7 @@ impl Config {
             numa_mock_regions: AtomicU64::new(DEFAULT_NUMA_MOCK_REGIONS),
             disable_http_rate_limit: AtomicBool::new(DEFAULT_DISABLE_HTTP_RATE_LIMIT),
             http_skip_system_certificates: AtomicBool::new(DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES),
+            object_store_cache_size: AtomicU64::new(DEFAULT_OBJECT_STORE_CACHE_SIZE),
             http_store_cache_size: AtomicU64::new(DEFAULT_HTTP_STORE_CACHE_SIZE),
             direct_io: AtomicBool::new(DEFAULT_DIRECT_IO),
             file_read_concurrency: AtomicU64::new(DEFAULT_FILE_READ_CONCURRENCY),
@@ -695,6 +702,11 @@ impl Config {
                     .unwrap_or(DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES),
                 Ordering::Relaxed,
             ),
+            OBJECT_STORE_CACHE_SIZE => self.object_store_cache_size.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_OBJECT_STORE_CACHE_SIZE),
+                Ordering::Relaxed,
+            ),
             HTTP_STORE_CACHE_SIZE => self.http_store_cache_size.store(
                 val.and_then(|x| parse::parse_u64(var, x))
                     .unwrap_or(DEFAULT_HTTP_STORE_CACHE_SIZE),
@@ -996,6 +1008,11 @@ impl Config {
     #[inline(always)]
     pub fn http_skip_system_certificates(&self) -> bool {
         self.http_skip_system_certificates.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn object_store_cache_size(&self) -> u64 {
+        self.object_store_cache_size.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
