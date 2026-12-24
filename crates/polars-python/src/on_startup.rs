@@ -365,6 +365,8 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
         // `SQLContext` being constructed here.
         #[cfg(feature = "sql")]
         polars::sql::register_sql_resolver();
+        #[cfg(all(feature = "sql", feature = "cloud", feature = "parquet"))]
+        crate::io::iceberg_plugin::register_table_open();
 
         if catch_keyboard_interrupt {
             register_polars_abort_mechanism();

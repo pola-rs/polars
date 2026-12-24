@@ -15,6 +15,7 @@ doctest = false
 libloading = { workspace = true, optional = true }
 polars-arrow = { workspace = true }
 polars-buffer = { workspace = true }
+polars-catalog = { workspace = true }
 polars-compute = { workspace = true }
 polars-config = { workspace = true }
 polars-core = { workspace = true, features = ["algorithm_group_by", "lazy", "zip_with", "random"] }

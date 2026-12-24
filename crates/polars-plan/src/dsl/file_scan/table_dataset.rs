@@ -1,10 +1,10 @@
 //! Scan of a table whose format is implemented outside of this crate. The table is opened when DSL
 //! becomes IR, and the scan is planned by the optimizer.
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use polars_core::error::{PolarsResult, polars_ensure, polars_err};
+use polars_catalog::{AttemptCell, PinnedTable, TableBinding};
+use polars_core::error::{PolarsError, PolarsResult, polars_ensure, polars_err};
 use polars_core::schema::Schema;
 use polars_io::cloud::CloudOptions;
 use polars_utils::arena::{Arena, Node};
@@ -19,17 +19,6 @@ use crate::plans::AExpr;
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub enum TableFormat {
     Iceberg,
-}
-
-/// One immutable state of a table, of which nothing is loaded yet.
-// TODO: decide who looks up the version of a Delta table if a catalog returns only its location
-// (e.g. Unity): the Delta code or the catalog.
-#[derive(Clone, Debug)]
-pub enum PinnedTable {
-    Iceberg {
-        /// Absolute path or URL of the table metadata file.
-        metadata_location: PlRefPath,
-    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -71,9 +60,9 @@ pub struct ScanResponse {
     pub scan: DslPlan,
 }
 
-/// Opens a table. Blocking.
+/// Opens a table, at the snapshot if given, else at its current one. Blocking.
 pub type OpenTableFn =
-    fn(&PinnedTable, &TableOpenOptions) -> PolarsResult<Arc<dyn TableScanProvider>>;
+    fn(&PinnedTable, Option<i64>, &TableOpenOptions) -> PolarsResult<Arc<dyn TableScanProvider>>;
 
 /// A filter over columns of the schema as unbound text in the format's standard meaning. It holds
 /// for every row that the filter keeps, and may hold for more. Equal texts mean the same for a
@@ -120,24 +109,77 @@ impl TableFormat {
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct TableDataset {
     format: TableFormat,
-    path: PlRefPath,
+    #[cfg_attr(feature = "dsl-schema", schemars(with = "TableSourceSchema"))]
+    source: TableSource,
     options: TableOpenOptions,
     #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
-    opened: Opened,
+    opened: AttemptCell<Arc<dyn TableScanProvider>>,
 }
 
-#[derive(Default)]
-struct Opened {
-    /// Calls that opened the table or failed to.
-    attempts: AtomicUsize,
-    last: Mutex<Option<PolarsResult<Arc<dyn TableScanProvider>>>>,
+/// Where a table comes from.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum TableSource {
+    /// The table metadata file.
+    Path(PlRefPath),
+    /// A table of a catalog, at a snapshot if given.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_deserializing, serialize_with = "refuse_catalog_scan")
+    )]
+    Catalog {
+        binding: Arc<TableBinding>,
+        /// The name in SQL, with that of the catalog.
+        name: PlRefPath,
+        snapshot_id: Option<i64>,
+    },
+}
+
+/// The serialized forms of [`TableSource`].
+#[cfg(feature = "dsl-schema")]
+#[derive(schemars::JsonSchema)]
+#[schemars(rename = "TableSource")]
+#[allow(dead_code)]
+enum TableSourceSchema {
+    Path(PlRefPath),
+}
+
+#[cfg(feature = "serde")]
+fn refuse_catalog_scan<S: serde::Serializer>(
+    _binding: &Arc<TableBinding>,
+    name: &PlRefPath,
+    _snapshot_id: &Option<i64>,
+    _serializer: S,
+) -> Result<S::Ok, S::Error> {
+    Err(serde::ser::Error::custom(format!(
+        "plans that read catalog table '{name}' cannot be serialized yet"
+    )))
 }
 
 impl TableDataset {
     pub fn iceberg(metadata_location: PlRefPath, options: TableOpenOptions) -> Self {
         Self {
             format: TableFormat::Iceberg,
-            path: metadata_location,
+            source: TableSource::Path(metadata_location),
+            options,
+            opened: Default::default(),
+        }
+    }
+
+    /// A table of a catalog, read as `name`. All datasets of `binding` read one state of it.
+    pub fn catalog(
+        format: TableFormat,
+        binding: Arc<TableBinding>,
+        name: PlRefPath,
+        snapshot_id: Option<i64>,
+        options: TableOpenOptions,
+    ) -> Self {
+        Self {
+            format,
+            source: TableSource::Catalog {
+                binding,
+                name,
+                snapshot_id,
+            },
             options,
             opened: Default::default(),
         }
@@ -147,45 +189,49 @@ impl TableDataset {
         self.format
     }
 
+    /// The metadata file, or the name of a catalog table. Known without IO.
     pub fn path(&self) -> &PlRefPath {
-        &self.path
+        match &self.source {
+            TableSource::Path(path) => path,
+            TableSource::Catalog { name, .. } => name,
+        }
     }
 
     /// The table, if it is open.
     pub(crate) fn opened(&self) -> Option<Arc<dyn TableScanProvider>> {
-        self.opened.last.lock().unwrap().clone()?.ok()
+        self.opened.get()
     }
 
     /// Opens the table, unless it is open. Calls that wait for another one share its error; the
     /// next call tries again. Blocking.
     pub fn open(&self) -> PolarsResult<Arc<dyn TableScanProvider>> {
-        let Opened { attempts, last } = &self.opened;
-        let attempts_before = attempts.load(Ordering::Acquire);
-        let mut last = last.lock().unwrap();
-        match &*last {
-            Some(Ok(provider)) => return Ok(provider.clone()),
-            Some(Err(e)) if attempts.load(Ordering::Acquire) != attempts_before => {
-                return Err(e.clone());
-            },
-            _ => {},
-        }
-        let result = self.open_impl();
-        *last = Some(result.clone());
-        attempts.fetch_add(1, Ordering::Release);
-        result
+        self.opened.get_or_try_init(|| self.open_impl())
     }
 
     fn open_impl(&self) -> PolarsResult<Arc<dyn TableScanProvider>> {
         let format: &str = self.format.into();
         let fns = self.format.fns().get().ok_or_else(
-            || polars_err!(ComputeError: "this process cannot read {format} tables: {}", self.path),
+            || polars_err!(ComputeError: "this process cannot read {format} tables: {}", self.path()),
         )?;
-        let table = match self.format {
-            TableFormat::Iceberg => PinnedTable::Iceberg {
-                metadata_location: self.path.clone(),
-            },
+        let (table, snapshot_id) = match &self.source {
+            TableSource::Path(path) => (PinnedTable::iceberg(path.clone()), None),
+            TableSource::Catalog {
+                binding,
+                snapshot_id,
+                ..
+            } => (binding.pin().map_err(|e| self.name_table(e))?, *snapshot_id),
         };
-        (fns.open)(&table, &self.options)
+        (fns.open)(&table, snapshot_id, &self.options).map_err(|e| self.name_table(e))
+    }
+
+    /// `e` with the name of the catalog table in front.
+    fn name_table(&self, e: PolarsError) -> PolarsError {
+        match &self.source {
+            TableSource::Path(_) => e,
+            TableSource::Catalog { name, .. } => {
+                e.wrap_msg(|msg| format!("catalog table '{name}': {msg}"))
+            },
+        }
     }
 
     /// `expected` is the schema that the query was planned with.
@@ -200,9 +246,9 @@ impl TableDataset {
         polars_ensure!(
             expected.is_none_or(|expected| expected == schema.as_ref()),
             SchemaMismatch:
-            "the schema of the table changed since the query was planned: {}", self.path
+            "the schema of the table changed since the query was planned: {}", self.path()
         );
-        provider.plan(request)
+        provider.plan(request).map_err(|e| self.name_table(e))
     }
 }
 
@@ -210,13 +256,15 @@ impl fmt::Debug for TableDataset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TableDataset")
             .field("format", &self.format)
-            .field("path", &self.path)
+            .field("path", self.path())
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use polars_core::prelude::*;
 
     use super::*;
@@ -247,7 +295,7 @@ mod tests {
     fn open_and_plan() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         assert!(TableFormat::Iceberg.set_fns(TableFormatFns {
-            open: |_, _| match CALLS.fetch_add(1, Ordering::Relaxed) {
+            open: |_, _, _| match CALLS.fetch_add(1, Ordering::Relaxed) {
                 0 => polars_bail!(ComputeError: "no access"),
                 _ => Ok(Arc::new(Table)),
             },
