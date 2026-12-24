@@ -2585,6 +2585,9 @@ def _iceberg_plugin_files_for_testing(
     row_filter: str | None,
     filter_columns: pylist[str] | None,
 ) -> PyDataFrame: ...
+def _iceberg_reused_name(
+    mapping: str, schemas: pylist[str], read_schema: str
+) -> tuple[pylist[int], str] | None: ...
 
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
