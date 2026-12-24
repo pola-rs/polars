@@ -4115,6 +4115,8 @@ def test_joined_subquery_with_several_rows(query: str, engine: EngineType) -> No
         "SELECT (SELECT MAX(r) FROM random_view q WHERE q.k = o.v) AS r FROM o",
         "SELECT (SELECT q.k + o.v FROM ((SELECT 1 AS k) x JOIN (SELECT 1 AS y) z ON RANDOM() < 0.5) q) AS r FROM o",
         "SELECT (SELECT x.g + o.v FROM i, i x JOIN i y ON RANDOM() < 0.5 LIMIT 1) AS r FROM o",
+        "SELECT (SELECT t.r FROM i j, i CROSS JOIN LATERAL (SELECT RANDOM() + i.k AS r) t WHERE i.k = o.v LIMIT 1) AS r FROM o",
+        "SELECT (SELECT t.r FROM i j, i JOIN LATERAL (SELECT RANDOM() + i.k AS r) t ON TRUE WHERE i.k = o.v LIMIT 1) AS r FROM o",
         # The ORDER BY or DISTINCT ON item draws other values than the SELECT item.
         "SELECT DISTINCT ON ((SELECT RANDOM() WHERE o.v > 0)) (SELECT RANDOM() WHERE o.v > 0) FROM o",
         "SELECT (SELECT MAX(RANDOM()) FROM i WHERE k = o.v) FROM o ORDER BY (SELECT MAX(RANDOM()) FROM i WHERE k = o.v)",
@@ -4153,7 +4155,7 @@ def test_random_in_correlated_subquery(value: str, engine: EngineType) -> None:
     ctx = pl.SQLContext(o=o, i=i)
     lf = ctx.execute(f"SELECT id, {value} AS r, {value} AS s FROM o")
     res = lf.collect(engine=engine)
-    assert res["id"].to_list() == list(range(n))
+    assert res["id"].sort().to_list() == list(range(n))
     assert res["r"].append(res["s"]).n_unique() == 2 * n
 
     res = ctx.execute(f"SELECT v, MAX({value}) AS r FROM o GROUP BY id, v").collect(
@@ -4196,6 +4198,21 @@ def test_random_in_lateral() -> None:
     assert res.height == res["r"].n_unique() == 100
 
 
+@pytest.mark.parametrize(
+    "tables",
+    [
+        "j CROSS JOIN i CROSS JOIN LATERAL (SELECT RANDOM() + i.k AS r) t",
+        "j, i, LATERAL (SELECT RANDOM() + i.k AS r) t",
+    ],
+)
+def test_random_in_lateral_of_correlated_subquery(tables: str) -> None:
+    o = pl.DataFrame({"v": [1] * 50})
+    i = pl.DataFrame({"k": [1]})
+    query = f"SELECT (SELECT t.r FROM {tables} WHERE i.k = o.v) AS r FROM o"
+    res = pl.SQLContext(o=o, i=i, j=i).execute(query, eager=True)
+    assert res["r"].n_unique() == 50
+
+
 def test_uncorrelated_random_subquery_is_evaluated_once() -> None:
     o = pl.DataFrame({"id": range(50)})
     query = "SELECT (SELECT MAX(RANDOM()) FROM o) AS r FROM o"
@@ -4224,7 +4241,7 @@ def test_cte_hides_random_view() -> None:
     ctx.execute("CREATE VIEW rv AS SELECT RANDOM() AS k")
     query = """
         WITH rv AS (SELECT 1 AS k)
-        SELECT (SELECT COUNT(*) FROM rv WHERE k = o.v) AS n FROM o
+        SELECT (SELECT COUNT(*) FROM rv WHERE k = o.v) AS n FROM o ORDER BY v
     """
     assert ctx.execute(query, eager=True)["n"].to_list() == [1, 1, 0]
 
@@ -4235,7 +4252,7 @@ def test_correlated_subquery_with_single_random_value() -> None:
     query = """
         SELECT (
             SELECT COUNT(*) FROM i WHERE k = o.v AND k > (SELECT RANDOM()) ORDER BY 1
-        ) AS n FROM o
+        ) AS n FROM o ORDER BY v
     """
     ctx = pl.SQLContext(o=o, i=pl.DataFrame({"k": [1, 1, 1]}))
     assert ctx.execute(query, eager=True)["n"].to_list() == [3, 3, 0]

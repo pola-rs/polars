@@ -867,16 +867,11 @@ impl SQLContext {
         Some(empty_group)
     }
 
-    /// Whether a relation of `from` calls `RANDOM()` but reads no other relation, so that all rows
-    /// joined with it share the values it draws. The domain table joins the first FROM item, so
-    /// the joins of the others do not see it.
+    /// Whether rows of the domain table may share the values that `RANDOM()` draws in `from`. The
+    /// domain table joins the first FROM item, so the joins of the others don't see it. A relation
+    /// that reads no other one is evaluated once.
     fn draws_once(&self, from: &TableWithJoins, is_first: bool) -> bool {
-        if !is_first
-            && from
-                .joins
-                .iter()
-                .any(|join| self.draws_random(&join.join_operator))
-        {
+        if !is_first && from.joins.iter().any(|join| self.draws_random(join)) {
             return true;
         }
         std::iter::once(&from.relation)
