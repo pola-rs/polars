@@ -279,6 +279,13 @@ impl<'a> Decoder<'a> {
         page: bool,
     ) -> ParquetResult<(Self, &'a [u8])> {
         let header_err = || ParquetError::oos("Insufficient bytes for Delta encoding header");
+        let valid_varint = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .take(10)
+                .position(|&byte| byte < 0x80)
+                .is_some_and(|idx| idx < 9 || bytes[idx] <= 1)
+        };
 
         // header:
         // <block size in values> <number of miniblocks in a block> <total value count> <first value>
@@ -291,19 +298,21 @@ impl<'a> Decoder<'a> {
         let num_miniblocks_per_block = num_miniblocks_per_block as usize;
         values = values.get(consumed..).ok_or_else(header_err)?;
 
+        if !valid_varint(values) {
+            return Err(header_err());
+        }
         let (claimed_count, consumed) = uleb128::decode(values);
         let claimed_count = claimed_count as usize;
         values = values.get(consumed..).ok_or_else(header_err)?;
 
         let total_count = claimed_count.min(max_values.unwrap_or(claimed_count));
-        if total_count > 0
-            // A nonempty stream needs a complete first varint with at most one bit in byte ten.
-            && values
-                .iter()
-                .take(10)
-                .position(|&byte| byte < 0x80)
-                .is_none_or(|idx| idx == 9 && values[idx] > 1)
-        {
+        // A count that uses more bytes than the page count can consume the first value.
+        if claimed_count > total_count && consumed > (total_count.max(1).ilog2() / 7 + 1) as usize {
+            return Err(ParquetError::oos(
+                "Delta encoding count varint extends beyond page count width",
+            ));
+        }
+        if total_count > 0 && !valid_varint(values) {
             return Err(header_err());
         }
         let (first_value, consumed) = zigzag_leb128::decode(values);

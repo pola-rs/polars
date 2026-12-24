@@ -2687,28 +2687,44 @@ def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
 
 
 @pytest.mark.parametrize(
-    ("values", "bad_count", "message"),
+    ("encoding", "values", "header_hex", "bad_byte", "message"),
     [
+        # Groups are block size, miniblocks, count, then the first value if present.
         (
+            "DELTA_BINARY_PACKED",
             list(range(100)),
-            50,
+            "8002 04 64",
+            0x32,
             "expected at least 100 values in delta-encoded page, found 50",
         ),
-        ([7, 7, 8], 0x83, "Trailing bytes in delta-encoded integer page"),
+        # Extending the count consumes the first value.
+        ("DELTA_BINARY_PACKED", [7, 7, 8], "8002 04 03", 0x83, "varint"),
+        # The shifted blocks still consume the entire payload in this case.
+        ("DELTA_BINARY_PACKED", [7] + [8] * 256 + [72], "8002 04 8202", 0x82, "varint"),
+        # Zero widths identify the suffix stream; its count consumes the first length.
+        (
+            "DELTA_BYTE_ARRAY",
+            [b"", b"a", b"bb", b"ccc"],
+            "00000000 8001 04 04",
+            0x85,
+            "varint",
+        ),
+        # Make the first length exceed the remaining bytes.
+        ("DELTA_LENGTH_BYTE_ARRAY", ["ab", "c"], "8001 04 02 04", 0x64, "given length"),
+        # Make the first prefix length exceed the previous value's length.
+        ("DELTA_BYTE_ARRAY", ["ab", "abc"], "8001 04 02 00", 0x02, "given length"),
     ],
 )
-def test_delta_binary_packed_corrupt_count_raises(
-    values: list[int], bad_count: int, message: str
+def test_delta_corrupt_header_raises(
+    encoding: str, values: list[Any], header_hex: str, bad_byte: int, message: str
 ) -> None:
-    # Block size 256, four miniblocks, then the count. The second case extends
-    # the count varint so it consumes the first value and misaligns the block.
-    data = _encoded_parquet(pa.table({"x": values}), "DELTA_BINARY_PACKED")
-    header = bytes([0x80, 0x02, 0x04, len(values)])
+    data = bytearray(_encoded_parquet(pa.table({"x": values}), encoding))
+    header = bytes.fromhex(header_hex)
     assert data.count(header) == 1
-    data = data.replace(header, header[:-1] + bytes([bad_count]))
+    data[data.index(header) + len(header) - 1] = bad_byte
 
     with pytest.raises(pl.exceptions.ComputeError, match=message):
-        pl.read_parquet(data)
+        pl.read_parquet(bytes(data))
 
 
 def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
@@ -7743,27 +7759,6 @@ print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         )
 
     assert peak_rss("large", 65536) < 1.3 * peak_rss("small", 1)
-
-
-@pytest.mark.parametrize(
-    ("encoding", "values", "header", "corrupt"),
-    [
-        # The first length is 2, as zigzag 4; make it 50, past the end of the values.
-        ("DELTA_LENGTH_BYTE_ARRAY", ["ab", "c"], b"\x80\x01\x04\x02\x04", 0x64),
-        # The first prefix length is 0; make it 1, longer than the previous value.
-        ("DELTA_BYTE_ARRAY", ["ab", "abc"], b"\x80\x01\x04\x02\x00", 0x02),
-    ],
-)
-def test_delta_strings_corrupt_lengths(
-    encoding: str, values: list[str], header: bytes, corrupt: int
-) -> None:
-    data = bytearray(_encoded_parquet(pa.table({"s": values}), encoding))
-    # The header of the delta-encoded lengths ends with the first length.
-    assert data.count(header) == 1
-    data[data.index(header) + len(header) - 1] = corrupt
-
-    with pytest.raises(pl.exceptions.ComputeError, match="does not match given length"):
-        pl.read_parquet(io.BytesIO(data))
 
 
 @pytest.mark.parametrize(
