@@ -8,7 +8,7 @@ use polars_arrow::ffi::{ArrowSchema, import_field_from_c};
 use polars_ffi::version_0::{ColumnExport, SeriesExport};
 use polars_utils::io::PathIoError;
 #[cfg(feature = "python")]
-use pyo3::{Python, types::PyAnyMethods};
+use pyo3::types::PyAnyMethods;
 
 use super::*;
 
@@ -102,7 +102,7 @@ pub fn plugin_lib_path(lib: &PluginLib) -> PolarsResult<String> {
             #[cfg(feature = "python")]
             if !std::path::Path::new(path.as_str()).is_absolute() {
                 // Get python virtual environment path
-                let prefix = Python::attach(|py| {
+                let prefix = polars_utils::python_stack::attach(|py| {
                     let sys = py.import("sys").unwrap();
                     let prefix = sys.getattr("prefix").unwrap();
                     prefix.to_string()
@@ -119,7 +119,7 @@ pub fn plugin_lib_path(lib: &PluginLib) -> PolarsResult<String> {
 
             #[cfg(feature = "python")]
             {
-                Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     py.import("polars.plugins")?
                         .getattr("_find_module_file")?
                         .call1((name.as_str(),))?

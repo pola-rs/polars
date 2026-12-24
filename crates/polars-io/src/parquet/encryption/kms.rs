@@ -41,7 +41,7 @@ impl KmsClient for PyKmsClient {
         key_bytes: &[u8],
         master_key_identifier: &str,
     ) -> parquet_key_management::errors::Result<String> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let wrapped = self.0.call_method1(
                 py,
                 "wrap_key",
@@ -64,7 +64,7 @@ impl KmsClient for PyKmsClient {
         wrapped_key: &str,
         master_key_identifier: &str,
     ) -> parquet_key_management::errors::Result<Vec<u8>> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let key =
                 self.0
                     .call_method1(py, "unwrap_key", (wrapped_key, master_key_identifier))?;
@@ -106,7 +106,7 @@ impl KmsClientFactory for PyKmsClientFactory {
         let config = PyKmsConnectionConfig {
             inner: ConnectionConfig::Info(kms_connection_info.clone()),
         };
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let client = self.0.call1(py, (config,))?;
             Ok(Arc::new(PyKmsClient(client)) as KmsClientRef)
         })

@@ -193,7 +193,7 @@ pub fn collect_all_with_callback(
                     })
                     .map_err(PyPolarsErr::from);
 
-            Python::attach(|py| match result {
+            polars_utils::python_stack::attach(|py| match result {
                 Ok(dfs) => {
                     lambda.call1(py, (dfs,)).map_err(|err| err.restore(py)).ok();
                 },

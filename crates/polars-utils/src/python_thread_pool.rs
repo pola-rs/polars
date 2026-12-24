@@ -21,7 +21,7 @@ impl<'py> IntoPyObject<'py> for &'py PyThreadPool {
 
 impl PyThreadPool {
     pub fn new(num_threads: usize) -> Self {
-        return Python::attach(|py| {
+        return crate::python_stack::attach(|py| {
             Self(
                 py_scan_resolve_threadpool_cls(py)
                     .bind(py)

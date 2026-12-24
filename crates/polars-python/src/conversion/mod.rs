@@ -801,6 +801,7 @@ pub struct ObjectValue {
 
 impl Clone for ObjectValue {
     fn clone(&self) -> Self {
+        #[expect(clippy::disallowed_methods)] // Runs no Python code.
         Python::attach(|py| Self {
             inner: self.inner.clone_ref(py),
         })
@@ -809,7 +810,9 @@ impl Clone for ObjectValue {
 
 impl Hash for ObjectValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let h = Python::attach(|py| self.inner.bind(py).hash().expect("should be hashable"));
+        let h = polars_utils::python_stack::attach(|py| {
+            self.inner.bind(py).hash().expect("should be hashable")
+        });
         state.write_isize(h)
     }
 }
@@ -818,7 +821,7 @@ impl Eq for ObjectValue {}
 
 impl PartialEq for ObjectValue {
     fn eq(&self, other: &Self) -> bool {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             match self
                 .inner
                 .bind(py)
@@ -848,7 +851,7 @@ impl TotalHash for ObjectValue {
 
 impl Display for ObjectValue {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.inner)
+        polars_utils::python_stack::attach(|py| write!(f, "{}", self.inner.bind(py)))
     }
 }
 
@@ -894,7 +897,7 @@ impl<'a, 'py> IntoPyObject<'py> for &'a ObjectValue {
 
 impl Default for ObjectValue {
     fn default() -> Self {
-        Python::attach(|py| ObjectValue { inner: py.None() })
+        polars_utils::python_stack::attach(|py| ObjectValue { inner: py.None() })
     }
 }
 

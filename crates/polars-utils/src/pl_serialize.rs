@@ -233,14 +233,13 @@ pub fn python_object_serialize(
     pyobj: &pyo3::Py<pyo3::PyAny>,
     buf: &mut Vec<u8>,
 ) -> PolarsResult<()> {
-    use pyo3::Python;
     use pyo3::pybacked::PyBackedBytes;
     use pyo3::types::{PyAnyMethods, PyModule};
 
     use crate::python_function::PYTHON3_VERSION;
 
     let mut use_cloudpickle = USE_CLOUDPICKLE.get();
-    let dumped = Python::attach(|py| {
+    let dumped = crate::python_stack::attach(|py| {
         // Pickle with whatever pickling method was selected.
         if use_cloudpickle {
             let cloudpickle = PyModule::import(py, "cloudpickle")?.getattr("dumps")?;
@@ -272,7 +271,6 @@ pub fn python_object_serialize(
 #[cfg(feature = "python")]
 pub fn python_object_deserialize(buf: &[u8]) -> PolarsResult<pyo3::Py<pyo3::PyAny>> {
     use polars_error::polars_ensure;
-    use pyo3::Python;
     use pyo3::types::{PyAnyMethods, PyBytes, PyModule};
 
     use crate::python_function::PYTHON3_VERSION;
@@ -292,7 +290,7 @@ pub fn python_object_deserialize(buf: &[u8]) -> PolarsResult<pyo3::Py<pyo3::PyAn
     }
     let buf = &buf[3..];
 
-    Python::attach(|py| {
+    crate::python_stack::attach(|py| {
         let loads = PyModule::import(py, "pickle")?.getattr("loads")?;
         let arg = (PyBytes::new(py, buf),);
         let python_function = loads.call1(arg)?;

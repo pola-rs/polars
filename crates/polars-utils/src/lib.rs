@@ -90,6 +90,8 @@ pub mod python_function;
 #[cfg(feature = "python")]
 pub mod python_interns;
 #[cfg(feature = "python")]
+pub use polars_error::python_stack;
+#[cfg(feature = "python")]
 pub mod python_thread_pool;
 #[cfg(feature = "sysinfo")]
 pub mod sys;

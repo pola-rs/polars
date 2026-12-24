@@ -2,6 +2,7 @@ use pyo3::pyclass::PyClassGuardError;
 use pyo3::{PyErr, Python};
 
 use crate::PolarsError;
+use crate::python_stack::attach;
 
 pub struct PyErrWrap(pub PyErr);
 
@@ -27,19 +28,20 @@ impl<'a, 'py> From<pyo3::CastError<'a, 'py>> for PolarsError {
 
 impl Clone for PyErrWrap {
     fn clone(&self) -> Self {
+        #[expect(clippy::disallowed_methods)] // Runs no Python code.
         Python::attach(|py| Self(self.0.clone_ref(py)))
     }
 }
 
 impl std::fmt::Debug for PyErrWrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.0, f)
+        attach(|_| std::fmt::Debug::fmt(&self.0, f))
     }
 }
 
 impl std::fmt::Display for PyErrWrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
+        attach(|_| std::fmt::Display::fmt(&self.0, f))
     }
 }
 

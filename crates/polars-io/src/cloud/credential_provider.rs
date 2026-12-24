@@ -704,9 +704,9 @@ mod python_impl {
     use polars_utils::pl_str::PlSmallStr;
     use polars_utils::python_function::PythonObject;
     use pyo3::exceptions::PyValueError;
+    use pyo3::intern;
     use pyo3::pybacked::PyBackedStr;
     use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
-    use pyo3::{Python, intern};
 
     use super::{AutoInitConfig, IntoCredentialProvider};
 
@@ -727,7 +727,7 @@ mod python_impl {
         ) -> PolarsResult<Option<Self>> {
             let config_json = serde_json::to_string(config).map_err(to_compute_err)?;
 
-            let opt_initialized_py_object = Python::attach(|py| {
+            let opt_initialized_py_object = polars_utils::python_stack::attach(|py| {
                 let v = py
                     .import(intern!(py, "polars.io.cloud.credential_provider._builder"))?
                     .call_method1(
@@ -755,7 +755,7 @@ mod python_impl {
         ) -> PolarsResult<Option<Self>> {
             match self {
                 Self::Builder(py_object) => {
-                    let opt_initialized_py_object = Python::attach(|py| {
+                    let opt_initialized_py_object = polars_utils::python_stack::attach(|py| {
                         let build_fn =
                             py_object.getattr(py, intern!(py, "build_credential_provider"))?;
 
@@ -806,7 +806,7 @@ mod python_impl {
                 polars_err!(ComputeError:
                 "failed to extract stable_cache_key: {e}")
             };
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 obj.call_method0(py, "stable_cache_key")
                     .and_then(|r| r.extract::<Vec<u8>>(py))
             })
@@ -834,7 +834,7 @@ mod python_impl {
                         token: None,
                     };
 
-                    let expiry = Python::attach(|py| {
+                    let expiry = polars_utils::python_stack::attach(|py| {
                         let v = func.0.call0(py)?.into_bound(py);
                         let (storage_options, expiry) =
                             v.extract::<(pyo3::Bound<'_, PyDict>, Option<u64>)>()?;
@@ -911,7 +911,7 @@ mod python_impl {
                     static VALID_KEYS_MSG: &str =
                         "valid configuration keys are: ('account_key', 'bearer_token', 'sas_token')";
 
-                    let expiry = Python::attach(|py| {
+                    let expiry = polars_utils::python_stack::attach(|py| {
                         let v = func.0.call0(py)?.into_bound(py);
                         let (storage_options, expiry) =
                             v.extract::<(pyo3::Bound<'_, PyDict>, Option<u64>)>()?;
@@ -1017,7 +1017,7 @@ mod python_impl {
                         bearer: String::new(),
                     };
 
-                    let expiry = Python::attach(|py| {
+                    let expiry = polars_utils::python_stack::attach(|py| {
                         let v = func.0.call0(py)?.into_bound(py);
                         let (storage_options, expiry) =
                             v.extract::<(pyo3::Bound<'_, PyDict>, Option<u64>)>()?;
@@ -1058,7 +1058,7 @@ mod python_impl {
         fn storage_update_options(&self) -> PolarsResult<Vec<(PlSmallStr, PlSmallStr)>> {
             let py_object = self.unwrap_as_provider_ref();
 
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 py_object
                     .getattr(py, "_storage_update_options")
                     .map_or(Ok(vec![]), |f| {

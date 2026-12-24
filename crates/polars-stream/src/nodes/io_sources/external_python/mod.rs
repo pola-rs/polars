@@ -88,7 +88,7 @@ impl PythonFileReaderBuilder {
 impl FileReaderBuilder for PythonFileReaderBuilder {
     fn reader_name(&self) -> PolarsResult<PlSmallStr> {
         ASYNC.block_in_place(|| {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 PolarsResult::Ok(PlSmallStr::from_str(
                     &self
                         .builder()
@@ -119,7 +119,7 @@ impl FileReaderBuilder for PythonFileReaderBuilder {
     fn reader_capabilities(&self) -> PolarsResult<ReaderCapabilities> {
         ASYNC
             .block_in_place(|| {
-                Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     let mut capabilities = ReaderCapabilities::empty();
 
                     self.capabilities.get_or_try_init(py, || {
@@ -186,7 +186,7 @@ impl FileReaderBuilder for PythonFileReaderBuilder {
         _scan_source_idx: usize,
     ) -> PolarsResult<Box<dyn FileReader>> {
         ASYNC.block_in_place(|| {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 let py_source = match source {
                     ScanSource::Path(path) => PyString::new(py, path.as_str()).into_any(),
                     ScanSource::Buffer(buffer) => PyBytes::new(py, buffer.as_slice()).into_any(),
@@ -240,7 +240,7 @@ impl PythonFileReader {
 
         if within_cached_limit {
             let n_rows = ASYNC.block_in_place(|| {
-                Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     ASYNC.block_in_place(|| {
                         self.inner
                             .reader
@@ -270,7 +270,7 @@ fn call_on_drop(inner: &PythonFileReaderInner) -> PolarsResult<()> {
         .is_ok()
     {
         ASYNC.block_in_place(|| {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 inner.reader.call_method0(py, intern!(py, "on_drop"))?;
                 PolarsResult::Ok(())
             })
@@ -284,7 +284,7 @@ fn call_on_drop(inner: &PythonFileReaderInner) -> PolarsResult<()> {
 impl FileReader for PythonFileReader {
     async fn initialize(&mut self) -> PolarsResult<()> {
         ASYNC.block_in_place(|| {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 self.inner
                     .reader
                     .call_method0(py, intern!(py, "fetch_metadata"))?;
@@ -295,7 +295,7 @@ impl FileReader for PythonFileReader {
 
     fn prepare_read(&mut self) -> PolarsResult<()> {
         ASYNC.block_in_place(|| {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 self.inner
                     .reader
                     .call_method0(py, intern!(py, "initialize_serial"))?;
@@ -307,7 +307,7 @@ impl FileReader for PythonFileReader {
 
     async fn file_schema(&mut self) -> PolarsResult<Arc<Schema>> {
         ASYNC.block_in_place(|| {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 (py_external_reader_vtable().extract_schema)(
                     py,
                     self.inner.reader.call_method0(py, intern!(py, "schema"))?,
@@ -438,7 +438,7 @@ impl FileReader for PythonFileReader {
 
             ASYNC
                 .spawn_blocking(move || {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         let kwargs = PyDict::new(py);
 
                         let columns =

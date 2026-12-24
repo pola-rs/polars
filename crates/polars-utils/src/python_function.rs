@@ -35,7 +35,7 @@ impl std::hash::Hash for PythonObject {
 
 impl Clone for PythonObject {
     fn clone(&self) -> Self {
-        Python::attach(|py| Self(self.0.clone_ref(py)))
+        crate::python_stack::attach(|py| Self(self.0.clone_ref(py)))
     }
 }
 
@@ -77,7 +77,7 @@ impl Eq for PythonObject {}
 
 impl PartialEq for PythonObject {
     fn eq(&self, other: &Self) -> bool {
-        Python::attach(|py| {
+        crate::python_stack::attach(|py| {
             let eq = self.0.getattr(py, "__eq__").unwrap();
             eq.call1(py, (other.0.clone_ref(py),))
                 .unwrap()
@@ -228,7 +228,7 @@ mod serde_wrap {
 
 /// Get the [minor, micro] Python3 version from the `sys` module.
 fn get_python3_version() -> [u8; 2] {
-    Python::attach(|py| {
+    crate::python_stack::attach(|py| {
         let version_info = PyModule::import(py, "sys")
             .unwrap()
             .getattr("version_info")

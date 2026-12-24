@@ -15,12 +15,13 @@ polars-arrow-format = { workspace = true, optional = true, features = ["ipc"] }
 pyo3 = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 simdutf8 = { workspace = true }
+stacker = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 signal-hook = "0.4"
 
 [features]
-python = ["dep:pyo3"]
+python = ["dep:pyo3", "dep:stacker"]
 
 [lints]
 workspace = true

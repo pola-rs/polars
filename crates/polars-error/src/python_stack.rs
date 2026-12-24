@@ -1,0 +1,146 @@
+//! Calls into Python from a stack that `stacker` switched to.
+//!
+//! Python 3.14 compares the stack pointer with the stack that the thread started on. On another
+//! stack it can postpone the destruction of all objects, so that a file or pipe stays open
+//! (<https://github.com/python/cpython/issues/157519>).
+use std::cell::Cell;
+use std::ffi::{c_int, c_void};
+use std::sync::OnceLock;
+
+use pyo3::ffi::{PyThreadState, PyThreadState_Get};
+use pyo3::prelude::*;
+
+/// Python code gets a new stack if less than this is left.
+const MIN_STACK: usize = 256 << 10;
+const NEW_STACK: usize = 4 << 20;
+/// Kept from Python, for a guard page and the estimate of the end of the stack.
+const RESERVED: usize = 64 << 10;
+/// Two estimates of the end of one stack differ less than this.
+const TOLERANCE: usize = 4 << 10;
+
+/// Functions that not every version of Python has.
+#[derive(Clone, Copy)]
+struct StackProtection {
+    state: unsafe extern "C" fn() -> *mut PyThreadState,
+    set: unsafe extern "C" fn(*mut PyThreadState, *mut c_void, usize) -> c_int,
+    reset: unsafe extern "C" fn(*mut PyThreadState),
+}
+
+static FUNCTIONS: OnceLock<StackProtection> = OnceLock::new();
+
+/// The lower end of a stack, and the size that is left.
+type Bounds = (usize, usize);
+
+thread_local! {
+    /// What Python was told last on this thread.
+    static TOLD: Cell<Option<Bounds>> = const { Cell::new(None) };
+}
+
+/// Finds the functions of this Python. Call it when Polars is imported.
+pub fn init(py: Python<'_>) -> PyResult<()> {
+    // Their signatures may change in a later version. Python 3.14.0 does not have them.
+    let version = py.version_info();
+    if version < (3, 14, 1) || version >= (3, 16) {
+        return Ok(());
+    }
+    let ctypes = py.import("ctypes")?;
+    let address = |name| -> PyResult<usize> {
+        let function = ctypes.getattr("pythonapi")?.getattr(name)?;
+        let pointer = ctypes.call_method1("cast", (function, ctypes.getattr("c_void_p")?))?;
+        pointer.getattr("value")?.extract()
+    };
+    let state = address("PyGILState_GetThisThreadState")?;
+    let set = address("PyUnstable_ThreadState_SetStackProtection")?;
+    let reset = address("PyUnstable_ThreadState_ResetStackProtection")?;
+    // SAFETY: the signatures in `cpython/pystate.h`.
+    let functions = unsafe {
+        StackProtection {
+            state: std::mem::transmute::<usize, unsafe extern "C" fn() -> _>(state),
+            set: std::mem::transmute::<usize, unsafe extern "C" fn(_, _, _) -> _>(set),
+            reset: std::mem::transmute::<usize, unsafe extern "C" fn(_)>(reset),
+        }
+    };
+    _ = FUNCTIONS.set(functions);
+    Ok(())
+}
+
+fn current_bounds() -> Option<Bounds> {
+    let position = 0u8;
+    let position = &raw const position as usize;
+    let end = position.checked_sub(stacker::remaining_stack()?)?;
+    Some((end, position - end))
+}
+
+/// While it lives, Python knows the current stack.
+struct Protected {
+    functions: StackProtection,
+    previous: Option<Bounds>,
+}
+
+impl Protected {
+    /// `None` if Python knows the stack already. The thread is attached.
+    fn new(functions: StackProtection) -> Option<Self> {
+        let bounds = current_bounds()?;
+        let previous = TOLD.get();
+        if previous.is_some_and(|told| told.0.abs_diff(bounds.0) < TOLERANCE) {
+            return None;
+        }
+        let protected = Self {
+            functions,
+            previous,
+        };
+        protected.tell(bounds);
+        Some(protected)
+    }
+
+    fn tell(&self, (end, size): Bounds) {
+        TOLD.set(Some((end, size)));
+        let start = (end + RESERVED) as *mut c_void;
+        let size = size.max(MIN_STACK);
+        // SAFETY: the thread is attached. An error is only possible for a smaller size.
+        let result = unsafe { (self.functions.set)(PyThreadState_Get(), start, size) };
+        debug_assert_eq!(result, 0);
+    }
+}
+
+impl Drop for Protected {
+    fn drop(&mut self) {
+        if let Some(bounds) = self.previous {
+            self.tell(bounds);
+        } else {
+            TOLD.set(None);
+            // SAFETY: the thread is attached.
+            unsafe { (self.functions.reset)(PyThreadState_Get()) }
+        }
+    }
+}
+
+/// For a thread that Python did not start. Its state is destroyed when it detaches, which can run
+/// Python code. So Python keeps the current stack until then.
+struct NewState;
+
+impl Drop for NewState {
+    fn drop(&mut self) {
+        TOLD.set(None);
+    }
+}
+
+/// As [`Python::attach`], also if the thread is on a stack of `stacker`.
+#[expect(clippy::disallowed_methods)]
+pub fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
+    let Some(&functions) = FUNCTIONS.get() else {
+        return Python::attach(f);
+    };
+    stacker::maybe_grow(MIN_STACK, NEW_STACK, || {
+        // SAFETY: Python is initialized.
+        let is_new = unsafe { (functions.state)() }.is_null();
+        let _new_state = is_new.then(|| NewState);
+        Python::attach(|py| {
+            let mut protected = Protected::new(functions);
+            if is_new {
+                std::mem::forget(protected.take());
+            }
+            f(py)
+        })
+    })
+}

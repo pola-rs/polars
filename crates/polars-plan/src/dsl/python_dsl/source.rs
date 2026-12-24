@@ -5,7 +5,6 @@ use polars_core::error::{PolarsResult, polars_err};
 use polars_core::schema::Schema;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonFunction;
-use pyo3::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +32,7 @@ pub struct PythonOptionsDsl {
 impl PythonOptionsDsl {
     pub fn get_schema(&self) -> PolarsResult<Arc<Schema>> {
         match self.schema_fn.as_ref().expect("should be set").as_ref() {
-            Either::Left(func) => Python::attach(|py| {
+            Either::Left(func) => polars_utils::python_stack::attach(|py| {
                 let schema = func
                     .0
                     .call0(py)

@@ -1138,11 +1138,11 @@ fn lower_ir_inner(
                     FileScanIR::ExternalReaderBuilder { external } => match external {
                         #[cfg(feature = "python")]
                         ExternalReaderBuilder::Python(builder) => {
-                            use pyo3::Python;
                             use pyo3::types::PyDict;
 
-                            let py_multi_scan_context =
-                                Python::attach(|py| Arc::new(PyDict::new(py).unbind()));
+                            let py_multi_scan_context = polars_utils::python_stack::attach(|py| {
+                                Arc::new(PyDict::new(py).unbind())
+                            });
 
                             Arc::new(io_sources::external_python::PythonFileReaderBuilder::new(
                                 builder.clone(),

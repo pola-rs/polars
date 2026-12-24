@@ -47,7 +47,7 @@ impl WritableTrait for PyFileLikeObject {
 
 impl Clone for PyFileLikeObject {
     fn clone(&self) -> Self {
-        Python::attach(|py| Self {
+        polars_utils::python_stack::attach(|py| Self {
             inner: self.inner.clone_ref(py),
             expects_str: self.expects_str,
             has_flush: self.has_flush,
@@ -76,7 +76,7 @@ impl PyFileLikeObject {
     }
 
     pub(crate) fn to_buffer(&self) -> Buffer<u8> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let bytes = self
                 .inner
                 .call_method(py, "read", (), None)
@@ -139,7 +139,7 @@ impl PyFileLikeObject {
 
     pub fn flush(&self) -> std::io::Result<()> {
         if self.has_flush {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 self.inner
                     .call_method(py, "flush", (), None)
                     .map_err(pyerr_to_io_err)
@@ -152,7 +152,7 @@ impl PyFileLikeObject {
 
 /// Extracts a string repr from, and returns an IO error to send back to rust.
 fn pyerr_to_io_err(e: PyErr) -> io::Error {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let e_as_object: Py<PyAny> = e.into_py_any(py).unwrap();
 
         match e_as_object.call_method(py, "__str__", (), None) {
@@ -167,7 +167,7 @@ fn pyerr_to_io_err(e: PyErr) -> io::Error {
 
 impl Read for PyFileLikeObject {
     fn read(&mut self, mut buf: &mut [u8]) -> Result<usize, io::Error> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let bytes = self
                 .inner
                 .call_method(py, "read", (buf.len(),), None)
@@ -202,7 +202,7 @@ impl Write for PyFileLikeObject {
         let expects_str = self.expects_str;
         let expects_str_and_is_ascii = expects_str && buf.is_ascii();
 
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let n_bytes = if expects_str_and_is_ascii {
                 let number_chars_written = unsafe {
                     self.inner.call_method(
@@ -259,7 +259,7 @@ impl Write for PyFileLikeObject {
 
 impl Seek for PyFileLikeObject {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64, io::Error> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let (whence, offset) = match pos {
                 SeekFrom::Start(i) => (0, (i + self.start_offset) as i64),
                 SeekFrom::Current(i) => (1, i),
@@ -423,7 +423,7 @@ pub(crate) fn get_python_scan_source_input(
     py_f: Py<PyAny>,
     write: bool,
 ) -> PyResult<PythonScanSourceInput> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let py_f = py_f.into_bound(py);
 
         // CPython has some internal tricks that means much of the time
@@ -457,7 +457,7 @@ fn get_either_buffer_or_path(
     py_f: Py<PyAny>,
     write: bool,
 ) -> PyResult<(EitherRustPythonFile, Option<PathBuf>)> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let py_f = py_f.into_bound(py);
         if let Ok(s) = py_f.extract::<Cow<str>>() {
             let file_path = resolve_homedir(s.as_ref());

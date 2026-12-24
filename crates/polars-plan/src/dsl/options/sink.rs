@@ -570,9 +570,7 @@ pub(crate) fn commit_sinked_files(
     py_sink_state: &pyo3::Py<pyo3::PyAny>,
     args: SinkedPathsCallbackArgs,
 ) -> PolarsResult<DataFrame> {
-    use pyo3::Python;
-
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         use pyo3::intern;
         use pyo3::types::PyList;
 
@@ -632,7 +630,7 @@ impl SinkedPathsCallback {
             },
             Self::Callback(CB::Rust(func)) => (func)(args),
             #[cfg(feature = "python")]
-            Self::Callback(CB::Python(object)) => pyo3::Python::attach(|py| {
+            Self::Callback(CB::Python(object)) => polars_utils::python_stack::attach(|py| {
                 use pyo3::intern;
                 use pyo3::types::{PyAnyMethods, PyDict, PyList};
 
