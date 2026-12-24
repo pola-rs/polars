@@ -5,7 +5,7 @@ use polars_core::utils::try_get_supertype;
 use super::*;
 use crate::plans::AExprBuilder;
 #[cfg(feature = "type-system")]
-use crate::type_system::consumer::{self, Product};
+use crate::type_system::consumer::{self, Operands};
 
 pub(super) fn lower_sql_function(
     function: SqlFunction,
@@ -53,18 +53,6 @@ fn lower_binary(
     mut e: Vec<ExprIR>,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<Node> {
-    #[cfg(feature = "type-system")]
-    if op == SqlBinaryOp::Mul {
-        if let Some(node) = consumer::lower_mul(Product::Sql(&mut e), ctx)? {
-            return Ok(node);
-        }
-        consumer::record("sql fallback");
-    }
-    let left = e[0].dtype(ctx.schema, ctx.arena)?.clone();
-    let right = e[1].dtype(ctx.schema, ctx.arena)?.clone();
-    adapt_decimal_literal(&mut e[0], &right, ctx)?;
-    adapt_decimal_literal(&mut e[1], &left, ctx)?;
-
     let operator = match op {
         SqlBinaryOp::Plus => Operator::Plus,
         SqlBinaryOp::Minus => Operator::Minus,
@@ -74,30 +62,43 @@ fn lower_binary(
         SqlBinaryOp::LtEq => Operator::LtEq,
         SqlBinaryOp::Gt => Operator::Gt,
         SqlBinaryOp::GtEq => Operator::GtEq,
+        SqlBinaryOp::Mul => Operator::Multiply,
+        SqlBinaryOp::Div => Operator::TrueDivide,
+        SqlBinaryOp::Rem => Operator::Modulus,
+        SqlBinaryOp::IntDiv => Operator::TruncDivide,
+    };
+    #[cfg(feature = "type-system")]
+    if operator.is_arithmetic() && consumer::enabled() {
+        if let Some(node) = consumer::lower(operator, Operands::Sql(&mut e), ctx)? {
+            return Ok(node);
+        }
+        consumer::record("sql fallback");
+    }
+    let left = e[0].dtype(ctx.schema, ctx.arena)?.clone();
+    let right = e[1].dtype(ctx.schema, ctx.arena)?.clone();
+    adapt_decimal_literal(&mut e[0], &right, ctx)?;
+    adapt_decimal_literal(&mut e[1], &left, ctx)?;
+
+    match op {
         SqlBinaryOp::Mul | SqlBinaryOp::Div => {
             if let Some(function) = decimal_arith(op, &e, ctx)? {
                 return Ok(AExprBuilder::function(e, function, ctx.arena).node());
-            }
-            if op == SqlBinaryOp::Mul {
-                Operator::Multiply
-            } else {
-                Operator::TrueDivide
             }
         },
         SqlBinaryOp::Rem | SqlBinaryOp::IntDiv => {
             if let Some(node) = trunc_arith(op, &mut e, ctx)? {
                 return Ok(node);
             }
-            if op == SqlBinaryOp::Rem {
-                Operator::Modulus
-            } else {
-                Operator::FloorDivide
-            }
         },
-    };
+        _ => {},
+    }
     Ok(ctx.arena.add(AExpr::BinaryExpr {
         left: e[0].node(),
-        op: operator,
+        op: if op == SqlBinaryOp::IntDiv {
+            Operator::FloorDivide
+        } else {
+            operator
+        },
         right: e[1].node(),
     }))
 }
@@ -273,15 +274,8 @@ fn trunc_arith(
     };
     if !decimal {
         let mut supertype = try_get_supertype(&left, &right)?.materialize_unknown(true)?;
-        // The Int64 quotient of narrower integers can exceed their type: -128 DIV -1.
-        if trunc_op == TruncArithOp::IntDiv
-            && supertype.is_integer()
-            && !matches!(
-                supertype,
-                DataType::Int64 | DataType::UInt64 | DataType::Int128 | DataType::UInt128
-            )
-        {
-            supertype = DataType::Int64;
+        if trunc_op == TruncArithOp::IntDiv {
+            supertype = SqlBinaryOp::int_div_input(supertype);
         }
         for x in e.iter_mut() {
             cast_to(x, &supertype, ctx)?;
@@ -329,14 +323,14 @@ fn decimal_arith(
         }
         let (op, scale) = match op {
             SqlBinaryOp::Mul => (DecimalArithOp::Mul, SqlBinaryOp::decimal_mul_scale(s1, s2)?),
-            SqlBinaryOp::Div => (DecimalArithOp::Div, s1.max((s1 + 6).min(12))),
+            SqlBinaryOp::Div => (DecimalArithOp::Div, SqlBinaryOp::decimal_div_scale(s1)),
             _ => unreachable!(),
         };
         Ok(Some(IRFunctionExpr::DecimalArith {
             op,
             scale,
             #[cfg(feature = "type-system")]
-            guard_overflow: true,
+            guard_errors: true,
         }))
     }
     #[cfg(not(feature = "dtype-decimal"))]

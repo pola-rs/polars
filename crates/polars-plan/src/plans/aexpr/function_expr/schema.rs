@@ -447,6 +447,7 @@ impl IRFunctionExpr {
                     _ => mapper.map_to_supertype(),
                 }
             },
+            Arithmetic { dtype, .. } => mapper.with_dtype(dtype.clone()),
             RaiseError => mapper.with_dtype(DataType::Null),
             #[cfg(feature = "fused")]
             Fused(_) => mapper.map_to_supertype(),

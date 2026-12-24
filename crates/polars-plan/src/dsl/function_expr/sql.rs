@@ -43,8 +43,26 @@ pub enum SqlBinaryOp {
     GtEq,
 }
 
-#[cfg(feature = "dtype-decimal")]
 impl SqlBinaryOp {
+    pub(crate) fn int_div_input(common: DataType) -> DataType {
+        // A narrower quotient can overflow its input type, e.g. -128 DIV -1.
+        match common {
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32 => DataType::Int64,
+            dtype => dtype,
+        }
+    }
+
+    #[cfg(feature = "dtype-decimal")]
+    pub(crate) fn decimal_div_scale(left: usize) -> usize {
+        left.max((left + 6).min(12))
+    }
+
+    #[cfg(feature = "dtype-decimal")]
     pub(crate) fn decimal_mul_scale(left: usize, right: usize) -> PolarsResult<usize> {
         use polars_compute::decimal::DEC128_MAX_PREC;
 

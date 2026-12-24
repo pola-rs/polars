@@ -501,6 +501,8 @@ pub enum FunctionExpr {
         /// Per column whether its nulls are encoded, `None` means for all columns.
         encode_nulls: Option<Vec<bool>>,
     },
+    #[cfg(feature = "type-system")]
+    SparkAnsi(Operator),
 }
 
 impl Hash for FunctionExpr {
@@ -742,6 +744,8 @@ impl Hash for FunctionExpr {
                 scale.hash(state);
             },
             Sql(f) => f.hash(state),
+            #[cfg(feature = "type-system")]
+            SparkAnsi(op) => op.hash(state),
             TruncArith(op) => op.hash(state),
             RaiseError => {},
             #[cfg(feature = "round_series")]
@@ -1022,6 +1026,8 @@ impl Display for FunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             Sql(func) => return Display::fmt(func, f),
+            #[cfg(feature = "type-system")]
+            SparkAnsi(op) => return write!(f, "spark_ansi({op})"),
             TruncArith(op) => op.name(),
             RaiseError => "raise_error",
             #[cfg(feature = "round_series")]

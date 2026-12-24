@@ -114,6 +114,14 @@ pub enum MinMaxByOrder {
     Total { nulls_largest: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ArithmeticPolicy {
+    Wrap,
+    #[cfg(feature = "type-system")]
+    Raise,
+}
+
 #[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, PartialEq, Debug)]
 pub enum IRFunctionExpr {
@@ -323,9 +331,9 @@ pub enum IRFunctionExpr {
     DecimalArith {
         op: DecimalArithOp,
         scale: usize,
-        /// Whether conditionals must mask unselected rows; the kernel always checks overflow.
+        /// Whether conditionals must mask unselected rows; the kernel always checks errors.
         #[cfg(feature = "type-system")]
-        guard_overflow: bool,
+        guard_errors: bool,
     },
     TruncArith(TruncArithOp),
     RaiseError,
@@ -490,6 +498,11 @@ pub enum IRFunctionExpr {
     /// statistics of its column. True means the batch can be skipped.
     DynamicSkipBatch {
         pred: DynamicPredWeakRef,
+    },
+    Arithmetic {
+        op: Operator,
+        dtype: DataType,
+        policy: ArithmeticPolicy,
     },
 }
 
@@ -743,14 +756,19 @@ impl Hash for IRFunctionExpr {
                 op,
                 scale,
                 #[cfg(feature = "type-system")]
-                guard_overflow,
+                guard_errors,
             } => {
                 op.hash(state);
                 scale.hash(state);
                 #[cfg(feature = "type-system")]
-                guard_overflow.hash(state);
+                guard_errors.hash(state);
             },
             TruncArith(op) => op.hash(state),
+            Arithmetic { op, dtype, policy } => {
+                op.hash(state);
+                dtype.hash(state);
+                policy.hash(state);
+            },
             RaiseError => {},
             #[cfg(feature = "round_series")]
             IRFunctionExpr::RoundSF { digits } => digits.hash(state),
@@ -1062,6 +1080,23 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
+            Arithmetic { op, policy, .. } => {
+                let prefix = match policy {
+                    ArithmeticPolicy::Wrap => "wrapping",
+                    #[cfg(feature = "type-system")]
+                    ArithmeticPolicy::Raise => "checked",
+                };
+                let name = match op {
+                    Operator::Plus => "add",
+                    Operator::Minus => "sub",
+                    Operator::Multiply => "mul",
+                    Operator::TrueDivide => "div",
+                    Operator::Modulus => "rem",
+                    Operator::TruncDivide => "int_div",
+                    _ => return write!(f, "{prefix}({op})"),
+                };
+                return write!(f, "{prefix}_{name}");
+            },
             RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
@@ -1476,6 +1511,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),
+            F::Arithmetic { .. } => FunctionOptions::elementwise(),
             F::RaiseError => FunctionOptions::elementwise(),
             #[cfg(feature = "fused")]
             F::Fused(_) => FunctionOptions::elementwise(),

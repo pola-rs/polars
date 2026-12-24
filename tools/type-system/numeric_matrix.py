@@ -62,15 +62,21 @@ def inputs() -> pl.DataFrame:
     return pl.DataFrame(columns)
 
 
+def spark_expr(op: str, left: pl.Expr, right: pl.Expr) -> pl.Expr:
+    return pl.Expr._from_pyexpr(
+        pl._plr._spark_ansi_arithmetic(op, left._pyexpr, right._pyexpr)
+    )
+
+
 def projection(case: Case, personality: str) -> pl.Expr:
     op, left, right = case
     fn, symbol = OPERATORS[op]
-    if personality == "native":
+    if personality in {"native", "spark"}:
         a, b = (
             pl.col(x) if isinstance(x, str) else pl.lit(x, pl.Int32)
             for x in (left, right)
         )
-        return fn(a, b)
+        return spark_expr(op, a, b) if personality == "spark" else fn(a, b)
     if personality == "sql":
         a, b = (x if isinstance(x, str) else f"CAST({x} AS INT)" for x in (left, right))
         return pl.sql_expr(f"{a} {symbol} {b}")

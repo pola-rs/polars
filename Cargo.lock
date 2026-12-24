@@ -3844,6 +3844,7 @@ dependencies = [
  "chrono-tz",
  "hashbrown 0.17.1",
  "libloading",
+ "num-bigint 0.4.8",
  "num-traits",
  "polars-arrow",
  "polars-buffer",

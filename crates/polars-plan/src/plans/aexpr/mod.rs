@@ -384,13 +384,14 @@ impl AExpr {
                 IRFunctionExpr::ReplaceStrict { .. } => true,
                 #[cfg(all(feature = "dtype-decimal", feature = "type-system"))]
                 IRFunctionExpr::DecimalArith {
-                    op: DecimalArithOp::Mul,
-                    guard_overflow: false,
+                    guard_errors: false,
                     ..
                 } => false,
                 #[cfg(feature = "dtype-decimal")]
                 IRFunctionExpr::DecimalArith { .. } => true,
                 IRFunctionExpr::TruncArith(_) => true,
+                #[cfg(feature = "type-system")]
+                IRFunctionExpr::Arithmetic { policy, .. } => *policy == ArithmeticPolicy::Raise,
                 IRFunctionExpr::RaiseError => true,
                 #[cfg(feature = "strings")]
                 IRFunctionExpr::StringExpr(f) => match f {

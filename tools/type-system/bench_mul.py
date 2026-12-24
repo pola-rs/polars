@@ -24,8 +24,9 @@ def queries():
 def measure(query):
     # explain optimizes a fresh plan without retaining collect_schema's shared arenas.
     plan = query.explain
-    _, events = pl._plr._with_mul_consumer(plan, trace=True)
-    assert events and set(events) <= {"native", "sql"}, events
+    _, events = pl._plr._with_arithmetic_consumer(plan, trace=True)
+    assert {"native", "sql"}.intersection(events), events
+    assert set(events) <= {"native", "sql", "unsupported"}, events
     timer = Timer(plan)
     number = max(1, int(0.05 / (timer.timeit(50) / 50)))
     batch = partial(timer.timeit, number)
@@ -33,7 +34,7 @@ def measure(query):
     for i in range(20):
         for mode in samples if i % 2 else reversed(samples):
             if mode == "consumer":
-                elapsed, _ = pl._plr._with_mul_consumer(batch)
+                elapsed, _ = pl._plr._with_arithmetic_consumer(batch)
             else:
                 elapsed = batch()
             samples[mode].append(elapsed * 1e6 / number)

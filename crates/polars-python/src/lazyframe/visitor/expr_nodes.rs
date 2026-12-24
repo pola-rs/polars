@@ -2273,6 +2273,11 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     (op.name(), scale).tuple_into_py(py)
                 },
                 IRFunctionExpr::TruncArith(op) => (op.name(),).tuple_into_py(py),
+                IRFunctionExpr::Arithmetic { .. } => {
+                    return Err(PyNotImplementedError::new_err(
+                        "experimental arithmetic is not supported by the GPU visitor",
+                    ));
+                },
                 IRFunctionExpr::RaiseError => ("raise_error",).tuple_into_py(py),
                 IRFunctionExpr::RoundSF { digits } => ("round_sig_figs", digits).tuple_into_py(py),
                 IRFunctionExpr::Truncate { decimals } => ("truncate", decimals).tuple_into_py(py),

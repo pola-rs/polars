@@ -1045,7 +1045,7 @@ pub(super) fn convert_functions(
             op,
             scale,
             #[cfg(feature = "type-system")]
-            guard_overflow: true,
+            guard_errors: true,
         },
         F::Sql(function) => {
             let output_name = e[0].output_name().clone();
@@ -1055,6 +1055,17 @@ pub(super) fn convert_functions(
             ));
         },
         F::TruncArith(op) => I::TruncArith(op),
+        #[cfg(feature = "type-system")]
+        F::SparkAnsi(op) => {
+            let [left, right] = e.as_slice() else {
+                polars_bail!(InvalidOperation: "expected two arithmetic operands")
+            };
+            let name = left.output_name().clone();
+            let l = left.dtype(ctx.schema, ctx.arena)?.clone();
+            let r = right.dtype(ctx.schema, ctx.arena)?.clone();
+            let node = crate::type_system::consumer::lower_spark(op, e, &l, &r, ctx)?;
+            return Ok((node, name));
+        },
         F::RaiseError => I::RaiseError,
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => I::RoundSF { digits },

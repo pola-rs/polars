@@ -5,7 +5,7 @@ use std::mem::DropGuard;
 
 use polars_core::prelude::*;
 
-use super::{Personality, Resolution, resolve_mul};
+use super::{Personality, Resolution, resolve_arithmetic};
 use crate::prelude::*;
 
 pub struct Product {
@@ -60,7 +60,9 @@ pub(crate) fn projection(
             let left = column(*left);
             let right = column(*right);
             let resolution = match (&left, &right) {
-                (Some(l), Some(r)) => resolve_mul(Personality::Native, &l.dtype, &r.dtype),
+                (Some(l), Some(r)) => {
+                    resolve_arithmetic(Personality::Native, Operator::Multiply, &l.dtype, &r.dtype)
+                },
                 _ => Resolution::Unsupported("expected two columns"),
             };
             trace.products.push(Product {

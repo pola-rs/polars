@@ -679,8 +679,11 @@ fn get_arithmetic_field(
     let right_field = right_ae.to_field_impl(ctx)?;
     #[cfg(feature = "type-system")]
     if op == Operator::Multiply && crate::type_system::consumer::enabled() {
-        // The shared lowering has already widened both signed inputs to the result type.
-        if left_field.dtype.is_signed_integer() && left_field.dtype == right_field.dtype {
+        // The shared lowering has already aligned both primitive inputs to the result type.
+        if !left_field.dtype.is_unknown()
+            && left_field.dtype.is_primitive_numeric()
+            && left_field.dtype == right_field.dtype
+        {
             return Ok(left_field);
         }
         crate::type_system::consumer::record("field promotion");

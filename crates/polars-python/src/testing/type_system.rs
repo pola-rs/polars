@@ -1,12 +1,13 @@
 use polars_core::prelude::Field;
-use polars_plan::type_system::{Personality, Resolution, consumer, resolve_mul, shadow};
+use polars_plan::dsl::{FunctionExpr, Operator};
+use polars_plan::type_system::{Personality, Resolution, consumer, resolve_arithmetic, shadow};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::conversion::Wrap;
 use crate::error::PyPolarsErr;
-use crate::{PyDataType, PySchema};
+use crate::{PyDataType, PyExpr, PySchema};
 
 fn outcome(py: Python<'_>, resolution: Resolution) -> PyResult<(&'static str, Bound<'_, PyAny>)> {
     Ok(match resolution {
@@ -16,24 +17,50 @@ fn outcome(py: Python<'_>, resolution: Resolution) -> PyResult<(&'static str, Bo
     })
 }
 
+fn operator(name: &str) -> PyResult<Operator> {
+    Ok(match name {
+        "add" => Operator::Plus,
+        "sub" => Operator::Minus,
+        "mul" => Operator::Multiply,
+        "div" => Operator::TrueDivide,
+        "rem" => Operator::Modulus,
+        "int_div" => Operator::TruncDivide,
+        "floor_div" => Operator::FloorDivide,
+        _ => return Err(PyValueError::new_err("unknown arithmetic operator")),
+    })
+}
+
 #[pyfunction]
-pub fn _resolve_mul<'py>(
+pub fn _spark_ansi_arithmetic(op: &str, left: PyExpr, right: PyExpr) -> PyResult<PyExpr> {
+    Ok(left
+        .inner
+        .map_binary(FunctionExpr::SparkAnsi(operator(op)?), right.inner)
+        .into())
+}
+
+#[pyfunction]
+pub fn _resolve_arithmetic<'py>(
     py: Python<'py>,
     language: &str,
+    op: &str,
     left: PyDataType,
     right: PyDataType,
 ) -> PyResult<(&'static str, Bound<'py, PyAny>)> {
     let language = match language {
         "native" => Personality::Native,
         "sql" => Personality::Sql,
-        _ => return Err(PyValueError::new_err("expected 'native' or 'sql'")),
+        "spark" => Personality::SparkAnsi,
+        _ => return Err(PyValueError::new_err("expected 'native', 'sql' or 'spark'")),
     };
-    outcome(py, resolve_mul(language, &left.0, &right.0))
+    outcome(
+        py,
+        resolve_arithmetic(language, operator(op)?, &left.0, &right.0),
+    )
 }
 
 #[pyfunction]
 #[pyo3(signature = (call, *, trace=false))]
-pub fn _with_mul_consumer<'py>(
+pub fn _with_arithmetic_consumer<'py>(
     call: &Bound<'py, PyAny>,
     trace: bool,
 ) -> PyResult<(Bound<'py, PyAny>, Vec<&'static str>)> {

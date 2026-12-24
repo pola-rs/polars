@@ -1,4 +1,4 @@
-"""Capture Spark ANSI observations or compare them offline with native and SQL."""
+"""Capture Spark ANSI observations, compare languages or verify the Rust ANSI consumer."""
 
 import argparse
 import json
@@ -122,9 +122,29 @@ def compare(query: pl.LazyFrame, reference: dict) -> list[str]:
     return differences
 
 
+def verify_spark(query: pl.LazyFrame, reference: dict) -> str:
+    planned = query.clone().collect_schema()["out"]
+    if str(planned) != reference["dtype"]:
+        raise AssertionError(f"planned {planned}, expected {reference['dtype']}")
+    try:
+        result = query.collect()["out"]
+    except pl.exceptions.ComputeError as exc:
+        condition = str(exc).splitlines()[0].partition(":")[0]
+        if condition != reference.get("error"):
+            raise
+        return condition
+    if "error" in reference:
+        raise AssertionError(f"expected execution error {reference['error']}")
+    if not planned.is_(result.dtype) or result.to_list() != reference["values"]:
+        raise AssertionError(
+            f"got {result.dtype} {result.to_list()}, expected {reference}"
+        )
+    return "match"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["capture", "replay"])
+    parser.add_argument("action", choices=["capture", "replay", "verify"])
     parser.add_argument("path", type=Path)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
@@ -164,11 +184,18 @@ def main() -> None:
                 None if v is None else Decimal(v) for v in entry["values"]
             ]
     validate(results, frame)
-    for personality in ("native", "sql"):
+    for personality in ("spark",) if args.action == "verify" else ("native", "sql"):
         counts = Counter()
         for name, case in CASES.items():
             query = frame.lazy().select(out=projection(case, personality))
-            status = "+".join(compare(query, results[name])) or "match"
+            if personality == "spark":
+                try:
+                    status = verify_spark(query, results[name])
+                except Exception as exc:
+                    exc.add_note(name)
+                    raise
+            else:
+                status = "+".join(compare(query, results[name])) or "match"
             counts[status] += 1
             if args.verbose:
                 print(personality, name, status)

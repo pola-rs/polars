@@ -1146,16 +1146,27 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         IF::Round { decimals, mode } => F::Round { decimals, mode },
         #[cfg(all(feature = "dtype-decimal", feature = "type-system"))]
         IF::DecimalArith {
-            op: DecimalArithOp::Mul,
-            guard_overflow: false,
+            op,
+            guard_errors: false,
             ..
         } => {
             let [left, right]: [Expr; 2] = input.try_into().unwrap();
-            return left * right;
+            return match op {
+                DecimalArithOp::Mul => left * right,
+                DecimalArithOp::Div => left.true_div(right),
+            };
         },
         #[cfg(feature = "dtype-decimal")]
         IF::DecimalArith { op, scale, .. } => F::DecimalArith { op, scale },
         IF::TruncArith(op) => F::TruncArith(op),
+        IF::Arithmetic { op, policy, .. } => match policy {
+            #[cfg(feature = "type-system")]
+            ArithmeticPolicy::Raise => F::SparkAnsi(op),
+            ArithmeticPolicy::Wrap => {
+                let [left, right]: [Expr; 2] = input.try_into().unwrap();
+                return binary_expr(left, op, right);
+            },
+        },
         IF::RaiseError => F::RaiseError,
         #[cfg(feature = "round_series")]
         IF::RoundSF { digits } => F::RoundSF { digits },

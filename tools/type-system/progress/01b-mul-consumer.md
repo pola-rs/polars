@@ -55,6 +55,9 @@ against the original behavior rather than requiring an unselected branch to rais
 
 ## Reproduction
 
+On the 1B commit the private scope is called `_with_mul_consumer`. From 1C onward use
+`_with_arithmetic_consumer` in the upstream check below.
+
 ```sh
 CARGO_PRIMARY_PACKAGE=1 make build ARGS='--features polars-python/type-system'
 POLARS_TIMEOUT_MS=60000 .venv/bin/pytest -q tools/type-system -m resolver_only

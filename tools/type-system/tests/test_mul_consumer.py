@@ -12,7 +12,7 @@ SQL = pl.sql_expr("a * b")
 
 
 def consume(call, *expected):
-    result, events = pl._plr._with_mul_consumer(call, trace=True)
+    result, events = pl._plr._with_arithmetic_consumer(call, trace=True)
     assert set(events) == set(expected), events
     return result
 
@@ -30,15 +30,20 @@ def consume(call, *expected):
     ],
 )
 def test_sql_mul_rule(left, right, expected):
-    assert pl._plr._resolve_mul("sql", left, right) == ("Typed", expected)
+    assert pl._plr._resolve_arithmetic("sql", "mul", left, right) == ("Typed", expected)
 
 
 @pytest.mark.resolver_only
 def test_sql_invalid_and_unsupported():
-    status, reason = pl._plr._resolve_mul("sql", pl.Decimal(38, 20), pl.Decimal(38, 19))
+    status, reason = pl._plr._resolve_arithmetic(
+        "sql", "mul", pl.Decimal(38, 20), pl.Decimal(38, 19)
+    )
     assert status == "Invalid"
     assert "scale 39 exceeds 38" in reason
-    assert pl._plr._resolve_mul("sql", pl.Float32, pl.Int32)[0] == "Unsupported"
+    assert (
+        pl._plr._resolve_arithmetic("sql", "mul", pl.Float32, pl.String)[0]
+        == "Unsupported"
+    )
 
 
 @pytest.fixture
@@ -102,11 +107,13 @@ def test_decimal_consumer(decimals, language, expr, scale, value, shape):
 def test_mixed_products_roundtrip(decimals):
     query = decimals.lazy().select(native=NATIVE, sql=SQL, diff=SQL - NATIVE)
     cached = query.clone()
-    consume(cached.collect_schema, "native", "sql")
+    # The outer subtraction has computed operands, outside the direct-column slice.
+    routes = ("native", "sql", "unsupported")
+    consume(cached.collect_schema, *routes)
     restored = pl.LazyFrame.deserialize(cached.serialize())
     for q in (query, restored):
         expected = q.collect()
-        result = consume(q.collect, "native", "sql")
+        result = consume(q.collect, *routes)
         assert (
             result.schema
             == expected.schema
@@ -125,7 +132,7 @@ def test_mixed_products_roundtrip(decimals):
                 (None, None, None),
             ]
         )
-        assert consume(q.explain, "native", "sql").count(".decimal_mul(") == 2
+        assert consume(q.explain, *routes).count(".decimal_mul(") == 2
 
 
 def test_unsupported_falls_back():
@@ -133,7 +140,7 @@ def test_unsupported_falls_back():
         {"a": [2.5], "b": [2]}, schema={"a": pl.Float32, "b": pl.Int32}
     )
     result = consume(
-        frame.select(out=SQL).collect,
+        frame.select(out=pl.sql_expr("a * CAST(2 AS INT)")).collect,
         "unsupported",
         "sql fallback",
         "field promotion",

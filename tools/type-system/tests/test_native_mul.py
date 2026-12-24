@@ -12,14 +12,17 @@ from typing_checks import observe
 SIGNED = [pl.Int8, pl.Int16, pl.Int32, pl.Int64, pl.Int128]
 D10 = pl.Decimal(10, 2)
 D20 = pl.Decimal(20, 6)
-UNSUPPORTED_PAIR = ("Unsupported", "expected two signed integers or two decimals")
+UNSUPPORTED_PAIR = ("Unsupported", "expected concrete numeric operands")
 
 
 @pytest.mark.resolver_only
 @pytest.mark.parametrize(("left", "right"), product(SIGNED, repeat=2))
 def test_signed_rule(left, right):
     expected = SIGNED[max(SIGNED.index(left), SIGNED.index(right))]
-    assert pl._plr._resolve_mul("native", left, right) == ("Typed", expected)
+    assert pl._plr._resolve_arithmetic("native", "mul", left, right) == (
+        "Typed",
+        expected,
+    )
 
 
 @pytest.mark.resolver_only
@@ -34,23 +37,26 @@ def test_signed_rule(left, right):
     ],
 )
 def test_decimal_rule(left, right, expected):
-    assert pl._plr._resolve_mul("native", left, right) == ("Typed", expected)
+    assert pl._plr._resolve_arithmetic("native", "mul", left, right) == (
+        "Typed",
+        expected,
+    )
 
 
 @pytest.mark.resolver_only
 @pytest.mark.parametrize(
     ("left", "right"),
     [
-        (pl.UInt32, pl.UInt32),
-        (pl.UInt16, pl.Int32),
-        (pl.Float32, pl.Float32),
-        (D10, pl.Int32),
+        (pl.String, pl.Int32),
+        (pl.Boolean, pl.Int32),
+        (pl.List(pl.Int32), pl.Float32),
+        (D10, pl.Time),
         (pl.Date, pl.Int32),
         (pl.Null, pl.Null),
     ],
 )
 def test_unsupported_rule(left, right):
-    assert pl._plr._resolve_mul("native", left, right) == UNSUPPORTED_PAIR
+    assert pl._plr._resolve_arithmetic("native", "mul", left, right) == UNSUPPORTED_PAIR
 
 
 @pytest.mark.parametrize(
@@ -105,7 +111,7 @@ def test_expanded_columns_and_uncovered_calls():
     assert calls == [
         ("a", ("a", pl.Int16), b, ("Typed", pl.Int32)),
         ("b", b, b, ("Typed", pl.Int32)),
-        ("mixed", ("f", pl.Float32), b, UNSUPPORTED_PAIR),
+        ("mixed", ("f", pl.Float32), b, ("Typed", pl.Float64)),
         ("scalar", b, None, ("Unsupported", "expected two columns")),
     ]
     assert result.rows() == [(6, 9, 1.5, 6, 6, 5)]

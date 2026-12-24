@@ -96,6 +96,8 @@ macro_rules! map {
     }};
 }
 
+#[cfg(feature = "type-system")]
+mod arithmetic;
 #[cfg(feature = "dtype-array")]
 mod array;
 mod binary;
@@ -414,6 +416,24 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale, .. } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        F::Arithmetic { op, dtype, policy } => {
+            if policy == polars_plan::plans::ArithmeticPolicy::Wrap {
+                return wrap!(move |s: &mut [Column]| crate::expressions::apply_operator(
+                    &s[0], &s[1], op
+                ));
+            }
+            #[cfg(feature = "type-system")]
+            {
+                map_as_slice!(arithmetic::evaluate, op, &dtype)
+            }
+            #[cfg(not(feature = "type-system"))]
+            {
+                wrap!(move |_: &mut [Column]| Err(
+                    polars_core::error::polars_err!(InvalidOperation:
+                "checked {op} on {dtype} requires polars-expr/type-system")
+                ))
+            }
+        },
         F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),

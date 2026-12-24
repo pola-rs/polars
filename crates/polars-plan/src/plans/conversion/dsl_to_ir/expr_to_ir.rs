@@ -7,7 +7,7 @@ use crate::plans::projection_height::{
     aexpr_projection_height_rec_with,
 };
 #[cfg(feature = "type-system")]
-use crate::type_system::consumer::{Product, lower_mul};
+use crate::type_system::consumer::{self, Operands};
 
 pub fn to_expr_ir(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<ExprIR> {
     let (node, output_name) = to_aexpr_impl(expr, ctx)?;
@@ -190,8 +190,8 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             let (l, output_name) = recurse!(left)?;
             let (r, _) = recurse!(right)?;
             #[cfg(feature = "type-system")]
-            if *op == Operator::Multiply
-                && let Some(node) = lower_mul(Product::Native(l, r), ctx)?
+            if op.is_arithmetic()
+                && let Some(node) = consumer::lower(*op, Operands::Native(l, r), ctx)?
             {
                 return Ok((node, output_name));
             }

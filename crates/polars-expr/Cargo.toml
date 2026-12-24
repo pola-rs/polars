@@ -16,6 +16,7 @@ bitflags = { workspace = true }
 chrono-tz = { workspace = true, optional = true }
 hashbrown = { workspace = true }
 libloading = { workspace = true, optional = true }
+num-bigint = { version = "0.4", optional = true }
 num-traits = { workspace = true }
 polars-arrow = { workspace = true }
 polars-buffer = { workspace = true }
@@ -37,6 +38,7 @@ regex = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [features]
+type-system = ["polars-plan/type-system", "dep:num-bigint"]
 nightly = ["polars-core/nightly", "polars-ops/nightly", "polars-plan/nightly"]
 parquet = ["polars-io/parquet", "polars-plan/parquet"]
 temporal = [
