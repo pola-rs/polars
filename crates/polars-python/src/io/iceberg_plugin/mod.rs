@@ -118,8 +118,7 @@ pub fn _iceberg_plugin_files_for_testing(
     Ok(files.into())
 }
 
-/// The IDs of the fields whose statistics can be those of other columns, and why, or `None`.
-/// Workaround for reused column names (#30689).
+/// Workaround for reused column names (#30689): the IDs of the affected fields, and why.
 #[pyfunction]
 pub fn _iceberg_reused_name(
     mapping: &str,

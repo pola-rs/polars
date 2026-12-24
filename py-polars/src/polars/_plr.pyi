@@ -2584,7 +2584,6 @@ def _iceberg_plugin_files_for_testing(
     filter_columns: pylist[str] | None,
 ) -> PyDataFrame: ...
 
-# Why file statistics can be those of other columns, if they can.
 def _iceberg_reused_name(
     mapping: str, schemas: pylist[str], read_schema: str
 ) -> tuple[pylist[int], str] | None: ...

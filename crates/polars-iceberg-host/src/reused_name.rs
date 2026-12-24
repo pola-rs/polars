@@ -1,7 +1,22 @@
-//! Workaround for reused column names (#30689, apache/iceberg-python#4318): they can move to
-//! another field in the name mapping. Files without field IDs are then read as one
-//! column, while their statistics describe another. Existing tables keep such mappings
-//! after the upstream fix.
+//! Workaround for reused column names (#30689).
+//!
+//! **Why:** files without field IDs are read by name, with the name mapping of the table. If a
+//! column gets the name that another one had, the mapping moves the name to it
+//! (apache/iceberg-python#4318, and Iceberg Java does the same). The rows of older files then belong
+//! to the new column, but their statistics and partition values still belong to the old one.
+//! Filters lose rows, and min, max and null count are wrong.
+//!
+//! **Where:** only if a name was reused and files were registered instead of written as Iceberg:
+//! - known: `add_files` of PyIceberg;
+//! - assumed from their source: `add_files`, `migrate` and `snapshot` of Spark, `migrate` of Trino.
+//!
+//! Files written as Iceberg have field IDs and are right. The metadata does not tell which files
+//! have them, so such columns are slower to filter there too, if the table has a name mapping.
+//!
+//! **Not found:** names in a mapping edited by hand, or whose old schemas were all removed.
+//!
+//! **Remove** once the metadata tells which files have no field IDs, or once tables with a moved
+//! name need no support. A fix of the mapping is not enough: existing tables keep theirs.
 use std::fmt;
 
 use polars_utils::aliases::{InitHashMaps, PlHashMap, PlHashSet};
@@ -21,7 +36,7 @@ pub struct ReusedName {
     schema_id: i64,
 }
 
-/// The [`ReusedName`]s of a table: at least one.
+/// At least one.
 #[derive(Debug, PartialEq)]
 pub struct ReusedNames(Vec<ReusedName>);
 
@@ -55,9 +70,8 @@ impl fmt::Display for ReusedNames {
     }
 }
 
-/// The names of a table with the name mapping `mapping` that are reused, given all its `schemas`
-/// (all JSON). Only those that can affect a field of `read_schema`. `None` also if they can't be
-/// read, and if the environment allows reused names.
+/// The reused names that can affect a field of `read_schema`. `schemas` are all of the table. `None`
+/// also if the JSON can't be read, and if the environment allows reused names.
 pub fn find_reused_names<'a>(
     mapping: &str,
     schemas: impl IntoIterator<Item = &'a str>,
@@ -75,9 +89,7 @@ pub fn find_reused_names<'a>(
     let schemas: Vec<Type> = schemas.into_iter().filter_map(parse).collect();
     let mut names = PlHashMap::new();
     schemas.iter().for_each(|s| add_field_names(s, &mut names));
-    // What a file has for `id` is not of the column with the name. It can have something for
-    // `mapped_id` too, if that field had another name before. Not after dropping a column and
-    // adding it again.
+    // A file has statistics for `id`, and for `mapped_id` if that had another name before.
     let affects = |id: i64, mapped_id: i64| {
         read_names.contains_key(&id)
             || read_names.contains_key(&mapped_id)

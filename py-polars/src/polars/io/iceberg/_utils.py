@@ -546,10 +546,9 @@ def reused_name_fields(
     tbl: Table, read_schema: pyiceberg.schema.Schema
 ) -> tuple[pyiceberg.schema.Schema, str] | None:
     """
-    The part of the schema whose file statistics can be those of other columns, and why.
+    The part of the schema affected by reused column names (#30689), and why, or None.
 
-    Workaround for reused column names (#30689), see `reused_name.rs` in
-    `polars-iceberg-host`.
+    See `reused_name.rs` in `polars-iceberg-host`.
     """
     mapping = tbl.metadata.properties.get("schema.name-mapping.default")
     if not mapping:
@@ -570,7 +569,7 @@ def reused_name_fields(
     field_ids, reason = reused
     schema_ids = {schema.schema_id for schema in tbl.metadata.schemas}
     if len(schema_ids) <= max(schema_ids):
-        # A removed schema can have had the name on another field.
+        # a removed schema can have had the name too
         return read_schema, reason
     return prune_columns(read_schema, set(field_ids)), reason
 
