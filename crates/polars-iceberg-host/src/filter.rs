@@ -52,7 +52,10 @@ impl Connective {
             let mut iter = terms.into_iter();
             while let Some(left) = iter.next() {
                 pairs.push(match iter.next() {
-                    Some(right) => json!({"type": name, "left": left, "right": right}),
+                    // Moves the terms, `json!` copies them.
+                    Some(right) => {
+                        Value::from_iter([("type", name.into()), ("left", left), ("right", right)])
+                    },
                     None => left,
                 });
             }
