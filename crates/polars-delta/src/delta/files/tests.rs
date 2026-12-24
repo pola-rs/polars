@@ -126,6 +126,11 @@ fn checkpoint_replay_stays_at_the_opened_version_after_append() {
         r#"{"add":{"path":"part=y/new%23file.parquet","partitionValues":{"part":"y"},"size":512,"modificationTime":0,"dataChange":true,"stats":"{\"numRecords\":2,\"minValues\":{\"payload\":7},\"maxValues\":{\"payload\":9},\"nullCount\":{\"payload\":0}}"}}"#,
     );
 
+    // Round-trip through the URL as file_path does to match Windows path prefixes.
+    let path_prefix = Url::parse(&request.table_uri)
+        .unwrap()
+        .to_file_path()
+        .unwrap();
     let rows = |batch: &RecordBatch| {
         let paths = batch
             .column_by_name("path")
@@ -144,7 +149,9 @@ fn checkpoint_replay_stays_at_the_opened_version_after_append() {
         let max = child::<Int64Array>(batch, "max", "payload");
         (0..batch.num_rows())
             .map(|i| {
-                let path = Path::new(paths.value(i)).strip_prefix(root).unwrap();
+                let path = Path::new(paths.value(i))
+                    .strip_prefix(&path_prefix)
+                    .unwrap();
                 (
                     path.to_owned(),
                     (
