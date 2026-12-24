@@ -7,10 +7,10 @@ import re
 import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from pyiceberg.catalog.sql import SqlCatalog
-from pyiceberg.exceptions import NoSuchTableError
+from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 from werkzeug.serving import make_server
 
 from tests.unit.io.test_iceberg import format_file_uri_iceberg
@@ -27,25 +27,33 @@ SECRET = "s3cr3t"
 
 class RestServer:
     """
-    Answers the config and table calls of a REST catalog.
+    Answers the config, table and listing calls of a REST catalog.
 
     `log` has the raw request URIs in order. The answers name a metadata file that does
-    not exist: the metadata comes with the answer.
+    not exist: the metadata comes with the answer. Listings have pages of `page_size`
+    entries if it is set.
     """
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        warehouse: str | None = None,
+        properties: dict[str, str] | None = None,
+    ) -> None:
         tmp_path.mkdir()
-        self.warehouse = format_file_uri_iceberg(tmp_path)
+        self.warehouse = warehouse or format_file_uri_iceberg(tmp_path)
         self.catalog = SqlCatalog(
             "rest",
             uri=f"sqlite:///{tmp_path / 'catalog.db'}",
             warehouse=self.warehouse,
+            **(properties or {}),
         )
         self.n_tables = 0
         self.config: dict[str, Any] = {"defaults": {}, "overrides": {}}
         # Added to the answers on a table.
         self.table: dict[str, Any] = {}
         self.log: list[str] = []
+        self.page_size: int | None = None
         # Gives a status, headers and a body for a request URI, or `None`.
         self.on_request: (
             Callable[[str], tuple[int, dict[str, str], str] | None] | None
@@ -83,12 +91,33 @@ class RestServer:
         return [body.encode()]
 
     def _answer(self, uri: str) -> tuple[int, dict[str, str], str]:
-        if uri.split("?")[0] == "/catalog/v1/config":
+        path, _, query = uri.partition("?")
+        if path == "/catalog/v1/config":
             return 200, {}, json.dumps(self.config)
-        found = re.search("/namespaces/([^/]+)/tables/([^/]+)$", uri)
-        assert found is not None, uri
         defaults = self.config.get("defaults", {})
         separator = defaults.get("namespace-separator", "%1F")
+        args = parse_qs(query)
+        if path == "/catalog/v1/namespaces":
+            parent = args.get("parent", [""])[0]
+            parent_parts = tuple(parent.split(unquote(separator))) if parent else ()
+            try:
+                namespaces = self.catalog.list_namespaces(parent_parts)
+            except NoSuchNamespaceError:
+                return error(404, "NoSuchNamespaceException")
+            return self._page("namespaces", [list(n) for n in sorted(namespaces)], args)
+        found = re.search("/namespaces/([^/]+)/tables$", path)
+        if found is not None:
+            namespace = tuple(unquote(p) for p in found[1].split(separator))
+            try:
+                tables = self.catalog.list_tables(namespace)
+            except NoSuchNamespaceError:
+                return error(404, "NoSuchNamespaceException")
+            identifiers = [
+                {"namespace": list(t[:-1]), "name": t[-1]} for t in sorted(tables)
+            ]
+            return self._page("identifiers", identifiers, args)
+        found = re.search("/namespaces/([^/]+)/tables/([^/]+)$", path)
+        assert found is not None, uri
         parts = [*found[1].split(separator), found[2]]
         try:
             tbl = self.catalog.load_table(tuple(unquote(part) for part in parts))
@@ -102,6 +131,14 @@ class RestServer:
         }
         return 200, {}, json.dumps(answer)
 
+    def _page(
+        self, key: str, items: list[Any], args: dict[str, list[str]]
+    ) -> tuple[int, dict[str, str], str]:
+        start = int(args.get("pageToken", ["0"])[0])
+        end = len(items) if self.page_size is None else start + self.page_size
+        token = str(end) if end < len(items) else None
+        return 200, {}, json.dumps({key: items[start:end], "next-page-token": token})
+
 
 def error(status: int, kind: str) -> tuple[int, dict[str, str], str]:
     body = {"message": f"see https://h/?sig={SECRET}", "type": kind, "code": status}
@@ -109,8 +146,13 @@ def error(status: int, kind: str) -> tuple[int, dict[str, str], str]:
 
 
 @contextmanager
-def rest_server(tmp_path: Path) -> Iterator[RestServer]:
-    server = RestServer(tmp_path)
+def rest_server(
+    tmp_path: Path,
+    warehouse: str | None = None,
+    properties: dict[str, str] | None = None,
+) -> Iterator[RestServer]:
+    """A server whose tables are in `warehouse`, local by default."""
+    server = RestServer(tmp_path, warehouse, properties)
     thread = threading.Thread(target=server.server.serve_forever, daemon=True)
     thread.start()
     try:

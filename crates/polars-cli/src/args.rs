@@ -73,7 +73,7 @@ The --format option sets how results are written:
   a later row; it says when it stopped early.
 - table: every row and column, held in memory; values over 10,000 characters
   are cut.
-- csv, ndjson: every row, as text.
+- csv, ndjson: every row, as text; csv has no nested columns.
 - parquet, arrow-stream: one binary file, so only the last statement may
   return rows.
 Both preview and table print DESCRIBE and EXPLAIN in full.

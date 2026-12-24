@@ -7,8 +7,8 @@ use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::{iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{
-    CastColumnsPolicy, DslPlan, ExtraColumnsPolicy, MissingColumnsPolicy, ScanRequest, ScanResponse,
-    TableOpenOptions, TableScanProvider, TableVersion,
+    CastColumnsPolicy, DslPlan, ExtraColumnsPolicy, MissingColumnsPolicy, ScanRequest,
+    ScanResponse, TableOpenOptions, TableScanProvider, TableVersion,
 };
 use polars_utils::pl_str::PlSmallStr;
 
@@ -303,6 +303,7 @@ struct OpenTable {
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
     storage_hint: Option<&'static str>,
+    from_catalog: bool,
 }
 
 /// Opens an Iceberg table at `version`, else at its current state. Blocking.
@@ -316,6 +317,8 @@ pub fn open_table(
         metadata_location,
         metadata,
         storage_hint,
+        from_catalog,
+        ..
     } = table;
     let storage_hint = *storage_hint;
     // Such as the directory of the table.
@@ -342,7 +345,7 @@ pub fn open_table(
         metadata_cache.clone(),
     )
     .map_err(|e| {
-        let e = with_storage_hint(e.into_polars(), storage_hint);
+        let e = with_storage_hint(e, storage_hint);
         match may_be_directory {
             true => e.with_hint(
                 "give the path of a table metadata file, such as 't/metadata/v2.metadata.json'",
@@ -355,13 +358,19 @@ pub fn open_table(
         cloud_options,
         metadata_cache,
         storage_hint,
+        from_catalog: *from_catalog,
     }))
 }
 
 /// `e` with `hint` if it is an error of the storage.
-fn with_storage_hint(e: PolarsError, hint: Option<&'static str>) -> PolarsError {
+fn with_storage_hint(e: HostError, hint: Option<&'static str>) -> PolarsError {
+    let is_storage = matches!(
+        e,
+        HostError::UnreadableVersion(_) | HostError::Polars(PolarsError::IO { .. })
+    );
+    let e = e.into_polars();
     match hint {
-        Some(hint) if matches!(e, PolarsError::IO { .. }) => e.with_hint(hint),
+        Some(hint) if is_storage => e.with_hint(hint),
         _ => e,
     }
 }
@@ -417,11 +426,16 @@ impl TableScanProvider for OpenTable {
                 self.cloud_options.clone(),
                 metadata_cache,
             )
-            .map_err(|e| with_storage_hint(e.into_polars(), self.storage_hint))?;
+            .map_err(|e| with_storage_hint(e, self.storage_hint))?;
         if polars_config::config().verbose() {
             // As `IcebergScanResolver` in Python.
+            let load = if self.from_catalog {
+                "catalog"
+            } else {
+                "plugin"
+            };
             eprintln!(
-                "iceberg: {}: load: plugin, plan: plugin, read: native",
+                "iceberg: {}: load: {load}, plan: plugin, read: native",
                 self.table.metadata_location()
             );
         }

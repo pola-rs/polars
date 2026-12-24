@@ -6,7 +6,7 @@ use std::io::Read;
 use std::marker::PhantomData;
 
 use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
-use polars_utils::aliases::{PlHashMap, PlHashSet};
+use polars_utils::aliases::{PlHashMap, PlHashSet, PlIndexMap};
 use polars_utils::pl_str::PlSmallStr;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
@@ -68,11 +68,13 @@ pub(crate) struct TableMetadata {
     pub(crate) location: Option<String>,
     pub(crate) table_uuid: Option<String>,
     pub(crate) last_updated_ms: Option<i64>,
+    pub(crate) last_column_id: Option<i32>,
     /// `-1` is none.
     pub(crate) current_snapshot_id: Option<i64>,
     pub(crate) current_schema_id: Option<i32>,
     pub(crate) snapshots: Option<Vec<SnapshotEntry>>,
-    pub(crate) refs: Option<PlHashMap<String, Ref>>,
+    /// In the order of the file.
+    pub(crate) refs: Option<PlIndexMap<String, Ref>>,
     pub(crate) metadata_log: Option<Vec<MetadataLogEntry>>,
     pub(crate) snapshot_log: Option<Vec<SnapshotLogEntry>>,
 }

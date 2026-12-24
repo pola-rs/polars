@@ -180,9 +180,14 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
   your credentials are used to read it.
 * All reads of a table in one statement see the same state. A plan keeps that state when it runs
   again, and cannot be serialized yet.
-* Read a snapshot with ``FOR VERSION AS OF <snapshot id>`` or ``AT (VERSION => <snapshot id>)``.
-  Branches, tags, timestamps and metadata tables are not supported.
-* Statements that change a table or list schemas and tables are refused.
+* Read another state with ``FOR VERSION AS OF`` a snapshot ID, branch or tag, or
+  ``FOR TIMESTAMP AS OF``, with the rules of ``read_iceberg``. ``<table>.branch_<name>`` and
+  ``<table>.tag_<name>`` are not supported.
+* To see a table's history, read ``lake.sales."orders$snapshots"``, or ``$history``, ``$refs`` or
+  ``$metadata_log_entries``. ``DESCRIBE`` lists their columns, even if the table does not exist.
+  Other metadata tables are not supported yet.
+* :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>` list the catalog.
+* Statements that change a table or a schema are refused.
 * A call fails after 60 seconds without an answer. ``POLARS_HTTP_READ_TIMEOUT_SECONDS`` changes
   that.
 * ``IF NOT EXISTS`` keeps any catalog of that name. The default catalog stays as it is: set it with
@@ -1078,14 +1083,15 @@ case-insensitive, and so is the pattern.
 
 SHOW SCHEMAS
 ------------
-Lists the schemas (namespaces) of the catalogs attached with
+Lists the schemas (namespaces) of the catalogs attached with :ref:`ATTACH <attach>` or
 :meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
 catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
 unqualified table names resolve to: the ``default_namespace`` of the default catalog, or the
 namespace that :ref:`USE <use>` set.
 
 On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. It is refused
-while a catalog is attached with :ref:`ATTACH <attach>`. Use
+if catalogs are attached both with :ref:`ATTACH <attach>` and with
+:meth:`SQLContext.register_catalog`. Use
 ``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
 nested inside a schema. ``FROM`` works the same as ``IN``.
 

@@ -70,6 +70,26 @@ struct TableAnswer<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct NamespacesAnswer {
+    namespaces: Vec<Vec<String>>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct TablesAnswer {
+    identifiers: Vec<IdentifierAnswer>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IdentifierAnswer {
+    namespace: Vec<String>,
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct StorageCredential {
     config: Option<Properties>,
 }
@@ -194,7 +214,20 @@ impl RestCatalog {
             config.base,
             config.separator.path(ident)?
         ))?;
-        let answer = self.get(url, Call::Table).await?;
+        let (status, body) = self.answer(url).await?;
+        let answer = self.body(status, body, Call::Table).map_err(|e| {
+            let name = &ident.name;
+            match name
+                .strip_prefix("branch_")
+                .or_else(|| name.strip_prefix("tag_"))
+            {
+                Some(name) if status == StatusCode::NOT_FOUND => e.with_hint(format!(
+                    "to read a branch or tag, write `<table> FOR VERSION AS OF '{}'`",
+                    name.replace('\'', "''")
+                )),
+                _ => e,
+            }
+        })?;
         let answer: TableAnswer = self.parse_json(&answer)?;
         let has_restrictions = match &answer.read_restrictions {
             None | Some(Value::Null) => false,
@@ -261,18 +294,73 @@ impl RestCatalog {
             || defaults.has_credentials
             || !credentials.is_empty();
         let metadata = Bytes::copy_from_slice(answer.metadata.get().as_bytes());
+        let location = answer.metadata_location.as_deref().map(without_query);
+        let location = location.filter(|location| !location.is_empty());
         Ok(PinnedTable::Iceberg {
-            metadata_location: match answer.metadata_location.as_deref().map(without_query) {
-                None | Some("") => PlRefPath::new(format!("{ident}.metadata.json")),
+            metadata_location: match location {
+                None => PlRefPath::new(format!("{ident}.metadata.json")),
                 Some(location) => PlRefPath::new(location),
             },
+            has_location: location.is_some(),
+            from_catalog: true,
             metadata: Arc::new(OnceLock::from(metadata)),
             storage_hint: offers_credentials.then_some(CREDENTIALS_HINT),
         })
     }
 
-    /// The body of a successful answer. Retries as the object stores do.
+    /// All pages of a listing; `None` if its namespace does not exist.
+    async fn list<T, A: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+        call: Call,
+        page: impl Fn(A) -> (Vec<T>, Option<String>),
+    ) -> PolarsResult<Option<Vec<T>>> {
+        let mut items = Vec::new();
+        let mut tokens: Vec<String> = Vec::new();
+        loop {
+            let mut url = url.clone();
+            if let Some(token) = tokens.last() {
+                url.query_pairs_mut().append_pair("pageToken", token);
+            }
+            let (status, body) = self.answer(url).await?;
+            // On a later page, a 404 is an error.
+            if status == StatusCode::NOT_FOUND
+                && tokens.is_empty()
+                && !matches!(call, Call::Root)
+                && is_missing_namespace(&body)
+            {
+                return Ok(None);
+            }
+            let answer = self.body(status, body, call)?;
+            let (page_items, next) = page(self.parse_json(&answer)?);
+            items.extend(page_items);
+            match next.filter(|token| !token.is_empty()) {
+                None => return Ok(Some(items)),
+                Some(token) => {
+                    polars_ensure!(
+                        !tokens.contains(&token),
+                        ComputeError: "the catalog at {} repeats a page of its listing", self.uri
+                    );
+                    tokens.push(token);
+                },
+            }
+        }
+    }
+
     async fn get(&self, url: Url, call: Call) -> PolarsResult<Bytes> {
+        let (status, body) = self.answer(url).await?;
+        self.body(status, body, call)
+    }
+
+    fn body(&self, status: StatusCode, body: Bytes, call: Call) -> PolarsResult<Bytes> {
+        match status.is_success() {
+            true => Ok(body),
+            false => Err(self.status_error(status, &body, call)),
+        }
+    }
+
+    /// The last answer. Retries as the object stores do.
+    async fn answer(&self, url: Url) -> PolarsResult<(StatusCode, Bytes)> {
         let start = Instant::now();
         let mut backoff = self.retry.backoff.init_backoff;
         for retries in 0.. {
@@ -280,9 +368,8 @@ impl RestCatalog {
             let may_retry = retries < self.retry.max_retries
                 && start.elapsed() + backoff < self.retry.retry_timeout;
             match answer {
-                Ok((status, body)) if status.is_success() => return Ok(body),
                 Ok((status, _)) if may_retry && is_transient(status) => {},
-                Ok((status, body)) => return Err(self.status_error(status, &body, call)),
+                Ok(answer) => return Ok(answer),
                 // No connection, such as a wrong address, or no answer in time.
                 Err(e) if may_retry && !e.is_connect() && !e.is_timeout() => {},
                 Err(e) => {
@@ -383,6 +470,8 @@ impl RestCatalog {
             (401 | 419, _) => "the catalog requires a login, which ATTACH does not support yet",
             (403, Call::Config) => "the catalog denies access",
             (403, Call::Table) => "the catalog denies access to this table",
+            (403, Call::Namespaces | Call::Tables) => "the catalog denies access to this schema",
+            (404, Call::Root | Call::Namespaces | Call::Tables) => "not found",
             (404, Call::Config) => &format!(
                 "not found, {warehouse}, or this is not the address of an Iceberg REST catalog"
             ),
@@ -404,12 +493,54 @@ impl RestCatalog {
     }
 }
 
+impl RestCatalog {
+    /// Blocking.
+    fn config(&self) -> PolarsResult<Arc<Config>> {
+        self.config
+            .get_or_try_init(|| ASYNC.block_in_place_on(self.load_config()))
+    }
+}
+
 impl Catalog for RestCatalog {
     fn pin_table(&self, ident: &TableIdent) -> PolarsResult<PinnedTable> {
-        let config = self
-            .config
-            .get_or_try_init(|| ASYNC.block_in_place_on(self.load_config()))?;
+        let config = self.config()?;
         ASYNC.block_in_place_on(self.load_table(&config, ident))
+    }
+
+    fn list_namespaces(&self, parent: &[PlSmallStr]) -> PolarsResult<Option<Vec<Vec<PlSmallStr>>>> {
+        let config = self.config()?;
+        let mut url = self.parse(&format!("{}/namespaces", config.base))?;
+        let call = match parent {
+            [] => Call::Root,
+            _ => {
+                let parent = config.separator.joined(parent)?;
+                url.query_pairs_mut().append_pair("parent", &parent);
+                Call::Namespaces
+            },
+        };
+        let listing = self.list(url, call, |answer: NamespacesAnswer| {
+            let namespaces = (answer.namespaces.into_iter())
+                .map(|parts| parts.into_iter().map(PlSmallStr::from).collect())
+                .collect();
+            (namespaces, answer.next_page_token)
+        });
+        ASYNC.block_in_place_on(listing)
+    }
+
+    fn list_tables(&self, namespace: &[PlSmallStr]) -> PolarsResult<Option<Vec<TableIdent>>> {
+        let config = self.config()?;
+        let path = config.separator.namespace_path(namespace)?;
+        let url = self.parse(&format!("{}/{path}/tables", config.base))?;
+        let listing = self.list(url, Call::Tables, |answer: TablesAnswer| {
+            let tables = (answer.identifiers.into_iter())
+                .map(|IdentifierAnswer { namespace, name }| TableIdent {
+                    namespace: namespace.into_iter().map(PlSmallStr::from).collect(),
+                    name: name.into(),
+                })
+                .collect();
+            (tables, answer.next_page_token)
+        });
+        ASYNC.block_in_place_on(listing)
     }
 }
 
@@ -417,6 +548,19 @@ impl Catalog for RestCatalog {
 enum Call {
     Config,
     Table,
+    /// Lists the top namespaces.
+    Root,
+    Namespaces,
+    Tables,
+}
+
+/// Whether a 404 is for the namespace. Some servers give no error type.
+fn is_missing_namespace(body: &[u8]) -> bool {
+    let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    matches!(
+        error["error"]["type"].as_str(),
+        None | Some("" | "NoSuchNamespaceException")
+    )
 }
 
 fn is_transient(status: StatusCode) -> bool {
@@ -483,28 +627,43 @@ impl Separator {
 
     /// The part of the address that names `ident`.
     fn path(&self, ident: &TableIdent) -> PolarsResult<String> {
-        for part in ident.namespace.iter().chain([&ident.name]) {
-            polars_ensure!(
-                !matches!(part.as_str(), "" | "." | ".."),
-                ComputeError: "'{part}' cannot be part of the name of a table in this catalog"
-            );
+        let namespace = self.namespace_path(&ident.namespace)?;
+        check_part(&ident.name, "table")?;
+        Ok(format!("{namespace}/tables/{}", encode(&ident.name)))
+    }
+
+    fn namespace_path(&self, namespace: &[PlSmallStr]) -> PolarsResult<String> {
+        self.joined(namespace)?;
+        let namespace: Vec<String> = namespace.iter().map(encode).collect();
+        Ok(format!("namespaces/{}", namespace.join(&self.encoded)))
+    }
+
+    fn joined(&self, namespace: &[PlSmallStr]) -> PolarsResult<String> {
+        for part in namespace {
+            check_part(part, "schema")?;
         }
         // The server splits the joined parts, which must not give another namespace.
-        let joined = ident.namespace.join(self.decoded.as_str());
+        let joined = namespace.join(self.decoded.as_str());
         polars_ensure!(
-            joined.split(self.decoded.as_str()).eq(ident.namespace.iter().map(|part| part.as_str()))
-                && !ident.namespace.iter().any(|part| part.contains('\x1F')),
+            joined.split(self.decoded.as_str()).eq(namespace.iter().map(|part| part.as_str()))
+                && !namespace.iter().any(|part| part.contains('\x1F')),
             ComputeError: "the namespace '{}' cannot be named in this catalog, which separates its parts with '{}'",
-            ident.namespace.join(".").escape_debug(), self.decoded.escape_debug()
+            namespace.join(".").escape_debug(), self.decoded.escape_debug()
         );
-        let encode = |part: &PlSmallStr| utf8_percent_encode(part, URL_ENCODE_CHARSET).to_string();
-        let namespace: Vec<String> = ident.namespace.iter().map(encode).collect();
-        let namespace = namespace.join(&self.encoded);
-        Ok(format!(
-            "namespaces/{namespace}/tables/{}",
-            encode(&ident.name)
-        ))
+        Ok(joined)
     }
+}
+
+fn encode(part: &PlSmallStr) -> String {
+    utf8_percent_encode(part, URL_ENCODE_CHARSET).to_string()
+}
+
+fn check_part(part: &str, what: &str) -> PolarsResult<()> {
+    polars_ensure!(
+        !matches!(part, "" | "." | ".."),
+        ComputeError: "'{part}' cannot be part of the name of a {what} in this catalog"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

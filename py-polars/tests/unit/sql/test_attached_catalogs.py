@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import pickle
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +17,7 @@ from polars.exceptions import (
     PolarsError,
     SQLInterfaceError,
 )
+from polars.testing import assert_frame_equal
 
 pytest.importorskip("polars_iceberg")
 pytest.importorskip("pyiceberg.catalog.sql")
@@ -101,7 +104,7 @@ def test_names(server: RestServer) -> None:
     ctx.execute("USE c")
     with pytest.raises(SQLInterfaceError, match="relation 't' was not found"):
         ctx.execute("SELECT * FROM t", eager=True)
-    with pytest.raises(ComputeError, match="cannot be part of the name of a table"):
+    with pytest.raises(ComputeError, match="cannot be part of the name of a schema"):
         ctx.execute('SELECT * FROM c."..".t', eager=True)
 
 
@@ -137,8 +140,8 @@ def test_one_lookup_per_statement(server: RestServer) -> None:
         ComputeError, match=r"'d\.ns\.gone': not found, or it is a view"
     ):
         ctx.execute("SELECT * FROM d.ns.gone", eager=True)
-    with pytest.raises(SQLInterfaceError, match="as of a snapshot ID only"):
-        ctx.execute("SELECT * FROM c.ns.t FOR VERSION AS OF 'main'")
+    with pytest.raises(ComputeError, match="`<table> FOR VERSION AS OF 'audit'`"):
+        ctx.execute("SELECT * FROM c.ns.t.branch_audit", eager=True)
 
 
 def test_states(server: RestServer) -> None:
@@ -347,8 +350,10 @@ def test_offered_credentials(server: RestServer) -> None:
     assert SECRET not in str(info.value)
 
 
-def test_signed_metadata_location(server: RestServer) -> None:
-    server.create(["ns", "t"], kv([1]))
+def test_signed_metadata_location(
+    server: RestServer, capfd: pytest.CaptureFixture[str]
+) -> None:
+    tbl = server.create(["ns", "t"], kv([1]))
     server.table = {"metadata-location": f"s3://b/m.json?sig={SECRET}#{SECRET}"}
     ctx = attached(server)
     assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
@@ -356,6 +361,37 @@ def test_signed_metadata_location(server: RestServer) -> None:
     with pytest.raises(PolarsError, match=r"s3://b/m\.json") as info:
         ctx.execute("SELECT * FROM c.ns.t", eager=True)
     assert SECRET not in str(info.value)
+    # An older metadata file is read with its signature.
+    tbl.append(kv([2]))
+    metadata = json.loads(tbl.metadata.model_dump_json())
+    entry = metadata["metadata-log"][-1]
+    url = f"{server.origin}/old.json"
+    entry["metadata-file"] = f"{url}?sig={SECRET}"
+    metadata["snapshots"][0]["manifest-list"] = f"https://h/m.avro?sig={SECRET}"
+    # Without the parent, the snapshot log may have a gap.
+    metadata["snapshots"][-1]["parent-snapshot-id"] = None
+    server.table = {"metadata": metadata}
+    server.on_request = lambda uri: (
+        error(404, "Gone") if uri.startswith("/old.json") else None
+    )
+    then = datetime.fromtimestamp(entry["timestamp-ms"] / 1000, tz=UTC).isoformat()
+    server.take_log()
+    capfd.readouterr()
+    with (
+        pl.Config(verbose=True),
+        pytest.raises(
+            PolarsError, match=r"/old\.json could not be read \(entity"
+        ) as info,
+    ):
+        ctx.execute(f"SELECT * FROM c.ns.t FOR TIMESTAMP AS OF '{then}'", eager=True)
+    assert f"/old.json?sig={SECRET}" in server.take_log()
+    log = capfd.readouterr().err.splitlines()
+    assert any(line.endswith("older metadata file: " + url) for line in log)
+    assert SECRET not in str(info.value)
+    out = ctx.execute('SELECT file FROM c.ns."t$metadata_log_entries"', eager=True)
+    assert url in out["file"].to_list()
+    out = ctx.execute('SELECT manifest_list FROM c.ns."t$snapshots"', eager=True)
+    assert out["manifest_list"][0] == "https://h/m.avro"
 
 
 @pytest.mark.parametrize(
@@ -491,11 +527,257 @@ def test_refused_statements(server: RestServer) -> None:
         ("DROP TABLE c.ns.t", "DROP TABLE"),
         ("INSERT INTO c.ns.t VALUES (1)", "INSERT"),
         ("ALTER TABLE c.ns.t SET PARTITIONED BY (k)", "ALTER TABLE"),
-        ("SHOW TABLES IN c.ns", "SHOW TABLES"),
-        ("SHOW SCHEMAS", "SHOW SCHEMAS"),
     ]:
         with pytest.raises(SQLInterfaceError, match=f"{what} is not supported for"):
             ctx.execute(statement)
-    with pytest.raises(SQLInterfaceError, match="no metadata tables"):
-        ctx.execute('SELECT * FROM c.ns."t$snapshots"')
+    with pytest.raises(
+        SQLInterfaceError, match="'files' of catalog 'c' is not supported"
+    ):
+        ctx.execute('SELECT * FROM c.ns."t$files"')
+    with pytest.raises(SQLInterfaceError, match="no metadata table such as 't\\$nope'"):
+        ctx.execute('SELECT * FROM c.ns."t$nope"')
+    with pytest.raises(SQLInterfaceError, match="cannot be read as of a version"):
+        ctx.execute('SELECT * FROM c.ns."t$refs" FOR VERSION AS OF 1')
     assert server.log == []
+
+
+METADATA_TABLES = ["snapshots", "history", "refs", "metadata_log_entries"]
+
+
+def history_table(server: RestServer) -> Any:
+    """A table with a branch, a tag and an expired snapshot."""
+    tbl = server.create(["ns", "t"], kv([1]))
+    expired = tbl.current_snapshot().snapshot_id
+    tbl.append(kv([2]))
+    tagged = tbl.current_snapshot().snapshot_id
+    with tbl.update_schema() as update:
+        update.add_column("v", StringType())
+    tbl.append(pa.table({"k": pa.array([3], pa.int64()), "v": ["x"]}))
+    tbl.manage_snapshots().create_branch(tagged, "audit").create_tag(
+        tagged, "v1", max_ref_age_ms=1000
+    ).commit()
+    tbl.maintenance.expire_snapshots().by_id(expired).commit()
+    return server.catalog.load_table(("ns", "t"))
+
+
+def test_metadata_tables(server: RestServer, capfd: pytest.CaptureFixture[str]) -> None:
+    tbl = history_table(server)
+    ctx = attached(server)
+    for name in METADATA_TABLES:
+        sql = f'SELECT * FROM c.ns."t${name}"'
+        schema = ctx.execute(sql).collect_schema()
+        assert server.log == []
+        expect = pl.from_arrow(getattr(tbl.inspect, name)())
+        assert isinstance(expect, pl.DataFrame)
+        with pl.Config(verbose=True):
+            out = ctx.execute(sql, eager=True)
+        log = f"metadata table: {name}, load: catalog, read: host"
+        assert log in capfd.readouterr().err
+        assert out.schema == schema
+        if name == "metadata_log_entries":
+            assert out["file"][-1].endswith("/metadata/gone.metadata.json")
+            out = out.with_columns(
+                file=pl.Series([*out["file"][:-1], expect["file"][-1]])
+            )
+        assert_frame_equal(out, expect)
+        assert server.take_log() == ([CONFIG, T] if name == "snapshots" else [T])
+
+    # Explicit nulls.
+    entries = 'SELECT * FROM c.ns."t$metadata_log_entries"'
+    metadata = json.loads(tbl.metadata.model_dump_json())
+    metadata["snapshots"][-1]["sequence-number"] = None
+    metadata["snapshots"][-1]["summary"]["operation"] = None
+    del metadata["snapshots"][0]["sequence-number"]
+    server.table = {"metadata-location": None, "metadata": metadata}
+    out = ctx.execute(entries, eager=True)
+    files = [entry["metadata-file"] for entry in metadata["metadata-log"]]
+    assert out["file"].to_list() == [*files, None]
+    assert out["latest_sequence_number"][-1] is None
+    assert 0 in out["latest_sequence_number"]
+    out = ctx.execute('SELECT operation FROM c.ns."t$snapshots"', eager=True)
+    assert out["operation"].to_list() == ["append", None]
+    del metadata["snapshot-log"][-1]["timestamp-ms"]
+    for invalid, field in [
+        ({"format-version": 2}, "location"),
+        (metadata, "timestamp-ms"),
+    ]:
+        server.table = {"metadata": invalid}
+        with pytest.raises(ComputeError, match=f"missing field `{field}`"):
+            ctx.execute(entries, eager=True)
+
+
+def test_metadata_tables_share_the_lookup(server: RestServer) -> None:
+    tbl = history_table(server)
+    ctx = attached(server)
+    sql = """
+        SELECT
+          (SELECT count(*) FROM c.ns.t) AS n,
+          (SELECT count(*) FROM c.ns."t$snapshots") AS s,
+          (SELECT count(*) FROM c.ns."t$history" WHERE is_current_ancestor) AS h,
+          (SELECT name FROM c.ns."t$REFS" WHERE snapshot_id < 0 OR "type" = 'TAG') AS r,
+          (SELECT snapshot_id FROM c.ns."t$snapshots" LIMIT 1) AS f
+    """
+    row = ctx.execute(sql, eager=True).row(0)
+    snapshots = [s.snapshot_id for s in tbl.snapshots()]
+    ancestors = tbl.inspect.history()["is_current_ancestor"].to_pylist()
+    assert row == (3, 2, sum(ancestors), "v1", snapshots[0])
+    assert server.take_log() == [CONFIG, T]
+    # A filter on a column that is not selected.
+    out = ctx.execute(
+        'SELECT name FROM c.ns."t$refs" WHERE max_reference_age_in_ms = 1000',
+        eager=True,
+    )
+    assert out["name"].to_list() == ["v1"]
+    assert ctx.execute("DESCRIBE c.ns.t", eager=True)["column_name"].to_list() == [
+        "k",
+        "v",
+    ]
+    assert ctx.execute('DESCRIBE c.ns."t$history"', eager=True)[
+        "column_name"
+    ].to_list() == [
+        "made_current_at",
+        "snapshot_id",
+        "parent_id",
+        "is_current_ancestor",
+    ]
+
+
+def test_show(server: RestServer) -> None:
+    server.create(["ns", "b"], kv([1]))
+    server.create(["ns", "a"], kv([1]))
+    server.create(["ns", "sub", "t"], kv([1]))
+    server.create(["ns", "sub", "deeper", "t"], kv([1]))
+    server.create(["other", "t"], kv([1]))
+    server.catalog.create_namespace(("empty",))
+    server.page_size = 1
+    ctx = attached(server)
+
+    def names(sql: str) -> list[Any]:
+        return ctx.execute(sql, eager=True).rows()
+
+    assert names("SHOW TABLES IN c.ns") == [("a",), ("b",)]
+    assert server.take_log() == [
+        CONFIG,
+        "namespaces/ns/tables",
+        "namespaces/ns/tables?pageToken=1",
+    ]
+    assert names("SHOW TABLES IN c.ns LIKE 'a%'") == [("a",)]
+    assert names("SHOW TABLES IN c.ns.sub") == [("t",)]
+    assert names("SHOW TABLES IN c.empty") == []
+    assert names("SHOW SCHEMAS IN c") == [
+        ("c", "empty", False),
+        ("c", "ns", False),
+        ("c", "other", False),
+    ]
+    server.take_log()
+    ctx.execute("USE c.ns.sub")
+    assert names("SHOW SCHEMAS IN c.ns ILIKE 'SUB'") == [("c", "sub", True)]
+    assert server.take_log() == ["namespaces?parent=ns"]
+    assert names("SHOW SCHEMAS IN c.ns.sub") == [("c", "deeper", False)]
+    assert server.take_log() == ["namespaces?parent=ns%1Fsub"]
+    assert names("SHOW SCHEMAS IN c.empty") == []
+    ctx.execute(attach_sql(server.uri, "d"))
+    out = ctx.execute("SHOW SCHEMAS LIKE 'o%'", eager=True)
+    assert out.rows() == [("c", "other", False), ("d", "other", False)]
+    for sql in ["SHOW TABLES IN c.nope", "SHOW SCHEMAS IN c.nope"]:
+        with pytest.raises(
+            SQLInterfaceError, match="catalog 'c' has no namespace 'nope'"
+        ):
+            ctx.execute(sql)
+    with pytest.raises(SQLInterfaceError, match="not supported in a SHOW statement"):
+        ctx.execute("SHOW TABLES IN c.ns", params=[1])
+    # Another 404 is not a missing schema.
+    for kind, request in [
+        ("NoSuchWarehouseException", "/tables"),
+        ("NoSuchNamespaceException", "pageToken"),
+    ]:
+        answer = error(404, kind)
+        server.on_request = lambda uri, a=answer, r=request: a if r in uri else None
+        with pytest.raises(ComputeError, match=rf"not found \(status 404 {kind} of"):
+            ctx.execute("SHOW TABLES IN c.ns")
+
+
+def test_show_repeated_page_token(server: RestServer) -> None:
+    server.create(["ns", "t"], kv([1]))
+    server.on_request = lambda uri: (
+        (200, {}, '{"identifiers": [], "next-page-token": "x"}')
+        if "/tables" in uri
+        else None
+    )
+    with pytest.raises(ComputeError, match="repeats a page of its listing"):
+        attached(server).execute("SHOW TABLES IN c.ns")
+    assert server.take_log() == [
+        CONFIG,
+        "namespaces/ns/tables",
+        "namespaces/ns/tables?pageToken=x",
+    ]
+
+
+def test_show_with_registered_catalog(server: RestServer, tmp_path: Path) -> None:
+    server.create(["ns", "t"], kv([1]))
+    with rest_server(tmp_path / "lake") as lake:
+        lake.create(["lns", "t"], kv([1]))
+        ctx = attached(server)
+        ctx.register_catalog("lake", lake.catalog)
+        with pytest.raises(
+            SQLInterfaceError, match=r"write `SHOW SCHEMAS IN <catalog>`"
+        ):
+            ctx.execute("SHOW SCHEMAS")
+        out = ctx.execute("SHOW SCHEMAS IN c", eager=True)
+        assert out.rows() == [("c", "ns", False)]
+        assert ctx.execute("SHOW TABLES IN c.ns", eager=True).rows() == [("t",)]
+        out = ctx.execute("SHOW SCHEMAS IN lake", eager=True)
+        assert out.rows() == [("lake", "lns", False)]
+
+
+def test_versions(server: RestServer) -> None:
+    tbl = server.create(["ns", "t"], kv([1]))
+    first = tbl.current_snapshot()
+    tbl.append(kv([2]))
+    tbl.manage_snapshots().create_tag(first.snapshot_id, "v1").commit()
+    tbl.manage_snapshots().create_branch(first.snapshot_id, "audit").commit()
+    with tbl.update_schema() as update:
+        update.add_column("v", StringType())
+    tbl.append(pa.table({"k": pa.array([3], pa.int64()), "v": ["x"]}))
+    tbl = server.catalog.load_table(("ns", "t"))
+    then = datetime.fromtimestamp(
+        tbl.metadata.metadata_log[-1].timestamp_ms / 1000, tz=UTC
+    )
+    ctx = attached(server)
+
+    def path(**version: Any) -> pl.LazyFrame:
+        return pl.scan_iceberg(tbl.metadata_location, **version)
+
+    versions: list[tuple[str, dict[str, Any]]] = [
+        ("FOR VERSION AS OF 'v1'", {"ref": "v1"}),
+        ("FOR VERSION AS OF 'audit'", {"ref": "audit"}),
+        ("FOR VERSION AS OF 'main'", {"ref": "main"}),
+        (f"FOR TIMESTAMP AS OF '{then.isoformat()}'", {"as_of": then}),
+        (f"FOR VERSION AS OF {first.snapshot_id}", {"snapshot_id": first.snapshot_id}),
+    ]
+    for clause, version in versions:
+        out = ctx.execute(f"SELECT * FROM c.ns.t {clause}", eager=True)
+        assert_frame_equal(out, path(**version).collect(), check_row_order=False)
+    # One lookup for all versions in a statement.
+    server.take_log()
+    sql = f"""
+        SELECT (SELECT count(*) FROM c.ns.t FOR VERSION AS OF 'v1') AS a,
+               (SELECT count(*) FROM c.ns.t FOR TIMESTAMP AS OF '{then.isoformat()}') AS b,
+               (SELECT count(*) FROM c.ns.t) AS n
+    """
+    assert ctx.execute(sql, eager=True).row(0) == (1, 2, 3)
+    assert server.take_log() == [T]
+    errors: list[tuple[str, dict[str, Any]]] = [
+        ("FOR VERSION AS OF 'nope'", {"ref": "nope"}),
+        ("FOR TIMESTAMP AS OF '2000-01-01'", {"as_of": datetime(2000, 1, 1)}),
+        ("FOR VERSION AS OF 1", {"snapshot_id": 1}),
+    ]
+    for clause, version in errors:
+        with pytest.raises(InvalidOperationError) as attached_error:
+            ctx.execute(f"SELECT * FROM c.ns.t {clause}", eager=True)
+        # The same text, as a `ValueError`.
+        with pytest.raises(ValueError) as path_error:
+            path(**version).collect()
+        message = str(path_error.value).splitlines()[0][:40]
+        assert message in str(attached_error.value)
+        assert "catalog table 'c.ns.t'" in str(attached_error.value)

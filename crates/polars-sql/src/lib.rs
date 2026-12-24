@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 mod action;
 mod attach;
+mod attached;
 mod binder;
 mod catalog;
 mod context;

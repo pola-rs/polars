@@ -862,3 +862,79 @@ def test_cli_shows_no_secrets(args: list[str]) -> None:
 def test_cli_shows_a_column_called_token() -> None:
     result = run_cli("SELECT token FROM (SELECT 1 AS a) AS t WHERE token = 'a'")
     assert b"WHERE token = 'a'" in result.stderr
+
+
+def test_cli_attached_tables_on_s3(
+    s3: CountingS3,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import polars_iceberg
+
+    # Attached catalogs have no fallback.
+    assert "polars.io_plugin.iceberg.v2" in polars_iceberg._polars_io_plugin_ids
+    # Moto does not decode the checksums that PyArrow adds to uploads.
+    monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+    for name, value in [
+        ("AWS_ENDPOINT_URL", s3.endpoint),
+        ("AWS_ACCESS_KEY_ID", ACCESS_KEY),
+        ("AWS_SECRET_ACCESS_KEY", SECRET_KEY),
+        ("AWS_REGION", REGION),
+    ]:
+        monkeypatch.setenv(name, value)
+    storage = {
+        "s3.endpoint": s3.endpoint,
+        "s3.access-key-id": ACCESS_KEY,
+        "s3.secret-access-key": SECRET_KEY,
+        "s3.region": REGION,
+    }
+    keys = pa.table({"k": pa.array([1, 2, 3, 4], pa.int64())})
+    with rest_server(tmp_path / "rest", "s3://bucket/rest", storage) as server:
+        tables = {}
+        for name in ["positions", "vectors", "equality"]:
+            tbl = server.create(["ns", name], keys)
+            before = tbl.current_snapshot()
+            assert tbl.metadata_location.startswith("s3://bucket/")
+            if name == "equality":
+                deleted = pa.table({"k": pa.array([1, 4], pa.int64())})
+                tbl = _add_equality_deletes(tbl, deleted, [1])
+            else:
+                (task,) = tbl.scan().plan_files()
+                tbl = _add_position_deletes(
+                    tbl,
+                    {task.file.file_path: [0, 3]},
+                    deletion_vectors=name == "vectors",
+                )
+            tables[name] = (tbl, before)
+
+        attach = attach_sql(server.uri)
+        ctx = pl.SQLContext()
+        ctx.execute(attach)
+        then = datetime.fromtimestamp(
+            tables["positions"][1].timestamp_ms / 1000, tz=UTC
+        ).isoformat()
+        queries = {f"SELECT k FROM c.ns.{name}": [2, 3] for name in tables} | {
+            f"SELECT k FROM c.ns.{name} FOR VERSION AS OF {before.snapshot_id}": [
+                1,
+                2,
+                3,
+                4,
+            ]
+            for name, (_, before) in tables.items()
+        }
+        queries[f"SELECT k FROM c.ns.positions FOR TIMESTAMP AS OF '{then}'"] = [
+            1,
+            2,
+            3,
+            4,
+        ]
+        for sql, expect in queries.items():
+            out = query(f"{attach}; {sql}")
+            assert sorted(out["k"].to_list()) == expect, sql
+            python = ctx.execute(sql, eager=True)
+            assert_frame_equal(out, python, check_row_order=False)
+        for name in ["snapshots", "history", "refs", "metadata_log_entries"]:
+            sql = f'SELECT * FROM c.ns."vectors${name}"'
+            out = query(f"{attach}; {sql}")
+            assert out.height > 0
+            assert_frame_equal(out, ctx.execute(sql, eager=True))

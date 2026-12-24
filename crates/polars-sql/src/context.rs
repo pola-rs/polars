@@ -112,7 +112,7 @@ use crate::time_travel::{
     unversioned_key, with_version,
 };
 use crate::types::{map_sql_dtype_to_polars, sql_type_name};
-use crate::{col, secrets, unique_column_name};
+use crate::{attached, col, secrets, unique_column_name};
 
 #[derive(Clone)]
 pub struct TableInfo {
@@ -807,7 +807,7 @@ impl SQLContext {
     fn catalog_statement_impl(&self, query: &str) -> PolarsResult<Option<CatalogStatement>> {
         Ok(match self.parse_statement(query)? {
             Parsed::Catalog(statement, _) => Some(statement),
-            Parsed::Macro(_) | Parsed::Attach(_) | Parsed::Context(_) => None,
+            Parsed::Show(_) | Parsed::Macro(_) | Parsed::Attach(_) | Parsed::Context(_) => None,
         })
     }
 
@@ -840,17 +840,23 @@ impl SQLContext {
         let statement = take_write_version(&mut described)
             .and_then(|branch| {
                 let statement = self.describe_catalog_statement(&described)?;
-                let statement = with_write_branch(statement, branch)?;
-                if let Some(statement) = &statement {
-                    self.refuse_attached_targets(statement)?;
-                    self.check_unambiguous(statement)?;
+                let Some(statement) = with_write_branch(statement, branch)? else {
+                    return Ok(None);
+                };
+                let lists_attached = self.lists_attached(&statement)?;
+                if !lists_attached {
+                    self.refuse_attached_targets(&statement)?;
                 }
-                Ok(statement)
+                self.check_unambiguous(&statement)?;
+                Ok(Some((statement, lists_attached)))
             })
             .map_err(|e| locate_in_expanded(e, expanded, query))?;
-        let Some(statement) = statement else {
+        let Some((statement, lists_attached)) = statement else {
             return Ok(Parsed::Context(stmt));
         };
+        if lists_attached {
+            return Ok(Parsed::Show(statement));
+        }
         let source = match statement {
             CatalogStatement::Insert { .. } | CatalogStatement::CreateTable { .. } => {
                 catalog_source(&described)?.map(|query| CatalogSource { query, expanded })
@@ -858,6 +864,66 @@ impl SQLContext {
             _ => None,
         };
         Ok(Parsed::Catalog(statement, source))
+    }
+
+    /// Whether `statement` is a `SHOW` of attached catalogs. An error if it also lists registered
+    /// ones.
+    fn lists_attached(&self, statement: &CatalogStatement) -> PolarsResult<bool> {
+        if !matches!(
+            statement,
+            CatalogStatement::ShowTables { .. } | CatalogStatement::ShowSchemas { .. }
+        ) {
+            return Ok(false);
+        }
+        let (catalogs, _) = statement.targets();
+        let attached = (catalogs.iter())
+            .filter(|catalog| self.catalogs.attached(catalog).is_some())
+            .count();
+        polars_ensure!(
+            attached == 0 || attached == catalogs.len(),
+            SQLInterface: "`SHOW SCHEMAS` cannot list catalogs that ATTACH attached together with registered ones; write `SHOW SCHEMAS IN <catalog>`"
+        );
+        Ok(attached > 0)
+    }
+
+    /// Blocking.
+    fn show_attached(
+        &self,
+        statement: &CatalogStatement,
+        params: &QueryParams,
+    ) -> PolarsResult<LazyFrame> {
+        polars_ensure!(
+            params.is_empty(),
+            SQLInterface: "query parameters are not supported in a SHOW statement"
+        );
+        let catalog = |name: &str| match self.catalogs.attached(name) {
+            Some((catalog, _)) => Ok(catalog.as_ref()),
+            None => Err(polars_err!(SQLInterface: "catalog '{}' is not attached", name)),
+        };
+        let lf = match statement {
+            CatalogStatement::ShowTables {
+                name,
+                namespace,
+                pattern,
+            } => attached::show_tables(
+                catalog(&namespace.catalog)?,
+                name,
+                namespace,
+                pattern.as_ref(),
+            )?,
+            CatalogStatement::ShowSchemas {
+                parents,
+                current,
+                pattern,
+            } => {
+                let parents = (parents.iter())
+                    .map(|parent| Ok((catalog(&parent.catalog)?, parent)))
+                    .collect::<PolarsResult<Vec<_>>>()?;
+                attached::show_schemas(parents, current.as_ref(), pattern.as_ref())?
+            },
+            _ => unreachable!("`lists_attached` gives only SHOW statements"),
+        };
+        Ok(lf)
     }
 
     /// Error for a statement on a catalog that `ATTACH` attached: those are read only.
@@ -1167,34 +1233,39 @@ impl SQLContext {
             let Some((catalog, source)) = self.catalogs.attached(&table.catalog) else {
                 continue;
             };
-            let version = match &read.version {
-                None => None,
-                Some(VersionSpec::Snapshot(id)) => Some(TableVersion::Snapshot(*id)),
-                Some(_) => polars_bail!(
-                    SQLInterface: "catalog '{}' reads tables as of a snapshot ID only; write `FOR VERSION AS OF <snapshot id>`",
-                    table.catalog
-                ),
-            };
             let (name, namespace) = table.identifier.split_last().unwrap();
-            polars_ensure!(
-                !name.contains('$'),
-                SQLInterface: "catalog '{}' has no metadata tables such as '{}'", table.catalog, name
-            );
+            let full_name = table.full_name().join(".");
+            let metadata_table = attached::parse_metadata_table(&table.catalog, name)?;
+            let base = metadata_table.as_ref().map_or(name.as_str(), |m| m.table);
             let table_ref = TableRef {
                 catalog: source.clone(),
                 ident: TableIdent {
                     namespace: namespace.iter().map(|p| PlSmallStr::from_str(p)).collect(),
-                    name: PlSmallStr::from_str(name),
+                    name: PlSmallStr::from_str(base),
                 },
             };
             let binding = bindings
                 .entry(table_ref.clone())
                 .or_insert_with(|| Arc::new(TableBinding::new(table_ref, catalog.clone())))
                 .clone();
+            if let Some(metadata_table) = metadata_table {
+                polars_ensure!(
+                    read.version.is_none(),
+                    SQLInterface: "metadata table '{}' cannot be read as of a version", full_name
+                );
+                let scan = attached::metadata_table_scan(binding, full_name, metadata_table)?;
+                scans.insert(read.key.join("."), scan);
+                continue;
+            }
+            let version = read.version.as_ref().map(|version| match version {
+                VersionSpec::Snapshot(id) => TableVersion::Snapshot(*id),
+                VersionSpec::Ref(name) => TableVersion::Ref(name.clone()),
+                VersionSpec::Timestamp(micros) => TableVersion::Timestamp(*micros),
+            });
             let dataset = TableDataset::catalog(
                 TableFormat::Iceberg,
                 binding,
-                PlRefPath::new(table.full_name().join(".")),
+                PlRefPath::new(full_name),
                 version,
                 TableOpenOptions::default(),
             );
@@ -1206,10 +1277,11 @@ impl SQLContext {
 
     /// Resolve `query` into a description of what it does, without running anything.
     ///
-    /// It computes no rows, changes no catalog and leaves the context unchanged. The caller
-    /// performs the action; [`SQLContext::execute`] does so for a change to the context. The plans
-    /// in the action are the ones that `execute` builds. A query that only reads is planned when
-    /// the plan is converted to IR, so an error such as an unknown table shows then.
+    /// It changes no catalog and leaves the context unchanged. It computes no rows, except that a
+    /// `SHOW` of attached catalogs sends its requests here. The caller performs the
+    /// action; [`SQLContext::execute`] does so for a change to the context. The plans in the action
+    /// are the ones that `execute` builds. A query that only reads is planned when the plan is
+    /// converted to IR, so an error such as an unknown table shows then.
     ///
     /// `catalog_tables` holds a scan for each catalog table that `query` reads, under the key of
     /// that read (see [`SQLContext::catalog_tables`]). `params` holds the values of the
@@ -1236,6 +1308,7 @@ impl SQLContext {
                 let action = self.catalog_action(statement, source, query)?;
                 Ok(SqlAction::Catalog(Box::new(action)))
             },
+            Parsed::Show(statement) => Ok(SqlAction::Rows(self.show_attached(&statement, params)?)),
             Parsed::Macro(stmt) => Ok(SqlAction::Context(Box::new(
                 self.describe_macro_statement(stmt, params)?,
             ))),
@@ -2169,6 +2242,7 @@ impl SQLContext {
     ) -> PolarsResult<LazyFrame> {
         let stmt = match self.parse_statement(query)? {
             Parsed::Catalog(statement, _) => return Err(catalog_statement_error(&statement)),
+            Parsed::Show(statement) => return self.show_attached(&statement, params),
             Parsed::Macro(stmt) => {
                 let change = self.describe_macro_statement(stmt, params)?;
                 return self.apply(change);
@@ -13080,6 +13154,8 @@ enum Parsed {
     /// A statement that the caller performs on a catalog, with the query of an `INSERT` or
     /// `CREATE TABLE ... AS`.
     Catalog(CatalogStatement, Option<CatalogSource>),
+    /// A `SHOW` of attached catalogs.
+    Show(CatalogStatement),
     /// `CREATE MACRO` or `DROP MACRO`.
     Macro(MacroStatement),
     Attach(AttachStatement),

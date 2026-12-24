@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use polars_catalog::{AttemptCell, PinnedTable, TableBinding};
 use polars_core::error::{PolarsError, PolarsResult, polars_ensure, polars_err};
+use polars_core::frame::DataFrame;
 use polars_core::schema::Schema;
 use polars_io::cloud::CloudOptions;
 use polars_utils::arena::{Arena, Node};
@@ -85,10 +86,19 @@ pub type OpenTableFn = fn(
 /// table. `None` if no part can be translated. No IO.
 pub type PruningFilterFn = fn(Node, &Arena<AExpr>, &Schema) -> Option<String>;
 
+/// A metadata table, such as `snapshots`, of a table whose metadata is loaded; `None` if the format
+/// does not have it. No IO.
+pub type MetadataTableFn = fn(&PinnedTable, &str) -> PolarsResult<Option<DataFrame>>;
+
+/// As [`MetadataTableFn`], for the columns.
+pub type MetadataTableSchemaFn = fn(&str) -> Option<Schema>;
+
 /// What a table format implements outside of this crate.
 pub struct TableFormatFns {
     pub open: OpenTableFn,
     pub pruning_filter: PruningFilterFn,
+    pub metadata_table: MetadataTableFn,
+    pub metadata_table_schema: MetadataTableSchemaFn,
 }
 
 static ICEBERG: OnceLock<TableFormatFns> = OnceLock::new();
@@ -108,6 +118,22 @@ impl TableFormat {
 
     pub fn can_open(self) -> bool {
         self.fns().get().is_some()
+    }
+
+    /// `None` if the format has no metadata table `name`, or this process cannot read the format.
+    pub fn metadata_table_schema(self, name: &str) -> Option<Schema> {
+        (self.fns().get()?.metadata_table_schema)(name)
+    }
+
+    /// The metadata of `table` must be loaded.
+    pub fn metadata_table(self, table: &PinnedTable, name: &str) -> PolarsResult<DataFrame> {
+        let format: &str = self.into();
+        let fns = (self.fns().get()).ok_or_else(
+            || polars_err!(ComputeError: "this process cannot read {format} metadata tables"),
+        )?;
+        (fns.metadata_table)(table, name)?.ok_or_else(
+            || polars_err!(ComputeError: "{format} tables have no metadata table '{name}'"),
+        )
     }
 
     pub(crate) fn pruning_filter(
@@ -251,6 +277,8 @@ impl TableDataset {
         let table = match &self.source {
             TableSource::Path(path) => PinnedTable::Iceberg {
                 metadata_location: path.clone(),
+                has_location: true,
+                from_catalog: false,
                 metadata: self.metadata.clone(),
                 storage_hint: None,
             },
@@ -338,6 +366,8 @@ mod tests {
                 _ => Ok(Arc::new(Table)),
             },
             pruning_filter: |_, _, _| None,
+            metadata_table: |_, _| Ok(None),
+            metadata_table_schema: |_| None,
         }));
         let table = TableDataset::iceberg(
             PlRefPath::new("s3://b/t"),

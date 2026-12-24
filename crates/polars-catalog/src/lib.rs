@@ -95,6 +95,9 @@ pub enum PinnedTable {
     Iceberg {
         /// Absolute path or URL of the table metadata file, or a name if it has no location.
         metadata_location: PlRefPath,
+        /// Whether `metadata_location` is not just a name.
+        has_location: bool,
+        from_catalog: bool,
         /// The bytes of the metadata file, once read. Every read of the table uses them.
         metadata: Arc<OnceLock<Bytes>>,
         /// Added to the error if the storage of the table cannot be read.
@@ -107,6 +110,8 @@ impl PinnedTable {
     pub fn iceberg(metadata_location: PlRefPath) -> Self {
         Self::Iceberg {
             metadata_location,
+            has_location: true,
+            from_catalog: false,
             metadata: Default::default(),
             storage_hint: None,
         }
@@ -117,6 +122,13 @@ impl PinnedTable {
 pub trait Catalog: Send + Sync {
     /// The current state of a table. Errors do not name the catalog. Blocking.
     fn pin_table(&self, ident: &TableIdent) -> PolarsResult<PinnedTable>;
+
+    /// The namespaces in `parent`, or at the top if it is empty; `None` if `parent` does not exist.
+    /// Errors do not name the catalog. Blocking.
+    fn list_namespaces(&self, parent: &[PlSmallStr]) -> PolarsResult<Option<Vec<Vec<PlSmallStr>>>>;
+
+    /// As [`Self::list_namespaces`], for the tables in `namespace`.
+    fn list_tables(&self, namespace: &[PlSmallStr]) -> PolarsResult<Option<Vec<TableIdent>>>;
 }
 
 /// A table of one statement. All its reads share this, so they see one state of the table.

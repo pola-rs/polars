@@ -15,7 +15,7 @@ polars-async = { workspace = true }
 polars-buffer = { workspace = true }
 polars-catalog = { workspace = true }
 polars-config = { workspace = true }
-polars-core = { workspace = true, features = ["dtype-struct"] }
+polars-core = { workspace = true, features = ["dtype-categorical", "dtype-datetime", "dtype-struct"] }
 polars-defs = { workspace = true, optional = true }
 polars-error = { workspace = true }
 polars-io = { workspace = true, features = ["cloud"] }

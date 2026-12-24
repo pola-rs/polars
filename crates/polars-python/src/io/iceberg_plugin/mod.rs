@@ -27,7 +27,9 @@ use crate::utils::EnterPolarsExt;
 impl From<HostError> for PyPolarsErr {
     fn from(e: HostError) -> Self {
         match e {
-            HostError::InvalidInput(msg) => Self::Python(PyValueError::new_err(msg)),
+            HostError::InvalidInput(msg) | HostError::UnreadableVersion(msg) => {
+                Self::Python(PyValueError::new_err(msg))
+            },
             HostError::NotImplemented(msg) => Self::Python(PyNotImplementedError::new_err(msg)),
             HostError::Polars(e) => Self::Polars(e),
         }
@@ -95,6 +97,8 @@ pub(crate) fn register_table_open() {
             polars_iceberg_host::open_table(v2_plugin()?, table, version, options)
         },
         pruning_filter: polars_iceberg_host::pruning_filter,
+        metadata_table: polars_iceberg_host::metadata_table,
+        metadata_table_schema: polars_iceberg_host::metadata_table_schema,
     });
 }
 

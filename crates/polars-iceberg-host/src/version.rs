@@ -1,7 +1,7 @@
 //! The snapshot that a version of a table reads, chosen as `_time_travel.py` chooses it for
 //! tables that PyIceberg loads.
 use bytes::Bytes;
-use polars_error::PolarsError;
+use polars_error::{PolarsError, PolarsResult, polars_bail, polars_err};
 use polars_plan::dsl::TableVersion;
 use polars_utils::aliases::PlHashMap;
 use serde::Deserialize;
@@ -35,23 +35,38 @@ pub(crate) struct SnapshotEntry {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct Ref {
-    snapshot_id: i64,
+    pub(crate) snapshot_id: i64,
     #[serde(rename = "type")]
-    kind: String,
+    pub(crate) kind: String,
+    pub(crate) max_ref_age_ms: Option<i64>,
+    pub(crate) min_snapshots_to_keep: Option<i32>,
+    pub(crate) max_snapshot_age_ms: Option<i64>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct MetadataLogEntry {
-    metadata_file: String,
-    timestamp_ms: i64,
+    pub(crate) metadata_file: String,
+    pub(crate) timestamp_ms: i64,
 }
 
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct SnapshotLogEntry {
-    snapshot_id: i64,
-    timestamp_ms: i64,
+    pub(crate) snapshot_id: i64,
+    pub(crate) timestamp_ms: i64,
+}
+
+impl Ref {
+    pub(crate) fn branch(snapshot_id: i64) -> Self {
+        Self {
+            snapshot_id,
+            kind: "branch".to_owned(),
+            max_ref_age_ms: None,
+            min_snapshots_to_keep: None,
+            max_snapshot_age_ms: None,
+        }
+    }
 }
 
 impl TableMetadata {
@@ -61,7 +76,7 @@ impl TableMetadata {
         schema_id
     }
 
-    fn current_snapshot_id(&self) -> Option<i64> {
+    pub(crate) fn current_snapshot_id(&self) -> Option<i64> {
         self.current_snapshot_id.filter(|id| *id != -1)
     }
 
@@ -69,17 +84,35 @@ impl TableMetadata {
         self.snapshots.iter().flatten().any(|s| s.snapshot_id == id)
     }
 
-    /// Whether this metadata file was current at `stamp`: the log's time, schemas, and its current
-    /// snapshot listed.
+    /// An error without a supported format version, or without a required field that the host reads.
+    pub(crate) fn check_required(&self) -> PolarsResult<()> {
+        if let Some(version) = self.format_version.filter(|v| !matches!(v, 1..=3)) {
+            polars_bail!(ComputeError: "unsupported Iceberg table format version {version}");
+        }
+        let has_schemas = self.schemas.as_ref().is_some_and(|s| !s.is_empty())
+            || (self.format_version == Some(1) && self.schema.is_some());
+        let fields = [
+            ("format-version", self.format_version.is_some()),
+            ("location", self.location.is_some()),
+            ("last-updated-ms", self.last_updated_ms.is_some()),
+            ("last-column-id", self.last_column_id.is_some()),
+            ("schemas", has_schemas),
+        ];
+        match fields.iter().find(|(_, is_present)| !is_present) {
+            None => Ok(()),
+            Some((name, _)) => Err(
+                polars_err!(ComputeError: "invalid Iceberg table metadata: missing field `{name}`"),
+            ),
+        }
+    }
+
+    /// Whether this metadata file was current at `stamp`: the log's time, the required fields, and
+    /// its current snapshot listed.
     fn is_logged_as(&self, table: &TableMetadata, stamp: i64) -> bool {
         let uuid = |h: &TableMetadata| {
             (h.table_uuid.as_deref()).and_then(|u| uuid::Uuid::parse_str(u).ok())
         };
-        let has_schemas = self.schemas.as_ref().is_some_and(|s| !s.is_empty())
-            || (self.format_version == Some(1) && self.schema.is_some());
-        matches!(self.format_version, Some(1..=3))
-            && has_schemas
-            && self.location.is_some()
+        self.check_required().is_ok()
             && uuid(table).is_some()
             && uuid(self) == uuid(table)
             && self.last_updated_ms == Some(stamp)
@@ -226,15 +259,20 @@ fn as_of(
         older = read(file)
             .and_then(|bytes| Ok(parse_json::<TableMetadata>(&bytes)?))
             .map_err(|e| {
-                let reason = match e.into_polars() {
+                let e = e.into_polars();
+                let is_io = matches!(e, PolarsError::IO { .. });
+                let reason = match e {
                     e if shown == file => e.to_string(),
                     // The text of the storage error has the whole URL.
                     PolarsError::IO { error, .. } => error.kind().to_string(),
                     _ => "invalid file or address".to_owned(),
                 };
-                HostError::InvalidInput(format!(
-                    "{unavailable}: metadata file {shown} could not be read ({reason})"
-                ))
+                let msg =
+                    format!("{unavailable}: metadata file {shown} could not be read ({reason})");
+                match is_io {
+                    true => HostError::UnreadableVersion(msg),
+                    false => HostError::InvalidInput(msg),
+                }
             })?;
         // A table without a UUID can't tell its files from those of another table.
         if !older.is_logged_as(history, stamp) {
@@ -258,7 +296,7 @@ fn as_of(
 
 /// An HTTP(S) URL without its query and fragment, which may hold a signature. Another location is
 /// unchanged: its path can contain `?`.
-fn without_query(location: &str) -> &str {
+pub(crate) fn without_query(location: &str) -> &str {
     let is_http = (location.split_once("://"))
         .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
     match location.find(['?', '#']) {

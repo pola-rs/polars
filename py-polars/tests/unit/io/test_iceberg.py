@@ -12326,6 +12326,35 @@ def test_mm3_hash_null_and_unsupported() -> None:
         pl.LazyFrame({"a": [1.0]}).select(pl.col("a")._mm3_hash()).collect_schema()
 
 
+def _local_path(path: str) -> Path | None:
+    """`None` if `path` is not local."""
+    if path.startswith("file://") or "://" not in path:
+        local = Path(path.removeprefix("file://"))
+        local.parent.mkdir(parents=True, exist_ok=True)
+        return local
+    return None
+
+
+def _write_table_file(tbl: Any, path: str, data: bytes) -> int:
+    """Returns the size."""
+    if (local := _local_path(path)) is not None:
+        local.write_bytes(data)
+    else:
+        with tbl.io.new_output(path).create(overwrite=True) as f:
+            f.write(data)
+    return len(data)
+
+
+def _write_parquet_file(tbl: Any, path: str, table: Any) -> int:
+    """Returns the size."""
+    if (local := _local_path(path)) is not None:
+        pq.write_table(table, local)
+        return local.stat().st_size
+    buffer = io.BytesIO()
+    pq.write_table(table, buffer)
+    return _write_table_file(tbl, path, buffer.getvalue())
+
+
 def _add_position_deletes(
     tbl: Any,
     deletes: dict[str, list[int]],
@@ -12370,7 +12399,6 @@ def _add_position_deletes(
     import uuid
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
     from pyiceberg.avro.file import AvroOutputFile
     from pyiceberg.manifest import (
         DataFile,
@@ -12441,7 +12469,6 @@ def _add_position_deletes(
         assert not single_delete_file
         for data_path, positions in deletes.items():
             path = f"{tbl.location()}/data/dv-{uuid.uuid4()}.puffin"
-            local_path = path.removeprefix("file://")
             stale = (stale_deletion_vectors or {}).get(data_path)
             blobs = [
                 *([_deletion_vector_blob(stale)] if stale is not None else []),
@@ -12487,7 +12514,7 @@ def _add_position_deletes(
                     b"PFA1",
                 ]
             )
-            Path(local_path).write_bytes(puffin)
+            _write_table_file(tbl, path, puffin)
             data_file = DataFile.from_args(
                 _table_format_version=3,
                 content=DataFileContent.POSITION_DELETES,
@@ -12506,14 +12533,14 @@ def _add_position_deletes(
 
     for group in groups:
         path = f"{tbl.location()}/data/delete-{uuid.uuid4()}.parquet"
-        local_path = path.removeprefix("file://")
         rows = [(p, pos) for p in sorted(group) for pos in group[p]]
-        pq.write_table(
+        size = _write_parquet_file(
+            tbl,
+            path,
             pa.table(
                 {"file_path": [p for p, _ in rows], "pos": [pos for _, pos in rows]},
                 schema=delete_schema,
             ),
-            local_path,
         )
         assert not (referenced_data_file and single_delete_file)
         data_file = DataFile.from_args(
@@ -12533,7 +12560,7 @@ def _add_position_deletes(
             file_format=FileFormat.PARQUET if file_format is None else file_format,
             partition=Record() if partition is None else partition,
             record_count=len(rows),
-            file_size_in_bytes=Path(local_path).stat().st_size,
+            file_size_in_bytes=size,
             lower_bounds={
                 **({path_field_id: min(group).encode()} if path_bounds else {}),
                 **{i: lo for i, (lo, _) in (row_bounds or {}).items()},
@@ -12750,7 +12777,6 @@ def _add_equality_deletes(
     """
     import uuid
 
-    import pyarrow.parquet as pq
     from pyiceberg.avro.file import AvroOutputFile
     from pyiceberg.io.pyarrow import schema_to_pyarrow
     from pyiceberg.manifest import (
@@ -12806,10 +12832,7 @@ def _add_equality_deletes(
     def write(t: Any, name: str) -> tuple[str, int]:
         schema = schema_to_pyarrow(tbl.schema().select(*t.column_names))
         path = f"{tbl.location()}/data/{name}-{uuid.uuid4()}.parquet"
-        local = path.removeprefix("file://")
-        Path(local).parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(t.cast(schema), local)
-        return path, Path(local).stat().st_size
+        return path, _write_parquet_file(tbl, path, t.cast(schema))
 
     def manifest(
         writer_cls: Any, files: list[Any], existing: bool = False, of_spec: Any = None
