@@ -29,6 +29,8 @@ flate = "flate"
 authenticat = "authenticat"
 # ISO year pattern in SQL date templates.
 iy = "iy"
+# "Merge-on-read" in Iceberg.
+mor = "mor"
 
 [default.extend-identifiers]
 AKS = "AKS"
