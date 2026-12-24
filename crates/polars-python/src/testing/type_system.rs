@@ -1,8 +1,12 @@
-use polars_core::prelude::Field;
+use polars_core::chunked_array::cast::CastOptions;
+use polars_core::prelude::{DataType, Field};
 use polars_plan::dsl::{Expr, FunctionExpr, Operator};
-use polars_plan::plans::DynLiteralValue;
-use polars_plan::type_system::literals::{Binding, Operand, bind_arithmetic};
-use polars_plan::type_system::{Personality, Resolution, consumer, resolve_arithmetic, shadow};
+use polars_plan::plans::{ArithmeticPolicy, DynLiteralValue};
+use polars_plan::type_system::computation::{Arithmetic, Conversion};
+use polars_plan::type_system::literals::{Binding, Operand, bind_operands};
+use polars_plan::type_system::{
+    Personality, Resolution, consumer, resolve_arithmetic, resolve_computation, shadow,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
@@ -64,6 +68,50 @@ pub fn _resolve_arithmetic<'py>(
 }
 
 #[pyfunction]
+pub fn _arithmetic_plan<'py>(
+    py: Python<'py>,
+    language: &str,
+    op: &str,
+    left: PyDataType,
+    right: PyDataType,
+) -> PyResult<Bound<'py, PyAny>> {
+    let plan = match resolve_computation(personality(language)?, operator(op)?, &left.0, &right.0) {
+        Resolution::Typed(plan) => plan,
+        Resolution::Invalid(err) => return Err(PyPolarsErr::from(err).into()),
+        Resolution::Unsupported(why) => return Err(PyValueError::new_err(why)),
+    };
+    let ([l, r], operation, computed, output) = plan.into_parts();
+    let name = match operation {
+        Arithmetic::Binary(_) => "binary",
+        Arithmetic::WithPolicy(_, ArithmeticPolicy::Wrap) => "wrap",
+        Arithmetic::WithPolicy(_, ArithmeticPolicy::Raise) => "raise",
+        Arithmetic::Trunc(op) => op.name(),
+        Arithmetic::Decimal { op, .. } => op.name(),
+    };
+    Ok((
+        (conversion(l), conversion(r)),
+        name,
+        Wrap(computed),
+        conversion(output),
+    )
+        .into_pyobject(py)?
+        .into_any())
+}
+
+type PyConversion = Option<(&'static str, Wrap<DataType>)>;
+
+fn conversion(step: Conversion) -> PyConversion {
+    let (mode, dtype) = match step {
+        Conversion::Identity => return None,
+        Conversion::Widen(dt) => ("widen", dt),
+        Conversion::Cast(dt, CastOptions::Strict) => ("strict", dt),
+        Conversion::Cast(dt, CastOptions::NonStrict) => ("non_strict", dt),
+        Conversion::Cast(dt, CastOptions::Overflowing) => ("overflowing", dt),
+    };
+    Some((mode, Wrap(dtype)))
+}
+
+#[pyfunction]
 pub fn _bind_arithmetic<'py>(
     py: Python<'py>,
     language: &str,
@@ -80,18 +128,21 @@ pub fn _bind_arithmetic<'py>(
         }
         Err(PyValueError::new_err("expected a scalar literal"))
     };
+    let op = operator(op)?;
     Ok(
-        match bind_arithmetic(language, operator(op)?, &literal(left)?, &literal(right)?) {
-            Resolution::Typed(Binding::Concrete {
-                left,
-                right,
-                output,
-            }) => (
-                "Typed",
-                (Wrap(left), Wrap(right), Wrap(output))
-                    .into_pyobject(py)?
-                    .into_any(),
-            ),
+        match bind_operands(language, op, &literal(left)?, &literal(right)?) {
+            Resolution::Typed(Binding::Concrete { left, right }) => {
+                let output = match resolve_arithmetic(language, op, &left, &right) {
+                    Resolution::Typed(dtype) => dtype,
+                    other => return outcome(py, other),
+                };
+                (
+                    "Typed",
+                    (Wrap(left), Wrap(right), Wrap(output))
+                        .into_pyobject(py)?
+                        .into_any(),
+                )
+            },
             Resolution::Typed(Binding::Weak(value)) => (
                 "Weak",
                 match value {

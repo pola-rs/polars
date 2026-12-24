@@ -453,6 +453,8 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     {
         m.add_wrapped(wrap_pyfunction!(testing::_resolve_arithmetic))
             .unwrap();
+        m.add_wrapped(wrap_pyfunction!(testing::_arithmetic_plan))
+            .unwrap();
         m.add_wrapped(wrap_pyfunction!(testing::_bind_arithmetic))
             .unwrap();
         m.add_wrapped(wrap_pyfunction!(testing::_trace_native_mul))

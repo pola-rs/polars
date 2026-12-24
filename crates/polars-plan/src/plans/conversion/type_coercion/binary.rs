@@ -522,7 +522,7 @@ pub(super) fn process_binary(
     )))
 }
 
-pub(crate) fn binary_with_casts(
+fn binary_with_casts(
     (node_left, type_left): (Node, &DataType),
     op: Operator,
     (node_right, type_right): (Node, &DataType),

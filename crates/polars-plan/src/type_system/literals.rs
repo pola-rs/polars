@@ -3,7 +3,7 @@
 use polars_core::prelude::*;
 use polars_core::utils::{get_supertype, materialize_dyn_int};
 
-use super::{Personality, Resolution, resolve_arithmetic};
+use super::{Personality, Resolution};
 use crate::dsl::Operator;
 use crate::plans::{DynLiteralValue, LiteralValue};
 
@@ -17,11 +17,7 @@ pub enum Operand {
 
 pub enum Binding {
     Weak(DynLiteralValue),
-    Concrete {
-        left: DataType,
-        right: DataType,
-        output: DataType,
-    },
+    Concrete { left: DataType, right: DataType },
 }
 
 impl Operand {
@@ -113,7 +109,8 @@ fn weak_result(op: Operator, left: &Operand, right: &Operand) -> PolarsResult<Dy
     }))
 }
 
-pub fn bind_arithmetic(
+/// Bind weak inputs without choosing the computation for the resulting concrete pair.
+pub fn bind_operands(
     language: Personality,
     op: Operator,
     left: &Operand,
@@ -135,17 +132,8 @@ pub fn bind_arithmetic(
             Err(err) => Invalid(err),
         };
     }
-    let (left, right) = match (left.bind_to(right), right.bind_to(left)) {
-        (Ok(l), Ok(r)) => (l, r),
-        (Err(err), _) | (_, Err(err)) => return Invalid(err),
-    };
-    match resolve_arithmetic(language, op, &left, &right) {
-        Typed(output) => Typed(Binding::Concrete {
-            left,
-            right,
-            output,
-        }),
-        Invalid(err) => Invalid(err),
-        Unsupported(why) => Unsupported(why),
+    match (left.bind_to(right), right.bind_to(left)) {
+        (Ok(left), Ok(right)) => Typed(Binding::Concrete { left, right }),
+        (Err(err), _) | (_, Err(err)) => Invalid(err),
     }
 }

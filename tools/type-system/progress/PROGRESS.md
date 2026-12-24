@@ -17,6 +17,10 @@ From the repository root, build with
 for one family or `-k mul_column_d10s2_d20s6` for one ordered pair. The original baseline files
 still run on an ordinary build; the new checks require the private test bindings.
 
+**[1D.5: resolved arithmetic](01d5-computation.md)** separates binding from input conversions,
+computation and the final cast. [CAST-001](../decisions/CAST-001.md) is provisional; error
+visibility on null-masked rows is open.
+
 **Review before 1E:** [LIT-001](../decisions/LIT-001.md) and [LIT-002](../decisions/LIT-002.md) are
 experimental. For dancsi's [weak string question](01d-literals.md#string-evidence), distinguish
 literal-valued inputs from declared types when resolving common results. No new string policy yet.

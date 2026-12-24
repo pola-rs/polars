@@ -3,11 +3,12 @@
 use std::cell::RefCell;
 use std::mem::DropGuard;
 
+use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 
-use super::literals::{Binding, Operand, bind_arithmetic};
-use super::{Personality, Resolution, resolve_arithmetic};
-use crate::plans::conversion::type_coercion::binary_with_casts;
+use super::computation::{Arithmetic, Computation, Conversion};
+use super::literals::{Binding, Operand, bind_operands};
+use super::{Personality, Resolution, resolve_computation};
 use crate::prelude::*;
 
 struct Consumer {
@@ -97,16 +98,25 @@ fn materialize(
         Operand::Float(f) => AnyValue::Float64(f),
         #[cfg(feature = "dtype-decimal")]
         Operand::SqlDecimal(decimal) => {
-            if &decimal == dtype {
-                return Ok(node);
-            }
-            return Ok(AExprBuilder::new_from_node(node)
-                .cast(dtype.clone(), arena)
-                .node());
+            return Ok(convert(node, Conversion::numeric(&decimal, dtype), arena));
         },
     };
     let literal = value.try_strict_cast(dtype)?.into();
     Ok(AExprBuilder::lit(literal, arena).node())
+}
+
+fn consume<T>(resolution: Resolution<T>) -> PolarsResult<Option<T>> {
+    match resolution {
+        Resolution::Typed(value) => Ok(Some(value)),
+        Resolution::Unsupported(_) => {
+            record("unsupported");
+            Ok(None)
+        },
+        Resolution::Invalid(err) => {
+            record("invalid");
+            Err(err)
+        },
+    }
 }
 
 pub(crate) fn lower(
@@ -125,48 +135,47 @@ pub(crate) fn lower(
         record("unsupported");
         return Ok(None);
     };
-    let binding = match bind_arithmetic(language, op, &a, &b) {
-        Resolution::Unsupported(_) => {
-            record("unsupported");
-            return Ok(None);
-        },
-        Resolution::Invalid(err) => {
-            record("invalid");
-            return Err(err);
-        },
-        Resolution::Typed(binding) => binding,
+    let Some(binding) = consume(bind_operands(language, op, &a, &b))? else {
+        return Ok(None);
     };
-
-    for input in [&a, &b] {
-        match input {
-            Operand::Typed(_) => {},
-            Operand::Int(_) => record("weak int"),
-            Operand::Float(_) => record("weak float"),
-            #[cfg(feature = "dtype-decimal")]
-            Operand::SqlDecimal(_) => record("sql decimal"),
+    let trace = || {
+        for input in [&a, &b] {
+            match input {
+                Operand::Typed(_) => {},
+                Operand::Int(_) => record("weak int"),
+                Operand::Float(_) => record("weak float"),
+                #[cfg(feature = "dtype-decimal")]
+                Operand::SqlDecimal(_) => record("sql decimal"),
+            }
         }
-    }
-    record(match language {
-        Personality::Native => "native",
-        Personality::Sql => "sql",
-        Personality::SparkAnsi => unreachable!(),
-    });
-    let (l, r, dtype) = match binding {
+        record(match language {
+            Personality::Native => "native",
+            Personality::Sql => "sql",
+            Personality::SparkAnsi => unreachable!(),
+        });
+    };
+    let (l, r) = match binding {
         Binding::Weak(value) => {
+            trace();
             record("weak result");
             return Ok(Some(
                 AExprBuilder::lit(LiteralValue::Dyn(value), ctx.arena).node(),
             ));
         },
-        Binding::Concrete {
-            left,
-            right,
-            output,
-        } => (left, right, output),
+        Binding::Concrete { left, right } => (left, right),
     };
+    let Some(computation) = consume(resolve_computation(language, op, &l, &r))? else {
+        return Ok(None);
+    };
+    trace();
     let left = materialize(a, left, &l, ctx.arena)?;
     let right = materialize(b, right, &r, ctx.arena)?;
-    let node = lower_bound(op, operands, (left, &l), (right, &r), dtype.clone(), ctx)?;
+    let dtype = computation.dtype().clone();
+    let inputs = match operands {
+        Operands::Native(..) => None,
+        Operands::Sql(inputs) => Some(std::mem::take(inputs)),
+    };
+    let node = lower_bound(computation, [left, right], inputs, ctx.arena);
     if !matches!(
         ctx.arena.get(node),
         AExpr::Function {
@@ -179,96 +188,6 @@ pub(crate) fn lower(
     Ok(Some(node))
 }
 
-fn lower_bound(
-    op: Operator,
-    operands: Operands,
-    (left, l): (Node, &DataType),
-    (right, r): (Node, &DataType),
-    dtype: DataType,
-    ctx: &mut ExprToIRContext,
-) -> PolarsResult<Node> {
-    let sql = matches!(operands, Operands::Sql(_));
-    let inputs = |arena: &Arena<AExpr>| match operands {
-        Operands::Native(..) => vec![
-            ExprIR::from_node(left, arena),
-            ExprIR::from_node(right, arena),
-        ],
-        Operands::Sql(inputs) => {
-            inputs[0].set_node(left);
-            inputs[1].set_node(right);
-            std::mem::take(inputs)
-        },
-    };
-    // Keep binary patterns for fusion and column/literal rewrites. Constant pairs must
-    // not reach the simplifier's unchecked Rust integer arithmetic.
-    let column_pair = [left, right]
-        .iter()
-        .all(|&n| into_column(n, ctx.arena).is_some());
-    let foldable_pair = [left, right]
-        .iter()
-        .all(|&n| matches!(ctx.arena.get(n), AExpr::Literal(_) | AExpr::Cast { .. }));
-    if dtype.is_integer()
-        && match op {
-            Operator::Plus | Operator::Minus => column_pair || foldable_pair,
-            Operator::Multiply => foldable_pair,
-            _ => false,
-        }
-    {
-        return Ok(arithmetic(
-            inputs(ctx.arena),
-            op,
-            dtype,
-            ArithmeticPolicy::Wrap,
-            l,
-            r,
-            ctx,
-        ));
-    }
-    let exact = dtype.is_decimal();
-    if sql && matches!(op, Operator::Modulus | Operator::TruncDivide) {
-        let mut inputs = inputs(ctx.arena);
-        let trunc = if op == Operator::Modulus {
-            TruncArithOp::Rem
-        } else {
-            TruncArithOp::IntDiv
-        };
-        if !exact {
-            if op == Operator::TruncDivide {
-                let common =
-                    SqlBinaryOp::int_div_input(polars_core::utils::try_get_supertype(l, r)?);
-                align_inputs(&mut inputs, l, r, &common, ctx.arena);
-            } else {
-                align_inputs(&mut inputs, l, r, &dtype, ctx.arena);
-            }
-        }
-        let result = AExprBuilder::function(inputs, IRFunctionExpr::TruncArith(trunc), ctx.arena);
-        return Ok(if op == Operator::TruncDivide && !exact {
-            result.cast(dtype, ctx.arena).node()
-        } else {
-            result.node()
-        });
-    }
-    #[cfg(feature = "dtype-decimal")]
-    if let DataType::Decimal(_, scale) = dtype {
-        // Keep both original scales: converting to the result scale first can overflow.
-        if matches!(op, Operator::Multiply | Operator::TrueDivide) {
-            let function = IRFunctionExpr::DecimalArith {
-                op: if op == Operator::Multiply {
-                    DecimalArithOp::Mul
-                } else {
-                    DecimalArithOp::Div
-                },
-                scale,
-                guard_errors: sql,
-            };
-            return Ok(AExprBuilder::function(inputs(ctx.arena), function, ctx.arena).node());
-        }
-        return Ok(ctx.arena.add(AExpr::BinaryExpr { left, op, right }));
-    }
-    let expr = binary_with_casts((left, l), op, (right, r), dtype, ctx.arena);
-    Ok(ctx.arena.add(expr))
-}
-
 pub(crate) fn lower_spark(
     op: Operator,
     inputs: Vec<ExprIR>,
@@ -276,52 +195,89 @@ pub(crate) fn lower_spark(
     right: &DataType,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<Node> {
-    let dtype = match resolve_arithmetic(Personality::SparkAnsi, op, left, right) {
-        Resolution::Typed(dtype) => dtype,
+    let computation = match resolve_computation(Personality::SparkAnsi, op, left, right) {
+        Resolution::Typed(computation) => computation,
         Resolution::Invalid(err) => return Err(err),
         Resolution::Unsupported(why) => polars_bail!(InvalidOperation:
             "unsupported Spark ANSI arithmetic: {left} {op} {right}: {why}"),
     };
     record("spark");
-    Ok(arithmetic(
-        inputs,
-        op,
-        dtype,
-        ArithmeticPolicy::Raise,
-        left,
-        right,
-        ctx,
+    Ok(lower_bound(
+        computation,
+        [inputs[0].node(), inputs[1].node()],
+        Some(inputs),
+        ctx.arena,
     ))
 }
 
-fn arithmetic(
-    mut inputs: Vec<ExprIR>,
-    op: Operator,
-    dtype: DataType,
-    policy: ArithmeticPolicy,
-    left: &DataType,
-    right: &DataType,
-    ctx: &mut ExprToIRContext,
-) -> Node {
-    let exact_div = op == Operator::TruncDivide && (left.is_decimal() || right.is_decimal());
-    if !dtype.is_decimal() && !exact_div {
-        align_inputs(&mut inputs, left, right, &dtype, ctx.arena);
-    }
-    let function = IRFunctionExpr::Arithmetic { op, dtype, policy };
-    AExprBuilder::function(inputs, function, ctx.arena).node()
+fn convert(expr: Node, conversion: Conversion, arena: &mut Arena<AExpr>) -> Node {
+    let (dtype, options) = match conversion {
+        Conversion::Identity => return expr,
+        // Proven widenings cannot introduce nulls or raise.
+        Conversion::Widen(dtype) => (dtype, CastOptions::NonStrict),
+        Conversion::Cast(dtype, options) => (dtype, options),
+    };
+    arena.add(AExpr::Cast {
+        expr,
+        dtype,
+        options,
+    })
 }
 
-fn align_inputs(
-    inputs: &mut [ExprIR],
-    left: &DataType,
-    right: &DataType,
-    dtype: &DataType,
+fn lower_bound(
+    computation: Computation,
+    nodes: [Node; 2],
+    inputs: Option<Vec<ExprIR>>,
     arena: &mut Arena<AExpr>,
-) {
-    for (expr, input) in inputs.iter_mut().zip([left, right]) {
-        if input != dtype {
-            let cast = AExprBuilder::new_from_node(expr.node()).cast(dtype.clone(), arena);
-            expr.set_node(cast.node());
+) -> Node {
+    let ([lhs, rhs], mut operation, computed, output) = computation.into_parts();
+    // Preserve binary fusion and column/literal rewrites, but don't send constant pairs
+    // through the simplifier's unchecked Rust integer arithmetic.
+    if let Arithmetic::WithPolicy(op, ArithmeticPolicy::Wrap) = operation {
+        let columns = nodes.iter().all(|&n| into_column(n, arena).is_some());
+        let foldable = nodes
+            .iter()
+            .all(|&n| matches!(arena.get(n), AExpr::Literal(_) | AExpr::Cast { .. }));
+        if !foldable && (!columns || op == Operator::Multiply) {
+            operation = Arithmetic::Binary(op);
         }
     }
+    let left = convert(nodes[0], lhs, arena);
+    let right = convert(nodes[1], rhs, arena);
+    let function = match operation {
+        Arithmetic::Binary(op) => {
+            let result = arena.add(AExpr::BinaryExpr { left, op, right });
+            return convert(result, output, arena);
+        },
+        Arithmetic::WithPolicy(op, policy) => IRFunctionExpr::Arithmetic {
+            op,
+            dtype: computed,
+            policy,
+        },
+        Arithmetic::Trunc(op) => IRFunctionExpr::TruncArith(op),
+        #[cfg(feature = "dtype-decimal")]
+        Arithmetic::Decimal { op, guard_errors } => {
+            let DataType::Decimal(_, scale) = computed else {
+                unreachable!()
+            };
+            IRFunctionExpr::DecimalArith {
+                op,
+                scale,
+                guard_errors,
+            }
+        },
+    };
+    let inputs = match inputs {
+        Some(mut inputs) => {
+            inputs[0].set_node(left);
+            inputs[1].set_node(right);
+            inputs
+        },
+        None => vec![
+            ExprIR::from_node(left, arena),
+            ExprIR::from_node(right, arena),
+        ],
+    };
+    let result = AExprBuilder::function(inputs, function, arena).node();
+    convert(result, output, arena)
 }

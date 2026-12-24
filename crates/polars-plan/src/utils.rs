@@ -8,6 +8,21 @@ use self::visitor::{AexprNode, RewritingVisitor, TreeWalker};
 use crate::constants::get_len_name;
 use crate::prelude::*;
 
+/// Whether every value of a concrete primitive numeric type fits the target exactly.
+pub(crate) fn lossless_primitive_cast(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    match (to, from) {
+        (Float16, UInt8 | Int8)
+        | (Float32, UInt8 | UInt16 | Int8 | Int16)
+        | (Float64, UInt8 | UInt16 | UInt32 | Int8 | Int16 | Int32) => true,
+        _ => {
+            from == to
+                || polars_core::utils::get_numeric_upcast_supertype_lossless(from, to).as_ref()
+                    == Some(to)
+        },
+    }
+}
+
 /// Utility to write comma delimited strings
 pub fn comma_delimited<S>(mut s: String, items: &[S]) -> String
 where

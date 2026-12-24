@@ -8,8 +8,6 @@ mod functions;
 #[cfg(any(feature = "is_in", feature = "dtype-map"))]
 mod membership;
 
-#[cfg(feature = "type-system")]
-pub(crate) use binary::binary_with_casts;
 use binary::process_binary;
 #[cfg(all(
     feature = "range",
@@ -1774,30 +1772,12 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             // Make sure we have error message that reports the value:
             _ => polars_bail!(InvalidOperation: "cannot cast {} losslessly to {}", value, to),
         },
-        (DataType::Float16, DataType::UInt8 | DataType::Int8) => true,
-        (
-            DataType::Float32,
-            DataType::UInt8 | DataType::UInt16 | DataType::Int8 | DataType::Int16,
-        ) => true,
-        (
-            DataType::Float64,
-            DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32,
-        ) => true,
         // A float literal has no fixed width, so it takes the width of any float type.
         (to, DataType::Unknown(UnknownKind::Float)) if to.is_float() => true,
         // Handles both String and UnknownKind::Str:
         (DataType::String, from) => from.is_string(),
         (to, from) if to.is_primitive_numeric() && from.is_primitive_numeric() => {
-            if let Some(upcast) = get_numeric_upcast_supertype_lossless(to, from) {
-                &upcast == to
-            } else {
-                false
-            }
+            crate::utils::lossless_primitive_cast(from, to)
         },
         #[cfg(feature = "dtype-categorical")]
         (DataType::Enum(_, _), from) => from.is_string(),
