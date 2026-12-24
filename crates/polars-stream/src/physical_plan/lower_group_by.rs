@@ -1605,7 +1605,6 @@ pub fn try_build_sorted_group_by(
         || apply.is_some()
         || options.is_rolling()
         || options.is_dynamic()
-        || (!are_keys_sorted && maintain_order)
         || keys.iter().any(|k| {
             k.dtype(input_schema, expr_arena)
                 .is_ok_and(|dtype| dtype.contains_unknown())
@@ -1655,6 +1654,21 @@ pub fn try_build_sorted_group_by(
 
     let key = AExprBuilder::col(input_column.clone(), expr_arena).expr_ir(input_column.clone());
 
+    // Sorting puts the groups in key order, so the order of first occurrence
+    // is restored afterwards by sorting on the first row index of each group.
+    let row_idx_name = (maintain_order && !are_keys_sorted).then(unique_column_name);
+    let mut agg_storage;
+    let aggs = if let Some(row_idx_name) = &row_idx_name {
+        input = build_row_idx_stream(input, row_idx_name.clone(), None, phys_sm);
+        let row_idx_node = expr_arena.add(AExpr::Column(row_idx_name.clone()));
+        let first_agg_node = expr_arena.add(AExpr::Agg(IRAggExpr::First(row_idx_node)));
+        agg_storage = aggs.to_vec();
+        agg_storage.push(ExprIR::from_node(first_agg_node, expr_arena));
+        &agg_storage
+    } else {
+        aggs
+    };
+
     let schema = input.output_schema(phys_sm).clone();
     if !are_keys_sorted {
         input = build_sort_stream(
@@ -1684,16 +1698,39 @@ pub fn try_build_sorted_group_by(
         };
         gb_output_schema.with_column(field.name, dtype);
     }
+    // With restored order, the slice applies to the groups after the final sort.
+    let gb_slice = options
+        .slice
+        .filter(|slice| row_idx_name.is_none() && slice.is_positive());
     input = PhysStream::first(phys_sm.insert(PhysNode::new(
         Arc::new(gb_output_schema.clone()),
         PhysNodeKind::SortedGroupBy {
             input,
             key: input_column.clone(),
             aggs: aggs.to_vec(),
-            slice: options.slice.filter(|slice| slice.is_positive()),
+            slice: gb_slice,
         },
     )));
-    if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
+    if let Some(row_idx_name) = row_idx_name {
+        let row_idx =
+            AExprBuilder::col(row_idx_name.clone(), expr_arena).expr_ir(row_idx_name.clone());
+        input = build_sort_stream(
+            input,
+            vec![row_idx],
+            options.slice,
+            SortMultipleOptions::new(),
+            expr_arena,
+            phys_sm,
+            expr_props,
+            ctx,
+        )?;
+        let exprs = gb_output_schema
+            .iter_names()
+            .filter(|name| **name != row_idx_name)
+            .map(|name| AExprBuilder::col(name.clone(), expr_arena).expr_ir(name.clone()))
+            .collect::<Vec<_>>();
+        input = build_select_stream(input, &exprs, expr_arena, phys_sm, expr_props, ctx)?;
+    } else if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
         input = build_slice_stream(input, slice, phys_sm);
     }
 
@@ -1885,6 +1922,21 @@ pub fn build_group_by_stream_with_key_ranges(
             expr_props,
             ctx,
             key_ranges,
+        )? {
+            Ok(stream)
+        } else if let Some(stream) = try_build_sorted_group_by(
+            input,
+            keys,
+            aggs,
+            output_schema.clone(),
+            maintain_order,
+            options.clone(),
+            apply.clone(),
+            expr_arena,
+            phys_sm,
+            expr_props,
+            ctx,
+            are_keys_sorted,
         )? {
             Ok(stream)
         } else {

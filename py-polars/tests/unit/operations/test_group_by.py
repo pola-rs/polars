@@ -1493,7 +1493,7 @@ def test_group_by_lit_series(capfd: Any, plmonkeypatch: PlMonkeyPatch) -> None:
     n = 10
     df = pl.DataFrame({"x": np.ones(2 * n), "y": n * list(range(2))})
     a = np.ones(n, dtype=float)
-    df.lazy().group_by("y").agg(pl.col("x").dot(a)).collect()
+    df.lazy().group_by("y").agg(pl.col("x").dot(a)).collect(engine="in-memory")
     captured = capfd.readouterr().err
     assert "are not partitionable" in captured
 
@@ -4084,3 +4084,71 @@ def test_group_by_sum_float_31713(dtype: PolarsDataType, start: float) -> None:
         schema={"g": pl.Int32, "x": dtype},
     )
     assert_frame_equal(out, expected)
+
+
+_UNSORTED_KEYS_LF = pl.LazyFrame(
+    {
+        "g": [3, 1, None, 3, 2, 1, None, 2],
+        "h": ["x", "y", "x", "x", "y", "y", "x", "x"],
+        "v": [1, 2, 3, 4, 5, 6, 7, 8],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        (
+            ["g"],
+            {
+                "g": [3, 1, None, 2],
+                "v": [[1, 4], [2, 6], [3, 7], [5, 8]],
+                "s": [5, 8, 10, 13],
+            },
+        ),
+        (
+            ["g", "h"],
+            {
+                "g": [3, 1, None, 2, 2],
+                "h": ["x", "y", "x", "y", "x"],
+                "v": [[1, 4], [2, 6], [3, 7], [5], [8]],
+                "s": [5, 8, 10, 5, 8],
+            },
+        ),
+        (
+            [(pl.col("v") % 3).alias("m")],
+            {"m": [1, 2, 0], "v": [[1, 4, 7], [2, 5, 8], [3, 6]], "s": [12, 15, 9]},
+        ),
+    ],
+)
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_group_by_unsorted_keys_implode(
+    keys: list[str | pl.Expr], expected: dict[str, list[Any]], maintain_order: bool
+) -> None:
+    q = _UNSORTED_KEYS_LF.group_by(*keys, maintain_order=maintain_order).agg(
+        "v", s=pl.col("v").sum()
+    )
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in dot
+    assert_frame_equal(
+        q.collect(), pl.DataFrame(expected), check_row_order=maintain_order
+    )
+
+
+@pytest.mark.parametrize(
+    ("offset", "length", "expected"),
+    [
+        (0, 2, {"g": [3, 1], "v": [[1, 4], [2, 6]]}),
+        (1, 2, {"g": [1, None], "v": [[2, 6], [3, 7]]}),
+        (-2, None, {"g": [None, 2], "v": [[3, 7], [5, 8]]}),
+    ],
+)
+def test_group_by_unsorted_keys_implode_slice(
+    offset: int, length: int | None, expected: dict[str, list[Any]]
+) -> None:
+    q = (
+        _UNSORTED_KEYS_LF.group_by("g", maintain_order=True)
+        .agg("v")
+        .slice(offset, length)
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame(expected))
