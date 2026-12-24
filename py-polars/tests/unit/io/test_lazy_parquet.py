@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections import OrderedDict
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from threading import Thread
 from typing import TYPE_CHECKING, Any
@@ -1689,6 +1690,47 @@ def test_sink_parquet_arrow_schema_fixed_size_binary() -> None:
 
     f.seek(0)
 
+    assert_frame_equal(pl.scan_parquet(f).collect(), df)
+
+
+@pytest.mark.parametrize(
+    ("values", "element_type"),
+    [
+        ([["a", "b"], ["c"]], pa.large_string()),
+        ([["a", "b"], ["c"]], pa.string_view()),
+        ([[b"a", b"b"], [b"c"]], pa.large_binary()),
+        ([[1, 2], [3]], pa.int64()),
+        ([[True, True], [False]], pa.bool_()),
+        ([[Decimal(1), Decimal(2)], [Decimal(3)]], pa.decimal128(38, 0)),
+    ],
+)
+def test_sink_parquet_arrow_schema_required_element_below_null_list_31500(
+    values: list[list[Any]], element_type: pa.DataType
+) -> None:
+    # Row 0 is set to null but keeps its values in the list values array.
+    df = pl.DataFrame({"xs": values, "keep": [False, True]}).select(
+        pl.when("keep").then("xs").alias("xs")
+    )
+    assert df.to_arrow()["xs"].combine_chunks().offsets.to_pylist() == [0, 2, 3]
+
+    arrow_schema = pa.schema(
+        [
+            pa.field(
+                "xs", pa.large_list(pa.field("element", element_type, nullable=False))
+            )
+        ]
+    )
+
+    f = io.BytesIO()
+    df.lazy().sink_parquet(f, arrow_schema=arrow_schema)
+
+    f.seek(0)
+    assert pq.read_schema(f) == arrow_schema
+
+    f.seek(0)
+    assert pq.read_table(f)["xs"].to_pylist() == [None, values[1]]
+
+    f.seek(0)
     assert_frame_equal(pl.scan_parquet(f).collect(), df)
 
 
