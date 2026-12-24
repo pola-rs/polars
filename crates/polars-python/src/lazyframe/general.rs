@@ -998,6 +998,12 @@ impl PyLazyFrame {
         .map_err(Into::into)
     }
 
+    pub fn sink_memory(&self, py: Python<'_>, maintain_order: bool) -> PyResult<PyLazyFrame> {
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.sink_memory(maintain_order))
+            .map(Into::into)
+    }
+
     #[pyo3(signature = (function, maintain_order, chunk_size))]
     pub fn sink_batches(
         &self,

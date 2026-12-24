@@ -1594,7 +1594,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
 
             let payload = match payload {
                 SinkType::Iceberg(_) | SinkType::Delta(_) => unreachable!(),
-                SinkType::Memory => SinkTypeIR::Memory,
+                SinkType::Memory { maintain_order } => SinkTypeIR::Memory { maintain_order },
                 SinkType::Callback(f) => SinkTypeIR::Callback(f),
                 SinkType::File(mut options) => {
                     let mut compression_opt = None::<ExternalCompression>;

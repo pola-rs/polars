@@ -421,7 +421,7 @@ impl<'a> TreeFmtNode<'a> {
                     wh(
                         h,
                         match payload {
-                            SinkTypeIR::Memory => "SINK (memory)",
+                            SinkTypeIR::Memory { .. } => "SINK (memory)",
                             SinkTypeIR::Callback(..) => "SINK (callback)",
                             SinkTypeIR::File { .. } => "SINK (file)",
                             SinkTypeIR::Partitioned { .. } => "SINK (partition)",

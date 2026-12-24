@@ -801,6 +801,23 @@ impl LazyFrame {
         Ok(collect_batches)
     }
 
+    /// Add an in-memory sink to the query plan. This does not execute the query.
+    ///
+    /// If `maintain_order` is false, collecting the query may return the rows in any order.
+    pub fn sink_memory(mut self, maintain_order: bool) -> PolarsResult<Self> {
+        polars_ensure!(
+            !matches!(self.logical_plan, DslPlan::Sink { .. }),
+            InvalidOperation: "cannot create a sink on top of another sink"
+        );
+
+        self.logical_plan = DslPlan::Sink {
+            input: Arc::new(self.logical_plan),
+            payload: SinkType::Memory { maintain_order },
+        };
+
+        Ok(self)
+    }
+
     pub fn sink_batches(
         mut self,
         function: PlanCallback<DataFrame, bool>,
