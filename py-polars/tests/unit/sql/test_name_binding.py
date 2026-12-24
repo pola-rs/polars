@@ -122,7 +122,8 @@ def test_ambiguous_outer_column(frames: dict[str, pl.DataFrame]) -> None:
 
 def test_error_names_the_outer_column(frames: dict[str, pl.DataFrame]) -> None:
     query = """
-    SELECT (SELECT k + v FROM i ORDER BY k LIMIT 1) FROM (SELECT x, v FROM o)
+    SELECT (SELECT ROW_NUMBER() OVER (ORDER BY k + v) FROM i LIMIT 1)
+    FROM (SELECT x, v FROM o)
     """
     with pytest.raises(SQLInterfaceError, match="reads column 'v' of a query around"):
         pl.SQLContext(frames).execute(query, eager=True)
@@ -1516,3 +1517,18 @@ def test_relation_with_name_like_an_internal_alias(name: str) -> None:
     assert df.columns == ["x", f"x:{name}"]
     ctx.execute(f"DELETE FROM a WHERE {hides_a} AND {reads_a}")
     assert ctx.execute("SELECT x FROM a").rows() == [(1,)]
+
+
+def test_rename_of_column_that_is_not_listed() -> None:
+    # SQL gives the column of `z` no name, so the subquery reads `d.y`.
+    query = """
+        WITH RECURSIVE t(n) AS (
+          SELECT 1
+          UNION ALL
+          SELECT (SELECT y FROM (SELECT y + 1 FROM (VALUES (7)) a(y)) z) + 1
+          FROM (SELECT * RENAME (n AS y) FROM (SELECT COLUMNS(*) FROM t) u) d
+          WHERE y < 2
+        )
+        SELECT * FROM t
+    """
+    assert pl.SQLContext().execute(query, eager=True).rows() == [(1,), (2,)]

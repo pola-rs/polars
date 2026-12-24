@@ -1647,6 +1647,24 @@ impl Expr {
     }
 
     #[cfg(feature = "log")]
+    /// Compute the natural logarithm of all elements in the input array.
+    pub fn ln(self) -> Self {
+        self.map_unary(FunctionExpr::Ln)
+    }
+
+    #[cfg(feature = "log")]
+    /// Compute the base 2 logarithm of all elements in the input array.
+    pub fn log2(self) -> Self {
+        self.map_unary(FunctionExpr::Log2)
+    }
+
+    #[cfg(feature = "log")]
+    /// Compute the base 10 logarithm of all elements in the input array.
+    pub fn log10(self) -> Self {
+        self.map_unary(FunctionExpr::Log10)
+    }
+
+    #[cfg(feature = "log")]
     /// Compute the natural logarithm of all elements plus one in the input array.
     pub fn log1p(self) -> Self {
         self.map_unary(FunctionExpr::Log1p)

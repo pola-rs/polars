@@ -80,6 +80,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: Literal[False] = ...,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame: ...
 
@@ -90,6 +91,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: Literal[True],
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> InProcessQuery: ...
 
@@ -100,6 +102,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: bool,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame | InProcessQuery: ...
 
@@ -110,6 +113,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: bool = False,
+        maintain_order: bool = True,
         post_opt_callback: PostOptCallback | None = None,
     ) -> DataFrame | InProcessQuery:
         """
@@ -123,6 +127,8 @@ class Engine(ABC):
             Optimization passes to apply.
         background
             Run in the background and return an `InProcessQuery`.
+        maintain_order
+            Maintain the row order of the result.
         post_opt_callback
             Internal post-optimization callback.
         """
@@ -364,6 +370,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: Literal[False] = ...,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame: ...
 
@@ -374,6 +381,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: Literal[True],
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> InProcessQuery: ...
 
@@ -384,6 +392,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: bool,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame | InProcessQuery: ...
 
@@ -393,6 +402,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: bool = False,
+        maintain_order: bool = True,
         post_opt_callback: PostOptCallback | None = None,
     ) -> DataFrame | InProcessQuery:
         callback = self._post_opt_callback(
@@ -401,6 +411,8 @@ class _LocalEngine(Engine):
         optimizations = self._with_monitoring(optimizations)
 
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
+        if not maintain_order:
+            ldf = ldf.sink_memory(maintain_order=False)
         if background:
             issue_unstable_warning("background mode is considered unstable.")
             return InProcessQuery(ldf.collect_concurrently())

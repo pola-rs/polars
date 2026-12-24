@@ -31,9 +31,9 @@ use polars_lazy::prelude::LazyFrame;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    Cte as SQLCte, Expr as SQLExpr, ExprWithAlias, FromTable, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName,
-    ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PivotValueSource, Query, Select,
+    Cte as SQLCte, Distinct, Expr as SQLExpr, ExprWithAlias, FromTable, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator,
+    ObjectName, ObjectNamePart, OrderBy, OrderByExpr, OrderByKind, PivotValueSource, Query, Select,
     SelectFlavor, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
     Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Value as SQLValue, Visit,
     VisitMut, Visitor, VisitorMut, WildcardAdditionalOptions, With,
@@ -52,7 +52,9 @@ use crate::sql_expr::to_sql_interface_err;
 use crate::sql_visitors::{
     ambiguous_column_err, contains_subquery, is_subquery_expr, referenced_ctes, selects_columns,
 };
-use crate::subquery::{Declared, column_item_name, select_relations, sql_name, strip_nested};
+use crate::subquery::{
+    Declared, column_item_name, output_name, select_relations, sql_name, strip_nested,
+};
 use crate::subquery_pull_up::{query_of, select_values};
 use crate::{SQLContext, dyn_visit};
 
@@ -199,14 +201,21 @@ const UNKNOWN: DataType = DataType::Unknown(UnknownKind::Any);
 struct Columns {
     /// The columns with a name that SQL gives. A dtype that is not known is `Unknown`.
     named: Arc<Schema>,
-    /// The names that Polars may give to the other columns.
-    inferred: PlHashSet<PlSmallStr>,
-    /// Whether there are columns that only Polars names.
-    has_unnamed: bool,
-    /// Whether the columns are not known.
-    unknown: bool,
-    /// Whether the planner may name some of them in another way.
-    unsure: bool,
+    /// The names that Polars may give to the other columns. `None` if SQL names all columns, empty
+    /// if there are others but their names are not known.
+    unnamed: Option<PlHashSet<PlSmallStr>>,
+    certainty: Certainty,
+}
+
+/// How sure it is that a query has the columns that its SQL lists.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Certainty {
+    #[default]
+    Exact,
+    /// The planner may name some of them in another way.
+    Names,
+    /// There may be other columns.
+    Incomplete,
 }
 
 impl Columns {
@@ -226,10 +235,11 @@ impl Columns {
     /// The `count` columns of a VALUES.
     fn values(count: usize) -> Self {
         Self {
-            inferred: (0..count)
-                .map(|i| format_pl_smallstr!("column_{i}"))
-                .collect(),
-            has_unnamed: count > 0,
+            unnamed: (count > 0).then(|| {
+                (0..count)
+                    .map(|i| format_pl_smallstr!("column_{i}"))
+                    .collect()
+            }),
             ..Default::default()
         }
     }
@@ -238,47 +248,65 @@ impl Columns {
     /// doesn't list is one that only Polars gives.
     fn from_planned(schema: Arc<Schema>, listed: &Self) -> Self {
         let is_named = |name: &PlSmallStr| {
-            listed.named.contains(name) || (listed.unknown && !listed.inferred.contains(name))
+            listed.named.contains(name) || (listed.is_incomplete() && !listed.may_be_unnamed(name))
         };
-        let inferred: PlHashSet<PlSmallStr> = schema
+        let unnamed: PlHashSet<PlSmallStr> = schema
             .iter_names_cloned()
             .filter(|name| !is_named(name))
             .collect();
         let mut found = Self::from_schema(schema);
-        if !inferred.is_empty() {
-            Arc::make_mut(&mut found.named).retain(|name, _| !inferred.contains(name));
-            found.has_unnamed = true;
-            found.inferred = inferred;
+        if !unnamed.is_empty() {
+            Arc::make_mut(&mut found.named).retain(|name, _| !unnamed.contains(name));
+            found.unnamed = Some(unnamed);
         }
         found
     }
 
     fn unknown() -> Self {
         Self {
-            unknown: true,
+            certainty: Certainty::Incomplete,
             ..Default::default()
         }
     }
 
+    fn is_incomplete(&self) -> bool {
+        self.certainty == Certainty::Incomplete
+    }
+
+    /// Whether `name` may be the name that Polars gives to a column without one.
+    fn may_be_unnamed(&self, name: &str) -> bool {
+        self.unnamed
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// Lowers the certainty to at most `certainty`.
+    fn doubt(&mut self, certainty: Certainty) {
+        self.certainty = self.certainty.max(certainty);
+    }
+
+    fn add_unnamed(&mut self, names: impl IntoIterator<Item = PlSmallStr>) {
+        self.unnamed.get_or_insert_default().extend(names);
+    }
+
     /// Adds a column. The second `k` of a SELECT is named `k:1`.
-    fn add(&mut self, name: PlSmallStr, dtype: DataType) {
-        self.unsure |= self.named.contains(&name);
-        let name = match self.named.contains(&name) {
-            false => name,
-            true => (1..)
+    fn add(&mut self, mut name: PlSmallStr, dtype: DataType) {
+        if self.named.contains(&name) {
+            self.doubt(Certainty::Names);
+            name = (1..)
                 .map(|n| format_pl_smallstr!("{name}:{n}"))
                 .find(|name| !self.named.contains(name))
-                .unwrap(),
-        };
+                .unwrap();
+        }
         Arc::make_mut(&mut self.named).with_column(name, dtype);
     }
 
     /// Adds what is known of `other`, except for its named columns.
     fn extend_unnamed(&mut self, other: &Self) {
-        self.inferred.extend(other.inferred.iter().cloned());
-        self.has_unnamed |= other.has_unnamed;
-        self.unknown |= other.unknown;
-        self.unsure |= other.unsure;
+        if let Some(names) = &other.unnamed {
+            self.add_unnamed(names.iter().cloned());
+        }
+        self.doubt(other.certainty);
     }
 
     fn extend(&mut self, other: &Self) {
@@ -729,7 +757,7 @@ impl Binder<'_> {
     fn select(
         &mut self,
         select: &mut Select,
-        order_by: Option<&mut OrderBy>,
+        mut order_by: Option<&mut OrderBy>,
     ) -> PolarsResult<Rc<LazyColumns>> {
         let single_row_id = select.from.is_empty().then_some(self.relation_count);
         if let Some(id) = single_row_id {
@@ -788,6 +816,19 @@ impl Binder<'_> {
                 }
             }
         }
+        // ORDER BY and DISTINCT ON read the name of an item before a column.
+        if let Some(Distinct::On(keys)) = &mut select.distinct {
+            for key in keys {
+                self.name_to_position(key, &select.projection, false)?;
+            }
+        }
+        if let Some(order_by) = order_by.as_deref_mut()
+            && let OrderByKind::Expressions(keys) = &mut order_by.kind
+        {
+            for key in keys {
+                self.name_to_position(&mut key.expr, &select.projection, false)?;
+            }
+        }
         let block = self.blocks.last_mut().unwrap();
         let items = &mut block.items;
         for item in &select.projection {
@@ -810,6 +851,7 @@ impl Binder<'_> {
         }
         self.exprs(&mut select.distinct)?;
         for name in names {
+            self.name_to_position(name, &select.projection, true)?;
             self.exprs(name)?;
         }
         self.exprs(&mut select.qualify)?;
@@ -826,6 +868,58 @@ impl Binder<'_> {
             true => Source::Wildcard(from),
             false => Source::Select(from, select.projection.clone(), self.ctes.clone()),
         }))
+    }
+
+    /// Replaces `key`, a clause of a nested query, by a position if it is only the name that SQL
+    /// gives to one of `items` without an alias. Polars may name such an item in another way.
+    /// `columns_first` keeps the name of a column of the FROM.
+    fn name_to_position(
+        &self,
+        key: &mut SQLExpr,
+        items: &[SelectItem],
+        columns_first: bool,
+    ) -> PolarsResult<()> {
+        let SQLExpr::Identifier(ident) = strip_nested(key) else {
+            return Ok(());
+        };
+        if self.blocks.len() == 1 {
+            return Ok(());
+        }
+        let name = ident.value.as_str();
+        let mut found: Option<(usize, &SQLExpr)> = None;
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } if alias.value == name => return Ok(()),
+                SelectItem::UnnamedExpr(expr) if output_name(expr).is_some_and(|n| n == name) => {
+                    // The name of a column is right as it is, that of several items is ambiguous.
+                    if column_item_name(expr).is_some() || found.is_some_and(|(_, e)| e != expr) {
+                        return Ok(());
+                    }
+                    found.get_or_insert((idx, expr));
+                },
+                _ => {},
+            }
+        }
+        let Some((idx, _)) = found else {
+            return Ok(());
+        };
+        let has_position = items[..idx].iter().all(|item| match item {
+            SelectItem::ExprWithAlias { .. } => true,
+            SelectItem::UnnamedExpr(expr) => !selects_columns(expr),
+            _ => false,
+        });
+        if columns_first || !has_position {
+            let block = self.blocks.last().unwrap();
+            if !matches!(self.find_column(block, name), Found::None) || self.is_unknown(block) {
+                return Ok(());
+            }
+        }
+        polars_ensure!(
+            has_position,
+            SQLInterface: "`{}` is the name of a SELECT item after a wildcard; give the item an alias", ident
+        );
+        *key = SQLExpr::value(SQLValue::Number((idx + 1).to_string(), false));
+        Ok(())
     }
 
     /// The names that `item` gives to columns: its alias, those of RENAME, or struct fields.
@@ -1177,7 +1271,7 @@ impl Binder<'_> {
             items.names = found.named.iter_names_cloned().collect();
             items.inferred = match self.unnamed_schema(columns) {
                 Some(schema) => schema.iter_names_cloned().collect(),
-                None => found.inferred.clone(),
+                None => found.unnamed.clone().unwrap_or_default(),
             };
         }
         self.blocks.push(Block {
@@ -1211,7 +1305,7 @@ impl Binder<'_> {
             Source::Unknown => Columns::unknown(),
             Source::Query(query) => {
                 let query = self.columns(query);
-                if !query.unknown && !query.unsure {
+                if query.certainty == Certainty::Exact {
                     return query;
                 }
                 query.as_ref().clone()
@@ -1230,8 +1324,10 @@ impl Binder<'_> {
             Source::Wildcard(from) => self.wildcard_columns(from),
             Source::Pivot(from, names) => {
                 let mut source = self.wildcard_columns(from);
-                source.inferred.retain(|name| !names.contains(name));
-                source.unknown = true;
+                if let Some(unnamed) = &mut source.unnamed {
+                    unnamed.retain(|name| !names.contains(name));
+                }
+                source.doubt(Certainty::Incomplete);
                 source
             },
             Source::SetOperation(left, right) => {
@@ -1248,10 +1344,10 @@ impl Binder<'_> {
                 found
             },
         };
-        if found.unknown || found.unsure {
+        if found.certainty > Certainty::Exact {
             if let Some(schema) = self.planned_schema(columns) {
                 found = Columns::from_planned(schema, &found);
-            } else if found.unknown && !columns.names.is_empty() {
+            } else if found.is_incomplete() && !columns.names.is_empty() {
                 found = Columns::from_names(columns.names.iter().cloned());
             }
         }
@@ -1260,7 +1356,7 @@ impl Binder<'_> {
 
     /// The schema of `columns`, if there are columns that only Polars names, and it can be planned.
     fn unnamed_schema(&self, columns: &LazyColumns) -> Option<Arc<Schema>> {
-        let has_unnamed = self.columns(columns).has_unnamed;
+        let has_unnamed = self.columns(columns).unnamed.is_some();
         has_unnamed.then(|| self.planned_schema(columns)).flatten()
     }
 
@@ -1361,7 +1457,9 @@ impl Binder<'_> {
         let mut found = Columns::default();
         for relation in from.relations.iter().filter(|relation| !relation.hidden) {
             let columns = self.columns(&relation.columns);
-            found.unsure |= relation.is_unnest_of_column();
+            if relation.is_unnest_of_column() {
+                found.doubt(Certainty::Names);
+            }
             if found.named.is_empty() {
                 found.extend(&columns);
                 continue;
@@ -1371,7 +1469,7 @@ impl Binder<'_> {
                     found.add(name.clone(), dtype.clone());
                     continue;
                 }
-                found.unsure = true;
+                found.doubt(Certainty::Names);
                 if !from.keys.contains_key(name)
                     && let Some(relation) = &relation.name
                 {
@@ -1394,7 +1492,7 @@ impl Binder<'_> {
                 SelectItem::UnnamedExpr(expr) if selects_columns(expr) => {
                     match self.selector_columns(from, item, ctes) {
                         Some(columns) => found.extend(&columns),
-                        None => found.unknown = true,
+                        None => found.doubt(Certainty::Incomplete),
                     }
                 },
                 SelectItem::UnnamedExpr(expr) => {
@@ -1403,8 +1501,7 @@ impl Binder<'_> {
                         found.add(name.value.as_str().into(), self.known_dtype(from, expr));
                     }
                     if column_item_name(strip_casts(expr)).is_none() {
-                        found.has_unnamed = true;
-                        found.inferred.extend(names_read(expr));
+                        found.add_unnamed(names_read(expr));
                     }
                 },
                 SelectItem::Wildcard(options) => {
@@ -1420,10 +1517,10 @@ impl Binder<'_> {
                     },
                     None => match self.struct_columns(from, name) {
                         Some(columns) => found.extend(&with_options(columns, options)),
-                        None => found.unknown = true,
+                        None => found.doubt(Certainty::Incomplete),
                     },
                 },
-                _ => found.unknown = true,
+                _ => found.doubt(Certainty::Incomplete),
             }
         }
         found
@@ -1441,9 +1538,9 @@ impl Binder<'_> {
         let factors: Vec<_> = relations.map(|relation| relation.factor.clone()).collect();
         let schema = self.plan(ctes, &factors, item.clone(), None)?;
         let mut listed = self.wildcard_columns(from);
-        listed.unknown = true;
+        listed.doubt(Certainty::Incomplete);
         let mut found = Columns::from_planned(schema, &listed);
-        found.unsure = true;
+        found.doubt(Certainty::Names);
         Some(found)
     }
 
@@ -1645,12 +1742,12 @@ impl Binder<'_> {
                 let is_own = depth == innermost;
                 let has_column = |relation: &&Relation| {
                     let columns = self.columns(&relation.columns);
-                    if relation.hidden || !columns.has_unnamed {
+                    if relation.hidden || columns.unnamed.is_none() {
                         return false;
                     }
                     match self.planned_schema(&relation.columns) {
                         Some(schema) => exact && schema.contains(name),
-                        None if exact => columns.inferred.contains(name),
+                        None if exact => columns.may_be_unnamed(name),
                         None => true,
                     }
                 };
@@ -1844,7 +1941,7 @@ impl Binder<'_> {
                 || block.from.relations.iter().any(|relation| {
                     let columns = self.columns(&relation.columns);
                     !relation.hidden
-                        && (columns.named.contains(name) || columns.inferred.contains(name))
+                        && (columns.named.contains(name) || columns.may_be_unnamed(name))
                 })
         })
     }
@@ -1856,7 +1953,7 @@ impl Binder<'_> {
                 .from
                 .relations
                 .iter()
-                .any(|relation| self.columns(&relation.columns).unknown)
+                .any(|relation| self.columns(&relation.columns).is_incomplete())
     }
 
     /// `column` (a column, or a field of one) of `relation`, a relation of the block at `depth`.
@@ -2173,14 +2270,18 @@ fn wildcard() -> SelectItem {
 /// `columns` of a wildcard with `options`.
 fn with_options(mut columns: Columns, options: &WildcardAdditionalOptions) -> Columns {
     // They may name a column that only Polars names.
-    columns.unsure |= columns.has_unnamed && *options != WildcardAdditionalOptions::default();
+    if columns.unnamed.is_some() && *options != WildcardAdditionalOptions::default() {
+        columns.doubt(Certainty::Names);
+    }
     let excluded = excluded_names(options);
     if !excluded.is_empty() {
         Arc::make_mut(&mut columns.named).retain(|name, _| !excluded.contains(name.as_str()));
     }
     if let Some(pattern) = ilike_pattern(options) {
         Arc::make_mut(&mut columns.named).retain(|name, _| pattern.is_match(name));
-        columns.inferred.retain(|name| pattern.is_match(name));
+        if let Some(unnamed) = &mut columns.unnamed {
+            unnamed.retain(|name| pattern.is_match(name));
+        }
     }
     if let Some(replace) = &options.opt_replace {
         let named = Arc::make_mut(&mut columns.named);
@@ -2201,10 +2302,12 @@ fn with_options(mut columns: Columns, options: &WildcardAdditionalOptions) -> Co
         }
         // The alias is a name that SQL gives, also to a column that only Polars names. The planner
         // tells whether there is such a column.
-        if columns.unsure {
+        if columns.certainty > Certainty::Exact {
             for (name, alias) in renamed {
                 if !named.contains(name) {
-                    columns.inferred.remove(name);
+                    if let Some(unnamed) = &mut columns.unnamed {
+                        unnamed.remove(name);
+                    }
                     columns.add(alias.value.as_str().into(), UNKNOWN);
                 }
             }

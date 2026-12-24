@@ -26,6 +26,7 @@ use polars_plan::plans::{
     DynLiteralValue, LiteralValue, RowEncodingOutputType, RowEncodingVariant,
 };
 use polars_plan::prelude::StrptimeOptions;
+use polars_plan::utils::has_expr;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::version::get_polars_lib_version;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -1796,7 +1797,6 @@ impl SQLFunctionVisitor<'_> {
     /// `ARRAY_AGG` or `STRING_AGG` (see [`split_aggregate_order_by`]).
     pub(crate) fn visit_function(&mut self, order_by: &[OrderByExpr]) -> PolarsResult<Expr> {
         use PolarsSQLFunctions::*;
-        use polars_lazy::prelude::Literal;
 
         let function_name = PolarsSQLFunctions::try_from_sql(self.func, self.ctx)?;
         let function = self.func;
@@ -1855,9 +1855,6 @@ impl SQLFunctionVisitor<'_> {
             return self.visit_window_value(&function_name);
         }
 
-        let log_with_base =
-            |e: Expr, base: f64| e.log(LiteralValue::Dyn(DynLiteralValue::Float(base)).lit());
-
         match function_name {
             // ----
             // Bitwise functions
@@ -1891,14 +1888,14 @@ impl SQLFunctionVisitor<'_> {
                 _ => Ok(factorial(n)),
             }),
             Floor => self.visit_unary(Expr::floor),
-            Ln => self.visit_unary(|e| log_with_base(e, std::f64::consts::E)),
+            Ln => self.visit_unary(Expr::ln),
             Log => match extract_args(function)?.len() {
-                1 => self.visit_unary(|e| log_with_base(e, 10.0)),
+                1 => self.visit_unary(Expr::log10),
                 _ => self.visit_binary(Expr::log),
             },
-            Log10 => self.visit_unary(|e| log_with_base(e, 10.0)),
+            Log10 => self.visit_unary(Expr::log10),
             Log1p => self.visit_unary(Expr::log1p),
-            Log2 => self.visit_unary(|e| log_with_base(e, 2.0)),
+            Log2 => self.visit_unary(Expr::log2),
             Pi => self.visit_nullary(Expr::pi),
             Random => self.visit_nullary(random),
             Mod => self.visit_binary(|e1, e2| sql_binary(e1, SqlBinaryOp::Rem, e2)),
@@ -3557,10 +3554,11 @@ impl SQLFunctionVisitor<'_> {
                 if is_distinct && is_group_concat {
                     polars_bail!(SQLSyntax: "DISTINCT is only supported with a single argument in '{}'", self.func.name)
                 }
-                (
-                    sql_expr,
-                    parse_sql_expr(sep_sql_expr, self.ctx, self.active_schema)?,
-                )
+                let separator = parse_sql_expr(sep_sql_expr, self.ctx, self.active_schema)?;
+                if has_expr(&separator, |e| matches!(e, Expr::Column(_))) {
+                    polars_bail!(SQLInterface: "the separator of '{}' must be a constant (found `{}`)", self.func.name, sep_sql_expr)
+                }
+                (sql_expr, separator)
             },
             _ => polars_bail!(
                 SQLSyntax: "STRING_AGG expects 1-2 arguments (found {})",

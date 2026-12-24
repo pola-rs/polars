@@ -680,6 +680,9 @@ def test_correlated_exists_having(query: str) -> None:
         # the nested subquery reads the inner `b.v`
         "SELECT k FROM a WHERE EXISTS "
         "(SELECT 1 FROM b WHERE a.k IN (SELECT c.k FROM c WHERE c.v = b.v))",
+        # an aggregate without GROUP BY yields a row however WHERE filters
+        "SELECT k FROM a WHERE EXISTS "
+        "(SELECT COUNT(*) FROM b WHERE a.k IN (SELECT k FROM c))",
     ],
 )
 def test_exists_outer_subquery_conjunct(query: str) -> None:
@@ -695,9 +698,6 @@ def test_exists_outer_subquery_conjunct(query: str) -> None:
 @pytest.mark.parametrize(
     "query",
     [
-        # an aggregate without GROUP BY yields a row however WHERE filters
-        "SELECT k FROM a WHERE EXISTS "
-        "(SELECT COUNT(*) FROM b WHERE a.k IN (SELECT k FROM c))",
         # the projection may expand to no rows
         "SELECT k FROM a WHERE EXISTS "
         "(SELECT UNNEST(ARRAY_AGG(b.v)) FROM b WHERE b.k = a.k HAVING COUNT(*) > 0)",

@@ -323,6 +323,12 @@ pub enum FunctionExpr {
     #[cfg(feature = "log")]
     Log,
     #[cfg(feature = "log")]
+    Ln,
+    #[cfg(feature = "log")]
+    Log2,
+    #[cfg(feature = "log")]
+    Log10,
+    #[cfg(feature = "log")]
     Log1p,
     #[cfg(feature = "log")]
     Exp,
@@ -723,6 +729,12 @@ impl Hash for FunctionExpr {
             #[cfg(feature = "log")]
             Log => {},
             #[cfg(feature = "log")]
+            Ln => {},
+            #[cfg(feature = "log")]
+            Log2 => {},
+            #[cfg(feature = "log")]
+            Log10 => {},
+            #[cfg(feature = "log")]
             Log1p => {},
             #[cfg(feature = "log")]
             Exp => {},
@@ -1002,6 +1014,12 @@ impl Display for FunctionExpr {
             XLogY { .. } => "x_log_y",
             #[cfg(feature = "log")]
             Log => "log",
+            #[cfg(feature = "log")]
+            Ln => "ln",
+            #[cfg(feature = "log")]
+            Log2 => "log2",
+            #[cfg(feature = "log")]
+            Log10 => "log10",
             #[cfg(feature = "log")]
             Log1p => "log1p",
             #[cfg(feature = "log")]
