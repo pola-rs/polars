@@ -85,10 +85,7 @@ fn python_function_caller_df(df: DataFrame, lambda: &Py<PyAny>) -> PolarsResult<
             // unpack the wrapper in a PyDataFrame
             let py_pydf = result_df_wrapper.getattr(py, "_df").map_err(|_| {
                 let pytype = result_df_wrapper.bind(py).get_type();
-                PolarsError::ComputeError(
-                    format!("Expected 'LazyFrame.map' to return a 'DataFrame', got a '{pytype}'",)
-                        .into(),
-                )
+                polars_err!(ComputeError: "Expected 'LazyFrame.map' to return a 'DataFrame', got a '{pytype}'")
             })?;
             // Downcast to Rust
             match py_pydf.extract::<PyDataFrame>(py) {

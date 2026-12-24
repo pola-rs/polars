@@ -190,9 +190,7 @@ where
         if matches!(dtype, DataType::Object(_)) {
             Ok(self.0.clone().into_series())
         } else {
-            Err(PolarsError::ComputeError(
-                "cannot cast 'Object' type".into(),
-            ))
+            Err(polars_err!(ComputeError: "cannot cast 'Object' type"))
         }
     }
 

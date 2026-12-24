@@ -1158,7 +1158,7 @@ fn from_to_binview(
 #[cfg(test)]
 mod tests {
     use polars_arrow::offset::OffsetsBuffer;
-    use polars_error::PolarsError;
+    use polars_error::PolarsErrorKind;
 
     use super::*;
 
@@ -1229,11 +1229,11 @@ mod tests {
             CastOptionsImpl::default(),
         )
         .unwrap_err();
-        assert!(matches!(
-            err,
-            PolarsError::InvalidOperation(msg)
-                if msg.as_ref() == "when casting to BinaryView, list lengths must be <= 27"
-        ));
+        assert_eq!(err.kind(), PolarsErrorKind::InvalidOperation);
+        assert_eq!(
+            err.to_string(),
+            "when casting to BinaryView, list lengths must be <= 27"
+        );
     }
 
     /// When all views are <=12, cast_list_uint8_to_binary drops buffers in the

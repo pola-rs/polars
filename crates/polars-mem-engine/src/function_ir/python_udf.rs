@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use polars_core::frame::DataFrame;
 use polars_core::prelude::Schema;
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::{PolarsResult, polars_err};
 use polars_plan::dsl::python_dsl::PythonFunction;
 use polars_plan::plans::DataFrameUdf;
 
@@ -29,13 +29,10 @@ pub(super) fn call_python_udf(
         let output_schema = out.schema();
         let expected = expected_schema.unwrap();
         if &expected != output_schema {
-            return Err(PolarsError::ComputeError(
-                format!(
-                    "The output schema of 'LazyFrame.map' is incorrect. Expected: {expected:?}\n\
-                        Got: {output_schema:?}"
-                )
-                .into(),
-            ));
+            return Err(
+                polars_err!(ComputeError: "The output schema of 'LazyFrame.map' is incorrect. Expected: {expected:?}\n\
+                        Got: {output_schema:?}"),
+            );
         }
     }
     Ok(out)

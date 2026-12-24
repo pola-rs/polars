@@ -437,7 +437,7 @@ impl LazyFrame {
     /// Note that it's better to only select the columns you need
     /// and let the projection pushdown optimize away the unneeded columns.
     ///
-    /// Any given columns that are not in the schema will give a [`PolarsError::ColumnNotFound`]
+    /// Any given columns that are not in the schema will give a [`PolarsErrorKind::ColumnNotFound`]
     /// error while materializing the [`LazyFrame`].
     pub fn drop(self, columns: Selector) -> Self {
         let opt_state = self.get_opt_state();

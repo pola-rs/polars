@@ -19,9 +19,7 @@ where
 {
     let (bins, uniform) = match (bin_count, bins) {
         (Some(_), Some(_)) => {
-            return Err(PolarsError::ComputeError(
-                "can only provide one of `bin_count` or `bins`".into(),
-            ));
+            return Err(polars_err!(ComputeError: "can only provide one of `bin_count` or `bins`"));
         },
         (None, Some(bins)) => {
             // User-supplied bins. Note these are actually bin edges. Check for monotonicity.
@@ -30,9 +28,7 @@ where
             if bin_len > 1 {
                 for i in 1..bin_len {
                     if bins[i].is_nan() || bins[i - 1].is_nan() || bins[i] - bins[i - 1] <= 0.0 {
-                        return Err(PolarsError::ComputeError(
-                            "bins must increase monotonically".into(),
-                        ));
+                        return Err(polars_err!(ComputeError: "bins must increase monotonically"));
                     }
                 }
                 (bins.to_vec(), false)

@@ -1316,13 +1316,12 @@ fn test_empty_csv() {
     let csv = "";
     let file = Cursor::new(csv);
     for h in [true, false] {
-        assert!(matches!(
-            CsvReadOptions::default()
-                .with_has_header(h)
-                .into_reader_with_file_handle(file.clone())
-                .finish(),
-            Err(PolarsError::NoData(_))
-        ))
+        let err = CsvReadOptions::default()
+            .with_has_header(h)
+            .into_reader_with_file_handle(file.clone())
+            .finish()
+            .unwrap_err();
+        assert_eq!(err.kind(), PolarsErrorKind::NoData);
     }
 }
 

@@ -122,6 +122,26 @@ pub enum PolarsError {
     },
 }
 
+/// What went wrong, as a category that callers can act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PolarsErrorKind {
+    AssertionError,
+    ColumnNotFound,
+    ComputeError,
+    Duplicate,
+    InvalidOperation,
+    IO(io::ErrorKind),
+    NoData,
+    OutOfBounds,
+    SchemaFieldNotFound,
+    SchemaMismatch,
+    ShapeMismatch,
+    SQLInterface,
+    SQLSyntax,
+    StringCacheMismatch,
+    StructFieldNotFound,
+}
+
 /// Data attached to an error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -296,6 +316,32 @@ impl From<Infallible> for PolarsError {
 pub type PolarsResult<T> = Result<T, PolarsError>;
 
 impl PolarsError {
+    /// The kind of this error, or of the error that it adds context to.
+    pub fn kind(&self) -> PolarsErrorKind {
+        match self {
+            PolarsError::AssertionError(_) => PolarsErrorKind::AssertionError,
+            PolarsError::ColumnNotFound(_) => PolarsErrorKind::ColumnNotFound,
+            PolarsError::ComputeError(_) => PolarsErrorKind::ComputeError,
+            PolarsError::Duplicate(_) => PolarsErrorKind::Duplicate,
+            PolarsError::InvalidOperation(_) => PolarsErrorKind::InvalidOperation,
+            PolarsError::NoData(_) => PolarsErrorKind::NoData,
+            PolarsError::OutOfBounds(_) => PolarsErrorKind::OutOfBounds,
+            PolarsError::SchemaFieldNotFound(_) => PolarsErrorKind::SchemaFieldNotFound,
+            PolarsError::SchemaMismatch(_) => PolarsErrorKind::SchemaMismatch,
+            PolarsError::ShapeMismatch(_) => PolarsErrorKind::ShapeMismatch,
+            PolarsError::SQLInterface(_) => PolarsErrorKind::SQLInterface,
+            PolarsError::SQLSyntax(_) => PolarsErrorKind::SQLSyntax,
+            PolarsError::StringCacheMismatch(_) => PolarsErrorKind::StringCacheMismatch,
+            PolarsError::StructFieldNotFound(_) => PolarsErrorKind::StructFieldNotFound,
+            PolarsError::IO { error, .. } => PolarsErrorKind::IO(error.kind()),
+            PolarsError::Context { error, .. }
+            | PolarsError::ExprContext { error, .. }
+            | PolarsError::Attached { error, .. } => error.kind(),
+            #[cfg(feature = "python")]
+            PolarsError::Python { .. } => PolarsErrorKind::ComputeError,
+        }
+    }
+
     pub fn context_trace(self) -> Self {
         use PolarsError::*;
         if !matches!(self, Context { .. } | ExprContext { .. } | Attached { .. }) {
@@ -879,7 +925,15 @@ pub mod __private {
 
 #[cfg(test)]
 mod tests {
-    use crate::{ErrString, PolarsError};
+    use crate::{ErrString, PolarsError, PolarsErrorKind};
+
+    #[test]
+    fn kind_through_context() {
+        let error = polars_err!(ShapeMismatch: "2 != 3")
+            .with_hint("reshape")
+            .context("concat".into());
+        assert_eq!(error.kind(), PolarsErrorKind::ShapeMismatch);
+    }
 
     #[test]
     fn test_polars_error_roundtrips_through_std_io_error() {

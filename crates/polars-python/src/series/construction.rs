@@ -261,11 +261,7 @@ fn convert_to_avs(
 /// Error for a failed (strict) Series construction from AnyValues.
 pub(crate) fn construction_error(err: PolarsError) -> PyErr {
     // Out-of-range values (eg: temporal values overflowing their time unit) raise as-is
-    let mut root = &err;
-    while let PolarsError::Context { error, .. } = root {
-        root = error;
-    }
-    if matches!(root, PolarsError::InvalidOperation(_)) {
+    if err.kind() == PolarsErrorKind::InvalidOperation {
         return PyPolarsErr::from(err).into();
     }
     PyTypeError::new_err(format!(

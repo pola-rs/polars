@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use object_store::ObjectMeta;
 use object_store::path::Path;
-use polars_error::{PolarsError, PolarsResult, polars_err};
+use polars_error::{PolarsError, PolarsErrorKind, PolarsResult, polars_err};
 use polars_io::cloud::CloudLocation;
 use polars_utils::pl_path::PlRefPath;
 
@@ -92,7 +92,7 @@ pub(super) fn local_list(
         }
     }
     let (root, prefix) = match checked_local_path(table, url, true) {
-        Err(PolarsError::IO { error, .. }) if error.kind() == ErrorKind::NotFound => {
+        Err(e) if e.kind() == PolarsErrorKind::IO(ErrorKind::NotFound) => {
             return Ok(Vec::new());
         },
         result => result?,

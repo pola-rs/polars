@@ -147,6 +147,7 @@ fn import_files(stream: ArrowArrayStream) -> PolarsResult<DataFrame> {
 #[cfg(test)]
 mod tests {
     use polars_arrow::datatypes::Field;
+    use polars_error::PolarsErrorKind;
     use polars_io_ext_ffi::common::{ArrowSchema, FfiResult, FfiStr};
     use polars_io_ext_ffi::delta_v1::{FfiRequest, Host, Output, Plugin};
 
@@ -308,7 +309,7 @@ mod tests {
         ] {
             assert!(matches!(
                 error(kind, io_kind),
-                PlanError::Polars(PolarsError::IO { error, .. }) if error.kind() == expected
+                PlanError::Polars(e) if e.kind() == PolarsErrorKind::IO(expected)
             ));
         }
         assert!(matches!(

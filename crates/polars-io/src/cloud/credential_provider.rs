@@ -700,7 +700,7 @@ mod python_impl {
     use std::hash::Hash;
     use std::sync::Arc;
 
-    use polars_error::{PolarsError, PolarsResult, polars_err, to_compute_err};
+    use polars_error::{PolarsResult, polars_err, to_compute_err};
     use polars_utils::pl_str::PlSmallStr;
     use polars_utils::python_function::PythonObject;
     use pyo3::exceptions::PyValueError;
@@ -876,15 +876,11 @@ mod python_impl {
                     })?;
 
                     if credentials.key_id.is_empty() {
-                        return Err(PolarsError::ComputeError(
-                            "aws_access_key_id was empty or not given".into(),
-                        ));
+                        return Err(polars_err!(ComputeError: "aws_access_key_id was empty or not given"));
                     }
 
                     if credentials.secret_key.is_empty() {
-                        return Err(PolarsError::ComputeError(
-                            "aws_secret_access_key was empty or not given".into(),
-                        ));
+                        return Err(polars_err!(ComputeError: "aws_secret_access_key was empty or not given"));
                     }
 
                     PolarsResult::Ok((ObjectStoreCredential::Aws(Arc::new(credentials)), expiry))
@@ -963,12 +959,7 @@ mod python_impl {
                     })?;
 
                     let Some(credentials) = credentials else {
-                        return Err(PolarsError::ComputeError(
-                            format!(
-                                "did not find a valid configuration key for azure, {VALID_KEYS_MSG}"
-                            )
-                            .into(),
-                        ));
+                        return Err(polars_err!(ComputeError: "did not find a valid configuration key for azure, {VALID_KEYS_MSG}"));
                     };
 
                     PolarsResult::Ok((ObjectStoreCredential::Azure(Arc::new(credentials)), expiry))
@@ -1045,9 +1036,7 @@ mod python_impl {
                     })?;
 
                     if credentials.bearer.is_empty() {
-                        return Err(PolarsError::ComputeError(
-                            "bearer was empty or not given".into(),
-                        ));
+                        return Err(polars_err!(ComputeError: "bearer was empty or not given"));
                     }
 
                     PolarsResult::Ok((ObjectStoreCredential::Gcp(Arc::new(credentials)), expiry))

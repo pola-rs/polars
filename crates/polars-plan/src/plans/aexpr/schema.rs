@@ -129,7 +129,7 @@ impl AExpr {
                 };
                 fields
                     .get_field(name)
-                    .ok_or_else(|| PolarsError::StructFieldNotFound(name.to_string().into()))
+                    .ok_or_else(|| polars_err!(StructFieldNotFound: name.to_string()))
             },
             Literal(sv) => Ok(match sv {
                 LiteralValue::Series(s) => s.field().into_owned(),

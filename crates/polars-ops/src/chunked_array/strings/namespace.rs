@@ -609,9 +609,7 @@ pub trait StringNameSpaceImpl: AsString {
                     .map(|m| byte_to_char_idx(s.as_bytes(), m.start()) as u32)
             })),
             Err(_) if !strict => Ok(UInt32Chunked::full_null(ca.name().clone(), ca.len())),
-            Err(e) => Err(PolarsError::ComputeError(
-                format!("Invalid regular expression: {e}").into(),
-            )),
+            Err(e) => Err(polars_err!(ComputeError: "Invalid regular expression: {e}")),
         }
     }
 

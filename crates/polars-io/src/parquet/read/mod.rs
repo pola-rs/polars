@@ -22,17 +22,18 @@ mod read_impl;
 mod reader;
 mod utils;
 
-const ROW_COUNT_OVERFLOW_ERR: PolarsError = PolarsError::ComputeError(ErrString::new_static(
-    "\
+fn row_count_overflow_err() -> PolarsError {
+    polars_err!(ComputeError: "\
 Parquet file produces more than pow(2, 32) rows; \
 consider compiling with polars-bigidx feature (pip install polars[rt64]), \
-or set 'streaming'",
-));
+or set 'streaming'")
+}
 
-#[cfg(feature = "cloud")]
 pub use async_impl::ParquetObjectStore;
 pub use options::{ParallelStrategy, ParquetOptions};
-use polars_error::{ErrString, PolarsError};
+use polars_error::PolarsError;
+#[cfg(feature = "cloud")]
+use polars_error::polars_err;
 pub use polars_parquet::arrow::read::infer_schema;
 pub use polars_parquet::read::FileMetadata;
 pub use read_impl::try_set_sorted_flag;

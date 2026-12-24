@@ -410,7 +410,7 @@ mod tests {
     fn ipc_writer_statistics_missing_column_error() {
         let schema = Schema::from_iter([Field::new("c".into(), DataType::Int64)]);
         let err = try_starter(&schema, false, &["missing"]).err().unwrap();
-        assert!(matches!(err, PolarsError::ColumnNotFound(_)), "{err}");
+        assert_eq!(err.kind(), PolarsErrorKind::ColumnNotFound, "{err}");
     }
 
     #[test]
@@ -422,7 +422,7 @@ mod tests {
         for name in ["s", "f"] {
             let err = try_starter(&schema, false, &[name]).err().unwrap();
             assert!(
-                matches!(err, PolarsError::InvalidOperation(_)),
+                err.kind() == PolarsErrorKind::InvalidOperation,
                 "{name}: {err}"
             );
         }

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use polars_error::PolarsError;
+use polars_error::{PolarsError, PolarsErrorKind};
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 
 type RecordedError = (String, Option<std::io::ErrorKind>);
@@ -80,8 +80,8 @@ pub fn polars_to_ffi_err(e: PolarsError) -> FfiError {
 
 /// Also returns the kind of an IO error.
 fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKind>) {
-    let io_kind = match &e {
-        PolarsError::IO { error, .. } => Some(error.kind()),
+    let io_kind = match e.kind() {
+        PolarsErrorKind::IO(kind) => Some(kind),
         _ => None,
     };
     let kind = match io_kind {

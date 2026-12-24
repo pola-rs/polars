@@ -8,7 +8,7 @@ use avro_schema::schema::Field as AvroField;
 
 mod deserialize;
 pub use deserialize::deserialize;
-use polars_error::{PolarsError, PolarsResult, polars_bail, polars_err};
+use polars_error::{PolarsErrorKind, PolarsResult, polars_bail, polars_err};
 
 mod nested;
 mod schema;
@@ -31,11 +31,11 @@ pub fn read_metadata<R: Read>(reader: &mut R) -> PolarsResult<FileMetadata> {
         bytes: Vec::new(),
     };
     // Like `avro_schema`, treat a header cut short as an invalid file, not an IO error.
-    let codec = read_codec(&mut header).map_err(|err| match err {
-        PolarsError::IO { error, .. } if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+    let codec = read_codec(&mut header).map_err(|err| match err.kind() {
+        PolarsErrorKind::IO(std::io::ErrorKind::UnexpectedEof) => {
             polars_err!(oos = "Avro header ends early")
         },
-        err => err,
+        _ => err,
     })?;
     if let Some(codec) = codec
         && !matches!(codec.as_slice(), b"null" | b"deflate" | b"snappy")

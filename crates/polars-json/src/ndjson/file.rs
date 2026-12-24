@@ -17,9 +17,9 @@ fn read_rows<R: BufRead>(reader: &mut R, rows: &mut [String], limit: usize) -> P
     for row in rows.iter_mut() {
         loop {
             row.clear();
-            let _ = reader.read_line(row).map_err(|e| {
-                PolarsError::ComputeError(format!("{e} at line {row_number}").into())
-            })?;
+            let _ = reader
+                .read_line(row)
+                .map_err(|e| polars_err!(ComputeError: "{e} at line {row_number}"))?;
             if row.is_empty() {
                 break;
             }
@@ -91,8 +91,7 @@ fn parse_value<'a>(scratch: &'a mut Vec<u8>, val: &[u8]) -> PolarsResult<Borrowe
     scratch.extend_from_slice(val);
     // 0 because it is row by row
 
-    simd_json::to_borrowed_value(scratch)
-        .map_err(|e| PolarsError::ComputeError(format!("{e}").into()))
+    simd_json::to_borrowed_value(scratch).map_err(|e| polars_err!(ComputeError: "{e}"))
 }
 
 /// Infers the [`ArrowDataType`] from an NDJSON file, optionally only using `number_of_rows` rows.
@@ -105,9 +104,9 @@ pub fn iter_unique_dtypes<R: std::io::BufRead>(
     number_of_rows: Option<NonZeroUsize>,
 ) -> PolarsResult<impl Iterator<Item = ArrowDataType>> {
     if reader.fill_buf().map(|b| b.is_empty())? {
-        return Err(PolarsError::ComputeError(
-            "Cannot infer NDJSON types on empty reader because empty string is not a valid JSON value".into(),
-        ));
+        return Err(
+            polars_err!(ComputeError: "Cannot infer NDJSON types on empty reader because empty string is not a valid JSON value"),
+        );
     }
 
     let rows = vec!["".to_string(); 1]; // 1 <=> read row by row

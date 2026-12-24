@@ -9,7 +9,7 @@ use object_store::path::Path;
 use object_store::{GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt};
 #[cfg(feature = "delta")]
 use polars_error::to_compute_err;
-use polars_error::{PolarsError, PolarsResult, polars_bail};
+use polars_error::{PolarsErrorKind, PolarsResult, polars_bail};
 use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
@@ -187,8 +187,10 @@ impl TableStorage {
         #[cfg(not(feature = "delta"))]
         let confined_path: Option<PolarsResult<Path>> = None;
         let path = match confined_path.unwrap_or_else(|| object_path(&url, &prefix)) {
-            Err(PolarsError::IO { error, .. })
-                if is_list && is_local && error.kind() == std::io::ErrorKind::NotFound =>
+            Err(e)
+                if is_list
+                    && is_local
+                    && e.kind() == PolarsErrorKind::IO(std::io::ErrorKind::NotFound) =>
             {
                 return Ok(None);
             },

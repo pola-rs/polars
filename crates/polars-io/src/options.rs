@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use polars_core::schema::Schema;
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::{PolarsResult, polars_err};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
 #[cfg(feature = "serde")]
@@ -90,9 +90,7 @@ impl ExternalCompression {
             "uncompressed" => Ok(Self::Uncompressed),
             "gzip" => Ok(Self::Gzip { level }),
             "zstd" => Ok(Self::Zstd { level }),
-            _ => Err(PolarsError::InvalidOperation(
-                format!("Invalid compression format: ({value})").into(),
-            )),
+            _ => Err(polars_err!(InvalidOperation: "Invalid compression format: ({value})")),
         }
     }
 }

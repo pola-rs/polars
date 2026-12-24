@@ -735,12 +735,7 @@ fn build_upcast_node_list(
                                     || dtype_right.is_primitive_numeric())
                             {
                                 get_numeric_upcast_supertype_lossless(&dtype_left, &dtype_right)
-                                    .ok_or(PolarsError::SchemaMismatch(
-                                        format!(
-                                            "'join_where' cannot compare {dtype_left:?} with {dtype_right:?}"
-                                        )
-                                        .into(),
-                                    ))
+                                    .ok_or_else(|| polars_err!(SchemaMismatch: "'join_where' cannot compare {dtype_left:?} with {dtype_right:?}"))
                             } else {
                                 try_get_supertype(&dtype_left, &dtype_right)
                             }?;

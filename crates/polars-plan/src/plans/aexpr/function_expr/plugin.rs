@@ -153,7 +153,7 @@ fn get_lib(lib: &PluginLib) -> PolarsResult<Arc<LoadedPlugin>> {
                 path: PathBuf::from(&load_path),
                 source: std::io::Error::other(e),
             };
-            PolarsError::ComputeError(format!("error loading dynamic library: {err}").into())
+            polars_err!(ComputeError: "error loading dynamic library: {err}")
         })?
     };
     let version_function: libloading::Symbol<unsafe extern "C" fn() -> u32> = unsafe {

@@ -111,8 +111,8 @@ impl PySeries {
         let s = self.series.read();
         let av = match s.get(index) {
             Ok(v) => v,
-            Err(PolarsError::OutOfBounds(err)) => {
-                return Err(PyIndexError::new_err(err.to_string()));
+            Err(e) if e.kind() == PolarsErrorKind::OutOfBounds => {
+                return Err(PyIndexError::new_err(e.to_string()));
             },
             Err(e) => return Err(PyPolarsErr::from(e).into()),
         };

@@ -523,7 +523,7 @@ fn align_null_columns(mut a: DataFrame, mut b: DataFrame) -> PolarsResult<(DataF
 /// timeouts and cancelled queries are the user's limits: a retry would only defeat them.
 pub fn is_transient(error: &polars_error::PolarsError) -> bool {
     // The plugin's own errors (bad arguments, values it can't read): never the server's.
-    if matches!(error, polars_error::PolarsError::InvalidOperation(_)) {
+    if error.kind() == polars_error::PolarsErrorKind::InvalidOperation {
         return false;
     }
     // Drivers echo their input (a DSN, which holds `connect_timeout=`; a value or name):

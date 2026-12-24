@@ -3,7 +3,7 @@ use polars::series::Series;
 use polars_arrow::array::{MutableBinaryViewArray, Utf8ViewArray};
 use polars_buffer::Buffer;
 use polars_core::frame::DataFrame;
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::{PolarsResult, polars_err};
 use polars_utils::python_function::PythonObject;
 use pyo3::types::{PyAnyMethods, PyModule};
 use pyo3::{PyErr, intern};
@@ -51,10 +51,7 @@ pub fn call(callback: &PythonObject, paths: Buffer<PlRefPath>) -> PolarsResult<O
         // Unwrap to Rust
         let py_pydf = result_wrapped.getattr(py, "_df").map_err(|_| {
             let pytype = result_wrapped.bind(py).get_type();
-            PolarsError::ComputeError(
-                format!("expected the deletion vector callback to return a 'DataFrame', got a '{pytype}'",)
-                    .into(),
-            )
+            polars_err!(ComputeError: "expected the deletion vector callback to return a 'DataFrame', got a '{pytype}'")
         })?;
 
         let pydf = py_pydf.extract::<PyDataFrame>(py).map_err(PyErr::from)?;
