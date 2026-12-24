@@ -24,7 +24,7 @@ use polars_parquet::read::{ColumnChunkMetadata, Filter, PredicateFilter, Primiti
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::{IdxSize, UnitVec};
 
-use super::passes::{Selectivity, keeps_most_rows, plan_passes, promote};
+use super::passes::{Passes, Selectivity, keeps_most_rows, plan_passes, promote};
 use super::row_group_data_fetch::RowGroupData;
 use super::statistics::RuntimeRangeSkipper;
 use crate::nodes::io_sources::parquet::projection::ArrowFieldProjection;
@@ -124,8 +124,8 @@ pub(super) struct RowGroupDecoder {
     pub(super) rest_field_indices: Arc<[usize]>,
     /// The predicate columns decoded in each pass over a row group, as indices into
     /// `predicate_columns`; the last pass also decodes `rest_field_indices`. Rows a
-    /// pass rejects are not decoded by the next. Replanned after every row group.
-    pub(super) passes: Mutex<Arc<Vec<Vec<usize>>>>,
+    /// pass rejects are not decoded by the next. Shared with the other files in the scan.
+    pub(super) passes: Arc<Passes>,
     /// Indices into `projected_arrow_fields. This must be sorted.
     pub(super) non_predicate_field_indices: Arc<[usize]>,
     /// Per projected field: whether it is only read to evaluate the predicate, so that it is not
