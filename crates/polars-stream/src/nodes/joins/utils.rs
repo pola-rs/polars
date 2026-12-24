@@ -244,7 +244,7 @@ impl SpillFrameSearchBuffer {
 
     fn gc(&mut self) {
         while let Some((_, frame)) = self.sfs_at_offsets.first_key_value()
-            && self.skip_rows > frame.height()
+            && self.skip_rows >= frame.height()
         {
             let (_, gc_frame) = self.sfs_at_offsets.pop_first().unwrap();
             self.skip_rows -= gc_frame.height();
@@ -597,5 +597,20 @@ mod tests {
             start = end;
         }
         assert_eq!(start, 1000);
+        assert!(buf.sfs_at_offsets.is_empty());
+    }
+
+    #[test]
+    fn test_split_at_exact_frame_boundary_frees_frames() {
+        let mut buf = buffer(3, 10);
+        let first = buf.split_at(10);
+        assert_eq!(keys(&first), (0..10).collect::<Vec<_>>());
+        assert_eq!(buf.sfs_at_offsets.len(), 2);
+        assert_eq!(keys(&buf), (10..30).collect::<Vec<_>>());
+
+        let rest = buf.split_at(20);
+        assert_eq!(keys(&rest), (10..30).collect::<Vec<_>>());
+        assert!(buf.is_empty());
+        assert!(buf.sfs_at_offsets.is_empty());
     }
 }

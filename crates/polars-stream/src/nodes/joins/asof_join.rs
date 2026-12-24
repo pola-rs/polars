@@ -23,7 +23,7 @@ use crate::DEFAULT_DISTRIBUTOR_BUFFER_SIZE;
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
 use crate::metrics::NodeMetricsRegistry;
-use crate::morsel::{Morsel, MorselSeq, SourceToken};
+use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::nodes::ComputeNode;
 use crate::nodes::joins::utils::{
     JoinPayload, SpillFrameSearchBuffer, stop_and_take_pipe_contents,
@@ -280,6 +280,7 @@ impl ComputeNode for AsOfJoinNode {
                 let output_seq = &mut self.output_seq;
                 let last_non_null_row_left = &mut self.last_non_null_row_left;
                 let last_non_null_row_right = &mut self.last_non_null_row_right;
+                let ideal_morsel_size = get_ideal_morsel_size().max(1);
                 join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                     distribute_work_task(
                         recv_left,
@@ -290,6 +291,7 @@ impl ComputeNode for AsOfJoinNode {
                         output_seq,
                         last_non_null_row_left,
                         last_non_null_row_right,
+                        ideal_morsel_size,
                         params,
                     )
                     .await
@@ -318,10 +320,12 @@ async fn distribute_work_task(
     output_seq: &mut MorselSeq,
     last_non_null_row_left: &mut Option<DataFrame>,
     last_non_null_row_right: &mut Option<DataFrame>,
+    ideal_morsel_size: usize,
     params: &AsOfJoinParams,
 ) -> PolarsResult<()> {
     let source_token = SourceToken::new();
     let right_done = recv_right.is_none();
+    let ideal_morsel_size = ideal_morsel_size.max(1);
 
     loop {
         if source_token.stop_requested() {
@@ -334,13 +338,13 @@ async fn distribute_work_task(
             return Ok(());
         }
 
-        let (left_df, st) = if let Some(df) = left_buffer.pop_front() {
-            (df, source_token.clone())
+        let mut left_df = if let Some(df) = left_buffer.pop_front() {
+            df
         } else if let Some(ref mut recv) = recv_left
             && let Ok(m) = recv.recv().await
         {
-            let (sf, _, st, _) = m.into_inner();
-            (sf.into_df().await, st)
+            let (sf, _, _, _) = m.into_inner();
+            sf.into_df().await
         } else {
             right_buffer
                 .stop_and_buffer_from_pipe(recv_right.as_mut())
@@ -348,7 +352,106 @@ async fn distribute_work_task(
             return Ok(());
         };
 
-        while need_more_right_side(&left_df, right_buffer, params).await? && !right_done {
+        let mut next_split_threshold = ideal_morsel_size;
+        while !right_done
+            && find_right_needed_end(&left_df, right_buffer, params)
+                .await?
+                .is_none()
+        {
+            if right_buffer.height() >= next_split_threshold {
+                let split_idx = find_ready_left_prefix(&left_df, right_buffer, params).await?;
+                if split_idx > 0 && split_idx < left_df.height() {
+                    let left_chunk = left_df.slice(Slice::head(split_idx));
+                    let left_rest = left_df.slice((split_idx, left_df.height() - split_idx));
+
+                    if params.as_of_options().check_sortedness {
+                        check_left_continuity(last_non_null_row_left, &left_chunk, params)?;
+                    }
+                    if !params.as_of_options().check_sortedness {
+                        prune_right_side(
+                            &left_chunk,
+                            right_buffer,
+                            0,
+                            last_non_null_row_right,
+                            params,
+                        )
+                        .await?;
+                    }
+
+                    let right_send_end = find_right_needed_end(&left_chunk, right_buffer, params)
+                        .await?
+                        .unwrap_or(right_buffer.height());
+                    let right_slice = right_buffer.slice(0, right_send_end);
+
+                    if distributor
+                        .send((left_chunk, right_slice, *output_seq, source_token.clone()))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    *output_seq = output_seq.successor();
+
+                    let prune_idx =
+                        find_right_prune_start(&left_rest, right_buffer, 0, params).await?;
+                    let prune_idx = if params.as_of_options().check_sortedness {
+                        // Only prune rows included in `right_slice` so workers check sortedness of
+                        // every retained right row before it is discarded.
+                        prune_idx.min(right_send_end)
+                    } else {
+                        prune_idx
+                    };
+                    prune_right_side_at(
+                        right_buffer,
+                        prune_idx,
+                        false,
+                        last_non_null_row_right,
+                        params,
+                    )
+                    .await?;
+
+                    left_df = left_rest;
+                    if source_token.stop_requested() {
+                        left_buffer.push_front(left_df);
+                        for sf in stop_and_take_pipe_contents(recv_left.as_mut()).await {
+                            left_buffer.push_back(sf.into_df().await);
+                        }
+                        right_buffer
+                            .stop_and_buffer_from_pipe(recv_right.as_mut())
+                            .await;
+                        return Ok(());
+                    }
+                    next_split_threshold = ideal_morsel_size;
+                    continue;
+                } else if split_idx == left_df.height() {
+                    break;
+                }
+
+                // No prefix of `left_df` is ready yet; discard leading right rows strictly before
+                // `left_df[0]` so unmatched leading groups/keys do not accumulate unboundedly.
+                let old_right_height = right_buffer.height();
+                let prune_idx = find_right_prune_start(&left_df, right_buffer, 0, params).await?;
+                if prune_idx > 0 {
+                    prune_right_side_at(
+                        right_buffer,
+                        prune_idx,
+                        true,
+                        last_non_null_row_right,
+                        params,
+                    )
+                    .await?;
+                }
+                if right_buffer.height() < old_right_height {
+                    next_split_threshold = ideal_morsel_size
+                        .max(right_buffer.height().saturating_add(ideal_morsel_size));
+                } else {
+                    next_split_threshold = right_buffer
+                        .height()
+                        .saturating_mul(2)
+                        .max(ideal_morsel_size);
+                }
+            }
+
             if let Some(ref mut recv) = recv_right
                 && let Ok(morsel_right) = recv.recv().await
             {
@@ -375,7 +478,12 @@ async fn distribute_work_task(
             prune_right_side(&left_df, right_buffer, 0, last_non_null_row_right, params).await?;
         }
         if distributor
-            .send((left_df.clone(), right_buffer.clone(), *output_seq, st))
+            .send((
+                left_df.clone(),
+                right_buffer.clone(),
+                *output_seq,
+                source_token.clone(),
+            ))
             .await
             .is_err()
         {
@@ -442,12 +550,21 @@ async fn check_right_continuity(
         .select(sorted_by_cols.clone())?;
     let before_split = df.slice(Slice::head(split_at_idx));
     let after_split = df.slice((split_at_idx, df.height() - split_at_idx));
-    let last_non_null = before_split.column(key_col_name)?.last_non_null();
-    let first_non_null = after_split.column(key_col_name)?.first_non_null();
-    let before_split_point_row = last_non_null
+    let first_before_non_null = before_split.column(key_col_name)?.first_non_null();
+    let last_before_non_null = before_split.column(key_col_name)?.last_non_null();
+    let first_after_non_null = after_split.column(key_col_name)?.first_non_null();
+    let first_before_row = first_before_non_null.map(|pos| before_split.slice((pos, 1)));
+    check_continuity(
+        last_non_null_row.clone(),
+        first_before_row,
+        sorted_by_cols.clone(),
+        sorted_by_descending.clone(),
+        sorted_by_nulls_last.clone(),
+    )?;
+    let before_split_point_row = last_before_non_null
         .map(|pos| before_split.slice((pos, 1)))
         .or(last_non_null_row.clone());
-    let after_split_point_row = first_non_null.map(|pos| after_split.slice((pos, 1)));
+    let after_split_point_row = first_after_non_null.map(|pos| after_split.slice((pos, 1)));
     check_continuity(
         before_split_point_row.clone(),
         after_split_point_row,
@@ -488,17 +605,152 @@ where
     Ok(())
 }
 
-/// Do we need more values on the right side before we can compute the AsOf join
-/// between the right side and the complete left side?
-async fn need_more_right_side(
+enum ReadyKeyBound {
+    /// No row in the trailing right group is ready (only strictly earlier groups).
+    None,
+    /// Rows in the trailing right group with `left_key < bound` are ready.
+    Lt(AnyValue<'static>),
+    /// Rows in the trailing right group with `left_key <= bound` are ready.
+    Le(AnyValue<'static>),
+}
+
+/// Find the length of the longest prefix of `left` whose right-side match window
+/// is already completely contained in `right`.
+async fn find_ready_left_prefix(
     left: &DataFrame,
     right: &SpillFrameSearchBuffer,
     params: &AsOfJoinParams,
-) -> PolarsResult<bool> {
+) -> PolarsResult<usize> {
+    if left.height() == 0 || right.height() == 0 {
+        return Ok(0);
+    }
+
+    let right_last_idx = right.height() - 1;
+    let mut right_last_by = Vec::with_capacity(params.right_by().len());
+    for right_by in params.right_by() {
+        // SAFETY: We checked above that `right.height() > 0`.
+        right_last_by.push(unsafe { right.get_unchecked(right_by, right_last_idx).await });
+    }
+
+    // SAFETY: We checked above that `right.height() > 0`.
+    let right_last_key = unsafe {
+        right
+            .get_unchecked(params.right.key_col(), right_last_idx)
+            .await
+    };
+    let options = params.as_of_options();
+    let key_bound = match (options.strategy, options.allow_eq) {
+        (Forward, true) | (Backward, false) => ReadyKeyBound::Le(right_last_key),
+        (Forward, false) | (Backward, true) => ReadyKeyBound::Lt(right_last_key),
+        (Nearest, _) => {
+            let mut group_start = 0;
+            let mut group_end = right.height();
+            for ((right_by, last_val), (&descending, &nulls_last)) in params
+                .right_by()
+                .iter()
+                .zip(&right_last_by)
+                .zip(params.by_descending.iter().zip(&params.by_nulls_last))
+            {
+                let cmp = move |a: &AnyValue<'_>, b: &AnyValue<'_>| {
+                    reorder_cmp(a, b, descending, nulls_last)
+                };
+                group_start = right
+                    .binary_search(
+                        |x| cmp(x, last_val).is_ge(),
+                        right_by,
+                        group_start..group_end,
+                    )
+                    .await;
+                group_end = right
+                    .binary_search(
+                        |x| cmp(x, last_val).is_gt(),
+                        right_by,
+                        group_start..group_end,
+                    )
+                    .await;
+            }
+            let last_key_run_start = right
+                .binary_search(
+                    |x| *x >= right_last_key,
+                    params.right.key_col(),
+                    group_start..group_end,
+                )
+                .await;
+            if last_key_run_start > group_start {
+                // SAFETY: `group_start < last_key_run_start <= group_end <= right.height()`.
+                let prev_key = unsafe {
+                    right
+                        .get_unchecked(params.right.key_col(), last_key_run_start - 1)
+                        .await
+                };
+                ReadyKeyBound::Lt(prev_key)
+            } else {
+                ReadyKeyBound::None
+            }
+        },
+    };
+
+    let left_by_cols: Vec<&Series> = params
+        .left_by()
+        .iter()
+        .map(|name| Ok(left.column(name)?.as_materialized_series()))
+        .collect::<PolarsResult<_>>()?;
+    let left_key_col = left.column(params.left.key_col())?.as_materialized_series();
+
+    let is_row_ready = |idx: usize| -> bool {
+        for ((col, right_val), (&descending, &nulls_last)) in left_by_cols
+            .iter()
+            .zip(&right_last_by)
+            .zip(params.by_descending.iter().zip(&params.by_nulls_last))
+        {
+            // SAFETY: `idx < left.height()`.
+            let left_val = unsafe { col.get_unchecked(idx) };
+            match reorder_cmp(&left_val, right_val, descending, nulls_last) {
+                Ordering::Less => return true,
+                Ordering::Greater => return false,
+                Ordering::Equal => {},
+            }
+        }
+        match &key_bound {
+            ReadyKeyBound::None => false,
+            ReadyKeyBound::Lt(bound) => {
+                // SAFETY: `idx < left.height()`.
+                let left_val = unsafe { left_key_col.get_unchecked(idx) };
+                left_val < *bound
+            },
+            ReadyKeyBound::Le(bound) => {
+                // SAFETY: `idx < left.height()`.
+                let left_val = unsafe { left_key_col.get_unchecked(idx) };
+                left_val <= *bound
+            },
+        }
+    };
+
+    let mut lower = 0;
+    let mut upper = left.height();
+    while lower < upper {
+        let mid = lower + (upper - lower) / 2;
+        if is_row_ready(mid) {
+            lower = mid + 1;
+        } else {
+            upper = mid;
+        }
+    }
+    Ok(lower)
+}
+
+/// Returns `Some(right_end)` (exclusive end index in `right`) if `right` already
+/// contains all rows needed to compute the AsOf join for the complete `left`, or
+/// `None` if more right-side rows are required.
+async fn find_right_needed_end(
+    left: &DataFrame,
+    right: &SpillFrameSearchBuffer,
+    params: &AsOfJoinParams,
+) -> PolarsResult<Option<usize>> {
     if left.height() == 0 {
-        return Ok(false);
+        return Ok(Some(0));
     } else if right.height() == 0 {
-        return Ok(true);
+        return Ok(None);
     }
 
     let options = params.as_of_options();
@@ -520,9 +772,9 @@ async fn need_more_right_side(
             .binary_search(|x| cmp(x, &left_last_group).is_gt(), right_by, start..end)
             .await;
         if start >= right.height() {
-            return Ok(true);
+            return Ok(None);
         } else if end < right.height() {
-            return Ok(false);
+            return Ok(Some(end));
         }
     }
 
@@ -530,26 +782,52 @@ async fn need_more_right_side(
     // SAFETY: We checked earlier that the dataframes are not empty
     let left_last_val = unsafe { left_key.get_unchecked(left_key.len() - 1) };
     let right_range_end = match (options.strategy, options.allow_eq) {
-        (Forward, true) | (Backward, false) => {
-            right
+        (Forward, true) => {
+            let idx = right
                 .binary_search(|x| *x >= left_last_val, params.right.key_col(), start..end)
-                .await
+                .await;
+            if idx >= right.height() {
+                return Ok(None);
+            }
+            idx + 1
         },
-        (Forward, false) | (Backward, true) => {
-            right
+        (Backward, false) => {
+            let idx = right
+                .binary_search(|x| *x >= left_last_val, params.right.key_col(), start..end)
+                .await;
+            if idx >= right.height() {
+                return Ok(None);
+            }
+            idx
+        },
+        (Forward, false) => {
+            let idx = right
                 .binary_search(|x| *x > left_last_val, params.right.key_col(), start..end)
-                .await
+                .await;
+            if idx >= right.height() {
+                return Ok(None);
+            }
+            idx + 1
+        },
+        (Backward, true) => {
+            let idx = right
+                .binary_search(|x| *x > left_last_val, params.right.key_col(), start..end)
+                .await;
+            if idx >= right.height() {
+                return Ok(None);
+            }
+            idx
         },
         (Nearest, _) => {
             let first_greater = right
                 .binary_search(|x| *x > left_last_val, params.right.key_col(), start..end)
                 .await;
             if first_greater >= right.height() {
-                return Ok(true);
+                return Ok(None);
             }
             // In the Nearest case, there may be a chunk of consecutive equal
-            // values following the match value on the left side.  In this case,
-            // the AsOf join is greedy and should until the *end* of that chunk.
+            // values following the match value on the left side. In this case,
+            // the AsOf join is greedy and should include until the *end* of that chunk.
 
             // SAFETY: We just checked that first_greater is in bounds
             let first_greater_val = unsafe {
@@ -557,29 +835,30 @@ async fn need_more_right_side(
                     .get_unchecked(params.right.key_col(), first_greater)
                     .await
             };
-            right
+            let idx = right
                 .binary_search(
                     |x| *x > first_greater_val,
                     params.right.key_col(),
                     first_greater..end,
                 )
-                .await
+                .await;
+            if idx >= right.height() {
+                return Ok(None);
+            }
+            idx
         },
     };
-    Ok(right_range_end >= right.height())
+    Ok(Some(right_range_end))
 }
 
-/// Prune right-side rows that are no longer needed using a specific left row as the
-/// pruning reference point.
-async fn prune_right_side(
+async fn find_right_prune_start(
     left: &DataFrame,
-    right: &mut SpillFrameSearchBuffer,
+    right: &SpillFrameSearchBuffer,
     left_row_idx: usize,
-    last_non_null_row: &mut Option<DataFrame>,
     params: &AsOfJoinParams,
-) -> PolarsResult<()> {
+) -> PolarsResult<usize> {
     if left.height() == 0 || right.height() == 0 {
-        return Ok(());
+        return Ok(0);
     }
 
     let mut start = 0;
@@ -603,18 +882,66 @@ async fn prune_right_side(
     let left_key = left.column(params.left.key_col())?.as_materialized_series();
     // SAFETY: We checked earlier that the dataframes are not empty
     let key_val = unsafe { left_key.get_unchecked(left_row_idx) };
-    let mut right_range_start = right
-        .binary_search(|x| *x >= key_val, params.right.key_col(), start..end)
-        .await;
-    if matches!(params.as_of_options().strategy, Backward | Nearest) {
+    let options = params.as_of_options();
+    let mut right_range_start = match (options.strategy, options.allow_eq) {
+        (Forward, false) => {
+            right
+                .binary_search(|x| *x > key_val, params.right.key_col(), start..end)
+                .await
+        },
+        _ => {
+            right
+                .binary_search(|x| *x >= key_val, params.right.key_col(), start..end)
+                .await
+        },
+    };
+    if matches!(options.strategy, Backward | Nearest) {
         right_range_start = right_range_start.saturating_sub(1).max(start);
     }
+    Ok(right_range_start)
+}
 
-    if params.as_of_options().check_sortedness {
-        check_right_continuity(last_non_null_row, right, right_range_start, params).await?;
+async fn prune_right_side_at(
+    right: &mut SpillFrameSearchBuffer,
+    split_at_idx: usize,
+    check_dropped_sorted: bool,
+    last_non_null_row: &mut Option<DataFrame>,
+    params: &AsOfJoinParams,
+) -> PolarsResult<()> {
+    if right.height() == 0 {
+        return Ok(());
     }
-    right.split_at(right_range_start);
+    if params.as_of_options().check_sortedness {
+        check_right_continuity(last_non_null_row, right, split_at_idx, params).await?;
+    }
+    let dropped = right.split_at(split_at_idx);
+    if check_dropped_sorted && params.as_of_options().check_sortedness && !dropped.is_empty() {
+        let dropped_df = dropped.into_df().await;
+        check_df_sorted(
+            &dropped_df,
+            params.right_by(),
+            params.right.key_col(),
+            params,
+        )?;
+    }
     Ok(())
+}
+
+/// Prune right-side rows that are no longer needed using a specific left row as the
+/// pruning reference point.
+async fn prune_right_side(
+    left: &DataFrame,
+    right: &mut SpillFrameSearchBuffer,
+    left_row_idx: usize,
+    last_non_null_row: &mut Option<DataFrame>,
+    params: &AsOfJoinParams,
+) -> PolarsResult<()> {
+    if left.height() == 0 || right.height() == 0 {
+        return Ok(());
+    }
+
+    let right_range_start = find_right_prune_start(left, right, left_row_idx, params).await?;
+    prune_right_side_at(right, right_range_start, false, last_non_null_row, params).await
 }
 
 async fn compute_and_emit_task(
@@ -948,4 +1275,984 @@ fn check_df_sorted(
 
 fn not_sorted_err() -> PolarsError {
     polars_err!(InvalidOperation: "argument in operation 'asof_join' is not sorted, please sort the 'expr/series/column' first")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use polars_core::df;
+    use polars_core::runtime::ASYNC;
+    use polars_ooc::SpillFrame;
+
+    use super::*;
+    use crate::pipe::port_channel;
+
+    struct RunStats {
+        out: DataFrame,
+        dispatches: usize,
+        max_dispatched_right_rows: usize,
+        right_rows_pushed_before_first_dispatch: usize,
+        total_right_rows_pushed: usize,
+    }
+
+    fn make_params(
+        by: &[&str],
+        by_descending: Vec<bool>,
+        by_nulls_last: Vec<bool>,
+        strategy: AsofStrategy,
+        allow_eq: bool,
+        tolerance: Option<Scalar>,
+        check_sortedness: bool,
+    ) -> AsOfJoinParams {
+        let by_cols: Option<Vec<PlSmallStr>> =
+            (!by.is_empty()).then(|| by.iter().map(|&s| PlSmallStr::from_str(s)).collect());
+        let options = AsOfOptions {
+            strategy,
+            tolerance,
+            tolerance_str: None,
+            left_by: by_cols.clone(),
+            right_by: by_cols,
+            allow_eq,
+            check_sortedness,
+        };
+        AsOfJoinParams {
+            left: AsOfJoinSideParams {
+                on: PlSmallStr::from_static("time"),
+                tmp_key_col: None,
+            },
+            right: AsOfJoinSideParams {
+                on: PlSmallStr::from_static("time"),
+                tmp_key_col: None,
+            },
+            by_descending,
+            by_nulls_last,
+            args: JoinArgs::new(JoinType::AsOf(Box::new(options))),
+            payloads: None,
+        }
+    }
+
+    fn compute_expected(
+        left_df: DataFrame,
+        right_df: DataFrame,
+        params: &AsOfJoinParams,
+    ) -> DataFrame {
+        let right_schema = right_df.schema().clone();
+        ASYNC.block_on(async {
+            let mut full_buf = SpillFrameSearchBuffer::empty_with_schema(
+                right_schema,
+                RandomSpillContext::new("expected".into(), None, None),
+            );
+            full_buf
+                .push_sf(SpillFrame::new_unregistered(right_df))
+                .await;
+            let mut s1 = ScratchVec::default();
+            let mut s2 = ScratchVec::default();
+            compute_asof_join(left_df, full_buf, params, &mut s1, &mut s2)
+                .await
+                .unwrap()
+        })
+    }
+
+    fn slice_into_morsels(df: &DataFrame, chunk_rows: usize) -> Vec<DataFrame> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset < df.height() {
+            let len = chunk_rows.min(df.height() - offset);
+            out.push(df.slice((offset, len)));
+            offset += len;
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_phase(
+        phase_left: Option<Vec<DataFrame>>,
+        phase_right: Option<Vec<DataFrame>>,
+        left_buffer: &mut VecDeque<DataFrame>,
+        right_buffer: &mut SpillFrameSearchBuffer,
+        output_seq: &mut MorselSeq,
+        last_left: &mut Option<DataFrame>,
+        last_right: &mut Option<DataFrame>,
+        right_rows_pushed: &AtomicUsize,
+        ideal_morsel_size: usize,
+        num_workers: usize,
+        stop_after_dispatches: Option<usize>,
+        params: &AsOfJoinParams,
+    ) -> PolarsResult<(Vec<(MorselSeq, DataFrame)>, usize, usize, Option<usize>)> {
+        let (mut send_left, recv_left) = match phase_left {
+            Some(morsels) => {
+                let (s, r) = port_channel(None);
+                (Some((s, morsels)), Some(r))
+            },
+            None => (None, None),
+        };
+        let (mut send_right, recv_right) = match phase_right {
+            Some(morsels) => {
+                let (s, r) = port_channel(None);
+                (Some((s, morsels)), Some(r))
+            },
+            None => (None, None),
+        };
+        let (distributor, dist_recvs) = dc::distributor_channel(num_workers, 2);
+
+        let left_producer = async move {
+            if let Some((mut s, morsels)) = send_left.take() {
+                let st = SourceToken::new();
+                for (i, df) in morsels.into_iter().enumerate() {
+                    if st.stop_requested() {
+                        break;
+                    }
+                    let m = Morsel::new_unregistered(df, MorselSeq::new(i as u64), st.clone());
+                    if s.send(m).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        };
+
+        let right_producer = async move {
+            if let Some((mut s, morsels)) = send_right.take() {
+                let st = SourceToken::new();
+                for (i, df) in morsels.into_iter().enumerate() {
+                    if st.stop_requested() {
+                        break;
+                    }
+                    let h = df.height();
+                    let m = Morsel::new_unregistered(df, MorselSeq::new(i as u64), st.clone());
+                    if s.send(m).await.is_err() {
+                        break;
+                    }
+                    right_rows_pushed.fetch_add(h, AtomicOrdering::SeqCst);
+                }
+            }
+        };
+
+        let dist_task = distribute_work_task(
+            recv_left,
+            recv_right,
+            distributor,
+            left_buffer,
+            right_buffer,
+            output_seq,
+            last_left,
+            last_right,
+            ideal_morsel_size,
+            params,
+        );
+
+        let dispatched_count = AtomicUsize::new(0);
+        let first_pushed = AtomicUsize::new(usize::MAX);
+        let max_right = AtomicUsize::new(0);
+
+        let workers_fut = futures::future::try_join_all(dist_recvs.into_iter().map(|mut recv| {
+            let dispatched_count = &dispatched_count;
+            let first_pushed = &first_pushed;
+            let max_right = &max_right;
+            async move {
+                let mut local_out = Vec::new();
+                let mut s1 = ScratchVec::default();
+                let mut s2 = ScratchVec::default();
+                while let Ok((left_df, right_dfsb, seq, st)) = recv.recv().await {
+                    let count = dispatched_count.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    let _ = first_pushed.compare_exchange(
+                        usize::MAX,
+                        right_rows_pushed.load(AtomicOrdering::SeqCst),
+                        AtomicOrdering::SeqCst,
+                        AtomicOrdering::SeqCst,
+                    );
+                    max_right.fetch_max(right_dfsb.height(), AtomicOrdering::SeqCst);
+                    if let Some(limit) = stop_after_dispatches
+                        && count >= limit
+                    {
+                        st.stop();
+                    }
+                    let out =
+                        compute_asof_join(left_df, right_dfsb, params, &mut s1, &mut s2).await?;
+                    local_out.push((seq, out));
+                }
+                PolarsResult::Ok(local_out)
+            }
+        }));
+
+        let (_, _, dist_res, workers_res) =
+            futures::join!(left_producer, right_producer, dist_task, workers_fut);
+        dist_res?;
+        let mut phase_outputs: Vec<(MorselSeq, DataFrame)> =
+            workers_res?.into_iter().flatten().collect();
+        phase_outputs.sort_by_key(|(seq, _)| *seq);
+        for pair in phase_outputs.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "MorselSeq must be strictly increasing"
+            );
+        }
+        let phase_first_pushed = match first_pushed.load(AtomicOrdering::SeqCst) {
+            usize::MAX => None,
+            v => Some(v),
+        };
+        Ok((
+            phase_outputs,
+            max_right.load(AtomicOrdering::SeqCst),
+            dispatched_count.load(AtomicOrdering::SeqCst),
+            phase_first_pushed,
+        ))
+    }
+
+    fn run_distribute(
+        left_morsels: Vec<DataFrame>,
+        right_morsels: Vec<DataFrame>,
+        right_schema: Arc<Schema>,
+        ideal_morsel_size: usize,
+        num_workers: usize,
+        stop_after_dispatches: Option<usize>,
+        params: &AsOfJoinParams,
+    ) -> PolarsResult<RunStats> {
+        ASYNC.block_on(async move {
+            let mut left_buffer = VecDeque::new();
+            let mut right_buffer = SpillFrameSearchBuffer::empty_with_schema(
+                right_schema,
+                RandomSpillContext::new("test".into(), None, None),
+            );
+            let mut output_seq = MorselSeq::default();
+            let mut last_non_null_row_left = None;
+            let mut last_non_null_row_right = None;
+
+            let right_rows_pushed = AtomicUsize::new(0);
+            let mut right_rows_pushed_before_first_dispatch = None;
+            let mut max_dispatched_right_rows = 0usize;
+            let mut dispatches = 0usize;
+            let mut outputs = Vec::new();
+            let mut prev_seq: Option<MorselSeq> = None;
+
+            let (p1_out, p1_max, p1_disp, p1_first) = run_phase(
+                Some(left_morsels),
+                Some(right_morsels),
+                &mut left_buffer,
+                &mut right_buffer,
+                &mut output_seq,
+                &mut last_non_null_row_left,
+                &mut last_non_null_row_right,
+                &right_rows_pushed,
+                ideal_morsel_size,
+                num_workers,
+                stop_after_dispatches,
+                params,
+            )
+            .await?;
+            for (seq, df) in p1_out {
+                if let Some(p) = prev_seq {
+                    assert!(seq > p);
+                }
+                prev_seq = Some(seq);
+                outputs.push(df);
+            }
+            max_dispatched_right_rows = max_dispatched_right_rows.max(p1_max);
+            dispatches += p1_disp;
+            right_rows_pushed_before_first_dispatch =
+                right_rows_pushed_before_first_dispatch.or(p1_first);
+
+            if stop_after_dispatches.is_none() && !left_buffer.is_empty() {
+                let (p2_out, p2_max, p2_disp, p2_first) = run_phase(
+                    None,
+                    None,
+                    &mut left_buffer,
+                    &mut right_buffer,
+                    &mut output_seq,
+                    &mut last_non_null_row_left,
+                    &mut last_non_null_row_right,
+                    &right_rows_pushed,
+                    ideal_morsel_size,
+                    num_workers,
+                    None,
+                    params,
+                )
+                .await?;
+                for (seq, df) in p2_out {
+                    if let Some(p) = prev_seq {
+                        assert!(seq > p);
+                    }
+                    prev_seq = Some(seq);
+                    outputs.push(df);
+                }
+                max_dispatched_right_rows = max_dispatched_right_rows.max(p2_max);
+                dispatches += p2_disp;
+                right_rows_pushed_before_first_dispatch =
+                    right_rows_pushed_before_first_dispatch.or(p2_first);
+            }
+
+            let out = if outputs.is_empty() {
+                DataFrame::empty()
+            } else {
+                accumulate_dataframes_vertical_unchecked(outputs)
+            };
+            Ok(RunStats {
+                out,
+                dispatches,
+                max_dispatched_right_rows,
+                right_rows_pushed_before_first_dispatch: right_rows_pushed_before_first_dispatch
+                    .unwrap_or(0),
+                total_right_rows_pushed: right_rows_pushed.load(AtomicOrdering::SeqCst),
+            })
+        })
+    }
+
+    #[test]
+    fn test_grouped_asof_bounds_right_buffer_28527() {
+        let n_groups = 100i64;
+        let left_rows_per_group = 2i64;
+        let right_rows_per_group = 40i64;
+
+        let left_group: Vec<i64> = (0..n_groups)
+            .flat_map(|g| std::iter::repeat_n(g, left_rows_per_group as usize))
+            .collect();
+        let left_time: Vec<i64> = (0..n_groups).flat_map(|_| [5, 25]).collect();
+        let left_df = df!("group" => left_group, "time" => left_time).unwrap();
+
+        let mut right_morsels = Vec::new();
+        for g in 0..n_groups {
+            let rg = vec![g; right_rows_per_group as usize];
+            let rt: Vec<i64> = (0..right_rows_per_group).collect();
+            let rv: Vec<i64> = (0..right_rows_per_group).map(|t| g * 1000 + t).collect();
+            right_morsels.push(df!("group" => rg, "time" => rt, "val" => rv).unwrap());
+        }
+        let right_full = accumulate_dataframes_vertical_unchecked(right_morsels.clone());
+        let right_schema = right_full.schema().clone();
+
+        for check_sortedness in [false, true] {
+            let params = make_params(
+                &["group"],
+                vec![false],
+                vec![false],
+                AsofStrategy::Backward,
+                true,
+                None,
+                check_sortedness,
+            );
+
+            let stats = run_distribute(
+                vec![left_df.clone()],
+                right_morsels.clone(),
+                right_schema.clone(),
+                64,
+                1,
+                None,
+                &params,
+            )
+            .unwrap();
+
+            let expected = compute_expected(left_df.clone(), right_full.clone(), &params);
+            assert!(stats.out.equals_missing(&expected));
+            assert!(
+                stats.dispatches > 10,
+                "expected left morsel to be split across many dispatches, got {}",
+                stats.dispatches
+            );
+            assert!(
+                stats.max_dispatched_right_rows <= 160,
+                "expected bounded right buffer (<= 160 rows), got max {} rows (pushed {} before first dispatch)",
+                stats.max_dispatched_right_rows,
+                stats.right_rows_pushed_before_first_dispatch
+            );
+            assert!(
+                stats.right_rows_pushed_before_first_dispatch <= 200,
+                "expected first dispatch before buffering whole right stream, got {} rows pushed",
+                stats.right_rows_pushed_before_first_dispatch
+            );
+        }
+    }
+
+    #[test]
+    fn test_ungrouped_and_single_giant_group_bounds_right_buffer() {
+        let left_time: Vec<i64> = (0..100).map(|i| i * 30 + 15).collect();
+        let right_time: Vec<i64> = (0..3_000).collect();
+        let right_val: Vec<i64> = (0..3_000).map(|t| t * 10).collect();
+
+        // Ungrouped case
+        let left_ungrouped = df!("time" => &left_time).unwrap();
+        let right_ungrouped = df!("time" => &right_time, "val" => &right_val).unwrap();
+        let right_morsels = slice_into_morsels(&right_ungrouped, 40);
+        for strategy in [
+            AsofStrategy::Backward,
+            AsofStrategy::Forward,
+            AsofStrategy::Nearest,
+        ] {
+            let params = make_params(&[], vec![], vec![], strategy, true, None, true);
+            let stats = run_distribute(
+                vec![left_ungrouped.clone()],
+                right_morsels.clone(),
+                right_ungrouped.schema().clone(),
+                64,
+                1,
+                None,
+                &params,
+            )
+            .unwrap();
+            let expected =
+                compute_expected(left_ungrouped.clone(), right_ungrouped.clone(), &params);
+            assert!(stats.out.equals_missing(&expected));
+            assert!(stats.dispatches > 10);
+            assert!(
+                stats.max_dispatched_right_rows <= 200,
+                "strategy {strategy:?}: max right rows {} exceeded bound",
+                stats.max_dispatched_right_rows
+            );
+        }
+
+        // Single giant group case
+        let left_single =
+            df!("group" => vec![7i64; left_time.len()], "time" => &left_time).unwrap();
+        let right_single = df!(
+            "group" => vec![7i64; right_time.len()],
+            "time" => &right_time,
+            "val" => &right_val,
+        )
+        .unwrap();
+        let right_morsels = slice_into_morsels(&right_single, 40);
+        let params = make_params(
+            &["group"],
+            vec![false],
+            vec![false],
+            AsofStrategy::Nearest,
+            false,
+            None,
+            true,
+        );
+        let stats = run_distribute(
+            vec![left_single.clone()],
+            right_morsels,
+            right_single.schema().clone(),
+            64,
+            1,
+            None,
+            &params,
+        )
+        .unwrap();
+        let expected = compute_expected(left_single, right_single, &params);
+        assert!(stats.out.equals_missing(&expected));
+        assert!(stats.dispatches > 10);
+        assert!(stats.max_dispatched_right_rows <= 200);
+    }
+
+    #[test]
+    fn test_unmatched_leading_right_groups_pruned_before_dispatch() {
+        let n_groups = 100i64;
+        let right_rows_per_group = 40i64;
+        let left_df = df!("group" => [99i64, 99i64], "time" => [5i64, 25i64]).unwrap();
+
+        let mut right_morsels = Vec::new();
+        for g in 0..n_groups {
+            let rg = vec![g; right_rows_per_group as usize];
+            let rt: Vec<i64> = (0..right_rows_per_group).collect();
+            let rv: Vec<i64> = (0..right_rows_per_group).map(|t| g * 1000 + t).collect();
+            right_morsels.push(df!("group" => rg, "time" => rt, "val" => rv).unwrap());
+        }
+        let right_full = accumulate_dataframes_vertical_unchecked(right_morsels.clone());
+        let right_schema = right_full.schema().clone();
+
+        for check_sortedness in [false, true] {
+            let params = make_params(
+                &["group"],
+                vec![false],
+                vec![false],
+                AsofStrategy::Backward,
+                true,
+                None,
+                check_sortedness,
+            );
+            let stats = run_distribute(
+                vec![left_df.clone()],
+                right_morsels.clone(),
+                right_schema.clone(),
+                64,
+                1,
+                None,
+                &params,
+            )
+            .unwrap();
+            let expected = compute_expected(left_df.clone(), right_full.clone(), &params);
+            assert!(stats.out.equals_missing(&expected));
+            assert!(
+                stats.max_dispatched_right_rows <= 160,
+                "check_sortedness={check_sortedness}: expected leading unmatched right groups to be pruned, got max {} rows",
+                stats.max_dispatched_right_rows
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_strategies_options_and_groups_parity() {
+        let strategies = [
+            AsofStrategy::Backward,
+            AsofStrategy::Forward,
+            AsofStrategy::Nearest,
+        ];
+        let tolerances = [None, Some(Scalar::from(2i64))];
+
+        // Single-column `by` across all 4 (descending, nulls_last) combinations, with nulls in `by`,
+        // nulls in `left.time`, unmatched groups on both sides, and duplicate keys crossing morsels.
+        for descending in [false, true] {
+            for nulls_last in [false, true] {
+                let mut left_rows: Vec<(Option<i64>, Option<i64>, i64)> = Vec::new();
+                let mut right_rows: Vec<(Option<i64>, i64, i64)> = Vec::new();
+                let mut lid = 0i64;
+                let mut rid = 0i64;
+
+                for g in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)] {
+                    // Left skips group 2; right skips group 3.
+                    if g != Some(2) {
+                        for t in [None, Some(0), Some(2), Some(2), Some(5), Some(7), Some(11)] {
+                            left_rows.push((g, t, lid));
+                            lid += 1;
+                        }
+                    }
+                    if g != Some(3) {
+                        for t in [1, 2, 2, 2, 4, 6, 6, 8, 8, 8, 10] {
+                            right_rows.push((g, t, rid));
+                            rid += 1;
+                        }
+                    }
+                }
+
+                left_rows.sort_by(|a, b| {
+                    reorder_cmp(&a.0, &b.0, descending, nulls_last)
+                        .then_with(|| reorder_cmp(&a.1, &b.1, false, false))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                right_rows.sort_by(|a, b| {
+                    reorder_cmp(&a.0, &b.0, descending, nulls_last)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+
+                let left_df = df!(
+                    "g" => left_rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    "time" => left_rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                    "lid" => left_rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                let right_df = df!(
+                    "g" => right_rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    "time" => right_rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                    "rid" => right_rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                let right_morsels = slice_into_morsels(&right_df, 4);
+
+                for &strategy in &strategies {
+                    for allow_eq in [true, false] {
+                        for tol in &tolerances {
+                            for check_sortedness in [false, true] {
+                                let params = make_params(
+                                    &["g"],
+                                    vec![descending],
+                                    vec![nulls_last],
+                                    strategy,
+                                    allow_eq,
+                                    tol.clone(),
+                                    check_sortedness,
+                                );
+                                let stats = run_distribute(
+                                    vec![left_df.clone()],
+                                    right_morsels.clone(),
+                                    right_df.schema().clone(),
+                                    6,
+                                    1,
+                                    None,
+                                    &params,
+                                )
+                                .unwrap();
+                                let expected =
+                                    compute_expected(left_df.clone(), right_df.clone(), &params);
+                                assert!(
+                                    stats.out.equals_missing(&expected),
+                                    "mismatch for desc={descending} nl={nulls_last} strategy={strategy:?} allow_eq={allow_eq} tol={tol:?} check={check_sortedness}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Multi-column `by` with mixed descending / nulls_last and partial nulls.
+        let by_desc = vec![true, false];
+        let by_nl = vec![false, true];
+        let mut left_rows = Vec::new();
+        let mut right_rows = Vec::new();
+        let mut lid = 0i64;
+        let mut rid = 0i64;
+        for g0 in [None, Some(0i64), Some(1), Some(2)] {
+            for g1 in [None, Some(0i64), Some(1)] {
+                for t in [None, Some(1i64), Some(3), Some(5), Some(8)] {
+                    left_rows.push((g0, g1, t, lid));
+                    lid += 1;
+                }
+                if !(g0 == Some(1) && g1 == Some(0)) {
+                    for t in [1i64, 2, 2, 5, 5, 6, 9] {
+                        right_rows.push((g0, g1, t, rid));
+                        rid += 1;
+                    }
+                }
+            }
+        }
+        left_rows.sort_by(|a, b| {
+            reorder_cmp(&a.0, &b.0, by_desc[0], by_nl[0])
+                .then_with(|| reorder_cmp(&a.1, &b.1, by_desc[1], by_nl[1]))
+                .then_with(|| reorder_cmp(&a.2, &b.2, false, false))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        right_rows.sort_by(|a, b| {
+            reorder_cmp(&a.0, &b.0, by_desc[0], by_nl[0])
+                .then_with(|| reorder_cmp(&a.1, &b.1, by_desc[1], by_nl[1]))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let left_multi = df!(
+            "g0" => left_rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            "g1" => left_rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            "time" => left_rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            "lid" => left_rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let right_multi = df!(
+            "g0" => right_rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            "g1" => right_rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            "time" => right_rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            "rid" => right_rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let right_morsels = slice_into_morsels(&right_multi, 5);
+        for &strategy in &strategies {
+            for allow_eq in [true, false] {
+                let params = make_params(
+                    &["g0", "g1"],
+                    by_desc.clone(),
+                    by_nl.clone(),
+                    strategy,
+                    allow_eq,
+                    Some(Scalar::from(2i64)),
+                    true,
+                );
+                let stats = run_distribute(
+                    vec![left_multi.clone()],
+                    right_morsels.clone(),
+                    right_multi.schema().clone(),
+                    8,
+                    1,
+                    None,
+                    &params,
+                )
+                .unwrap();
+                let expected = compute_expected(left_multi.clone(), right_multi.clone(), &params);
+                assert!(stats.out.equals_missing(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn test_duplicate_right_key_run_exceeding_morsel_size() {
+        let left_df = df!(
+            "group" => [0i64, 0, 0, 1],
+            "time" => [5i64, 10, 15, 0],
+        )
+        .unwrap();
+        let mut rg = vec![0i64; 201];
+        rg.push(1);
+        let mut rt = vec![10i64; 200];
+        rt.push(20);
+        rt.push(0);
+        let rv: Vec<i64> = (0..rg.len() as i64).collect();
+        let right_df = df!("group" => rg, "time" => rt, "val" => rv).unwrap();
+        let right_morsels = slice_into_morsels(&right_df, 10);
+
+        for strategy in [
+            AsofStrategy::Backward,
+            AsofStrategy::Forward,
+            AsofStrategy::Nearest,
+        ] {
+            for allow_eq in [true, false] {
+                let params = make_params(
+                    &["group"],
+                    vec![false],
+                    vec![false],
+                    strategy,
+                    allow_eq,
+                    None,
+                    true,
+                );
+                let stats = run_distribute(
+                    vec![left_df.clone()],
+                    right_morsels.clone(),
+                    right_df.schema().clone(),
+                    16,
+                    1,
+                    None,
+                    &params,
+                )
+                .unwrap();
+                let expected = compute_expected(left_df.clone(), right_df.clone(), &params);
+                assert!(
+                    stats.out.equals_missing(&expected),
+                    "mismatch for duplicate run strategy={strategy:?} allow_eq={allow_eq}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_unsorted_inputs_detected_with_splitting_and_pruning() {
+        let params = make_params(
+            &["group"],
+            vec![false],
+            vec![false],
+            AsofStrategy::Backward,
+            true,
+            None,
+            true,
+        );
+
+        // 1. Unsorted left after a split point.
+        let bad_left = df!(
+            "group" => [0i64, 1, 2, 5, 3, 6],
+            "time" => [1i64, 1, 1, 1, 1, 1],
+        )
+        .unwrap();
+        let mut right_morsels = Vec::new();
+        for g in 0..7i64 {
+            right_morsels.push(
+                df!(
+                    "group" => vec![g; 10],
+                    "time" => (0..10i64).collect::<Vec<_>>(),
+                    "val" => vec![g; 10],
+                )
+                .unwrap(),
+            );
+        }
+        let right_schema = right_morsels[0].schema().clone();
+        assert!(
+            run_distribute(
+                vec![bad_left],
+                right_morsels,
+                right_schema.clone(),
+                12,
+                1,
+                None,
+                &params,
+            )
+            .is_err()
+        );
+
+        // 2. Unsorted right inside a leading unmatched prefix pruned before dispatch.
+        let left_tail = df!("group" => [20i64], "time" => [5i64]).unwrap();
+        let mut bad_leading_right = Vec::new();
+        for g in 0..10i64 {
+            let times: Vec<i64> = if g == 2 {
+                vec![0, 1, 5, 2, 3, 4, 6, 7, 8, 9]
+            } else {
+                (0..10).collect()
+            };
+            bad_leading_right
+                .push(df!("group" => vec![g; 10], "time" => times, "val" => vec![g; 10]).unwrap());
+        }
+        bad_leading_right.push(
+            df!(
+                "group" => vec![20i64; 10],
+                "time" => (0..10i64).collect::<Vec<_>>(),
+                "val" => vec![20i64; 10],
+            )
+            .unwrap(),
+        );
+        assert!(
+            run_distribute(
+                vec![left_tail],
+                bad_leading_right,
+                right_schema.clone(),
+                16,
+                1,
+                None,
+                &params,
+            )
+            .is_err()
+        );
+
+        // 3. Unsorted right across a full-prune boundary (buffer empties after pruning group 1,
+        //    then the next right morsel goes backwards to group 0 while still seeking group 2).
+        let left_two = df!("group" => [0i64, 2], "time" => [5i64, 5]).unwrap();
+        let bad_cross_morsel_right = vec![
+            df!(
+                "group" => vec![0i64; 10],
+                "time" => (0..10i64).collect::<Vec<_>>(),
+                "val" => vec![0i64; 10],
+            )
+            .unwrap(),
+            df!(
+                "group" => vec![1i64; 10],
+                "time" => (0..10i64).collect::<Vec<_>>(),
+                "val" => vec![1i64; 10],
+            )
+            .unwrap(),
+            df!(
+                "group" => vec![1i64; 10],
+                "time" => (10..20i64).collect::<Vec<_>>(),
+                "val" => vec![1i64; 10],
+            )
+            .unwrap(),
+            df!(
+                "group" => vec![0i64; 10],
+                "time" => (0..10i64).collect::<Vec<_>>(),
+                "val" => vec![0i64; 10],
+            )
+            .unwrap(),
+            df!(
+                "group" => vec![2i64; 10],
+                "time" => (0..10i64).collect::<Vec<_>>(),
+                "val" => vec![2i64; 10],
+            )
+            .unwrap(),
+        ];
+        assert!(
+            run_distribute(
+                vec![left_two],
+                bad_cross_morsel_right,
+                right_schema,
+                12,
+                1,
+                None,
+                &params,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_early_stop_and_parallel_worker_ordering() {
+        let n_groups = 80i64;
+        let left_df = df!(
+            "group" => (0..n_groups).collect::<Vec<_>>(),
+            "time" => vec![10i64; n_groups as usize],
+        )
+        .unwrap();
+        let mut right_morsels = Vec::new();
+        for g in 0..n_groups {
+            right_morsels.push(
+                df!(
+                    "group" => vec![g; 20],
+                    "time" => (0..20i64).collect::<Vec<_>>(),
+                    "val" => (0..20i64).map(|t| g * 100 + t).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            );
+        }
+        let right_full = accumulate_dataframes_vertical_unchecked(right_morsels.clone());
+        let right_schema = right_full.schema().clone();
+        let params = make_params(
+            &["group"],
+            vec![false],
+            vec![false],
+            AsofStrategy::Backward,
+            true,
+            None,
+            true,
+        );
+
+        // Parallel workers (4) with small morsel size: linearized output matches exactly.
+        let par_stats = run_distribute(
+            vec![left_df.clone()],
+            right_morsels.clone(),
+            right_schema.clone(),
+            32,
+            4,
+            None,
+            &params,
+        )
+        .unwrap();
+        let expected = compute_expected(left_df.clone(), right_full, &params);
+        assert!(par_stats.out.equals_missing(&expected));
+        assert!(par_stats.dispatches > 10);
+
+        // Early stop after 1st dispatched chunk halts splitting without pulling all right morsels.
+        let stop_stats = run_distribute(
+            vec![left_df],
+            right_morsels,
+            right_schema,
+            32,
+            1,
+            Some(1),
+            &params,
+        )
+        .unwrap();
+        assert!(
+            (1..=4).contains(&stop_stats.dispatches),
+            "expected early stop after at most a few buffered chunks, got {} dispatches",
+            stop_stats.dispatches
+        );
+        assert!(
+            stop_stats.total_right_rows_pushed < 400,
+            "expected early stop before reading all 1,600 right rows, got {} rows pushed",
+            stop_stats.total_right_rows_pushed
+        );
+    }
+
+    #[test]
+    fn test_empty_left_and_empty_right() {
+        let empty_left = df!(
+            "group" => Vec::<i64>::new(),
+            "time" => Vec::<i64>::new(),
+        )
+        .unwrap();
+        let non_empty_left = df!(
+            "group" => [0i64, 1],
+            "time" => [5i64, 10],
+        )
+        .unwrap();
+        let empty_right = df!(
+            "group" => Vec::<i64>::new(),
+            "time" => Vec::<i64>::new(),
+            "val" => Vec::<i64>::new(),
+        )
+        .unwrap();
+        let non_empty_right = df!(
+            "group" => [0i64, 1],
+            "time" => [4i64, 9],
+            "val" => [100i64, 200],
+        )
+        .unwrap();
+
+        let params = make_params(
+            &["group"],
+            vec![false],
+            vec![false],
+            AsofStrategy::Backward,
+            true,
+            None,
+            true,
+        );
+
+        let stats_empty_left = run_distribute(
+            vec![empty_left.clone()],
+            vec![non_empty_right.clone()],
+            non_empty_right.schema().clone(),
+            4,
+            1,
+            None,
+            &params,
+        )
+        .unwrap();
+        let expected_empty_left = compute_expected(empty_left, non_empty_right, &params);
+        assert!(stats_empty_left.out.equals_missing(&expected_empty_left));
+
+        let stats_empty_right = run_distribute(
+            vec![non_empty_left.clone()],
+            vec![empty_right.clone()],
+            empty_right.schema().clone(),
+            4,
+            1,
+            None,
+            &params,
+        )
+        .unwrap();
+        let expected_empty_right = compute_expected(non_empty_left, empty_right, &params);
+        assert!(stats_empty_right.out.equals_missing(&expected_empty_right));
+    }
 }
