@@ -52,7 +52,9 @@ for the others, such as ``SUM``, it has no effect.
      - Divides the [0, 1] interval into equal-length subintervals, each corresponding to a value, and returns the
        value associated with the subinterval where the quantile value falls.
    * - :ref:`STDDEV <stddev>`
-     - Returns the standard deviation of all the elements in the grouping.
+     - Returns the sample standard deviation of all the elements in the grouping.
+   * - :ref:`STDDEV_POP <stddev_pop>`
+     - Returns the population standard deviation of all the elements in the grouping.
    * - :ref:`STRING_AGG <string_agg>`
      - Concatenates the input string values into a single string, separated by a delimiter.
    * - :ref:`SUM <sum>`
@@ -60,7 +62,9 @@ for the others, such as ``SUM``, it has no effect.
    * - :ref:`TOTAL <total>`
      - Returns the sum of all the elements in the grouping, returning zero (rather than null) if there are no non-null values.
    * - :ref:`VARIANCE <variance>`
-     - Returns the variance of all the elements in the grouping.
+     - Returns the sample variance of all the elements in the grouping.
+   * - :ref:`VAR_POP <var_pop>`
+     - Returns the population variance of all the elements in the grouping.
 
 
 .. _filter:
@@ -623,6 +627,38 @@ Returns the sample standard deviation of all the elements in the grouping.
     # │ 6.429101 ┆ 5.686241 │
     # └──────────┴──────────┘
 
+.. _stddev_pop:
+
+STDDEV_POP
+----------
+Returns the population standard deviation of all the elements in the grouping.
+
+.. admonition:: Aliases
+
+   `STDEV_POP`
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame(
+        {
+            "foo": [10, 20, 8],
+            "bar": [10, 7, 18],
+        }
+    )
+    df.sql("""
+      SELECT STDDEV_POP(foo) AS foo_std, STDDEV_POP(bar) AS bar_std FROM self
+    """)
+    # shape: (1, 2)
+    # ┌──────────┬──────────┐
+    # │ foo_std  ┆ bar_std  │
+    # │ ---      ┆ ---      │
+    # │ f64      ┆ f64      │
+    # ╞══════════╪══════════╡
+    # │ 5.249339 ┆ 4.642796 │
+    # └──────────┴──────────┘
+
 .. _string_agg:
 
 STRING_AGG
@@ -732,7 +768,7 @@ The result preserves the summed column's dtype.
 
 VARIANCE
 --------
-Returns the variance of all the elements in the grouping.
+Returns the sample variance of all the elements in the grouping.
 
 .. admonition:: Aliases
 
@@ -758,4 +794,32 @@ Returns the variance of all the elements in the grouping.
     # │ f64       ┆ f64       │
     # ╞═══════════╪═══════════╡
     # │ 41.333333 ┆ 32.333333 │
+    # └───────────┴───────────┘
+
+.. _var_pop:
+
+VAR_POP
+-------
+Returns the population variance of all the elements in the grouping.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame(
+        {
+            "foo": [10, 20, 8],
+            "bar": [10, 7, 18],
+        }
+    )
+    df.sql("""
+      SELECT VAR_POP(foo) AS foo_var, VAR_POP(bar) AS bar_var FROM self
+    """)
+    # shape: (1, 2)
+    # ┌───────────┬───────────┐
+    # │ foo_var   ┆ bar_var   │
+    # │ ---       ┆ ---       │
+    # │ f64       ┆ f64       │
+    # ╞═══════════╪═══════════╡
+    # │ 27.555556 ┆ 21.555556 │
     # └───────────┴───────────┘

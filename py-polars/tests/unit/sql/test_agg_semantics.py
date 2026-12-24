@@ -244,6 +244,12 @@ def test_sum_avg_distinct_empty_table() -> None:
         "MEDIAN(1)",
         "STDDEV(1)",
         "VARIANCE(1)",
+        "STDDEV_POP(1)",
+        "VAR_POP(1)",
+        "VAR_POP(CAST(NULL AS DOUBLE))",
+        "VAR_POP(NULL)",
+        "VAR_POP(1) FILTER (WHERE g > 1)",
+        "VAR_POP(1) FILTER (WHERE TRUE)",
         "FIRST(1)",
         "SUM(1 + 1)",
         "SUM(1 - 4)",
@@ -306,6 +312,8 @@ def test_aggregate_of_constant(agg: str, n_rows: int) -> None:
     [
         "STDDEV(1)",
         "VARIANCE(1)",
+        "STDDEV_POP(1)",
+        "VAR_POP(1)",
         "ARRAY_AGG(1)",
         "STRING_AGG('x', ',')",
         "ARRAY_AGG(1 ORDER BY 1 + 0)",
@@ -402,6 +410,31 @@ def test_spread_of_non_finite_constant() -> None:
         expected={"a": [float("nan")], "b": [float("nan")]},
         engines=["in-memory", "streaming"],
     )
+
+
+@pytest.mark.parametrize("n_rows", [1, 3])
+def test_population_spread_of_non_finite_31768(n_rows: int) -> None:
+    # NaN for any number of rows. DuckDB gives 0 for one row.
+    df = pl.DataFrame({"g": [1] * n_rows, "x": [float("inf")] * n_rows})
+    aggs = [
+        "VAR_POP(x)",
+        "STDDEV_POP(x)",
+        "VAR_POP(CAST('Infinity' AS DOUBLE))",
+        "STDDEV_POP(CAST('NaN' AS DOUBLE))",
+    ]
+    for over, group_by, height in [
+        ("", "", 1),
+        ("", "GROUP BY g", 1),
+        ("OVER (PARTITION BY g)", "", n_rows),
+    ]:
+        columns = ", ".join(f"{agg} {over} AS a{i}" for i, agg in enumerate(aggs))
+        assert_sql_matches(
+            df,
+            query=f"SELECT {columns} FROM self {group_by}",
+            compare_with=None,
+            expected={f"a{i}": [float("nan")] * height for i in range(len(aggs))},
+            engines=["in-memory", "streaming"],
+        )
 
 
 def test_sum_of_integer_literal() -> None:

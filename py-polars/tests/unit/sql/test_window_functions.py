@@ -1202,6 +1202,8 @@ def test_window_last_value_frame_ends_at_current_row(
     [
         ("STDDEV(x) OVER (ORDER BY id)", "STDDEV with ORDER BY in OVER"),
         ("VARIANCE(x) OVER w", "VARIANCE with ORDER BY in OVER"),
+        ("STDDEV_POP(x) OVER (ORDER BY id)", "STDDEV_POP with ORDER BY in OVER"),
+        ("VAR_POP(x) OVER w", "VAR_POP with ORDER BY in OVER"),
         ("MEDIAN(x) OVER (w)", "MEDIAN with ORDER BY in OVER"),
         ("STRING_AGG(x, ',') OVER (ORDER BY id)", "STRING_AGG with ORDER BY in OVER"),
         ("LAST(x) OVER (ORDER BY id)", "LAST with ORDER BY in OVER"),

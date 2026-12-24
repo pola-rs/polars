@@ -937,11 +937,17 @@ pub(crate) enum PolarsSQLFunctions {
     /// ```
     MinBy,
     /// SQL 'stddev' function.
-    /// Returns the standard deviation of all the elements in the grouping.
+    /// Returns the sample standard deviation of all the elements in the grouping.
     /// ```sql
     /// SELECT STDDEV(col1) FROM df;
     /// ```
     StdDev,
+    /// SQL 'stddev_pop' function.
+    /// Returns the population standard deviation of all the elements in the grouping.
+    /// ```sql
+    /// SELECT STDDEV_POP(col1) FROM df;
+    /// ```
+    StdDevPop,
     /// SQL 'string_agg' function (also known as `GROUP_CONCAT`).
     /// Concatenates the input string values into a single string,
     /// separated by the given delimiter (`,` if unspecified).
@@ -964,8 +970,14 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT TOTAL(col1) FROM df;
     /// ```
     Total,
+    /// SQL 'var_pop' function.
+    /// Returns the population variance of all the elements in the grouping.
+    /// ```sql
+    /// SELECT VAR_POP(col1) FROM df;
+    /// ```
+    VarPop,
     /// SQL 'variance' function.
-    /// Returns the variance of all the elements in the grouping.
+    /// Returns the sample variance of all the elements in the grouping.
     /// ```sql
     /// SELECT VARIANCE(col1) FROM df;
     /// ```
@@ -1443,8 +1455,10 @@ impl PolarsSQLFunctions {
             "sqrt",
             "starts_with",
             "stddev",
+            "stddev_pop",
             "stddev_samp",
             "stdev",
+            "stdev_pop",
             "stdev_samp",
             "strftime",
             "string_agg",
@@ -1470,6 +1484,7 @@ impl PolarsSQLFunctions {
             "unnest",
             "upper",
             "var",
+            "var_pop",
             "var_samp",
             "variance",
             "version",
@@ -1659,10 +1674,12 @@ impl PolarsSQLFunctions {
             "percentile_cont" => Self::PercentileCont,
             "percentile_disc" => Self::PercentileDisc,
             "stdev" | "stddev" | "stdev_samp" | "stddev_samp" => Self::StdDev,
+            "stdev_pop" | "stddev_pop" => Self::StdDevPop,
             "string_agg" | "listagg" | "group_concat" => Self::StringAgg,
             "sum" => Self::Sum,
             "total" => Self::Total,
             "var" | "variance" | "var_samp" => Self::Variance,
+            "var_pop" => Self::VarPop,
 
             // ----
             // Array functions
@@ -1782,8 +1799,8 @@ impl PolarsSQLFunctions {
             ApproxQuantile => ValueOverNoRows::Null,
             ArbitraryValue | ArrayAgg | Avg | BoolAnd | BoolOr | Corr | CovarPop | CovarSamp
             | First | Last | Max | MaxBy | Median | Min | MinBy | PercentileCont
-            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StringAgg | Sum
-            | Variance => ValueOverNoRows::Null,
+            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StdDevPop | StringAgg
+            | Sum | VarPop | Variance => ValueOverNoRows::Null,
             // Without OVER, FIRST_VALUE is FIRST.
             FirstValue => ValueOverNoRows::Null,
             _ => return None,
@@ -2540,9 +2557,11 @@ impl SQLFunctionVisitor<'_> {
             MinBy => self.visit_binary(Expr::min_by),
             PercentileCont | PercentileDisc => self.visit_percentile(&function_name),
             StdDev => self.visit_spread_aggregate(|e| e.std(1)),
+            StdDevPop => self.visit_unary_aggregate(|e| e.std(0)),
             StringAgg => self.visit_string_agg(),
             Sum => self.visit_sum(),
             Total => self.visit_total(),
+            VarPop => self.visit_unary_aggregate(|e| e.var(0)),
             Variance => self.visit_spread_aggregate(|e| e.var(1)),
 
             // ----
@@ -2905,7 +2924,7 @@ impl SQLFunctionVisitor<'_> {
             ApproxCountDistinct => true,
             ArbitraryValue | ArrayAgg | Corr | CovarPop | CovarSamp | Last | MaxBy | Median
             | MinBy | PercentileCont | PercentileDisc | QuantileCont | QuantileDisc | StdDev
-            | StringAgg | Variance => true,
+            | StdDevPop | StringAgg | VarPop | Variance => true,
             Count => is_distinct,
             _ => false,
         };
@@ -3188,8 +3207,8 @@ impl SQLFunctionVisitor<'_> {
         self.apply_window_spec(e)
     }
 
-    /// An aggregate whose value over a constant is that constant, if any row is read, as MIN
-    /// or AVG.
+    /// An aggregate whose value over a constant is the same for any number of rows, if any row
+    /// is read, as MIN, AVG or VAR_POP.
     fn aggregate_value(
         &mut self,
         sql_expr: &SQLExpr,
@@ -3287,7 +3306,7 @@ impl SQLFunctionVisitor<'_> {
         f(e, dtype).and_then(|e| self.apply_window_spec(e))
     }
 
-    /// Like `visit_unary`, for an aggregate whose value over a constant is that constant.
+    /// Like `visit_unary`, for an [`Self::aggregate_value`] aggregate.
     fn visit_unary_aggregate(&mut self, f: impl Fn(Expr) -> Expr) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
         let sql_expr = match args.as_slice() {
@@ -3299,7 +3318,7 @@ impl SQLFunctionVisitor<'_> {
         self.apply_window_spec(e)
     }
 
-    /// Like `visit_unary`, for STDDEV or VARIANCE: over two or more rows, the sample spread of
+    /// Like `visit_unary`, for STDDEV_SAMP or VAR_SAMP: over two or more rows, the sample spread of
     /// a constant is that of two copies of it (0, or NaN for a value that is not finite).
     fn visit_spread_aggregate(&mut self, f: impl Fn(Expr) -> Expr) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
