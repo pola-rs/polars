@@ -87,3 +87,6 @@ def test_ooc_min_free_disk_aborts_query(
     q = pl.LazyFrame({"a": range(100_000)}).sort("a", descending=True)
     with pytest.raises(pl.exceptions.ComputeError, match="out of disk space"):
         q.collect(engine="streaming")
+    with pytest.raises(pl.exceptions.ComputeError, match="out of disk space"):
+        for _ in q.collect_batches(engine="streaming"):
+            pass

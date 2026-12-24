@@ -9,7 +9,7 @@ import warnings
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
 import pytest
@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 import polars as pl
 from polars._plr import PyLazyFrame
 from polars._utils.wrap import wrap_ldf
-from polars.exceptions import ArgumentRemovedError, ComputeError
+from polars.exceptions import ArgumentRemovedError, ComputeError, PanicException
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import (
     _init_credential_provider_builder,
@@ -605,6 +605,50 @@ def test_write_delta_with_merge_and_no_table(tmp_path: Path) -> None:
         df.write_delta(
             tmp_path, mode="merge", delta_merge_options={"predicate": "a = a"}
         )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("mode", ["merge", "overwrite"])
+def test_sink_delta_does_not_commit_after_panic_31818(
+    tmp_path: Path, mode: Literal["merge", "overwrite"]
+) -> None:
+    def f(s: pl.Series) -> pl.Series:
+        if s[-1] == 9_999:
+            # Raising this from Python panics in Rust.
+            msg = "engine panic"
+            raise PanicException(msg)
+        return s
+
+    lf = pl.LazyFrame({"a": range(10_000)}).select(
+        pl.col("a").map_batches(f, return_dtype=pl.Int64, is_elementwise=True)
+    )
+    df = pl.DataFrame({"a": [-1, -2]})
+    df.write_delta(tmp_path)
+
+    def write() -> None:
+        if mode == "merge":
+            lf.sink_delta(
+                tmp_path,
+                mode="merge",
+                delta_merge_options={
+                    "predicate": "s.a = t.a",
+                    "source_alias": "s",
+                    "target_alias": "t",
+                },
+            ).when_not_matched_insert_all().execute()
+        else:
+            # With `delta_write_options`, deltalake writes instead of the native sink.
+            lf.sink_delta(
+                tmp_path,
+                mode="overwrite",
+                delta_write_options={"commit_properties": None},
+            )
+
+    with pytest.raises(Exception, match="engine panic"):
+        write()
+
+    assert DeltaTable(tmp_path).version() == 0
+    assert_frame_equal(pl.read_delta(tmp_path), df)
 
 
 @pytest.mark.write_disk
