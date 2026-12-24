@@ -4327,6 +4327,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slotmap",
+ "stacker",
  "uuid",
  "version_check",
 ]

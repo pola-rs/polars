@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import sysconfig
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
@@ -10,9 +11,21 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import polars as pl
+import polars._plr as plr
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+
+pytestmark = [
+    pytest.mark.skipif(
+        sys.version_info[:3] == (3, 14, 0), reason="this version of Python can abort"
+    ),
+    pytest.mark.skipif(
+        bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
+        reason="free-threaded Python can destroy objects later",
+    ),
+]
 
 
 class Probe:
@@ -41,9 +54,6 @@ def small_stack() -> Iterator[Callable[[Callable[[], Any]], Any]]:
         threading.stack_size(old)
 
 
-@pytest.mark.skipif(
-    sys.version_info[:3] == (3, 14, 0), reason="this version of Python can abort"
-)
 def test_callback_destroys_objects_at_once_31814(
     small_stack: Callable[[Callable[[], Any]], Any],
 ) -> None:
@@ -68,9 +78,6 @@ def test_callback_destroys_objects_at_once_31814(
     assert small_stack(destroys_at_once)
 
 
-@pytest.mark.skipif(
-    sys.version_info[:3] == (3, 14, 0), reason="this version of Python can abort"
-)
 def test_error_text_destroys_objects_at_once_31814(
     small_stack: Callable[[Callable[[], Any]], Any],
 ) -> None:
@@ -90,3 +97,9 @@ def test_error_text_destroys_objects_at_once_31814(
         small_stack(lambda: ctx.execute("SELECT * FROM t", eager=True))
     assert seen
     assert all(seen)
+
+
+def test_object_dropped_on_new_stack_is_destroyed_31814() -> None:
+    before = Probe.destroyed
+    plr._drop_on_new_stack_for_testing(Probe)
+    assert Probe.destroyed == before + 1

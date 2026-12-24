@@ -7,7 +7,9 @@ use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
-use pyo3::ffi::{PyThreadState, PyThreadState_Get};
+use pyo3::ffi::{
+    PyGILState_Ensure, PyGILState_Release, PyGILState_STATE, PyThreadState, PyThreadState_Get,
+};
 use pyo3::prelude::*;
 
 /// Python code gets a new stack if less than this is left.
@@ -21,6 +23,7 @@ const TOLERANCE: usize = 4 << 10;
 /// Functions that not every version of Python has.
 #[derive(Clone, Copy)]
 struct StackProtection {
+    is_finalizing: unsafe extern "C" fn() -> c_int,
     state: unsafe extern "C" fn() -> *mut PyThreadState,
     set: unsafe extern "C" fn(*mut PyThreadState, *mut c_void, usize) -> c_int,
     reset: unsafe extern "C" fn(*mut PyThreadState),
@@ -49,12 +52,14 @@ pub fn init(py: Python<'_>) -> PyResult<()> {
         let pointer = ctypes.call_method1("cast", (function, ctypes.getattr("c_void_p")?))?;
         pointer.getattr("value")?.extract()
     };
+    let is_finalizing = address("Py_IsFinalizing")?;
     let state = address("PyGILState_GetThisThreadState")?;
     let set = address("PyUnstable_ThreadState_SetStackProtection")?;
     let reset = address("PyUnstable_ThreadState_ResetStackProtection")?;
     // SAFETY: the signatures in `cpython/pystate.h`.
     let functions = unsafe {
         StackProtection {
+            is_finalizing: std::mem::transmute::<usize, unsafe extern "C" fn() -> _>(is_finalizing),
             state: std::mem::transmute::<usize, unsafe extern "C" fn() -> _>(state),
             set: std::mem::transmute::<usize, unsafe extern "C" fn(_, _, _) -> _>(set),
             reset: std::mem::transmute::<usize, unsafe extern "C" fn(_)>(reset),
@@ -71,26 +76,45 @@ fn current_bounds() -> Option<Bounds> {
     Some((end, position - end))
 }
 
-/// While it lives, Python knows the current stack.
+/// Whether Python knows the stack that ends at `end`.
+fn is_told(end: usize) -> bool {
+    TOLD.get()
+        .is_some_and(|told| told.0.abs_diff(end) < TOLERANCE)
+}
+
+/// Keeps the thread attached, without the code that PyO3 runs when it attaches.
+struct Attached(PyGILState_STATE);
+
+impl Attached {
+    fn new() -> Self {
+        // SAFETY: Python is initialized.
+        Self(unsafe { PyGILState_Ensure() })
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        // SAFETY: the matching call is in `new`.
+        unsafe { PyGILState_Release(self.0) }
+    }
+}
+
+/// While it lives, Python knows the current stack. Only for an attached thread.
 struct Protected {
     functions: StackProtection,
     previous: Option<Bounds>,
+    is_new_state: bool,
 }
 
 impl Protected {
-    /// `None` if Python knows the stack already. The thread is attached.
-    fn new(functions: StackProtection) -> Option<Self> {
-        let bounds = current_bounds()?;
-        let previous = TOLD.get();
-        if previous.is_some_and(|told| told.0.abs_diff(bounds.0) < TOLERANCE) {
-            return None;
-        }
+    fn new(functions: StackProtection, bounds: Bounds, is_new_state: bool) -> Self {
         let protected = Self {
             functions,
-            previous,
+            previous: TOLD.get(),
+            is_new_state,
         };
         protected.tell(bounds);
-        Some(protected)
+        protected
     }
 
     fn tell(&self, (end, size): Bounds) {
@@ -105,7 +129,9 @@ impl Protected {
 
 impl Drop for Protected {
     fn drop(&mut self) {
-        if let Some(bounds) = self.previous {
+        if self.is_new_state {
+            // See `NewState`.
+        } else if let Some(bounds) = self.previous {
             self.tell(bounds);
         } else {
             TOLD.set(None);
@@ -132,15 +158,18 @@ pub fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
         return Python::attach(f);
     };
     stacker::maybe_grow(MIN_STACK, NEW_STACK, || {
+        // SAFETY: Python was initialized.
+        let is_finalizing = || unsafe { (functions.is_finalizing)() } != 0;
+        let bounds = match current_bounds() {
+            Some(bounds) if !is_told(bounds.0) && !is_finalizing() => bounds,
+            _ => return Python::attach(f),
+        };
         // SAFETY: Python is initialized.
         let is_new = unsafe { (functions.state)() }.is_null();
         let _new_state = is_new.then(|| NewState);
-        Python::attach(|py| {
-            let mut protected = Protected::new(functions);
-            if is_new {
-                std::mem::forget(protected.take());
-            }
-            f(py)
-        })
+        let _attached = Attached::new();
+        // PyO3 destroys objects when it attaches, so Python has to know the stack before.
+        let _protected = Protected::new(functions, bounds, is_new);
+        Python::attach(f)
     })
 }

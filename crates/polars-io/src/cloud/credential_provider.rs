@@ -803,8 +803,11 @@ mod python_impl {
                 Self::Builder(obj) | Self::Provider(obj) => obj,
             };
             let err = |e| {
-                polars_err!(ComputeError:
-                "failed to extract stable_cache_key: {e}")
+                // The text comes from Python.
+                polars_utils::python_stack::attach(|_| {
+                    polars_err!(ComputeError:
+                    "failed to extract stable_cache_key: {e}")
+                })
             };
             polars_utils::python_stack::attach(|py| {
                 obj.call_method0(py, "stable_cache_key")

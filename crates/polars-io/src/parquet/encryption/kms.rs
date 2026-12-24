@@ -56,7 +56,7 @@ impl KmsClient for PyKmsClient {
                 wrapped.extract::<String>()
             }
         })
-        .map_err(|err: PyErr| KmsError::General(err.to_string()))
+        .map_err(kms_error)
     }
 
     fn unwrap_key(
@@ -91,8 +91,13 @@ impl KmsClient for PyKmsClient {
             let bytes = view.call_method0("tobytes")?;
             Ok(bytes.cast::<PyBytes>()?.as_bytes().to_vec())
         })
-        .map_err(|err: PyErr| KmsError::General(err.to_string()))
+        .map_err(kms_error)
     }
+}
+
+fn kms_error(err: PyErr) -> KmsError {
+    // The text comes from Python.
+    polars_utils::python_stack::attach(|_| KmsError::General(err.to_string()))
 }
 
 /// Creates KMS clients by calling a Python function with a `PyKmsConnectionConfig`.
@@ -110,7 +115,7 @@ impl KmsClientFactory for PyKmsClientFactory {
             let client = self.0.call1(py, (config,))?;
             Ok(Arc::new(PyKmsClient(client)) as KmsClientRef)
         })
-        .map_err(|err: PyErr| KmsError::General(err.to_string()))
+        .map_err(kms_error)
     }
 }
 

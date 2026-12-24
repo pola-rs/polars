@@ -801,8 +801,7 @@ pub struct ObjectValue {
 
 impl Clone for ObjectValue {
     fn clone(&self) -> Self {
-        #[expect(clippy::disallowed_methods)] // Runs no Python code.
-        Python::attach(|py| Self {
+        polars_utils::python_stack::attach(|py| Self {
             inner: self.inner.clone_ref(py),
         })
     }

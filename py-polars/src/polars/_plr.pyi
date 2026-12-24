@@ -2905,6 +2905,7 @@ class PySQLContext:
     ) -> pylist[str]: ...
 
 # testing
+def _drop_on_new_stack_for_testing(class_: type) -> None: ...
 def assert_series_equal_py(
     left: PySeries,
     right: PySeries,
