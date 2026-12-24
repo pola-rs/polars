@@ -18,7 +18,7 @@ use polars_plan::plans::{
     AExpr, CanonicalExprId, CanonicalExprMap, IR, IRAggExpr, IRFunctionExpr, write_group_by,
 };
 use polars_plan::prelude::*;
-use polars_plan::utils::rename_columns;
+use polars_plan::utils::{aexpr_to_leaf_names_iter, rename_columns};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
@@ -33,7 +33,9 @@ use crate::physical_plan::lower_expr::{
 use crate::physical_plan::lower_ir::{
     build_explode_stream, build_filter_stream, build_row_idx_stream, build_slice_stream,
 };
-use crate::physical_plan::split_select::split_pre_post_select_minsize_elementwise;
+use crate::physical_plan::split_select::{
+    guards_fallible_arm, split_pre_post_select_minsize_elementwise,
+};
 use crate::unique_column_name;
 use crate::utils::late_materialized_df::LateMaterializedDataFrame;
 
@@ -793,6 +795,60 @@ fn try_lower_elementwise_scalar_agg_expr(
     }
 }
 
+/// Moves the largest subexpressions of `expr` that compute a value from only aggregates to
+/// `per_group_exprs`, and replaces them with column references. Columns that are not in
+/// `row_schema` are aggregates. `expr` must be elementwise.
+#[recursive]
+fn split_per_group_exprs(
+    expr: Node,
+    row_schema: &Schema,
+    canonical_exprs: &mut CanonicalExprMap,
+    expr_arena: &mut Arena<AExpr>,
+    per_group_exprs: &mut PlIndexMap<Node, ExprIR>,
+) -> Node {
+    let is_row_column = |name: &PlSmallStr| row_schema.contains(name);
+    let ae = expr_arena.get(expr);
+    if matches!(ae, AExpr::Column(_))
+        || aexpr_to_leaf_names_iter(expr, expr_arena).all(is_row_column)
+    {
+        return expr;
+    }
+
+    if !aexpr_to_leaf_names_iter(expr, expr_arena).any(is_row_column) {
+        let id = canonical_exprs.resolve(expr, expr_arena);
+        let key = if canonical_exprs.is_nondeterministic(id) {
+            expr
+        } else {
+            canonical_exprs.representative(id)
+        };
+        let name = per_group_exprs
+            .entry(key)
+            .or_insert_with(|| ExprIR::new(expr, OutputName::Alias(unique_column_name())))
+            .output_name()
+            .clone();
+        return expr_arena.add(AExpr::Column(name));
+    }
+
+    if guards_fallible_arm(ae, expr_arena) {
+        return expr;
+    }
+
+    let ae = ae.clone();
+    let mut inputs = Vec::new();
+    ae.inputs_rev_strict(&mut inputs);
+    inputs.reverse();
+    for input in &mut inputs {
+        *input = split_per_group_exprs(
+            *input,
+            row_schema,
+            canonical_exprs,
+            expr_arena,
+            per_group_exprs,
+        );
+    }
+    expr_arena.add(ae.replace_inputs(&inputs))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_lower_agg_input_expr(
     input_stream: PhysStream,
@@ -1441,6 +1497,44 @@ fn try_build_streaming_group_by_with_key_ranges(
             .any(|e| !expr_props.is_elementwise(e.node(), expr_arena))
         {
             return Ok(None);
+        }
+
+        // Evaluate what reads only aggregates before the join, which repeats its result for every
+        // row of the group.
+        let row_schema = pre_select.output_schema(phys_sm);
+        let mut per_group_exprs = PlIndexMap::new();
+        for e in &mut trans_output_exprs {
+            e.set_node(split_per_group_exprs(
+                e.node(),
+                row_schema,
+                &mut canonical_exprs,
+                expr_arena,
+                &mut per_group_exprs,
+            ));
+        }
+        if !per_group_exprs.is_empty() {
+            let agg_schema = post_select_input.output_schema(phys_sm);
+            let agg_names: PlIndexSet<PlSmallStr> = trans_output_exprs
+                .iter()
+                .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), expr_arena))
+                .filter(|name| agg_schema.contains(name) && !row_schema.contains(name))
+                .cloned()
+                .collect();
+            let mut group_select_exprs = trans_keys.clone();
+            group_select_exprs.extend(per_group_exprs.into_values());
+            group_select_exprs.extend(
+                agg_names
+                    .into_iter()
+                    .map(|name| ExprIR::from_column_name(name, expr_arena)),
+            );
+            post_select_input = build_select_stream(
+                post_select_input,
+                &group_select_exprs,
+                expr_arena,
+                phys_sm,
+                expr_props,
+                ctx,
+            )?;
         }
 
         // TODO: projection pushdown on left side (original input).
