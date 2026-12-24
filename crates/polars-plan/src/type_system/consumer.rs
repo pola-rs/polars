@@ -1,10 +1,11 @@
-//! Opt-in lowering of concrete numeric operations.
+//! Opt-in lowering of bound numeric operations.
 
 use std::cell::RefCell;
 use std::mem::DropGuard;
 
 use polars_core::prelude::*;
 
+use super::literals::{Binding, Operand, bind_arithmetic};
 use super::{Personality, Resolution, resolve_arithmetic};
 use crate::plans::conversion::type_coercion::binary_with_casts;
 use crate::prelude::*;
@@ -43,6 +44,71 @@ pub(crate) enum Operands<'a> {
     Sql(&'a mut Vec<ExprIR>),
 }
 
+fn operand(language: Personality, node: Node, ctx: &ExprToIRContext) -> Option<Operand> {
+    let typed = |dt: &DataType| Operand::Typed(dt.clone());
+    match ctx.arena.get(node) {
+        AExpr::Column(name) => ctx.schema.get(name).map(typed),
+        AExpr::Literal(lv) => Operand::literal(language, lv),
+        AExpr::Cast { dtype, .. } => Some(typed(dtype)),
+        AExpr::Function {
+            function: IRFunctionExpr::Arithmetic { dtype, .. },
+            ..
+        } => Some(typed(dtype)),
+        _ => ctx.arithmetic_types.get(&node).map(typed),
+    }
+}
+
+pub(crate) fn lower_wrapper(node: Node, ctx: &mut ExprToIRContext) -> PolarsResult<Node> {
+    let (child, magnitude) = match ctx.arena.get(node) {
+        AExpr::Sort { expr, options } if options.limit.is_none() => (*expr, false),
+        #[cfg(feature = "abs")]
+        AExpr::Function {
+            function: IRFunctionExpr::Abs,
+            input,
+            ..
+        } => (input[0].node(), true),
+        _ => return Ok(node),
+    };
+    // The same weak value must reach publication, explicit casts and arithmetic parents.
+    let value = match operand(Personality::Native, child, ctx) {
+        Some(Operand::Typed(dt)) => {
+            ctx.arithmetic_types.insert(node, dt);
+            return Ok(node);
+        },
+        Some(Operand::Int(_) | Operand::Float(_)) if !magnitude => return Ok(child),
+        Some(Operand::Int(i)) => DynLiteralValue::Int(i.checked_abs().ok_or_else(
+            || polars_err!(InvalidOperation: "weak integer magnitude exceeds Int128"),
+        )?),
+        Some(Operand::Float(f)) => DynLiteralValue::Float(f.abs()),
+        _ => return Ok(node),
+    };
+    Ok(AExprBuilder::lit(LiteralValue::Dyn(value), ctx.arena).node())
+}
+
+fn materialize(
+    operand: Operand,
+    node: Node,
+    dtype: &DataType,
+    arena: &mut Arena<AExpr>,
+) -> PolarsResult<Node> {
+    let value = match operand {
+        Operand::Typed(_) => return Ok(node),
+        Operand::Int(i) => AnyValue::Int128(i),
+        Operand::Float(f) => AnyValue::Float64(f),
+        #[cfg(feature = "dtype-decimal")]
+        Operand::SqlDecimal(decimal) => {
+            if &decimal == dtype {
+                return Ok(node);
+            }
+            return Ok(AExprBuilder::new_from_node(node)
+                .cast(dtype.clone(), arena)
+                .node());
+        },
+    };
+    let literal = value.try_strict_cast(dtype)?.into();
+    Ok(AExprBuilder::lit(literal, arena).node())
+}
+
 pub(crate) fn lower(
     op: Operator,
     operands: Operands,
@@ -55,12 +121,11 @@ pub(crate) fn lower(
         Operands::Native(l, r) => (Personality::Native, *l, *r),
         Operands::Sql(inputs) => (Personality::Sql, inputs[0].node(), inputs[1].node()),
     };
-    let column = |node| into_column(node, ctx.arena).and_then(|name| ctx.schema.get(name));
-    let (Some(l), Some(r)) = (column(left), column(right)) else {
+    let (Some(a), Some(b)) = (operand(language, left, ctx), operand(language, right, ctx)) else {
         record("unsupported");
         return Ok(None);
     };
-    let dtype = match resolve_arithmetic(language, op, l, r) {
+    let binding = match bind_arithmetic(language, op, &a, &b) {
         Resolution::Unsupported(_) => {
             record("unsupported");
             return Ok(None);
@@ -69,23 +134,87 @@ pub(crate) fn lower(
             record("invalid");
             return Err(err);
         },
-        Resolution::Typed(dtype) => dtype,
+        Resolution::Typed(binding) => binding,
     };
 
+    for input in [&a, &b] {
+        match input {
+            Operand::Typed(_) => {},
+            Operand::Int(_) => record("weak int"),
+            Operand::Float(_) => record("weak float"),
+            #[cfg(feature = "dtype-decimal")]
+            Operand::SqlDecimal(_) => record("sql decimal"),
+        }
+    }
     record(match language {
         Personality::Native => "native",
         Personality::Sql => "sql",
         Personality::SparkAnsi => unreachable!(),
     });
+    let (l, r, dtype) = match binding {
+        Binding::Weak(value) => {
+            record("weak result");
+            return Ok(Some(
+                AExprBuilder::lit(LiteralValue::Dyn(value), ctx.arena).node(),
+            ));
+        },
+        Binding::Concrete {
+            left,
+            right,
+            output,
+        } => (left, right, output),
+    };
+    let left = materialize(a, left, &l, ctx.arena)?;
+    let right = materialize(b, right, &r, ctx.arena)?;
+    let node = lower_bound(op, operands, (left, &l), (right, &r), dtype.clone(), ctx)?;
+    if !matches!(
+        ctx.arena.get(node),
+        AExpr::Function {
+            function: IRFunctionExpr::Arithmetic { .. },
+            ..
+        } | AExpr::Cast { .. }
+    ) {
+        ctx.arithmetic_types.insert(node, dtype);
+    }
+    Ok(Some(node))
+}
+
+fn lower_bound(
+    op: Operator,
+    operands: Operands,
+    (left, l): (Node, &DataType),
+    (right, r): (Node, &DataType),
+    dtype: DataType,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<Node> {
+    let sql = matches!(operands, Operands::Sql(_));
     let inputs = |arena: &Arena<AExpr>| match operands {
         Operands::Native(..) => vec![
             ExprIR::from_node(left, arena),
             ExprIR::from_node(right, arena),
         ],
-        Operands::Sql(inputs) => std::mem::take(inputs),
+        Operands::Sql(inputs) => {
+            inputs[0].set_node(left);
+            inputs[1].set_node(right);
+            std::mem::take(inputs)
+        },
     };
-    if dtype.is_integer() && matches!(op, Operator::Plus | Operator::Minus) {
-        return Ok(Some(arithmetic(
+    // Keep binary patterns for fusion and column/literal rewrites. Constant pairs must
+    // not reach the simplifier's unchecked Rust integer arithmetic.
+    let column_pair = [left, right]
+        .iter()
+        .all(|&n| into_column(n, ctx.arena).is_some());
+    let foldable_pair = [left, right]
+        .iter()
+        .all(|&n| matches!(ctx.arena.get(n), AExpr::Literal(_) | AExpr::Cast { .. }));
+    if dtype.is_integer()
+        && match op {
+            Operator::Plus | Operator::Minus => column_pair || foldable_pair,
+            Operator::Multiply => foldable_pair,
+            _ => false,
+        }
+    {
+        return Ok(arithmetic(
             inputs(ctx.arena),
             op,
             dtype,
@@ -93,10 +222,10 @@ pub(crate) fn lower(
             l,
             r,
             ctx,
-        )));
+        ));
     }
     let exact = dtype.is_decimal();
-    if language == Personality::Sql && matches!(op, Operator::Modulus | Operator::TruncDivide) {
+    if sql && matches!(op, Operator::Modulus | Operator::TruncDivide) {
         let mut inputs = inputs(ctx.arena);
         let trunc = if op == Operator::Modulus {
             TruncArithOp::Rem
@@ -113,11 +242,11 @@ pub(crate) fn lower(
             }
         }
         let result = AExprBuilder::function(inputs, IRFunctionExpr::TruncArith(trunc), ctx.arena);
-        return Ok(Some(if op == Operator::TruncDivide && !exact {
+        return Ok(if op == Operator::TruncDivide && !exact {
             result.cast(dtype, ctx.arena).node()
         } else {
             result.node()
-        }));
+        });
     }
     #[cfg(feature = "dtype-decimal")]
     if let DataType::Decimal(_, scale) = dtype {
@@ -130,16 +259,14 @@ pub(crate) fn lower(
                     DecimalArithOp::Div
                 },
                 scale,
-                guard_errors: language == Personality::Sql,
+                guard_errors: sql,
             };
-            return Ok(Some(
-                AExprBuilder::function(inputs(ctx.arena), function, ctx.arena).node(),
-            ));
+            return Ok(AExprBuilder::function(inputs(ctx.arena), function, ctx.arena).node());
         }
-        return Ok(Some(ctx.arena.add(AExpr::BinaryExpr { left, op, right })));
+        return Ok(ctx.arena.add(AExpr::BinaryExpr { left, op, right }));
     }
     let expr = binary_with_casts((left, l), op, (right, r), dtype, ctx.arena);
-    Ok(Some(ctx.arena.add(expr)))
+    Ok(ctx.arena.add(expr))
 }
 
 pub(crate) fn lower_spark(

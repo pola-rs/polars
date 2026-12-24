@@ -49,6 +49,9 @@ fn to_aexpr_impl_materialized_lit(
 
 pub struct ExprToIRContext<'a> {
     pub(super) with_fields: Option<Arc<Schema>>,
+    /// Already bound children in this arena; never infer a provisional dtype from their subtrees.
+    #[cfg(feature = "type-system")]
+    pub(crate) arithmetic_types: PlIndexMap<Node, DataType>,
     pub arena: &'a mut Arena<AExpr>,
     pub schema: &'a Schema,
     pub allow_unknown: bool,
@@ -66,6 +69,8 @@ impl<'a> ExprToIRContext<'a> {
     pub fn new(arena: &'a mut Arena<AExpr>, schema: &'a Schema) -> Self {
         Self {
             with_fields: None,
+            #[cfg(feature = "type-system")]
+            arithmetic_types: Default::default(),
             arena,
             schema,
             allow_unknown: false,
@@ -92,6 +97,8 @@ impl<'a> ExprToIRContext<'a> {
 
         Self {
             with_fields,
+            #[cfg(feature = "type-system")]
+            arithmetic_types: Default::default(),
             arena,
             schema,
             allow_unknown: false,
@@ -129,7 +136,13 @@ pub(super) fn to_aexpr_impl(
     expr: &Expr,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<(Node, PlSmallStr)> {
-    to_aexpr_impl_inner(expr, ctx).map_err(|e| e.with_expr_context(expr.to_string().into()))
+    let result =
+        to_aexpr_impl_inner(expr, ctx).map_err(|e| e.with_expr_context(expr.to_string().into()))?;
+    #[cfg(feature = "type-system")]
+    if matches!(expr, Expr::Sort { .. } | Expr::Function { .. }) && consumer::enabled() {
+        return Ok((consumer::lower_wrapper(result.0, ctx)?, result.1));
+    }
+    Ok(result)
 }
 
 #[recursive]
@@ -548,6 +561,8 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 .map(|i| i.enter_eval(ctx.with_fields.as_deref(), &mut evaluation_schema));
             let mut evaluation_ctx = ExprToIRContext {
                 with_fields: ctx.with_fields.clone(),
+                #[cfg(feature = "type-system")]
+                arithmetic_types: Default::default(),
                 schema: &evaluation_schema,
                 arena: ctx.arena,
                 allow_unknown: ctx.allow_unknown,
@@ -635,6 +650,8 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
             for e in evaluation {
                 let mut eval_ctx = ExprToIRContext {
                     with_fields: Some(struct_fields.clone()),
+                    #[cfg(feature = "type-system")]
+                    arithmetic_types: Default::default(),
                     arena: ctx.arena,
                     schema: &eval_schema,
                     allow_unknown: ctx.allow_unknown,

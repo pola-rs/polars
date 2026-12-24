@@ -8,6 +8,7 @@ use crate::dsl::Operator;
 use crate::dsl::SqlBinaryOp;
 
 pub mod consumer;
+pub mod literals;
 pub mod shadow;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -17,8 +18,8 @@ pub enum Personality {
     SparkAnsi,
 }
 
-pub enum Resolution {
-    Typed(DataType),
+pub enum Resolution<T = DataType> {
+    Typed(T),
     Invalid(PolarsError),
     Unsupported(&'static str),
 }

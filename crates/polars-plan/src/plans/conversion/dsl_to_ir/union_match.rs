@@ -141,6 +141,8 @@ pub(super) fn lower_union_match(
         };
         let mut branch_ctx = ExprToIRContext {
             with_fields: ctx.with_fields.clone(),
+            #[cfg(feature = "type-system")]
+            arithmetic_types: Default::default(),
             schema,
             arena: ctx.arena,
             allow_unknown: ctx.allow_unknown,

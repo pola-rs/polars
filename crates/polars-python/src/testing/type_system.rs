@@ -1,5 +1,7 @@
 use polars_core::prelude::Field;
-use polars_plan::dsl::{FunctionExpr, Operator};
+use polars_plan::dsl::{Expr, FunctionExpr, Operator};
+use polars_plan::plans::DynLiteralValue;
+use polars_plan::type_system::literals::{Binding, Operand, bind_arithmetic};
 use polars_plan::type_system::{Personality, Resolution, consumer, resolve_arithmetic, shadow};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -38,6 +40,15 @@ pub fn _spark_ansi_arithmetic(op: &str, left: PyExpr, right: PyExpr) -> PyResult
         .into())
 }
 
+fn personality(language: &str) -> PyResult<Personality> {
+    Ok(match language {
+        "native" => Personality::Native,
+        "sql" => Personality::Sql,
+        "spark" => Personality::SparkAnsi,
+        _ => return Err(PyValueError::new_err("expected 'native', 'sql' or 'spark'")),
+    })
+}
+
 #[pyfunction]
 pub fn _resolve_arithmetic<'py>(
     py: Python<'py>,
@@ -46,15 +57,52 @@ pub fn _resolve_arithmetic<'py>(
     left: PyDataType,
     right: PyDataType,
 ) -> PyResult<(&'static str, Bound<'py, PyAny>)> {
-    let language = match language {
-        "native" => Personality::Native,
-        "sql" => Personality::Sql,
-        "spark" => Personality::SparkAnsi,
-        _ => return Err(PyValueError::new_err("expected 'native', 'sql' or 'spark'")),
-    };
     outcome(
         py,
-        resolve_arithmetic(language, operator(op)?, &left.0, &right.0),
+        resolve_arithmetic(personality(language)?, operator(op)?, &left.0, &right.0),
+    )
+}
+
+#[pyfunction]
+pub fn _bind_arithmetic<'py>(
+    py: Python<'py>,
+    language: &str,
+    op: &str,
+    left: PyExpr,
+    right: PyExpr,
+) -> PyResult<(&'static str, Bound<'py, PyAny>)> {
+    let language = personality(language)?;
+    let literal = |expr: PyExpr| {
+        if let Expr::Literal(lv) = expr.inner
+            && let Some(operand) = Operand::literal(language, &lv)
+        {
+            return Ok(operand);
+        }
+        Err(PyValueError::new_err("expected a scalar literal"))
+    };
+    Ok(
+        match bind_arithmetic(language, operator(op)?, &literal(left)?, &literal(right)?) {
+            Resolution::Typed(Binding::Concrete {
+                left,
+                right,
+                output,
+            }) => (
+                "Typed",
+                (Wrap(left), Wrap(right), Wrap(output))
+                    .into_pyobject(py)?
+                    .into_any(),
+            ),
+            Resolution::Typed(Binding::Weak(value)) => (
+                "Weak",
+                match value {
+                    DynLiteralValue::Int(i) => i.into_pyobject(py)?.into_any(),
+                    DynLiteralValue::Float(f) => f.into_pyobject(py)?.into_any(),
+                    _ => unreachable!(),
+                },
+            ),
+            Resolution::Invalid(err) => return outcome(py, Resolution::Invalid(err)),
+            Resolution::Unsupported(why) => return outcome(py, Resolution::Unsupported(why)),
+        },
     )
 }
 

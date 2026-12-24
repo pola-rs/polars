@@ -107,8 +107,8 @@ def test_decimal_consumer(decimals, language, expr, scale, value, shape):
 def test_mixed_products_roundtrip(decimals):
     query = decimals.lazy().select(native=NATIVE, sql=SQL, diff=SQL - NATIVE)
     cached = query.clone()
-    # The outer subtraction has computed operands, outside the direct-column slice.
-    routes = ("native", "sql", "unsupported")
+    # The outer subtraction consumes the two bound products in 1D.
+    routes = ("native", "sql")
     consume(cached.collect_schema, *routes)
     restored = pl.LazyFrame.deserialize(cached.serialize())
     for q in (query, restored):
@@ -140,7 +140,7 @@ def test_unsupported_falls_back():
         {"a": [2.5], "b": [2]}, schema={"a": pl.Float32, "b": pl.Int32}
     )
     result = consume(
-        frame.select(out=pl.sql_expr("a * CAST(2 AS INT)")).collect,
+        frame.select(out=pl.sql_expr("a * coalesce(b, 2)")).collect,
         "unsupported",
         "sql fallback",
         "field promotion",
