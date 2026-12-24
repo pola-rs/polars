@@ -7,7 +7,8 @@ use polars_lazy::frame::LazyFrame;
 use sqlparser::ast::{Ident, ObjectName};
 
 use crate::catalog::{
-    CatalogPartitionField, CatalogStatement, CatalogTable, PartitionEntry, PartitionOverwrite,
+    CatalogPartitionField, CatalogStatement, CatalogTable, Owner, PartitionEntry,
+    PartitionOverwrite,
 };
 use crate::context::View;
 use crate::macros::MacroOverload;
@@ -143,6 +144,18 @@ pub(crate) enum ContextEdit {
     SetPartitionOverwrite(PartitionOverwrite),
     /// `USE`, with the name parts as written.
     Use(Vec<String>),
+    /// `ATTACH`.
+    Attach {
+        name: String,
+        owner: Owner,
+        or_replace: bool,
+        if_not_exists: bool,
+    },
+    /// `DETACH`.
+    Detach {
+        name: String,
+        if_exists: bool,
+    },
     /// No change, e.g. for `CREATE TABLE IF NOT EXISTS` of a table that exists.
     Nothing,
 }

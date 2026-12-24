@@ -16,9 +16,10 @@ import shlex
 import shutil
 import subprocess
 import uuid
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import sleep
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pytest
@@ -64,6 +65,7 @@ from tests.unit.io.cloud.conftest import (  # noqa: F401
     SECRET_KEY,
     s3,
 )
+from tests.unit.io.iceberg_rest import SECRET, attach_sql, error, rest_server
 from tests.unit.io.test_iceberg import (
     EQUALITY_FIXTURES,
     _add_equality_deletes,
@@ -398,6 +400,55 @@ def test_cli_read_iceberg_one_blocking_thread(
     assert query(f"SELECT count(*) AS n FROM {scan}").item() == case.expect.height
 
 
+def test_cli_read_iceberg_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "k", LongType()))
+    )
+    tbl.append(pa.table({"k": [0]}))
+    # The commit time, not the clock's: the clock can step back.
+    then = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+        milliseconds=tbl.metadata.last_updated_ms
+    )
+    # The next commit is in a later millisecond.
+    sleep(0.002)
+    tbl.append(pa.table({"k": [1]}))
+    first = tbl.snapshots()[0].snapshot_id
+    tbl.manage_snapshots().create_tag(first, "t0").commit()
+    location = tbl.metadata_location
+    scan = f"read_iceberg('{location}'"
+    stamp = then.strftime("%Y-%m-%d %H:%M:%S.%f")
+    cases: list[tuple[str, dict[str, Any]]] = [
+        (f"snapshot_id => {first}", {"snapshot_id": first}),
+        ("ref => 't0'", {"ref": "t0"}),
+        ("ref => 'main'", {"ref": "main"}),
+        (f"as_of => TIMESTAMP '{stamp}'", {"as_of": then}),
+        (f"as_of => '{then.isoformat()}', ref => 'main'", {"as_of": then}),
+    ]
+    for option, kwargs in cases:
+        out = query(f"SELECT * FROM {scan}, {option})")
+        expect = pl.scan_iceberg(location, **kwargs).collect()
+        assert_frame_equal(out, expect, check_row_order=False)
+        assert out.height == (2 if option == "ref => 'main'" else 1)
+
+    # Two versions of one table in a statement.
+    out = query(
+        f"SELECT now.k, old.k AS old FROM {scan}) AS now "
+        f"LEFT JOIN {scan}, ref => 't0') AS old ON now.k = old.k"
+    )
+    assert sorted(out.rows()) == [(0, 0), (1, None)]
+
+    # Before a rollback, a time reads an older metadata file. Planning holds the only
+    # blocking thread meanwhile.
+    before = tbl.history()[-1].timestamp_ms
+    tbl.manage_snapshots().rollback_to_snapshot(first).commit()
+    monkeypatch.setenv("POLARS_MAX_BLOCKING_THREAD_COUNT", "1")
+    then = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=before)
+    scan = f"read_iceberg('{tbl.metadata_location}', as_of => '{then.isoformat()}')"
+    assert query(f"SELECT count(*) AS n FROM {scan}").item() == 2
+
+
 def test_cli_read_iceberg_file_uri_escapes(tmp_path: Path) -> None:
     # Both directories exist: the escape must not be taken literally.
     for k, name in enumerate(["a b", "a%20b"]):
@@ -571,7 +622,8 @@ def test_cli_read_iceberg_skips_manifests(
 
 
 def test_cli_read_iceberg_filter_with_name_mapping(tmp_path: Path) -> None:
-    # A file without field IDs: the planner gets no filter.
+    # A file without field IDs, whose names now belong to other columns: its statistics
+    # are not used.
     tbl, _ = new_iceberg_table(
         tmp_path,
         schema=IcebergSchema(
@@ -706,12 +758,11 @@ def test_cli_read_iceberg_errors(tmp_path: Path) -> None:
     for args, messages in {
         f"'{missing}'": ["IOError", "not found", path_of(missing).name],
         f"'{tbl.location()}'": ["IOError", "hint: give the path of a table metadata"],
-        f"'{location}', snapshot_id => 1": ["'snapshot_id' is not supported in SQL"],
-        # Also with an invalid mapping: the first error is that of the planner.
-        f"'{edit_metadata(orc, set_invalid_mapping)}'": [
-            "InvalidOperationError",
-            "ORC",
+        f"'{location}', snapshot_id => 1": ["snapshot ID not found: 1"],
+        f"'{location}', to_snapshot_id_inclusive => 1": [
+            "'to_snapshot_id_inclusive' is not supported in SQL"
         ],
+        f"'{orc.metadata_location}'": ["InvalidOperationError", "ORC"],
         f"'{invalid_mapping}'": ["schema.name-mapping.default"],
         f"'{view}'": ["InvalidOperationError", "an Iceberg view, not of a table"],
     }.items():
@@ -757,3 +808,57 @@ def test_cli_read_iceberg_s3(
     assert out.rows() == [(1,), (2,)]
     gets = [path for method, path, _ in s3.log if method == "GET"]
     assert gets.count("bucket/v1.metadata.json") == 1
+
+
+def test_cli_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "1")
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1, 2]}))
+        # The first two calls of a run fail once.
+        server.on_request = lambda uri: (
+            error(503, "Busy") if server.log.count(uri) == 1 else None
+        )
+        attach = attach_sql(server.uri)
+        out = query(
+            f"{attach}; USE c.ns; SELECT count(*) FROM t JOIN c.ns.t AS b USING (k)"
+        )
+        assert out.item() == 2
+        config, t = "config?warehouse=w", "namespaces/ns/tables/t"
+        assert server.take_log() == [config, config, t, t]
+        sql = f"{attach}; COPY (SELECT k FROM c.ns.t) TO STDOUT (FORMAT csv)"
+        result = subprocess.run([*CLI, "-c", sql], capture_output=True, check=True)
+        assert result.stdout.split() == [b"k", b"1", b"2"]
+        # Without a retry that helps, the last answer is the error.
+        server.on_request = lambda uri: error(500, "Broken")
+        server.take_log()
+        result = run_cli(f"{attach}; SELECT * FROM c.ns.t")
+        assert b"(status 500 Broken of " in result.stderr
+        assert server.take_log() == [config] * 6
+        # The wait before a retry is part of the time for all of them.
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "2000")
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_TIMEOUT_MS", "1000")
+        run_cli(f"{attach}; SELECT * FROM c.ns.t")
+        assert server.take_log() == [config]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')"],
+        ["-c", "SELECT nope; ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-c", "ATTACHX 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t)"],
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN\n's3cr3t' oops)"],
+        ["ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-f", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+    ],
+)
+def test_cli_shows_no_secrets(args: list[str]) -> None:
+    result = subprocess.run([*CLI, *args], capture_output=True, check=False)
+    assert result.returncode != 0
+    assert SECRET.encode() not in result.stdout + result.stderr
+
+
+def test_cli_shows_a_column_called_token() -> None:
+    result = run_cli("SELECT token FROM (SELECT 1 AS a) AS t WHERE token = 'a'")
+    assert b"WHERE token = 'a'" in result.stderr

@@ -2,6 +2,7 @@
 //! This crate provides a SQL interface for Polars DataFrames
 #![deny(missing_docs)]
 mod action;
+mod attach;
 mod binder;
 mod catalog;
 mod context;
@@ -26,6 +27,7 @@ mod params;
 mod pivot;
 mod positional_join;
 mod resolver;
+mod secrets;
 mod show;
 mod sql_expr;
 mod sql_visitors;
@@ -50,8 +52,10 @@ pub use context::{SQLContext, extract_table_identifiers};
 pub use copy::CopyToStdout;
 pub use params::QueryParams;
 pub use resolver::register_sql_resolver;
+pub use secrets::may_hold_secret;
 pub use show::ShowPattern;
 pub use sql_expr::{sql_expr, sql_expr_with_default_credential_provider};
+pub use table_functions::enable_read_iceberg;
 pub use time_travel::VersionSpec;
 
 polars_utils::define_unique_column_name!("SQL");

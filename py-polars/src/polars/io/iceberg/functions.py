@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime, time
 from typing import TYPE_CHECKING, Literal
 
 from polars._dependencies import _check_for_pyiceberg
+from polars._utils.convert import datetime_to_int
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_ldf
 from polars.io.cloud._utils import NoPickleOption
@@ -17,6 +19,8 @@ from polars.io.iceberg._dataset import (
 )
 
 if TYPE_CHECKING:
+    from datetime import date
+
     import pyiceberg.catalog
     import pyiceberg.table
 
@@ -31,6 +35,8 @@ def scan_iceberg(
     source: str | pyiceberg.table.Table,
     *,
     snapshot_id: int | None = None,
+    ref: str | None = None,
+    as_of: datetime | date | None = None,
     from_snapshot_id_exclusive: int | None = None,
     to_snapshot_id_inclusive: int | None = None,
     storage_options: StorageOptionsDict | None = None,
@@ -54,8 +60,29 @@ def scan_iceberg(
     source
         A PyIceberg table, or a 'namespace.table_name' identifier string,
         or an absolute path to the metadata.
+
+        A path to a `.metadata.json` file is read without PyIceberg if
+        `polars_iceberg>=0.2.0` is installed. PyIceberg is still needed for tables and
+        options that this package does not support.
     snapshot_id
         The snapshot ID to scan from.
+    ref
+        The branch or tag to scan. A branch is read with the table's current schema,
+        a tag with the schema of its snapshot.
+
+        .. warning::
+            This functionality is considered **unstable**. It may be changed
+            at any point without it being considered a breaking change.
+    as_of
+        Scan the snapshot that was current on the main branch at this time, with its
+        schema. A time without a time zone is in UTC, a date is its midnight, and a
+        time in the future gives the current snapshot. The time is looked up in the
+        table's snapshot log. It is refused if its snapshot has expired. If the log may
+        miss expired snapshots at that time, one older metadata file is read to check.
+
+        .. warning::
+            This functionality is considered **unstable**. It may be changed
+            at any point without it being considered a breaking change.
     from_snapshot_id_exclusive
         The snapshot ID immediately before the first append snapshot to scan.
         Setting this or `to_snapshot_id_inclusive` enables an incremental append
@@ -131,7 +158,8 @@ def scan_iceberg(
             This functionality is considered **unstable**. It may be changed
             at any point without it being considered a breaking change.
     use_pyiceberg_filter
-        Convert and push the filter to PyIceberg where possible.
+        Convert and push the filter to the planner where possible, so that it skips
+        files: the `polars_iceberg` plugin, or PyIceberg.
     row_lineage
         Include the Iceberg v3 metadata columns `_row_id` and
         `_last_updated_sequence_number` in the scan. Row IDs identify rows
@@ -226,6 +254,13 @@ def scan_iceberg(
     >>> snapshot_id = 7051579356916758811
     >>> pl.scan_iceberg(table_path, snapshot_id=snapshot_id).collect()  # doctest: +SKIP
 
+    Creates a scan of a branch or tag, or of the table as it was at a time.
+
+    >>> pl.scan_iceberg(table_path, ref="audit").collect()  # doctest: +SKIP
+    >>> pl.scan_iceberg(
+    ...     table_path, as_of=datetime(2026, 1, 1, tzinfo=timezone.utc)
+    ... ).collect()  # doctest: +SKIP
+
     Creates an incremental append scan between two snapshots.
 
     >>> pl.scan_iceberg(
@@ -246,11 +281,18 @@ def scan_iceberg(
     else:
         fast_deletion_count = False
 
-    if snapshot_id is not None and (
+    for name, value in (("ref", ref), ("as_of", as_of)):
+        if value is not None:
+            msg = f"the `{name}` parameter of `scan_iceberg()` is considered unstable."
+            issue_unstable_warning(msg)
+
+    version = _version(snapshot_id, ref, as_of)
+    selected = {"snapshot_id": snapshot_id, "ref": ref, "as_of": as_of}
+    if (chosen := next((k for k, v in selected.items() if v is not None), None)) and (
         from_snapshot_id_exclusive is not None or to_snapshot_id_inclusive is not None
     ):
         msg = (
-            "cannot combine `snapshot_id` with `from_snapshot_id_exclusive` "
+            f"cannot combine `{chosen}` with `from_snapshot_id_exclusive` "
             "or `to_snapshot_id_inclusive`"
         )
         raise ValueError(msg)
@@ -313,9 +355,43 @@ def scan_iceberg(
         fast_deletion_count=fast_deletion_count,
         use_pyiceberg_filter=use_pyiceberg_filter,
         row_lineage=row_lineage,
+        version=version,
     )
 
     return wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+
+def _version(
+    snapshot_id: int | None, ref: str | None, as_of: datetime | date | None
+) -> TableVersion | None:
+    """The version of `ref` or `as_of`; at most one of the three may be given."""
+    # A time is read on the main branch.
+    if as_of is not None and ref == "main":
+        ref = None
+    given = [
+        name
+        for name, value in (
+            ("snapshot_id", snapshot_id),
+            ("ref", ref),
+            ("as_of", as_of),
+        )
+        if value is not None
+    ]
+    if given == ["ref", "as_of"]:
+        msg = (
+            "cannot combine `ref` with `as_of`: a time is read on the main branch only"
+        )
+        raise ValueError(msg)
+    if len(given) > 1:
+        msg = f"cannot combine `{given[0]}` with `{given[1]}`"
+        raise ValueError(msg)
+    if ref is not None:
+        return ("ref", ref)
+    if as_of is not None:
+        if not isinstance(as_of, datetime):
+            as_of = datetime.combine(as_of, time())
+        return ("timestamp", datetime_to_int(as_of, "us"))
+    return None
 
 
 def _scan_iceberg_files(

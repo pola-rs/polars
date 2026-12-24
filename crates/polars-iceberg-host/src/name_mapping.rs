@@ -4,48 +4,22 @@ use std::borrow::Cow;
 use std::fmt;
 use std::io::Read;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
-use polars_utils::aliases::PlHashMap;
+use polars_utils::aliases::{PlHashMap, PlHashSet};
 use polars_utils::pl_str::PlSmallStr;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::host::MetadataFile;
+use crate::reused_name::{Untrusted, find_reused_names};
+use crate::version::{MetadataLogEntry, Ref, SchemaId, SnapshotEntry, SnapshotLogEntry};
 
 /// Names by field ID.
 pub type FieldNames = PlHashMap<u32, Vec<PlSmallStr>>;
-
-/// Where a scan gets the table's name mapping.
-pub enum NameMapping {
-    /// The caller has read it. `None` if the table has none or an invalid one.
-    Given(Option<FieldNames>),
-    /// Read it from the table metadata file.
-    FromMetadata(Arc<MetadataFile>),
-}
-
-impl NameMapping {
-    /// The file that the planner has to read before [`NameMapping::resolve`].
-    pub(crate) fn metadata_file(&self) -> Option<Arc<MetadataFile>> {
-        match self {
-            Self::Given(_) => None,
-            Self::FromMetadata(file) => Some(file.clone()),
-        }
-    }
-
-    pub(crate) fn resolve(self) -> PolarsResult<Option<FieldNames>> {
-        match self {
-            Self::Given(names) => Ok(names),
-            Self::FromMetadata(file) => file
-                .bytes()
-                .ok_or_else(|| polars_err!(ComputeError: "the planner did not read the file"))
-                .and_then(|bytes| from_metadata(bytes, MAX_METADATA_BYTES))
-                .map_err(|e| e.wrap_msg(|msg| format!("{msg}: {}", file.location()))),
-        }
-    }
-}
 
 /// Limit of the decompressed size of a metadata file, as in the planner.
 const MAX_METADATA_BYTES: u64 = 2 << 30;
@@ -78,18 +52,88 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
+/// What the host uses of a table metadata file.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Metadata {
+pub(crate) struct TableMetadata {
     /// Only views have one.
     view_uuid: Option<IgnoredAny>,
-    properties: Option<Object<Properties>>,
+    pub(crate) format_version: Option<u8>,
+    pub(crate) properties: Option<serde_json::Map<String, Value>>,
+    /// All schemas, past and current. Used by [`Self::reused_name`].
+    pub(crate) schemas: Option<Vec<Box<RawValue>>>,
+    /// The current schema. Files of format version 1 can have this one only.
+    pub(crate) schema: Option<Box<RawValue>>,
+    // For time travel.
+    pub(crate) location: Option<String>,
+    pub(crate) table_uuid: Option<String>,
+    pub(crate) last_updated_ms: Option<i64>,
+    /// `-1` is none.
+    pub(crate) current_snapshot_id: Option<i64>,
+    pub(crate) current_schema_id: Option<i32>,
+    pub(crate) snapshots: Option<Vec<SnapshotEntry>>,
+    pub(crate) refs: Option<PlHashMap<String, Ref>>,
+    pub(crate) metadata_log: Option<Vec<MetadataLogEntry>>,
+    pub(crate) snapshot_log: Option<Vec<SnapshotLogEntry>>,
 }
 
-#[derive(Deserialize)]
-struct Properties {
-    #[serde(rename = "schema.name-mapping.default")]
-    name_mapping: Option<String>,
+impl TableMetadata {
+    pub(crate) fn read(file: &MetadataFile) -> PolarsResult<Self> {
+        file.bytes()
+            .ok_or_else(|| polars_err!(ComputeError: "the planner did not read the file"))
+            .and_then(|bytes| Self::parse(bytes, MAX_METADATA_BYTES))
+            .map_err(|e| e.wrap_msg(|msg| format!("{msg}: {}", file.location())))
+    }
+
+    fn parse(bytes: &[u8], limit: u64) -> PolarsResult<Self> {
+        let metadata = parse_metadata(bytes, limit)?;
+        check_is_table(&metadata)?;
+        Ok(metadata)
+    }
+
+    /// The JSON of the name mapping. Empty is absent, as in PyIceberg.
+    fn name_mapping_json(&self) -> Option<&Value> {
+        (self.properties.as_ref()?.get(NAME_MAPPING)).filter(|v| !v.is_null() && *v != "")
+    }
+
+    pub(crate) fn name_mapping(&self) -> PolarsResult<Option<FieldNames>> {
+        let parse = |json: &Value| match json.as_str() {
+            Some(json) => parse_mapping(json),
+            None => Err("not a string".to_owned()),
+        };
+        (self.name_mapping_json().map(parse).transpose()).map_err(
+            |e| polars_err!(ComputeError: "invalid Iceberg table property '{NAME_MAPPING}': {e}"),
+        )
+    }
+
+    fn all_schemas(&self) -> impl Iterator<Item = &str> {
+        (self.schemas.iter().flatten().chain(&self.schema)).map(|s| s.get())
+    }
+
+    fn schema(&self, id: i32) -> Option<&str> {
+        (self.all_schemas()).find(|schema| schema_id(schema) == Some(id))
+    }
+
+    /// The current schema, as JSON.
+    pub(crate) fn current_schema(&self) -> Option<&str> {
+        self.schema(self.current_schema_id?)
+    }
+
+    /// Workaround for reused column names (#30689). `read_schema`: the ID of the schema read, if
+    /// known.
+    pub(crate) fn untrusted(&self, read_schema: Option<i32>) -> Option<Untrusted> {
+        let mapping = self.name_mapping_json()?.as_str()?;
+        let read_schema = read_schema.and_then(|id| self.schema(id));
+        let reused = find_reused_names(mapping, self.all_schemas(), read_schema)?;
+        // IDs are given in order, from 0.
+        let ids: PlHashSet<i32> = self.all_schemas().filter_map(schema_id).collect();
+        let is_complete = ids.iter().max().is_some_and(|max| *max < ids.len() as i32);
+        Some(Untrusted::new(reused, read_schema.filter(|_| is_complete)))
+    }
+}
+
+fn schema_id(schema: &str) -> Option<i32> {
+    serde_json::from_str::<SchemaId>(schema).ok()?.schema_id
 }
 
 #[derive(Deserialize)]
@@ -103,13 +147,20 @@ pub(crate) struct MappedField {
 }
 
 /// The content of a metadata file, which can be gzip-compressed.
-fn parse_metadata(bytes: &[u8], limit: u64) -> PolarsResult<Metadata> {
+fn parse_metadata(bytes: &[u8], limit: u64) -> PolarsResult<TableMetadata> {
     let Object(metadata) = serde_json::from_slice(&decompress(bytes, limit)?)
         .map_err(|e| polars_err!(ComputeError: "invalid Iceberg table metadata: {e}"))?;
     Ok(metadata)
 }
 
-fn check_is_table(metadata: &Metadata) -> PolarsResult<()> {
+/// The content of a metadata file as `T`.
+pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> PolarsResult<T> {
+    let Object(value) = serde_json::from_slice(&decompress(bytes, MAX_METADATA_BYTES)?)
+        .map_err(|e| polars_err!(ComputeError: "invalid Iceberg table metadata: {e}"))?;
+    Ok(value)
+}
+
+fn check_is_table(metadata: &TableMetadata) -> PolarsResult<()> {
     polars_ensure!(
         metadata.view_uuid.is_none(),
         InvalidOperation: "this is the metadata file of an Iceberg view, not of a table"
@@ -122,26 +173,6 @@ pub(crate) fn view_error(file: &MetadataFile) -> Option<PolarsError> {
     let metadata = parse_metadata(file.bytes()?, MAX_METADATA_BYTES).ok()?;
     let error = check_is_table(&metadata).err()?;
     Some(error.wrap_msg(|msg| format!("{msg}: {}", file.location())))
-}
-
-/// Whether the metadata file may set a name mapping: `true` unless it was read and sets none.
-pub(crate) fn may_have_name_mapping(file: &MetadataFile) -> bool {
-    file.bytes()
-        .is_none_or(|bytes| !matches!(from_metadata(bytes, MAX_METADATA_BYTES), Ok(None)))
-}
-
-/// The name mapping in the bytes of a table metadata file.
-fn from_metadata(bytes: &[u8], limit: u64) -> PolarsResult<Option<FieldNames>> {
-    let metadata = parse_metadata(bytes, limit)?;
-    check_is_table(&metadata)?;
-    let json = metadata.properties.and_then(|Object(p)| p.name_mapping);
-    // Empty is absent, as in PyIceberg.
-    let Some(json) = json.filter(|json| !json.is_empty()) else {
-        return Ok(None);
-    };
-    parse_mapping(&json).map(Some).map_err(
-        |e| polars_err!(ComputeError: "invalid Iceberg table property '{NAME_MAPPING}': {e}"),
-    )
 }
 
 fn parse_mapping(json: &str) -> Result<FieldNames, String> {
@@ -209,6 +240,10 @@ mod tests {
             "properties": {{"a": 1, "{NAME_MAPPING}": {mapping}}}}}"#
         )
         .into_bytes()
+    }
+
+    fn from_metadata(bytes: &[u8], limit: u64) -> PolarsResult<Option<FieldNames>> {
+        TableMetadata::parse(bytes, limit)?.name_mapping()
     }
 
     fn parse(bytes: &[u8]) -> PolarsResult<Option<FieldNames>> {

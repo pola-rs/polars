@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use chrono::{NaiveDateTime, SubsecRound};
+use polars_catalog::{TableBinding, TableIdent, TableRef};
 use polars_core::prelude::*;
 use polars_core::utils::match_struct_fields;
 #[cfg(feature = "asof_join")]
@@ -47,15 +48,16 @@ use crate::action::{
     AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
     TableEdit, Target,
 };
+use crate::attach::{Attach, AttachStatement};
 use crate::binder::{is_outer_name, join_suffix};
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, CurrentCatalog, MergeClausePlan, MergePlan,
-    MergeSourcePlan, PartitionOverwrite, RewrittenName, alter_table_column, alter_table_properties,
-    ambiguous_name_error, call_parts, create_schema_options, create_table_columns,
-    create_table_options, create_table_partitioning, display_name, hint_unsupported_part,
-    name_parts, name_position, partition_entries, refuse_at_alias, refuse_at_name,
-    rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
+    MergeSourcePlan, Owner, PartitionOverwrite, RewrittenName, alter_table_column,
+    alter_table_properties, ambiguous_name_error, call_parts, create_schema_options,
+    create_table_columns, create_table_options, create_table_partitioning, display_name,
+    hint_unsupported_part, name_parts, name_position, partition_entries, refuse_at_alias,
+    refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
@@ -110,7 +112,7 @@ use crate::time_travel::{
     unversioned_key, with_version,
 };
 use crate::types::{map_sql_dtype_to_polars, sql_type_name};
-use crate::{col, unique_column_name};
+use crate::{col, secrets, unique_column_name};
 
 #[derive(Clone)]
 pub struct TableInfo {
@@ -453,6 +455,9 @@ fn next_revision() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Tables read by path, by their path and version.
+type TableDatasets = PlHashMap<(PlRefPath, Option<TableVersion>), Arc<TableDataset>>;
+
 /// The SQLContext is the main entry point for executing SQL queries.
 #[derive(Clone)]
 pub struct SQLContext {
@@ -462,7 +467,7 @@ pub struct SQLContext {
     /// The plans of the views the current statement reads, shared by all its contexts.
     pub(crate) view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
     /// The tables that the current statement reads by path, shared by all its contexts.
-    table_datasets: Arc<Mutex<PlHashMap<PlRefPath, Arc<TableDataset>>>>,
+    table_datasets: Arc<Mutex<TableDatasets>>,
     /// The views being planned, outermost first.
     views_in_progress: Vec<String>,
     pub(crate) function_registry: Arc<dyn FunctionRegistry>,
@@ -720,14 +725,34 @@ impl SQLContext {
             .set_current(current.map(|(catalog, namespace)| CurrentCatalog { catalog, namespace }))
     }
 
-    /// Detach a catalog (exact name, else ignoring case), returning the name it had.
+    /// Detach a catalog that `register_catalog` attached, returning the name it had.
     pub fn unregister_catalog(&mut self, name: &str) -> Option<String> {
+        self.try_unregister_catalog(name).ok().flatten()
+    }
+
+    /// As [`SQLContext::unregister_catalog`], with an error if `ATTACH` attached it.
+    pub fn try_unregister_catalog(&mut self, name: &str) -> PolarsResult<Option<String>> {
         self.catalogs.unregister(name)
     }
 
-    /// The catalog tables that `query` reads, once per table and version.
+    /// The catalogs that `ATTACH` attached, each with a number that identifies it.
+    pub fn attached_catalogs(&self) -> Vec<(String, u64)> {
+        self.catalogs
+            .attached_sources()
+            .map(|(name, source)| (name.to_string(), source.id()))
+            .collect()
+    }
+
+    /// Detach a catalog that `ATTACH` attached, as `DETACH` does.
+    pub fn detach_catalog(&mut self, name: &str) -> PolarsResult<()> {
+        self.catalogs.detach(name, false)
+    }
+
+    /// The tables of registered catalogs that `query` reads, once per table and version.
     pub fn catalog_tables(&self, query: &str) -> PolarsResult<Vec<CatalogRead>> {
-        with_query_stack(|| self.catalog_tables_impl(query))
+        let mut reads = with_query_stack(|| self.catalog_tables_impl(query))?;
+        reads.retain(|read| self.catalogs.attached(&read.table.catalog).is_none());
+        Ok(reads)
     }
 
     fn catalog_tables_impl(&self, query: &str) -> PolarsResult<Vec<CatalogRead>> {
@@ -782,7 +807,7 @@ impl SQLContext {
     fn catalog_statement_impl(&self, query: &str) -> PolarsResult<Option<CatalogStatement>> {
         Ok(match self.parse_statement(query)? {
             Parsed::Catalog(statement, _) => Some(statement),
-            Parsed::Macro(_) | Parsed::Context(_) => None,
+            Parsed::Macro(_) | Parsed::Attach(_) | Parsed::Context(_) => None,
         })
     }
 
@@ -793,10 +818,12 @@ impl SQLContext {
             Ok(stmt) => stmt,
             Err(OtherStatement::Alter(alter)) => {
                 let statement = self.catalog_iceberg_alter(&alter)?;
+                self.refuse_attached_targets(&statement)?;
                 self.check_unambiguous(&statement)?;
                 return Ok(Parsed::Catalog(statement, None));
             },
             Err(OtherStatement::Macro(stmt)) => return Ok(Parsed::Macro(stmt)),
+            Err(OtherStatement::Attach(stmt)) => return Ok(Parsed::Attach(stmt)),
         };
         // A query that only reads changes no catalog, also with its macros expanded.
         if is_read_only_query(&stmt) {
@@ -814,9 +841,10 @@ impl SQLContext {
             .and_then(|branch| {
                 let statement = self.describe_catalog_statement(&described)?;
                 let statement = with_write_branch(statement, branch)?;
-                statement
-                    .iter()
-                    .try_for_each(|s| self.check_unambiguous(s))?;
+                if let Some(statement) = &statement {
+                    self.refuse_attached_targets(statement)?;
+                    self.check_unambiguous(statement)?;
+                }
                 Ok(statement)
             })
             .map_err(|e| locate_in_expanded(e, expanded, query))?;
@@ -830,6 +858,19 @@ impl SQLContext {
             _ => None,
         };
         Ok(Parsed::Catalog(statement, source))
+    }
+
+    /// Error for a statement on a catalog that `ATTACH` attached: those are read only.
+    fn refuse_attached_targets(&self, statement: &CatalogStatement) -> PolarsResult<()> {
+        let (catalogs, what) = statement.targets();
+        for catalog in catalogs {
+            polars_ensure!(
+                self.catalogs.attached(catalog).is_none(),
+                SQLInterface: "{} is not supported for catalog '{}', which ATTACH attached to read its tables only",
+                what, catalog
+            );
+        }
+        Ok(())
     }
 
     fn describe_catalog_statement(
@@ -1079,25 +1120,88 @@ impl SQLContext {
         tables: Vec<(Vec<String>, LazyFrame)>,
         params: &QueryParams,
     ) -> PolarsResult<LazyFrame> {
-        self.with_catalog_tables(tables, |ctx| ctx.execute_with_params(query, params))
+        self.with_statement_tables(query, tables, |ctx| {
+            with_query_stack(|| ctx.execute_with_params_impl(query, params))
+        })
     }
 
-    /// What `f` gives with `tables`, the scans of catalog tables by full name, as the catalog
-    /// tables of the statement.
-    fn with_catalog_tables<T>(
+    /// What `f` gives with `tables` and the attached tables that `query` reads.
+    fn with_statement_tables<T>(
         &mut self,
+        query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        self.catalog_tables = tables
+        f: impl FnOnce(&mut Self) -> PolarsResult<T>,
+    ) -> PolarsResult<T> {
+        let mut catalog_tables: PlHashMap<String, LazyFrame> = tables
             .into_iter()
             .map(|(full_name, lf)| (full_name.join("."), lf))
             .collect();
-        let res = f(self);
+        let res = self
+            .attached_scans(query, &mut catalog_tables)
+            .and_then(|()| {
+                self.catalog_tables = catalog_tables;
+                f(self)
+            });
         self.catalog_tables.clear();
         self.catalog_names.clear();
         self.catalog_spellings.clear();
         res
+    }
+
+    /// Add a scan of each attached table that `query` reads. Reads of one table share its lookup.
+    fn attached_scans(
+        &self,
+        query: &str,
+        scans: &mut PlHashMap<String, LazyFrame>,
+    ) -> PolarsResult<()> {
+        if self.catalogs.attached_sources().next().is_none() {
+            return Ok(());
+        }
+        // The statement itself reports why it cannot be read.
+        let Ok(reads) = with_query_stack(|| self.catalog_tables_impl(query)) else {
+            return Ok(());
+        };
+        let mut bindings: PlHashMap<TableRef, Arc<TableBinding>> = PlHashMap::new();
+        for read in reads {
+            let table = &read.table;
+            let Some((catalog, source)) = self.catalogs.attached(&table.catalog) else {
+                continue;
+            };
+            let version = match &read.version {
+                None => None,
+                Some(VersionSpec::Snapshot(id)) => Some(TableVersion::Snapshot(*id)),
+                Some(_) => polars_bail!(
+                    SQLInterface: "catalog '{}' reads tables as of a snapshot ID only; write `FOR VERSION AS OF <snapshot id>`",
+                    table.catalog
+                ),
+            };
+            let (name, namespace) = table.identifier.split_last().unwrap();
+            polars_ensure!(
+                !name.contains('$'),
+                SQLInterface: "catalog '{}' has no metadata tables such as '{}'", table.catalog, name
+            );
+            let table_ref = TableRef {
+                catalog: source.clone(),
+                ident: TableIdent {
+                    namespace: namespace.iter().map(|p| PlSmallStr::from_str(p)).collect(),
+                    name: PlSmallStr::from_str(name),
+                },
+            };
+            let binding = bindings
+                .entry(table_ref.clone())
+                .or_insert_with(|| Arc::new(TableBinding::new(table_ref, catalog.clone())))
+                .clone();
+            let dataset = TableDataset::catalog(
+                TableFormat::Iceberg,
+                binding,
+                PlRefPath::new(table.full_name().join(".")),
+                version,
+                TableOpenOptions::default(),
+            );
+            let scan = DslBuilder::scan_table(Arc::new(dataset)).build();
+            scans.insert(read.key.join("."), scan.into());
+        }
+        Ok(())
     }
 
     /// Resolve `query` into a description of what it does, without running anything.
@@ -1117,7 +1221,7 @@ impl SQLContext {
         catalog_tables: Vec<(Vec<String>, LazyFrame)>,
         params: &QueryParams,
     ) -> PolarsResult<SqlAction> {
-        self.with_catalog_tables(catalog_tables, |ctx| {
+        self.with_statement_tables(query, catalog_tables, |ctx| {
             with_query_stack(|| ctx.resolve_impl(query, params))
         })
     }
@@ -1134,6 +1238,9 @@ impl SQLContext {
             },
             Parsed::Macro(stmt) => Ok(SqlAction::Context(Box::new(
                 self.describe_macro_statement(stmt, params)?,
+            ))),
+            Parsed::Attach(stmt) => Ok(SqlAction::Context(Box::new(
+                self.describe_attach_statement(stmt, params)?,
             ))),
             Parsed::Context(stmt) => Ok(self.resolve_in_context(stmt, query, params)?.0),
         }
@@ -1294,6 +1401,15 @@ impl SQLContext {
             } => self.macros.drop(&name, table, if_exists)?,
             ContextEdit::SetPartitionOverwrite(mode) => self.partition_overwrite = mode,
             ContextEdit::Use(parts) => self.catalogs.use_name(&parts)?,
+            ContextEdit::Attach {
+                name,
+                owner,
+                or_replace,
+                if_not_exists,
+            } => self
+                .catalogs
+                .attach(&name, owner, or_replace, if_not_exists)?,
+            ContextEdit::Detach { name, if_exists } => self.catalogs.detach(&name, if_exists)?,
             ContextEdit::Nothing => {},
         }
         Ok(())
@@ -1381,7 +1497,7 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<Expr> {
-        let res = self.with_catalog_tables(tables, |ctx| {
+        let res = self.with_statement_tables(query, tables, |ctx| {
             ctx.delete_predicate(query)
                 .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
@@ -1400,7 +1516,7 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<(Expr, Vec<(String, Expr)>)> {
-        let res = self.with_catalog_tables(tables, |ctx| {
+        let res = self.with_statement_tables(query, tables, |ctx| {
             ctx.update_plan(query)
                 .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
@@ -1432,7 +1548,7 @@ impl SQLContext {
         query: &str,
         tables: Vec<(Vec<String>, LazyFrame)>,
     ) -> PolarsResult<MergeSourcePlan> {
-        let res = self.with_catalog_tables(tables, |ctx| {
+        let res = self.with_statement_tables(query, tables, |ctx| {
             ctx.merge_source(query)
                 .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
@@ -1451,7 +1567,7 @@ impl SQLContext {
         tables: Vec<(Vec<String>, LazyFrame)>,
         source: LazyFrame,
     ) -> PolarsResult<MergePlan> {
-        let res = self.with_catalog_tables(tables, |ctx| {
+        let res = self.with_statement_tables(query, tables, |ctx| {
             ctx.merge_plan(query, source)
                 .map_err(|e| locate_in_expanded(e, ctx.expanded_macros, query))
         });
@@ -2041,7 +2157,9 @@ impl SQLContext {
         query: &str,
         params: &QueryParams,
     ) -> PolarsResult<LazyFrame> {
-        with_query_stack(|| self.execute_with_params_impl(query, params))
+        self.with_statement_tables(query, Vec::new(), |ctx| {
+            with_query_stack(|| ctx.execute_with_params_impl(query, params))
+        })
     }
 
     fn execute_with_params_impl(
@@ -2053,6 +2171,10 @@ impl SQLContext {
             Parsed::Catalog(statement, _) => return Err(catalog_statement_error(&statement)),
             Parsed::Macro(stmt) => {
                 let change = self.describe_macro_statement(stmt, params)?;
+                return self.apply(change);
+            },
+            Parsed::Attach(stmt) => {
+                let change = self.describe_attach_statement(stmt, params)?;
                 return self.apply(change);
             },
             Parsed::Context(stmt) => stmt,
@@ -2194,12 +2316,14 @@ impl SQLContext {
         };
         let format = copy::write_format(None, options, legacy_options)?;
         // the query is planned as that of `COPY ... TO '<file>'` is
-        let rows = self.plan_statement(stmt, bound, |context, stmt| match stmt {
-            Statement::Copy {
-                source: CopySource::Query(query),
-                ..
-            } => context.execute_query(query),
-            _ => unreachable!(),
+        let rows = self.with_statement_tables(query, Vec::new(), |ctx| {
+            ctx.plan_statement(stmt, bound, |context, stmt| match stmt {
+                Statement::Copy {
+                    source: CopySource::Query(query),
+                    ..
+                } => context.execute_query(query),
+                _ => unreachable!(),
+            })
         })?;
         Ok(Some(CopyToStdout { rows, format }))
     }
@@ -2354,12 +2478,30 @@ impl SQLContext {
         self.group_scope = Default::default();
     }
 
-    /// The Iceberg table with its metadata file at `path`, which a statement opens once.
-    pub(crate) fn iceberg_table(&self, path: PlRefPath) -> Arc<TableDataset> {
+    /// The Iceberg table of the metadata file at `path`, at `version`, opened once per statement.
+    pub(crate) fn iceberg_table(
+        &self,
+        path: PlRefPath,
+        version: Option<TableVersion>,
+    ) -> Arc<TableDataset> {
         let mut datasets = self.table_datasets.lock().unwrap();
+        let current = datasets
+            .entry((path.clone(), None))
+            .or_insert_with(|| {
+                Arc::new(TableDataset::iceberg(
+                    path.clone(),
+                    None,
+                    TableOpenOptions::default(),
+                ))
+            })
+            .clone();
+        let Some(version) = version else {
+            return current;
+        };
+        // Versions are read from the metadata file of the current table.
         datasets
-            .entry(path.clone())
-            .or_insert_with(|| Arc::new(TableDataset::iceberg(path, TableOpenOptions::default())))
+            .entry((path, Some(version.clone())))
+            .or_insert_with(|| Arc::new(TableDataset::at(&current, version)))
             .clone()
     }
 
@@ -3673,7 +3815,7 @@ impl SQLContext {
                         query
                     },
                     _ => polars_bail!(
-                        SQLInterface: "EXPLAIN supports queries only; found:\n{}", statement,
+                        SQLInterface: "EXPLAIN supports queries only{}", secrets::found(statement),
                     ),
                 };
                 let lf = self.execute_query(query)?;
@@ -3989,7 +4131,7 @@ impl SQLContext {
                 query
             },
             _ => polars_bail!(
-                SQLInterface: "DESCRIBE supports tables and queries only; found:\n{}", statement,
+                SQLInterface: "DESCRIBE supports tables and queries only{}", secrets::found(statement),
             ),
         };
         let lf = self.execute_query(query)?;
@@ -4187,6 +4329,42 @@ impl SQLContext {
             if_exists: alter.if_exists,
             operation,
         })
+    }
+
+    /// The change of an `ATTACH` or `DETACH`, which returns one row naming it.
+    fn describe_attach_statement(
+        &self,
+        stmt: AttachStatement,
+        params: &QueryParams,
+    ) -> PolarsResult<ContextChange> {
+        check_no_params(params)?;
+        polars_ensure!(
+            !self.single_statement,
+            SQLInterface: "`{}` has no effect here, as the context runs one statement; use it with `SQLContext.execute`",
+            stmt.keyword()
+        );
+        let keyword = stmt.keyword();
+        let (name, edit) = match stmt {
+            AttachStatement::Attach(attach) => {
+                polars_ensure!(
+                    self.allow_file_reads,
+                    SQLInterface: "`ATTACH` gives access to files, which this context does not allow"
+                );
+                let owner = attached_owner(&attach)?;
+                let edit = ContextEdit::Attach {
+                    name: attach.name.clone(),
+                    owner,
+                    or_replace: attach.or_replace,
+                    if_not_exists: attach.if_not_exists,
+                };
+                (attach.name, edit)
+            },
+            AttachStatement::Detach { name, if_exists } => {
+                (name.clone(), ContextEdit::Detach { name, if_exists })
+            },
+        };
+        let response = df! { "Response" => [format!("{keyword} {}", sql_name([name.as_str()]))] }?;
+        Ok(ContextChange::responding(edit, response.lazy()))
     }
 
     fn describe_macro_statement(
@@ -11376,7 +11554,7 @@ pub fn extract_table_identifiers(
                 tables.extend(statement_table_identifiers(stmt, include_schema, false));
             }
         },
-        Err(OtherStatement::Macro(_)) => {},
+        Err(OtherStatement::Macro(_) | OtherStatement::Attach(_)) => {},
         Err(OtherStatement::Alter(alter)) => {
             let mut collector = TableIdentifierCollector {
                 include_schema,
@@ -12904,6 +13082,7 @@ enum Parsed {
     Catalog(CatalogStatement, Option<CatalogSource>),
     /// `CREATE MACRO` or `DROP MACRO`.
     Macro(MacroStatement),
+    Attach(AttachStatement),
     /// Any other statement, as parsed.
     Context(Statement),
 }
@@ -12939,6 +13118,22 @@ enum StatementKind {
     WriteFile,
     /// It changes the tables, views or macros of the context.
     Context,
+}
+
+/// The client of the catalog that `attach` names. It sends nothing yet.
+#[cfg(feature = "iceberg-rest")]
+fn attached_owner(attach: &Attach) -> PolarsResult<Owner> {
+    let source = attach.source()?;
+    Ok(Owner::Attached {
+        catalog: Arc::new(polars_catalog::rest::RestCatalog::new(&source)?),
+        source,
+    })
+}
+
+#[cfg(not(feature = "iceberg-rest"))]
+fn attached_owner(attach: &Attach) -> PolarsResult<Owner> {
+    attach.source()?;
+    polars_bail!(SQLInterface: "`ATTACH` is not supported in this build of Polars")
 }
 
 /// The error that [`SQLContext::execute`] gives for `statement`, which the caller performs on

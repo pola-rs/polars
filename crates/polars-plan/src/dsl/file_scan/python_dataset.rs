@@ -6,7 +6,7 @@ use polars_core::schema::Schema;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 
-use crate::dsl::DslPlan;
+use crate::dsl::{DslPlan, PruningFilterFn};
 use crate::plans::PyScanResolveThreadPool;
 
 /// This is for `polars-python` to inject so that the implementation can be done there:
@@ -23,6 +23,10 @@ pub struct PythonDatasetProviderVTable {
 
     pub has_tight_statistics: fn(dataset_object: &PythonObject) -> PolarsResult<bool>,
 
+    /// Translates a filter to an Iceberg expression. `None` if the provider only takes PyArrow
+    /// code. No IO.
+    pub pruning_filter: fn(dataset_object: &PythonObject) -> PolarsResult<Option<PruningFilterFn>>,
+
     #[expect(clippy::type_complexity)]
     pub to_dataset_scan: fn(
         dataset_object: &PythonObject,
@@ -32,6 +36,7 @@ pub struct PythonDatasetProviderVTable {
         filter_columns: Option<&[PlSmallStr]>,
         statistics_columns: Option<&[PlSmallStr]>,
         pyarrow_predicate: Option<&str>,
+        table_filter: Option<&str>,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
     ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>>,
 }
@@ -75,6 +80,10 @@ impl PythonDatasetProvider {
         (dataset_provider_vtable().unwrap().has_tight_statistics)(&self.dataset_object)
     }
 
+    pub fn pruning_filter(&self) -> PolarsResult<Option<PruningFilterFn>> {
+        (dataset_provider_vtable().unwrap().pruning_filter)(&self.dataset_object)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn to_dataset_scan(
         &self,
@@ -84,6 +93,7 @@ impl PythonDatasetProvider {
         filter_columns: Option<&[PlSmallStr]>,
         statistics_columns: Option<&[PlSmallStr]>,
         pyarrow_predicate: Option<&str>,
+        table_filter: Option<&str>,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
     ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
         (dataset_provider_vtable().unwrap().to_dataset_scan)(
@@ -94,6 +104,7 @@ impl PythonDatasetProvider {
             filter_columns,
             statistics_columns,
             pyarrow_predicate,
+            table_filter,
             py_scan_resolve_threadpool,
         )
     }
