@@ -64,6 +64,7 @@ from tests.unit.io.cloud.conftest import (  # noqa: F401
     SECRET_KEY,
     s3,
 )
+from tests.unit.io.iceberg_rest import SECRET, attach_sql, error, rest_server
 from tests.unit.io.test_iceberg import (
     EQUALITY_FIXTURES,
     _add_equality_deletes,
@@ -757,3 +758,74 @@ def test_cli_read_iceberg_s3(
     assert out.rows() == [(1,), (2,)]
     gets = [path for method, path, _ in s3.log if method == "GET"]
     assert gets.count("bucket/v1.metadata.json") == 1
+
+
+def test_cli_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "1")
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1, 2]}))
+        # The first two calls of a run fail once.
+        server.on_request = lambda uri: (
+            error(503, "Busy") if server.log.count(uri) == 1 else None
+        )
+        attach = attach_sql(server.uri)
+        out = query(
+            f"{attach}; USE c.ns; SELECT count(*) FROM t JOIN c.ns.t AS b USING (k)"
+        )
+        assert out.item() == 2
+        config, t = "config?warehouse=w", "namespaces/ns/tables/t"
+        assert server.take_log() == [config, config, t, t]
+        sql = f"{attach}; COPY (SELECT k FROM c.ns.t) TO STDOUT (FORMAT csv)"
+        result = subprocess.run([*CLI, "-c", sql], capture_output=True, check=True)
+        assert result.stdout.split() == [b"k", b"1", b"2"]
+        # Without a retry that helps, the last answer is the error.
+        server.on_request = lambda uri: error(500, "Broken")
+        server.take_log()
+        result = run_cli(f"{attach}; SELECT * FROM c.ns.t")
+        assert b"(status 500 Broken of " in result.stderr
+        assert server.take_log() == [config] * 6
+        # The wait before a retry is part of the time for all of them.
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "2000")
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_TIMEOUT_MS", "1000")
+        run_cli(f"{attach}; SELECT * FROM c.ns.t")
+        assert server.take_log() == [config]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')"],
+        ["-c", "SELECT nope; ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-c", "ATTACHX 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t)"],
+        ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN\n's3cr3t' oops)"],
+        ["ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-f", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+    ],
+)
+def test_cli_shows_no_secrets(args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
+    result = subprocess.run([*CLI, *args], capture_output=True, check=False)
+    assert result.returncode != 0
+    assert SECRET.encode() not in result.stdout + result.stderr
+
+
+def test_cli_attach_with_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1]}))
+        monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+        monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", SECRET)
+        monkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
+        sql = "ATTACH 'w' AS c (TYPE iceberg, CATALOG 'default'); SELECT * FROM c.ns.t"
+        assert query(sql).item() == 1
+        assert server.logins == [f"Bearer {SECRET}"] * 2
+        # The message of the server quotes the token.
+        server.on_request = lambda _: error(401, "Expired")
+        result = run_cli(sql)
+        assert b"see https://h/?sig=<token>" in result.stderr
+        assert SECRET.encode() not in result.stdout + result.stderr
+
+
+def test_cli_shows_a_column_called_token() -> None:
+    result = run_cli("SELECT token FROM (SELECT 1 AS a) AS t WHERE token = 'a'")
+    assert b"WHERE token = 'a'" in result.stderr

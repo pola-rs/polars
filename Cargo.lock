@@ -3610,6 +3610,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "polars-catalog"
+version = "0.55.1"
+dependencies = [
+ "bytes",
+ "object_store",
+ "percent-encoding",
+ "polars-async",
+ "polars-config",
+ "polars-error",
+ "polars-io",
+ "polars-utils",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "polars-cli"
 version = "0.10.0"
 dependencies = [
@@ -3910,6 +3929,7 @@ dependencies = [
  "parking_lot",
  "polars-arrow",
  "polars-buffer",
+ "polars-catalog",
  "polars-config",
  "polars-core",
  "polars-defs",
@@ -4242,6 +4262,7 @@ dependencies = [
  "percent-encoding",
  "polars-arrow",
  "polars-buffer",
+ "polars-catalog",
  "polars-compute",
  "polars-config",
  "polars-core",
@@ -4398,6 +4419,7 @@ dependencies = [
  "bitflags",
  "chrono",
  "hex",
+ "polars-catalog",
  "polars-compute",
  "polars-core",
  "polars-defs",
