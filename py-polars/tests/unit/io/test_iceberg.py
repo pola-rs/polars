@@ -6795,6 +6795,84 @@ def test_renewing_file_io(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
     assert file_io.renewed(force=True).properties["gcs.oauth2.token"] == "t3"
 
 
+def _azure_vended_table(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, properties: dict[str, str]
+) -> tuple[pyiceberg.table.Table, SqlCatalog]:
+    """An Azure table with PyIceberg's own FileIO for it; only `adlfs` is stubbed."""
+    plmonkeypatch.setitem(sys.modules, "adlfs", Mock())
+    tbl, catalog = _vended_table(
+        tmp_path,
+        {**properties, "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"},
+        "abfss",
+    )
+    tbl.metadata = tbl.metadata.model_copy(
+        update={"location": "abfss://c@acct.dfs.core.windows.net/t"}
+    )
+    return tbl, catalog
+
+
+def _sas_vended_properties(
+    token: str, expires_at: int, *accounts: str
+) -> dict[str, str]:
+    """SAS tokens per account, or a single one if no `accounts` are given."""
+    suffixes = [f".{account}.dfs.core.windows.net" for account in accounts] or [""]
+    return {
+        k: v
+        for suffix in suffixes
+        for k, v in (
+            (f"adls.sas-token{suffix}", token),
+            (f"adls.sas-token-expires-at-ms{suffix}", str(expires_at * 1000)),
+        )
+    }
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("accounts", [(), ("acct",), ("other", "acct")])
+def test_renew_file_io_azure_after_use(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, accounts: tuple[str, ...]
+) -> None:
+    from polars.io.iceberg._credentials import renew_file_io
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    tbl, catalog = _azure_vended_table(
+        tmp_path, plmonkeypatch, _sas_vended_properties("t1", now + 3600, *accounts)
+    )
+
+    # PyIceberg sets `adls.account-name` in the properties of a FileIO it uses. The
+    # reloaded table's does not have it yet.
+    tbl.io.new_input(f"{tbl.location()}/metadata/m.avro")
+    clock.now = now + 3600
+    renewed = _sas_vended_properties("t2", now + 7200, *accounts)
+    catalog.properties.update(renewed)
+    renew_file_io(tbl)
+    assert renewed.items() <= tbl.io.properties.items()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("used", [False, True])
+def test_renew_file_io_azure_other_account(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, used: bool
+) -> None:
+    from polars.io.iceberg._credentials import renew_file_io
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    vended = _sas_vended_properties("t1", now + 3600, "acct")
+    tbl, catalog = _azure_vended_table(tmp_path, plmonkeypatch, vended)
+    file_io = tbl.io
+    if used:
+        file_io.new_input(f"{tbl.location()}/metadata/m.avro")
+
+    # PyIceberg accesses the account of the SAS token, not that of the location.
+    clock.now = now + 3600
+    for key in vended:
+        del catalog.properties[key]
+    catalog.properties.update(_sas_vended_properties("t2", now + 7200, "other"))
+    renew_file_io(tbl)
+    assert tbl.io is file_io
+
+
 @pytest.mark.write_disk
 @pytest.mark.parametrize("reader_override", ["pyiceberg", "native"])
 def test_scan_iceberg_collect_without_version_scans_latest(

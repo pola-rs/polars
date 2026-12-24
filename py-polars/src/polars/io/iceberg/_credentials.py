@@ -24,6 +24,7 @@ from polars.io.iceberg._dataset import (
 )
 from polars.io.iceberg._plugin import (
     _ADLS_SAS_TOKEN,
+    _AZURE_SCHEMES,
     _PROPERTY_SCHEMES,
     _S3_CLIENT_PROPERTIES,
     _account_sas_properties,
@@ -393,12 +394,33 @@ def _store_properties(properties: Mapping[str, Any], location: str) -> dict[str,
         key = _S3_CLIENT_PROPERTIES.get(key, key)
         return ICEBERG_TO_OBJECT_STORE_CONFIG_KEY_MAP.get(key) in renewable
 
+    if scheme in _AZURE_SCHEMES:
+        # PyIceberg sets it in the properties of a FileIO at its first use: a FileIO
+        # just loaded does not have it yet.
+        account = _default_adls_account_name(properties, location)
+        properties = {"adls.account-name": account, **properties}
+
     # Empty values are unset, as in PyIceberg.
     return {
         k: v
         for k, v in properties.items()
         if k.startswith(prefixes) and v not in ("", None) and not renewed(k)
     }
+
+
+def _default_adls_account_name(properties: Mapping[str, Any], location: str) -> str:
+    """
+    The account PyIceberg accesses if the properties have no `adls.account-name`.
+
+    That of the first per-account SAS token, also if `location` is in another one:
+    `_azure_account` tells the account of `location` instead.
+    """
+    from urllib.parse import urlparse
+
+    prefix = f"{_ADLS_SAS_TOKEN}."
+    hosts = (k.removeprefix(prefix) for k in properties if k.startswith(prefix))
+    host = next(hosts, None) or urlparse(location).hostname or ""
+    return host.split(".")[0]
 
 
 def renewing_file_io(tbl: pyiceberg.table.Table) -> Any:
