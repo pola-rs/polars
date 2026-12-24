@@ -878,8 +878,9 @@ impl Binder<'_> {
     }
 
     /// Replaces `key`, a clause of a nested query, by a position if it is only the name that SQL
-    /// gives to one of `items` without an alias. Polars may name such an item in another way.
-    /// `columns_first` keeps the name of a column of the FROM.
+    /// gives to one of `items` without an alias, or by the item itself if a wildcard is before it.
+    /// Polars may name such an item in another way. `columns_first`, for GROUP BY, keeps the name
+    /// of a column of the FROM.
     fn name_to_position(
         &self,
         key: &mut SQLExpr,
@@ -907,7 +908,7 @@ impl Binder<'_> {
                 _ => {},
             }
         }
-        let Some((idx, _)) = found else {
+        let Some((idx, expr)) = found else {
             return Ok(());
         };
         let has_position = items[..idx].iter().all(|item| match item {
@@ -915,16 +916,33 @@ impl Binder<'_> {
             SelectItem::UnnamedExpr(expr) => !selects_columns(expr),
             _ => false,
         });
-        if columns_first || !has_position {
-            let block = self.blocks.last().unwrap();
-            if !matches!(self.find_column(block, name), Found::None) || self.is_unknown(block) {
-                return Ok(());
-            }
+        let block = self.blocks.last().unwrap();
+        if columns_first
+            && (!matches!(self.find_column(block, name), Found::None) || self.is_unknown(block))
+        {
+            return Ok(());
         }
-        polars_ensure!(
-            has_position,
-            SQLInterface: "`{}` is the name of a SELECT item after a wildcard; give the item an alias", ident
-        );
+        if !has_position {
+            polars_ensure!(
+                !columns_first,
+                SQLInterface: "`{}` is the name of a SELECT item after a wildcard; give the item an alias", ident
+            );
+            // The name is ambiguous if a wildcard gives it too.
+            let wildcards: Vec<SelectItem> = items
+                .iter()
+                .filter(|item| match item {
+                    SelectItem::ExprWithAlias { .. } => false,
+                    SelectItem::UnnamedExpr(expr) => selects_columns(expr),
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            let columns = self.select_columns(&block.from, &wildcards, &self.ctes);
+            if !columns.named.contains(name) {
+                *key = expr.clone();
+            }
+            return Ok(());
+        }
         *key = SQLExpr::value(SQLValue::Number((idx + 1).to_string(), false));
         Ok(())
     }

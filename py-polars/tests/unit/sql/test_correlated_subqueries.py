@@ -4188,16 +4188,40 @@ def test_order_by_name_of_cast_in_subquery(item: str, name: str, is_name: bool) 
     assert result.rows() == expected.rows()
 
 
-def test_order_by_function_name_after_wildcard() -> None:
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        ("SELECT j.*, ABS(k - o.v) FROM i, j ORDER BY abs LIMIT 1", (8, 0)),
+        ("SELECT j.*, ABS(k - o.v) FROM i, j ORDER BY (abs) DESC LIMIT 1", (8, 4)),
+        ("SELECT DISTINCT j.*, ABS(k - o.v) FROM i, j ORDER BY abs LIMIT 1", (8, 0)),
+        ("SELECT j.*, 10 - k AS k, ABS(k - o.v) FROM i, j ORDER BY abs LIMIT 1", (8, 7, 0)),
+        ("SELECT j.*, SUM(k) FROM i, j WHERE k <> o.v GROUP BY x, sum ORDER BY sum LIMIT 1", (8, 1)),
+        ("SELECT * FROM (SELECT DISTINCT ON (abs) j.*, ABS(k) FROM i, j ORDER BY abs DESC LIMIT 1) q WHERE x > o.v", (8, 7)),
+        # No column has the name.
+        ("SELECT j.*, SIGN(k - o.v) FROM i, j ORDER BY sign LIMIT 1", (8, -1)),
+        # The wildcard has the column too, so that the name is ambiguous in SQL.
+        ("SELECT i.*, ABS(k - o.v) FROM i ORDER BY abs LIMIT 1", (7, 0, 5, 4)),
+    ],
+)  # fmt: skip
+def test_order_by_function_name_after_wildcard(
+    subquery: str, expected: tuple[int, ...]
+) -> None:
     frames = {
-        "o": pl.DataFrame({"v": [3], "abs": [1]}),
-        "i": pl.DataFrame({"k": [1, 3]}),
+        "o": pl.DataFrame({"v": [3]}),
+        "i": pl.DataFrame({"k": [1, 3, 7], "abs": [1, 3, 0], "sum": [1, 1, 5]}),
+        "j": pl.DataFrame({"x": [8]}),
     }
-    query = "SELECT l.* FROM o, LATERAL (SELECT i.*, ABS(k - o.v){} FROM i ORDER BY abs LIMIT 1) l"
-    ctx = pl.SQLContext(frames, eager=True)
+    query = f"SELECT l.* FROM o, LATERAL ({subquery}) l"
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [expected]
+
+
+def test_group_by_function_name_after_wildcard() -> None:
+    ctx = pl.SQLContext(o=pl.DataFrame({"v": [3]}), i=pl.DataFrame({"k": [1, 3]}))
+    query = (
+        "SELECT l.* FROM o, LATERAL (SELECT i.*, ABS(k - o.v) FROM i GROUP BY k, abs) l"
+    )
     with pytest.raises(SQLInterfaceError, match="give the item an alias"):
-        ctx.execute(query.format(""))
-    assert ctx.execute(query.format(" AS abs")).rows() == [(3, 0)]
+        ctx.execute(query, eager=True)
 
 
 @pytest.mark.parametrize(
