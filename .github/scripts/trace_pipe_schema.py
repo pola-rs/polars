@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import json
+import mmap
 import os
 import subprocess
 import sys
@@ -19,6 +20,8 @@ TRIALS = 32
 CHILD_TIMEOUT = 12
 TOTAL_TIMEOUT = 300
 PHASE_MARKER = "PIPE_TRACE_CONDITION "
+WORKER_STACK_BYTES = 4 * 1024 * 1024
+TEMP_MAPPING_BYTES = 64 * 1024 * 1024
 
 
 class Sentinel:
@@ -180,7 +183,39 @@ def grow_markers(path):
     return counts
 
 
-def run_trial(trial, directory, env, timeout):
+def run_worker(trial):
+    main_tid = threading.get_native_id()
+    ready = threading.Event()
+    status = 1
+    with mmap.mmap(-1, TEMP_MAPPING_BYTES) as mapping:
+
+        def target():
+            nonlocal status
+            ready.wait()
+            # Python is already executing on the worker's native stack here.
+            mapping.close()
+            emit(
+                "worker_start",
+                main_tid=main_tid,
+                worker_tid=threading.get_native_id(),
+                stack_size_requested=WORKER_STACK_BYTES,
+                released_allocation="anonymous_mmap",
+                released_bytes=TEMP_MAPPING_BYTES,
+            )
+            status = run_child(trial)
+
+        worker = threading.Thread(target=target)
+        previous_size = threading.stack_size(WORKER_STACK_BYTES)
+        try:
+            worker.start()
+        finally:
+            threading.stack_size(previous_size)
+            ready.set()
+        worker.join()
+    return status
+
+
+def run_trial(trial, directory, env, timeout, *, worker=False):
     stdout_path = directory / f"{trial:02d}.jsonl"
     stderr_path = directory / f"{trial:02d}.stderr"
     command = [
@@ -190,6 +225,8 @@ def run_trial(trial, directory, env, timeout):
         "--trial",
         str(trial),
     ]
+    if worker:
+        command.append("--worker")
     returncode = None
     error = None
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
@@ -239,10 +276,11 @@ def run_trial(trial, directory, env, timeout):
     }
 
 
-def run_driver(output_dir):
+def run_driver(output_dir, *, worker=False):
     output_dir.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="pipe-schema-", dir=output_dir.resolve()))
-    emit("evidence_dir", path=str(directory))
+    mode = "worker" if worker else "main"
+    emit("evidence_dir", path=str(directory), mode=mode)
     env = os.environ.copy()
     env.pop(FORCE_GROW, None)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -253,7 +291,9 @@ def run_driver(output_dir):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            result = run_trial(trial, directory, env, min(remaining, CHILD_TIMEOUT))
+            result = run_trial(
+                trial, directory, env, min(remaining, CHILD_TIMEOUT), worker=worker
+            )
             trials.append(result)
             print(json.dumps(result), file=ledger, flush=True)
 
@@ -274,6 +314,7 @@ def run_driver(output_dir):
 
     passed_count = sum(trial["passed"] for trial in trials)
     summary = {
+        "mode": mode,
         "requested_trials": TRIALS,
         "attempted_trials": len(trials),
         "passed_trials": passed_count,
@@ -296,13 +337,18 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output-dir", type=Path)
     mode.add_argument("--trial", type=int, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--worker", action="store_true", help="run each pair on a 4 MiB worker stack"
+    )
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.error("this diagnostic requires Windows")
     if args.trial is not None:
         os.environ.pop(FORCE_GROW, None)
+        if args.worker:
+            return run_worker(args.trial)
         return run_child(args.trial)
-    return run_driver(args.output_dir)
+    return run_driver(args.output_dir, worker=args.worker)
 
 
 if __name__ == "__main__":

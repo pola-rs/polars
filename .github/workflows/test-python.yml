@@ -105,10 +105,11 @@ jobs:
           maturin develop --manifest-path runtime/polars-runtime-32/Cargo.toml --features numa
 
       - name: Trace Windows pipe_with_schema
+        id: pipe-schema-worker
         timeout-minutes: 8
         env:
           PIPE_SCHEMA_TRACE_DIR: ${{ runner.temp }}/windows-pipe-schema-${{ github.run_attempt }}
-        run: python ../.github/scripts/trace_pipe_schema.py --output-dir "$(cygpath -aw "$PIPE_SCHEMA_TRACE_DIR")"
+        run: python ../.github/scripts/trace_pipe_schema.py --worker --output-dir "$(cygpath -aw "$PIPE_SCHEMA_TRACE_DIR")"
 
       - name: Upload Windows pipe_with_schema traces
         if: ${{ always() }}
@@ -116,3 +117,17 @@ jobs:
         with:
           name: windows-pipe-schema-${{ github.run_attempt }}
           path: ${{ runner.temp }}/windows-pipe-schema-${{ github.run_attempt }}
+
+      - name: Trace Windows pipe_with_schema on the main thread
+        if: ${{ !cancelled() && (steps.pipe-schema-worker.outcome == 'success' || steps.pipe-schema-worker.outcome == 'failure') }}
+        timeout-minutes: 8
+        env:
+          PIPE_SCHEMA_TRACE_DIR: ${{ runner.temp }}/windows-pipe-main-${{ github.run_attempt }}
+        run: python ../.github/scripts/trace_pipe_schema.py --output-dir "$(cygpath -aw "$PIPE_SCHEMA_TRACE_DIR")"
+
+      - name: Upload Windows main-thread pipe_with_schema traces
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-pipe-main-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-pipe-main-${{ github.run_attempt }}
