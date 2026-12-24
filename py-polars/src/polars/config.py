@@ -1751,6 +1751,9 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
             Can also be set to None, which globally disables auto-initialization
             of credential providers, or "auto" (the default behavior).
 
+            SQL does not use a function set here for the files and URLs that it
+            reads or writes. For those, it works as with None.
+
         Examples
         --------
         >>> pl.Config.set_default_credential_provider(

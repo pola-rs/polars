@@ -56,7 +56,7 @@ const NAME_MAPPING: &str = "schema.name-mapping.default";
 const MAX_FIELD_ID: u32 = i32::MAX as u32 - 200;
 
 /// A struct that is a JSON object: a derived `Deserialize` also reads an array of the fields.
-struct Object<T>(T);
+pub(crate) struct Object<T>(pub(crate) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -94,12 +94,12 @@ struct Properties {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct MappedField {
+pub(crate) struct MappedField {
     /// PyIceberg reads both spellings.
     #[serde(alias = "field_id")]
-    field_id: Option<u32>,
-    names: Vec<String>,
-    fields: Option<Vec<Object<MappedField>>>,
+    pub(crate) field_id: Option<u32>,
+    pub(crate) names: Vec<String>,
+    pub(crate) fields: Option<Vec<Object<MappedField>>>,
 }
 
 /// The content of a metadata file, which can be gzip-compressed.
@@ -122,6 +122,12 @@ pub(crate) fn view_error(file: &MetadataFile) -> Option<PolarsError> {
     let metadata = parse_metadata(file.bytes()?, MAX_METADATA_BYTES).ok()?;
     let error = check_is_table(&metadata).err()?;
     Some(error.wrap_msg(|msg| format!("{msg}: {}", file.location())))
+}
+
+/// Whether the metadata file may set a name mapping: `true` unless it was read and sets none.
+pub(crate) fn may_have_name_mapping(file: &MetadataFile) -> bool {
+    file.bytes()
+        .is_none_or(|bytes| !matches!(from_metadata(bytes, MAX_METADATA_BYTES), Ok(None)))
 }
 
 /// The name mapping in the bytes of a table metadata file.

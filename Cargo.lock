@@ -3904,6 +3904,7 @@ name = "polars-iceberg-host"
 version = "0.55.1"
 dependencies = [
  "bytes",
+ "chrono",
  "flate2",
  "object_store",
  "parking_lot",
@@ -3911,6 +3912,7 @@ dependencies = [
  "polars-buffer",
  "polars-config",
  "polars-core",
+ "polars-defs",
  "polars-error",
  "polars-iceberg",
  "polars-io",
@@ -3920,6 +3922,7 @@ dependencies = [
  "polars-utils",
  "serde",
  "serde_json",
+ "serde_stacker",
  "tokio",
 ]
 

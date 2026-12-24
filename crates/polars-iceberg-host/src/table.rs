@@ -55,6 +55,9 @@ struct IcebergTable {
     schema: Arc<Schema>,
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<Arc<MetadataFileCache>>,
+    /// `false` with a name mapping: the statistics of files without field IDs can be another
+    /// column's (#30689).
+    use_filter: bool,
 }
 
 /// Opens an Iceberg table. Its scans use the metadata file as it was read here. Blocking.
@@ -94,8 +97,10 @@ pub fn open_table(
             )
         }
     })?;
+    let use_filter = !crate::name_mapping::may_have_name_mapping(&metadata_file);
     Ok(Arc::new(IcebergTable {
         plugin,
+        use_filter,
         metadata_file,
         schema: Arc::new(schema),
         cloud_options,
@@ -143,6 +148,8 @@ impl TableScanProvider for IcebergTable {
         plugin_request.v1.projection = names(request.projection);
         plugin_request.v1.filter_columns = names(request.filter_columns);
         plugin_request.v1.statistics_columns = names(request.statistics_columns);
+        plugin_request.v1.row_filter =
+            (request.filter.filter(|_| self.use_filter)).map(str::to_owned);
         let options = ScanOptions {
             cloud_options: self.cloud_options.clone(),
             metadata_cache: self.metadata_cache.as_ref().map(scoped),

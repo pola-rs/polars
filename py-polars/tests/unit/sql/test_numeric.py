@@ -1265,3 +1265,14 @@ def test_log_one_argument() -> None:
     assert_sql_matches(
         df, query="SELECT LOG(x) AS a, LOG(100) AS b FROM self", compare_with="duckdb"
     )
+
+
+def test_log_exact_powers_31358() -> None:
+    df = pl.DataFrame({"x": [1000.0, 1e15], "y": [8.0, 2.0**29]})
+    result = df.sql(
+        "SELECT LOG(x) AS log, LOG10(x) AS log10, LOG2(y) AS log2 FROM self"
+    )
+    expected = pl.DataFrame(
+        {"log": [3.0, 15.0], "log10": [3.0, 15.0], "log2": [3.0, 29.0]}
+    )
+    assert_frame_equal(result, expected, check_exact=True)

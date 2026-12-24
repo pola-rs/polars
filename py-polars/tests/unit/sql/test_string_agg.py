@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
+from polars.exceptions import SQLInterfaceError
 from tests.unit.sql import assert_sql_matches
 
 
@@ -118,3 +119,16 @@ def test_string_agg_all_null_returns_null() -> None:
         compare_with="duckdb",
         expected={"v": [""]},
     )
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT STRING_AGG(s, sep) FROM t",
+        "SELECT s, STRING_AGG(s, sep) FROM t GROUP BY s",
+    ],
+)
+def test_string_agg_separator_must_be_constant(query: str) -> None:
+    ctx = pl.SQLContext(t=pl.DataFrame({"s": ["a", "b"], "sep": ["-", "+"]}))
+    with pytest.raises(SQLInterfaceError, match="must be a constant"):
+        ctx.execute(query, eager=True)

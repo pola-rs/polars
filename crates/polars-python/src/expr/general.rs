@@ -1088,6 +1088,18 @@ impl PyExpr {
         self.inner.clone().log(base.inner).into()
     }
 
+    fn ln(&self) -> Self {
+        self.inner.clone().ln().into()
+    }
+
+    fn log2(&self) -> Self {
+        self.inner.clone().log2().into()
+    }
+
+    fn log10(&self) -> Self {
+        self.inner.clone().log10().into()
+    }
+
     fn log1p(&self) -> Self {
         self.inner.clone().log1p().into()
     }

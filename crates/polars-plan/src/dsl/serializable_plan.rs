@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 #[cfg(feature = "pivot")]
 use polars_core::frame::PivotColumnNaming;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_utils::slice_enum::Slice;
 use polars_utils::unique_id::UniqueId;
 use recursive::recursive;
@@ -168,6 +169,7 @@ pub(crate) enum SerializableDslPlanNode {
         query: Arc<String>,
         relations: Vec<(PlSmallStr, DslPlanKey)>,
         catalog_tables: Vec<SerializableSqlCatalogTable>,
+        default_credential_provider: Option<DefaultCredentialProvider>,
     },
     IR {
         dsl: DslPlanKey,
@@ -413,9 +415,11 @@ fn convert_dsl_plan_to_serializable_plan(
             query,
             relations,
             catalog_tables,
+            default_credential_provider,
             cached_stmt: _,
         } => SP::SQL {
             query: query.clone(),
+            default_credential_provider: *default_credential_provider,
             relations: relations
                 .iter()
                 .map(|(name, plan)| (name.clone(), dsl_plan_key_from_ref(plan, arenas)))
@@ -704,8 +708,10 @@ fn try_convert_serializable_plan_to_dsl_plan(
             query,
             relations,
             catalog_tables,
+            default_credential_provider,
         } => Ok(DP::SQL {
             query: query.clone(),
+            default_credential_provider: *default_credential_provider,
             relations: relations
                 .iter()
                 .map(|(name, key)| {

@@ -11661,6 +11661,223 @@ def test_scan_iceberg_files_without_field_ids_use_name_mapping(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("reuse", [True, False])
+def test_scan_iceberg_reused_name_in_name_mapping_30689(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    reuse: bool,
+) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [1, 2]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "b")
+    if reuse:
+        # moves `a` to the new field, also for the file
+        with tbl.update_schema() as update:
+            update.add_column("a", LongType())
+    tbl = catalog.load_table(tbl.name())
+
+    values = [None, None] if reuse else [1, 2]
+    predicate = pl.col("b").is_null() if reuse else pl.col("b") > 1
+    message = "not using the file statistics"
+
+    lf = pl.scan_iceberg(tbl)
+    b = pl.col("b")
+    matches = lf.filter(predicate).select(pl.len())
+    aggregates = lf.select(b.max(), n=b.null_count())
+
+    def query() -> tuple[int, Any, int]:
+        return matches.collect().item(), *aggregates.collect().row(0)
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    assert lf.collect()["b"].to_list() == values
+    assert query() == ((2, None, 2) if reuse else (1, 2, 0))
+    assert (message in capfd.readouterr().err) == reuse
+
+    # Without the check. One query in a row: another one replaces the resolved scan.
+    n = matches.collect().item()
+    plmonkeypatch.setenv("POLARS_ICEBERG_ALLOW_REUSED_NAMES", "1")
+    capfd.readouterr()
+    assert matches.collect().item() == (0 if reuse else n)
+    assert message not in capfd.readouterr().err
+    plmonkeypatch.setenv("POLARS_ICEBERG_ALLOW_REUSED_NAMES", "0")
+    assert matches.collect().item() == n
+
+    _remove_data_files(tbl)
+    assert lf.select(pl.len()).collect().item() == 2
+    if not reuse:
+        assert aggregates.collect().row(0) == (2, 0)
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_dropped_name_in_name_mapping_30689(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()), NestedField(2, "b", LongType())
+        ),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [1, 2], "b": [1, 2]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    snapshot = tbl.current_snapshot()
+    assert snapshot is not None
+    with tbl.update_schema(allow_incompatible_changes=True) as update:
+        update.delete_column("a")
+    with tbl.update_schema() as update:
+        update.add_column("a", LongType())
+    tbl = catalog.load_table(tbl.name())
+
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    message = "not using the file statistics"
+    capfd.readouterr()
+    assert pl.scan_iceberg(tbl).filter(pl.col("b") > 5).collect().is_empty()
+    assert message not in capfd.readouterr().err
+    # The old schema has the dropped field.
+    lf = pl.scan_iceberg(tbl, snapshot_id=snapshot.snapshot_id)
+    assert lf.filter(pl.col("a").is_null()).collect().height == 2
+    assert message in capfd.readouterr().err
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_dropped_name_of_partition_column_30689(tmp_path: Path) -> None:
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()), NestedField(2, "b", LongType())
+        ),
+        partition_spec=PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "b")),
+    )
+    # Its partition is null.
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [7]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema(allow_incompatible_changes=True) as update:
+        update.delete_column("a")
+    with tbl.update_schema() as update:
+        update.rename_column("b", "a")
+
+    lf = pl.scan_iceberg(catalog.load_table(tbl.name()))
+    assert lf.collect()["a"].to_list() == [7]
+    assert lf.filter(pl.col("a") == 7).collect().height == 1
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_reused_name_keeps_other_statistics_30689(tmp_path: Path) -> None:
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()),
+            NestedField(2, "k", LongType()),
+            NestedField(3, "p", LongType()),
+        ),
+        partition_spec=PartitionSpec(PartitionField(3, 1000, IdentityTransform(), "p")),
+    )
+    for i in range(3):
+        path = tmp_path / f"{i}.parquet"
+        pq.write_table(pa.table({"a": [i], "k": [10 * i], "p": [i]}), path)
+        tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "b")
+    with tbl.update_schema() as update:
+        update.add_column("a", LongType())
+    lf = pl.scan_iceberg(catalog.load_table(tbl.name()))
+    a, b, k, p = pl.col("a"), pl.col("b"), pl.col("k"), pl.col("p")
+    assert lf.filter(b.is_null()).collect()["a"].sort().to_list() == [0, 1, 2]
+    assert lf.filter((b.is_null()) & (k == 20)).collect()["a"].to_list() == [2]
+    assert lf.filter(~(b.is_not_null()) & (p == 2)).collect()["a"].to_list() == [2]
+    assert lf.filter((b == 7) | (k == 20)).collect()["a"].to_list() == [2]
+
+    # A query fails if it opens a file that is not there.
+    for i in range(2):
+        (tmp_path / f"{i}.parquet").unlink()
+    for predicate in [k == 20, p == 2, (k == 20) & b.is_null(), (p > 1) & (a == 2)]:
+        assert lf.filter(predicate).collect()["a"].to_list() == [2]
+    assert lf.select(k.max(), p.min()).collect().row(0) == (20, 0)
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_dropped_struct_name_30689(tmp_path: Path) -> None:
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    def struct_of(field_id: int) -> StructType:
+        return StructType(NestedField(field_id, "x", LongType()))
+
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", struct_of(3)), NestedField(2, "b", struct_of(4))
+        ),
+        partition_spec=PartitionSpec(PartitionField(4, 1000, IdentityTransform(), "p")),
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [{"x": 7}]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema(allow_incompatible_changes=True) as update:
+        update.delete_column("a")
+    with tbl.update_schema() as update:
+        update.rename_column("b", "a")
+
+    lf = pl.scan_iceberg(catalog.load_table(tbl.name()))
+    x = pl.col("a").struct.field("x")
+    assert lf.select(x).collect().item() == 7
+    assert lf.filter(x == 7).collect().height == 1
+
+
+@pytest.mark.write_disk
+def test_scan_iceberg_reused_name_of_removed_schema_30689(tmp_path: Path) -> None:
+    tbl, catalog = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "a", LongType()), NestedField(2, "c", LongType())
+        ),
+    )
+
+    def rename(old: str, new: str) -> None:
+        with tbl.update_schema() as update:
+            update.rename_column(old, new)
+
+    rename("a", "b")
+    rename("c", "a")
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [7, 0]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    rename("a", "c")
+    with tbl.update_schema() as update:
+        update.add_column("a", LongType())
+
+    # Only a schema that is removed now had `a` as the name of field 2.
+    def remove_schema(metadata: dict[str, Any]) -> None:
+        metadata["schemas"] = [
+            schema
+            for schema in metadata["schemas"]
+            if all(f["id"] != 2 or f["name"] != "a" for f in schema["fields"])
+        ]
+
+    lf = pl.scan_iceberg(edited_iceberg_table(tbl, catalog, remove_schema))
+    rows = lf.collect()
+    c = pl.col("c")
+    assert lf.filter(c.is_null()).collect().height == rows["c"].null_count()
+    aggregates = [c.min(), c.max().alias("max"), c.null_count().alias("n")]
+    assert_frame_equal(lf.select(aggregates).collect(), rows.select(aggregates))
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_files_positions(tmp_path: Path) -> None:
     from polars.io.iceberg.functions import _scan_iceberg_files
 

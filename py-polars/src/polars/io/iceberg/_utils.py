@@ -542,6 +542,64 @@ def name_mapping_by_field_id(tbl: Table) -> dict[int, list[str]] | None:
     return out
 
 
+def reused_name_fields(
+    tbl: Table, read_schema: pyiceberg.schema.Schema
+) -> tuple[pyiceberg.schema.Schema, str] | None:
+    """
+    The part of the schema affected by reused column names (#30689), and why, or None.
+
+    See `reused_name.rs` in `polars-iceberg-host`.
+    """
+    mapping = tbl.metadata.properties.get("schema.name-mapping.default")
+    if not mapping:
+        return None
+
+    from pyiceberg.schema import prune_columns
+
+    import polars._plr as plr
+
+    # absent in builds without cloud support
+    if not hasattr(plr, "_iceberg_reused_name"):
+        return None
+
+    schemas = [schema.model_dump_json() for schema in tbl.metadata.schemas]
+    reused = plr._iceberg_reused_name(mapping, schemas, read_schema.model_dump_json())
+    if reused is None:
+        return None
+    field_ids, reason = reused
+    schema_ids = {schema.schema_id for schema in tbl.metadata.schemas}
+    if len(schema_ids) <= max(schema_ids):
+        # a removed schema can have had the name too
+        return read_schema, reason
+    return prune_columns(read_schema, set(field_ids)), reason
+
+
+def filter_without_fields(
+    expr: pyiceberg.expressions.BooleanExpression,
+    schema: pyiceberg.schema.Schema,
+    left_out: pyiceberg.schema.Schema,
+) -> pyiceberg.expressions.BooleanExpression | None:
+    """The part of a filter on fields of `schema` that are not `left_out`, or None."""
+    from pyiceberg.expressions import AlwaysTrue, And, Or, UnboundPredicate
+    from pyiceberg.expressions.visitors import rewrite_not
+
+    def visit(
+        e: pyiceberg.expressions.BooleanExpression,
+    ) -> pyiceberg.expressions.BooleanExpression:
+        if isinstance(e, (And, Or)):
+            return type(e)(visit(e.left), visit(e.right))
+        if isinstance(e, UnboundPredicate):
+            name = e.term.name  # type: ignore[attr-defined]
+            if name in left_out_names or name not in names:
+                return AlwaysTrue()
+        return e
+
+    names, left_out_names = set(schema.column_names), set(left_out.column_names)
+    # Negations are pushed down first: `not true` would skip every file.
+    out = visit(rewrite_not(expr))
+    return None if isinstance(out, AlwaysTrue) else out
+
+
 def filter_for_pyiceberg_reader(
     expr: pyiceberg.expressions.BooleanExpression,
     schema: pyiceberg.schema.Schema,

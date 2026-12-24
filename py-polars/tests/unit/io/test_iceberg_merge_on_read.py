@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import struct
 import time
+from collections import Counter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -583,6 +584,132 @@ def test_merge_on_read_delete_write_failure(
     assert not orphans(tmp_path, table)
 
 
+def row_groups_table(tmp_path: Path) -> pyiceberg.table.Table:
+    """3 files of 1000 rows in row groups of 100, with `x` = `id` % 3."""
+    schema = IcebergSchema(
+        NestedField(1, "id", LongType()), NestedField(2, "x", LongType())
+    )
+    table, _ = new_iceberg_table(
+        tmp_path, schema=schema, properties={"write.parquet.row-group-limit": "100"}
+    )
+    df = pl.select(id=pl.int_range(3000)).with_columns(x=pl.col("id") % 3)
+    for part in df.iter_slices(1000):
+        table.append(part.to_arrow())
+    return merge_on_read(table)
+
+
+def test_merge_on_read_delete_positions(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    # several row groups per delete file too
+    plmonkeypatch.setenv("POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS", "50")
+    table = row_groups_table(tmp_path)
+    paths = {
+        f.file_path: int.from_bytes(f.lower_bounds[1], "little")
+        for f in data_files(table)
+    }
+
+    pl.delete_iceberg(table, pl.col("x") == 1)
+
+    entries = delete_entries(table)
+    assert len(entries) == 3
+    for delete_file in (e.data_file for e in entries):
+        with table.io.new_input(delete_file.file_path).open() as f:
+            file = pq.ParquetFile(io.BytesIO(f.read()))
+        assert file.num_row_groups > 1
+        rows = file.read()
+        (path,) = set(rows["file_path"].to_pylist())
+        first_id = paths.pop(path)
+        expected = [i for i in range(1000) if (first_id + i) % 3 == 1]
+        assert rows["pos"].to_pylist() == expected
+        assert delete_file.record_count == len(expected)
+        assert delete_file.lower_bounds[POS_ID] == struct.pack("<q", expected[0])
+        assert delete_file.upper_bounds[POS_ID] == struct.pack("<q", expected[-1])
+    assert_frame_equal(
+        pl.scan_iceberg(table).select(pl.len(), pl.col("x").unique_counts()).collect(),
+        pl.DataFrame({"len": [2000, 2000], "x": [1000, 1000]}),
+        check_dtypes=False,
+    )
+
+
+def test_merge_on_read_delete_no_match_leaves_nothing(tmp_path: Path) -> None:
+    table = row_groups_table(tmp_path)
+    before = set(tmp_path.rglob("*"))
+
+    # every file may match by its statistics
+    predicate = (pl.col("x") == 1) & (pl.col("x") != 1)
+    pl.delete_iceberg(table, predicate)
+    assert set(tmp_path.rglob("*")) == before
+
+    # nor if delete files can't be written
+    provider = "pyiceberg.table.locations.SimpleLocationProvider"
+    with table.transaction() as tx:
+        tx.set_properties({"write.py-location-provider.impl": provider})
+    pl.delete_iceberg(table, predicate)
+    with pytest.raises(NotImplementedError, match="custom location provider"):
+        pl.delete_iceberg(table, pl.col("x") == 1)
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        ("rows in order", RuntimeError),
+        ("write failed", RuntimeError),
+        (None, KeyboardInterrupt),
+    ],
+)
+def test_merge_on_read_delete_fails_during_write(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    failure: str | None,
+    error: type[BaseException],
+) -> None:
+    import polars.io.iceberg.functions as functions
+    from polars.io.iceberg import _sink
+
+    table = row_groups_table(tmp_path)
+    snapshot_id = table.metadata.current_snapshot_id
+    scan = functions._scan_iceberg_files
+    delete_dir = _sink._delete_dir
+    raised: list[type[BaseException]] = []
+
+    def twice(*args: Any, **kwargs: Any) -> pl.LazyFrame:
+        # starts again at the first file
+        return pl.concat([scan(*args, **kwargs)] * 2)
+
+    def unreachable(*args: Any) -> None:
+        msg = "the cleanup needs no catalog"
+        raise ConnectionError(msg)
+
+    def hand_back(state: Any, files: list[Any]) -> None:
+        assert len(files) == len(orphans(tmp_path, table)) == 3
+        plmonkeypatch.setattr(type(table.catalog), "load_table", unreachable)
+        raise error(failure)
+
+    def delete_interrupted(*args: Any) -> None:
+        # Python raises the Ctrl+C that stopped the sink again
+        if error is KeyboardInterrupt and not raised:
+            raised.append(error)
+            raise error
+        delete_dir(*args)
+
+    if failure == "rows in order":
+        plmonkeypatch.setattr(functions, "_scan_iceberg_files", twice)
+    else:
+        plmonkeypatch.setattr(_sink.IcebergSinkState, "commit", hand_back)
+    plmonkeypatch.setattr(_sink, "_delete_dir", delete_interrupted)
+
+    with pytest.raises(error, match=failure) as exc:
+        pl.delete_iceberg(table, pl.col("x") == 1)
+
+    plmonkeypatch.undo()
+    (note,) = exc.value.__notes__
+    assert "were deleted" in note
+    table.refresh()
+    assert table.metadata.current_snapshot_id == snapshot_id
+    assert not orphans(tmp_path, table)
+
+
 @pytest.mark.parametrize("suffix", ["#x", "?x", "[x]"])
 def test_merge_on_read_delete_location_fragment(tmp_path: Path, suffix: str) -> None:
     table, _ = two_file_table(tmp_path)
@@ -683,28 +810,32 @@ def test_position_delete_files_split() -> None:
         file_size_in_bytes=100,
     )
     data_file.spec_id = 0
-    runs = pl.DataFrame({"k": [7], "len": [5], "first": [2], "last": [9]})
-    keys = pl.DataFrame({"k": [7]})
+
+    def written(name: str, key: int, pos: list[int]) -> Any:
+        out = io.BytesIO()
+        paths = pa.array([data_file.file_path] * len(pos))
+        pq.write_table(pa.table({"file_path": paths, "pos": pos}), out)
+        keys = pl.DataFrame({"k": [key]})
+        return f"s3://b/d/{name}.parquet", len(pos), 50, out.getvalue(), keys
+
     # the sink closed and reopened the file of one data file
-    files: list[Any] = [
-        ("s3://b/d/1.parquet", 3, 50, b"", keys),
-        ("s3://b/d/2.parquet", 2, 40, b"", keys),
-    ]
+    a, b = written("1", 0, [2, 3, 5]), written("2", 0, [7, 9])
+    tasks: list[Any] = [SimpleNamespace(file=data_file)] * 2
 
-    out = _position_delete_files(files, "k", runs, {7: data_file})
+    out = _position_delete_files([a, b], "k", tasks, Counter({0: 5}))
 
-    assert [(f.file_path, f.record_count, f.file_size_in_bytes) for f in out] == [
-        ("s3://b/d/1.parquet", 3, 50),
-        ("s3://b/d/2.parquet", 2, 40),
-    ]
-    for f in out:
-        # the bounds of all the data file's positions
-        assert f.lower_bounds[POS_ID] == struct.pack("<q", 2)
-        assert f.upper_bounds[POS_ID] == struct.pack("<q", 9)
+    assert [f.file_path for f in out] == [a[0], b[0]]
+    assert [f.record_count for f in out] == [3, 2]
+    # each with the bounds of its own positions
+    for f, (first, last) in zip(out, [(2, 5), (7, 9)], strict=True):
+        assert f.lower_bounds[POS_ID] == struct.pack("<q", first)
+        assert f.upper_bounds[POS_ID] == struct.pack("<q", last)
         assert f.lower_bounds[FILE_PATH_ID] == b"s3://b/data/a.parquet"
 
-    with pytest.raises(RuntimeError, match="do not have the matched positions"):
-        _position_delete_files(files[:1], "k", runs, {7: data_file})
+    # a file missing, one twice, and the rows of another data file
+    for files, matched in [([a], {0: 5}), ([a, a], {0: 6}), ([a, b], {0: 3, 1: 2})]:
+        with pytest.raises(RuntimeError, match="do not have the matched positions"):
+            _position_delete_files(files, "k", tasks, Counter(matched))
 
 
 @pytest.mark.parametrize("rename", [False, True])

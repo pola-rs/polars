@@ -217,7 +217,7 @@ pub(crate) fn set_cache_states(
                     let streaming = streaming || edges.outputs().iter().any(|x| *x);
 
                     match storage.get(key) {
-                        IR::Sink { .. } => {
+                        IR::Sink { payload, .. } if payload.always_streaming() => {
                             edges.inputs().for_each_mut(|x| *x = true);
                         },
                         IR::Cache { input: _, id } => {

@@ -631,19 +631,30 @@ impl ParquetReadImpl {
                     .all(|c| c.source != Source::Field(i))
             })
             .collect();
-        // Until a row group is measured: the predicate columns with something to
-        // evaluate, then the ones whose conjuncts all keep every row, with the rest.
-        let (evaluated, unset): (Vec<usize>, Vec<usize>) =
-            (0..predicate_columns.len()).partition(|&c| {
-                let c = &predicate_columns[c];
-                c.predicate.is_some() || c.dynamic.iter().any(|d| d.source.filters_rows())
-            });
-        let mut passes = vec![evaluated];
-        if !unset.is_empty() {
-            passes.push(unset);
-        } else if !predicate_columns.is_empty() && !rest_field_indices.is_empty() {
-            passes.push(Vec::new());
-        }
+        let predicate_column_names = predicate_columns
+            .iter()
+            .map(|c| match c.source {
+                Source::RowIndex => row_index.as_ref().unwrap().name.clone(),
+                Source::Field(f) => projected_arrow_fields[f].output_name().clone(),
+            })
+            .collect();
+        let passes_key = (predicate_column_names, !rest_field_indices.is_empty());
+        let passes = self.scan_passes.get_or_insert_with(passes_key, || {
+            // Until a row group is measured: the predicate columns with something to
+            // evaluate, then the ones whose conjuncts all keep every row, with the rest.
+            let (evaluated, unset): (Vec<usize>, Vec<usize>) = (0..predicate_columns.len())
+                .partition(|&c| {
+                    let c = &predicate_columns[c];
+                    c.predicate.is_some() || c.dynamic.iter().any(|d| d.source.filters_rows())
+                });
+            let mut passes = vec![evaluated];
+            if !unset.is_empty() {
+                passes.push(unset);
+            } else if !predicate_columns.is_empty() && !rest_field_indices.is_empty() {
+                passes.push(Vec::new());
+            }
+            Mutex::new(Arc::new(passes))
+        });
 
         if use_prefiltered && self.verbose {
             eprintln!(
@@ -666,7 +677,7 @@ impl ParquetReadImpl {
             predicate_columns,
             rest_predicate,
             rest_field_indices,
-            passes: Mutex::new(Arc::new(passes)),
+            passes,
             non_predicate_field_indices,
             dropped_fields,
             output_keep_mask,
