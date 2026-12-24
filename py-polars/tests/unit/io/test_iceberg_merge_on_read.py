@@ -637,9 +637,17 @@ def test_merge_on_read_delete_no_match_leaves_nothing(tmp_path: Path) -> None:
     before = set(tmp_path.rglob("*"))
 
     # every file may match by its statistics
-    pl.delete_iceberg(table, (pl.col("x") == 1) & (pl.col("x") != 1))
-
+    predicate = (pl.col("x") == 1) & (pl.col("x") != 1)
+    pl.delete_iceberg(table, predicate)
     assert set(tmp_path.rglob("*")) == before
+
+    # nor if delete files can't be written
+    provider = "pyiceberg.table.locations.SimpleLocationProvider"
+    with table.transaction() as tx:
+        tx.set_properties({"write.py-location-provider.impl": provider})
+    pl.delete_iceberg(table, predicate)
+    with pytest.raises(NotImplementedError, match="custom location provider"):
+        pl.delete_iceberg(table, pl.col("x") == 1)
 
 
 @pytest.mark.parametrize(

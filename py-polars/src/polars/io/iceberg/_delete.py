@@ -262,12 +262,18 @@ def _delete_positions(
         spec_id=table.metadata.default_spec_id,
         isolation="delete",
     )
-    state = None
+    state = matched = written = None
     try:
         file_id, pos = _position_columns(table, predicate)
         tasks = _candidate_tasks(base, delete_filter)
         if not tasks:
             return
+        # live rows, with their physical positions
+        matched = (
+            _scan_iceberg_files(table, tasks, storage_options, positions=(file_id, pos))
+            .filter(predicate.fill_null(False))
+            .select(file_id, pos)
+        )
         _check_index_width(tasks)
         # Fails fast. The sink checks the location it resolves again.
         _check_delete_location(_data_location(table))
@@ -286,22 +292,15 @@ def _delete_positions(
         in_order = _OrderCheck()
         data_paths = pl.Series([t.file.file_path for t in tasks], dtype=pl.String)
         index = f"_{pos}"
-        # live rows, with their physical positions
-        lf = (
-            _scan_iceberg_files(table, tasks, storage_options, positions=(file_id, pos))
-            .filter(predicate.fill_null(False))
-            .select(file_id, pos)
-            .with_row_index(index)
-            .select(
-                file_id,
-                file_path=pl.lit(data_paths.implode()).list.get(pl.col(file_id)),
-                pos=pl.map_batches(
-                    [file_id, pos, index],
-                    in_order,
-                    return_dtype=get_index_type(),
-                    is_elementwise=True,
-                ).cast(pl.Int64),
-            )
+        lf = matched.with_row_index(index).select(
+            file_id,
+            file_path=pl.lit(data_paths.implode()).list.get(pl.col(file_id)),
+            pos=pl.map_batches(
+                [file_id, pos, index],
+                in_order,
+                return_dtype=get_index_type(),
+                is_elementwise=True,
+            ).cast(pl.Int64),
         )
         try:
             sink.attach_sink(lf).collect()
@@ -329,6 +328,14 @@ def _delete_positions(
         error.add_note(unknown)
         raise
     except BaseException as error:
+        if (
+            isinstance(error, Exception)
+            and matched is not None
+            and (written is None or not written.locations)
+            and _is_empty(matched)
+        ):
+            # The files can't be written, and none are needed.
+            return
         paths = [f.file_path for f in replace.delete_files]
         # an interrupted request may still land
         if (
@@ -342,6 +349,14 @@ def _delete_positions(
                 "the delete may have been committed, so its delete files are kept"
             )
         raise
+
+
+def _is_empty(lf: LazyFrame) -> bool:
+    """Whether `lf` has no rows. False if it can't be read."""
+    try:
+        return lf.limit(1).collect().is_empty()
+    except Exception:
+        return False
 
 
 _NOT_IN_ORDER = "the scan did not return the matched rows in order"
