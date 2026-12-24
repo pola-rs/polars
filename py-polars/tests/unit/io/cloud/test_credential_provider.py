@@ -1242,15 +1242,15 @@ def _process_profile_bucket(
         plmonkeypatch.delenv(name)
     # Providers that other tests built for the same config are not reused.
     plmonkeypatch.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
-    credentials = tmp_path / "credentials.json"
-    credentials.write_text(
-        '{"Version": 1, "AccessKeyId": "process-key", "SecretAccessKey": "x"}'
+    # Starts no program, which can hang on Windows.
+    plmonkeypatch.setattr(
+        "botocore.credentials.ProcessProvider._retrieve_credentials_using",
+        lambda *_: {"access_key": "process-key", "secret_key": "x"},
     )
-    program = f"print(open('{credentials.as_posix()}').read())"
     config = tmp_path / "config"
     config.write_text(
         f"[profile p]\nregion = us-east-1\nendpoint_url = {s3.endpoint}\n"
-        f'credential_process = "{sys.executable}" -c "{program}"\n'
+        "credential_process = unused\n"
     )
     plmonkeypatch.setenv("AWS_CONFIG_FILE", str(config))
     plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
