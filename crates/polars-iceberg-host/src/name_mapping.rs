@@ -124,6 +124,12 @@ pub(crate) fn view_error(file: &MetadataFile) -> Option<PolarsError> {
     Some(error.wrap_msg(|msg| format!("{msg}: {}", file.location())))
 }
 
+/// Whether the metadata file may set a name mapping: `true` unless it was read and sets none.
+pub(crate) fn may_have_name_mapping(file: &MetadataFile) -> bool {
+    file.bytes()
+        .is_none_or(|bytes| !matches!(from_metadata(bytes, MAX_METADATA_BYTES), Ok(None)))
+}
+
 /// The name mapping in the bytes of a table metadata file.
 fn from_metadata(bytes: &[u8], limit: u64) -> PolarsResult<Option<FieldNames>> {
     let metadata = parse_metadata(bytes, limit)?;

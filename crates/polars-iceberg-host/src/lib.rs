@@ -6,6 +6,8 @@
 
 mod convert;
 mod error;
+#[cfg(feature = "filter")]
+mod filter;
 mod host;
 pub mod metadata_cache;
 mod name_mapping;
@@ -18,6 +20,8 @@ use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{CastColumnsPolicy, DslPlan};
 
 pub use self::error::{HostError, HostResult};
+#[cfg(feature = "filter")]
+pub use self::filter::pruning_filter;
 pub use self::host::MetadataFile;
 use self::metadata_cache::ScopedMetadataCache;
 pub use self::name_mapping::{FieldNames, NameMapping};
