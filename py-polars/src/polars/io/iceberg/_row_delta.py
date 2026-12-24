@@ -1,4 +1,4 @@
-"""Merge-on-read writes of Iceberg v2 tables: position delete files (`write.*.mode`)."""
+"""Merge-on-read commits of Iceberg v2 tables (`write.*.mode`)."""
 
 from __future__ import annotations
 
@@ -70,6 +70,11 @@ def merge_on_read(table: pyiceberg.table.Table, statement: Statement) -> bool:
         raise NotImplementedError(msg)
     _check_metadata_path(table)
     return True
+
+
+def serializable(metadata: TableMetadata, statement: Statement) -> bool:
+    """Whether the table asks for serializable isolation of `statement`, the default."""
+    return metadata.properties.get(_ISOLATION_PROPERTY[statement]) != "snapshot"
 
 
 def _check_metadata_path(table: pyiceberg.table.Table) -> None:
@@ -163,7 +168,7 @@ def commit_row_delta(
     on_landed: Callable[[], None],
     verbose: bool,
 ) -> None:
-    """Commit a snapshot on `branch` that adds `replace`'s delete files.
+    """Commit a snapshot on `branch` that adds `replace`'s delete and data files.
 
     Uses only the catalog's `commit_table`, and retries as PyIceberg's transactions
     do. `table` gets the committed state. Metadata files of attempts that did not
@@ -196,8 +201,12 @@ def commit_row_delta(
                 _keep_landed(table, snapshot_id, list_paths)
                 return
             if manifests is None:
-                manifests = _write_delete_manifests(
-                    view, replace.delete_files, snapshot_id, commit_uuid, manifest_paths
+                manifests = _write_manifests(
+                    view,
+                    [*replace.mor_added_files, *replace.mor_delete_files],
+                    snapshot_id,
+                    commit_uuid,
+                    manifest_paths,
                 )
             sequence_number = view.metadata.next_sequence_number()
             list_name = f"snap-{snapshot_id}-{attempt}-{commit_uuid}.avro"
@@ -212,11 +221,11 @@ def commit_row_delta(
                 branch,
                 list_paths,
             )
-            replace.pending = True
+            replace.mor_pending = True
             try:
                 response = sink_catalog.commit_table(view, requirements, updates)
             except CommitFailedException:
-                replace.pending = False
+                replace.mor_pending = False
                 if not retry.wait(attempt):
                     raise
                 _reload(table)
@@ -232,9 +241,9 @@ def commit_row_delta(
                     on_landed()
                     _keep_landed(table, snapshot_id, list_paths)
                     return
-                replace.pending = False
+                replace.mor_pending = False
                 if not retry.wait(attempt):
-                    msg = "another writer committed during the delete"
+                    msg = "another writer committed during the write"
                     raise CommitFailedException(msg) from error
                 continue
             landed = True
@@ -248,8 +257,8 @@ def commit_row_delta(
         _copy_table_state(error.table, table)
     except BaseException as error:
         if isinstance(error, Exception) and _rejected(error):
-            replace.pending = False
-        if not landed and not replace.pending:
+            replace.mor_pending = False
+        if not landed and not replace.mor_pending:
             _remove_quietly(table, [*manifest_paths, *list_paths])
         raise
 
@@ -388,43 +397,39 @@ def _check_attempt(
         msg = "the table schema or partition spec changed during the write"
         raise ValidationException(msg)
     _check_replace_base(table, replace, branch)
-    if added := _added_matching_files(table, replace, branch):
+    head = metadata.snapshot_by_name(branch)
+    if (
+        not replace.mor_serializable
+        or head is None
+        or head.snapshot_id == replace.snapshot_id
+    ):
+        return False
+    if replace.mor_reads_table:
+        msg = "another writer changed the table, which the source of the MERGE reads"
+        raise ValidationException(msg)
+    if added := _added_matching_files(table, replace, head):
         msg = (
-            "another writer added data files with rows this delete may match: "
+            "another writer added data files with rows this commit may match: "
             f"{', '.join(added)}"
         )
         raise ValidationException(msg)
     return False
 
 
-def _added_matching_files(
-    table: pyiceberg.table.Table, replace: _ReplaceFiles, branch: str
-) -> list[str]:
-    """Data files added since `replace`'s snapshot that may hold matching rows.
-
-    Only under serializable isolation. Each file is judged by its statistics in the
-    snapshot that added it, so a later compaction does not hide it.
-    """
+def _data_manifests_since(
+    table: pyiceberg.table.Table, snapshot_id: int | None, head: Snapshot
+) -> list[ManifestFile]:
+    """The data manifests added after `snapshot_id` up to `head`, or all of `head`."""
     from pyiceberg.exceptions import ValidationException
-    from pyiceberg.manifest import ManifestContent, ManifestEntryStatus
-    from pyiceberg.table import ManifestGroupPlanner, TableProperties
-    from pyiceberg.table.snapshots import IsolationLevel, Operation, ancestors_of
+    from pyiceberg.manifest import ManifestContent
+    from pyiceberg.table.snapshots import Operation, ancestors_of
 
-    metadata = table.metadata
-    level = metadata.properties.get(
-        _ISOLATION_PROPERTY[replace.isolation],
-        TableProperties.WRITE_ISOLATION_LEVEL_DEFAULT,
-    )
-    head = metadata.snapshot_by_name(branch)
-    if (
-        IsolationLevel(level.lower()) != IsolationLevel.SERIALIZABLE
-        or head is None
-        or head.snapshot_id == replace.snapshot_id
-    ):
-        return []
+    if snapshot_id is None:
+        manifests = head.manifests(table.io)
+        return [m for m in manifests if m.content == ManifestContent.DATA]
     added: list[ManifestFile] = []
-    for snapshot in ancestors_of(head, metadata):
-        if snapshot.snapshot_id == replace.snapshot_id:
+    for snapshot in ancestors_of(head, table.metadata):
+        if snapshot.snapshot_id == snapshot_id:
             break
         if snapshot.summary is None:
             msg = f"snapshot {snapshot.snapshot_id} has no summary"
@@ -437,15 +442,31 @@ def _added_matching_files(
             if manifest.content == ManifestContent.DATA
             and manifest.added_snapshot_id == snapshot.snapshot_id
         )
-    from pyiceberg.expressions import AlwaysTrue
+    return added
 
+
+def _added_matching_files(
+    table: pyiceberg.table.Table, replace: _ReplaceFiles, head: Snapshot
+) -> list[str]:
+    """Data files added from `replace`'s snapshot to `head` that may hold matching rows.
+
+    Each file is judged by its statistics in the snapshot that added it, so a later
+    compaction does not hide it.
+    """
+    from pyiceberg.expressions import AlwaysTrue
+    from pyiceberg.manifest import ManifestEntryStatus
+    from pyiceberg.table import ManifestGroupPlanner
+
+    from polars.io.iceberg._delete import _pruning_filter
     from polars.io.iceberg._maintenance import (
         _double_partition_fields,
         _pyiceberg_rounds_doubles,
     )
 
+    metadata = table.metadata
+    added = _data_manifests_since(table, replace.snapshot_id, head)
     # PyIceberg misreads double partition values, so it could prune a match away.
-    row_filter = replace.conflict_filter
+    row_filter = _pruning_filter(table, replace.conflict_filter)
     specs = {m.partition_spec_id for m in added}
     if _pyiceberg_rounds_doubles() and _double_partition_fields(metadata, specs):
         row_filter = AlwaysTrue()
@@ -454,45 +475,51 @@ def _added_matching_files(
         entry.data_file.file_path
         for entries in planner.plan_manifest_entries(added)
         for entry in entries
-        if entry.status == ManifestEntryStatus.ADDED
+        if entry.status == ManifestEntryStatus.ADDED or replace.snapshot_id is None
     )
 
 
-def _write_delete_manifests(
+def _write_manifests(
     table: pyiceberg.table.Table,
-    delete_files: list[DataFile],
+    added: list[DataFile],
     snapshot_id: int,
     commit_uuid: uuid.UUID,
     written: list[str],
 ) -> list[ManifestFile]:
-    """Write one delete manifest per partition spec of `delete_files`."""
-    from pyiceberg.manifest import ManifestEntry, ManifestEntryStatus
+    """Write a manifest per kind (data or deletes) and partition spec of `added`."""
+    from pyiceberg.manifest import (
+        DataFileContent,
+        ManifestEntry,
+        ManifestEntryStatus,
+        ManifestWriterV2,
+    )
 
     metadata = table.metadata
-    by_spec: dict[int, list[DataFile]] = defaultdict(list)
-    for delete_file in delete_files:
-        by_spec[delete_file.spec_id].append(delete_file)
+    groups: dict[tuple[bool, int], list[DataFile]] = defaultdict(list)
+    for file in added:
+        groups[file.content != DataFileContent.DATA, file.spec_id].append(file)
     manifests = []
-    for num, (spec_id, files) in enumerate(sorted(by_spec.items())):
+    for num, ((deletes, spec_id), files) in enumerate(sorted(groups.items())):
+        writer_class = _delete_manifest_writer() if deletes else ManifestWriterV2
         path = table.location_provider().new_metadata_location(
             f"{commit_uuid}-m{num}.avro"
         )
         written.append(path)
-        with _delete_manifest_writer()(
+        with writer_class(
             metadata.specs()[spec_id],
             metadata.schema(),
             table.io.new_output(path),
             snapshot_id,
             _avro_compression(metadata),
         ) as writer:
-            for delete_file in files:
+            for file in files:
                 writer.add(
                     ManifestEntry.from_args(
                         status=ManifestEntryStatus.ADDED,
                         snapshot_id=snapshot_id,
                         sequence_number=None,
                         file_sequence_number=None,
-                        data_file=delete_file,
+                        data_file=file,
                     )
                 )
         manifests.append(writer.to_manifest_file())
@@ -571,7 +598,7 @@ def _snapshot_updates(
         parent_snapshot_id=parent_id,
         manifest_list=path,
         sequence_number=sequence_number,
-        summary=_summary(metadata, replace.delete_files, parent, snapshot_properties),
+        summary=_summary(metadata, replace, parent, snapshot_properties),
         schema_id=metadata.current_schema_id,
     )
     # Moving the branch keeps its retention.
@@ -598,11 +625,11 @@ def _snapshot_updates(
 
 def _summary(
     metadata: TableMetadata,
-    delete_files: list[DataFile],
+    replace: _ReplaceFiles,
     parent: Snapshot | None,
     snapshot_properties: dict[str, str],
 ) -> Summary:
-    """The summary of a snapshot adding `delete_files`, each under its own spec."""
+    """The summary of a snapshot adding `replace`'s files, each under its own spec."""
     from pyiceberg.table import TableProperties
     from pyiceberg.table.snapshots import (
         Operation,
@@ -619,12 +646,18 @@ def _summary(
         )
     )
     collector = SnapshotSummaryCollector(partition_summary_limit=limit)
-    for delete_file in delete_files:
-        collector.add_file(delete_file, schema, specs[delete_file.spec_id])
-    # As Iceberg Java labels a row delta that adds no data files.
+    for file in [*replace.mor_added_files, *replace.mor_delete_files]:
+        collector.add_file(file, schema, specs[file.spec_id])
+    # As Iceberg Java labels a row delta.
+    if not replace.mor_added_files:
+        operation = Operation.DELETE
+    elif replace.mor_delete_files:
+        operation = Operation.OVERWRITE
+    else:
+        operation = Operation.APPEND
     return update_snapshot_summaries(
         summary=Summary(
-            operation=Operation.DELETE, **collector.build(), **snapshot_properties
+            operation=operation, **collector.build(), **snapshot_properties
         ),
         previous_summary=None if parent is None else parent.summary,
     )

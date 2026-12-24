@@ -85,6 +85,21 @@ def sqlcatalog_uses_null_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(params=["copy-on-write", "merge-on-read"])
+def write_mode(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The mode of `UPDATE` and `MERGE` on the tables that the test creates."""
+    mode: str = request.param
+    create_table = CountingCatalog.create_table
+
+    def with_mode(self: Any, *args: Any, properties: Any = (), **kwargs: Any) -> Any:
+        modes = {"write.update.mode": mode, "write.merge.mode": mode}
+        kwargs["properties"] = {**modes, **dict(properties)}
+        return create_table(self, *args, **kwargs)
+
+    monkeypatch.setattr(CountingCatalog, "create_table", with_mode)
+    return mode
+
+
 @pytest.fixture
 def lake(tmp_path: Path) -> CountingCatalog:
     catalog = CountingCatalog(
@@ -6278,6 +6293,7 @@ def update_ctx(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
 T_ROWS = [(1, "a", 10), (2, "b", 20), (3, "c", 30), (4, "d", None)]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
@@ -6373,7 +6389,7 @@ def test_catalog_dml_macros(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_update_catalog_table_files(
-    lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    write_mode: str, lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pyiceberg.table.snapshots import Operation
 
@@ -6399,11 +6415,11 @@ def test_update_catalog_table_files(
         }
 
     before, n_snapshots = data_files(), len(snapshots())
-    # only the file with a match is replaced, in one OVERWRITE snapshot
+    # only the file with a match is replaced, or none, in one OVERWRITE snapshot
     ctx.execute("UPDATE t SET v = 'x' WHERE k = 3")
     assert planner_checks == []
     after = data_files()
-    assert len(before & after) == 1
+    assert len(before & after) == (1 if write_mode == "copy-on-write" else 2)
     assert len(after - before) == 1
     assert [s.summary.operation for s in snapshots()[n_snapshots:]] == [
         Operation.OVERWRITE
@@ -6422,18 +6438,21 @@ def test_update_catalog_table_files(
 
 
 @pytest.mark.write_disk
-def test_update_catalog_table_partitioned(lake: CountingCatalog) -> None:
+def test_update_catalog_table_partitioned(
+    write_mode: str, lake: CountingCatalog
+) -> None:
     ctx = lake_ctx(lake)
     ctx.execute("CREATE TABLE p (k INT, part VARCHAR) PARTITION BY (part)")
     ctx.execute("INSERT INTO p VALUES (1, 'x'), (2, 'x'), (3, 'y')")
     table = lake.load_table(("tpch", "p"))
     before = {t.file.file_path for t in table.scan().plan_files()}
-    # a row moves to another partition; the untouched partition keeps its file
+    # a row moves to another partition; an unchanged file stays
     ctx.execute("UPDATE p SET part = 'y' WHERE k = 1")
     table = lake.load_table(("tpch", "p"))
     tasks = list(table.scan().plan_files())
     assert {t.file.partition[0] for t in tasks} == {"x", "y"}
-    assert len({t.file.file_path for t in tasks} & before) == 1
+    kept = {t.file.file_path for t in tasks} & before
+    assert len(kept) == (1 if write_mode == "copy-on-write" else 2)
     assert table_rows(lake, "tpch", "p") == [(1, "y"), (2, "x"), (3, "y")]
     rows = table.scan(row_filter="part = 'y'").to_arrow().to_pylist()
     assert sorted(r["k"] for r in rows) == [1, 3]
@@ -6616,6 +6635,7 @@ def test_write_catalog_table_v3_refused(
     assert table_rows(lake, "tpch", "orders") == ORDERS
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_update_catalog_table_concurrent(tmp_path: Path) -> None:
     from pyiceberg.exceptions import ValidationException
@@ -6640,6 +6660,7 @@ def test_update_catalog_table_concurrent(tmp_path: Path) -> None:
     assert table_rows(lake, "tpch", "lineitem") == rows
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("properties", "refused"),
@@ -6691,6 +6712,7 @@ def test_update_catalog_table_isolation_level(
         ]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize("change", ["schema", "equality deletes"])
 def test_update_catalog_table_refused_on_retry(
@@ -6802,12 +6824,16 @@ def test_update_catalog_table_pattern_column_names(lake: CountingCatalog) -> Non
 
 
 @pytest.mark.write_disk
-def test_update_catalog_table_partition_pruning(lake: CountingCatalog) -> None:
+def test_update_catalog_table_partition_pruning(
+    write_mode: str, lake: CountingCatalog
+) -> None:
     import pyarrow as pa
     from pyiceberg.partitioning import PartitionField, PartitionSpec
     from pyiceberg.schema import Schema
     from pyiceberg.transforms import IdentityTransform
     from pyiceberg.types import DoubleType, IntegerType, NestedField
+
+    from polars.io.iceberg._maintenance import _pyiceberg_rounds_doubles
 
     schema = Schema(
         NestedField(1, "k", IntegerType()),
@@ -6825,14 +6851,20 @@ def test_update_catalog_table_partition_pruning(lake: CountingCatalog) -> None:
         )
     ctx = lake_ctx(lake)
     # PyIceberg reads a DOUBLE partition value as float32: no file may be pruned on it
-    ctx.execute("UPDATE dbl SET k = 10 WHERE x = 0.1")
-    assert table_rows(lake, "tpch", "dbl")[-1] == (10, 0.1, 0)
+    update = "UPDATE dbl SET k = 10 WHERE x = 0.1"
+    if write_mode == "merge-on-read" and _pyiceberg_rounds_doubles():
+        with pytest.raises(NotImplementedError, match="DOUBLE partition values"):
+            ctx.execute(update)
+    else:
+        ctx.execute(update)
+        assert table_rows(lake, "tpch", "dbl")[-1] == (10, 0.1, 0)
     # a NULL partition value under OR fails PyIceberg's planning: plan without it
     ctx.execute("UPDATE nulls SET k = 20 WHERE p < 1 OR k = 3")
     rows = [(2, 2.0, 5), (20, 0.1, 0), (20, None, None)]
     assert table_rows(lake, "tpch", "nulls") == rows
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     "summary",
@@ -6876,6 +6908,7 @@ def test_update_catalog_table_position_deletes(
     assert lake.load_table(("tpch", "d")).current_snapshot() == table.current_snapshot()
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize("change", ["delete", "position delete", "partition spec"])
 def test_update_catalog_table_replaced_file_changed(
@@ -6941,6 +6974,7 @@ def merge_ctx(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
     return ctx
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
@@ -7073,7 +7107,7 @@ def test_merge_catalog_table_sources(
 
 
 @pytest.mark.write_disk
-def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
+def test_merge_catalog_table_files(write_mode: str, lake: CountingCatalog) -> None:
     from pyiceberg.table.snapshots import Operation
 
     ctx = merge_ctx(lake)
@@ -7088,14 +7122,15 @@ def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
         }
 
     before, n_snapshots = data_files(), len(snapshots())
-    # only the file with a changed row is replaced, inserts added, in one snapshot
+    # only the file with a changed row is replaced, or none, inserts added, in one
+    # snapshot
     ctx.execute(
         "MERGE INTO t USING (VALUES (3, 'x'), (7, 'y')) AS s(k, v) ON t.k = s.k "
         "WHEN MATCHED THEN UPDATE SET v = s.v "
         "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)"
     )
     after = data_files()
-    assert len(before & after) == 1
+    assert len(before & after) == (1 if write_mode == "copy-on-write" else 2)
     assert [s.summary.operation for s in snapshots()[n_snapshots:]] == [
         Operation.OVERWRITE
     ]
@@ -7128,7 +7163,9 @@ def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
-def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
+def test_merge_catalog_table_noncontiguous_files(
+    write_mode: str, lake: CountingCatalog
+) -> None:
     from polars.sql.context import _merge_target
 
     ctx = lake_ctx(lake)
@@ -7151,7 +7188,7 @@ def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
         "MERGE INTO m USING (VALUES (11, 'x'), (3, 'y')) AS s(k, v) ON m.k = s.k "
         "WHEN MATCHED THEN UPDATE SET v = s.v"
     )
-    assert len(before & data_files()) == 1
+    assert len(before & data_files()) == (1 if write_mode == "copy-on-write" else 3)
     assert table_rows(lake, "tpch", "m") == [
         (1, "a"),
         (2, "a"),
@@ -7162,6 +7199,7 @@ def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
     ]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_changed_twice(lake: CountingCatalog) -> None:
     ctx = merge_ctx(lake)
@@ -7685,6 +7723,7 @@ def test_merge_catalog_table_key_filter(lake: CountingCatalog) -> None:
     assert _merge_key_filter(big, [("k", pl.col("a"))], table, narrow) == AlwaysFalse()
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_concurrent(tmp_path: Path) -> None:
     from pyiceberg.exceptions import ValidationException
@@ -7722,8 +7761,22 @@ def test_merge_catalog_table_concurrent(tmp_path: Path) -> None:
     [
         ({}, True),
         ({"write.update.isolation-level": "snapshot"}, False),
-        # MERGE reads UPDATE's property, as PyIceberg maps an overwrite to it
+        # copy-on-write reads UPDATE's property, as PyIceberg maps an overwrite to it
         ({"write.delete.isolation-level": "snapshot"}, True),
+        (
+            {
+                "write.merge.mode": "merge-on-read",
+                "write.merge.isolation-level": "snapshot",
+            },
+            False,
+        ),
+        (
+            {
+                "write.merge.mode": "merge-on-read",
+                "write.update.isolation-level": "snapshot",
+            },
+            True,
+        ),
     ],
 )
 def test_merge_catalog_table_isolation_level(
@@ -7755,6 +7808,7 @@ def test_merge_catalog_table_isolation_level(
     assert table_rows(lake, "tpch", "lineitem") == rows
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_position_deletes(lake: CountingCatalog) -> None:
     from tests.unit.io.test_iceberg import _add_position_deletes
@@ -7775,6 +7829,7 @@ def test_merge_catalog_table_position_deletes(lake: CountingCatalog) -> None:
     assert table_rows(lake, "tpch", "d") == [(1, "x"), (3, "c")]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_partitioned(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
@@ -9150,7 +9205,7 @@ def test_catalog_branch_replace_from_newer_table(
         table.manage_snapshots().create_branch(parent, "dev").commit()
     before = lake.load_table(("tpch", "t")).snapshot_by_name("dev")
     # Committed on the table as it is now, as a sink loaded elsewhere would.
-    newer = _WriteBase(lake.load_table(("tpch", "t")), "dev", base.snapshot_id)
+    newer = dataclasses.replace(base, table=lake.load_table(("tpch", "t")))
     match = {"deleted": "deleted rows", "rolled back": "no longer extends"}
     with pytest.raises(ValidationException, match=match.get(change)):
         _write_rows(

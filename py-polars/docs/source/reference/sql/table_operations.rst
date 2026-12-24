@@ -720,7 +720,8 @@ columns cannot be compared with constants yet.
 
 Data files whose rows all match are dropped. If other files match only partly, the files
 that may match are read, and the partly matching ones are rewritten without the deleted
-rows (copy-on-write), also on a merge-on-read table. Not supported yet:
+rows (copy-on-write). With the table property ``write.delete.mode`` set to
+``merge-on-read``, they stay and get position delete files instead. Not supported yet:
 
 - Iceberg v3 tables.
 - Reading a data file that is not Parquet.
@@ -958,10 +959,21 @@ the files that are read. A merge that changes nothing commits nothing. Iceberg v
 and files whose delete files cannot be read with them (such as ORC or Avro delete files),
 are not supported yet.
 
-If another writer commits first, ``MERGE`` retries when that writer's rows cannot match
-the source's keys. Otherwise it fails, unless the table's ``write.update.isolation-level``
-is ``snapshot``. It also fails if that writer deleted or replaced rows of the files being
-rewritten, or changed the table's schema or partition spec.
+With the table property ``write.merge.mode`` set to ``merge-on-read``, the data files stay:
+position delete files mark the changed rows, and new data files hold the updated and
+inserted rows.
+
+If another writer commits first, ``MERGE`` tries again. It fails instead if that writer
+
+- added rows that may match the source's keys,
+- deleted or replaced rows in a file that ``MERGE`` uses,
+- changed the table's schema or partition spec, or
+- changed the table at all, if the source reads it too (``merge-on-read`` only).
+
+With the isolation level ``snapshot``, only the second and third apply, and a key that both
+writers insert can then be in the table twice. The level is set by the table property
+``write.merge.isolation-level`` for ``merge-on-read``, else by
+``write.update.isolation-level``.
 
 **Example:**
 
@@ -1176,11 +1188,14 @@ and replaced in one snapshot (copy-on-write). An update that matches no row comm
 nothing. Iceberg v3 tables, and files whose delete files cannot be read with them (such as
 ORC or Avro delete files), are not supported yet.
 
+With the table property ``write.update.mode`` set to ``merge-on-read``, the data files stay:
+position delete files mark the matching rows, and new data files hold them updated.
+
 If another writer commits first, ``UPDATE`` retries when that writer's rows cannot match the
 condition. Otherwise it fails, unless the table's ``write.update.isolation-level`` is
 ``snapshot``. The other writer's matching rows then keep their values. It also fails if that
-writer deleted or replaced rows of the files being rewritten, or changed the table's schema
-or partition spec.
+writer deleted or replaced rows of the files with a matching row, or changed the table's
+schema or partition spec.
 
 **Example:**
 
