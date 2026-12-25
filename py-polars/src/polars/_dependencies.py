@@ -152,10 +152,12 @@ def _lazy_import(module_name: str) -> tuple[ModuleType, bool]:
 
 if TYPE_CHECKING:
     import dataclasses
+    import hashlib
     import html
     import json
     import pickle
     import subprocess
+    import uuid
 
     import altair
     import boto3
@@ -177,10 +179,12 @@ if TYPE_CHECKING:
 else:
     # infrequently-used builtins
     dataclasses, _ = _lazy_import("dataclasses")
+    hashlib, _ = _lazy_import("hashlib")
     html, _ = _lazy_import("html")
     json, _ = _lazy_import("json")
     pickle, _ = _lazy_import("pickle")
     subprocess, _ = _lazy_import("subprocess")
+    uuid, _ = _lazy_import("uuid")
 
     # heavy/optional third party libs
     altair, _ALTAIR_AVAILABLE = _lazy_import("altair")
@@ -253,6 +257,12 @@ def _check_for_pytz(obj: Any, *, check_type: bool = True) -> bool:
     )
 
 
+def _check_for_pyiceberg(obj: Any, *, check_type: bool = True) -> bool:
+    return _PYICEBERG_AVAILABLE and _might_be(
+        cast("Hashable", type(obj) if check_type else obj), "pyiceberg"
+    )
+
+
 def import_optional(
     module_name: str,
     err_prefix: str = "required package",
@@ -321,10 +331,12 @@ def import_optional(
 __all__ = [
     # lazy-load rarely-used/heavy builtins (for fast startup)
     "dataclasses",
+    "hashlib",
     "html",
     "json",
     "pickle",
     "subprocess",
+    "uuid",
     # lazy-load third party libs
     "altair",
     "boto3",
@@ -347,6 +359,7 @@ __all__ = [
     "_check_for_pydantic",
     "_check_for_torch",
     "_check_for_pytz",
+    "_check_for_pyiceberg",
     # exported flags/guards
     "_ALTAIR_AVAILABLE",
     "_DELTALAKE_AVAILABLE",

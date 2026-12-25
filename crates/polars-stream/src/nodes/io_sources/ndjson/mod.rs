@@ -86,6 +86,10 @@ impl FileReader for NDJsonFileReader {
         self.init_data.as_ref()?.local_read_size()
     }
 
+    fn disjoint_view_ranges(&self) -> bool {
+        true
+    }
+
     fn begin_read(
         &mut self,
         args: BeginReadArgs,
@@ -109,6 +113,7 @@ impl FileReader for NDJsonFileReader {
             disable_morsel_split: _,
             maintain_order: _,
             last_morsel_pipelines: _,
+            fetch_strategy,
             callbacks:
                 FileReaderCallbacks {
                     file_schema_tx,
@@ -117,6 +122,7 @@ impl FileReader for NDJsonFileReader {
                 },
 
             predicate: None,
+            drop_columns_after_predicate: _,
             cast_columns_policy: _,
             extra_columns_policy: _,
             missing_columns_policy: _,
@@ -294,7 +300,7 @@ impl FileReader for NDJsonFileReader {
             None
         };
 
-        let chunk_reader = self.chunk_reader_builder.build(schema);
+        let chunk_reader = self.chunk_reader_builder.build(schema, pre_slice.is_some());
 
         let (line_batch_distribute_tx, line_batch_distribute_receivers) =
             distributor_channel(num_pipelines, 1);
@@ -393,6 +399,8 @@ impl FileReader for NDJsonFileReader {
                     Option::take(&mut self.chunk_prefetch_sync.prev_all_spawned);
                 let prefetch_current_all_spawned =
                     Option::take(&mut self.chunk_prefetch_sync.current_all_spawned);
+                let scan_prefetch_limit = self.chunk_prefetch_sync.prefetch_limit;
+                let progressive_carry = Arc::clone(&self.chunk_prefetch_sync.progressive_carry);
 
                 tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn(async move {
                     let mut chunk_data_fetcher = ChunkDataFetcher {
@@ -404,6 +412,9 @@ impl FileReader for NDJsonFileReader {
                         prefetch_send,
                         prefetch_semaphore,
                         prefetch_current_all_spawned,
+                        strategy: fetch_strategy,
+                        prefetch_limit: scan_prefetch_limit,
+                        progressive_carry,
                     };
 
                     if let Some(prefetch_prev_all_spawned) = prefetch_prev_all_spawned {

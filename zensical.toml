@@ -71,13 +71,17 @@ nav = [
         "user-guide/lazy/execution.md",
         "user-guide/lazy/sources_sinks.md",
         "user-guide/lazy/multiplexing.md",
+        "user-guide/lazy/spilling.md",
         "user-guide/lazy/gpu.md",
       ] },
       { IO = [
         "user-guide/io/index.md",
         "user-guide/io/csv.md",
         "user-guide/io/excel.md",
-        "user-guide/io/parquet.md",
+        { Parquet = [
+          "user-guide/io/parquet/index.md",
+          { Encryption = "user-guide/io/parquet/encryption.md" },
+        ] },
         "user-guide/io/json.md",
         "user-guide/io/multiple.md",
         "user-guide/io/hive.md",
@@ -115,6 +119,7 @@ nav = [
       ] },
       "user-guide/gpu-support.md",
     ] },
+    { Geo = "user-guide/geo/" },
     { API = [
       "api/reference.md",
     ] },
@@ -208,6 +213,8 @@ pymdownx.arithmatex.generic = true
 [project.plugins]
 search = {}
 markdown-exec = {}
+# so that GeoPolars can bring its nav
+literate-nav = { nav_file = ".nav.md" }
 
 [project.plugins.macros]
 module_name = "docs/source/_build/scripts/macro"

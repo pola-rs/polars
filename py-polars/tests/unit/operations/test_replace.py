@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
+import warnings
 from typing import Any
 
 import pytest
 
 import polars as pl
-from polars.exceptions import ArgumentRemovedError, InvalidOperationError
+from polars.exceptions import ArgumentRemovedError, InvalidOperationError, ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
 
 
@@ -310,15 +311,18 @@ def test_replace_single_argument_not_mapping() -> None:
     [
         pl.col("l"),
         pl.col("l").head(1),
+        pl.lit(pl.Series([[1]])),
         pl.lit(pl.Series([[1]])).list.drop_nulls(),
     ],
 )
 def test_replace_list_of_values_per_row_raises(height: int, values: pl.Expr) -> None:
     # Even a list that has one row at runtime must be a scalar in the plan.
     df = pl.DataFrame({"a": [1] * height, "l": [[1]] * height})
-    with pytest.raises(InvalidOperationError, match="per row"):
+    with pytest.raises(ShapeError, match="'old' must be a scalar value in `replace`"):
         df.lazy().select(pl.col("a").replace(values, 9)).collect()
-    with pytest.raises(InvalidOperationError, match="per row"):
+    with pytest.raises(
+        ShapeError, match="'new' must be a scalar value in `replace_strict`"
+    ):
         df.lazy().select(pl.col("a").replace_strict(1, values)).collect()
 
 
@@ -336,7 +340,49 @@ def test_replace_list_input_with_column_values() -> None:
         {"r": [[10], [2], [10]], "s": [[10], None, [10]]},
         schema={"r": pl.List(pl.Int64), "s": pl.List(pl.Int64)},
     )
-    assert_frame_equal(out.collect(), expected)
+    with pytest.warns(DeprecationWarning, match="flat expression"):
+        assert_frame_equal(out.collect(), expected)
+
+
+def test_replace_flat_expression_deprecated() -> None:
+    df = pl.DataFrame({"a": [1, 2, 3], "k": [3, 1, 0], "v": [30, 10, 0]})
+    a = pl.col("a")
+
+    with pytest.warns(
+        DeprecationWarning,
+        match="`replace` with a flat expression as `old` and `new`",
+    ):
+        out = df.select(a.replace(pl.col("k"), pl.col("v")))
+    assert out.to_series().to_list() == [10, 2, 30]
+
+    with pytest.warns(
+        DeprecationWarning,
+        match="`replace_strict` with a flat expression as `old` uses",
+    ):
+        out = df.select(a.replace_strict(pl.col("k").head(2), 99, default=-1))
+    assert out.to_series().to_list() == [99, -1, 99]
+
+    with pytest.warns(
+        DeprecationWarning, match="`replace` with a flat expression as `new` uses"
+    ):
+        out = df.select(a.replace([3, 1, 0], pl.col("v")))
+    assert out.to_series().to_list() == [10, 2, 30]
+
+    # A list of values, a literal and a single value are not ambiguous.
+    old, new = pl.col("k").implode(), pl.col("v").implode()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for expr in [
+            a.replace(old, new),
+            a.replace_strict(old, new, default=-1),
+            a.replace(pl.Series([3, 1, 0]), pl.Series([30, 10, 0])),
+            a.replace([3, 1, 0], [30, 10, 0]),
+            a.replace({3: 30, 1: 10}),
+            a.replace(3, 30),
+            a.replace(pl.col("k").max(), pl.col("v").max()),
+        ]:
+            assert df.select(expr).to_series().item(2) == 30
+    assert not caught
 
 
 def test_replace_strict_list_input_infers_dtype_from_new() -> None:

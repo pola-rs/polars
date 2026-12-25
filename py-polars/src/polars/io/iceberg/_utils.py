@@ -5,7 +5,6 @@ import ast
 import contextlib
 import math
 import re
-import uuid
 from _ast import GtE, Lt, LtE
 from ast import (
     Attribute,
@@ -29,6 +28,7 @@ from functools import cache, singledispatch
 from typing import TYPE_CHECKING, Any
 
 import polars._reexport as pl
+from polars._dependencies import uuid
 from polars._utils.convert import to_py_date, to_py_datetime
 from polars._utils.logging import eprint
 from polars._utils.wrap import wrap_expr, wrap_s
@@ -122,8 +122,8 @@ def _new_pyiceberg_scan(
 # PyIceberg on Windows uses `file://C:/` rather than `file:///C:/`.
 def _normalize_windows_iceberg_file_uri(path: str) -> str:
     # `file://C:/x` has the drive letter as its authority. Other authorities (UNC hosts,
-    # `localhost`) are kept.
-    if re.match(r"file://[A-Za-z]:", path):
+    # `localhost`, `h:8020`) are kept.
+    if re.match(r"file://[A-Za-z]:[/\\]", path):
         return f"file:///{path.removeprefix('file://')}"
 
     return path
@@ -137,6 +137,7 @@ def _scan_pyarrow_dataset_impl(
     snapshot_id: int | None = None,
     from_snapshot_id_exclusive: int | None = None,
     to_snapshot_id_inclusive: int | None = None,
+    read_schema: pyiceberg.schema.Schema | None = None,
     **kwargs: Any,  # noqa: ARG001
 ) -> tuple[Iterable[DataFrame], bool]:
     """
@@ -158,6 +159,8 @@ def _scan_pyarrow_dataset_impl(
         The exclusive start of an incremental append scan.
     to_snapshot_id_inclusive
         The inclusive end of an incremental append scan.
+    read_schema
+        The schema to read with instead of the snapshot's (a branch's: the table's).
     batch_size
         The maximum row count for scanned pyarrow record batches.
     kwargs:
@@ -180,6 +183,20 @@ def _scan_pyarrow_dataset_impl(
         limit=n_rows,
     )
 
+    from polars.io.iceberg._planning import applies_equality_deletes
+
+    # PyIceberg's reader cannot apply equality deletes, and skips those its filter
+    # prunes by statistics.
+    filtered = (
+        scan.filter(iceberg_table_filter) if iceberg_table_filter is not None else scan
+    )
+    if applies_equality_deletes(filtered):
+        msg = (
+            "iceberg: the table has equality deletes, which the PyIceberg reader "
+            "cannot apply. Polars' native reader applies them."
+        )
+        raise NotImplementedError(msg)
+
     if with_columns is not None:
         if not with_columns:
             assert iceberg_table_filter is None
@@ -200,20 +217,41 @@ def _scan_pyarrow_dataset_impl(
 
             return (gen(), False)
 
-        scan = scan.select(*with_columns)
+        if read_schema is None:
+            scan = scan.select(*with_columns)
+        else:
+            read_schema = read_schema.select(*with_columns)
+
+    def batch_reader(scan: Any) -> Iterable[Any]:
+        if read_schema is None:
+            return scan.to_arrow_batch_reader()  # type: ignore[no-any-return]
+        import pyarrow as pa
+        from pyiceberg.io.pyarrow import ArrowScan, schema_to_pyarrow
+
+        # As `to_arrow_batch_reader`, which reads with the snapshot's schema.
+        target = schema_to_pyarrow(read_schema)
+        batches = ArrowScan(
+            scan.table_metadata,
+            scan.io,
+            read_schema,
+            scan.row_filter,
+            scan.case_sensitive,
+            scan.limit,
+        ).to_record_batches(scan.plan_files())
+        return pa.RecordBatchReader.from_batches(target, batches).cast(target)
 
     try:
-        batches = (
+        batches = batch_reader(
             scan.filter(iceberg_table_filter)
             if iceberg_table_filter is not None
             else scan
-        ).to_arrow_batch_reader()
+        )
     except TypeError:
         if iceberg_table_filter is None:
             raise
         # PyIceberg's residual evaluator compares null partition values (e.g. `x > 1`
         # under an `Or`), and fails. Polars applies the predicate itself.
-        batches = scan.to_arrow_batch_reader()
+        batches = batch_reader(scan)
 
     return ((pl.DataFrame(batch) for batch in batches), False)
 
@@ -248,8 +286,13 @@ def _is_null_pushdown_safe(
 
 
 def try_convert_pyarrow_predicate(
-    pyarrow_predicate: str, schema: pyiceberg.schema.Schema | None = None
+    pyarrow_predicate: str,
+    schema: pyiceberg.schema.Schema | None = None,
+    *,
+    require_table_fields: bool = False,
 ) -> Any | None:
+    from pyiceberg.expressions.visitors import bind
+
     try:
         expr_ast = _to_ast(pyarrow_predicate)
     except Exception:
@@ -263,9 +306,12 @@ def try_convert_pyarrow_predicate(
 
     for conjunct in _split_conjuncts(expr_ast):
         with contextlib.suppress(Exception):
-            converted.append(
-                _ensure_boolean_expression(_convert_predicate(conjunct, schema))
-            )
+            expr = _ensure_boolean_expression(_convert_predicate(conjunct, schema))
+            if require_table_fields:
+                # Lineage columns are not table fields.
+                assert schema is not None
+                bind(schema, expr, case_sensitive=True)
+            converted.append(expr)
 
     if not converted:
         return None
@@ -496,39 +542,62 @@ def name_mapping_by_field_id(tbl: Table) -> dict[int, list[str]] | None:
     return out
 
 
-def load_puffin_deletion_file(
-    puffin_bytes: bytes,
-) -> list[tuple[int, str, pl.Series]]:
-    """The deletion vectors of a Puffin file: `(blob offset, data file, positions)`."""
-    import pyiceberg.table.puffin
-    from pyiceberg.table.deletion_vector import (
-        DeletionVector,
-        _extract_vector_payload,
-    )
+def reused_name_fields(
+    tbl: Table, read_schema: pyiceberg.schema.Schema
+) -> tuple[pyiceberg.schema.Schema, str] | None:
+    """
+    The part of the schema affected by reused column names (#30689), and why, or None.
 
-    import polars as pl
+    See `reused_name.rs` in `polars-iceberg-host`.
+    """
+    mapping = tbl.metadata.properties.get("schema.name-mapping.default")
+    if not mapping:
+        return None
 
-    puffin = pyiceberg.table.puffin.PuffinFile(puffin_bytes)
+    from pyiceberg.schema import prune_columns
 
-    out = []
-    for blob in puffin.footer.blobs:
-        if blob.type != "deletion-vector-v1":
-            continue
-        positions = DeletionVector(
-            blob.properties["referenced-data-file"],
-            DeletionVector._deserialize_bitmap(
-                _extract_vector_payload(puffin.get_blob_payload(blob))
-            ),
-        ).to_vector()
-        out.append(
-            (
-                blob.offset,
-                blob.properties["referenced-data-file"],
-                pl.Series(positions, dtype=pl.Int64).reinterpret(dtype=pl.UInt64),
-            )
-        )
+    import polars._plr as plr
 
-    return out
+    # absent in builds without cloud support
+    if not hasattr(plr, "_iceberg_reused_name"):
+        return None
+
+    schemas = [schema.model_dump_json() for schema in tbl.metadata.schemas]
+    reused = plr._iceberg_reused_name(mapping, schemas, read_schema.model_dump_json())
+    if reused is None:
+        return None
+    field_ids, reason = reused
+    schema_ids = {schema.schema_id for schema in tbl.metadata.schemas}
+    if len(schema_ids) <= max(schema_ids):
+        # a removed schema can have had the name too
+        return read_schema, reason
+    return prune_columns(read_schema, set(field_ids)), reason
+
+
+def filter_without_fields(
+    expr: pyiceberg.expressions.BooleanExpression,
+    schema: pyiceberg.schema.Schema,
+    left_out: pyiceberg.schema.Schema,
+) -> pyiceberg.expressions.BooleanExpression | None:
+    """The part of a filter on fields of `schema` that are not `left_out`, or None."""
+    from pyiceberg.expressions import AlwaysTrue, And, Or, UnboundPredicate
+    from pyiceberg.expressions.visitors import rewrite_not
+
+    def visit(
+        e: pyiceberg.expressions.BooleanExpression,
+    ) -> pyiceberg.expressions.BooleanExpression:
+        if isinstance(e, (And, Or)):
+            return type(e)(visit(e.left), visit(e.right))
+        if isinstance(e, UnboundPredicate):
+            name = e.term.name  # type: ignore[attr-defined]
+            if name in left_out_names or name not in names:
+                return AlwaysTrue()
+        return e
+
+    names, left_out_names = set(schema.column_names), set(left_out.column_names)
+    # Negations are pushed down first: `not true` would skip every file.
+    out = visit(rewrite_not(expr))
+    return None if isinstance(out, AlwaysTrue) else out
 
 
 def filter_for_pyiceberg_reader(

@@ -28,10 +28,10 @@ use polars_core::utils::get_supertype;
 use polars_lazy::prelude::*;
 use sqlparser::ast::{
     BinaryOperator as SQLBinaryOperator, Distinct, ExcludeSelectItem, Expr as SQLExpr, Function,
-    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectName, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, TableAlias,
-    TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue, Visit,
-    Visitor, VisitorMut, WindowSpec, WindowType,
+    FunctionArg, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
+    JoinOperator, ObjectName, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr,
+    TableAlias, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue,
+    Visit, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -39,6 +39,7 @@ use sqlparser::parser::Parser;
 use crate::context::{TableInfo, combine_conditions, flatten_and_conditions};
 use crate::dyn_visit::{visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
+use crate::group_context::ValueOverNoRows;
 use crate::sql_expr::{parse_sql_expr, to_sql_interface_err};
 use crate::sql_visitors::{
     expr_contains_scalar_subquery, expr_contains_subquery, expr_has_window_functions,
@@ -129,6 +130,9 @@ impl SQLContext {
         subquery: &Query,
         read_as: ReadAs,
     ) -> Option<Query> {
+        if self.evaluates_per_outer_row(subquery) {
+            return None;
+        }
         // An error while preparing leaves the subquery unchanged.
         prepare(&[Scope { ctx: self, columns }], subquery, read_as).unwrap_or(None)
     }
@@ -229,7 +233,7 @@ impl SQLContext {
     }
 }
 
-fn expr_subquery(expr: &SQLExpr) -> Option<&Query> {
+pub(crate) fn expr_subquery(expr: &SQLExpr) -> Option<&Query> {
     match expr {
         SQLExpr::Subquery(subquery)
         | SQLExpr::Exists { subquery, .. }
@@ -494,8 +498,42 @@ pub(crate) fn select_values<S: Into<String>>(
     Ok(*query)
 }
 
+/// `body` as a query without other clauses.
+pub(crate) fn query_of(body: SetExpr) -> Query {
+    Query {
+        with: None,
+        body: Box::new(body),
+        order_by: None,
+        limit_clause: None,
+        fetch: None,
+        locks: Vec::new(),
+        for_clause: None,
+        settings: None,
+        format_clause: None,
+        pipe_operators: Vec::new(),
+    }
+}
+
+/// The call `<name>(<args>)`.
+pub(crate) fn sql_function(name: &str, args: Vec<FunctionArg>) -> Function {
+    Function {
+        name: ObjectName::from(vec![Ident::new(name)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses: vec![],
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: vec![],
+    }
+}
+
 /// `query` as a derived table named `name`.
-fn derived_table(query: Query, name: &str) -> TableWithJoins {
+pub(crate) fn derived_table(query: Query, name: &str) -> TableWithJoins {
     TableWithJoins {
         relation: TableFactor::Derived {
             lateral: false,
@@ -785,8 +823,7 @@ fn try_move(
         return Ok(None);
     };
     // Dropping the projection of EXISTS must not change its rows, as `UNNEST` does.
-    if compare.is_none() && exists_aggregates(&y_ctx, y, select, &y_names, &y_schema) != Some(false)
-    {
+    if compare.is_none() && exists_aggregates(&y_ctx, y, select, &y_names) != Some(false) {
         return Ok(None);
     }
     // The compared operand may be a column of a query around `x`, which `x` then reads
@@ -1058,9 +1095,8 @@ fn visit_columns<E>(expr: &SQLExpr, f: impl FnMut(&SQLExpr) -> ControlFlow<E>) -
 }
 
 /// The scope in `chain` (innermost first) that a column binds to: the first one with a
-/// relation the qualifier names, or with a struct column of the qualifier's name. An
-/// unqualified column, and one no scope binds, is left to the innermost scope. `None` for
-/// a column that its relation doesn't have.
+/// relation the qualifier names. An unqualified column, and one no scope binds, is left to
+/// the innermost scope. `None` for a column that its relation doesn't have.
 fn bind(chain: &[Scope<'_>], column: &SQLExpr) -> PolarsResult<Option<Binding>> {
     let SQLExpr::CompoundIdentifier(parts) = column else {
         return Ok(Some(Binding::Local));
@@ -1098,14 +1134,7 @@ impl Scope<'_> {
                 },
             ));
         }
-        let is_struct =
-            |schema: &Schema| matches!(schema.get(&parts[0].value), Some(DataType::Struct(_)));
-        let has_struct = match self.columns {
-            ScopeColumns::None => false,
-            ScopeColumns::Frame(schema) => is_struct(schema),
-            ScopeColumns::Join(left, right) => is_struct(&left.schema) || is_struct(&right.schema),
-        };
-        Ok(has_struct.then_some(Found::Field))
+        Ok(None)
     }
 
     fn column_dtype(&self, relation: &str, column: &str) -> Option<DataType> {
@@ -1424,38 +1453,41 @@ fn holds_values(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// Whether `node` calls an aggregate outside of its subqueries. A function that isn't
-/// known counts as one.
-pub(crate) fn has_aggregate(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> bool {
+/// The name of the first function that `node` calls, outside subqueries and `OVER`, that
+/// `is_aggregate` takes for an aggregate.
+fn first_aggregate_call(
+    ctx: &SQLContext,
+    node: &(impl Visit + ?Sized),
+    is_aggregate: fn(PolarsResult<PolarsSQLFunctions>) -> bool,
+) -> Option<String> {
     struct Aggregates<'a> {
         ctx: &'a SQLContext,
         query_depth: usize,
+        is_aggregate: fn(PolarsResult<PolarsSQLFunctions>) -> bool,
     }
 
     impl Visitor for Aggregates<'_> {
-        type Break = ();
+        type Break = String;
 
-        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<String> {
             self.query_depth += 1;
             ControlFlow::Continue(())
         }
 
-        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<String> {
             self.query_depth -= 1;
             ControlFlow::Continue(())
         }
 
-        fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
-            match expr {
-                SQLExpr::Function(function) if self.query_depth == 0 && function.over.is_none() => {
-                    match PolarsSQLFunctions::try_from_sql(function, self.ctx) {
-                        Ok(PolarsSQLFunctions::Udf(_)) | Err(_) => ControlFlow::Break(()),
-                        Ok(f) if f.is_builtin_aggregate() => ControlFlow::Break(()),
-                        Ok(_) => ControlFlow::Continue(()),
-                    }
-                },
-                _ => ControlFlow::Continue(()),
+        fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<String> {
+            if let SQLExpr::Function(function) = expr
+                && self.query_depth == 0
+                && function.over.is_none()
+                && (self.is_aggregate)(PolarsSQLFunctions::try_from_sql(function, self.ctx))
+            {
+                return ControlFlow::Break(function.name.to_string());
             }
+            ControlFlow::Continue(())
         }
     }
 
@@ -1464,39 +1496,46 @@ pub(crate) fn has_aggregate(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> b
         &mut Aggregates {
             ctx,
             query_depth: 0,
+            is_aggregate,
         },
     )
-    .is_break()
+    .break_value()
 }
 
-/// Whether `expr` is NULL when it aggregates no rows: an aggregate other than a count,
-/// possibly cast, negated or combined with a constant by arithmetic.
+/// The first built-in aggregate that `node` calls, outside subqueries and `OVER`.
+pub(crate) fn builtin_aggregate_call(
+    ctx: &SQLContext,
+    node: &(impl Visit + ?Sized),
+) -> Option<String> {
+    first_aggregate_call(ctx, node, |f| f.is_ok_and(|f| f.is_builtin_aggregate()))
+}
+
+/// Whether `node` calls a user-defined or unknown function outside of its subqueries.
+pub(crate) fn calls_unknown_function(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> bool {
+    first_aggregate_call(ctx, node, |f| {
+        matches!(f, Ok(PolarsSQLFunctions::Udf(_)) | Err(_))
+    })
+    .is_some()
+}
+
+/// Whether `node` calls an aggregate outside of its subqueries. A function that isn't
+/// known counts as one.
+pub(crate) fn has_aggregate(ctx: &SQLContext, node: &(impl Visit + ?Sized)) -> bool {
+    first_aggregate_call(ctx, node, |f| match f {
+        Ok(PolarsSQLFunctions::Udf(_)) | Err(_) => true,
+        Ok(f) => f.is_builtin_aggregate(),
+    })
+    .is_some()
+}
+
+/// Whether `expr` is NULL when it aggregates no rows: such an aggregate, possibly cast,
+/// negated or combined with a constant by arithmetic.
 fn null_over_no_rows(ctx: &SQLContext, expr: &SQLExpr) -> bool {
-    use PolarsSQLFunctions::*;
     match strip_nested(expr) {
-        SQLExpr::Function(function) if function.over.is_none() => matches!(
-            PolarsSQLFunctions::try_from_sql(function, ctx),
-            Ok(ArbitraryValue
-                | Avg
-                | BoolAnd
-                | BoolOr
-                | Corr
-                | CovarPop
-                | CovarSamp
-                | First
-                | FirstValue
-                | Last
-                | Max
-                | MaxBy
-                | Median
-                | Min
-                | MinBy
-                | QuantileCont
-                | QuantileDisc
-                | StdDev
-                | Sum
-                | Variance)
-        ),
+        SQLExpr::Function(function) if function.over.is_none() => {
+            PolarsSQLFunctions::try_from_sql(function, ctx)
+                .is_ok_and(|f| f.value_over_no_rows() == Some(ValueOverNoRows::Null))
+        },
         SQLExpr::Cast { expr, .. }
         | SQLExpr::UnaryOp {
             op: SQLUnaryOperator::Minus,
@@ -1523,22 +1562,12 @@ fn null_over_no_rows(ctx: &SQLContext, expr: &SQLExpr) -> bool {
 /// `ROW_NUMBER() OVER (PARTITION BY .. ORDER BY ..)`.
 fn row_number(partition_by: Vec<SQLExpr>, order_by: Vec<OrderByExpr>) -> SQLExpr {
     SQLExpr::Function(Function {
-        name: ObjectName::from(vec![Ident::new("ROW_NUMBER")]),
-        uses_odbc_syntax: false,
-        parameters: FunctionArguments::None,
-        args: FunctionArguments::List(FunctionArgumentList {
-            duplicate_treatment: None,
-            args: vec![],
-            clauses: vec![],
-        }),
-        filter: None,
-        null_treatment: None,
         over: Some(WindowType::WindowSpec(WindowSpec {
             window_name: None,
             partition_by,
             order_by,
             window_frame: None,
         })),
-        within_group: vec![],
+        ..sql_function("ROW_NUMBER", vec![])
     })
 }

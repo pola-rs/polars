@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::schema::Schema;
+use polars_error::polars_err;
 
 use super::compute_node_prelude::*;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::{SourceToken, get_ideal_morsel_size};
 use crate::nodes::in_memory_sink::InMemorySinkNode;
 pub enum RepeatNode {
@@ -23,13 +24,13 @@ impl RepeatNode {
     pub fn new(
         value_schema: Arc<Schema>,
         repeats_schema: Arc<Schema>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         assert!(value_schema.len() == 1);
         assert!(repeats_schema.len() == 1);
         Self::GatheringParams {
-            value: InMemorySinkNode::new(value_schema, task_metrics.clone()),
-            repeats: InMemorySinkNode::new(repeats_schema, task_metrics),
+            value: InMemorySinkNode::new(value_schema, metrics),
+            repeats: InMemorySinkNode::new(repeats_schema, metrics),
         }
     }
 }
@@ -58,7 +59,9 @@ impl ComputeNode for RepeatNode {
             if let Self::GatheringParams { value, repeats } = self {
                 let repeats = repeats.get_output()?.unwrap();
                 let repeats_item = repeats.columns()[0].get(0)?;
-                let repeats_left = repeats_item.extract::<usize>().unwrap();
+                let repeats_left = repeats_item.extract::<usize>().ok_or_else(|| {
+                    polars_err!(ComputeError: "could not parse value '{}' as a size.", repeats_item)
+                })?;
 
                 let value = value.get_output()?.unwrap();
                 let seq = MorselSeq::default();

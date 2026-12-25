@@ -9,6 +9,8 @@ pub struct ConversionOptimizer {
     /// (expression, top-level expression, schema index, is filter predicate if in a filter)
     scratch: Vec<(Node, Node, usize, bool)>,
     schemas: Vec<Schema>,
+    /// The top-level expressions in the scratch space.
+    roots: Vec<Node>,
 
     simplify: Option<SimplifyExprRule>,
     coerce: Option<TypeCoercionRule>,
@@ -75,6 +77,7 @@ impl ConversionOptimizer {
         ConversionOptimizer {
             scratch: Vec::with_capacity(8),
             schemas: Vec::new(),
+            roots: Vec::new(),
             simplify,
             coerce,
             check,
@@ -145,6 +148,13 @@ impl ConversionOptimizer {
         };
 
         self.schemas.clear();
+        self.roots.clear();
+        self.roots.extend(
+            self.scratch
+                .iter()
+                .filter(|(node, root, schema_idx, _)| node == root && *schema_idx == 0)
+                .map(|(_, root, _, _)| *root),
+        );
         while let Some((current_expr_node, root, schema_idx, is_filter_predicate)) =
             self.scratch.pop()
         {
@@ -204,11 +214,48 @@ impl ConversionOptimizer {
                     .map_err(|e| add_context(e, expr_arena))?;
 
                 let mut schema = schema.clone();
-                schema.insert(get_pl_structfields_name(), struct_dtype);
+                schema.with_column(get_pl_structfields_name(), struct_dtype);
                 self.schemas.push(schema);
                 for e in evaluation {
                     self.scratch
                         .push((e.node(), root, self.schemas.len(), false))
+                }
+            }
+
+            // The arms and default of a `union.match` read its inputs, and the arms also their
+            // variant as `pl.element()`.
+            #[cfg(feature = "dtype-union")]
+            if let AExpr::UnionMatch {
+                expr,
+                names,
+                arms,
+                default,
+                inputs,
+            } = expr
+            {
+                let schema: Schema = if schema_idx == 0 {
+                    schema.as_ref().as_ref().clone()
+                } else {
+                    self.schemas[schema_idx - 1].clone()
+                };
+                let dtype = expr_arena
+                    .get(*expr)
+                    .to_dtype(&ToFieldContext::new(expr_arena, &schema))
+                    .map_err(|e| add_context(e, expr_arena))?;
+                let DataType::Union(fields) = &dtype else {
+                    unreachable!("checked when lowering `union.match`")
+                };
+                let match_schema = crate::plans::union_match_schema(inputs, &schema, expr_arena)
+                    .map_err(|e| add_context(e, expr_arena))?;
+                for (name, arm) in names.iter().zip(arms) {
+                    self.schemas
+                        .push(crate::plans::union_arm_schema(&match_schema, fields, name)?);
+                    self.scratch.push((*arm, root, self.schemas.len(), false));
+                }
+                if let Some(default) = default {
+                    self.schemas.push(match_schema);
+                    self.scratch
+                        .push((*default, root, self.schemas.len(), false));
                 }
             }
 
@@ -243,6 +290,17 @@ impl ConversionOptimizer {
                 schema_idx,
                 is_filter_predicate: is_filter_predicate && passes_on_filter_predicate(expr),
             });
+        }
+
+        // After type coercion, as it can make an argument a scalar.
+        for &root in &self.roots {
+            ensure_scalar_arguments(root, expr_arena).map_err(|e| {
+                e.with_expr_context(
+                    ExprIRDisplay::display_node(root, expr_arena)
+                        .to_string()
+                        .into(),
+                )
+            })?;
         }
 
         Ok(())

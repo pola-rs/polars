@@ -1,9 +1,10 @@
 #[cfg(feature = "dtype-decimal")]
 use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::chunked_array::ops::row_encode::rows_dtype;
-use polars_core::utils::{get_supertype, materialize_dyn_int};
+use polars_core::utils::materialize_dyn_int;
 
 use super::*;
+use crate::plans::conversion::type_coercion::fill_supertype;
 
 impl IRFunctionExpr {
     pub(crate) fn get_field(&self, fields: &[Field]) -> PolarsResult<Field> {
@@ -22,6 +23,8 @@ impl IRFunctionExpr {
             ListExpr(func) => func.get_field(mapper),
             #[cfg(feature = "dtype-map")]
             MapExpr(func) => func.get_field(mapper),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(func) => func.get_field(mapper),
             #[cfg(feature = "strings")]
             StringExpr(s) => s.get_field(mapper),
             #[cfg(feature = "dtype-struct")]
@@ -81,16 +84,35 @@ impl IRFunctionExpr {
                     },
                     dt => dt.clone(),
                 }),
-            FillNull => mapper.map_to_supertype(),
+            FillNull => mapper.map_to_fill_supertype(1),
             #[cfg(feature = "rolling_window")]
             RollingExpr { function, options } => {
                 use IRRollingFunction::*;
+                let op = function;
                 match function {
-                    Min | Max => mapper.with_same_dtype(),
-                    Mean | Quantile => mapper.moment_dtype(),
-                    Std => mapper.var_dtype("std"),
-                    Var => mapper.var_dtype("var"),
-                    Sum => mapper.sum_dtype(),
+                    // Weighted windows compute in floats.
+                    Min | Max | Sum if options.weights.is_some() => {
+                        mapper.ensure_input(op, |dt| dt.is_numeric() || dt.is_bool())?;
+                        mapper.map_to_float_dtype()
+                    },
+                    Min | Max => {
+                        mapper.ensure_input(op, |dt| {
+                            dt.is_primitive_numeric() || dt.is_bool() || dt.is_temporal()
+                        })?;
+                        mapper.with_same_dtype()
+                    },
+                    Sum => {
+                        mapper.ensure_input(op, |dt| dt.is_primitive_numeric() || dt.is_bool())?;
+                        mapper.sum_dtype()
+                    },
+                    Mean | Quantile => {
+                        mapper.ensure_moment_input(op, true)?;
+                        mapper.moment_dtype()
+                    },
+                    Std | Var => {
+                        mapper.ensure_moment_input(op, false)?;
+                        mapper.moment_dtype()
+                    },
                     Rank => match options.fn_params {
                         Some(RollingFnParams::Rank {
                             method: RollingRankMethod::Average,
@@ -107,20 +129,12 @@ impl IRFunctionExpr {
                         })
                     }),
                     #[cfg(feature = "moment")]
-                    Skew | Kurtosis => mapper.map_to_float_dtype(),
-                    Map(_) => mapper.try_map_field(|field| {
-                        if options.weights.is_some() {
-                            let dtype = match field.dtype() {
-                                #[cfg(feature = "dtype-f16")]
-                                DataType::Float16 => DataType::Float16,
-                                DataType::Float32 => DataType::Float32,
-                                _ => DataType::Float64,
-                            };
-                            Ok(Field::new(field.name().clone(), dtype))
-                        } else {
-                            Ok(field.clone())
-                        }
-                    }),
+                    Skew | Kurtosis => {
+                        mapper.ensure_input(op, |dt| dt.is_primitive_numeric())?;
+                        mapper.map_to_float_dtype()
+                    },
+                    Map(_) if options.weights.is_some() => mapper.map_to_float_dtype(),
+                    Map(_) => mapper.with_same_dtype(),
                 }
             },
             #[cfg(feature = "rolling_window_by")]
@@ -130,12 +144,26 @@ impl IRFunctionExpr {
                 ..
             } => {
                 use IRRollingFunctionBy::*;
+                let op = function_by;
                 match function_by {
-                    MinBy | MaxBy => mapper.with_same_dtype(),
-                    MeanBy | QuantileBy => mapper.moment_dtype(),
-                    StdBy => mapper.var_dtype("std"),
-                    VarBy => mapper.var_dtype("var"),
-                    SumBy => mapper.sum_dtype(),
+                    MinBy | MaxBy => {
+                        mapper.ensure_input(op, |dt| {
+                            dt.is_primitive_numeric() || dt.is_bool() || dt.is_temporal()
+                        })?;
+                        mapper.with_same_dtype()
+                    },
+                    MeanBy | QuantileBy => {
+                        mapper.ensure_moment_input(op, true)?;
+                        mapper.moment_dtype()
+                    },
+                    StdBy | VarBy => {
+                        mapper.ensure_moment_input(op, false)?;
+                        mapper.moment_dtype()
+                    },
+                    SumBy => {
+                        mapper.ensure_input(op, |dt| dt.is_primitive_numeric() || dt.is_bool())?;
+                        mapper.sum_dtype()
+                    },
                     RankBy => match options.fn_params {
                         Some(RollingFnParams::Rank {
                             method: RollingRankMethod::Average,
@@ -146,21 +174,7 @@ impl IRFunctionExpr {
                     },
                 }
             },
-            ShiftAndFill => {
-                // Mirror type coercion, which casts the input and fill value to their supertype.
-                // @3.0: Raise a type error instead of upcasting the input.
-                let dtype = mapper.args()[0].dtype();
-                let fill_dtype = mapper.args()[2].dtype();
-                let is_cat_with_str_fill = (dtype.is_categorical() || dtype.is_enum())
-                    && matches!(
-                        fill_dtype,
-                        DataType::String | DataType::Unknown(UnknownKind::Str)
-                    );
-                match get_supertype(dtype, fill_dtype) {
-                    Some(st) if !is_cat_with_str_fill => mapper.with_dtype(st),
-                    _ => mapper.with_same_dtype(),
-                }
-            },
+            ShiftAndFill => mapper.map_to_fill_supertype(2),
             DropNans => mapper.with_same_dtype(),
             DropNulls => mapper.with_same_dtype(),
             #[cfg(feature = "round_series")]
@@ -168,7 +182,15 @@ impl IRFunctionExpr {
                 has_min: _,
                 has_max: _,
             } => mapper.with_same_dtype(),
-            Quantile { method: _ } => mapper.quantile_dtype(),
+            Quantile { method: _ } => {
+                // Unions have no order, and grouped kernels would give nulls instead of raising.
+                polars_ensure!(
+                    !mapper.fields[0].dtype().is_union(),
+                    InvalidOperation: "`quantile` operation not supported for dtype `{}`",
+                    mapper.fields[0].dtype()
+                );
+                mapper.quantile_dtype()
+            },
             #[cfg(feature = "mode")]
             Mode { maintain_order: _ } => mapper.with_same_dtype(),
             #[cfg(feature = "moment")]
@@ -195,6 +217,13 @@ impl IRFunctionExpr {
             Product => mapper.map_dtype(|dtype| {
                 use DataType as T;
                 match dtype {
+                    T::Unknown(UnknownKind::Int(v)) => match materialize_dyn_int(*v).dtype() {
+                        T::UInt64 => T::UInt64,
+                        #[cfg(feature = "dtype-i128")]
+                        T::Int128 => T::Int128,
+                        _ => T::Int64,
+                    },
+                    T::Unknown(UnknownKind::Float) => T::Float64,
                     #[cfg(feature = "dtype-f16")]
                     T::Float16 => T::Float16,
                     T::Float32 => T::Float32,
@@ -209,7 +238,14 @@ impl IRFunctionExpr {
                     _ => T::Int64,
                 }
             }),
-            Repeat => mapper.with_same_dtype(),
+            Repeat => {
+                let n_dtype = mapper.args()[1].dtype();
+                polars_ensure!(
+                    n_dtype.is_integer(),
+                    SchemaMismatch: "expected expression of dtype 'integer', got '{n_dtype}'"
+                );
+                mapper.with_same_dtype()
+            },
             #[cfg(feature = "rank")]
             Rank { options, .. } => mapper.with_dtype(match options.method {
                 RankMethod::Average => DataType::Float64,
@@ -217,23 +253,10 @@ impl IRFunctionExpr {
             }),
             AsList => mapper.map_to_list_of_dtypes(),
             #[cfg(feature = "dtype-struct")]
-            AsStruct => {
-                let mut field_names = PlIndexSet::with_capacity(fields.len() - 1);
-                let struct_fields = fields
-                    .iter()
-                    .map(|f| {
-                        polars_ensure!(
-                            field_names.insert(f.name.as_str()),
-                            duplicate_field = f.name()
-                        );
-                        Ok(f.clone())
-                    })
-                    .collect::<PolarsResult<Vec<_>>>()?;
-                Ok(Field::new(
-                    fields[0].name().clone(),
-                    DataType::Struct(struct_fields),
-                ))
-            },
+            AsStruct => Ok(Field::new(
+                fields[0].name().clone(),
+                DataType::try_new_struct(fields.to_vec())?,
+            )),
             #[cfg(feature = "top_k")]
             TopK { .. } => mapper.with_same_dtype(),
             #[cfg(feature = "top_k")]
@@ -244,13 +267,13 @@ impl IRFunctionExpr {
                 parallel: _,
                 name,
                 normalize,
-            } => mapper.map_dtype(|dt| {
+            } => mapper.try_map_dtype(|dt| {
                 let count_dt = if *normalize {
                     DataType::Float64
                 } else {
                     IDX_DTYPE
                 };
-                DataType::Struct(vec![
+                DataType::try_new_struct(vec![
                     Field::new(fields[0].name().clone(), dt.clone()),
                     Field::new(name.clone(), count_dt),
                 ])
@@ -301,7 +324,7 @@ impl IRFunctionExpr {
                         ));
                     }
                     fields.push(Field::new(PlSmallStr::from_static("count"), IDX_DTYPE));
-                    mapper.with_dtype(DataType::Struct(fields))
+                    mapper.with_dtype(DataType::new_struct(fields))
                 } else {
                     mapper.with_dtype(IDX_DTYPE)
                 }
@@ -349,6 +372,18 @@ impl IRFunctionExpr {
                 }
                 Ok(field)
             },
+            #[cfg(feature = "log")]
+            Ln => mapper
+                .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "ln")?
+                .map_to_float_dtype(),
+            #[cfg(feature = "log")]
+            Log2 => mapper
+                .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "log2")?
+                .map_to_float_dtype(),
+            #[cfg(feature = "log")]
+            Log10 => mapper
+                .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "log10")?
+                .map_to_float_dtype(),
             #[cfg(feature = "log")]
             Log1p => mapper
                 .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "log1p")?
@@ -424,6 +459,7 @@ impl IRFunctionExpr {
                     _ => mapper.map_to_supertype(),
                 }
             },
+            RaiseError => mapper.with_dtype(DataType::Null),
             #[cfg(feature = "fused")]
             Fused(_) => mapper.map_to_supertype(),
             ConcatExpr { .. } => mapper.map_to_supertype(),
@@ -459,7 +495,7 @@ impl IRFunctionExpr {
                     cut_labels.iter().map(|s| s.as_str()),
                 )?);
                 if *include_breaks {
-                    let struct_dt = DataType::Struct(vec![
+                    let struct_dt = DataType::new_struct(vec![
                         Field::new(PlSmallStr::from_static("breakpoint"), DataType::Float64),
                         Field::new(PlSmallStr::from_static("category"), enum_dtype),
                     ]);
@@ -491,7 +527,7 @@ impl IRFunctionExpr {
                 include_breaks: true,
                 ..
             } => {
-                let struct_dt = DataType::Struct(vec![
+                let struct_dt = DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("breakpoint"), DataType::Float64),
                     Field::new(
                         PlSmallStr::from_static("category"),
@@ -521,7 +557,7 @@ impl IRFunctionExpr {
                 }
                 // The input has been converted to the correct type during DSL -> IR conversion.
                 let bound = mapper.args()[0].dtype().clone();
-                mapper.with_dtype(DataType::Struct(vec![
+                mapper.with_dtype(DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("bin"), bin_dtype),
                     Field::new(PlSmallStr::from_static("left"), bound.clone()),
                     Field::new(PlSmallStr::from_static("right"), bound),
@@ -529,7 +565,7 @@ impl IRFunctionExpr {
             },
             #[cfg(feature = "rle")]
             RLE => mapper.map_dtype(|dt| {
-                DataType::Struct(vec![
+                DataType::new_struct(vec![
                     Field::new(PlSmallStr::from_static("len"), IDX_DTYPE),
                     Field::new(PlSmallStr::from_static("value"), dt.clone()),
                 ])
@@ -559,13 +595,12 @@ impl IRFunctionExpr {
             },
             #[cfg(feature = "dtype-struct")]
             CumReduceHorizontal { return_dtype, .. } => match return_dtype {
-                None => mapper.with_dtype(DataType::Struct(fields.to_vec())),
-                Some(dtype) => mapper.with_dtype(DataType::Struct(
+                None => mapper.with_dtype(DataType::try_new_struct(fields.to_vec())?),
+                Some(dtype) => mapper.with_dtype(DataType::try_new_struct(
                     fields
                         .iter()
-                        .map(|f| Field::new(f.name().clone(), dtype.clone()))
-                        .collect(),
-                )),
+                        .map(|f| Field::new(f.name().clone(), dtype.clone())),
+                )?),
             },
             #[cfg(feature = "dtype-struct")]
             CumFoldHorizontal {
@@ -573,20 +608,18 @@ impl IRFunctionExpr {
                 include_init,
                 ..
             } => match return_dtype {
-                None => mapper.with_dtype(DataType::Struct(
+                None => mapper.with_dtype(DataType::try_new_struct(
                     fields
                         .iter()
                         .skip(usize::from(!include_init))
-                        .map(|f| Field::new(f.name().clone(), fields[0].dtype().clone()))
-                        .collect(),
-                )),
-                Some(dtype) => mapper.with_dtype(DataType::Struct(
+                        .map(|f| Field::new(f.name().clone(), fields[0].dtype().clone())),
+                )?),
+                Some(dtype) => mapper.with_dtype(DataType::try_new_struct(
                     fields
                         .iter()
                         .skip(usize::from(!include_init))
-                        .map(|f| Field::new(f.name().clone(), dtype.clone()))
-                        .collect(),
-                )),
+                        .map(|f| Field::new(f.name().clone(), dtype.clone())),
+                )?),
             },
 
             MaxHorizontal => mapper.map_to_supertype(),
@@ -639,7 +672,9 @@ impl IRFunctionExpr {
                 Ok(Field::new(PlSmallStr::from_static("row_encoded"), dtype))
             }),
             #[cfg(feature = "dtype-struct")]
-            RowDecode { fields, .. } => mapper.with_dtype(DataType::Struct(fields.to_vec())),
+            RowDecode { fields, .. } => {
+                mapper.with_dtype(DataType::try_new_struct(fields.to_vec())?)
+            },
             DynamicPred { .. } | DynamicSkipBatch { .. } => mapper.with_dtype(DataType::Boolean),
         }
     }
@@ -714,6 +749,30 @@ impl<'a> FieldsMapper<'a> {
             polars_bail!(InvalidOperation: "operation `{op}` is not supported for `{leaf_dtype}`");
         }
         self.moment_dtype()
+    }
+
+    /// Returns an error if the operation `op` (e.g. "median") doesn't support the input dtype.
+    /// It supports null, Boolean, numeric and Decimal input, and temporal input if
+    /// `allow_temporal`. An unknown dtype passes, since it can't be checked yet.
+    pub fn ensure_moment_input(&self, op: impl Display, allow_temporal: bool) -> PolarsResult<()> {
+        self.ensure_input(op, |dt| {
+            dt.is_null() || dt.is_bool() || dt.is_numeric() || (allow_temporal && dt.is_temporal())
+        })
+    }
+
+    /// Returns an error if the operation `op` doesn't support the input dtype according to
+    /// `supported`. An unknown dtype passes, since it can't be checked yet.
+    pub fn ensure_input(
+        &self,
+        op: impl Display,
+        supported: impl FnOnce(&DataType) -> bool,
+    ) -> PolarsResult<()> {
+        let dt = self.fields[0].dtype();
+        polars_ensure!(
+            dt.is_unknown() || supported(dt),
+            InvalidOperation: "`{op}` operation not supported for dtype `{dt}`"
+        );
+        Ok(())
     }
 
     pub fn moment_dtype(&self) -> PolarsResult<Field> {
@@ -822,6 +881,16 @@ impl<'a> FieldsMapper<'a> {
         let mut first = self.fields[0].clone();
         first.set_dtype(st);
         Ok(first)
+    }
+
+    /// Map to the dtype that the input and the fill value at `fill_idx` are cast to.
+    pub fn map_to_fill_supertype(&self, fill_idx: usize) -> PolarsResult<Field> {
+        let dtype = self.fields[0].dtype();
+        let fill_dtype = self.fields[fill_idx].dtype();
+        let st = fill_supertype(dtype, fill_dtype, None).ok_or_else(
+            || polars_err!(SchemaMismatch: "failed to determine supertype of {} and {}", dtype, fill_dtype),
+        )?;
+        self.with_dtype(st)
     }
 
     /// Map the dtype to the dtype of the list/array elements.
@@ -961,6 +1030,7 @@ impl<'a> FieldsMapper<'a> {
     }
 
     pub fn quantile_dtype(&self) -> PolarsResult<Field> {
+        self.ensure_moment_input("quantile", true)?;
         let mut out = self.moment_dtype()?;
         if matches!(self.fields[1].dtype(), DataType::List(_)) {
             out.set_dtype(DataType::List(Box::new(out.dtype().clone())));
@@ -982,7 +1052,7 @@ impl<'a> FieldsMapper<'a> {
                 let new = &self.fields[2];
                 let default = self.fields.get(3);
 
-                // @HACK: Related to implicit implode see #22149.
+                // @3.0: Related to implicit implode see #22149.
                 let inner_dtype = new.dtype().inner_dtype().unwrap_or(new.dtype());
 
                 match default {

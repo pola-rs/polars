@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch
 
 
+@pytest.mark.slow
 @given(
     s=series(
         excluded_dtypes=[
@@ -33,6 +34,7 @@ def test_series_sort_idempotent(s: pl.Series) -> None:
     assert_series_equal(result, result.sort())
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         excluded_dtypes=[
@@ -1841,6 +1843,7 @@ def _key_frame(dtype: PolarsDataType) -> pl.DataFrame:
     )
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 @pytest.mark.parametrize(
     "dtype",
@@ -2063,6 +2066,7 @@ def test_sort_head_streaming_top_k() -> None:
         assert "top-k" in dot or "bottom-k" in dot
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 @pytest.mark.parametrize(
     "expr",
@@ -2098,3 +2102,37 @@ def test_sort_scalar_in_group_30325(expr: pl.Expr, engine: EngineType) -> None:
                     q.collect(engine=engine, optimizations=opts),
                     expected.collect(engine=engine, optimizations=opts),
                 )
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        # Keys that only differ in length or after their first 16 bytes.
+        ["", "\0", "\0\0", "a", "a\0", "x" * 20, "x" * 20 + "\0", "x" * 20 + "a"],
+        # The same, but all keys start with the same bytes.
+        ["x" * 20, "x" * 20 + "\0", "x" * 20 + "\0\0", "x" * 20 + "a"],
+        ["a"],
+    ],
+)
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("maintain_order", [False, True])
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_sort_row_encoded_shared_prefix(
+    keys: list[str], descending: bool, maintain_order: bool, engine: EngineType
+) -> None:
+    rows = [(k, i) for i in (2, 1, 2) for k in keys[::2] + keys[1::2]]
+    df = pl.DataFrame(rows, schema=["k", "i"], orient="row").with_row_index()
+
+    by = ["k", "i"]
+    q = df.lazy().sort(by, descending=descending, maintain_order=maintain_order)
+    if not maintain_order:
+        q = q.select(by)
+
+    # Python's sort is stable, also when reversed.
+    expected = pl.DataFrame(
+        sorted(df.rows(), key=lambda r: r[1:], reverse=descending),
+        schema=df.schema,
+        orient="row",
+    )
+    result = q.collect(engine=engine)
+    assert_frame_equal(result, expected.select(result.columns))

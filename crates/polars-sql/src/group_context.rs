@@ -67,6 +67,9 @@ pub(crate) struct GroupContextSplitter<'a> {
     /// Without GROUP BY there is one aggregated row even when there is no input row, so
     /// only that row can hold its value.
     pub(crate) subqueries_after_aggregation: bool,
+    /// Whether a correlated subquery outside the aggregates is read from the aggregated rows.
+    /// The rows of a grouping set that omits a key it reads have NULL for that key.
+    pub(crate) correlated_after_aggregation: bool,
     /// The subqueries that are read from the aggregated rows.
     pub(crate) subqueries_read_after: PlIndexSet<PlSmallStr>,
     pub(crate) aggregates: AggregateOutputs,
@@ -83,11 +86,16 @@ impl GroupContextSplitter<'_> {
     /// The scalar subquery that `expr` reads from the aggregated rows.
     fn subquery_read_after<'e>(&self, expr: &'e Expr) -> Option<&'e PlSmallStr> {
         match expr {
-            Expr::Agg(AggExpr::First(inner)) if self.subqueries_after_aggregation => {
-                match inner.as_ref() {
-                    Expr::Column(name) if self.subquery_names.contains(name) => Some(name),
-                    _ => None,
-                }
+            Expr::Agg(AggExpr::First(inner)) => match inner.as_ref() {
+                Expr::Column(name)
+                    if (self.subqueries_after_aggregation
+                        && self.subquery_names.contains(name))
+                        || (self.correlated_after_aggregation
+                            && is_correlated_result_col(name)) =>
+                {
+                    Some(name)
+                },
+                _ => None,
             },
             _ => None,
         }
@@ -458,9 +466,34 @@ pub(crate) fn check_columns_in_aggregates(
 /// The mark is a rename that keeps the name, by a callback that only this module holds, so no
 /// alias written in the query is taken for it. `GroupContextSplitter` computes each marked
 /// aggregate per group, and a block without GROUP BY or windows removes the marks, so none
-/// reach the plan.
-static AGGREGATE_MARK: LazyLock<PlanCallback<PlSmallStr, PlSmallStr>> =
-    LazyLock::new(|| PlanCallback::new(Ok));
+/// reach the plan. There is one mark per [`ValueOverNoRows`].
+static AGGREGATE_MARKS: LazyLock<
+    [PlanCallback<PlSmallStr, PlSmallStr>; ValueOverNoRows::ALL.len()],
+> = LazyLock::new(|| std::array::from_fn(|_| PlanCallback::new(Ok)));
+
+/// The value of an aggregate call over no rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueOverNoRows {
+    Null,
+    Zero,
+    /// The same as over any rows (the call reads none).
+    Unchanged,
+    /// Not known (a user-defined function).
+    Unknown,
+}
+
+impl ValueOverNoRows {
+    const ALL: [Self; 4] = [Self::Null, Self::Zero, Self::Unchanged, Self::Unknown];
+}
+
+// Each variant indexes its mark in `AGGREGATE_MARKS`.
+const _: () = {
+    let mut i = 0;
+    while i < ValueOverNoRows::ALL.len() {
+        assert!(ValueOverNoRows::ALL[i] as usize == i);
+        i += 1;
+    }
+};
 
 /// Whether `expr` calls `RANDOM()` outside its aggregates.
 pub(crate) fn has_random_outside_aggregates(expr: &Expr) -> bool {
@@ -485,15 +518,29 @@ pub(crate) fn has_random_outside_aggregates(expr: &Expr) -> bool {
     finder.0
 }
 
-pub(crate) fn mark_aggregate(expr: Expr) -> Expr {
+pub(crate) fn mark_aggregate(expr: Expr, over_no_rows: ValueOverNoRows) -> Expr {
     Expr::RenameAlias {
-        function: RenameAliasFn::Map(AGGREGATE_MARK.clone()),
+        function: RenameAliasFn::Map(AGGREGATE_MARKS[over_no_rows as usize].clone()),
         expr: Arc::new(expr),
     }
 }
 
+/// The value over no rows of the aggregate that `expr` marks, if any.
+pub(crate) fn marked_over_no_rows(expr: &Expr) -> Option<ValueOverNoRows> {
+    let Expr::RenameAlias {
+        function: RenameAliasFn::Map(f),
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    ValueOverNoRows::ALL
+        .into_iter()
+        .find(|v| *f == AGGREGATE_MARKS[*v as usize])
+}
+
 pub(crate) fn is_marked_aggregate(expr: &Expr) -> bool {
-    matches!(expr, Expr::RenameAlias { function: RenameAliasFn::Map(f), .. } if *f == *AGGREGATE_MARK)
+    marked_over_no_rows(expr).is_some()
 }
 
 /// Whether `expr` holds a marked aggregate.

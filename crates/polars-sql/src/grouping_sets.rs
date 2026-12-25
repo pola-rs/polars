@@ -20,6 +20,11 @@ pub(crate) const MAX_GROUPING_ARGS: usize = 63;
 
 const PLACEHOLDER_PREFIX: &str = "__POLARS_GROUPING_";
 
+/// Whether `name` is the placeholder column of a `GROUPING()` call.
+pub(crate) fn is_grouping_placeholder(name: &str) -> bool {
+    name.starts_with(PLACEHOLDER_PREFIX)
+}
+
 const GLOBAL_COUNT_COL: &str = "__POLARS_GSET_COUNT";
 
 /// A `GROUPING(...)` call parsed in the current query block.
@@ -229,6 +234,37 @@ impl GroupingSets {
             .filter(|(key, name)| !matches!(key, Expr::Column(column) if column == *name))
             .map(|(key, name)| (key.clone(), name.clone()))
             .collect()
+    }
+
+    /// Whether a set omits a key, which is NULL in its rows.
+    pub(crate) fn omits_keys(&self) -> bool {
+        self.sets.iter().any(|set| set.len() < self.keys.len())
+    }
+
+    /// The keys that are input columns, each with the name of the column that holds its grouped
+    /// values.
+    pub(crate) fn column_keys<'a>(
+        &'a self,
+        key_schema: &'a Schema,
+    ) -> impl Iterator<Item = (&'a PlSmallStr, &'a PlSmallStr)> {
+        self.stripped_keys
+            .iter()
+            .zip(key_schema.iter_names())
+            .filter_map(|(mut key, name)| {
+                // A SELECT alias of a column that has the name of another one is a nested alias.
+                while let Expr::Alias(inner, _) = key {
+                    key = inner;
+                }
+                match key {
+                    Expr::Column(column) => Some((column, name)),
+                    _ => None,
+                }
+            })
+    }
+
+    /// Whether `expr` is a key.
+    pub(crate) fn is_key(&self, expr: &Expr) -> bool {
+        self.stripped_keys.contains(expr)
     }
 
     /// The `GROUPING()` bits of a call within one set: an argument the set omits

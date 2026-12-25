@@ -104,9 +104,7 @@ impl<'a> AnyValueBuffer<'a> {
                 Datetime(builder, tu_l, _),
                 AnyValue::Datetime(v, tu_r, _) | AnyValue::DatetimeOwned(v, tu_r, _),
             ) => {
-                // we convert right tu to left tu
-                // so we swap.
-                let v = crate::datatypes::time_unit::convert_time_units(v, tu_r, *tu_l);
+                let v = tu_r.rescale_to(*tu_l).datetime_value(v)?;
                 builder.append_value(v)
             },
             #[cfg(feature = "dtype-datetime")]
@@ -117,7 +115,7 @@ impl<'a> AnyValueBuffer<'a> {
             (Duration(builder, _), AnyValue::Null) => builder.append_null(),
             #[cfg(feature = "dtype-duration")]
             (Duration(builder, tu_l), AnyValue::Duration(v, tu_r)) => {
-                let v = crate::datatypes::time_unit::convert_time_units(v, tu_r, *tu_l);
+                let v = tu_r.rescale_to(*tu_l).duration_value(v)?;
                 builder.append_value(v)
             },
             #[cfg(feature = "dtype-duration")]
@@ -156,6 +154,22 @@ impl<'a> AnyValueBuffer<'a> {
 
     pub fn add_fallible(&mut self, val: &AnyValue<'a>) -> PolarsResult<()> {
         self.add(val.as_borrowed()).ok_or_else(|| {
+            // Temporal values only fail to append if they overflow the target time unit.
+            let target = match (&*self, val) {
+                #[cfg(feature = "dtype-datetime")]
+                (
+                    AnyValueBuffer::Datetime(_, tu, tz),
+                    AnyValue::Datetime(..) | AnyValue::DatetimeOwned(..),
+                ) => Some(DataType::Datetime(*tu, tz.clone())),
+                #[cfg(feature = "dtype-duration")]
+                (AnyValueBuffer::Duration(_, tu), AnyValue::Duration(..)) => {
+                    Some(DataType::Duration(*tu))
+                },
+                _ => None,
+            };
+            if let Some(target) = target {
+                return time_unit::time_unit_conversion_error(val.dtype(), &target, val);
+            }
             polars_err!(
                 ComputeError: "could not append value: {} of type: {} to the builder; make sure that all rows \
                 have the same schema or consider increasing `infer_schema_length`\n\
@@ -339,12 +353,15 @@ pub struct AnyValueBufferBatched<'a> {
     values: AnyValueBuffer<'a>,
     converted: Option<SeriesBuilder>,
     fast_explode: bool,
+    strict: bool,
 }
 
 impl<'a> AnyValueBufferBatched<'a> {
     const BATCH_SIZE: usize = 1024;
 
-    pub fn new(dtype: &DataType, capacity: usize) -> Self {
+    /// If `strict`, a nested value that does not fit `dtype` raises instead of becoming null.
+    pub fn new(dtype: &DataType, capacity: usize, strict: bool) -> Self {
+        let strict = strict && dtype.is_nested();
         if dtype.is_nested() && Self::can_batch(dtype) {
             let mut converted = SeriesBuilder::new(dtype.clone());
             converted.reserve(capacity);
@@ -352,12 +369,14 @@ impl<'a> AnyValueBufferBatched<'a> {
                 values: AnyValueBuffer::new(dtype, capacity.min(Self::BATCH_SIZE)),
                 converted: Some(converted),
                 fast_explode: dtype.is_list(),
+                strict,
             }
         } else {
             Self {
                 values: AnyValueBuffer::new(dtype, capacity),
                 converted: None,
                 fast_explode: false,
+                strict,
             }
         }
     }
@@ -369,7 +388,9 @@ impl<'a> AnyValueBufferBatched<'a> {
             #[cfg(feature = "dtype-array")]
             DataType::Array(inner, _) => Self::can_batch(inner),
             #[cfg(feature = "dtype-struct")]
-            DataType::Struct(fields) => fields.iter().all(|f| Self::can_batch(f.dtype())),
+            DataType::Struct(fields) => {
+                fields.iter_field_refs().all(|f| Self::can_batch(f.dtype()))
+            },
             _ => {
                 !(dtype.is_nested()
                     || dtype.is_extension()
@@ -389,6 +410,22 @@ impl<'a> AnyValueBufferBatched<'a> {
         self.values.add_fallible(val)
     }
 
+    /// Converts the buffered values, leaving room for `capacity` new ones.
+    fn take(
+        values: &mut AnyValueBuffer<'a>,
+        strict: bool,
+        capacity: usize,
+    ) -> PolarsResult<Series> {
+        match values {
+            AnyValueBuffer::All(dtype, vals) if strict => {
+                let out = Series::from_any_values_and_dtype_checked(vals, dtype)?;
+                *vals = Vec::with_capacity(capacity);
+                Ok(out)
+            },
+            values => values.reset(capacity, false),
+        }
+    }
+
     /// Whether a full batch of nested values is ready to [`flush`](Self::flush).
     #[inline]
     pub fn needs_flush(&self) -> bool {
@@ -400,7 +437,7 @@ impl<'a> AnyValueBufferBatched<'a> {
     /// Frees the memory used by the buffered values.
     pub fn flush(&mut self) -> PolarsResult<()> {
         if let Some(converted) = &mut self.converted {
-            let batch = self.values.reset(Self::BATCH_SIZE, false)?;
+            let batch = Self::take(&mut self.values, self.strict, Self::BATCH_SIZE)?;
             self.fast_explode &= batch.is_empty() || batch.get_flags().can_fast_explode_list();
             converted.extend(&batch, ShareStrategy::Never);
         }
@@ -409,7 +446,7 @@ impl<'a> AnyValueBufferBatched<'a> {
 
     pub fn into_series(mut self) -> PolarsResult<Series> {
         if self.converted.as_ref().is_none_or(SeriesBuilder::is_empty) {
-            return self.values.into_series();
+            return Self::take(&mut self.values, self.strict, 0);
         }
         self.flush()?;
         let mut series = self.converted.unwrap().freeze(PlSmallStr::EMPTY);
@@ -651,12 +688,14 @@ impl<'a> AnyValueBufferTrusted<'a> {
                         let arrays = arr.values();
                         debug_assert_eq!(builders.len(), arrays.len());
                         debug_assert_eq!(fields.len(), arrays.len());
-                        for ((field, array), (builder, _)) in
-                            fields.iter().zip(arrays).zip(builders.iter_mut())
+                        for ((field, array), (builder, _)) in fields
+                            .iter_field_refs()
+                            .zip(arrays)
+                            .zip(builders.iter_mut())
                         {
                             // SAFETY: The values inside `val` need to be consistent, `idx` MUST be
                             // in-bounds for all `arr.values()` and `field.dtype` correct.
-                            let av_new = unsafe { arr_to_any_value(&**array, idx, &field.dtype) };
+                            let av_new = unsafe { arr_to_any_value(&**array, idx, field.dtype) };
                             builder.add(av_new);
                         }
                         outer_validity.push(true);
@@ -846,7 +885,7 @@ impl From<(&DataType, usize)> for AnyValueBufferTrusted<'_> {
             Struct(fields) => {
                 let outer_validity = BitmapBuilder::with_capacity(len);
                 let buffers = fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|field| {
                         let dtype = field.dtype().to_physical();
                         let buffer: AnyValueBuffer = (&dtype, len).into();

@@ -217,6 +217,43 @@ pl.scan_csv("hf://...").collect()
 
 
 @pytest.mark.parametrize(
+    "write",
+    [
+        lambda lf, path: lf.sink_parquet(f"{path}.parquet"),
+        lambda lf, path: lf.filter(False).sink_csv(pl.PartitionBy(path, key="a")),
+        lambda lf, path: lf.collect().write_parquet(f"{path}.parquet"),
+        lambda lf, path: lf.collect().write_csv(f"{path}.csv"),
+    ],
+    ids=["sink", "partitioned_empty", "write_parquet", "write_csv"],
+)
+def test_write_hf_raises(write: Any) -> None:
+    lf = pl.LazyFrame({"a": [1]})
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError,
+        match="writing to Hugging Face is not supported",
+    ):
+        write(lf, "hf://datasets/ns/name/out")
+
+
+def test_partitioned_sink_hf_base_to_writable() -> None:
+    buf = io.BytesIO()
+    pl.LazyFrame({"a": [1]}).sink_csv(
+        pl.PartitionBy(
+            "hf://datasets/ns/name/out", key="a", file_path_provider=lambda _: buf
+        )
+    )
+    assert buf.getvalue() == b"a\n1\n"
+
+
+def test_read_parquet_metadata_hf_raises() -> None:
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError,
+        match="unresolved Hugging Face path",
+    ):
+        pl.read_parquet_metadata("hf://datasets/ns/name/x.parquet")
+
+
+@pytest.mark.parametrize(
     "func",
     [
         pl.read_parquet,
@@ -362,6 +399,19 @@ def test_scan_ndjson_http_empty_file_range_ignored() -> None:
 
 
 @pytest.mark.slow
+def test_scan_ndjson_http_extra_key_error_omits_query_29330() -> None:
+    # A signed URL's query string carries credentials.
+    data = b'{"a": 1}\n{"a": 2, "b": 3}\n'
+    files = {"/a.ndjson": data, "/a.ndjson?X-Amz-Signature=secret": data}
+    with _http_file_server(files) as (endpoint, _):
+        url = f"{endpoint}/a.ndjson?X-Amz-Signature=secret"
+        with pytest.raises(pl.exceptions.ComputeError) as exc:
+            pl.scan_ndjson(url, infer_schema_length=1).collect()
+    assert f"in file '{endpoint}/a.ndjson'," in str(exc.value)
+    assert "secret" not in str(exc.value)
+
+
+@pytest.mark.slow
 def test_scan_ndjson_http_prefix_metrics_retried_body(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -460,13 +510,72 @@ def test_http_store_cache_size(cache_size: int, plmonkeypatch: PlMonkeyPatch) ->
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("cache_size", [1, None])
+def test_object_store_cache_size(
+    cache_size: int | None, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.delenv("POLARS_OBJECT_STORE_CACHE_SIZE", raising=False)
+    if cache_size is not None:
+        plmonkeypatch.setenv("POLARS_OBJECT_STORE_CACHE_SIZE", str(cache_size))
+    df = pl.DataFrame({"a": [1]})
+
+    with _http_file_server({"/bucket/x.parquet": _parquet_bytes(df)}) as (
+        endpoint,
+        requests,
+    ):
+        assert_frame_equal(_scan_s3_endpoint(endpoint).collect(), df)
+        n = len(requests)
+        # Other options give another store.
+        for i in range(9):
+            _scan_s3_endpoint(endpoint, aws_region=f"region-{i}").collect()
+        m = len(requests)
+        assert_frame_equal(_scan_s3_endpoint(endpoint).collect(), df)
+
+    # The first store keeps its connections as long as it is cached.
+    first = {port for port, _ in requests[:n]}
+    last = {port for port, _ in requests[m:]}
+    assert bool(last & first) == (cache_size is None)
+
+
+@pytest.mark.slow
 def test_cloud_connection_refused_error() -> None:
-    q = _scan_s3_endpoint("http://127.0.0.1:1")
+    # A refused connect takes about 2 s on Windows, longer than the default stall
+    # timeout. The timeout is read once per process, so it is disabled in a new one.
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """\
+import polars as pl
 
-    with pytest.raises(ConnectionRefusedError, match="Caused by:") as exc:
-        q.collect()
+q = pl.scan_parquet(
+    "s3://bucket/x.parquet",
+    storage_options={
+        "aws_endpoint_url": "http://127.0.0.1:1",
+        "aws_allow_http": "true",
+        "aws_access_key_id": "a",
+        "aws_secret_access_key": "b",
+        "aws_region": "us-east-1",
+        "max_retries": 0,
+    },
+    credential_provider=None,
+)
 
-    assert "tcp connect error" in str(exc.value)
+try:
+    q.collect()
+except ConnectionRefusedError as e:
+    assert "Caused by:" in str(e), e
+    assert "tcp connect error" in str(e), e
+else:
+    raise AssertionError
+""",
+        ],
+        env={**os.environ, "POLARS_HTTP_STALL_TIMEOUT_MS": "0"},
+        capture_output=True,
+        text=True,
+    )
+
+    assert out.returncode == 0, out.stderr
 
 
 @pytest.mark.slow
@@ -485,6 +594,28 @@ def test_cloud_timeout_error() -> None:
             q.collect()
 
     assert "operation timed out" in str(exc.value)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("op", ["scan", "sink"])
+def test_cloud_error_names_failing_path_29446(s3: CountingS3, op: str) -> None:
+    storage_options = {**s3.storage_options, "max_retries": 0}
+
+    # Builds the bucket's cached store, then removes the object for later tests.
+    df = pl.DataFrame({"x": range(10)})
+    df.lazy().sink_parquet("s3://bucket/a.parquet", storage_options=storage_options)
+    s3.client.delete_object(Bucket="bucket", Key="a.parquet")
+
+    s3.on_request = lambda environ: environ["PATH_INFO"].endswith("/b.parquet") or None
+    url = "s3://bucket/query=B/b.parquet"
+    run = (
+        pl.scan_parquet(url, storage_options=storage_options).collect
+        if op == "scan"
+        else partial(df.lazy().sink_parquet, url, storage_options=storage_options)
+    )
+
+    with pytest.raises(OSError, match=re.escape(f"(path: {url})")):
+        run()
 
 
 @pytest.mark.slow

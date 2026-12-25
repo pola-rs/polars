@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import io
+import os
+import subprocess
+import sys
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
@@ -14,6 +17,9 @@ import polars.selectors as cs
 from polars.exceptions import ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
 from polars.testing.parametric import series
+
+if TYPE_CHECKING:
+    from tests.conftest import PlMonkeyPatch
 
 
 def test_explode_multiple() -> None:
@@ -522,6 +528,7 @@ def test_explode_basic() -> None:
     )
 
 
+@pytest.mark.slow
 @given(s=series(min_size=1))
 @pytest.mark.parametrize("empty_as_null", [False, True])
 @pytest.mark.parametrize("keep_nulls", [False, True])
@@ -857,3 +864,63 @@ def test_explode_list_read_from_parquet_30175() -> None:
     df.write_parquet(f)
     f.seek(0)
     assert_frame_equal(pl.read_parquet(f).explode("a"), df.explode("a"))
+
+
+def test_explode_sliced_list_with_nulls_memory() -> None:
+    # Exploding a slice of a list with nulls used to reserve room for every value
+    # before the slice.
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            """\
+import polars as pl
+
+big = pl.repeat(None, 100_000_000, dtype=pl.Null, eager=True).implode()
+s = pl.concat([big, pl.Series([None, [None]], dtype=pl.List(pl.Null))], rechunk=True)
+assert s.slice(1).explode().to_list() == [None, None]
+print("OK", end="")
+""",
+        ],
+        env={**os.environ, "POLARS_OOMKILL_THRESHOLD_MB": "100"},
+    )
+
+    assert out == b"OK"
+
+
+@pytest.mark.parametrize(
+    ("offsets", "values"),
+    [
+        ([0, 2, 2, 3, 5], [1, 2, 3, 4, 5]),
+        # The null row covers 99.
+        ([0, 2, 3, 4, 6], [1, 2, 99, 3, 4, 5]),
+    ],
+)
+def test_explode_drop_nulls_null_rows(offsets: list[int], values: list[int]) -> None:
+    arr = pa.LargeListArray.from_arrays(
+        pa.array(offsets, pa.int64()),
+        pa.array(values),
+        mask=pa.array([False, True, False, False]),
+    )
+    df = pl.DataFrame({"x": pl.Series(arr), "y": [10, 20, 30, 40]})
+    opts = {"keep_nulls": False, "empty_as_null": False}
+    assert df["x"].explode(**opts).to_list() == [1, 2, 3, 4, 5]
+    assert df["x"].slice(1).explode(**opts).to_list() == [3, 4, 5]
+    assert df.explode("x", **opts).to_dict(as_series=False) == {
+        "x": [1, 2, 3, 4, 5],
+        "y": [10, 10, 30, 40, 40],
+    }
+
+
+@pytest.mark.parametrize("height", [0, 2])
+@pytest.mark.parametrize("dtype", [pl.Null, pl.Int64])
+def test_explode_non_list_is_noop(
+    plmonkeypatch: PlMonkeyPatch, height: int, dtype: pl.DataType
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "1")
+    lf = pl.LazyFrame(
+        {"a": [None] * height, "b": [1] * height, "x": [[1, 2]] * height},
+        schema_overrides={"a": dtype, "x": pl.List(pl.Int64)},
+    )
+    assert_frame_equal(lf.explode("a").collect(), lf.collect())
+    assert_frame_equal(lf.explode("a", "x").collect(), lf.explode("x").collect())

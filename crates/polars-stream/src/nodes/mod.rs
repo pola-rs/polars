@@ -8,6 +8,7 @@ pub mod dynamic_group_by;
 pub mod dynamic_slice;
 #[cfg(feature = "ewma")]
 pub mod ewm;
+pub mod explode;
 pub mod filter;
 pub mod forward_fill;
 pub mod gather;
@@ -17,6 +18,8 @@ pub mod in_memory_map;
 pub mod in_memory_sink;
 pub mod in_memory_source;
 pub mod input_independent_select;
+#[cfg(feature = "range")]
+pub mod int_range;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
 pub mod io_sinks;

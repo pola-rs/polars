@@ -27,17 +27,15 @@ pub fn concat_list(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
     let arrays = args
         .iter()
         .map(|c| {
-            let len = c.len();
-
-            all_unit_len &= len == 1;
-
             // Don't expand scalars to height, this is handled by the `horizontal_concat_list` kernel.
             let s = c.as_materialized_series_maintain_scalar();
             debug_assert_eq!(s.dtype(), dtype);
 
+            let len = s.len();
             let arr = s.list().unwrap().rechunk();
             let validity = arr.rechunk_validity();
 
+            all_unit_len &= len == 1;
             return_all_null |= len == 1 && validity.as_ref().is_some_and(|x| !x.get_bit(0));
 
             // Ignore unit-length validities. If they are non-valid then `return_all_null` will
@@ -70,16 +68,28 @@ pub fn concat_list(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
         // Fast-path for all scalars
         let arr = unsafe { horizontal_concat_list_unchecked(&arrays, 1, outer_validity) }?;
 
-        let mut out = ListChunked::with_chunk(args[0].name().clone(), arr);
-        unsafe { out.to_logical(inner_dtype.clone()) };
+        // SAFETY: the values are the concatenated values of lists of `dtype`.
+        let out = unsafe {
+            ListChunked::from_chunks_and_dtype(
+                args[0].name().clone(),
+                vec![arr.boxed()],
+                dtype.clone(),
+            )
+        };
 
         return Ok(out.into_column().new_from_index(0, output_height));
     } else {
         let arr =
             unsafe { horizontal_concat_list_unchecked(&arrays, output_height, outer_validity) }?;
 
-        let mut out = ListChunked::with_chunk(args[0].name().clone(), arr);
-        unsafe { out.to_logical(inner_dtype.clone()) };
+        // SAFETY: the values are the concatenated values of lists of `dtype`.
+        let out = unsafe {
+            ListChunked::from_chunks_and_dtype(
+                args[0].name().clone(),
+                vec![arr.boxed()],
+                dtype.clone(),
+            )
+        };
 
         out.into_column()
     };

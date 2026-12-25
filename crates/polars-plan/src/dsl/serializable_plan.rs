@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 #[cfg(feature = "pivot")]
 use polars_core::frame::PivotColumnNaming;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_utils::slice_enum::Slice;
 use polars_utils::unique_id::UniqueId;
 use recursive::recursive;
@@ -59,7 +60,7 @@ pub(crate) enum SerializableDslPlanNode {
     },
     DataFrameScan {
         df: DataFrameKey,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     Select {
         expr: Vec<Expr>,
@@ -73,7 +74,7 @@ pub(crate) enum SerializableDslPlanNode {
         predicates: Vec<Expr>,
         maintain_order: bool,
         options: Arc<GroupbyOptions>,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
     },
     Join {
         input_left: DslPlanKey,
@@ -93,13 +94,13 @@ pub(crate) enum SerializableDslPlanNode {
     },
     MatchToSchema {
         input: DslPlanKey,
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
         per_column: Arc<[MatchToSchemaPerColumn]>,
         extra_columns: ExtraColumnsPolicy,
     },
     PipeWithSchema {
         input: Vec<DslPlanKey>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     },
     #[cfg(feature = "pivot")]
     Pivot {
@@ -161,13 +162,14 @@ pub(crate) enum SerializableDslPlanNode {
     },
     WorkingTable {
         id: UniqueId,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     #[allow(clippy::upper_case_acronyms)]
     SQL {
         query: Arc<String>,
         relations: Vec<(PlSmallStr, DslPlanKey)>,
         catalog_tables: Vec<SerializableSqlCatalogTable>,
+        default_credential_provider: Option<DefaultCredentialProvider>,
     },
     IR {
         dsl: DslPlanKey,
@@ -175,7 +177,7 @@ pub(crate) enum SerializableDslPlanNode {
     },
     Resolver {
         resolver: Arc<DslResolver>,
-        resolver_schema: Option<SchemaRef>,
+        resolver_schema: Option<Arc<Schema>>,
     },
 }
 
@@ -302,7 +304,11 @@ fn convert_dsl_plan_to_serializable_plan(
             per_column: per_column.clone(),
             extra_columns: *extra_columns,
         },
-        DP::PipeWithSchema { input, callback } => SP::PipeWithSchema {
+        DP::PipeWithSchema {
+            input,
+            callback,
+            cached_output: _,
+        } => SP::PipeWithSchema {
             input: input
                 .iter()
                 .map(|plan| dsl_plan_key_from_ref(plan, arenas))
@@ -409,9 +415,11 @@ fn convert_dsl_plan_to_serializable_plan(
             query,
             relations,
             catalog_tables,
+            default_credential_provider,
             cached_stmt: _,
         } => SP::SQL {
             query: query.clone(),
+            default_credential_provider: *default_credential_provider,
             relations: relations
                 .iter()
                 .map(|(name, plan)| (name.clone(), dsl_plan_key_from_ref(plan, arenas)))
@@ -598,6 +606,7 @@ fn try_convert_serializable_plan_to_dsl_plan(
                     .collect::<PolarsResult<Vec<_>>>()?,
             ),
             callback: callback.clone(),
+            cached_output: Default::default(),
         }),
         #[cfg(feature = "pivot")]
         SP::Pivot {
@@ -699,8 +708,10 @@ fn try_convert_serializable_plan_to_dsl_plan(
             query,
             relations,
             catalog_tables,
+            default_credential_provider,
         } => Ok(DP::SQL {
             query: query.clone(),
+            default_credential_provider: *default_credential_provider,
             relations: relations
                 .iter()
                 .map(|(name, key)| {

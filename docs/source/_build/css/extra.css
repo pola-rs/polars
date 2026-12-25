@@ -77,3 +77,24 @@ body[data-md-color-scheme="slate"] .excalidraw svg {
 .md-typeset__table code {
   text-wrap: nowrap !important;
 }
+
+/* GeoPolars: status pills on the GeoPandas parity page */
+.geo-status {
+  display: inline-block;
+  padding: 0 0.6em;
+  border-radius: 1em;
+  font-size: 0.85em;
+  font-weight: 600;
+  white-space: nowrap;
+  color: #fff;
+}
+
+.geo-status--parity { background: #2e7d32; }
+
+.geo-status--partial { background: #a15c00; }
+
+.geo-status--via-composition { background: #1565c0; }
+
+.geo-status--missing { background: #c62828; }
+
+.geo-status--beyond-geopandas { background: #6a1b9a; }

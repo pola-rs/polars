@@ -4,7 +4,6 @@ import contextlib
 import io
 import warnings
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache, reduce
 from io import BytesIO, StringIO
@@ -45,6 +44,7 @@ from polars._utils.parse import (
     parse_into_expression,
     parse_into_list_of_expressions,
     parse_into_list_of_expressions_require_selectors,
+    parse_quantile_into_expression,
 )
 from polars._utils.parse.expr import parse_list_into_selector
 from polars._utils.serde import serialize_polars_object
@@ -186,8 +186,6 @@ if TYPE_CHECKING:
     T = TypeVar("T")
     P = ParamSpec("P")
 
-
-_COLLECT_BATCHES_POOL = ThreadPoolExecutor(thread_name_prefix="pl_col_batch_")
 
 # Name of the placeholder column used by `LazyFrame._with_height_column()`.
 _HEIGHT_COLUMN = "__POLARS_INTERNAL_HEIGHT_COLUMN"
@@ -1774,6 +1772,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             "`sql` is considered **unstable** (although it is close to being considered stable)."
         )
         with SQLContext(register_globals=False, eager=False) as ctx:
+            ctx._ctxt.set_single_statement()
             name = table_name if table_name else "self"
             ctx.register(name=name, frame=self)
             return ctx.execute(query, params=params)
@@ -2060,6 +2059,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         *,
         engine: EngineType = "auto",
         background: Literal[True],
+        maintain_order: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
     ) -> InProcessQuery: ...
 
@@ -2069,6 +2069,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         *,
         engine: EngineType = "auto",
         background: Literal[False] = False,
+        maintain_order: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
     ) -> DataFrame: ...
 
@@ -2086,6 +2087,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         *,
         engine: EngineType = "auto",
         background: bool = False,
+        maintain_order: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
         **_kwargs: Any,
     ) -> DataFrame | InProcessQuery:
@@ -2133,6 +2135,13 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             .. warning::
                 Background mode is considered **unstable**. It may be changed
                 at any point without it being considered a breaking change.
+        maintain_order
+            Maintain the row order of the result. If set to `False`, the rows can be
+            returned in any order. This may be faster.
+
+            .. warning::
+                This functionality is considered **unstable**. It may be changed at any
+                point without it being considered a breaking change.
         optimizations
             The optimization passes done during query optimization.
 
@@ -2232,6 +2241,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             self,
             optimizations=optimizations,
             background=background,
+            maintain_order=maintain_order,
             post_opt_callback=post_opt_callback,
         )
 
@@ -3141,12 +3151,14 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                 at any point without it being considered a breaking change.
         partition_overwrite : {'dynamic'}
             With ``mode='overwrite'``, only delete the existing rows of the
-            partitions that the incoming data is written to. Requires a table
-            whose partition spec uses only identity transforms, on source columns
-            that are not floating-point, nanosecond timestamps, or nested within a
-            nullable struct. If there is no incoming data, nothing is deleted. Data
-            files written under an earlier partition spec lose exactly the rows of
-            those partitions.
+            partitions that the incoming data is written to. An unpartitioned table
+            is one partition. The partition spec can use identity, time (year, month,
+            day, hour), truncate and bucket transforms, on source columns that are not
+            floating-point, uuid (except for bucket), nanosecond timestamps, or nested
+            within a nullable struct. Dates of time transforms must be in the years 1
+            to 9999.
+            If there is no incoming data, nothing is deleted. Data files written under
+            an earlier partition spec lose exactly the rows of those partitions.
 
             .. warning::
                 This functionality is considered **unstable**. It may be changed
@@ -3230,8 +3242,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         (``scan_iceberg(from_snapshot_id_exclusive=...)``) read appended snapshots
         only, so they do not return the rows of an overwrite. Overwriting Iceberg v3
         tables, and rewriting a data file whose delete files cannot be applied (such
-        as equality deletes or position deletes that cover several data files), is
-        not supported yet.
+        as ORC or Avro delete files), is not supported yet.
         ``schema_mode="overwrite"`` is not supported for
         partitioned tables or tables with a sort order. Custom location providers
         are not supported.
@@ -3240,6 +3251,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         each new data file. Existing files are not rewritten. Sorting materializes
         the incoming data in memory. This does not guarantee a globally sorted table
         scan.
+
+        If the table's schema or partition spec changed after the table was loaded,
+        for example by another writer during the write, the commit raises a
+        `ValidationException`. A `Table` target then has the current state, so the
+        write can run again, with data for the current schema.
         """
         from polars.io.iceberg._sink import IcebergSinkState
 
@@ -7362,7 +7378,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         """
         Take every nth row in the LazyFrame and return as a new LazyFrame.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -7871,7 +7887,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         │ 3.0 ┆ 1.0 │
         └─────┴─────┘
         """  # noqa: W505
-        quantile_py = parse_into_expression(quantile)
+        quantile_py = parse_quantile_into_expression(quantile)
         return self._height_preserving(
             lambda lf: lf._from_pyldf(lf._ldf.quantile(quantile_py, interpolation))
         )
@@ -8853,7 +8869,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         The output of this operation will also be sorted.
         It is the callers responsibility that the frames
         are sorted in ascending order by the key(s), with null
-        keys at the end, otherwise the order of the output
+        keys at the start, otherwise the order of the output
         will not make sense.
 
         The schemas of both LazyFrames must be equal.

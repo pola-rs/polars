@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 import numpy as np
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError
+from polars.exceptions import ComputeError, InvalidOperationError
 from polars.testing import assert_frame_equal
 
 inf = float("inf")
@@ -158,6 +160,29 @@ def test_hist_invalid_bins() -> None:
     s = pl.Series([-5, 2, 0, 1, 99], dtype=pl.Int32)
     with pytest.raises(ComputeError, match="bins must increase monotonically"):
         s.hist(bins=[1, 0])  # invalid order
+
+
+@pytest.mark.parametrize(
+    "bins",
+    [
+        pl.Series(["a", "1"]),
+        pl.Series(["1", "2"]),
+        pl.Series([True, False]),
+    ],
+)
+def test_hist_non_numeric_bins(bins: pl.Series) -> None:
+    lf = pl.LazyFrame({"x": [1.0, 2.0]})
+    q = lf.select(pl.col("x").hist(bins=pl.lit(bins)))
+    with pytest.raises(InvalidOperationError, match="bins must be numeric"):
+        q.collect()
+
+
+def test_hist_decimal_bins() -> None:
+    lf = pl.LazyFrame({"x": [1.0, 2.0]})
+    bins = pl.Series([Decimal("0.5"), Decimal("1.5")])
+    result = lf.select(pl.col("x").hist(bins=pl.lit(bins))).collect()
+    expected = pl.DataFrame({"x": pl.Series([1], dtype=pl.get_index_type())})
+    assert_frame_equal(result, expected)
 
 
 def test_hist_bin_outside_data() -> None:
@@ -336,6 +361,22 @@ def test_hist_all_null() -> None:
                 dtype=pl.Categorical,
             ),
             "count": pl.Series([0] * 10, dtype=pl.get_index_type()),
+        }
+    )
+    assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize("descending", [None, False, True])
+def test_hist_bin_count_ignores_nan(descending: bool | None) -> None:
+    s = pl.Series([3.0, float("nan"), None, 1.0])
+    if descending is not None:
+        # The sorted fast paths of the min and max skip the NaN as well.
+        s = s.sort(descending=descending)
+    out = s.hist(bin_count=2, include_category=False, include_breakpoint=True)
+    expected = pl.DataFrame(
+        {
+            "breakpoint": [2.0, 3.0],
+            "count": pl.Series([1, 1], dtype=pl.get_index_type()),
         }
     )
     assert_frame_equal(out, expected)

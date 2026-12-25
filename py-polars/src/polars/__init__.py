@@ -37,8 +37,13 @@ with contextlib.suppress(ImportError):  # Module not available when building doc
     # See https://github.com/pola-rs/polars/issues/18088,
     # https://github.com/pola-rs/polars/pull/21829.
     import os
+    import sys
 
-    jemalloc_conf = "dirty_decay_ms:500,muzzy_decay_ms:1000"
+    # MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
+    # See https://github.com/pola-rs/polars/issues/31797.
+    is_x86_mac = sys.platform == "darwin" and os.uname().machine == "x86_64"
+    muzzy_decay_ms = 0 if is_x86_mac else 1000
+    jemalloc_conf = f"dirty_decay_ms:500,muzzy_decay_ms:{muzzy_decay_ms}"
     if os.environ.get("POLARS_THP") == "1":
         jemalloc_conf += ",thp:always,metadata_thp:always"
     if override := os.environ.get("_RJEM_MALLOC_CONF"):
@@ -110,6 +115,7 @@ from polars.datatypes import (
     UInt32,
     UInt64,
     UInt128,
+    Union,
     Unknown,
     Utf8,
 )
@@ -209,6 +215,7 @@ from polars.functions import (
     time_range,
     time_ranges,
     union,
+    union_value,
     var,
     when,
     zeros,
@@ -344,6 +351,7 @@ __all__ = [
     "UInt32",
     "UInt64",
     "UInt128",
+    "Union",
     "Unknown",
     "Utf8",
     # datatypes.extension
@@ -492,6 +500,7 @@ __all__ = [
     "select",
     "std",
     "struct",
+    "union_value",
     "tail",
     "time",
     "var",

@@ -26,7 +26,7 @@ boxcar = { workspace = true }
 bytemuck = { workspace = true }
 chrono = { workspace = true, optional = true }
 chrono-tz = { workspace = true, optional = true }
-comfy-table = { version = "7.1.1", default-features = false, optional = true }
+comfy-table = { version = "8.0.1", default-features = false, optional = true }
 either = { workspace = true }
 getrandom = { workspace = true }
 half = { workspace = true, optional = true, features = ["num-traits", "bytemuck"] }
@@ -80,7 +80,7 @@ lazy = []
 performant = ["polars-arrow/performant", "reinterpret"]
 
 # extra utilities for StringChunked
-strings = ["regex", "polars-arrow/strings", "polars-error/regex"]
+strings = ["regex", "polars-error/regex"]
 # support for ObjectChunked<T> (downcastable Series of any type)
 object = ["serde_json", "algorithm_group_by"]
 
@@ -138,6 +138,7 @@ dtype-u128 = ["polars-compute/dtype-u128"]
 dtype-f16 = ["polars-compute/dtype-f16"]
 dtype-categorical = ["polars-dtype/dtype-categorical"]
 dtype-struct = []
+dtype-union = []
 
 # scale to terabytes?
 bigidx = ["polars-arrow/bigidx", "polars-utils/bigidx", "dtype-i128"]
@@ -165,7 +166,6 @@ dsl-schema = [
   "polars-schema/dsl-schema",
   "polars-utils/dsl-schema",
 ]
-allow_unused = []
 
 docs-selection = [
   "ndarray",

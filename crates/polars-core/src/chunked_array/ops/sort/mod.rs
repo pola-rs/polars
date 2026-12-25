@@ -498,6 +498,90 @@ impl ChunkSort<BinaryType> for BinaryChunked {
     }
 }
 
+/// Sorts the row indices `idx` by their values in `arr`.
+fn arg_sort_binary(arr: &BinaryArray<i64>, idx: &mut [IdxSize], options: SortOptions) {
+    const PREFIX_LEN: usize = 16;
+
+    // SAFETY: the indices are in bounds.
+    let value = |i: IdxSize| unsafe { arr.value_unchecked(i as usize) };
+    let Some(&first) = idx.first() else {
+        return;
+    };
+    let first = value(first);
+
+    // The number of leading bytes all values share, and the length of the longest value.
+    let init = || (first.len(), first.len());
+    let measure = |(mut shared, max_len): (usize, usize), &i: &IdxSize| {
+        let v = value(i);
+        if !v.starts_with(&first[..shared]) {
+            shared = first.iter().zip(v).take_while(|(a, b)| a == b).count();
+        }
+        (shared, max_len.max(v.len()))
+    };
+    let (shared, max_len) = if options.multithreaded {
+        RAYON.install(|| {
+            idx.par_iter()
+                .fold(init, measure)
+                .reduce(init, |a, b| (a.0.min(b.0), a.1.max(b.1)))
+        })
+    } else {
+        idx.iter().fold(init(), measure)
+    };
+    if shared == max_len {
+        // All values are equal.
+        return;
+    }
+    let is_whole_value = max_len - shared < PREFIX_LEN;
+
+    // The bytes after the shared ones are stored next to the row index, so that most comparisons
+    // don't read `arr`. They are padded with zeros, which keeps the order of values that differ.
+    let with_prefix = |&i: &IdxSize| {
+        let v = &value(i)[shared..];
+        let len = v.len().min(PREFIX_LEN);
+        let mut prefix = [0; PREFIX_LEN];
+        prefix[..len].copy_from_slice(&v[..len]);
+        if is_whole_value {
+            // Orders values that only differ in trailing zeros.
+            prefix[PREFIX_LEN - 1] = len as u8;
+        }
+        let prefix = u128::from_be_bytes(prefix);
+        // A `u128` would align the rows to 16 bytes.
+        ([(prefix >> 64) as u64, prefix as u64], i)
+    };
+    let mut rows: Vec<([u64; 2], IdxSize)> = if options.multithreaded {
+        RAYON.install(|| idx.par_iter().map(with_prefix).collect())
+    } else {
+        idx.iter().map(with_prefix).collect()
+    };
+
+    let cmp = |a: &([u64; 2], IdxSize), b: &([u64; 2], IdxSize)| {
+        a.0.cmp(&b.0).then_with(|| {
+            if is_whole_value {
+                Ordering::Equal
+            } else {
+                value(a.1).cmp(value(b.1))
+            }
+        })
+    };
+    if options.maintain_order {
+        sort_by_branch(&mut rows, options.descending, cmp, options.multithreaded);
+    } else {
+        sort_unstable_by_branch(&mut rows, options, cmp);
+    }
+
+    if options.multithreaded {
+        RAYON.install(|| {
+            idx.par_iter_mut()
+                .zip(&rows)
+                .for_each(|(i, row)| *i = row.1)
+        });
+    } else {
+        for (i, row) in idx.iter_mut().zip(&rows) {
+            *i = row.1;
+        }
+    }
+}
+
 impl ChunkSort<BinaryOffsetType> for BinaryOffsetChunked {
     fn sort_with(&self, mut options: SortOptions) -> BinaryOffsetChunked {
         options.multithreaded &= RAYON.current_num_threads() > 1;
@@ -594,35 +678,14 @@ impl ChunkSort<BinaryOffsetType> for BinaryOffsetChunked {
         let arr = ca.downcast_as_array();
         let mut idx = (0..(arr.len() as IdxSize)).collect::<Vec<_>>();
 
-        let argsort = |args| {
-            if options.maintain_order {
-                sort_by_branch(
-                    args,
-                    options.descending,
-                    |a, b| unsafe {
-                        let a = arr.value_unchecked(*a as usize);
-                        let b = arr.value_unchecked(*b as usize);
-                        a.tot_cmp(&b)
-                    },
-                    options.multithreaded,
-                );
-            } else {
-                sort_unstable_by_branch(args, options, |a, b| unsafe {
-                    let a = arr.value_unchecked(*a as usize);
-                    let b = arr.value_unchecked(*b as usize);
-                    a.tot_cmp(&b)
-                });
-            }
-        };
-
         if self.null_count() == 0 {
-            argsort(&mut idx);
+            arg_sort_binary(arr, &mut idx, options);
             IdxCa::from_vec(self.name().clone(), idx)
         } else {
             // This branch (almost?) never gets called as the row-encoding also encodes nulls.
             let (partitioned_part, validity) =
                 partition_nulls(&mut idx, arr.validity().cloned(), options);
-            argsort(partitioned_part);
+            arg_sort_binary(arr, partitioned_part, options);
             IdxCa::with_chunk(
                 self.name().clone(),
                 IdxArr::from_data_default(idx.into(), validity),
@@ -659,20 +722,51 @@ impl ChunkSort<BinaryOffsetType> for BinaryOffsetChunked {
     }
 }
 
+/// Sorts `ca` by gathering it in the order of [`arg_sort_row_encoded`].
+fn sort_row_encoded<T: PolarsDataType>(
+    ca: &ChunkedArray<T>,
+    mut options: SortOptions,
+) -> ChunkedArray<T>
+where
+    ChunkedArray<T>: IntoSeries + ChunkTakeUnchecked<IdxCa>,
+{
+    options.multithreaded &= RAYON.current_num_threads() > 1;
+    let idx = arg_sort_row_encoded(ca, options);
+    let mut out = unsafe { ca.take_unchecked(&idx) };
+
+    let s = if options.descending {
+        IsSorted::Descending
+    } else {
+        IsSorted::Ascending
+    };
+    out.set_sorted_flag(s);
+    out
+}
+
+/// Arg-sorts `ca` by its row encoding.
+fn arg_sort_row_encoded<T: PolarsDataType>(ca: &ChunkedArray<T>, options: SortOptions) -> IdxCa
+where
+    ChunkedArray<T>: IntoSeries,
+{
+    let bin = _get_rows_encoded_ca(
+        ca.name().clone(),
+        &[ca.clone().into_column()],
+        &[options.descending],
+        &[options.nulls_last],
+        false,
+    )
+    .unwrap();
+    bin.arg_sort(SortOptions {
+        maintain_order: options.maintain_order,
+        multithreaded: options.multithreaded,
+        ..Default::default()
+    })
+}
+
 #[cfg(feature = "dtype-struct")]
 impl ChunkSort<StructType> for StructChunked {
-    fn sort_with(&self, mut options: SortOptions) -> ChunkedArray<StructType> {
-        options.multithreaded &= RAYON.current_num_threads() > 1;
-        let idx = self.arg_sort(options);
-        let mut out = unsafe { self.take_unchecked(&idx) };
-
-        let s = if options.descending {
-            IsSorted::Descending
-        } else {
-            IsSorted::Ascending
-        };
-        out.set_sorted_flag(s);
-        out
+    fn sort_with(&self, options: SortOptions) -> ChunkedArray<StructType> {
+        sort_row_encoded(self, options)
     }
 
     fn sort(&self, descending: bool) -> ChunkedArray<StructType> {
@@ -680,28 +774,28 @@ impl ChunkSort<StructType> for StructChunked {
     }
 
     fn arg_sort(&self, options: SortOptions) -> IdxCa {
-        let bin = self.get_row_encoded(options).unwrap();
-        bin.arg_sort(SortOptions {
-            maintain_order: options.maintain_order,
-            multithreaded: options.multithreaded,
-            ..Default::default()
-        })
+        arg_sort_row_encoded(self, options)
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl ChunkSort<UnionType> for UnionChunked {
+    fn sort_with(&self, options: SortOptions) -> UnionChunked {
+        sort_row_encoded(self, options)
+    }
+
+    fn sort(&self, descending: bool) -> UnionChunked {
+        self.sort_with(SortOptions::new().with_order_descending(descending))
+    }
+
+    fn arg_sort(&self, options: SortOptions) -> IdxCa {
+        arg_sort_row_encoded(self, options)
     }
 }
 
 impl ChunkSort<ListType> for ListChunked {
-    fn sort_with(&self, mut options: SortOptions) -> ListChunked {
-        options.multithreaded &= RAYON.current_num_threads() > 1;
-        let idx = self.arg_sort(options);
-        let mut out = unsafe { self.take_unchecked(&idx) };
-
-        let s = if options.descending {
-            IsSorted::Descending
-        } else {
-            IsSorted::Ascending
-        };
-        out.set_sorted_flag(s);
-        out
+    fn sort_with(&self, options: SortOptions) -> ListChunked {
+        sort_row_encoded(self, options)
     }
 
     fn sort(&self, descending: bool) -> ListChunked {
@@ -709,19 +803,7 @@ impl ChunkSort<ListType> for ListChunked {
     }
 
     fn arg_sort(&self, options: SortOptions) -> IdxCa {
-        let bin = _get_rows_encoded_ca(
-            self.name().clone(),
-            &[self.clone().into_column()],
-            &[options.descending],
-            &[options.nulls_last],
-            false,
-        )
-        .unwrap();
-        bin.arg_sort(SortOptions {
-            maintain_order: options.maintain_order,
-            multithreaded: options.multithreaded,
-            ..Default::default()
-        })
+        arg_sort_row_encoded(self, options)
     }
 }
 

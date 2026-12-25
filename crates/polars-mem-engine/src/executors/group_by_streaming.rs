@@ -4,7 +4,7 @@ use polars_core::frame::DataFrame;
 #[cfg(feature = "dtype-categorical")]
 use polars_core::prelude::DataType;
 use polars_core::prelude::{Column, GroupsType};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_core::series::IsSorted;
 use polars_error::PolarsResult;
 use polars_expr::prelude::PhysicalExpr;
@@ -25,7 +25,7 @@ pub struct GroupByStreamingExec {
     phys_keys: Vec<Arc<dyn PhysicalExpr>>,
     phys_aggs: Vec<Arc<dyn PhysicalExpr>>,
     maintain_order: bool,
-    output_schema: SchemaRef,
+    output_schema: Arc<Schema>,
     slice: Option<Slice>,
     from_partitioned_ds: bool,
 }
@@ -42,7 +42,7 @@ impl GroupByStreamingExec {
         phys_keys: Vec<Arc<dyn PhysicalExpr>>,
         phys_aggs: Vec<Arc<dyn PhysicalExpr>>,
         maintain_order: bool,
-        output_schema: SchemaRef,
+        output_schema: Arc<Schema>,
         slice: Option<Slice>,
         from_partitioned_ds: bool,
     ) -> Self {

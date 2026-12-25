@@ -25,6 +25,7 @@ use polars_utils::{UnitVec, format_pl_smallstr, unitvec};
 use crate::constants::get_len_name;
 use crate::dsl::{FieldSelection, FileScanIR, PredicateFileSkip, ScanFieldSelection, UnionOptions};
 use crate::plans::optimizer::ir_traversal::ir_graph_traversal;
+use crate::plans::optimizer::join_utils::join_right_output_to_input;
 use crate::plans::optimizer::projection_pushdown::edge::{
     GetParentKeyAndPort as _, GetProjectionState, ParentKeyAndPort, Projection, ProjectionState,
 };
@@ -35,7 +36,7 @@ use crate::plans::optimizer::recursive_caches::caches_shared_across_rounds;
 use crate::plans::options::JoinTypeOptionsIR;
 use crate::plans::projection_height::{ExprProjectionHeight, aexpr_projection_height_rec};
 use crate::plans::{
-    AExpr, ArenaExprIter, ArenaLpIter, ExprIR, ExprOrigin, FunctionIR, IR, IRAggExpr, IRBuilder,
+    AExpr, ArenaExprIter, ArenaLpIter, ExprIR, FunctionIR, IR, IRAggExpr, IRBuilder,
     IRFunctionExpr, OutputName, det_join_schema,
 };
 use crate::prelude::{DistinctOptionsIR, Operator, ProjectionOptions};
@@ -1011,30 +1012,9 @@ impl ProjectionPushdownVisitor<'_, '_> {
                 project_left.reserve(input_schema_left.len());
                 project_right.reserve(input_schema_right.len());
 
-                let coalesced_to_right = self.names_set_scratch3.get();
-
-                if options.args.should_coalesce()
-                    && let JoinType::Right = &options.args.how
-                {
-                    coalesced_to_right.extend_whole(options.options.left_on().map(|expr| {
-                        let node = match self.expr_arena.get(expr.node()) {
-                            AExpr::Cast {
-                                expr,
-                                dtype: _,
-                                options: _,
-                            } => *expr,
-
-                            _ => expr.node(),
-                        };
-
-                        let AExpr::Column(name) = self.expr_arena.get(node) else {
-                            // All keys should be columns when coalesce=True
-                            unreachable!()
-                        };
-
-                        name.clone()
-                    }))
-                }
+                let right_output_to_input =
+                    join_right_output_to_input(&input_schema_left, &input_schema_right, options)
+                        .unwrap();
 
                 let has_cross_filter =
                     matches!(options.options, JoinTypeOptionsIR::CrossAndFilter { .. });
@@ -1073,38 +1053,12 @@ impl ProjectionPushdownVisitor<'_, '_> {
                     .iter_names()
                     .filter(|name| is_projected_in_output(name) || reads_in_predicate(name))
                 {
-                    match ExprOrigin::get_column_origin(
-                        output_name,
-                        &input_schema_left,
-                        &input_schema_right,
-                        options.args.suffix(),
-                        Some(&|name| coalesced_to_right.contains_key(name)),
-                    )
-                    .unwrap()
-                    {
-                        ExprOrigin::None => {},
-                        ExprOrigin::Left => {
-                            project_left.insert_merged(
-                                output_name.clone(),
-                                output_selection_of(output_name),
-                            );
-                        },
-                        ExprOrigin::Right => {
-                            let name = if !input_schema_right.contains(output_name.as_str()) {
-                                PlSmallStr::from_str(
-                                    output_name
-                                        .strip_suffix(options.args.suffix().as_str())
-                                        .unwrap(),
-                                )
-                            } else {
-                                output_name.clone()
-                            };
-
-                            debug_assert!(input_schema_right.contains(name.as_str()));
-
-                            project_right.insert_merged(name, output_selection_of(output_name));
-                        },
-                        ExprOrigin::Both => unreachable!(),
+                    let selection = output_selection_of(output_name);
+                    if let Some(input_name) = right_output_to_input.get(output_name) {
+                        project_right.insert_merged(input_name.clone(), selection);
+                    } else {
+                        debug_assert!(input_schema_left.contains(output_name));
+                        project_left.insert_merged(output_name.clone(), selection);
                     }
                 }
 
@@ -1677,7 +1631,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                         )];
                         max_horizontal_inputs
                             .push(ExprIR::from_column_name(name.clone(), self.expr_arena));
-                        new_output_schema.insert(name.clone(), DataType::IDX_DTYPE);
+                        new_output_schema.with_column(name.clone(), DataType::IDX_DTYPE);
 
                         let select_ir_node = storage.add(IR::Select {
                             input: *input_ir_node,
@@ -1744,6 +1698,9 @@ impl ProjectionPushdownVisitor<'_, '_> {
                 let mut inputs = mem::take(inputs);
                 let strict = options.strict;
                 let hconcat_projected_names = self.names_vec_scratch.get();
+                let prune_strict_inputs = strict
+                    && polars_config::config().projection_pushdown_prune_strict_hconcat_inputs()
+                    && !self.maintain_errors;
 
                 assert_eq!(num_input_edges, inputs.len());
 
@@ -1765,6 +1722,10 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     'set_keep: {
                         if input_schema_arc.is_empty() {
+                            // A strict concat validates the height of every input, so keep a
+                            // zero-column one like any other, unless
+                            // `POLARS_PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS` is set.
+                            keep = strict && !prune_strict_inputs;
                             break 'set_keep;
                         }
 
@@ -1776,11 +1737,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                         );
 
                         if hconcat_projected_names.len() == base_new_names_len {
-                            if strict
-                                && polars_config::config()
-                                    .projection_pushdown_prune_strict_hconcat_inputs()
-                                && !self.maintain_errors
-                            {
+                            if prune_strict_inputs {
                                 break 'set_keep;
                             }
 
@@ -2019,7 +1976,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                     for (name, selection) in predicate_selection.drain(..) {
                         Arc::make_mut(&mut scan_projected_schema)
-                            .insert(name.clone(), scan_schema.get(&name).unwrap().clone());
+                            .with_column(name.clone(), scan_schema.get(&name).unwrap().clone());
                         if select_fields {
                             scan_selection.insert_merged(name, selection);
                         }
@@ -2634,8 +2591,7 @@ fn scan_supports_field_selection(
         // Expanded after projection pushdown (`pl.scan_delta`, `pl.scan_iceberg`), keeping the
         // field selection; an expansion that can't read it is narrowed after the scan
         // (`narrow_expanded_dataset_scan`).
-        #[cfg(feature = "python")]
-        FileScanIR::PythonDataset { .. } => true,
+        FileScanIR::Dataset { .. } => true,
         _ => false,
     }
 }
@@ -2643,7 +2599,6 @@ fn scan_supports_field_selection(
 /// After a dataset scan at `node` is expanded: if the expanded source can't read the field
 /// selection made for it (e.g. a Python scan fallback), the selection is cleared and the scan's
 /// output narrowed by a `select` above it, keeping the pruned dtypes the plan was made with.
-#[cfg(feature = "python")]
 pub(super) fn narrow_expanded_dataset_scan(
     node: Node,
     ir_arena: &mut Arena<IR>,
@@ -2660,7 +2615,7 @@ pub(super) fn narrow_expanded_dataset_scan(
         return;
     };
     if unified_scan_args.field_selection.is_none()
-        || (!matches!(scan_type.as_ref(), FileScanIR::PythonDataset { .. })
+        || (!matches!(scan_type.as_ref(), FileScanIR::Dataset { .. })
             && scan_supports_field_selection(scan_type, unified_scan_args))
     {
         return;
@@ -2744,6 +2699,23 @@ fn set_scan_projection(
         Arc::make_mut(&mut file_info.schema).shift_remove(&name);
     }
 
+    if let Some(name) = unified_scan_args
+        .file_row_position
+        .take_if(|name| !projection_schema.contains(name))
+    {
+        Arc::make_mut(&mut file_info.schema).shift_remove(&name);
+    }
+
+    if let Some(file_ids) = (unified_scan_args.source_metadata.file_ids.as_ref())
+        .filter(|f| !projection_schema.contains(&f.name))
+    {
+        Arc::make_mut(&mut file_info.schema).shift_remove(&file_ids.name);
+    }
+
+    // Unread lineage names stay in the schema: they can name file columns.
+    (unified_scan_args.source_metadata).retain_columns(|name| projection_schema.contains(name));
+
+    let unread: Vec<&PlSmallStr> = unified_scan_args.unread_derived_columns().collect();
     unified_scan_args.projection = Some(
         projection_schema
             .iter_names()
@@ -2760,7 +2732,7 @@ fn set_scan_projection(
                     return false;
                 }
 
-                true
+                !unread.contains(name)
             })
             .cloned()
             .collect(),
@@ -2776,7 +2748,7 @@ fn small_dummy_column(name: PlSmallStr, height: usize) -> Column {
     // Prefer 0-field struct if possible, as it doesn't need validity allocation when
     // materialized.
     #[cfg(feature = "dtype-struct")]
-    let dtype = DataType::Struct(Vec::new());
+    let dtype = DataType::Struct(Default::default());
     #[cfg(not(feature = "dtype-struct"))]
     let dtype = DataType::Null;
 
@@ -2822,6 +2794,8 @@ fn extract_len_nodes(
 
             // References the data of the input frame.
             AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => return false,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructField(_) => return false,
 
@@ -2830,6 +2804,8 @@ fn extract_len_nodes(
             AExpr::Eval { .. } | AExpr::Over { .. } => return false,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructEval { .. } => return false,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch { .. } => return false,
             #[cfg(feature = "dynamic_group_by")]
             AExpr::Rolling { .. } => return false,
 

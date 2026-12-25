@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from decimal import Decimal as D
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import polars as pl
-from polars.exceptions import SQLInterfaceError, SQLSyntaxError
+from polars.exceptions import DuplicateError, SQLInterfaceError, SQLSyntaxError
 from polars.testing import assert_frame_equal
 from tests.unit.sql.asserts import assert_sql_matches
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 # ---------------------------------------------------------------------------------
 # NOTE: 'UNNEST' is available as both a table function and a select-level function
@@ -134,6 +138,17 @@ def test_unnest_select_expressions() -> None:
     )
 
 
+def test_unnest_empty_or_null_list() -> None:
+    # as in Postgres and DuckDB: an empty or NULL list gives no row, a NULL element does
+    df = pl.DataFrame({"id": [1, 2, 3, 4], "xs": [[10, 11], [], None, [None]]})
+    expected = pl.DataFrame({"id": [1, 1, 4], "x": [10, 11, None]})
+    for query in [
+        "SELECT id, UNNEST(xs) AS x FROM self ORDER BY id, x",
+        "SELECT id, x FROM self CROSS JOIN UNNEST(xs) AS u(x) ORDER BY id, x",
+    ]:
+        assert_sql_matches(df, query=query, compare_with="duckdb", expected=expected)
+
+
 def test_unnest_aggregates() -> None:
     df = pl.DataFrame({"a": [i // 100 for i in range(1, 1000)]})
     query = """
@@ -196,3 +211,135 @@ def test_unnest_select_height_filter_order_by() -> None:
         ),
         pl.Series("list", [4, 5, 6, 1, 2, 3]).to_frame(),
     )
+
+
+def test_unnest_with_ordinality() -> None:
+    # as in Postgres: the 1-based position of each element in its list
+    df = pl.DataFrame({"id": [1, 2], "xs": [["a", "b"], ["c"]]})
+    res = df.sql(
+        "SELECT id, x, n FROM self "
+        "CROSS JOIN UNNEST(xs) WITH ORDINALITY AS u(x, n) ORDER BY id, n"
+    )
+    assert res.rows() == [(1, "a", 1), (1, "b", 2), (2, "c", 1)]
+    res = pl.sql(
+        "SELECT * FROM UNNEST(ARRAY['x', 'y']) WITH ORDINALITY AS t(v, pos)",
+        eager=True,
+    )
+    assert res.rows() == [("x", 1), ("y", 2)]
+    # a fixed-size array, and a name that is a column already, which is refused
+    df = pl.DataFrame({"ordinality": [9], "xs": [[1, 2]]}).cast(
+        {"xs": pl.Array(pl.Int64, 2)}
+    )
+    query = "SELECT x, n FROM self CROSS JOIN UNNEST(xs) WITH ORDINALITY AS u(x, n)"
+    assert df.sql(query).rows() == [(1, 1), (2, 2)]
+    with pytest.raises(SQLInterfaceError, match="is a column already"):
+        df.sql("SELECT * FROM self CROSS JOIN UNNEST(xs) WITH ORDINALITY AS u(x)")
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT COUNT(DISTINCT k.a) FROM t k CROSS JOIN UNNEST(k.a) AS u(a)",
+            [(2,)],
+        ),
+        (
+            "SELECT k.a, u.a FROM t k CROSS JOIN UNNEST(k.a) AS u(a)",
+            [([1, 2], 1), ([1, 2], 2), ([2, 3], 2), ([2, 3], 3)],
+        ),
+        (
+            "SELECT k.a, u.x FROM t k CROSS JOIN UNNEST(k.a) AS u(x) WHERE u.x = k.id",
+            [([1, 2], 1), ([2, 3], 2)],
+        ),
+        (
+            "SELECT k.* FROM t k CROSS JOIN UNNEST(k.a) AS u(a) WHERE a = 1",
+            [(1, [1, 2], [7])],
+        ),
+        (
+            "SELECT k.a, SUM(u.a) FROM t k CROSS JOIN UNNEST(k.a) AS u(a) GROUP BY k.a",
+            [([1, 2], 3), ([2, 3], 5)],
+        ),
+        # A name that another column has.
+        (
+            "SELECT k.id, u.id FROM t k CROSS JOIN UNNEST(k.a) AS u(id)",
+            [(1, 1), (1, 2), (2, 2), (2, 3)],
+        ),
+        # The same list twice, and the list of another relation.
+        (
+            """
+            SELECT k.a, u.a, w.a FROM t k CROSS JOIN UNNEST(k.a) AS u(a)
+            CROSS JOIN UNNEST(k.a) AS w(a) WHERE u.a < w.a
+            """,
+            [([1, 2], 1, 2), ([2, 3], 2, 3)],
+        ),
+        (
+            """
+            SELECT k.a, p.a, u.a FROM t k JOIN p ON k.id = p.id
+            CROSS JOIN UNNEST(p.a) AS u(a)
+            """,
+            [([1, 2], [4], 4), ([2, 3], [5, 6], 5), ([2, 3], [5, 6], 6)],
+        ),
+        (
+            "SELECT k.a, p.a, u.a FROM t k JOIN p USING (id) CROSS JOIN UNNEST(k.b) AS u(a)",
+            [([1, 2], [4], 7), ([2, 3], [5, 6], 8)],
+        ),
+        # The same list twice in one UNNEST.
+        (
+            "SELECT u.id, u.x, k.a FROM t k CROSS JOIN UNNEST(k.a, k.a) AS u(id, x)",
+            [(1, 1, [1, 2]), (2, 2, [1, 2]), (2, 2, [2, 3]), (3, 3, [2, 3])],
+        ),
+        (
+            """
+            SELECT x, y, z, n FROM t k
+            CROSS JOIN UNNEST(a, k.a, a) WITH ORDINALITY AS u(x, y, z, n)
+            """,
+            [(1, 1, 1, 1), (2, 2, 2, 1), (2, 2, 2, 2), (3, 3, 3, 2)],
+        ),
+        # Read by a subquery.
+        (
+            """
+            SELECT k.id, (SELECT COUNT(*) FROM p WHERE p.id = u.a) AS n,
+                   (SELECT COUNT(*) FROM t j WHERE j.a = k.a) AS m
+            FROM t k CROSS JOIN UNNEST(k.a) AS u(a)
+            """,
+            [(1, 1, 1), (1, 1, 1), (2, 0, 1), (2, 1, 1)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_unnest_qualified_columns(
+    query: str, expected: list[tuple[Any, ...]], engine: EngineType
+) -> None:
+    frames = {
+        "t": pl.LazyFrame({"id": [1, 2], "a": [[1, 2], [2, 3]], "b": [[7], [8]]}),
+        "p": pl.LazyFrame({"id": [1, 2], "a": [[4], [5, 6]]}),
+    }
+    result = pl.SQLContext(frames).execute(query).collect(engine=engine)
+    assert sorted(result.rows()) == expected
+
+
+def test_unnest_wildcard_and_struct_items() -> None:
+    df = pl.DataFrame({"id": [1], "s": [[{"k": 5}, {"k": 6}]]})
+    # The values take the place of the list in `*`.
+    res = df.sql("SELECT * FROM self CROSS JOIN UNNEST(self.s) AS s ORDER BY s.k")
+    assert res.rows() == [(1, {"k": 5}), (1, {"k": 6})]
+    res = df.sql("SELECT self.s, s.k FROM self CROSS JOIN UNNEST(self.s) AS s")
+    assert sorted(res["k"]) == [5, 6]
+    assert res["s"].to_list() == [[{"k": 5}, {"k": 6}]] * 2
+
+
+def test_unnest_repeated_list_without_column_names() -> None:
+    df = pl.DataFrame({"a": [[1, 2]]})
+    with pytest.raises(DuplicateError, match="column 'a' is duplicate"):
+        df.sql("SELECT * FROM self CROSS JOIN UNNEST(self.a, self.a) AS u")
+
+
+def test_wildcard_keeps_columns_named_like_hidden_ones() -> None:
+    df = pl.DataFrame({"__POLARS_HIDDEN_FROM_id": [7], "b": [8]})
+    assert df.sql("SELECT * FROM self").rows() == [(7, 8)]
+
+
+def test_unnest_ambiguous_column() -> None:
+    df = pl.DataFrame({"id": [1], "a": [[1, 2]]})
+    with pytest.raises(SQLInterfaceError, match="ambiguous reference to column"):
+        df.sql("SELECT id FROM self CROSS JOIN UNNEST(self.a) AS u(id)")

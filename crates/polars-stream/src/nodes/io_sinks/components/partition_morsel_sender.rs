@@ -6,11 +6,14 @@ use polars_error::PolarsResult;
 use polars_plan::dsl::file_provider::FileProviderArgs;
 use polars_utils::IdxSize;
 
+use crate::nodes::io_sinks::components::arrow_map_split::ArrowMapSplit;
 use crate::nodes::io_sinks::components::error_capture::ErrorCapture;
 use crate::nodes::io_sinks::components::file_sink::FileSinkPermit;
 use crate::nodes::io_sinks::components::hstack_columns::HStackColumns;
 use crate::nodes::io_sinks::components::partition_sink_starter::PartitionSinkStarter;
-use crate::nodes::io_sinks::components::partition_state::PartitionState;
+use crate::nodes::io_sinks::components::partition_state::{
+    PartitionState, empty_without_dictionaries,
+};
 use crate::nodes::io_sinks::components::sink_morsel::SinkMorsel;
 use crate::nodes::io_sinks::components::size::{
     NonZeroRowCountAndSize, RowCountAndSize, SplitMode, TargetSinkMorselSize,
@@ -21,6 +24,7 @@ pub struct PartitionMorselSender {
     pub target_sink_morsel_size: TargetSinkMorselSize,
     pub file_size_limit: NonZeroRowCountAndSize,
     pub inflight_morsel_semaphore: Arc<tokio::sync::Semaphore>,
+    pub arrow_map_split: Option<ArrowMapSplit>,
     pub open_sinks_semaphore: Arc<tokio::sync::Semaphore>,
     pub partition_sink_starter: PartitionSinkStarter,
     /// For include_key: true
@@ -137,18 +141,13 @@ impl PartitionMorselSender {
                 i64::try_from(num_rows_to_take).unwrap(),
             );
 
-            partition.buffered_rows = remaining;
+            partition.buffered_rows = if remaining.height() == 0 {
+                empty_without_dictionaries(&remaining)
+            } else {
+                remaining
+            };
 
-            let morsel_permit = self
-                .inflight_morsel_semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .unwrap();
-
-            let mut morsel = SinkMorsel::new(df, morsel_permit);
-
-            let morsel_height: IdxSize = IdxSize::try_from(morsel.height()).unwrap();
+            let morsel_height: IdxSize = IdxSize::try_from(df.height()).unwrap();
 
             debug_assert!(
                 self.target_sink_morsel_size.target_num_rows.get()
@@ -161,21 +160,35 @@ impl PartitionMorselSender {
 
             assert!((1..=available_row_capacity.num_rows).contains(&morsel_height));
 
-            if let Some(hstack_keys) = self.hstack_keys.as_ref() {
-                let columns = morsel.df().columns();
-                let height = morsel.height();
-                let new_columns = hstack_keys.hstack_columns_broadcast(
-                    height,
-                    columns,
-                    partition.keys_df.columns(),
-                );
-
-                *morsel.df_mut() = unsafe { DataFrame::new_unchecked(height, new_columns) };
+            // The keys are added before the split, whose arrow dtypes follow the file schema.
+            let df = match self.hstack_keys.as_ref() {
+                Some(hstack_keys) => {
+                    let height = df.height();
+                    let new_columns = hstack_keys.hstack_columns_broadcast(
+                        height,
+                        df.columns(),
+                        partition.keys_df.columns(),
+                    );
+                    unsafe { DataFrame::new_unchecked(height, new_columns) }
+                },
+                None => df,
             };
 
-            if file_sink_task_data.send_morsel(morsel).await.is_err() {
-                let handle = partition.file_sink_task_data.take().unwrap().close();
-                return Err(handle.await.unwrap_err());
+            let mut pieces = ArrowMapSplit::pieces(self.arrow_map_split.as_ref(), df);
+            while pieces.has_next() {
+                let morsel_permit = self
+                    .inflight_morsel_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .unwrap();
+                // Sliced only now, so that a piece is prepared under its own permit.
+                let morsel = SinkMorsel::new(pieces.next().unwrap(), morsel_permit);
+
+                if file_sink_task_data.send_morsel(morsel).await.is_err() {
+                    let handle = partition.file_sink_task_data.take().unwrap().close();
+                    return Err(handle.await.unwrap_err());
+                }
             }
 
             partition.sinked_size = partition

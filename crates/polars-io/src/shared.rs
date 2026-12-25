@@ -60,7 +60,7 @@ pub(crate) fn finish_reader<R: ArrowReader>(
     while let Some(batch) = reader.next_record_batch()? {
         let current_num_rows = num_rows as IdxSize;
         num_rows += batch.len();
-        let mut df = DataFrame::from(batch);
+        let mut df = DataFrame::try_from(batch)?;
 
         if let Some(rc) = &row_index {
             unsafe { df.with_row_index_mut(rc.name.clone(), Some(current_num_rows + rc.offset)) };
@@ -93,7 +93,7 @@ pub(crate) fn finish_reader<R: ArrowReader>(
 
     let mut df = {
         if parsed_dfs.is_empty() {
-            DataFrame::empty_with_schema(&Schema::from_arrow_schema(arrow_schema))
+            DataFrame::empty_with_schema(&Schema::from_arrow_schema(arrow_schema)?)
         } else {
             // If there are any rows, accumulate them into a df
             accumulate_dataframes_vertical_unchecked(parsed_dfs)

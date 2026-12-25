@@ -1,4 +1,4 @@
-use bytemuck::Zeroable;
+use num_traits::AsPrimitive;
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::datatypes::ArrowDataType;
@@ -10,7 +10,7 @@ use super::{
     PrimitiveDecoder, UnitDecoderFunction,
 };
 use crate::parquet::encoding::{Encoding, byte_stream_split, delta_bitpacked, hybrid_rle};
-use crate::parquet::error::ParquetResult;
+use crate::parquet::error::{ParquetError, ParquetResult};
 use crate::parquet::page::{DataPage, DictPage, split_buffer, split_plain_buffer_values};
 use crate::parquet::types::{NativeType as ParquetNativeType, decode};
 use crate::read::Filter;
@@ -274,14 +274,19 @@ where
                 );
             },
             (StateTranslation::Plain(values), S::EqualOneOf(needles))
-                if (1..=8).contains(&needles.len()) =>
+                if needles.iter().filter(|n| !n.is_null()).count() <= 8 =>
             {
                 let values = ArrayChunks::new(values).unwrap();
-                let mut needles_array = [<T::AlignedBytes>::zeroed(); 8];
-                for i in 0..8 {
-                    needles_array[i] = needles[i.min(needles.len() - 1)]
-                        .to_aligned_bytes::<T::AlignedBytes>()
-                        .unwrap();
+                // This page has no validity, so a null needle can never match.
+                let mut needles = needles.iter().filter(|n| !n.is_null());
+                let Some(first) = needles.next() else {
+                    pred_true_mask.extend_constant(values.len(), false);
+                    return Ok(true);
+                };
+                let first = first.to_aligned_bytes::<T::AlignedBytes>().unwrap();
+                let mut needles_array = [first; 8];
+                for (slot, needle) in needles_array[1..].iter_mut().zip(needles) {
+                    *slot = needle.to_aligned_bytes::<T::AlignedBytes>().unwrap();
                 }
                 super::plain::predicate::decode_is_in(values, &needles_array, pred_true_mask);
             },
@@ -334,7 +339,7 @@ where
         &mut self,
         mut state: utils::State<'_, Self>,
         decoded: &mut Self::DecodedState,
-        filter: Option<Filter>,
+        mut filter: Option<Filter>,
         _chunks: &mut Vec<Self::Output>,
     ) -> ParquetResult<()> {
         match state.translation {
@@ -371,24 +376,73 @@ where
                     &mut decoded.0,
                 )
             },
-            StateTranslation::DeltaBinaryPacked(decoder) => {
-                let num_rows = decoder.len();
-                let values = decoder.collect::<Vec<i64>>()?;
+            StateTranslation::DeltaBinaryPacked(mut decoder) => {
+                let dfn = self.0.decoder;
+                let num_values = decoder.len();
+                if let Some(Filter::Mask(mask)) = &mut filter {
+                    mask.take_trailing_zeros();
+                }
 
-                let mut i = 0;
-                unspecialized_decode(
-                    num_rows,
-                    || {
-                        use num_traits::AsPrimitive;
-                        let value = values[i];
-                        i += 1;
-                        Ok(self.0.decoder.decode(value.as_()))
-                    },
-                    filter,
-                    state.page_validity,
+                // Decode only the values reached by the filter.
+                let page_validity = dictionary_encoded::constrain_page_validity(
+                    num_values,
+                    state.page_validity.as_ref(),
+                    filter.as_ref(),
+                );
+                let num_needed = match &page_validity {
+                    Some(validity) => validity.set_bits(),
+                    None => filter
+                        .as_ref()
+                        .map_or(num_values, |f| f.max_offset(num_values)),
+                };
+                if num_needed > num_values {
+                    return Err(ParquetError::oos(format!(
+                        "expected at least {num_needed} values in delta-encoded page, found {num_values}"
+                    )));
+                }
+
+                // A null-free prefix can be decoded straight into the output.
+                if page_validity.is_none()
+                    && Filter::opt_num_rows(&filter, num_values) == num_needed
+                {
+                    decoder.collect_n(&mut decoded.0, num_needed, |v| dfn.decode(v.as_()))?;
+                    if state.is_optional {
+                        decoded.1.extend_constant(num_needed, true);
+                    }
+                    return Ok(());
+                }
+
+                let mut values = Vec::<P>::with_capacity(num_needed);
+                decoder.collect_n(&mut values, num_needed, |v| v.as_())?;
+                // Note: plain decoding casts the output vector or expands nulls into a
+                // physical-width scratch vector; place converted or misaligned values
+                // directly in the output to avoid the extra copy.
+                if !D::CAN_TRANSMUTE || align_of::<T>() != align_of::<T::AlignedBytes>() {
+                    let num_rows = page_validity.as_ref().map_or(num_needed, Bitmap::len);
+                    let mut values = values.into_iter();
+                    return unspecialized_decode(
+                        num_rows,
+                        || {
+                            values.next().map(|v| dfn.decode(v)).ok_or_else(|| {
+                                ParquetError::oos("not enough values in delta-encoded page")
+                            })
+                        },
+                        filter,
+                        page_validity,
+                        state.is_optional,
+                        &mut decoded.1,
+                        &mut decoded.0,
+                    );
+                }
+                super::plain::decode(
+                    bytemuck::cast_slice(&values),
                     state.is_optional,
+                    page_validity.as_ref(),
+                    filter,
                     &mut decoded.1,
+                    &mut self.0.intermediate,
                     &mut decoded.0,
+                    dfn,
                 )
             },
         }

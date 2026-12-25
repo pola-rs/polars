@@ -4,7 +4,7 @@ mod probe;
 
 use std::sync::Arc;
 
-use polars_async::executor::{self, TaskMetricAggregator};
+use polars_async::executor;
 use polars_core::config;
 use polars_core::prelude::*;
 use polars_core::runtime::ASYNC;
@@ -19,11 +19,12 @@ use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
 
-use self::build::{BuildState, PartitionBuilder};
-use self::flush::FlushState;
-use self::probe::{FusedPredicate, ProbeState, ProbeTable};
+use self::build::BuildState;
+use self::flush::EquiFlushTable;
+use self::probe::{FusedPredicate, ProbeState};
+use super::flush::FlushState;
 use super::runtime_filter::RuntimeFilters;
-use super::tuning::{BuildStats, JoinTuning};
+use super::tuning::JoinTuning;
 use super::utils::{
     JoinSampleStats, LEFT_BUILD_MARGIN, REF_KEY_RATIO, UNIQUE_BUILD_MARGIN, UNIQUE_KEY_RATIO,
 };
@@ -32,7 +33,7 @@ use super::{
     select_key_columns,
 };
 use crate::expression::StreamExpr;
-use crate::hash_shuffle::store::StoredPartition;
+use crate::metrics::NodeMetricsRegistry;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::in_memory_source::InMemorySourceNode;
 
@@ -41,13 +42,20 @@ struct EquiJoinParams {
     left_is_build: Option<bool>,
     preserve_order_build: bool,
     preserve_order_probe: bool,
-    left_key_schema: Arc<Schema>,
+    left_key_names: PlIndexSet<PlSmallStr>,
     left_key_selectors: Vec<StreamExpr>,
     right_key_selectors: Vec<StreamExpr>,
     left_payload_select: Vec<Option<PlSmallStr>>,
     right_payload_select: Vec<Option<PlSmallStr>>,
     left_payload_schema: Arc<Schema>,
     right_payload_schema: Arc<Schema>,
+    /// The payload columns that are output, as indices into the payload, if only some are: the
+    /// others are only read by the fused predicate and are never gathered into the output.
+    left_output_idx: Option<Arc<[usize]>>,
+    right_output_idx: Option<Arc<[usize]>>,
+    /// The schema of the output columns of each side.
+    left_output_schema: Arc<Schema>,
+    right_output_schema: Arc<Schema>,
     args: JoinArgs,
     fused_predicate: Option<FusedPredicate>,
     // Key filters for the scans below the planned probe side, set once from a
@@ -92,6 +100,25 @@ impl EquiJoinParams {
         self.emit_unmatched(!self.left_is_build.unwrap())
     }
 
+    /// The output schema of the left side, or else the right side.
+    fn output_side_schema(&self, left: bool) -> &Arc<Schema> {
+        if left {
+            &self.left_output_schema
+        } else {
+            &self.right_output_schema
+        }
+    }
+
+    /// The payload columns of the left side, or else the right side, that are output, if only
+    /// some are.
+    fn output_idx(&self, left: bool) -> &Option<Arc<[usize]>> {
+        if left {
+            &self.left_output_idx
+        } else {
+            &self.right_output_idx
+        }
+    }
+
     /// The payload schema of the left side, or else the right side.
     fn payload_schema(&self, left: bool) -> &Arc<Schema> {
         if left {
@@ -102,44 +129,18 @@ impl EquiJoinParams {
     }
 }
 
-/// One hash partition: its stored frames, build frames as input 0 and probe frames as input 1,
-/// and its table while it is in memory.
-struct JoinPartition {
-    stored: StoredPartition,
-    table: Option<ProbeTable>,
-    /// The estimated memory of its table, in bytes.
-    table_bytes: u64,
-}
-
-impl JoinPartition {
-    /// The estimated memory of its table beyond its stored build frames, in bytes.
-    fn net_table_bytes(&self) -> u64 {
-        self.table_bytes.saturating_sub(self.stored.input_size(0))
-    }
-
-    /// Starts building its table from its stored build frames.
-    fn table_builder(
-        &self,
-        table: &dyn IdxTable,
-        params: &EquiJoinParams,
-        stats: &BuildStats,
-    ) -> PartitionBuilder {
-        let schema = params.payload_schema(params.left_is_build.unwrap()).clone();
-        let keys = stats.keys_in(self.stored.num_rows(0)) as usize;
-        PartitionBuilder::new(self.stored.index(), table, schema, keys)
-    }
-}
-
 /// A payload selector contains for each column whether that column should be
 /// included in the payload, and if yes with what name.
+#[allow(clippy::too_many_arguments)]
 fn compute_payload_selector(
     this: &Schema,
     other: &Schema,
-    this_key_schema: &Schema,
-    other_key_schema: &Schema,
+    this_key_names: &PlIndexSet<PlSmallStr>,
+    other_key_names: &PlIndexSet<PlSmallStr>,
     output_schema: &Schema,
     is_left: bool,
     args: &JoinArgs,
+    can_drop_coalesce_keys: bool,
 ) -> PolarsResult<Vec<Option<PlSmallStr>>> {
     let should_coalesce = args.should_coalesce();
 
@@ -148,27 +149,32 @@ fn compute_payload_selector(
             'create_and_return_selector: {
                 let selector = if args.how == JoinType::Right {
                     if is_left {
-                        if should_coalesce && this_key_schema.contains(c) {
+                        if should_coalesce && this_key_names.contains(c) {
                             // Coalesced to RHS output key.
                             None
                         } else {
                             Some(c.clone())
                         }
-                    } else if !other.contains(c)
-                        || (should_coalesce && other_key_schema.contains(c))
+                    } else if !other.contains(c) || (should_coalesce && other_key_names.contains(c))
                     {
                         Some(c.clone())
                     } else {
                         break 'create_and_return_selector;
                     }
-                } else if should_coalesce && this_key_schema.contains(c) {
+                } else if should_coalesce && this_key_names.contains(c) {
                     if is_left {
                         Some(c.clone())
                     } else if args.how == JoinType::Full {
                         // We must keep the right-hand side keycols around for
-                        // coalescing. Note that this bypasses the filter below because of the
-                        // early return.
-                        let key_idx = this_key_schema.index_of(c).unwrap();
+                        // coalescing, whenever the paired left key is kept. Note that this
+                        // bypasses the filter below because of the early return.
+                        let key_idx = this_key_names.get_index_of(c).unwrap();
+                        if can_drop_coalesce_keys {
+                            let left_key = other_key_names.get_index(key_idx).unwrap();
+                            if !output_schema.contains(left_key.as_str()) {
+                                return Ok(None);
+                            }
+                        }
                         let name = format_pl_smallstr!("__POLARS_COALESCE_KEYCOL_{key_idx}");
                         return Ok(Some(name));
                     } else {
@@ -197,7 +203,8 @@ fn compute_payload_selector(
                 )
             }
 
-            Ok(Some(suffixed))
+            // A column that collides is suffixed, so it is only output where the plan kept it.
+            Ok(Some(suffixed).filter(|name| output_schema.contains(name.as_str())))
         })
         .collect()
 }
@@ -502,13 +509,13 @@ impl SampleState {
             "equi-join-left-sample".into(),
             core::mem::take(&mut self.left),
             MorselSeq::default(),
-            state.task_metrics.clone(),
+            state,
         );
         let mut sampled_probe_morsels = BufferedStream::new(
             "equi-join-right-sample".into(),
             core::mem::take(&mut self.right),
             MorselSeq::default(),
-            state.task_metrics.clone(),
+            state,
         );
         if !left_is_build {
             core::mem::swap(&mut sampled_build_morsels, &mut sampled_probe_morsels);
@@ -548,7 +555,7 @@ enum EquiJoinState {
     Sample(SampleState),
     Build(BuildState),
     Probe(ProbeState),
-    Flush(FlushState),
+    Flush(FlushState<EquiFlushTable>),
     EmitUnmatchedBuildInOrder(InMemorySourceNode),
     Done,
 }
@@ -566,10 +573,13 @@ impl EquiJoinNode {
     pub fn new(
         left_input_schema: Arc<Schema>,
         right_input_schema: Arc<Schema>,
-        left_key_schema: Arc<Schema>,
-        right_key_schema: Arc<Schema>,
+        left_key_names: PlIndexSet<PlSmallStr>,
+        right_key_names: PlIndexSet<PlSmallStr>,
         key_encoder: KeyEncoder,
         output_schema: Arc<Schema>,
+        // The output schema before a fused drop: what the fused predicate is compiled against.
+        // Columns missing from `output_schema` are only used for the predicate.
+        candidate_schema: Option<Arc<Schema>>,
         left_key_selectors: Vec<StreamExpr>,
         right_key_selectors: Vec<StreamExpr>,
         fused_predicate: Option<(StreamExpr, Arc<Schema>)>,
@@ -577,7 +587,7 @@ impl EquiJoinNode {
         estimated_rows: Option<[u64; 2]>,
         args: JoinArgs,
         num_pipelines: usize,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> PolarsResult<Self> {
         let sample_limit: usize = polars_config::config()
             .join_sample_limit()
@@ -615,23 +625,32 @@ impl EquiJoinNode {
             MaintainOrderJoin::LeftRight | MaintainOrderJoin::RightLeft
         );
 
+        // Only a fused predicate reads columns the output does not have.
+        debug_assert!(candidate_schema.is_none() || fused_predicate.is_some());
+        let payload_output_schema = candidate_schema.as_ref().unwrap_or(&output_schema);
+        // Key names are deduplicated. Their indices correspond to the join key positions only
+        // when both sides have distinct keys.
+        let can_drop_coalesce_keys = left_key_names.len() == left_key_selectors.len()
+            && right_key_names.len() == right_key_selectors.len();
         let left_payload_select = compute_payload_selector(
             &left_input_schema,
             &right_input_schema,
-            &left_key_schema,
-            &right_key_schema,
-            &output_schema,
+            &left_key_names,
+            &right_key_names,
+            payload_output_schema,
             true,
             &args,
+            can_drop_coalesce_keys,
         )?;
         let right_payload_select = compute_payload_selector(
             &right_input_schema,
             &left_input_schema,
-            &right_key_schema,
-            &left_key_schema,
-            &output_schema,
+            &right_key_names,
+            &left_key_names,
+            payload_output_schema,
             false,
             &args,
+            can_drop_coalesce_keys,
         )?;
 
         // A filter is only published for the side the plan named.
@@ -641,6 +660,35 @@ impl EquiJoinNode {
         let left_payload_schema = Arc::new(select_schema(&left_input_schema, &left_payload_select));
         let right_payload_schema =
             Arc::new(select_schema(&right_input_schema, &right_payload_select));
+
+        let output_idx = |payload_schema: &Schema| {
+            let idx: Vec<usize> = payload_schema
+                .iter_names()
+                .enumerate()
+                .filter(|(_, name)| output_schema.contains(name.as_str()))
+                .map(|(i, _)| i)
+                .collect();
+            (idx.len() != payload_schema.len()).then(|| Arc::from(idx))
+        };
+        let (left_output_idx, right_output_idx) = if candidate_schema.is_some() {
+            (
+                output_idx(&left_payload_schema),
+                output_idx(&right_payload_schema),
+            )
+        } else {
+            (None, None)
+        };
+        let output_side_schema = |schema: &Arc<Schema>, idx: &Option<Arc<[usize]>>| match idx {
+            Some(idx) => Arc::new(
+                idx.iter()
+                    .map(|i| schema.get_at_index(*i).unwrap())
+                    .map(|(name, dtype)| Field::new(name.clone(), dtype.clone()))
+                    .collect::<Schema>(),
+            ),
+            None => schema.clone(),
+        };
+        let left_output_schema = output_side_schema(&left_payload_schema, &left_output_idx);
+        let right_output_schema = output_side_schema(&right_payload_schema, &right_output_idx);
 
         // The ordered probe would evaluate the fused predicate a partition group at a time.
         assert!(fused_predicate.is_none() || args.maintain_order == MaintainOrderJoin::None);
@@ -656,13 +704,17 @@ impl EquiJoinNode {
             left_is_build,
             preserve_order_build,
             preserve_order_probe,
-            left_key_schema,
+            left_key_names,
             left_key_selectors,
             right_key_selectors,
             left_payload_select,
             right_payload_select,
             left_payload_schema,
             right_payload_schema,
+            left_output_idx,
+            right_output_idx,
+            left_output_schema,
+            right_output_schema,
             args,
             fused_predicate,
             runtime_filters,
@@ -685,7 +737,7 @@ impl EquiJoinNode {
                 params.planned_build_left()
             };
             let spill_ctx =
-                MostRecentSpillContext::new("equi-join-sample".into(), task_metrics.clone());
+                metrics.spill_context("equi-join-sample".into(), MostRecentSpillContext::new);
             EquiJoinState::Sample(SampleState::new(only_side, spill_ctx))
         };
 
@@ -693,7 +745,7 @@ impl EquiJoinNode {
             state,
             params,
             table,
-            spill_ctx: MostRecentSpillContext::new("equi-join".into(), task_metrics),
+            spill_ctx: metrics.spill_context("equi-join".into(), MostRecentSpillContext::new),
             tuning: JoinTuning::from_env(),
         })
     }
@@ -775,7 +827,7 @@ impl ComputeNode for EquiJoinNode {
                     );
                     self.state = EquiJoinState::EmitUnmatchedBuildInOrder(src);
                 } else {
-                    let flush = FlushState::new(probe_state, &self.params, &*self.table, state)?;
+                    let flush = FlushState::new(probe_state.flush_input(), &self.params, state)?;
                     self.state = EquiJoinState::Flush(flush);
                 }
             }

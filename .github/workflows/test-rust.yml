@@ -2,10 +2,17 @@ name: Test Rust
 
 on:
   pull_request:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
     paths:
       - crates/**
       - examples/**
       - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/test-rust.yml
   push:
     branches:
@@ -15,6 +22,8 @@ on:
       - crates/**
       - examples/**
       - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
       - .github/workflows/test-rust.yml
 
 concurrency:
@@ -27,6 +36,7 @@ env:
 
 jobs:
   test:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -59,8 +69,11 @@ jobs:
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-delta
+          -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi
+          -p polars-io-ext-host
           -p polars-lazy
           -p polars-ops
           -p polars-parquet
@@ -80,8 +93,11 @@ jobs:
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-delta
+          -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi
+          -p polars-io-ext-host
           -p polars-lazy
           -p polars-ops
           -p polars-parquet
@@ -92,7 +108,13 @@ jobs:
           -p polars-time
           -p polars-utils
 
+      # Default features: `python` builds the extension module. The tests are platform-independent.
+      - name: Run polars-iceberg tests
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        run: cargo test --lib -p polars-iceberg
+
   integration-test:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
@@ -123,6 +145,7 @@ jobs:
         run: cargo test --all-features -p polars --test it
 
   check-features:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -151,6 +174,7 @@ jobs:
         run: cargo check -p pyo3-polars --no-default-features --features pyo3-polars/derive,polars/bigidx
 
   check-dsl-schema:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

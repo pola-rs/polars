@@ -89,15 +89,31 @@ fn exiting() -> bool {
     EXITING.load(Ordering::Acquire)
 }
 
-/// Releases the Python objects dropped without the GIL, which pyo3 queues until this module's
+/// Release the Python objects dropped without the GIL, which pyo3 queues until this module's
 /// next use of it: the host releases plans on its own threads, or with a GIL this module
 /// doesn't know it holds. A scan's live connection (a DuckDB file kept open), connection
 /// factory or credential provider would stay referenced until the next scan.
 pub(crate) fn release_queued_objects() {
     // SAFETY: only reads whether the interpreter exists.
-    if !exiting() && unsafe { pyo3::ffi::Py_IsInitialized() } != 0 {
+    if unsafe { pyo3::ffi::Py_IsInitialized() } == 0 {
+        return;
+    }
+    // BUG: before Python 3.12 this takes the GIL on a thread that doesn't hold it. Python ends
+    // such a thread while it finalizes, which aborts the process inside Rust frames.
+    if holds_gil() || (!IS_TSTATE_THREAD_LOCAL.load(Ordering::Acquire) && !exiting()) {
         Python::attach(|_| {});
     }
+}
+
+/// Set at module init: before Python 3.12 the current thread state is process-wide, and
+/// `PyThreadState_GetDict` returns the GIL holder's dict on any thread.
+pub(crate) static IS_TSTATE_THREAD_LOCAL: AtomicBool = AtomicBool::new(false);
+
+/// Whether this thread holds the GIL; `false` before Python 3.12, where it can't tell.
+fn holds_gil() -> bool {
+    IS_TSTATE_THREAD_LOCAL.load(Ordering::Acquire)
+        // SAFETY: may be called without the GIL; null if this thread doesn't hold it.
+        && !unsafe { pyo3::ffi::PyThreadState_GetDict() }.is_null()
 }
 
 fn exiting_err() -> polars_error::PolarsError {
@@ -144,7 +160,7 @@ impl StreamOwner for NoOwner {}
 fn python_df_to_rust(py_df: &Bound<'_, PyAny>) -> PyResult<PolarsResult<DataFrame>> {
     let stream = take_stream(&py_df.call_method0("__arrow_c_stream__")?)?;
     // SAFETY: Polars' own stream, usable from any thread.
-    let batches = match unsafe { adbc::import_stream(stream, NoOwner) } {
+    let batches = match unsafe { adbc::import_stream(stream, NoOwner, DialectName::Generic) } {
         Ok(b) => b,
         Err(e) => return Ok(Err(e)),
     };
@@ -372,6 +388,33 @@ impl DatabaseSession for PySession {
         Ok(())
     }
 
+    fn converts_mysql_timestamps(&self) -> bool {
+        Python::attach(|py| {
+            self.session
+                .getattr(py, "mysql_converts")
+                .and_then(|v| v.extract::<bool>(py))
+                .unwrap_or(false)
+        })
+    }
+
+    fn time_with_zone_columns(&self) -> Vec<String> {
+        Python::attach(|py| {
+            self.session
+                .getattr(py, "timetz_columns")
+                .and_then(|v| v.extract::<Vec<String>>(py))
+                .unwrap_or_default()
+        })
+    }
+
+    fn bigquery_text_columns(&self) -> Vec<String> {
+        Python::attach(|py| {
+            self.session
+                .getattr(py, "bigquery_text_columns")
+                .and_then(|v| v.extract::<Vec<String>>(py))
+                .unwrap_or_default()
+        })
+    }
+
     fn cancel_handle(&self) -> Option<CancelHandle> {
         if !self.can_cancel {
             return None;
@@ -467,7 +510,7 @@ impl DatabaseSession for PyAdbcSession {
         };
         // SAFETY: a C stream, from the driver or the driver manager's wrapper around it (for
         // ADBC 1.1 errors), never a Python object.
-        let batches = unsafe { adbc::import_stream(stream, owner) }?;
+        let batches = unsafe { adbc::import_stream(stream, owner, self.dialect) }?;
         Ok(adbc::check_batches(self.dialect, batches))
     }
 

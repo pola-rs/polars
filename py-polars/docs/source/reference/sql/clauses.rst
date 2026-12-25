@@ -138,7 +138,10 @@ with ``ORDER BY``, this keeps the first row per group according to the given ord
 
 .. note::
 
-   ``DISTINCT ON`` only supports column names (not arbitrary expressions).
+   ``DISTINCT ON`` expressions follow the rules of ``ORDER BY`` items: an output name or
+   ordinal refers to that output, any other expression to the input columns. Aggregates
+   are not supported as keys; in an aggregate query, a key must be an output name, an
+   ordinal, or an expression over columns named in ``GROUP BY``.
 
 **Example:**
 
@@ -241,27 +244,42 @@ and URLs with ``SQLContext(allow_file_reads=False, allow_file_writes=False)``.
     SELECT * FROM 'data/events.parquet'
     SELECT region, COUNT(*) FROM 'data/sales_*.csv' GROUP BY region
 
+.. _time_travel:
+
 **Time travel:** a table of an attached catalog (see
 :meth:`SQLContext.register_catalog`) can be read as of a snapshot, a branch or tag, or
-a time. The clause follows the table name or its alias, and takes a literal.
+a time. The clause follows the table name or its alias, and takes a literal. Tags and
+branches are made with :ref:`ALTER TABLE <alter_table>`.
 
 * ``[FOR] VERSION AS OF <version>`` or ``AT (VERSION => <version>)``: an integer is a
   snapshot id, a string a branch or tag.
+* ``<table>.branch_<name>`` or ``<table>.tag_<name>`` as the table name: that branch or
+  tag. A table of that name comes first. The table part resolves as any table name, so
+  ``orders.branch_audit`` is a branch of ``orders`` in the current namespace. Columns are
+  qualified by the last part (``branch_audit.id``), or by an alias. A catalog that rejects
+  nested namespaces needs the relative form, with the table's namespace as the current one.
 * ``[FOR] TIMESTAMP AS OF <ts>``, ``FOR SYSTEM_TIME AS OF <ts>`` or
   ``AT (TIMESTAMP => <ts>)``: the snapshot current on the main branch at that time, by
   the commit times in the table's metadata log. A time without a time zone is UTC. For
   a UTC offset, use ``TIMESTAMPTZ '...'`` or a string.
 
-Every spelling means the same. The snapshot's schema is used. A time is refused when
-its snapshot has expired, or when it is older than the metadata log
-(``write.metadata.previous-versions-max``). Only reads can travel: a ``MERGE`` that
-reads its own table as of a version uses those rows as they were, so it can bring back
-deleted rows or overwrite newer values.
+Every spelling means the same. A branch is read with the table's current schema, the
+one writes to it use. A snapshot id, a tag or a time is read with the schema of its
+snapshot. A time is refused when its snapshot has expired, or when it is older than the
+metadata log (``write.metadata.previous-versions-max``). Only reads can travel: a
+``MERGE`` that reads its own table as of a version uses those rows as they were, so it
+can bring back deleted rows or overwrite newer values. On the table a write changes,
+``FOR VERSION AS OF '<branch>'`` names the branch written (see :ref:`INSERT <insert>`).
+
+On a catalog table, an alias that starts with ``@`` (``orders @audit``) needs ``AS``, and a
+name with ``@`` (``orders@audit``) needs quotes (``"orders@audit"``), as ``@`` names a branch
+in other engines.
 
 .. code-block:: sql
 
     SELECT * FROM lake.sales.orders FOR VERSION AS OF 4348393417211393838
     SELECT * FROM lake.sales.orders FOR VERSION AS OF 'end-of-quarter'
+    SELECT * FROM lake.sales.orders.branch_audit
     SELECT * FROM lake.sales.orders o AT (TIMESTAMP => TIMESTAMP '2026-01-01 00:00:00')
 
 .. _join:

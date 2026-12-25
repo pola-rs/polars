@@ -2,6 +2,11 @@ name: Build documentation
 
 on:
   pull_request:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
     paths:
       - docs/**
       - zensical.toml
@@ -11,18 +16,26 @@ on:
       - main
     paths:
       - docs/**
-      - mkdocs.yml
+      - zensical.toml
       - .github/workflows/docs-global.yml
   repository_dispatch:
     types:
       - python-release-docs
   workflow_dispatch:
+    inputs:
+      ref-polars:
+        description: Polars ref (tag or branch) to deploy, `main` to publish unreleased changes (default is the latest release)
+        type: string
+      ref-geopolars:
+        description: GeoPolars ref (tag) to deploy, installed from PyPI (default is the latest release)
+        type: string
 
 env:
   RUSTFLAGS: -C debuginfo=0 # Do not produce debug symbols to keep memory usage down
 
 jobs:
   markdown-link-check:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -34,6 +47,7 @@ jobs:
           folder-path: docs
 
   lint:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -59,11 +73,22 @@ jobs:
           args: format --diff
 
   deploy:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
+      - name: Get latest Python release
+        id: release
+        if: github.event_name == 'workflow_dispatch' && inputs.ref-polars == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName --jq 'map(.tagName | select(startswith("py-"))) | first // error("no Python release found")')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.client_payload.sha }}
+          ref: ${{ inputs.ref-polars || steps.release.outputs.tag || github.event.client_payload.sha }}
 
       - name: Free some disk space (remove unused packages)
         uses: jlumbroso/free-disk-space@v1.3.1
@@ -103,6 +128,19 @@ jobs:
           uv pip install --no-deps -e .
           make build
 
+      - name: Install GeoPolars
+        # `--no-deps` keeps the Polars we just built.
+        env:
+          REF: ${{ inputs.ref-geopolars }}
+        run: uv pip install --no-deps "geopolars${REF:+==${REF#v}}"
+
+      - name: Download GeoPolars guides
+        env:
+          REF: ${{ inputs.ref-geopolars }}
+        run: |
+          VERSION=$(python -c 'from importlib.metadata import version; print(version("geopolars"))')
+          docs/source/_build/scripts/fetch_geo.sh "${REF:-v$VERSION}"
+
       - name: Set up Graphviz
         uses: ts-graphviz/setup-graphviz@v2
 
@@ -127,6 +165,7 @@ jobs:
           # prune build files before publishing to avoid dragging that with us
           rm -rf \
             site/_build/API_REFERENCE_LINKS.yml \
+            site/_build/API_REFERENCE_LINKS.geo.yml \
             site/_build/overrides \
             site/_build/scripts \
             site/_build/snippets \

@@ -145,6 +145,51 @@ def test_show_tables(test_frame: pl.LazyFrame) -> None:
 
 
 @pytest.mark.parametrize(
+    ("query", "names"),
+    [
+        ("SHOW TABLES LIKE 'tbl_'", ["tbl1", "tbl2"]),
+        ("SHOW TABLES ILIKE 'TBL%2'", ["tbl2"]),
+        ("SHOW TABLES LIKE 'TBL%'", []),
+        # As the LIKE operator, a backslash is itself.
+        ("SHOW TABLES LIKE 'a\\b'", ["a\\b"]),
+        # A leading empty statement is skipped.
+        ("; SHOW TABLES LIKE 'ab'", ["ab"]),
+    ],
+)
+def test_show_tables_like(query: str, names: list[str]) -> None:
+    frame = pl.LazyFrame({"k": [1]})
+    ctx = pl.SQLContext({"tbl1": frame, "tbl2": frame, "a\\b": frame, "ab": frame})
+    assert ctx.execute(query, eager=True)["name"].to_list() == names
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        ("SHOW TABLES IN sales", "supported only for attached catalogs"),
+        ("SHOW SCHEMAS", "supported only for attached catalogs"),
+        ("SHOW TABLES WHERE name IN ('x')", "does not support WHERE"),
+        ("SHOW TABLES LIKE 'x' FROM 'y'", "does not support FROM after the pattern"),
+        ("SHOW TABLES LIMIT 1", "does not support LIMIT"),
+        ("SHOW TABLES LIMIT ALL", "does not support LIMIT"),
+        ("SHOW TABLES IN SCHEMA where LIMIT ALL", "does not support LIMIT"),
+        ("SHOW TABLES IN a FROM b", "takes one IN or FROM"),
+        ("SHOW TABLES STARTS WITH 'a'", "does not support STARTS WITH"),
+        ("SHOW TABLES HISTORY", "does not support HISTORY"),
+        ("SHOW TABLES 'x%'", "write LIKE before the pattern"),
+        ("SHOW GLOBAL TABLES", "write `SHOW TABLES`"),
+        ("SHOW TABLES IN schema", "to name a schema 'schema', quote it"),
+        ("SHOW TABLES IN DATABASE db", "IN DATABASE is not supported"),
+        ("SHOW TABLES IN 'sales'", "not a string"),
+        ("SHOW DATABASES", "`SHOW SCHEMAS` lists the schemas"),
+        ("SHOW NAMESPACES", "`SHOW SCHEMAS` lists the schemas"),
+    ],
+)
+def test_show_refused(query: str, match: str) -> None:
+    with pytest.raises(SQLInterfaceError, match=match):
+        pl.SQLContext(frame=pl.LazyFrame({"k": [1]})).execute(query)
+
+
+@pytest.mark.parametrize(
     "truncate_sql",
     [
         "TRUNCATE TABLE frame",
@@ -289,7 +334,7 @@ def test_from_item_alias_is_not_readable_as_a_table(from_item: str) -> None:
 def _execute(ctx: pl.SQLContext[Any], query: str, *, eager_path: bool) -> pl.DataFrame:
     # `CREATE TABLE ... AS` resolves the query eagerly; a plain query is deferred
     if eager_path:
-        ctx.execute(f"CREATE TABLE res AS {query}")
+        ctx.execute(f"CREATE OR REPLACE TABLE res AS {query}")
         query = "SELECT * FROM res"
     return ctx.execute(query, eager=True)
 
@@ -394,7 +439,7 @@ def test_create_temp_table(temp: str) -> None:
         ctx.execute(f"CREATE {temp} TABLE frame AS SELECT 1 AS x")
         assert ctx.execute("SELECT x FROM frame", eager=True).item() == 1
 
-        # an existing table (matched ignoring case) is an error, unlike CREATE TABLE
+        # an existing table (matched ignoring case) is an error
         for sql in (
             f"CREATE {temp} TABLE frame AS SELECT 2 AS x",
             f"CREATE {temp} TABLE FRAME (x INT)",
@@ -418,10 +463,6 @@ def test_create_temp_table(temp: str) -> None:
 @pytest.mark.parametrize(
     ("sql", "error"),
     [
-        (
-            "CREATE OR REPLACE TABLE t AS SELECT 1 AS x",
-            "`CREATE OR REPLACE TABLE` is not supported",
-        ),
         (
             "CREATE OR REPLACE TEMP TABLE IF NOT EXISTS t AS SELECT 1 AS x",
             "cannot be combined",
@@ -534,11 +575,22 @@ def test_relation_name_case_insensitive_ambiguity() -> None:
                 _execute(ctx, query, eager_path=eager_path)
 
 
-def test_create_table_matching_existing_name_ignoring_case() -> None:
-    # CREATE TABLE finds an existing table as FROM does, ignoring case
+def test_create_table_existing() -> None:
+    # only OR REPLACE replaces an existing table (matched ignoring case), never a view
     with pl.SQLContext({"frame": pl.LazyFrame({"x": [1]})}) as ctx:
-        ctx.execute("CREATE TABLE FRAME AS SELECT 2 AS x")
-        assert ctx.tables() == ["frame"]
+        ctx.execute("CREATE VIEW v AS SELECT 1 AS x")
+        for sql in (
+            "CREATE TABLE FRAME AS SELECT 2 AS x",
+            "CREATE OR REPLACE TABLE frame AS SELECT * FROM nosuch",
+            "CREATE OR REPLACE TABLE V AS SELECT 2 AS x",
+        ):
+            with pytest.raises(SQLInterfaceError):
+                ctx.execute(sql)
+        assert ctx.execute("SELECT x FROM frame", eager=True).item() == 1
+        assert ctx.execute("SELECT x FROM v", eager=True).item() == 1
+
+        ctx.execute("CREATE OR REPLACE TABLE FRAME AS SELECT x + 1 AS x FROM frame")
+        assert ctx.tables() == ["frame", "v"]
         assert ctx.execute("SELECT x FROM Frame", eager=True).item() == 2
 
         ctx.execute("CREATE TABLE other LIKE FRAME")
@@ -986,3 +1038,92 @@ def test_delete_reads_no_data() -> None:
     source = pl.LazyFrame({"a": [1, 2]}).map_batches(fail, schema={"a": pl.Int64})
     with pl.SQLContext({"t": source, "u": source}) as ctx:
         ctx.execute("DELETE FROM t WHERE a IN (SELECT a FROM u)")
+
+
+def test_insert_into_registered_table() -> None:
+    with pl.SQLContext() as ctx:
+        ctx.execute("CREATE TABLE t (id INT, name VARCHAR, sold DATE)")
+        ctx.execute("CREATE VIEW v AS SELECT count(*) AS n FROM t")
+        res = ctx.execute(
+            "INSERT INTO t VALUES (1, 'a', DATE '2026-01-02')", eager=True
+        )
+        assert res.height == 1
+
+        # the listed columns, others NULL; a fraction going into an integer rounds
+        ctx.execute("INSERT INTO t (name, id) VALUES ('b', 2.5), ('c', 3.4)")
+        # a query on the table reads it as before the INSERT
+        ctx.execute("INSERT INTO t SELECT id + 10, name, sold FROM t WHERE id = 1")
+        expected = pl.DataFrame(
+            {
+                "id": [1, 3, 3, 11],
+                "name": ["a", "b", "c", "a"],
+                "sold": [date(2026, 1, 2), None, None, date(2026, 1, 2)],
+            },
+            schema={"id": pl.Int32, "name": pl.String, "sold": pl.Date},
+        )
+        assert_frame_equal(ctx.execute("SELECT * FROM t", eager=True), expected)
+        assert ctx.execute("SELECT n FROM v", eager=True).item() == 4
+
+        ctx.execute("INSERT OVERWRITE t (id) VALUES (9)")
+        assert ctx.execute("SELECT id FROM t", eager=True)["id"].to_list() == [9]
+
+
+def test_update_registered_table() -> None:
+    with pl.SQLContext(
+        {"t": pl.LazyFrame({"a": [1, 2, 3], "b": [10, 20, None]})}
+    ) as ctx:
+        res = ctx.execute("UPDATE t SET b = b + 1 WHERE a > 1", eager=True)
+        assert res["b"].to_list() == [10, 21, None]
+
+        # values come from the row before the update; a NULL condition updates nothing
+        ctx.execute("UPDATE t SET a = b, b = a WHERE b > 15")
+        # a fraction going into an integer rounds
+        ctx.execute("UPDATE t AS x SET b = 7.5 WHERE x.b IS NULL")
+        expected = pl.DataFrame({"a": [1, 21, 3], "b": [10, 2, 8]})
+        assert_frame_equal(ctx.execute("SELECT * FROM t", eager=True), expected)
+
+
+@pytest.mark.parametrize(
+    ("statement", "error", "match"),
+    [
+        ("INSERT INTO t VALUES (1, 2)", SQLInterfaceError, "the query gives 2"),
+        ("INSERT INTO t (x) VALUES (1)", pl.exceptions.ColumnNotFoundError, "'x'"),
+        ("INSERT INTO t VALUES ('1')", pl.exceptions.SchemaError, "with CAST"),
+        ("UPDATE t SET a = 'x'", pl.exceptions.SchemaError, "with CAST"),
+        # a VALUES list is computed at the INSERT
+        (
+            "INSERT INTO t VALUES (2147483648)",
+            pl.exceptions.InvalidOperationError,
+            "'a'",
+        ),
+        ("INSERT INTO v VALUES (1)", SQLInterfaceError, "requires a registered"),
+        ("UPDATE v SET a = 1", SQLInterfaceError, "requires a registered"),
+    ],
+)
+def test_insert_update_failure_leaves_table_unchanged(
+    statement: str, error: type[Exception], match: str
+) -> None:
+    with pl.SQLContext({"t": pl.LazyFrame({"a": [1]}, schema={"a": pl.Int32})}) as ctx:
+        ctx.execute("CREATE VIEW v AS SELECT a FROM t")
+        with pytest.raises(error, match=match):
+            ctx.execute(statement)
+        assert ctx.execute("SELECT a FROM t", eager=True)["a"].to_list() == [1]
+
+
+def test_statements_reading_their_own_table() -> None:
+    # an incremental load and a delete that read their own table, repeated: computed at
+    # the statement, so the table's plan does not grow with each of them
+    with pl.SQLContext({"src": pl.LazyFrame({"id": [1, 2, 3, 3]})}) as ctx:
+        ctx.execute("CREATE TABLE t (id BIGINT)")
+        ctx.execute("CREATE VIEW v AS SELECT id FROM t")
+        for _ in range(20):
+            ctx.execute(
+                "INSERT INTO t SELECT DISTINCT id FROM src "
+                "WHERE id NOT IN (SELECT id FROM t)"
+            )
+            ctx.execute("INSERT INTO t SELECT max(id) + 1 FROM v")
+        for _ in range(20):
+            ctx.execute("DELETE FROM t WHERE id IN (SELECT max(id) FROM v)")
+        assert ctx.execute("SELECT id FROM t ORDER BY id", eager=True)[
+            "id"
+        ].to_list() == [1, 2, 3]

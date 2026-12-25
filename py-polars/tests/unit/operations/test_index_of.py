@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -58,12 +59,10 @@ def assert_index_of(
     ).collect().get_column("series").to_list() == [expected_index]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
 def test_float(dtype: pl.DataType) -> None:
     values: list[Any] = [1.5, np.nan, np.inf, 3.0, None, -np.inf, 0.0, -0.0, -np.nan]
-    if dtype == pl.Float32:
-        # Can't pass Python literals to index_of() for Float32
-        values = [(None if v is None else np.float32(v)) for v in values]
 
     series = pl.Series(values, dtype=dtype)
     sorted_series_asc = series.sort(descending=False)
@@ -105,6 +104,7 @@ def test_empty() -> None:
     assert_index_of(series.sort(descending=False), 12)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -216,6 +216,7 @@ def test_randomized(
 ENUM = pl.Enum(["a", "b", "c"])
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("series", "extra_values", "sortable"),
     [
@@ -322,7 +323,7 @@ def test_non_found_correct_type() -> None:
 def test_error_on_multiple_values() -> None:
     with pytest.raises(
         pl.exceptions.ShapeError,
-        match="non-scalar value passed to",
+        match="'element' must be a scalar value in `index_of`",
     ):
         pl.Series("a", [1, 2, 3]).index_of(pl.Series([2, 3]))
 
@@ -362,6 +363,40 @@ def test_categorical(convert_to_literal: bool) -> None:
     ]:
         for value in expected_values:
             assert_index_of(s, value, convert_to_literal=convert_to_literal)
+
+
+@pytest.mark.parametrize(
+    "cats",
+    [
+        None,
+        pl.Categories(),
+        pl.Categories("foo"),
+        pl.Categories("foo", physical=pl.UInt16),
+        pl.Categories("boo"),
+        pl.Categories("foo", "bar"),
+        pl.Categories("foo", "baz"),
+        pl.Categories("foo", "bar", physical=pl.UInt8),
+        pl.Categories.random(),
+    ],
+)
+def test_index_of_absent_string(cats: pl.Categories | None) -> None:
+    dtype = pl.Enum(["a", "b", "c"]) if cats is None else pl.Categorical(cats)
+    absent = str(uuid.uuid4())
+    s = pl.Series("s", ["c", "b", None, "a"], dtype=dtype)[1:]
+    lf = s.to_frame().lazy().with_columns(needle=pl.lit(absent))
+    index_of = pl.col("s").index_of
+    result = lf.select(
+        missing=index_of(pl.col("needle").first()),
+        missing_literal=index_of(absent),
+        known_but_absent=index_of("c"),
+        present=index_of("a"),
+        null=index_of(pl.lit(None, dtype=pl.String)),
+    ).collect()
+    assert result.row(0) == (None, None, None, 2, 1)
+    assert s.index_of(absent) is None
+    if cats is not None:
+        assert "c" in cats
+        assert absent not in cats
 
 
 @pytest.mark.parametrize("value", [0, 0.1])
@@ -470,6 +505,9 @@ def assert_lossy_cast_rejected(
         (pl.Decimal(5, 2), 1, pl.UInt16),
         # Can't fit nanoseconds in milliseconds:
         (pl.Duration("ms"), 1, pl.Duration("ns")),
+        # Naive and time zone aware datetimes:
+        (pl.Datetime("us", "UTC"), datetime(2020, 1, 1), pl.Datetime("us")),
+        (pl.Datetime("us"), datetime(2020, 1, 1), pl.Datetime("us", "UTC")),
         # Arrays that are the wrong length:
         (pl.Array(pl.Int64, 2), [1], pl.Array(pl.Int64, 1)),
         # Struct with wrong number of fields:
@@ -501,6 +539,22 @@ def test_lossy_casts_are_rejected_nested_dtypes() -> None:
         {"key": value},
         pl.Struct({"key": value_dtype}),
     )
+
+
+def test_datetime_time_zones() -> None:
+    naive = pl.Series([datetime(2020, 1, 1, 12), datetime(2020, 1, 1, 13)])
+    amsterdam = naive.dt.replace_time_zone("Europe/Amsterdam")
+    value = pl.lit(datetime(2020, 1, 1, 12))
+
+    assert naive.index_of(value) == 0
+    assert amsterdam.index_of(value.dt.replace_time_zone("Europe/Amsterdam")) == 0
+    # A different zone is matched by instant: 12:00 UTC is 13:00 in Amsterdam.
+    assert amsterdam.index_of(value.dt.replace_time_zone("UTC")) == 1
+
+    with pytest.raises(InvalidOperationError, match="cannot cast losslessly"):
+        amsterdam.index_of(value)
+    with pytest.raises(InvalidOperationError, match="cannot cast losslessly"):
+        naive.index_of(value.dt.replace_time_zone("UTC"))
 
 
 def test_decimal_search_for_int() -> None:

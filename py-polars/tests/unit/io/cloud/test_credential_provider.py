@@ -2,8 +2,10 @@ import io
 import os
 import pickle
 import sys
+import threading
 import uuid
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -13,6 +15,7 @@ import pytest
 import polars as pl
 import polars.io.cloud.credential_provider
 import polars.io.cloud.credential_provider._builder as credential_provider_builder
+from polars.exceptions import ComputeError
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import (
     AutoInit,
@@ -25,6 +28,7 @@ from polars.io.cloud.credential_provider._providers import (
     UserProvidedGCPToken,
 )
 from tests.conftest import PlMonkeyPatch
+from tests.unit.io.cloud.conftest import CountingS3
 
 
 @pytest.mark.parametrize(
@@ -637,6 +641,14 @@ def test_credential_provider_python_builder_cache(
             lambda *a, **kw: provider_init(*a, **kw),
         )
 
+        # Other code in this process may also build AWS providers, so only count
+        # the profiles used here.
+        def init_count() -> int:
+            return sum(
+                c.kwargs.get("profile_name") in ("A", "B")
+                for c in provider_init.call_args_list
+            )
+
         cx.setattr(
             pl.CredentialProviderAWS,
             "retrieve_credentials_impl",
@@ -655,17 +667,17 @@ def test_credential_provider_python_builder_cache(
                 credential_provider="auto",
             )
 
-        assert provider_init.call_count == 0
+        assert init_count() == 0
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 1
+        assert init_count() == 1
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 1
+        assert init_count() == 1
 
         with pytest.raises(OSError):
             pl.scan_parquet(
@@ -678,12 +690,12 @@ def test_credential_provider_python_builder_cache(
                 credential_provider="auto",
             ).collect()
 
-        assert provider_init.call_count == 2
+        assert init_count() == 2
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 2
+        assert init_count() == 2
 
         cx.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
 
@@ -694,12 +706,12 @@ def test_credential_provider_python_builder_cache(
         # +0 due to Rust-side object store cache-hit on build
         # +1 due to Rust-side object store rebuilding on error
 
-        assert provider_init.call_count == 3
+        assert init_count() == 3
 
         with pytest.raises(OSError):
             get_q().collect()
 
-        assert provider_init.call_count == 4
+        assert init_count() == 4
 
     with plmonkeypatch.context() as cx:
         cx.setenv("POLARS_VERBOSE", "1")
@@ -1220,3 +1232,229 @@ def test_cache_user_credential_provider_pickle(
         q.collect()
     capture = capfd.readouterr().err
     assert capture.count("build object-store") == 1  # rebuild only
+
+
+def _process_profile_bucket(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> str:
+    """A new bucket with `f.parquet`, read through a `credential_process` profile."""
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        plmonkeypatch.delenv(name)
+    # Providers that other tests built for the same config are not reused.
+    plmonkeypatch.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        '{"Version": 1, "AccessKeyId": "process-key", "SecretAccessKey": "x"}'
+    )
+    program = f"print(open('{credentials.as_posix()}').read())"
+    config = tmp_path / "config"
+    config.write_text(
+        f"[profile p]\nregion = us-east-1\nendpoint_url = {s3.endpoint}\n"
+        f'credential_process = "{sys.executable}" -c "{program}"\n'
+    )
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_PROFILE", "p")
+
+    bucket = f"b{uuid.uuid4().hex}"
+    s3.client.create_bucket(Bucket=bucket)
+    f = io.BytesIO()
+    pl.DataFrame({"a": [1]}).write_parquet(f)
+    s3.client.put_object(Bucket=bucket, Key="f.parquet", Body=f.getvalue())
+    return bucket
+
+
+@pytest.mark.write_disk
+def test_sql_reads_aws_profile_through_boto3(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    bucket = _process_profile_bucket(s3, tmp_path, plmonkeypatch)
+    logins: set[str] = set()
+    s3.on_request = lambda environ: logins.add(environ.get("HTTP_AUTHORIZATION", ""))
+
+    s3.client.put_object_acl(Bucket=bucket, Key="f.parquet", ACL="public-read")
+    local = tmp_path / "local.parquet"
+    pl.DataFrame({"a": [1]}).write_parquet(local)
+    path = f"s3://{bucket}/f.parquet"
+    url = f"https://{bucket}.s3.us-east-1.amazonaws.com/f.parquet"
+    for paths, expected in [
+        (f"'{path}'", [1]),
+        (f"'{url}'", [1]),
+        (f"['{path}', '{url}']", [1, 1]),
+        # The last one is a plain web address, read without a login.
+        (f"['{url}', '{s3.endpoint}/{bucket}/f.parquet']", [1, 1]),
+        (f"['{path}', '{local.as_uri()}']", [1, 1]),
+        (f"['{local.as_uri()}', '{path}']", [1, 1]),
+    ]:
+        logins.clear()
+        sql = f"SELECT * FROM read_parquet({paths})"
+        out = pl.SQLContext().execute(sql, eager=True)
+        assert out["a"].to_list() == expected
+        if s3.endpoint in paths:
+            logins.remove("")
+        assert logins
+        assert all("Credential=process-key/" in login for login in logins)
+
+    # Without a provider, by choice, also for the cached store.
+    sql = f"SELECT * FROM read_parquet('{path}')"
+    with pl.Config() as config_context:
+        config_context.set_default_credential_provider(None)
+        with pytest.raises(ComputeError, match="`credential_process`"):
+            pl.SQLContext().execute(sql, eager=True)
+    assert pl.SQLContext().execute(sql, eager=True)["a"].to_list() == [1]
+
+
+def test_sql_takes_s3_endpoint_from_region_of_url(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    pytest.importorskip("boto3")
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        plmonkeypatch.delenv(name)
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_ACCESS_KEY_ID", "x")
+    plmonkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "x")
+    plmonkeypatch.setenv("AWS_REGION", "us-east-1")
+    # No request leaves the machine.
+    plmonkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    plmonkeypatch.setenv("POLARS_CLOUD_MAX_RETRIES", "0")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    for other in ["", "'s3://{}/f.parquet', "]:
+        bucket = f"b{uuid.uuid4().hex}"
+        url = f"https://{bucket}.s3.eu-west-1.amazonaws.com/f.parquet"
+        paths = f"[{other.format(bucket)}'{url}']"
+        with pytest.raises(OSError):
+            pl.sql(f"SELECT * FROM read_parquet({paths})", eager=True)
+        err = capfd.readouterr().err
+        assert "Resolved endpoint_url: https://s3.eu-west-1.amazonaws.com" in err
+
+
+def test_sql_keeps_error_of_failed_login(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    pytest.importorskip("boto3")
+    exceptions = pytest.importorskip("botocore.exceptions")
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        plmonkeypatch.delenv(name)
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_PROFILE", "undefined")
+    path = f"s3://b{uuid.uuid4().hex}/f.parquet"
+    with pytest.raises(exceptions.ProfileNotFound):
+        pl.scan_parquet(path).collect()
+    # An exception that takes no message, so it cannot name the statement.
+    with pytest.raises(exceptions.ProfileNotFound):
+        pl.sql(f"SELECT * FROM read_parquet('{path}')", eager=True)
+
+
+@pytest.mark.write_disk
+def test_sql_plan_keeps_default_credential_provider(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    bucket = _process_profile_bucket(s3, tmp_path, plmonkeypatch)
+    sql = f"SELECT * FROM read_parquet('s3://{bucket}/f.parquet')"
+    lf = pl.SQLContext().execute(sql)
+    pickled = pickle.dumps(lf)
+    with pl.Config() as config_context:
+        config_context.set_default_credential_provider(None)
+        unset = pl.SQLContext().execute(sql)
+        assert lf.collect()["a"].to_list() == [1]
+        assert pickle.loads(pickled).collect()["a"].to_list() == [1]
+    with pytest.raises(ComputeError, match="`credential_process`"):
+        unset.collect()
+
+
+@pytest.mark.write_disk
+def test_sql_statements_use_default_credential_provider(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    bucket = _process_profile_bucket(s3, tmp_path, plmonkeypatch)
+    s3.client.put_object(Bucket=bucket, Key="f.csv", Body=b"a\n1\n")
+    logins: list[str] = []
+    s3.on_request = lambda environ: logins.append(environ.get("HTTP_AUTHORIZATION", ""))
+    csv = f"read_csv('s3://{bucket}/f.csv')"
+    ctx = pl.SQLContext(t=pl.LazyFrame(schema={"a": pl.Int64}))
+    ctx.execute(f"CREATE VIEW v AS SELECT * FROM {csv}")
+    for sql in [
+        f"SELECT * FROM 's3://{bucket}/f.csv'",
+        f"SELECT * FROM t WHERE a IN (SELECT a FROM {csv})",
+        f"WITH c AS (SELECT * FROM {csv}) SELECT * FROM c",
+        f"SELECT * FROM t UNION ALL SELECT * FROM {csv}",
+        "SELECT * FROM v",
+        f"SELECT * FROM {csv} WHERE a = $1",
+        f"COPY t FROM 's3://{bucket}/f.csv' (HEADER)",
+        f"COPY t FROM 's3://{bucket}/f.parquet' (FORMAT parquet)",
+        f"COPY (SELECT 1 AS a) TO 's3://{bucket}/out.parquet'",
+    ]:
+        logins.clear()
+        ctx.execute(sql, params=[1] if "$1" in sql else None, eager=True)
+        assert logins, sql
+        assert all("Credential=process-key/" in login for login in logins), sql
+
+
+@pytest.mark.write_disk
+def test_sql_leaves_out_custom_default_credential_provider(
+    s3: CountingS3, tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    bucket = _process_profile_bucket(s3, tmp_path, plmonkeypatch)
+
+    def provider() -> pl.CredentialProviderFunctionReturn:
+        pytest.fail("not used by SQL")
+
+    with pl.Config() as config_context:
+        config_context.set_default_credential_provider(provider)
+        lf = pl.SQLContext().execute(f"SELECT * FROM 's3://{bucket}/f.parquet'")
+        pickled = pickle.dumps(lf)
+        # As with None, not as with "auto".
+        with pytest.raises(ComputeError, match="`credential_process`"):
+            pickle.loads(pickled).collect()
+
+
+@pytest.mark.parametrize("cloud", ["azure", "azure host", "google"])
+def test_sql_uses_storage_key_of_environment(
+    cloud: str, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    pytest.importorskip("google.auth" if cloud == "google" else "azure.identity")
+    logins: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            logins.append(self.headers.get("Authorization", ""))
+            self.send_error(404)
+
+        do_GET = do_HEAD
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    for name in [n for n in os.environ if n.startswith(("AZURE_", "GOOGLE_"))]:
+        plmonkeypatch.delenv(name)
+    name = f"n{uuid.uuid4().hex[:12]}"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        if cloud != "google":
+            path = f"az://{name}/f.parquet"
+            if cloud == "azure host":
+                path = f"abfss://c@{name}.blob.core.windows.net/f.parquet"
+            login = f"SharedKey {name}:"
+            plmonkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", name)
+            plmonkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "a2V5")
+            plmonkeypatch.setenv("AZURE_STORAGE_ENDPOINT", url)
+            plmonkeypatch.setenv("AZURE_ALLOW_HTTP", "true")
+        else:
+            path = f"gs://{name}/f.parquet"
+            login = "Bearer env-token"
+            plmonkeypatch.setenv("GOOGLE_BEARER_TOKEN", "env-token")
+            plmonkeypatch.setenv("GOOGLE_BASE_URL", url)
+            plmonkeypatch.setenv("GOOGLE_ALLOW_HTTP", "true")
+        with pytest.raises(FileNotFoundError):
+            pl.sql(f"SELECT * FROM read_parquet('{path}')", eager=True)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert logins
+    assert all(sent.startswith(login) for sent in logins)

@@ -11,8 +11,6 @@ use chrono::NaiveDateTime;
 #[cfg(feature = "timezones")]
 use chrono::TimeZone;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
-use comfy_table::modifiers::*;
-#[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::presets::*;
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 use comfy_table::*;
@@ -460,6 +458,11 @@ impl Debug for Series {
                 let dt = format!("{}", self.dtype());
                 format_array!(f, self.ext().unwrap(), &dt, self.name(), "Series")
             },
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(_) => {
+                let dt = format!("{}", self.dtype());
+                format_array!(f, self.union().unwrap(), &dt, self.name(), "Series")
+            },
             dt => panic!("{dt:?} not impl"),
         }
     }
@@ -604,7 +607,7 @@ impl Display for DataFrame {
 
             let table_style = std::env::var(FMT_TABLE_FORMATTING).unwrap_or("DEFAULT".to_string());
             let is_utf8 = !table_style.starts_with("ASCII");
-            let preset = match table_style.as_str() {
+            let mut style = match table_style.as_str() {
                 "ASCII_FULL" => ASCII_FULL,
                 "ASCII_FULL_CONDENSED" => ASCII_FULL_CONDENSED,
                 "ASCII_NO_BORDERS" => ASCII_NO_BORDERS,
@@ -653,14 +656,13 @@ impl Display for DataFrame {
                 name_lengths.push(l);
             }
 
+            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
+                style = style.with_rounded_corners();
+            }
             let mut table = Table::new();
             table
-                .load_preset(preset)
+                .load_style(style)
                 .set_content_arrangement(ContentArrangement::Dynamic);
-
-            if is_utf8 && env_is_true(FMT_TABLE_ROUNDED_CORNERS) {
-                table.apply_modifier(UTF8_ROUND_CORNERS);
-            }
             let mut constraints = Vec::with_capacity(n_tbl_cols);
             let mut max_elem_lengths: Vec<usize> = vec![0; n_tbl_cols];
 
@@ -995,7 +997,10 @@ fn fmt_datetime(
     tu: TimeUnit,
     tz: Option<&self::datatypes::TimeZone>,
 ) -> fmt::Result {
-    let ndt = tu.timestamp_to_datetime(v);
+    // (timestamps beyond chrono's range have no calendar form, so show the raw value)
+    let Some(ndt) = tu.timestamp_to_datetime_opt(v) else {
+        return write!(f, "{v}{}", tu.to_ascii());
+    };
     match tz {
         None => std::fmt::Display::fmt(&ndt, f),
         Some(tz) => PlTzAware::new(ndt, tz).fmt(f),
@@ -1187,8 +1192,12 @@ impl Display for AnyValue<'_> {
             AnyValue::StringOwned(v) => write!(f, "{}", format_args!("\"{v}\"")),
             AnyValue::Binary(d) => format_blob(f, d),
             AnyValue::BinaryOwned(d) => format_blob(f, d),
+            // (dates beyond chrono's range have no calendar form, so show the raw days)
             #[cfg(feature = "dtype-date")]
-            AnyValue::Date(v) => write!(f, "{}", date32_to_date(*v)),
+            AnyValue::Date(v) => match date32_to_date_opt(*v) {
+                Some(date) => write!(f, "{date}"),
+                None => write!(f, "{v}d"),
+            },
             #[cfg(feature = "dtype-datetime")]
             AnyValue::Datetime(v, tu, tz) => fmt_datetime(f, *v, *tu, *tz),
             #[cfg(feature = "dtype-datetime")]
@@ -1227,6 +1236,10 @@ impl Display for AnyValue<'_> {
             },
             #[cfg(feature = "dtype-struct")]
             AnyValue::StructOwned(payload) => fmt_struct(f, &payload.0),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::Union(_, v, _) => Display::fmt(v, f),
+            #[cfg(feature = "dtype-union")]
+            AnyValue::UnionOwned(v) => Display::fmt(&v.1, f),
             #[cfg(feature = "dtype-decimal")]
             AnyValue::Decimal(v, _prec, scale) => fmt_decimal(f, *v, *scale),
         }

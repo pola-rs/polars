@@ -18,7 +18,7 @@ fn inv_pow2(n: u8) -> f64 {
 /// somewhere in between HyperLogLog and HyperLogLog++.
 #[derive(Clone)]
 pub struct CardinalitySketch {
-    buckets: [u8; 256],
+    buckets: [u8; Self::NUM_BUCKETS],
 }
 
 impl Default for CardinalitySketch {
@@ -28,9 +28,11 @@ impl Default for CardinalitySketch {
 }
 
 impl CardinalitySketch {
+    pub const NUM_BUCKETS: usize = 256;
+
     pub fn new() -> Self {
         Self {
-            buckets: [0u8; 256],
+            buckets: [0u8; Self::NUM_BUCKETS],
         }
     }
 
@@ -51,8 +53,8 @@ impl CardinalitySketch {
     }
 
     pub fn estimate(&self) -> usize {
-        let m = 256.0;
-        let alpha_m = 0.7123 / (1.0 + 1.079 / m);
+        let m = Self::NUM_BUCKETS as f64;
+        let alpha_m = 0.7213 / (1.0 + 1.079 / m);
 
         let mut sum = 0.0;
         let mut num_zero = 0;
@@ -76,11 +78,11 @@ impl CardinalitySketch {
         }
     }
 
-    pub fn into_state(self) -> [u8; 256] {
+    pub fn into_state(self) -> [u8; Self::NUM_BUCKETS] {
         self.buckets
     }
 
-    pub fn from_state(buckets: [u8; 256]) -> Self {
+    pub fn from_state(buckets: [u8; Self::NUM_BUCKETS]) -> Self {
         Self { buckets }
     }
 }

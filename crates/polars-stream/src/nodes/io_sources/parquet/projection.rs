@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use polars_arrow::datatypes::{ArrowDataType, ArrowSchema};
@@ -11,6 +10,7 @@ use polars_parquet::read::{RowGroupMetadata, n_columns};
 use polars_plan::dsl::{
     CastColumnsPolicy, ExtraColumnsPolicy, FieldSelection, MissingColumnsPolicy, ScanFieldSelection,
 };
+use polars_plan::plans::predicates::null_count_dtype;
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
@@ -87,7 +87,7 @@ pub fn resolve_pruned_fields(
         };
 
         // The dtype the plan expects of the column in this file.
-        let full_dtype = DataType::from_arrow_field(arrow_field);
+        let full_dtype = DataType::from_arrow_field(arrow_field)?;
         let expected_dtype = selection.prune_dtype(&full_dtype);
 
         let first_sizes = metadata
@@ -97,10 +97,10 @@ pub fn resolve_pruned_fields(
             .unwrap_or_default();
         let mut pruner = Pruner::new(&first_sizes);
         let decoded = pruner.prune(arrow_field, selection, 0);
-        let dtype = DataType::from_arrow_field(&selection.prune_arrow_field(arrow_field));
+        let dtype = DataType::from_arrow_field(&selection.prune_arrow_field(arrow_field))?;
 
         let narrow_to = |decoded: &ArrowField, dtype: &DataType| -> PolarsResult<_> {
-            let decoded_dtype = DataType::from_arrow_field(decoded);
+            let decoded_dtype = DataType::from_arrow_field(decoded)?;
             (&decoded_dtype != dtype)
                 .then(|| {
                     ColumnSelectorBuilder {
@@ -217,7 +217,7 @@ pub fn narrow_to_scan_schema(
         let Some(arrow_field) = file_arrow_schema.get(name.as_str()) else {
             continue;
         };
-        let file_dtype = DataType::from_arrow_field(arrow_field);
+        let file_dtype = DataType::from_arrow_field(arrow_field).ok()?;
         let target =
             FieldSelection::of_target_dtype(&file_dtype, scan_dtype).normalize(&file_dtype);
         if target.is_all() {
@@ -512,7 +512,11 @@ pub fn resolve_arrow_field_projections(
                 let Some(resolved_transform) = resolved_transform else {
                     assert_eq!(source_name, output_name);
 
-                    return Ok(ArrowFieldProjection::Plain(arrow_field, pruned));
+                    let dtype = match &pruned {
+                        Some(pruned) => pruned.dtype.clone(),
+                        None => file_schema.get(source_name.as_str()).unwrap().clone(),
+                    };
+                    return Ok(ArrowFieldProjection::Plain(arrow_field, dtype, pruned));
                 };
 
                 // The transform reads the dtype it was resolved with: the file's, or a pruned one
@@ -540,11 +544,15 @@ pub fn resolve_arrow_field_projections(
                     )?
                 };
 
+                let transform = resolved_transform.attach_transforms(input);
+                let null_count_transform = transform.null_count_transform();
+
                 Ok(ArrowFieldProjection::Mapped {
                     arrow_field,
                     output_name: output_name.clone(),
                     output_dtype: output_dtype.clone(),
-                    transform: resolved_transform.attach_transforms(input),
+                    transform,
+                    null_count_transform,
                     pruned,
                 })
             },
@@ -559,12 +567,15 @@ pub fn resolve_arrow_field_projections(
 /// `arrow_field` is the field decoded in the first row group.
 #[derive(Debug)]
 pub enum ArrowFieldProjection {
-    Plain(ArrowField, Option<Arc<PrunedField>>),
+    /// The field, the dtype it is read as, and its pruning.
+    Plain(ArrowField, DataType, Option<Arc<PrunedField>>),
     Mapped {
         arrow_field: ArrowField,
         output_name: PlSmallStr,
         output_dtype: DataType,
         transform: ColumnSelector,
+        /// [`ColumnSelector::null_count_transform`] of `transform`.
+        null_count_transform: ColumnSelector,
         pruned: Option<Arc<PrunedField>>,
     },
 }
@@ -573,14 +584,14 @@ impl ArrowFieldProjection {
     #[inline]
     pub fn arrow_field(&self) -> &ArrowField {
         match self {
-            Self::Plain(field, _) => field,
+            Self::Plain(field, ..) => field,
             Self::Mapped { arrow_field, .. } => arrow_field,
         }
     }
 
     pub fn pruned(&self) -> Option<&PrunedField> {
         match self {
-            Self::Plain(_, pruned) | Self::Mapped { pruned, .. } => pruned.as_deref(),
+            Self::Plain(_, _, pruned) | Self::Mapped { pruned, .. } => pruned.as_deref(),
         }
     }
 
@@ -606,16 +617,15 @@ impl ArrowFieldProjection {
 
     pub fn output_name(&self) -> &PlSmallStr {
         match self {
-            Self::Plain(field, _) => &field.name,
+            Self::Plain(field, ..) => &field.name,
             Self::Mapped { output_name, .. } => output_name,
         }
     }
 
-    pub fn output_dtype(&self) -> Cow<'_, DataType> {
+    pub fn output_dtype(&self) -> &DataType {
         match self {
-            Self::Plain(_, Some(pruned)) => Cow::Borrowed(&pruned.dtype),
-            Self::Plain(field, None) => Cow::Owned(DataType::from_arrow_field(field)),
-            Self::Mapped { output_dtype, .. } => Cow::Borrowed(output_dtype),
+            Self::Plain(_, dtype, _) => dtype,
+            Self::Mapped { output_dtype, .. } => output_dtype,
         }
     }
 
@@ -648,16 +658,37 @@ impl ArrowFieldProjection {
                 transform,
                 output_dtype,
                 ..
+            } => apply_selector(transform, column, output_dtype),
+        }
+    }
+
+    /// Like [`Self::apply_transform`], for the `null_count` statistic. Does not apply `narrow`.
+    pub fn apply_null_count_transform(&self, column: Column) -> PolarsResult<Column> {
+        match self {
+            Self::Plain(..) => Ok(column),
+            Self::Mapped {
+                null_count_transform,
+                output_dtype,
+                ..
             } => {
-                let output_height = column.len();
-                let out = transform.select_from_columns(&[column], output_height)?;
-
-                debug_assert_eq!(out.dtype(), output_dtype);
-
-                Ok(out)
+                let nc_dtype = null_count_dtype(output_dtype);
+                apply_selector(null_count_transform, column, &nc_dtype)
             },
         }
     }
+}
+
+fn apply_selector(
+    selector: &ColumnSelector,
+    column: Column,
+    expected_dtype: &DataType,
+) -> PolarsResult<Column> {
+    let output_height = column.len();
+    let out = selector.select_from_columns(&[column], output_height)?;
+
+    debug_assert_eq!(out.dtype(), expected_dtype);
+
+    Ok(out)
 }
 
 #[cfg(test)]

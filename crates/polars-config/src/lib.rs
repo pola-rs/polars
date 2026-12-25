@@ -92,7 +92,11 @@ const OOC_MEMORY_GRANT_FRACTION: &str = "POLARS_OOC_MEMORY_GRANT_FRACTION";
 const DEFAULT_OOC_MEMORY_GRANT_FRACTION: f64 = 0.75;
 
 const OOC_DISK_BUDGET_MB: &str = "POLARS_OOC_DISK_BUDGET_MB";
-const DEFAULT_OOC_DISK_BUDGET_MB: u64 = 64 * 1000; // 64 GB
+/// Sentinel meaning "env var not set", the budget is then derived from the free disk space.
+const OOC_DISK_BUDGET_AUTO: u64 = u64::MAX;
+
+const OOC_MIN_FREE_DISK_MB: &str = "POLARS_OOC_MIN_FREE_DISK_MB";
+const DEFAULT_OOC_MIN_FREE_DISK_MB: u64 = 1000; // 1 GB
 
 const OOC_SPILL_MIN_BYTES: &str = "POLARS_OOC_SPILL_MIN_BYTES";
 const DEFAULT_OOC_SPILL_MIN_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -122,6 +126,12 @@ const DEFAULT_JOIN_SAMPLE_LIMIT: u64 = 10_000_000;
 const JOIN_RUNTIME_FILTERS: &str = "POLARS_JOIN_RUNTIME_FILTERS";
 const DEFAULT_JOIN_RUNTIME_FILTERS: bool = true;
 
+/// The fewest rows the scans under a hash join's probe side must read, together, for the join to
+/// publish a runtime filter to them. A join with one reads its build side before its probe side,
+/// which costs more than skipping parts of smaller scans saves.
+const JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS: &str = "POLARS_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS";
+const DEFAULT_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS: u64 = 1 << 20;
+
 /// Allows pruning of strict hconcat inputs in projection pushdown. This can reduce data loading
 /// but may discard shape errors.
 const PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS: &str =
@@ -146,6 +156,10 @@ const DEFAULT_DISABLE_HTTP_RATE_LIMIT: bool = false;
 
 const HTTP_SKIP_SYSTEM_CERTIFICATES: &str = "POLARS_HTTP_SKIP_SYSTEM_CERTIFICATES";
 const DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES: bool = false;
+
+/// Max number of cached S3, Azure, GCS and external object stores; 0 disables the cache.
+const OBJECT_STORE_CACHE_SIZE: &str = "POLARS_OBJECT_STORE_CACHE_SIZE";
+const DEFAULT_OBJECT_STORE_CACHE_SIZE: u64 = 64;
 
 /// Max number of cached per-origin HTTP object stores; 0 disables the cache.
 const HTTP_STORE_CACHE_SIZE: &str = "POLARS_HTTP_STORE_CACHE_SIZE";
@@ -227,6 +241,7 @@ static KNOWN_OPTIONS: &[&str] = &[
     OOC_MEMORY_PREFETCH_FRACTION,
     OOC_MEMORY_GRANT_FRACTION,
     OOC_DISK_BUDGET_MB,
+    OOC_MIN_FREE_DISK_MB,
     OOC_SPILL_MIN_BYTES,
     OOC_MAX_PARALLEL_SPILL_TASKS,
     OOC_MAX_PARALLEL_PREFETCH_TASKS,
@@ -236,12 +251,14 @@ static KNOWN_OPTIONS: &[&str] = &[
     OOMKILL_THRESHOLD_MB,
     JOIN_SAMPLE_LIMIT,
     JOIN_RUNTIME_FILTERS,
+    JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS,
     PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS,
     DNS_LOG_THRESHOLD_MS,
     NUMA_AWARE,
     NUMA_MOCK_REGIONS,
     DISABLE_HTTP_RATE_LIMIT,
     HTTP_SKIP_SYSTEM_CERTIFICATES,
+    OBJECT_STORE_CACHE_SIZE,
     HTTP_STORE_CACHE_SIZE,
     DIRECT_IO,
     FILE_READ_CONCURRENCY,
@@ -279,6 +296,7 @@ pub struct Config {
     ooc_memory_prefetch_fraction: AtomicU64,
     ooc_memory_grant_fraction: AtomicU64,
     ooc_disk_budget_bytes: AtomicU64,
+    ooc_min_free_disk_bytes: AtomicU64,
     ooc_spill_min_bytes: AtomicU64,
     ooc_max_parallel_spill_tasks: AtomicU64,
     ooc_max_parallel_prefetch_tasks: AtomicU64,
@@ -288,12 +306,14 @@ pub struct Config {
     oomkill_threshold_bytes: AtomicU64,
     join_sample_limit: AtomicU64,
     join_runtime_filters: AtomicBool,
+    join_runtime_filter_min_probe_rows: AtomicU64,
     projection_pushdown_prune_strict_hconcat_inputs: AtomicBool,
     dns_log_threshold_ms: AtomicU64,
     numa_aware: AtomicBool,
     numa_mock_regions: AtomicU64,
     disable_http_rate_limit: AtomicBool,
     http_skip_system_certificates: AtomicBool,
+    object_store_cache_size: AtomicU64,
     http_store_cache_size: AtomicU64,
     direct_io: AtomicBool,
     file_read_concurrency: AtomicU64,
@@ -344,8 +364,9 @@ impl Config {
                 DEFAULT_OOC_MEMORY_PREFETCH_FRACTION.to_bits(),
             ),
             ooc_memory_grant_fraction: AtomicU64::new(DEFAULT_OOC_MEMORY_GRANT_FRACTION.to_bits()),
-            ooc_disk_budget_bytes: AtomicU64::new(
-                DEFAULT_OOC_DISK_BUDGET_MB.saturating_mul(1_000_000),
+            ooc_disk_budget_bytes: AtomicU64::new(OOC_DISK_BUDGET_AUTO),
+            ooc_min_free_disk_bytes: AtomicU64::new(
+                DEFAULT_OOC_MIN_FREE_DISK_MB.saturating_mul(1_000_000),
             ),
             ooc_spill_min_bytes: AtomicU64::new(DEFAULT_OOC_SPILL_MIN_BYTES),
             ooc_max_parallel_spill_tasks: AtomicU64::new(DEFAULT_OOC_MAX_PARALLEL_SPILL_TASKS),
@@ -362,6 +383,9 @@ impl Config {
             ),
             join_sample_limit: AtomicU64::new(DEFAULT_JOIN_SAMPLE_LIMIT),
             join_runtime_filters: AtomicBool::new(DEFAULT_JOIN_RUNTIME_FILTERS),
+            join_runtime_filter_min_probe_rows: AtomicU64::new(
+                DEFAULT_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS,
+            ),
             projection_pushdown_prune_strict_hconcat_inputs: AtomicBool::new(
                 DEFAULT_PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS,
             ),
@@ -371,6 +395,7 @@ impl Config {
             numa_mock_regions: AtomicU64::new(DEFAULT_NUMA_MOCK_REGIONS),
             disable_http_rate_limit: AtomicBool::new(DEFAULT_DISABLE_HTTP_RATE_LIMIT),
             http_skip_system_certificates: AtomicBool::new(DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES),
+            object_store_cache_size: AtomicU64::new(DEFAULT_OBJECT_STORE_CACHE_SIZE),
             http_store_cache_size: AtomicU64::new(DEFAULT_HTTP_STORE_CACHE_SIZE),
             direct_io: AtomicBool::new(DEFAULT_DIRECT_IO),
             file_read_concurrency: AtomicU64::new(DEFAULT_FILE_READ_CONCURRENCY),
@@ -581,7 +606,12 @@ impl Config {
             ),
             OOC_DISK_BUDGET_MB => self.ooc_disk_budget_bytes.store(
                 val.and_then(|x| parse::parse_u64(var, x))
-                    .unwrap_or(DEFAULT_OOC_DISK_BUDGET_MB)
+                    .map_or(OOC_DISK_BUDGET_AUTO, |mb| mb.saturating_mul(1_000_000)),
+                Ordering::Relaxed,
+            ),
+            OOC_MIN_FREE_DISK_MB => self.ooc_min_free_disk_bytes.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_OOC_MIN_FREE_DISK_MB)
                     .saturating_mul(1_000_000),
                 Ordering::Relaxed,
             ),
@@ -635,6 +665,11 @@ impl Config {
                     .unwrap_or(DEFAULT_JOIN_RUNTIME_FILTERS),
                 Ordering::Relaxed,
             ),
+            JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS => self.join_runtime_filter_min_probe_rows.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_JOIN_RUNTIME_FILTER_MIN_PROBE_ROWS),
+                Ordering::Relaxed,
+            ),
             PROJECTION_PUSHDOWN_PRUNE_STRICT_HCONCAT_INPUTS => {
                 self.projection_pushdown_prune_strict_hconcat_inputs.store(
                     val.and_then(|x| parse::parse_bool(var, x))
@@ -665,6 +700,11 @@ impl Config {
             HTTP_SKIP_SYSTEM_CERTIFICATES => self.http_skip_system_certificates.store(
                 val.and_then(|x| parse::parse_bool(var, x))
                     .unwrap_or(DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES),
+                Ordering::Relaxed,
+            ),
+            OBJECT_STORE_CACHE_SIZE => self.object_store_cache_size.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_OBJECT_STORE_CACHE_SIZE),
                 Ordering::Relaxed,
             ),
             HTTP_STORE_CACHE_SIZE => self.http_store_cache_size.store(
@@ -807,7 +847,9 @@ impl Config {
 
     /// Whether a parquet scan, besides its per-column totals, keeps the min, max, null count and
     /// sizes that each sampled row group records. Planners use these to estimate how a column's
-    /// values are distributed across the files, e.g. how many rows a filter keeps.
+    /// values are distributed across the files, e.g. how many rows a filter keeps. With this set,
+    /// a scan that reads the footers of its heavy sources, to split them by row group, also reads
+    /// a sample of the other footers.
     #[inline(always)]
     pub fn scan_chunk_statistics(&self) -> bool {
         self.scan_chunk_statistics.load(Ordering::Relaxed)
@@ -868,9 +910,19 @@ impl Config {
         self.ooc_memory_grant_budget_bytes.load(Ordering::Relaxed)
     }
 
+    /// `POLARS_OOC_DISK_BUDGET_MB`, or `None` if it is not set.
     #[inline(always)]
-    pub fn ooc_disk_budget_bytes(&self) -> u64 {
-        self.ooc_disk_budget_bytes.load(Ordering::Relaxed)
+    pub fn ooc_disk_budget_bytes(&self) -> Option<u64> {
+        match self.ooc_disk_budget_bytes.load(Ordering::Relaxed) {
+            OOC_DISK_BUDGET_AUTO => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    /// The least disk space spilling leaves free in the spill directory.
+    #[inline(always)]
+    pub fn ooc_min_free_disk_bytes(&self) -> u64 {
+        self.ooc_min_free_disk_bytes.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -917,6 +969,12 @@ impl Config {
     }
 
     #[inline(always)]
+    pub fn join_runtime_filter_min_probe_rows(&self) -> u64 {
+        self.join_runtime_filter_min_probe_rows
+            .load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
     pub fn projection_pushdown_prune_strict_hconcat_inputs(&self) -> bool {
         self.projection_pushdown_prune_strict_hconcat_inputs
             .load(Ordering::Relaxed)
@@ -950,6 +1008,11 @@ impl Config {
     #[inline(always)]
     pub fn http_skip_system_certificates(&self) -> bool {
         self.http_skip_system_certificates.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn object_store_cache_size(&self) -> u64 {
+        self.object_store_cache_size.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -1048,7 +1111,7 @@ pub fn get_oomkill_threshold_bytes() -> u64 {
 }
 
 /// `POLARS_OOC_DIRTY_LIMIT_FRACTION` times the total memory: the allocator frees
-/// unused pages before the tracked memory plus those pages would exceed it.
+/// unused pages before the memory it holds would exceed it.
 #[inline(always)]
 pub fn get_ooc_dirty_limit_bytes() -> u64 {
     OOC_DIRTY_LIMIT_BYTES_ATOMIC.load(Ordering::Relaxed)

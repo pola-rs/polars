@@ -229,7 +229,7 @@ impl schemars::JsonSchema for SinkTarget {
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SinkType {
-    Memory,
+    Memory { maintain_order: bool },
     Callback(CallbackSinkType),
     File(FileSinkOptions),
     Partitioned(PartitionedSinkOptions),
@@ -250,7 +250,7 @@ pub struct CallbackSinkType {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SinkTypeIR {
     /// In-memory DataFrame
-    Memory,
+    Memory { maintain_order: bool },
     /// Callback function (e.g. Python `collect_batches()`).
     Callback(CallbackSinkType),
     /// Single file
@@ -360,7 +360,10 @@ impl PartitionStrategyIR {
 impl SinkTypeIR {
     pub(crate) fn shallow_eq(&self, other: &Self, expr_cmp: &impl ExpressionComparator) -> bool {
         match self {
-            Self::Memory => matches!(other, Self::Memory),
+            Self::Memory {
+                maintain_order: lhs,
+            } => matches!(other, Self::Memory { maintain_order: rhs }
+                if lhs == rhs),
             Self::Callback(lhs) => matches!(other, Self::Callback(rhs)
                 if lhs == rhs),
             Self::File(lhs) => matches!(other, Self::File(rhs)
@@ -374,7 +377,7 @@ impl SinkTypeIR {
     pub(crate) fn shallow_hash<H: Hasher>(&self, state: &mut H, expr_hash: &impl ExpressionHasher) {
         std::mem::discriminant(self).hash(state);
         match self {
-            Self::Memory => {},
+            Self::Memory { maintain_order } => maintain_order.hash(state),
             Self::Callback(f) => f.hash(state),
             Self::File(options) => options.hash(state),
             Self::Partitioned(options) => options.shallow_hash(state, expr_hash),
@@ -383,9 +386,17 @@ impl SinkTypeIR {
 }
 
 impl SinkTypeIR {
+    /// Whether the input of this sink runs on the streaming engine, regardless of the selected engine.
+    pub fn always_streaming(&self) -> bool {
+        match self {
+            SinkTypeIR::Memory { .. } | SinkTypeIR::Callback(_) => false,
+            SinkTypeIR::File(_) | SinkTypeIR::Partitioned(_) => true,
+        }
+    }
+
     pub fn maintain_order(&self) -> bool {
         match self {
-            SinkTypeIR::Memory => true,
+            SinkTypeIR::Memory { maintain_order } => *maintain_order,
             SinkTypeIR::Callback(s) => s.maintain_order,
             SinkTypeIR::File(FileSinkOptions {
                 unified_sink_args, ..
@@ -398,7 +409,7 @@ impl SinkTypeIR {
 
     pub fn set_maintain_order(&mut self, maintain_order: bool) {
         match self {
-            SinkTypeIR::Memory => {},
+            SinkTypeIR::Memory { maintain_order: v } => *v = maintain_order,
             SinkTypeIR::Callback(s) => s.maintain_order = maintain_order,
             SinkTypeIR::File(FileSinkOptions {
                 unified_sink_args, ..
@@ -562,12 +573,14 @@ pub struct SinkedPathInfo {
 
 /// Calls `commit(files)` on a Python sink state, with each file as a tuple of
 /// `(path, num_rows, num_bytes, parquet_metadata, partition_keys)`.
+///
+/// Returns the frame that `commit` returns.
 #[cfg(feature = "python")]
-fn commit_sinked_files(
+pub(crate) fn commit_sinked_files(
     format: &str,
-    py_sink_state: pyo3::Py<pyo3::PyAny>,
+    py_sink_state: &pyo3::Py<pyo3::PyAny>,
     args: SinkedPathsCallbackArgs,
-) -> PolarsResult<()> {
+) -> PolarsResult<DataFrame> {
     use pyo3::Python;
 
     Python::attach(|py| {
@@ -611,9 +624,9 @@ fn commit_sinked_files(
             ))?;
         }
 
-        py_sink_state.call_method1(py, intern!(py, "commit"), (py_files,))?;
+        let result = py_sink_state.call_method1(py, intern!(py, "commit"), (py_files,))?;
 
-        PolarsResult::Ok(())
+        crate::plans::python::python_df_to_rust(py, result.into_bound(py))
     })
 }
 
@@ -623,22 +636,10 @@ impl SinkedPathsCallback {
 
         match self {
             Self::IcebergCommit(sink_state) => {
-                feature_gated!("python", {
-                    commit_sinked_files(
-                        "Iceberg",
-                        sink_state.as_ref().clone().into_sink_state_obj()?,
-                        args,
-                    )
-                })
+                feature_gated!("python", sink_state.commit(args).map(drop))
             },
             Self::DeltaCommit(sink_state) => {
-                feature_gated!("python", {
-                    commit_sinked_files(
-                        "Delta",
-                        sink_state.as_ref().clone().into_sink_state_obj()?,
-                        args,
-                    )
-                })
+                feature_gated!("python", sink_state.commit(args).map(drop))
             },
             Self::Callback(CB::Rust(func)) => (func)(args),
             #[cfg(feature = "python")]

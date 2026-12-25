@@ -214,27 +214,42 @@ impl ScalarColumn {
     ///
     /// Returns whether that was possible. `self` is left untouched when it was not.
     pub fn try_append(&mut self, other: &Self) -> bool {
-        // Unequal dtypes either need a cast or must raise.
-        if self.dtype() != other.dtype() {
-            return false;
-        }
-
-        // The value of a length-0 column is unspecified, so it takes on the other's.
-        if other.is_empty() {
-            return true;
-        }
-        if self.is_empty() {
+        // The value of a length-0 column is unspecified, so it takes on the other's, along with
+        // its materialized series.
+        if self.is_empty() && !other.is_empty() && self.dtype() == other.dtype() {
             let name = std::mem::take(&mut self.name);
             *self = other.clone();
             self.rename(name);
             return true;
         }
 
-        if !is_same_value(self.dtype(), self.scalar.value(), other.scalar.value()) {
+        self.try_append_scalar(&other.scalar, other.length)
+    }
+
+    /// Append `length` rows of `scalar` to `self`, keeping it unmaterialized.
+    ///
+    /// Returns whether that was possible. `self` is left untouched when it was not.
+    pub fn try_append_scalar(&mut self, scalar: &Scalar, length: usize) -> bool {
+        // Unequal dtypes either need a cast or must raise.
+        if self.dtype() != scalar.dtype() {
             return false;
         }
 
-        self.length += other.length;
+        if length == 0 {
+            return true;
+        }
+        let Some(new_length) = self.length.checked_add(length) else {
+            return false;
+        };
+        // The value of a length-0 column is unspecified, so it takes on the appended one.
+        if self.is_empty() {
+            self.scalar = scalar.clone();
+        } else if self.dtype().contains_objects() || self.scalar.value() != scalar.value() {
+            // For objects `==` calls into Python, and equal objects need not be the same value.
+            return false;
+        }
+
+        self.length = new_length;
         self.materialized.take();
         true
     }
@@ -368,24 +383,6 @@ impl ScalarColumn {
     }
 }
 
-/// Whether `l` and `r`, both of `dtype`, are the same value and not only equal ones.
-///
-/// For floats `0.0 == -0.0`, and for objects `==` calls into Python, so those are only
-/// treated as the same when that is cheap to prove.
-fn is_same_value(dtype: &DataType, l: &AnyValue, r: &AnyValue) -> bool {
-    match (l, r) {
-        (AnyValue::Null, AnyValue::Null) => true,
-        (AnyValue::Float16(l), AnyValue::Float16(r)) => l.to_bits() == r.to_bits(),
-        (AnyValue::Float32(l), AnyValue::Float32(r)) => l.to_bits() == r.to_bits(),
-        (AnyValue::Float64(l), AnyValue::Float64(r)) => l.to_bits() == r.to_bits(),
-        _ => {
-            let mut eq_is_same = true;
-            dtype.visit_with(|dtype| eq_is_same &= !(dtype.is_float() || dtype.is_object()));
-            eq_is_same && l == r
-        },
-    }
-}
-
 /// [`Series::estimated_size`] of `value` repeated `length` times, as built by
 /// [`Series::new_from_index`].
 ///
@@ -420,12 +417,12 @@ fn estimated_repeated_size(dtype: &DataType, value: &AnyValue, length: usize) ->
             AnyValue::StructOwned(payload) => payload
                 .0
                 .iter()
-                .zip(fields)
-                .map(|(value, field)| estimated_repeated_size(field.dtype(), value, length))
+                .zip(fields.iter_values())
+                .map(|(value, dtype)| estimated_repeated_size(dtype, value, length))
                 .sum::<Option<usize>>()?,
             _ if is_null => {
                 fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|field| estimated_repeated_size(field.dtype(), &AnyValue::Null, length))
                     .sum::<Option<usize>>()?
                     + validity_size

@@ -903,10 +903,11 @@ def test_eager_cse_during_struct_expansion_18411() -> None:
     classes = vc.struct[0]
     counts = vc.struct[1]
     # Check if output is stable
-    assert (
-        df.select(pl.col("foo").replace(classes, counts))
-        == df.select(pl.col("foo").replace(classes, counts))
-    )["foo"].all()
+    with pytest.warns(DeprecationWarning, match="flat expression"):
+        assert (
+            df.select(pl.col("foo").replace(classes, counts))
+            == df.select(pl.col("foo").replace(classes, counts))
+        )["foo"].all()
 
 
 def test_cse_as_struct_19253() -> None:
@@ -1949,6 +1950,25 @@ def test_cspe_nested_user_caches_28945() -> None:
     )
 
 
+@pytest.mark.parametrize("with_columns", [False, True])
+def test_cspe_cache_at_root_31221(with_columns: bool) -> None:
+    lf = pl.LazyFrame({"key": [1, 2], "value": [3, 4]})
+    if with_columns:
+        lf = lf.with_columns(value=pl.col("value") + 1)
+    q = lf.join(lf, on="key").cache()
+
+    assert "CACHE[id:" in q.explain()
+    offset = int(with_columns)
+    expected = pl.DataFrame(
+        {
+            "key": [1, 2],
+            "value": [3 + offset, 4 + offset],
+            "value_right": [3 + offset, 4 + offset],
+        }
+    )
+    assert_frame_equal(q.collect(), expected, check_row_order=False)
+
+
 def test_cse_single_scalar_does_not_broadcast_28407() -> None:
     e = pl.lit(5).abs()
     q = pl.LazyFrame({"a": [1, 2, 3]}).select((e + e).alias("o"))
@@ -2009,6 +2029,8 @@ def test_cse_opaque_python_distinct_config_not_merged() -> None:
         pl.col("a").shuffle(),
         pl.col("a").sample(fraction=1.0, with_replacement=True),
         pl.col("a").rank(method="random"),
+        pl.col("a").rolling_rank(20, method="random"),
+        pl.col("a").rolling_rank_by(pl.int_range(pl.len()), "20i", method="random"),
     ],
 )
 def test_cspe_nondeterministic_not_cached_28733(expr: pl.Expr) -> None:

@@ -6,6 +6,8 @@ use polars_utils::collection::{Collection, CollectionWrap};
 use polars_utils::scratch_vec::ScratchVec;
 
 use crate::dsl::WindowMapping;
+#[cfg(any(feature = "replace", feature = "search_sorted"))]
+use crate::plans::IRFunctionExpr;
 use crate::plans::{AExpr, aexpr_tree_traversal};
 use crate::traversal::visitor::{NodeVisitor, SubtreeVisit};
 
@@ -86,7 +88,7 @@ pub fn aexpr_projection_height_rec_with(
 
 /// Controls how [`ExprHeightVisitor`] resolves the nodes whose height cannot be derived from the
 /// expression alone.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct ExprHeightOptions {
     /// The height reported for a `StructField` reference.
     ///
@@ -111,16 +113,6 @@ pub struct ExprHeightOptions {
     /// [`ExprProjectionHeight::Unknown`]: zipped with a column of one row, a range broadcasts it
     /// to the range's length, which a `Column` height would hide.
     pub range_is_unknown: bool,
-}
-
-impl Default for ExprHeightOptions {
-    fn default() -> Self {
-        Self {
-            struct_field: ExprProjectionHeight::Unknown,
-            structural_unknowns_only: false,
-            range_is_unknown: false,
-        }
-    }
 }
 
 /// Returns whether `aexpr` produces a number of rows that is unrelated to the number of rows of
@@ -314,6 +306,8 @@ pub fn aexpr_projection_height(
 
         Element => H::Column,
         EvalColumn(_) => H::Scalar,
+        #[cfg(feature = "dtype-union")]
+        UnionMatchInput(_) => H::Column,
         #[cfg(feature = "dtype-struct")]
         StructField(_) => H::Unknown,
         Literal(lv) => {
@@ -327,6 +321,9 @@ pub fn aexpr_projection_height(
         Eval { .. } => H::zipped_projection_height(input_heights?.iter().copied()),
         #[cfg(feature = "dtype-struct")]
         StructEval { .. } => input_heights?[0],
+        // Elementwise in the union and its inputs; the arms and default only broadcast.
+        #[cfg(feature = "dtype-union")]
+        UnionMatch { .. } => H::zipped_projection_height(input_heights?.iter().copied()),
 
         Filter { .. } | Slice { .. } | Explode { .. } => H::Unknown,
         Sort { options, .. } if options.limit.is_some() => H::Unknown,
@@ -366,6 +363,25 @@ pub fn aexpr_projection_height(
             }
         },
 
+        // `old` and `new` are lookup tables, imploded by type coercion if they are flat. The
+        // `default` of `replace_strict` can be a column.
+        #[cfg(feature = "replace")]
+        AExpr::Function {
+            function: IRFunctionExpr::Replace | IRFunctionExpr::ReplaceStrict { .. },
+            ..
+        } => {
+            let input_heights = input_heights?;
+            let height = input_heights[0];
+            match input_heights.get(3) {
+                Some(default_height) => height.zip_with(*default_height),
+                None => height,
+            }
+        },
+        #[cfg(feature = "search_sorted")]
+        AExpr::Function {
+            function: IRFunctionExpr::SearchSorted { .. },
+            ..
+        } => input_heights?[1],
         AExpr::Function { options, .. } | AExpr::AnonymousFunction { options, .. } => {
             if options.flags.returns_scalar() {
                 H::Scalar

@@ -257,7 +257,7 @@ impl<'a> IRDotDisplay<'a> {
                 output_schema: _,
                 maintain_order: _,
             } => {
-                let name: &str = (&**scan_type).into();
+                let name = scan_type.name();
                 let path = ScanSourcesDisplay(sources);
                 let with_columns = unified_scan_args
                     .projection
@@ -339,7 +339,7 @@ impl<'a> IRDotDisplay<'a> {
 
                 write_label(f, id, |f| {
                     f.write_str(match payload {
-                        SinkTypeIR::Memory => "SINK (MEMORY)",
+                        SinkTypeIR::Memory { .. } => "SINK (MEMORY)",
                         SinkTypeIR::Callback { .. } => "SINK (CALLBACK)",
                         SinkTypeIR::File { .. } => "SINK (FILE)",
                         SinkTypeIR::Partitioned { .. } => "SINK (PARTITION)",

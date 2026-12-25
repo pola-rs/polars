@@ -18,7 +18,7 @@ impl DslPlan {
     // All schema resolving should be done during conversion to [`IR`].
 
     /// Compute the schema. This requires conversion to [`IR`] and type-resolving.
-    pub fn compute_schema(&self) -> PolarsResult<SchemaRef> {
+    pub fn compute_schema(&self) -> PolarsResult<Arc<Schema>> {
         let mut lp_arena = Default::default();
         let mut expr_arena = Default::default();
         let node = to_alp(
@@ -41,10 +41,10 @@ pub struct FileInfo {
     /// Notes:
     /// - Does not include logical columns like `include_file_path` and row index.
     /// - Always includes all hive columns.
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     /// Stores the schema used for the reader, as the main schema can contain
     /// extra hive columns.
-    pub reader_schema: Option<Either<ArrowSchemaRef, SchemaRef>>,
+    pub reader_schema: Option<Either<ArrowSchemaRef, Arc<Schema>>>,
     /// Plan-time statistics of the source.
     #[cfg_attr(feature = "serde", serde(default))]
     pub stats: ScanStats,
@@ -53,8 +53,8 @@ pub struct FileInfo {
 impl FileInfo {
     /// Constructs a new [`FileInfo`].
     pub fn new(
-        schema: SchemaRef,
-        reader_schema: Option<Either<ArrowSchemaRef, SchemaRef>>,
+        schema: Arc<Schema>,
+        reader_schema: Option<Either<ArrowSchemaRef, Arc<Schema>>>,
         stats: ScanStats,
     ) -> Self {
         Self {
@@ -65,7 +65,7 @@ impl FileInfo {
     }
 
     /// Merge the [`Schema`] of a [`HivePartitions`] with the schema of this [`FileInfo`].
-    pub fn update_schema_with_hive_schema(&mut self, hive_schema: SchemaRef) {
+    pub fn update_schema_with_hive_schema(&mut self, hive_schema: Arc<Schema>) {
         let schema = Arc::make_mut(&mut self.schema);
 
         for field in hive_schema.iter_fields() {
@@ -97,10 +97,10 @@ impl FileInfo {
 }
 
 pub(crate) fn det_join_schema(
-    schema_left: &SchemaRef,
-    schema_right: &SchemaRef,
+    schema_left: &Arc<Schema>,
+    schema_right: &Arc<Schema>,
     options: &JoinOptionsIR,
-) -> PolarsResult<SchemaRef> {
+) -> PolarsResult<Arc<Schema>> {
     let condition = &options.options;
 
     match &options.args.how {
@@ -288,7 +288,7 @@ pub(crate) fn validate_arrow_schema_conversion(
         let pl_struct_series = Series::full_null(
             PlSmallStr::EMPTY,
             0,
-            &DataType::Struct(input_schema.iter_fields().collect()),
+            &DataType::Struct(input_schema.clone().into()),
         );
 
         let arrow_array = pl_struct_series.to_arrow_with_field(
@@ -327,16 +327,16 @@ You may want to try:
 // We don't use an `Arc<Mutex>` because caches should live in different query plans.
 // For that reason we have a specialized deep clone.
 #[derive(Default)]
-pub struct CachedSchema(Mutex<Option<SchemaRef>>);
+pub struct CachedSchema(Mutex<Option<Arc<Schema>>>);
 
-impl AsRef<Mutex<Option<SchemaRef>>> for CachedSchema {
-    fn as_ref(&self) -> &Mutex<Option<SchemaRef>> {
+impl AsRef<Mutex<Option<Arc<Schema>>>> for CachedSchema {
+    fn as_ref(&self) -> &Mutex<Option<Arc<Schema>>> {
         &self.0
     }
 }
 
 impl Deref for CachedSchema {
-    type Target = Mutex<Option<SchemaRef>>;
+    type Target = Mutex<Option<Arc<Schema>>>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -351,7 +351,7 @@ impl Clone for CachedSchema {
 }
 
 impl CachedSchema {
-    pub fn get(&self) -> Option<SchemaRef> {
+    pub fn get(&self) -> Option<Arc<Schema>> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -374,7 +374,7 @@ pub fn get_input(lp_arena: &Arena<IR>, lp_node: Node) -> UnitVec<Node> {
 ///
 /// # Panics
 /// Panics if this `lp_node` does not have inputs and is not a `Scan` or `PythonScan`.
-pub fn get_input_schema(lp_arena: &Arena<IR>, lp_node: Node) -> Cow<'_, SchemaRef> {
+pub fn get_input_schema(lp_arena: &Arena<IR>, lp_node: Node) -> Cow<'_, Arc<Schema>> {
     let inputs = get_input(lp_arena, lp_node);
     if inputs.is_empty() {
         Cow::Borrowed(

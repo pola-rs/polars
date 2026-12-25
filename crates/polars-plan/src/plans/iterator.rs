@@ -85,6 +85,18 @@ macro_rules! push_expr {
                 evaluation.$iter().rev().for_each(|e| $push_owned($c, e));
                 $push($c, expr);
             },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch {
+                expr,
+                arms,
+                default,
+            } => {
+                if let Some(default) = default {
+                    $push($c, default);
+                }
+                arms.$iter().rev().for_each(|(_, e)| $push_owned($c, e));
+                $push($c, expr);
+            },
             Function { input, .. } => input.$iter().rev().for_each(|e| $push_owned($c, e)),
             Explode { input, .. } => $push($c, input),
             #[cfg(feature = "dynamic_group_by")]

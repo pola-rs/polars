@@ -15,6 +15,7 @@ python:
   CredentialProviderAWS: https://docs.pola.rs/api/python/stable/reference/api/polars.CredentialProviderAWS.html
   CredentialProviderAzure: https://docs.pola.rs/api/python/stable/reference/api/polars.CredentialProviderAzure.html
   CredentialProviderGCP: https://docs.pola.rs/api/python/stable/reference/api/polars.CredentialProviderGCP.html
+  CryptoFactory: https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.CryptoFactory.html
   cs.by_name: https://docs.pola.rs/api/python/stable/reference/selectors.html#polars.selectors.by_name
   cs.contains: https://docs.pola.rs/api/python/stable/reference/selectors.html#polars.selectors.contains
   cs.first: https://docs.pola.rs/api/python/stable/reference/selectors.html#polars.selectors.first
@@ -25,6 +26,7 @@ python:
   DataFrame.explode: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.explode.html
   date_range: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.date_range.html
   datetime_range: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.datetime_range.html
+  DecryptionConfiguration: https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.DecryptionConfiguration.html
   describe: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.describe.html
   dtype_of: https://docs.pola.rs/api/python/stable/reference/api/polars.dtype_of.html
   dt.convert_time_zone:
@@ -38,6 +40,7 @@ python:
   dt.to_string: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.dt.to_string.html
   dt.year: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.dt.year.html
   element: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.element.html
+  EncryptionConfiguration: https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.EncryptionConfiguration.html
   Enum: https://docs.pola.rs/api/python/stable/reference/api/polars.datatypes.Enum.html
   estimated_size: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.estimated_size.html
   exclude: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.exclude.html
@@ -84,6 +87,8 @@ python:
   join: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join.html
   join_asof: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join_asof.html
   join_where: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.join_where.html
+  KmsClient: https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.KmsClient.html
+  KmsConnectionConfig: https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.KmsConnectionConfig.html
   lazy: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.lazy.html
   LazyFrame: https://docs.pola.rs/api/python/stable/reference/lazyframe/index.html
   List: https://docs.pola.rs/api/python/stable/reference/api/polars.datatypes.List.html
@@ -102,6 +107,10 @@ python:
   null_count: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.null_count.html
   operators: https://docs.pola.rs/api/python/stable/reference/expressions/operators.html
   over: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.over.html
+  ParquetDecryptionConfig: https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.ParquetDecryptionConfig.html
+  ParquetDecryptionProperties: https://docs.pola.rs/api/python/stable/reference/api/polars.ParquetDecryptionProperties.html
+  ParquetEncryptionConfig: https://docs.pola.rs/api/python/stable/reference/api/polars.io.parquet.encryption.ParquetEncryptionConfig.html
+  ParquetEncryptionProperties: https://docs.pola.rs/api/python/stable/reference/api/polars.ParquetEncryptionProperties.html
   pivot: https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.pivot.html
   prefix: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.name.prefix.html
   rank: https://docs.pola.rs/api/python/stable/reference/expressions/api/polars.Expr.rank.html

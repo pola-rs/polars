@@ -324,15 +324,22 @@ impl SlicePushDown {
                     #[cfg(feature = "json")]
                     FileScanIR::NDJson { .. } => true,
 
-                    #[cfg(feature = "python")]
-                    FileScanIR::PythonDataset { .. } => true,
+                    FileScanIR::Dataset { .. } => true,
 
                     #[cfg(feature = "scan_lines")]
                     FileScanIR::Lines { .. } => true,
 
                     FileScanIR::ExpandedPaths { .. } => false,
 
-                    FileScanIR::ExternalReaderBuilder { .. } => true,
+                    FileScanIR::ExternalReaderBuilder { external } => {
+                        state.is_positive()
+                            || external.counts_match_reads()
+                            // Only the row count is read.
+                            || output_schema
+                                .as_ref()
+                                .unwrap_or(&file_info.schema)
+                                .is_empty()
+                    },
 
                     // TODO: This can be `true` after Anonymous scan dispatches to new-streaming.
                     FileScanIR::Anonymous { .. } => {

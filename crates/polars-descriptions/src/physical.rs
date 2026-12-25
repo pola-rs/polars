@@ -30,6 +30,11 @@ pub enum PhysicalPropsDescription {
     Filter {
         predicate: String,
     },
+    Explode {
+        columns: Vec<String>,
+        empty_as_null: bool,
+        keep_nulls: bool,
+    },
     GatherEvery {
         n: usize,
         offset: usize,
@@ -109,6 +114,8 @@ pub enum PhysicalPropsDescription {
     CrossJoin {
         maintain_order: String,
         suffix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fused_predicate: Option<Vec<String>>,
     },
     EquiJoin {
         how: String,
@@ -180,6 +187,7 @@ pub enum PhysicalPropsDescription {
         has_table_statistics: bool,
         include_file_paths: Option<String>,
         deletion_files_type: Option<String>,
+        row_lineage_columns: Option<Vec<String>>,
         hive_columns: Option<Vec<String>>,
     },
     Multiplexer,
@@ -213,6 +221,10 @@ pub enum PhysicalPropsDescription {
         exprs: Vec<String>,
     },
     Repeat,
+    IntRange {
+        step: i64,
+        dtype: String,
+    },
     Rle,
     RleId,
     Select {

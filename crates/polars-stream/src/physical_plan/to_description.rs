@@ -388,6 +388,31 @@ pub fn phys_props(
             PhysicalPropsDescription::Repeat,
             vec![value.node, repeats.node],
         ),
+        #[cfg(feature = "range")]
+        PhysNodeKind::IntRange {
+            start,
+            end,
+            step,
+            dtype,
+        } => (
+            PhysicalPropsDescription::IntRange {
+                step: *step,
+                dtype: dtype.to_string(),
+            },
+            vec![start.node, end.node],
+        ),
+        PhysNodeKind::Explode {
+            input,
+            columns,
+            options,
+        } => (
+            PhysicalPropsDescription::Explode {
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                empty_as_null: options.empty_as_null,
+                keep_nulls: options.keep_nulls,
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::GatherEvery {
             input, n, offset, ..
         } => (
@@ -497,7 +522,9 @@ pub fn phys_props(
             hive_parts,
             include_file_paths,
             deletion_files,
+            source_metadata,
             table_statistics,
+            output_schema,
             ..
         } => {
             let pre_slice = pre_slice.as_ref().map(|x| x.to_signed_offset_len());
@@ -530,6 +557,12 @@ pub fn phys_props(
                     has_table_statistics: table_statistics.is_some(),
                     include_file_paths: include_file_paths.as_ref().map(ToString::to_string),
                     deletion_files_type: deletion_files.as_ref().map(fmt_from_static_str),
+                    row_lineage_columns: source_metadata.row_lineage.as_ref().map(|l| {
+                        l.column_names()
+                            .filter(|name| output_schema.contains(name))
+                            .map(ToString::to_string)
+                            .collect()
+                    }),
                     hive_columns: hive_parts.as_ref().map(|x| {
                         x.df()
                             .schema()
@@ -575,6 +608,7 @@ pub fn phys_props(
             runtime_filters: _,
             estimated_rows: _,
             key_ranges: _,
+            pre_drop_schema: _,
         } => (
             PhysicalPropsDescription::EquiJoin {
                 how: format!("{}", args.how),
@@ -638,11 +672,14 @@ pub fn phys_props(
             input_left,
             input_right,
             args,
-            ..
+            fused_predicate,
         } => (
             PhysicalPropsDescription::CrossJoin {
                 maintain_order: fmt_from_static_str(args.maintain_order),
                 suffix: args.suffix.as_ref().map(ToString::to_string),
+                fused_predicate: fused_predicate
+                    .as_ref()
+                    .map(|(expr, _)| fmt_exprs(std::slice::from_ref(expr), expr_arena)),
             },
             vec![input_left.node, input_right.node],
         ),

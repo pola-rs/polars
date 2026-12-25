@@ -106,7 +106,9 @@ where
 /// Check if expression is independent from any column.
 pub(crate) fn is_column_independent_aexpr(expr: Node, arena: &Arena<AExpr>) -> bool {
     !has_aexpr(expr, arena, |e| match e {
-        AExpr::Column(_) | AExpr::EvalColumn(_) | AExpr::Len => true,
+        AExpr::Column(_) | AExpr::EvalColumn(_) | AExpr::Element | AExpr::Len => true,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => true,
         #[cfg(feature = "dtype-struct")]
         AExpr::Function {
             input: _,
@@ -246,7 +248,7 @@ where
 {
     let mut expr_arena = Arena::with_capacity(4 * expr.len());
 
-    Schema::try_from_iter_check_duplicates(
+    Schema::try_from_iter_check_duplicates_with(
         expr.iter().map(|expr| {
             let mut field = expr.to_field_amortized(schema, &mut expr_arena)?;
             field.dtype = field.dtype.materialize_unknown(true)?;
@@ -296,24 +298,22 @@ pub(crate) fn expr_irs_to_schema<I: IntoIterator<Item = K>, K: AsRef<ExprIR>>(
     schema: &Schema,
     arena: &Arena<AExpr>,
 ) -> PolarsResult<Schema> {
-    expr.into_iter()
-        .map(|e| {
-            let e = e.as_ref();
-            let field = e.field(schema, arena).map(move |mut field| {
-                // TODO! (can this be removed?)
-                if let Some(name) = e.get_alias() {
-                    field.name = name.clone()
-                }
-                field.dtype = field.dtype.materialize_unknown(true).unwrap();
-                field
-            })?;
-            Ok(field)
-        })
-        .collect()
+    Schema::try_from_iter_check_duplicates(expr.into_iter().map(|e| {
+        let e = e.as_ref();
+        let field = e.field(schema, arena).map(move |mut field| {
+            // TODO! (can this be removed?)
+            if let Some(name) = e.get_alias() {
+                field.name = name.clone()
+            }
+            field.dtype = field.dtype.materialize_unknown(true).unwrap();
+            field
+        })?;
+        Ok(field)
+    }))
 }
 
 /// Concatenate multiple schemas into one, disallowing duplicate field names
-pub fn merge_schemas(schemas: &[SchemaRef]) -> PolarsResult<Schema> {
+pub fn merge_schemas(schemas: &[Arc<Schema>]) -> PolarsResult<Schema> {
     let schema_size = schemas.iter().map(|schema| schema.len()).sum();
     let mut merged_schema = Schema::with_capacity(schema_size);
 
@@ -392,4 +392,20 @@ pub fn structfield_to_column(
         .rewrite(&mut MapStructFields(prefix), expr_arena)
         .unwrap()
         .node()
+}
+
+/// How long a failed query waits for the other resolvers' plugin calls before returning its error.
+/// Such a call runs on a blocking thread that can't be aborted: waiting keeps it from outliving the
+/// query, but a call that never returns would turn a quick error into a hang.
+pub(crate) const RESOLVER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits for the futures of a stream until it ends, at most [`RESOLVER_DRAIN_TIMEOUT`]; returns
+/// whether it gave up (the futures left are dropped).
+pub(crate) async fn drain_bounded<S: futures::Stream + Unpin>(stream: &mut S) -> bool {
+    use futures::StreamExt;
+    tokio::time::timeout(RESOLVER_DRAIN_TIMEOUT, async {
+        while stream.next().await.is_some() {}
+    })
+    .await
+    .is_err()
 }

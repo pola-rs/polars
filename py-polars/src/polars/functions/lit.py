@@ -4,7 +4,6 @@ import contextlib
 import enum
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any, cast
-from zoneinfo import ZoneInfo
 
 import polars._reexport as pl
 from polars._dependencies import (
@@ -24,6 +23,7 @@ from polars.datatypes import (
     Duration,
     Map,
     Object,
+    Union,
     Unknown,
 )
 from polars.datatypes.convert import DataTypeMappings
@@ -103,6 +103,14 @@ def lit(
     elif dtype == Map:
         value_s = pl.Series("literal", [value], dtype=dtype)
         return wrap_expr(plr.lit(value_s._s, allow_object, is_scalar=True))
+    elif dtype == Union and not (
+        isinstance(value, pl.Series)
+        or (_check_for_numpy(value) and isinstance(value, np.ndarray))
+        or (_check_for_torch(value) and isinstance(value, torch.Tensor))
+    ):
+        # A value can't be cast into a union, so the variant is picked when building.
+        value_s = pl.Series("literal", [value], dtype=dtype)
+        return wrap_expr(plr.lit(value_s._s, allow_object, is_scalar=True))
     elif dtype == Unknown:
         dtype = None
 
@@ -118,6 +126,8 @@ def lit(
             time_unit = "us"
 
         # parse time zone
+        from zoneinfo import ZoneInfo
+
         dtype_tz = getattr(dtype, "time_zone", None)
         value_tz = value.tzinfo
         if value_tz is None:

@@ -40,6 +40,27 @@ def write_ipc(df: pl.DataFrame, is_stream: bool, *args: Any, **kwargs: Any) -> A
         return df.write_ipc(*args, **kwargs)
 
 
+def test_read_ipc_stream_duplicate_struct_field_names() -> None:
+    dtype = pa.struct([("a", pa.int64()), ("a", pa.int64())])
+    tbl = pa.table({"x": pa.array([{"a": 1}], type=dtype)})
+    buf = io.BytesIO()
+    with pa.ipc.new_stream(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    with pytest.raises(pl.exceptions.DuplicateError, match="multiple fields"):
+        pl.read_ipc_stream(buf.getvalue())
+
+
+@pytest.mark.parametrize("is_stream", [False, True])
+def test_read_ipc_duplicate_column_names(is_stream: bool) -> None:
+    tbl = pa.table([pa.array([1]), pa.array(["x"])], names=["a", "a"])
+    buf = io.BytesIO()
+    new_writer = pa.ipc.new_stream if is_stream else pa.ipc.new_file
+    with new_writer(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    with pytest.raises(pl.exceptions.DuplicateError, match="column 'a' is duplicate"):
+        read_ipc(is_stream, buf.getvalue())
+
+
 @pytest.mark.parametrize("compression", COMPRESSIONS)
 @given(
     df=dataframes(

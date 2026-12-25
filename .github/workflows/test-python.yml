@@ -2,6 +2,11 @@ name: Test Python
 
 on:
   pull_request:
+    types:
+      - opened
+      - ready_for_review
+      - reopened
+      - synchronize
     paths:
       - Cargo.lock
       - py-polars/**
@@ -14,9 +19,9 @@ on:
       - "1.x"
     paths:
       - Cargo.lock
-      - crates/**
-      - docs/source/src/python/**
       - py-polars/**
+      - docs/source/src/python/**
+      - crates/**
       - .github/workflows/test-python.yml
   # Called by the release workflow, which tests against the released polars-iceberg and
   # polars-database from PyPI.
@@ -27,13 +32,11 @@ on:
         type: string
       polars-iceberg-version:
         description: >
-          Version of polars-iceberg to install from PyPI. If omitted, build polars-iceberg from this
-          repository.
+          Version of polars-iceberg to install from PyPI. If omitted, build polars-iceberg from this repository.
         type: string
       polars-database-version:
         description: >
-          Version of polars-database to install from PyPI. If omitted, build polars-database from
-          this checkout.
+          Version of polars-database to install from PyPI. If omitted, build polars-database from this checkout.
         type: string
 
 concurrency:
@@ -53,16 +56,17 @@ defaults:
 
 jobs:
   test-python:
+    if: ${{ !github.event.pull_request.draft && github.event_name != 'push' }}
     runs-on: ${{ matrix.os }}
-    env:
+    env: &test-python-env
       POLARS_IDEAL_MORSEL_SIZE: ${{ matrix.ideal_morsel_size }}
-      # Slow tests are prohibitively slow with a tiny morsel size.
-      EXTRA_PYTEST_MARKERS: ${{ matrix.ideal_morsel_size < 10 && ' and not slow' || '' }}
+      # Slow tests are prohibitively slow with a tiny morsel size; PRs run them on 3.14 only.
+      EXTRA_PYTEST_MARKERS: ${{ (matrix.ideal_morsel_size < 10 || (github.event_name == 'pull_request' && matrix.python-version != '3.14')) && ' and not slow' || '' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ['3.11', '3.12', '3.13', '3.14', '3.14t']
+        python-version: ['3.11', '3.12', '3.13', '3.14']
         variant: [null]
         ideal_morsel_size: [100000]
         include:
@@ -70,10 +74,6 @@ jobs:
             python-version: '3.14'
             ideal_morsel_size: 100000
             variant: null
-          - os: windows-latest
-            python-version: '3.14'
-            variant: engine_affinity_in_memory
-            ideal_morsel_size: 100000
           - os: ubuntu-latest
             python-version: '3.14'
             variant: null
@@ -83,7 +83,7 @@ jobs:
             variant: engine_affinity_in_memory
             ideal_morsel_size: 100000
 
-    steps:
+    steps: &test-python-steps
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha }}
@@ -94,8 +94,7 @@ jobs:
 
       - name: Enable long paths on Windows
         if: matrix.os == 'windows-latest'
-        shell:
-          powershell
+        shell: powershell
         run: |
           Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -Value 1
 
@@ -117,13 +116,13 @@ jobs:
           echo "VENV=$GITHUB_WORKSPACE/py-polars/.venv" >> $GITHUB_ENV
 
       - name: Install maturin
-        if: matrix.python-version == '3.14t'
+        if: matrix.python-version == '3.15t'
         run: |
           pip install uv
           uv pip install maturin
 
       - name: Install Python dependencies
-        if: matrix.python-version != '3.14t'
+        if: matrix.python-version != '3.15t'
         run: |
           pip install uv
           # Install typing-extensions separately whilst the `--extra-index-url` in `requirements-ci.txt`
@@ -138,6 +137,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           env-vars: ImageVersion
+          shared-key: test-python
           save-if: ${{ github.event_name == 'push' }}
 
       - name: Install Polars
@@ -149,7 +149,7 @@ jobs:
 
       # The plugin is an abi3 extension module, which free-threaded builds cannot load.
       - name: Install polars_iceberg plugin
-        if: matrix.python-version != '3.14t'
+        if: matrix.python-version != '3.15t'
         env:
           POLARS_ICEBERG_VERSION: ${{ inputs.polars-iceberg-version }}
         run: |
@@ -163,7 +163,7 @@ jobs:
 
       # The plugin is an abi3 extension module, which free-threaded builds cannot load.
       - name: Install polars_database plugin
-        if: matrix.python-version != '3.14t'
+        if: matrix.python-version != '3.15t'
         env:
           POLARS_DATABASE_VERSION: ${{ inputs.polars-database-version }}
         run: |
@@ -183,27 +183,49 @@ jobs:
           pytest tests/docs/test_user_guide.py -m docs
 
       - name: Run tests
-        if: github.event_name != 'push' && matrix.python-version != '3.14t' && !matrix.variant
+        if: github.event_name != 'push' && matrix.python-version != '3.15t' && !matrix.variant
         env:
           POLARS_TIMEOUT_MS: 60000
         run: pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS"
 
+      # Tests interop against the minimum supported GeoPolars (lower bound)
+      - name: Get GeoPolars version
+        id: geopolars
+        if: github.event_name != 'push' && matrix.python-version == '3.14' && matrix.os == 'ubuntu-latest' && !matrix.variant
+        uses: ./.github/actions/optional-dependency-version
+        with:
+          package: geopolars
+          extra: geo
+
+      # The only tests that need GeoPolars; PRs run them only when they touch a `geo` path.
+      - name: Run GeoPolars tests
+        if: github.event_name != 'push' && matrix.python-version == '3.14' && matrix.os == 'ubuntu-latest' && !matrix.variant
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GEOPOLARS_VERSION: ${{ steps.geopolars.outputs.version }}
+        run: |
+          if [[ -z "$BASE_SHA" ]] || { git fetch -q --depth=1 origin "$BASE_SHA" && git diff --name-only "$BASE_SHA" HEAD | grep -q geo; }; then
+            uv pip install --no-deps "geopolars==$GEOPOLARS_VERSION"
+            python -c 'import polars.geo'  # importorskip would hide a broken install
+            pytest tests/unit/meta/test_geo.py
+          fi
+
       - name: Run Python tests - POLARS_ENGINE_AFFINITY=in-memory
-        if: github.event_name != 'push' && matrix.python-version != '3.14t' && matrix.variant == 'engine_affinity_in_memory'
+        if: github.event_name != 'push' && matrix.python-version != '3.15t' && matrix.variant == 'engine_affinity_in_memory'
         env:
           POLARS_ENGINE_AFFINITY: in-memory
           POLARS_TIMEOUT_MS: 60000
         run: pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS"
 
       - name: Run tests async reader tests
-        if: github.event_name != 'push' && matrix.os != 'windows-latest' && matrix.python-version != '3.14t' && !matrix.variant
+        if: github.event_name != 'push' && matrix.os != 'windows-latest' && matrix.python-version != '3.15t' && !matrix.variant
         env:
           POLARS_FORCE_ASYNC: 1
           POLARS_TIMEOUT_MS: 60000
         run: pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" tests/unit/io/
 
       - name: Run tests multiscan force empty capabilities
-        if: github.event_name != 'push' && matrix.python-version != '3.14t' && !matrix.variant
+        if: github.event_name != 'push' && matrix.python-version != '3.15t' && !matrix.variant
         env:
           POLARS_FORCE_EMPTY_READER_CAPABILITIES: 1
           POLARS_TIMEOUT_MS: 60000
@@ -214,7 +236,7 @@ jobs:
           pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" tests/unit/io/test_iceberg_plugin_suite.py
 
       - name: Check import without optional dependencies
-        if: github.event_name != 'push' && matrix.os == 'ubuntu-latest' && (matrix.python-version == '3.14' || matrix.python-version == '3.14t')
+        if: github.event_name != 'push' && matrix.os == 'ubuntu-latest' && (matrix.python-version == '3.14' || matrix.python-version == '3.15t')
         run: |
           declare -a deps=("pandas"
           "pyarrow"
@@ -232,3 +254,52 @@ jobs:
             pip uninstall "$d" -y
             python -c 'import polars'
           done
+
+      - name: Run free-threaded tests
+        if: github.event_name != 'push' && matrix.python-version == '3.15t'
+        run: |
+          uv pip install $(grep -E '^(numpy|pandas|pyarrow|pydantic|hypothesis|pytest|pytest-xdist)([<>=!~]|$)' requirements-dev.txt)
+          pytest -n auto -m "not release and not benchmark and not docs$EXTRA_PYTEST_MARKERS" tests/unit/constructors tests/unit/operations/test_comparison.py
+
+  # A job-level `if` cannot see the matrix, so draft PRs get their own job reusing the steps above.
+  test-python-draft:
+    if: ${{ github.event.pull_request.draft }}
+    runs-on: ${{ matrix.os }}
+    env: *test-python-env
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ['3.14']
+        variant: [null, engine_affinity_in_memory]
+        ideal_morsel_size: [100000]
+
+    steps: *test-python-steps
+
+  # Not on PRs, to spare Windows runners.
+  test-python-release:
+    if: ${{ !contains(fromJSON('["pull_request", "push"]'), github.event_name) }}
+    runs-on: ${{ matrix.os }}
+    env: *test-python-env
+    strategy:
+      matrix:
+        os: [windows-latest]
+        python-version: ['3.14']
+        variant: [engine_affinity_in_memory]
+        ideal_morsel_size: [100000]
+
+    steps: *test-python-steps
+
+  # Only builds Polars, once per OS, to save the Rust cache that the jobs above restore.
+  test-python-cache:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ${{ matrix.os }}
+    env: *test-python-env
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ['3.14']
+        variant: [null]
+        ideal_morsel_size: [100000]
+
+    steps: *test-python-steps

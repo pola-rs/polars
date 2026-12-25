@@ -5,7 +5,8 @@ use num_traits::ToPrimitive;
 use polars_core::prelude::*;
 use polars_core::with_match_physical_numeric_polars_type;
 
-const DEFAULT_BIN_COUNT: usize = 10;
+/// The number of bins of a `hist` given neither `bin_count` nor `bins`.
+pub const DEFAULT_HIST_BIN_COUNT: usize = 10;
 
 fn get_breaks<T>(
     ca: &ChunkedArray<T>,
@@ -28,7 +29,7 @@ where
             let bin_len = bins.len();
             if bin_len > 1 {
                 for i in 1..bin_len {
-                    if (bins[i] - bins[i - 1]) <= 0.0 {
+                    if bins[i].is_nan() || bins[i - 1].is_nan() || bins[i] - bins[i - 1] <= 0.0 {
                         return Err(PolarsError::ComputeError(
                             "bins must increase monotonically".into(),
                         ));
@@ -40,44 +41,30 @@ where
             }
         },
         (bin_count, None) => {
-            // User-supplied bin count, or 10 by default. Compute edges from the data.
-            let bin_count = bin_count.unwrap_or(DEFAULT_BIN_COUNT);
-            let n = ca.len() - ca.null_count();
-            let (offset, width, upper_limit) = if n == 0 {
-                // No non-null items; supply unit interval.
-                (0.0, 1.0 / bin_count as f64, 1.0)
-            } else if n == 1 {
-                // Unit interval around single point
-                let idx = ca.first_non_null().unwrap();
-                // SAFETY: idx is guaranteed to contain an element.
-                let center = unsafe { ca.get_unchecked(idx) }.unwrap().to_f64().unwrap();
-                (center - 0.5, 1.0 / bin_count as f64, center + 0.5)
-            } else {
-                // Determine outer bin edges from the data itself
-                let min_value = ca.min().unwrap().to_f64().unwrap();
-                let max_value = ca.max().unwrap().to_f64().unwrap();
-
-                // All data points are identical--use unit interval.
-                if min_value == max_value {
-                    (min_value - 0.5, 1.0 / bin_count as f64, max_value + 0.5)
-                } else {
-                    (
-                        min_value,
-                        (max_value - min_value) / bin_count as f64,
-                        max_value,
-                    )
-                }
-            };
-            // Manually set the final value to the maximum value to ensure the final value isn't
-            // missed due to floating-point precision.
-            let out = (0..bin_count)
-                .map(|x| (x as f64 * width) + offset)
-                .chain(std::iter::once(upper_limit))
-                .collect::<Vec<f64>>();
-            (out, true)
+            let bounds = ca
+                .min_max()
+                .map(|(min, max)| (min.to_f64().unwrap(), max.to_f64().unwrap()));
+            let bin_count = bin_count.unwrap_or(DEFAULT_HIST_BIN_COUNT);
+            (uniform_breaks(bounds, bin_count), true)
         },
     };
     Ok((bins, uniform))
+}
+
+fn uniform_breaks(bounds: Option<(f64, f64)>, bin_count: usize) -> Vec<f64> {
+    let (offset, width, upper_limit) = match bounds {
+        // No non-null items; supply unit interval.
+        None => (0.0, 1.0 / bin_count as f64, 1.0),
+        // All data points are identical--use unit interval.
+        Some((min, max)) if min == max => (min - 0.5, 1.0 / bin_count as f64, max + 0.5),
+        Some((min, max)) => (min, (max - min) / bin_count as f64, max),
+    };
+    // Manually set the final value to the maximum value to ensure the final value isn't
+    // missed due to floating-point precision.
+    (0..bin_count)
+        .map(|x| (x as f64 * width) + offset)
+        .chain(std::iter::once(upper_limit))
+        .collect()
 }
 
 // O(n) implementation when buckets are fixed-size.
@@ -117,47 +104,27 @@ where
     count
 }
 
-// Variable-width bucketing. We sort the items and then move linearly through buckets.
+// Variable-width bucketing. Each item is placed with a binary search over the breaks.
 fn hist_count<T>(breaks: &[f64], ca: &ChunkedArray<T>) -> Vec<IdxSize>
 where
     T: PolarsNumericType,
     ChunkedArray<T>: ChunkAgg<T::Native>,
 {
     let num_bins = breaks.len() - 1;
-    let mut breaks_iter = breaks.iter().skip(1); // Skip the first lower bound
     let (min_break, max_break) = (breaks[0], breaks[breaks.len() - 1]);
-    let mut upper_bound = *breaks_iter.next().unwrap();
-    let mut sorted = ca.sort(false);
-    sorted.rechunk_mut();
-    let mut current_count: IdxSize = 0;
-    let chunk = sorted.downcast_as_array();
-    let mut count: Vec<IdxSize> = Vec::with_capacity(num_bins);
+    let mut count: Vec<IdxSize> = vec![0; num_bins];
 
-    'item: for item in chunk.non_null_values_iter() {
-        let item = item.to_f64().unwrap();
-
-        // Cycle through items until we hit the first bucket.
-        if item.is_nan() || item < min_break {
-            continue;
-        }
-
-        while item > upper_bound {
-            if item > max_break {
-                // No more items will fit in any buckets
-                break 'item;
+    for arr in ca.downcast_iter() {
+        for item in arr.non_null_values_iter() {
+            let item = item.to_f64().unwrap();
+            if item.is_nan() || item < min_break || item > max_break {
+                continue;
             }
-
-            // Finished with prior bucket; push, reset, and move to next.
-            count.push(current_count);
-            current_count = 0;
-            upper_bound = *breaks_iter.next().unwrap();
+            // The first bin also includes `min_break`.
+            let idx = breaks.partition_point(|b| *b < item).saturating_sub(1);
+            count[idx] += 1;
         }
-
-        // Item is in bound.
-        current_count += 1;
     }
-    count.push(current_count);
-    count.resize(num_bins, 0); // If we left early, fill remainder with 0.
     count
 }
 
@@ -184,6 +151,11 @@ impl HistBreaks {
     pub fn new(s: &Series, bin_count: Option<usize>, bins: Option<&Series>) -> PolarsResult<Self> {
         let bins = bins
             .map(|bins| {
+                // `Null` is the dtype of empty bins, e.g. `bins=[]` from Python.
+                polars_ensure!(
+                    bins.dtype().is_numeric() || bins.dtype().is_null(),
+                    InvalidOperation: "`hist` bins must be numeric, got dtype `{}`", bins.dtype()
+                );
                 polars_ensure!(bins.null_count() == 0, InvalidOperation: "nulls not supported in 'bins' argument");
                 Ok(bins.cast(&DataType::Float64)?.rechunk())
             })
@@ -198,6 +170,21 @@ impl HistBreaks {
             get_breaks(ca, bin_count, bins)?
         });
         Ok(Self { edges, uniform })
+    }
+
+    /// The edges `new` gives for `bin_count` bins over values in `bounds`, `None` if all are null.
+    pub fn from_bounds(bounds: Option<(f64, f64)>, bin_count: usize) -> PolarsResult<Self> {
+        if let Some((min, max)) = bounds {
+            // NaN bounds pass, as `new` gives them for an all-NaN column.
+            polars_ensure!(
+                min <= max || min.is_nan() || max.is_nan(),
+                InvalidOperation: "`hist` bounds must have min <= max, got min={} and max={}", min, max
+            );
+        }
+        Ok(Self {
+            edges: uniform_breaks(bounds, bin_count),
+            uniform: true,
+        })
     }
 
     pub fn edges(&self) -> &[f64] {

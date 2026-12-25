@@ -246,7 +246,7 @@ def test_round_unequal_length_22018(as_date: bool) -> None:
         s.dt.round(pl.Series(["30m", "20m"]))
 
 
-@pytest.mark.parametrize("mode", ["half_to_even", "half_away_from_zero"])
+@pytest.mark.parametrize("mode", ["half_to_even", "half_away_from_zero", "to_zero"])
 def test_round_small(mode: RoundMode) -> None:
     small = 1.234e-320
     small_s = pl.Series([small])
@@ -266,7 +266,7 @@ def test_round_small(mode: RoundMode) -> None:
     assert small_s.round_sig_figs(1000).item() == small
 
 
-@pytest.mark.parametrize("mode", ["half_to_even", "half_away_from_zero"])
+@pytest.mark.parametrize("mode", ["half_to_even", "half_away_from_zero", "to_zero"])
 def test_round_big(mode: RoundMode) -> None:
     big = 1.234e308
     max_err = big / 10**10
@@ -281,3 +281,9 @@ def test_round_big(mode: RoundMode) -> None:
     assert abs(big_s.round_sig_figs(4).item() - 1.234e308) <= max_err
     assert abs(big_s.round_sig_figs(4).item() - big) <= max_err
     assert big_s.round_sig_figs(100).item() == big
+
+
+def test_round_by_expr_invalid_duration_31197() -> None:
+    df = pl.DataFrame({"t": [datetime(2020, 1, 1)] * 2, "every": ["1d", "invalid"]})
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        df.select(pl.col("t").dt.round(pl.col("every")))

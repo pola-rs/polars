@@ -24,9 +24,8 @@ pub fn decode_dictionary(
             HybridRleChunk::Rle(item, num_repeats) => {
                 let length = dict_offsets.length_at(item as usize);
                 total_buffer_size += length * num_repeats;
-                let end_offset = offset + (length * num_repeats) as i64;
-                offsets.extend((offset + length as i64..=end_offset).step_by(length));
-                offset = end_offset;
+                offsets.extend((1..=num_repeats).map(|i| offset + (length * i) as i64));
+                offset += (length * num_repeats) as i64;
             },
             HybridRleChunk::Bitpacked(mut decoder) => {
                 let mut chunked = decoder.chunked();

@@ -6,7 +6,6 @@ use polars_error::PolarsResult;
 use polars_error::abort::{QueryAborted, catch_polars_abort};
 use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::marker::Ungil;
-use pyo3::types::PyAnyMethods;
 use pyo3::{PyErr, PyResult, Python};
 
 use crate::dataframe::PyDataFrame;
@@ -62,6 +61,7 @@ macro_rules! apply_all_polars_dtypes {
                 .$method($($args),*)
             },
             DataType::Map(_, _) => $self.map().unwrap().$method($($args),*),
+            DataType::Union(_) => $self.union().unwrap().$method($($args),*),
             DataType::Extension(_, _) => $self.ext().unwrap().$method($($args),*),
 
             DataType::Null => $self.null().unwrap().$method($($args),*),
@@ -126,13 +126,6 @@ pub trait EnterPolarsExt {
     }
 }
 
-fn get_traceback(py: Python<'_>) -> PyResult<String> {
-    let tb = py.import(pyo3::intern!(py, "traceback"))?;
-    let format_stack = tb.getattr("format_stack")?;
-    let lines: Vec<String> = format_stack.call0()?.extract()?;
-    Ok(lines.join("\n"))
-}
-
 impl EnterPolarsExt for Python<'_> {
     fn enter_polars<T, E, F>(self, f: F) -> PyResult<T>
     where
@@ -142,7 +135,7 @@ impl EnterPolarsExt for Python<'_> {
     {
         let _timeout_guard = is_timeout_enabled().then(|| {
             std::hint::cold_path();
-            schedule_polars_timeout(get_traceback(self).ok())
+            schedule_polars_timeout(self)
         });
         let ret = self.detach(|| catch_polars_abort(AssertUnwindSafe(f)));
         match ret {
@@ -150,7 +143,7 @@ impl EnterPolarsExt for Python<'_> {
             Ok(Err(err)) => Err(PyErr::from(err.into())),
             Err(QueryAborted::KeyboardInterrupt) => Err(PyKeyboardInterrupt::new_err("")),
             Err(QueryAborted::OocOutOfDisk) => Err(ComputeError::new_err(
-                "query aborted: spilled data exceeded the out-of-core disk budget, increase POLARS_OOC_DISK_BUDGET_MB",
+                "query aborted: out of disk space for spilling, see POLARS_OOC_DISK_BUDGET_MB and POLARS_OOC_MIN_FREE_DISK_MB",
             )),
         }
     }

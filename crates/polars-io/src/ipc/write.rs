@@ -20,7 +20,9 @@ pub struct IpcWriterOptions {
     pub compat_level: CompatLevel,
     /// Number of rows per record batch
     pub record_batch_size: Option<usize>,
-    /// Write record batch StatisticsFlags as custom metadata into the record batch header.
+    /// Write the `StatisticsFlags` of each record batch (e.g. its sorted flags) into the record
+    /// batch header, and the cumulative row counts into the footer. This does not write footer
+    /// statistics: the minimum, maximum and null count of columns.
     #[cfg_attr(feature = "serde", serde(default))]
     pub record_batch_statistics: bool,
 }
@@ -173,10 +175,10 @@ where
         } else {
             df.align_chunks();
         }
-        let iter = df.iter_chunks(self.compat_level, true);
+        let iter = df.try_iter_chunks(self.compat_level, true);
 
         for batch in iter {
-            ipc_writer.write(&batch, None)?
+            ipc_writer.write(&batch?, None)?
         }
         ipc_writer.finish()?;
         Ok(())
@@ -194,9 +196,9 @@ impl<W: Write> BatchedWriter<W> {
     /// # Panics
     /// The caller must ensure the chunks in the given [`DataFrame`] are aligned.
     pub fn write_batch(&mut self, df: &DataFrame) -> PolarsResult<()> {
-        let iter = df.iter_chunks(self.compat_level, true);
+        let iter = df.try_iter_chunks(self.compat_level, true);
         for batch in iter {
-            self.writer.write(&batch, None)?
+            self.writer.write(&batch?, None)?
         }
         Ok(())
     }

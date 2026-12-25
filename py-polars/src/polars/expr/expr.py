@@ -37,6 +37,8 @@ from polars._utils.parse import (
     parse_into_expression,
     parse_into_list_of_expressions,
     parse_predicates_constraints_into_expression,
+    parse_quantile_into_expression,
+    parse_quantile_values,
 )
 from polars._utils.unstable import issue_unstable_warning, unstable
 from polars._utils.various import (
@@ -72,6 +74,7 @@ from polars.expr.meta import ExprMetaNameSpace
 from polars.expr.name import ExprNameNameSpace
 from polars.expr.string import ExprStringNameSpace
 from polars.expr.struct import ExprStructNameSpace
+from polars.expr.union import ExprUnionNameSpace
 from polars.meta import thread_pool_size
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
@@ -175,6 +178,7 @@ class Expr(metaclass=_Meta):
         "name",
         "str",
         "struct",
+        "union",
     }
 
     @property
@@ -317,6 +321,15 @@ class Expr(metaclass=_Meta):
         See the individual method pages for full details.
         """
         return ExprMapNameSpace(self)
+
+    @property
+    def union(self) -> ExprUnionNameSpace:
+        """
+        Create an object namespace of all union related expressions.
+
+        See the individual method pages for full details.
+        """
+        return ExprUnionNameSpace(self)
 
     @property
     def ext(self) -> ExprExtensionNameSpace:
@@ -553,9 +566,13 @@ class Expr(metaclass=_Meta):
 
         def function(s: Series) -> Series:  # pragma: no cover
             args: list[Any] = []
-            for i, expr in enumerate(exprs):
+            # The struct holds only the expression inputs, so its field index
+            # skips the constants.
+            field_index = 0
+            for expr in exprs:
                 if expr[1] and num_expr > 1:
-                    args.append(s.struct[i])
+                    args.append(s.struct[field_index])
+                    field_index += 1
                 elif expr[1]:
                     args.append(s)
                 else:
@@ -911,6 +928,29 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.cbrt())
 
+    def log2(self) -> Expr:
+        """
+        Compute the base 2 logarithm of the input array, element-wise.
+
+        .. engine-support:: in-memory, streaming, distributed
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"values": [1.0, 2.0, 4.0]})
+        >>> df.select(pl.col("values").log2())
+        shape: (3, 1)
+        ┌────────┐
+        │ values │
+        │ ---    │
+        │ f64    │
+        ╞════════╡
+        │ 0.0    │
+        │ 1.0    │
+        │ 2.0    │
+        └────────┘
+        """
+        return wrap_expr(self._pyexpr.log2())
+
     def log10(self) -> Expr:
         """
         Compute the base 10 logarithm of the input array, element-wise.
@@ -932,7 +972,7 @@ class Expr(metaclass=_Meta):
         │ 0.60206 │
         └─────────┘
         """
-        return self.log(10.0)
+        return wrap_expr(self._pyexpr.log10())
 
     def exp(self) -> Expr:
         """
@@ -2207,7 +2247,7 @@ class Expr(metaclass=_Meta):
 
         Can return multiple Values.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -2920,7 +2960,7 @@ class Expr(metaclass=_Meta):
 
         .. math:: a[i-1] < v <= a[i]
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Parameters
         ----------
@@ -3961,7 +4001,7 @@ class Expr(metaclass=_Meta):
     @unstable()
     def approx_quantile(
         self,
-        quantile: float | list_[float] | Expr,
+        quantile: float | Sequence[float | None] | Expr | None,
         *,
         method: ApproxQuantileMethod = "auto",
         error: float = 0.001,
@@ -3976,8 +4016,8 @@ class Expr(metaclass=_Meta):
         ----------
         quantile
             A single quantile, a list of quantiles, or an expression that
-            resolves to a list of quantiles. The dtype of the expression must
-            be a floating point value.
+            resolves to one quantile or a list of them. The dtype must be numeric.
+            A string is taken as a column name. A null quantile gives a null result.
         method
             Specifies which approximate-quantile algorithm is to be used.
             When set to 'auto', polars will use KLL if the quantiles are all
@@ -4073,10 +4113,10 @@ class Expr(metaclass=_Meta):
             msg = f"`error_tightness` must be one of {{'empirical', 'formal'}}, got {error_tightness!r}"
             raise ValueError(msg)
 
-        q = quantile._pyexpr if isinstance(quantile, pl.Expr) else quantile
+        quantile_pyexpr = parse_quantile_into_expression(quantile)
         return wrap_expr(
             self._pyexpr.approx_quantile(
-                q,
+                quantile_pyexpr,
                 method,
                 error,
                 use_formal_bound=error_tightness == "formal",
@@ -4678,7 +4718,7 @@ class Expr(metaclass=_Meta):
         """
         Get mask of unique values.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Examples
         --------
@@ -4761,7 +4801,7 @@ class Expr(metaclass=_Meta):
         """
         Return a boolean mask indicating duplicated values.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Returns
         -------
@@ -4837,7 +4877,7 @@ class Expr(metaclass=_Meta):
 
     def quantile(
         self,
-        quantile: float | list_[float] | Expr,
+        quantile: float | Sequence[float | None] | Expr | None,
         interpolation: QuantileMethod = "nearest",
     ) -> Expr:
         """
@@ -4849,6 +4889,7 @@ class Expr(metaclass=_Meta):
         ----------
         quantile
             Quantile(s) between 0.0 and 1.0. Can be a single float or a list of floats.
+            A null quantile gives a null result.
 
             - If a single float, returns a single f64 value per row.
             - If a list of floats, returns a list of f64 values per row (one value per quantile).
@@ -4913,7 +4954,7 @@ class Expr(metaclass=_Meta):
         │ [1.25, 3.75] │
         └──────────────┘
         """  # noqa: W505
-        quantile_pyexpr = parse_into_expression(quantile)
+        quantile_pyexpr = parse_quantile_into_expression(quantile)
         return wrap_expr(self._pyexpr.quantile(quantile_pyexpr, interpolation))
 
     @deprecated("`cut` is deprecated; use `bin_intervals` instead")
@@ -5121,7 +5162,11 @@ class Expr(metaclass=_Meta):
             )
         else:
             pyexpr = self._pyexpr.qcut(
-                quantiles, labels, left_closed, allow_duplicates, include_breaks
+                parse_quantile_values(quantiles),
+                labels,
+                left_closed,
+                allow_duplicates,
+                include_breaks,
             )
 
         return wrap_expr(pyexpr)
@@ -5227,7 +5272,7 @@ class Expr(metaclass=_Meta):
         """
         Bin values into discrete intervals delimited by quantiles of the data.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. warning::
             This functionality is considered **experimental**. It may be removed or
@@ -5299,7 +5344,10 @@ class Expr(metaclass=_Meta):
             )
         else:
             pyexpr = self._pyexpr.bin_quantiles(
-                list(quantiles), labels_arg, include_intervals, right_closed
+                parse_quantile_values(quantiles),
+                labels_arg,
+                include_intervals,
+                right_closed,
             )
         return wrap_expr(pyexpr)
 
@@ -5430,7 +5478,7 @@ class Expr(metaclass=_Meta):
         The ID starts at 0 and increases by one each time the value of the column
         changes.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Returns
         -------
@@ -7593,7 +7641,7 @@ class Expr(metaclass=_Meta):
             print(fmt.format(s))
             return s
 
-        return self.map_batches(inspect, return_dtype=F.dtype_of(self))
+        return self.map_batches(inspect, return_dtype=F.self_dtype())
 
     def interpolate(self, method: InterpolationMethod = "linear") -> Expr:
         """
@@ -8924,6 +8972,7 @@ class Expr(metaclass=_Meta):
         """  # noqa: W505
         window_size = _prepare_rolling_by_window_args(window_size)
         by_pyexpr = parse_into_expression(by)
+        quantile = parse_quantile_values(quantile, allow_list=False)[0]
         return wrap_expr(
             self._pyexpr.rolling_quantile_by(
                 by_pyexpr,
@@ -9970,6 +10019,7 @@ class Expr(metaclass=_Meta):
         │ 6.0 ┆ null             │
         └─────┴──────────────────┘
         """  # noqa: W505
+        quantile = parse_quantile_values(quantile, allow_list=False)[0]
         return wrap_expr(
             self._pyexpr.rolling_quantile(
                 quantile,
@@ -12197,7 +12247,7 @@ class Expr(metaclass=_Meta):
         This method differs from `value_counts` in that it does not return the
         values, only the counts and might be faster
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Examples
         --------
@@ -12251,7 +12301,7 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.unique_counts())
 
-    def log(self, base: float | IntoExpr = math.e) -> Expr:
+    def log(self, base: float | IntoExpr | None = None) -> Expr:
         """
         Compute the logarithm to a given base.
 
@@ -12260,7 +12310,13 @@ class Expr(metaclass=_Meta):
         Parameters
         ----------
         base
-            Given base, defaults to `e`
+            Given base. If `None` (default), compute the natural logarithm (base e).
+            Accepts expression input. Strings are parsed as column names.
+
+        See Also
+        --------
+        log2 : Compute the base 2 logarithm, more accurately than `log(2)`.
+        log10 : Compute the base 10 logarithm, more accurately than `log(10)`.
 
         Examples
         --------
@@ -12276,7 +12332,24 @@ class Expr(metaclass=_Meta):
         │ 1.0      │
         │ 1.584963 │
         └──────────┘
+
+        The base can be an expression.
+
+        >>> df = pl.DataFrame({"a": [8, 9, 16], "base": [2, 3, 4]})
+        >>> df.select(pl.col("a").log(pl.col("base")))
+        shape: (3, 1)
+        ┌─────┐
+        │ a   │
+        │ --- │
+        │ f64 │
+        ╞═════╡
+        │ 3.0 │
+        │ 2.0 │
+        │ 2.0 │
+        └─────┘
         """
+        if base is None:
+            return wrap_expr(self._pyexpr.ln())
         base_pyexpr = parse_into_expression(base)
         return wrap_expr(self._pyexpr.log(base_pyexpr))
 
@@ -12349,7 +12422,7 @@ class Expr(metaclass=_Meta):
         NaN. With `normalize=True`, input that sums to zero (including empty,
         all-null and all-zero input) gives NaN; with `normalize=False` it gives 0.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -12484,7 +12557,7 @@ class Expr(metaclass=_Meta):
         """
         Bin values into buckets and count their occurrences.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         .. warning::
             This functionality is considered **unstable**. It may be changed

@@ -52,16 +52,7 @@ impl MetaNameSpace {
 
     /// Indicate if this expression expands to multiple expressions.
     pub fn has_multiple_outputs(&self) -> bool {
-        self.0.into_iter().any(|e| {
-            matches!(
-                e,
-                Expr::Selector(_)
-                    | Expr::Function {
-                        function: FunctionExpr::StructExpr(StructFunction::SelectFields(_)),
-                        ..
-                    }
-            )
-        })
+        has_multiple_outputs(&self.0)
     }
 
     /// Indicate if this expression is a basic (non-regex) column.
@@ -172,12 +163,13 @@ impl MetaNameSpace {
         Ok(exprs.iter().all(|e| e.is_known_length(&expr_arena)))
     }
 
-    /// Indicate if this expression as a whole is row-separable (see [`is_row_separable_rec`]).
+    /// Indicate if this expression as a whole is row-separable (see [`ExprProperties::is_row_separable`]).
     pub fn is_row_separable(self, schema: Option<&Schema>) -> PolarsResult<bool> {
         let has_schema = schema.is_some();
         let (exprs, expr_arena) = self.into_expr_irs(schema)?;
+        let mut expr_props = ExprProperties::default();
         Ok(exprs.iter().all(|e| {
-            is_row_separable_rec(e.node(), &expr_arena)
+            expr_props.is_row_separable(e.node(), &expr_arena)
                 && (has_schema || !has_unresolved_set_argument(e.node(), &expr_arena))
         }))
     }
@@ -209,4 +201,24 @@ fn has_unresolved_set_argument(node: Node, expr_arena: &Arena<AExpr>) -> bool {
         } => input[1..3].iter().any(is_unresolved),
         _ => false,
     })
+}
+
+/// Whether `expr` expands to multiple expressions; a `union.match` expands with its input only,
+/// as each arm must be a single expression.
+#[recursive::recursive]
+fn has_multiple_outputs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Selector(_)
+        | Expr::Function {
+            function: FunctionExpr::StructExpr(StructFunction::SelectFields(_)),
+            ..
+        } => true,
+        #[cfg(feature = "dtype-union")]
+        Expr::UnionMatch { expr, .. } => has_multiple_outputs(expr),
+        e => {
+            let mut children = polars_utils::idx_vec::UnitVec::new();
+            e.nodes(&mut children);
+            children.into_iter().any(has_multiple_outputs)
+        },
+    }
 }

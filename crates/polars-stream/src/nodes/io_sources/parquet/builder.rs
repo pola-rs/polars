@@ -4,7 +4,7 @@ use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_buffer::Buffer;
 use polars_core::config;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
@@ -14,6 +14,7 @@ use polars_plan::dsl::{ScanFieldSelection, ScanSource};
 use polars_utils::pl_str::PlSmallStr;
 
 use super::super::shared::pipeline_budget::{ActiveScan, PipelineBudget, env_nonzero_usize};
+use super::passes::ScanPasses;
 use super::{FileReader, ParquetFileReader};
 use crate::metrics::{IOMetrics, OptIOMetrics};
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
@@ -29,13 +30,14 @@ pub struct ParquetReaderBuilder {
     /// The full schema of the scan, set with `field_selection` or `prune_to_scan_schema`. The
     /// pruned struct columns are checked against it as if read whole, so that the cast policies
     /// raise as they would then.
-    pub scan_schema: Option<SchemaRef>,
+    pub scan_schema: Option<Arc<Schema>>,
     /// Extra struct fields are ignored (`ScanCastOptions(extra_struct_fields="ignore")`): read
     /// only the struct fields of the dtypes in `scan_schema`, e.g. of a `schema=` that leaves some
     /// out.
     pub prune_to_scan_schema: bool,
     pub pipeline_budget: std::sync::OnceLock<PipelineBudget>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
+    pub scan_passes: ScanPasses,
     /// Shared with every file in the scan. Only relevant for `DynByteSourceBuilder::FilePread`.
     pub file_read_context: std::sync::OnceLock<FileReadContext>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
@@ -166,6 +168,7 @@ impl FileReaderBuilder for ParquetReaderBuilder {
                 prev_all_spawned: None,
                 current_all_spawned: None,
             },
+            scan_passes: self.scan_passes.clone(),
             io_metrics: OptIOMetrics(self.io_metrics.get().cloned()),
             task_metrics: self.task_metrics.get().cloned(),
             verbose,

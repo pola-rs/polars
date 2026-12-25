@@ -1,17 +1,23 @@
 #![allow(unsafe_op_in_unsafe_fn)]
+use std::hash::{BuildHasher, Hash};
 use std::mem::MaybeUninit;
 
 use polars_arrow::array::{
-    Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray, ListArray,
-    PrimitiveArray, StructArray, UInt8Array, UInt16Array, UInt32Array, Utf8Array, Utf8ViewArray,
+    Array, BinaryArray, BinaryViewArray, BooleanArray, ChildPositions, FixedSizeListArray,
+    LargeUnionArray, ListArray, PrimitiveArray, StructArray, UInt8Array, UInt16Array, UInt32Array,
+    Utf8Array, Utf8ViewArray,
 };
 use polars_arrow::bitmap::Bitmap;
+use polars_arrow::bitmap::iterator::ExactTrueIdxIter;
 use polars_arrow::compute::utils::combine_validities_and_many;
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::offset::Offsets;
+use polars_arrow::trusted_len::TrustedLen;
 use polars_arrow::types::{NativeType, Offset};
 use polars_compute::cast::binary_to_binview;
+use polars_compute::gather::gather_child;
 use polars_dtype::categorical::CatNative;
+use polars_utils::aliases::PlFixedStateQuality;
 use polars_utils::float16::pf16;
 
 use crate::fixed::numeric::FixedLengthEncoding;
@@ -572,6 +578,11 @@ fn get_encoder(
             )
         },
 
+        D::LargeUnion(_) => {
+            let array = array.as_any().downcast_ref::<LargeUnionArray>().unwrap();
+            union_num_column_bytes(array, opt, dict, row_widths, masked_out_max_width)
+        },
+
         D::Union(_) => unreachable!(),
         D::Map(_, _) => unreachable!(),
         D::Extension(_) => unreachable!(),
@@ -596,6 +607,97 @@ fn get_encoder(
     }
 }
 
+/// The context of variant `t` of a union with context `dict`.
+pub(crate) fn union_variant_ctx(
+    dict: Option<&RowEncodingContext>,
+    t: usize,
+) -> Option<&RowEncodingContext> {
+    match dict {
+        None => None,
+        Some(RowEncodingContext::Union(dicts)) => dicts[t].as_ref(),
+        Some(_) => unreachable!(),
+    }
+}
+
+/// The children of `array` reduced to the values valid slots reference, in slot order. The
+/// `k`-th valid slot of a variant then refers to value `k` of its child.
+fn referenced_union_children(array: &LargeUnionArray) -> Vec<Box<dyn Array>> {
+    let fields = array.fields();
+    let types = array.types();
+    let valid = ExactTrueIdxIter::from_validity(array.len(), array.validity());
+    let mut counts = vec![0usize; fields.len()];
+    valid.clone().for_each(|i| counts[types[i] as usize] += 1);
+
+    // Offsets increase strictly per child, so a child is fully referenced iff the counts match.
+    let mut positions: Vec<Option<ChildPositions>> = fields
+        .iter()
+        .zip(&counts)
+        .map(|(c, &n)| (n != c.len()).then(|| ChildPositions::new(c.len())))
+        .collect();
+    if positions.iter().all(Option::is_none) {
+        return fields.to_vec();
+    }
+    let offsets = array.offsets();
+    valid.for_each(|i| {
+        if let Some(p) = &mut positions[types[i] as usize] {
+            p.push(Some(offsets[i] as usize));
+        }
+    });
+    fields
+        .iter()
+        .zip(positions)
+        .map(|(child, positions)| match positions {
+            None => child.clone(),
+            // SAFETY: the positions of valid slots are in bounds.
+            Some(positions) => unsafe { gather_child(child.as_ref(), positions) },
+        })
+        .collect()
+}
+
+/// A valid union value is its variant's tag followed by the value; a null is the null sentinel.
+fn union_num_column_bytes(
+    array: &LargeUnionArray,
+    opt: RowEncodingOptions,
+    dict: Option<&RowEncodingContext>,
+    row_widths: &mut RowWidths,
+    masked_out_max_width: &mut usize,
+) -> Encoder {
+    let children = referenced_union_children(array);
+    let mut child_widths = Vec::with_capacity(children.len());
+    let encoders = children
+        .iter()
+        .enumerate()
+        .map(|(t, child)| {
+            let mut widths = RowWidths::new(child.len());
+            let encoder = get_encoder(
+                child.as_ref(),
+                opt.into_nested(),
+                union_variant_ctx(dict, t),
+                &mut widths,
+                masked_out_max_width,
+            );
+            child_widths.push(widths);
+            encoder
+        })
+        .collect();
+
+    let mut next = vec![0usize; children.len()];
+    let validity = array.validity();
+    row_widths.push_iter(array.types().iter().enumerate().map(|(i, &t)| {
+        if validity.is_some_and(|v| !unsafe { v.get_bit_unchecked(i) }) {
+            return 1;
+        }
+        let t = t as usize;
+        next[t] += 1;
+        1 + child_widths[t].get(next[t] - 1)
+    }));
+
+    Encoder {
+        array: array.to_boxed(),
+        state: Some(Box::new(EncoderState::Union(encoders, child_widths))),
+    }
+}
+
 struct Encoder {
     array: Box<dyn Array>,
 
@@ -607,6 +709,8 @@ enum EncoderState {
     List(Box<Encoder>, RowWidths),
     FixedSizeList(Box<Encoder>, usize, RowWidths),
     Struct(Vec<Encoder>),
+    /// The encoders of the referenced children and their widths.
+    Union(Vec<Encoder>, Vec<RowWidths>),
 }
 
 unsafe fn encode_strs<'a>(
@@ -640,6 +744,29 @@ unsafe fn encode_bins<'a>(
     }
 }
 
+/// The hashes of a binary or string array, or `None` for other arrays. Strings are hashed like
+/// the categories of a `CategoricalMapping`, so a string and an equal category hash equally.
+fn hash_variable_width(array: &dyn Array) -> Option<PrimitiveArray<u64>> {
+    fn hash<'a, T: Hash + ?Sized + 'a>(
+        values: impl TrustedLen<Item = Option<&'a T>>,
+    ) -> PrimitiveArray<u64> {
+        let hasher = PlFixedStateQuality::default();
+        PrimitiveArray::from_trusted_len_iter(values.map(|v| v.map(|v| hasher.hash_one(v))))
+    }
+
+    use ArrowDataType as D;
+    let any = array.as_any();
+    Some(match array.dtype() {
+        D::Binary => hash(any.downcast_ref::<BinaryArray<i32>>().unwrap().iter()),
+        D::LargeBinary => hash(any.downcast_ref::<BinaryArray<i64>>().unwrap().iter()),
+        D::BinaryView => hash(any.downcast_ref::<BinaryViewArray>().unwrap().iter()),
+        D::Utf8 => hash(any.downcast_ref::<Utf8Array<i32>>().unwrap().iter()),
+        D::LargeUtf8 => hash(any.downcast_ref::<Utf8Array<i64>>().unwrap().iter()),
+        D::Utf8View => hash(any.downcast_ref::<Utf8ViewArray>().unwrap().iter()),
+        _ => return None,
+    })
+}
+
 unsafe fn encode_cat_array<T: NativeType + FixedLengthEncoding + CatNative>(
     buffer: &mut [MaybeUninit<u8>],
     keys: &PrimitiveArray<T>,
@@ -647,7 +774,13 @@ unsafe fn encode_cat_array<T: NativeType + FixedLengthEncoding + CatNative>(
     ctx: &RowEncodingCategoricalContext,
     offsets: &mut [usize],
 ) {
-    if ctx.is_enum || !opt.is_ordered() {
+    if opt.contains(RowEncodingOptions::HASH_ONLY) && !ctx.is_enum {
+        let hashes = PrimitiveArray::from_trusted_len_iter(
+            keys.iter()
+                .map(|k| k.map(|&cat| ctx.mapping.cat_to_hash_unchecked(cat.as_cat()))),
+        );
+        numeric::encode(buffer, &hashes, opt, offsets);
+    } else if ctx.is_enum || !opt.is_ordered() {
         numeric::encode(buffer, keys, opt, offsets);
     } else {
         utf8::encode_str(
@@ -691,6 +824,13 @@ unsafe fn encode_flat_array(
             },
             _ => unreachable!(),
         };
+        return;
+    }
+
+    if opt.contains(RowEncodingOptions::HASH_ONLY)
+        && let Some(hashes) = hash_variable_width(array)
+    {
+        numeric::encode(buffer, &hashes, opt, offsets);
         return;
     }
 
@@ -766,7 +906,7 @@ unsafe fn encode_flat_array(
         D::Decimal64(_, _) => todo!(),
         D::Decimal256(_, _) => todo!(),
 
-        D::Union(_) => todo!(),
+        D::Union(_) | D::LargeUnion(_) => unreachable!(),
         D::Map(_, _) => todo!(),
         D::Extension(_) => todo!(),
         D::Unknown => todo!(),
@@ -957,6 +1097,42 @@ unsafe fn encode_array(
                 _ => unreachable!(),
             }
         },
+        EncoderState::Union(encoders, child_widths) => {
+            let array = encoder
+                .array
+                .as_any()
+                .downcast_ref::<LargeUnionArray>()
+                .unwrap();
+            let mut child_offsets: Vec<Vec<usize>> = child_widths
+                .iter()
+                .map(|w| Vec::with_capacity(w.num_rows()))
+                .collect();
+            let validity = array.validity();
+            for (i, (&t, offset)) in array.types().iter().zip(offsets.iter_mut()).enumerate() {
+                if validity.is_some_and(|v| !v.get_bit_unchecked(i)) {
+                    buffer[*offset] = MaybeUninit::new(opt.null_sentinel());
+                    *offset += 1;
+                    continue;
+                }
+                let t = t as usize;
+                buffer[*offset] = MaybeUninit::new(opt.union_tag(t));
+                *offset += 1;
+                let k = child_offsets[t].len();
+                child_offsets[t].push(*offset);
+                *offset += child_widths[t].get(k);
+            }
+            for (t, (child, child_offsets)) in encoders.iter().zip(&mut child_offsets).enumerate() {
+                encode_array(
+                    buffer,
+                    child,
+                    opt.into_nested(),
+                    union_variant_ctx(dict, t),
+                    child_offsets,
+                    masked_out_write_offset,
+                    scratches,
+                );
+            }
+        },
     }
 }
 
@@ -997,6 +1173,21 @@ pub fn fixed_size(
     dict: Option<&RowEncodingContext>,
 ) -> Option<usize> {
     use ArrowDataType as D;
+
+    if opt.contains(RowEncodingOptions::HASH_ONLY) {
+        let is_hashed = match dict {
+            Some(RowEncodingContext::Categorical(ctx)) => {
+                !ctx.is_enum && matches!(dtype, D::UInt8 | D::UInt16 | D::UInt32)
+            },
+            _ => matches!(
+                dtype,
+                D::Binary | D::LargeBinary | D::BinaryView | D::Utf8 | D::LargeUtf8 | D::Utf8View
+            ),
+        };
+        if is_hashed {
+            return Some(numeric::encoded_len::<u64>(opt));
+        }
+    }
 
     if let Some(RowEncodingContext::Categorical(ctx)) = dict {
         // If ordered categorical (non-enum) we encode strings, otherwise physical.

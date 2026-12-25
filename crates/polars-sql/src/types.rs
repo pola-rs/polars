@@ -108,7 +108,7 @@ pub(crate) fn map_sql_dtype_to_polars(dtype: &SQLDataType) -> PolarsResult<DataT
                 })
                 .collect::<PolarsResult<Vec<_>>>()?;
             polars_ensure!(!fields.is_empty(), SQLSyntax: "STRUCT type requires at least one field");
-            DataType::Struct(fields)
+            DataType::try_new_struct(fields)?
         },
         #[cfg(feature = "dtype-map")]
         SQLDataType::Map(key, value, _) => {
@@ -220,7 +220,7 @@ pub(crate) fn map_sql_dtype_to_polars(dtype: &SQLDataType) -> PolarsResult<DataT
         SQLDataType::Interval { fields, precision } => {
             if !fields.is_none() {
                 // eg: "YEARS TO MONTH"
-                polars_bail!(SQLInterface: "`interval` definition with fields={:?} is not supported", fields)
+                polars_bail!(SQLInterface: "`{}` is not supported", dtype)
             }
             let time_unit = match precision {
                 Some(p) if (1u64..=3u64).contains(p) => TimeUnit::Milliseconds,
@@ -320,16 +320,16 @@ pub(crate) fn map_sql_dtype_to_polars(dtype: &SQLDataType) -> PolarsResult<DataT
                     "uint4" | "uinteger" | "uint" => DataType::UInt32,
                     "uint8" | "ubigint" => DataType::UInt64,
                     _ => {
-                        polars_bail!(SQLInterface: "datatype {:?} is not currently supported", value)
+                        polars_bail!(SQLInterface: "datatype `{}` is not currently supported", dtype)
                     },
                 }
             },
             _ => {
-                polars_bail!(SQLInterface: "datatype {:?} is not currently supported", idents)
+                polars_bail!(SQLInterface: "datatype `{}` is not currently supported", dtype)
             },
         },
         _ => {
-            polars_bail!(SQLInterface: "datatype {:?} is not currently supported", dtype)
+            polars_bail!(SQLInterface: "datatype `{}` is not currently supported", dtype)
         },
     })
 }
@@ -381,7 +381,7 @@ pub(crate) fn sql_type_name(dtype: &DataType) -> String {
         // `STRUCT<>` does not parse.
         DataType::Struct(fields) if !fields.is_empty() => {
             let fields = fields
-                .iter()
+                .iter_field_refs()
                 .map(|field| {
                     let name = field.name().as_str();
                     let is_plain = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')

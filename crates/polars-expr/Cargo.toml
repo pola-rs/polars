@@ -61,6 +61,7 @@ dtype-full = [
   "dtype-i128",
   "dtype-i8",
   "dtype-map",
+  "dtype-union",
   "dtype-struct",
   "dtype-time",
   "dtype-u16",
@@ -71,7 +72,7 @@ dtype-full = [
 ]
 object = ["polars-plan/object", "polars-ops/object"]
 dtype-array = ["polars-plan/dtype-array", "polars-ops/dtype-array"]
-dtype-categorical = ["polars-plan/dtype-categorical"]
+dtype-categorical = ["polars-plan/dtype-categorical", "polars-ops/dtype-categorical"]
 dtype-date = ["polars-plan/dtype-date", "polars-time/dtype-date", "temporal"]
 dtype-datetime = ["polars-plan/dtype-datetime", "polars-time/dtype-datetime", "temporal"]
 dtype-decimal = ["polars-plan/dtype-decimal", "polars-ops/dtype-decimal", "dtype-i128"]
@@ -81,12 +82,13 @@ dtype-i16 = ["polars-plan/dtype-i16"]
 dtype-i8 = ["polars-plan/dtype-i8"]
 dtype-i128 = ["polars-plan/dtype-i128", "polars-ops/dtype-i128"]
 dtype-map = ["polars-plan/dtype-map", "polars-ops/dtype-map"]
+dtype-union = ["polars-plan/dtype-union", "polars-ops/dtype-union", "dtype-categorical"]
 dtype-struct = ["polars-plan/dtype-struct", "polars-ops/dtype-struct"]
 dtype-time = ["polars-plan/dtype-time", "polars-time/dtype-time", "temporal"]
 dtype-u128 = ["polars-plan/dtype-u128", "polars-ops/dtype-u128"]
 dtype-u16 = ["polars-plan/dtype-u16"]
 dtype-u8 = ["polars-plan/dtype-u8"]
-dtype-f16 = ["polars-plan/dtype-f16"]
+dtype-f16 = ["polars-plan/dtype-f16", "polars-ops/dtype-f16"]
 
 # operations
 approx_unique = ["polars-plan/approx_unique", "polars-ops/approx_unique"]
@@ -119,7 +121,7 @@ replace = ["polars-plan/replace", "polars-ops/replace"]
 reinterpret = ["polars-plan/reinterpret", "polars-ops/reinterpret"]
 row_hash = ["polars-plan/row_hash", "polars-ops/hash"]
 arg_where = ["polars-plan/arg_where"]
-index_of = ["polars-plan/index_of", "polars-ops/index_of"]
+index_of = ["polars-plan/index_of", "polars-ops/index_of", "polars-ops/search_sorted"]
 search_sorted = ["polars-plan/search_sorted", "polars-ops/search_sorted"]
 trigonometry = ["polars-plan/trigonometry"]
 sign = ["polars-plan/sign"]
@@ -167,7 +169,6 @@ bitwise = ["polars-core/bitwise", "polars-plan/bitwise", "polars-ops/bitwise"]
 round_series = ["polars-plan/round_series", "polars-ops/round_series"]
 dynamic_group_by = ["polars-plan/dynamic_group_by", "polars-time", "temporal", "chrono-tz"]
 propagate_nans = ["polars-plan/propagate_nans", "polars-ops/propagate_nans"]
-allow_unused = []
 
 [lints]
 workspace = true

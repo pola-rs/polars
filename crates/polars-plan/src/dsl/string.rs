@@ -95,7 +95,7 @@ impl StringNameSpace {
         )
     }
 
-    /// Uses aho-corasick to find many patterns.
+    /// Uses aho-corasick to find the character offsets of many patterns.
     /// # Arguments
     /// - `patterns`: an expression that evaluates to a String column
     /// - `ascii_case_insensitive`: Enable ASCII-aware case-insensitive matching.
@@ -174,12 +174,11 @@ impl StringNameSpace {
             })
             .collect::<Vec<_>>();
 
-        let dtype = DataType::Struct(
+        let dtype = DataType::try_new_struct(
             names
                 .iter()
-                .map(|name| Field::new(name.clone(), DataType::String))
-                .collect(),
-        );
+                .map(|name| Field::new(name.clone(), DataType::String)),
+        )?;
 
         Ok(self.0.map_unary(StringFunction::ExtractGroups {
             dtype,
@@ -220,7 +219,7 @@ impl StringNameSpace {
         self.0.map_binary(StringFunction::ZFill, length)
     }
 
-    /// Find the index of a literal substring within another string value.
+    /// Find the character offset of a literal substring within another string value.
     #[cfg(feature = "regex")]
     pub fn find_literal(self, pat: Expr) -> Expr {
         self.0.map_binary(
@@ -232,7 +231,8 @@ impl StringNameSpace {
         )
     }
 
-    /// Find the index of a substring defined by a regular expression within another string value.
+    /// Find the character offset of a substring defined by a regular expression within another
+    /// string value.
     #[cfg(feature = "regex")]
     pub fn find(self, pat: Expr, strict: bool) -> Expr {
         self.0.map_binary(
@@ -424,6 +424,12 @@ impl StringNameSpace {
     /// number above `0x10FFFF`, or a UTF-16 surrogate.
     pub fn from_code_point(self) -> Expr {
         self.0.map_unary(StringFunction::FromCodePoint)
+    }
+
+    /// The Unicode code point of the first character of each string, or null for an empty
+    /// string.
+    pub fn to_code_point(self) -> Expr {
+        self.0.map_unary(StringFunction::ToCodePoint)
     }
 
     /// Remove leading and trailing characters, or whitespace if matches is None.

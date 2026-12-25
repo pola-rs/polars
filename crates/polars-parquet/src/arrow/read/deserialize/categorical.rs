@@ -35,14 +35,14 @@ impl<'a, T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>>
     fn new(
         _decoder: &CategoricalDecoder<T>,
         page: &'a DataPage,
-        _dict: Option<&'a <CategoricalDecoder<T> as Decoder>::Dict>,
+        dict: Option<&'a <CategoricalDecoder<T> as Decoder>::Dict>,
         page_validity: Option<&Bitmap>,
     ) -> ParquetResult<Self> {
-        match page.encoding() {
-            Encoding::PlainDictionary | Encoding::RleDictionary => Ok(Self::Dictionary(
+        match (page.encoding(), dict) {
+            (Encoding::PlainDictionary | Encoding::RleDictionary, Some(_)) => Ok(Self::Dictionary(
                 dict_indices_decoder(page, page_validity.map_or(0, |bm| bm.unset_bits()))?,
             )),
-            Encoding::Plain => {
+            (Encoding::Plain, _) => {
                 let values = split_buffer(page)?.values;
                 let num_values = page.num_values();
                 Ok(Self::Plain(BinaryIter::new(values, num_values), num_values))
@@ -100,6 +100,8 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
     type Dict = <BinViewDecoder as utils::Decoder>::Dict;
     type DecodedState = (Vec<T>, BitmapBuilder);
     type Output = DictionaryArray<T>;
+
+    const PREDICATE_TARGET_GROWS: bool = true;
 
     fn with_capacity(&self, capacity: usize) -> Self::DecodedState {
         (
@@ -286,6 +288,17 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
         let validity = freeze_validity(validity);
         let keys = PrimitiveArray::new(T::PRIMITIVE.into(), values.into(), validity);
 
+        // Nothing was added by PLAIN pages: share the dictionary page's buffers and views (O(1))
+        // instead of copying every view for each chunk.
+        if self.plain_page_dict.len() == 0
+            && let Some(dict) = dict.as_ref()
+        {
+            // SAFETY: The dictionary was checked to be UTF-8 when it was deserialized.
+            let dict = unsafe { dict.to_utf8view_unchecked() }.boxed();
+            // SAFETY: This was checked during decoding
+            return Ok(unsafe { DictionaryArray::try_new_unchecked(dtype, keys, dict) }.unwrap());
+        }
+
         let mut view_dict = MutableBinaryViewArray::with_capacity(
             dict.as_ref().map_or(0, |dict| dict.len()) + self.plain_page_dict.len(),
         );
@@ -320,13 +333,22 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
         filter: Option<super::Filter>,
         _chunks: &mut Vec<Self::Output>,
     ) -> ParquetResult<()> {
+        // A validity, once needed, also covers the keys before it, which are all valid.
+        let track_validity =
+            state.is_optional || !decoded.1.is_empty() || state.page_validity.is_some();
+        if track_validity {
+            decoded
+                .1
+                .extend_constant(decoded.0.len() - decoded.1.len(), true);
+        }
+
         match state.translation {
             CategoricalTranslation::Dictionary(translation) => {
                 with_cast_mut_vec::<T, T::AlignedBytes, _, _>(&mut decoded.0, |aligned_bytes_vec| {
                     super::dictionary_encoded::decode_dict_dispatch(
                         translation,
                         T::try_from(self.dict_size).ok().unwrap(),
-                        state.is_optional,
+                        track_validity,
                         state.page_validity.as_ref(),
                         filter,
                         &mut decoded.1,
@@ -358,7 +380,7 @@ impl<T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>> utils::Decoder
                     },
                     filter,
                     state.page_validity,
-                    state.is_optional,
+                    track_validity,
                     &mut decoded.1,
                     &mut decoded.0,
                 )
@@ -436,4 +458,57 @@ pub fn decode_dictionary_codes(
     )?
     .collect(filter)?;
     Ok((arrays, pred_true_mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use polars_arrow::array::BinaryViewArray;
+
+    use super::*;
+
+    fn finalize_chunk(
+        decoder: &CategoricalDecoder<u32>,
+        dict: &BinaryViewArray,
+        keys: Vec<u32>,
+    ) -> DictionaryArray<u32> {
+        let dtype = ArrowDataType::Dictionary(
+            polars_arrow::datatypes::IntegerType::UInt32,
+            Box::new(ArrowDataType::Utf8View),
+            false,
+        );
+        let state = (keys, BitmapBuilder::new());
+        decoder.finalize(dtype, Some(dict.clone()), state).unwrap()
+    }
+
+    /// Only the codes decoder grows its predicate targets (its finalize is O(1)); others size them
+    /// for the matches, as unused capacity is not given back.
+    #[test]
+    fn only_the_codes_decoder_grows_predicate_targets() {
+        const { assert!(<CategoricalDecoder<u32> as utils::Decoder>::PREDICATE_TARGET_GROWS) };
+        const { assert!(!<BinViewDecoder as utils::Decoder>::PREDICATE_TARGET_GROWS) };
+    }
+
+    /// Chunks of one column chunk must share the dictionary page's views and buffers, not copy
+    /// them per chunk.
+    #[test]
+    fn finalize_shares_dictionary_page() {
+        let dict = BinaryViewArray::from_slice_values(
+            (0..1000)
+                .map(|i| format!("a-long-dictionary-value-number-{i}").into_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let decoder = CategoricalDecoder::<u32>::new();
+        let a = finalize_chunk(&decoder, &dict, vec![0, 1, 2]);
+        let b = finalize_chunk(&decoder, &dict, vec![3, 4]);
+        for chunk in [&a, &b] {
+            let values = chunk
+                .values()
+                .as_any()
+                .downcast_ref::<polars_arrow::array::Utf8ViewArray>()
+                .unwrap();
+            assert_eq!(values.len(), dict.len());
+            assert_eq!(values.views().as_ptr(), dict.views().as_ptr());
+            assert_eq!(values.data_buffers().as_ptr(), dict.data_buffers().as_ptr());
+        }
+    }
 }

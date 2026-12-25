@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -242,6 +243,7 @@ def _assert_unordered_window(q: pl.LazyFrame, n_nodes: int = 1) -> None:
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "expr",
     [
@@ -691,6 +693,7 @@ MODE_EXPRS = [
 ]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("expr", MODE_EXPRS)
 def test_window_mode_ordered(window_mode: str, expr: pl.Expr) -> None:
     q = _keyed_frame(2000).lazy().with_columns(w=expr)
@@ -698,6 +701,7 @@ def test_window_mode_ordered(window_mode: str, expr: pl.Expr) -> None:
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("expr", MODE_EXPRS)
 def test_window_mode_unordered(window_mode: str, expr: pl.Expr) -> None:
     q = _keyed_frame(2000).lazy().with_columns(w=expr).sort("x", "id")
@@ -705,6 +709,7 @@ def test_window_mode_unordered(window_mode: str, expr: pl.Expr) -> None:
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("expr", MODE_EXPRS)
 def test_window_mode_partitions(window_mode: str, expr: pl.Expr) -> None:
     columns = list(dict.fromkeys(expr.meta.root_names()))
@@ -714,6 +719,7 @@ def test_window_mode_partitions(window_mode: str, expr: pl.Expr) -> None:
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
 
 
+@pytest.mark.slow
 def test_window_mode_several_specs(window_mode: str) -> None:
     q = (
         _keyed_frame(2000)
@@ -753,6 +759,7 @@ def test_window_one_partition_interleaved_keys(plmonkeypatch: PlMonkeyPatch) -> 
     assert out.collect(engine="streaming")["w"].to_list() == [10, 20, 40, 60]
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("key", [pl.col("g"), pl.col("id") * 0])
 def test_window_resplit_large_partitions(
     window_mode: str, key: pl.Expr, plmonkeypatch: PlMonkeyPatch
@@ -1174,3 +1181,54 @@ def test_window_mode_unordered_resume_over_join(
     q = lf.join(other, on="h", how="inner").sort("x", "id")
     _assert_unordered_physical_windows(q)
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
+@pytest.mark.parametrize(
+    ("expr", "per_group", "expected"),
+    [
+        (
+            pl.col("x") - pl.col("x").implode(maintain_order=False).list.sum(),
+            ".list.sum()",
+            -4,
+        ),
+        (pl.col("x") - pl.col("x").min().abs(), ".abs()", 2),
+        (
+            (pl.col("x") - pl.col("x").min().abs()).is_in([0, 1]).cast(pl.Int64),
+            ".abs()",
+            2,
+        ),
+        (pl.col("x") - pl.col("x").sum(), None, -4),
+    ],
+)
+def test_window_elementwise_of_aggregates_before_join_31762(
+    expr: pl.Expr, per_group: str | None, expected: int
+) -> None:
+    lf = pl.LazyFrame({"g": [1, None, 1], "x": [1, 2, 3]})
+    q = lf.select(expr.over("g").sum())
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    labels = dict(re.findall(r'^(\d+) \[label="(.*)$', plan, re.MULTILINE))
+    outputs = dict(re.findall(r"^(\d+) -> (\d+);$", plan, re.MULTILINE))
+
+    [group_by] = [k for k, label in labels.items() if label.startswith("group-by")]
+    output = outputs[group_by]
+    if per_group is not None:
+        assert labels[output].startswith("select")
+        assert per_group in labels[output]
+        output = outputs[output]
+    assert labels[output].startswith("equi-join")
+    assert_frame_equal(q.collect(engine="streaming"), pl.DataFrame({"x": [expected]}))
+
+
+def test_window_guarded_fallible_aggregate_31762() -> None:
+    lf = pl.LazyFrame({"g": [1, None, 1], "x": [1, 2, 3], "y": [5, 1, 1]})
+    second = pl.col("x").implode(maintain_order=False).list.sort().list.get(1)
+    q = lf.select(pl.when(pl.col("y") > 1).then(second).over("g").sum())
+    assert_frame_equal(q.collect(engine="streaming"), pl.DataFrame({"x": [3]}))
+
+
+def test_window_random_of_aggregate_not_deduplicated_31762() -> None:
+    x = pl.col("x")
+    sampled = x.implode(maintain_order=False).list.sample(1).list.first()
+    lf = pl.LazyFrame({"x": range(400)}).with_columns(g=pl.col("x") % 20)
+    q = lf.select(((x + sampled - sampled).over("g") != x).any())
+    assert q.collect(engine="streaming").item()

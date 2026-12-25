@@ -35,6 +35,8 @@ mod strings;
 mod struct_;
 #[cfg(feature = "trigonometry")]
 mod trigonometry;
+#[cfg(feature = "dtype-union")]
+mod union_;
 
 use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
@@ -83,6 +85,8 @@ pub use self::strings::StringFunction;
 pub use self::struct_::StructFunction;
 #[cfg(feature = "trigonometry")]
 pub use self::trigonometry::TrigonometricFunction;
+#[cfg(feature = "dtype-union")]
+pub use self::union_::UnionFunction;
 use super::*;
 
 #[cfg(feature = "dtype-decimal")]
@@ -146,6 +150,8 @@ pub enum FunctionExpr {
     ListExpr(ListFunction),
     #[cfg(feature = "dtype-map")]
     MapExpr(MapFunction),
+    #[cfg(feature = "dtype-union")]
+    UnionExpr(UnionFunction),
     #[cfg(feature = "strings")]
     StringExpr(StringFunction),
     #[cfg(feature = "dtype-struct")]
@@ -317,6 +323,12 @@ pub enum FunctionExpr {
     #[cfg(feature = "log")]
     Log,
     #[cfg(feature = "log")]
+    Ln,
+    #[cfg(feature = "log")]
+    Log2,
+    #[cfg(feature = "log")]
+    Log10,
+    #[cfg(feature = "log")]
     Log1p,
     #[cfg(feature = "log")]
     Exp,
@@ -340,6 +352,8 @@ pub enum FunctionExpr {
     Sql(SqlFunction),
     /// See [`TruncArithOp`].
     TruncArith(TruncArithOp),
+    /// Raises the string of the first non-null row as an error. A null row gives null.
+    RaiseError,
     #[cfg(feature = "round_series")]
     RoundSF {
         digits: i32,
@@ -398,7 +412,7 @@ pub enum FunctionExpr {
         flags: FunctionOptions,
         is_deterministic: bool,
         /// Shared library.
-        lib: PlSmallStr,
+        lib: crate::plans::plugin::PluginLib,
         /// Identifier in the shared lib.
         symbol: PlSmallStr,
         /// Pickle serialized keyword arguments.
@@ -511,6 +525,8 @@ impl Hash for FunctionExpr {
             ListExpr(f) => f.hash(state),
             #[cfg(feature = "dtype-map")]
             MapExpr(f) => f.hash(state),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(f) => f.hash(state),
             #[cfg(feature = "strings")]
             StringExpr(f) => f.hash(state),
             #[cfg(feature = "dtype-struct")]
@@ -713,6 +729,12 @@ impl Hash for FunctionExpr {
             #[cfg(feature = "log")]
             Log => {},
             #[cfg(feature = "log")]
+            Ln => {},
+            #[cfg(feature = "log")]
+            Log2 => {},
+            #[cfg(feature = "log")]
+            Log10 => {},
+            #[cfg(feature = "log")]
             Log1p => {},
             #[cfg(feature = "log")]
             Exp => {},
@@ -733,6 +755,7 @@ impl Hash for FunctionExpr {
             },
             Sql(f) => f.hash(state),
             TruncArith(op) => op.hash(state),
+            RaiseError => {},
             #[cfg(feature = "round_series")]
             FunctionExpr::RoundSF { digits } => digits.hash(state),
             #[cfg(feature = "round_series")]
@@ -867,6 +890,8 @@ impl Display for FunctionExpr {
             ListExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "dtype-map")]
             MapExpr(func) => return write!(f, "{func}"),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "strings")]
             StringExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "dtype-struct")]
@@ -990,6 +1015,12 @@ impl Display for FunctionExpr {
             #[cfg(feature = "log")]
             Log => "log",
             #[cfg(feature = "log")]
+            Ln => "ln",
+            #[cfg(feature = "log")]
+            Log2 => "log2",
+            #[cfg(feature = "log")]
+            Log10 => "log10",
+            #[cfg(feature = "log")]
             Log1p => "log1p",
             #[cfg(feature = "log")]
             Exp => "exp",
@@ -1010,6 +1041,7 @@ impl Display for FunctionExpr {
             DecimalArith { op, .. } => return Display::fmt(op, f),
             Sql(func) => return Display::fmt(func, f),
             TruncArith(op) => op.name(),
+            RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
             #[cfg(feature = "round_series")]

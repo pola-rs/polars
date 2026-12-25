@@ -4,11 +4,6 @@
 #![allow(clippy::too_many_arguments)] // Python functions can have many arguments due to default arguments
 #![allow(clippy::disallowed_types)]
 #![allow(clippy::useless_conversion)] // Needed for now due to https://github.com/PyO3/pyo3/issues/4828.
-#![cfg_attr(
-    feature = "allow_unused",
-    allow(unused, dead_code, irrefutable_let_patterns)
-)] // May be caused by some feature
-// combinations
 
 #[cfg(feature = "catalog")]
 pub mod catalog;
@@ -56,7 +51,7 @@ pub mod c_api;
 // Since Python Polars cannot share its version into here and we need to be able to build this
 // package correctly without `py-polars`, we need to mirror the version here.
 // example: 1.35.0-beta.1
-pub static PYPOLARS_VERSION: &str = "2.1.0";
+pub static PYPOLARS_VERSION: &str = "2.2.0";
 
 // Set by the release CI workflow; absent for local/source builds.
 pub static PYPOLARS_BUILD_COMMIT: &str = match option_env!("POLARS_BUILD_COMMIT") {

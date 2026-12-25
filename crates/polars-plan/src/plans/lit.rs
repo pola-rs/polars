@@ -1,7 +1,5 @@
 use std::hash::{Hash, Hasher};
 
-#[cfg(feature = "dtype-datetime")]
-use chrono::Datelike;
 #[cfg(feature = "temporal")]
 use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime};
 use polars_core::CHEAP_SERIES_HASH_LIMIT;
@@ -337,6 +335,21 @@ impl LiteralValue {
         self.to_any_value().is_some_and(|av| av.is_nan())
     }
 
+    /// This literal as the one-row Series that the `quantile` fraction checks take, or `None` if
+    /// the literal isn't one value, such as a `Series`.
+    pub fn to_quantile_fraction(&self) -> PolarsResult<Option<Series>> {
+        let value = match self {
+            Self::Scalar(_) | Self::Dyn(DynLiteralValue::Int(_) | DynLiteralValue::Float(_)) => {
+                self.to_any_value()
+            },
+            _ => None,
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        Series::from_any_values(PlSmallStr::EMPTY, &[value], true).map(Some)
+    }
+
     pub fn to_any_value(&self) -> Option<AnyValue<'_>> {
         let av = match self {
             Self::Scalar(sc) => sc.value().clone(),
@@ -572,23 +585,10 @@ impl Literal for Null {
 }
 
 #[cfg(feature = "dtype-datetime")]
-fn in_nanoseconds_window(ndt: &NaiveDateTime) -> bool {
-    // ~584 year around 1970
-    !(ndt.year() > 2554 || ndt.year() < 1386)
-}
-
-#[cfg(feature = "dtype-datetime")]
 impl Literal for NaiveDateTime {
     fn lit(self) -> Expr {
-        if in_nanoseconds_window(&self) {
-            Expr::Literal(
-                Scalar::new_datetime(
-                    self.and_utc().timestamp_nanos_opt().unwrap(),
-                    TimeUnit::Nanoseconds,
-                    None,
-                )
-                .into(),
-            )
+        if let Some(value) = self.and_utc().timestamp_nanos_opt() {
+            Expr::Literal(Scalar::new_datetime(value, TimeUnit::Nanoseconds, None).into())
         } else {
             Expr::Literal(
                 Scalar::new_datetime(

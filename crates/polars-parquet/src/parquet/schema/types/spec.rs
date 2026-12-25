@@ -157,6 +157,9 @@ pub fn check_logical_invariants(
         // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#uuid
         (Uuid, PhysicalType::FixedLenByteArray(16)) => {},
         (Float16, PhysicalType::FixedLenByteArray(2)) => {},
+        // The physical types an unrecognized logical type allows are unknown
+        // too, so accept any (the leaf is read as its physical type)
+        (Unrecognized, _) => {},
         (a, b) => {
             return Err(ParquetError::oos(format!(
                 "Cannot annotate {a:?} from {b:?} fields"

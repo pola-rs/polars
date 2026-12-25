@@ -524,7 +524,7 @@ impl StructFirstLastGroupedReduction {
             unreachable!()
         };
         let fields = fields
-            .iter()
+            .iter_field_refs()
             .map(|f| new_reduction_with_policy(f.dtype().clone(), policy))
             .collect();
         Self {
@@ -661,8 +661,8 @@ impl GroupedReduction for StructFirstLastGroupedReduction {
         let fields = self
             .fields
             .iter_mut()
-            .zip(dtype_fields)
-            .map(|(r, f)| Ok(r.finalize()?.with_name(f.name().clone())))
+            .zip(dtype_fields.iter_names())
+            .map(|(r, f)| Ok(r.finalize()?.with_name(f.clone())))
             .collect::<PolarsResult<Vec<_>>>()?;
         let validity = self.validity.finalize()?;
         let validity = validity.bool()?;

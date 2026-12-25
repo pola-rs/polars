@@ -78,7 +78,7 @@ pub struct IpcStreamReader<R> {
 impl<R: Read> IpcStreamReader<R> {
     /// Get schema of the Ipc Stream File
     pub fn schema(&mut self) -> PolarsResult<Schema> {
-        Ok(Schema::from_arrow_schema(&self.metadata()?.schema))
+        Schema::from_arrow_schema(&self.metadata()?.schema)
     }
 
     /// Get arrow schema of the Ipc Stream File, this is faster than creating a polars schema.
@@ -175,7 +175,7 @@ where
         }
 
         let schema = if let Some(projection) = &self.projection {
-            apply_projection(&metadata.schema, projection)
+            apply_projection(&metadata.schema, projection)?
         } else {
             metadata.schema.clone()
         };
@@ -278,10 +278,10 @@ where
 
         ipc_stream_writer.start(&df.schema().to_arrow(self.compat_level), None)?;
         let df = chunk_df_for_writing(df, 512 * 512)?;
-        let iter = df.iter_chunks(self.compat_level, true);
+        let iter = df.try_iter_chunks(self.compat_level, true);
 
         for batch in iter {
-            ipc_stream_writer.write(&batch, None)?
+            ipc_stream_writer.write(&batch?, None)?
         }
         ipc_stream_writer.finish()?;
         Ok(())

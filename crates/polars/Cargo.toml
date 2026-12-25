@@ -110,6 +110,7 @@ parquet = [
 async = ["polars-lazy?/async"]
 cloud = ["polars-lazy?/cloud", "polars-io/cloud"]
 aws = ["async", "cloud", "polars-io/aws"]
+aws-config = ["aws", "polars-io/aws-config"]
 http = ["async", "cloud", "polars-io/http"]
 azure = ["async", "cloud", "polars-io/azure"]
 gcp = ["async", "cloud", "polars-io/gcp"]
@@ -312,6 +313,7 @@ rolling_window = ["polars-core/rolling_window", "polars-lazy?/rolling_window", "
 rolling_window_by = [
   "polars-core/rolling_window_by",
   "polars-lazy?/rolling_window_by",
+  "polars-sql?/rolling_window_by",
   "polars-time/rolling_window_by",
 ]
 round_series = ["polars-ops/round_series", "polars-lazy?/round_series"]
@@ -400,6 +402,7 @@ dtype-full = [
   "dtype-categorical",
   "dtype-struct",
   "dtype-map",
+  "dtype-union",
 ]
 
 # sensible minimal set of opt-in datatypes
@@ -516,6 +519,12 @@ dtype-extension = [
   "polars-ops/dtype-extension",
   "polars-plan?/dtype-extension",
 ]
+dtype-union = [
+  "polars-core/dtype-union",
+  "polars-io?/dtype-union",
+  "polars-lazy?/dtype-union",
+  "polars-ops/dtype-union",
+]
 dtype-map = [
   "polars-core/dtype-map",
   "polars-expr?/dtype-map",
@@ -602,11 +611,6 @@ bench = ["lazy"]
 
 # All features except python, nightly and numa.
 full = ["docs-selection", "performant", "fmt"]
-allow_unused = [
-  "polars-lazy?/allow_unused",
-  "polars-core/allow_unused",
-  "polars-time?/allow_unused",
-]
 
 include-polars-plan = ["dep:polars-plan"]
 

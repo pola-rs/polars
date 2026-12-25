@@ -716,6 +716,195 @@ def test_implicit_self_join() -> None:
     )
 
 
+def _frames_31485() -> dict[str, pl.DataFrame]:
+    return {
+        "a": pl.DataFrame({"ak": [1, 2]}),
+        "b": pl.DataFrame({"bk": [10, 20]}),
+        "c": pl.DataFrame({"ck": [1, 2]}),
+        "d": pl.DataFrame({"dk": [10, 30]}),
+    }
+
+
+@pytest.mark.parametrize(
+    ("query", "compare_with"),
+    [
+        ("SELECT * FROM a, b, c WHERE a.ak = c.ck", ("sqlite", "duckdb")),
+        (
+            "SELECT * FROM a, b, c, d WHERE c.ck = a.ak AND d.dk = b.bk",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "SELECT * FROM a, b JOIN d ON b.bk = d.dk, c WHERE a.ak = c.ck",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "SELECT * FROM a, (SELECT bk FROM b) AS t, c WHERE a.ak = c.ck",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "SELECT * FROM a, b, c WHERE a.ak = c.ck ORDER BY 2 DESC, 1, 3 LIMIT 1",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "SELECT * FROM a, b, c WHERE a.ak = c.ck AND b.bk = 10 "
+            "UNION ALL SELECT * FROM a, b, c WHERE a.ak = 1 AND b.bk = 20 AND c.ck = 2",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "SELECT * FROM a, b, c WHERE a.ak = c.ck "
+            "EXCEPT SELECT * FROM a, b, c WHERE a.ak = 1",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "SELECT * FROM a, b, c WHERE a.ak = c.ck "
+            "INTERSECT SELECT * FROM a, b, c WHERE a.ak = 1 AND b.bk = 10 AND c.ck = 1",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "WITH t(x, y, z) AS (SELECT * FROM a, b, c WHERE a.ak = c.ck) SELECT y FROM t",
+            ("sqlite", "duckdb"),
+        ),
+        ("SELECT * FROM a, b, c WHERE a.ak = c.ck ORDER BY ALL", "duckdb"),
+        (
+            "SELECT * FROM a, LATERAL (SELECT c.ck FROM c WHERE c.ck = a.ak) AS l, d, b "
+            "WHERE a.ak * 10 = b.bk",
+            "duckdb",
+        ),
+        ("SELECT * FROM a, (VALUES (7), (8)) AS v(vk), c WHERE a.ak = c.ck", "duckdb"),
+        (
+            "SELECT *, (SELECT COUNT(*) FROM d WHERE d.dk = b.bk) AS n FROM a, b, c "
+            "WHERE a.ak = c.ck AND (SELECT COUNT(*) FROM d WHERE d.dk = b.bk) = 1",
+            ("sqlite", "duckdb"),
+        ),
+        (
+            "SELECT * FROM a, generate_series(1, a.ak) AS g(n), c WHERE a.ak = c.ck",
+            "duckdb",
+        ),
+        (
+            "SELECT * FROM a, b, c, LATERAL (SELECT b.bk + c.ck AS s) AS l "
+            "WHERE a.ak = c.ck",
+            "duckdb",
+        ),
+    ],
+)
+def test_implicit_join_wildcard_follows_from_order_31485(
+    query: str, compare_with: Any
+) -> None:
+    assert_sql_matches(
+        _frames_31485(),
+        query=query,
+        compare_with=compare_with,
+        check_row_order="ORDER BY" in query,
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT * FROM a AS x, b, a AS y WHERE x.ak = y.ak",
+            {"ak": [1, 1, 2, 2], "bk": [10, 20, 10, 20], "ak:y": [1, 1, 2, 2]},
+        ),
+        (
+            "SELECT * FROM a, (SELECT * FROM b, c, a WHERE a.ak = c.ck) AS t, c "
+            "WHERE a.ak = c.ck",
+            {
+                "ak": [1, 1, 1, 1, 2, 2, 2, 2],
+                "bk": [10, 10, 20, 20, 10, 10, 20, 20],
+                "ck:t": [1, 2, 1, 2, 1, 2, 1, 2],
+                "ak:t": [1, 2, 1, 2, 1, 2, 1, 2],
+                "ck": [1, 1, 1, 1, 2, 2, 2, 2],
+            },
+        ),
+    ],
+)
+def test_implicit_join_wildcard_follows_from_order_duplicates_31485(
+    query: str, expected: dict[str, Any]
+) -> None:
+    assert_sql_matches(
+        _frames_31485(),
+        query=query,
+        compare_with=None,
+        expected=pl.DataFrame(expected),
+        check_row_order=False,
+        engines=["in-memory", "streaming"],
+    )
+
+
+def test_implicit_join_wildcard_insert_and_ctas_31485() -> None:
+    ctx = pl.SQLContext(_frames_31485())
+    ctx.register(
+        "t", pl.DataFrame(schema={"p": pl.Int64, "q": pl.Int64, "r": pl.Int64})
+    )
+    ctx.execute("INSERT INTO t SELECT * FROM a, b, c WHERE a.ak = c.ck AND b.bk = 10")
+    ctx.execute(
+        "CREATE TABLE u AS SELECT * FROM a, b, c WHERE a.ak = c.ck AND b.bk = 20"
+    )
+    assert ctx.execute("SELECT * FROM t ORDER BY p", eager=True).rows() == [
+        (1, 10, 1),
+        (2, 10, 2),
+    ]
+    res = ctx.execute("SELECT * FROM u ORDER BY ak", eager=True)
+    assert res.columns == ["ak", "bk", "ck"]
+    assert res.rows() == [(1, 20, 1), (2, 20, 2)]
+
+
+def test_implicit_join_wildcard_duplicate_names_31485() -> None:
+    # pins current names: the bare duplicate still follows join order
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"ak": [1, 2]}),
+        b2=pl.DataFrame({"bk": [10, 20], "x": [100, 200]}),
+        c2=pl.DataFrame({"ck": [1, 2], "x": [3, 4]}),
+    )
+    for engine in ("in-memory", "streaming"):
+        df = ctx.execute(
+            "SELECT * FROM a, b2, c2 WHERE a.ak = c2.ck ORDER BY a.ak, b2.bk"
+        ).collect(engine=engine)
+        assert df.columns == ["ak", "bk", "x:b2", "ck", "x"]
+        assert df.rows() == [
+            (1, 10, 100, 1, 3),
+            (1, 20, 200, 1, 3),
+            (2, 10, 100, 2, 4),
+            (2, 20, 200, 2, 4),
+        ]
+        df = ctx.execute(
+            "SELECT b2.x AS bx, c2.x AS cx FROM a, b2, c2 "
+            "WHERE a.ak = c2.ck ORDER BY bx, cx"
+        ).collect(engine=engine)
+        assert df.rows() == [(100, 3), (100, 4), (200, 3), (200, 4)]
+
+
+def test_implicit_join_wildcard_reorders_only_when_needed_31485() -> None:
+    ctx = pl.SQLContext(_frames_31485())
+    in_order = ctx.execute("SELECT * FROM a, c, b WHERE a.ak = c.ck")
+    out_of_order = ctx.execute("SELECT * FROM a, b, c WHERE a.ak = c.ck")
+    assert in_order.explain(optimized=False).count("SELECT [") == 1
+    assert out_of_order.explain(optimized=False).count("SELECT [") == 2
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "f.fk1 IN (SELECT sk FROM s)",
+        "EXISTS (SELECT 1 FROM s WHERE s.sk = f.fk1)",
+        "NOT EXISTS (SELECT 1 FROM s WHERE s.sk = f.fk1)",
+    ],
+)
+def test_implicit_join_reorder_keeps_semi_join_pushdown_31485(predicate: str) -> None:
+    ctx = pl.SQLContext(
+        d1=pl.DataFrame({"k1": [1, 2]}),
+        d2=pl.DataFrame({"k2": [1, 2]}),
+        f=pl.DataFrame({"fk1": [1, 2], "fk2": [1, 2]}),
+        s=pl.DataFrame({"sk": [1]}),
+    )
+    where = f"WHERE f.fk2 = d2.k2 AND d1.k1 = f.fk1 AND {predicate}"
+    for from_clause in ("d1, f, d2", "d1, d2, f"):
+        plan = ctx.execute(f"SELECT * FROM {from_clause} {where}").explain()
+        top = next(ln.strip() for ln in plan.splitlines() if "simple π" not in ln)
+        assert top == "INNER JOIN:"
+
+
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
@@ -1558,8 +1747,8 @@ def test_join_on_subquery_reading_struct_field() -> None:
 @pytest.mark.parametrize(
     ("condition", "err"),
     [
-        # an unqualified column of the joined tables
-        ("b.v IN (SELECT x FROM c WHERE x = id)", 'unable to find column "id"'),
+        # an unqualified column of both joined tables
+        ("b.v IN (SELECT x FROM c WHERE x = id)", 'ambiguous reference to column "id"'),
         # reads both tables
         ("v IN (SELECT x FROM c)", "not currently supported in the JOIN"),
         # more than one row
@@ -2454,6 +2643,31 @@ def test_using_column_in_later_from_entry(query: str) -> None:
         pl.SQLContext(a=a, s=s, d=d, e=e).execute(query, eager=True)
 
 
+@pytest.mark.parametrize("join", ["FULL JOIN", "RIGHT JOIN"])
+def test_using_key_of_outer_join(join: str) -> None:
+    # as in Postgres: `k` from either side, `l.k` and `r.k` from their own
+    frames = {
+        "l": pl.DataFrame({"k": [1, 2], "lv": ["l1", "l2"]}),
+        "r": pl.DataFrame({"k": [2, 3], "rv": ["r2", "r3"]}),
+        "m": pl.DataFrame({"k": [3, 4], "mv": ["m3", "m4"]}),
+    }
+    for query in [
+        f"SELECT k, l.k AS lk, r.k AS rk, lv, rv FROM l {join} r USING (k) ORDER BY k",
+        f"SELECT l.*, rv FROM l {join} r USING (k) WHERE k = 3",
+        f"SELECT k, lv, rv, mv FROM l {join} r USING (k) JOIN m USING (k) ORDER BY k",
+    ]:
+        assert_sql_matches(frames, query=query, compare_with="duckdb")
+    for query in [
+        f"SELECT * FROM l {join} r USING (k)",
+        f"SELECT j.* FROM (l {join} r USING (k)) AS j",
+        f"SELECT COLUMNS('.*') FROM l {join} r USING (k)",
+        f"SELECT COLUMNS(*) FROM l {join} r USING (k)",
+        f"SELECT * FROM (l {join} r USING (k)) AS j(a, b, c, d)",
+    ]:
+        res = pl.SQLContext(frames).execute(query)
+        assert not any(name.startswith("__POLARS") for name in res.collect_schema())
+
+
 def test_duplicate_column_detection_via_wildcard() -> None:
     # selecting a column explicitly that is already included in a qualified
     # wildcard from the same table should raise a duplicate column error
@@ -2906,6 +3120,59 @@ def test_join_on_constant_true_plans_cross_join() -> None:
     # an always-true outer join is not a cross join: it must keep unmatched rows
     plan = ctx.execute("SELECT * FROM a LEFT JOIN b ON TRUE").explain()
     assert "CROSS JOIN" not in plan
+
+
+@pytest.mark.parametrize(
+    ("join_type", "x", "y"),
+    [
+        ("INNER", [1, 3, 4], [10, 20, 20]),
+        ("LEFT", [1, 2, 3, 4], [10, None, 20, 20]),
+        ("FULL", [1, 2, 3, 4, None], [10, None, 20, 20, 30]),
+    ],
+)
+def test_join_on_is_not_distinct_from_plans_equi_join(
+    join_type: str, x: list[int | None], y: list[int | None]
+) -> None:
+    frames = {
+        "a": pl.LazyFrame({"k": [1, 2, None, None], "x": [1, 2, 3, 4]}),
+        "b": pl.LazyFrame({"k": [1, None, 5], "y": [10, 20, 30]}),
+    }
+    lf = pl.SQLContext(frames=frames).execute(
+        f"SELECT a.x, b.y FROM a {join_type} JOIN b "
+        "ON a.k IS NOT DISTINCT FROM b.k ORDER BY a.x NULLS LAST"
+    )
+    assert 'LEFT PLAN ON: [col("k")]' in lf.explain()
+    assert_frame_equal(
+        lf.collect(),
+        pl.DataFrame({"x": x, "y": y}, schema={"x": pl.Int64, "y": pl.Int64}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("join_type", "expected"),
+    [
+        ("SEMI", {"x": [1, 3]}),
+        ("ANTI", {"x": [2, 4]}),
+        ("RIGHT SEMI", {"y": [10, 20]}),
+        ("RIGHT ANTI", {"y": [30]}),
+    ],
+)
+def test_semi_anti_join_on_is_not_distinct_from(
+    join_type: str, expected: dict[str, list[int]]
+) -> None:
+    frames = {
+        "a": pl.LazyFrame(
+            {"k": [1, 2, None, None], "g": [0, 0, 0, None], "x": [1, 2, 3, 4]}
+        ),
+        "b": pl.LazyFrame({"k": [1, None, 5], "g": [0, 0, 0], "y": [10, 20, 30]}),
+    }
+    (column,) = expected
+    result = pl.SQLContext(frames=frames).execute(
+        f"SELECT {column} FROM a {join_type} JOIN b ON a.k IS NOT DISTINCT FROM b.k "
+        f"AND a.g IS NOT DISTINCT FROM b.g ORDER BY {column}",
+        eager=True,
+    )
+    assert_frame_equal(result, pl.DataFrame(expected))
 
 
 def test_join_on_decimal_mul_range_fused() -> None:
@@ -3395,6 +3662,19 @@ def key_dtype_frames() -> dict[str, pl.DataFrame]:
         "f": pl.DataFrame({"x": [1.0, 2.5, 3.0, None], "w": [1, 2, 3, 4]}),
         "f32": pl.DataFrame({"f": pl.Series([0.1, 0.5], dtype=pl.Float32)}),
         "n": pl.DataFrame({"k": [1, 2], "nk": [None, None]}),
+        "dt": pl.DataFrame({"d": [date(2024, 1, 1), date(2024, 1, 2)], "i": [1, 2]}),
+        "ts": pl.DataFrame(
+            {"ts": [datetime(2024, 1, 1), datetime(2024, 1, 2, 12)], "j": [1, 2]}
+        ),
+        "ms": pl.DataFrame(
+            {
+                "tm": pl.Series(
+                    [datetime(2024, 1, 1), datetime(2024, 1, 2, 12)],
+                    dtype=pl.Datetime("ms"),
+                ),
+                "m": [1, 2],
+            }
+        ),
     }
 
 
@@ -3425,6 +3705,14 @@ def key_dtype_frames() -> dict[str, pl.DataFrame]:
             "SELECT a.k FROM f32 JOIN a ON f32.f = 0.1 ORDER BY a.k",
             [(1,), (2,), (3,), (None,)],
         ),
+        (
+            "SELECT dt.i, ts.j FROM dt LEFT JOIN ts ON dt.d = ts.ts ORDER BY dt.i",
+            [(1, 1), (2, None)],
+        ),
+        (
+            "SELECT ts.j, ms.m FROM ts JOIN ms ON ts.ts = ms.tm ORDER BY ts.j",
+            [(1, 1), (2, 2)],
+        ),
         # `join_where` conditions
         (
             "SELECT a.k, f.w FROM a LEFT JOIN f ON a.k > f.x / 2 AND f.w < 3 ORDER BY a.k, f.w",
@@ -3446,6 +3734,10 @@ def key_dtype_frames() -> dict[str, pl.DataFrame]:
         (
             "SELECT a.k, (SELECT COUNT(*) FROM b WHERE b.d = a.k) AS m FROM a ORDER BY a.k",
             [(1, 1), (2, 0), (3, 1), (None, 0)],
+        ),
+        (
+            "SELECT dt.i, (SELECT COUNT(*) FROM ts WHERE ts.ts = dt.d) AS n FROM dt ORDER BY dt.i",
+            [(1, 1), (2, 0)],
         ),
         (
             "SELECT a.k FROM a WHERE a.x IN (SELECT b.y / 10 FROM b WHERE b.d = a.k) ORDER BY a.k",
@@ -3483,6 +3775,23 @@ def test_natural_join_decimal_scales(key_dtype_frames: dict[str, pl.DataFrame]) 
             "z": [7, 8],
         }
     )
+    assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    ("join", "expected"),
+    [
+        ("NATURAL JOIN", pl.DataFrame({"k": [datetime(2024, 1, 1)]})),
+        ("NATURAL SEMI JOIN", pl.DataFrame({"k": [date(2024, 1, 1)]})),
+        ("NATURAL ANTI JOIN", pl.DataFrame({"k": [date(2024, 1, 2)]})),
+    ],
+)
+def test_natural_join_date_timestamp_31041(join: str, expected: pl.DataFrame) -> None:
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"k": [date(2024, 1, 1), date(2024, 1, 2)]}),
+        b=pl.DataFrame({"k": [datetime(2024, 1, 1)]}),
+    )
+    result = ctx.execute(f"SELECT * FROM a {join} b", eager=True)
     assert_frame_equal(result, expected)
 
 
@@ -3611,6 +3920,45 @@ def test_join_where_number_with_string_raises(condition: str) -> None:
             "ORDER BY a.x",
             [(10, 4), (20, 4), (30, 4)],
         ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT a.x + 1 AS v LIMIT 1) d "
+            "ORDER BY a.x",
+            [(10, 11), (20, 21), (30, 31)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT b.v FROM b WHERE b.k = a.k "
+            "ORDER BY b.v DESC LIMIT 1) d ORDER BY a.x",
+            [(10, 101), (20, 200)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a LEFT JOIN LATERAL (SELECT b.v FROM b "
+            "WHERE b.k = a.k ORDER BY b.v LIMIT 1 OFFSET 1) d ON TRUE ORDER BY a.x",
+            [(10, 101), (20, None), (30, None)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT b.v FROM b WHERE b.k = a.k "
+            "ORDER BY b.v FETCH FIRST 1 ROW ONLY) d ORDER BY a.x",
+            [(10, 100), (20, 200)],
+        ),
+        (
+            "SELECT a.x, d.n FROM a, LATERAL (SELECT COUNT(*) AS n FROM b "
+            "WHERE b.k = a.k LIMIT 1) d ORDER BY a.x",
+            [(10, 2), (20, 1), (30, 0)],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT a.x AS v LIMIT 0) d",
+            [],
+        ),
+        (
+            "SELECT a.x, d.v FROM a, LATERAL (SELECT b.v FROM b WHERE b.k = a.k "
+            "ORDER BY b.v OFFSET 1) d ORDER BY a.x",
+            [(10, 101)],
+        ),
+        (
+            "SELECT a.x, d.y, d.z FROM a, LATERAL (SELECT a.x + 1, a.x * 2) d(y, z) "
+            "ORDER BY a.x",
+            [(10, 11, 20), (20, 21, 40), (30, 31, 60)],
+        ),
     ],
 )
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
@@ -3719,7 +4067,7 @@ def test_lateral_derived_table_ambiguous_outer_column() -> None:
     a = pl.DataFrame({"k": [1]})
     b = pl.DataFrame({"v": [3]})
     c = pl.DataFrame({"k": [9]})
-    with pytest.raises(ColumnNotFoundError):
+    with pytest.raises(SQLInterfaceError, match='ambiguous reference to column "k"'):
         pl.SQLContext(a=a, b=b, c=c).execute(
             "SELECT a.k FROM a CROSS JOIN c CROSS JOIN (SELECT k + b.v AS z FROM b) d",
             eager=True,
@@ -3750,6 +4098,32 @@ def test_join_untyped_literal_keys(on: str, how: str) -> None:
         compare_with="duckdb",
         check_row_order=False,
         check_dtypes=False,
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize(
+    "on",
+    [
+        "a.k = b.k AND b.k = 1 AND b.k = 2",
+        "a.k = b.k AND a.k = 1 AND a.k = 2",
+        "a.k = b.k AND b.k = 1 AND 1 = b.k",
+        "a.k = b.k AND a.k * a.k = b.k",
+        "ABS(a.k - 1) = b.k AND a.k = b.k",
+    ],
+)
+@pytest.mark.parametrize("how", ["INNER", "LEFT", "RIGHT", "FULL", "SEMI", "ANTI"])
+def test_join_keys_with_repeated_names(on: str, how: str) -> None:
+    # keys named alike (two constants are both `literal`), as in Postgres
+    assert_sql_matches(
+        frames={
+            "a": pl.DataFrame({"k": [1, 2, None]}),
+            "b": pl.DataFrame({"k": [1, 2, None]}),
+        },
+        query=f"SELECT * FROM a {how} JOIN b ON {on}",
+        compare_with="duckdb",
+        check_row_order=False,
+        check_column_names=False,
         engines=["in-memory", "streaming"],
     )
 

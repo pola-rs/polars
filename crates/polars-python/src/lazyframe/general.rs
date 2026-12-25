@@ -32,6 +32,7 @@ use crate::error::PyPolarsErr;
 use crate::expr::ToExprs;
 use crate::expr::datatype::PyDataTypeExpr;
 use crate::expr::selector::PySelector;
+use crate::interop::arrow::to_py::frame_to_struct_arrays;
 use crate::interop::arrow::to_rust::pyarrow_schema_to_rust;
 #[cfg(feature = "json")]
 use crate::io::cloud_options::OptPyCloudOptions;
@@ -95,7 +96,7 @@ impl PyLazyFrame {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         source, sources, infer_schema_length, schema, schema_overrides, batch_size, n_rows, low_memory, rechunk,
-        row_index, ignore_errors, include_file_paths, cloud_options, credential_provider
+        row_index, ignore_errors, include_file_paths, cloud_options, credential_provider, extra_columns
     ))]
     fn new_from_ndjson(
         source: Option<Py<PyAny>>,
@@ -112,6 +113,7 @@ impl PyLazyFrame {
         include_file_paths: Option<String>,
         cloud_options: OptPyCloudOptions,
         credential_provider: Option<Py<PyAny>>,
+        extra_columns: Option<Wrap<ExtraColumnsPolicy>>,
     ) -> PyResult<Self> {
         let row_index = row_index.map(|(name, offset)| RowIndex {
             name: name.into(),
@@ -148,6 +150,7 @@ impl PyLazyFrame {
             .with_row_index(row_index)
             .with_ignore_errors(ignore_errors)
             .with_include_file_paths(include_file_paths.map(|x| x.into()))
+            .with_extra_columns_policy(extra_columns.map(|x| x.0))
             .finish()
             .map_err(PyPolarsErr::from)?;
 
@@ -219,12 +222,16 @@ impl PyLazyFrame {
             offset,
         });
 
-        let overwrite_dtype = overwrite_dtype.map(|overwrite_dtype| {
-            overwrite_dtype
-                .into_iter()
-                .map(|(name, dtype)| Field::new((&*name).into(), dtype.0))
-                .collect::<Schema>()
-        });
+        let overwrite_dtype = overwrite_dtype
+            .map(|overwrite_dtype| {
+                Schema::from_iter_check_duplicates(
+                    overwrite_dtype
+                        .into_iter()
+                        .map(|(name, dtype)| Field::new((&*name).into(), dtype.0)),
+                )
+            })
+            .transpose()
+            .map_err(PyPolarsErr::from)?;
         let overwrite_dtype_slice = overwrite_dtype_slice.map(|overwrite_dtype| {
             overwrite_dtype
                 .into_iter()
@@ -298,11 +305,12 @@ impl PyLazyFrame {
                         ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
                         new_names.len(), schema.len(),
                     );
-                    Ok(schema
-                        .iter_values()
-                        .zip(new_names)
-                        .map(|(dtype, name)| Field::new(name.into(), dtype.clone()))
-                        .collect())
+                    Schema::try_from_iter_check_duplicates(
+                        schema
+                            .iter_values()
+                            .zip(new_names)
+                            .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
+                    )
                 })
             };
             r = r.with_schema_modify(f).map_err(PyPolarsErr::from)?
@@ -361,7 +369,7 @@ impl PyLazyFrame {
     ) -> PyResult<Self> {
         let options = IpcScanOptions {
             record_batch_statistics,
-            checked: Default::default(),
+            ..Default::default()
         };
 
         let sources = sources.0;
@@ -530,11 +538,14 @@ impl PyLazyFrame {
         explain_name: Option<PyBackedStr>,
         explain_detail: Option<PyBackedStr>,
     ) -> PyResult<Self> {
-        let schema = Arc::new(Schema::from_iter(
-            schema
-                .into_iter()
-                .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
-        ));
+        let schema = Arc::new(
+            Schema::from_iter_check_duplicates(
+                schema
+                    .into_iter()
+                    .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
+            )
+            .map_err(PyPolarsErr::from)?,
+        );
         Ok(LazyFrame::scan_from_python_function(
             Either::Right(schema),
             scan_fn,
@@ -570,19 +581,23 @@ impl PyLazyFrame {
     }
 
     fn describe_plan(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_plan())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_plan())
     }
 
     fn describe_optimized_plan(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_optimized_plan())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_optimized_plan())
     }
 
     fn describe_plan_tree(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_plan_tree())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_plan_tree())
     }
 
     fn describe_optimized_plan_tree(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_optimized_plan_tree())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_optimized_plan_tree())
     }
 
     /// Optimize and return retained `(source index, row group count)` pairs for tests,
@@ -619,12 +634,14 @@ impl PyLazyFrame {
     }
 
     fn to_dot(&self, py: Python<'_>, optimized: bool) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().to_dot(optimized))
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.to_dot(optimized))
     }
 
     #[cfg(feature = "streaming")]
     fn to_dot_streaming_phys(&self, py: Python, optimized: bool) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().to_dot_streaming_phys(optimized))
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.to_dot_streaming_phys(optimized))
     }
 
     fn sort(
@@ -979,6 +996,12 @@ impl PyLazyFrame {
         })
         .map(Into::into)
         .map_err(Into::into)
+    }
+
+    pub fn sink_memory(&self, py: Python<'_>, maintain_order: bool) -> PyResult<PyLazyFrame> {
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.sink_memory(maintain_order))
+            .map(Into::into)
     }
 
     #[pyo3(signature = (function, maintain_order, chunk_size))]
@@ -1631,7 +1654,10 @@ impl PyLazyFrame {
     }
 
     fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let schema = py.enter_polars(|| self.ldf.write().collect_schema())?;
+        // Planning can call into Python, so don't hold the lock while waiting for the GIL.
+        let mut ldf = self.ldf.read().clone();
+        let schema = py.enter_polars(|| ldf.collect_schema())?;
+        *self.ldf.write() = ldf;
 
         let schema_dict = PyDict::new(py);
         schema.iter_fields().for_each(|fld| {
@@ -1775,13 +1801,16 @@ impl PyCollectBatches {
 pub struct ArrowStreamIterator {
     inner: Arc<Mutex<CollectBatches>>,
     dtype: ArrowDataType,
+    /// The arrays of the frame collected last.
+    arrays: Option<Box<dyn Iterator<Item = PolarsResult<ArrayRef>> + Send>>,
 }
 
 impl ArrowStreamIterator {
-    fn new(inner: Arc<Mutex<CollectBatches>>, schema: ArrowDataType) -> Self {
+    fn new(inner: Arc<Mutex<CollectBatches>>, dtype: ArrowDataType) -> Self {
         Self {
             inner,
-            dtype: schema,
+            dtype,
+            arrays: None,
         }
     }
 }
@@ -1790,20 +1819,26 @@ impl Iterator for ArrowStreamIterator {
     type Item = PolarsResult<ArrayRef>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.inner.lock().next();
-        match next {
-            None => None,
-            Some(Err(err)) => Some(Err(err)),
-            Some(Ok(df)) => {
-                let height = df.height();
-                let arrays = df.rechunk_into_arrow(CompatLevel::newest());
-                Some(Ok(Box::new(polars_arrow::array::StructArray::new(
-                    self.dtype.clone(),
-                    height,
-                    arrays,
-                    None,
-                ))))
-            },
+        loop {
+            if let Some(array) = self.arrays.as_mut().and_then(|arrays| arrays.next()) {
+                return Some(array);
+            }
+            // Release the exhausted frame before waiting on the next one.
+            self.arrays = None;
+            let next = self.inner.lock().next();
+            match next? {
+                Err(err) => return Some(Err(err)),
+                Ok(mut df) => {
+                    // Object columns need the GIL, so they can't be exported on other threads.
+                    let parallel = !df.columns().iter().any(|c| c.dtype().contains_objects());
+                    if parallel {
+                        df.rechunk_mut_par();
+                    } else {
+                        df.rechunk_mut();
+                    }
+                    self.arrays = Some(frame_to_struct_arrays(df, self.dtype.clone(), parallel));
+                },
+            }
         }
     }
 }

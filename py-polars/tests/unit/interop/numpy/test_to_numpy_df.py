@@ -29,6 +29,7 @@ def assert_zero_copy(s: pl.Series, arr: np.ndarray[Any, Any]) -> None:
     assert s_ptr == arr_ptr
 
 
+@pytest.mark.slow
 @pytest.mark.may_fail_cloud
 @given(
     s=series(
@@ -327,6 +328,21 @@ def test_to_numpy_df_masked_16398(order: IndexOrder) -> None:
     result = df.to_numpy(masked=True, order=order)
     assert result.mask is np.ma.nomask
     assert_array_equal(result.data, [[1, 3], [2, 4]])
+
+
+@pytest.mark.parametrize("as_struct", [False, True])
+@pytest.mark.parametrize("extension", [False, True])
+def test_to_numpy_masked_union(as_struct: bool, extension: bool) -> None:
+    dtype = pl.Union({"i": pl.Int64, "s": pl.String})
+    u = pl.Series([1, "a", None], dtype=dtype)
+    if extension:
+        u = u.ext.to(pl.Extension("test.numpy.union", dtype))
+    df = pl.DataFrame({"u": u, "n": [None, 2, 3]})
+    obj = df.to_struct("s") if as_struct else df
+    result = obj.to_numpy(masked=True)
+    assert result.dtype == np.object_
+    assert_array_equal(result.mask, [[False, True], [False, False], [True, False]])
+    assert result.compressed().tolist() == [1, "a", 2, 3]
 
 
 def test_to_numpy_df_masked_column_names_16398() -> None:
