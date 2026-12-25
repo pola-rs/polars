@@ -523,6 +523,12 @@ pub trait AsofJoinBy: IntoDf {
             .iter_mut()
             .zip(unsafe { right_by.columns_mut() }.iter_mut())
         {
+            polars_ensure!(
+                l.dtype() == r.dtype(),
+                ComputeError: "mismatching dtypes in 'by' parameter of asof-join: `{}` and `{}`",
+                l.dtype(),
+                r.dtype()
+            );
             *l = l.to_physical_repr();
             *r = r.to_physical_repr();
         }
@@ -843,6 +849,85 @@ mod test {
         let a = a.f64().unwrap();
 
         assert_eq!(Vec::from(a), expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_asof_join_by_rejects_mismatched_logical_dtypes() -> PolarsResult<()> {
+        let left = df!(
+            "t" => [1i64, 2],
+            "g" => [1i32, 2],
+        )?;
+        let right = df!(
+            "t" => [1i64, 2],
+            "g" => [1i32, 2],
+            "v" => [10i64, 20],
+        )?;
+
+        // Int32 vs Date share the same physical representation (i32) but must not match.
+        let right_date = right.clone().with_column(
+            right.column("g")?.cast(&DataType::Date)?,
+        )?.clone();
+        let err = left
+            .join_asof_by(
+                &right_date,
+                "t",
+                "t",
+                ["g"],
+                ["g"],
+                AsofStrategy::Backward,
+                None,
+                true,
+                true,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("mismatching dtypes in 'by' parameter of asof-join"),
+            "unexpected error: {err}"
+        );
+
+        #[cfg(feature = "dtype-categorical")]
+        {
+            let cats_xy = DataType::from_frozen_categories(
+                polars_core::datatypes::FrozenCategories::new(["x", "y"])?,
+            );
+            let cats_yx = DataType::from_frozen_categories(
+                polars_core::datatypes::FrozenCategories::new(["y", "x"])?,
+            );
+            let left_enum = df!(
+                "t" => [1i64, 1],
+                "g" => ["x", "y"],
+            )?
+            .with_column(Column::new("g".into(), ["x", "y"]).cast(&cats_xy)?)?
+            .clone();
+            let right_enum = df!(
+                "t" => [1i64, 1],
+                "g" => ["x", "y"],
+                "v" => ["for x", "for y"],
+            )?
+            .with_column(Column::new("g".into(), ["x", "y"]).cast(&cats_yx)?)?
+            .clone();
+            let err = left_enum
+                .join_asof_by(
+                    &right_enum,
+                    "t",
+                    "t",
+                    ["g"],
+                    ["g"],
+                    AsofStrategy::Backward,
+                    None,
+                    true,
+                    true,
+                )
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("mismatching dtypes in 'by' parameter of asof-join"),
+                "unexpected error: {err}"
+            );
+        }
 
         Ok(())
     }
