@@ -206,6 +206,13 @@ def test_lf_serde_chunked_bytes(
     assert_frame_equal(pl.LazyFrame.deserialize(io.BytesIO(b)).collect(), lf.collect())
 
 
+def test_lf_serde_dataframe_as_byte_string_25707() -> None:
+    # All bytes are 0xFF, these take 2 bytes each if serialized as integers.
+    df = pl.DataFrame({"a": [-1] * 10_000})
+
+    assert len(df.lazy().serialize()) < 1.1 * len(df.serialize())
+
+
 def test_lf_collect_schema_does_not_change_serialize_25719() -> None:
     df = pl.DataFrame({"x": [1, 2, 3]})
 

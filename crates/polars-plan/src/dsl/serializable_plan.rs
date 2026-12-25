@@ -785,6 +785,7 @@ pub(crate) struct DataFrameSerdeWrap(Arc<DataFrame>);
 mod _serde_impl {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use polars_core::frame::DataFrame;
     use polars_utils::chunked_bytes_cursor::FixedSizeChunkedBytesCursor;
     use serde::de::Error;
@@ -815,7 +816,15 @@ mod _serde_impl {
                 .serialize_into_writer(&mut bytes)
                 .map_err(S::Error::custom)?;
 
-            serializer.collect_seq(bytes.chunks(max_byte_slice_len()))
+            // `Bytes` serializes as a byte string, a `&[u8]` would serialize every byte separately.
+            let bytes = Bytes::from(bytes);
+            let chunk_len = max_byte_slice_len();
+
+            serializer.collect_seq(
+                (0..bytes.len())
+                    .step_by(chunk_len)
+                    .map(|i| bytes.slice(i..bytes.len().min(i.saturating_add(chunk_len)))),
+            )
         }
     }
 
@@ -824,10 +833,10 @@ mod _serde_impl {
         where
             D: serde::Deserializer<'de>,
         {
-            let bytes: Vec<Vec<u8>> = Vec::deserialize(deserializer)?;
+            let bytes: Vec<Bytes> = Vec::deserialize(deserializer)?;
 
             let result = match bytes.as_slice() {
-                [v] => DataFrame::deserialize_from_reader(&mut std::io::Cursor::new(v.as_slice())),
+                [v] => DataFrame::deserialize_from_reader(&mut std::io::Cursor::new(v)),
                 _ => DataFrame::deserialize_from_reader(
                     &mut FixedSizeChunkedBytesCursor::try_new(bytes.as_slice()).unwrap(),
                 ),
