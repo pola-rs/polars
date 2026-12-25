@@ -45,6 +45,9 @@ impl AExpr {
             #[cfg(feature = "dtype-struct")]
             StructEval { .. } | StructField(_) => true,
 
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { .. } | UnionMatchInput(_) => true,
+
             #[cfg(feature = "dynamic_group_by")]
             Rolling { .. } => false,
 
@@ -169,6 +172,13 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
     true
 }
 
+/// Whether any expression in the tree of `node` can fail on the data values.
+pub fn is_fallible_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    expr_arena
+        .iter(node)
+        .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+}
+
 /// Whether `ae` runs a nested evaluation that can fail.
 ///
 /// `inputs_rev` skips these subtrees, so a walk over inputs alone never sees them.
@@ -177,6 +187,8 @@ fn evaluates_fallible(ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
         AExpr::Eval { evaluation, .. } => unitvec![*evaluation],
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { evaluation, .. } => evaluation.iter().map(ExprIR::node).collect(),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { arms, default, .. } => arms.iter().chain(default).copied().collect(),
         _ => return false,
     };
 
@@ -199,6 +211,8 @@ pub fn is_elementwise(stack: &mut UnitVec<Node>, ae: &AExpr, expr_arena: &Arena<
 pub fn is_splittable(ae: &AExpr, inputs_rev: &[Node], expr_arena: &Arena<AExpr>) -> bool {
     match ae {
         AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => return false,
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => return false,
         _ => {},
@@ -226,6 +240,39 @@ pub fn is_elementwise_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     property_rec(node, expr_arena, is_elementwise)
 }
 
+/// Raises unless the `arms` for the variants `names` and the `default` of a `union.match` are
+/// elementwise.
+#[cfg(feature = "dtype-union")]
+pub fn ensure_union_match_elementwise(
+    names: &[PlSmallStr],
+    arms: &[Node],
+    default: Option<Node>,
+    expr_arena: &Arena<AExpr>,
+) -> PolarsResult<()> {
+    let branches = names
+        .iter()
+        .map(|name| format!("variant `{name}`"))
+        .zip(arms)
+        .chain(default.iter().map(|d| ("`default`".to_string(), d)));
+    // An `implode` of a value that does not depend on the frame is a literal list.
+    let arm_is_elementwise = |node: Node| {
+        property_rec(node, expr_arena, |stack, ae, expr_arena| match ae {
+            AExpr::Agg(IRAggExpr::Implode { input, .. }) => {
+                matches!(expr_arena.get(*input), AExpr::Literal(_))
+                    || is_input_independent_scalar_rec(*input, expr_arena)
+            },
+            ae => is_elementwise(stack, ae, expr_arena),
+        })
+    };
+    for (what, node) in branches {
+        polars_ensure!(
+            arm_is_elementwise(*node),
+            InvalidOperation: "the arm for {what} in `union.match` must be elementwise"
+        );
+    }
+    Ok(())
+}
+
 /// Whether `node` yields one scalar value that does not depend on any input frame: a scalar
 /// literal, or elementwise operations (binary, cast, ternary, elementwise function) over such
 /// values. Columns, the frame length, aggregations, windows, nested evaluations and user
@@ -238,6 +285,101 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
         }
         independent
     })
+}
+
+/// Whether `node` is a filter that cannot raise for any row. It may only compare columns and
+/// scalar literals whose types compare without a fallible cast, check for nulls, and combine the
+/// results with boolean operators.
+pub fn is_infallible_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    let ctx = ToFieldContext::new(expr_arena, schema);
+    let dtype = |node: Node| {
+        expr_arena
+            .get(node)
+            .to_dtype(&ctx)
+            .and_then(|dtype| dtype.materialize_unknown(false))
+            .ok()
+    };
+    let compare = |left: Node, right: Option<DataType>| {
+        dtype(left)
+            .zip(right)
+            .is_some_and(|(left, right)| compares_without_raise(&left, &right))
+    };
+
+    property_rec(node, expr_arena, |stack, ae, expr_arena| {
+        use IRBooleanFunction as B;
+        use Operator as O;
+
+        match ae {
+            AExpr::Column(_) => true,
+            AExpr::Literal(lv) => lv.is_scalar(),
+            AExpr::BinaryExpr { left, op, right } => {
+                stack.extend([*right, *left]);
+                match op {
+                    O::And | O::Or => true,
+                    O::Eq | O::NotEq | O::Lt | O::LtEq | O::Gt | O::GtEq | O::EqValidity => {
+                        compare(*left, dtype(*right))
+                    },
+                    _ => false,
+                }
+            },
+            AExpr::Function {
+                input, function, ..
+            } => {
+                let literal_args = || {
+                    input[1..]
+                        .iter()
+                        .all(|e| is_single_literal_ae(e.node(), expr_arena))
+                };
+                let infallible = match function {
+                    IRFunctionExpr::Boolean(B::Not | B::IsNull | B::IsNotNull)
+                    | IRFunctionExpr::DynamicPred { .. } => input.len() == 1,
+                    // The values are compared with the elements of the list.
+                    #[cfg(feature = "is_in")]
+                    IRFunctionExpr::Boolean(B::IsIn { .. }) => {
+                        input.len() == 2
+                            && literal_args()
+                            && compare(
+                                input[0].node(),
+                                dtype(input[1].node())
+                                    .map(|dt| dt.inner_dtype().cloned().unwrap_or(dt)),
+                            )
+                    },
+                    #[cfg(feature = "is_between")]
+                    IRFunctionExpr::Boolean(B::IsBetween { .. }) => {
+                        input.len() == 3
+                            && literal_args()
+                            && input[1..]
+                                .iter()
+                                .all(|e| compare(input[0].node(), dtype(e.node())))
+                    },
+                    _ => false,
+                };
+                if infallible {
+                    stack.push(input[0].node());
+                }
+                infallible
+            },
+            _ => false,
+        }
+    })
+}
+
+/// Whether comparing a value of `left` with a value of `right` never raises. Comparing a 128-bit
+/// integer with a decimal, or a string with a categorical that lacks it, can raise.
+fn compares_without_raise(left: &DataType, right: &DataType) -> bool {
+    let plain =
+        |dt: &DataType| dt.is_primitive() || dt.is_decimal() || dt.is_temporal() || dt.is_null();
+    let numeric = |dt: &DataType| dt.is_primitive_numeric() || dt.is_decimal();
+    let int128 = |dt: &DataType| matches!(dt, DataType::Int128 | DataType::UInt128);
+    plain(left)
+        && plain(right)
+        && (left == right
+            || left.is_null()
+            || right.is_null()
+            || (numeric(left)
+                && numeric(right)
+                && !(int128(left) && right.is_decimal())
+                && !(left.is_decimal() && int128(right))))
 }
 
 /// Whether `ae` yields an input-independent scalar when all its inputs do.

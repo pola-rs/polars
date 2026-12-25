@@ -124,8 +124,8 @@ impl ErrorRecord {
 
     /// A statement that was stopped because its spilled data did not fit on disk.
     pub(crate) fn out_of_disk(statement: usize) -> Self {
-        let message = "query aborted: spilled data exceeded the out-of-core disk budget, \
-                       increase POLARS_OOC_DISK_BUDGET_MB";
+        let message = "query aborted: out of disk space for spilling, \
+                       see POLARS_OOC_DISK_BUDGET_MB and POLARS_OOC_MIN_FREE_DISK_MB";
         Self::bare("ComputeError", message.to_string(), statement)
     }
 

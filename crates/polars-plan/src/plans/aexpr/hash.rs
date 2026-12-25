@@ -11,6 +11,8 @@ impl Hash for AExpr {
 
         match self {
             AExpr::Column(name) | AExpr::EvalColumn(name) => name.hash(state),
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(input) => input.hash(state),
             #[cfg(feature = "dtype-struct")]
             AExpr::StructField(name) => name.hash(state),
             AExpr::Literal(lv) => lv.hash(state),
@@ -27,6 +29,7 @@ impl Hash for AExpr {
                 fmt_str,
                 function,
                 input: _,
+                output_field: _,
             } => {
                 fmt_str.hash(state);
                 options.hash(state);
@@ -112,6 +115,20 @@ impl Hash for AExpr {
                 evaluation: _,
                 variant,
             } => variant.hash(state),
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch {
+                expr: _,
+                names,
+                arms: _,
+                default,
+                inputs,
+            } => {
+                names.hash(state);
+                default.is_some().hash(state);
+                for (input, _) in inputs {
+                    input.hash(state);
+                }
+            },
             AExpr::Slice {
                 input: _,
                 offset: _,

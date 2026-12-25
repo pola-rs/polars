@@ -101,17 +101,15 @@ def test_over_replace_strict_22870() -> None:
         out.get_column("val"), out.get_column("val_over"), check_names=False
     )
 
-    out = (
-        df.lazy()
-        .select(
-            pl.col("cat").replace_strict(pl.col.a, pl.col.b, default=-1).alias("val"),
-            pl.col("cat")
-            .replace_strict(pl.col.a, pl.col.b, default=-1)
-            .over("cat")
-            .alias("val_over"),
-        )
-        .collect()
+    q = df.lazy().select(
+        pl.col("cat").replace_strict(pl.col.a, pl.col.b, default=-1).alias("val"),
+        pl.col("cat")
+        .replace_strict(pl.col.a, pl.col.b, default=-1)
+        .over("cat")
+        .alias("val_over"),
     )
+    with pytest.warns(DeprecationWarning, match="flat expression"):
+        out = q.collect()
     assert_series_equal(
         out.get_column("val"), out.get_column("val_over"), check_names=False
     )
@@ -444,3 +442,72 @@ def test_agg_kernels_after_scalar_over(engine: EngineType) -> None:
         }
     )
     assert_frame_equal(q.collect(engine=engine), expected)
+
+
+def test_over_elementwise_of_aggregates_31762() -> None:
+    lf = pl.LazyFrame(
+        {
+            "g": [1, None, 1, 2, None, 1],
+            "x": [1, 2, 3, None, 5, 1],
+            "y": [1, 5, 5, 1, 2, 3],
+            "s": ["a", "b", "c", None, "d", "a"],
+        }
+    )
+    x = pl.col("x")
+    y = pl.col("y")
+    s = pl.col("s")
+    imploded = x.implode(maintain_order=False)
+
+    q = lf.select(
+        list_sum=imploded.list.sum().over("g"),
+        list_len=imploded.list.len().over("g"),
+        two_aggs=(imploded.list.sum() + y.max() + 1).over("g"),
+        concat=(s.max() + s.min()).over("g"),
+        list=imploded.over("g").list.sort(),
+    )
+    expected = pl.DataFrame(
+        {
+            "list_sum": [5, 7, 5, 0, 7, 5],
+            "list_len": [3, 2, 3, 1, 2, 3],
+            "two_aggs": [11, 13, 11, 2, 13, 11],
+            "concat": ["ca", "db", "ca", None, "db", "ca"],
+            "list": [[1, 1, 3], [2, 5], [1, 1, 3], [None], [2, 5], [1, 1, 3]],
+        },
+        schema_overrides={"list_len": pl.get_index_type()},
+    )
+    assert_frame_equal(q.collect(), expected)
+
+    # The sum keeps the windows in the select, instead of in a window node.
+    q = lf.select(
+        list_mixed=(x - imploded.list.sum()).over("g").sum(),
+        is_in=y.is_in(imploded).over("g").sum(),
+        spread=(y * (x.max() - x.min())).over("g").sum(),
+        ternary=pl.when(y > 1)
+        .then(imploded.list.sum())
+        .otherwise(x.max() + 1)
+        .over("g")
+        .sum(),
+        with_fields=pl.struct(y)
+        .struct.with_fields(c=imploded.list.sum())
+        .over("g")
+        .struct.field("c")
+        .sum(),
+    )
+    expected = pl.DataFrame(
+        {
+            "list_mixed": [-17],
+            "is_in": [4],
+            "spread": [39],
+            "ternary": [28],
+            "with_fields": [29],
+        },
+        schema_overrides={"is_in": pl.get_index_type()},
+    )
+    assert_frame_equal(q.collect(), expected)
+
+
+def test_over_elementwise_of_aggregate_and_signed_zero_key_31762() -> None:
+    lf = pl.LazyFrame({"g": [0.0, -0.0], "x": [1, 2]})
+    q = lf.select((pl.col("x").sum() / pl.col("g")).over("g").reverse())
+    expected = pl.DataFrame({"x": [float("-inf"), float("inf")]})
+    assert_frame_equal(q.collect(), expected)

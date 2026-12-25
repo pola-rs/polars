@@ -20,6 +20,8 @@ from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
+    OutOfBoundsError,
+    ShapeError,
 )
 from polars.meta import get_index_type
 from polars.testing import assert_frame_equal, assert_series_equal
@@ -1491,7 +1493,7 @@ def test_group_by_lit_series(capfd: Any, plmonkeypatch: PlMonkeyPatch) -> None:
     n = 10
     df = pl.DataFrame({"x": np.ones(2 * n), "y": n * list(range(2))})
     a = np.ones(n, dtype=float)
-    df.lazy().group_by("y").agg(pl.col("x").dot(a)).collect()
+    df.lazy().group_by("y").agg(pl.col("x").dot(a)).collect(engine="in-memory")
     captured = capfd.readouterr().err
     assert "are not partitionable" in captured
 
@@ -1770,6 +1772,29 @@ def test_group_by_input_independent_with_len_23868() -> None:
             schema={"literal": pl.String, "len": pl.get_index_type()},
         ),
     )
+
+
+def test_group_by_input_independent_no_columns_read_31325() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    idx = pl.get_index_type()
+
+    q = lf.group_by(pl.int_range(3).alias("k")).len()
+    expected = pl.DataFrame(
+        {"k": [0, 1, 2], "len": [1, 1, 1]}, schema={"k": pl.Int64, "len": idx}
+    )
+    assert_frame_equal(q.collect(), expected, check_row_order=False)
+
+    q = lf.drop("a").select(pl.len().over(pl.int_range(3)))
+    expected = pl.DataFrame({"len": [1, 1, 1]}, schema={"len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.group_by(pl.int_range(1).alias("k")).len()
+    expected = pl.DataFrame({"k": [0], "len": [3]}, schema={"k": pl.Int64, "len": idx})
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.drop("a").select(pl.len().over(pl.int_range(1)))
+    expected = pl.DataFrame({"len": [3, 3, 3]}, schema={"len": idx})
+    assert_frame_equal(q.collect(), expected)
 
 
 @pytest.mark.parametrize("maintain_order", [False, True])
@@ -3291,7 +3316,7 @@ def test_group_by_cse_alias_26423() -> None:
 def test_group_by_agg_get_oob_error_26747() -> None:
     df = pl.DataFrame({"x": [1, 1, 2, 3]})
 
-    with pytest.raises(ComputeError, match="get index is out of bounds"):
+    with pytest.raises(OutOfBoundsError, match="get index is out of bounds"):
         df.group_by("x").agg(y=pl.col.x.get(100))
 
 
@@ -4019,3 +4044,111 @@ def test_group_by_reduce_value_per_group() -> None:
     assert out["g"].to_list() == [False] * 4
     out = df.select(empty.over("g", mapping_strategy="explode"))
     assert out.to_series().to_list() == [False] * 3
+
+
+def test_group_by_keys_without_input_columns_31324() -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+
+    q = lf.group_by(pl.int_range(3).sum().over(1).alias("k")).len()
+    expected = pl.DataFrame(
+        {"k": [3], "len": [3]}, schema={"k": pl.Int64, "len": get_index_type()}
+    )
+    assert_frame_equal(q.collect(), expected)
+
+    q = lf.group_by(pl.int_range(2)).agg(x=pl.lit(1).first())
+    with pytest.raises(ShapeError):
+        q.collect()
+
+    q = lf.clear().group_by(pl.int_range(1).alias("k")).agg(x=pl.lit(1).over(1))
+    assert_frame_equal(
+        q.collect(), pl.DataFrame(schema={"k": pl.Int64, "x": pl.List(pl.Int32)})
+    )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "start"),
+    [(pl.Float16, 2048.0), (pl.Float32, 2.0**24), (pl.Float64, 2.0**24)],
+)
+def test_group_by_sum_float_31713(dtype: PolarsDataType, start: float) -> None:
+    # In Float16/Float32, adding 1.0 to `start` one at a time rounds back down.
+    df = pl.DataFrame(
+        {
+            "g": [0] * 1001 + [1, 1],
+            "x": [start] + [1.0] * 1000 + [None, 2.0],
+        },
+        schema={"g": pl.Int32, "x": dtype},
+    )
+    out = df.group_by("g").agg(pl.col("x").sum()).sort("g")
+    expected = pl.DataFrame(
+        {"g": [0, 1], "x": [start + 1000.0, 2.0]},
+        schema={"g": pl.Int32, "x": dtype},
+    )
+    assert_frame_equal(out, expected)
+
+
+_UNSORTED_KEYS_LF = pl.LazyFrame(
+    {
+        "g": [3, 1, None, 3, 2, 1, None, 2],
+        "h": ["x", "y", "x", "x", "y", "y", "x", "x"],
+        "v": [1, 2, 3, 4, 5, 6, 7, 8],
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        (
+            ["g"],
+            {
+                "g": [3, 1, None, 2],
+                "v": [[1, 4], [2, 6], [3, 7], [5, 8]],
+                "s": [5, 8, 10, 13],
+            },
+        ),
+        (
+            ["g", "h"],
+            {
+                "g": [3, 1, None, 2, 2],
+                "h": ["x", "y", "x", "y", "x"],
+                "v": [[1, 4], [2, 6], [3, 7], [5], [8]],
+                "s": [5, 8, 10, 5, 8],
+            },
+        ),
+        (
+            [(pl.col("v") % 3).alias("m")],
+            {"m": [1, 2, 0], "v": [[1, 4, 7], [2, 5, 8], [3, 6]], "s": [12, 15, 9]},
+        ),
+    ],
+)
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_group_by_unsorted_keys_implode(
+    keys: list[str | pl.Expr], expected: dict[str, list[Any]], maintain_order: bool
+) -> None:
+    q = _UNSORTED_KEYS_LF.group_by(*keys, maintain_order=maintain_order).agg(
+        "v", s=pl.col("v").sum()
+    )
+    dot = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert "in-memory-map" not in dot
+    assert_frame_equal(
+        q.collect(), pl.DataFrame(expected), check_row_order=maintain_order
+    )
+
+
+@pytest.mark.parametrize(
+    ("offset", "length", "expected"),
+    [
+        (0, 2, {"g": [3, 1], "v": [[1, 4], [2, 6]]}),
+        (1, 2, {"g": [1, None], "v": [[2, 6], [3, 7]]}),
+        (-2, None, {"g": [None, 2], "v": [[3, 7], [5, 8]]}),
+    ],
+)
+def test_group_by_unsorted_keys_implode_slice(
+    offset: int, length: int | None, expected: dict[str, list[Any]]
+) -> None:
+    q = (
+        _UNSORTED_KEYS_LF.group_by("g", maintain_order=True)
+        .agg("v")
+        .slice(offset, length)
+    )
+    assert_frame_equal(q.collect(), pl.DataFrame(expected))

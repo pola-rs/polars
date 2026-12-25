@@ -903,10 +903,11 @@ def test_eager_cse_during_struct_expansion_18411() -> None:
     classes = vc.struct[0]
     counts = vc.struct[1]
     # Check if output is stable
-    assert (
-        df.select(pl.col("foo").replace(classes, counts))
-        == df.select(pl.col("foo").replace(classes, counts))
-    )["foo"].all()
+    with pytest.warns(DeprecationWarning, match="flat expression"):
+        assert (
+            df.select(pl.col("foo").replace(classes, counts))
+            == df.select(pl.col("foo").replace(classes, counts))
+        )["foo"].all()
 
 
 def test_cse_as_struct_19253() -> None:
@@ -2028,6 +2029,8 @@ def test_cse_opaque_python_distinct_config_not_merged() -> None:
         pl.col("a").shuffle(),
         pl.col("a").sample(fraction=1.0, with_replacement=True),
         pl.col("a").rank(method="random"),
+        pl.col("a").rolling_rank(20, method="random"),
+        pl.col("a").rolling_rank_by(pl.int_range(pl.len()), "20i", method="random"),
     ],
 )
 def test_cspe_nondeterministic_not_cached_28733(expr: pl.Expr) -> None:

@@ -22,10 +22,14 @@ Temporal
      - Truncates a date (or datetime) to the given part, such as 'hour' or 'month'.
    * - :ref:`EXTRACT <extract>`
      - Offers the same functionality as `DATE_PART` with slightly different syntax.
+   * - :ref:`LAST_DAY <last_day>`
+     - Returns the last day of the month of a date or timestamp.
    * - :ref:`MAKE_DATE <make_date>`
      - Builds a date from integer year, month and day parts.
    * - :ref:`STRFTIME <strftime>`
      - Formats a temporal value (Datetime, Date, or Time) as a string.
+   * - :ref:`TIMEZONE <timezone>`
+     - Converts a timestamp as ``AT TIME ZONE`` does.
    * - :ref:`TO_CHAR <to_char>`
      - Formats a temporal value (Datetime, Date, or Time) as a string using a PostgreSQL template.
 
@@ -372,6 +376,32 @@ Extracts a part of a date (or datetime) such as 'year', 'month', etc.
     # │ 2077-02-10 ┆ 207    ┆ 2077 ┆ 1       │
     # └────────────┴────────┴──────┴─────────┘
 
+.. _last_day:
+
+LAST_DAY
+--------
+Returns the last day of the month of a date or timestamp, as a date.
+
+**Example:**
+
+.. code-block:: python
+
+    from datetime import date
+
+    df = pl.DataFrame({"d": [date(2024, 2, 10), date(2025, 4, 30)]})
+    df.sql("""
+      SELECT d, LAST_DAY(d) AS last FROM self
+    """)
+    # shape: (2, 2)
+    # ┌────────────┬────────────┐
+    # │ d          ┆ last       │
+    # │ ---        ┆ ---        │
+    # │ date       ┆ date       │
+    # ╞════════════╪════════════╡
+    # │ 2024-02-10 ┆ 2024-02-29 │
+    # │ 2025-04-30 ┆ 2025-04-30 │
+    # └────────────┴────────────┘
+
 .. _make_date:
 
 MAKE_DATE
@@ -427,6 +457,34 @@ Formats a temporal value (Datetime, Date, or Time) as a string using a `chrono s
     # │ null           ┆ 22.33.55 │
     # │ April 10, 2020 ┆ null     │
     # └────────────────┴──────────┘
+
+.. _timezone:
+
+TIMEZONE
+--------
+``TIMEZONE(zone, ts)`` is ``ts AT TIME ZONE zone``: a naive timestamp is read as a
+local time in the zone, and a time-zone-aware timestamp becomes the naive local
+time in that zone.
+
+**Example:**
+
+.. code-block:: python
+
+    from datetime import datetime
+
+    df = pl.DataFrame({"ts": [datetime(2024, 1, 1, 10), datetime(2024, 7, 1, 10)]})
+    df.sql("""
+      SELECT ts, TIMEZONE('Europe/Amsterdam', ts) AS utc FROM self
+    """)
+    # shape: (2, 2)
+    # ┌─────────────────────┬─────────────────────────┐
+    # │ ts                  ┆ utc                     │
+    # │ ---                 ┆ ---                     │
+    # │ datetime[μs]        ┆ datetime[μs, UTC]       │
+    # ╞═════════════════════╪═════════════════════════╡
+    # │ 2024-01-01 10:00:00 ┆ 2024-01-01 09:00:00 UTC │
+    # │ 2024-07-01 10:00:00 ┆ 2024-07-01 08:00:00 UTC │
+    # └─────────────────────┴─────────────────────────┘
 
 .. _to_char:
 

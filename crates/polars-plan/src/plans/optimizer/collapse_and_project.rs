@@ -130,7 +130,7 @@ impl OptimizationRule for SimpleProjectionAndCollapse {
 /// A select of only scalar literals gives one row that does not depend on its input.
 fn literal_select_to_scan(
     expr: &[ExprIR],
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     expr_arena: &Arena<AExpr>,
 ) -> Option<IR> {
     let columns = expr

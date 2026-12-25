@@ -222,12 +222,16 @@ impl PyLazyFrame {
             offset,
         });
 
-        let overwrite_dtype = overwrite_dtype.map(|overwrite_dtype| {
-            overwrite_dtype
-                .into_iter()
-                .map(|(name, dtype)| Field::new((&*name).into(), dtype.0))
-                .collect::<Schema>()
-        });
+        let overwrite_dtype = overwrite_dtype
+            .map(|overwrite_dtype| {
+                Schema::from_iter_check_duplicates(
+                    overwrite_dtype
+                        .into_iter()
+                        .map(|(name, dtype)| Field::new((&*name).into(), dtype.0)),
+                )
+            })
+            .transpose()
+            .map_err(PyPolarsErr::from)?;
         let overwrite_dtype_slice = overwrite_dtype_slice.map(|overwrite_dtype| {
             overwrite_dtype
                 .into_iter()
@@ -301,11 +305,12 @@ impl PyLazyFrame {
                         ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
                         new_names.len(), schema.len(),
                     );
-                    Ok(schema
-                        .iter_values()
-                        .zip(new_names)
-                        .map(|(dtype, name)| Field::new(name.into(), dtype.clone()))
-                        .collect())
+                    Schema::try_from_iter_check_duplicates(
+                        schema
+                            .iter_values()
+                            .zip(new_names)
+                            .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
+                    )
                 })
             };
             r = r.with_schema_modify(f).map_err(PyPolarsErr::from)?
@@ -364,7 +369,7 @@ impl PyLazyFrame {
     ) -> PyResult<Self> {
         let options = IpcScanOptions {
             record_batch_statistics,
-            checked: Default::default(),
+            ..Default::default()
         };
 
         let sources = sources.0;
@@ -533,11 +538,14 @@ impl PyLazyFrame {
         explain_name: Option<PyBackedStr>,
         explain_detail: Option<PyBackedStr>,
     ) -> PyResult<Self> {
-        let schema = Arc::new(Schema::from_iter(
-            schema
-                .into_iter()
-                .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
-        ));
+        let schema = Arc::new(
+            Schema::from_iter_check_duplicates(
+                schema
+                    .into_iter()
+                    .map(|(name, dt)| Field::new((&*name).into(), dt.0)),
+            )
+            .map_err(PyPolarsErr::from)?,
+        );
         Ok(LazyFrame::scan_from_python_function(
             Either::Right(schema),
             scan_fn,
@@ -573,19 +581,23 @@ impl PyLazyFrame {
     }
 
     fn describe_plan(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_plan())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_plan())
     }
 
     fn describe_optimized_plan(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_optimized_plan())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_optimized_plan())
     }
 
     fn describe_plan_tree(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_plan_tree())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_plan_tree())
     }
 
     fn describe_optimized_plan_tree(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_optimized_plan_tree())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_optimized_plan_tree())
     }
 
     /// Optimize and return retained `(source index, row group count)` pairs for tests,
@@ -622,12 +634,14 @@ impl PyLazyFrame {
     }
 
     fn to_dot(&self, py: Python<'_>, optimized: bool) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().to_dot(optimized))
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.to_dot(optimized))
     }
 
     #[cfg(feature = "streaming")]
     fn to_dot_streaming_phys(&self, py: Python, optimized: bool) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().to_dot_streaming_phys(optimized))
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.to_dot_streaming_phys(optimized))
     }
 
     fn sort(
@@ -982,6 +996,12 @@ impl PyLazyFrame {
         })
         .map(Into::into)
         .map_err(Into::into)
+    }
+
+    pub fn sink_memory(&self, py: Python<'_>, maintain_order: bool) -> PyResult<PyLazyFrame> {
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.sink_memory(maintain_order))
+            .map(Into::into)
     }
 
     #[pyo3(signature = (function, maintain_order, chunk_size))]
@@ -1634,7 +1654,10 @@ impl PyLazyFrame {
     }
 
     fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let schema = py.enter_polars(|| self.ldf.write().collect_schema())?;
+        // Planning can call into Python, so don't hold the lock while waiting for the GIL.
+        let mut ldf = self.ldf.read().clone();
+        let schema = py.enter_polars(|| ldf.collect_schema())?;
+        *self.ldf.write() = ldf;
 
         let schema_dict = PyDict::new(py);
         schema.iter_fields().for_each(|fld| {

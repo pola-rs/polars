@@ -1,84 +1,83 @@
-use polars_arrow::array::{Array, PrimitiveArray};
+use num_traits::{AsPrimitive, Float};
+use polars_arrow::array::PrimitiveArray;
 use polars_arrow::types::NativeType;
 
-use crate::ewm::EwmStateUpdate;
+use super::partition::EwmPrefix;
+use super::{EWMOptions, EwmKernel};
 
-pub fn ewm_mean<I, T>(
-    xs: I,
-    alpha: T,
-    adjust: bool,
-    min_samples: usize,
-    ignore_nulls: bool,
-) -> PrimitiveArray<T>
+pub fn ewm_mean<I, T>(xs: I, options: EWMOptions) -> PrimitiveArray<T>
 where
     I: IntoIterator<Item = Option<T>>,
-    T: num_traits::Float + NativeType + std::ops::MulAssign,
+    T: NativeType + Float + Into<f64>,
+    f64: AsPrimitive<T>,
 {
-    let mut state: EwmMeanState<T> = EwmMeanState::new(alpha, adjust, min_samples, ignore_nulls);
-    state.update_iter(xs).collect()
+    EwmMeanState::new(options).apply(xs)
 }
 
-pub struct EwmMeanState<T> {
-    weighted_mean: T,
-    weight: T,
-    alpha: T,
+pub struct EwmMeanState {
+    weighted_mean: f64,
+    weight: f64,
+    alpha: f64,
     non_null_count: usize,
     adjust: bool,
     min_samples: usize,
     ignore_nulls: bool,
 }
 
-impl<T> EwmMeanState<T>
-where
-    T: NativeType + num_traits::Float + std::ops::MulAssign,
-{
-    pub fn new(alpha: T, adjust: bool, min_samples: usize, ignore_nulls: bool) -> Self {
+impl EwmMeanState {
+    pub fn new(options: EWMOptions) -> Self {
+        assert!((0.0..=1.0).contains(&options.alpha));
         Self {
-            weighted_mean: T::zero(),
-            weight: T::zero(),
-            alpha,
+            weighted_mean: 0.0,
+            weight: 0.0,
+            alpha: options.alpha,
             non_null_count: 0,
-            adjust,
-            min_samples: min_samples.max(1),
-            ignore_nulls,
+            adjust: options.adjust,
+            min_samples: options.min_samples.max(1),
+            ignore_nulls: options.ignore_nulls,
         }
     }
+}
 
-    pub fn update(&mut self, values: &PrimitiveArray<T>) -> PrimitiveArray<T> {
-        self.update_iter(values.iter().map(|x| x.copied()))
-            .collect()
-    }
+impl EwmKernel for EwmMeanState {
+    fn update_iter(
+        &mut self,
+        values: impl Iterator<Item = Option<f64>>,
+    ) -> impl Iterator<Item = Option<f64>> {
+        let new_value_weight = if self.adjust { 1.0 } else { self.alpha };
 
-    pub fn update_iter<I>(&mut self, values: I) -> impl Iterator<Item = Option<T>>
-    where
-        I: IntoIterator<Item = Option<T>>,
-    {
-        let new_value_weight = if self.adjust { T::one() } else { self.alpha };
-
-        values.into_iter().map(move |opt_v| {
-            if self.non_null_count == 0
-                && let Some(v) = opt_v
+        values.map(move |opt_v| {
+            if let Some(v) = opt_v
+                && (self.non_null_count == 0
+                    || (self.alpha == 1.0 && self.weighted_mean.is_finite() && v.is_finite()))
             {
-                // Initialize
-                self.non_null_count = 1;
+                // With zero decay, `mean + (v - mean)` can lose v to cancellation.
+                self.non_null_count += 1;
                 self.weighted_mean = v;
-                self.weight = T::one();
+                self.weight = 1.0;
             } else {
                 if opt_v.is_some() || !self.ignore_nulls {
-                    self.weight *= T::one() - self.alpha;
+                    self.weight *= 1.0 - self.alpha;
                 }
 
                 if let Some(new_v) = opt_v {
                     let new_weight = self.weight + new_value_weight;
-
-                    self.weighted_mean = self.weighted_mean
-                        + (new_v - self.weighted_mean) * (new_value_weight / new_weight);
-
-                    self.weight = if self.adjust {
-                        self.weight + T::one()
+                    let delta = new_v - self.weighted_mean;
+                    self.weighted_mean = if self.weight < new_value_weight && delta.is_finite() {
+                        new_v - delta * (self.weight / new_weight)
                     } else {
-                        T::one()
+                        let frac = new_value_weight / new_weight;
+                        let mean = self.weighted_mean + delta * frac;
+                        if !mean.is_finite() && new_v.is_finite() && self.weighted_mean.is_finite()
+                        {
+                            // The difference overflowed, but the weighted mean is in range.
+                            self.weighted_mean * (self.weight / new_weight) + new_v * frac
+                        } else {
+                            mean
+                        }
                     };
+
+                    self.weight = if self.adjust { new_weight } else { 1.0 };
 
                     self.non_null_count += 1;
                 }
@@ -90,16 +89,15 @@ where
     }
 }
 
-impl<T> EwmStateUpdate for EwmMeanState<T>
-where
-    T: NativeType + num_traits::Float + std::ops::MulAssign,
-{
-    fn ewm_state_update(&mut self, values: &dyn Array) -> Box<dyn Array> {
-        let values: &PrimitiveArray<T> = values.as_any().downcast_ref().unwrap();
-
-        let out: PrimitiveArray<T> = self.update(values);
-
-        out.boxed()
+impl EwmPrefix {
+    pub fn mean_state(&self) -> EwmMeanState {
+        let m = self.decayed_moments();
+        EwmMeanState {
+            weighted_mean: m.mean,
+            weight: m.weight,
+            non_null_count: self.count,
+            ..EwmMeanState::new(self.options)
+        }
     }
 }
 
@@ -115,8 +113,14 @@ mod test {
         let xs: Vec<Option<f64>> = vec![Some(1.0), Some(2.0), Some(3.0)];
         for adjust in [false, true] {
             for ignore_nulls in [false, true] {
+                let options = EWMOptions {
+                    alpha: ALPHA,
+                    adjust,
+                    ignore_nulls,
+                    ..Default::default()
+                };
                 for min_samples in [0, 1] {
-                    let result = ewm_mean(xs.clone(), ALPHA, adjust, min_samples, ignore_nulls);
+                    let result = ewm_mean(xs.clone(), options.and_min_samples(min_samples));
                     let expected = match adjust {
                         false => PrimitiveArray::from([Some(1.0f64), Some(1.5f64), Some(2.25f64)]),
                         true => PrimitiveArray::from([
@@ -127,7 +131,7 @@ mod test {
                     };
                     assert_allclose!(result, expected, 1e-15);
                 }
-                let result = ewm_mean(xs.clone(), ALPHA, adjust, 2, ignore_nulls);
+                let result = ewm_mean(xs.clone(), options.and_min_samples(2));
                 let expected = match adjust {
                     false => PrimitiveArray::from([None, Some(1.5f64), Some(2.25f64)]),
                     true => PrimitiveArray::from([
@@ -143,6 +147,11 @@ mod test {
 
     #[test]
     fn test_ewm_mean_with_null() {
+        let options = EWMOptions {
+            alpha: ALPHA,
+            min_samples: 0,
+            ..Default::default()
+        };
         let xs1 = vec![
             None,
             None,
@@ -154,7 +163,7 @@ mod test {
             Some(4.0f64),
         ];
         assert_allclose!(
-            ewm_mean(xs1.clone(), 0.5, true, 0, true),
+            ewm_mean(xs1.clone(), options),
             PrimitiveArray::from([
                 None,
                 None,
@@ -168,7 +177,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_mean(xs1.clone(), 0.5, true, 0, false),
+            ewm_mean(xs1.clone(), options.and_ignore_nulls(false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -182,7 +191,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_mean(xs1.clone(), 0.5, false, 0, true),
+            ewm_mean(xs1.clone(), options.and_adjust(false)),
             PrimitiveArray::from([
                 None,
                 None,
@@ -196,7 +205,7 @@ mod test {
             EPS
         );
         assert_allclose!(
-            ewm_mean(xs1, 0.5, false, 0, false),
+            ewm_mean(xs1, options.and_adjust(false).and_ignore_nulls(false)),
             PrimitiveArray::from([
                 None,
                 None,

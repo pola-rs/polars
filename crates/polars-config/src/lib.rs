@@ -92,7 +92,11 @@ const OOC_MEMORY_GRANT_FRACTION: &str = "POLARS_OOC_MEMORY_GRANT_FRACTION";
 const DEFAULT_OOC_MEMORY_GRANT_FRACTION: f64 = 0.75;
 
 const OOC_DISK_BUDGET_MB: &str = "POLARS_OOC_DISK_BUDGET_MB";
-const DEFAULT_OOC_DISK_BUDGET_MB: u64 = 64 * 1000; // 64 GB
+/// Sentinel meaning "env var not set", the budget is then derived from the free disk space.
+const OOC_DISK_BUDGET_AUTO: u64 = u64::MAX;
+
+const OOC_MIN_FREE_DISK_MB: &str = "POLARS_OOC_MIN_FREE_DISK_MB";
+const DEFAULT_OOC_MIN_FREE_DISK_MB: u64 = 1000; // 1 GB
 
 const OOC_SPILL_MIN_BYTES: &str = "POLARS_OOC_SPILL_MIN_BYTES";
 const DEFAULT_OOC_SPILL_MIN_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -152,6 +156,10 @@ const DEFAULT_DISABLE_HTTP_RATE_LIMIT: bool = false;
 
 const HTTP_SKIP_SYSTEM_CERTIFICATES: &str = "POLARS_HTTP_SKIP_SYSTEM_CERTIFICATES";
 const DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES: bool = false;
+
+/// Max number of cached S3, Azure, GCS and external object stores; 0 disables the cache.
+const OBJECT_STORE_CACHE_SIZE: &str = "POLARS_OBJECT_STORE_CACHE_SIZE";
+const DEFAULT_OBJECT_STORE_CACHE_SIZE: u64 = 64;
 
 /// Max number of cached per-origin HTTP object stores; 0 disables the cache.
 const HTTP_STORE_CACHE_SIZE: &str = "POLARS_HTTP_STORE_CACHE_SIZE";
@@ -233,6 +241,7 @@ static KNOWN_OPTIONS: &[&str] = &[
     OOC_MEMORY_PREFETCH_FRACTION,
     OOC_MEMORY_GRANT_FRACTION,
     OOC_DISK_BUDGET_MB,
+    OOC_MIN_FREE_DISK_MB,
     OOC_SPILL_MIN_BYTES,
     OOC_MAX_PARALLEL_SPILL_TASKS,
     OOC_MAX_PARALLEL_PREFETCH_TASKS,
@@ -249,6 +258,7 @@ static KNOWN_OPTIONS: &[&str] = &[
     NUMA_MOCK_REGIONS,
     DISABLE_HTTP_RATE_LIMIT,
     HTTP_SKIP_SYSTEM_CERTIFICATES,
+    OBJECT_STORE_CACHE_SIZE,
     HTTP_STORE_CACHE_SIZE,
     DIRECT_IO,
     FILE_READ_CONCURRENCY,
@@ -286,6 +296,7 @@ pub struct Config {
     ooc_memory_prefetch_fraction: AtomicU64,
     ooc_memory_grant_fraction: AtomicU64,
     ooc_disk_budget_bytes: AtomicU64,
+    ooc_min_free_disk_bytes: AtomicU64,
     ooc_spill_min_bytes: AtomicU64,
     ooc_max_parallel_spill_tasks: AtomicU64,
     ooc_max_parallel_prefetch_tasks: AtomicU64,
@@ -302,6 +313,7 @@ pub struct Config {
     numa_mock_regions: AtomicU64,
     disable_http_rate_limit: AtomicBool,
     http_skip_system_certificates: AtomicBool,
+    object_store_cache_size: AtomicU64,
     http_store_cache_size: AtomicU64,
     direct_io: AtomicBool,
     file_read_concurrency: AtomicU64,
@@ -352,8 +364,9 @@ impl Config {
                 DEFAULT_OOC_MEMORY_PREFETCH_FRACTION.to_bits(),
             ),
             ooc_memory_grant_fraction: AtomicU64::new(DEFAULT_OOC_MEMORY_GRANT_FRACTION.to_bits()),
-            ooc_disk_budget_bytes: AtomicU64::new(
-                DEFAULT_OOC_DISK_BUDGET_MB.saturating_mul(1_000_000),
+            ooc_disk_budget_bytes: AtomicU64::new(OOC_DISK_BUDGET_AUTO),
+            ooc_min_free_disk_bytes: AtomicU64::new(
+                DEFAULT_OOC_MIN_FREE_DISK_MB.saturating_mul(1_000_000),
             ),
             ooc_spill_min_bytes: AtomicU64::new(DEFAULT_OOC_SPILL_MIN_BYTES),
             ooc_max_parallel_spill_tasks: AtomicU64::new(DEFAULT_OOC_MAX_PARALLEL_SPILL_TASKS),
@@ -382,6 +395,7 @@ impl Config {
             numa_mock_regions: AtomicU64::new(DEFAULT_NUMA_MOCK_REGIONS),
             disable_http_rate_limit: AtomicBool::new(DEFAULT_DISABLE_HTTP_RATE_LIMIT),
             http_skip_system_certificates: AtomicBool::new(DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES),
+            object_store_cache_size: AtomicU64::new(DEFAULT_OBJECT_STORE_CACHE_SIZE),
             http_store_cache_size: AtomicU64::new(DEFAULT_HTTP_STORE_CACHE_SIZE),
             direct_io: AtomicBool::new(DEFAULT_DIRECT_IO),
             file_read_concurrency: AtomicU64::new(DEFAULT_FILE_READ_CONCURRENCY),
@@ -592,7 +606,12 @@ impl Config {
             ),
             OOC_DISK_BUDGET_MB => self.ooc_disk_budget_bytes.store(
                 val.and_then(|x| parse::parse_u64(var, x))
-                    .unwrap_or(DEFAULT_OOC_DISK_BUDGET_MB)
+                    .map_or(OOC_DISK_BUDGET_AUTO, |mb| mb.saturating_mul(1_000_000)),
+                Ordering::Relaxed,
+            ),
+            OOC_MIN_FREE_DISK_MB => self.ooc_min_free_disk_bytes.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_OOC_MIN_FREE_DISK_MB)
                     .saturating_mul(1_000_000),
                 Ordering::Relaxed,
             ),
@@ -681,6 +700,11 @@ impl Config {
             HTTP_SKIP_SYSTEM_CERTIFICATES => self.http_skip_system_certificates.store(
                 val.and_then(|x| parse::parse_bool(var, x))
                     .unwrap_or(DEFAULT_HTTP_SKIP_SYSTEM_CERTIFICATES),
+                Ordering::Relaxed,
+            ),
+            OBJECT_STORE_CACHE_SIZE => self.object_store_cache_size.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_OBJECT_STORE_CACHE_SIZE),
                 Ordering::Relaxed,
             ),
             HTTP_STORE_CACHE_SIZE => self.http_store_cache_size.store(
@@ -886,9 +910,19 @@ impl Config {
         self.ooc_memory_grant_budget_bytes.load(Ordering::Relaxed)
     }
 
+    /// `POLARS_OOC_DISK_BUDGET_MB`, or `None` if it is not set.
     #[inline(always)]
-    pub fn ooc_disk_budget_bytes(&self) -> u64 {
-        self.ooc_disk_budget_bytes.load(Ordering::Relaxed)
+    pub fn ooc_disk_budget_bytes(&self) -> Option<u64> {
+        match self.ooc_disk_budget_bytes.load(Ordering::Relaxed) {
+            OOC_DISK_BUDGET_AUTO => None,
+            bytes => Some(bytes),
+        }
+    }
+
+    /// The least disk space spilling leaves free in the spill directory.
+    #[inline(always)]
+    pub fn ooc_min_free_disk_bytes(&self) -> u64 {
+        self.ooc_min_free_disk_bytes.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -974,6 +1008,11 @@ impl Config {
     #[inline(always)]
     pub fn http_skip_system_certificates(&self) -> bool {
         self.http_skip_system_certificates.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn object_store_cache_size(&self) -> u64 {
+        self.object_store_cache_size.load(Ordering::Relaxed)
     }
 
     #[inline(always)]

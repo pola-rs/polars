@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use polars_compute::rolling::QuantileMethod;
+use polars_core::datatypes::DataType;
 use polars_core::error::PolarsResult;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, ExplodeOptions, GroupPositions};
@@ -139,6 +140,8 @@ pub(crate) mod struct_;
 mod temporal;
 #[cfg(feature = "trigonometry")]
 mod trigonometry;
+#[cfg(feature = "dtype-union")]
+mod union_;
 
 pub use groups_dispatch::drop_items;
 #[cfg(feature = "range")]
@@ -164,6 +167,8 @@ pub fn function_expr_to_udf(
         F::ListExpr(func) => list::function_expr_to_udf(func),
         #[cfg(feature = "dtype-map")]
         F::MapExpr(func) => map::function_expr_to_udf(func),
+        #[cfg(feature = "dtype-union")]
+        F::UnionExpr(func) => union_::function_expr_to_udf(func),
         #[cfg(feature = "strings")]
         F::StringExpr(func) => strings::function_expr_to_udf(func),
         #[cfg(feature = "dtype-struct")]
@@ -206,7 +211,11 @@ pub fn function_expr_to_udf(
             map_as_slice!(misc::index_of)
         },
         #[cfg(feature = "search_sorted")]
-        F::SearchSorted { side, descending } => {
+        F::SearchSorted {
+            side,
+            descending,
+            returns_scalar: _,
+        } => {
             map_as_slice!(misc::search_sorted_impl, side, descending)
         },
         #[cfg(feature = "range")]
@@ -392,6 +401,12 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "log")]
         F::Log => map_as_slice!(misc::log),
         #[cfg(feature = "log")]
+        F::Ln => map!(misc::ln),
+        #[cfg(feature = "log")]
+        F::Log2 => map!(misc::log2),
+        #[cfg(feature = "log")]
+        F::Log10 => map!(misc::log10),
+        #[cfg(feature = "log")]
         F::Log1p => map!(misc::log1p),
         #[cfg(feature = "log")]
         F::Exp => map!(misc::exp),
@@ -405,6 +420,7 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),
         #[cfg(feature = "round_series")]
@@ -491,7 +507,7 @@ pub fn function_expr_to_udf(
         } => unsafe {
             map_as_slice!(
                 polars_plan::plans::plugin::call_plugin,
-                lib.as_ref(),
+                &lib,
                 symbol.as_ref(),
                 kwargs.as_ref()
             )
@@ -638,6 +654,24 @@ pub fn explode_groups_udf(options: ExplodeOptions) -> SpecialEq<Arc<dyn GroupsUd
     }
 
     SpecialEq::new(Arc::new(Explode(options)) as Arc<dyn GroupsUdf>)
+}
+
+/// Shift of values that are not nested by a literal number of rows, with output `dtype`.
+pub fn shift_groups_udf(dtype: DataType) -> SpecialEq<Arc<dyn GroupsUdf>> {
+    struct Shift(DataType);
+    impl GroupsUdf for Shift {
+        fn evaluate_on_groups<'a>(
+            &self,
+            inputs: &[Arc<dyn PhysicalExpr>],
+            df: &DataFrame,
+            groups: &'a GroupPositions,
+            state: &ExecutionState,
+        ) -> PolarsResult<AggregationContext<'a>> {
+            groups_dispatch::shift(inputs, df, groups, state, &self.0)
+        }
+    }
+
+    SpecialEq::new(Arc::new(Shift(dtype)) as Arc<dyn GroupsUdf>)
 }
 
 pub fn function_expr_to_groups_udf(func: &IRFunctionExpr) -> Option<SpecialEq<Arc<dyn GroupsUdf>>> {

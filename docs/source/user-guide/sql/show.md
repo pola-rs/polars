@@ -28,3 +28,12 @@ The resulting DataFrame is then printed using the `print()` function.
 Note that the `SHOW TABLES` statement only lists tables that have been registered with the current
 `SQLContext`. If you register a DataFrame with a different `SQLContext` or in a different Python
 session, it will not appear in the list of tables returned by `SHOW TABLES`.
+
+With catalogs attached using `register_catalog`, `SHOW TABLES IN <catalog>.<schema>` lists the
+tables of a catalog namespace, and `SHOW SCHEMAS` lists the namespaces of the attached catalogs.
+Both take `LIKE '<pattern>'`, or `ILIKE` to ignore case.
+
+```
+SHOW TABLES IN lake.sales LIKE 'order%'
+SHOW SCHEMAS IN lake
+```

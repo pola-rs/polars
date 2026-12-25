@@ -12,6 +12,9 @@ argument to `collect`:
 
 {{code_block('user-guide/concepts/streaming','streaming',['collect'])}}
 
+When the data does not fit in memory, the streaming engine spills to disk. See
+[Spilling to disk](../lazy/spilling.md) for how to configure this.
+
 ## Inspecting a streaming query
 
 Polars can run many operations in a streaming manner. Some operations are inherently non-streaming,

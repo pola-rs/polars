@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.metadata
 import struct
 from datetime import date
 from typing import TYPE_CHECKING
@@ -127,8 +128,23 @@ def read(table: pyiceberg.table.Table) -> pl.DataFrame:
         pl.lit(False),
     ],
 )
-def test_delete_iceberg(tmp_path: Path, predicate: pl.Expr) -> None:
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "copy-on-write",
+        pytest.param(
+            "merge-on-read",
+            marks=pytest.mark.skipif(
+                not importlib.metadata.version("pyiceberg").startswith("0.12."),
+                reason="merge-on-read deletes are written with PyIceberg 0.12",
+            ),
+        ),
+    ],
+)
+def test_delete_iceberg(tmp_path: Path, predicate: pl.Expr, mode: str) -> None:
     table = new_table(tmp_path)
+    with table.transaction() as tx:
+        tx.set_properties({"write.delete.mode": mode})
     pl.delete_iceberg(table, predicate)
     assert_frame_equal(read(table), DATA.remove(predicate))
 

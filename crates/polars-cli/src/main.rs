@@ -20,7 +20,13 @@ static ALLOC: polars_ooc::Allocator = polars_ooc::Allocator;
 #[cfg(all(target_family = "unix", not(target_os = "emscripten")))]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 static mut MALLOC_CONF: *const std::ffi::c_char =
-    c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr();
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        // MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
+        // See https://github.com/pola-rs/polars/issues/31797.
+        c"dirty_decay_ms:500,muzzy_decay_ms:0".as_ptr()
+    } else {
+        c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr()
+    };
 
 // `POLARS_THP=1` adds transparent huge pages, which jemalloc supports only on Linux. An
 // `.init_array` entry with a priority runs before jemalloc's own, which has none.
@@ -58,18 +64,32 @@ fn main() -> ExitCode {
         .name("polars-cli".to_string())
         .stack_size(STACK_SIZE)
         .spawn(run_command);
-    match command.map(|command| command.join()) {
+    let code = match command.map(|command| command.join()) {
         Ok(Ok(code)) => code,
         // The panic hook has reported it.
-        Ok(Err(_)) => ExitCode::from(exit_code::INTERNAL_ERROR),
+        Ok(Err(_)) => exit_code::INTERNAL_ERROR,
         Err(error) => {
             eprintln!("error: cannot start a thread: {error}");
-            ExitCode::from(exit_code::FAILURE)
+            exit_code::FAILURE
         },
+    };
+    if code == exit_code::OUTPUT_CLOSED {
+        end_by_sigpipe();
+    }
+    ExitCode::from(code)
+}
+
+/// Dies of SIGPIPE, as `cat` does. Returns off Unix or when the signal is blocked.
+fn end_by_sigpipe() {
+    // SAFETY: the run is over; this restores the default action that Rust replaced.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::raise(libc::SIGPIPE);
     }
 }
 
-fn run_command() -> ExitCode {
+fn run_command() -> u8 {
     let parsed = Args::command()
         .version(version())
         .try_get_matches()
@@ -119,9 +139,9 @@ fn run_command() -> ExitCode {
     let code = run(&script, read_only, &mut printer);
     // An interrupt that arrived while the last result was printed stopped nothing.
     if code == exit_code::OK && interrupted.load(Ordering::SeqCst) {
-        ExitCode::from(exit_code::INTERRUPTED)
+        exit_code::INTERRUPTED
     } else {
-        ExitCode::from(code)
+        code
     }
 }
 
@@ -180,7 +200,7 @@ fn usage_error(kind: ErrorKind, message: impl std::fmt::Display) -> clap::Error 
     Args::command().error(kind, message)
 }
 
-fn report(mut error: clap::Error) -> ExitCode {
+fn report(mut error: clap::Error) -> u8 {
     // The old `polars-cli` (up to 0.9.0) took the query as its argument.
     if error.kind() == ErrorKind::UnknownArgument {
         if let Some(ContextValue::String(arg)) = error.get(ContextKind::InvalidArg) {
@@ -192,7 +212,7 @@ fn report(mut error: clap::Error) -> ExitCode {
     }
     // The exit code stands also when the message cannot be written.
     let _ = error.print();
-    ExitCode::from(error.exit_code() as u8)
+    error.exit_code() as u8
 }
 
 /// The first interrupt asks the running statement to stop. A second one ends the process, in

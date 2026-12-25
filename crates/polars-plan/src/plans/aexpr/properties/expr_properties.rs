@@ -128,6 +128,8 @@ impl ExprProperties {
 
         let ret = match expr_arena.get(node) {
             AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => false,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => false,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructField(_) => false,
             AExpr::Explode { expr: inner, .. }
@@ -190,6 +192,7 @@ impl ExprProperties {
                 function: _,
                 options: _,
                 fmt_str: _,
+                output_field: _,
             }
             | AExpr::AnonymousAgg {
                 input,
@@ -234,6 +237,13 @@ impl ExprProperties {
                         }
                         true
                     })
+            },
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch { expr, inputs, .. } => {
+                self.is_input_independent(*expr, expr_arena)
+                    && inputs
+                        .iter()
+                        .all(|(_, node)| self.is_input_independent(*node, expr_arena))
             },
             AExpr::Slice {
                 input,

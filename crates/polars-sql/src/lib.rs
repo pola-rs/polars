@@ -1,6 +1,8 @@
 //! Polars SQL
 //! This crate provides a SQL interface for Polars DataFrames
 #![deny(missing_docs)]
+mod action;
+mod binder;
 mod catalog;
 mod context;
 mod copy;
@@ -24,34 +26,32 @@ mod params;
 mod pivot;
 mod positional_join;
 mod resolver;
+mod show;
 mod sql_expr;
 mod sql_visitors;
 mod subquery;
 mod subquery_group_by;
 mod subquery_outer_select;
 mod subquery_pull_up;
-#[cfg(any(
-    feature = "csv",
-    feature = "json",
-    feature = "parquet",
-    feature = "ipc"
-))]
 mod table_function_args;
 mod table_functions;
 mod time_travel;
 mod types;
 mod window_frames;
 
+pub use action::{CatalogAction, ContextChange, SqlAction, TableContents};
 pub use catalog::{
     CallArg, CatalogAlter, CatalogNamespace, CatalogPartitionField, CatalogRead, CatalogRefKind,
     CatalogRefMode, CatalogRefSuffix, CatalogSortField, CatalogStatement, CatalogTable,
-    MergeClausePlan, MergePlan, MergeSourcePlan,
+    MergeClausePlan, MergePlan, MergeSourcePlan, PartitionEntry, PartitionLiteral,
+    PartitionOverwrite,
 };
 pub use context::{SQLContext, extract_table_identifiers};
 pub use copy::CopyToStdout;
 pub use params::QueryParams;
 pub use resolver::register_sql_resolver;
-pub use sql_expr::sql_expr;
+pub use show::ShowPattern;
+pub use sql_expr::{sql_expr, sql_expr_with_default_credential_provider};
 pub use time_travel::VersionSpec;
 
 polars_utils::define_unique_column_name!("SQL");

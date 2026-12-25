@@ -58,7 +58,7 @@ impl NodeTraverser {
     // Increment major on breaking changes to the IR (e.g. renaming
     // fields, reordering tuples), minor on backwards compatible
     // changes (e.g. exposing a new expression node).
-    const VERSION: Version = (16, 2);
+    const VERSION: Version = (17, 0);
 
     pub fn new(root: Node, lp_arena: Arena<IR>, expr_arena: Arena<AExpr>) -> Self {
         Self {
@@ -239,10 +239,8 @@ impl PyLazyFrame {
         let mut expr_arena = Arena::with_capacity(16);
         // The visitor serves the GPU engine (cudf-polars), so optimize for it: e.g. without
         // struct-field pruning, as it ignores the field selection of scans.
-        let root = self
-            .ldf
-            .read()
-            .clone()
+        let ldf = self.ldf.read().clone();
+        let root = ldf
             .with_gpu(true)
             .optimize(&mut lp_arena, &mut expr_arena)
             .map_err(PyPolarsErr::from)?;

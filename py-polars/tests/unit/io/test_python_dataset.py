@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from polars._typing import RowLineage
     from tests.conftest import PlMonkeyPatch
 
 
@@ -522,3 +523,149 @@ def test_python_dataset_join_with_every_row_deleted(tmp_path: Path) -> None:
         pl.LazyFrame({"k": [1, 2]}), on="k"
     )
     assert q.collect().height == 0
+
+
+class DerivedColumnsDataset(ParquetDataset):
+    """Parquet provider whose scan computes a file id and a file row position."""
+
+    file_ids: tuple[int, ...] = (7, 9)
+
+    def to_dataset_scan(self, **_kwargs: Any) -> tuple[pl.LazyFrame, str]:
+        lf = pl.scan_parquet(
+            self.paths,
+            _expand_paths=False,
+            _file_ids=("f", list(self.file_ids)),
+            _file_row_position="p",
+        )
+        return lf, "v1"
+
+
+def test_python_dataset_derived_columns(tmp_path: Path) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [10 * i, 10 * i + 1]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "f": pl.UInt32, "p": pl.get_index_type()})
+    dataset = DerivedColumnsDataset(paths, schema)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    expect = pl.DataFrame(
+        {"v": [0, 1, 10, 11], "f": [7, 7, 9, 9], "p": [0, 1, 0, 1]}, schema=schema
+    )
+    assert_frame_equal(lf.collect(), expect)
+    # Again, through the cached expansion.
+    assert_frame_equal(lf.collect(), expect)
+    assert_frame_equal(lf.select("f").collect(), expect.select("f"))
+    assert_frame_equal(lf.select("v").collect(), expect.select("v"))
+
+
+@pytest.mark.parametrize("name", ["f", "p"])
+def test_python_dataset_derived_columns_file_column(tmp_path: Path, name: str) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [i], name: [i]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "f": pl.UInt32, "p": pl.get_index_type()})
+    dataset = DerivedColumnsDataset(paths, schema)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    # A file column named as a computed column is extra, also when pruned.
+    for q in [lf, lf.select("v")]:
+        with pytest.raises(pl.exceptions.SchemaError, match="extra column in file"):
+            q.collect()
+
+
+def test_python_dataset_derived_columns_wrong_count(tmp_path: Path) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [i]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "f": pl.UInt32, "p": pl.get_index_type()})
+    dataset = DerivedColumnsDataset(paths, schema)
+    dataset.file_ids = (7,)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    # Also when projection pushdown prunes the file ids.
+    for q in [lf, lf.select("v"), lf.select(pl.len())]:
+        with pytest.raises(pl.exceptions.ShapeError, match="file ids have 1 values"):
+            q.collect()
+
+
+class RowLineageDataset(ParquetDataset):
+    """Parquet provider whose scan has the given row lineage."""
+
+    def __init__(
+        self,
+        paths: list[Path],
+        schema: pl.Schema,
+        row_lineage: RowLineage,
+        file_ids: tuple[str, list[int]] | None = None,
+    ) -> None:
+        super().__init__(paths, schema)
+        self.row_lineage = row_lineage
+        self.file_ids = file_ids
+
+    def to_dataset_scan(self, **_kwargs: Any) -> tuple[pl.LazyFrame, str]:
+        lf = pl.scan_parquet(
+            self.paths,
+            _expand_paths=False,
+            _row_lineage=self.row_lineage,
+            _file_ids=self.file_ids,
+        )
+        return lf, "v1"
+
+
+@pytest.mark.parametrize(
+    ("row_lineage", "file_ids", "error", "match"),
+    [
+        (
+            {
+                "row_id": "rid",
+                "last_updated_sequence_number": None,
+                "sources": [(100, None)],
+            },
+            None,
+            pl.exceptions.ShapeError,
+            "metadata for 1 files",
+        ),
+        (
+            {
+                "row_id": "rid",
+                "last_updated_sequence_number": "rid",
+                "sources": [(100, 1), (200, 2)],
+            },
+            None,
+            pl.exceptions.DuplicateError,
+            "must differ",
+        ),
+        (
+            {
+                "row_id": "rid",
+                "last_updated_sequence_number": None,
+                "sources": [(100, 1), (200, 2)],
+            },
+            ("rid", [1, 2]),
+            pl.exceptions.DuplicateError,
+            "must differ",
+        ),
+    ],
+    ids=["source_count", "same_names", "file_ids_name"],
+)
+def test_python_dataset_row_lineage_checked_before_pruning(
+    tmp_path: Path,
+    row_lineage: RowLineage,
+    file_ids: tuple[str, list[int]] | None,
+    error: type[Exception],
+    match: str,
+) -> None:
+    paths = []
+    for i in range(2):
+        paths.append(tmp_path / f"{i}.parquet")
+        pl.DataFrame({"v": [i]}).write_parquet(paths[-1])
+    schema = pl.Schema({"v": pl.Int64, "rid": pl.Int64})
+    dataset = RowLineageDataset(paths, schema, row_lineage, file_ids)
+    lf = wrap_ldf(PyLazyFrame.new_from_dataset_object(dataset))
+
+    for q in [lf, lf.select("v"), lf.select(pl.len())]:
+        with pytest.raises(error, match=match):
+            q.collect()

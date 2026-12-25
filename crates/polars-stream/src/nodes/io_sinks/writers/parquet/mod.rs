@@ -5,6 +5,7 @@ use polars_arrow::datatypes::ArrowSchemaRef;
 use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
 use polars_buffer::Buffer;
+use polars_core::prelude::ArrowDataType;
 use polars_core::runtime::ASYNC;
 use polars_error::PolarsResult;
 use polars_io::prelude::{ParquetWriteOptions, get_encodings};
@@ -122,6 +123,15 @@ impl FileWriterStarter for ParquetWriterStarter {
                 target_num_rows_mode: SplitMode::Approximate,
             }
         }
+    }
+
+    fn arrow_dtypes(&self) -> Option<Arc<[ArrowDataType]>> {
+        Some(
+            self.row_group_schema
+                .iter_values()
+                .map(|field| field.dtype.clone())
+                .collect(),
+        )
     }
 
     fn start_file_writer(

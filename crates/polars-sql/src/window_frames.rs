@@ -964,8 +964,8 @@ fn last_peer_index(keys: &[Expr]) -> Expr {
     let (row_index, n) = window_row_index();
     when(is_last_peer(keys, &row_index, &n))
         .then(row_index)
-        .otherwise(n - lit(1i64))
-        .cum_min(true)
+        .otherwise(Expr::Literal(LiteralValue::untyped_null()))
+        .fill_null_with_strategy(FillNullStrategy::Backward(None))
 }
 
 /// The index of the first peer of each row, in the sorted window.
@@ -973,8 +973,8 @@ fn first_peer_index(keys: &[Expr]) -> Expr {
     let (row_index, _) = window_row_index();
     when(is_first_peer(keys, &row_index))
         .then(row_index)
-        .otherwise(lit(0i64))
-        .cum_max(false)
+        .otherwise(Expr::Literal(LiteralValue::untyped_null()))
+        .fill_null_with_strategy(FillNullStrategy::Forward(None))
 }
 
 /// `expr` at the last peer of each row, in the sorted window.

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_plan::dsl::ScanFieldSelection;
 use polars_plan::plans::hive::HivePartitionsDf;
 
@@ -16,7 +16,7 @@ pub fn resolve_projections(
     // projection is applied.
     final_output_schema: &Schema,
     // Full schema inferred for the file
-    file_schema: &SchemaRef,
+    file_schema: &Arc<Schema>,
     // Struct fields selected by projection pushdown. These columns are read with their pruned
     // dtypes from the final output schema.
     field_selection: Option<&ScanFieldSelection>,
@@ -26,7 +26,9 @@ pub fn resolve_projections(
     // TODO: One day update IR conversion to avoid attaching these to the file schema :')
     row_index_name: Option<&str>,
     include_file_paths: Option<&str>,
-) -> (SchemaRef, SchemaRef) {
+    // Columns the scan computes per file.
+    derived_columns: &[&str],
+) -> (Arc<Schema>, Arc<Schema>) {
     if let Some(hive_parts) = hive_parts.as_mut() {
         *hive_parts = hive_parts.filter_columns(final_output_schema)
     }
@@ -43,15 +45,18 @@ pub fn resolve_projections(
             let in_hive = hive_schema.is_some_and(|x| x.contains(name));
             let is_row_index_col = row_index_name.is_some_and(|x| name == x);
             let is_file_path_col = include_file_paths.is_some_and(|x| name == x);
-            (in_final && !(in_hive || is_file_path_col || is_row_index_col)).then(|| {
-                let dtype = match field_selection {
-                    Some(field_selection) if field_selection.0.contains_key(name) => {
-                        final_output_schema.get(name).unwrap()
-                    },
-                    _ => dtype,
-                };
-                (name.clone(), dtype.clone())
-            })
+            let is_derived_col = derived_columns.contains(&name.as_str());
+            (in_final && !(in_hive || is_file_path_col || is_row_index_col || is_derived_col)).then(
+                || {
+                    let dtype = match field_selection {
+                        Some(field_selection) if field_selection.0.contains_key(name) => {
+                            final_output_schema.get(name).unwrap()
+                        },
+                        _ => dtype,
+                    };
+                    (name.clone(), dtype.clone())
+                },
+            )
         })
         .collect();
 
@@ -65,6 +70,12 @@ pub fn resolve_projections(
 
     if include_file_paths.is_some_and(|x| full_file_schema.contains(x)) {
         Arc::make_mut(&mut full_file_schema).shift_remove(include_file_paths.unwrap());
+    }
+
+    for name in derived_columns {
+        if full_file_schema.contains(name) {
+            Arc::make_mut(&mut full_file_schema).shift_remove(name);
+        }
     }
 
     (Arc::new(projected_file_schema), full_file_schema)

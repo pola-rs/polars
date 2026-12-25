@@ -325,18 +325,20 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
                 ..
             } = unified_scan_args.as_ref();
 
+            let unread: Vec<_> = unified_scan_args.unread_derived_columns().collect();
             let file_columns: Option<Vec<String>> =
                 file_info.iter_reader_schema_names().map(|iter| {
                     iter.filter(|&name| {
                         !(row_index.as_ref().is_some_and(|ri| name == &ri.name)
-                            || include_file_paths.as_ref().is_some_and(|x| name == x))
+                            || include_file_paths.as_ref().is_some_and(|x| name == x)
+                            || unread.contains(&name))
                     })
                     .map(ToString::to_string)
                     .collect()
                 });
 
             IrPropsDescription::Scan {
-                scan_type: <&str>::from(scan_type.as_ref()).to_string(),
+                scan_type: scan_type.name().to_string(),
                 num_sources: sources.len(),
                 first_source: sources
                     .first()
@@ -375,7 +377,7 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
         },
         IR::Sink { payload, .. } => IrPropsDescription::Sink {
             dest: match payload {
-                SinkTypeIR::Memory => SinkDestDescription::Memory,
+                SinkTypeIR::Memory { .. } => SinkDestDescription::Memory,
                 SinkTypeIR::Callback(_) => SinkDestDescription::Callback,
                 SinkTypeIR::File(f) => SinkDestDescription::File {
                     file_format: fmt_from_static_str(&f.file_format),

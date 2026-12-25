@@ -14,6 +14,7 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from polars._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 N_ROW_GROUPS = 200
@@ -267,3 +268,160 @@ def test_expression_that_raises_is_evaluated(
     q = pl.scan_parquet(path).with_columns(k=expr).filter(pl.col("k").is_null())
     with pytest.raises(pl.exceptions.PolarsError):
         q.collect()
+
+
+OVERFLOWING = [
+    (pl.Int64, 2**63 - 1, pl.col("x") + 86_400),
+    (pl.Int64, -(2**63), pl.col("x") - 86_400),
+    (pl.Int64, -(2**63), 5 - pl.col("x")),
+    (pl.Int64, -(2**63), -pl.col("x")),
+    (pl.Int64, 2**62, pl.col("x") * 4),
+    (pl.Int64, -(2**63), pl.col("x") * -3),
+    (pl.Int64, -(2**63), pl.col("x") // -1),
+    (pl.Int32, 2**31 - 1, (pl.col("x") + 1).cast(pl.Int64) - 7),
+    (pl.UInt8, 0, pl.col("x") - 1),
+    (pl.Datetime("us"), 2**63 - 1, pl.col("x") + timedelta(days=1)),
+]
+
+
+@pytest.mark.parametrize(("dtype", "extreme", "expr"), OVERFLOWING)
+def test_overflow_in_row_group_keeps_its_other_rows(
+    dtype: pl.DataType, extreme: int, expr: pl.Expr, tmp_path: Path
+) -> None:
+    # https://github.com/pola-rs/polars/issues/30655: one value of a row group
+    # overflowing the expression made its statistics skip the row group, with the
+    # other rows that match.
+    values = [1, 50, 100, extreme, 2, 3, 4, 5]
+    df = pl.DataFrame({"x": pl.Series(values).cast(dtype)})
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=4)
+    scan = pl.scan_parquet(path)
+
+    k = df.select(expr).to_series()
+    physical = k.to_physical()
+    # Below, inside and above the wrapped range of values.
+    unique = physical.unique().sort()
+    for v in [unique[0], unique[len(unique) // 2], unique[-1]]:
+        t = pl.lit(v, dtype=physical.dtype)
+        if k.dtype != physical.dtype:
+            t = t.cast(k.dtype)
+        for predicate in [expr < t, expr <= t, expr > t, expr >= t, expr == t]:
+            q = scan.filter(predicate)
+            expected = df.filter(predicate)
+            assert_frame_equal(
+                q.collect(engine="in-memory"), expected, check_row_order=False
+            )
+            assert_frame_equal(
+                q.collect(engine="streaming"), expected, check_row_order=False
+            )
+
+    for descending in [False, True]:
+        q = scan.with_columns(k=expr).sort("k", descending=descending).head(3)
+        expected = df.with_columns(k=expr).sort("k", descending=descending).head(3)
+        assert_frame_equal(q.collect(engine="streaming"), expected)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_int128_multiply_overflowing_with_table_statistics(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    # Parquet has no Int128 statistics, so the statistics are given.
+    df = pl.DataFrame({"x": pl.Series([1, 2, 3, 2**126], dtype=pl.Int128)})
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path)
+    stats = df.select(
+        pl.len(),
+        pl.col("x").min().alias("x_min"),
+        pl.col("x").max().alias("x_max"),
+        pl.col("x").null_count().alias("x_nc"),
+    )
+
+    # `x * 2` wraps to a negative number at the upper bound.
+    lf = pl.scan_parquet(path, _table_statistics=stats)
+    for predicate in [pl.col("x") * 2 == 6, pl.col("x") * 2 < 8, pl.col("x") * 2 > 8]:
+        assert_frame_equal(
+            lf.filter(predicate).collect(engine=engine),
+            df.filter(predicate),
+            check_row_order=False,
+        )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_uint128_overflow_with_table_statistics(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    x = pl.Series("x", [1, 2**128 - 1], dtype=pl.UInt128)
+    df = pl.DataFrame({"x": x})
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path)
+    stats = df.select(
+        pl.len(),
+        pl.col("x").min().alias("x_min"),
+        pl.col("x").max().alias("x_max"),
+        pl.col("x").null_count().alias("x_nc"),
+    )
+
+    # The expression gives 1 at the lower bound and wraps to 0 at the upper bound.
+    expr = (pl.col("x") // 3) * 3 + 1
+    q = pl.scan_parquet(path, _table_statistics=stats).filter(expr == 1)
+    assert_frame_equal(q.collect(engine=engine), df.head(1))
+
+
+def test_long_chain_overflowing_in_row_group_keeps_its_other_rows(
+    tmp_path: Path,
+) -> None:
+    values = [1, 2, 3, 4, 5, 6, 7, 2**60, 9, 10, 11, 12, 13, 14, 15, 16]
+    df = pl.DataFrame({"x": pl.Series(values, dtype=pl.Int64)})
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=8)
+
+    x = pl.col("x")
+    expr = ((((x + 1) * 2 + 3) * 2 + 5) * 2 + 7) * 2 + 9
+    k = df.select(expr).to_series()
+    scan = pl.scan_parquet(path)
+    for v in [*k.sort().head(3), 0]:
+        for predicate in [expr == v, expr < v, expr > v]:
+            expected = df.filter(predicate)
+            engines: list[EngineType] = ["in-memory", "streaming"]
+            for engine in engines:
+                assert_frame_equal(
+                    scan.filter(predicate).collect(engine=engine),
+                    expected,
+                    check_row_order=False,
+                )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_date_cast_plus_duration_statistics_match_eager(
+    tmp_path: Path, engine: EngineType
+) -> None:
+    # Days become milliseconds and then a large duration is added, with an extreme date
+    # in the row group. This cannot overflow (a strict cast to a finer unit raises
+    # instead of wrapping), so this checks the Date bounds against real statistics.
+    df = pl.DataFrame(
+        {"x": pl.Series([2**27, 10, 20, 30, 40, 50]).cast(pl.Date)},
+    )
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=len(df))
+    lf = pl.scan_parquet(path)
+    expr = pl.col("x").cast(pl.Datetime("ms")) + timedelta(days=999_999_999)
+    k = df.select(expr).to_series()
+    for v in k.to_physical().sort()[1:5:2]:
+        t = pl.lit(v, dtype=pl.Int64).cast(k.dtype)
+        for predicate in [expr == t, expr < t, expr > t]:
+            assert_frame_equal(
+                lf.filter(predicate).collect(engine=engine),
+                df.filter(predicate),
+                check_row_order=False,
+            )
+
+
+def test_u128_projection_filter_is_pushed_to_scan(tmp_path: Path) -> None:
+    # Statistics can't skip over a UInt128 expression, but the filter still moves
+    # through the projection, which copies the expression.
+    path = tmp_path / "data.parquet"
+    df = pl.DataFrame({"x": pl.Series([1, 12, 20], dtype=pl.UInt128)})
+    df.write_parquet(path)
+    q = pl.scan_parquet(path).with_columns(k=pl.col("x") // 2).filter(pl.col("k") > 5)
+    assert "SELECTION" in q.explain()
+    assert_frame_equal(q.collect(), df.with_columns(k=pl.col("x") // 2).tail(2))

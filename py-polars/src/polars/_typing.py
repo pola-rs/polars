@@ -8,6 +8,7 @@ from typing import (
     Any,
     Literal,
     Protocol,
+    TypedDict,
     TypeVar,
     Union,
 )
@@ -241,14 +242,50 @@ ColumnMapping: TypeAlias = (
         dict[int, list[str]] | None,
     ]
 )
+
+
+class RowLineage(TypedDict):
+    """Lineage columns of a scan and, per source, (first row ID, sequence number)."""
+
+    row_id: str | None
+    last_updated_sequence_number: str | None
+    sources: list[tuple[int | None, int | None]]
+
+
+class RowLineageColumns(TypedDict):
+    """Lineage columns an Iceberg plugin scan reads."""
+
+    row_id: bool
+    last_updated_sequence_number: bool
+
+
 DefaultFieldValues: TypeAlias = tuple[
     Literal["iceberg"],
     # (identity-partition values, initial defaults[, identity-partition presence])
     tuple[dict[int, Union["Series", str]], dict[int, "Series"]]
     | tuple[dict[int, Union["Series", str]], dict[int, "Series"], dict[int, "Series"]],
 ]
+# (key schema with field IDs, key name mapping, [(delete file, data sequence number)]).
+# The name mapping covers keys dropped from the table.
+IcebergEqualityDeleteGroup: TypeAlias = tuple[
+    Any, dict[int, list[str]] | None, list[tuple[str, int]]
+]
+# By source: delete file paths, or (data file path, [(delete file path, shared)]).
+IcebergPositionDeleteFiles: TypeAlias = (
+    dict[int, list[str]] | dict[int, tuple[str, list[tuple[str, bool]]]]
+)
 DeletionFiles: TypeAlias = (
-    tuple[Literal["iceberg"], tuple[dict[int, list[str]], dict[int, str]]]
+    tuple[Literal["iceberg"], tuple[IcebergPositionDeleteFiles, dict[int, str]]]
+    | tuple[
+        Literal["iceberg"],
+        tuple[
+            IcebergPositionDeleteFiles,
+            dict[int, str],
+            # (groups, {source index: (data sequence number, group indices)})
+            tuple[list[IcebergEqualityDeleteGroup], dict[int, tuple[int, list[int]]]]
+            | None,
+        ],
+    ]
     | tuple[Literal["delta-deletion-vector"], Callable[["DataFrame"], "DataFrame"]]
 )
 FillNullStrategy: TypeAlias = Literal[

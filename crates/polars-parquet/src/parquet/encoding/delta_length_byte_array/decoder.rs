@@ -39,7 +39,7 @@ impl<'a> Iterator for Decoder<'a> {
         }
 
         let mut length = vec![];
-        if let Err(e) = self.lengths.collect_n(&mut length, 1) {
+        if let Err(e) = self.lengths.collect_n(&mut length, 1, |v| v) {
             return Some(Err(e));
         }
         let length = length[0] as usize;

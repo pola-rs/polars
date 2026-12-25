@@ -39,10 +39,14 @@ Table Operations
      - Append rows to a table, or replace its rows.
    * - :ref:`MERGE <merge>`
      - Update, delete and insert rows of a table in an attached catalog from a source.
+   * - :ref:`SET <set>`
+     - Choose what ``INSERT OVERWRITE`` of a table in an attached catalog replaces.
    * - :ref:`SHOW FUNCTIONS <show_functions>`
      - Returns the names of the SQL functions, optionally those that match a pattern.
+   * - :ref:`SHOW SCHEMAS <show_schemas>`
+     - Lists the schemas (namespaces) of the attached catalogs.
    * - :ref:`SHOW TABLES <show_tables>`
-     - Returns a list of all tables and views registered in the given context.
+     - Lists the tables and views registered in the context, or the tables in a catalog schema.
    * - :ref:`INFORMATION_SCHEMA.COLUMNS <information_schema_columns>`
      - A table with a row per column of each table and view registered in the given context.
    * - :ref:`GENERATE_SERIES <generate_series_table_func>`
@@ -55,6 +59,8 @@ Table Operations
      - Remove all data from a table without actually deleting it.
    * - :ref:`UPDATE <update>`
      - Change rows of a table.
+   * - :ref:`USE <use>`
+     - Set the default catalog and the current namespace.
 
 
 .. _alter_table:
@@ -162,8 +168,10 @@ Run a procedure on a table of a catalog attached with
 * Arguments are given in order, or by name as ``name => value``.
 * Argument values are literals: strings, integers, booleans, ``NULL``, ``map('k', 'v')``,
   ``array('a', 'b')`` or ``array(1, 2)``.
-* The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'``, or
-  ``'t'`` in the catalog's default namespace. It may start with the catalog's name.
+* The ``table`` argument is a string with the table's name in that catalog: ``'ns.t'`` or
+  ``'t'``. It may start with the catalog's name. ``'t'`` is a table in the current namespace
+  (see :ref:`USE <use>`) for the default catalog, and in the ``default_namespace`` for another
+  catalog.
 
 **add_files**
 
@@ -392,9 +400,8 @@ It returns ``rewritten_data_files_count``, ``added_data_files_count``,
 ``rewritten_bytes_count``, ``failed_data_files_count`` and ``removed_delete_files_count``.
 The last two are always 0. If no group needs a rewrite, nothing is committed and the counts
 are 0. Concurrent appends do not conflict with a compaction. A concurrent change to a
-rewritten file, such as a delete, makes it fail. Iceberg v3 tables, tables with equality
-delete files, and position delete files that are not of one data file are not supported
-yet.
+rewritten file, such as a delete, makes it fail. Iceberg v3 tables, and position delete
+files that are not of one data file, are not supported yet.
 
 **Example:**
 
@@ -571,10 +578,20 @@ an empty table from the schema of an existing table.
 
     CREATE TABLE new_table LIKE existing_table
 
+**Existing tables:** a table of the same name, registered or created by SQL, is an error,
+unless ``IF NOT EXISTS`` (leave it as it is) or ``OR REPLACE`` (replace it) is given. The
+query of ``OR REPLACE`` can read the table it replaces. A view of that name is never
+replaced. Postgres has no ``CREATE OR REPLACE TABLE``; there, use ``DROP TABLE IF EXISTS``
+first, which works here too.
+
+.. code-block:: sql
+
+    CREATE OR REPLACE TABLE staging AS
+    SELECT * FROM staging WHERE value > 42
+
 **Temporary tables:** ``CREATE TEMP TABLE`` (or ``TEMPORARY``) always registers the
-table in the context, also when a default catalog is attached. Unlike ``CREATE TABLE``,
-it raises an error if the table already exists, unless ``IF NOT EXISTS`` (leave it as it
-is) or ``OR REPLACE`` (replace it) is given.
+table in the context, also when a default catalog is attached, where ``CREATE TABLE``
+creates a catalog table.
 
 .. code-block:: sql
 
@@ -707,8 +724,8 @@ rows (copy-on-write), also on a merge-on-read table. Not supported yet:
 
 - Iceberg v3 tables.
 - Reading a data file that is not Parquet.
-- Reading a data file whose delete files cannot be applied, such as equality deletes or
-  position deletes that cover several data files.
+- Reading a data file whose delete files cannot be applied, such as ORC or Avro delete
+  files.
 
 If another writer commits first:
 
@@ -835,7 +852,9 @@ INSERT
 ------
 Write rows to a table. ``INSERT INTO`` appends the rows of a ``VALUES`` list or a query.
 ``INSERT OVERWRITE`` replaces all rows of the table, in every partition. A ``WHERE`` in its
-query selects the new rows, not the rows replaced.
+query selects the new rows, not the rows replaced. On a catalog table, ``PARTITION (...)`` can
+limit it to the rows of given partition values, and :ref:`SET <set>` to the partitions that the
+new rows go to.
 
 Values fill the columns in order, or the listed columns. Other columns get NULL. A
 ``NOT NULL`` column of a catalog table needs a value. Numbers convert to any numeric type.
@@ -855,8 +874,32 @@ registered again. A query that reads the table itself, as in an incremental load
 
 On a table of a catalog attached with :meth:`SQLContext.register_catalog`, it writes the
 rows in one commit. If another writer commits first, ``INSERT INTO`` retries.
-``INSERT OVERWRITE`` fails if that writer added rows, unless the table's
-``write.delete.isolation-level`` is ``snapshot``.
+``INSERT OVERWRITE`` fails if that writer added rows that it may replace: any rows, or after
+``SET partition_overwrite = 'dynamic'`` rows that may be in its partitions (see
+:ref:`SET <set>`). It does not fail if the table's ``write.delete.isolation-level`` is
+``snapshot``.
+
+On a catalog table, ``INSERT OVERWRITE <table> PARTITION (<column> = <value>, ...)`` replaces
+only the rows with those values, also in files written before the table's partitioning
+changed. If the query gives no rows, those rows are removed. The query gives the other
+columns, in table order.
+
+* The columns are the top-level columns of the table's ``identity`` partition fields, with
+  their exact names. ``FLOAT``, ``DOUBLE`` and nanosecond timestamp columns are not
+  supported. ``UUID``, ``BINARY`` and ``FIXED`` columns only take ``NULL``, and ``UUID``
+  columns are not supported after ``SET partition_overwrite = 'dynamic'``.
+* A value is a literal of the column's exact type: ``1.555`` for a ``DECIMAL(5, 2)`` column
+  is an error, not 1.56. A string may give a number, a date, a timestamp or a time. ``NULL``
+  matches the null partition.
+* A ``TIME`` column takes a time of day, such as ``TIME '12:00:00.5'``, exact to the
+  microsecond.
+* A ``TIMESTAMPTZ`` column takes a ``TIMESTAMPTZ`` value with a UTC offset, such as
+  ``TIMESTAMPTZ '2026-01-01 10:00:00+00:00'``. A ``TIMESTAMP`` column takes a ``TIMESTAMP``
+  value without one.
+* A column list is not supported with ``PARTITION``.
+* After ``SET partition_overwrite = 'dynamic'``, the values only fill their columns, and an
+  entry may have no value, such as ``PARTITION (region)``. Without that setting, such an
+  entry is an error.
 
 ``INSERT INTO <table>.branch_<name>`` appends to an existing branch of the table, and
 ``INSERT OVERWRITE`` replaces its rows, with the table's current schema. The ``main`` branch
@@ -873,6 +916,8 @@ table's.
     INSERT INTO orders VALUES (1, 10), (2, 20)
     INSERT INTO lake.sales.orders (quantity, id) SELECT qty, order_id FROM staged
     INSERT OVERWRITE lake.sales.orders SELECT * FROM staged
+    INSERT OVERWRITE lake.sales.orders PARTITION (day = DATE '2026-01-01')
+        SELECT * EXCLUDE (day) FROM staged
     INSERT INTO lake.sales.orders.branch_audit SELECT * FROM staged
     INSERT INTO lake.sales.orders FOR VERSION AS OF 'audit' SELECT * FROM staged
 
@@ -910,8 +955,8 @@ merged into.
 The data files holding a target row to update or delete are read in full and replaced,
 and the inserted rows are added, in one snapshot (copy-on-write). The source's keys select
 the files that are read. A merge that changes nothing commits nothing. Iceberg v3 tables,
-and files whose delete files cannot be read with them (such as equality deletes), are not
-supported yet.
+and files whose delete files cannot be read with them (such as ORC or Avro delete files),
+are not supported yet.
 
 If another writer commits first, ``MERGE`` retries when that writer's rows cannot match
 the source's keys. Otherwise it fails, unless the table's ``write.update.isolation-level``
@@ -929,6 +974,38 @@ rewritten, or changed the table's schema or partition spec.
     WHEN MATCHED THEN UPDATE SET status = s.status
     WHEN NOT MATCHED THEN INSERT (id, status) VALUES (s.id, s.status)
 
+.. _set:
+
+SET
+---
+Choose what :ref:`INSERT OVERWRITE <insert>` of a catalog table replaces, until the next
+``SET`` in the same context (also after a ``with`` block):
+
+* ``SET partition_overwrite = 'static'``, the default, replaces all rows of the table, or with
+  ``PARTITION (...)`` the rows with its values;
+* ``SET partition_overwrite = 'dynamic'`` replaces the rows of the partitions that the new
+  rows go to, and keeps the other partitions. If the query gives no rows, nothing changes.
+  An unpartitioned table counts as one partition. A column list must name every column the
+  partitions are built from (write ``NULL`` for the null partition). Rows that another writer
+  adds to other partitions at the same time do not make it fail, if the column statistics of
+  the new files show that they are in other partitions. Column statistics cannot tell buckets
+  apart, so with a ``bucket`` partition such rows can make it fail.
+
+``'dynamic'`` supports a table partitioned by columns and by the transforms ``year``,
+``month``, ``day``, ``hour`` (for dates in the years 1 to 9999), ``truncate`` and ``bucket``.
+It does not support a floating-point column, a ``uuid`` column (except for ``bucket``), a
+nanosecond timestamp, or a field of a nullable struct. Nor does it support a partition field
+that was removed from a format version 1 table, which stays as a ``void`` field. Registered
+tables ignore the setting: ``INSERT OVERWRITE`` replaces all their rows. There are no other
+settings.
+
+**Example:**
+
+.. code-block:: python
+
+    ctx.execute("SET partition_overwrite = 'dynamic'")
+    ctx.execute("INSERT OVERWRITE lake.sales.orders SELECT * FROM orders_of_today")
+
 .. _show_functions:
 
 SHOW FUNCTIONS
@@ -943,17 +1020,51 @@ case-insensitive, and so is the pattern.
 
     SHOW FUNCTIONS LIKE 'regexp%'
 
+.. _show_schemas:
+
+SHOW SCHEMAS
+------------
+Lists the schemas (namespaces) of the catalogs attached with
+:meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
+catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
+unqualified table names resolve to: the ``default_namespace`` of the default catalog, or the
+namespace that :ref:`USE <use>` set.
+
+On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. Use
+``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
+nested inside a schema. ``FROM`` works the same as ``IN``.
+
+To filter by name, add ``LIKE`` with a pattern (matched as by the ``LIKE`` operator), or
+``ILIKE`` to ignore case.
+
+**Example:**
+
+.. code-block:: sql
+
+    SHOW SCHEMAS
+    SHOW SCHEMAS IN lake LIKE 'sales%'
+
 .. _show_tables:
 
 SHOW TABLES
 -----------
-Returns a list of all tables and views registered in the given context.
+Lists the tables and views registered in the context, in a column ``name``.
+
+To list the tables in a schema of an attached catalog, add ``IN <catalog>.<schema>`` (or
+``FROM``). The schema is named the same way as in ``CREATE SCHEMA``, so ``IN <schema>``
+uses the default catalog. Views in the catalog are not included. If the schema does not
+exist, an error is raised.
+
+To filter by name, add ``LIKE`` with a pattern (matched as by the ``LIKE`` operator), or
+``ILIKE`` to ignore case.
 
 **Example:**
 
 .. code-block:: sql
 
     SHOW TABLES
+    SHOW TABLES IN lake.sales
+    SHOW TABLES IN lake.sales LIKE 'order%'
 
 .. _information_schema_columns:
 
@@ -1063,7 +1174,7 @@ branch only. The condition has the same limits as in
 :ref:`DELETE <delete_from_table>`. The data files holding a matching row are read in full
 and replaced in one snapshot (copy-on-write). An update that matches no row commits
 nothing. Iceberg v3 tables, and files whose delete files cannot be read with them (such as
-equality deletes), are not supported yet.
+ORC or Avro delete files), are not supported yet.
 
 If another writer commits first, ``UPDATE`` retries when that writer's rows cannot match the
 condition. Otherwise it fails, unless the table's ``write.update.isolation-level`` is
@@ -1077,3 +1188,36 @@ or partition spec.
 
     UPDATE orders SET status = 'shipped' WHERE id = 42
     UPDATE lake.sales.orders SET (qty, amount) = (qty + 1, amount * 2) WHERE region = 'EU'
+
+.. _use:
+
+USE
+---
+Set the catalog and namespace that table names without them refer to. This replaces the default
+catalog set with :meth:`SQLContext.register_catalog`.
+
+.. code-block:: sql
+
+    USE <catalog>
+    USE <catalog>.<namespace>
+    USE <namespace>
+
+* ``USE <catalog>`` sets the default catalog. The current namespace becomes the
+  ``default_namespace`` it has from :meth:`SQLContext.register_catalog`.
+* ``USE <namespace>`` keeps the default catalog. The name of an attached catalog is read as
+  that catalog.
+* After ``USE lake.sales``, both ``orders`` and ``lake.orders`` refer to ``lake.sales.orders``,
+  in reads and in writes. Registered tables and CTEs come first. If a registered table is
+  called ``lake.sales.orders``, the short names are refused, also with ``IF EXISTS``. With
+  ``FOR VERSION AS OF``, they refer to the catalog table, except in ``MERGE``.
+* The namespace is not looked up: a wrong name shows when a table is used.
+* Leaving a ``with`` block of the context restores the default catalog and the current
+  namespace from before it. If that catalog was unregistered or registered again within the
+  block, there is no default catalog.
+
+**Example:**
+
+.. code-block:: python
+
+    ctx.execute("USE lake.sales")
+    ctx.execute("SELECT * FROM orders")

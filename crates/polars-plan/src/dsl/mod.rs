@@ -47,6 +47,8 @@ pub mod string;
 #[cfg(feature = "dtype-struct")]
 mod struct_;
 pub mod udf;
+#[cfg(feature = "dtype-union")]
+mod union_;
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -712,6 +714,11 @@ impl Expr {
     #[cfg(feature = "round_series")]
     pub fn truncate(self, decimals: u32) -> Self {
         self.map_unary(FunctionExpr::Truncate { decimals })
+    }
+
+    /// Raise the first non-null string as an error. Null rows give null of dtype `Null`.
+    pub fn raise_error(self) -> Self {
+        self.map_unary(FunctionExpr::RaiseError)
     }
 
     /// Floor underlying floating point array to the lowest integers smaller or equal to the float value.
@@ -1640,6 +1647,24 @@ impl Expr {
     }
 
     #[cfg(feature = "log")]
+    /// Compute the natural logarithm of all elements in the input array.
+    pub fn ln(self) -> Self {
+        self.map_unary(FunctionExpr::Ln)
+    }
+
+    #[cfg(feature = "log")]
+    /// Compute the base 2 logarithm of all elements in the input array.
+    pub fn log2(self) -> Self {
+        self.map_unary(FunctionExpr::Log2)
+    }
+
+    #[cfg(feature = "log")]
+    /// Compute the base 10 logarithm of all elements in the input array.
+    pub fn log10(self) -> Self {
+        self.map_unary(FunctionExpr::Log10)
+    }
+
+    #[cfg(feature = "log")]
     /// Compute the natural logarithm of all elements plus one in the input array.
     pub fn log1p(self) -> Self {
         self.map_unary(FunctionExpr::Log1p)
@@ -1763,6 +1788,12 @@ impl Expr {
     #[cfg(feature = "dtype-map")]
     pub fn map_(self) -> map::MapNameSpace {
         map::MapNameSpace(self)
+    }
+
+    /// Get the [`union_::UnionNameSpace`].
+    #[cfg(feature = "dtype-union")]
+    pub fn union(self) -> union_::UnionNameSpace {
+        union_::UnionNameSpace(self)
     }
 
     /// Get the [`struct_::StructNameSpace`].

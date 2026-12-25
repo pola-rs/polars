@@ -20,8 +20,10 @@ polars-dtype = { workspace = true }
 polars-error = { workspace = true }
 polars-expr = { workspace = true }
 polars-ffi = { workspace = true }
+polars-iceberg-host = { workspace = true, optional = true }
 polars-io = { workspace = true }
 polars-io-ext-ffi = { workspace = true, optional = true }
+polars-io-ext-host = { workspace = true, optional = true, features = ["delta"] }
 polars-lazy = { workspace = true, features = ["python"] }
 polars-mem-engine = { workspace = true, features = ["python"] }
 polars-observer = { workspace = true, optional = true }
@@ -50,7 +52,6 @@ libc = { workspace = true }
 ndarray = { workspace = true }
 num-traits = { workspace = true }
 numpy = { workspace = true }
-object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 parquet-key-management = { workspace = true, optional = true }
 pyo3 = { workspace = true, features = ["abi3-py311", "abi3t-py315", "chrono", "chrono-tz", "multiple-pymethods", "uuid"] }
@@ -60,7 +61,6 @@ rmp-serde = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 slotmap = { workspace = true }
-tokio = { workspace = true, optional = true, features = ["sync"] }
 uuid = { workspace = true }
 
 [dependencies.polars]
@@ -155,6 +155,7 @@ parquet = [
   "polars-mem-engine/parquet",
   "polars-io/parquet_kms",
   "dep:parquet-key-management",
+  "polars-iceberg-host?/parquet",
 ]
 ipc = ["polars/ipc", "polars-mem-engine/ipc"]
 ipc_streaming = ["polars/ipc_streaming"]
@@ -221,11 +222,11 @@ cloud = [
   "polars/gcp",
   "polars/azure",
   "polars/http",
-  # I/O plugins (`io::iceberg_plugin`).
-  "dep:object_store",
+  # I/O plugins.
+  "dep:polars-iceberg-host",
+  "dep:polars-io-ext-host",
   "dep:polars-io-ext-ffi",
   "polars-io-ext-ffi/iceberg",
-  "dep:tokio",
 ]
 peaks = ["polars/peaks"]
 hist = ["polars/hist"]
@@ -251,11 +252,13 @@ dtype-u128 = []
 dtype-array = []
 dtype-f16 = []
 dtype-map = []
+dtype-union = []
 object = ["polars/object"]
 
 dtypes = [
   "dtype-array",
   "dtype-map",
+  "dtype-union",
   "dtype-i16",
   "dtype-i8",
   "dtype-u16",
@@ -327,7 +330,6 @@ polars_cloud_server = ["polars/polars_cloud_server"]
 nightly = ["polars/nightly"]
 
 pymethods = []
-allow_unused = []
 
 numa = ["polars/numa"]
 fast_alloc = ["polars-ooc/fast_alloc"]

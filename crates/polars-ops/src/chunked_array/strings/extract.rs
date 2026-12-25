@@ -7,6 +7,7 @@ use polars_core::prelude::arity::{try_binary_mut_with_options, try_unary_mut_wit
 use polars_utils::regex_cache::with_regex_cache;
 use regex::Regex;
 
+use super::namespace::MatchesToEnd;
 use super::*;
 
 #[cfg(feature = "extract_groups")]
@@ -58,7 +59,7 @@ pub(super) fn extract_groups(
         unreachable!() // Implementation error if it isn't a struct.
     };
     let names = fields
-        .iter()
+        .iter_field_refs()
         .map(|fld| fld.name.as_str())
         .collect::<Vec<_>>();
 
@@ -73,13 +74,25 @@ pub(super) fn extract_groups(
 fn extract_group_reg_lit(
     arr: &Utf8ViewArray,
     reg: &Regex,
+    matches_to_end: Option<&MatchesToEnd>,
     group_index: usize,
 ) -> PolarsResult<Utf8ViewArray> {
     let mut builder = MutablePlString::with_capacity(arr.len());
 
     let mut locs = reg.capture_locations();
+    let mut matches_to_end = matches_to_end.map(|m| (m, m.head.capture_locations()));
     for opt_v in arr {
         if let Some(s) = opt_v {
+            if let Some((m, locs)) = &mut matches_to_end {
+                let Some(head) = m.head.captures_read(locs, s) else {
+                    builder.push_null();
+                    continue;
+                };
+                if m.matches_rest(&s[head.end()..]) {
+                    builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
+                    continue;
+                }
+            }
             if reg.captures_read(&mut locs, s).is_some() {
                 builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
                 continue;
@@ -158,7 +171,15 @@ pub(super) fn extract_group(
         (_, 1) => {
             if let Some(pat) = pat.get(0) {
                 let reg = polars_utils::regex_cache::compile_regex(pat)?;
-                try_unary_mut_with_options(ca, |arr| extract_group_reg_lit(arr, &reg, group_index))
+                // Group 0 is the whole match.
+                let matches_to_end = if group_index > 0 && pat.ends_with('$') {
+                    MatchesToEnd::cached(pat, &reg)
+                } else {
+                    None
+                };
+                try_unary_mut_with_options(ca, |arr| {
+                    extract_group_reg_lit(arr, &reg, matches_to_end.as_deref(), group_index)
+                })
             } else {
                 Ok(StringChunked::full_null(ca.name().clone(), ca.len()))
             }

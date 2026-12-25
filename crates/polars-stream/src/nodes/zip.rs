@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
 use polars_core::functions::concat_df_horizontal;
 use polars_core::prelude::{Column, IntoColumn};
 use polars_core::schema::Schema;
@@ -12,6 +11,7 @@ use polars_utils::itertools::Itertools;
 
 use super::compute_node_prelude::*;
 use crate::DEFAULT_ZIP_HEAD_BUFFER_SIZE;
+use crate::metrics::NodeMetricsRegistry;
 use crate::morsel::SourceToken;
 use crate::physical_plan::ZipBehavior;
 
@@ -68,9 +68,12 @@ impl InputHead {
         }
     }
 
-    fn notify_no_more_morsels(&mut self) {
+    fn notify_no_more_morsels(&mut self, zip_behavior: ZipBehavior) {
         if self.is_broadcast.is_none() {
-            self.is_broadcast = Some(self.total_len == 1 || self.shape() == (0, 0));
+            self.is_broadcast = Some(
+                self.shape() == (0, 0)
+                    || (matches!(zip_behavior, ZipBehavior::Broadcast) && self.total_len == 1),
+            );
         }
         self.stream_exhausted = true;
     }
@@ -140,7 +143,7 @@ impl ZipNode {
     pub fn new(
         zip_behavior: ZipBehavior,
         schemas: Vec<Arc<Schema>>,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        metrics: &NodeMetricsRegistry,
     ) -> Self {
         let input_heads = schemas
             .into_iter()
@@ -150,7 +153,7 @@ impl ZipNode {
             zip_behavior,
             out_seq: MorselSeq::new(0),
             input_heads,
-            spill_ctx: MostRecentSpillContext::new("zip".into(), task_metrics),
+            spill_ctx: metrics.spill_context("zip".into(), MostRecentSpillContext::new),
         }
     }
 }
@@ -180,7 +183,7 @@ impl ComputeNode for ZipNode {
         for (recv_idx, recv_state) in recv.iter().enumerate() {
             let input_head = &mut self.input_heads[recv_idx];
             if *recv_state == PortState::Done {
-                input_head.notify_no_more_morsels();
+                input_head.notify_no_more_morsels(self.zip_behavior);
                 all_done_or_broadcast &=
                     input_head.is_broadcast == Some(true) || input_head.total_len == 0;
                 if input_head.is_broadcast != Some(true) {
@@ -196,7 +199,14 @@ impl ComputeNode for ZipNode {
         }
 
         if !matches!(self.zip_behavior, ZipBehavior::NullExtend) {
-            polars_ensure!(all_nonbroadcast_match_len, ShapeMismatch: "zip node received non-equal length inputs");
+            // A finished nonbroadcast input bounds the remaining length of its peers.
+            let exceeds_finished_len = send[0] != PortState::Done
+                && nonbroadcast_len.is_some_and(|len| {
+                    self.input_heads
+                        .iter()
+                        .any(|head| head.is_broadcast == Some(false) && head.total_len > len)
+                });
+            polars_ensure!(all_nonbroadcast_match_len && !exceeds_finished_len, ShapeMismatch: "zip node received non-equal length inputs");
         }
 
         let all_output_sent = all_done_or_broadcast && !all_broadcast;

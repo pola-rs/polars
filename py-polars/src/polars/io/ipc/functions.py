@@ -475,7 +475,7 @@ def scan_ipc(
     sources = get_sources(source)
 
     credential_provider_builder = _init_credential_provider_builder(
-        credential_provider, sources, storage_options, "scan_parquet"
+        credential_provider, sources, storage_options, "scan_ipc"
     )
     del credential_provider
 

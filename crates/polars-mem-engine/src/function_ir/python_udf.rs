@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use polars_core::frame::DataFrame;
-use polars_core::prelude::SchemaRef;
+use polars_core::prelude::Schema;
 use polars_error::{PolarsError, PolarsResult};
 use polars_plan::dsl::python_dsl::PythonFunction;
 use polars_plan::plans::DataFrameUdf;
@@ -8,7 +10,7 @@ pub(super) fn call_python_udf(
     function: &PythonFunction,
     df: DataFrame,
     validate_output: bool,
-    opt_schema: Option<SchemaRef>,
+    opt_schema: Option<Arc<Schema>>,
 ) -> PolarsResult<DataFrame> {
     let expected_schema = if let Some(schema) = opt_schema {
         Some(schema)

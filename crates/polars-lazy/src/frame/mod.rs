@@ -801,6 +801,23 @@ impl LazyFrame {
         Ok(collect_batches)
     }
 
+    /// Add an in-memory sink to the query plan. This does not execute the query.
+    ///
+    /// If `maintain_order` is false, collecting the query may return the rows in any order.
+    pub fn sink_memory(mut self, maintain_order: bool) -> PolarsResult<Self> {
+        polars_ensure!(
+            !matches!(self.logical_plan, DslPlan::Sink { .. }),
+            InvalidOperation: "cannot create a sink on top of another sink"
+        );
+
+        self.logical_plan = DslPlan::Sink {
+            input: Arc::new(self.logical_plan),
+            payload: SinkType::Memory { maintain_order },
+        };
+
+        Ok(self)
+    }
+
     pub fn sink_batches(
         mut self,
         function: PlanCallback<DataFrame, bool>,
@@ -1503,7 +1520,7 @@ impl LazyFrame {
     /// Match or evolve to a certain schema.
     pub fn match_to_schema(
         self,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         per_column: Arc<[MatchToSchemaPerColumn]>,
         extra_columns: ExtraColumnsPolicy,
     ) -> LazyFrame {
@@ -1517,7 +1534,7 @@ impl LazyFrame {
 
     pub fn pipe_with_schema(
         self,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     ) -> Self {
         let opt_state = self.get_opt_state();
         let lp = self
@@ -1530,7 +1547,7 @@ impl LazyFrame {
     pub fn pipe_with_schemas(
         self,
         others: Vec<LazyFrame>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     ) -> Self {
         let opt_state = self.get_opt_state();
         let lp = self
@@ -1851,7 +1868,7 @@ impl LazyFrame {
         self,
         function: polars_utils::python_function::PythonFunction,
         optimizations: AllowedOptimizations,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         validate_output: bool,
     ) -> LazyFrame {
         let opt_state = self.get_opt_state();
@@ -2103,7 +2120,7 @@ impl LazyGroupBy {
     ///
     /// **It is not recommended that you use this as materializing the DataFrame is very
     /// expensive.**
-    pub fn apply(self, f: PlanCallback<DataFrame, DataFrame>, schema: SchemaRef) -> LazyFrame {
+    pub fn apply(self, f: PlanCallback<DataFrame, DataFrame>, schema: Arc<Schema>) -> LazyFrame {
         if !self.predicates.is_empty() {
             panic!("not yet implemented: `apply` cannot be used with `having` predicates");
         }

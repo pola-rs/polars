@@ -83,6 +83,8 @@ impl AExpr {
             E::Explode { expr: _, options: l_options } => matches!(other, E::Explode { expr: _, options: r_options } if l_options == r_options),
             E::Column(l_name) => matches!(other, E::Column(r_name) if l_name == r_name),
             E::EvalColumn(l_name) => matches!(other, E::EvalColumn(r_name) if l_name == r_name),
+            #[cfg(feature = "dtype-union")]
+            E::UnionMatchInput(l) => matches!(other, E::UnionMatchInput(r) if l == r),
             #[cfg(feature = "dtype-struct")]
             E::StructField (l_name) => matches!(other, E::StructField(r_name) if l_name == r_name),
             E::Literal(l_lit) => matches!(other, E::Literal(r_lit) if l_lit == r_lit),
@@ -93,7 +95,7 @@ impl AExpr {
             E::SortBy { expr: _, by: l_by, sort_options: l_sort_options } => matches!(other, E::SortBy { expr: _, by: r_by, sort_options: r_sort_options } if l_by.len() == r_by.len() && l_sort_options == r_sort_options),
             E::Agg(l_agg) => matches!(other, E::Agg(r_agg) if l_agg.is_agg_equal_shallow(r_agg)),
             E::AnonymousAgg { input: l_input, fmt_str: l_fmt_str, function: l_function } => matches!(other, E::AnonymousAgg { input: r_input, fmt_str: r_fmt_str, function: r_function } if cmp_arg_counts_names(l_input, r_input, true) && l_function == r_function && l_fmt_str == r_fmt_str),
-            E::AnonymousFunction { input: l_input, function: l_function, options: l_options, fmt_str: l_fmt_str } => matches!(other, E::AnonymousFunction { input: r_input, function: r_function, options: r_options, fmt_str: r_fmt_str } if cmp_arg_counts_names(l_input, r_input, true) && l_function == r_function && l_options == r_options && l_fmt_str == r_fmt_str),
+            E::AnonymousFunction { input: l_input, function: l_function, options: l_options, fmt_str: l_fmt_str, output_field: l_output_field } => matches!(other, E::AnonymousFunction { input: r_input, function: r_function, options: r_options, fmt_str: r_fmt_str, output_field: r_output_field } if cmp_arg_counts_names(l_input, r_input, true) && l_function == r_function && l_options == r_options && l_fmt_str == r_fmt_str && l_output_field == r_output_field),
             E::Eval { expr: _, evaluation: _, variant: l_variant, columns: l_columns } => matches!(other, E::Eval { expr: _, evaluation: _, variant: r_variant, columns: r_columns } if l_variant == r_variant && cmp_arg_counts_names(l_columns, r_columns, true)),
             E::Function { input: l_input, function: l_function, options: l_options } => matches!(other, E::Function { input: r_input, function: r_function, options: r_options } if cmp_arg_counts_names(l_input, r_input, l_function.output_depends_on_input_names()) && l_function == r_function && l_options == r_options),
             #[cfg(feature = "dynamic_group_by")]
@@ -107,7 +109,9 @@ impl AExpr {
             E::Slice { input: _, offset: _, length: _ } |
             E::Len => true,
             #[cfg(feature = "dtype-struct")]
-            E::StructEval { expr: _, evaluation: l_evaluation, variant: l_variant } => matches!(other, E::StructEval { expr: _, evaluation: r_evaluation, variant: r_variant } if l_variant == r_variant && cmp_arg_counts_names(l_evaluation, r_evaluation, true))
+            E::StructEval { expr: _, evaluation: l_evaluation, variant: l_variant } => matches!(other, E::StructEval { expr: _, evaluation: r_evaluation, variant: r_variant } if l_variant == r_variant && cmp_arg_counts_names(l_evaluation, r_evaluation, true)),
+            #[cfg(feature = "dtype-union")]
+            E::UnionMatch { expr: _, names: l_names, arms: _, default: l_default, inputs: l_inputs } => matches!(other, E::UnionMatch { expr: _, names: r_names, arms: _, default: r_default, inputs: r_inputs } if l_names == r_names && l_default.is_some() == r_default.is_some() && l_inputs.iter().map(|i| &i.0).eq(r_inputs.iter().map(|i| &i.0))),
         };
 
         is_equal
@@ -134,6 +138,7 @@ impl IRAggExpr {
             A::Sum { input: _, null_on_empty: l_null_on_empty } => matches!(other, A::Sum { input: _, null_on_empty: r_null_on_empty } if l_null_on_empty == r_null_on_empty),
             A::Std(_, l_ddof) => matches!(other, A::Std(_, r_ddof) if l_ddof == r_ddof),
             A::Var(_, l_ddof) => matches!(other, A::Var(_, r_ddof) if l_ddof == r_ddof),
+            A::Implode { input: _, maintain_order: l_maintain_order } => matches!(other, A::Implode { input: _, maintain_order: r_maintain_order } if l_maintain_order == r_maintain_order),
 
             // Discriminant check done above.
             A::Median(_) |
@@ -142,8 +147,7 @@ impl IRAggExpr {
             A::FirstNonNull(_) |
             A::Last(_) |
             A::LastNonNull(_) |
-            A::Mean(_) |
-            A::Implode { .. } => true,
+            A::Mean(_) => true,
         };
 
         is_equal

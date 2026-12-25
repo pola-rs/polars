@@ -235,9 +235,38 @@ pub fn expanded_from_single_directory(paths: &[PlRefPath], expanded_paths: &[PlR
         || (
             // For cloud paths, we determine that the input path isn't a file by checking that the
             // output path differs.
-            expanded_paths.is_empty() || (paths[0] != expanded_paths[0])
+            expanded_paths.is_empty() || !is_expanded_file(&paths[0], &expanded_paths[0])
         )
     }
+}
+
+/// Whether `expanded` is the file `path` names, also when expansion rewrote its URL.
+fn is_expanded_file(path: &PlRefPath, expanded: &PlRefPath) -> bool {
+    #[cfg(feature = "cloud")]
+    if path.scheme() == Some(CloudScheme::Hf) {
+        return hugging_face::hf_file_uri(path.as_str()).as_deref() == Some(expanded.as_str());
+    }
+    path == expanded
+}
+
+/// The bucket, region and key of `bucket-name.s3.region-code.amazonaws.com/key-name`.
+// See https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#virtual-hosted-style-access
+#[cfg(feature = "aws")]
+pub(crate) fn s3_virtual_hosted_parts(after_scheme: &str) -> Option<(&str, &str, &str)> {
+    let bucket_end = after_scheme.find(".s3.")?;
+    let offset = bucket_end + 4;
+    // Search after offset to prevent matching `.s3.amazonaws.com` (legacy global endpoint URL without region).
+    let region_end = offset + after_scheme[offset..].find(".amazonaws.com/")?;
+
+    // Do not convert if '?' (this can be query parameters for AWS presigned URLs).
+    if after_scheme[..region_end].contains('/') || after_scheme.contains('?') {
+        return None;
+    }
+
+    let bucket = &after_scheme[..bucket_end];
+    let region = &after_scheme[bucket_end + 4..region_end];
+    let key = &after_scheme[region_end + 15..];
+    Some((bucket, region, key))
 }
 
 /// Recursively traverses directories and expands globs if `glob` is `true`.
@@ -447,6 +476,7 @@ pub async fn expand_paths_hive(
             if first_path.scheme() == Some(CloudScheme::Hf) {
                 let (expand_start_idx, paths) = hugging_face::expand_paths_hf(
                     paths,
+                    hidden_file_prefix,
                     check_directory_level,
                     cloud_options,
                     glob,
@@ -469,23 +499,7 @@ pub async fn expand_paths_hive(
                     if let Some(p) = (|| {
                         use crate::cloud::CloudConfig;
 
-                        // See https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#virtual-hosted-style-access
-                        // Path format: https://bucket-name.s3.region-code.amazonaws.com/key-name
-                        let after_scheme = path.strip_scheme();
-
-                        let bucket_end = after_scheme.find(".s3.")?;
-                        let offset = bucket_end + 4;
-                        // Search after offset to prevent matching `.s3.amazonaws.com` (legacy global endpoint URL without region).
-                        let region_end = offset + after_scheme[offset..].find(".amazonaws.com/")?;
-
-                        // Do not convert if '?' (this can be query parameters for AWS presigned URLs).
-                        if after_scheme[..region_end].contains('/') || after_scheme.contains('?') {
-                            return None;
-                        }
-
-                        let bucket = &after_scheme[..bucket_end];
-                        let region = &after_scheme[bucket_end + 4..region_end];
-                        let key = &after_scheme[region_end + 15..];
+                        let (bucket, region, key) = s3_virtual_hosted_parts(path.strip_scheme())?;
 
                         if let CloudConfig::Aws(configs) = cloud_options
                             .get_or_insert_default()
@@ -715,6 +729,20 @@ mod tests {
     use polars_utils::pl_path::PlRefPath;
 
     use super::resolve_homedir;
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn test_hf_expanded_from_single_directory() {
+        use super::expanded_from_single_directory;
+
+        let file = "https://huggingface.co/datasets/ns/r/resolve/main/a%3D1/f.parquet";
+        let expanded = [PlRefPath::new(file)];
+        let is_dir =
+            |path: &str| expanded_from_single_directory(&[PlRefPath::new(path)], &expanded);
+
+        assert!(!is_dir("hf://datasets/ns/r/a=1/f.parquet"));
+        assert!(is_dir("hf://datasets/ns/r/a=1"));
+    }
 
     #[cfg(not(target_os = "windows"))]
     #[test]

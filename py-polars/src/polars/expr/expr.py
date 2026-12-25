@@ -74,6 +74,7 @@ from polars.expr.meta import ExprMetaNameSpace
 from polars.expr.name import ExprNameNameSpace
 from polars.expr.string import ExprStringNameSpace
 from polars.expr.struct import ExprStructNameSpace
+from polars.expr.union import ExprUnionNameSpace
 from polars.meta import thread_pool_size
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
@@ -177,6 +178,7 @@ class Expr(metaclass=_Meta):
         "name",
         "str",
         "struct",
+        "union",
     }
 
     @property
@@ -319,6 +321,15 @@ class Expr(metaclass=_Meta):
         See the individual method pages for full details.
         """
         return ExprMapNameSpace(self)
+
+    @property
+    def union(self) -> ExprUnionNameSpace:
+        """
+        Create an object namespace of all union related expressions.
+
+        See the individual method pages for full details.
+        """
+        return ExprUnionNameSpace(self)
 
     @property
     def ext(self) -> ExprExtensionNameSpace:
@@ -917,6 +928,29 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.cbrt())
 
+    def log2(self) -> Expr:
+        """
+        Compute the base 2 logarithm of the input array, element-wise.
+
+        .. engine-support:: in-memory, streaming, distributed
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"values": [1.0, 2.0, 4.0]})
+        >>> df.select(pl.col("values").log2())
+        shape: (3, 1)
+        ┌────────┐
+        │ values │
+        │ ---    │
+        │ f64    │
+        ╞════════╡
+        │ 0.0    │
+        │ 1.0    │
+        │ 2.0    │
+        └────────┘
+        """
+        return wrap_expr(self._pyexpr.log2())
+
     def log10(self) -> Expr:
         """
         Compute the base 10 logarithm of the input array, element-wise.
@@ -938,7 +972,7 @@ class Expr(metaclass=_Meta):
         │ 0.60206 │
         └─────────┘
         """
-        return self.log(10.0)
+        return wrap_expr(self._pyexpr.log10())
 
     def exp(self) -> Expr:
         """
@@ -7607,7 +7641,7 @@ class Expr(metaclass=_Meta):
             print(fmt.format(s))
             return s
 
-        return self.map_batches(inspect, return_dtype=F.dtype_of(self))
+        return self.map_batches(inspect, return_dtype=F.self_dtype())
 
     def interpolate(self, method: InterpolationMethod = "linear") -> Expr:
         """
@@ -12267,7 +12301,7 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.unique_counts())
 
-    def log(self, base: float | IntoExpr = math.e) -> Expr:
+    def log(self, base: float | IntoExpr | None = None) -> Expr:
         """
         Compute the logarithm to a given base.
 
@@ -12276,7 +12310,13 @@ class Expr(metaclass=_Meta):
         Parameters
         ----------
         base
-            Given base, defaults to `e`
+            Given base. If `None` (default), compute the natural logarithm (base e).
+            Accepts expression input. Strings are parsed as column names.
+
+        See Also
+        --------
+        log2 : Compute the base 2 logarithm, more accurately than `log(2)`.
+        log10 : Compute the base 10 logarithm, more accurately than `log(10)`.
 
         Examples
         --------
@@ -12292,7 +12332,24 @@ class Expr(metaclass=_Meta):
         │ 1.0      │
         │ 1.584963 │
         └──────────┘
+
+        The base can be an expression.
+
+        >>> df = pl.DataFrame({"a": [8, 9, 16], "base": [2, 3, 4]})
+        >>> df.select(pl.col("a").log(pl.col("base")))
+        shape: (3, 1)
+        ┌─────┐
+        │ a   │
+        │ --- │
+        │ f64 │
+        ╞═════╡
+        │ 3.0 │
+        │ 2.0 │
+        │ 2.0 │
+        └─────┘
         """
+        if base is None:
+            return wrap_expr(self._pyexpr.ln())
         base_pyexpr = parse_into_expression(base)
         return wrap_expr(self._pyexpr.log(base_pyexpr))
 

@@ -20,22 +20,28 @@ use polars_utils::aliases::PlHashSet;
 use polars_utils::arena::Arena;
 use polars_utils::format_pl_smallstr;
 use sqlparser::ast::{
-    BinaryOperator as SQLBinaryOperator, Distinct, Expr as SQLExpr, Fetch, GroupByExpr, Ident,
-    LimitClause, NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select, SelectItem,
-    SetExpr, TableFactor, TableWithJoins, UnaryOperator as SQLUnaryOperator, Value as SQLValue,
-    ValueWithSpan, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
+    AccessExpr, BinaryOperator as SQLBinaryOperator, DataType as SQLDataType, Distinct,
+    Expr as SQLExpr, Fetch, FunctionArg, FunctionArgExpr, GroupByExpr, Ident, LimitClause,
+    NamedWindowDefinition, NamedWindowExpr, OrderByKind, Query, Select, SelectItem, SetExpr,
+    TableAliasColumnDef, TableFactor, TableWithJoins, TimezoneInfo, TrimWhereField,
+    UnaryOperator as SQLUnaryOperator, Value as SQLValue, ValueWithSpan, Visit, VisitMut, Visitor,
+    VisitorMut, WindowSpec, WindowType,
 };
 
+use crate::binder::{join_suffix, read_outer_name};
 use crate::catalog::CatalogSpellings;
 use crate::context::{
     CORRELATED_COL_PREFIX, FilterMode, RelationName, TableInfo, combine_conditions,
-    declared_relations, flatten_and_conditions, get_table_name, join_idents, match_qualifier,
-    relation_name,
+    declared_relations, factor_relations, flatten_and_conditions, get_table_name, join_idents,
+    match_qualifier, relation_name,
 };
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
 use crate::functions::PolarsSQLFunctions;
-use crate::group_context::{has_marked_aggregate, strip_aggregate_marks};
+use crate::group_context::{
+    ValueOverNoRows, has_marked_aggregate, marked_over_no_rows, strip_aggregate_marks,
+};
 use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
+use crate::lateral::name_items;
 use crate::sql_expr::{
     order_by_sort_options, parse_sql_expr, reduced_subquery, sql_in_membership, sql_is_in,
 };
@@ -44,10 +50,31 @@ use crate::sql_visitors::{
     is_subquery_expr,
 };
 use crate::subquery_outer_select::{calls_query_function, reads_inner_column, when_then};
-use crate::subquery_pull_up::{ReadAs, ScopeColumns, has_aggregate};
+use crate::subquery_pull_up::{
+    ReadAs, ScopeColumns, derived_table, expr_subquery, has_aggregate, select_values, sql_function,
+};
 use crate::{SQLContext, col, unique_column_name};
 
 impl SQLContext {
+    /// Whether every outer row needs its own evaluation of `subquery`, even if another row has
+    /// the same values: it is correlated and calls `RANDOM()`. Only a LATERAL join evaluates a
+    /// subquery that way; the other rewrites evaluate it per value or per inner row.
+    pub(crate) fn evaluates_per_outer_row(&self, subquery: &Query) -> bool {
+        self.draws_random(subquery) && is_correlated_subquery(subquery, self.catalog_spellings())
+    }
+
+    /// Whether `evaluates_per_outer_row` holds for a subquery of `expr`.
+    pub(crate) fn has_subquery_per_outer_row(&self, expr: &SQLExpr) -> bool {
+        visit_expressions(expr, |e| {
+            if expr_subquery(e).is_some_and(|subquery| self.evaluates_per_outer_row(subquery)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
     // Entry point: offer each WHERE conjunct to the rewrites, returning the
     // (possibly join-extended) frame together with the conjuncts left for the
     // ordinary filter path. In `KeepTrue` mode each top-level AND-conjunct is
@@ -90,7 +117,8 @@ impl SQLContext {
                 let mut early = Vec::new();
                 for conj in plain {
                     let parsed = parse_sql_expr(conj, self, Some(schema))?;
-                    if stage.offers(&parsed, schema) {
+                    // A filter with `RANDOM()` can't move below a join, so it runs last.
+                    if stage.offers(&parsed, schema) && !contains_random(conj, false) {
                         early.push(parsed);
                     } else {
                         residual.push(conj);
@@ -155,6 +183,9 @@ impl SQLContext {
         filter_mode: FilterMode,
         schema: &Schema,
     ) -> PolarsResult<Option<LazyFrame>> {
+        if expr_subquery(conj).is_some_and(|subquery| self.evaluates_per_outer_row(subquery)) {
+            return Ok(None);
+        }
         let removing = filter_mode == FilterMode::RemoveTrue;
         match conj {
             SQLExpr::Exists { subquery, negated } => {
@@ -277,7 +308,7 @@ impl SQLContext {
             return Ok(None);
         };
         // An aggregating subquery is left to `try_decorrelate_exists_subquery`.
-        if exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema) != Some(false) {
+        if exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
             return Ok(None);
         }
         let Some(InnerWhere {
@@ -532,11 +563,16 @@ impl SQLContext {
     // Resolve the subquery's FROM (relations, possibly with joins) into the inner
     // LazyFrame, its schema, and the set of relation names/aliases used to
     // classify qualified correlation columns. Also checks the SELECT and WHERE
-    // for unqualified columns that are ambiguous between the joined relations.
+    // for unqualified columns that are ambiguous between the joined relations. `None` if
+    // the FROM reads a query around the subquery.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn resolve_subquery_from(
         &mut self,
         select: &Select,
-    ) -> PolarsResult<Option<(Vec<RelationName>, LazyFrame, SchemaRef)>> {
+    ) -> PolarsResult<Option<(Vec<RelationName>, LazyFrame, Arc<Schema>)>> {
+        if from_reads_outer(select, self.catalog_spellings()) {
+            return Ok(None);
+        }
         let from = select.from.as_slice();
         let Some(inner_names) = from
             .iter()
@@ -564,7 +600,7 @@ impl SQLContext {
             let mut rf = self.execute_from_statement(tbl_expr)?;
             let left_schema = self.get_frame_schema(&mut inner_lf)?;
             let right_schema = self.get_frame_schema(&mut rf)?;
-            inner_lf = inner_lf.cross_join(rf, Some(format_pl_smallstr!(":{r_name}")));
+            inner_lf = inner_lf.cross_join(rf, Some(join_suffix(&r_name)));
             let joined_schema = self.get_frame_schema(&mut inner_lf)?;
             let right_relations: Vec<String> =
                 declared_relations(std::slice::from_ref(tbl_expr), self.catalog_spellings())
@@ -868,7 +904,7 @@ impl SQLContext {
         inner_lf: LazyFrame,
         selection: Option<&'a SQLExpr>,
         inner_names: &[RelationName],
-        inner_schema: &SchemaRef,
+        inner_schema: &Arc<Schema>,
     ) -> PolarsResult<Option<InnerWhere<'a>>> {
         let unchanged = |inner_lf| InnerWhere {
             inner_lf,
@@ -878,9 +914,7 @@ impl SQLContext {
         let Some(selection) = selection else {
             return Ok(Some(unchanged(inner_lf)));
         };
-        if !expr_contains_subquery(selection)
-            || !is_correlated_subquery(subquery, self.catalog_spellings())
-        {
+        if !expr_contains_subquery(selection) {
             return Ok(Some(unchanged(inner_lf)));
         }
         let factored = factored_selection(selection);
@@ -900,7 +934,7 @@ impl SQLContext {
                 rest.push(conj);
             }
         }
-        if with_subquery.is_empty() {
+        if with_subquery.is_empty() || !is_correlated_subquery(subquery, self.catalog_spellings()) {
             return Ok(Some(unchanged(inner_lf)));
         }
 
@@ -939,12 +973,13 @@ impl SQLContext {
     // its first values. The sort keys are pushed onto `row_columns`, to be computed
     // per inner row. A key that is a column of the outer query (`outer_ctx` over
     // `outer_schema`) is the same for all values of an outer row, and is skipped.
-    // `None` for any other order that isn't read from the inner row alone.
+    // `None` for any other order that isn't read from the inner row alone. `item` is the
+    // SELECT item that gives the values.
     #[allow(clippy::too_many_arguments)]
     fn try_first_row_order(
         &mut self,
         subquery: &Query,
-        alias: Option<&Ident>,
+        item: &SelectItem,
         values: Expr,
         prefix: &str,
         inner_names: &[RelationName],
@@ -972,7 +1007,14 @@ impl SQLContext {
             let expr = strip_nested(&ob.expr);
             // The output column, by name or by position. A number in parentheses is no position.
             let is_output = match expr {
-                SQLExpr::Identifier(ident) => alias.is_some_and(|a| a.value == ident.value),
+                SQLExpr::Identifier(ident) => match item {
+                    SelectItem::ExprWithAlias { alias, .. } => alias.value == ident.value,
+                    SelectItem::UnnamedExpr(item) => {
+                        !inner_schema.contains(&ident.value)
+                            && sql_name(item).is_some_and(|name| name.value == ident.value)
+                    },
+                    _ => false,
+                },
                 SQLExpr::Value(ValueWithSpan {
                     value: SQLValue::Number(n, _),
                     ..
@@ -991,18 +1033,7 @@ impl SQLContext {
                     ctx.try_parse_inner_only_expr(&ob.expr, inner_names, inner_schema)
                 })?
                 else {
-                    // A name of the output may not be read as an outer column.
-                    let reads_alias = alias.is_some_and(|alias| {
-                        visit_expressions(&ob.expr, |e| match e {
-                            SQLExpr::Identifier(ident) if ident.value == alias.value => {
-                                ControlFlow::Break(())
-                            },
-                            _ => ControlFlow::Continue(()),
-                        })
-                        .is_break()
-                    });
-                    let reads_outer_only = !reads_alias
-                        && !reads_inner_column(&ob.expr, inner_names, inner_schema)
+                    let reads_outer_only = !reads_inner_column(&ob.expr, inner_names)
                         && !expr_contains_subquery(&ob.expr)
                         && matches!(
                             outer_ctx.try_parse_outer_only_expr(&ob.expr, outer_schema),
@@ -1157,6 +1188,52 @@ impl SQLContext {
         Ok((lowering.lf, rewritten))
     }
 
+    /// `lf`, the rows of the grouping sets, with the correlated subqueries `names` of `bindings`
+    /// evaluated for these rows. `keys` are the grouped columns, each with its name in `lf`.
+    pub(crate) fn lower_on_grouped_rows<'a>(
+        &mut self,
+        mut lf: LazyFrame,
+        keys: impl Iterator<Item = (&'a PlSmallStr, &'a PlSmallStr)>,
+        names: &PlIndexSet<PlSmallStr>,
+        bindings: &SubqueryBindings,
+    ) -> PolarsResult<LazyFrame> {
+        // The subqueries read the keys by their names in the FROM, which other columns may have.
+        let hidden: Vec<(PlSmallStr, PlSmallStr)> = self
+            .get_frame_schema(&mut lf)?
+            .iter_names()
+            .map(|name| (name.clone(), unique_column_name()))
+            .collect();
+        let columns: Vec<Expr> = hidden
+            .iter()
+            .map(|(name, hidden)| col(name.clone()).alias(hidden.clone()))
+            .chain(keys.map(|(column, name)| col(name.clone()).alias(column.clone())))
+            .collect();
+        let mut lf = lf.select(columns);
+        let schema = self.get_frame_schema(&mut lf)?;
+        let mut columns: Vec<Expr> = hidden
+            .into_iter()
+            .map(|(name, hidden)| col(hidden).alias(name))
+            .collect();
+        let mut lowering = CorrelatedLowering {
+            ctx: self,
+            lf,
+            outer_schema: &schema,
+            scope: LowerScope::ScalarAndPredicates,
+            bindings: &mut SubqueryBindings::new(),
+            join_tree: None,
+            query_depth: 0,
+            skips: Vec::new(),
+            changed: false,
+        };
+        for (subquery, kind, name) in bindings.iter().filter(|(_, _, name)| names.contains(name)) {
+            let Some(lowered) = lowering.lower(subquery, kind.clone())? else {
+                polars_bail!(SQLSyntax: "a subquery outside an aggregate can only read the GROUP BY keys of the query around it: {}", subquery);
+            };
+            columns.push(col(lowered).alias(name.clone()));
+        }
+        Ok(lowering.lf.select(columns))
+    }
+
     // Lower the correlated subqueries of a `JOIN ... ON` condition against the
     // input they read, one conjunct at a time, so that the condition reads
     // plain columns of the inputs. A conjunct that `correlated_join_side`
@@ -1176,6 +1253,11 @@ impl SQLContext {
         let mut changed = false;
         let mut conjuncts = Vec::new();
         for original in flatten_and_conditions(on) {
+            // Each pair of rows draws its own values.
+            if self.has_subquery_per_outer_row(original) {
+                conjuncts.push(original.clone());
+                continue;
+            }
             let prepared =
                 self.pull_up_nested_in(ScopeColumns::Join(tbl_left, tbl_right), original);
             let conj = prepared.as_ref().unwrap_or(original);
@@ -1303,7 +1385,7 @@ impl SQLContext {
         let Some((inner_names, inner_lf, inner_schema)) = ctx.resolve_subquery_from(select)? else {
             return Ok(None);
         };
-        if exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema) != Some(false) {
+        if exists_aggregates(&ctx, subquery, select, &inner_names) != Some(false) {
             return Ok(None);
         }
 
@@ -1450,86 +1532,46 @@ impl SQLContext {
 
     // Which inputs of a join the subqueries in `expr` name relations of, as
     // `(reads_left, reads_right)`. `None` if `expr` names a relation of an input that the
-    // alias of a nested join hides. A qualified column of a subquery binds to the
-    // innermost query that declares its relation or has a struct column of its name; one
-    // that a query between may bind is not counted.
+    // alias of a nested join hides.
     pub(crate) fn subqueries_join_inputs(
         &self,
         expr: &SQLExpr,
         tbl_left: &TableInfo,
         tbl_right: &TableInfo,
     ) -> Option<(bool, bool)> {
-        // The relations a query declares and the schema of its FROM, if it is resolved.
-        struct Scope {
-            declared: Vec<RelationName>,
-            schema: Option<SchemaRef>,
-        }
-
-        enum Binds {
-            Local,
-            Unknown,
-            Outer,
-        }
-
         struct Reads<'a> {
             ctx: &'a SQLContext,
             left: &'a TableInfo,
             right: &'a TableInfo,
-            scopes: Vec<Scope>,
+            declared: Declared<'a>,
+            query_depth: usize,
             reads_left: bool,
             reads_right: bool,
             hidden: bool,
-        }
-
-        impl Reads<'_> {
-            fn binds(&self, parts: &[Ident]) -> Binds {
-                for scope in self.scopes.iter().rev() {
-                    if match_qualifier(parts, scope.declared.iter()).is_some() {
-                        return Binds::Local;
-                    }
-                    match &scope.schema {
-                        Some(schema) => {
-                            if matches!(schema.get(&parts[0].value), Some(DataType::Struct(_))) {
-                                return Binds::Local;
-                            }
-                        },
-                        None => return Binds::Unknown,
-                    }
-                }
-                Binds::Outer
-            }
         }
 
         impl Visitor for Reads<'_> {
             type Break = ();
 
             fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-                let spellings = self.ctx.catalog_spellings();
-                let scope = match query.body.as_ref() {
-                    SetExpr::Select(select) if query.with.is_none() => Scope {
-                        declared: declared_relations(&select.from, spellings),
-                        schema: match select.from.is_empty() {
-                            true => Some(Default::default()),
-                            false => self
-                                .ctx
-                                .isolated()
-                                .resolve_subquery_from(select)
-                                .ok()
-                                .flatten()
-                                .map(|(_, _, schema)| schema),
-                        },
-                    },
-                    _ => Scope {
-                        declared: declared_anywhere(query, spellings),
-                        schema: None,
-                    },
-                };
-                self.scopes.push(scope);
+                self.query_depth += 1;
+                self.declared.enter_query(query);
                 ControlFlow::Continue(())
             }
 
             fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
-                self.scopes.pop();
+                self.query_depth -= 1;
+                self.declared.leave();
+                ControlFlow::Continue(())
+            }
+
+            fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+                self.declared.enter_select(select);
+                ControlFlow::Continue(())
+            }
+
+            fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<()> {
+                self.declared.leave();
                 ControlFlow::Continue(())
             }
 
@@ -1537,13 +1579,13 @@ impl SQLContext {
                 let SQLExpr::CompoundIdentifier(parts) = expr else {
                     return ControlFlow::Continue(());
                 };
-                let in_subquery = !self.scopes.is_empty();
-                if in_subquery && !matches!(self.binds(parts), Binds::Outer) {
+                if !self.declared.is_outer(expr) {
                     return ControlFlow::Continue(());
                 }
                 let Ok(Some((name, _))) = self.ctx.resolve_qualifier(parts) else {
                     return ControlFlow::Continue(());
                 };
+                let in_subquery = self.query_depth > 0;
                 if self.ctx.is_right_relation(&name, self.right) {
                     self.reads_right |= in_subquery;
                 } else if self.ctx.is_joined_relation(&name, self.left) {
@@ -1560,7 +1602,8 @@ impl SQLContext {
             ctx: self,
             left: tbl_left,
             right: tbl_right,
-            scopes: Vec::new(),
+            declared: Declared::new(self.catalog_spellings()),
+            query_depth: 0,
             reads_left: false,
             reads_right: false,
             hidden: false,
@@ -1646,8 +1689,8 @@ impl SQLContext {
     // the outer frame on those columns directly. Otherwise: inner-join the outer
     // keys × inner on the correlation predicates (`join_where` handles inequality),
     // aggregate per key, then left-join back (see `non_equi_correlated_aggregate`).
-    // Either way, `COUNT` over no matches is 0, every other aggregate
-    // is NULL. Returns `None` when uncorrelated or not a supported shape.
+    // Either way, an outer row without matches gets each aggregate's value over
+    // no rows. Returns `None` when uncorrelated or not a supported shape.
     // When `join_tree` describes the outer frame and the subquery repeats a part
     // of it, the aggregate is taken over the outer frame itself instead.
     fn try_decorrelate_scalar_subquery(
@@ -1703,34 +1746,30 @@ impl SQLContext {
             return Ok(None);
         };
         let prefix = format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}_", unique_column_name());
-        let has_aggregate = has_marked_aggregate(&proj_expr);
-        let proj_expr = strip_aggregate_marks(proj_expr);
+        let marked_proj = proj_expr;
+        let has_aggregate = has_marked_aggregate(&marked_proj);
+        let proj_expr = strip_aggregate_marks(marked_proj.clone());
         // The projection is either a scalar aggregate over the inner relation, or a
         // value per inner row. Without `LIMIT 1`, each outer row may match at most
         // one inner row. With it, the first row in the subquery's order is taken.
         let mut row_columns: Vec<Expr> = Vec::new();
-        let (agg_expr, single_row_check) =
-            if has_expr(&proj_expr, |e| matches!(e, Expr::Agg(_) | Expr::Len)) {
+        let (marked_agg, single_row_check) =
+            if has_aggregate || has_expr(&proj_expr, |e| matches!(e, Expr::Agg(_) | Expr::Len)) {
                 // An aggregate within a row-expanding function gives several rows.
                 if !is_scalar_over(&proj_expr, &inner_schema) {
                     return Ok(None);
                 }
-                (proj_expr, false)
-            } else if !has_aggregate
-                && !matches!(select.distinct, Some(Distinct::On(_)))
+                (marked_proj, false)
+            } else if !matches!(select.distinct, Some(Distinct::On(_)))
                 && !has_expr(&proj_expr, |e| matches!(e, Expr::SubPlan(_, _)))
             {
                 let value_name = format_pl_smallstr!("{prefix}val");
                 let values = col(value_name.clone());
                 row_columns.push(proj_expr.alias(value_name));
                 if first_row {
-                    let alias = match &select.projection[0] {
-                        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
-                        _ => None,
-                    };
                     let Some(ordered) = ctx.try_first_row_order(
                         subquery,
-                        alias,
+                        &select.projection[0],
                         values,
                         &prefix,
                         &inner_names,
@@ -1753,6 +1792,7 @@ impl SQLContext {
             } else {
                 return Ok(None);
             };
+        let agg_expr = strip_aggregate_marks(marked_agg.clone());
 
         let Some((corr_preds, general, local_filters)) = ctx.split_correlation_conjuncts(
             selection,
@@ -1769,6 +1809,11 @@ impl SQLContext {
         if corr_preds.is_empty() && general.is_empty() {
             return Ok(None);
         }
+        // An outer row without inner rows needs each aggregate's value over no rows.
+        polars_ensure!(
+            !has_expr(&marked_agg, |e| marked_over_no_rows(e) == Some(ValueOverNoRows::Unknown)),
+            SQLInterface: "a correlated subquery does not support a user-defined aggregate, whose value over no rows is not known"
+        );
 
         let result_name = format_pl_smallstr!("{prefix}res");
         // Without a semi join to restrict the inner groups, a value per row is taken
@@ -1800,7 +1845,8 @@ impl SQLContext {
                 .all(|name| outer_schema.contains(&name))
             {
                 let outer = lf.cache();
-                let aggregate = ScalarAggregate::new(agg_expr, &result_name, &prefix, outer_schema);
+                let aggregate =
+                    ScalarAggregate::new(marked_agg, &result_name, &prefix, outer_schema);
                 let joined = equality_correlated_aggregate(
                     outer.clone(),
                     outer,
@@ -1836,7 +1882,7 @@ impl SQLContext {
             });
         inner_renamed.set_cached_arena(ctx.lp_arena, ctx.expr_arena);
 
-        let aggregate = ScalarAggregate::new(agg_expr, &result_name, &prefix, &inner_schema)
+        let aggregate = ScalarAggregate::new(marked_agg, &result_name, &prefix, &inner_schema)
             .map_inputs(|e| {
                 e.map_expr(|e| match e {
                     Expr::Column(name) if inner_schema.contains(name.as_str()) => {
@@ -1961,14 +2007,10 @@ impl SQLContext {
         let value = match row_range {
             None => value,
             Some((offset, len)) => {
-                let alias = match &select.projection[0] {
-                    SelectItem::ExprWithAlias { alias, .. } => Some(alias),
-                    _ => None,
-                };
                 let mut keys: Vec<Expr> = Vec::new();
                 let Some(ordered) = ctx.try_first_row_order(
                     subquery,
-                    alias,
+                    &select.projection[0],
                     value,
                     &prefix,
                     &inner_names,
@@ -2062,17 +2104,68 @@ impl SQLContext {
             )?
         };
 
-        // An outer row with no matching inner rows joins to null, which is the
-        // empty candidate set rather than an unknown one.
-        let set = col(set_name.clone());
-        let is_in = sql_in_membership(
-            sql_is_in(needle, set.clone()),
-            set.clone(),
-            set.clone().is_null().or(set.list().len().eq(lit(0u32))),
-        );
-        // The boolean replaces the candidate list in place.
-        let joined = joined.with_columns([is_in.alias(set_name.clone())]);
-        Ok(Some((joined, set_name)))
+        Ok(Some((with_membership(joined, needle, &set_name), set_name)))
+    }
+
+    /// Joins the value of `subquery`, a correlated subquery that the rewrites above don't support,
+    /// to each row of `lf`, as a LATERAL join does. Returns the column of the value, or `None` if
+    /// a LATERAL join doesn't support the subquery either.
+    fn try_join_subquery(
+        &mut self,
+        lf: &LazyFrame,
+        outer_schema: &Schema,
+        subquery: &Query,
+        kind: &SubqueryKind,
+    ) -> PolarsResult<Option<(LazyFrame, PlSmallStr)>> {
+        if !is_correlated_subquery(subquery, self.catalog_spellings()) {
+            return Ok(None);
+        }
+        let mut subquery = subquery.clone();
+        name_items(&mut subquery);
+        // An aggregate over the rows of the subquery has one row for each outer row.
+        let column = unique_column_name();
+        let over_rows = |value: SQLExpr, columns: &[&str]| {
+            let mut query = select_values([(value, column.as_str())])?;
+            let SetExpr::Select(select) = query.body.as_mut() else {
+                unreachable!()
+            };
+            let mut table = derived_table(subquery.clone(), &column);
+            if let TableFactor::Derived {
+                alias: Some(alias), ..
+            } = &mut table.relation
+            {
+                alias.columns = columns
+                    .iter()
+                    .copied()
+                    .map(TableAliasColumnDef::from_name)
+                    .collect();
+            }
+            select.from = vec![table];
+            PolarsResult::Ok(query)
+        };
+        let call = |name: &str, arg: FunctionArgExpr| {
+            SQLExpr::Function(sql_function(name, vec![FunctionArg::Unnamed(arg)]))
+        };
+        Ok(match kind {
+            SubqueryKind::Scalar => self.scalar_lateral_join(lf, &subquery),
+            SubqueryKind::Exists => {
+                let has_rows = SQLExpr::BinaryOp {
+                    left: Box::new(call("COUNT", FunctionArgExpr::Wildcard)),
+                    op: SQLBinaryOperator::Gt,
+                    right: Box::new(SQLExpr::value(SQLValue::Number("0".into(), false))),
+                };
+                self.scalar_lateral_join(lf, &over_rows(has_rows, &[])?)
+            },
+            SubqueryKind::In(lhs) => {
+                let Some(needle) = self.try_parse_outer_only_expr(lhs, outer_schema)? else {
+                    return Ok(None);
+                };
+                let value = SQLExpr::Identifier(Ident::new(column.as_str()));
+                let values = call("ARRAY_AGG", FunctionArgExpr::Expr(value));
+                self.scalar_lateral_join(lf, &over_rows(values, &[column.as_str()])?)
+                    .map(|(joined, name)| (with_membership(joined, needle, &name), name))
+            },
+        })
     }
 
     /// Whether the uncorrelated `subquery` aggregates without `GROUP BY`, and so returns
@@ -2085,7 +2178,7 @@ impl SQLContext {
         let Some((inner_names, inner_lf, inner_schema)) = ctx.resolve_subquery_from(select)? else {
             return Ok(false);
         };
-        match exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema) {
+        match exists_aggregates(&ctx, subquery, select, &inner_names) {
             Some(true) => {
                 // The rows are not read, but WHERE must still be valid.
                 if let Some(selection) = &select.selection {
@@ -2107,19 +2200,11 @@ impl SQLContext {
         }
     }
 
-    /// Whether `expr` reads no column of the inner relations `inner_names` and no alias of
-    /// `select`: none outside of its subqueries, which each plan on their own.
-    fn reads_no_inner_column(
-        &self,
-        expr: &SQLExpr,
-        select: &Select,
-        inner_names: &[RelationName],
-        inner_schema: &Schema,
-    ) -> bool {
+    /// Whether `expr` reads no column of the inner relations `inner_names`: none outside of its
+    /// subqueries, which each plan on their own.
+    fn reads_no_inner_column(&self, expr: &SQLExpr, inner_names: &[RelationName]) -> bool {
         struct Parts<'a> {
             inner_names: &'a [RelationName],
-            inner_schema: &'a Schema,
-            aliases: Vec<&'a str>,
             query_depth: usize,
             subqueries: Vec<Query>,
         }
@@ -2148,12 +2233,8 @@ impl SQLContext {
                     SQLExpr::Function(_)
                     | SQLExpr::Wildcard(_)
                     | SQLExpr::QualifiedWildcard(..) => true,
-                    SQLExpr::Identifier(ident) => {
-                        self.aliases.contains(&ident.value.as_str())
-                            || reads_inner_column(expr, self.inner_names, self.inner_schema)
-                    },
-                    SQLExpr::CompoundIdentifier(_) => {
-                        reads_inner_column(expr, self.inner_names, self.inner_schema)
+                    SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_) => {
+                        reads_inner_column(expr, self.inner_names)
                     },
                     _ => false,
                 };
@@ -2165,18 +2246,8 @@ impl SQLContext {
             }
         }
 
-        let aliases = select
-            .projection
-            .iter()
-            .filter_map(|item| match item {
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str()),
-                _ => None,
-            })
-            .collect();
         let mut parts = Parts {
             inner_names,
-            inner_schema,
-            aliases,
             query_depth: 0,
             subqueries: Vec::new(),
         };
@@ -2220,9 +2291,8 @@ impl SQLContext {
             };
             // The projection is replaced, so it must not change the number of rows.
             if !binds_to_inner_relation(having, &inner_names, &inner_schema)
-                || exists_aggregates(&ctx, &value, value_select, &inner_names, &inner_schema)
-                    != Some(true)
-                || exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema).is_none()
+                || exists_aggregates(&ctx, &value, value_select, &inner_names) != Some(true)
+                || exists_aggregates(&ctx, subquery, select, &inner_names).is_none()
             {
                 return Ok(None);
             }
@@ -2238,26 +2308,15 @@ impl SQLContext {
             if !MintermIter::new(&selection).any(expr_contains_subquery) {
                 return Ok(None);
             }
-            let mut ctx = self.isolated();
-            let Some((inner_names, _, inner_schema)) = ctx.resolve_subquery_from(select)? else {
-                return Ok(None);
-            };
-            // A renamed or replaced wildcard column is an alias that WHERE may read.
-            let renames = select.projection.iter().any(|item| {
-                matches!(item, SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)
-                    if options.opt_replace.is_some() || options.opt_rename.is_some())
-            });
-            if renames
-                || exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema)
-                    != Some(false)
-            {
+            let inner_names = select_relations(select, self.catalog_spellings());
+            if exists_aggregates(self, subquery, select, &inner_names) != Some(false) {
                 return Ok(None);
             }
             let (outer, rest): (Vec<&SQLExpr>, Vec<&SQLExpr>) = MintermIter::new(&selection)
                 .partition(|conj| {
                     expr_contains_subquery(conj)
                         && !contains_random(*conj, true)
-                        && self.reads_no_inner_column(conj, select, &inner_names, &inner_schema)
+                        && self.reads_no_inner_column(conj, &inner_names)
                 });
             let Some(outer) =
                 combine_conditions(outer.into_iter().cloned().collect(), SQLBinaryOperator::And)
@@ -2344,9 +2403,7 @@ impl SQLContext {
 
         let flag_name = format_pl_smallstr!("{prefix}exists");
         let uncorrelated_where = corr_preds.is_empty() && general.is_empty();
-        let Some(aggregates) =
-            exists_aggregates(&ctx, subquery, select, &inner_names, &inner_schema)
-        else {
+        let Some(aggregates) = exists_aggregates(&ctx, subquery, select, &inner_names) else {
             return Ok(None);
         };
         if aggregates {
@@ -2922,10 +2979,7 @@ fn correlation_key_pair(
 
 // Whether every column the expression references resolves to the inner relation,
 // so it can be evaluated against the inner frame alone. A qualified name resolves
-// through its qualifier: an inner relation's name or alias, or an inner struct
-// column, counts as inner.
-// An unqualified name binds to the innermost scope that has it, so the inner
-// schema wins over the outer one.
+// through its qualifier: an inner relation's name or alias counts as inner.
 fn binds_to_inner_relation(
     expr: &SQLExpr,
     inner_names: &[RelationName],
@@ -2999,17 +3053,15 @@ fn binds_to_inner_column(
         SQLExpr::Identifier(ident) => inner_schema.contains(&ident.value),
         SQLExpr::CompoundIdentifier(parts) => match match_qualifier(parts, inner_names.iter()) {
             Some((_, len)) => inner_schema.contains(&parts[len].value),
-            // A field of an inner struct column (`s.f`), which an outer relation `s`
-            // doesn't hide.
-            None => matches!(inner_schema.get(&parts[0].value), Some(DataType::Struct(_))),
+            None => false,
         },
         _ => true,
     }
 }
 
 // Classify a correlation operand as an inner- or outer-query column and return
-// its column name in that frame. `None` for non-identifiers or names in neither
-// schema.
+// its column name in that frame. An unqualified name is an inner one. `None` for
+// non-identifiers or names in neither schema.
 fn classify_correlation_column(
     expr: &SQLExpr,
     inner_schema: &Schema,
@@ -3020,21 +3072,22 @@ fn classify_correlation_column(
     let (qualifier, name) = match expr {
         SQLExpr::Identifier(ident) => (None, ident.value.as_str()),
         SQLExpr::CompoundIdentifier(parts) => {
+            if let Some(name) = read_outer_name(parts) {
+                let name = name.value.as_str();
+                let (side, schema) = if inner.resolve_qualifier(parts)?.is_some() {
+                    (CorrelationSide::Inner, inner_schema)
+                } else {
+                    (CorrelationSide::Outer, outer_schema)
+                };
+                return Ok(schema.contains(name).then(|| (side, name.into())));
+            }
             // A relation of the outer query is outer (so same-named columns like
-            // `o.id = c.id` resolve). Any other qualifier, or a struct column of the
-            // subquery, is not an outer column.
+            // `o.id = c.id` resolve). Any other qualifier is not an outer column.
             let (side, q, len) = match inner.resolve_qualifier(parts)? {
                 Some((q, len)) => (CorrelationSide::Inner, q, len),
                 None => match outer.resolve_qualifier(parts)? {
-                    Some((q, len))
-                        if !matches!(
-                            inner_schema.get(&parts[0].value),
-                            Some(DataType::Struct(_))
-                        ) =>
-                    {
-                        (CorrelationSide::Outer, q, len)
-                    },
-                    _ => return Ok(None),
+                    Some((q, len)) => (CorrelationSide::Outer, q, len),
+                    None => return Ok(None),
                 },
             };
             // A struct field is not a column of either frame.
@@ -3059,16 +3112,9 @@ fn classify_correlation_column(
                 .contains(name.as_str())
                 .then(|| (CorrelationSide::Outer, name.into()))
         },
-        // An unqualified name binds to the innermost scope that holds it. An
-        // outer one raises if it is ambiguous between the outer joins.
-        None => match (inner_schema.contains(name), outer_schema.contains(name)) {
-            (true, _) => Some((CorrelationSide::Inner, name.into())),
-            (false, true) => {
-                outer.check_unqualified_column(name)?;
-                Some((CorrelationSide::Outer, name.into()))
-            },
-            (false, false) => None,
-        },
+        None => inner_schema
+            .contains(name)
+            .then(|| (CorrelationSide::Inner, name.into())),
     })
 }
 
@@ -3081,13 +3127,11 @@ pub(crate) fn exists_aggregates(
     query: &Query,
     select: &Select,
     inner_names: &[RelationName],
-    inner_schema: &Schema,
 ) -> Option<bool> {
     /// Whether the columns an aggregate call reads, outside of its subqueries, are inner
     /// or outer ones.
     struct Columns<'a> {
         inner_names: &'a [RelationName],
-        inner_schema: &'a Schema,
         query_depth: usize,
         inner: bool,
         outer: bool,
@@ -3109,10 +3153,9 @@ pub(crate) fn exists_aggregates(
         fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
             let is_inner = match expr {
                 _ if self.query_depth > 0 => return ControlFlow::Continue(()),
-                SQLExpr::Identifier(ident) => self.inner_schema.contains(&ident.value),
+                SQLExpr::Identifier(_) => true,
                 SQLExpr::CompoundIdentifier(parts) => {
                     match_qualifier(parts, self.inner_names.iter()).is_some()
-                        || self.inner_schema.contains(&parts[0].value)
                 },
                 _ => return ControlFlow::Continue(()),
             };
@@ -3128,7 +3171,6 @@ pub(crate) fn exists_aggregates(
     struct Aggregates<'a> {
         ctx: &'a SQLContext,
         inner_names: &'a [RelationName],
-        inner_schema: &'a Schema,
         query_depth: usize,
         local: bool,
         outer: bool,
@@ -3172,7 +3214,6 @@ pub(crate) fn exists_aggregates(
                     // in its arguments, its WITHIN GROUP order or its FILTER clause.
                     let mut columns = Columns {
                         inner_names: self.inner_names,
-                        inner_schema: self.inner_schema,
                         query_depth: 0,
                         inner: false,
                         outer: false,
@@ -3195,7 +3236,6 @@ pub(crate) fn exists_aggregates(
     let mut aggregates = Aggregates {
         ctx,
         inner_names,
-        inner_schema,
         query_depth: 0,
         local: false,
         outer: false,
@@ -3274,16 +3314,20 @@ pub(crate) fn first_row_limit(subquery: &Query) -> Option<bool> {
     }
 }
 
-// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
-// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
-fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
-    let count = |e: &SQLExpr| match strip_nested(e) {
+/// The value of a literal row count, or `None` for another expression.
+pub(crate) fn literal_count(e: &SQLExpr) -> Option<u64> {
+    match strip_nested(e) {
         SQLExpr::Value(ValueWithSpan {
             value: SQLValue::Number(n, _),
             ..
         }) => n.parse::<i64>().ok().and_then(|n| u64::try_from(n).ok()),
         _ => None,
-    };
+    }
+}
+
+// The rows the `LIMIT`/`OFFSET` or `FETCH FIRST` of `subquery` keeps, as an offset and a
+// count: `Some(None)` without a limit, `None` for one that isn't literal counts.
+pub(crate) fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
     let range = match (&subquery.limit_clause, &subquery.fetch) {
         (None, None) => return Some(None),
         (
@@ -3294,11 +3338,13 @@ fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
             }),
             None,
         ) if limit_by.is_empty() => {
-            let offset = offset.as_ref().map_or(Some(0), |o| count(&o.value))?;
-            (offset, count(limit)?)
+            let offset = offset
+                .as_ref()
+                .map_or(Some(0), |o| literal_count(&o.value))?;
+            (offset, literal_count(limit)?)
         },
         (Some(LimitClause::OffsetCommaLimit { offset, limit }), None) => {
-            (count(offset)?, count(limit)?)
+            (literal_count(offset)?, literal_count(limit)?)
         },
         (
             limit_clause,
@@ -3314,10 +3360,10 @@ fn literal_row_range(subquery: &Query) -> Option<Option<(u64, u64)>> {
                     limit: None,
                     offset: Some(offset),
                     limit_by,
-                }) if limit_by.is_empty() => count(&offset.value)?,
+                }) if limit_by.is_empty() => literal_count(&offset.value)?,
                 _ => return None,
             };
-            (offset, quantity.as_ref().map_or(Some(1), count)?)
+            (offset, quantity.as_ref().map_or(Some(1), literal_count)?)
         },
         _ => return None,
     };
@@ -3539,52 +3585,252 @@ pub(crate) fn strip_nested(mut expr: &SQLExpr) -> &SQLExpr {
     expr
 }
 
-/// Call `f` on each compound identifier that `query` reads without naming one of
-/// its own relations.
+/// Call `f` on each qualified column that `query` reads from a query around it.
 pub(crate) fn visit_foreign_qualifiers(
     query: &Query,
     spellings: &CatalogSpellings,
     f: impl FnMut(&[Ident]) -> ControlFlow<()>,
 ) {
-    let declared = declared_anywhere(query, spellings);
+    let _ = visit_outer_columns(query, Declared::new(spellings), f);
+}
 
-    struct Foreign<'a, F>(&'a [RelationName], F);
+/// Whether the FROM of `select` reads a query around it.
+fn from_reads_outer(select: &Select, spellings: &CatalogSpellings) -> bool {
+    let mut declared = Declared::new(spellings);
+    declared.enter_select(select);
+    visit_outer_columns(&select.from, declared, |_| ControlFlow::Break(())).is_break()
+}
+
+/// Call `f` on each qualified column that `node` reads from a query around those of `declared`.
+fn visit_outer_columns(
+    node: &impl Visit,
+    declared: Declared,
+    f: impl FnMut(&[Ident]) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    struct Foreign<'a, F>(Declared<'a>, F);
 
     impl<F: FnMut(&[Ident]) -> ControlFlow<()>> Visitor for Foreign<'_, F> {
         type Break = ();
 
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            self.0.enter_query(query);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            self.0.leave();
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            self.0.enter_select(select);
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<()> {
+            self.0.leave();
+            ControlFlow::Continue(())
+        }
+
         fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
             match expr {
-                SQLExpr::CompoundIdentifier(parts)
-                    if match_qualifier(parts, self.0.iter()).is_none() =>
-                {
-                    (self.1)(parts)
-                },
+                SQLExpr::CompoundIdentifier(parts) if self.0.is_outer(expr) => (self.1)(parts),
                 _ => ControlFlow::Continue(()),
             }
         }
     }
 
-    let _ = dyn_visit::visit(query, &mut Foreign(&declared, f));
+    dyn_visit::visit(node, &mut Foreign(declared, f))
 }
 
-/// The relations declared anywhere in `query`, its subqueries included.
-fn declared_anywhere(query: &Query, spellings: &CatalogSpellings) -> Vec<RelationName> {
-    struct Declared<'a>(Vec<RelationName>, &'a CatalogSpellings);
+/// The relations of the queries that a visitor is in. A qualified name that names none of them
+/// reads a query further out (see `binder.rs`).
+pub(crate) struct Declared<'a> {
+    spellings: &'a CatalogSpellings,
+    scopes: Vec<Vec<RelationName>>,
+}
 
-    impl Visitor for Declared<'_> {
-        type Break = ();
-
-        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            let name = relation_name(factor).map(|name| name.spelled(factor, self.1));
-            self.0.extend(name);
-            ControlFlow::Continue(())
+impl<'a> Declared<'a> {
+    pub(crate) fn new(spellings: &'a CatalogSpellings) -> Self {
+        Self {
+            spellings,
+            scopes: Vec::new(),
         }
     }
 
-    let mut declared = Declared(Vec::new(), spellings);
-    let _ = dyn_visit::visit(query, &mut declared);
-    declared.0
+    /// Enters `query`, whose ORDER BY reads the relations of its only query block.
+    pub(crate) fn enter_query(&mut self, query: &Query) {
+        match query.body.as_ref() {
+            SetExpr::Select(select) if query.order_by.is_some() => self.enter_select(select),
+            _ => self.scopes.push(Vec::new()),
+        }
+    }
+
+    pub(crate) fn enter_select(&mut self, select: &Select) {
+        self.scopes.push(select_relations(select, self.spellings));
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Whether `expr` is a column of a query around those entered.
+    pub(crate) fn is_outer(&self, expr: &SQLExpr) -> bool {
+        matches!(expr, SQLExpr::CompoundIdentifier(parts)
+            if !self.scopes.iter().any(|names| match_qualifier(parts, names.iter()).is_some()))
+    }
+}
+
+/// The names of the relations of the FROM of `select`, and of the sources of its PIVOTs.
+pub(crate) fn select_relations(select: &Select, spellings: &CatalogSpellings) -> Vec<RelationName> {
+    let mut factors = Vec::new();
+    for tbl in &select.from {
+        for factor in std::iter::once(&tbl.relation).chain(tbl.joins.iter().map(|j| &j.relation)) {
+            factors.push(factor);
+            // The clauses of a PIVOT read its source.
+            let mut factor = factor;
+            while let TableFactor::Pivot { table, .. } | TableFactor::Unpivot { table, .. } = factor
+            {
+                factor = table;
+                factors.push(factor);
+            }
+        }
+    }
+    factor_relations(factors.into_iter(), spellings)
+}
+
+/// The name of a SELECT item that is a column, maybe in parentheses, or has an alias.
+pub(crate) fn item_name(item: &SelectItem) -> Option<&Ident> {
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => Some(alias),
+        SelectItem::UnnamedExpr(expr) => match strip_nested(expr) {
+            SQLExpr::Identifier(ident) => Some(ident),
+            SQLExpr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The name of the column or field that a SELECT item `expr` without an alias is.
+pub(crate) fn column_item_name(expr: &SQLExpr) -> Option<&Ident> {
+    match strip_nested(expr) {
+        SQLExpr::Identifier(ident) => Some(ident),
+        SQLExpr::CompoundIdentifier(parts) => parts.last(),
+        SQLExpr::CompoundFieldAccess { access_chain, .. } => match access_chain.last() {
+            Some(AccessExpr::Dot(SQLExpr::Identifier(ident))) => Some(ident),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The name of the column that SQL names `expr`, a SELECT item without an alias, after.
+pub(crate) fn sql_name(expr: &SQLExpr) -> Option<&Ident> {
+    match expr {
+        SQLExpr::Nested(expr) | SQLExpr::Cast { expr, .. } | SQLExpr::Collate { expr, .. } => {
+            sql_name(expr)
+        },
+        SQLExpr::Case {
+            else_result: Some(expr),
+            ..
+        } => sql_name(expr),
+        SQLExpr::Subquery(query) => match query.body.as_select()?.projection.as_slice() {
+            [SelectItem::ExprWithAlias { alias, .. }] => Some(alias),
+            [SelectItem::UnnamedExpr(expr)] => sql_name(expr),
+            _ => None,
+        },
+        expr => column_item_name(expr),
+    }
+}
+
+/// The name that SQL gives to `expr`, a SELECT item without an alias. A cast of an expression
+/// without a name is named after its type.
+pub(crate) fn output_name(expr: &SQLExpr) -> Option<PlSmallStr> {
+    fn type_name(expr: &SQLExpr) -> Option<PlSmallStr> {
+        let name = match expr {
+            SQLExpr::Nested(expr) | SQLExpr::Collate { expr, .. } => return type_name(expr),
+            SQLExpr::Cast { data_type, .. } => match data_type {
+                SQLDataType::Date => "date",
+                SQLDataType::Text => "text",
+                SQLDataType::Time(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => "time",
+                SQLDataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
+                    "timestamp"
+                },
+                SQLDataType::Bool | SQLDataType::Boolean => "bool",
+                SQLDataType::SmallInt(_) | SQLDataType::Int2(_) => "int2",
+                SQLDataType::Int(_) | SQLDataType::Integer(_) | SQLDataType::Int4(_) => "int4",
+                SQLDataType::BigInt(_) | SQLDataType::Int8(_) => "int8",
+                SQLDataType::Real | SQLDataType::Float4 => "float4",
+                SQLDataType::Double(_) | SQLDataType::DoublePrecision | SQLDataType::Float8 => {
+                    "float8"
+                },
+                SQLDataType::Decimal(_) | SQLDataType::Numeric(_) => "numeric",
+                SQLDataType::Varchar(_) => "varchar",
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(name.into())
+    }
+    column_or_function_name(expr).or_else(|| type_name(expr))
+}
+
+/// The name that SQL gives to `expr` and to a cast of it.
+fn column_or_function_name(expr: &SQLExpr) -> Option<PlSmallStr> {
+    if let Some(name) = sql_name(expr) {
+        return Some(name.value.as_str().into());
+    }
+    let name = match expr {
+        SQLExpr::Nested(expr)
+        | SQLExpr::Cast { expr, .. }
+        | SQLExpr::Collate { expr, .. }
+        | SQLExpr::CompoundFieldAccess { root: expr, .. }
+        | SQLExpr::Case {
+            else_result: Some(expr),
+            ..
+        } => return column_or_function_name(expr),
+        SQLExpr::Subquery(query) => {
+            let name = match query.body.as_select().map(|s| s.projection.as_slice()) {
+                Some([SelectItem::UnnamedExpr(expr)]) => output_name(expr),
+                _ => None,
+            };
+            // A cast doesn't name a subquery after its type.
+            return Some(name.unwrap_or_else(|| "?column?".into()));
+        },
+        SQLExpr::Function(function) => {
+            let name = &function.name.0.last()?.as_ident()?.value;
+            return Some(name.to_lowercase().into());
+        },
+        SQLExpr::Array(_) => "array",
+        SQLExpr::AtTimeZone { .. } => "timezone",
+        SQLExpr::Ceil { .. } => "ceil",
+        SQLExpr::Exists { negated: false, .. } => "exists",
+        SQLExpr::Extract { .. } => "extract",
+        SQLExpr::Floor { .. } => "floor",
+        SQLExpr::Overlay { .. } => "overlay",
+        SQLExpr::Position { .. } => "position",
+        SQLExpr::Substring {
+            shorthand: true, ..
+        } => "substr",
+        SQLExpr::Substring { .. } => "substring",
+        SQLExpr::Trim { trim_where, .. } => match trim_where {
+            Some(TrimWhereField::Leading) => "ltrim",
+            Some(TrimWhereField::Trailing) => "rtrim",
+            _ => "btrim",
+        },
+        SQLExpr::Tuple(_) => "row",
+        _ => return None,
+    };
+    Some(name.into())
+}
+
+/// `select` without its projection and WHERE.
+pub(crate) fn from_only(select: &Select) -> Select {
+    let mut from = select.clone();
+    from.projection.clear();
+    from.selection = None;
+    from
 }
 
 /// `x <op> ANY (SELECT e FROM .. WHERE p)` over a correlated subquery as
@@ -3640,17 +3886,7 @@ pub(crate) fn quantified_as_exists(ctx: &SQLContext, conj: &SQLExpr) -> Option<S
     {
         return None;
     }
-    let declared = declared_anywhere(subquery, spellings);
-    let mut reads_inner = false;
-    let _ = visit_expressions(left.as_ref(), |e: &SQLExpr| {
-        reads_inner |= match e {
-            SQLExpr::Identifier(_) => true,
-            SQLExpr::CompoundIdentifier(parts) => match_qualifier(parts, declared.iter()).is_some(),
-            _ => false,
-        };
-        ControlFlow::<()>::Continue(())
-    });
-    if reads_inner {
+    if reads_inner_column(left, &select_relations(select, spellings)) {
         return None;
     }
     let compare = SQLExpr::Nested(Box::new(SQLExpr::BinaryOp {
@@ -3808,6 +4044,18 @@ impl CorrelatedLowering<'_> {
         {
             return Ok(Some(name.clone()));
         }
+        // An aggregate or window function would see the rows before they are grouped.
+        if matches!(&kind, SubqueryKind::In(lhs)
+            if has_aggregate(self.ctx, lhs.as_ref()) || expr_has_window_functions(lhs))
+        {
+            return Ok(None);
+        }
+        if self.ctx.evaluates_per_outer_row(subquery) {
+            let lowered =
+                self.ctx
+                    .try_join_subquery(&self.lf, self.outer_schema, subquery, &kind)?;
+            return Ok(lowered.map(|(lf, name)| self.bind(subquery, kind, lf, name)));
+        }
         let read_as = match kind {
             SubqueryKind::Scalar => ReadAs::Value,
             SubqueryKind::Exists | SubqueryKind::In(_) => ReadAs::Set,
@@ -3841,12 +4089,26 @@ impl CorrelatedLowering<'_> {
                 subquery,
             )?,
         };
-        let Some((new_lf, name)) = lowered else {
-            return Ok(None);
+        let lowered = match lowered {
+            None => self
+                .ctx
+                .try_join_subquery(&self.lf, self.outer_schema, original, &kind)?,
+            lowered => lowered,
         };
-        self.lf = new_lf;
-        self.bindings.push((original.clone(), kind, name.clone()));
-        Ok(Some(name))
+        Ok(lowered.map(|(lf, name)| self.bind(original, kind, lf, name)))
+    }
+
+    /// Continues with `lf`, which has the value of `subquery` in the column `name`.
+    fn bind(
+        &mut self,
+        subquery: &Query,
+        kind: SubqueryKind,
+        lf: LazyFrame,
+        name: PlSmallStr,
+    ) -> PlSmallStr {
+        self.lf = lf;
+        self.bindings.push((subquery.clone(), kind, name.clone()));
+        name
     }
 
     /// Replace `expr` by the column of its lowering when it is a lowerable subquery.
@@ -3856,7 +4118,9 @@ impl CorrelatedLowering<'_> {
             return ControlFlow::Continue(());
         }
         // The parts of the rewritten expression are visited next.
-        if let SQLExpr::Exists { subquery, negated } = &*expr {
+        if let SQLExpr::Exists { subquery, negated } = &*expr
+            && !self.ctx.evaluates_per_outer_row(subquery)
+        {
             match self.ctx.rewrite_exists(subquery, *negated) {
                 Ok(Some(rewritten)) => {
                     *expr = rewritten;
@@ -3937,6 +4201,19 @@ impl VisitorMut for CorrelatedLowering<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// `lf` with its column `set_name`, the values of an `IN` subquery for each row as a list,
+/// replaced by whether `needle` is in them.
+fn with_membership(lf: LazyFrame, needle: Expr, set_name: &PlSmallStr) -> LazyFrame {
+    // A row without values may have a NULL, which is the empty set rather than an unknown one.
+    let set = col(set_name.clone());
+    let is_in = sql_in_membership(
+        sql_is_in(needle, set.clone()),
+        set.clone(),
+        set.clone().is_null().or(set.list().len().eq(lit(0u32))),
+    );
+    lf.with_columns([is_in.alias(set_name.clone())])
 }
 
 // Whether an expression is elementwise: one value per row, from that row alone.
@@ -4144,7 +4421,7 @@ fn correlated_join_predicates(
 ) -> Vec<Expr> {
     let mut joined_schema = outer_schema.clone();
     for (name, dtype) in inner_schema.iter() {
-        joined_schema.insert(prefixed_inner(prefix, name), dtype.clone());
+        joined_schema.with_column(prefixed_inner(prefix, name), dtype.clone());
     }
     predicates
         .into_iter()
@@ -4181,7 +4458,7 @@ struct TreeRelation {
     table: String,
     // The name that qualifies its columns: its alias, else its table name.
     name: String,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
 }
 
 // A conjunct with each column spelled `<relation index>.<column>`, so that one
@@ -4499,24 +4776,29 @@ struct ScalarAggregate {
 }
 
 impl ScalarAggregate {
-    // `schema` is the frame `agg` reads.
+    // `agg` is the projection with its aggregates marked; `schema` is the frame it reads.
     fn new(agg: Expr, result_name: &PlSmallStr, prefix: &str, schema: &Schema) -> Self {
+        let plain = strip_aggregate_marks(agg.clone());
         let whole = |fill: Vec<(PlSmallStr, Expr)>| Self {
-            aggs: vec![agg.clone().alias(result_name.clone())],
+            aggs: vec![plain.clone().alias(result_name.clone())],
             fill,
             combine: None,
         };
-        match agg_output_root(&agg) {
-            e if zero_over_no_rows(e) && widening_integer_casts(&agg, schema) => {
+        match unit_over_no_rows(agg_output_root(&agg)) {
+            Some(ValueOverNoRows::Zero) if widening_integer_casts(&plain, schema) => {
                 return whole(vec![(result_name.clone(), lit(0))]);
             },
             // A cast of NULL is NULL.
-            e @ Expr::Agg(_) if !zero_over_no_rows(e) => return whole(vec![]),
+            Some(ValueOverNoRows::Null) => return whole(vec![]),
             _ => {},
         }
 
-        let mut aggs = Vec::new();
-        let combine = split_aggregates(agg.clone(), prefix, &mut aggs);
+        let mut units = Vec::new();
+        let combine = split_aggregates(agg, prefix, &mut units);
+        let aggs: Vec<Expr> = units
+            .iter()
+            .map(|(name, unit, _)| unit.clone().alias(name.clone()))
+            .collect();
         let Ok(fields) = aggs
             .iter()
             .map(|e| e.to_field(schema))
@@ -4525,11 +4807,20 @@ impl ScalarAggregate {
             return whole(vec![]);
         };
         let agg_schema = Schema::from_iter(fields);
-        let fill: Vec<(PlSmallStr, Expr)> = aggs
+        let fill: Vec<(PlSmallStr, Expr)> = units
             .iter()
-            .zip(agg_schema.iter())
-            .filter(|(e, _)| zero_over_no_rows(agg_output_root(e)))
-            .map(|(_, (name, dtype))| (name.clone(), lit(0).cast(dtype.clone())))
+            .zip(agg_schema.iter_values())
+            .filter_map(|((name, unit, over_no_rows), dtype)| {
+                let value = match over_no_rows {
+                    ValueOverNoRows::Zero => lit(0).cast(dtype.clone()),
+                    // Reads no column (`TYPEOF` of an aggregate).
+                    ValueOverNoRows::Unchanged => unit.clone(),
+                    ValueOverNoRows::Null => return None,
+                    // Refused before lowering.
+                    ValueOverNoRows::Unknown => return None,
+                };
+                Some((name.clone(), value))
+            })
             .collect();
         if !is_elementwise_over(&combine, &agg_schema) {
             return whole(vec![]);
@@ -4575,26 +4866,33 @@ impl ScalarAggregate {
     }
 }
 
-// Whether an aggregate is 0 over no rows rather than NULL. A bare `sum` is: SQL
-// `SUM` puts its NULL over no rows around it.
-fn zero_over_no_rows(agg: &Expr) -> bool {
-    matches!(
-        agg,
-        Expr::Len | Expr::Agg(AggExpr::Count { .. } | AggExpr::NUnique(_) | AggExpr::Sum(_))
-    )
+// The value over no rows of an aggregate, from its mark or else its lowered form.
+fn unit_over_no_rows(agg: &Expr) -> Option<ValueOverNoRows> {
+    marked_over_no_rows(agg).or(match agg {
+        // A bare `sum` is 0: SQL `SUM` puts its NULL over no rows around it.
+        Expr::Len | Expr::Agg(AggExpr::Count { .. } | AggExpr::NUnique(_) | AggExpr::Sum(_)) => {
+            Some(ValueOverNoRows::Zero)
+        },
+        Expr::Agg(_) => Some(ValueOverNoRows::Null),
+        _ => None,
+    })
 }
 
-// Replace every aggregate in `expr` with a column named after it, pushing the
-// aliased aggregate onto `aggs`.
-fn split_aggregates(expr: Expr, prefix: &str, aggs: &mut Vec<Expr>) -> Expr {
-    match expr {
-        Expr::Len | Expr::Agg(_) => {
-            let name = format_pl_smallstr!("{prefix}agg{}", aggs.len());
-            aggs.push(expr.alias(name.clone()));
+// Replace every aggregate in `expr` with a column named after it, pushing the column
+// name, the unmarked aggregate and its value over no rows onto `units`.
+fn split_aggregates(
+    expr: Expr,
+    prefix: &str,
+    units: &mut Vec<(PlSmallStr, Expr, ValueOverNoRows)>,
+) -> Expr {
+    match unit_over_no_rows(&expr) {
+        Some(over_no_rows) => {
+            let name = format_pl_smallstr!("{prefix}agg{}", units.len());
+            units.push((name.clone(), strip_aggregate_marks(expr), over_no_rows));
             col(name)
         },
-        e => e
-            .map_children(&mut |c, _| Ok(split_aggregates(c, prefix, aggs)), &mut ())
+        None => expr
+            .map_children(&mut |c, _| Ok(split_aggregates(c, prefix, units)), &mut ())
             .unwrap(),
     }
 }

@@ -42,7 +42,7 @@ pub fn lst_get(ca: &ListChunked, index: &Int64Chunked, null_on_oob: bool) -> Pol
                                 if null_on_oob {
                                     Ok(None)
                                 } else {
-                                    polars_bail!(ComputeError: "get index is out of bounds");
+                                    polars_bail!(OutOfBounds: "get index is out of bounds");
                                 }
                             } else {
                                 Ok(Some(offset as IdxSize))
@@ -70,7 +70,7 @@ pub fn lst_get(ca: &ListChunked, index: &Int64Chunked, null_on_oob: bool) -> Pol
                                 if null_on_oob {
                                     Ok(None)
                                 } else {
-                                    polars_bail!(ComputeError: "get index is out of bounds");
+                                    polars_bail!(OutOfBounds: "get index is out of bounds");
                                 }
                             } else {
                                 Ok(Some(offset as IdxSize))

@@ -6,6 +6,7 @@ import re
 import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
@@ -1456,6 +1457,29 @@ def test_comparisons_int_series_to_float_scalar() -> None:
 
     assert_series_equal(srs_int < 1.5, pl.Series([True, False, False, False]))
     assert_series_equal(srs_int > 1.5, pl.Series([False, True, True, True]))
+
+
+def test_int_series_ops_with_non_integral_scalar_30873() -> None:
+    srs_int = pl.Series([1, 2, 3], dtype=pl.UInt8)
+
+    assert_series_equal(
+        srs_int * Decimal("2.50"),
+        pl.Series(
+            [Decimal("2.50"), Decimal("5.00"), Decimal("7.50")],
+            dtype=pl.Decimal(38, 2),
+        ),
+    )
+    assert_series_equal(Fraction(5, 2) * srs_int, pl.Series([2.5, 5.0, 7.5]))
+    assert_series_equal(
+        srs_int + np.float32(0.5), pl.Series([1.5, 2.5, 3.5], dtype=pl.Float32)
+    )
+    assert_series_equal(srs_int >= Decimal("1.5"), pl.Series([False, True, True]))
+    assert_series_equal(srs_int == np.float32(1.5), pl.Series([False, False, False]))
+    assert_series_equal(srs_int < Fraction(5, 2), pl.Series([True, True, False]))
+    assert_series_equal(
+        srs_int.is_between(Decimal("1.5"), Decimal("2.5")),
+        pl.Series([False, True, False]),
+    )
 
 
 def test_comparisons_uint128_series_to_scalar() -> None:

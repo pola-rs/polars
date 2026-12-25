@@ -21,7 +21,8 @@ pub fn is_scalar_ae(node: Node, arena: &Arena<AExpr>) -> bool {
     }
 }
 
-/// Raises if an argument that must be a scalar is not, in the expression at `node`.
+/// Raises if an argument that must be a scalar is not, or if an arm of a `union.match` is not
+/// elementwise, in the expression at `node`.
 ///
 /// This runs after type coercion, which can turn a flat column into one list of values.
 pub fn ensure_scalar_arguments(node: Node, arena: &Arena<AExpr>) -> PolarsResult<()> {
@@ -39,13 +40,23 @@ pub fn ensure_scalar_arguments(node: Node, arena: &Arena<AExpr>) -> PolarsResult
             AExpr::Eval { evaluation, .. } => {
                 stack.push((*evaluation, ExprProjectionHeight::Unknown));
             },
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch {
+                names,
+                arms,
+                default,
+                ..
+            } => {
+                ensure_union_match_elementwise(names, arms, *default, arena)?;
+                let branches = arms.iter().chain(default);
+                stack.extend(branches.map(|n| (*n, ExprProjectionHeight::Unknown)));
+            },
             #[cfg(feature = "dtype-struct")]
             AExpr::StructEval {
                 expr, evaluation, ..
             } => {
                 let options = ExprHeightOptions {
                     struct_field,
-                    scalar_argument: true,
                     ..Default::default()
                 };
                 let struct_height = aexpr_projection_height_rec_with(
@@ -114,7 +125,6 @@ fn ensure_scalar_ae(
 ) -> PolarsResult<()> {
     let options = ExprHeightOptions {
         struct_field,
-        scalar_argument: true,
         ..Default::default()
     };
     let height = aexpr_projection_height_rec_with(

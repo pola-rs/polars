@@ -1146,6 +1146,27 @@ def test_random_with_aggregates(engine: EngineType) -> None:
     assert res["r"].is_sorted()
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_random_aggregate_per_group(engine: EngineType) -> None:
+    ctx = pl.SQLContext(t=pl.DataFrame({"x": range(100), "g": [1] * 100}))
+    for query, n_groups in [
+        ("SELECT x, MAX(RANDOM()) AS r FROM t GROUP BY x", 100),
+        ("SELECT x % 5 AS y, SUM(g * RANDOM()) AS r FROM t GROUP BY x % 5", 5),
+        ("SELECT x, MAX(RANDOM()) + 1 AS r FROM t GROUP BY x ORDER BY x", 100),
+        # The sets read the same draws, so the total equals the largest group.
+        ("SELECT MAX(RANDOM()) AS r FROM t GROUP BY GROUPING SETS ((x), ())", 100),
+    ]:
+        res = ctx.execute(query).collect(engine=engine)
+        assert res["r"].n_unique() == n_groups
+
+    lf = ctx.execute("SELECT x FROM t GROUP BY x HAVING MAX(RANDOM()) < 0.5")
+    assert 0 < lf.collect(engine=engine).height < 100
+
+    # The name of an unnamed item stays the same.
+    lf = ctx.execute("SELECT MAX(RANDOM() + g), SUM(RANDOM()) FROM t GROUP BY x")
+    assert lf.collect_schema().names() == ["literal", "literal:1"]
+
+
 @pytest.mark.parametrize(
     "condition",
     ["RANDOM() < 0.5", "FLOOR(RANDOM() * 2) = 0", "(RANDOM() < 0.5) = TRUE"],
@@ -1202,3 +1223,77 @@ def test_random_join_condition(condition: str) -> None:
 def test_random_errors(query: str, err: str) -> None:
     with pytest.raises(SQLInterfaceError, match=err):
         pl.SQLContext(t=pl.DataFrame({"x": [1, 2]})).execute(query, eager=True)
+
+
+def test_factorial() -> None:
+    df = pl.DataFrame({"n": [0, 1, 5, 20, 33, None]}, schema={"n": pl.Int32})
+    assert_sql_matches(
+        df,
+        query="SELECT n, FACTORIAL(n) AS f FROM self",
+        compare_with="duckdb",
+        expected={
+            "n": [0, 1, 5, 20, 33, None],
+            "f": [
+                1,
+                1,
+                120,
+                2432902008176640000,
+                8683317618811886495518194401280000000,
+                None,
+            ],
+        },
+        engines=["in-memory", "streaming"],
+    )
+    assert pl.sql("SELECT FACTORIAL(5) AS f", eager=True).schema == {"f": pl.Int128}
+
+    # Rows that don't reach FACTORIAL don't raise.
+    df = pl.DataFrame({"n": [3, -1, 40]}, schema={"n": pl.Int32})
+    query = """
+      SELECT
+        CASE WHEN n BETWEEN 0 AND 33 THEN FACTORIAL(n) END AS f,
+        CASE WHEN n BETWEEN 0 AND 10 THEN FACTORIAL(n) + 1 END AS g
+      FROM self
+    """
+    assert_sql_matches(
+        df,
+        query=query,
+        compare_with="duckdb",
+        expected={"f": [6, None, None], "g": [7, None, None]},
+        engines=["in-memory", "streaming"],
+    )
+    with pytest.raises(ComputeError, match="only defined for integers"):
+        pl.sql("SELECT FACTORIAL(2.5)", eager=True)
+    with pytest.raises(ComputeError, match="only defined for integers"):
+        pl.DataFrame({"f": [2.5]}).select(pl.sql_expr("FACTORIAL(f)"))
+    with pytest.raises(SQLInterfaceError, match="FACTORIAL expects a number"):
+        pl.sql("SELECT FACTORIAL(DATE '1970-01-03')", eager=True)
+    for n, msg in [(-1, "factorial of a negative number"), (34, "above 33")]:
+        for engine in ("in-memory", "streaming"):
+            with pytest.raises(ComputeError, match=msg):
+                df.lazy().sql(f"SELECT FACTORIAL(n + {n} - n) AS f FROM self").collect(
+                    engine=engine
+                )
+
+
+def test_log_one_argument() -> None:
+    df = pl.DataFrame({"x": [1.0, 100.0, 1000]})
+    assert_sql_matches(
+        df,
+        query="SELECT LOG(x) AS a, LOG(100) AS b, LOG(x, 10) AS c FROM self",
+        compare_with=None,
+        expected={"a": [0.0, 2.0, 3.0], "b": [2.0] * 3, "c": [0.0, 2.0, 3.0]},
+    )
+    assert_sql_matches(
+        df, query="SELECT LOG(x) AS a, LOG(100) AS b FROM self", compare_with="duckdb"
+    )
+
+
+def test_log_exact_powers_31358() -> None:
+    df = pl.DataFrame({"x": [1000.0, 1e15], "y": [8.0, 2.0**29]})
+    result = df.sql(
+        "SELECT LOG(x) AS log, LOG10(x) AS log10, LOG2(y) AS log2 FROM self"
+    )
+    expected = pl.DataFrame(
+        {"log": [3.0, 15.0], "log10": [3.0, 15.0], "log2": [3.0, 29.0]}
+    )
+    assert_frame_equal(result, expected, check_exact=True)
