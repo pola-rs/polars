@@ -206,6 +206,18 @@ def test_fill_null_cast_to_input_dtype_31073() -> None:
     assert_series_equal(s.fill_null(7), expected)
 
 
+def test_fill_null_decimal_uint128_31509() -> None:
+    s = pl.Series([None], dtype=pl.Decimal(10, 2))
+    with pytest.deprecated_call(match="will raise an error in 3.0"):
+        out = s.fill_null(pl.Series([1], dtype=pl.UInt128))
+    assert out.dtype == pl.Decimal(38, 2)
+
+    s = pl.Series([None], dtype=pl.List(pl.Decimal(10, 2)))
+    with pytest.deprecated_call(match="will raise an error in 3.0"):
+        out = s.fill_null(pl.Series([[1]], dtype=pl.List(pl.UInt128)))
+    assert out.dtype == pl.List(pl.Decimal(38, 2))
+
+
 def test_fill_null_supertype_deprecated_31073() -> None:
     s = pl.Series("a", [1, None], dtype=pl.Int8)
     with pytest.deprecated_call(match="will raise an error in 3.0"):
