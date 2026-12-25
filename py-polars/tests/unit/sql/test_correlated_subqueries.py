@@ -4188,13 +4188,89 @@ def test_order_by_name_of_cast_in_subquery(item: str, name: str, is_name: bool) 
     assert result.rows() == expected.rows()
 
 
-def test_order_by_function_name_after_wildcard() -> None:
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        ("SELECT j.*, ABS(k - o.v) FROM i, j ORDER BY abs LIMIT 1", (8, 0)),
+        ("SELECT j.*, ABS(k - o.v) FROM i, j ORDER BY (abs) DESC LIMIT 1", (8, 4)),
+        ("SELECT DISTINCT j.*, ABS(k - o.v) FROM i, j ORDER BY abs LIMIT 1", (8, 0)),
+        ("SELECT j.*, 10 - k AS k, ABS(k - o.v) FROM i, j ORDER BY abs LIMIT 1", (8, 7, 0)),
+        ("SELECT j.*, SUM(k) FROM i, j WHERE k <> o.v GROUP BY x, sum ORDER BY sum LIMIT 1", (8, 1)),
+        ("SELECT * FROM (SELECT DISTINCT ON (abs) j.*, ABS(k) FROM i, j ORDER BY abs DESC LIMIT 1) q WHERE x > o.v", (8, 7)),
+        # No column has the name.
+        ("SELECT j.*, SIGN(k - o.v) FROM i, j ORDER BY sign LIMIT 1", (8, -1)),
+        # The wildcard has the column too, so that the name is ambiguous in SQL.
+        ("SELECT i.*, ABS(k - o.v) FROM i ORDER BY abs LIMIT 1", (7, 0, 5, 4)),
+    ],
+)  # fmt: skip
+def test_order_by_function_name_after_wildcard(
+    subquery: str, expected: tuple[int, ...]
+) -> None:
     frames = {
-        "o": pl.DataFrame({"v": [3], "abs": [1]}),
-        "i": pl.DataFrame({"k": [1, 3]}),
+        "o": pl.DataFrame({"v": [3]}),
+        "i": pl.DataFrame({"k": [1, 3, 7], "abs": [1, 3, 0], "sum": [1, 1, 5]}),
+        "j": pl.DataFrame({"x": [8]}),
     }
-    query = "SELECT l.* FROM o, LATERAL (SELECT i.*, ABS(k - o.v){} FROM i ORDER BY abs LIMIT 1) l"
-    ctx = pl.SQLContext(frames, eager=True)
+    query = f"SELECT l.* FROM o, LATERAL ({subquery}) l"
+    assert pl.SQLContext(frames).execute(query, eager=True).rows() == [expected]
+
+
+def test_group_by_function_name_after_wildcard() -> None:
+    ctx = pl.SQLContext(o=pl.DataFrame({"v": [3]}), i=pl.DataFrame({"k": [1, 3]}))
+    query = (
+        "SELECT l.* FROM o, LATERAL (SELECT i.*, ABS(k - o.v) FROM i GROUP BY k, abs) l"
+    )
     with pytest.raises(SQLInterfaceError, match="give the item an alias"):
-        ctx.execute(query.format(""))
-    assert ctx.execute(query.format(" AS abs")).rows() == [(3, 0)]
+        ctx.execute(query, eager=True)
+
+
+@pytest.mark.parametrize(
+    ("subquery", "columns", "expected"),
+    [
+        # Polars names the item `k`, but SQL doesn't.
+        ("SELECT ABS(k - o.v) FROM i ORDER BY k LIMIT 1", ["k"], (2,)),
+        ("SELECT ABS(k - o.v) FROM i ORDER BY (k) DESC LIMIT 1", ["k"], (0,)),
+        ("SELECT g, ABS(k - o.v) FROM i ORDER BY k LIMIT 1", ["g", "k"], (2, 2)),
+        ("SELECT ABS(k - o.v) FROM i GROUP BY k ORDER BY k LIMIT 1", ["k"], (2,)),
+        ("SELECT ABS(q.k - o.v) FROM (SELECT * FROM i) q ORDER BY k LIMIT 1", ["k"], (2,)),
+        ("SELECT ABS(k - o.v) FROM i JOIN j USING (k) ORDER BY k LIMIT 1", ["k"], (2,)),
+        # Another item is the column `k`.
+        ("SELECT ABS(k - o.v), i.* FROM i ORDER BY k LIMIT 1", ["k", "k:1", "g"], (2, 1, 2)),
+        ("SELECT ABS(i.k - o.v), i.* FROM i JOIN j ON i.k = j.k ORDER BY k LIMIT 1", ["k", "k:1", "g"], (2, 1, 2)),
+        ("SELECT ABS(i.k - o.v), i.k FROM i JOIN j ON i.k = j.k ORDER BY k LIMIT 1", ["k", "k:1"], (2, 1)),
+        ("SELECT ABS(i.k - o.v), j.h AS k FROM i JOIN j ON i.k = j.k ORDER BY k LIMIT 1", ["k:1", "k"], (0, 4)),
+        ("SELECT * FROM (SELECT DISTINCT ON (k) ABS(k - 3), g FROM i ORDER BY k DESC LIMIT 1) q WHERE q.g < o.v", ["k", "g"], (0, 1)),
+        # SQL names the item like the column.
+        ("SELECT j.*, ABS(abs) FROM (VALUES (-2), (-1)) t(abs), j ORDER BY abs, j.k LIMIT 1", ["k", "h", "abs"], (1, 5, 1)),
+        ("SELECT (s).k, k + 0 FROM u ORDER BY k LIMIT 1", ["k", "k:1"], (5, 3)),
+        ('SELECT CASE WHEN true THEN "case" * -1 END FROM (SELECT k AS "case" FROM i) t ORDER BY "case" LIMIT 1', ["case"], (-3,)),
+        ("SELECT (int4 * -1)::int FROM (SELECT k AS int4 FROM i) t ORDER BY int4 LIMIT 1", ["int4"], (-3,)),
+        ("SELECT ABS(ABS - 3) FROM (SELECT k AS ABS FROM i) t ORDER BY ABS LIMIT 1", ["ABS"], (0,)),
+        ("SELECT * FROM (SELECT DISTINCT ON (abs) q.*, t.abs + 1 FROM (SELECT k AS abs FROM i) t, (SELECT ABS(abs) FROM (VALUES (1)) s(abs)) q ORDER BY abs, t.abs) r WHERE o.v > 0", ["abs", "abs:1"], (1, 2)),
+        # Only `j.*` has the column `k`.
+        ("SELECT i.* RENAME (k AS ik), j.*, ABS(i.k) FROM i JOIN j ON i.k <> j.k ORDER BY k LIMIT 1", ["ik", "g", "k", "h", "k:1"], (3, 1, 1, 5, 3)),
+    ],
+)  # fmt: skip
+def test_lateral_order_by_column_with_item_name(
+    subquery: str, columns: list[str], expected: tuple[int, ...]
+) -> None:
+    frames = {
+        "o": pl.DataFrame({"v": [3]}),
+        "i": pl.DataFrame({"k": [1, 3], "g": [2, 1]}),
+        "j": pl.DataFrame({"k": [1, 3], "h": [5, 4]}),
+        "u": pl.DataFrame({"k": [1, 3], "s": [{"k": 7}, {"k": 5}]}),
+    }
+    query = f"SELECT l.* FROM o, LATERAL ({subquery}) l"
+    result = pl.SQLContext(frames).execute(query, eager=True)
+    assert result.columns == columns
+    assert result.rows() == [expected]
+
+
+def test_nested_order_by_replaced_column() -> None:
+    # `k` is the replaced column of the wildcard.
+    ctx = pl.SQLContext(o=pl.DataFrame({"v": [3]}), i=pl.DataFrame({"k": [1, 3]}))
+    query = """
+        SELECT * FROM (SELECT i.* REPLACE (-k AS k), ABS(k) FROM i ORDER BY k LIMIT 1) l
+        WHERE EXISTS (SELECT 1 FROM o WHERE o.v > l.k)
+    """
+    assert ctx.execute(query, eager=True).rows() == [(-3, 3)]
