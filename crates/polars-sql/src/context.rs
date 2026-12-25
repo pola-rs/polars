@@ -6568,6 +6568,7 @@ impl SQLContext {
                 &query.order_by,
                 grouping.as_ref(),
                 &subquery_names,
+                &bindings,
             )?;
             // The remaining clauses run on the aggregated frame.
             self.group_scope.mark_whole_frame_windows = false;
@@ -9254,6 +9255,7 @@ impl SQLContext {
         order_by: &Option<OrderBy>,
         grouping: Option<&GroupingSets>,
         subquery_names: &PlHashSet<PlSmallStr>,
+        bindings: &SubqueryBindings,
     ) -> PolarsResult<(LazyFrame, Vec<PlSmallStr>, OutputAliases, Option<OrderBy>)> {
         // Ordinary grouping stores each computed key in a hidden column. The other
         // expressions read that column, as the key's output name can be taken by
@@ -9344,9 +9346,14 @@ impl SQLContext {
             projections
         };
 
+        let reduce_correlated_cols = |e| {
+            reduce_correlated_cols_in_group_context(e, &|e| {
+                grouping.is_some_and(|grouping| grouping.is_key(e))
+            })
+        };
         let projections: Vec<Expr> = projections
             .into_iter()
-            .map(reduce_correlated_cols_in_group_context)
+            .map(reduce_correlated_cols)
             .collect();
 
         // Note: HAVING is evaluated in the group context (`group_by().having(...)` for
@@ -9363,7 +9370,7 @@ impl SQLContext {
                 Some(_) => having_expr,
                 None => bind_stored_keys(having_expr, &stored_keys),
             };
-            reduce_correlated_cols_in_group_context(having_expr)
+            reduce_correlated_cols(having_expr)
         });
 
         // Resolve scalar subqueries in HAVING and the ORDER BY aggregates against the
@@ -9393,8 +9400,7 @@ impl SQLContext {
         let mut subquery_names = subquery_names.clone();
         subquery_names.extend(new_subquery_names);
 
-        extra_projections
-            .extend(qualify.map(|(name, e)| (name, reduce_correlated_cols_in_group_context(e))));
+        extra_projections.extend(qualify.map(|(name, e)| (name, reduce_correlated_cols(e))));
 
         // Note: remove the `group_by` keys as Polars adds those implicitly.
         let mut aliased_aggregations: PlHashMap<PlSmallStr, PlSmallStr> = PlHashMap::new();
@@ -9432,6 +9438,7 @@ impl SQLContext {
             whole_frame_partition: whole_frame_partition.as_ref(),
             subquery_names: &subquery_names,
             subqueries_after_aggregation: grouping.is_none() && group_by_keys.is_empty(),
+            correlated_after_aggregation: grouping.is_some_and(GroupingSets::omits_keys),
             subqueries_read_after: PlIndexSet::new(),
             aggregates: AggregateOutputs::with_capacity(projections.len()),
         };
@@ -9628,8 +9635,16 @@ impl SQLContext {
                     aggregation_projection.iter_mut(),
                     &schema_before,
                 )?;
-                let aggregated =
+                let mut aggregated =
                     grouping.aggregate(lf, &key_schema, &aggregation_projection, &agg_names)?;
+                if !splitter.subqueries_read_after.is_empty() {
+                    aggregated = self.lower_on_grouped_rows(
+                        aggregated,
+                        grouping.column_keys(&key_schema),
+                        &splitter.subqueries_read_after,
+                        bindings,
+                    )?;
+                }
                 match having {
                     Some(having) => aggregated.filter(having.cast(DataType::Boolean)),
                     None => aggregated,
@@ -10714,14 +10729,16 @@ pub(crate) fn strip_outer_alias(expr: &Expr) -> Expr {
 }
 
 /// Reduce decorrelated correlated-subquery columns, which hold one value per input row,
-/// to the single value they take within a group. An aggregate reads them per row.
-fn reduce_correlated_cols_in_group_context(expr: Expr) -> Expr {
+/// to the single value they take within a group. An aggregate reads them per row, and a group
+/// key has one value already.
+fn reduce_correlated_cols_in_group_context(expr: Expr, is_key: &dyn Fn(&Expr) -> bool) -> Expr {
     match expr {
+        e if is_key(&e) => e,
         Expr::Column(name) if is_correlated_result_col(&name) => Expr::Column(name).first(),
         e if is_marked_aggregate(&e) => e,
         e => e
             .map_children(
-                &mut |c, _| Ok(reduce_correlated_cols_in_group_context(c)),
+                &mut |c, _| Ok(reduce_correlated_cols_in_group_context(c, is_key)),
                 &mut (),
             )
             .unwrap(),
