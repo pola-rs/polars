@@ -34,6 +34,58 @@ fn lt_allow_eq<T: TotalOrd>(l: &T, r: &T, allow_eq: bool) -> bool {
     }
 }
 
+/// Scale a logical numeric tolerance to the physical units of a decimal join key.
+#[cfg(feature = "dtype-decimal")]
+fn scale_asof_tolerance_to_physical(
+    key_dtype: &DataType,
+    tolerance: Option<AnyValue<'static>>,
+) -> PolarsResult<Option<AnyValue<'static>>> {
+    use polars_compute::decimal::POW10_I128;
+
+    let Some(tol) = tolerance else {
+        return Ok(None);
+    };
+    let DataType::Decimal(_, scale) = key_dtype else {
+        return Ok(Some(tol));
+    };
+    // The planner stores integer-key tolerance as an unsigned physical distance.
+    if matches!(tol, AnyValue::UInt64(_)) {
+        return Ok(Some(tol));
+    }
+    if let AnyValue::Decimal(v, _, tol_scale) = tol {
+        if tol_scale == *scale {
+            return Ok(Some(AnyValue::Int128(v)));
+        }
+    }
+    let factor = POW10_I128[*scale] as u128;
+    if factor == 1 {
+        return Ok(Some(tol));
+    }
+    if let Some(v) = tol.extract::<f64>() {
+        let scaled = v * factor as f64;
+        return Ok(Some(AnyValue::Int128(scaled as i128)));
+    }
+    let distance = match tol.extract::<i128>() {
+        Some(v) => v.unsigned_abs(),
+        None => tol.try_extract::<u128>()?,
+    };
+    let scaled = distance.saturating_mul(factor);
+    let out = if scaled <= u64::MAX as u128 {
+        AnyValue::UInt64(scaled as u64)
+    } else {
+        AnyValue::UInt128(scaled)
+    };
+    Ok(Some(out))
+}
+
+#[cfg(not(feature = "dtype-decimal"))]
+fn scale_asof_tolerance_to_physical(
+    _: &DataType,
+    tolerance: Option<AnyValue<'static>>,
+) -> PolarsResult<Option<AnyValue<'static>>> {
+    Ok(tolerance)
+}
+
 /// The largest key distance a match may have. For integer keys this is the size of the
 /// tolerance, capped at the largest distance two keys can have; the planner stores the tolerance
 /// in this form.
@@ -292,6 +344,7 @@ pub trait AsofJoin: IntoDf {
             check_sortedness,
             false,
         )?;
+        let tolerance = scale_asof_tolerance_to_physical(left_key.dtype(), tolerance)?;
         let left_key = _asof_key_to_physical(left_key)?;
         let right_key = _asof_key_to_physical(right_key)?;
 
@@ -415,5 +468,50 @@ mod tests {
             1 << 63
         );
         assert_eq!(abs_tolerance::<f64>(&AnyValue::Float64(-2.5)).unwrap(), 2.5);
+    }
+
+    #[cfg(feature = "dtype-decimal")]
+    #[test]
+    fn test_join_asof_decimal_tolerance_scaled() -> PolarsResult<()> {
+        use polars_compute::decimal::i128_to_dec128;
+        use polars_core::series::IsSorted;
+        use polars_defs::join::AsofStrategy;
+
+        let prec = 10;
+        let scale = 2;
+        let price = |v: i128| {
+            Int128Chunked::from_iter_values(
+                PlSmallStr::from_static("price"),
+                std::iter::once(i128_to_dec128(v, prec, scale).unwrap()),
+            )
+            .into_decimal_unchecked(prec, scale)
+            .into_series()
+        };
+
+        let mut left_price = price(100);
+        let mut right_price = price(99);
+        left_price.set_sorted_flag(IsSorted::Ascending);
+        right_price.set_sorted_flag(IsSorted::Ascending);
+
+        let left = DataFrame::new(1, vec![left_price.into()])?;
+        let right = DataFrame::new(
+            1,
+            vec![right_price.into(), Series::new("v".into(), [1i32]).into()],
+        )?;
+
+        let out = left._join_asof(
+            &right,
+            left.column("price")?.as_materialized_series(),
+            right.column("price")?.as_materialized_series(),
+            AsofStrategy::Backward,
+            Some(AnyValue::Int32(5)),
+            None,
+            None,
+            true,
+            true,
+            false,
+        )?;
+        assert_eq!(out.column("v")?.get(0)?.extract::<i32>(), Some(1));
+        Ok(())
     }
 }

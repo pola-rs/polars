@@ -773,17 +773,28 @@ fn build_upcast_node_list(
 /// that type can have. The asof engines accept this form, and the optimizer relies on it.
 #[cfg(feature = "asof_join")]
 fn normalize_asof_tolerance(tolerance: &Scalar, key_dtype: &DataType) -> Option<Scalar> {
-    let max_distance = match key_dtype.to_physical() {
-        DataType::Int8 | DataType::UInt8 => u8::MAX as u128,
-        DataType::Int16 | DataType::UInt16 => u16::MAX as u128,
-        DataType::Int32 | DataType::UInt32 => u32::MAX as u128,
-        DataType::Int64 | DataType::UInt64 => u64::MAX as u128,
-        _ => return None,
+    let (max_distance, scale_factor) = match key_dtype {
+        #[cfg(feature = "dtype-decimal")]
+        DataType::Decimal(_, scale) => (
+            u64::MAX as u128,
+            polars_compute::decimal::POW10_I128[*scale] as u128,
+        ),
+        _ => {
+            let max_distance = match key_dtype.to_physical() {
+                DataType::Int8 | DataType::UInt8 => u8::MAX as u128,
+                DataType::Int16 | DataType::UInt16 => u16::MAX as u128,
+                DataType::Int32 | DataType::UInt32 => u32::MAX as u128,
+                DataType::Int64 | DataType::UInt64 => u64::MAX as u128,
+                _ => return None,
+            };
+            (max_distance, 1)
+        },
     };
     let value = tolerance.as_any_value();
     let distance = match value.extract::<i128>() {
         Some(v) => v.unsigned_abs(),
         None => value.extract::<u128>()?,
     };
-    Some(Scalar::from(distance.min(max_distance) as u64))
+    let scaled = distance.saturating_mul(scale_factor).min(max_distance);
+    Some(Scalar::from(scaled as u64))
 }
