@@ -1449,3 +1449,41 @@ def test_json_roundtrip_array_and_extension() -> None:
         .struct.unnest()
     )
     assert_frame_equal(decoded, df)
+
+
+def test_json_readers_schema_as_pairs(tmp_path: Path) -> None:
+    ndjson = '{"foo":1,"bar":6}\n{"foo":2,"bar":7}\n'
+    json_data = '[{"foo":1,"bar":6},{"foo":2,"bar":7}]'
+    schema_pairs = [("foo", pl.String), ("bar", pl.Int32)]
+    schema_dict = {"foo": pl.String, "bar": pl.Int32}
+
+    assert_frame_equal(
+        pl.read_ndjson(io.StringIO(ndjson), schema=schema_pairs),
+        pl.read_ndjson(io.StringIO(ndjson), schema=schema_dict),
+    )
+    assert_frame_equal(
+        pl.read_json(io.StringIO(json_data), schema=schema_pairs),
+        pl.read_json(io.StringIO(json_data), schema=schema_dict),
+    )
+
+    path = tmp_path / "data.ndjson"
+    path.write_text(ndjson)
+    assert_frame_equal(
+        pl.scan_ndjson(path, schema=schema_pairs).collect(),
+        pl.scan_ndjson(path, schema=schema_dict).collect(),
+    )
+    assert_frame_equal(
+        pl.read_ndjson(io.StringIO(ndjson), schema_overrides=[("foo", pl.String)]),
+        pl.read_ndjson(io.StringIO(ndjson), schema_overrides={"foo": pl.String}),
+    )
+
+
+def test_json_readers_schema_pairs_invalid() -> None:
+    ndjson = '{"foo":1,"bar":6}\n'
+    with pytest.raises(TypeError, match=r"\(name, dtype\) pairs"):
+        pl.read_ndjson(io.StringIO(ndjson), schema=["foo", "bar"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicate column name"):
+        pl.read_json(
+            io.StringIO('[{"foo":1}]'),
+            schema=[("foo", pl.Int64), ("foo", pl.Int64)],
+        )
