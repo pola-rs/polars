@@ -654,3 +654,196 @@ def test_except_intersect_temporal_cast_overflow_raises(op: str) -> None:
     )
     with pytest.raises(pl.exceptions.InvalidOperationError):
         ctx.execute(f"SELECT s FROM a {op} SELECT s FROM b", eager=True)
+
+
+def test_union_all_positional_names_and_duplicates_31726() -> None:
+    sql = """
+        SELECT 1 AS a, 10 AS b
+        UNION ALL SELECT 2 AS b, 20 AS a
+        UNION ALL SELECT 1 AS c, 10 AS d
+        UNION ALL SELECT 3 AS e, 30 AS f
+        ORDER BY a
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result.columns == ["a", "b"]
+    assert result.rows() == [(1, 10), (1, 10), (2, 20), (3, 30)]
+
+
+def test_union_all_early_width_error_31726() -> None:
+    sql = """
+        SELECT 1 AS x
+        UNION ALL SELECT 2 AS x, 3 AS y
+        UNION ALL SELECT * FROM missing_table_31726
+    """
+    with pytest.raises(SQLInterfaceError, match="UNION requires equal number"):
+        pl.SQLContext().execute(sql, eager=False).collect()
+
+
+def test_union_all_distinct_boundary_31726() -> None:
+    sql = """
+        SELECT 1 AS x UNION SELECT 1 AS x
+        UNION ALL SELECT 1 AS x
+        UNION ALL SELECT 1 AS x
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [(1,), (1,), (1,)]
+
+
+def test_union_all_nested_limit_31726() -> None:
+    sql = """
+        (SELECT 3 AS x UNION ALL SELECT 1 AS x ORDER BY x LIMIT 1)
+        UNION ALL SELECT 2 AS x
+        UNION ALL SELECT 4 AS x
+        ORDER BY x DESC LIMIT 2
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [(4,), (2,)]
+
+
+def test_union_all_intermediate_cast_31726() -> None:
+    # A BIGINT above 2**53 can lose precision when cast to DOUBLE before text.
+    # Force a binary reference plan with a parenthesized first pair.
+    pair = (
+        "SELECT CAST(9007199254740993 AS BIGINT) AS x "
+        "UNION ALL SELECT CAST(2 AS DOUBLE) AS x"
+    )
+    tail = " UNION ALL SELECT 'end' AS x ORDER BY x"
+    ctx = pl.SQLContext()
+    expected = ctx.execute(f"({pair}){tail}", eager=True)
+    actual = ctx.execute(pair + tail, eager=True)
+    assert_frame_equal(actual, expected)
+
+
+def test_union_all_by_name_boundary_31726() -> None:
+    sql = """
+        SELECT 1 AS x UNION ALL BY NAME SELECT 2 AS y
+        UNION ALL SELECT 3 AS a, 4 AS b
+        UNION ALL SELECT 5 AS c, 6 AS d
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result.columns == ["x", "y"]
+    assert set(result.rows()) == {(1, None), (None, 2), (3, 4), (5, 6)}
+    assert result.height == 4
+
+
+@pytest.mark.parametrize("op", ["UNION ALL", "UNION", "UNION DISTINCT"])
+def test_union_decimal_integer_string_31726(op: str) -> None:
+    sql = f"""
+        SELECT CAST(1.5 AS DECIMAL(38, 1)) AS x
+        {op} SELECT 2
+        {op} SELECT 'end'
+        ORDER BY x
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result["x"].to_list() == ["1.5", "2.0", "end"]
+
+
+def test_union_implicit_and_explicit_distinct_31726() -> None:
+    sql = """
+        SELECT 2 AS x
+        UNION DISTINCT SELECT 1 AS y
+        UNION SELECT 1 AS z
+        UNION DISTINCT SELECT 2
+        ORDER BY x
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result["x"].to_list() == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [("EXCEPT", [4]), ("INTERSECT", [None, 2])],
+)
+def test_distinct_set_chain_31726(op: str, expected: list[int | None]) -> None:
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"x": [None, None, 1, 2, 3, 4, 4]}),
+        b=pl.DataFrame({"y": [None, 1, 2, 2]}),
+        c=pl.DataFrame({"z": [2, 3, None]}),
+        d=pl.DataFrame({"w": [None, 2]}),
+    )
+    sql = f"""
+        SELECT * FROM a
+        {op} SELECT * FROM b
+        {op} DISTINCT SELECT * FROM c
+        {op} SELECT * FROM d
+        ORDER BY x NULLS FIRST
+    """
+    assert_frame_equal(ctx.execute(sql, eager=True), pl.DataFrame({"x": expected}))
+
+
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
+def test_set_chain_cast_boundary_31726(op: str) -> None:
+    ctx = pl.SQLContext()
+    pair = f"SELECT 1 AS x {op} SELECT 1 AS y"
+    tail = f" {op} SELECT 1.0::DOUBLE AS z {op} SELECT 1.0::DOUBLE AS w"
+    assert_frame_equal(
+        ctx.execute(pair + tail, eager=True),
+        ctx.execute(f"({pair}){tail}", eager=True),
+    )
+
+
+@pytest.mark.parametrize(
+    ("op", "xs"),
+    [
+        ("UNION ALL BY NAME", [1, 1, 2, None]),
+        ("UNION BY NAME", [1, 2, None]),
+        ("UNION DISTINCT BY NAME", [1, 2, None]),
+    ],
+)
+def test_union_chain_by_name_31726(op: str, xs: list[int | None]) -> None:
+    sql = f"""
+        SELECT 1 AS a, 10 AS b
+        {op} SELECT 20 AS b, 2 AS a
+        {op} SELECT 99 AS c
+        {op} SELECT 1 AS a, 10 AS b
+        ORDER BY a NULLS LAST
+    """
+    expected = pl.DataFrame(
+        {
+            "a": xs,
+            "b": [None if x is None else x * 10 for x in xs],
+            "c": [None] * (len(xs) - 1) + [99],
+        },
+        schema={"a": pl.Int32, "b": pl.Int32, "c": pl.Int32},
+    )
+    assert_frame_equal(pl.SQLContext().execute(sql, eager=True), expected)
+
+
+def test_union_by_name_duplicate_boundaries_31726() -> None:
+    sql = """
+        SELECT 1 AS x
+        UNION BY NAME SELECT 1 AS x
+        UNION DISTINCT BY NAME SELECT 1 AS x
+        UNION ALL BY NAME SELECT 1 AS x
+        UNION ALL BY NAME SELECT 1 AS x
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [(1,), (1,), (1,)]
+
+
+@pytest.mark.parametrize("op", ["UNION ALL BY NAME", "UNION BY NAME"])
+def test_union_by_name_intermediate_cast_31726(op: str) -> None:
+    sql = f"""
+        SELECT CAST(1.5 AS DECIMAL(38, 1)) AS x
+        {op} SELECT 1 AS y
+        {op} SELECT 2 AS x
+        {op} SELECT 'end' AS x
+        ORDER BY x NULLS LAST
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [
+        ("1.5", None),
+        ("2.0", None),
+        ("end", None),
+        (None, 1),
+    ]
+
+
+def test_union_by_name_distinct_before_cast_31726() -> None:
+    sql = """
+        SELECT CAST('-0.0' AS DOUBLE) AS x
+        UNION BY NAME SELECT CAST('0.0' AS DOUBLE) AS x
+        UNION DISTINCT BY NAME SELECT 'end' AS x
+        ORDER BY x
+    """
+    # Either signed zero may survive DISTINCT before the conversion to text.
+    assert pl.SQLContext().execute(sql, eager=True)["x"].to_list() in (
+        ["-0.0", "end"],
+        ["0.0", "end"],
+    )
