@@ -60,7 +60,7 @@ use crate::{SQLContext, dyn_visit};
 
 /// `name` with a part that is random for each process, so that a statement can't have the same
 /// name.
-fn internal_name(name: &str) -> String {
+pub(crate) fn internal_name(name: &str) -> String {
     static TOKEN: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0));
     format!("{name}_{:016x}", *TOKEN)
 }

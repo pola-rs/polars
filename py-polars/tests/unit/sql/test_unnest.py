@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import polars as pl
-from polars.exceptions import SQLInterfaceError, SQLSyntaxError
+from polars.exceptions import DuplicateError, SQLInterfaceError, SQLSyntaxError
 from polars.testing import assert_frame_equal
 from tests.unit.sql.asserts import assert_sql_matches
 
@@ -283,6 +283,18 @@ def test_unnest_with_ordinality() -> None:
             "SELECT k.a, p.a, u.a FROM t k JOIN p USING (id) CROSS JOIN UNNEST(k.b) AS u(a)",
             [([1, 2], [4], 7), ([2, 3], [5, 6], 8)],
         ),
+        # The same list twice in one UNNEST.
+        (
+            "SELECT u.id, u.x, k.a FROM t k CROSS JOIN UNNEST(k.a, k.a) AS u(id, x)",
+            [(1, 1, [1, 2]), (2, 2, [1, 2]), (2, 2, [2, 3]), (3, 3, [2, 3])],
+        ),
+        (
+            """
+            SELECT x, y, z, n FROM t k
+            CROSS JOIN UNNEST(a, k.a, a) WITH ORDINALITY AS u(x, y, z, n)
+            """,
+            [(1, 1, 1, 1), (2, 2, 2, 1), (2, 2, 2, 2), (3, 3, 3, 2)],
+        ),
         # Read by a subquery.
         (
             """
@@ -314,6 +326,17 @@ def test_unnest_wildcard_and_struct_items() -> None:
     res = df.sql("SELECT self.s, s.k FROM self CROSS JOIN UNNEST(self.s) AS s")
     assert sorted(res["k"]) == [5, 6]
     assert res["s"].to_list() == [[{"k": 5}, {"k": 6}]] * 2
+
+
+def test_unnest_repeated_list_without_column_names() -> None:
+    df = pl.DataFrame({"a": [[1, 2]]})
+    with pytest.raises(DuplicateError, match="column 'a' is duplicate"):
+        df.sql("SELECT * FROM self CROSS JOIN UNNEST(self.a, self.a) AS u")
+
+
+def test_wildcard_keeps_columns_named_like_hidden_ones() -> None:
+    df = pl.DataFrame({"__POLARS_HIDDEN_FROM_id": [7], "b": [8]})
+    assert df.sql("SELECT * FROM self").rows() == [(7, 8)]
 
 
 def test_unnest_ambiguous_column() -> None:

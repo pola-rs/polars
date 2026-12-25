@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ops::{ControlFlow, Deref};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use chrono::{NaiveDateTime, SubsecRound};
 use polars_core::prelude::*;
@@ -47,7 +47,7 @@ use crate::action::{
     AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
     TableEdit, Target,
 };
-use crate::binder::{is_outer_name, join_suffix};
+use crate::binder::{internal_name, is_outer_name, join_suffix};
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, CurrentCatalog, MergeClausePlan, MergePlan,
@@ -3531,8 +3531,9 @@ impl SQLContext {
         // The columns of `lf` to explode, and the names of their values.
         let mut lists: Vec<PlSmallStr> = Vec::with_capacity(array_exprs.len() + 1);
         let mut names: Vec<PlSmallStr> = Vec::with_capacity(array_exprs.len() + 1);
+        let mut new_columns = Vec::new();
         for (i, arr_expr) in array_exprs.iter().enumerate() {
-            let (list, name) = match arr_expr {
+            let (mut list, name) = match arr_expr {
                 SQLExpr::Identifier(ident) => (PlSmallStr::from_str(&ident.value), &ident.value),
                 SQLExpr::CompoundIdentifier(parts) => {
                     let exprs = resolve_compound_identifier(self, parts, Some(&schema))?;
@@ -3560,11 +3561,16 @@ impl SQLContext {
                 .or_else(|| (array_exprs.len() == 1).then_some(item_name))
                 .filter(|name| !name.is_empty())
                 .unwrap_or(name);
+            // Each value needs its own column to explode.
+            if lists.contains(&list) {
+                let repeated = unique_column_name();
+                new_columns.push(col(list).alias(repeated.clone()));
+                list = repeated;
+            }
             lists.push(list);
             names.push(PlSmallStr::from_str(name));
         }
 
-        let mut new_columns = Vec::new();
         for list in &lists {
             let mut hidden = None;
             for relation in left_relations {
@@ -10446,14 +10452,15 @@ pub(crate) fn is_correlated_result_col(name: &str) -> bool {
 
 /// The prefix of the columns that only a qualified name reads: the left keys of a USING join
 /// that `merge_using_keys` replaces, and the lists that `process_unnest_lateral` replaces.
-const HIDDEN_FROM_COL_PREFIX: &str = "__POLARS_HIDDEN_FROM_";
+static HIDDEN_FROM_COL_PREFIX: LazyLock<String> =
+    LazyLock::new(|| internal_name("__POLARS_HIDDEN_FROM"));
 
 fn hidden_from_column() -> String {
-    format!("{HIDDEN_FROM_COL_PREFIX}{}", unique_column_name())
+    format!("{}{}", *HIDDEN_FROM_COL_PREFIX, unique_column_name())
 }
 
 pub(crate) fn is_hidden_from_column(name: &str) -> bool {
-    name.starts_with(HIDDEN_FROM_COL_PREFIX)
+    name.starts_with(HIDDEN_FROM_COL_PREFIX.as_str())
 }
 
 /// The relations of a `FROM` (see `factor_relations`).
