@@ -38,7 +38,7 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::Span;
 
-use crate::context::{is_correlated_result_col, is_using_left_key};
+use crate::context::{is_correlated_result_col, is_hidden_from_column};
 use crate::datetime_template::{ParseFormat, format_with_template, parse_format};
 use crate::group_context::{
     ValueOverNoRows, has_marked_aggregate, is_marked_aggregate, mark_aggregate,
@@ -2637,7 +2637,7 @@ impl SQLFunctionVisitor<'_> {
                                 .iter_names()
                                 .filter(|name| {
                                     rx.is_match(name)
-                                        && !is_using_left_key(name)
+                                        && !is_hidden_from_column(name)
                                         && !is_correlated_result_col(name)
                                 })
                                 .cloned()
@@ -2656,7 +2656,7 @@ impl SQLFunctionVisitor<'_> {
                         let hidden: Vec<PlSmallStr> = active_schema
                             .iter()
                             .flat_map(|schema| schema.iter_names())
-                            .filter(|name| is_using_left_key(name) || is_correlated_result_col(name))
+                            .filter(|name| is_hidden_from_column(name) || is_correlated_result_col(name))
                             .cloned()
                             .collect();
                         Ok(match hidden.is_empty() {

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ops::{ControlFlow, Deref};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use chrono::{NaiveDateTime, SubsecRound};
 use polars_core::prelude::*;
@@ -47,7 +47,7 @@ use crate::action::{
     AddRows, CatalogAction, Change, ContextChange, ContextEdit, SqlAction, TableContents,
     TableEdit, Target,
 };
-use crate::binder::{is_outer_name, join_suffix};
+use crate::binder::{internal_name, is_outer_name, join_suffix};
 use crate::catalog::{
     CallArg, CallParts, CatalogAlter, CatalogNamespace, CatalogRead, CatalogRegistry,
     CatalogSpellings, CatalogStatement, CatalogTable, CurrentCatalog, MergeClausePlan, MergePlan,
@@ -3509,9 +3509,13 @@ impl SQLContext {
 
     /// Process UNNEST as a lateral operation when it contains column references
     /// (handles `CROSS JOIN UNNEST(col) AS name` by exploding the referenced col).
+    ///
+    /// The values take the place of the list for `*` and unqualified names; `left_relations`
+    /// read their list under a hidden name.
     fn process_unnest_lateral(
-        &self,
-        lf: LazyFrame,
+        &mut self,
+        mut lf: LazyFrame,
+        left_relations: &[String],
         alias: &Option<TableAlias>,
         array_exprs: &[SQLExpr],
         with_offset: bool,
@@ -3522,18 +3526,25 @@ impl SQLContext {
             .ok_or_else(|| polars_err!(SQLSyntax: "UNNEST table must have an alias"))?;
         polars_ensure!(!with_offset, SQLInterface: "UNNEST tables do not support WITH OFFSET; use WITH ORDINALITY");
 
-        let (mut explode_cols, mut rename_from, mut rename_to) = (
-            Vec::with_capacity(array_exprs.len()),
-            Vec::with_capacity(array_exprs.len()),
-            Vec::with_capacity(array_exprs.len()),
-        );
-        let is_single_col = array_exprs.len() == 1;
-
+        let item_name = alias.name.value.as_str();
+        let schema = self.get_frame_schema(&mut lf)?;
+        // The columns of `lf` to explode, and the names of their values.
+        let mut lists: Vec<PlSmallStr> = Vec::with_capacity(array_exprs.len() + 1);
+        let mut names: Vec<PlSmallStr> = Vec::with_capacity(array_exprs.len() + 1);
+        let mut new_columns = Vec::new();
         for (i, arr_expr) in array_exprs.iter().enumerate() {
-            let col_name = match arr_expr {
-                SQLExpr::Identifier(ident) => PlSmallStr::from_str(&ident.value),
+            let (mut list, name) = match arr_expr {
+                SQLExpr::Identifier(ident) => (PlSmallStr::from_str(&ident.value), &ident.value),
                 SQLExpr::CompoundIdentifier(parts) => {
-                    PlSmallStr::from_str(&parts.last().unwrap().value)
+                    let exprs = resolve_compound_identifier(self, parts, Some(&schema))?;
+                    match exprs.as_slice() {
+                        [expr] if let Expr::Column(list) = strip_outer_alias(expr) => {
+                            (list, &parts.last().unwrap().value)
+                        },
+                        _ => polars_bail!(
+                            SQLInterface: "CROSS JOIN UNNEST of a struct field is not supported, found `{}`", arr_expr
+                        ),
+                    }
                 },
                 SQLExpr::Array(_) => polars_bail!(
                     SQLInterface: "CROSS JOIN UNNEST with both literal arrays and column references is not supported"
@@ -3543,20 +3554,55 @@ impl SQLContext {
                 ),
             };
             // alias: column name from "AS t(col)", or table alias
-            if let Some(name) = alias
+            let name = alias
                 .columns
                 .get(i)
                 .map(|c| c.name.value.as_str())
-                .or_else(|| is_single_col.then_some(alias.name.value.as_str()))
-                .filter(|name| !name.is_empty() && *name != col_name.as_str())
-            {
-                rename_from.push(col_name.clone());
-                rename_to.push(PlSmallStr::from_str(name));
+                .or_else(|| (array_exprs.len() == 1).then_some(item_name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or(name);
+            // Each value needs its own column to explode.
+            if lists.contains(&list) {
+                let repeated = unique_column_name();
+                new_columns.push(col(list).alias(repeated.clone()));
+                list = repeated;
             }
-            explode_cols.push(col_name);
+            lists.push(list);
+            names.push(PlSmallStr::from_str(name));
         }
+
+        for list in &lists {
+            let mut hidden = None;
+            for relation in left_relations {
+                let Some(mut relation_lf) = self.get_relation_frame(relation)? else {
+                    continue;
+                };
+                for column in self.get_frame_schema(&mut relation_lf)?.iter_names() {
+                    if self.resolve_name(relation, column) == list.as_str() {
+                        let hidden = hidden.get_or_insert_with(hidden_from_column);
+                        let aliases = self.joined_aliases.entry(relation.clone()).or_default();
+                        aliases.insert(column.to_string(), hidden.clone());
+                    }
+                }
+            }
+            new_columns.extend(hidden.map(|hidden| col(list.clone()).alias(hidden)));
+        }
+
+        // As in a join, a name that another column has is suffixed.
+        let mut aliases = PlHashMap::new();
+        let mut stored: Vec<PlSmallStr> = names
+            .iter()
+            .map(|name| {
+                if !schema.contains(name) || lists.contains(name) {
+                    return name.clone();
+                }
+                let suffixed = format!("{name}{}", join_suffix(item_name));
+                aliases.insert(name.to_string(), suffixed.clone());
+                suffixed.into()
+            })
+            .collect();
+
         // WITH ORDINALITY: the 1-based position in the (first) list, as in Postgres.
-        let mut lf = lf;
         if with_ordinality {
             let n = array_exprs.len();
             polars_ensure!(
@@ -3564,33 +3610,48 @@ impl SQLContext {
                 SQLSyntax: "UNNEST table alias takes at most {} column names with the WITH ORDINALITY column, found {}", n + 1, alias.columns.len()
             );
             let name = ordinality_name(alias, n);
-            let schema = lf.clone().collect_schema()?;
             polars_ensure!(
-                !schema.contains(&name) && !rename_to.contains(&name),
+                !schema.contains(&name) && !names.contains(&name),
                 SQLInterface: "the WITH ORDINALITY column '{}' is a column already; give it another name in the alias", name
             );
-            let first = col(explode_cols[0].clone());
-            let len = match schema.get(&explode_cols[0]) {
+            let first = col(lists[0].clone());
+            let len = match schema.get(&lists[0]) {
                 Some(DataType::Array(..)) => first.arr().len(),
                 _ => first.list().len(),
             }
             .cast(DataType::Int64);
-            lf = lf.with_column(
+            new_columns.push(
                 int_ranges(lit(1i64), len + lit(1i64), lit(1i64), DataType::Int64)
                     .alias(name.clone()),
             );
-            explode_cols.push(name);
+            lists.push(name.clone());
+            names.push(name.clone());
+            stored.push(name);
         }
 
-        let mut lf = lf.explode(
+        if !new_columns.is_empty() {
+            lf = lf.with_columns(new_columns);
+        }
+        lf = lf.explode(
             Selector::ByName {
-                names: Arc::from(explode_cols),
+                names: lists.as_slice().into(),
                 strict: true,
             },
             UNNEST_OPTIONS,
         );
-        if !rename_from.is_empty() {
-            lf = lf.rename(rename_from, rename_to, true);
+        if lists != stored {
+            lf = lf.rename(&lists, &stored, true);
+        }
+
+        self.joined_aliases.insert(item_name.to_string(), aliases);
+        // `item.field` reads a struct column `item`, not the FROM item with the same name.
+        if names.iter().any(|name| name == item_name) {
+            self.from_item_frames.remove(item_name);
+        } else {
+            let columns = stored.iter().zip(names);
+            let columns = columns.map(|(stored, name)| col(stored.clone()).alias(name));
+            let item = lf.clone().select(columns.collect::<Vec<_>>());
+            self.from_item_frames.insert(item_name.to_string(), item);
         }
         Ok(lf)
     }
@@ -5358,6 +5419,7 @@ impl SQLContext {
                     if array_exprs.iter().any(|e| !matches!(e, SQLExpr::Array(_))) {
                         lf = self.process_unnest_lateral(
                             lf,
+                            &left_relations,
                             alias,
                             array_exprs,
                             *with_offset,
@@ -5543,7 +5605,7 @@ impl SQLContext {
             if !schema.contains(&key) || !schema.contains(&right) {
                 continue;
             }
-            let left = format!("{USING_LEFT_KEY_PREFIX}{}", unique_column_name());
+            let left = hidden_from_column();
             exprs.push(col(&key).alias(&left));
             // The right key itself where the types match keeps a filter on it pushed down.
             let merged = match full {
@@ -6664,7 +6726,7 @@ impl SQLContext {
             // eg: bare "FROM tbl" is equivalent to "SELECT * FROM tbl".
             return Ok(schema
                 .iter_names()
-                .filter(|name| !is_correlated_result_col(name) && !is_using_left_key(name))
+                .filter(|name| !is_correlated_result_col(name) && !is_hidden_from_column(name))
                 .map(|name| (col(name.clone()), false))
                 .collect());
         }
@@ -6801,7 +6863,9 @@ impl SQLContext {
                 SelectItem::Wildcard(wildcard_options) => {
                     let cols = schema
                         .iter_names()
-                        .filter(|name| !is_correlated_result_col(name) && !is_using_left_key(name))
+                        .filter(|name| {
+                            !is_correlated_result_col(name) && !is_hidden_from_column(name)
+                        })
                         .map(|name| col(name.clone()))
                         .collect();
                     items.push(ProjectionItem::Exprs(
@@ -8749,11 +8813,11 @@ impl SQLContext {
                     Some(alias) => {
                         let mut lf = self
                             .execute_isolated(|ctx| ctx.execute_from_statement(table_with_joins))?;
-                        // The hidden USING keys go out of scope with its relations.
+                        // The hidden columns go out of scope with its relations.
                         let hidden: Vec<PlSmallStr> = self
                             .get_frame_schema(&mut lf)?
                             .iter_names()
-                            .filter(|name| is_using_left_key(name))
+                            .filter(|name| is_hidden_from_column(name))
                             .cloned()
                             .collect();
                         if !hidden.is_empty() {
@@ -9906,7 +9970,7 @@ impl SQLContext {
         schema: &Schema,
     ) -> PolarsResult<Vec<Expr>> {
         let mut exprs = resolve_compound_identifier(self, &wildcard_parts(name), Some(schema))?;
-        exprs.retain(|e| !matches!(e, Expr::Column(name) if is_using_left_key(name)));
+        exprs.retain(|e| !matches!(e, Expr::Column(name) if is_hidden_from_column(name)));
         self.process_wildcard_additional_options(exprs, options, schema)
     }
 
@@ -10401,12 +10465,17 @@ pub(crate) fn is_correlated_result_col(name: &str) -> bool {
     name.starts_with(CORRELATED_COL_PREFIX)
 }
 
-/// The prefix of the left keys that `merge_using_keys` hides.
-const USING_LEFT_KEY_PREFIX: &str = "__POLARS_USING_LEFT_";
+/// The prefix of the columns that only a qualified name reads: the left keys of a USING join
+/// that `merge_using_keys` replaces, and the lists that `process_unnest_lateral` replaces.
+static HIDDEN_FROM_COL_PREFIX: LazyLock<String> =
+    LazyLock::new(|| internal_name("__POLARS_HIDDEN_FROM"));
 
-/// Whether `name` is a left key that `merge_using_keys` hid.
-pub(crate) fn is_using_left_key(name: &str) -> bool {
-    name.starts_with(USING_LEFT_KEY_PREFIX)
+fn hidden_from_column() -> String {
+    format!("{}{}", *HIDDEN_FROM_COL_PREFIX, unique_column_name())
+}
+
+pub(crate) fn is_hidden_from_column(name: &str) -> bool {
+    name.starts_with(HIDDEN_FROM_COL_PREFIX.as_str())
 }
 
 /// The relations of a `FROM` (see `factor_relations`).
