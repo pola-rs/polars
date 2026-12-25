@@ -4110,8 +4110,16 @@ def test_joined_subquery_with_several_rows(query: str, engine: EngineType) -> No
         # The nearest `o` has no column `v`.
         "SELECT (SELECT (SELECT k FROM i ORDER BY o.v, k LIMIT 1) FROM i AS o LIMIT 1) AS r FROM o",
         "SELECT (SELECT STRING_AGG(s, o.s) FROM i) AS r FROM o",
-        # Outer rows with the same `v` would share one random value.
-        "SELECT (SELECT k FROM i ORDER BY RANDOM() + o.v LIMIT 1) AS r FROM o",
+        # All outer rows would share the random values of a table.
+        "SELECT (SELECT MAX(r) FROM (SELECT k, RANDOM() AS r FROM i) q WHERE q.k = o.v) AS r FROM o",
+        "SELECT (SELECT MAX(r) FROM random_view q WHERE q.k = o.v) AS r FROM o",
+        "SELECT (SELECT q.k + o.v FROM ((SELECT 1 AS k) x JOIN (SELECT 1 AS y) z ON RANDOM() < 0.5) q) AS r FROM o",
+        "SELECT (SELECT x.g + o.v FROM i, i x JOIN i y ON RANDOM() < 0.5 LIMIT 1) AS r FROM o",
+        "SELECT (SELECT t.r FROM i j, i CROSS JOIN LATERAL (SELECT RANDOM() + i.k AS r) t WHERE i.k = o.v LIMIT 1) AS r FROM o",
+        "SELECT (SELECT t.r FROM i j, i JOIN LATERAL (SELECT RANDOM() + i.k AS r) t ON TRUE WHERE i.k = o.v LIMIT 1) AS r FROM o",
+        # The ORDER BY or DISTINCT ON item draws other values than the SELECT item.
+        "SELECT DISTINCT ON ((SELECT RANDOM() WHERE o.v > 0)) (SELECT RANDOM() WHERE o.v > 0) FROM o",
+        "SELECT (SELECT MAX(RANDOM()) FROM i WHERE k = o.v) FROM o ORDER BY (SELECT MAX(RANDOM()) FROM i WHERE k = o.v)",
         # The count would see the rows before they are grouped.
         "SELECT v FROM o GROUP BY v HAVING COUNT(*) IN (SELECT g FROM i WHERE g <> o.v)",
         "SELECT v FROM o GROUP BY v HAVING COUNT(*) IN (SELECT g FROM i GROUP BY g HAVING g <> o.v)",
@@ -4121,8 +4129,146 @@ def test_joined_subquery_with_several_rows(query: str, engine: EngineType) -> No
     ],
 )
 def test_joined_subquery_errors(query: str) -> None:
+    ctx = pl.SQLContext(_outer_and_inner_frames())
+    ctx.execute("CREATE VIEW random_view AS SELECT k, RANDOM() AS r FROM i")
     with pytest.raises((SQLInterfaceError, SQLSyntaxError)):
-        pl.SQLContext(_outer_and_inner_frames()).execute(query, eager=True)
+        ctx.execute(query, eager=True)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "(SELECT MAX(RANDOM()) FROM i WHERE i.k = o.v)",
+        "(SELECT MAX(RANDOM()) FROM i WHERE i.k > o.v)",
+        "(SELECT SUM(g + RANDOM()) FROM i WHERE i.k = o.v GROUP BY k)",
+        "(SELECT g + RANDOM() FROM i WHERE i.k = o.v ORDER BY g LIMIT 1)",
+        "(SELECT MAX(r) FROM (SELECT RANDOM() AS r FROM i WHERE i.k = o.v) q)",
+        "(SELECT COUNT(*) + RANDOM() FROM i WHERE i.k = o.v)",
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_random_in_correlated_subquery(value: str, engine: EngineType) -> None:
+    # Rows with the same `v` draw their own values.
+    n = 50
+    o = pl.DataFrame({"id": range(n), "v": [1] * n})
+    i = pl.DataFrame({"k": [1, 1, 2], "g": [1, 2, 3]})
+    ctx = pl.SQLContext(o=o, i=i)
+    lf = ctx.execute(f"SELECT id, {value} AS r, {value} AS s FROM o")
+    res = lf.collect(engine=engine)
+    assert res["id"].sort().to_list() == list(range(n))
+    assert res["r"].append(res["s"]).n_unique() == 2 * n
+
+    res = ctx.execute(f"SELECT v, MAX({value}) AS r FROM o GROUP BY id, v").collect(
+        engine=engine
+    )
+    assert res["r"].n_unique() == n
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "EXISTS (SELECT 1 FROM i WHERE i.k = o.v AND RANDOM() < 0.3)",
+        "NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.v AND RANDOM() < 0.3)",
+        "EXISTS (SELECT 1 FROM i WHERE i.k > o.v AND RANDOM() < 0.5)",
+        "EXISTS (SELECT MAX(g) FROM i WHERE i.k = o.v HAVING MAX(RANDOM()) < 0.7)",
+        "EXISTS (SELECT 1 FROM i WHERE RANDOM() < 0.3 AND EXISTS (SELECT 1 FROM i j WHERE j.k = o.v))",
+        "o.v IN (SELECT k FROM i WHERE i.k = o.v AND RANDOM() < 0.3)",
+        "o.v NOT IN (SELECT k FROM i WHERE i.k = o.v AND RANDOM() < 0.3)",
+        "(SELECT COUNT(*) FROM i WHERE i.k = o.v AND RANDOM() < 0.5) = 1",
+    ],
+)
+def test_random_in_correlated_predicate(predicate: str) -> None:
+    n = 100
+    o = pl.DataFrame({"id": range(n), "v": [1] * n})
+    i = pl.DataFrame({"k": [1, 1, 2], "g": [1, 2, 3]})
+    ctx = pl.SQLContext(o=o, i=i)
+    for query in [
+        f"SELECT COUNT(*) FROM o WHERE {predicate}",
+        f"SELECT COUNT(*) FROM (SELECT {predicate} AS p FROM o) q WHERE p",
+        f"SELECT COUNT(*) FROM o JOIN (SELECT 1 AS x) j ON {predicate}",
+    ]:
+        assert 0 < ctx.execute(query, eager=True).item() < n
+
+
+def test_random_in_lateral() -> None:
+    o = pl.DataFrame({"id": range(50), "v": [1] * 50})
+    i = pl.DataFrame({"k": [1, 1, 2]})
+    query = "SELECT l.r FROM o, LATERAL (SELECT RANDOM() AS r FROM i WHERE k = o.v) l"
+    res = pl.SQLContext(o=o, i=i).execute(query, eager=True)
+    assert res.height == res["r"].n_unique() == 100
+
+
+@pytest.mark.parametrize(
+    "tables",
+    [
+        "j CROSS JOIN i CROSS JOIN LATERAL (SELECT RANDOM() + i.k AS r) t",
+        "j, i, LATERAL (SELECT RANDOM() + i.k AS r) t",
+    ],
+)
+def test_random_in_lateral_of_correlated_subquery(tables: str) -> None:
+    o = pl.DataFrame({"v": [1] * 50})
+    i = pl.DataFrame({"k": [1]})
+    query = f"SELECT (SELECT t.r FROM {tables} WHERE i.k = o.v) AS r FROM o"
+    res = pl.SQLContext(o=o, i=i, j=i).execute(query, eager=True)
+    assert res["r"].n_unique() == 50
+
+
+def test_uncorrelated_random_subquery_is_evaluated_once() -> None:
+    o = pl.DataFrame({"id": range(50)})
+    query = "SELECT (SELECT MAX(RANDOM()) FROM o) AS r FROM o"
+    assert pl.SQLContext(o=o).execute(query, eager=True)["r"].n_unique() == 1
+
+
+def test_random_in_join_condition_subquery() -> None:
+    # Each pair of rows draws its own value.
+    o = pl.DataFrame({"v": [1] * 100})
+    query = (
+        "SELECT COUNT(*) FROM a JOIN o ON o.v * 0.5 < (SELECT RANDOM() WHERE a.x = 1)"
+    )
+    res = pl.SQLContext(o=o, a=pl.DataFrame({"x": [1]})).execute(query, eager=True)
+    assert 0 < res.item() < 100
+
+
+def test_random_subquery_with_outer_select_item() -> None:
+    o = pl.DataFrame({"id": range(100), "v": [1] * 100})
+    query = "SELECT (SELECT o.v FROM i WHERE RANDOM() < 0.5 LIMIT 1) AS r FROM o"
+    res = pl.SQLContext(o=o, i=pl.DataFrame({"k": [1]})).execute(query, eager=True)
+    assert 0 < res["r"].null_count() < 100
+
+
+def test_cte_hides_random_view() -> None:
+    ctx = pl.SQLContext(o=pl.DataFrame({"v": [1, 1, 2]}))
+    ctx.execute("CREATE VIEW rv AS SELECT RANDOM() AS k")
+    query = """
+        WITH rv AS (SELECT 1 AS k)
+        SELECT (SELECT COUNT(*) FROM rv WHERE k = o.v) AS n FROM o ORDER BY v
+    """
+    assert ctx.execute(query, eager=True)["n"].to_list() == [1, 1, 0]
+
+
+def test_correlated_subquery_with_single_random_value() -> None:
+    # The nested subquery is evaluated once.
+    o = pl.DataFrame({"v": [1, 1, 2]})
+    query = """
+        SELECT (
+            SELECT COUNT(*) FROM i WHERE k = o.v AND k > (SELECT RANDOM()) ORDER BY 1
+        ) AS n FROM o ORDER BY v
+    """
+    ctx = pl.SQLContext(o=o, i=pl.DataFrame({"k": [1, 1, 1]}))
+    assert ctx.execute(query, eager=True)["n"].to_list() == [3, 3, 0]
+
+
+@pytest.mark.parametrize("extra", ["TRUE", "i.k IN (SELECT k FROM i)"])
+def test_random_predicate_keeps_join_key(extra: str) -> None:
+    df = pl.DataFrame({"k": [1, 2, 3]})
+    query = f"""
+        SELECT k FROM o WHERE EXISTS (
+            SELECT 1 FROM i WHERE i.k = o.k AND RANDOM() < 0.5 AND {extra}
+        )
+    """
+    plan = pl.SQLContext(o=df, i=df).execute(query).explain()
+    assert "INNER JOIN" in plan
+    assert "CROSS JOIN" not in plan
 
 
 @pytest.mark.parametrize(

@@ -130,6 +130,9 @@ impl SQLContext {
         subquery: &Query,
         read_as: ReadAs,
     ) -> Option<Query> {
+        if self.evaluates_per_outer_row(subquery) {
+            return None;
+        }
         // An error while preparing leaves the subquery unchanged.
         prepare(&[Scope { ctx: self, columns }], subquery, read_as).unwrap_or(None)
     }
@@ -230,7 +233,7 @@ impl SQLContext {
     }
 }
 
-fn expr_subquery(expr: &SQLExpr) -> Option<&Query> {
+pub(crate) fn expr_subquery(expr: &SQLExpr) -> Option<&Query> {
     match expr {
         SQLExpr::Subquery(subquery)
         | SQLExpr::Exists { subquery, .. }

@@ -1146,6 +1146,27 @@ def test_random_with_aggregates(engine: EngineType) -> None:
     assert res["r"].is_sorted()
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_random_aggregate_per_group(engine: EngineType) -> None:
+    ctx = pl.SQLContext(t=pl.DataFrame({"x": range(100), "g": [1] * 100}))
+    for query, n_groups in [
+        ("SELECT x, MAX(RANDOM()) AS r FROM t GROUP BY x", 100),
+        ("SELECT x % 5 AS y, SUM(g * RANDOM()) AS r FROM t GROUP BY x % 5", 5),
+        ("SELECT x, MAX(RANDOM()) + 1 AS r FROM t GROUP BY x ORDER BY x", 100),
+        # The sets read the same draws, so the total equals the largest group.
+        ("SELECT MAX(RANDOM()) AS r FROM t GROUP BY GROUPING SETS ((x), ())", 100),
+    ]:
+        res = ctx.execute(query).collect(engine=engine)
+        assert res["r"].n_unique() == n_groups
+
+    lf = ctx.execute("SELECT x FROM t GROUP BY x HAVING MAX(RANDOM()) < 0.5")
+    assert 0 < lf.collect(engine=engine).height < 100
+
+    # The name of an unnamed item stays the same.
+    lf = ctx.execute("SELECT MAX(RANDOM() + g), SUM(RANDOM()) FROM t GROUP BY x")
+    assert lf.collect_schema().names() == ["literal", "literal:1"]
+
+
 @pytest.mark.parametrize(
     "condition",
     ["RANDOM() < 0.5", "FLOOR(RANDOM() * 2) = 0", "(RANDOM() < 0.5) = TRUE"],
