@@ -1,20 +1,24 @@
 //! Iceberg plugin storage callbacks and plan dispatch.
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
 use object_store::ObjectStoreExt;
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
 use polars_io_ext_ffi::common::{FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiResult, FfiStr};
 use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
+use polars_io_ext_ffi::iceberg_v2::path_to_open;
 use polars_io_ext_host::{
-    IoErrorKinds, guard_future, host_log, object_path, polars_to_ffi_err, ready, spawn_io, str_arg,
+    IoErrorKinds, guard_future, host_log, is_local_url, object_path, polars_to_ffi_err, ready,
+    spawn_io_for, str_arg,
 };
 use polars_utils::pl_path::PlRefPath;
 
 use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
+use crate::name_mapping::view_error;
 use crate::{HostError, HostResult};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
@@ -22,7 +26,31 @@ struct HostCtx {
     /// `storage_options` and credential provider of the scan.
     pub cloud_options: Option<CloudOptions>,
     pub metadata_cache: Option<ScopedMetadataCache>,
+    pub metadata_file: Option<Arc<MetadataFile>>,
     pub io_error_kinds: IoErrorKinds,
+}
+
+/// A table metadata file. Its bytes are kept from the first read.
+pub struct MetadataFile {
+    location: String,
+    bytes: OnceLock<Bytes>,
+}
+
+impl MetadataFile {
+    pub fn new(location: String) -> Self {
+        Self {
+            location,
+            bytes: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn location(&self) -> &str {
+        &self.location
+    }
+
+    pub(crate) fn bytes(&self) -> Option<&Bytes> {
+        self.bytes.get()
+    }
 }
 
 impl HostCtx {
@@ -61,6 +89,7 @@ unsafe extern "C" fn host_get_storage(
             let storage = Arc::new(HostStorage {
                 cloud_options: ctx.cloud_options.clone(),
                 metadata_cache: ctx.metadata_cache.clone(),
+                metadata_file: ctx.metadata_file.clone(),
                 io_error_kinds: ctx.io_error_kinds.clone(),
             });
             Ok(StorageHandle(Arc::into_raw(storage) as *const c_void))
@@ -71,6 +100,7 @@ unsafe extern "C" fn host_get_storage(
 struct HostStorage {
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
+    metadata_file: Option<Arc<MetadataFile>>,
     io_error_kinds: IoErrorKinds,
 }
 
@@ -110,9 +140,17 @@ unsafe extern "C" fn storage_get(
     guard_future("storage_get", || {
         let storage = unsafe { storage_arc(storage) };
         let url = str_arg(url);
+        let local = url.as_deref().is_ok_and(is_local_url);
 
-        spawn_io(async move {
+        spawn_io_for(local, async move {
             let url = url?;
+            let metadata_file = storage
+                .metadata_file
+                .as_ref()
+                .filter(|file| path_to_open(&url) == path_to_open(&file.location));
+            if let Some(bytes) = metadata_file.and_then(|file| file.bytes()) {
+                return Ok(FfiBuf::from_owner(bytes.clone()));
+            }
             let fetch = || async {
                 let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
                 let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
@@ -133,6 +171,9 @@ unsafe extern "C" fn storage_get(
                 },
                 _ => fetch().await?,
             };
+            if let Some(file) = metadata_file {
+                let _ = file.bytes.set(bytes.clone());
+            }
 
             Ok(FfiBuf::from_owner(bytes))
         })
@@ -146,8 +187,9 @@ unsafe extern "C" fn storage_head(
     guard_future("storage_head", || {
         let storage = unsafe { storage_arc(storage) };
         let url = str_arg(url);
+        let local = url.as_deref().is_ok_and(is_local_url);
 
-        spawn_io(async move {
+        spawn_io_for(local, async move {
             let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
             let loc = storage.resolve(&url?).await.map_err(to_ffi_err)?;
 
@@ -162,22 +204,28 @@ unsafe extern "C" fn storage_head(
     })
 }
 
-/// Call a plugin's `plan` with the host functions. Blocks.
+/// Call a plugin's `plan` with the host functions.
 pub(crate) fn call_plugin<O>(
     plugin_name: &str,
     verbose: bool,
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
+    metadata_file: Option<Arc<MetadataFile>>,
     plan: impl FnOnce(&Host) -> FfiResult<O>,
 ) -> HostResult<O> {
     let ctx = HostCtx {
         cloud_options,
         metadata_cache,
+        metadata_file,
         io_error_kinds: Default::default(),
     };
     let host = ctx.host();
 
     let output = plan(&host).into_result().map_err(|e| {
+        // The plugin's error on a view does not say that it is one.
+        if let Some(e) = ctx.metadata_file.as_deref().and_then(view_error) {
+            return e.into();
+        }
         let io_kind = ctx.io_error_kinds.kind_of(&e.message());
         ffi_to_host_err(e, plugin_name, io_kind)
     })?;

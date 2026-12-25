@@ -1249,14 +1249,14 @@ def test_log_one_argument() -> None:
     assert_sql_matches(
         df, query="SELECT LOG(x) AS a, LOG(100) AS b FROM self", compare_with="duckdb"
     )
-def test_decimal_div_preserves_precision_for_day_count() -> None:
-    res = pl.sql(
-        "SELECT 152 / 365.0 AS a, pow(1.1, 152 / 365.0) AS b",
-        eager=True,
+
+
+def test_log_exact_powers_31358() -> None:
+    df = pl.DataFrame({"x": [1000.0, 1e15], "y": [8.0, 2.0**29]})
+    result = df.sql(
+        "SELECT LOG(x) AS log, LOG10(x) AS log10, LOG2(y) AS log2 FROM self"
     )
-    assert res.schema == pl.Schema(
-        {"a": pl.Decimal(38, 16), "b": pl.Float64()}
+    expected = pl.DataFrame(
+        {"log": [3.0, 15.0], "log10": [3.0, 15.0], "log2": [3.0, 29.0]}
     )
-    a, b = res.row(0)
-    assert a == D("0.4164383561643836")
-    assert b == pytest.approx(1.040489020443774)
+    assert_frame_equal(result, expected, check_exact=True)

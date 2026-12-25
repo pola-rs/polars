@@ -196,6 +196,9 @@ impl VisitorMut for LambdaResolver {
 
 /// The fields `fields` of `root`, as in `root.a.b`.
 pub(crate) fn field_access(root: SQLExpr, fields: &[Ident]) -> SQLExpr {
+    if fields.is_empty() {
+        return root;
+    }
     SQLExpr::CompoundFieldAccess {
         root: Box::new(root),
         access_chain: fields

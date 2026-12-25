@@ -22,6 +22,7 @@ use polars_utils::mem::prefetch::get_memory_prefetch_func;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
 
+use self::passes::ScanPasses;
 use super::multi_scan::reader_interface::output::{FileReaderOutputRecv, FileReaderOutputSend};
 use super::multi_scan::reader_interface::{
     BeginReadArgs, FileReader, FileReaderCallbacks, calc_row_position_after_slice,
@@ -40,7 +41,7 @@ use crate::utils::tokio_handle_ext;
 pub mod builder;
 pub mod init;
 mod metadata_utils;
-mod passes;
+pub mod passes;
 mod projection;
 mod row_group_data_fetch;
 mod row_group_decode;
@@ -61,6 +62,7 @@ pub struct ParquetFileReader {
     file_size: Option<usize>,
     byte_source_builder: DynByteSourceBuilder,
     row_group_prefetch_sync: RowGroupPrefetchSync,
+    scan_passes: ScanPasses,
     io_metrics: OptIOMetrics,
     task_metrics: Option<Arc<TaskMetricAggregator>>,
     verbose: bool,
@@ -469,6 +471,7 @@ impl FileReader for ParquetFileReader {
             memory_prefetch_func,
             row_index,
 
+            scan_passes: self.scan_passes.clone(),
             pipeline_budget: self.row_group_prefetch_sync.pipeline_budget.clone(),
             rg_prefetch_prev_all_spawned: Option::take(
                 &mut self.row_group_prefetch_sync.prev_all_spawned,
@@ -558,6 +561,7 @@ struct ParquetReadImpl {
     memory_prefetch_func: fn(&[u8]) -> (),
     row_index: Option<RowIndex>,
 
+    scan_passes: ScanPasses,
     pipeline_budget: PipelineBudget,
     rg_prefetch_prev_all_spawned: Option<WaitGroup>,
     rg_prefetch_current_all_spawned: Option<WaitToken>,

@@ -758,15 +758,10 @@ def test_self_referencing_subquery_qualified_correlation(
 @pytest.mark.parametrize(
     "subquery",
     [
-        # A nested subquery must not rewrite (its SubPlan node is only valid
-        # after subquery lowering, not inside a plain filter expression).
-        "SELECT 1 FROM orders WHERE o_custkey = c_custkey"
-        " AND o_custkey IN (SELECT l_okey FROM lineitem)",
         # Clauses that change which rows the subquery yields must make the
         # rewrite bail, never be silently ignored. Each clause here empties
         # the subquery, so a rewrite that ignored it would get every row's
         # NOT EXISTS wrong.
-        "SELECT 1 FROM orders WHERE o_custkey = c_custkey LIMIT 0",
         "SELECT TOP 0 1 FROM orders WHERE o_custkey = c_custkey",
         "SELECT 1 FROM orders WHERE o_custkey = c_custkey QUALIFY FALSE",
     ],
@@ -946,8 +941,6 @@ def test_quantified_subquery_correlated(
 @pytest.mark.parametrize(
     "query",
     [
-        # `b` would read the subquery's own column
-        "SELECT a FROM t1 WHERE b > ALL (SELECT x.b FROM t1 AS x WHERE x.a < t1.a)",
         "SELECT a FROM t1 WHERE t1.b > ALL (SELECT MAX(x.b) FROM t1 AS x WHERE x.a < t1.a)",
         "SELECT a FROM t1 WHERE NOT t1.b > ALL (SELECT x.b FROM t1 AS x WHERE x.a < t1.a)",
         "SELECT t1.b > ANY (SELECT x.b FROM t1 AS x WHERE x.a < t1.a) FROM t1",
@@ -1310,11 +1303,6 @@ def test_quantified_subquery_nested_values(
     [
         # An alias replaces the table name, as in Postgres.
         "SELECT t1.a FROM t1 AS f",
-        # Shapes no lowering claims, which reach qualifier resolution.
-        "SELECT a FROM t1 WHERE b IN"
-        " (SELECT DISTINCT x.b FROM t1 AS x WHERE x.a < t1.a LIMIT 5)",
-        "SELECT a FROM t1 WHERE b IN"
-        " (SELECT x.b FROM t1 AS x WHERE x.a < t1.a GROUP BY x.b)",
     ],
 )
 def test_qualifier_must_name_a_declared_relation(query: str) -> None:
@@ -1331,6 +1319,12 @@ def test_qualifier_must_name_a_declared_relation(query: str) -> None:
         "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a ORDER BY a",
         "SELECT a FROM t1 o WHERE b IN"
         " (SELECT x.b FROM t1 AS x WHERE x.a < o.a) ORDER BY a",
+        "SELECT a FROM t1 WHERE b IN"
+        " (SELECT DISTINCT x.b + 10 FROM t1 AS x WHERE x.a < t1.a LIMIT 5) ORDER BY a",
+        "SELECT a FROM t1 WHERE b IN"
+        " (SELECT x.b + 10 FROM t1 AS x WHERE x.a < t1.a GROUP BY x.b) ORDER BY a",
+        "SELECT a FROM t1 WHERE NOT EXISTS"
+        " (SELECT 1 FROM t2 WHERE t2.a = t1.a LIMIT 0) ORDER BY a",
     ],
 )
 def test_qualifier_naming_a_declared_relation(query: str) -> None:

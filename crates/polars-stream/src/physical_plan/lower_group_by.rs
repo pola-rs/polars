@@ -18,7 +18,7 @@ use polars_plan::plans::{
     AExpr, CanonicalExprId, CanonicalExprMap, IR, IRAggExpr, IRFunctionExpr, write_group_by,
 };
 use polars_plan::prelude::*;
-use polars_plan::utils::rename_columns;
+use polars_plan::utils::{aexpr_to_leaf_names_iter, rename_columns};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
@@ -31,9 +31,11 @@ use crate::physical_plan::lower_expr::{
     input_height_expr,
 };
 use crate::physical_plan::lower_ir::{
-    build_filter_stream, build_row_idx_stream, build_slice_stream,
+    build_explode_stream, build_filter_stream, build_row_idx_stream, build_slice_stream,
 };
-use crate::physical_plan::split_select::split_pre_post_select_minsize_elementwise;
+use crate::physical_plan::split_select::{
+    guards_fallible_arm, split_pre_post_select_minsize_elementwise,
+};
 use crate::unique_column_name;
 use crate::utils::late_materialized_df::LateMaterializedDataFrame;
 
@@ -706,9 +708,11 @@ fn try_lower_elementwise_scalar_agg_expr(
                         } => (input[0].node(), false),
                         _ => (*uniq_input, true),
                     };
-                    if unique_reducible(uniq_input, expr_arena) {
+                    if input_dtype(uniq_input).is_some_and(|dt| supports_unique_reduction(&dt)) {
                         let uniq_input_id = canonical_exprs.resolve(uniq_input, expr_arena);
-                        let n_unique = if unique_input_ids.contains(&uniq_input_id) {
+                        let n_unique = if unique_reducible(uniq_input, expr_arena)
+                            && unique_input_ids.contains(&uniq_input_id)
+                        {
                             // Count the unique list that is already computed.
                             let unique = AExprBuilder::function(
                                 vec![ExprIR::from_node(uniq_input, expr_arena)],
@@ -789,6 +793,60 @@ fn try_lower_elementwise_scalar_agg_expr(
             Some(expr_arena.add(AExpr::Column(name)))
         },
     }
+}
+
+/// Moves the largest subexpressions of `expr` that compute a value from only aggregates to
+/// `per_group_exprs`, and replaces them with column references. Columns that are not in
+/// `row_schema` are aggregates. `expr` must be elementwise.
+#[recursive]
+fn split_per_group_exprs(
+    expr: Node,
+    row_schema: &Schema,
+    canonical_exprs: &mut CanonicalExprMap,
+    expr_arena: &mut Arena<AExpr>,
+    per_group_exprs: &mut PlIndexMap<Node, ExprIR>,
+) -> Node {
+    let is_row_column = |name: &PlSmallStr| row_schema.contains(name);
+    let ae = expr_arena.get(expr);
+    if matches!(ae, AExpr::Column(_))
+        || aexpr_to_leaf_names_iter(expr, expr_arena).all(is_row_column)
+    {
+        return expr;
+    }
+
+    if !aexpr_to_leaf_names_iter(expr, expr_arena).any(is_row_column) {
+        let id = canonical_exprs.resolve(expr, expr_arena);
+        let key = if canonical_exprs.is_nondeterministic(id) {
+            expr
+        } else {
+            canonical_exprs.representative(id)
+        };
+        let name = per_group_exprs
+            .entry(key)
+            .or_insert_with(|| ExprIR::new(expr, OutputName::Alias(unique_column_name())))
+            .output_name()
+            .clone();
+        return expr_arena.add(AExpr::Column(name));
+    }
+
+    if guards_fallible_arm(ae, expr_arena) {
+        return expr;
+    }
+
+    let ae = ae.clone();
+    let mut inputs = Vec::new();
+    ae.inputs_rev_strict(&mut inputs);
+    inputs.reverse();
+    for input in &mut inputs {
+        *input = split_per_group_exprs(
+            *input,
+            row_schema,
+            canonical_exprs,
+            expr_arena,
+            per_group_exprs,
+        );
+    }
+    expr_arena.add(ae.replace_inputs(&inputs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -893,6 +951,35 @@ fn try_lower_agg_input_expr(
                 expr_props,
                 ctx,
             )?;
+
+            let trans_output = expr_arena.add(AExpr::Column(output_name));
+            Ok(Some((stream, trans_output, false)))
+        },
+        AExpr::Explode {
+            expr: list,
+            options,
+        } => {
+            let options = *options;
+            let Some((stream, list, _)) = try_lower_agg_input_expr(
+                input_stream,
+                keys,
+                *list,
+                expr_arena,
+                phys_sm,
+                expr_props,
+                ctx,
+            )?
+            else {
+                return Ok(None);
+            };
+
+            let output_name = unique_column_name();
+            let mut select_exprs = keys.to_vec();
+            select_exprs.push(ExprIR::new(list, OutputName::Alias(output_name.clone())));
+            let stream =
+                build_select_stream(stream, &select_exprs, expr_arena, phys_sm, expr_props, ctx)?;
+            let stream =
+                build_explode_stream(stream, Arc::new([output_name.clone()]), options, phys_sm)?;
 
             let trans_output = expr_arena.add(AExpr::Column(output_name));
             Ok(Some((stream, trans_output, false)))
@@ -1412,6 +1499,44 @@ fn try_build_streaming_group_by_with_key_ranges(
             return Ok(None);
         }
 
+        // Evaluate what reads only aggregates before the join, which repeats its result for every
+        // row of the group.
+        let row_schema = pre_select.output_schema(phys_sm);
+        let mut per_group_exprs = PlIndexMap::new();
+        for e in &mut trans_output_exprs {
+            e.set_node(split_per_group_exprs(
+                e.node(),
+                row_schema,
+                &mut canonical_exprs,
+                expr_arena,
+                &mut per_group_exprs,
+            ));
+        }
+        if !per_group_exprs.is_empty() {
+            let agg_schema = post_select_input.output_schema(phys_sm);
+            let agg_names: PlIndexSet<PlSmallStr> = trans_output_exprs
+                .iter()
+                .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), expr_arena))
+                .filter(|name| agg_schema.contains(name) && !row_schema.contains(name))
+                .cloned()
+                .collect();
+            let mut group_select_exprs = trans_keys.clone();
+            group_select_exprs.extend(per_group_exprs.into_values());
+            group_select_exprs.extend(
+                agg_names
+                    .into_iter()
+                    .map(|name| ExprIR::from_column_name(name, expr_arena)),
+            );
+            post_select_input = build_select_stream(
+                post_select_input,
+                &group_select_exprs,
+                expr_arena,
+                phys_sm,
+                expr_props,
+                ctx,
+            )?;
+        }
+
         // TODO: projection pushdown on left side (original input).
         // All the aggregates should have unique names so, schema should be simple.
         let preselect_schema = pre_select.output_schema(phys_sm);
@@ -1480,7 +1605,6 @@ pub fn try_build_sorted_group_by(
         || apply.is_some()
         || options.is_rolling()
         || options.is_dynamic()
-        || (!are_keys_sorted && maintain_order)
         || keys.iter().any(|k| {
             k.dtype(input_schema, expr_arena)
                 .is_ok_and(|dtype| dtype.contains_unknown())
@@ -1530,6 +1654,21 @@ pub fn try_build_sorted_group_by(
 
     let key = AExprBuilder::col(input_column.clone(), expr_arena).expr_ir(input_column.clone());
 
+    // Sorting puts the groups in key order, so the order of first occurrence
+    // is restored afterwards by sorting on the first row index of each group.
+    let row_idx_name = (maintain_order && !are_keys_sorted).then(unique_column_name);
+    let mut agg_storage;
+    let aggs = if let Some(row_idx_name) = &row_idx_name {
+        input = build_row_idx_stream(input, row_idx_name.clone(), None, phys_sm);
+        let row_idx_node = expr_arena.add(AExpr::Column(row_idx_name.clone()));
+        let first_agg_node = expr_arena.add(AExpr::Agg(IRAggExpr::First(row_idx_node)));
+        agg_storage = aggs.to_vec();
+        agg_storage.push(ExprIR::from_node(first_agg_node, expr_arena));
+        &agg_storage
+    } else {
+        aggs
+    };
+
     let schema = input.output_schema(phys_sm).clone();
     if !are_keys_sorted {
         input = build_sort_stream(
@@ -1559,16 +1698,39 @@ pub fn try_build_sorted_group_by(
         };
         gb_output_schema.with_column(field.name, dtype);
     }
+    // With restored order, the slice applies to the groups after the final sort.
+    let gb_slice = options
+        .slice
+        .filter(|slice| row_idx_name.is_none() && slice.is_positive());
     input = PhysStream::first(phys_sm.insert(PhysNode::new(
         Arc::new(gb_output_schema.clone()),
         PhysNodeKind::SortedGroupBy {
             input,
             key: input_column.clone(),
             aggs: aggs.to_vec(),
-            slice: options.slice.filter(|slice| slice.is_positive()),
+            slice: gb_slice,
         },
     )));
-    if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
+    if let Some(row_idx_name) = row_idx_name {
+        let row_idx =
+            AExprBuilder::col(row_idx_name.clone(), expr_arena).expr_ir(row_idx_name.clone());
+        input = build_sort_stream(
+            input,
+            vec![row_idx],
+            options.slice,
+            SortMultipleOptions::new(),
+            expr_arena,
+            phys_sm,
+            expr_props,
+            ctx,
+        )?;
+        let exprs = gb_output_schema
+            .iter_names()
+            .filter(|name| **name != row_idx_name)
+            .map(|name| AExprBuilder::col(name.clone(), expr_arena).expr_ir(name.clone()))
+            .collect::<Vec<_>>();
+        input = build_select_stream(input, &exprs, expr_arena, phys_sm, expr_props, ctx)?;
+    } else if let Some(slice) = options.slice.filter(|slice| slice.is_negative()) {
         input = build_slice_stream(input, slice, phys_sm);
     }
 
@@ -1760,6 +1922,21 @@ pub fn build_group_by_stream_with_key_ranges(
             expr_props,
             ctx,
             key_ranges,
+        )? {
+            Ok(stream)
+        } else if let Some(stream) = try_build_sorted_group_by(
+            input,
+            keys,
+            aggs,
+            output_schema.clone(),
+            maintain_order,
+            options.clone(),
+            apply.clone(),
+            expr_arena,
+            phys_sm,
+            expr_props,
+            ctx,
+            are_keys_sorted,
         )? {
             Ok(stream)
         } else {

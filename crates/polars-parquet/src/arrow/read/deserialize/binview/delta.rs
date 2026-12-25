@@ -98,7 +98,7 @@ pub(super) fn decode_delta_length(
     // Values after the last selected one are not needed.
     let end = selection.as_ref().map_or(num_values, |s| s.end);
     let mut lengths = Vec::with_capacity(end);
-    decoder.lengths.collect_n(&mut lengths, end)?;
+    decoder.lengths.collect_n(&mut lengths, end, |v| v)?;
     let values = decoder.values;
 
     // A page is at most `i32::MAX` bytes, so the offsets fit in the views.
@@ -182,8 +182,12 @@ pub(super) fn decode_delta_bytes(
     let end = selection.as_ref().map_or(num_values, |s| s.end);
     let mut prefix_lengths = Vec::with_capacity(end);
     let mut suffix_lengths = Vec::with_capacity(end);
-    decoder.prefix_lengths.collect_n(&mut prefix_lengths, end)?;
-    decoder.suffix_lengths.collect_n(&mut suffix_lengths, end)?;
+    decoder
+        .prefix_lengths
+        .collect_n(&mut prefix_lengths, end, |v| v)?;
+    decoder
+        .suffix_lengths
+        .collect_n(&mut suffix_lengths, end, |v| v)?;
     let suffixes = decoder.values;
 
     let target = &mut state.binview;

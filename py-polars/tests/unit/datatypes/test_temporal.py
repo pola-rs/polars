@@ -2699,3 +2699,107 @@ def test_string_to_temporal_cast_unsupported() -> None:
         InvalidOperationError, match=r"^casting from string to time is not supported\."
     ):
         pl.Series(["10:30:45"]).cast(pl.Time)
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype", "exception"),
+    [
+        # beyond chrono's range, or at its minimum with a negative offset
+        (2**31 - 1, pl.Date, ValueError),
+        (-(2**31), pl.Date, ValueError),
+        (2**62, pl.Datetime("ms"), ValueError),
+        (-(2**62), pl.Datetime("ms", "UTC"), ValueError),
+        (-8334601228800000, pl.Datetime("ms", "America/New_York"), ValueError),
+        # outside years 1-9999 in UTC
+        (-719163, pl.Date, ValueError),
+        (2932897, pl.Date, ValueError),
+        (253402300800000, pl.Datetime("ms"), ValueError),
+        (253402300800000, pl.Datetime("ms", "Asia/Kolkata"), ValueError),
+        # outside years 1-9999 only after applying the offset
+        (253402297200000, pl.Datetime("ms", "Asia/Kolkata"), ValueError),
+        (-62135596800000, pl.Datetime("ms", "America/New_York"), ValueError),
+        # the minimum i64 is one millisecond below chrono's TimeDelta range
+        (-(2**63), pl.Duration("ms"), OverflowError),
+    ],
+)
+def test_temporal_out_of_range_raises_on_conversion(
+    value: int, dtype: PolarsDataType, exception: type[Exception]
+) -> None:
+    s = pl.Series([None, 0, value]).cast(dtype)
+    with pytest.raises(exception, match="out of range"):
+        s.to_list()
+    with pytest.raises(exception, match="out of range"):
+        s[-1]
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype", "expected"),
+    [
+        (-719162, pl.Date, "0001-01-01"),
+        (2932896, pl.Date, "9999-12-31"),
+        (-62135596800000, pl.Datetime("ms"), "0001-01-01T00:00:00"),
+        (253402300799999, pl.Datetime("ms"), "9999-12-31T23:59:59.999000"),
+        (-62135596800000, pl.Datetime("ms", "UTC"), "0001-01-01T00:00:00+00:00"),
+        # the corresponding UTC years are 0 and 10000
+        (-62135600400000, pl.Datetime("ms", "Etc/GMT-1"), "0001-01-01T00:00:00+01:00"),
+        (253402300800000, pl.Datetime("ms", "Etc/GMT+1"), "9999-12-31T23:00:00-01:00"),
+        (
+            253402280999999,
+            pl.Datetime("ms", "Asia/Kolkata"),
+            "9999-12-31T23:59:59.999000+05:30",
+        ),
+        (
+            -62135578800000,
+            pl.Datetime("ms", "America/New_York"),
+            "0001-01-01T00:03:58-04:56:02",
+        ),
+    ],
+)
+def test_temporal_at_python_range_limits_converts(
+    value: int, dtype: PolarsDataType, expected: str
+) -> None:
+    s = pl.Series([None, value]).cast(dtype)
+    null, result = s.to_list()
+    assert null is None
+    assert result.isoformat() == s[-1].isoformat() == expected
+
+
+@pytest.mark.parametrize(
+    ("time_zone", "valid_iso", "invalid"),
+    [
+        # chrono and python year limits at each fixed offset
+        (
+            "+05:30",
+            "9999-12-31T23:59:59.999+05:30",
+            [2**62, 8210266876799999, 253402297200000],
+        ),
+        (
+            "-05:30",
+            "0001-01-01T00:00-05:30",
+            [-(2**62), -8334601228800000, -62135596800000],
+        ),
+    ],
+)
+def test_fixed_offset_datetime_out_of_range_raises_on_conversion(
+    time_zone: str,
+    valid_iso: str,
+    invalid: list[int],
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    # fixed offsets have no `Etc/GMT` form, so are only accepted from Arrow when set
+    plmonkeypatch.setenv("POLARS_IGNORE_TIMEZONE_PARSE_ERROR", "1")
+    valid = datetime.fromisoformat(valid_iso)
+    valid_ms = (valid - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1)
+    s = pl.Series(pa.array([valid_ms, *invalid], pa.timestamp("ms", tz=time_zone)))
+    assert s[0] == valid
+    assert s[0].utcoffset() == valid.utcoffset()
+    for idx in range(1, len(s)):
+        with pytest.raises(ValueError, match="out of range"):
+            s[idx]
+    with pytest.raises(ValueError, match="out of range"):
+        s.to_list()
+
+
+def test_date_beyond_chrono_range_repr() -> None:
+    s = pl.Series([-(2**31), 0, 2**31 - 1]).cast(pl.Date)
+    assert "\t-2147483648d\n\t1970-01-01\n\t2147483647d\n" in repr(s)

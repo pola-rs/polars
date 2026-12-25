@@ -14,6 +14,7 @@ use polars_plan::dsl::{ScanFieldSelection, ScanSource};
 use polars_utils::pl_str::PlSmallStr;
 
 use super::super::shared::pipeline_budget::{ActiveScan, PipelineBudget, env_nonzero_usize};
+use super::passes::ScanPasses;
 use super::{FileReader, ParquetFileReader};
 use crate::metrics::{IOMetrics, OptIOMetrics};
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
@@ -36,6 +37,7 @@ pub struct ParquetReaderBuilder {
     pub prune_to_scan_schema: bool,
     pub pipeline_budget: std::sync::OnceLock<PipelineBudget>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
+    pub scan_passes: ScanPasses,
     /// Shared with every file in the scan. Only relevant for `DynByteSourceBuilder::FilePread`.
     pub file_read_context: std::sync::OnceLock<FileReadContext>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
@@ -166,6 +168,7 @@ impl FileReaderBuilder for ParquetReaderBuilder {
                 prev_all_spawned: None,
                 current_all_spawned: None,
             },
+            scan_passes: self.scan_passes.clone(),
             io_metrics: OptIOMetrics(self.io_metrics.get().cloned()),
             task_metrics: self.task_metrics.get().cloned(),
             verbose,

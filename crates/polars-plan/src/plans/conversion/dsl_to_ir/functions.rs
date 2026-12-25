@@ -1030,6 +1030,12 @@ pub(super) fn convert_functions(
         #[cfg(feature = "log")]
         F::Log => I::Log,
         #[cfg(feature = "log")]
+        F::Ln => I::Ln,
+        #[cfg(feature = "log")]
+        F::Log2 => I::Log2,
+        #[cfg(feature = "log")]
+        F::Log10 => I::Log10,
+        #[cfg(feature = "log")]
         F::Log1p => I::Log1p,
         #[cfg(feature = "log")]
         F::Exp => I::Exp,

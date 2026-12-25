@@ -306,6 +306,12 @@ pub enum IRFunctionExpr {
     #[cfg(feature = "log")]
     Log,
     #[cfg(feature = "log")]
+    Ln,
+    #[cfg(feature = "log")]
+    Log2,
+    #[cfg(feature = "log")]
+    Log10,
+    #[cfg(feature = "log")]
     Log1p,
     #[cfg(feature = "log")]
     Exp,
@@ -722,6 +728,12 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "log")]
             Log => {},
             #[cfg(feature = "log")]
+            Ln => {},
+            #[cfg(feature = "log")]
+            Log2 => {},
+            #[cfg(feature = "log")]
+            Log10 => {},
+            #[cfg(feature = "log")]
             Log1p => {},
             #[cfg(feature = "log")]
             Exp => {},
@@ -1032,6 +1044,12 @@ impl IRFunctionExpr {
             XLogY { .. } => "x_log_y",
             #[cfg(feature = "log")]
             Log => "log",
+            #[cfg(feature = "log")]
+            Ln => "ln",
+            #[cfg(feature = "log")]
+            Log2 => "log2",
+            #[cfg(feature = "log")]
+            Log10 => "log10",
             #[cfg(feature = "log")]
             Log1p => "log1p",
             #[cfg(feature = "log")]
@@ -1443,7 +1461,9 @@ impl IRFunctionExpr {
             #[cfg(feature = "interpolate_by")]
             F::InterpolateBy => FunctionOptions::length_preserving(),
             #[cfg(feature = "log")]
-            F::Log | F::Log1p | F::Exp | F::Erf | F::Erfc => FunctionOptions::elementwise(),
+            F::Log | F::Ln | F::Log2 | F::Log10 | F::Log1p | F::Exp | F::Erf | F::Erfc => {
+                FunctionOptions::elementwise()
+            },
             #[cfg(feature = "log")]
             F::XLogY { .. } => FunctionOptions::elementwise().with_supertyping(Default::default()),
             #[cfg(feature = "log")]

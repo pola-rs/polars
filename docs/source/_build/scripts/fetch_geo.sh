@@ -2,7 +2,7 @@
 # Downloads the GeoPolars guides at the given ref into the user guide.
 # Their nav comes along as `.nav.md` files, so a plain `zensical build` includes them.
 # The examples import GeoPolars, so install the matching release from PyPI.
-# The docs CI uses `v$GEOPOLARS_VERSION` from `.github/workflows/docs-global.yml`.
+# The docs CI uses the latest release.
 set -euo pipefail
 
 ref="${1:?usage: fetch_geo.sh <geopolars ref>}"
