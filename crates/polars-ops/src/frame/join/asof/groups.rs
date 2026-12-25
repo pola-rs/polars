@@ -888,7 +888,7 @@ mod test {
             "unexpected error: {err}"
         );
 
-        #[cfg(feature = "dtype-categorical")]
+        #[cfg(all(feature = "dtype-categorical", feature = "dtype-u8"))]
         {
             let cats_xy = DataType::from_frozen_categories(
                 polars_core::datatypes::FrozenCategories::new(["x", "y"])?,
@@ -927,6 +927,28 @@ mod test {
                     .contains("mismatching dtypes in 'by' parameter of asof-join"),
                 "unexpected error: {err}"
             );
+
+            // Positive control: identical Enum categories in the same order must still join correctly.
+            let right_same_enum = df!(
+                "t" => [1i64, 1],
+                "g" => ["x", "y"],
+                "v" => ["for x", "for y"],
+            )?
+            .with_column(Column::new("g".into(), ["x", "y"]).cast(&cats_xy)?)?
+            .clone();
+            let joined = left_enum.join_asof_by(
+                &right_same_enum,
+                "t",
+                "t",
+                ["g"],
+                ["g"],
+                AsofStrategy::Backward,
+                None,
+                true,
+                true,
+            )?;
+            let matched: Vec<_> = joined.column("v")?.str()?.iter().collect();
+            assert_eq!(matched, vec![Some("for x"), Some("for y")]);
         }
 
         Ok(())
