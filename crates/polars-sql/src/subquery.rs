@@ -1188,6 +1188,52 @@ impl SQLContext {
         Ok((lowering.lf, rewritten))
     }
 
+    /// `lf`, the rows of the grouping sets, with the correlated subqueries `names` of `bindings`
+    /// evaluated for these rows. `keys` are the grouped columns, each with its name in `lf`.
+    pub(crate) fn lower_on_grouped_rows<'a>(
+        &mut self,
+        mut lf: LazyFrame,
+        keys: impl Iterator<Item = (&'a PlSmallStr, &'a PlSmallStr)>,
+        names: &PlIndexSet<PlSmallStr>,
+        bindings: &SubqueryBindings,
+    ) -> PolarsResult<LazyFrame> {
+        // The subqueries read the keys by their names in the FROM, which other columns may have.
+        let hidden: Vec<(PlSmallStr, PlSmallStr)> = self
+            .get_frame_schema(&mut lf)?
+            .iter_names()
+            .map(|name| (name.clone(), unique_column_name()))
+            .collect();
+        let columns: Vec<Expr> = hidden
+            .iter()
+            .map(|(name, hidden)| col(name.clone()).alias(hidden.clone()))
+            .chain(keys.map(|(column, name)| col(name.clone()).alias(column.clone())))
+            .collect();
+        let mut lf = lf.select(columns);
+        let schema = self.get_frame_schema(&mut lf)?;
+        let mut columns: Vec<Expr> = hidden
+            .into_iter()
+            .map(|(name, hidden)| col(hidden).alias(name))
+            .collect();
+        let mut lowering = CorrelatedLowering {
+            ctx: self,
+            lf,
+            outer_schema: &schema,
+            scope: LowerScope::ScalarAndPredicates,
+            bindings: &mut SubqueryBindings::new(),
+            join_tree: None,
+            query_depth: 0,
+            skips: Vec::new(),
+            changed: false,
+        };
+        for (subquery, kind, name) in bindings.iter().filter(|(_, _, name)| names.contains(name)) {
+            let Some(lowered) = lowering.lower(subquery, kind.clone())? else {
+                polars_bail!(SQLSyntax: "a subquery outside an aggregate can only read the GROUP BY keys of the query around it: {}", subquery);
+            };
+            columns.push(col(lowered).alias(name.clone()));
+        }
+        Ok(lowering.lf.select(columns))
+    }
+
     // Lower the correlated subqueries of a `JOIN ... ON` condition against the
     // input they read, one conjunct at a time, so that the condition reads
     // plain columns of the inputs. A conjunct that `correlated_join_side`

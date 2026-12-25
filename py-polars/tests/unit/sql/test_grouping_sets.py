@@ -845,3 +845,96 @@ def test_window_over_selected_aggregate() -> None:
         """,
         expected={"a": [1, 2, None], "m": [10, 30, 10], "w": [30, 30, 30]},
     )
+
+
+@pytest.fixture
+def outer_and_inner() -> dict[str, pl.LazyFrame]:
+    return {
+        "o": pl.LazyFrame({"v": [1, 1, 2, None], "w": [1, 2, 2, 5]}),
+        "i": pl.LazyFrame({"k": [1, 1, 2, 4], "g": [5, 6, 2, 1]}),
+    }
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        # The rows for the keys 1, 2 and NULL, and the total row, whose key is NULL.
+        ("(SELECT COUNT(*) FROM i WHERE i.k = o.v)", [2, 1, 0, 0]),
+        ("(SELECT MAX(g) FROM i WHERE i.k = o.v)", [6, 2, None, None]),
+        ("(SELECT COUNT(*) FROM i WHERE i.k = o.v OR o.v IS NULL)", [2, 1, 4, 4]),
+        ("(SELECT g FROM i WHERE i.k >= o.v ORDER BY g LIMIT 1)", [1, 1, None, None]),
+        ("EXISTS (SELECT 1 FROM i WHERE i.k = o.v)", [True, True, False, False]),
+        ("NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.v)", [False, False, True, True]),
+        ("v IN (SELECT k FROM i WHERE i.g > o.v)", [True, False, False, False]),
+        ("SUM(w) + (SELECT COUNT(*) FROM i WHERE i.k = o.v)", [5, 3, 5, 10]),
+        ("GROUPING(v) + (SELECT COUNT(*) FROM i WHERE i.k = o.v)", [2, 1, 0, 1]),
+        ("SUM((SELECT COUNT(*) FROM i WHERE i.k = o.v)) OVER ()", [3, 3, 3, 3]),
+        # An aggregate reads the subquery for each input row.
+        ("SUM((SELECT COUNT(*) FROM i WHERE i.k = o.v))", [4, 1, 0, 5]),
+        ("MAX((SELECT MAX(g) FROM i WHERE i.k = o.w))", [6, 2, None, 6]),
+    ],
+)
+def test_grouping_sets_correlated_subquery(
+    outer_and_inner: dict[str, pl.LazyFrame], item: str, expected: list[Any]
+) -> None:
+    assert_grouping_sets_matches(
+        outer_and_inner,
+        f"SELECT v, {item} AS r FROM o GROUP BY ROLLUP(v) ORDER BY GROUPING(v), v NULLS LAST",
+        expected={"v": [1, 2, None, None], "r": expected},
+        compare_with_duckdb=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT v, w, (SELECT COUNT(*) FROM i WHERE k = o.v AND g > o.w) AS r FROM o GROUP BY CUBE(v, w)",
+            [(1, 1, 2), (1, 2, 2), (1, None, 0), (2, 2, 0), (2, None, 0), (None, 1, 0), (None, 2, 0), (None, 5, 0), (None, 5, 0), (None, None, 0), (None, None, 0)],
+        ),
+        (
+            "SELECT v, w, (SELECT COUNT(*) FROM i WHERE k = o.v) AS r FROM o GROUP BY GROUPING SETS ((v), (w))",
+            [(1, None, 2), (2, None, 1), (None, 1, 0), (None, 2, 0), (None, 5, 0), (None, None, 0)],
+        ),
+        (
+            "SELECT v, COUNT(*) AS n FROM o GROUP BY ROLLUP(v) HAVING NOT EXISTS (SELECT 1 FROM i WHERE k = o.v)",
+            [(None, 1), (None, 4)],
+        ),
+        # The total row of no input rows.
+        (
+            "SELECT v, COUNT(*) AS n, (SELECT COUNT(*) FROM i WHERE k = o.v) AS r FROM o WHERE v > 9 GROUP BY ROLLUP(v)",
+            [(None, 0, 0)],
+        ),
+        # The output names are those of other columns.
+        (
+            "SELECT v AS w, w AS v, (SELECT COUNT(*) FROM i WHERE k = o.v) AS r FROM o GROUP BY ROLLUP(o.v, o.w)",
+            [(1, 1, 2), (1, 2, 2), (1, None, 2), (2, 2, 1), (2, None, 1), (None, 5, 0), (None, None, 0), (None, None, 0)],
+        ),
+        (
+            "SELECT p.v AS a, (SELECT COUNT(*) FROM i WHERE k = p.v) AS r FROM o JOIN o p ON o.w = p.w GROUP BY ROLLUP(a)",
+            [(1, 2), (2, 1), (None, 0), (None, 0)],
+        ),
+        # The subquery is the key.
+        (
+            "SELECT (SELECT COUNT(*) FROM i WHERE k = o.v) AS r, COUNT(*) AS n FROM o GROUP BY ROLLUP(r)",
+            [(0, 1), (1, 1), (2, 2), (None, 4)],
+        ),
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("engine", ENGINES)
+def test_grouping_sets_correlated_subquery_rows(
+    outer_and_inner: dict[str, pl.LazyFrame],
+    query: str,
+    expected: list[tuple[Any, ...]],
+    engine: EngineType,
+) -> None:
+    result = pl.SQLContext(outer_and_inner).execute(query).collect(engine=engine)
+    assert sorted(result.rows(), key=repr) == sorted(expected, key=repr)
+
+
+def test_grouping_sets_correlated_subquery_ungrouped_column(
+    outer_and_inner: dict[str, pl.LazyFrame],
+) -> None:
+    query = "SELECT v, (SELECT COUNT(*) FROM i WHERE k = o.w) AS r FROM o GROUP BY ROLLUP(v)"
+    with pytest.raises(SQLSyntaxError, match="can only read the GROUP BY keys"):
+        pl.SQLContext(outer_and_inner).execute(query, eager=True)
