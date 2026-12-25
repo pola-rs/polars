@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal as D
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -8,6 +9,9 @@ import polars as pl
 from polars.exceptions import SQLInterfaceError, SQLSyntaxError
 from polars.testing import assert_frame_equal
 from tests.unit.sql.asserts import assert_sql_matches
+
+if TYPE_CHECKING:
+    from polars._typing import EngineType
 
 # ---------------------------------------------------------------------------------
 # NOTE: 'UNNEST' is available as both a table function and a select-level function
@@ -230,3 +234,89 @@ def test_unnest_with_ordinality() -> None:
     assert df.sql(query).rows() == [(1, 1), (2, 2)]
     with pytest.raises(SQLInterfaceError, match="is a column already"):
         df.sql("SELECT * FROM self CROSS JOIN UNNEST(xs) WITH ORDINALITY AS u(x)")
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "SELECT COUNT(DISTINCT k.a) FROM t k CROSS JOIN UNNEST(k.a) AS u(a)",
+            [(2,)],
+        ),
+        (
+            "SELECT k.a, u.a FROM t k CROSS JOIN UNNEST(k.a) AS u(a)",
+            [([1, 2], 1), ([1, 2], 2), ([2, 3], 2), ([2, 3], 3)],
+        ),
+        (
+            "SELECT k.a, u.x FROM t k CROSS JOIN UNNEST(k.a) AS u(x) WHERE u.x = k.id",
+            [([1, 2], 1), ([2, 3], 2)],
+        ),
+        (
+            "SELECT k.* FROM t k CROSS JOIN UNNEST(k.a) AS u(a) WHERE a = 1",
+            [(1, [1, 2], [7])],
+        ),
+        (
+            "SELECT k.a, SUM(u.a) FROM t k CROSS JOIN UNNEST(k.a) AS u(a) GROUP BY k.a",
+            [([1, 2], 3), ([2, 3], 5)],
+        ),
+        # A name that another column has.
+        (
+            "SELECT k.id, u.id FROM t k CROSS JOIN UNNEST(k.a) AS u(id)",
+            [(1, 1), (1, 2), (2, 2), (2, 3)],
+        ),
+        # The same list twice, and the list of another relation.
+        (
+            """
+            SELECT k.a, u.a, w.a FROM t k CROSS JOIN UNNEST(k.a) AS u(a)
+            CROSS JOIN UNNEST(k.a) AS w(a) WHERE u.a < w.a
+            """,
+            [([1, 2], 1, 2), ([2, 3], 2, 3)],
+        ),
+        (
+            """
+            SELECT k.a, p.a, u.a FROM t k JOIN p ON k.id = p.id
+            CROSS JOIN UNNEST(p.a) AS u(a)
+            """,
+            [([1, 2], [4], 4), ([2, 3], [5, 6], 5), ([2, 3], [5, 6], 6)],
+        ),
+        (
+            "SELECT k.a, p.a, u.a FROM t k JOIN p USING (id) CROSS JOIN UNNEST(k.b) AS u(a)",
+            [([1, 2], [4], 7), ([2, 3], [5, 6], 8)],
+        ),
+        # Read by a subquery.
+        (
+            """
+            SELECT k.id, (SELECT COUNT(*) FROM p WHERE p.id = u.a) AS n,
+                   (SELECT COUNT(*) FROM t j WHERE j.a = k.a) AS m
+            FROM t k CROSS JOIN UNNEST(k.a) AS u(a)
+            """,
+            [(1, 1, 1), (1, 1, 1), (2, 0, 1), (2, 1, 1)],
+        ),
+    ],
+)
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_unnest_qualified_columns(
+    query: str, expected: list[tuple[Any, ...]], engine: EngineType
+) -> None:
+    frames = {
+        "t": pl.LazyFrame({"id": [1, 2], "a": [[1, 2], [2, 3]], "b": [[7], [8]]}),
+        "p": pl.LazyFrame({"id": [1, 2], "a": [[4], [5, 6]]}),
+    }
+    result = pl.SQLContext(frames).execute(query).collect(engine=engine)
+    assert sorted(result.rows()) == expected
+
+
+def test_unnest_wildcard_and_struct_items() -> None:
+    df = pl.DataFrame({"id": [1], "s": [[{"k": 5}, {"k": 6}]]})
+    # The values take the place of the list in `*`.
+    res = df.sql("SELECT * FROM self CROSS JOIN UNNEST(self.s) AS s ORDER BY s.k")
+    assert res.rows() == [(1, {"k": 5}), (1, {"k": 6})]
+    res = df.sql("SELECT self.s, s.k FROM self CROSS JOIN UNNEST(self.s) AS s")
+    assert sorted(res["k"]) == [5, 6]
+    assert res["s"].to_list() == [[{"k": 5}, {"k": 6}]] * 2
+
+
+def test_unnest_ambiguous_column() -> None:
+    df = pl.DataFrame({"id": [1], "a": [[1, 2]]})
+    with pytest.raises(SQLInterfaceError, match="ambiguous reference to column"):
+        df.sql("SELECT id FROM self CROSS JOIN UNNEST(self.a) AS u(id)")
