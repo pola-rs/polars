@@ -8,7 +8,10 @@ use self::host::{Host, PluginResult};
 
 mod engine;
 mod error;
+mod files;
 mod host;
+
+pub use self::files::FilePlan;
 mod snapshot;
 mod store;
 #[cfg(test)]
@@ -30,8 +33,34 @@ pub unsafe fn plan_schema(
 }
 
 fn schema_at(host: Host<'_>, request: &Request) -> PluginResult<(OutputHeader, Schema)> {
-    let snapshot = snapshot::open(host, request)?;
-    let header = snapshot::header(&snapshot)?;
+    let opened = snapshot::open(host, request)?;
+    snapshot_schema(&opened.snapshot)
+}
+
+/// Open the requested snapshot and replay its file metadata once.
+///
+/// # Safety
+/// The host callbacks, context and storage handles must satisfy the requirements of
+/// [`plan_schema`].
+pub unsafe fn plan_files(host: &delta_v1::Host, request: &Request) -> PluginResult<FilePlan> {
+    let host = unsafe { Host::from_raw(host)? };
+    let opened = snapshot::open(host, request)?;
+    let (header, schema) = snapshot_schema(&opened.snapshot)?;
+    let (file_schema, batches) = opened.files(&header, &|message| {
+        if request.verbose {
+            host.log(&message);
+        }
+    })?;
+    Ok(FilePlan {
+        header,
+        schema,
+        file_schema,
+        batches,
+    })
+}
+
+fn snapshot_schema(snapshot: &delta_kernel::Snapshot) -> PluginResult<(OutputHeader, Schema)> {
+    let header = snapshot::header(snapshot)?;
     let schema = snapshot
         .schema()
         .as_ref()
@@ -162,6 +191,108 @@ mod tests {
     }
 
     #[test]
+    fn surviving_pins_stop_at_an_empty_history_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("_delta_log");
+        let checkpoint = include_bytes!(
+            "../../tests/fixtures/checkpoint/00000000000000000003.checkpoint.parquet"
+        );
+
+        // The commits are contiguous around the later checkpoint, so timestamp lookup can still
+        // select the first one. Rename after writing to give them small, distinct timestamps.
+        const PIN: i64 = 4_989_960;
+        for (version, contents) in [
+            (
+                1,
+                include_str!("../../tests/fixtures/checkpoint/00000000000000000002.jsonl"),
+            ),
+            (
+                2,
+                include_str!("../../tests/fixtures/checkpoint/00000000000000000003.jsonl"),
+            ),
+            (
+                3,
+                include_str!("../../tests/fixtures/checkpoint/00000000000000000004.jsonl"),
+            ),
+        ] {
+            write_commit(root, version, contents);
+            let new_version = PIN - 1 + version as i64;
+            fs::rename(
+                log.join(format!("{version:020}.json")),
+                log.join(format!("{new_version:020}.json")),
+            )
+            .unwrap();
+        }
+        fs::write(
+            log.join(format!("{:020}.checkpoint.parquet", PIN + 1)),
+            checkpoint,
+        )
+        .unwrap();
+
+        // A checkpoint-only replay base before the gap still makes it an interior gap.
+        let older_checkpoint = log.join("00000000000000000003.checkpoint.parquet");
+        fs::write(&older_checkpoint, checkpoint).unwrap();
+        for kind in [FfiErrorKind::NOT_FOUND, FfiErrorKind::INVALID_INPUT] {
+            for (version, timestamp_ms) in [(Some(PIN), None), (None, Some(2_000_000))] {
+                const LIMIT: usize = 8;
+                let host = TestHost::with_listing_limit(LIMIT);
+                let error = schema_at(
+                    host.host(),
+                    &Request {
+                        table_uri: uri(root),
+                        version,
+                        timestamp_ms,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), kind, "{error:?}");
+                assert!(host.listings() <= LIMIT, "listings: {}", host.listings());
+            }
+            // A zero-byte checkpoint cannot provide a replay base.
+            fs::write(&older_checkpoint, "").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_historical_pin_can_span_several_listing_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("_delta_log");
+        fs::create_dir(&log).unwrap();
+        // No checkpoint hint, and no JSON commit at the checkpoint version.
+        fs::write(
+            log.join("00000000000000000003.checkpoint.parquet"),
+            include_bytes!(
+                "../../tests/fixtures/checkpoint/00000000000000000003.checkpoint.parquet"
+            ),
+        )
+        .unwrap();
+        const PIN: u64 = 2004;
+        for version in 4..=PIN {
+            write_commit(root, version, r#"{"commitInfo":{"operation":"WRITE"}}"#);
+        }
+        write_commit(
+            root,
+            PIN + 1,
+            r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["futureFeature"],"writerFeatures":["futureFeature"]}}"#,
+        );
+        let host = TestHost::with_listing_limit(4);
+        let (header, _) = schema_at(
+            host.host(),
+            &Request {
+                table_uri: uri(root),
+                version: Some(PIN as i64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(header.version, PIN as i64);
+        assert_eq!(host.listings(), 4);
+    }
+
+    #[test]
     fn column_mapping_must_be_visible_in_the_reader_protocol() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -267,6 +398,34 @@ mod tests {
         assert_eq!(resolve(root, None, None).unwrap().0.version, 3);
         let error = resolve(root, Some(0), None).unwrap_err();
         assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT, "{error:?}");
+    }
+
+    #[test]
+    fn local_snapshot_pins_accept_an_empty_path_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("table");
+        write_table(&root, "");
+        let table_uri = format!("{}//table/", uri(dir.path()));
+        let host = local_host(&table_uri);
+        for (version, timestamp_ms, expected) in [
+            (None, None, 1),
+            (Some(0), None, 0),
+            (None, Some(1_000_000), 0),
+        ] {
+            let (header, _) = unsafe {
+                plan_schema(
+                    &host.host(),
+                    &Request {
+                        table_uri: table_uri.clone(),
+                        version,
+                        timestamp_ms,
+                        ..Default::default()
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(header.version, expected);
+        }
     }
 
     #[test]
