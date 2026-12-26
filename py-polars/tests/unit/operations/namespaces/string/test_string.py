@@ -398,6 +398,77 @@ def test_str_decode_exception() -> None:
         s.str.decode("utf8")  # type: ignore[arg-type]
 
 
+def test_str_percent_encode() -> None:
+    s = pl.Series(["hello world", "a/b?c=d&e", "naïve €", "-._~AZaz09", "", None])
+
+    assert_series_equal(
+        s.str.percent_encode(),
+        pl.Series(
+            [
+                "hello%20world",
+                "a%2Fb%3Fc%3Dd%26e",
+                "na%C3%AFve%20%E2%82%AC",
+                "-._~AZaz09",
+                "",
+                None,
+            ]
+        ),
+    )
+    # Only the given ASCII characters are encoded; non-ASCII bytes always are.
+    expected = pl.Series(
+        ["hello world", "a/b?c%3Dd%26e", "na%C3%AFve %E2%82%AC", "-._~AZaz09", "", None]
+    )
+    assert_series_equal(s.str.percent_encode("&="), expected)
+    assert_series_equal(s.str.percent_encode(["&", "="]), expected)
+
+    with pytest.raises(ValueError, match="ASCII"):
+        s.str.percent_encode("é")
+
+
+def test_str_percent_encode_matches_urllib() -> None:
+    from urllib.parse import quote
+
+    values = ["hello world", "a/b?c=d&e#f", "naïve €", "~!*'()", "100%"]
+    result = pl.Series(values).str.percent_encode().to_list()
+    assert result == [quote(v, safe="") for v in values]
+
+
+def test_str_decode_percent() -> None:
+    s = pl.Series(["hello%20world", "na%C3%AFve", "%e2%82%ac", "plain", "", None])
+    assert_series_equal(
+        s.str.decode("percent"),
+        pl.Series(
+            [b"hello world", "naïve".encode(), "€".encode(), b"plain", b"", None]
+        ),
+    )
+
+    invalid = pl.Series(["%zz", "abc%", "%2", "ok%20"])
+    with pytest.raises(ComputeError, match="percent"):
+        invalid.str.decode("percent")
+    assert_series_equal(
+        invalid.str.decode("percent", strict=False),
+        pl.Series([None, None, None, b"ok "]),
+    )
+
+
+def test_str_percent_round_trip() -> None:
+    s = pl.Series(["a b&c", "naïve/x?y=1", "€uro 100%", None])
+    for characters in (None, " %&/?="):
+        encoded = s.str.percent_encode(characters)
+        assert_series_equal(encoded.str.decode("percent").cast(pl.String), s)
+
+
+def test_str_percent_lazy_schema() -> None:
+    lf = pl.LazyFrame({"a": ["x y"]}).select(
+        e=pl.col("a").str.percent_encode(),
+        d=pl.col("a").str.decode("percent"),
+    )
+    expected_schema = pl.Schema({"e": pl.String, "d": pl.Binary})
+    assert lf.collect_schema() == expected_schema
+    assert lf.collect().schema == expected_schema
+    assert_frame_equal(lf.collect(engine="streaming"), lf.collect(engine="in-memory"))
+
+
 @pytest.mark.parametrize("strict", [True, False])
 def test_str_find(strict: bool) -> None:
     df = pl.DataFrame(
