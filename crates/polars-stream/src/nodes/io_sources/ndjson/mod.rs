@@ -42,6 +42,8 @@ mod line_batch_distributor;
 mod line_batch_processor;
 mod negative_slice_pass;
 mod row_index_limit_pass;
+#[cfg(test)]
+mod tests;
 
 pub struct NDJsonFileReader {
     pub scan_source: ScanSource,
@@ -361,6 +363,14 @@ impl FileReader for NDJsonFileReader {
         let row_skipper = RowSkipper {
             cfg_n_rows_to_skip: n_rows_to_skip,
             n_rows_skipped: 0,
+            // A positive slice limit caps how much is read, unless the file has to be read to
+            // the end anyway (negative slices, or a full row count).
+            cfg_n_rows_limit: if is_negative_slice || needs_total_row_count {
+                None
+            } else {
+                limit
+            },
+            n_rows_taken: 0,
             is_line: self.chunk_reader_builder.is_line_fn(),
             reverse: is_negative_slice,
         };
