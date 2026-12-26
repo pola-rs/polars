@@ -115,9 +115,7 @@ impl Series {
                 // represented without loss of precision (top-level datetimes and
                 // durations resolve this while building, avoiding a separate pass).
                 mut dt if dt.is_nested() && dt.contains_time_unit(|_| true) => {
-                    dt.merge_finest_time_units_from(
-                        values.iter().filter(|v| !v.is_null()).map(|v| v.dtype()),
-                    );
+                    dt.merge_finest_time_units_from(values.iter().map(|v| v.dtype()));
                     dt
                 },
                 dt => dt,
@@ -889,17 +887,15 @@ fn any_values_to_list(
         _ => {
             let mut builder =
                 get_list_builder(inner_type, capacity * 5, capacity, PlSmallStr::EMPTY);
+            // (if strict, values that overflow a time unit raise, at any nesting level)
+            let rescale = strict && inner_type.contains_time_unit(|_| true);
             for av in avs {
                 match av {
                     AnyValue::List(b) => {
-                        // (if strict, values that overflow a time unit raise, at any nesting level)
-                        let rescaled;
-                        let b = if strict && inner_type.contains_time_unit(|_| true) {
-                            rescaled = b.cast_time_units_like(inner_type, true)?;
-                            &rescaled
-                        } else {
-                            b
-                        };
+                        let rescaled = rescale
+                            .then(|| b.cast_time_units_like(inner_type, true))
+                            .transpose()?;
+                        let b = rescaled.as_ref().unwrap_or(b);
                         match cast_list_values(b, inner_type, strict) {
                             Ok(casted) => builder.append_series(&casted)?,
                             Err(_) => {
@@ -955,49 +951,41 @@ fn any_values_to_array(
         polars_bail!(ComputeError: "not all elements have the specified width {width}");
     }
 
-    // This is handled downstream. The builder will choose the first non null type.
     let mut valid = true;
+    let rescale = strict && inner_type.contains_time_unit(|_| true);
     #[allow(unused_mut)]
-    let mut out: ArrayChunked = if inner_type == &DataType::Null {
-        avs.iter()
-            .map(|av| match av {
-                AnyValue::List(b) | AnyValue::Array(b, _) if !strict && b.len() != width => None,
-                AnyValue::List(b) | AnyValue::Array(b, _) => to_arr(b),
-                AnyValue::Null => None,
+    let mut out: ArrayChunked = avs
+        .iter()
+        .map(|av| -> PolarsResult<_> {
+            let b = match av {
+                AnyValue::List(b) | AnyValue::Array(b, _) if !strict && b.len() != width => {
+                    return Ok(None);
+                },
+                AnyValue::List(b) | AnyValue::Array(b, _) => b,
+                AnyValue::Null => return Ok(None),
                 _ => {
                     valid = false;
-                    None
+                    return Ok(None);
                 },
-            })
-            .collect_ca_with_dtype(PlSmallStr::EMPTY, target_dtype.clone())
-    }
-    // Make sure that wrongly inferred AnyValues don't deviate from the datatype.
-    else {
-        avs.iter()
-            .map(|av| match av {
-                AnyValue::List(b) | AnyValue::Array(b, _) if !strict && b.len() != width => None,
-                AnyValue::List(b) | AnyValue::Array(b, _) => {
-                    if b.dtype() == inner_type {
-                        to_arr(b)
-                    } else {
-                        let s = match cast_list_values(b, inner_type, strict) {
-                            Ok(out) => out,
-                            Err(_) => {
-                                valid = false;
-                                Series::full_null(b.name().clone(), b.len(), inner_type)
-                            },
-                        };
-                        to_arr(&s)
-                    }
-                },
-                AnyValue::Null => None,
-                _ => {
+            };
+            // A null inner dtype is inferred by the builder from the first non-null value.
+            if inner_type == &DataType::Null || b.dtype() == inner_type {
+                return Ok(to_arr(b));
+            }
+            let rescaled = rescale
+                .then(|| b.cast_time_units_like(inner_type, true))
+                .transpose()?;
+            let b = rescaled.as_ref().unwrap_or(b);
+            let s = match cast_list_values(b, inner_type, strict) {
+                Ok(s) => s,
+                Err(_) => {
                     valid = false;
-                    None
+                    Series::full_null(b.name().clone(), b.len(), inner_type)
                 },
-            })
-            .collect_ca_with_dtype(PlSmallStr::EMPTY, target_dtype.clone())
-    };
+            };
+            Ok(to_arr(&s))
+        })
+        .try_collect_ca_with_dtype(PlSmallStr::EMPTY, target_dtype.clone())?;
 
     if strict && !valid {
         polars_bail!(SchemaMismatch: "unexpected value while building Series of type {:?}", target_dtype);

@@ -905,7 +905,9 @@ impl DataType {
             (Duration(tu), Duration(other_tu)) => *tu = pick(*tu, *other_tu),
             (List(inner), List(other_inner)) => inner.merge_time_units(other_inner, pick),
             #[cfg(feature = "dtype-array")]
-            (Array(inner, _), Array(other_inner, _)) => inner.merge_time_units(other_inner, pick),
+            (Array(inner, _), Array(other_inner, _))
+            | (List(inner), Array(other_inner, _))
+            | (Array(inner, _), List(other_inner)) => inner.merge_time_units(other_inner, pick),
             #[cfg(feature = "dtype-struct")]
             (Struct(fields), Struct(other_fields)) => {
                 for (name, dtype) in Arc::make_mut(fields).iter_mut() {

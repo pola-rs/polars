@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import zoneinfo
 from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
+from decimal import Decimal
 from importlib import resources
 from itertools import permutations
 from pathlib import Path
@@ -342,7 +343,7 @@ def test_series_init_pandas_outside_nanosecond_range() -> None:
     # ...unless they cannot be expressed as milliseconds either
     with pytest.raises(
         InvalidOperationError,
-        match=r"conversion from `Timestamp\[s\]` to `datetime\[ms\]` failed",
+        match=r"conversion from `datetime64\[s\]` to `datetime\[ms\]` failed",
     ):
         pl.Series([pd.Timestamp(np.datetime64(2**63 - 1, "s"))])
 
@@ -509,6 +510,42 @@ def test_series_init_pandas_timestamp_out_of_datetime_range() -> None:
         pl.Series([ts], dtype=pl.Datetime("ns"))
     result = pl.Series([ts], dtype=pl.Datetime("ns"), strict=False)
     assert_series_equal(result, pl.Series([None], dtype=pl.Datetime("ns")))
+
+
+@pytest.mark.parametrize(
+    "tz", [None, UTC, dateutil.tz.tzutc(), dateutil.tz.tzoffset(None, 3600)]
+)
+def test_series_temporal_overflow_timezone(tz: tzinfo | None) -> None:
+    overflow = pd.Timestamp(np.datetime64(2**62, "s"), tz=tz)
+    cases: list[tuple[pd.Timestamp, pl.Datetime | None]] = [
+        (overflow, None),
+        (overflow, pl.Datetime("ms")),
+        (pd.Timestamp(year=3000, month=1, day=1, tz=tz), pl.Datetime("ns")),
+    ]
+    for value, dtype in cases:
+        unit = dtype.time_unit if dtype else "ms"
+        assert_series_equal(
+            pl.Series([None, value], dtype=dtype, strict=False),
+            pl.Series([None, None], dtype=pl.Datetime(unit, "UTC" if tz else None)),
+        )
+
+
+@pytest.mark.parametrize(
+    ("values", "dtype"),
+    [
+        ([time(1)], pl.Datetime("ns")),
+        (["1d"], pl.Duration("ns")),
+        ([Decimal("1.5")], pl.Datetime("ns")),
+    ],
+)
+def test_series_init_time_unit_dtype_values_without_unit(
+    values: list[Any], dtype: pl.DataType
+) -> None:
+    # values without a time unit are not silently returned as another dtype
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="expected duration or datetime"
+    ):
+        pl.Series(values, dtype=dtype)
 
 
 def test_series_init_pandas_timestamp_out_of_datetime_range_time_zone() -> None:
@@ -730,20 +767,80 @@ def test_series_from_numpy_temporal_scalars_other_units() -> None:
 
 
 @pytest.mark.parametrize(
-    ("value", "msg"),
+    ("value", "msg", "dtype"),
     [
-        (np.datetime64(2**62, "s"), r"`datetime64\[s\]` to `datetime\[ms\]`"),
-        (np.datetime64(2**40, "D"), r"`datetime64\[D\]` to `date`"),
-        (np.datetime64(2**62, ("ms", 10)), r"`datetime64\[10ms\]` to `datetime\[ms\]`"),
-        (np.timedelta64(2**62, "s"), r"`timedelta64\[s\]` to `duration\[ms\]`"),
+        (
+            np.datetime64(2**62, "s"),
+            r"`datetime64\[s\]` to `datetime\[ms\]` failed",
+            pl.Datetime("ms"),
+        ),
+        (np.datetime64(2**40, "D"), r"`datetime64\[D\]` to `date` failed", pl.Date),
+        (
+            np.datetime64(2**62, ("ms", 10)),
+            r"`datetime64\[10ms\]` to `datetime\[ms\]` failed",
+            pl.Datetime("ms"),
+        ),
+        (
+            np.timedelta64(2**62, "s"),
+            r"`timedelta64\[s\]` to `duration\[ms\]` failed",
+            pl.Duration("ms"),
+        ),
     ],
 )
 def test_series_from_numpy_temporal_scalars_out_of_range(
-    value: np.datetime64 | np.timedelta64, msg: str
+    value: np.datetime64 | np.timedelta64, msg: str, dtype: PolarsDataType
 ) -> None:
     # (consistent with pandas `Timestamp`/`Timedelta` values that are out of range)
-    with pytest.raises(InvalidOperationError, match=rf"conversion from {msg} failed"):
+    with pytest.raises(InvalidOperationError, match=msg):
         pl.Series([value])
+
+    # (non-strict construction makes them null, with the dtype of their unit)
+    result = pl.Series([value], strict=False)
+    assert_series_equal(result, pl.Series([None], dtype=dtype))
+
+    # (whereas NaT values alone are just nulls, whatever `strict` is)
+    nat = np.array(["NaT"], dtype=value.dtype)[0]
+    for strict in (True, False):
+        assert pl.Series([nat], strict=strict).dtype == pl.Null
+
+
+def test_series_numpy_temporal_beyond_calendar_range() -> None:
+    assert pl.Series([np.datetime64(2**62, "ms")]).cast(pl.Int64).item() == 2**62
+    assert pl.Series([np.datetime64(2**30, "D")]).cast(pl.Int32).item() == 2**30
+
+
+@pytest.mark.parametrize(
+    ("numpy_type", "pandas_type", "dtype"),
+    [
+        (np.datetime64, pd.Timestamp, pl.Datetime),
+        (np.timedelta64, pd.Timedelta, pl.Duration),
+    ],
+)
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("as_pandas", [False, True])
+def test_series_temporal_overflow_inference(
+    numpy_type: Any, pandas_type: Any, dtype: Any, partial: bool, as_pandas: bool
+) -> None:
+    other = numpy_type(1 if partial else 2**62, "s")
+    values = [
+        numpy_type(2**62, ("us", 10)),
+        numpy_type("NaT", "D"),
+        numpy_type("NaT", "M"),
+        pandas_type(other) if as_pandas else other,
+    ]
+    expected = pl.Series([None, None, None, 1_000_000 if partial else None]).cast(
+        dtype("us")
+    )
+    for ordered, want in ((values, expected), (values[::-1], expected.reverse())):
+        for result in (
+            pl.Series(ordered, strict=False),
+            pl.Series([ordered], strict=False).explode(),
+            pl.from_dicts([{"t": v} for v in ordered], strict=False)["t"],
+            pl.from_records(
+                [(v,) for v in ordered], orient="row", strict=False
+            ).to_series(),
+        ):
+            assert_series_equal(result.rename(""), want)
 
 
 # Newer NumPy versions deprecate values without a unit.

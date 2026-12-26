@@ -11,7 +11,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::PySeries;
-use crate::conversion::any_value::py_object_to_any_value;
+use crate::conversion::any_value::{merge_temporal_dtype, py_object_to_any_value_with_dtype};
 use crate::conversion::{Wrap, py_int_to_u128};
 use crate::error::PyPolarsErr;
 use crate::interop::arrow::to_rust::array_to_rust;
@@ -245,17 +245,32 @@ fn convert_to_avs(
     allow_object: bool,
     dtype: Option<&DataType>,
     time_unit: Option<TimeUnit>,
-) -> PyResult<Vec<AnyValue<'static>>> {
+) -> PyResult<(Vec<AnyValue<'static>>, DataType)> {
     // (pre-sized, as collecting `PyResult`s would discard the size hint)
     let mut avs = Vec::with_capacity(values.len().unwrap_or(0));
+    let mut overflow = DataType::Null;
     for v in values.try_iter()? {
-        let av = py_object_to_any_value(&(v?).as_borrowed(), strict, allow_object, dtype)?;
+        let av =
+            py_object_to_any_value_with_dtype(&v?, strict, allow_object, dtype, &mut overflow)?;
         avs.push(match time_unit {
-            Some(tu) => av.cast_time_unit(tu, strict).map_err(PyPolarsErr::from)?,
+            Some(tu) => {
+                let source = if strict { DataType::Null } else { av.dtype() };
+                let av = av.cast_time_unit(tu, strict).map_err(PyPolarsErr::from)?;
+                if av.is_null() {
+                    merge_temporal_dtype(&mut overflow, &source).map_err(PyPolarsErr::from)?;
+                }
+                av
+            },
             None => av,
         });
     }
-    Ok(avs)
+    if let Some(tu) = time_unit {
+        match &mut overflow {
+            DataType::Datetime(unit, _) | DataType::Duration(unit) => *unit = tu,
+            _ => {},
+        }
+    }
+    Ok((avs, overflow))
 }
 
 /// Error for a failed (strict) Series construction from AnyValues.
@@ -286,9 +301,16 @@ impl PySeries {
         let any_values_result =
             convert_to_avs(values, strict, true, None, time_unit.map(|tu| tu.0));
 
-        let result = any_values_result.and_then(|avs| {
-            let s = Series::from_any_values(name.into(), avs.as_slice(), strict)
-                .map_err(construction_error)?;
+        let result = any_values_result.and_then(|(avs, overflow)| {
+            let s = if overflow == DataType::Null {
+                Series::from_any_values(name.into(), &avs, strict)
+            } else {
+                let mut dtype = polars_core::utils::any_values_to_supertype(&avs)
+                    .map_err(construction_error)?;
+                merge_temporal_dtype(&mut dtype, &overflow).map_err(construction_error)?;
+                Series::from_any_values_and_dtype(name.into(), &avs, &dtype, strict)
+            }
+            .map_err(construction_error)?;
             Ok(s.into())
         });
 
@@ -313,7 +335,7 @@ impl PySeries {
         dtype: Wrap<DataType>,
         strict: bool,
     ) -> PyResult<Self> {
-        let avs = convert_to_avs(values, strict, false, Some(&dtype.0), None)?;
+        let (avs, _) = convert_to_avs(values, strict, false, Some(&dtype.0), None)?;
         let s = Series::from_any_values_and_dtype(name.into(), avs.as_slice(), &dtype.0, strict)
             .map_err(construction_error)?;
         Ok(s.into())
