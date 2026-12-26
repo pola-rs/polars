@@ -2756,12 +2756,12 @@ class IcebergSinkState:
         if verbose:
             eprint(f"IcebergSinkState[commit]: mode: '{self.mode}'")
 
-        from polars.io.iceberg._credentials import refresh_file_io
+        from polars.io.iceberg._credentials import renew_file_io
 
         table = self.table()
         # The manifests are written with the table's FileIO, whose vended credentials
         # may have expired while the data was written.
-        refresh_file_io(table)
+        renew_file_io(table)
 
         try:
             self._commit(table, sinked_files, verbose=verbose)
@@ -3414,14 +3414,14 @@ class IcebergSinkState:
         """
         from pyiceberg.exceptions import NoSuchTableError
 
-        from polars.io.iceberg._credentials import refresh_file_io
+        from polars.io.iceberg._credentials import renew_file_io
 
         table = self.table()
         try:
             current = table.catalog.load_table(table.name())
             if _landed(current, table, self.sink_uuid_str):
                 return True
-            refresh_file_io(table, current)
+            renew_file_io(table, current)
         except NoSuchTableError:
             return missing_table
         except Exception:

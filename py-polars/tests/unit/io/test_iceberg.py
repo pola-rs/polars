@@ -6664,35 +6664,213 @@ def test_sink_iceberg_commit_renews_file_io(
 
     # The table's FileIO is kept while its credentials are valid.
     file_io = tbl.io
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io is file_io
+
+    # Unless the caller cannot renew them underway.
+    credentials.renew_file_io(tbl, force=True)
+    assert tbl.io is not file_io
+    file_io = tbl.io
 
     # A catalog that cannot be reached leaves it as it is.
     clock.now = now + 3600
     load_table = catalog.load_table
     plmonkeypatch.setattr(catalog, "load_table", lambda identifier: 1 / 0)
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io is file_io
 
     # A table the caller loaded already is not loaded again.
     catalog.properties.update(_gcs_vended_properties("t2", now + 7200))
-    credentials.refresh_file_io(tbl, load_table(tbl.name()))
+    credentials.renew_file_io(tbl, load_table(tbl.name()))
     assert tbl.io.properties["gcs.oauth2.token"] == "t2"
 
     plmonkeypatch.setattr(catalog, "load_table", load_table)
     clock.now = now + 7200
     catalog.properties.update(_gcs_vended_properties("t3", now + 9000))
-    credentials.refresh_file_io(tbl)
+    credentials.renew_file_io(tbl)
     assert tbl.io.properties["gcs.oauth2.token"] == "t3"
 
+    # Only the credentials are renewed: a FileIO of another object store or type
+    # is not taken over. Files listed with the one may be deleted with the other.
+    file_io = tbl.io
+    clock.now = now + 9000
+    catalog.properties.update(_gcs_vended_properties("t4", now + 9900))
+    for key, value in (
+        ("gcs.service.host", "http://other:4443"),
+        ("py-io-impl", "pyiceberg.io.fsspec.FsspecFileIO"),
+    ):
+        catalog.properties[key] = value
+        assert load_table(tbl.name()).io.properties["gcs.oauth2.token"] == "t4"
+        credentials.renew_file_io(tbl)
+        assert tbl.io is file_io
+        del catalog.properties[key]
+    # Properties of the catalog itself may change.
+    catalog.properties.update(
+        {**_gcs_vended_properties("t5", now + 9900), "token": "new"}
+    )
+    credentials.renew_file_io(tbl)
+    assert tbl.io.properties["gcs.oauth2.token"] == "t5"
+
     # The sink does so before it commits: manifests are written with the FileIO.
-    refreshed: list[pyiceberg.table.Table] = []
-    plmonkeypatch.setattr(credentials, "refresh_file_io", refreshed.append)
+    renewed: list[pyiceberg.table.Table] = []
+    plmonkeypatch.setattr(credentials, "renew_file_io", renewed.append)
     tbl, _ = new_iceberg_table(
         tmp_path / "b", schema=IcebergSchema(NestedField(1, "a", LongType()))
     )
     pl.LazyFrame({"a": [1]}).sink_iceberg(tbl, mode="append")
-    assert [t is tbl for t in refreshed] == [True]
+    assert [t is tbl for t in renewed] == [True]
+
+
+@pytest.mark.write_disk
+def test_renewing_file_io(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
+    import polars.io.iceberg._credentials as credentials
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    tbl, catalog = _vended_table(
+        tmp_path, _gcs_vended_properties("t1", now + 3600), "gs"
+    )
+    loaded = tbl.io
+    file_io = credentials.renewing_file_io(tbl)
+
+    def token() -> str:
+        return str(file_io.renewed().properties["gcs.oauth2.token"])
+
+    # The table's own FileIO, while its credentials are valid.
+    assert file_io.renewed() is loaded
+
+    # Renewed on use, before they expire.
+    catalog.properties.update(_gcs_vended_properties("t2", now + 7200))
+    clock.now = now + 3600 - 30
+    assert token() == "t2"
+    assert file_io.properties["gcs.oauth2.token"] == "t2"
+    assert file_io.renewed() is tbl.io
+
+    # A catalog that cannot be reached is asked again after a while, not at every use.
+    clock.now = now + 7200 - 30
+    loads: list[Any] = []
+    load_table = catalog.load_table
+
+    def unreachable(identifier: Any) -> Any:
+        loads.append(identifier)
+        raise ConnectionError
+
+    plmonkeypatch.setattr(catalog, "load_table", unreachable)
+    assert token() == "t2"
+    assert token() == "t2"
+    assert len(loads) == 1
+    clock.now += 10
+    assert token() == "t2"
+    assert len(loads) == 2
+
+    # But again once the credentials expire, if that is sooner: the catalog may be
+    # back by then.
+    clock.now = now + 7200 - 4
+    assert token() == "t2"
+    assert len(loads) == 3
+    clock.now = now + 7200 - 1
+    assert token() == "t2"
+    assert len(loads) == 3
+    clock.now = now + 7200
+    assert token() == "t2"
+    assert len(loads) == 4
+
+    # A failure that takes long is not repeated at every use: the wait starts after
+    # the attempt.
+    def slow(identifier: Any) -> Any:
+        clock.now += 30
+        return unreachable(identifier)
+
+    plmonkeypatch.setattr(catalog, "load_table", slow)
+    clock.now += 10
+    assert token() == "t2"
+    assert token() == "t2"
+    assert len(loads) == 5
+
+    # A step that cannot renew them underway starts with new ones.
+    plmonkeypatch.setattr(catalog, "load_table", load_table)
+    clock.now = now
+    catalog.properties.update(_gcs_vended_properties("t3", now + 9000))
+    assert token() == "t2"
+    assert file_io.renewed(force=True).properties["gcs.oauth2.token"] == "t3"
+
+
+def _azure_vended_table(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, properties: dict[str, str]
+) -> tuple[pyiceberg.table.Table, SqlCatalog]:
+    """An Azure table with PyIceberg's own FileIO for it; only `adlfs` is stubbed."""
+    plmonkeypatch.setitem(sys.modules, "adlfs", Mock())
+    tbl, catalog = _vended_table(
+        tmp_path,
+        {**properties, "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"},
+        "abfss",
+    )
+    tbl.metadata = tbl.metadata.model_copy(
+        update={"location": "abfss://c@acct.dfs.core.windows.net/t"}
+    )
+    return tbl, catalog
+
+
+def _sas_vended_properties(
+    token: str, expires_at: int, *accounts: str
+) -> dict[str, str]:
+    """SAS tokens per account, or a single one if no `accounts` are given."""
+    suffixes = [f".{account}.dfs.core.windows.net" for account in accounts] or [""]
+    return {
+        k: v
+        for suffix in suffixes
+        for k, v in (
+            (f"adls.sas-token{suffix}", token),
+            (f"adls.sas-token-expires-at-ms{suffix}", str(expires_at * 1000)),
+        )
+    }
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("accounts", [(), ("acct",), ("other", "acct")])
+def test_renew_file_io_azure_after_use(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, accounts: tuple[str, ...]
+) -> None:
+    from polars.io.iceberg._credentials import renew_file_io
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    tbl, catalog = _azure_vended_table(
+        tmp_path, plmonkeypatch, _sas_vended_properties("t1", now + 3600, *accounts)
+    )
+
+    # PyIceberg sets `adls.account-name` in the properties of a FileIO it uses. The
+    # reloaded table's does not have it yet.
+    tbl.io.new_input(f"{tbl.location()}/metadata/m.avro")
+    clock.now = now + 3600
+    renewed = _sas_vended_properties("t2", now + 7200, *accounts)
+    catalog.properties.update(renewed)
+    renew_file_io(tbl)
+    assert renewed.items() <= tbl.io.properties.items()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("used", [False, True])
+def test_renew_file_io_azure_other_account(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, used: bool
+) -> None:
+    from polars.io.iceberg._credentials import renew_file_io
+
+    now = int(datetime.now().timestamp())
+    clock = _fixed_clock(plmonkeypatch, now)
+    vended = _sas_vended_properties("t1", now + 3600, "acct")
+    tbl, catalog = _azure_vended_table(tmp_path, plmonkeypatch, vended)
+    file_io = tbl.io
+    if used:
+        file_io.new_input(f"{tbl.location()}/metadata/m.avro")
+
+    # PyIceberg accesses the account of the SAS token, not that of the location.
+    clock.now = now + 3600
+    for key in vended:
+        del catalog.properties[key]
+    catalog.properties.update(_sas_vended_properties("t2", now + 7200, "other"))
+    renew_file_io(tbl)
+    assert tbl.io is file_io
 
 
 @pytest.mark.write_disk
