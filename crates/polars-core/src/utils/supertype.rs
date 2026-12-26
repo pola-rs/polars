@@ -575,6 +575,11 @@ pub fn get_supertype_with_options(
                     _ => Some(Unknown(UnknownKind::Any))
                 }
             },
+            #[cfg(feature = "dtype-extension")]
+            (Extension(l_typ, l_storage), Extension(r_typ, r_storage)) if l_storage == r_storage => {
+                let canonical = l_typ.canonicalize();
+                (canonical == r_typ.canonicalize()).then(|| Extension(canonical, l_storage.clone()))
+            },
             _ => None,
         }
     }

@@ -34,6 +34,24 @@ pub trait ExtensionTypeImpl: 'static + Send + Sync + Any {
     fn dyn_eq(&self, other: &dyn ExtensionTypeImpl) -> bool;
     fn dyn_hash(&self) -> u64;
 
+    /// FIXME: Same as in python, should I repeat or refer?
+    ///
+    /// The canonical form of this extension type.
+    /// Defaults to the instance itself.
+    ///
+    /// The canonical form is the supertype of two different extension types with equal storage types and equal
+    /// canonical forms.
+    ///
+    /// Implementations must guarantee the following (not checked):
+    /// - Instances with equal canonical forms must be interchangeable.
+    ///   Storage values have the same meaning as the original under the canonical form.
+    /// - The canonical form of a canonical form is itself.
+    ///
+    /// This is called whenever two different extension types meet, so it must be cheap.
+    fn dyn_canonicalize(&self) -> Box<dyn ExtensionTypeImpl> {
+        self.dyn_clone()
+    }
+
     /// Display representation of the extension type.
     ///
     /// Should be a short string representation, lowercase. For example: str, datetime[ms].
@@ -89,5 +107,10 @@ impl ExtensionTypeInstance {
 
     pub fn serialize_metadata(&self) -> Option<Cow<'_, str>> {
         self.0.serialize_metadata()
+    }
+
+    /// See [`ExtensionTypeImpl::dyn_canonicalize`].
+    pub fn canonicalize(&self) -> Self {
+        Self(self.0.dyn_canonicalize())
     }
 }
