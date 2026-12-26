@@ -438,6 +438,7 @@ pub(super) fn finish_page(
                     "The page header type is a v1 data page but the v1 data header is empty",
                 )
             })?;
+            validate_data_page_num_values(header.num_values)?;
 
             if do_verbose {
                 eprintln!(
@@ -462,6 +463,19 @@ pub(super) fn finish_page(
                     "The page header type is a v2 data page but the v2 data header is empty",
                 )
             })?;
+            validate_data_page_num_values(header.num_values)?;
+            if header.num_nulls < 0 {
+                return Err(ParquetError::oos(format!(
+                    "A data page has a negative number of nulls ({})",
+                    header.num_nulls
+                )));
+            }
+            if header.num_nulls > header.num_values {
+                return Err(ParquetError::oos(format!(
+                    "A data page declares more nulls ({}) than values ({})",
+                    header.num_nulls, header.num_values
+                )));
+            }
 
             if do_verbose {
                 println!(
@@ -481,6 +495,16 @@ pub(super) fn finish_page(
             )))
         },
     }
+}
+
+/// Rejects a negative page-header `num_values` before it is cast to `usize` for decoding.
+fn validate_data_page_num_values(num_values: i32) -> ParquetResult<()> {
+    if num_values < 0 {
+        return Err(ParquetError::oos(format!(
+            "A data page has a negative number of values ({num_values})"
+        )));
+    }
+    Ok(())
 }
 
 /// The number of values of a data page, or 0 for other pages. Errors if it is negative, as the

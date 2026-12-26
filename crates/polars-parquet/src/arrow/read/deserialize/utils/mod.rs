@@ -988,7 +988,7 @@ pub(crate) fn filter_from_range(rng: Range<usize>) -> Bitmap {
 }
 
 pub(crate) fn decode_hybrid_rle_into_bitmap(
-    mut page_validity: HybridRleDecoder<'_>,
+    page_validity: &mut HybridRleDecoder<'_>,
     limit: Option<usize>,
     bitmap: &mut BitmapBuilder,
 ) -> ParquetResult<()> {
@@ -1057,6 +1057,11 @@ pub(crate) fn decode_page_validity(
         return Ok(None);
     }
 
-    decode_hybrid_rle_into_bitmap(page_validity, None, &mut bm)?;
+    decode_hybrid_rle_into_bitmap(&mut page_validity, None, &mut bm)?;
+    if page_validity.len() != 0 {
+        return Err(ParquetError::oos(
+            "decoded definition levels do not match num_values in the page header",
+        ));
+    }
     Ok(Some(bm.freeze()))
 }

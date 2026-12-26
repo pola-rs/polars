@@ -77,11 +77,11 @@ impl<'a> utils::StateTranslation<'a, BooleanDecoder> for StateTranslation<'a> {
 }
 
 fn decode_required_rle(
-    values: HybridRleDecoder<'_>,
+    mut values: HybridRleDecoder<'_>,
     limit: Option<usize>,
     target: &mut BitmapBuilder,
 ) -> ParquetResult<()> {
-    decode_hybrid_rle_into_bitmap(values, limit, target)?;
+    decode_hybrid_rle_into_bitmap(&mut values, limit, target)?;
     Ok(())
 }
 

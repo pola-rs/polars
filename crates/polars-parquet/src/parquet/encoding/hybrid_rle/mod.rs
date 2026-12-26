@@ -92,7 +92,11 @@ impl<'a> HybridRleDecoder<'a> {
         }
 
         if self.data.is_empty() {
-            return Ok(None);
+            // `num_values` comes from the page header; short Hybrid RLE data must not
+            // silently stop or invent values (that used to panic or abort later).
+            return Err(ParquetError::oos(
+                "Hybrid RLE data has fewer values than declared by the page header",
+            ));
         }
 
         let (indicator, consumed) = uleb128::decode(self.data);
@@ -149,7 +153,9 @@ impl<'a> HybridRleDecoder<'a> {
         }
 
         if self.data.is_empty() {
-            return Ok(None);
+            return Err(ParquetError::oos(
+                "Hybrid RLE data has fewer values than declared by the page header",
+            ));
         }
 
         let (indicator, consumed) = uleb128::decode(self.data);
@@ -352,5 +358,25 @@ mod tests {
 
         assert_eq!(result, vec![0; 100]);
         Ok(())
+    }
+
+    #[test]
+    fn rejects_fewer_values_than_declared() {
+        // One RLE run of a single value; asking for two values must error instead of
+        // silently stopping (which used to panic later when slicing validity).
+        let data = [2, 1]; // indicator run_length=1, value=1, num_bits=1
+        let decoder = HybridRleDecoder::new(&data, 1, 2);
+        let err = decoder.collect().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("fewer values than declared by the page header"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_data_with_positive_bit_width() {
+        let decoder = HybridRleDecoder::new(&[], 1, 3);
+        assert!(decoder.collect().is_err());
     }
 }

@@ -2322,7 +2322,7 @@ def test_read_parquet_struct_with_missing_levels_raises(tmp_path: Path) -> None:
     path.write_bytes(data)
     _assert_reads_raise(
         path,
-        r"page of column 's\.a' has fewer definition or repetition levels than values",
+        r"(fewer definition or repetition levels than values|fewer values than declared by the page header)",
     )
 
 
@@ -2349,6 +2349,45 @@ def test_read_parquet_struct_chunk_shorter_than_row_group_raises(
     assert [metadata.row_group(0).column(i).num_values for i in (0, 1)] == [1000, 999]
     # A full read names the column, a prefiltered one the Parquet column of its field.
     _assert_reads_raise(path, r"column 's(\.a)?' has 999 rows where 1000 were expected")
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.6"])
+@pytest.mark.parametrize(
+    ("corrupt", "match"),
+    [
+        # Issue #31706: zigzag bit flips on page-header `num_values`.
+        (0x02, r"(fewer values than declared|do not match num_values|holds \d+ of its)"),
+        (0x01, r"negative number of values"),
+    ],
+)
+def test_read_parquet_corrupt_page_num_values_raises_31706(
+    version: str, corrupt: int, match: str, tmp_path: Path
+) -> None:
+    path = tmp_path / "corrupt_num_values.parquet"
+    pq.write_table(
+        pa.table({"v": pa.array(range(1000), pa.int64())}),
+        path,
+        use_dictionary=False,
+        compression="none",
+        write_statistics=False,
+        data_page_version=version,
+    )
+    data = bytearray(path.read_bytes())
+    i = pq.ParquetFile(path).metadata.row_group(0).column(0).data_page_offset
+    for _ in range(3):
+        assert data[i] == 0x15
+        i += 1
+        while data[i] & 0x80:
+            i += 1
+        i += 1
+    assert data[i] in (0x2C, 0x5C)  # data_page_header / data_page_header_v2
+    assert data[i + 1] == 0x15  # num_values
+    data[i + 2] ^= corrupt
+    path.write_bytes(data)
+    with pytest.raises(pl.exceptions.ComputeError, match=match):
+        pl.read_parquet(path)
+    with pytest.raises(pl.exceptions.ComputeError, match=match):
+        pl.scan_parquet(path).collect()
 
 
 @pytest.mark.parametrize("dictionary", [False, True])
