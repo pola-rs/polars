@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
-from polars.exceptions import ShapeError
+from polars.exceptions import InvalidOperationError, ShapeError
 from polars.testing import assert_frame_equal
 
 
@@ -151,6 +151,26 @@ def test_str_zfill_wrong_length() -> None:
     df = pl.DataFrame({"num": ["-10", "-1", "0"]})
     with pytest.raises(ShapeError):
         df.select(pl.col("num").str.zfill(pl.Series([1, 2])))
+
+
+def test_str_zfill_large_width() -> None:
+    values = ["1", "-1", "+1"]
+    width = 65_538
+    result = pl.Series(values).str.zfill(width)
+    assert result.to_list() == [value.zfill(width) for value in values]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("text").str.zfill(2**32),
+        pl.col("text").str.pad_start(2**31, "日"),
+        pl.col("text").str.pad_end(2**31, "日"),
+    ],
+)
+def test_str_padding_length_limit(expr: pl.Expr) -> None:
+    with pytest.raises(InvalidOperationError, match="padded string exceeds"):
+        pl.DataFrame({"text": ["é"]}).select(expr)
 
 
 def test_pad_end_unicode() -> None:
