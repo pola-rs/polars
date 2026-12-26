@@ -714,6 +714,12 @@ def test_filter_reaches_timestamps_without_time_zone(
     assert_frame_equal(result.collect(), df[2:])
 
 
+def test_text_with_utc_offset_as_timestamp(t: pl.DataFrame) -> None:
+    df = in_zone(t, "ts", UTC)
+    query = "SELECT id FROM self WHERE CAST(CAST(ts AS VARCHAR) AS TIMESTAMP) = ts"
+    assert df.sql(query)["id"].to_list() == [1, 2, 4]
+
+
 @pytest.mark.parametrize("how", ["INNER", "LEFT", "RIGHT", "FULL"])
 @pytest.mark.parametrize(("left", "right"), [(SYDNEY, UTC), (UTC, NAIVE), (NAIVE, UTC)])
 def test_natural_join_time_zone_as_using(

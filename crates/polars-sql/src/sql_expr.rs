@@ -436,6 +436,11 @@ fn parse_string_as_temporal(expr: Expr, dtype: &DataType, strict: bool) -> Optio
         },
         DataType::Time => expr.str().to_time(options),
         DataType::Datetime(tu, tz) => read_year_first(expr, false, strict, |e, options| {
+            // The text of a UTC timestamp has an offset, which a naive one ignores.
+            let e = match tz {
+                None => e.str().strip_suffix(lit("+00:00")),
+                Some(_) => e,
+            };
             e.str()
                 .to_datetime(Some(*tu), tz.clone(), options, lit("latest"))
         }),
