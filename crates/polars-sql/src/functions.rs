@@ -49,9 +49,9 @@ use crate::literal_folding::fold_scalar;
 use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
     decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
-    null_reading, numeric_length, order_by_sort_options, parse_extract_date_part, parse_sql_array,
-    parse_sql_expr, read_temporal_strings, read_year_first, resolve_expr_dtype, sql_binary,
-    sql_position, substring_offset, temporal_string_as,
+    null_reading, numeric_length, order_by_sort_options, parse_extract_date_part,
+    parse_naive_timestamp, parse_sql_array, parse_sql_expr, read_temporal_strings, read_year_first,
+    resolve_expr_dtype, sql_binary, sql_position, substring_offset, temporal_string_as,
 };
 use crate::sql_visitors::{contains_random, grouping_call_args};
 use crate::time_zones::{
@@ -2120,12 +2120,13 @@ impl SQLFunctionVisitor<'_> {
                 })
             },
             ToTimestamp => self.visit_parse_template("TO_TIMESTAMP", true, false, |e, options| {
-                e.str().to_datetime(
-                    Some(TimeUnit::Microseconds),
-                    None,
-                    options,
-                    lit("latest"),
-                )
+                let time_unit = Some(TimeUnit::Microseconds);
+                match options.format {
+                    None => parse_naive_timestamp(e, time_unit, options),
+                    Some(_) => e
+                        .str()
+                        .to_datetime(time_unit, None, options, lit("latest")),
+                }
             }),
 
             // ----
@@ -2470,7 +2471,7 @@ impl SQLFunctionVisitor<'_> {
                 let args = extract_args(function)?;
                 match args.len() {
                     1 => self.visit_year_first(false, |e, options| {
-                        e.str().to_datetime(None, None, options, lit("latest"))
+                        parse_naive_timestamp(e, None, options)
                     }),
                     2 => self
                         .visit_binary(|e, fmt| e.str().to_datetime(None, None, fmt, lit("latest"))),

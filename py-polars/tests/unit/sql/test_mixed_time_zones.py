@@ -719,6 +719,20 @@ def test_text_with_utc_offset_as_timestamp(t: pl.DataFrame) -> None:
     query = "SELECT id FROM self WHERE CAST(CAST(ts AS VARCHAR) AS TIMESTAMP) = ts"
     assert df.sql(query)["id"].to_list() == [1, 2, 4]
 
+    for parse in (
+        "CAST({} AS TIMESTAMP)",
+        "CAST({} AS TIMESTAMPTZ)",
+        "TIMESTAMP({})",
+        "TO_TIMESTAMP({})",
+    ):
+        value = parse.format(f"COALESCE(x, {UTC_LITERAL})")
+        df = pl.sql(
+            f"SELECT EXTRACT(HOUR FROM {value}) AS h "
+            "FROM (VALUES ('2020-01-01 10:00:00'), (NULL)) v(x)",
+            eager=True,
+        )
+        assert df["h"].to_list() == [10, 1]
+
 
 @pytest.mark.parametrize("how", ["INNER", "LEFT", "RIGHT", "FULL"])
 @pytest.mark.parametrize(("left", "right"), [(SYDNEY, UTC), (UTC, NAIVE), (NAIVE, UTC)])
