@@ -1803,11 +1803,14 @@ impl SQLExprVisitor<'_> {
         let Expr::Literal(LiteralValue::Scalar(scalar)) = timestamp else {
             return None;
         };
-        let (timestamp, tu) = match scalar.value() {
-            AnyValue::Datetime(timestamp, tu, None)
-            | AnyValue::DatetimeOwned(timestamp, tu, None) => (*timestamp, *tu),
+        let (timestamp, tu, zone) = match scalar.value() {
+            AnyValue::Datetime(timestamp, tu, zone) => (*timestamp, *tu, *zone),
+            AnyValue::DatetimeOwned(timestamp, tu, zone) => (*timestamp, *tu, zone.as_deref()),
             _ => return None,
         };
+        if zone.is_some_and(|zone| *zone != TimeZone::UTC) {
+            return None;
+        }
         let (op, day) = date_bound(&op, timestamp, tu)?;
         let date = date.clone();
         let day = lit(Scalar::new(DataType::Date, AnyValue::Date(day)));

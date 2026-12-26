@@ -512,7 +512,7 @@ pub struct SQLContext {
     catalog_names: Vec<RewrittenName>,
     /// The names the current statement wrote for its catalog tables, by position.
     catalog_spellings: CatalogSpellings,
-    /// The local time that `CURRENT_DATE` and friends read in the current statement, set on
+    /// The UTC time that `CURRENT_DATE` and friends read in the current statement, set on
     /// first use. Shared with the contexts of its subqueries.
     statement_time: Arc<OnceLock<NaiveDateTime>>,
     /// Whether a qualifier may only name a relation that a `FROM` declares, also before any
@@ -2374,12 +2374,12 @@ impl SQLContext {
         )
     }
 
-    /// The local time, to microseconds, that `CURRENT_DATE` and friends read in the current
+    /// The UTC time, to microseconds, that `CURRENT_DATE` and friends read in the current
     /// statement.
     pub(crate) fn statement_time(&self) -> NaiveDateTime {
         *self
             .statement_time
-            .get_or_init(|| chrono::Local::now().naive_local().trunc_subsecs(6))
+            .get_or_init(|| chrono::Utc::now().naive_utc().trunc_subsecs(6))
     }
 
     /// Add a function registry to the SQLContext.

@@ -381,23 +381,29 @@ pub(crate) enum PolarsSQLFunctions {
     // Temporal functions
     // ----
     /// SQL 'current_date' function.
-    /// Returns the local date at the start of the statement.
+    /// Returns the UTC date at the start of the statement.
     /// ```sql
     /// SELECT CURRENT_DATE;
     /// ```
     CurrentDate,
     /// SQL 'current_time' function (alias: 'localtime').
-    /// Returns the local time at the start of the statement.
+    /// Returns the UTC time at the start of the statement.
     /// ```sql
     /// SELECT CURRENT_TIME;
     /// ```
     CurrentTime,
-    /// SQL 'current_timestamp' function (aliases: 'localtimestamp', 'now').
-    /// Returns the local date and time at the start of the statement, without a time zone.
+    /// SQL 'current_timestamp' function (alias: 'now').
+    /// Returns the date and time at the start of the statement, in time zone UTC.
     /// ```sql
     /// SELECT CURRENT_TIMESTAMP, NOW();
     /// ```
     CurrentTimestamp,
+    /// SQL 'localtimestamp' function.
+    /// Returns the UTC date and time at the start of the statement, without a time zone.
+    /// ```sql
+    /// SELECT LOCALTIMESTAMP;
+    /// ```
+    LocalTimestamp,
     /// SQL 'date_part' function.
     /// Extracts a part of a date (or datetime) such as 'year', 'month', etc.
     /// ```sql
@@ -1565,7 +1571,8 @@ impl PolarsSQLFunctions {
             // ----
             "current_date" => Self::CurrentDate,
             "current_time" | "localtime" => Self::CurrentTime,
-            "current_timestamp" | "localtimestamp" | "now" => Self::CurrentTimestamp,
+            "current_timestamp" | "now" => Self::CurrentTimestamp,
+            "localtimestamp" => Self::LocalTimestamp,
             "date" => Self::Date,
             "date_diff" | "datediff" => Self::DateDiff,
             "date_part" => Self::DatePart,
@@ -2049,11 +2056,15 @@ impl SQLFunctionVisitor<'_> {
                     + time.nanosecond() as i64;
                 self.visit_nullary(|| lit(Scalar::new(DataType::Time, AnyValue::Time(time))))
             },
-            CurrentTimestamp => {
+            CurrentTimestamp | LocalTimestamp => {
                 let timestamp = datetime_to_timestamp_us(self.ctx.statement_time());
-                let dtype = DataType::Datetime(TimeUnit::Microseconds, None);
-                let value = AnyValue::Datetime(timestamp, TimeUnit::Microseconds, None);
-                self.visit_nullary(|| lit(Scalar::new(dtype.clone(), value.clone())))
+                let time_zone = match function_name {
+                    CurrentTimestamp => Some(TimeZone::UTC),
+                    _ => None,
+                };
+                let timestamp =
+                    Scalar::new_datetime(timestamp, TimeUnit::Microseconds, time_zone);
+                self.visit_nullary(|| lit(timestamp.clone()))
             },
             DateDiff => self.visit_date_diff(),
             DateTrunc => self.visit_date_trunc(),
