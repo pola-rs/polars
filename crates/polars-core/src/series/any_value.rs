@@ -1274,10 +1274,14 @@ fn any_values_to_union(
             _ if av.is_null() => (0, AnyValue::Null),
             Some(_) if strict => return Err(invalid_value_error(dtype, av)),
             Some(_) => (0, AnyValue::Null),
-            None => match union_variant_of_kind(fields, &av.dtype()) {
-                Some(tag) => (tag, av.clone()),
-                None if strict => return Err(no_variant_of_kind_error(dtype, fields, av)),
-                None => (0, AnyValue::Null),
+            None => {
+                // Categorical and Enum scalars have a label but not their full logical dtype.
+                let value = av.get_str().map_or_else(|| av.clone(), AnyValue::String);
+                match union_variant_of_kind(fields, &value.dtype()) {
+                    Some(tag) => (tag, value),
+                    None if strict => return Err(no_variant_of_kind_error(dtype, fields, &value)),
+                    None => (0, AnyValue::Null),
+                }
             },
         };
         types.push(tag as i8);

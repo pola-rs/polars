@@ -251,12 +251,10 @@ impl DataType {
                     if l.dtype().widens_to(r) {
                         continue;
                     }
-                    // `Series::cast` keeps the source's dtype where the target has a `Null`.
-                    if r.satisfies_recursive(DataType::is_null) {
+                    if introduces_null(l.dtype(), r) {
                         return Err(err(&format!(
-                            ": variant `{}` has dtype `{}`, which only casts to a dtype without \
-                             `null` or to one that equals it but for its nulls; use `union.match` \
-                             to convert it",
+                            ": variant `{}` has dtype `{}`, which cannot be cast to `{r}` \
+                             because it introduces a `null` dtype; use `union.match` to convert it",
                             l.name(),
                             l.dtype()
                         )));
@@ -333,6 +331,27 @@ impl DataType {
                 .all(|f| f.dtype().casts_to_string()),
             _ => true,
         }
+    }
+}
+
+// A `Null` placeholder can retain the source dtype instead of producing the requested one.
+fn introduces_null(from: &DataType, to: &DataType) -> bool {
+    use DataType as D;
+
+    if let (Some(l), Some(r)) = (from.inner_dtype(), to.inner_dtype()) {
+        return introduces_null(l, r);
+    }
+    match (from, to) {
+        #[cfg(feature = "dtype-struct")]
+        (D::Struct(l), D::Struct(r)) => r.iter_field_refs().any(|f| match l.get(f.name()) {
+            Some(dtype) => introduces_null(dtype, f.dtype()),
+            None => f.dtype().satisfies_recursive(D::is_null),
+        }),
+        #[cfg(feature = "dtype-map")]
+        (D::Map(lk, lv), D::Map(rk, rv)) => introduces_null(lk, rk) || introduces_null(lv, rv),
+        // Matched variants are checked recursively by `ensure_union_cast_rec`.
+        (D::Union(_), D::Union(_)) => false,
+        _ => from != to && to.satisfies_recursive(D::is_null),
     }
 }
 

@@ -431,6 +431,7 @@ unsafe fn to_dtype(schema: &ArrowSchema) -> PolarsResult<ArrowDataType> {
                             })
                         })
                         .collect::<PolarsResult<Vec<_>>>()?;
+                    crate::array::UnionArray::id_map(&type_ids, schema.n_children as usize)?;
                     let fields = (0..schema.n_children as usize)
                         .map(|x| to_field(schema.child(x)))
                         .collect::<PolarsResult<Vec<_>>>()?;
