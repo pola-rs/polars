@@ -1748,6 +1748,40 @@ pub(crate) fn fill_supertype(
     Some(st)
 }
 
+/// Whether an integer bound fits in a decimal's integer range.
+#[cfg(feature = "dtype-decimal")]
+fn integer_bound_fits_decimal(value: &AnyValue<'_>, bound: i128, is_upper: bool) -> bool {
+    if let Some(v) = value.extract::<i128>() {
+        return if is_upper { v <= bound } else { v >= bound };
+    }
+    if let Some(v) = value.extract::<u128>() {
+        return if is_upper {
+            bound >= 0 && v <= bound as u128
+        } else {
+            // Unsigned integers cannot represent values below zero.
+            bound <= 0
+        };
+    }
+    false
+}
+
+/// Whether every value of integer dtype `dt` fits in `Decimal(p_to, s_to)`.
+#[cfg(feature = "dtype-decimal")]
+fn integer_fits_decimal(dt: &DataType, p_to: usize, s_to: usize) -> bool {
+    let max_int_value = 10i128.pow((p_to - s_to) as u32) - 1;
+    let min_int_value = -max_int_value;
+
+    let Ok(dtype_max) = dt.max() else {
+        return false;
+    };
+    let Ok(dtype_min) = dt.min() else {
+        return false;
+    };
+
+    integer_bound_fits_decimal(dtype_max.value(), max_int_value, true)
+        && integer_bound_fits_decimal(dtype_min.value(), min_int_value, false)
+}
+
 /// Can we cast the `from` dtype to the `to` dtype without losing information?
 fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
     let can_cast = match (to, from) {
@@ -1816,13 +1850,7 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
         },
         #[cfg(feature = "dtype-decimal")]
         (DataType::Decimal(p_to, s_to), dt) if dt.is_integer() => {
-            // Given the precision and scale of decimals, figure out the ranges
-            // of expressible integers:
-            let max_int_value = 10i128.pow((*p_to - *s_to) as u32) - 1;
-            let min_int_value = -max_int_value;
-            // The datatype's range must fit in the decimal datatype's range:
-            max_int_value >= dt.max().unwrap().value().extract::<i128>().unwrap()
-                && min_int_value <= dt.min().unwrap().value().extract::<i128>().unwrap()
+            integer_fits_decimal(dt, *p_to, *s_to)
         },
         // The target unit must be at least as fine as the source unit. A cast
         // between naive and time zone aware datetimes changes their meaning.
