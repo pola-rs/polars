@@ -114,6 +114,9 @@ impl HostStorage {
     async fn resolve(&self, url: &str) -> PolarsResult<ResolvedLocation> {
         let url = PlRefPath::new(url);
         let options = self.options.for_paths(std::iter::once(&url))?;
+        if let Some(options) = &options {
+            options.check_locations([&url])?;
+        }
         let (CloudLocation { prefix, .. }, store) =
             build_object_store(url.clone(), options.as_deref(), false).await?;
         let path = object_path(&url, &prefix)?;

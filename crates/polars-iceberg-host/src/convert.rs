@@ -502,9 +502,15 @@ pub(crate) fn build_scan(
         ..Default::default()
     };
     // The delete files are read with the same options.
-    let deletes = deletion_files.iter().flat_map(delete_paths);
-    let cloud_options = storage.for_paths(paths.iter().chain(deletes))?;
-    let cloud_options = cloud_options.map(Cow::into_owned);
+    let cloud_options = {
+        let deletes = deletion_files.iter().flat_map(delete_paths);
+        let locations = paths.iter().chain(deletes);
+        let options = storage.for_paths(locations.clone())?;
+        if let Some(options) = &options {
+            options.check_locations(locations)?;
+        }
+        options.map(Cow::into_owned)
+    };
 
     let unified_scan_args = UnifiedScanArgs {
         source_metadata: SourceMetadata {

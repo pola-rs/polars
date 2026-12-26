@@ -16,6 +16,8 @@
 mod attempt_cell;
 #[cfg(feature = "rest")]
 pub mod rest;
+#[cfg(feature = "rest")]
+mod vending;
 
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
@@ -24,6 +26,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 pub use attempt_cell::AttemptCell;
 use bytes::Bytes;
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
+use polars_io::cloud::CloudOptions;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use url::Url;
@@ -100,6 +103,8 @@ pub enum CatalogSource {
         uri: PlSmallStr,
         warehouse: Option<PlSmallStr>,
         login: Option<Login>,
+        /// Whether to use the storage keys that the catalog offers.
+        use_vended_credentials: bool,
     },
 }
 
@@ -225,6 +230,8 @@ pub enum PinnedTable {
         metadata_location: PlRefPath,
         /// The bytes of the metadata file, once read. Every read of the table uses them.
         metadata: Arc<OnceLock<Bytes>>,
+        /// For all files of the table, instead of the environment.
+        cloud_options: Option<CloudOptions>,
         /// Added to the error if the storage of the table cannot be read.
         storage_hint: Option<&'static str>,
     },
@@ -236,6 +243,7 @@ impl PinnedTable {
         Self::Iceberg {
             metadata_location,
             metadata: Default::default(),
+            cloud_options: None,
             storage_hint: None,
         }
     }
@@ -288,6 +296,7 @@ mod tests {
             uri: "https://h".into(),
             warehouse: None,
             login: Some(Login::bearer(token).unwrap()),
+            use_vended_credentials: true,
         };
         assert_eq!(source("s3cr3t"), source("s3cr3t"));
         assert_ne!(source("s3cr3t"), source("other"));
