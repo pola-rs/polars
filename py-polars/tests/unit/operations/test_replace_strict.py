@@ -434,3 +434,26 @@ def test_replace_strict_str_enum_27060() -> None:
     enum = pl.Enum(["A", "B"])
     out = pl.Series(["A", "B"]).cast(enum).replace_strict({"A": "X", "B": "Y"})
     assert_series_equal(out, pl.Series(["X", "Y"]))
+
+
+def test_replace_strict_float_old_on_int_column_31194() -> None:
+    s = pl.Series("a", [1, 2, 3])
+    assert_series_equal(
+        s.replace_strict({2.5: 100}, default=0), pl.Series("a", [0, 0, 0])
+    )
+    assert_series_equal(
+        s.replace_strict({1.0: 10, 2.0: 20, 3.0: 30, 2.5: 99}),
+        pl.Series("a", [10, 20, 30]),
+    )
+    with pytest.raises(InvalidOperationError, match="incomplete mapping"):
+        s.replace_strict({2.5: 100})
+    lf = pl.LazyFrame({"a": [None, None]}, schema={"a": pl.Int64}).select(
+        pl.col("a").replace_strict({2.5: "x"})
+    )
+    expected = pl.DataFrame({"a": [None, None]}, schema={"a": pl.String})
+    assert lf.collect_schema() == expected.schema
+    assert_frame_equal(lf.collect(), expected)
+    assert_series_equal(
+        s.replace_strict({2.5: 100}, default=pl.Series([10, 20, 30])),
+        pl.Series("a", [10, 20, 30]),
+    )
