@@ -339,3 +339,55 @@ def test_scan_lance_filter_pushdown_skips_files(
 
     # Filter not supported by lance.
     assert_raises_not_found(pl.scan_lance(ds).filter(pl.col("b").str.starts_with("1")))
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("name", ["dataset.lance", "a#1#b.lance", "dataset.lance#7"])
+def test_scan_lance_source_names(tmp_path: Path, engine: EngineType, name: str) -> None:
+    ds_path = tmp_path / name
+
+    df = pl.DataFrame({"a": range(20), "b": range(20, 40)})
+
+    ds = lance.write_dataset(df, ds_path, max_rows_per_file=3)
+    assert len(ds.get_fragments()) == 7
+
+    for q in [pl.scan_lance(ds), pl.scan_lance(str(ds_path))]:
+        assert f"{name}#0, ... 6 other sources]" in q.explain()
+
+        assert_frame_equal(q.collect(engine=engine), df)
+        assert_frame_equal(
+            q.filter(pl.col("a") > 10).select("b").collect(engine=engine),
+            df.filter(pl.col("a") > 10).select("b"),
+        )
+        assert_frame_equal(q.slice(4, 9).collect(engine=engine), df.slice(4, 9))
+        assert_frame_equal(
+            pickle.loads(pickle.dumps(q)).collect(engine=engine),
+            df,
+        )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lance_reader_cloud_source_names(tmp_path: Path, engine: EngineType) -> None:
+    from polars.io.external_reader import scan_external_reader
+    from polars.io.lance._reader import LanceReaderBuilder, fragment_source_name
+
+    df = pl.DataFrame({"a": range(20)})
+
+    ds = lance.write_dataset(df, tmp_path / "dataset.lance", max_rows_per_file=3)
+
+    # The names are not paths to read from: these must not be expanded or fetched.
+    q = scan_external_reader(
+        LanceReaderBuilder(dataset=ds, projected_schema=df.schema),
+        sources=[
+            fragment_source_name("s3://bucket/data#1.lance", x.fragment_id)
+            for x in ds.get_fragments()
+        ],
+        schema=df.schema,
+    )
+
+    assert_frame_equal(q.collect(engine=engine), df)
+    assert_frame_equal(q.slice(4, 9).collect(engine=engine), df.slice(4, 9))
+    assert_frame_equal(
+        q.filter(pl.col("a") > 10).collect(engine=engine),
+        df.filter(pl.col("a") > 10),
+    )
