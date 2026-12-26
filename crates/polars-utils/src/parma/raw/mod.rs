@@ -1,6 +1,6 @@
 use std::alloc::Layout;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use std::mem::{DropGuard, MaybeUninit};
 use std::ptr::without_provenance_mut;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
@@ -161,17 +161,17 @@ impl<K: ?Sized, V> AllocHeader<K, V> {
 
 // A pointer to an entry in the table must be in one of three states:
 //     0               = unclaimed entry
-//     p               = claimed entry
-//     usize::MAX      = claimed entry, now deleted
+//     p               = claimed entry, possibly deleted (see DELETE_BIT)
+//     usize::MAX      = claimed entry, now removed
 // The only valid transitions are those which move down the above list.
 const UNCLAIMED: usize = 0;
 const DELETED: usize = usize::MAX;
 
 // The state field inside an entry is determined by the bottom three bits.
-// If the DELETE_BIT is set then the entry is considered to be deleted and the
-// upper bits contain the next pointer in the freelist. For this reason entries
-// have to be aligned to at least 8 bytes. Otherwise, the top bits contain
-// the hash.
+// If the DELETE_BIT is set then the entry is considered to be deleted and, once
+// it is in the freelist, the upper bits contain the next pointer. For this
+// reason entries have to be aligned to at least 8 bytes. Otherwise, the top bits
+// contain the hash.
 const INIT_BIT: usize = 0b001;
 const WAIT_BIT: usize = 0b010;
 const DELETE_BIT: usize = 0b100;
@@ -218,10 +218,11 @@ impl<K: Key + ?Sized, V> EntryHeader<K, V> {
             if p.is_null() {
                 std::alloc::handle_alloc_error(layout);
             }
+            let p = DropGuard::new(p, |p| std::alloc::dealloc(p.cast(), layout));
             let state = without_provenance_mut(hash & !(INIT_BIT | WAIT_BIT | DELETE_BIT));
-            Self::state_ptr(p).write(AtomicPtr::new(state));
-            key.init(Self::key_ptr(p));
-            p
+            Self::state_ptr(*p).write(AtomicPtr::new(state));
+            key.init(Self::key_ptr(*p));
+            DropGuard::dismiss(p)
         }
     }
 
@@ -377,6 +378,11 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                     if state.addr() & DELETE_BIT == 0 {
                         Self::insert_uniq_entry_exclusive(alloc, state.addr(), entry_ptr);
                         entries_reinserted += 1;
+                    } else {
+                        // Left behind by a failed insert.
+                        let old_head = self.freelist_head.swap(entry_ptr, Ordering::AcqRel);
+                        (*EntryHeader::state_ptr(entry_ptr))
+                            .store(old_head.map_addr(|a| a | DELETE_BIT), Ordering::Release);
                     }
                 }
             }
@@ -400,7 +406,6 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
         &self,
         hash: usize,
         header: &AllocHeader<K, V>,
-        entry: &AtomicPtr<EntryHeader<K, V>>,
         new_entry_ptr: *mut EntryHeader<K, V>,
         val_f: impl FnOnce(&K) -> Result<V, E>,
     ) -> Result<*mut EntryHeader<K, V>, E> {
@@ -414,9 +419,9 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
             let state = &*EntryHeader::state_ptr(new_entry_ptr);
             let old_state;
             if !matches!(r, Ok(Ok(_))) {
-                let old_head = self.freelist_head.swap(new_entry_ptr, Ordering::AcqRel);
-                old_state = state.swap(old_head.map_addr(|a| a | DELETE_BIT), Ordering::Release);
-                entry.store(without_provenance_mut(DELETED), Ordering::Relaxed);
+                // The entry may have been rehashed into a newer table meanwhile, so leave it for
+                // the next rehash to move to the freelist, or for `drop` to free.
+                old_state = state.swap(without_provenance_mut(DELETE_BIT), Ordering::Release);
                 header.num_deletions.fetch_add(1, Ordering::Release);
             } else {
                 old_state = state.swap(
@@ -494,7 +499,7 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
 
     fn try_find_or_insert_impl<E>(
         &self,
-        orig_probe_alloc: *mut AllocHeader<K, V>,
+        mut orig_probe_alloc: *mut AllocHeader<K, V>,
         mut prober: Prober,
         hash: usize,
         key: &K,
@@ -502,89 +507,106 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
         mut eq: impl FnMut(&K) -> bool,
     ) -> Result<*mut EntryHeader<K, V>, E> {
         unsafe {
-            let new_entry_ptr = EntryHeader::<K, V>::new(hash, key);
+            let new_entry = DropGuard::new(EntryHeader::<K, V>::new(hash, key), |p| {
+                K::drop_in_place(EntryHeader::key_ptr(p));
+                EntryHeader::free(p);
+            });
 
-            let alloc = self.start_insert_attempt();
-            if alloc != orig_probe_alloc {
-                prober = Prober::new(hash);
-            }
-
-            let header = &*alloc;
-            let tags = header.tags(alloc);
-            let entries = header.entries(alloc);
-            let group_mask = TagGroup::idx_mask(header.num_entries);
-            let mut needle = TagGroup::all_occupied(hash);
-
-            'probe_loop: loop {
-                let group_idx = prober.get() & group_mask;
-                let mut tag_group = TagGroup::load(tags.get_unchecked(group_idx));
-                let matches = tag_group.matches(&mut needle);
-                let empties = tag_group.empties();
-                let mut insert_locs = matches | empties;
-                while insert_locs.has_matches() {
-                    let idx_in_group = insert_locs.get();
-
-                    // Insert a new tag if this insert location.
-                    if empties.has_match_at(idx_in_group) {
-                        if !tags.get_unchecked(group_idx).try_occupy(
-                            &mut tag_group,
-                            idx_in_group,
-                            hash,
-                        ) {
-                            continue 'probe_loop;
-                        }
-                    }
-
-                    let entry_idx = size_of::<TagGroup>() * group_idx + idx_in_group;
-                    let entry = entries.get_unchecked(entry_idx);
-                    let mut entry_ptr = entry.load(Ordering::Acquire);
-                    if entry_ptr.addr() == UNCLAIMED {
-                        // Try to claim this entry.
-                        match entry.compare_exchange(
-                            entry_ptr,
-                            new_entry_ptr,
-                            Ordering::Release,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => {
-                                header.finish_claim_attempt(
-                                    &self.alloc_lock,
-                                    &self.waiting_for_alloc,
-                                );
-                                return self.try_init_entry_val(
-                                    hash,
-                                    header,
-                                    entry,
-                                    new_entry_ptr,
-                                    val_f,
-                                );
-                            },
-                            Err(ev) => entry_ptr = ev,
-                        }
-                    }
-
-                    // We couldn't claim the entry, see if our key is the same as
-                    // whoever claimed this entry, assuming it's not deleted.
-                    if entry_ptr.addr() != DELETED {
-                        let entry_key = K::get(EntryHeader::key_ptr(entry_ptr));
-                        if eq(entry_key) {
-                            if EntryHeader::wait_for_init(
-                                entry_ptr,
-                                &self.init_lock,
-                                &self.waiting_for_init,
-                            ) {
-                                EntryHeader::free(new_entry_ptr);
-                                header
-                                    .abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
-                                return Ok(entry_ptr);
-                            }
-                        }
-                    }
-
-                    insert_locs.advance();
+            'claim_loop: loop {
+                let alloc = self.start_insert_attempt();
+                if alloc != orig_probe_alloc {
+                    orig_probe_alloc = alloc;
+                    prober = Prober::new(hash);
                 }
 
-                prober.advance();
+                let header = &*alloc;
+                let claim = DropGuard::new((), |()| {
+                    header.abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
+                });
+
+                let tags = header.tags(alloc);
+                let entries = header.entries(alloc);
+                let group_mask = TagGroup::idx_mask(header.num_entries);
+                let mut needle = TagGroup::all_occupied(hash);
+
+                'probe_loop: loop {
+                    let group_idx = prober.get() & group_mask;
+                    let mut tag_group = TagGroup::load(tags.get_unchecked(group_idx));
+                    let matches = tag_group.matches(&mut needle);
+                    let empties = tag_group.empties();
+                    let mut insert_locs = matches | empties;
+                    while insert_locs.has_matches() {
+                        let idx_in_group = insert_locs.get();
+
+                        // Insert a new tag if this insert location.
+                        if empties.has_match_at(idx_in_group) {
+                            if !tags.get_unchecked(group_idx).try_occupy(
+                                &mut tag_group,
+                                idx_in_group,
+                                hash,
+                            ) {
+                                continue 'probe_loop;
+                            }
+                        }
+
+                        let entry_idx = size_of::<TagGroup>() * group_idx + idx_in_group;
+                        let entry = entries.get_unchecked(entry_idx);
+                        let mut entry_ptr = entry.load(Ordering::Acquire);
+                        if entry_ptr.addr() == UNCLAIMED {
+                            // Try to claim this entry.
+                            match entry.compare_exchange(
+                                entry_ptr,
+                                *new_entry,
+                                Ordering::Release,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    DropGuard::dismiss(claim);
+                                    let new_entry_ptr = DropGuard::dismiss(new_entry);
+                                    header.finish_claim_attempt(
+                                        &self.alloc_lock,
+                                        &self.waiting_for_alloc,
+                                    );
+                                    return self.try_init_entry_val(
+                                        hash,
+                                        header,
+                                        new_entry_ptr,
+                                        val_f,
+                                    );
+                                },
+                                Err(ev) => entry_ptr = ev,
+                            }
+                        }
+
+                        // We couldn't claim the entry, see if our key is the same as
+                        // whoever claimed this entry, assuming it's not deleted.
+                        if entry_ptr.addr() != DELETED {
+                            let state =
+                                (*EntryHeader::state_ptr(entry_ptr)).load(Ordering::Acquire);
+                            if state.addr() & DELETE_BIT == 0
+                                && eq(K::get(EntryHeader::key_ptr(entry_ptr)))
+                            {
+                                // Give up our claim before waiting: the other thread's `val_f` may
+                                // need a rehash, which waits for all open claims.
+                                drop(claim);
+                                if EntryHeader::wait_for_init(
+                                    entry_ptr,
+                                    &self.init_lock,
+                                    &self.waiting_for_init,
+                                ) {
+                                    return Ok(entry_ptr);
+                                }
+
+                                // The entry was deleted, try again with a new claim.
+                                continue 'claim_loop;
+                            }
+                        }
+
+                        insert_locs.advance();
+                    }
+
+                    prober.advance();
+                }
             }
         }
     }
@@ -662,6 +684,9 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
     /// `val_f` is guaranteed to only be called when inserting a new key not currently found in the
     /// table, even if multiple concurrent inserts occur. The key reference passed to `val_f` lives
     /// as long as the new entry will.
+    ///
+    /// `val_f` may insert other keys into this table, but deadlocks if it waits for the insertion of
+    /// its own key, directly or through another thread.
     pub fn get_or_insert_with(
         &self,
         hash: u64,
@@ -681,6 +706,9 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
     /// `val_f` is guaranteed to only be called when inserting a new key not currently found in the
     /// table, even if multiple concurrent inserts occur. The key reference passed to `val_f` lives
     /// as long as the new entry will.
+    ///
+    /// `val_f` may insert other keys into this table, but deadlocks if it waits for the insertion of
+    /// its own key, directly or through another thread.
     pub fn try_get_or_insert_with<E>(
         &self,
         hash: u64,
@@ -733,7 +761,7 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
             let idx_in_group = entry_idx % size_of::<TagGroup>();
             let old_head = self.freelist_head.swap(entry_ptr, Ordering::AcqRel);
             state.store(
-                old_head.map_addr(|a| a | (old_state.addr() & INIT_BIT)),
+                old_head.map_addr(|a| a | DELETE_BIT | (old_state.addr() & INIT_BIT)),
                 Ordering::Release,
             );
             header
