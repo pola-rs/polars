@@ -2444,6 +2444,12 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 IRFunctionExpr::MeanHorizontal { ignore_nulls } => {
                     ("mean_horizontal", ignore_nulls).tuple_into_py(py)
                 },
+                IRFunctionExpr::VarHorizontal { ignore_nulls, ddof } => {
+                    ("var_horizontal", ignore_nulls, ddof).tuple_into_py(py)
+                },
+                IRFunctionExpr::StdHorizontal { ignore_nulls, ddof } => {
+                    ("std_horizontal", ignore_nulls, ddof).tuple_into_py(py)
+                },
                 IRFunctionExpr::MinHorizontal => ("min_horizontal",).tuple_into_py(py),
                 // Tuples consumed by external engines (e.g., cudf-polars):
                 // Mean/Std/Var: (EwmFunction, alpha, adjust, bias, min_samples, ignore_nulls)

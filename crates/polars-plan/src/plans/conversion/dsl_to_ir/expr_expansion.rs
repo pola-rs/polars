@@ -96,6 +96,8 @@ fn function_input_wildcard_expansion(function: &FunctionExpr) -> FunctionExpansi
             | F::ReduceHorizontal { .. }
             | F::SumHorizontal { .. }
             | F::MeanHorizontal { .. }
+            | F::VarHorizontal { .. }
+            | F::StdHorizontal { .. }
             | F::RowEncode { .. }
     );
     let mut allow_empty_inputs = matches!(

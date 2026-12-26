@@ -82,6 +82,7 @@ These functions are available from the Polars module root and can be used as exp
    sql
    sql_expr
    std
+   std_horizontal
    struct
    sum
    sum_horizontal
@@ -91,6 +92,7 @@ These functions are available from the Polars module root and can be used as exp
    time_ranges
    union_value
    var
+   var_horizontal
    when
    zeros
 
