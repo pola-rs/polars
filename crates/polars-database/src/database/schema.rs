@@ -494,6 +494,12 @@ pub fn cast_columns(
                     col.dtype()
                 )
             }
+            polars_ensure!(
+                col.dtype().can_cast_to(dtype) != Some(false),
+                SchemaMismatch:
+                "database column '{name}' is {} but {dtype} was planned, which it can't be cast to",
+                col.dtype()
+            );
             let cast = col
                 .cast_with_options(dtype, CastOptions::Strict)
                 .map_err(|e| {
@@ -552,10 +558,6 @@ fn any_leaf_pair(
             a.get(fb.name())
                 .is_some_and(|fa| any_leaf_pair(fa, fb.dtype(), f))
         }),
-        // a value cast to a struct of one field is cast to the field
-        (_, DataType::Struct(b)) if b.len() == 1 => {
-            any_leaf_pair(from, b.field_at(0).unwrap().dtype(), f)
-        },
         _ => f(from, to),
     }
 }
@@ -810,17 +812,6 @@ fn check_exact_at(src: &Column, cast: &Column, root: &PlSmallStr) -> PolarsResul
                 Ok(entries) => check_exact_at(src, &entries, root),
                 Err(_) => Ok(()),
             };
-        },
-        (from, DataType::Struct(fields)) if fields.len() == 1 && !from.is_struct() => {
-            // a value cast to a struct of one field is cast to the field
-            let field = cast.struct_()?.fields_as_series().swap_remove(0);
-            let name = path(&format!(".{}", field.name()));
-            let src = src.as_materialized_series().clone().with_name(name.clone());
-            return check_exact_at(
-                &src.into_column(),
-                &field.with_name(name).into_column(),
-                root,
-            );
         },
         (DataType::Struct(_), DataType::Struct(_)) => {
             let (src_s, cast_s) = (src.struct_()?, cast.struct_()?);
@@ -1300,9 +1291,6 @@ mod tests {
         ])));
         let ticks = map(DataType::Datetime(TimeUnit::Microseconds, None));
         assert!(numeric_to_temporal(&ints, &ticks));
-        // a struct of one field
-        let one = DataType::new_struct([Field::new("t".into(), DataType::Date)]);
-        assert!(numeric_to_temporal(&DataType::Int64, &one));
     }
 
     #[test]

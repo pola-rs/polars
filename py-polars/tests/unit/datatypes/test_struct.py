@@ -1226,10 +1226,13 @@ def test_struct_arithmetic_rejects_non_numeric_fields(
         pl.col("s") > 1,
         pl.col("s").fill_null(0),
         pl.when(pl.col("s").is_null()).then(1).otherwise(pl.col("s")),
+        pl.col("s1") == 1,
     ],
 )
 def test_struct_with_scalar_raises_at_planning(expr: pl.Expr) -> None:
-    q = pl.LazyFrame({"s": [{"x": 1, "y": 2}, None]}).select(expr)
+    q = pl.LazyFrame({"s": [{"x": 1, "y": 2}, None], "s1": [{"x": 1}, None]}).select(
+        expr
+    )
     with pytest.raises(SchemaError, match="cannot combine"):
         q.collect_schema()
 
@@ -1802,14 +1805,10 @@ def test_empty_struct_with_fields_21095() -> None:
 
 
 def test_cast_to_struct_needs_field_14083() -> None:
-    with pytest.raises(
-        InvalidOperationError, match="must specify one field in the struct"
-    ):
+    with pytest.raises(InvalidOperationError, match="Hint: build the struct"):
         pl.Series([1], dtype=pl.Int32).cast(pl.Struct)
 
-    with pytest.raises(
-        InvalidOperationError, match="must specify one field in the struct"
-    ):
+    with pytest.raises(InvalidOperationError, match="Hint: build the struct"):
         pl.Series([1], dtype=pl.Int32).cast(pl.Struct({"a": pl.UInt8, "b": pl.UInt8}))
 
 

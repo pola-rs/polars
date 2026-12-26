@@ -72,9 +72,6 @@ def test_binary_to_string_non_strict_invalid_utf8() -> None:
     nested = pl.Series([[b"a", b"\xff"]]).cast(pl.List(pl.String), strict=False)
     assert nested.to_list() == [["a", None]]
 
-    as_struct = s.cast(pl.Struct({"x": pl.String}), strict=False)
-    assert as_struct.struct.field("x").to_list() == expected
-
 
 def test_pivot_binary_on_raises_on_invalid_utf8() -> None:
     df = pl.DataFrame({"a": [b"ok", b"\xff"], "x": [1, 2]})

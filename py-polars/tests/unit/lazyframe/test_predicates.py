@@ -2420,8 +2420,8 @@ def test_predicate_pushdown_cast_projection_referenced_twice(
             pl.col("a").arr.first() == 1,
         ),
         (
-            [1, None],
-            pl.col("a").cast(pl.Struct({"x": pl.Int64}), strict=False),
+            [{"x": 1}, {"x": None}],
+            pl.col("a").cast(pl.Struct({"x": pl.Int32}), strict=False),
             pl.col("a").struct.field("x").is_null(),
         ),
     ],
