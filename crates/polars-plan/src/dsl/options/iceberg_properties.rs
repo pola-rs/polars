@@ -108,7 +108,7 @@ mod _python_impl {
 
     impl Clone for PythonProperties {
         fn clone(&self) -> Self {
-            Python::attach(|py| Self {
+            polars_utils::python_stack::attach(|py| Self {
                 dict: self.dict.clone_ref(py),
                 reason: self.reason.clone(),
             })

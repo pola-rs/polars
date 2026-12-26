@@ -294,7 +294,7 @@ impl PySeries {
 
         // Fall back to Object type for non-strict construction.
         if !strict && result.is_err() {
-            return Python::attach(|py| {
+            return polars_utils::python_stack::attach(|py| {
                 let objects = values
                     .try_iter()?
                     .map(|v| v?.extract())

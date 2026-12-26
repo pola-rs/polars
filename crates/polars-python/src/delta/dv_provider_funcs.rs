@@ -6,7 +6,7 @@ use polars_core::frame::DataFrame;
 use polars_error::{PolarsError, PolarsResult};
 use polars_utils::python_function::PythonObject;
 use pyo3::types::{PyAnyMethods, PyModule};
-use pyo3::{PyErr, Python, intern};
+use pyo3::{PyErr, intern};
 
 use crate::dataframe::PyDataFrame;
 
@@ -32,7 +32,7 @@ pub fn call(callback: &PythonObject, paths: Buffer<PlRefPath>) -> PolarsResult<O
         DataFrame::new(paths.len(), vec![c]).unwrap()
     };
 
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         // Wrap to Python
         let pl = PyModule::import(py, "polars")?;
         let py_df_wrapped = pl

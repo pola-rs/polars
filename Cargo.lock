@@ -3834,6 +3834,7 @@ dependencies = [
  "regex",
  "signal-hook",
  "simdutf8",
+ "stacker",
 ]
 
 [[package]]
@@ -4327,6 +4328,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slotmap",
+ "stacker",
  "uuid",
  "version_check",
 ]

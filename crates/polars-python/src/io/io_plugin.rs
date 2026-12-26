@@ -79,7 +79,7 @@ static CAPSULES: std::sync::Mutex<Vec<Py<PyCapsule>>> = std::sync::Mutex::new(Ve
 /// Lets the engine find I/O plugins through their Python packages. Idempotent.
 pub fn install_locator() {
     registry::set_locator(Box::new(|package, id| {
-        Python::attach(|py| locate(py, package, id))
+        polars_utils::python_stack::attach(|py| locate(py, package, id))
     }));
 }
 

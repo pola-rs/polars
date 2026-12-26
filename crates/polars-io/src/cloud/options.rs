@@ -608,16 +608,18 @@ impl CloudOptions {
         // A Python provider may step aside.
         let provider_signs = match &opt_credential_provider {
             #[cfg(feature = "python")]
-            Some(PlCredentialProvider::Python(object)) => pyo3::Python::attach(|py| {
-                let Ok(func_object) = object
-                    .unwrap_as_provider_ref()
-                    .getattr(py, "_can_use_as_provider")
-                else {
-                    return PolarsResult::Ok(true);
-                };
+            Some(PlCredentialProvider::Python(object)) => {
+                polars_utils::python_stack::attach(|py| {
+                    let Ok(func_object) = object
+                        .unwrap_as_provider_ref()
+                        .getattr(py, "_can_use_as_provider")
+                    else {
+                        return PolarsResult::Ok(true);
+                    };
 
-                Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
-            })?,
+                    Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
+                })?
+            },
             provider => provider.is_some(),
         };
 

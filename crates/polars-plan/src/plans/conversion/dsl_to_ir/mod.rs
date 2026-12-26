@@ -1492,7 +1492,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
             if matches!(payload, SinkType::Iceberg(_) | SinkType::Delta(_)) {
                 feature_gated!("python", {
                     use polars_utils::python_convert_registry::get_python_convert_registry;
-                    use pyo3::{PyResult, Python, intern};
+                    use pyo3::{PyResult, intern};
 
                     use crate::dsl::sink::SinkedPathsCallback;
 
@@ -1506,7 +1506,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
 
                     let py_lf = (reg.to_py.dsl_plan)(input.as_ref())?;
 
-                    let out = Python::attach(|py| {
+                    let out = polars_utils::python_stack::attach(|py| {
                         py_sink_state.call_method1(
                             py,
                             intern!(py, "_attach_resolved_sink"),
@@ -1514,7 +1514,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                         )
                     })?;
 
-                    let callback = Python::attach(|py| {
+                    let callback = polars_utils::python_stack::attach(|py| {
                         PyResult::Ok(match &payload {
                             SinkType::Iceberg(_) => SinkedPathsCallback::IcebergCommit(Box::new(
                                 py_sink_state.extract(py)?,

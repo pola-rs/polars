@@ -28,7 +28,7 @@ pub fn python_dataset_scan_to_reader_builder(
             (
                 format_pl_smallstr!("python[{} @ pyarrow]", &expanded_scan.name),
                 Box::new(move |_state: &StreamingExecutionState| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         let generator = generator
                             .get_or_try_init(py, || {
                                 PyResult::Ok(scan_fn.0.call0(py)?.bind(py).get_item(0)?.unbind())

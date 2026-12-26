@@ -165,7 +165,7 @@ fn to_py_resolve_dsl_args<'py>(
 
 impl DslResolverTrait for PythonDslResolver {
     fn name(&self) -> PolarsResult<PlSmallStr> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             Ok(PlSmallStr::from_str(
                 &self
                     .resolver
@@ -182,10 +182,11 @@ impl DslResolverTrait for PythonDslResolver {
             polars_utils::python_thread_pool::PyThreadPool,
         >,
     ) -> PolarsResult<BoxFuture<'static, PolarsResult<Arc<Schema>>>> {
-        let schema_fn = Python::attach(|py| self.resolver.getattr(py, "schema"))?;
+        let schema_fn =
+            polars_utils::python_stack::attach(|py| self.resolver.getattr(py, "schema"))?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 (py_dsl_resolver_vtable().extract_schema)(
                     py,
                     py_dsl_resolve_threadpool.spawn_call(py, &schema_fn, (), None)?,
@@ -207,7 +208,7 @@ impl DslResolverTrait for PythonDslResolver {
             polars_utils::python_thread_pool::PyThreadPool,
         >,
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>> {
-        let (resolve_dsl_fn, kwargs) = Python::attach(|py| {
+        let (resolve_dsl_fn, kwargs) = polars_utils::python_stack::attach(|py| {
             PolarsResult::Ok((
                 self.resolver
                     .getattr(py, intern!(py, "resolve_lazyframe"))?,
@@ -224,7 +225,7 @@ impl DslResolverTrait for PythonDslResolver {
         })?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 let py_resolved_dsl = py_dsl_resolve_threadpool.spawn_call(
                     py,
                     &resolve_dsl_fn,
@@ -240,7 +241,7 @@ impl DslResolverTrait for PythonDslResolver {
     }
 
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             PolarsResult::Ok(
                 self.resolver
                     .getattr(py, intern!(py, "cse_eq"))?

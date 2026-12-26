@@ -14,6 +14,7 @@ pub mod reader;
 pub mod resolver;
 
 #[cfg(feature = "python")]
+#[allow(clippy::disallowed_methods)] // `python_stack` works in the main module only.
 pub mod python;
 
 /// Python package name, as recorded in query plans and used in error messages.

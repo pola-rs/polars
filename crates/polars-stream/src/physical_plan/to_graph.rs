@@ -1148,7 +1148,7 @@ fn to_graph_rec<'a>(
                     #[cfg(feature = "python")]
                     let py_filter_exprs = if let Some(minterm_eirs) = minterm_eirs {
                         polars_async::ASYNC.block_in_place(|| {
-                            pyo3::Python::attach(|py| {
+                            polars_utils::python_stack::attach(|py| {
                                 let pyarrow_compute = py.import("pyarrow.compute");
                                 let py_dsl_filters = pyo3::types::PyList::empty(py);
 
@@ -2020,7 +2020,7 @@ fn to_graph_rec<'a>(
 
                     // Setup the IO plugin generator.
                     let (generator, can_parse_predicate) = {
-                        Python::attach(|py| {
+                        polars_utils::python_stack::attach(|py| {
                             let python_scan_function = python_scan_function.bind(py);
 
                             let mut could_serialize_predicate = true;
@@ -2067,7 +2067,7 @@ fn to_graph_rec<'a>(
                     }?;
 
                     let get_batch_fn = Box::new(move |state: &StreamingExecutionState| {
-                        let df = Python::attach(|py| {
+                        let df = polars_utils::python_stack::attach(|py| {
                             match generator.bind(py).call_method0(intern!(py, "__next__")) {
                                 Ok(out) => polars_plan::plans::python_df_to_rust(py, out).map(Some),
                                 Err(err)

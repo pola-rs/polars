@@ -77,7 +77,9 @@ pub fn register_plugin_function(
 }
 
 #[pyfunction]
-pub fn __register_startup_deps(warn_function: Py<PyAny>) {
+pub fn __register_startup_deps(py: Python<'_>, warn_function: Py<PyAny>) {
+    // Python code also runs without it.
+    _ = polars_utils::python_stack::init(py);
     #[cfg(feature = "object")]
     unsafe {
         crate::on_startup::register_startup_deps(true, warn_function)
