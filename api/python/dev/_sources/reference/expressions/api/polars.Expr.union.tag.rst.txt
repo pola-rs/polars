@@ -1,0 +1,6 @@
+﻿polars.Expr.union.tag
+=====================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Expr.union.tag

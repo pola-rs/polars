@@ -1,0 +1,6 @@
+﻿polars.Expr.str.to_code_point
+=============================
+
+.. currentmodule:: polars
+
+.. autoaccessormethod:: Expr.str.to_code_point

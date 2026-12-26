@@ -1,0 +1,6 @@
+﻿polars.Expr.log2
+================
+
+.. currentmodule:: polars
+
+.. automethod:: Expr.log2

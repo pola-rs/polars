@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_I32_SPAN"],"fn":["contains_i32_offsets"],"mod":["categorical"],"struct":["ToArrowConverter"]};

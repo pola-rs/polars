@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["CloudConfig","CloudType","DefaultCredentialProvider"],"static":["USER_AGENT"],"struct":["CloudDirectionalRateLimitConfig","CloudOptions","CloudRateLimitConfig","CloudRetryConfig"]};

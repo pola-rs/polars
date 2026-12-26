@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PlIpcValue"],"static":["POLARS_IPC_METADATA_KEY"],"struct":["PlIpcBatchStatistics","PlIpcColumnStatistics","PlIpcMetadata"]};
