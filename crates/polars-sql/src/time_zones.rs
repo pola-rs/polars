@@ -33,6 +33,12 @@ fn excludes_timestamps(dtype: &DataType) -> bool {
     }
 }
 
+/// Whether `dtype` is neither a timestamp nor text, which timestamps next to it become. Nested
+/// types may hold text.
+fn rules_out_timestamps(dtype: &DataType) -> bool {
+    excludes_timestamps(dtype) && !dtype.is_string() && !dtype.is_nested()
+}
+
 fn meeting_types(
     values: &[&Expr],
     mut dtype_of: impl FnMut(&Expr) -> PolarsResult<Option<DataType>>,
@@ -41,7 +47,7 @@ fn meeting_types(
     for value in values {
         if let Expr::Literal(lv) = value
             && lv.extract_str().is_none()
-            && (matches!(lv, LiteralValue::Dyn(_)) || excludes_timestamps(&lv.get_datatype()))
+            && (matches!(lv, LiteralValue::Dyn(_)) || rules_out_timestamps(&lv.get_datatype()))
         {
             return Ok(Meeting::Aligned);
         }
@@ -76,12 +82,7 @@ fn meeting_types(
                 dtypes.push(DataType::Null);
             },
             Some(dtype) if excludes_timestamps(&dtype) || dtype.is_unknown() => {
-                // Timestamps next to text become text.
-                let is_text = matches!(
-                    dtype,
-                    DataType::String | DataType::Unknown(UnknownKind::Str)
-                );
-                if n_timestamps == 0 && !is_text {
+                if n_timestamps == 0 && rules_out_timestamps(&dtype) {
                     return Ok(Meeting::Aligned);
                 }
                 excluded = true;

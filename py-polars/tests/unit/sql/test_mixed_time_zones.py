@@ -301,6 +301,12 @@ def test_literals_of_mixed_time_zones() -> None:
     assert result.n_unique() == 2
     result = pl.sql(f"SELECT ARRAY[ARRAY[{ms}], ARRAY[{us}]]", eager=True).to_series()
     assert result.explode().explode().n_unique() == 2
+    result = pl.sql(f"SELECT ARRAY[0::TIMESTAMP(3), {us}]", eager=True).to_series()
+    assert result.explode().n_unique() == 2
+    result = pl.sql(
+        "SELECT ARRAY['a'::VARCHAR, 0::TIMESTAMP, 0::TIMESTAMPTZ]", eager=True
+    )
+    assert result.to_series().dtype == pl.List(pl.String)
 
 
 def test_in_list_of_mixed_time_zones_reads_strings_as_column(t: pl.DataFrame) -> None:
@@ -308,9 +314,11 @@ def test_in_list_of_mixed_time_zones_reads_strings_as_column(t: pl.DataFrame) ->
     values = "TIMESTAMP '2020-03-01', TIMESTAMPTZ '2020-03-02'"
     result = df.sql(f"SELECT id FROM self WHERE ts IN ({values}, '2020-01-01 11:00')")
     assert result.rows() == [(1,)]
-    values = "NULL::TIMESTAMP(3), TIMESTAMPTZ '2020-01-01 00:00:00.000001'"
-    result = df.sql(f"SELECT ts IN ({values}) FROM self")
-    assert result.to_series().null_count() == 4
+    # A match would need the second value in milliseconds.
+    for null in ("NULL::TIMESTAMP(3)", "0::TIMESTAMP, NULL::TIMESTAMPTZ(3)"):
+        values = f"{null}, TIMESTAMPTZ '2020-01-01 00:00:00.000001'"
+        result = df.sql(f"SELECT ts IN ({values}) FROM self")
+        assert result.to_series().null_count() == 4
 
 
 def test_mixed_time_zones_with_text(t: pl.DataFrame) -> None:
@@ -323,6 +331,9 @@ def test_mixed_time_zones_with_text(t: pl.DataFrame) -> None:
         result = df.sql(query)
         assert result.schema == {"v": pl.String}, query
         assert result["v"].count() == 4, query
+
+    query = "SELECT COALESCE(MAP {'x': ts}, MAP {'x': ts2}, MAP {'x': 'a'}) FROM self"
+    assert df.sql(query).to_series().dtype == pl.Map(pl.String, pl.String)
 
 
 def test_string_with_offset_and_unknown_type(t: pl.DataFrame) -> None:

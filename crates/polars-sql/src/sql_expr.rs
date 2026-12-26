@@ -963,20 +963,25 @@ impl SQLExprVisitor<'_> {
         let one_value_dtype = value_dtypes
             .next()
             .is_none_or(|first| value_dtypes.all(|dtype| dtype == first));
-        let aligned_dtypes = align.then(|| align_time_zones(&cast_dtypes)).flatten();
+        let aligned_dtypes = align_time_zones(&cast_dtypes);
+        polars_ensure!(
+            align || aligned_dtypes.is_none(),
+            SQLInterface: "array literal expected one time zone"
+        );
         let casts_own_value = !cast_dtypes.is_empty()
             && (!one_value_dtype
-                || aligned_dtypes.is_some()
                 || array_elements.iter().zip(&element_casts).any(|(v, cast)| {
                     cast.is_none() && !matches!(v, AnyValue::Null | AnyValue::StringOwned(_))
                 }));
-        if casts_own_value {
+        if casts_own_value || aligned_dtypes.is_some() {
             // Strings without a cast still take the type of the casts.
-            let strings_dtype = match &aligned_dtypes {
-                Some(aligned) => resolve_common_dtype(aligned, Some("array literal "))?,
-                None => resolve_common_dtype(&cast_dtypes, Some("array literal ")).unwrap_or(None),
+            let aligned_dtypes = aligned_dtypes.unwrap_or(cast_dtypes);
+            let strings_dtype = match resolve_common_dtype(&aligned_dtypes, Some("array literal "))
+            {
+                Err(e) if !casts_own_value => return Err(e),
+                dtype => dtype.unwrap_or(None),
             };
-            let mut aligned_dtypes = aligned_dtypes.unwrap_or(cast_dtypes).into_iter();
+            let mut aligned_dtypes = aligned_dtypes.into_iter();
             for (v, cast) in array_elements.iter_mut().zip(&mut element_casts) {
                 let aligned = cast.is_some().then(|| aligned_dtypes.next().unwrap());
                 let target = match v {
