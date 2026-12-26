@@ -1,6 +1,6 @@
 use std::alloc::Layout;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use std::mem::{DropGuard, MaybeUninit};
 use std::ptr::without_provenance_mut;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock};
@@ -514,6 +514,12 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
             }
 
             let header = &*alloc;
+            let claim = DropGuard::new((), |()| {
+                header.abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
+                K::drop_in_place(EntryHeader::key_ptr(new_entry_ptr));
+                EntryHeader::free(new_entry_ptr);
+            });
+
             let tags = header.tags(alloc);
             let entries = header.entries(alloc);
             let group_mask = TagGroup::idx_mask(header.num_entries);
@@ -551,6 +557,7 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                             Ordering::Acquire,
                         ) {
                             Ok(_) => {
+                                DropGuard::dismiss(claim);
                                 header.finish_claim_attempt(
                                     &self.alloc_lock,
                                     &self.waiting_for_alloc,
@@ -564,19 +571,24 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                     // We couldn't claim the entry, see if our key is the same as
                     // whoever claimed this entry, assuming it's not deleted.
                     if entry_ptr.addr() != DELETED {
-                        let entry_key = K::get(EntryHeader::key_ptr(entry_ptr));
-                        if eq(entry_key) {
+                        let state = (*EntryHeader::state_ptr(entry_ptr)).load(Ordering::Acquire);
+                        if state.addr() & DELETE_BIT == 0
+                            && eq(K::get(EntryHeader::key_ptr(entry_ptr)))
+                        {
+                            // Give up our claim before waiting: the other thread's `val_f` may
+                            // need a rehash, which waits for all open claims.
+                            drop(claim);
                             if EntryHeader::wait_for_init(
                                 entry_ptr,
                                 &self.init_lock,
                                 &self.waiting_for_init,
                             ) {
-                                K::drop_in_place(EntryHeader::key_ptr(new_entry_ptr));
-                                EntryHeader::free(new_entry_ptr);
-                                header
-                                    .abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
                                 return Ok(entry_ptr);
                             }
+
+                            // The entry was deleted, try again with a new claim.
+                            return self
+                                .try_find_or_insert_impl(alloc, prober, hash, key, val_f, eq);
                         }
                     }
 
@@ -661,6 +673,9 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
     /// `val_f` is guaranteed to only be called when inserting a new key not currently found in the
     /// table, even if multiple concurrent inserts occur. The key reference passed to `val_f` lives
     /// as long as the new entry will.
+    ///
+    /// `val_f` may insert other keys into this table, but deadlocks if it waits for the insertion of
+    /// its own key, directly or through another thread.
     pub fn get_or_insert_with(
         &self,
         hash: u64,
@@ -680,6 +695,9 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
     /// `val_f` is guaranteed to only be called when inserting a new key not currently found in the
     /// table, even if multiple concurrent inserts occur. The key reference passed to `val_f` lives
     /// as long as the new entry will.
+    ///
+    /// `val_f` may insert other keys into this table, but deadlocks if it waits for the insertion of
+    /// its own key, directly or through another thread.
     pub fn try_get_or_insert_with<E>(
         &self,
         hash: u64,
