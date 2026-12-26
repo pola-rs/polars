@@ -58,6 +58,8 @@ struct IcebergTable {
     /// `false` with a name mapping: the statistics of files without field IDs can be another
     /// column's (#30689).
     use_filter: bool,
+    /// `false` if a column got the name of another one (#30689).
+    use_statistics: bool,
 }
 
 /// Opens an Iceberg table. Its scans use the metadata file as it was read here. Blocking.
@@ -98,9 +100,11 @@ pub fn open_table(
         }
     })?;
     let use_filter = !crate::name_mapping::may_have_name_mapping(&metadata_file);
+    let use_statistics = use_filter || !crate::name_mapping::may_have_reused_names(&metadata_file);
     Ok(Arc::new(IcebergTable {
         plugin,
         use_filter,
+        use_statistics,
         metadata_file,
         schema: Arc::new(schema),
         cloud_options,
@@ -144,6 +148,7 @@ impl TableScanProvider for IcebergTable {
             columns.map(|columns| columns.iter().map(|name| name.to_string()).collect())
         };
         let mut plugin_request = self::request(&self.metadata_file);
+        plugin_request.v1.use_metadata_statistics = self.use_statistics;
         plugin_request.v1.limit = request.limit.map(|limit| limit as u64);
         plugin_request.v1.projection = names(request.projection);
         plugin_request.v1.filter_columns = names(request.filter_columns);

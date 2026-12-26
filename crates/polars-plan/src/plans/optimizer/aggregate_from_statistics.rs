@@ -1,5 +1,4 @@
 //! Answer `min`, `max`, `count` and `null_count` over a whole dataset scan from its statistics.
-//! Known gap, shared with file skipping: files without field IDs whose name was reused (#30689).
 
 use polars_core::config;
 use polars_core::prelude::*;

@@ -12,8 +12,10 @@ use polars_utils::pl_str::PlSmallStr;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 
 use crate::host::MetadataFile;
+use crate::reused_name::find_reused_names;
 
 /// Names by field ID.
 pub type FieldNames = PlHashMap<u32, Vec<PlSmallStr>>;
@@ -128,6 +130,38 @@ pub(crate) fn view_error(file: &MetadataFile) -> Option<PolarsError> {
 pub(crate) fn may_have_name_mapping(file: &MetadataFile) -> bool {
     file.bytes()
         .is_none_or(|bytes| !matches!(from_metadata(bytes, MAX_METADATA_BYTES), Ok(None)))
+}
+
+/// Whether file statistics of the current schema can be those of another column, see
+/// [`find_reused_names`]. For a file with a name mapping: `true` if its schemas are not known.
+pub(crate) fn may_have_reused_names(file: &MetadataFile) -> bool {
+    (file.bytes().and_then(|bytes| has_reused_names(bytes))).unwrap_or(true)
+}
+
+fn has_reused_names(bytes: &[u8]) -> Option<bool> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Schemas<'a> {
+        current_schema_id: i64,
+        #[serde(borrow)]
+        schemas: Vec<&'a RawValue>,
+        properties: Object<Properties>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct SchemaId {
+        schema_id: i64,
+    }
+
+    let bytes = decompress(bytes, MAX_METADATA_BYTES).ok()?;
+    let metadata: Schemas = serde_json::from_slice(&bytes).ok()?;
+    let mapping = metadata.properties.0.name_mapping?;
+    let schemas = || metadata.schemas.iter().map(|schema| schema.get());
+    let current = schemas().find(|json| {
+        serde_json::from_str(json)
+            .is_ok_and(|SchemaId { schema_id }| schema_id == metadata.current_schema_id)
+    })?;
+    Some(find_reused_names(&mapping, schemas(), current).is_some())
 }
 
 /// The name mapping in the bytes of a table metadata file.
