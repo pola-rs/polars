@@ -3,11 +3,13 @@
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
-use polars_plan::dsl::{AggExpr, FunctionExpr, SqlBinaryOp, SqlFunction};
+use polars_plan::dsl::{FunctionExpr, SqlFunction};
 use polars_plan::plans::{
     align_operand_time_zones, align_time_zones, cast_time_zone, holds_timestamp,
 };
 use polars_plan::utils::{expr_to_leaf_column_names_iter, has_expr};
+
+use crate::sql_expr::is_iso_string;
 
 /// The types of values that meet.
 enum Meeting {
@@ -35,45 +37,6 @@ fn excludes_timestamps(dtype: &DataType) -> bool {
 /// types may hold text.
 fn rules_out_timestamps(dtype: &DataType) -> bool {
     excludes_timestamps(dtype) && !dtype.is_string() && !dtype.is_nested()
-}
-
-/// Whether `expr`, of unknown type, may take its values from UTC timestamps in it.
-pub(crate) fn gives_utc(expr: &Expr) -> bool {
-    let is_utc = |dtype: &DataType| matches!(dtype, DataType::Datetime(_, Some(zone)) if *zone == TimeZone::UTC);
-    match expr {
-        Expr::Literal(lv) => is_utc(&lv.get_datatype()),
-        Expr::Cast { dtype, .. } => dtype.as_literal().is_some_and(is_utc),
-        Expr::BinaryExpr { left, op, right } => match op {
-            Operator::Plus => gives_utc(left) || gives_utc(right),
-            Operator::Minus => gives_utc(left),
-            _ => false,
-        },
-        Expr::Ternary { truthy, falsy, .. } => gives_utc(truthy) || gives_utc(falsy),
-        Expr::Over { function, .. } => gives_utc(function),
-        Expr::Agg(
-            AggExpr::Min { input, .. }
-            | AggExpr::Max { input, .. }
-            | AggExpr::First(input)
-            | AggExpr::Last(input),
-        ) => gives_utc(input),
-        Expr::Function { input, function } => match function {
-            FunctionExpr::Sql(SqlFunction::Binary(SqlBinaryOp::Minus)) | FunctionExpr::Shift => {
-                gives_utc(&input[0])
-            },
-            // The results of the branches, without their conditions.
-            FunctionExpr::Sql(SqlFunction::Case { .. }) => input.iter().step_by(2).any(gives_utc),
-            FunctionExpr::Sql(
-                SqlFunction::Binary(SqlBinaryOp::Plus)
-                | SqlFunction::Coalesce { .. }
-                | SqlFunction::Greatest { .. }
-                | SqlFunction::Least { .. },
-            )
-            | FunctionExpr::Coalesce
-            | FunctionExpr::ShiftAndFill => input.iter().any(gives_utc),
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 fn meeting_types(
@@ -149,14 +112,21 @@ pub(crate) fn align_values(
 }
 
 /// [`align_values`] for the operands of a comparison or a subtraction (see
-/// [`align_operand_time_zones`]).
+/// [`align_operand_time_zones`]). An ISO string next to a value of unknown type is read during
+/// lowering too.
 pub(crate) fn align_operands(
     left: &mut Expr,
     right: &mut Expr,
-    dtype_of: impl FnMut(&Expr) -> PolarsResult<Option<DataType>>,
+    mut dtype_of: impl FnMut(&Expr) -> PolarsResult<Option<DataType>>,
 ) -> PolarsResult<bool> {
-    let dtypes = match meeting_types(&[left, right], dtype_of)? {
-        Meeting::Aligned => return Ok(false),
+    let dtypes = match meeting_types(&[left, right], &mut dtype_of)? {
+        Meeting::Aligned => {
+            return Ok(match (is_iso_string(left), is_iso_string(right)) {
+                (true, false) => dtype_of(right)?.is_none(),
+                (false, true) => dtype_of(left)?.is_none(),
+                _ => false,
+            });
+        },
         Meeting::Unknown => return Ok(true),
         Meeting::Known(dtypes) => dtypes,
     };
@@ -235,12 +205,8 @@ pub(crate) fn align_membership(
 }
 
 /// `values` as a `CASE` over `conditions`, the last value being that of `ELSE`, resolved during
-/// lowering. See [`SqlFunction::Coalesce`] for `read_strings`.
-pub(crate) fn deferred_case(
-    conditions: Vec<Expr>,
-    mut values: Vec<Expr>,
-    read_strings: bool,
-) -> Expr {
+/// lowering.
+pub(crate) fn deferred_case(conditions: Vec<Expr>, mut values: Vec<Expr>) -> Expr {
     let otherwise = values.pop().unwrap();
     let mut input: Vec<Expr> = values
         .into_iter()
@@ -248,7 +214,7 @@ pub(crate) fn deferred_case(
         .flat_map(|(value, condition)| [value, condition])
         .collect();
     input.push(otherwise);
-    Expr::n_ary(FunctionExpr::Sql(SqlFunction::Case { read_strings }), input)
+    Expr::n_ary(FunctionExpr::Sql(SqlFunction::Case), input)
 }
 
 /// Casts the columns of `frames` that hold timestamps of different time zones, matching the

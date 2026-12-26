@@ -1968,9 +1968,8 @@ impl SQLFunctionVisitor<'_> {
             // Conditional functions
             // ----
             Error => self.visit_unary(|e| e.cast(DataType::String).raise_error()),
-            Coalesce => self.visit_temporal_variadic(
-|read_strings| SqlFunction::Coalesce { read_strings }, |e| Ok(coalesce(e))),
-            Greatest => self.visit_temporal_variadic(|read_strings| SqlFunction::Greatest { read_strings }, |e| max_horizontal(e)),
+            Coalesce => self.visit_temporal_variadic(SqlFunction::Coalesce, |e| Ok(coalesce(e))),
+            Greatest => self.visit_temporal_variadic(SqlFunction::Greatest, |e| max_horizontal(e)),
             If => {
                 let args = extract_args(function)?;
                 match args.len() {
@@ -1981,7 +1980,7 @@ impl SQLFunctionVisitor<'_> {
                             read_temporal_strings(&mut exprs[1..], |e| self.arg_dtype(e))?;
                         let [cond, then, otherwise] = <[Expr; 3]>::try_from(exprs).unwrap();
                         self.apply_window_spec(if resolved_later || read_strings {
-                            deferred_case(vec![cond], vec![then, otherwise], read_strings)
+                            deferred_case(vec![cond], vec![then, otherwise])
                         } else {
                             when(cond).then(then).otherwise(otherwise)
                         })
@@ -1995,23 +1994,26 @@ impl SQLFunctionVisitor<'_> {
             IfNull => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    2 => self.visit_temporal_variadic(|read_strings| SqlFunction::Coalesce { read_strings }, |e| Ok(coalesce(e))),
+                    2 => self.visit_temporal_variadic(SqlFunction::Coalesce, |e| Ok(coalesce(e))),
                     _ => {
                         polars_bail!(SQLSyntax: "IFNULL expects 2 arguments (found {})", args.len())
                     },
                 }
             },
-            Least => self.visit_temporal_variadic(|read_strings| SqlFunction::Least { read_strings }, |e| min_horizontal(e)),
+            Least => self.visit_temporal_variadic(SqlFunction::Least, |e| min_horizontal(e)),
             NullIf => {
                 let args = extract_args(function)?;
                 match args.len() {
                     2 => {
                         let mut args = self.parse_variadic_args()?;
-                        if read_temporal_strings(&mut args, |e| self.arg_dtype(e))? {
-                            // The string takes the type of the other branch of a CASE.
-                            let string = usize::from(!matches!(args[0], Expr::Literal(_)));
-                            let results = vec![args[1 - string].clone(), args[string].clone()];
-                            args[string] = deferred_case(vec![lit(false)], results, true);
+                        let read_strings =
+                            read_temporal_strings(&mut args, |e| self.arg_dtype(e))?;
+                        // A string that is compared with the value is read by the comparison.
+                        if read_strings && matches!(args[0], Expr::Literal(_)) {
+                            return self.apply_window_spec(Expr::n_ary(
+                                FunctionExpr::Sql(SqlFunction::NullIf),
+                                args,
+                            ));
                         }
                         let [value, other] = <[Expr; 2]>::try_from(args).unwrap();
                         let (mut l, mut r) = (value.clone(), other);
@@ -2871,7 +2873,14 @@ impl SQLFunctionVisitor<'_> {
                     .gt_eq(lit(shift))
                     .and(row_index.lt(n + lit(shift)));
                 if resolved_later {
-                    deferred_case(vec![in_partition], vec![shifted, default], false)
+                    // A string stays text.
+                    let values = [shifted, default].map(|e| match e {
+                        Expr::Literal(lv) if lv.extract_str().is_some() => {
+                            Expr::Literal(lv).cast(DataType::String)
+                        },
+                        e => e,
+                    });
+                    deferred_case(vec![in_partition], values.to_vec())
                 } else {
                     when(in_partition).then(shifted).otherwise(default)
                 }
@@ -3415,11 +3424,10 @@ impl SQLFunctionVisitor<'_> {
 
     /// [`Self::visit_variadic`] for a function whose arguments share one type, such as
     /// `COALESCE(date_col, '2020-01-01')`: see [`read_temporal_strings`].
-    /// `deferred` gives the function to use if some of the argument types are unknown, from
-    /// whether it reads the string literals.
+    /// `deferred` is the function to use if some of the argument types are unknown.
     fn visit_temporal_variadic(
         &mut self,
-        deferred: impl Fn(bool) -> SqlFunction,
+        deferred: SqlFunction,
         f: impl Fn(&[Expr]) -> PolarsResult<Expr>,
     ) -> PolarsResult<Expr> {
         let mut expr_args = self.parse_variadic_args()?;
@@ -3431,7 +3439,7 @@ impl SQLFunctionVisitor<'_> {
         let resolved_later = align_values(&mut expr_args, |e| self.arg_dtype(e))?;
         let read_strings = read_temporal_strings(&mut expr_args, |e| self.arg_dtype(e))?;
         self.apply_window_spec(if resolved_later || read_strings {
-            Expr::n_ary(FunctionExpr::Sql(deferred(read_strings)), expr_args)
+            Expr::n_ary(FunctionExpr::Sql(deferred), expr_args)
         } else {
             f(&expr_args)?
         })

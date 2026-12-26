@@ -14,7 +14,6 @@ use polars_compute::cast::temporal::{
     MICROSECONDS_IN_DAY, MILLISECONDS_IN_DAY, NANOSECONDS_IN_DAY,
 };
 use polars_compute::decimal::DEC128_MAX_PREC;
-use polars_core::chunked_array::temporal::string::StringMethods;
 use polars_core::prelude::*;
 use polars_core::utils::{any_values_to_supertype, try_get_supertype};
 use polars_defs::time::duration::Duration;
@@ -25,7 +24,9 @@ use polars_plan::constants::get_literal_name;
 use polars_plan::dsl::functions::{DurationArgs, duration};
 use polars_plan::dsl::string::StringNameSpace;
 use polars_plan::plans::{
-    DynLiteralValue, align_operand_time_zones, align_time_zones, cast_time_zone, holds_timestamp,
+    DynLiteralValue, YEAR_FIRST_DATE, YEAR_FIRST_DATETIME, align_operand_time_zones,
+    align_time_zones, cast_reads, cast_time_zone, common_temporal_dtype, holds_timestamp,
+    is_iso_date, is_iso_datetime, is_iso_time, iso_temporal_string, parse_temporal_strings,
     with_time_zones_of,
 };
 use polars_plan::prelude::{has_expr, typed_lit};
@@ -65,11 +66,8 @@ use crate::positional_join::{attach_positional_aliases, extract_positional_joins
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::{is_correlated_subquery, strip_nested};
 use crate::time_travel::{TableVersions, extract_table_versions};
-use crate::time_zones::{align_operands, align_values, deferred_case, gives_utc};
-use crate::types::{
-    bitstring_to_bytes_literal, is_iso_date, is_iso_datetime, is_iso_time, map_sql_dtype_to_polars,
-    sql_type_name, strip_utc_offset,
-};
+use crate::time_zones::{align_operands, align_values, deferred_case};
+use crate::types::{bitstring_to_bytes_literal, map_sql_dtype_to_polars, sql_type_name};
 use crate::{SQLContext, col, struct_field, unique_column_name};
 
 #[inline]
@@ -413,87 +411,17 @@ pub(crate) struct SQLExprVisitor<'a> {
     active_schema: Option<&'a Schema>,
 }
 
-/// Casts only infer year-first dates, as in `2024-03-05`, `2024/3/5` or `2024.03.05`.
-/// `3/5/2024` could be 3 May or 5 March, so it is not guessed.
-macro_rules! year_first_date {
-    () => {
-        concat!(
-            r"^\s*[+-]?[0-9]{4,}(?:",
-            r"\s*-\s*[0-9]{1,2}\s*-\s*[0-9]{1,2}|",
-            r"\s*/\s*[0-9]{1,2}\s*/\s*[0-9]{1,2}|",
-            r"\s*\.\s*[0-9]{1,2}\s*\.\s*[0-9]{1,2})",
-        )
-    };
-}
-const YEAR_FIRST_DATE: &str = concat!(year_first_date!(), r"\s*$");
-const YEAR_FIRST_DATETIME: &str = concat!(year_first_date!(), r"(?:[T ](?s:.*))?$");
-
-polars_utils::regex_cache::cached_regex! {
-    static YEAR_FIRST_DATE_RE = YEAR_FIRST_DATE;
-    static YEAR_FIRST_DATETIME_RE = YEAR_FIRST_DATETIME;
-}
-
-/// Whether a cast to `dtype` may infer a date from `value`.
-fn cast_reads(value: &str, dtype: &DataType) -> bool {
-    match dtype {
-        DataType::Date => YEAR_FIRST_DATE_RE.is_match(value),
-        DataType::Datetime(_, _) => YEAR_FIRST_DATETIME_RE.is_match(value),
-        _ => true,
-    }
-}
-
 /// Cast a literal series to the target dtype; uses dedicated ops for
 /// `string → date/time/datetime` and `strict_cast` for everything else.
 fn cast_literal_series(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
-    if s.dtype() == &DataType::String {
-        // refused values become '', so they fail like any unparsable string
-        let year_first;
-        let ca = match dtype {
-            DataType::Date | DataType::Datetime(_, _) => {
-                year_first = s
-                    .str()?
-                    .apply_values(|v| Cow::Borrowed(if cast_reads(v, dtype) { v } else { "" }));
-                &year_first
-            },
-            _ => s.str()?,
-        };
-        match dtype {
-            DataType::Date => return Ok(ca.as_date(None, false)?.into_series()),
-            DataType::Time => return Ok(ca.as_time(None, false)?.into_series()),
-            DataType::Datetime(tu, tz) => {
-                let ambiguous = StringChunked::from_slice(PlSmallStr::EMPTY, &["latest"]);
-                // A naive timestamp ignores the UTC offset of the value.
-                let ca = match tz {
-                    None => &ca.apply_values(|s| Cow::Borrowed(strip_utc_offset(s))),
-                    Some(_) => ca,
-                };
-                let parse = |ca: &StringChunked| {
-                    ca.as_datetime(None, *tu, false, false, tz.as_ref(), &ambiguous)
-                };
-                let bulk = parse(ca);
-                if let Ok(out) = &bulk
-                    && out.null_count() == ca.null_count()
-                {
-                    return Ok(out.clone().into_series());
-                }
-                // The format is inferred once per series, so values in different
-                // formats (e.g. with and without an offset) are parsed one by one.
-                let mut out = Series::new_empty(PlSmallStr::EMPTY, dtype);
-                for i in 0..ca.len() {
-                    let value = parse(&ca.slice((i, 1)))
-                        .map(|v| v.into_series())
-                        .unwrap_or_else(|_| Series::full_null(PlSmallStr::EMPTY, 1, dtype));
-                    out.append(&value)?;
-                }
-                if out.null_count() == out.len() {
-                    bulk?;
-                }
-                return Ok(out);
-            },
-            _ => {},
-        }
+    match dtype {
+        DataType::Date | DataType::Time | DataType::Datetime(_, _)
+            if s.dtype() == &DataType::String =>
+        {
+            parse_temporal_strings(s.str()?, dtype)
+        },
+        _ => s.strict_cast(dtype),
     }
-    s.strict_cast(dtype)
 }
 
 /// Parse a string expression into `Date`/`Time`/`Datetime`; `None` for other dtypes.
@@ -687,25 +615,19 @@ pub(crate) fn temporal_string_as(expr: &Expr, dtype: Option<&DataType>) -> Expr 
 
 /// Reads the untyped string literals among `branches`, the values a CASE, IF or COALESCE
 /// can take, as the common Date, Datetime or Time type of the other branches: only if every
-/// other branch of a known type other than Null has such a type, at least one does, and each
-/// literal reads as ISO. Else `branches` are left as they are. Returns whether the literals are
-/// left to be read as timestamps during lowering, as some of the types are unknown.
+/// other branch has such a type or is Null, at least one does, and each literal reads as ISO.
+/// Else `branches` are left as they are. Returns whether that is left to the lowering, as some
+/// of the types are unknown.
 pub(crate) fn read_temporal_strings(
     branches: &mut [Expr],
     mut dtype_of: impl FnMut(&Expr) -> PolarsResult<Option<DataType>>,
 ) -> PolarsResult<bool> {
     let is_string_literal = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.extract_str().is_some());
     let is_untyped_null = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.is_null() && lv.get_datatype() == DataType::Null);
-    let is_readable = |dtype: &DataType| {
-        matches!(
-            dtype,
-            DataType::Date | DataType::Datetime(_, _) | DataType::Time
-        )
-    };
     if !branches.iter().any(is_string_literal) {
         return Ok(false);
     }
-    let mut common: Option<DataType> = None;
+    let mut dtypes = Vec::with_capacity(branches.len());
     let mut has_unknown = false;
     for branch in branches
         .iter()
@@ -715,77 +637,51 @@ pub(crate) fn read_temporal_strings(
             Expr::Cast { dtype, .. } => dtype.as_literal().cloned(),
             _ => None,
         };
-        let dtype = dtype.map_or_else(|| dtype_of(branch), |dtype| Ok(Some(dtype)))?;
-        has_unknown |= dtype.is_none();
-        let dtype = match dtype {
-            Some(dtype) => dtype,
-            None if gives_utc(branch) => {
-                DataType::Datetime(TimeUnit::Microseconds, Some(TimeZone::UTC))
-            },
-            None => continue,
-        };
-        if dtype.is_null() {
-            continue;
+        match dtype.map_or_else(|| dtype_of(branch), |dtype| Ok(Some(dtype)))? {
+            Some(dtype) => dtypes.push(dtype),
+            None => has_unknown = true,
         }
-        if !is_readable(&dtype) {
-            return Ok(false);
-        }
-        common = match common {
-            None => Some(dtype),
-            Some(acc) => {
-                let dtypes = [acc, dtype];
-                let [l, r] =
-                    align_time_zones(&dtypes).map_or(dtypes, |aligned| aligned.try_into().unwrap());
-                match try_get_supertype(&l, &r) {
-                    Ok(dtype) if is_readable(&dtype) => Some(dtype),
-                    _ => return Ok(false),
-                }
-            },
-        };
     }
-    let Some(dtype) = common else {
+    let dtype = common_temporal_dtype(&dtypes);
+    if dtype.is_none() && !dtypes.iter().all(DataType::is_null) {
+        return Ok(false);
+    }
+    if has_unknown {
+        return Ok(branches
+            .iter()
+            .all(|e| !is_string_literal(e) || is_iso_string(e)));
+    }
+    let Some(dtype) = dtype else {
         return Ok(false);
     };
-    let readable = |e: &Expr| !is_string_literal(e) || iso_temporal_string(e, &dtype).is_some();
-    if !branches.iter().all(readable) {
-        return Ok(false);
-    }
-    if has_unknown && dtype.is_datetime() {
-        return Ok(true);
-    }
-    for branch in branches.iter_mut().filter(|e| is_string_literal(e)) {
-        *branch = temporal_string_as(branch, Some(&dtype));
+    let is_unreadable = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.extract_str().is_some_and(|s| iso_temporal_string(s, &dtype).is_none()));
+    if !branches.iter().any(is_unreadable) {
+        for branch in branches.iter_mut().filter(|e| is_string_literal(e)) {
+            *branch = temporal_string_as(branch, Some(&dtype));
+        }
     }
     Ok(false)
 }
 
-/// `expr`, if it is an ISO string literal, as a value of the temporal `dtype`.
-fn read_temporal_string(expr: &Expr, dtype: &DataType) -> Option<Expr> {
-    // A string that does not parse keeps its strict parse, which fails
-    // when the query runs.
-    string_to_temporal(lit(iso_temporal_string(expr, dtype)?), dtype, true)
+/// Whether `expr` is a string literal that reads as an ISO date, time or timestamp.
+pub(crate) fn is_iso_string(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(lv) if lv.extract_str().is_some_and(|s| {
+        is_iso_date(s) || is_iso_datetime(s) || is_iso_time(s)
+    }))
 }
 
-/// The text of `expr`, if it is an ISO string literal of the temporal `dtype`, in the
-/// layout its parse reads.
-fn iso_temporal_string(expr: &Expr, dtype: &DataType) -> Option<String> {
-    let s = match expr {
-        Expr::Literal(lv) => lv.extract_str()?,
-        _ => return None,
+/// `expr`, if it is an ISO string literal, as a value of the temporal `dtype`.
+fn read_temporal_string(expr: &Expr, dtype: &DataType) -> Option<Expr> {
+    let Expr::Literal(lv) = expr else {
+        return None;
     };
-    match dtype {
-        DataType::Time if is_iso_time(s) => Some(s.to_string()),
-        DataType::Date if is_iso_date(s) => Some(s.to_string()),
-        DataType::Datetime(_, _) if is_iso_datetime(s) || is_iso_date(s) => {
-            Some(if s.len() == 10 {
-                // handle upcast from ISO date string (10 chars) to datetime
-                format!("{s}T00:00:00")
-            } else {
-                s.replacen(' ', "T", 1)
-            })
-        },
-        _ => None,
-    }
+    // A string that does not parse keeps its strict parse, which fails
+    // when the query runs.
+    string_to_temporal(
+        lit(iso_temporal_string(lv.extract_str()?, dtype)?),
+        dtype,
+        true,
+    )
 }
 
 /// The operator of `b <op> a` given that of `a <op> b`.
@@ -3337,7 +3233,7 @@ impl SQLExprVisitor<'_> {
         let read_strings = read_temporal_strings(&mut results, |e| self.typed_expr_dtype(e))?;
         if resolved_later || read_strings {
             results.rotate_left(1);
-            return Ok(deferred_case(whens, results, read_strings));
+            return Ok(deferred_case(whens, results));
         }
 
         let mut results = results.into_iter();

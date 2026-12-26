@@ -4,6 +4,8 @@ use polars_core::utils::try_get_supertype;
 
 use super::*;
 use crate::plans::{AExprBuilder, align_operand_time_zones, align_time_zones};
+#[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+use crate::plans::{common_temporal_dtype, iso_temporal_string, try_parse_temporal_strings};
 use crate::utils::aexpr_to_leaf_names_iter;
 
 pub(super) fn lower_sql_function(
@@ -20,6 +22,10 @@ pub(super) fn lower_sql_function(
                 adapt_decimal_literal(&mut e[0], &element, ctx)?;
             }
             adapt_literal_list(&mut e[1], &needle, ctx)?;
+            #[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+            if let Some(list) = read_literal_list(&e[1], &needle, ctx) {
+                e[1] = list;
+            }
             align_membership(&mut e, 0, 1, ctx)?;
             compare_as_supertype(&mut e, ctx)?;
             let function = IRFunctionExpr::Boolean(IRBooleanFunction::IsIn {
@@ -64,35 +70,38 @@ pub(super) fn lower_sql_function(
             let function = IRFunctionExpr::MapExpr(IRMapFunction::Get { needle_cast: None });
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
+        SqlFunction::NullIf => {
+            read_temporal_strings(&mut e, 1, ctx)?;
+            let value = e[0].node();
+            let predicate = lower_binary(SqlBinaryOp::Eq, e, ctx)?;
+            let null = ctx.arena.add(AExpr::Literal(LiteralValue::untyped_null()));
+            Ok(ctx.arena.add(AExpr::Ternary {
+                predicate,
+                truthy: null,
+                falsy: value,
+            }))
+        },
         SqlFunction::AlignTimeZone => {
             align_values(&mut e, 1, ctx)?;
             Ok(e[0].node())
         },
-        SqlFunction::Coalesce { read_strings } => {
-            if read_strings {
-                read_timestamp_strings(&mut e, 1, ctx)?;
-            }
+        SqlFunction::Coalesce => {
+            read_temporal_strings(&mut e, 1, ctx)?;
             align_values(&mut e, 1, ctx)?;
             Ok(AExprBuilder::function(e, IRFunctionExpr::Coalesce, ctx.arena).node())
         },
-        SqlFunction::Greatest { read_strings } => {
-            if read_strings {
-                read_timestamp_strings(&mut e, 1, ctx)?;
-            }
+        SqlFunction::Greatest => {
+            read_temporal_strings(&mut e, 1, ctx)?;
             align_values(&mut e, 1, ctx)?;
             Ok(AExprBuilder::function(e, IRFunctionExpr::MaxHorizontal, ctx.arena).node())
         },
-        SqlFunction::Least { read_strings } => {
-            if read_strings {
-                read_timestamp_strings(&mut e, 1, ctx)?;
-            }
+        SqlFunction::Least => {
+            read_temporal_strings(&mut e, 1, ctx)?;
             align_values(&mut e, 1, ctx)?;
             Ok(AExprBuilder::function(e, IRFunctionExpr::MinHorizontal, ctx.arena).node())
         },
-        SqlFunction::Case { read_strings } => {
-            if read_strings {
-                read_timestamp_strings(&mut e, 2, ctx)?;
-            }
+        SqlFunction::Case => {
+            read_temporal_strings(&mut e, 2, ctx)?;
             align_values(&mut e, 2, ctx)?;
             let mut otherwise = e.pop().unwrap().node();
             for branch in e.chunks_exact(2).rev() {
@@ -128,75 +137,102 @@ fn align_values(e: &mut [ExprIR], step: usize, ctx: &mut ExprToIRContext) -> Pol
     Ok(())
 }
 
-/// Reads the string literals among every `step`th expression of `e`, which are ISO timestamps, as
-/// the type that the timestamps among the others share. Next to text they stay as they are.
-fn read_timestamp_strings(
+/// Reads the ISO string literals among every `step`th expression of `e` as the type that the
+/// others share, see [`common_temporal_dtype`]. If one does not read, all stay as they are.
+#[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+fn read_temporal_strings(
     e: &mut [ExprIR],
     step: usize,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<()> {
-    #[cfg(all(feature = "strings", feature = "temporal"))]
-    {
-        let mut dtypes = Vec::with_capacity(e.len());
-        for e in e.iter().step_by(step) {
-            let dtype = e.dtype(ctx.schema, ctx.arena)?;
-            if dtype.is_date() || dtype.is_datetime() {
-                dtypes.push(dtype.clone());
-            } else if dtype.is_string() && string_literal(e, ctx.arena).is_none() {
-                return Ok(());
-            }
+    let mut dtypes = Vec::with_capacity(e.len());
+    let mut strings = Vec::new();
+    for (i, e) in e.iter().enumerate().step_by(step) {
+        match ctx.arena.get(e.node()) {
+            AExpr::Literal(lv) if let Some(text) = lv.extract_str() => {
+                strings.push((i, text.to_string()))
+            },
+            _ => dtypes.push(e.dtype(ctx.schema, ctx.arena)?.clone()),
         }
-        let dtypes = align_time_zones(&dtypes).unwrap_or(dtypes);
-        let shared = dtypes
-            .into_iter()
-            .map(Ok)
-            .reduce(|l, r| try_get_supertype(&l?, &r?));
-        let Some(dtype @ DataType::Datetime(_, _)) = shared.transpose()? else {
+    }
+    if strings.is_empty() {
+        return Ok(());
+    }
+    let Some(dtype) = common_temporal_dtype(&dtypes) else {
+        return Ok(());
+    };
+    let Some(strings) = strings
+        .into_iter()
+        .map(|(i, text)| Some((i, iso_temporal_string(&text, &dtype)?)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    let mut nodes = Vec::with_capacity(strings.len());
+    for (i, text) in strings {
+        let ca = StringChunked::from_slice(PlSmallStr::EMPTY, &[text.as_str()]);
+        let node = if let Some(value) = try_parse_temporal_strings(&ca, &dtype) {
+            let value = Scalar::new(dtype.clone(), value.get(0)?.into_static());
+            ctx.arena.add(AExpr::Literal(value.into()))
+        } else if let DataType::Datetime(_, zone) = &dtype
+            && let dtype = DataType::Datetime(TimeUnit::Milliseconds, zone.clone())
+            && try_parse_temporal_strings(&ca, &dtype).is_some()
+        {
+            // The timestamp is out of the range of the time unit.
             return Ok(());
+        } else {
+            // A string that does not parse, such as '2020-02-30', fails when the query runs.
+            let parse =
+                lit(text)
+                    .str()
+                    .strptime(dtype.clone(), StrptimeOptions::default(), lit("latest"));
+            to_expr_ir(&parse, ctx)?.node()
         };
-        for e in e.iter_mut().step_by(step) {
-            let Some(text) = string_literal(e, ctx.arena).filter(|text| text.is_ascii()) else {
-                continue;
-            };
-            let text = match text.split_at_checked(10) {
-                Some((date, "")) => format!("{date}T00:00:00"),
-                Some((date, time)) => {
-                    // A timestamp without a time zone ignores the UTC offset.
-                    let end = match &dtype {
-                        DataType::Datetime(_, None) => time.find(['Z', '+', '-']),
-                        _ => None,
-                    };
-                    format!("{date}T{}", &time[1..end.unwrap_or(time.len())])
-                },
-                None => continue,
-            };
-            let mut literal = |text: PlSmallStr| {
-                let literal = AExpr::Literal(Scalar::from(text).into());
-                ExprIR::from_node(ctx.arena.add(literal), ctx.arena)
-            };
-            let input = vec![literal(text.into()), literal("latest".into())];
-            let function = IRFunctionExpr::StringExpr(IRStringFunction::Strptime(
-                dtype.clone(),
-                StrptimeOptions::default(),
-            ));
-            let node = AExprBuilder::function(input, function, ctx.arena).node();
-            *e = ExprIR::new(node, e.output_name_inner().clone());
-        }
-        Ok(())
+        nodes.push((i, node));
     }
-    #[cfg(not(all(feature = "strings", feature = "temporal")))]
-    {
-        let _ = (e, step, ctx);
-        Ok(())
+    for (i, node) in nodes {
+        e[i] = ExprIR::new(node, e[i].output_name_inner().clone());
     }
+    Ok(())
 }
 
-#[cfg(all(feature = "strings", feature = "temporal"))]
-fn string_literal<'a>(e: &ExprIR, arena: &'a Arena<AExpr>) -> Option<&'a str> {
-    match arena.get(e.node()) {
-        AExpr::Literal(lv) => lv.extract_str(),
-        _ => None,
+#[cfg(not(all(feature = "strings", feature = "temporal", feature = "timezones")))]
+fn read_temporal_strings(
+    _e: &mut [ExprIR],
+    _step: usize,
+    _ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    Ok(())
+}
+
+/// The literal list `e` with its strings read as values of the type of `needle`, if that is
+/// temporal. `None` if one does not read.
+#[cfg(all(
+    feature = "is_in",
+    feature = "strings",
+    feature = "temporal",
+    feature = "timezones"
+))]
+fn read_literal_list(e: &ExprIR, needle: &DataType, ctx: &mut ExprToIRContext) -> Option<ExprIR> {
+    let AExpr::Literal(LiteralValue::Scalar(scalar)) = ctx.arena.get(e.node()) else {
+        return None;
+    };
+    let AnyValue::List(values) = scalar.value() else {
+        return None;
+    };
+    if !matches!(
+        needle,
+        DataType::Date | DataType::Time | DataType::Datetime(_, _)
+    ) {
+        return None;
     }
+    let values = try_parse_temporal_strings(values.str().ok()?, needle)?;
+    let list = Scalar::new(
+        DataType::List(Box::new(needle.clone())),
+        AnyValue::List(values),
+    );
+    let node = ctx.arena.add(AExpr::Literal(list.into()));
+    Some(ExprIR::new(node, e.output_name_inner().clone()))
 }
 
 /// The time zones of two operands, see [`align_operand_time_zones`].
@@ -272,6 +308,9 @@ fn lower_binary(
     mut e: Vec<ExprIR>,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<Node> {
+    if op.is_comparison() || op == SqlBinaryOp::Minus {
+        read_temporal_strings(&mut e, 1, ctx)?;
+    }
     let left = e[0].dtype(ctx.schema, ctx.arena)?.clone();
     let right = e[1].dtype(ctx.schema, ctx.arena)?.clone();
     adapt_decimal_literal(&mut e[0], &right, ctx)?;

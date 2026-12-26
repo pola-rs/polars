@@ -17,13 +17,6 @@ use sqlparser::ast::{
     TimezoneInfo,
 };
 
-polars_utils::regex_cache::cached_regex! {
-    static DATETIME_LITERAL_RE = r"^\d{4}-[01]\d-[0-3]\d[ T](?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](\.\d{1,9})?)?(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)?$";
-    static DATE_LITERAL_RE = r"^\d{4}-[01]\d-[0-3]\d$";
-    static UTC_OFFSET_RE = r"[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}(?::?\d{2})?)$";
-    static TIME_LITERAL_RE = r"^(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](\.\d{1,9})?)?$";
-}
-
 pub fn bitstring_to_bytes_literal(b: &String) -> PolarsResult<Expr> {
     let n_bits = b.len();
     if !b.chars().all(|c| c == '0' || c == '1') || n_bits > 64 {
@@ -40,26 +33,6 @@ pub fn bitstring_to_bytes_literal(b: &String) -> PolarsResult<Expr> {
         17..=32 => u32::from_str_radix(s, 2).unwrap().to_be_bytes().to_vec(),
         _ => u64::from_str_radix(s, 2).unwrap().to_be_bytes().to_vec(),
     }))
-}
-
-pub fn is_iso_datetime(value: &str) -> bool {
-    DATETIME_LITERAL_RE.is_match(value)
-}
-
-/// `value` without a UTC offset after its time, if it has one.
-pub fn strip_utc_offset(value: &str) -> &str {
-    match UTC_OFFSET_RE.captures(value).and_then(|c| c.get(1)) {
-        Some(offset) => &value[..offset.start()],
-        None => value,
-    }
-}
-
-pub fn is_iso_date(value: &str) -> bool {
-    DATE_LITERAL_RE.is_match(value)
-}
-
-pub fn is_iso_time(value: &str) -> bool {
-    TIME_LITERAL_RE.is_match(value)
 }
 
 pub(crate) fn timeunit_from_precision(prec: &Option<u64>) -> PolarsResult<TimeUnit> {

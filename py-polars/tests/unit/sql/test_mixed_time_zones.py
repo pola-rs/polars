@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import io
+from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,8 @@ from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from polars._typing import PolarsDataType, TimeUnit
 
 NAIVE = pl.Datetime("us")
 UTC = pl.Datetime("us", "UTC")
@@ -440,13 +443,195 @@ def test_string_next_to_text_of_unknown_type() -> None:
     assert df.select(pl.sql_expr(query)).item() == text
 
 
-def test_string_next_to_integers_of_unknown_type() -> None:
-    df = pl.DataFrame(
-        {"epoch": [None, 7], "ts": [None, None]},
-        schema_overrides={"epoch": pl.Int64, "ts": NAIVE},
+@pytest.mark.parametrize(
+    "query",
+    [
+        "MIN(COALESCE(a, b, {}))",
+        "COALESCE(a, {})",
+        "COALESCE(a, i, {})",
+        "COALESCE(a, CAST(d AS DATE), {})",
+        "LEAST({}, a)",
+        "IF(id = 1, a, {})",
+        "CASE WHEN id = 1 THEN a WHEN id = 2 THEN {} END",
+        "NULLIF(a, {})",
+        "NULLIF({}, a)",
+        "COALESCE(a, {}) >= {}",
+        "{} < COALESCE(a, {})",
+        "COALESCE(a, {}) BETWEEN {} AND {}",
+        "COALESCE(a, {}) IN ({}, NULL)",
+        "COALESCE(a, {}) NOT IN ({})",
+        "COALESCE(a, {}) IS DISTINCT FROM {}",
+        "CASE COALESCE(a, {}) WHEN {} THEN 1 ELSE 0 END",
+        "a > {}",
+        "a IN ({})",
+        "a - {}",
+    ],
+)
+@pytest.mark.parametrize(
+    ("dtypes", "value"),
+    [
+        ((NAIVE, NAIVE), datetime(2020, 1, 2, 9)),
+        ((NAIVE, UTC), datetime(2020, 1, 2, 9)),
+        ((SYDNEY, UTC), datetime(2020, 1, 2, 9)),
+        ((pl.Date, pl.Date), date(2020, 1, 2)),
+        ((pl.Date, UTC), date(2020, 1, 2)),
+        ((pl.Time, pl.Time), time(9)),
+        ((pl.String, pl.String), "2020-01-02 09:00:00"),
+        ((pl.Int64, NAIVE), 7),
+    ],
+)
+def test_string_next_to_only_unknown_types(
+    query: str, dtypes: tuple[PolarsDataType, PolarsDataType], value: object
+) -> None:
+    df = pl.DataFrame({"id": [1, 2]}).with_columns(
+        a=pl.Series([value, None]).cast(dtypes[0]),
+        b=pl.lit(None, dtypes[1]),
+        d=pl.lit(None, pl.Date),
+        i=pl.lit(None, pl.Int64),
     )
-    expr = pl.sql_expr("COALESCE(epoch, CAST(ts AS TIMESTAMP), '1970-01-02') // 1")
-    assert df.select(expr).to_series().to_list() == [86_400_000_000, 7]
+    for text in (
+        "2020-01-02 11:00:00+03:00",
+        "2020-01-02 09:00",
+        "2020-01-02",
+        "09:00:00",
+        "x",
+    ):
+        q = query.replace("{}", f"'{text}'")
+        try:
+            expected = df.sql(f"SELECT {q} AS x FROM self")
+        except pl.exceptions.PolarsError:
+            with pytest.raises(pl.exceptions.PolarsError):
+                df.select(x=pl.sql_expr(q))
+        else:
+            assert_frame_equal(df.select(x=pl.sql_expr(q)), expected)
+
+
+@pytest.mark.parametrize("zone", [None, "UTC", "Australia/Sydney"])
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+def test_string_layouts_next_to_unknown_type(zone: str | None, unit: TimeUnit) -> None:
+    df = pl.DataFrame({"a": [None]}, schema={"a": pl.Datetime(unit, zone)})
+    texts = [
+        f"{date}{time}{offset}"
+        for date in ("2020-01-02", "1969-12-31", "2020-04-05")
+        for time in ("T11:00", " 02:30:15", " 23:59:59.123456789")
+        for offset in ("", "Z", "+03", "-0330", "+05:45")
+    ]
+    exprs = ", ".join(f"COALESCE(a, '{text}') AS \"{text}\"" for text in texts)
+    expected = df.sql(f"SELECT {exprs} FROM self")
+    result = df.select(
+        pl.sql_expr(f"COALESCE(a, '{text}')").alias(text) for text in texts
+    )
+    assert_frame_equal(result, expected)
+
+
+def test_filter_with_string_and_unknown_type_reaches_scan() -> None:
+    df = pl.DataFrame({"ts": [datetime(2020, 1, 1)], "x": [1]})
+    f = io.BytesIO()
+    df.write_parquet(f)
+    f.seek(0)
+    for query in (
+        "ts > '2020-01-02'",
+        "ts IN ('2020-01-02', '2020-01-03')",
+        "ts BETWEEN '2020-01-02' AND '2020-01-03 10:00'",
+    ):
+        lf = pl.scan_parquet(f).filter(pl.sql_expr(query))
+        expected = pl.scan_parquet(f).sql(f"SELECT * FROM self WHERE {query}")
+        assert "SELECTION" in lf.explain()
+        assert lf.explain() == expected.explain()
+
+
+@pytest.mark.parametrize(
+    "query", ["LAG({}, 1, '2020-01-01')", "LAG('2020-01-01', 1, {})"]
+)
+def test_lag_string_and_unknown_type(query: str) -> None:
+    df = pl.DataFrame({"i": [1, 2], "ts": [datetime(2020, 1, 1), datetime(2020, 1, 2)]})
+    query += " OVER (ORDER BY i)"
+    expected = df.sql(f"SELECT {query.format('ts')} AS x FROM self")
+    result = df.select(pl.sql_expr(query.format("COLUMNS('^ts$')")).alias("x"))
+    assert_frame_equal(result, expected)
+
+
+def test_string_out_of_range_of_unknown_type() -> None:
+    df = pl.DataFrame({"ts": [None]}, schema={"ts": pl.Datetime("ns")})
+    for zone, text in (
+        (None, "9999-12-31"),
+        # only out of range in UTC
+        ("America/New_York", "2262-04-11 23:47:16.854775807"),
+    ):
+        result = df.cast(pl.Datetime("ns", zone)).select(
+            pl.sql_expr(f"COALESCE(ts, '{text}')")
+        )
+        assert result.item() == text
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        df.select(pl.sql_expr("ts IN ('2020-01-01', ' 9999-12-31', 'x')"))
+
+    # just in range
+    df = df.cast(pl.Datetime("ns", "UTC"))
+    for text in ("1677-09-22", "2262-04-11 23:47:16", "2262-04-12 00:00:00+01:00"):
+        query = f"COALESCE(ts, '{text}')"
+        expected = df.sql(f"SELECT {query} AS x FROM self")
+        assert_frame_equal(df.select(x=pl.sql_expr(query)), expected)
+
+
+def test_invalid_date_next_to_unknown_type() -> None:
+    df = pl.DataFrame({"i": [1, 2], "ts": [datetime(2020, 1, 1), None]})
+    with pytest.raises(pl.exceptions.ComputeError):
+        df.select(pl.sql_expr("COALESCE(ts, '2020-02-30')"))
+    for query in (
+        "CASE i WHEN 1 THEN '2020-02-30' WHEN 3 THEN 'unknown' ELSE ts END",
+        "IF(FALSE, '2020-02-30', ts)",
+    ):
+        expected = df.sql(f"SELECT {query} AS x FROM self")
+        assert_frame_equal(df.select(x=pl.sql_expr(query)), expected)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *["2020-02-01T00:00:00z", "2020-02-01 00:00:00 +00:00", "2020-02-01T000000Z"],
+        *["2020/2/1", "2020-02-01T0000", " 2020-02-01"],
+        *["2020-02-01 00:00:00+001234567890123456", "2020-02-01 00:00:00+00:60"],
+        *["2020-02-01 00:00:00+24", "2020-02-01 00:00:00+0", "2020-02-01 00:00:00+01:"],
+        *["2020-02-01 00:00:00+01:00+02:00", "2020-02-01 00:00:00Z01:00", "x"],
+    ],
+)
+@pytest.mark.parametrize("dtype", [pl.Date, NAIVE, UTC, pl.Datetime("ns", "UTC")])
+def test_in_list_layouts_next_to_unknown_type(text: str, dtype: PolarsDataType) -> None:
+    df = pl.DataFrame({"a": [datetime(2020, 2, 1), None]}).cast(dtype)
+    for query in (
+        f"a IN ('{text}')",
+        f"COALESCE(a, '2020-01-01') IN ('2020-01-01', '{text}')",
+    ):
+        try:
+            expected = df.sql(f"SELECT {query} AS x FROM self")
+        except pl.exceptions.PolarsError:
+            with pytest.raises(pl.exceptions.PolarsError):
+                df.select(x=pl.sql_expr(query))
+        else:
+            assert_frame_equal(df.select(x=pl.sql_expr(query)), expected)
+
+
+def test_nullif_string_next_to_categorical_of_unknown_type() -> None:
+    df = pl.DataFrame({"a": ["a"]}, schema={"a": pl.Enum(["a"])})
+    result = df.select(pl.sql_expr("NULLIF('2020-01-02', a)")).to_series()
+    assert result.dtype == pl.String
+    assert result.to_list() == ["2020-01-02"]
+
+
+def test_strings_in_list_next_to_unknown_type() -> None:
+    df = pl.DataFrame({"ts": [datetime(2020, 1, 2, 8), datetime(2020, 1, 3), None]})
+    df = in_zone(df, "ts", UTC)
+    # The strings have different layouts.
+    expr = pl.sql_expr("ts IN ('2020-01-02 11:00:00+03:00', '2020-01-03')")
+    assert df.select(expr).to_series().to_list() == [True, True, None]
+    expr = pl.sql_expr("ts IN ('2020-01-02', '2020/01/03', '2020-01-03T000000Z')")
+    assert df.select(expr).to_series().to_list() == [False, True, None]
+    expr = pl.sql_expr("ts = ANY(ARRAY['2020-01-03', '2020-01-04 01:00'])")
+    assert df.select(expr).to_series().to_list() == [False, True, None]
+
+    df = pl.DataFrame({"t": [time(9), time(10, 0, 1), None]})
+    expr = pl.sql_expr("t IN ('09:00', '10:00:01')")
+    assert df.select(expr).to_series().to_list() == [True, True, None]
 
 
 def test_string_with_other_digits_next_to_unknown_type() -> None:

@@ -2,6 +2,7 @@
 //! time zone as UTC, and a result that takes timestamps of different time zones is in UTC. A
 //! cast between time zones, or to or from none, keeps the instant.
 use polars_core::prelude::*;
+use polars_core::utils::try_get_supertype;
 
 use crate::dsl::Expr;
 
@@ -15,6 +16,31 @@ pub fn align_time_zones(dtypes: &[DataType]) -> Option<Vec<DataType>> {
     let mut aligned = dtypes.to_vec();
     align(&mut aligned);
     (aligned != dtypes).then_some(aligned)
+}
+
+/// The Date, Datetime or Time type that values of `dtypes` share. `None` if there is none, or
+/// if one of them has another type; Null takes any type.
+pub fn common_temporal_dtype(dtypes: &[DataType]) -> Option<DataType> {
+    let is_temporal = |dtype: &DataType| {
+        matches!(
+            dtype,
+            DataType::Date | DataType::Datetime(_, _) | DataType::Time
+        )
+    };
+    let aligned = align_time_zones(dtypes);
+    let mut common: Option<DataType> = None;
+    for dtype in aligned.as_deref().unwrap_or(dtypes) {
+        if dtype.is_null() {
+            continue;
+        }
+        common = Some(match common {
+            None => dtype.clone(),
+            Some(common) => try_get_supertype(&common, dtype).ok()?,
+        })
+        .filter(|common| is_temporal(dtype) && is_temporal(common));
+        common.as_ref()?;
+    }
+    common
 }
 
 /// The types of the operands of a comparison or a subtraction, one of them with the time zones

@@ -9,6 +9,7 @@
 use std::ops::ControlFlow;
 
 use polars_core::prelude::*;
+use polars_plan::plans::{is_iso_date, is_iso_datetime, strip_utc_offset};
 use polars_utils::aliases::PlHashMap;
 use sqlparser::ast::{
     DataType as SQLDataType, Expr as SQLExpr, FromTable, Ident, ObjectName, ObjectNamePart,
@@ -20,7 +21,6 @@ use sqlparser::keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
-use crate::types::{is_iso_date, is_iso_datetime, strip_utc_offset};
 use crate::{SQLContext, dyn_visit};
 
 /// The time travel clauses taken out of a query, by the position (line, column) of the table
