@@ -504,6 +504,7 @@ pub trait AsofJoinBy: IntoDf {
             right_key = right_on;
         }
 
+        let tolerance = super::scale_asof_tolerance_to_physical(left_key.dtype(), tolerance)?;
         let left_asof = _asof_key_to_physical(left_key)?;
         let right_asof = _asof_key_to_physical(right_key)?;
         let right_asof_name = right_asof.name();
