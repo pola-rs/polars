@@ -161,17 +161,17 @@ impl<K: ?Sized, V> AllocHeader<K, V> {
 
 // A pointer to an entry in the table must be in one of three states:
 //     0               = unclaimed entry
-//     p               = claimed entry
-//     usize::MAX      = claimed entry, now deleted
+//     p               = claimed entry, possibly deleted (see DELETE_BIT)
+//     usize::MAX      = claimed entry, now removed
 // The only valid transitions are those which move down the above list.
 const UNCLAIMED: usize = 0;
 const DELETED: usize = usize::MAX;
 
 // The state field inside an entry is determined by the bottom three bits.
-// If the DELETE_BIT is set then the entry is considered to be deleted and the
-// upper bits contain the next pointer in the freelist. For this reason entries
-// have to be aligned to at least 8 bytes. Otherwise, the top bits contain
-// the hash.
+// If the DELETE_BIT is set then the entry is considered to be deleted and, once
+// it is in the freelist, the upper bits contain the next pointer. For this
+// reason entries have to be aligned to at least 8 bytes. Otherwise, the top bits
+// contain the hash.
 const INIT_BIT: usize = 0b001;
 const WAIT_BIT: usize = 0b010;
 const DELETE_BIT: usize = 0b100;
@@ -377,6 +377,11 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                     if state.addr() & DELETE_BIT == 0 {
                         Self::insert_uniq_entry_exclusive(alloc, state.addr(), entry_ptr);
                         entries_reinserted += 1;
+                    } else {
+                        // Left behind by a failed insert.
+                        let old_head = self.freelist_head.swap(entry_ptr, Ordering::AcqRel);
+                        (*EntryHeader::state_ptr(entry_ptr))
+                            .store(old_head.map_addr(|a| a | DELETE_BIT), Ordering::Release);
                     }
                 }
             }
@@ -400,7 +405,6 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
         &self,
         hash: usize,
         header: &AllocHeader<K, V>,
-        entry: &AtomicPtr<EntryHeader<K, V>>,
         new_entry_ptr: *mut EntryHeader<K, V>,
         val_f: impl FnOnce(&K) -> Result<V, E>,
     ) -> Result<*mut EntryHeader<K, V>, E> {
@@ -414,9 +418,9 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
             let state = &*EntryHeader::state_ptr(new_entry_ptr);
             let old_state;
             if !matches!(r, Ok(Ok(_))) {
-                let old_head = self.freelist_head.swap(new_entry_ptr, Ordering::AcqRel);
-                old_state = state.swap(old_head.map_addr(|a| a | DELETE_BIT), Ordering::Release);
-                entry.store(without_provenance_mut(DELETED), Ordering::Relaxed);
+                // The entry may have been rehashed into a newer table meanwhile, so leave it for
+                // the next rehash to move to the freelist, or for `drop` to free.
+                old_state = state.swap(without_provenance_mut(DELETE_BIT), Ordering::Release);
                 header.num_deletions.fetch_add(1, Ordering::Release);
             } else {
                 old_state = state.swap(
@@ -551,13 +555,7 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                                     &self.alloc_lock,
                                     &self.waiting_for_alloc,
                                 );
-                                return self.try_init_entry_val(
-                                    hash,
-                                    header,
-                                    entry,
-                                    new_entry_ptr,
-                                    val_f,
-                                );
+                                return self.try_init_entry_val(hash, header, new_entry_ptr, val_f);
                             },
                             Err(ev) => entry_ptr = ev,
                         }
