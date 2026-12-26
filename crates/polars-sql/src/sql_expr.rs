@@ -860,7 +860,9 @@ fn resolve_common_dtype(dtypes: &[DataType], desc: Option<&str>) -> PolarsResult
 }
 
 impl SQLExprVisitor<'_> {
-    fn array_expr_to_series(&mut self, elements: &[SQLExpr]) -> PolarsResult<Series> {
+    /// The literals `elements` as a series. Without `align`, timestamps of different time zones
+    /// raise.
+    fn array_expr_to_series(&mut self, elements: &[SQLExpr], align: bool) -> PolarsResult<Series> {
         let mut array_elements = Vec::with_capacity(elements.len());
         let mut element_casts = Vec::with_capacity(elements.len());
         for e in elements {
@@ -902,7 +904,7 @@ impl SQLExprVisitor<'_> {
                     },
                 },
                 SQLExpr::Array(values) => {
-                    let srs = self.array_expr_to_series(&values.elem)?;
+                    let srs = self.array_expr_to_series(&values.elem, align)?;
                     Ok(AnyValue::List(srs))
                 },
                 SQLExpr::TypedString(TypedString {
@@ -961,7 +963,7 @@ impl SQLExprVisitor<'_> {
         let one_value_dtype = value_dtypes
             .next()
             .is_none_or(|first| value_dtypes.all(|dtype| dtype == first));
-        let aligned_dtypes = align_time_zones(&cast_dtypes);
+        let aligned_dtypes = align.then(|| align_time_zones(&cast_dtypes)).flatten();
         let casts_own_value = !cast_dtypes.is_empty()
             && (!one_value_dtype
                 || aligned_dtypes.is_some()
@@ -970,10 +972,11 @@ impl SQLExprVisitor<'_> {
                 }));
         if casts_own_value {
             // Strings without a cast still take the type of the casts.
-            let aligned_dtypes = aligned_dtypes.unwrap_or_else(|| cast_dtypes.clone());
-            let strings_dtype =
-                resolve_common_dtype(&aligned_dtypes, Some("array literal ")).unwrap_or(None);
-            let mut aligned_dtypes = aligned_dtypes.into_iter();
+            let strings_dtype = match &aligned_dtypes {
+                Some(aligned) => resolve_common_dtype(aligned, Some("array literal "))?,
+                None => resolve_common_dtype(&cast_dtypes, Some("array literal ")).unwrap_or(None),
+            };
+            let mut aligned_dtypes = aligned_dtypes.unwrap_or(cast_dtypes).into_iter();
             for (v, cast) in array_elements.iter_mut().zip(&mut element_casts) {
                 let aligned = cast.is_some().then(|| aligned_dtypes.next().unwrap());
                 let target = match v {
@@ -1145,7 +1148,7 @@ impl SQLExprVisitor<'_> {
                 let elements = if use_or_chain {
                     None
                 } else {
-                    self.array_expr_to_series(list).ok()
+                    self.array_expr_to_series(list, false).ok()
                 };
                 let elements = match elements {
                     Some(elems) => self.cast_array_elements_for(elems, Some(&expr))?,
@@ -2573,7 +2576,7 @@ impl SQLExprVisitor<'_> {
         result_as_element: bool,
         dtype_expr_match: Option<&Expr>,
     ) -> PolarsResult<Expr> {
-        let elems = self.array_expr_to_series(elements)?;
+        let elems = self.array_expr_to_series(elements, true)?;
         let elems = match self.cast_array_elements_for(elems.clone(), dtype_expr_match)? {
             Some(cast) => cast,
             None => elems,
@@ -3609,7 +3612,7 @@ pub(crate) fn parse_sql_array(expr: &SQLExpr, ctx: &mut SQLContext) -> PolarsRes
                 ctx,
                 active_schema: None,
             };
-            visitor.array_expr_to_series(arr.elem.as_slice())
+            visitor.array_expr_to_series(arr.elem.as_slice(), true)
         },
         SQLExpr::Value(ValueWithSpan {
             value: SQLValue::Placeholder(p),
@@ -4116,7 +4119,21 @@ fn parse_numeric_literal(s: &str, negate: bool) -> PolarsResult<AnyValue<'static
 
 /// A Series of the supertype of the literal `values`, raising if a value doesn't fit it.
 pub(crate) fn series_from_literals(name: PlSmallStr, values: &[AnyValue]) -> PolarsResult<Series> {
-    let dtype = any_values_to_supertype(values.iter())?;
+    let dtype = match any_values_to_supertype(values.iter()) {
+        Ok(dtype) => dtype,
+        Err(e) => {
+            let dtypes: Vec<DataType> = values.iter().map(AnyValue::dtype).collect();
+            let Some(aligned) = align_time_zones(&dtypes) else {
+                return Err(e);
+            };
+            let values = values
+                .iter()
+                .zip(dtypes.iter().zip(&aligned))
+                .map(|(value, (from, to))| align_literal(value, from, to))
+                .collect::<PolarsResult<Vec<_>>>()?;
+            return series_from_literals(name, &values);
+        },
+    };
     let s = Series::from_any_values_and_dtype(name, values, &dtype, false)?;
     let n_null = values.iter().filter(|v| v.is_null()).count();
     polars_ensure!(
@@ -4124,6 +4141,23 @@ pub(crate) fn series_from_literals(name: PlSmallStr, values: &[AnyValue]) -> Pol
         SQLInterface: "literal values don't fit their common type {}", dtype
     );
     Ok(s)
+}
+
+/// The literal `value`, of type `from`, cast to `to` (see [`cast_time_zone`]).
+fn align_literal(
+    value: &AnyValue,
+    from: &DataType,
+    to: &DataType,
+) -> PolarsResult<AnyValue<'static>> {
+    let value = value.clone().into_static();
+    if from == to {
+        return Ok(value);
+    }
+    let value = lit(Scalar::new(from.clone(), value));
+    match fold_scalar(cast_time_zone(value, from, to))? {
+        Expr::Literal(LiteralValue::Scalar(scalar)) => Ok(scalar.into_value()),
+        _ => unreachable!(),
+    }
 }
 
 /// The `(mantissa, precision, scale)` of an exact decimal literal.

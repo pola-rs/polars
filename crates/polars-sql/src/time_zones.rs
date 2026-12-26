@@ -9,6 +9,8 @@ use polars_plan::plans::{
 };
 use polars_plan::utils::{expr_to_leaf_column_names_iter, has_expr};
 
+use crate::types::strip_utc_offset;
+
 /// The types of values that meet.
 enum Meeting {
     /// No time zones to align.
@@ -46,12 +48,14 @@ fn meeting_types(
     }
     let mut dtypes = Vec::with_capacity(values.len());
     let (mut n_timestamps, mut n_unknown) = (0, 0);
-    let (mut has_string, mut has_other_zone) = (false, false);
+    let mut excluded = false;
+    let (mut has_string, mut has_offset, mut has_other_zone) = (false, false, false);
     for value in values {
         let dtype = match value {
             // A string literal takes the type of the other values.
-            Expr::Literal(lv) if lv.extract_str().is_some() => {
+            Expr::Literal(lv) if let Some(s) = lv.extract_str() => {
                 has_string = true;
+                has_offset |= strip_utc_offset(s) != s;
                 Some(DataType::Null)
             },
             Expr::Literal(lv) => Some(lv.get_datatype()),
@@ -72,7 +76,16 @@ fn meeting_types(
                 dtypes.push(DataType::Null);
             },
             Some(dtype) if excludes_timestamps(&dtype) || dtype.is_unknown() => {
-                return Ok(Meeting::Aligned);
+                // Timestamps next to text become text.
+                let is_text = matches!(
+                    dtype,
+                    DataType::String | DataType::Unknown(UnknownKind::Str)
+                );
+                if n_timestamps == 0 && !is_text {
+                    return Ok(Meeting::Aligned);
+                }
+                excluded = true;
+                dtypes.push(dtype);
             },
             Some(dtype) => dtypes.push(dtype),
         }
@@ -80,9 +93,10 @@ fn meeting_types(
     Ok(match (n_timestamps, n_unknown) {
         (0 | 1, 0) | (0, 1) => Meeting::Aligned,
         (_, 0) => Meeting::Known(dtypes),
+        _ if excluded => Meeting::Aligned,
         // A string is read in the time zone of the timestamps that are known, which must then
         // be that of the result.
-        _ if has_string && has_other_zone => Meeting::Aligned,
+        _ if has_offset || (has_string && has_other_zone) => Meeting::Aligned,
         _ => Meeting::Unknown,
     })
 }

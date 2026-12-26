@@ -3708,19 +3708,9 @@ impl SQLContext {
             .map(|i| {
                 let values: Option<Vec<AnyValue>> =
                     cells.iter_mut().map(|row| row[i].take()).collect();
-                let Some(values) = values else {
-                    return Ok(None);
-                };
-                match series_from_literals(format_pl_smallstr!("column_{i}"), &values) {
-                    // Combined as expressions, which are cast to one time zone.
-                    Err(_)
-                        if let dtypes = values.iter().map(AnyValue::dtype).collect::<Vec<_>>()
-                            && align_time_zones(&dtypes).is_some() =>
-                    {
-                        Ok(None)
-                    },
-                    series => series.map(Some),
-                }
+                values
+                    .map(|values| series_from_literals(format_pl_smallstr!("column_{i}"), &values))
+                    .transpose()
             })
             .collect::<PolarsResult<Vec<_>>>()?;
         if literal_columns.iter().all(Option::is_some) {

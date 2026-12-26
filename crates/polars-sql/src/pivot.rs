@@ -3,6 +3,7 @@ use std::ops::ControlFlow;
 
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
+use polars_plan::plans::{align_time_zones, cast_time_zone};
 use polars_utils::aliases::PlHashSet;
 #[cfg(feature = "pivot")]
 use polars_utils::format_pl_smallstr;
@@ -20,11 +21,10 @@ use sqlparser::parser::Parser;
 use crate::col;
 use crate::context::{RelationName, factor_relations, match_qualifier};
 use crate::functions::reads_no_input;
-use crate::sql_expr::{parse_sql_expr, resolve_expr_dtype};
+use crate::sql_expr::parse_sql_expr;
 use crate::subquery::strip_nested;
 use crate::subquery_group_by::is_aggregate_call;
 use crate::subquery_pull_up::has_aggregate;
-use crate::time_zones::align_values;
 use crate::{SQLContext, dyn_visit};
 
 impl SQLContext {
@@ -185,13 +185,20 @@ impl SQLContext {
             .filter(|name| !sources.contains(name))
             .cloned()
             .collect();
-        let mut values: Vec<Expr> = sources.iter().map(|source| col(source.clone())).collect();
-        align_values(&mut values, |e| Ok(resolve_expr_dtype(e, Some(&schema))))?;
+        let dtypes: Vec<DataType> = sources
+            .iter()
+            .map(|source| schema.get(source).unwrap().clone())
+            .collect();
+        let aligned = align_time_zones(&dtypes);
+        let aligned = aligned.as_ref().unwrap_or(&dtypes);
         let select = index.iter().map(|name| col(name.clone())).chain(
-            values
-                .into_iter()
+            sources
+                .iter()
+                .zip(dtypes.iter().zip(aligned))
                 .zip(&copies)
-                .map(|(value, copy)| value.alias(copy.clone())),
+                .map(|((source, (from, to)), copy)| {
+                    cast_time_zone(col(source.clone()), from, to).alias(copy.clone())
+                }),
         );
         let strings = |names: &[PlSmallStr]| {
             let names: Vec<&str> = names.iter().map(PlSmallStr::as_str).collect();

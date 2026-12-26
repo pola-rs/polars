@@ -295,6 +295,45 @@ def test_literals_of_mixed_time_zones() -> None:
     assert result.dtype == SYDNEY
     assert result.n_unique() == 1
 
+    # The finest time unit is kept, also in nested arrays.
+    ms, us = "'2020-01-01'::TIMESTAMP(3)", "TIMESTAMPTZ '2020-01-01 00:00:00.000001'"
+    result = pl.sql(f"VALUES ({ms}), ({us})", eager=True).to_series()
+    assert result.n_unique() == 2
+    result = pl.sql(f"SELECT ARRAY[ARRAY[{ms}], ARRAY[{us}]]", eager=True).to_series()
+    assert result.explode().explode().n_unique() == 2
+
+
+def test_in_list_of_mixed_time_zones_reads_strings_as_column(t: pl.DataFrame) -> None:
+    df = in_zone(t, "ts", SYDNEY)
+    values = "TIMESTAMP '2020-03-01', TIMESTAMPTZ '2020-03-02'"
+    result = df.sql(f"SELECT id FROM self WHERE ts IN ({values}, '2020-01-01 11:00')")
+    assert result.rows() == [(1,)]
+    values = "NULL::TIMESTAMP(3), TIMESTAMPTZ '2020-01-01 00:00:00.000001'"
+    result = df.sql(f"SELECT ts IN ({values}) FROM self")
+    assert result.to_series().null_count() == 4
+
+
+def test_mixed_time_zones_with_text(t: pl.DataFrame) -> None:
+    df = in_zone(t, "ts2", UTC).with_columns(text=pl.lit("a"))
+    for query in (
+        "SELECT COALESCE(text, ts, ts2) AS v FROM self",
+        "SELECT COALESCE(ts, ts2, text) AS v FROM self",
+        "SELECT v FROM self UNPIVOT (v FOR k IN (ts, ts2, text)) WHERE k = 'text'",
+    ):
+        result = df.sql(query)
+        assert result.schema == {"v": pl.String}, query
+        assert result["v"].count() == 4, query
+
+
+def test_string_with_offset_and_unknown_type(t: pl.DataFrame) -> None:
+    # The type of `ts2` decides whether the offset counts.
+    df = in_zone(t, "ts2", UTC)
+    expr = pl.sql_expr(
+        "COALESCE(ts2, '2020-01-04 01:00:00+01:00', TIMESTAMP '2020-01-01')"
+    )
+    with pytest.raises(SchemaError):
+        df.select(expr)
+
 
 def test_array_contains_unknown_types() -> None:
     null = pl.List(pl.Null)
