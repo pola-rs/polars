@@ -20,6 +20,7 @@ use sqlparser::keywords::{Keyword, RESERVED_FOR_TABLE_ALIAS};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
+use crate::subquery::strip_nested;
 use crate::types::{is_iso_date, is_iso_datetime, strip_utc_offset};
 use crate::{SQLContext, dyn_visit};
 
@@ -192,7 +193,18 @@ pub(crate) fn extract_table_versions(
     let mut in_from = vec![false];
     let mut i = 0;
     while i < input.len() {
-        if let Some((kind, at_form, value_start)) = clause_head(&input, i)
+        let head = clause_head(&input, i);
+        if head.is_some()
+            && let Some(function) = table_function_before(tokens, &opened_at)
+            && ["read_iceberg", "iceberg_scan"].contains(&function.to_lowercase().as_str())
+        {
+            polars_bail!(
+                SQLInterface: "`{}` takes the version as an option, not a time travel clause: \
+                snapshot_id => <id>, ref => '<branch or tag>' or as_of => TIMESTAMP '<time>'",
+                function
+            );
+        }
+        if let Some((kind, at_form, value_start)) = head
             && let Some(name) = table_name_before(tokens, &starts_item, &opened_at)
         {
             let (value, end) = clause_value(&input, value_start, at_form, kind)?;
@@ -443,6 +455,25 @@ fn table_name_before(
     takes_alias.then_some(name)
 }
 
+/// The name of the function whose call, with its `[AS] alias`, ends the last of `tokens`.
+fn table_function_before<'a>(tokens: &'a [TokenWithSpan], opened_at: &[usize]) -> Option<&'a str> {
+    let mut last = prev(tokens, tokens.len())?;
+    if matches!(tokens[last].token, Token::Word(_)) {
+        last = prev(tokens, last)?;
+        if is_keyword(&tokens[last].token, Keyword::AS) {
+            last = prev(tokens, last)?;
+        }
+    }
+    if tokens[last].token != Token::RParen {
+        return None;
+    }
+    let open = *opened_at.get(last).filter(|&&at| at != usize::MAX)?;
+    match &tokens[prev(tokens, open)?].token {
+        Token::Word(w) => Some(&w.value),
+        _ => None,
+    }
+}
+
 /// The literal value of a clause starting at `start`, and the index after the clause.
 fn clause_value(
     tokens: &[TokenWithSpan],
@@ -510,29 +541,30 @@ pub enum VersionSpec {
 /// starts with it.
 const MARKER: char = '\0';
 
+/// The digits of a number literal, with a leading `-` if it is negated.
+pub(crate) fn signed_number(expr: &SQLExpr) -> Option<String> {
+    let (expr, sign) = match strip_nested(expr) {
+        SQLExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => (strip_nested(expr), "-"),
+        expr => (expr, ""),
+    };
+    match expr {
+        SQLExpr::Value(v) => match &v.value {
+            SQLValue::Number(n, _) => Some(format!("{sign}{n}")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl VersionSpec {
     /// The version a clause selects. A timestamp without time zone is UTC.
     pub(crate) fn from_table_version(version: &TableVersion) -> PolarsResult<Self> {
-        let number = |expr: &SQLExpr| match expr {
-            SQLExpr::Value(v) => match &v.value {
-                SQLValue::Number(n, _) => Some(n.to_string()),
-                _ => None,
-            },
-            SQLExpr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr,
-            } => match &**expr {
-                SQLExpr::Value(v) => match &v.value {
-                    SQLValue::Number(n, _) => Some(format!("-{n}")),
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        };
         match version {
             TableVersion::VersionAsOf(expr) => {
-                if let Some(n) = number(expr) {
+                if let Some(n) = signed_number(expr) {
                     let id = n.parse::<i64>().map_err(
                         |_| polars_err!(SQLInterface: "invalid snapshot id {}: expected a 64-bit integer", n),
                     )?;
@@ -552,7 +584,7 @@ impl VersionSpec {
             },
             TableVersion::TimestampAsOf(expr) => {
                 polars_ensure!(
-                    number(expr).is_none(),
+                    signed_number(expr).is_none(),
                     SQLInterface: "TIMESTAMP AS OF takes a timestamp, not the number {} (for a snapshot id, use VERSION AS OF)", expr
                 );
                 Ok(Self::Timestamp(timestamp_micros(expr)?))

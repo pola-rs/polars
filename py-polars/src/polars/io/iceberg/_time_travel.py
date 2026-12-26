@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import gzip
+import re
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    import pyiceberg.schema
     import pyiceberg.table
     from pyiceberg.table.metadata import TableMetadata
+    from pyiceberg.table.snapshots import Snapshot
 
 # A snapshot id, a ref name, microseconds since the epoch, or a ref of a kind.
 TableVersion = tuple[str, int | str]
@@ -45,16 +46,16 @@ def resolve_version(table: pyiceberg.table.Table, version: TableVersion) -> int:
         msg = f"iceberg snapshot ID not found: {snapshot_id}"
         # a snapshot the table had: gone, or not sent
         if any(e.snapshot_id == snapshot_id for e in table.metadata.snapshot_log):
-            msg += f" (it expired, {_NOT_SENT})"
+            msg += f" (it expired{_not_sent(table)})"
         raise ValueError(msg)
     return snapshot_id
 
 
-def version_schema(
+def version_schema_id(
     table: pyiceberg.table.Table, version: TableVersion
-) -> pyiceberg.schema.Schema | None:
+) -> int | None:
     """
-    The schema `version` reads with, or None for its snapshot's schema.
+    The ID of the schema `version` reads with, or None for its snapshot's schema.
 
     A branch is read with the table's current schema, the one writes to it use. A tag,
     a snapshot id or a time is read with the schema of its snapshot.
@@ -65,60 +66,131 @@ def version_schema(
     if kind in ("ref", "branch"):
         ref = table.metadata.refs.get(str(value))
         if ref is not None and ref.snapshot_ref_type == SnapshotRefType.BRANCH:
-            return table.schema()
+            return table.metadata.current_schema_id
     return None
 
 
 def _snapshot_as_of(table: pyiceberg.table.Table, micros: int) -> int:
     """
-    The snapshot current on the main branch at `micros`.
+    The snapshot current on the main branch at `micros`, by the snapshot log.
 
-    Each commit writes a metadata file. The one current at `micros` is the newest file
-    committed at or before then, from the metadata log; it names the current snapshot.
-    Times before the metadata log are refused.
+    Where entries may be missing, the log of the metadata file current at that time is
+    compared. `as_of` in `polars-iceberg-host` does the same.
     """
     metadata = table.metadata
-    if not metadata.snapshots:
+    snapshots: dict[int | None, Snapshot] = {
+        s.snapshot_id: s for s in metadata.snapshots
+    }
+    if not snapshots:
         msg = "iceberg table has no snapshots"
         raise ValueError(msg)
+    unavailable = f"iceberg table history at {_at(micros)} is not available"
+    log = metadata.snapshot_log
+    if not log:
+        msg = f"{unavailable}: the table has no snapshot log"
+        raise ValueError(msg)
+    i = _last_at([e.timestamp_ms for e in log], micros)
+    if i is None:
+        msg = (
+            f"iceberg table has no snapshot at or before {_at(micros)} "
+            "in its snapshot log"
+        )
+        raise ValueError(msg)
+    found = log[i]
+    if found.snapshot_id not in snapshots:
+        raise _expired(table, found.snapshot_id, unavailable)
+    if i + 1 == len(log):
+        if metadata.current_snapshot_id != found.snapshot_id:
+            msg = (
+                f"{unavailable}: the last entry of its snapshot log is not the "
+                "current snapshot"
+            )
+            raise ValueError(msg)
+        return found.snapshot_id
+    # An expiry can leave a gap in the log (apache/iceberg-python#4185). There is none
+    # if the next snapshot was made current when it was made, on top of `found`.
+    ancestor = snapshots.get(log[i + 1].snapshot_id)
+    if ancestor is not None and ancestor.timestamp_ms == log[i + 1].timestamp_ms:
+        for _ in snapshots:
+            ancestor = snapshots.get(ancestor.parent_snapshot_id)
+            if ancestor is None:
+                break
+            if ancestor.snapshot_id == found.snapshot_id:
+                return found.snapshot_id
+
+    then = _metadata_at(table, micros, unavailable)
+    # The file is older than `found`: a server can stamp files later than snapshots.
+    if found not in then.snapshot_log:
+        return found.snapshot_id
+    last = _last_at([e.timestamp_ms for e in then.snapshot_log], micros)
+    assert last is not None
+    if then.snapshot_log[last] != found:
+        raise _expired(table, then.snapshot_log[last].snapshot_id, unavailable)
+    if then.current_snapshot_id is None:
+        msg = f"{unavailable}: the table was empty then"
+        raise ValueError(msg)
+    return found.snapshot_id
+
+
+def _expired(
+    table: pyiceberg.table.Table, snapshot_id: int, unavailable: str
+) -> ValueError:
+    return ValueError(
+        f"{unavailable}: snapshot {snapshot_id}, current then, has expired"
+        f"{_not_sent(table)}"
+    )
+
+
+def _metadata_at(
+    table: pyiceberg.table.Table, micros: int, unavailable: str
+) -> TableMetadata:
+    """The metadata file current at `micros`, by the metadata log."""
+    metadata = table.metadata
     files = [(e.metadata_file, e.timestamp_ms) for e in metadata.metadata_log]
     files.append((table.metadata_location, metadata.last_updated_ms))
-    found = next(
-        (i for i in reversed(range(len(files))) if files[i][1] * 1000 <= micros), None
-    )
-    unavailable = f"iceberg table history at {_at(micros)} is not available"
-    if found is None:
+    i = _last_at([stamp for _, stamp in files], micros)
+    if i is None:
         msg = (
             f"{unavailable}: its oldest recorded metadata file is from "
             f"{_at(files[0][1] * 1000)} (see the table property "
             "`write.metadata.previous-versions-max`)"
         )
         raise ValueError(msg)
-    if any(stamp * 1000 > micros for _, stamp in files[:found]):
+    if any(stamp * 1000 > micros for _, stamp in files[:i]):
         msg = f"{unavailable}: the commit times in its metadata log are out of order"
         raise ValueError(msg)
+    if i + 1 == len(files):
+        return metadata
 
-    location, stamp = files[found]
-    if found + 1 == len(files):
-        snapshot_id = metadata.current_snapshot_id
-    else:
-        then = _read_metadata(table, location, unavailable)
-        if then.table_uuid != metadata.table_uuid or then.last_updated_ms != stamp:
-            msg = (
-                f"{unavailable}: metadata file {location} does not match its log entry"
-            )
-            raise ValueError(msg)
-        snapshot_id = then.current_snapshot_id
-    if snapshot_id is None:
-        msg = f"iceberg table has no snapshot at or before {_at(micros)}"
-        raise ValueError(msg)
-    if table.snapshot_by_id(snapshot_id) is None:
-        msg = (
-            f"{unavailable}: snapshot {snapshot_id}, current then, has expired, "
-            f"{_NOT_SENT}"
+    location, stamp = files[i]
+    then = _read_metadata(table, location, unavailable)
+    if (
+        then.table_uuid != metadata.table_uuid
+        or then.last_updated_ms != stamp
+        # It names one of its snapshots.
+        or (
+            then.current_snapshot_id is not None
+            and then.snapshot_by_id(then.current_snapshot_id) is None
         )
+    ):
+        shown = _without_query(location)
+        msg = f"{unavailable}: metadata file {shown} does not match its log entry"
         raise ValueError(msg)
-    return snapshot_id
+    return then
+
+
+def _last_at(stamps: list[int], micros: int) -> int | None:
+    """The index of the last of `stamps`, in ms, at or before `micros`."""
+    return next(
+        (i for i in reversed(range(len(stamps))) if stamps[i] * 1000 <= micros), None
+    )
+
+
+def _not_sent(table: pyiceberg.table.Table) -> str:
+    """The hint for a snapshot that a catalog may not have sent."""
+    from pyiceberg.table import StaticTable
+
+    return "" if isinstance(table, StaticTable) else f", {_NOT_SENT}"
 
 
 def _read_metadata(
@@ -134,8 +206,17 @@ def _read_metadata(
             data = gzip.decompress(data)
         return TableMetadataUtil.parse_raw(data.decode())
     except Exception as e:
-        msg = f"{unavailable}: metadata file {location} could not be read ({type(e).__name__})"
-        raise ValueError(msg) from e
+        shown = _without_query(location)
+        msg = f"{unavailable}: metadata file {shown} could not be read ({type(e).__name__})"
+        # The error of the storage can have the whole URL.
+        raise ValueError(msg) from (e if shown == location else None)
+
+
+def _without_query(location: str) -> str:
+    """An HTTP(S) URL without its query and fragment, which may hold a signature."""
+    if location.lower().startswith(("http://", "https://")):
+        return re.split(r"[?#]", location, maxsplit=1)[0]
+    return location
 
 
 def _at(micros: int) -> datetime | str:
