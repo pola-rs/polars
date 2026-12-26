@@ -1,0 +1,316 @@
+"""SQL operations on timestamps of different time zones, or with and without one."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import pytest
+
+import polars as pl
+from polars.exceptions import SchemaError
+from polars.testing import assert_frame_equal
+
+NAIVE = pl.Datetime("us")
+UTC = pl.Datetime("us", "UTC")
+SYDNEY = pl.Datetime("us", "Australia/Sydney")
+
+# A timestamp in each query below, without a time zone or in UTC.
+LITERAL = "TIMESTAMP '2020-01-02 01:00:00'"
+UTC_LITERAL = f"CAST({LITERAL} AS TIMESTAMPTZ)"
+
+
+@pytest.fixture(scope="module")
+def t() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4],
+            "d": [date(2020, 1, 1), date(2020, 1, 2), date(2020, 1, 3), None],
+            "ts": [
+                datetime(2020, 1, 1),
+                datetime(2020, 1, 2, 1),
+                None,
+                datetime(2020, 6, 4),
+            ],
+            "ts2": [datetime(2020, 1, 1, 12)] * 4,
+            "lag": [timedelta(days=1)] * 4,
+        }
+    )
+
+
+@pytest.fixture(scope="module")
+def o() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "oid": [1, 2, 3],
+            "ots": [datetime(2020, 1, 2, 1), datetime(2020, 6, 4), None],
+        }
+    )
+
+
+def in_zone(df: pl.DataFrame, column: str, dtype: pl.Datetime) -> pl.DataFrame:
+    return df.with_columns(pl.col(column).cast(dtype))
+
+
+def without_zones(df: pl.DataFrame) -> pl.DataFrame:
+    """The instants in `df`, whatever their time zone."""
+
+    def naive(dtype: Any) -> Any:
+        if isinstance(dtype, pl.Datetime):
+            return pl.Datetime(dtype.time_unit)
+        if isinstance(dtype, pl.List):
+            return pl.List(naive(dtype.inner))
+        if isinstance(dtype, pl.Struct):
+            return pl.Struct({f.name: naive(f.dtype) for f in dtype.fields})
+        return dtype
+
+    df = df.with_columns(
+        pl.col(name).map.entries()
+        for name, dtype in df.schema.items()
+        if isinstance(dtype, pl.Map)
+    )
+    return df.cast({name: naive(dtype) for name, dtype in df.schema.items()})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # comparisons
+        "SELECT ts > {X} a, {X} <= ts b, ts = {X} c, ts <> {X} d FROM t",
+        "SELECT ts IS DISTINCT FROM {X} a, ts IS NOT DISTINCT FROM {X} b FROM t",
+        "SELECT ts BETWEEN {X} - INTERVAL '1 day' AND {X} a FROM t",
+        "SELECT ts NOT BETWEEN {X} AND {X} + INTERVAL '1 day' a FROM t",
+        "SELECT ts > DATE_TRUNC('day', {X}) a, ts > {X} - lag b FROM t",
+        "SELECT ts - {X} a, {X} - ts b FROM t",
+        "SELECT CASE ts WHEN {X} THEN 1 ELSE 2 END a, NULLIF(ts, {X}) b FROM t",
+        "SELECT ts > d a, {X} > d b FROM t",
+        "SELECT {X} > ANY(ts) a, {X} < ALL(ts) b, {X} = ANY(ts) c FROM t",
+        "SELECT {'a': ts, 'b': 1} = {'a': {X}, 'b': 1} a FROM t",
+        "SELECT MAX(ts) > {X} a, SUM(CASE WHEN ts < {X} THEN 1 ELSE 0 END) b FROM t",
+        # membership
+        "SELECT ts IN ({X}, TIMESTAMP '2020-01-01') a, {X} NOT IN (ts, ts2) b FROM t",
+        "SELECT ts IN (SELECT {X}) a, ts IN (SELECT ots FROM o) b FROM t",
+        "SELECT ARRAY_CONTAINS(ARRAY_AGG(ts), {X}) a FROM t",
+        "SELECT * FROM t WHERE ts NOT IN (SELECT ots FROM o WHERE oid < 2)",
+        "SELECT * FROM t WHERE (id, ts) IN (SELECT 2, {X})",
+        "SELECT * FROM t WHERE (id, ts) IN (SELECT oid + 1, ots FROM o)",
+        # subqueries
+        "SELECT ts > ANY(SELECT ots FROM o) a FROM t",
+        "SELECT ts >= ALL(SELECT ots FROM o WHERE oid < 3) a FROM t",
+        "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM o WHERE ots = ts AND ots <= {X})",
+        "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM o WHERE ots > ts)",
+        "SELECT id, (SELECT COUNT(*) FROM o WHERE ots <= ts) a FROM t ORDER BY id",
+        "SELECT id, (SELECT MAX(oid) FROM o WHERE ots = ts OR oid = id) a FROM t ORDER BY id",
+        # results
+        "SELECT COALESCE(ts, {X}) a, COALESCE(ts, '2020-01-05', {X}) b FROM t",
+        "SELECT GREATEST(ts, {X}) a, LEAST(ts, {X}, '2020-01-01 12:00') b FROM t",
+        "SELECT IFNULL(ts, {X}) a, IF(id = 1, ts, {X}) b FROM t",
+        "SELECT CASE id WHEN 1 THEN ts WHEN 2 THEN {X} WHEN 3 THEN '2020-01-05' END a FROM t",
+        "SELECT CASE WHEN id = 1 THEN {'a': ts} ELSE {'a': {X}} END a FROM t",
+        "SELECT LAG(ts, 1, {X}) OVER (ORDER BY id) a FROM t",
+        "SELECT DATE_DIFF('day', ts, {X}) a, DATE_DIFF('hour', {X}, ts) b FROM t",
+        "SELECT generate_series(ts, {X}, INTERVAL '6 hours') a FROM t WHERE id < 3",
+        "SELECT generate_series(ts, {X}, lag / 4) a FROM t WHERE id < 3",
+        "SELECT * FROM generate_series(TIMESTAMP '2020-01-01', {X}, INTERVAL '6 hours')",
+        # maps
+        "SELECT MAP {'a': ts, 'b': {X}} a FROM t",
+        "SELECT MAP {{X}: 1, TIMESTAMP '2020-03-01': 2} a",
+        "SELECT MAP {{X}: 1}[ts] a, MAP {{X}: id}[{X}] b FROM t",
+        "SELECT MAP {TIMESTAMP '2020-01-02 01:00:00': id}[{X}] a FROM t",
+        "SELECT MAP {{'k': ts2}: id}[{'k': {X}}] a, MAP {{'k': {X}}: 1}[{'k': ts}] b FROM t",
+        "SELECT CASE id WHEN 1 THEN MAP {ts2: 1} WHEN 2 THEN MAP {{X}: 2} END a FROM t",
+        "SELECT a[{X}] a FROM (SELECT MAP {ts: id} a FROM t WHERE id < 3 UNION ALL SELECT MAP {{X}: 5}) ORDER BY a",
+        # rows
+        "SELECT ts FROM t UNION ALL SELECT {X} ORDER BY ts",
+        "SELECT ts FROM t UNION BY NAME SELECT ots ts FROM o ORDER BY ts",
+        "SELECT ts FROM t INTERSECT SELECT ots FROM o ORDER BY ts",
+        "SELECT ts FROM t EXCEPT ALL SELECT ots FROM o ORDER BY ts",
+        "SELECT * FROM (VALUES ({X}, 1), (TIMESTAMP '2020-03-01', 2), (NULL, 3)) v",
+        "SELECT * FROM (SELECT id, ts, {X} n FROM t) UNPIVOT (v FOR k IN (ts, n)) ORDER BY id, k",
+        "SELECT * FROM (SELECT {'x': ts} a, {'x': {X}} b, {'x': NULL} c FROM t) UNPIVOT (v FOR k IN (a, b, c)) ORDER BY k, v",
+        # joins
+        "SELECT id, oid FROM t LEFT JOIN o ON ts = ots ORDER BY id",
+        "SELECT id, oid FROM t JOIN o ON ts = ots AND ots > {X} ORDER BY id",
+        "SELECT id, oid FROM t JOIN o ON ts > ots AND ts > {X} ORDER BY id, oid",
+        "SELECT id, oid FROM t LEFT JOIN o ON ts > ots AND id <> oid ORDER BY id, oid",
+        "SELECT id, oid FROM (SELECT id, MAP {ts2: 1} m FROM t) l JOIN (SELECT oid, MAP {{X}: 1} n FROM o) r ON m <> n AND id < oid ORDER BY id, oid",
+        "SELECT id, oid, ts FROM t FULL JOIN (SELECT oid, ots ts FROM o) o USING (ts) ORDER BY id, oid",
+        "SELECT id, oid, ts FROM t RIGHT JOIN (SELECT oid, ots ts FROM o) o USING (ts) ORDER BY id, oid",
+        "SELECT id, oid, ts FROM t NATURAL JOIN (SELECT oid, ots ts FROM o) o ORDER BY id",
+        "SELECT id, oid FROM t ASOF JOIN o MATCH_CONDITION (ts >= ots) ORDER BY id",
+    ],
+)
+def test_mixed_time_zones(query: str, t: pl.DataFrame, o: pl.DataFrame) -> None:
+    naive_query, utc_query = (query.replace("{X}", x) for x in (LITERAL, UTC_LITERAL))
+    expected = pl.SQLContext(t=t, o=o).execute(naive_query, eager=True)
+    for t_zone, o_zone, q in [
+        (NAIVE, NAIVE, utc_query),
+        (NAIVE, UTC, naive_query),
+        (UTC, NAIVE, naive_query),
+        (SYDNEY, UTC, naive_query),
+    ]:
+        ctx = pl.SQLContext(t=in_zone(t, "ts", t_zone), o=in_zone(o, "ots", o_zone))
+        result = ctx.execute(q, eager=True)
+        assert_frame_equal(without_zones(result), expected.pipe(without_zones))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "ts > {X}",
+        "ts > {X} - lag",
+        "ts > LAG({X}) OVER (ORDER BY id)",
+        "ts > MAX({X} - lag)",
+        "ts > ts2",
+        "ts - ts2",
+        "ts BETWEEN ts2 AND {X}",
+        "ts IS DISTINCT FROM ts2",
+        "ts IN (ts2, {X})",
+        "ts > ANY(ts2)",
+        "ARRAY_CONTAINS(ARRAY_AGG(ts), {X})",
+        "COLUMNS('^ts') > {X}",
+        "COALESCE(ts, {X})",
+        "COALESCE(ts, {X} - lag)",
+        "COALESCE(COLUMNS('^ts'), {X})",
+        "COALESCE(COLUMNS('^ts'))",
+        "COALESCE({'x': ts}, {'x': ts2}, {'x': NULL})",
+        "GREATEST(ts, ts2)",
+        "LEAST(ts, {X})",
+        "IFNULL(ts, ts2)",
+        "NULLIF(ts, ts2)",
+        "IF(id = 1, ts, ts2)",
+        "CASE WHEN id = 1 THEN ts WHEN id = 2 THEN {X} ELSE ts2 END",
+        "CASE ts WHEN ts2 THEN 1 ELSE 0 END",
+        "LAG(ts, 1, ts2) OVER (ORDER BY id)",
+        "DATE_DIFF('day', ts, {X})",
+        "MAP {'a': ts, 'b': ts2}",
+        "MAP {{X}: 1}[ts]",
+        "generate_series(ts2, {X}, INTERVAL '6 hours')",
+    ],
+)
+def test_mixed_time_zones_unknown_types(expr: str, t: pl.DataFrame) -> None:
+    # `sql_expr` knows no column types
+    naive_expr, utc_expr = (expr.replace("{X}", x) for x in (LITERAL, UTC_LITERAL))
+    expected = t.select(pl.sql_expr(naive_expr))
+    for ts_zone, ts2_zone, e in [
+        (NAIVE, NAIVE, utc_expr),
+        (NAIVE, UTC, naive_expr),
+        (SYDNEY, UTC, utc_expr),
+    ]:
+        df = in_zone(in_zone(t, "ts", ts_zone), "ts2", ts2_zone)
+        result = df.select(pl.sql_expr(e))
+        assert_frame_equal(without_zones(result), expected.pipe(without_zones))
+
+
+def test_result_time_zone(t: pl.DataFrame) -> None:
+    df = in_zone(in_zone(t, "ts", SYDNEY), "ts2", UTC)
+    sydney = "CAST('2020-01-02' AS DATETIME64(6, 'Australia/Sydney'))"
+    for expr, expected in [
+        # One shared time zone stays, two time zones meet in UTC.
+        ("COALESCE(ts, {X})", {sydney: SYDNEY, "ts2": UTC, LITERAL: UTC}),
+        ("GREATEST(ts, {X})", {sydney: SYDNEY, "ts2": UTC, LITERAL: UTC}),
+        ("CASE id WHEN 1 THEN ts ELSE {X} END", {sydney: SYDNEY, "ts2": UTC}),
+        ("LAG(ts, 1, {X}) OVER (ORDER BY id)", {sydney: SYDNEY, "ts2": UTC}),
+        ("NULLIF(ts, {X})", {sydney: SYDNEY, "ts2": SYDNEY, LITERAL: SYDNEY}),
+    ]:
+        for value, dtype in expected.items():
+            e = expr.replace("{X}", value)
+            assert df.sql(f"SELECT {e} AS x FROM self").schema == {"x": dtype}
+            assert df.select(x=pl.sql_expr(e)).schema == {"x": dtype}
+
+    # Each field of a struct on its own
+    query = """
+        SELECT {'a': ts, 'b': ts} AS x FROM self
+        UNION ALL
+        SELECT {'a': ts, 'b': ts2} FROM self
+    """
+    assert df.sql(query).schema == {"x": pl.Struct({"a": SYDNEY, "b": UTC})}
+
+    hour = pl.sql_expr(f"EXTRACT(HOUR FROM COALESCE(ts, {sydney}))")
+    assert df.select(hour).to_series()[0] == 11
+
+
+def test_mixed_time_zones_and_units() -> None:
+    df = pl.DataFrame({"a": [datetime(2020, 1, 1)]}).select(
+        pl.col("a").cast(pl.Datetime("ms")),
+        b=pl.col("a").cast(pl.Datetime("ns", "UTC")),
+    )
+    result = df.sql(
+        "SELECT a = b AS eq, a - b AS diff, COALESCE(a, b) AS c FROM self WHERE a IN (b)"
+    )
+    assert result.rows()[0][:2] == (True, timedelta(0))
+    assert result.schema["c"].time_zone == "UTC"  # type: ignore[attr-defined]
+    ctx = pl.SQLContext(l=df.select("a"), r=df.select("b"))
+    for join in ("JOIN r ON a = b", "ASOF JOIN r MATCH_CONDITION (a >= b)"):
+        assert ctx.execute(f"SELECT b FROM l {join}", eager=True).height == 1
+
+
+def test_time_zone_with_daylight_saving() -> None:
+    # The hour from 01:00 UTC repeats in Amsterdam
+    ts = [datetime(2020, 10, 25, 0, 30), datetime(2020, 10, 25, 1, 30)]
+    df = pl.DataFrame({"ts": ts}).with_columns(
+        ams=pl.col("ts").cast(pl.Datetime("us", "Europe/Amsterdam"))
+    )
+    assert df.sql("SELECT ts = ams AS x FROM self")["x"].to_list() == [True, True]
+    assert df.sql("SELECT a.ts FROM self a JOIN self b ON a.ts = b.ams").height == 2
+
+
+def test_constant_takes_time_zone_of_column(t: pl.DataFrame) -> None:
+    # A filter on a cast of the column could not use its statistics.
+    lf = pl.SQLContext(t=t.lazy()).execute(
+        f"SELECT id FROM t WHERE ts > {UTC_LITERAL} - INTERVAL '1 day' AND ts IN ({UTC_LITERAL})"
+    )
+    assert 'col("ts").cast' not in lf.explain()
+    assert lf.collect().rows() == [(2,)]
+
+
+def test_sql_expr_without_timestamps_is_unchanged() -> None:
+    a, b = pl.col("a"), pl.col("b")
+    for expr, expected in {
+        "a > 1": a > 1,
+        "a = 'x'": a == pl.lit("x"),
+        "a - 1": a - 1,
+        "COALESCE(a, b, 0)": pl.coalesce(a, b, pl.lit(0, dtype=None)),
+    }.items():
+        assert str(pl.sql_expr(expr)) == str(expected)
+
+
+def test_expression_api_does_not_mix_time_zones(t: pl.DataFrame) -> None:
+    df = in_zone(t, "ts2", UTC)
+    with pytest.raises(SchemaError):
+        df.select(pl.col("ts") > pl.col("ts2"))
+
+
+def test_literals_of_mixed_time_zones() -> None:
+    values = "(TIMESTAMP '2020-01-01'), (TIMESTAMPTZ '2020-01-02'), (NULL)"
+    expected = pl.Series([datetime(2020, 1, 1), datetime(2020, 1, 2), None], dtype=UTC)
+    assert pl.sql(f"VALUES {values}", eager=True).to_series().equals(expected)
+
+    # A string without a type of its own is read in the time zone of the result.
+    sydney = "CAST('2020-01-02 11:00' AS DATETIME64(6, 'Australia/Sydney'))"
+    array = f"ARRAY[TIMESTAMP '2020-01-01', {sydney}, NULL]"
+    assert pl.sql(f"SELECT {array}", eager=True).to_series()[0].equals(expected)
+    array = f"ARRAY[{sydney}, '2020-01-02 11:00']"
+    result = pl.sql(f"SELECT {array}", eager=True).to_series()[0]
+    assert result.dtype == SYDNEY
+    assert result.n_unique() == 1
+
+
+def test_array_contains_unknown_types() -> None:
+    null = pl.List(pl.Null)
+    df = pl.DataFrame(
+        {"xs": [[], [None]], "y": [[None], [None]]},
+        schema={"xs": pl.List(null), "y": null},
+    )
+    query = "ARRAY_CONTAINS(xs, y)"
+    expected = df.sql(f"SELECT {query} FROM self")
+    assert_frame_equal(df.select(pl.sql_expr(query)), expected)
+
+
+def test_right_join_using_filter_reaches_right_input() -> None:
+    lf = pl.LazyFrame({"ts": [datetime(2020, 1, 1), datetime(2020, 1, 2)]})
+    ctx = pl.SQLContext(l=lf, r=lf.cast(UTC))
+    query = f"SELECT ts FROM l RIGHT JOIN r USING (ts) WHERE ts >= {UTC_LITERAL}"
+    result = ctx.execute(query.replace(" 01:00:00", ""))
+    assert "coalesce" not in result.explain()
+    assert result.collect().height == 1

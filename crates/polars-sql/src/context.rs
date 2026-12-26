@@ -17,7 +17,9 @@ use polars_io::cloud::DefaultCredentialProvider;
 use polars_lazy::prelude::*;
 use polars_plan::dsl::function_expr::StructFunction;
 use polars_plan::plans::visitor::TreeWalker;
-use polars_plan::plans::{ExprToIRContext, is_elementwise_rec, to_expr_ir};
+use polars_plan::plans::{
+    ExprToIRContext, align_time_zones, cast_time_zone, is_elementwise_rec, to_expr_ir,
+};
 use polars_plan::prelude::*;
 use polars_plan::utils::expr_to_leaf_column_names_iter;
 use polars_utils::aliases::{PlHashSet, PlIndexSet};
@@ -109,6 +111,7 @@ use crate::time_travel::{
     VersionSpec, is_version_part, refuse_write_versions, split_version, take_write_version,
     unversioned_key, with_version,
 };
+use crate::time_zones::{align_frames, align_values};
 use crate::types::{map_sql_dtype_to_polars, sql_type_name};
 use crate::{col, unique_column_name};
 
@@ -3364,6 +3367,8 @@ impl SQLContext {
         let operand_query = Self::set_op_operand_query(query);
         let mut lf = self.execute_isolated(|ctx| ctx.process_query(left, &operand_query))?;
         let mut rf = self.execute_isolated(|ctx| ctx.process_query(right, &operand_query))?;
+        let by_name = matches!(quantifier, SetQuantifier::ByName);
+        (lf, rf) = self.align_set_operands(lf, rf, by_name)?;
         let lf_schema = self.get_frame_schema(&mut lf)?;
         let rf_schema = self.get_frame_schema(&mut rf)?;
 
@@ -3447,6 +3452,27 @@ impl SQLContext {
         self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
     }
 
+    /// The inputs of a set operation with timestamps of matching columns in one time zone.
+    fn align_set_operands(
+        &mut self,
+        mut lf: LazyFrame,
+        mut rf: LazyFrame,
+        by_name: bool,
+    ) -> PolarsResult<(LazyFrame, LazyFrame)> {
+        let lf_schema = self.get_frame_schema(&mut lf)?;
+        let rf_schema = self.get_frame_schema(&mut rf)?;
+        let owned = |(name, dtype): (&PlSmallStr, &DataType)| (name.clone(), dtype.clone());
+        let columns = lf_schema.iter().enumerate().map(|(i, left)| {
+            let right = match by_name {
+                true => rf_schema.get(left.0).map(|dtype| (left.0, dtype)),
+                false => rf_schema.get_at_index(i),
+            };
+            vec![Some(owned(left)), right.map(owned)]
+        });
+        let aligned = align_frames(vec![lf, rf], columns);
+        Ok(<[LazyFrame; 2]>::try_from(aligned).ok().unwrap().into())
+    }
+
     fn process_union(
         &mut self,
         left: &SetExpr,
@@ -3461,6 +3487,12 @@ impl SQLContext {
         let operand_query = Self::set_op_operand_query(query);
         let mut lf = self.execute_isolated(|ctx| ctx.process_query(left, &operand_query))?;
         let mut rf = self.execute_isolated(|ctx| ctx.process_query(right, &operand_query))?;
+
+        let by_name = !matches!(
+            quantifier,
+            SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None
+        );
+        (lf, rf) = self.align_set_operands(lf, rf, by_name)?;
 
         let opts = UnionArgs {
             parallel: true,
@@ -3676,9 +3708,19 @@ impl SQLContext {
             .map(|i| {
                 let values: Option<Vec<AnyValue>> =
                     cells.iter_mut().map(|row| row[i].take()).collect();
-                values
-                    .map(|values| series_from_literals(format_pl_smallstr!("column_{i}"), &values))
-                    .transpose()
+                let Some(values) = values else {
+                    return Ok(None);
+                };
+                match series_from_literals(format_pl_smallstr!("column_{i}"), &values) {
+                    // Combined as expressions, which are cast to one time zone.
+                    Err(_)
+                        if let dtypes = values.iter().map(AnyValue::dtype).collect::<Vec<_>>()
+                            && align_time_zones(&dtypes).is_some() =>
+                    {
+                        Ok(None)
+                    },
+                    series => series.map(Some),
+                }
             })
             .collect::<PolarsResult<Vec<_>>>()?;
         if literal_columns.iter().all(Option::is_some) {
@@ -3697,7 +3739,7 @@ impl SQLContext {
             .filter(|&i| literal_columns[i].is_none())
             .collect();
         let name = |i: usize| format!("__POLARS_VALUES_{i}");
-        let frames = rows
+        let mut frames = rows
             .iter()
             .map(|row| {
                 let query = select_values(
@@ -3708,6 +3750,18 @@ impl SQLContext {
                 self.execute_isolated(|ctx| ctx.execute_query(&query))
             })
             .collect::<PolarsResult<Vec<_>>>()?;
+        let schemas = frames
+            .iter_mut()
+            .map(|lf| self.get_frame_schema(lf))
+            .collect::<PolarsResult<Vec<_>>>()?;
+        let columns = expression_columns.iter().map(|&i| {
+            let name = PlSmallStr::from_string(name(i));
+            schemas
+                .iter()
+                .map(|schema| Some((name.clone(), schema.get(&name)?.clone())))
+                .collect()
+        });
+        let frames = align_frames(frames, columns);
         let opts = UnionArgs {
             parallel: true,
             to_supertypes: true,
@@ -5607,11 +5661,16 @@ impl SQLContext {
             }
             let left = hidden_from_column();
             exprs.push(col(&key).alias(&left));
+            let mut keys = [col(&key), col(&right)];
+            align_values(&mut keys, |e| Ok(resolve_expr_dtype(e, Some(&schema))))?;
+            let same_dtype = resolve_expr_dtype(&keys[0], Some(&schema))
+                == resolve_expr_dtype(&keys[1], Some(&schema));
+            let [left_key, right_key] = keys;
             // The right key itself where the types match keeps a filter on it pushed down.
             let merged = match full {
-                true => coalesce(&[col(&key), col(&right)]),
-                false if schema.get(&key) == schema.get(&right) => col(&right),
-                false => coalesce(&[col(&right), col(&key)]),
+                true => coalesce(&[left_key, right_key]),
+                false if same_dtype => right_key,
+                false => coalesce(&[right_key, left_key]),
             };
             exprs.push(merged.alias(&key));
             for relation in left_relations {
@@ -10346,6 +10405,14 @@ fn asof_key_pair(
 ) -> PolarsResult<(Expr, Expr)> {
     if l_dtype == r_dtype {
         return Ok((l, r));
+    }
+    if let Some(aligned) = align_time_zones(&[l_dtype.clone(), r_dtype.clone()]) {
+        let [l_to, r_to] = <[DataType; 2]>::try_from(aligned).unwrap();
+        let (l, r) = (
+            cast_time_zone(l, l_dtype, &l_to),
+            cast_time_zone(r, r_dtype, &r_to),
+        );
+        return asof_key_pair(l, &l_to, r, &r_to);
     }
     let supertype = try_get_supertype(l_dtype, r_dtype)?;
     if !matches!(supertype, DataType::Datetime(..) | DataType::Duration(_)) {

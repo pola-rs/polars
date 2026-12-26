@@ -1,10 +1,12 @@
 //! Join keys and `join_where` predicates over operands of different dtypes, which a SQL
 //! comparison compares in a common type but the engine join only upcasts losslessly.
-use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 use polars_core::utils::{get_numeric_upcast_supertype_lossless, try_get_supertype};
 use polars_lazy::prelude::*;
-use polars_plan::plans::{AExpr, ExprToIRContext, ToFieldContext, node_to_expr, to_expr_ir};
+use polars_plan::plans::{
+    AExpr, ExprToIRContext, ToFieldContext, align_operand_time_zones, align_time_zones,
+    cast_time_zone, cast_time_zone_node, node_to_expr, to_expr_ir,
+};
 use polars_utils::arena::{Arena, Node};
 
 use crate::context::is_row_wise;
@@ -84,6 +86,14 @@ pub(crate) fn sql_join_key_pair(
     if l_dtype == r_dtype || get_numeric_upcast_supertype_lossless(l_dtype, r_dtype).is_some() {
         return None;
     }
+    if let Some(aligned) = align_time_zones(&[l_dtype.clone(), r_dtype.clone()]) {
+        let (l, r) = (
+            cast_time_zone(l, l_dtype, &aligned[0]),
+            cast_time_zone(r, r_dtype, &aligned[1]),
+        );
+        let pair = sql_join_key_pair(l.clone(), &aligned[0], r.clone(), &aligned[1], merging);
+        return Some(pair.unwrap_or((l, r)));
+    }
     // A decimal compares exactly with another decimal or an integer at the larger scale.
     let decimal = |scale: usize| {
         let dtype = Decimal(polars_compute::decimal::DEC128_MAX_PREC, scale);
@@ -126,8 +136,9 @@ pub(crate) fn sql_join_key_pair(
 
 /// `predicate` with each comparison of a left and a right operand that `join_where`
 /// rejects cast to their supertype: a primitive numeric pair without a lossless upcast,
-/// such as an integer and a float, or a Null and a primitive numeric operand. Columns `left_schema` has are left
-/// ones; `joined_schema` holds both inputs as `join_where` resolves them. The predicate
+/// such as an integer and a float, or a Null and a primitive numeric operand. Timestamps are
+/// cast to one time zone in any comparison. Columns `left_schema` has are left ones;
+/// `joined_schema` holds both inputs as `join_where` resolves them. The predicate
 /// itself when nothing is cast.
 pub(crate) fn sql_join_where_predicate(
     predicate: Expr,
@@ -147,16 +158,11 @@ pub(crate) fn sql_join_where_predicate(
     {
         return predicate;
     }
-    for (node, dtype) in casts {
+    for (node, from, to) in casts {
         let input = arena.duplicate(node);
-        arena.replace(
-            node,
-            AExpr::Cast {
-                expr: input,
-                dtype,
-                options: CastOptions::NonStrict,
-            },
-        );
+        let cast = cast_time_zone_node(input, &from, &to, &mut arena);
+        let cast = arena.get(cast).clone();
+        arena.replace(node, cast);
     }
     node_to_expr(ir.node(), &arena)
 }
@@ -187,7 +193,7 @@ fn comparison_casts(
     left_schema: &Schema,
     joined_schema: &Schema,
     arena: &Arena<AExpr>,
-    casts: &mut Vec<(Node, DataType)>,
+    casts: &mut Vec<(Node, DataType, DataType)>,
 ) -> PolarsResult<Origin> {
     Ok(match arena.get(node) {
         AExpr::Column(name) if left_schema.contains(name) => Origin::Left,
@@ -199,15 +205,31 @@ fn comparison_casts(
             let (left, op, right) = (*left, *op, *right);
             let left_origin = comparison_casts(left, left_schema, joined_schema, arena, casts)?;
             let right_origin = comparison_casts(right, left_schema, joined_schema, arena, casts)?;
-            if op.is_comparison()
-                && matches!(
-                    (left_origin, right_origin),
-                    (Origin::Left, Origin::Right) | (Origin::Right, Origin::Left)
-                )
-            {
+            if op.is_comparison() {
                 let ctx = ToFieldContext::new(arena, joined_schema);
                 let left_dtype = arena.get(left).to_dtype(&ctx)?;
                 let right_dtype = arena.get(right).to_dtype(&ctx)?;
+                let zones = align_operand_time_zones(
+                    &left_dtype,
+                    &right_dtype,
+                    left_origin == Origin::None,
+                    right_origin == Origin::None,
+                );
+                if let Some((left_to, right_to)) = zones {
+                    casts.extend((left_to != left_dtype).then_some((left, left_dtype, left_to)));
+                    casts.extend((right_to != right_dtype).then_some((
+                        right,
+                        right_dtype,
+                        right_to,
+                    )));
+                    return Ok(left_origin.union(right_origin));
+                }
+                if !matches!(
+                    (left_origin, right_origin),
+                    (Origin::Left, Origin::Right) | (Origin::Right, Origin::Left)
+                ) {
+                    return Ok(left_origin.union(right_origin));
+                }
                 // Only the rejected pairs a SQL comparison compares numerically.
                 let numeric_or_null = |dt: &DataType| dt.is_primitive_numeric() || dt.is_null();
                 let rejected = left_dtype != right_dtype
@@ -217,10 +239,10 @@ fn comparison_casts(
                 if rejected {
                     let dtype = try_get_supertype(&left_dtype, &right_dtype)?;
                     if dtype != left_dtype {
-                        casts.push((left, dtype.clone()));
+                        casts.push((left, left_dtype, dtype.clone()));
                     }
                     if dtype != right_dtype {
-                        casts.push((right, dtype));
+                        casts.push((right, right_dtype, dtype));
                     }
                 }
             }

@@ -9,10 +9,12 @@ use polars_core::prelude::*;
 use polars_core::utils::try_get_supertype;
 use polars_defs::join::{JoinCoalesce, JoinType, MaintainOrderJoin};
 use polars_lazy::prelude::*;
+use polars_plan::dsl::{SqlBinaryOp, SqlFunction};
 use polars_plan::plans::visitor::TreeWalker;
 use polars_plan::plans::{
-    ExprPushdownGroup, ExprToIRContext, NodeStats, attach_dataset_scan_statistics,
-    is_elementwise_rec, is_inherently_nondeterministic, node_stats, to_expr_ir,
+    ExprPushdownGroup, ExprToIRContext, NodeStats, align_time_zones,
+    attach_dataset_scan_statistics, cast_time_zone, is_elementwise_rec,
+    is_inherently_nondeterministic, node_stats, to_expr_ir,
 };
 use polars_plan::prelude::{AggExpr, DslPlan, Selector};
 use polars_plan::utils::{expr_to_leaf_column_names_iter, has_expr};
@@ -2660,10 +2662,10 @@ fn build_semi_anti_join(
 }
 
 // The keys of a semi / anti join standing in for a comparison, numeric pairs cast
-// to their supertype as the comparison would. `None` for a pair the join cannot
-// stand in for: not elementwise over columns, reading no column, holding an
-// untyped literal (whose type the comparison would take from the other operand),
-// of unresolvable types, or of different non-numeric types.
+// to their supertype and timestamps to one time zone as the comparison would. `None`
+// for a pair the join cannot stand in for: not elementwise over columns, reading no
+// column, holding an untyped literal (whose type the comparison would take from the
+// other operand), of unresolvable types, or of other different types.
 fn try_prepare_join_keys(
     outer_schema: &Schema,
     inner_schema: &Schema,
@@ -2683,6 +2685,13 @@ fn try_prepare_join_keys(
         let l = left.to_field(outer_schema).ok()?.dtype;
         let r = right.to_field(inner_schema).ok()?.dtype;
         if l == r {
+            continue;
+        }
+        if let Some(aligned) = align_time_zones(&[l.clone(), r.clone()])
+            && aligned[0] == aligned[1]
+        {
+            *left = cast_time_zone(std::mem::take(left), &l, &aligned[0]);
+            *right = cast_time_zone(std::mem::take(right), &r, &aligned[1]);
             continue;
         }
         if !(l.is_primitive_numeric() && r.is_primitive_numeric()) {
@@ -4273,6 +4282,11 @@ fn non_equi_correlated_aggregate(
                 e,
                 Expr::BinaryExpr {
                     op: Operator::Eq | Operator::EqValidity,
+                    ..
+                } | Expr::Function {
+                    function: FunctionExpr::Sql(SqlFunction::Binary(
+                        SqlBinaryOp::Eq | SqlBinaryOp::EqMissing
+                    )),
                     ..
                 }
             )

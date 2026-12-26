@@ -3,7 +3,11 @@
 use polars_core::utils::try_get_supertype;
 
 use super::*;
-use crate::plans::AExprBuilder;
+use crate::plans::{
+    AExprBuilder, align_operand_time_zones, align_time_zones, cast_time_zone_node,
+    with_time_zones_of,
+};
+use crate::utils::aexpr_to_leaf_names_iter;
 
 pub(super) fn lower_sql_function(
     function: SqlFunction,
@@ -19,6 +23,7 @@ pub(super) fn lower_sql_function(
                 adapt_decimal_literal(&mut e[0], &element, ctx)?;
             }
             adapt_literal_list(&mut e[1], &needle, ctx)?;
+            align_membership(&mut e, 0, 1, ctx)?;
             compare_as_supertype(&mut e, ctx)?;
             let function = IRFunctionExpr::Boolean(IRBooleanFunction::IsIn {
                 nulls_equal,
@@ -43,7 +48,141 @@ pub(super) fn lower_sql_function(
             let function = IRFunctionExpr::Round { decimals, mode };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
+        #[cfg(feature = "is_in")]
+        SqlFunction::ArrayContains => {
+            align_membership(&mut e, 1, 0, ctx)?;
+            let function = IRFunctionExpr::ListExpr(IRListFunction::Contains {
+                nulls_equal: true,
+                needle_cast: None,
+            });
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
+        #[cfg(feature = "dtype-map")]
+        SqlFunction::MapGet => {
+            if let DataType::Map(key, _) = e[0].dtype(ctx.schema, ctx.arena)?.clone() {
+                let dtype = with_time_zones_of(e[1].dtype(ctx.schema, ctx.arena)?, &key);
+                cast_time_zone_to(&mut e[1], &dtype, ctx)?;
+            }
+            let function = IRFunctionExpr::MapExpr(IRMapFunction::Get { needle_cast: None });
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
+        SqlFunction::AlignTimeZone => {
+            align_values(&mut e, 1, ctx)?;
+            Ok(e[0].node())
+        },
+        SqlFunction::Coalesce => {
+            align_values(&mut e, 1, ctx)?;
+            Ok(AExprBuilder::function(e, IRFunctionExpr::Coalesce, ctx.arena).node())
+        },
+        SqlFunction::Greatest => {
+            align_values(&mut e, 1, ctx)?;
+            Ok(AExprBuilder::function(e, IRFunctionExpr::MaxHorizontal, ctx.arena).node())
+        },
+        SqlFunction::Least => {
+            align_values(&mut e, 1, ctx)?;
+            Ok(AExprBuilder::function(e, IRFunctionExpr::MinHorizontal, ctx.arena).node())
+        },
+        SqlFunction::Case => {
+            align_values(&mut e, 2, ctx)?;
+            let mut otherwise = e.pop().unwrap().node();
+            for branch in e.chunks_exact(2).rev() {
+                otherwise = ctx.arena.add(AExpr::Ternary {
+                    predicate: branch[1].node(),
+                    truthy: branch[0].node(),
+                    falsy: otherwise,
+                });
+            }
+            Ok(otherwise)
+        },
+        SqlFunction::List => {
+            align_values(&mut e, 1, ctx)?;
+            let function = IRFunctionExpr::ListExpr(IRListFunction::Concat);
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
     }
+}
+
+/// Casts every `step`th expression of `e` to the time zone the values share, see
+/// [`align_time_zones`].
+fn align_values(e: &mut [ExprIR], step: usize, ctx: &mut ExprToIRContext) -> PolarsResult<()> {
+    let dtypes = e
+        .iter()
+        .step_by(step)
+        .map(|e| Ok(e.dtype(ctx.schema, ctx.arena)?.clone()))
+        .collect::<PolarsResult<Vec<_>>>()?;
+    if let Some(aligned) = align_time_zones(&dtypes) {
+        for (e, dtype) in e.iter_mut().step_by(step).zip(&aligned) {
+            cast_time_zone_to(e, dtype, ctx)?;
+        }
+    }
+    Ok(())
+}
+
+/// The time zones of two operands, see [`align_operand_time_zones`].
+fn align_operands(
+    left: &ExprIR,
+    left_dtype: &DataType,
+    right: &ExprIR,
+    right_dtype: &DataType,
+    ctx: &ExprToIRContext,
+) -> Option<(DataType, DataType)> {
+    let is_constant = |e: &ExprIR| {
+        aexpr_to_leaf_names_iter(e.node(), ctx.arena)
+            .next()
+            .is_none()
+    };
+    if left_dtype == right_dtype {
+        return None;
+    }
+    align_operand_time_zones(
+        left_dtype,
+        right_dtype,
+        is_constant(left),
+        is_constant(right),
+    )
+}
+
+/// Casts the needle and the elements of a membership test to one time zone, given their
+/// positions in `e`. A column that isn't a list, as in `x = ANY(y)`, holds the elements itself.
+#[cfg(feature = "is_in")]
+fn align_membership(
+    e: &mut [ExprIR],
+    needle: usize,
+    container: usize,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    let needle_dtype = e[needle].dtype(ctx.schema, ctx.arena)?.clone();
+    let container_dtype = e[container].dtype(ctx.schema, ctx.arena)?.clone();
+    let element = container_dtype.inner_dtype().unwrap_or(&container_dtype);
+    let Some((needle_dtype, element)) =
+        align_operands(&e[needle], &needle_dtype, &e[container], element, ctx)
+    else {
+        return Ok(());
+    };
+    let container_dtype = match &container_dtype {
+        DataType::List(_) => DataType::List(Box::new(element)),
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(_, width) => DataType::Array(Box::new(element), *width),
+        _ => element,
+    };
+    cast_time_zone_to(&mut e[needle], &needle_dtype, ctx)?;
+    cast_time_zone_to(&mut e[container], &container_dtype, ctx)
+}
+
+/// [`cast_time_zone`](crate::plans::cast_time_zone) of an [`ExprIR`].
+fn cast_time_zone_to(
+    e: &mut ExprIR,
+    dtype: &DataType,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    let from = e.dtype(ctx.schema, ctx.arena)?.clone();
+    if from == *dtype {
+        return Ok(());
+    }
+    let name = e.output_name_inner().clone();
+    let node = cast_time_zone_node(e.node(), &from, dtype, ctx.arena);
+    *e = ExprIR::new(node, name);
+    Ok(())
 }
 
 fn lower_binary(
@@ -55,6 +194,12 @@ fn lower_binary(
     let right = e[1].dtype(ctx.schema, ctx.arena)?.clone();
     adapt_decimal_literal(&mut e[0], &right, ctx)?;
     adapt_decimal_literal(&mut e[1], &left, ctx)?;
+    if (op.is_comparison() || op == SqlBinaryOp::Minus)
+        && let Some((left, right)) = align_operands(&e[0], &left, &e[1], &right, ctx)
+    {
+        cast_time_zone_to(&mut e[0], &left, ctx)?;
+        cast_time_zone_to(&mut e[1], &right, ctx)?;
+    }
 
     let operator = match op {
         SqlBinaryOp::Plus => Operator::Plus,

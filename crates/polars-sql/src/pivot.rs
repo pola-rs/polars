@@ -20,10 +20,11 @@ use sqlparser::parser::Parser;
 use crate::col;
 use crate::context::{RelationName, factor_relations, match_qualifier};
 use crate::functions::reads_no_input;
-use crate::sql_expr::parse_sql_expr;
+use crate::sql_expr::{parse_sql_expr, resolve_expr_dtype};
 use crate::subquery::strip_nested;
 use crate::subquery_group_by::is_aggregate_call;
 use crate::subquery_pull_up::has_aggregate;
+use crate::time_zones::align_values;
 use crate::{SQLContext, dyn_visit};
 
 impl SQLContext {
@@ -184,11 +185,13 @@ impl SQLContext {
             .filter(|name| !sources.contains(name))
             .cloned()
             .collect();
+        let mut values: Vec<Expr> = sources.iter().map(|source| col(source.clone())).collect();
+        align_values(&mut values, |e| Ok(resolve_expr_dtype(e, Some(&schema))))?;
         let select = index.iter().map(|name| col(name.clone())).chain(
-            sources
-                .iter()
+            values
+                .into_iter()
                 .zip(&copies)
-                .map(|(source, copy)| col(source.clone()).alias(copy.clone())),
+                .map(|(value, copy)| value.alias(copy.clone())),
         );
         let strings = |names: &[PlSmallStr]| {
             let names: Vec<&str> = names.iter().map(PlSmallStr::as_str).collect();

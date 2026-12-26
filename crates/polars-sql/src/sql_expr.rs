@@ -24,7 +24,9 @@ use polars_lazy::prelude::*;
 use polars_plan::constants::get_literal_name;
 use polars_plan::dsl::functions::{DurationArgs, duration};
 use polars_plan::dsl::string::StringNameSpace;
-use polars_plan::plans::DynLiteralValue;
+use polars_plan::plans::{
+    DynLiteralValue, align_time_zones, cast_time_zone, holds_timestamp, with_time_zones_of,
+};
 use polars_plan::prelude::{has_expr, typed_lit};
 use polars_plan::utils::expr_output_name;
 use polars_utils::time::NS_DAY;
@@ -62,6 +64,7 @@ use crate::positional_join::{attach_positional_aliases, extract_positional_joins
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::{is_correlated_subquery, strip_nested};
 use crate::time_travel::{TableVersions, extract_table_versions};
+use crate::time_zones::{align_operands, align_values, deferred_case};
 use crate::types::{
     bitstring_to_bytes_literal, is_iso_date, is_iso_datetime, is_iso_time, map_sql_dtype_to_polars,
     sql_type_name, strip_utc_offset,
@@ -606,6 +609,20 @@ fn compare(lhs: Expr, op: &SQLBinaryOperator, rhs: Expr) -> Option<Expr> {
     })
 }
 
+/// [`compare`], resolved once the operand dtypes are known (see [`SqlFunction`]).
+pub(crate) fn sql_compare(lhs: Expr, op: &SQLBinaryOperator, rhs: Expr) -> Option<Expr> {
+    let op = match op {
+        SQLBinaryOperator::Gt => SqlBinaryOp::Gt,
+        SQLBinaryOperator::GtEq => SqlBinaryOp::GtEq,
+        SQLBinaryOperator::Lt => SqlBinaryOp::Lt,
+        SQLBinaryOperator::LtEq => SqlBinaryOp::LtEq,
+        SQLBinaryOperator::Eq => SqlBinaryOp::Eq,
+        SQLBinaryOperator::NotEq => return Some(sql_binary(lhs, SqlBinaryOp::Eq, rhs).not()),
+        _ => return None,
+    };
+    Some(sql_binary(lhs, op, rhs))
+}
+
 type StringMatch = fn(StringNameSpace, Expr) -> Expr;
 
 /// The string method matching a case-sensitive LIKE pattern whose only wildcards
@@ -944,25 +961,35 @@ impl SQLExprVisitor<'_> {
         let one_value_dtype = value_dtypes
             .next()
             .is_none_or(|first| value_dtypes.all(|dtype| dtype == first));
+        let aligned_dtypes = align_time_zones(&cast_dtypes);
         let casts_own_value = !cast_dtypes.is_empty()
             && (!one_value_dtype
+                || aligned_dtypes.is_some()
                 || array_elements.iter().zip(&element_casts).any(|(v, cast)| {
                     cast.is_none() && !matches!(v, AnyValue::Null | AnyValue::StringOwned(_))
                 }));
         if casts_own_value {
             // Strings without a cast still take the type of the casts.
+            let aligned_dtypes = aligned_dtypes.unwrap_or_else(|| cast_dtypes.clone());
             let strings_dtype =
-                resolve_common_dtype(&cast_dtypes, Some("array literal ")).unwrap_or(None);
-            for (v, cast) in array_elements.iter_mut().zip(&element_casts) {
-                let cast = match v {
+                resolve_common_dtype(&aligned_dtypes, Some("array literal ")).unwrap_or(None);
+            let mut aligned_dtypes = aligned_dtypes.into_iter();
+            for (v, cast) in array_elements.iter_mut().zip(&mut element_casts) {
+                let aligned = cast.is_some().then(|| aligned_dtypes.next().unwrap());
+                let target = match v {
                     AnyValue::StringOwned(_) if cast.is_none() => &strings_dtype,
-                    _ => cast,
+                    _ => &*cast,
                 };
-                if let Some(dtype) = cast {
+                if let Some(dtype) = target {
                     let s = series_from_literals(PlSmallStr::EMPTY, std::slice::from_ref(v))?;
                     ensure_nested_cast_source("CAST", dtype, s.dtype())?;
-                    *v = cast_literal_series(&s, dtype)?.get(0)?.into_static();
+                    let mut s = cast_literal_series(&s, dtype)?;
+                    if let Some(aligned) = &aligned {
+                        s = s.cast(aligned)?;
+                    }
+                    *v = s.get(0)?.into_static();
                 }
+                *cast = aligned;
             }
             let mut s = series_from_literals(PlSmallStr::EMPTY, &array_elements)?;
             // A null keeps the type of its cast.
@@ -1518,8 +1545,18 @@ impl SQLExprVisitor<'_> {
                 #[cfg(feature = "dtype-map")]
                 {
                     let typed = self.ctx.with_typed_subqueries(&expr)?;
-                    if self.expr_dtype(&typed).is_some_and(|dtype| dtype.is_map()) {
-                        return Ok(expr.map_().get(self.visit_expr(index)?));
+                    if let Some(DataType::Map(key_dtype, _)) = self.expr_dtype(&typed) {
+                        let key = self.visit_expr(index)?;
+                        return Ok(match self.typed_cast_or_expr_dtype(&key)? {
+                            Some(dtype) if dtype.is_known() => {
+                                let to = with_time_zones_of(&dtype, &key_dtype);
+                                expr.map_().get(cast_time_zone(key, &dtype, &to))
+                            },
+                            _ if holds_timestamp(&key_dtype) => {
+                                expr.map_binary(FunctionExpr::Sql(SqlFunction::MapGet), key)
+                            },
+                            _ => expr.map_().get(key),
+                        });
                     }
                 }
                 let idx = adjust_one_indexed_param(self.visit_expr(index)?, true);
@@ -1861,6 +1898,21 @@ impl SQLExprVisitor<'_> {
         })
     }
 
+    /// `lhs <op> rhs` for a comparison operator, with timestamps in one time zone.
+    fn compare_values(
+        &mut self,
+        mut lhs: Expr,
+        op: &SQLBinaryOperator,
+        mut rhs: Expr,
+    ) -> PolarsResult<Expr> {
+        let compared = if align_operands(&mut lhs, &mut rhs, |e| self.typed_expr_dtype(e))? {
+            sql_compare(lhs, op, rhs)
+        } else {
+            compare(lhs, op, rhs)
+        };
+        compared.ok_or_else(|| polars_err!(SQLInterface: "invalid comparison operator"))
+    }
+
     /// Visit a SQL binary operator.
     ///
     /// e.g. "column + 1", "column1 <= column2"
@@ -1998,6 +2050,19 @@ impl SQLExprVisitor<'_> {
         {
             return Ok(expr);
         }
+        // So is one of operands that may be timestamps of different time zones.
+        let resolved_later = decimal_literal_operand
+            || (matches!(
+                op,
+                SQLBinaryOperator::Gt
+                    | SQLBinaryOperator::GtEq
+                    | SQLBinaryOperator::Lt
+                    | SQLBinaryOperator::LtEq
+                    | SQLBinaryOperator::Eq
+                    | SQLBinaryOperator::NotEq
+                    | SQLBinaryOperator::Spaceship
+                    | SQLBinaryOperator::Minus
+            ) && align_operands(&mut lhs, &mut rhs, |e| self.typed_expr_dtype(e))?);
 
         Ok(match op {
             // ----
@@ -2010,25 +2075,15 @@ impl SQLExprVisitor<'_> {
             // ----
             // Comparison operators
             // ----
-            SQLBinaryOperator::Eq if decimal_literal_operand => {
-                sql_binary(lhs, SqlBinaryOp::Eq, rhs)
-            },
-            SQLBinaryOperator::Gt if decimal_literal_operand => {
-                sql_binary(lhs, SqlBinaryOp::Gt, rhs)
-            },
-            SQLBinaryOperator::GtEq if decimal_literal_operand => {
-                sql_binary(lhs, SqlBinaryOp::GtEq, rhs)
-            },
-            SQLBinaryOperator::Lt if decimal_literal_operand => {
-                sql_binary(lhs, SqlBinaryOp::Lt, rhs)
-            },
-            SQLBinaryOperator::LtEq if decimal_literal_operand => {
-                sql_binary(lhs, SqlBinaryOp::LtEq, rhs)
-            },
-            SQLBinaryOperator::NotEq if decimal_literal_operand => {
+            SQLBinaryOperator::Eq if resolved_later => sql_binary(lhs, SqlBinaryOp::Eq, rhs),
+            SQLBinaryOperator::Gt if resolved_later => sql_binary(lhs, SqlBinaryOp::Gt, rhs),
+            SQLBinaryOperator::GtEq if resolved_later => sql_binary(lhs, SqlBinaryOp::GtEq, rhs),
+            SQLBinaryOperator::Lt if resolved_later => sql_binary(lhs, SqlBinaryOp::Lt, rhs),
+            SQLBinaryOperator::LtEq if resolved_later => sql_binary(lhs, SqlBinaryOp::LtEq, rhs),
+            SQLBinaryOperator::NotEq if resolved_later => {
                 sql_binary(lhs, SqlBinaryOp::Eq, rhs).not()
             },
-            SQLBinaryOperator::Spaceship if decimal_literal_operand => {
+            SQLBinaryOperator::Spaceship if resolved_later => {
                 sql_binary(lhs, SqlBinaryOp::EqMissing, rhs)
             },
             SQLBinaryOperator::Eq => lhs.eq(rhs), // "x = y"
@@ -2050,15 +2105,11 @@ impl SQLExprVisitor<'_> {
             // ----
             SQLBinaryOperator::Divide => sql_binary(lhs, SqlBinaryOp::Div, rhs), // "x / y"
             SQLBinaryOperator::DuckIntegerDivide => sql_binary(lhs, SqlBinaryOp::IntDiv, rhs), // "x // y"
-            SQLBinaryOperator::Minus if decimal_literal_operand => {
-                sql_binary(lhs, SqlBinaryOp::Minus, rhs)
-            },
+            SQLBinaryOperator::Minus if resolved_later => sql_binary(lhs, SqlBinaryOp::Minus, rhs),
             SQLBinaryOperator::Minus => lhs - rhs, // "x - y"
             SQLBinaryOperator::Modulo => sql_binary(lhs, SqlBinaryOp::Rem, rhs), // "x % y"
             SQLBinaryOperator::Multiply => sql_binary(lhs, SqlBinaryOp::Mul, rhs), // "x * y"
-            SQLBinaryOperator::Plus if decimal_literal_operand => {
-                sql_binary(lhs, SqlBinaryOp::Plus, rhs)
-            },
+            SQLBinaryOperator::Plus if resolved_later => sql_binary(lhs, SqlBinaryOp::Plus, rhs),
             SQLBinaryOperator::Plus => lhs + rhs, // "x + y"
 
             // ----
@@ -2316,10 +2367,12 @@ impl SQLExprVisitor<'_> {
         let right = self.visit_expr(right)?;
 
         match compare_op {
-            SQLBinaryOperator::Gt => Ok(left.gt(right.max())),
-            SQLBinaryOperator::Lt => Ok(left.lt(right.min())),
-            SQLBinaryOperator::GtEq => Ok(left.gt_eq(right.max())),
-            SQLBinaryOperator::LtEq => Ok(left.lt_eq(right.min())),
+            SQLBinaryOperator::Gt | SQLBinaryOperator::GtEq => {
+                self.compare_values(left, compare_op, right.max())
+            },
+            SQLBinaryOperator::Lt | SQLBinaryOperator::LtEq => {
+                self.compare_values(left, compare_op, right.min())
+            },
             SQLBinaryOperator::Eq => polars_bail!(SQLSyntax: "ALL cannot be used with ="),
             SQLBinaryOperator::NotEq => polars_bail!(SQLSyntax: "ALL cannot be used with !="),
             _ => polars_bail!(SQLInterface: "invalid comparison operator"),
@@ -2343,10 +2396,12 @@ impl SQLExprVisitor<'_> {
         let right = self.visit_expr(right)?;
 
         match compare_op {
-            SQLBinaryOperator::Gt => Ok(left.gt(right.min())),
-            SQLBinaryOperator::Lt => Ok(left.lt(right.max())),
-            SQLBinaryOperator::GtEq => Ok(left.gt_eq(right.min())),
-            SQLBinaryOperator::LtEq => Ok(left.lt_eq(right.max())),
+            SQLBinaryOperator::Gt | SQLBinaryOperator::GtEq => {
+                self.compare_values(left, compare_op, right.min())
+            },
+            SQLBinaryOperator::Lt | SQLBinaryOperator::LtEq => {
+                self.compare_values(left, compare_op, right.max())
+            },
             SQLBinaryOperator::Eq => Ok(sql_is_in(left, right)),
             SQLBinaryOperator::NotEq => Ok(sql_is_in(left, right).not()),
             _ => polars_bail!(SQLInterface: "invalid comparison operator"),
@@ -2367,15 +2422,23 @@ impl SQLExprVisitor<'_> {
         let mut lf = self.execute_subquery(subquery)?;
         let schema = self.ctx.get_frame_schema(&mut lf)?;
         polars_ensure!(schema.len() == 1, SQLSyntax: "SQL subquery returns more than one column");
-        let values_dtype = schema.get_at_index(0).unwrap().1;
-        let left = self.visit_expr(left)?;
+        let mut values_dtype = schema.get_at_index(0).unwrap().1.clone();
+        let mut left = self.visit_expr(left)?;
         let typed_left = self.ctx.with_typed_subqueries(&left)?;
-        let left_dtype = self
+        let mut left_dtype = self
             .expr_dtype(&typed_left)
             .filter(|dtype| dtype.is_known());
 
         // The comparison casts keep the order of the values, except as handled here.
         let mut values = first().as_expr();
+        if let Some(dtype) = &left_dtype
+            && let Some(aligned) = align_time_zones(&[dtype.clone(), values_dtype.clone()])
+        {
+            let [left_to, values_to] = <[DataType; 2]>::try_from(aligned).unwrap();
+            left = cast_time_zone(left, dtype, &left_to);
+            values = cast_time_zone(values, &values_dtype, &values_to);
+            (left_dtype, values_dtype) = (Some(left_to), values_to);
+        }
         if let Some(dtype) = &left_dtype {
             if dtype.is_enum()
                 && values_dtype.is_string()
@@ -2388,7 +2451,7 @@ impl SQLExprVisitor<'_> {
             {
                 // The comparison casts the values to this type, and those out of its range
                 // compare as null.
-                if let Ok(supertype) = try_get_supertype(dtype, values_dtype) {
+                if let Ok(supertype) = try_get_supertype(dtype, &values_dtype) {
                     values = values.cast(supertype);
                 }
             }
@@ -2401,7 +2464,7 @@ impl SQLExprVisitor<'_> {
         if compare_nested {
             // Values that differ can be equal once cast to the type of the other side.
             polars_ensure!(
-                left_dtype.as_ref() == Some(values_dtype),
+                left_dtype.as_ref() == Some(&values_dtype),
                 SQLInterface: "ANY/ALL equality on nested values of different types is not supported; found {} and {}",
                 left_dtype.map_or_else(|| "an unknown type".to_string(), |dtype| dtype.to_string()),
                 values_dtype
@@ -2421,17 +2484,22 @@ impl SQLExprVisitor<'_> {
         let name = cols[0].0.clone();
         let field = |field: &str| col(name.clone()).first().struct_().field_by_name(field);
 
+        let compare_field = |name: &str| {
+            let compare = match left_dtype {
+                Some(_) => compare,
+                None => sql_compare,
+            };
+            compare(left.clone(), compare_op, field(name)).unwrap()
+        };
         // Whether the comparison holds for a value that is not null.
         let holds = match compare_op {
-            SQLBinaryOperator::Gt => left.gt(field("min")),
-            SQLBinaryOperator::GtEq => left.gt_eq(field("min")),
-            SQLBinaryOperator::Lt => left.lt(field("max")),
-            SQLBinaryOperator::LtEq => left.lt_eq(field("max")),
+            SQLBinaryOperator::Gt | SQLBinaryOperator::GtEq => compare_field("min"),
+            SQLBinaryOperator::Lt | SQLBinaryOperator::LtEq => compare_field("max"),
             SQLBinaryOperator::NotEq if compare_nested => {
                 let has_other = field("has_other").and(left.clone().is_not_null());
                 left.neq(field("value")).or(has_other)
             },
-            SQLBinaryOperator::NotEq => left.clone().neq(field("min")).or(left.neq(field("max"))),
+            SQLBinaryOperator::NotEq => compare_field("min").or(compare_field("max")),
             _ => polars_bail!(SQLInterface: "invalid comparison operator"),
         };
         Ok(when(summary.struct_().field_by_name("is_empty"))
@@ -2606,6 +2674,9 @@ impl SQLExprVisitor<'_> {
             });
             values.push(value);
         }
+        let resolved_later = target.is_none()
+            && (align_values(&mut keys, |e| self.typed_expr_dtype(e))?
+                | align_values(&mut values, |e| self.typed_expr_dtype(e))?);
         // built from literals: one literal, which VALUES takes
         if let (Some(keys), Some(values)) = (
             keys.iter().map(literal_value).collect::<Option<Vec<_>>>(),
@@ -2627,12 +2698,16 @@ impl SQLExprVisitor<'_> {
         }
         let name = entry_name(&keys[0]);
         let constant_keys: Vec<_> = keys.iter().filter_map(literal_value).collect();
-        let list = concat_list(
-            keys.into_iter()
-                .zip(values)
-                .map(|(key, value)| as_struct(vec![key.alias("key"), value.alias("value")]))
-                .collect::<Vec<_>>(),
-        )?;
+        let entries: Vec<Expr> = keys
+            .into_iter()
+            .zip(values)
+            .map(|(key, value)| as_struct(vec![key.alias("key"), value.alias("value")]))
+            .collect();
+        let list = if resolved_later {
+            Expr::n_ary(FunctionExpr::Sql(SqlFunction::List), entries)
+        } else {
+            concat_list(entries)?
+        };
         // constant keys among computed ones compare in the type of all keys, when known
         if constant_keys.len() > 1
             && let Some(DataType::List(entry)) = self.expr_dtype(&list)
@@ -3049,10 +3124,10 @@ impl SQLExprVisitor<'_> {
         let mut bound = |op: &SQLBinaryOperator, value: Expr| -> PolarsResult<Expr> {
             let value = self.convert_temporal_strings_typed(&expr, &value)?;
             let expr = self.convert_temporal_strings_typed(&value, &expr)?;
-            Ok(self
-                .compare_date_with_timestamp(&expr, op, &value)
-                .or_else(|| compare(expr.clone(), op, value))
-                .unwrap())
+            match self.compare_date_with_timestamp(&expr, op, &value) {
+                Some(expr) => Ok(expr),
+                None => self.compare_values(expr, op, value),
+            }
         };
         let (low, high) = (bound(&low_op, low)?, bound(&high_op, high)?);
         Ok(if negated { low.or(high) } else { low.and(high) })
@@ -3233,7 +3308,12 @@ impl SQLExprVisitor<'_> {
             });
             results.push(self.visit_expr(&case_when.result)?);
         }
+        let resolved_later = align_values(&mut results, |e| self.typed_expr_dtype(e))?;
         read_temporal_strings(&mut results, |e| self.typed_expr_dtype(e))?;
+        if resolved_later {
+            results.rotate_left(1);
+            return Ok(deferred_case(whens, results));
+        }
 
         let mut results = results.into_iter();
         let else_res = results.next().unwrap();
