@@ -1,20 +1,29 @@
+use std::cmp::Reverse;
+use std::sync::Arc;
+
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
-use polars_core::frame::DataFrame;
-use polars_core::prelude::{AnyValue, Column, DataType};
+use polars_async::primitives::linearizer::Linearizer;
+use polars_async::primitives::wait_group::WaitGroup;
+use polars_core::prelude::{AnyValue, Column, DataType, IdxCa, IntoColumn};
 use polars_core::scalar::Scalar;
+use polars_core::series::IsSorted;
 use polars_error::PolarsResult;
 use polars_utils::IdxSize;
+use polars_utils::priority::Priority;
+use polars_utils::relaxed_cell::RelaxedCell;
 
 use super::ComputeNode;
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
 use crate::pipe::{RecvPort, SendPort};
+use crate::utils::morsel_distributor::morsel_distributor;
+use crate::{DEFAULT_DISTRIBUTOR_BUFFER_SIZE, DEFAULT_LINEARIZER_BUFFER_SIZE};
 
 pub struct RleIdNode {
     index: IdxSize,
-
     dtype: DataType,
     last: Option<AnyValue<'static>>,
+    seq_offset: Arc<RelaxedCell<u64>>,
 }
 
 impl RleIdNode {
@@ -23,6 +32,7 @@ impl RleIdNode {
             index: 0,
             dtype,
             last: None,
+            seq_offset: Arc::default(),
         }
     }
 }
@@ -54,58 +64,114 @@ impl ComputeNode for RleIdNode {
         assert_eq!(recv_ports.len(), 1);
         assert_eq!(send_ports.len(), 1);
 
-        let mut recv = recv_ports[0].take().unwrap().serial();
-        let mut send = send_ports[0].take().unwrap().serial();
+        let receivers = recv_ports[0].take().unwrap().parallel();
+        let senders = send_ports[0].take().unwrap().parallel();
 
-        join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-            let mut lengths = Vec::new();
-            while let Ok(mut m) = recv.recv().await {
-                if m.height() == 0 {
-                    continue;
-                }
-                let mut df = m.df_mut().await;
+        let (mut linearizer, inserters) =
+            Linearizer::new(receivers.len(), *DEFAULT_LINEARIZER_BUFFER_SIZE);
+        let (mut distributor, distr_receivers) = morsel_distributor(
+            senders.len(),
+            *DEFAULT_DISTRIBUTOR_BUFFER_SIZE,
+            self.seq_offset.clone(),
+        );
 
-                assert_eq!(df.width(), 1);
-                let column = &df[0];
-
-                let name = column.name().clone();
-
-                lengths.clear();
-                polars_ops::series::rle_lengths(column, &mut lengths)?;
-
-                // If the last value seen is different from this first value here, bump the index
-                // by 1.
-                if let Some(last) = self.last.take() {
-                    let fst = Scalar::new(self.dtype.clone(), column.get(0).unwrap().into_static());
-                    let last = Scalar::new(self.dtype.clone(), last);
-                    self.index += IdxSize::from(fst != last);
-                }
-                self.last = Some(column.get(column.len() - 1).unwrap().into_static());
-
-                let column = if lengths.len() == 1 {
-                    // If we only have one unique value, just give a Scalar column.
-                    Column::new_scalar(name, Scalar::from(self.index), lengths[0] as usize)
-                } else {
-                    let mut values = Vec::with_capacity(column.len());
-                    values.extend(std::iter::repeat_n(self.index, lengths[0] as usize));
-                    for length in lengths.iter().skip(1) {
-                        self.index += 1;
-                        values.extend(std::iter::repeat_n(self.index, *length as usize));
+        // Replace each morsel by its run lengths, and keep its first and last value.
+        for (mut recv, mut inserter) in Iterator::zip(receivers.into_iter(), inserters) {
+            join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                while let Ok(mut morsel) = recv.recv().await {
+                    if morsel.height() == 0 {
+                        continue;
                     }
-                    let mut column = Column::new(name, values);
-                    column.set_sorted_flag(polars_core::series::IsSorted::Ascending);
-                    column
-                };
 
-                *df = unsafe { DataFrame::new_unchecked(column.len(), vec![column]) };
+                    let consume_token = morsel.take_consume_token();
+                    let df = morsel.df().await;
+                    assert_eq!(df.width(), 1);
+                    let column = &df[0];
+                    let first = column.get(0)?.into_static();
+                    let last = column.get(column.len() - 1)?.into_static();
 
-                drop(df);
-                if send.send(m).await.is_err() {
+                    let mut lengths = Vec::new();
+                    polars_ops::series::rle_lengths(column, &mut lengths)?;
+                    lengths.shrink_to_fit();
+                    let lengths = IdxCa::from_vec(column.name().clone(), lengths);
+                    drop(df);
+                    morsel.set_df(lengths.into_column().into_frame());
+
+                    if inserter
+                        .insert(Priority(Reverse(morsel.seq()), (morsel, first, last)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    drop(consume_token);
+                }
+
+                Ok(())
+            }));
+        }
+
+        // Determine the run id of the first run of each morsel, in order.
+        let dtype = &self.dtype;
+        let index = &mut self.index;
+        let last = &mut self.last;
+        join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+            while let Some(Priority(_, (morsel, morsel_first, morsel_last))) =
+                linearizer.get().await
+            {
+                if let Some(last) = last.take() {
+                    let first = Scalar::new(dtype.clone(), morsel_first);
+                    let last = Scalar::new(dtype.clone(), last);
+                    *index += IdxSize::from(first != last);
+                }
+                let base = *index;
+                *index += morsel.height() as IdxSize - 1;
+                *last = Some(morsel_last);
+
+                if distributor.send((morsel, base)).await.is_err() {
                     break;
                 }
             }
 
             Ok(())
         }));
+
+        // Expand the run lengths into run ids.
+        for (mut send, mut recv) in Iterator::zip(senders.into_iter(), distr_receivers) {
+            join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                let wait_group = WaitGroup::default();
+                while let Ok((morsel, base)) = recv.recv().await {
+                    let mut morsel = morsel
+                        .try_map(|df| {
+                            let lengths = df[0].idx()?;
+                            let name = lengths.name().clone();
+                            let column = if lengths.len() == 1 {
+                                let length = lengths.get(0).unwrap();
+                                Column::new_scalar(name, Scalar::from(base), length as usize)
+                            } else {
+                                let height = lengths.into_no_null_iter().sum::<IdxSize>();
+                                let mut ids = Vec::with_capacity(height as usize);
+                                for (id, length) in
+                                    Iterator::zip(base.., lengths.into_no_null_iter())
+                                {
+                                    ids.extend(std::iter::repeat_n(id, length as usize));
+                                }
+                                IdxCa::from_vec(name, ids)
+                                    .with_sorted_flag(IsSorted::Ascending)
+                                    .into_column()
+                            };
+                            PolarsResult::Ok(column.into_frame())
+                        })
+                        .await?;
+                    morsel.set_consume_token(wait_group.token());
+                    if send.send(morsel).await.is_err() {
+                        break;
+                    }
+                    wait_group.wait().await;
+                }
+
+                Ok(())
+            }));
+        }
     }
 }
