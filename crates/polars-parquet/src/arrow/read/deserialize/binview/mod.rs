@@ -36,7 +36,7 @@ impl<'a> utils::StateTranslation<'a, BinViewDecoder> for StateTranslation<'a> {
         _decoder: &BinViewDecoder,
         page: &'a DataPage,
         dict: Option<&'a <BinViewDecoder as utils::Decoder>::Dict>,
-        page_validity: Option<&Bitmap>,
+        num_values: usize,
     ) -> ParquetResult<Self> {
         match (page.encoding(), dict) {
             (Encoding::Plain, _) => {
@@ -47,20 +47,20 @@ impl<'a> utils::StateTranslation<'a, BinViewDecoder> for StateTranslation<'a> {
                 Ok(Self::Plain(values))
             },
             (Encoding::PlainDictionary | Encoding::RleDictionary, Some(_)) => {
-                let values =
-                    dict_indices_decoder(page, page_validity.map_or(0, |bm| bm.unset_bits()))?;
+                let values = dict_indices_decoder(page, num_values)?;
                 Ok(Self::Dictionary(values))
             },
             (Encoding::DeltaLengthByteArray, _) => {
                 let values = split_buffer(page)?.values;
                 Ok(Self::DeltaLengthByteArray(
-                    delta_length_byte_array::Decoder::try_new(values)?,
+                    delta_length_byte_array::Decoder::try_new(values, Some(num_values))?,
                 ))
             },
             (Encoding::DeltaByteArray, _) => {
                 let values = split_buffer(page)?.values;
                 Ok(Self::DeltaBytes(delta_byte_array::Decoder::try_new(
                     values,
+                    Some(num_values),
                 )?))
             },
             _ => Err(utils::not_implemented(page)),

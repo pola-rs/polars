@@ -30,24 +30,14 @@ impl<'a> utils::StateTranslation<'a, BooleanDecoder> for StateTranslation<'a> {
         _decoder: &BooleanDecoder,
         page: &'a DataPage,
         _dict: Option<&'a <BooleanDecoder as Decoder>::Dict>,
-        page_validity: Option<&Bitmap>,
+        num_values: usize,
     ) -> ParquetResult<Self> {
         let values = split_buffer(page)?.values;
 
         match page.encoding() {
             Encoding::Plain => {
-                let max_num_values = values.len() * u8::BITS as usize;
-                let num_values = if page_validity.is_some() {
-                    // @NOTE: We overestimate the amount of values here, but in the V1
-                    // specification we don't really have a way to know the number of valid items.
-                    // Without traversing the list.
-                    max_num_values
-                } else {
-                    // @NOTE: We cannot really trust the value from this as it might relate to the
-                    // number of top-level nested values. Therefore, we do a `min` with the maximum
-                    // number of possible values.
-                    usize::min(page.num_values(), max_num_values)
-                };
+                // Nested pages pass an upper bound, which can count nulls and empty lists.
+                let num_values = num_values.min(values.len() * u8::BITS as usize);
 
                 Ok(Self::Plain(BitMask::new(values, 0, num_values)))
             },

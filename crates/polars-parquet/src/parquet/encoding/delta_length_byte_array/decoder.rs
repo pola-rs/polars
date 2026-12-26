@@ -14,8 +14,8 @@ pub(crate) struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    pub fn try_new(values: &'a [u8]) -> ParquetResult<Self> {
-        let (lengths, values) = delta_bitpacked::Decoder::try_new(values)?;
+    pub fn try_new(values: &'a [u8], max_values: Option<usize>) -> ParquetResult<Self> {
+        let (lengths, values) = delta_bitpacked::Decoder::try_new(values, max_values)?;
         Ok(Self {
             lengths,
             values,

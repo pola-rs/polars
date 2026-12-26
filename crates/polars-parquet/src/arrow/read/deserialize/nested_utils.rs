@@ -1149,8 +1149,13 @@ impl<D: utils::Decoder> PageDecoder<D> {
                 (Some(leaf_validity.freeze()), leaf_filter.freeze())
             };
 
-            let state =
-                utils::State::new_nested(&self.decoder, &page, self.dict.as_ref(), leaf_validity)?;
+            let state = utils::State::new_nested(
+                &self.decoder,
+                &page,
+                self.dict.as_ref(),
+                leaf_validity,
+                &current_def_levels,
+            )?;
             let filter = Some(Filter::Mask(leaf_filter));
             state
                 .decode(&mut self.decoder, &mut target, filter, &mut chunks)

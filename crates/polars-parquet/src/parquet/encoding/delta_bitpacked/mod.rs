@@ -15,7 +15,7 @@ mod tests {
 
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer, 1);
-        let (iter, _) = Decoder::try_new(&buffer)?;
+        let (iter, _) = Decoder::try_new(&buffer, None)?;
 
         let result = iter.collect::<Vec<_>>()?;
         assert_eq!(result, data);
@@ -28,7 +28,7 @@ mod tests {
 
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer, 1);
-        let (iter, _) = Decoder::try_new(&buffer)?;
+        let (iter, _) = Decoder::try_new(&buffer, None)?;
 
         let result = iter.collect::<Vec<_>>()?;
         assert_eq!(result, data);
@@ -49,7 +49,7 @@ mod tests {
 
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer, 1);
-        let (iter, _) = Decoder::try_new(&buffer)?;
+        let (iter, _) = Decoder::try_new(&buffer, None)?;
 
         let result = iter.collect::<Vec<_>>()?;
         assert_eq!(result, data);
@@ -65,7 +65,7 @@ mod tests {
 
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer, 1);
-        let (iter, _) = Decoder::try_new(&buffer)?;
+        let (iter, _) = Decoder::try_new(&buffer, None)?;
 
         let result = iter.collect::<Vec<_>>()?;
         assert_eq!(result, data);
@@ -78,7 +78,7 @@ mod tests {
 
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer, 1);
-        let (iter, _) = Decoder::try_new(&buffer)?;
+        let (iter, _) = Decoder::try_new(&buffer, None)?;
 
         let result = iter.collect::<Vec<_>>()?;
         assert_eq!(result, data);
@@ -92,7 +92,7 @@ mod tests {
 
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer, 1);
-        let (iter, _) = Decoder::try_new(&buffer)?;
+        let (iter, _) = Decoder::try_new(&buffer, None)?;
 
         let result = iter.collect::<Vec<_>>()?;
         assert_eq!(result, data);
@@ -113,7 +113,7 @@ mod tests {
 
         let mut buffer = vec![];
         encode(data.clone().into_iter(), &mut buffer, 1);
-        let (iter, _) = Decoder::try_new(&buffer)?;
+        let (iter, _) = Decoder::try_new(&buffer, None)?;
 
         let result = iter.collect::<Vec<_>>()?;
         assert_eq!(result, data);

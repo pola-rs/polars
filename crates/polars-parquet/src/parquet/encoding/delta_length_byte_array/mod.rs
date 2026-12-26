@@ -16,7 +16,7 @@ mod tests {
         let mut buffer = vec![];
         encode(data.into_iter().map(|x| x.as_bytes()), &mut buffer);
 
-        let mut iter = Decoder::try_new(&buffer)?;
+        let mut iter = Decoder::try_new(&buffer, None)?;
 
         let result = iter.by_ref().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
@@ -50,7 +50,7 @@ mod tests {
         let mut buffer = vec![];
         encode(data.into_iter(), &mut buffer);
 
-        let mut iter = Decoder::try_new(&buffer)?;
+        let mut iter = Decoder::try_new(&buffer, None)?;
 
         let result = iter.by_ref().collect::<Result<Vec<_>, _>>()?;
         assert_eq!(result, expected);
