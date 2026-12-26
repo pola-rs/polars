@@ -55,6 +55,9 @@ pytestmark = [
 ]
 
 CONFIG = "config?warehouse=w"
+ATTACH_OAUTH2 = (
+    "'w' AS c (TYPE iceberg, CATALOG 'default', AUTHORIZATION_TYPE 'oauth2')"
+)
 T = "namespaces/ns/tables/t"
 
 
@@ -91,6 +94,10 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServ
         "POLARS_ICEBERG_REST_SIGV4_SERVICE",
         "POLARS_ICEBERG_REST_SIGV4_REGION",
         "POLARS_ICEBERG_REST_ACCESS_DELEGATION_MODE",
+        "POLARS_ICEBERG_REST_CLIENT_ID",
+        "POLARS_ICEBERG_REST_CLIENT_SECRET",
+        "POLARS_ICEBERG_REST_OAUTH2_SERVER_URI",
+        "POLARS_ICEBERG_REST_OAUTH2_SCOPE",
         "AWS_PROFILE",
         "AWS_DEFAULT_PROFILE",
         "AWS_ROLE_ARN",
@@ -702,7 +709,7 @@ def test_ownership(server: RestServer, tmp_path: Path) -> None:
     assert ctx._ctxt.current_catalog() is None
 
 
-SIGV4 = "(TYPE iceberg, URI 'https://h', AUTHORIZATION_TYPE"
+LOGIN = "(TYPE iceberg, URI 'https://h', AUTHORIZATION_TYPE"
 
 
 @pytest.mark.parametrize(
@@ -723,20 +730,25 @@ SIGV4 = "(TYPE iceberg, URI 'https://h', AUTHORIZATION_TYPE"
         ("(TYPE iceberg, URI 'https://h', TOKEN s3cr3t)", "in single quotes"),
         ("(TYPE iceberg, URI 'https://h', TOKEN 'Bearer s3cr3t')", "without `Bearer`"),
         ("(TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')", "_ALLOW_HTTP=true"),
-        ("(TYPE iceberg, CLIENT_SECRET 's3cr3t')", "not support CLIENT_SECRET"),
+        ("(TYPE iceberg, PASSWORD 's3cr3t')", "not support PASSWORD"),
+        (
+            "(TYPE iceberg, CLIENT_SECRET 's3cr3t')",
+            "'oauth2' reads from POLARS_ICEBERG_REST_CLIENT_SECRET",
+        ),
         ("(TYPE iceberg, REGION 's3cr3t')", "unknown ATTACH option 'REGION'"),
-        (f"{SIGV4} 's3cr3t')", "takes 'sigv4' or 'none'"),
-        (f"{SIGV4} 'sigv4')", "needs SIGV4_SERVICE, .*_REST_SIGV4_SERVICE"),
-        (f"{SIGV4} 'sigv4', SIGV4_SERVICE 'glue')", "needs SIGV4_REGION"),
-        (f"{SIGV4} 'sigv4', TOKEN 's3cr3t')", "combined with TOKEN"),
+        (f"{LOGIN} 's3cr3t')", "takes 'sigv4', 'oauth2' or 'none'"),
+        (f"{LOGIN} 'oauth2')", "'oauth2' needs CATALOG 'default'"),
+        (f"{LOGIN} 'sigv4')", "needs SIGV4_SERVICE, .*_REST_SIGV4_SERVICE"),
+        (f"{LOGIN} 'sigv4', SIGV4_SERVICE 'glue')", "needs SIGV4_REGION"),
+        (f"{LOGIN} 'sigv4', TOKEN 's3cr3t')", "combined with TOKEN"),
         ("(TYPE iceberg, URI 'h://h', ACCESS_DELEGATION_MODE 'x')", "must be a URL"),
         (
             "(TYPE iceberg, URI 'http://h', ACCESS_DELEGATION_MODE 's3cr3t')",
             "takes 'vended_credentials'",
         ),
-        (f"{SIGV4} 'none', SIGV4_REGION 'x')", "need AUTHORIZATION_TYPE 'sigv4'"),
+        (f"{LOGIN} 'none', SIGV4_REGION 'x')", "need AUTHORIZATION_TYPE 'sigv4'"),
         (
-            f"{SIGV4} 'sigv4', SIGV4_SERVICE 's3cr3t/', SIGV4_REGION 'x')",
+            f"{LOGIN} 'sigv4', SIGV4_SERVICE 's3cr3t/', SIGV4_REGION 'x')",
             "are names such as",
         ),
         ("(TYPE iceberg, URI = 's3cr3t')", "invalid ATTACH statement"),
@@ -856,11 +868,18 @@ def test_default_catalog(server: RestServer, monkeypatch: pytest.MonkeyPatch) ->
     assert server.logins == [f"Bearer {SECRET}"] * 4
 
 
+OAUTH2 = {
+    "AUTHORIZATION_TYPE": "oauth2",
+    "CLIENT_SECRET": SECRET,
+    "OAUTH2_SERVER_URI": "https://l/t",
+}
+
+
 @pytest.mark.parametrize(
     ("env", "message"),
     [
         ({"TOKEN": SECRET}, "address of the catalog in POLARS_ICEBERG_REST_URI"),
-        ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no user info"),
+        ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no query"),
         pytest.param(
             {"URI": "https://h", "TOKEN": ""},
             "POLARS_ICEBERG_REST_TOKEN is set, but",
@@ -872,13 +891,30 @@ def test_default_catalog(server: RestServer, monkeypatch: pytest.MonkeyPatch) ->
             marks=NO_EMPTY_VARIABLES,
         ),
         ({"URI": "http://h", "TOKEN": SECRET}, "POLARS_ICEBERG_REST_ALLOW_HTTP=true"),
+        ({"URI": "https://h", "CLIENT_SECRET": SECRET}, "needs AUTHORIZATION_TYPE"),
+        (
+            {"URI": "https://h/c", **OAUTH2, "OAUTH2_SERVER_URI": None},
+            "often https://h/c/v1/oauth/tokens",
+        ),
+        ({"URI": "https://h", **OAUTH2, "CLIENT_SECRET": None}, "the client secret in"),
+        ({"URI": "https://h", **OAUTH2, "TOKEN": SECRET}, "cannot be combined with"),
+        (
+            {"URI": "https://h", **OAUTH2, "OAUTH2_SERVER_URI": f"https://{SECRET}@l"},
+            "_OAUTH2_SERVER_URI: .* no user info",
+        ),
+        (
+            {"URI": "https://h", **OAUTH2, "OAUTH2_SERVER_URI": "http://l/t"},
+            "plain http to http://l/t",
+        ),
     ],
 )
 @pytest.mark.usefixtures("server")
 def test_refused_environment(
-    env: dict[str, str], message: str, monkeypatch: pytest.MonkeyPatch
+    env: dict[str, str | None], message: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for name, value in env.items():
+        if value is None:
+            continue
         monkeypatch.setenv(f"POLARS_ICEBERG_REST_{name}", value)
     with pytest.raises(SQLInterfaceError, match=message) as info:
         pl.SQLContext().execute(ATTACH_DEFAULT)
@@ -1160,3 +1196,125 @@ def test_merge_source_reads_target(
         with pytest.raises(ValidationException, match="source of the MERGE reads"):
             ctx.execute(merge)
         assert keys(ctx, "SELECT k FROM lake.ns.t") == []
+
+
+def token(text: str, expires_in: Any) -> tuple[int, dict[str, str], str]:
+    return 200, {}, json.dumps({"access_token": text, "expires_in": expires_in})
+
+
+def test_oauth2(
+    server: RestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    secret = f"{SECRET}/+& é"
+    for name, value in {
+        "URI": server.uri,
+        "TOKEN": "unused",
+        "SIGV4_REGION": "unused",
+        "CLIENT_ID": "me",
+        "CLIENT_SECRET": secret,
+        "OAUTH2_SCOPE": "a:b c",
+    }.items():
+        monkeypatch.setenv(f"POLARS_ICEBERG_REST_{name}", value)
+    attach = f"ATTACH OR REPLACE {ATTACH_OAUTH2}"
+    sql = "SELECT k FROM c.ns.t"
+
+    with rest_server(tmp_path / "login") as login:
+        monkeypatch.setenv(
+            "POLARS_ICEBERG_REST_OAUTH2_SERVER_URI", f"{login.uri}/t/?p={SECRET}"
+        )
+
+        def log_in(expires_in: Any = 3600) -> None:
+            login.on_request = lambda _: token(f"t{len(login.forms)}", expires_in)
+
+        def logins() -> list[str | None]:
+            found, server.logins = server.logins, []
+            return found
+
+        log_in()
+        ctx = pl.SQLContext()
+        ctx.execute(attach)
+        assert login.forms == []
+        lf = ctx.execute(sql)
+        assert lf.collect().item() == 1
+        assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+        assert login.log == [f"/catalog/t/?p={SECRET}"]
+        assert login.logins == [None]
+        assert login.forms == [
+            {
+                "grant_type": "client_credentials",
+                "client_id": "me",
+                "client_secret": secret,
+                "scope": "a:b c",
+            }
+        ]
+        assert logins() == ["Bearer t1"] * 2
+
+        # One new token after a refusal.
+        server.on_request = lambda _: (
+            error(401, "t1") if server.logins[-1] == "Bearer t1" else None
+        )
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t1", "Bearer t2"]
+        server.on_request = lambda _: error(401, "t3")
+        with pytest.raises(ComputeError, match="refuses the token of the") as e:
+            ctx.execute(sql, eager=True)
+        assert logins() == ["Bearer t2", "Bearer t3"]
+        assert "t3" not in str(e.value)
+
+        # Also for a token that the same request got.
+        log_in(None)
+        ctx.execute(attach)
+        server.on_request = lambda _: (
+            error(401, "t4") if server.logins[-1] == "Bearer t4" else None
+        )
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t4"] + ["Bearer t5"] * 2
+
+        # A server that sends 0 does not tell the lifetime.
+        server.on_request = None
+        log_in("0")
+        ctx.execute(attach)
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t6"] * 2
+
+        # A token without time left is renewed for the next request.
+        server.on_request = None
+        log_in("0.000001")
+        monkeypatch.delenv("POLARS_ICEBERG_REST_CLIENT_ID")
+        monkeypatch.delenv("POLARS_ICEBERG_REST_OAUTH2_SCOPE")
+        ctx.execute(attach)
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t7", "Bearer t8"]
+        assert login.forms[-1].keys() == {"grant_type", "client_secret"}
+
+        # The answer of a login server is not shown, except for the code.
+        body = {"error": "invalid_scope", "error_description": secret}
+        login.on_request = lambda _: (400, {}, json.dumps(body))
+        with pytest.raises(
+            ComputeError, match=r"refuses the login \(status 400 invalid_scope\)"
+        ) as e:
+            ctx.execute(sql, eager=True)
+        assert SECRET not in str(e.value)
+        assert "POLARS_ICEBERG_REST_OAUTH2_SCOPE" in str(e.value)
+        # The body is cut off.
+        login.on_request = lambda _: (400, {"Content-Length": "9"}, "")
+        with pytest.raises(ComputeError, match=r"refuses the login \(status 400\)"):
+            ctx.execute(sql, eager=True)
+        login.on_request = lambda _: (307, {"Location": server.origin}, "")
+        with pytest.raises(ComputeError, match="redirects to another address"):
+            ctx.execute(sql, eager=True)
+        body = {"access_token": "x", "token_type": "mac"}
+        login.on_request = lambda _: (200, {}, json.dumps(body))
+        with pytest.raises(ComputeError, match="sends no token"):
+            ctx.execute(sql, eager=True)
+        login.on_request = lambda _: token(f"{SECRET}\n", 1)
+        with pytest.raises(ComputeError, match="sends no token") as e:
+            ctx.execute(sql, eager=True)
+        assert SECRET not in str(e.value)
+        assert server.forms == []
+
+        # Another type in SQL leaves the variables out.
+        ctx.execute(attach.replace("oauth2", "none"))
+        assert keys(ctx, sql) == [1]
+        assert logins() == [None, None]

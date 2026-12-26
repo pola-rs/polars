@@ -165,7 +165,9 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 
 .. code-block:: sql
 
-    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (TYPE iceberg, CATALOG 'default')
+    ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
+        TYPE iceberg, CATALOG 'default' [, AUTHORIZATION_TYPE 'oauth2']
+    )
     ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
         TYPE iceberg, URI '<address>'
         [, TOKEN '<token>'
@@ -183,6 +185,13 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 * ``AUTHORIZATION_TYPE 'sigv4'`` signs the requests with the AWS credentials of the environment or your
   profile, for Glue (``SIGV4_SERVICE 'glue'``) and S3 Tables (``'s3tables'``). The catalog
   sees your access key ID and session token, but not the secret key.
+* ``AUTHORIZATION_TYPE 'oauth2'`` gets tokens from a login server and renews them. It needs
+  ``CATALOG 'default'`` and these variables:
+
+  * ``POLARS_ICEBERG_REST_OAUTH2_SERVER_URI``: the address of the login server.
+  * ``POLARS_ICEBERG_REST_CLIENT_SECRET``, and ``POLARS_ICEBERG_REST_CLIENT_ID`` if the server needs it.
+  * ``POLARS_ICEBERG_REST_OAUTH2_SCOPE``: the scope, if the server needs one.
+
 * Polars reads the tables with the storage credentials that the catalog sends, and renews them. If the
   catalog sends none, or with ``ACCESS_DELEGATION_MODE 'none'``, they come from the environment, as for
   ``read_parquet`` in SQL.
