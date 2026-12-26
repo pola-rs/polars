@@ -20,11 +20,13 @@ use polars_arrow::legacy::kernels::{Ambiguous, NonExistent};
 use polars_arrow::legacy::time_zone::Tz;
 use polars_arrow::temporal_conversions::NANOSECONDS;
 #[cfg(feature = "timezones")]
-use polars_core::chunked_array::temporal::{try_localize_datetime, unlocalize_datetime};
+use polars_core::chunked_array::temporal::{
+    try_localize_datetime, try_unlocalize_datetime, unlocalize_datetime,
+};
 use polars_core::datatypes::{DataType, TimeUnit, TimeZone};
 #[cfg(feature = "temporal")]
 use polars_error::polars_err;
-use polars_error::{PolarsResult, polars_bail, polars_ensure};
+use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure};
 #[cfg(feature = "temporal")]
 use polars_utils::time::{DAYS_PER_MONTH, is_leap_year};
 use polars_utils::time::{
@@ -829,6 +831,11 @@ impl Duration {
         self.truncate_inline(TimeUnit::Milliseconds, t, tz)
     }
 
+    #[cfg(feature = "temporal")]
+    fn invalid_datetime_error() -> PolarsError {
+        polars_err!(ComputeError: "invalid or out-of-range datetime")
+    }
+
     // `add` for a `tu` known at compile time, so that the conversions fold.
     #[cfg(feature = "temporal")]
     #[inline(always)]
@@ -851,13 +858,19 @@ impl Duration {
             Some(tz) if tz != &chrono_tz::UTC => {
                 // Apply all calendar parts in local time and localize once, so that a
                 // non-existent intermediate local time does not affect the result.
-                let original_dt_utc = tu.timestamp_to_datetime(t);
-                let mut result_dt_local = unlocalize_datetime(original_dt_utc, tz);
+                let original_dt_utc = tu
+                    .timestamp_to_datetime_opt(t)
+                    .ok_or_else(Self::invalid_datetime_error)?;
+                let mut result_dt_local = try_unlocalize_datetime(original_dt_utc, tz)
+                    .ok_or_else(Self::invalid_datetime_error)?;
                 if d.months > 0 {
                     result_dt_local = Self::add_month(result_dt_local, d.months, d.negative)?;
                 }
                 let result_dt_local = tu
-                    .timestamp_to_datetime(tu.datetime_to_timestamp(result_dt_local) + t_calendar);
+                    .timestamp_to_datetime_opt(
+                        tu.datetime_to_timestamp(result_dt_local) + t_calendar,
+                    )
+                    .ok_or_else(Self::invalid_datetime_error)?;
                 tu.datetime_to_timestamp(self.localize_result_rfc_5545(
                     original_dt_utc,
                     result_dt_local,
@@ -867,7 +880,8 @@ impl Duration {
             _ => {
                 let t = if d.months > 0 {
                     tu.datetime_to_timestamp(Self::add_month(
-                        tu.timestamp_to_datetime(t),
+                        tu.timestamp_to_datetime_opt(t)
+                            .ok_or_else(Self::invalid_datetime_error)?,
                         d.months,
                         d.negative,
                     )?)
