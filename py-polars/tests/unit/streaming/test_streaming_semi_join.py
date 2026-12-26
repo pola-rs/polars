@@ -265,7 +265,9 @@ def test_incomplete_sides_use_estimates(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     # Both sides are still being read when the left side reaches the sample
-    # limit, so the plan's row estimates pick the side.
+    # limit, so the plan's row estimates pick the side. Few threads keep few
+    # morsels in flight when sampling stops.
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "2")
     plmonkeypatch.setenv("POLARS_JOIN_SAMPLE_LIMIT", "100")
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
     small = pl.LazyFrame({"k": np.arange(2_000), "v": np.arange(2_000)})
@@ -312,6 +314,7 @@ def test_incomplete_sides_keep_right_build_for_wide_left(
 ) -> None:
     # The left side has far fewer rows, but they retain more bytes than the
     # few distinct keys of the right side.
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "2")
     plmonkeypatch.setenv("POLARS_JOIN_SAMPLE_LIMIT", "100")
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
     wide = pl.LazyFrame({"k": np.arange(2_000), "payload": ["x" * 2_000] * 2_000})
@@ -546,7 +549,9 @@ def test_sampling_hints(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     # Both sides exceed the sample, so only a hint picks the left side.
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "2")
     plmonkeypatch.setenv("POLARS_JOIN_SAMPLE_LIMIT", "100")
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
     left = pl.LazyFrame({"k": np.arange(10_000), "v": np.arange(10_000)})
     right = pl.LazyFrame({"k": np.arange(0, 20_000, 4)})
     expected = left.collect().filter(pl.col("k") % 4 == 0)

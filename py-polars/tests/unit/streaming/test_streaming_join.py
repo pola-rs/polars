@@ -2023,6 +2023,7 @@ def test_streaming_semi_anti_join_out_of_core_sampled(
 ) -> None:
     # Both sides reach the sample limit, and the samples of the side that is not
     # built are probed first.
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "2")
     plmonkeypatch.setenv("POLARS_JOIN_SAMPLE_LIMIT", "40")
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     left, right = _spill_join_inputs("int")
