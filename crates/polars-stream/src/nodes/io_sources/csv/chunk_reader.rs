@@ -5,9 +5,8 @@ use polars_core::prelude::Field;
 use polars_core::schema::{Schema, SchemaExt};
 use polars_error::{PolarsResult, polars_bail, polars_warn};
 use polars_io::prelude::_csv_read_internal::{
-    NullValuesCompiled, cast_columns, prepare_csv_schema, read_chunk,
+    NullValuesCompiled, cast_columns, check_utf8, prepare_csv_schema, read_chunk,
 };
-use polars_io::prelude::builder::validate_utf8;
 use polars_io::prelude::{CsvEncoding, CsvParseOptions, CsvReadOptions};
 
 use super::{NO_SLICE, SLICE_ENDED};
@@ -66,8 +65,8 @@ impl ChunkReader {
         slice: (usize, usize),
         chunk_row_offset: usize,
     ) -> PolarsResult<(DataFrame, usize)> {
-        if self.validate_utf8 && !validate_utf8(chunk) {
-            polars_bail!(ComputeError: "invalid utf-8 sequence")
+        if self.validate_utf8 {
+            check_utf8(chunk)?;
         }
 
         // If projection is empty create a DataFrame with the correct height by counting the lines.
