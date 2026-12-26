@@ -19,7 +19,7 @@ use crate::plans::visitor::{
 };
 use crate::plans::{
     AExpr, CanonicalExprId, CanonicalExprMap, ExprIR, IR, IRBuilder, IRFunctionExpr, LiteralValue,
-    OutputName,
+    OutputName, is_fallible_rec,
 };
 use crate::prelude::ProjectionOptions;
 use crate::prelude::visitor::AexprNode;
@@ -33,6 +33,50 @@ enum NodeRole {
     Member,
     /// May be extracted as a common subexpression.
     Candidate,
+}
+
+/// Occurrence counts for a CSE candidate.
+///
+/// `unconditional` counts uses outside `when`/`then`/`otherwise` arms (and similar masks).
+/// Fallible expressions that appear only under a mask must not be hoisted into an unmasked
+/// projection — that would evaluate them on rows the predicate guards against.
+#[derive(Debug, Clone, Copy, Default)]
+struct SubExprOcc {
+    count: u32,
+    unconditional: u32,
+}
+
+impl SubExprOcc {
+    fn record(&mut self, conditional: bool) {
+        self.count += 1;
+        if !conditional {
+            self.unconditional += 1;
+        }
+    }
+
+    /// Whether this equivalence class may be extracted into a `WITH_COLUMNS` temporary.
+    fn should_extract(self, node: Node, arena: &Arena<AExpr>) -> bool {
+        if self.count <= 1 {
+            return false;
+        }
+        // Already evaluated on every row somewhere in this plan node.
+        if self.unconditional > 0 {
+            return true;
+        }
+        // Only appears under a conditional mask: safe iff evaluating unmasked cannot fail.
+        is_safe_to_evaluate_unmasked(node, arena)
+    }
+}
+
+/// Expressions that remain correct when run on every row even if they contain fallible arms
+/// (they carry their own row mask).
+fn is_safe_to_evaluate_unmasked(node: Node, arena: &Arena<AExpr>) -> bool {
+    match arena.get(node) {
+        AExpr::Ternary { .. } => true,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { .. } => true,
+        _ => !is_fallible_rec(node, arena),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -65,8 +109,8 @@ fn cse_column_name(id: CanonicalExprId) -> PlSmallStr {
     format_pl_smallstr!("{}{:#x}", CSE_REPLACED, id.as_u64())
 }
 
-/// Canonical expression id maps to the number of occurrences in the current plan node.
-type SubExprCount = PlIndexMap<CanonicalExprId, u32>;
+/// Canonical expression id maps to occurrence counts in the current plan node.
+type SubExprCount = PlIndexMap<CanonicalExprId, SubExprOcc>;
 
 /// One frame per active node; `false` means its subtree was invalidated.
 type ValidityStack = Vec<bool>;
@@ -82,6 +126,8 @@ fn skip_pre_visit(ae: &AExpr, is_groupby: bool, element_wise_select_only: bool) 
         // Hoisting part of an arm out would evaluate it on every row instead of on its variant's.
         #[cfg(feature = "dtype-union")]
         AExpr::UnionMatch { .. } => true,
+        // Group-by still skips the whole ternary. In select/hstack, fallible arms are handled via
+        // `conditional_depth` so infallible common subexprs inside arms can still be extracted.
         AExpr::Ternary { .. } => is_groupby,
         ae => {
             if element_wise_select_only {
@@ -106,6 +152,8 @@ struct ExprCandidateVisitor<'a> {
     is_group_by: bool,
     //
     element_wise_only: bool,
+    /// Nested under a `when`/`then`/`otherwise` arm (or similar row mask).
+    conditional_depth: u32,
     nodes_scratch: &'a mut ScratchVec<Node>,
     heights_scratch: &'a mut ScratchVec<ExprProjectionHeight>,
 }
@@ -126,6 +174,7 @@ impl ExprCandidateVisitor<'_> {
             validity_stack,
             is_group_by,
             element_wise_only: element_wise_select_only,
+            conditional_depth: 0,
             nodes_scratch,
             heights_scratch,
         }
@@ -153,6 +202,29 @@ impl ExprCandidateVisitor<'_> {
     fn invalidate_parent(&mut self) {
         if let Some(frame) = self.validity_stack.last_mut() {
             *frame = false;
+        }
+    }
+
+    /// Record this node after its children have been visited (shared by normal and ternary paths).
+    fn finish_node(&mut self, node: &AexprNode, arena: &Arena<AExpr>) {
+        let ae = node.to_aexpr(arena);
+        let subtree_is_valid = self.validity_stack.pop().unwrap();
+
+        let role = classify(ae, self.is_group_by);
+
+        if !subtree_is_valid || role == NodeRole::Refuse {
+            self.invalidate_parent();
+        }
+
+        if subtree_is_valid
+            && role == NodeRole::Candidate
+            && (!self.is_group_by || self.has_frame_height(node.node(), arena))
+        {
+            let id = self.canonical_map.resolve(node.node(), arena);
+            self.se_count
+                .entry(id)
+                .or_default()
+                .record(self.conditional_depth > 0);
         }
     }
 }
@@ -222,11 +294,29 @@ impl Visitor for ExprCandidateVisitor<'_> {
         node: &Self::Node,
         arena: &Self::Arena,
     ) -> PolarsResult<VisitRecursion> {
-        if skip_pre_visit(
-            node.to_aexpr(arena),
-            self.is_group_by,
-            self.element_wise_only,
-        ) {
+        let ae = node.to_aexpr(arena);
+
+        // Visit ternary arms under a conditional depth so fallible subexprs are not treated as
+        // unconditionally hoistable. The predicate stays at the current depth (it runs whenever
+        // this ternary itself runs).
+        if let AExpr::Ternary {
+            truthy,
+            falsy,
+            predicate,
+        } = *ae
+            && !self.is_group_by
+        {
+            self.validity_stack.push(true);
+            AexprNode::new(predicate).visit(self, arena)?;
+            self.conditional_depth += 1;
+            AexprNode::new(truthy).visit(self, arena)?;
+            AexprNode::new(falsy).visit(self, arena)?;
+            self.conditional_depth -= 1;
+            self.finish_node(node, arena);
+            return Ok(VisitRecursion::Skip);
+        }
+
+        if skip_pre_visit(ae, self.is_group_by, self.element_wise_only) {
             // No frame is pushed for this node, so invalidate the parent directly.
             self.invalidate_parent();
             return Ok(VisitRecursion::Skip);
@@ -242,23 +332,7 @@ impl Visitor for ExprCandidateVisitor<'_> {
         node: &Self::Node,
         arena: &Self::Arena,
     ) -> PolarsResult<VisitRecursion> {
-        let ae = node.to_aexpr(arena);
-        let subtree_is_valid = self.validity_stack.pop().unwrap();
-
-        let role = classify(ae, self.is_group_by);
-
-        if !subtree_is_valid || role == NodeRole::Refuse {
-            self.invalidate_parent();
-        }
-
-        if subtree_is_valid
-            && role == NodeRole::Candidate
-            && (!self.is_group_by || self.has_frame_height(node.node(), arena))
-        {
-            let id = self.canonical_map.resolve(node.node(), arena);
-            *self.se_count.entry(id).or_insert(0) += 1;
-        }
-
+        self.finish_node(node, arena);
         Ok(VisitRecursion::Continue)
     }
 }
@@ -293,12 +367,12 @@ impl<'a> CommonSubExprRewriter<'a> {
         }
     }
 
-    /// Returns the canonical ID and count when this node's equivalence class was accepted as a
-    /// CSE candidate for the current plan node.
-    fn candidate(&self, node: Node) -> Option<(CanonicalExprId, u32)> {
+    /// Returns the canonical ID when this node's equivalence class should be extracted as a CSE
+    /// temporary for the current plan node.
+    fn candidate(&self, node: Node, arena: &Arena<AExpr>) -> Option<CanonicalExprId> {
         let id = self.canonical_map.cached_id(node)?;
-        let count = *self.sub_expr_map.get(&id)?;
-        Some((id, count))
+        let occ = *self.sub_expr_map.get(&id)?;
+        occ.should_extract(node, arena).then_some(id)
     }
 }
 
@@ -343,9 +417,7 @@ impl RewritingVisitor for CommonSubExprRewriter<'_> {
             return Ok(RewriteRecursion::Stop);
         }
 
-        if let Some((id, count)) = self.candidate(ae_node.node())
-            && count > 1
-        {
+        if let Some(id) = self.candidate(ae_node.node(), arena) {
             self.replaced_identifiers.insert(id);
             return Ok(RewriteRecursion::MutateAndStop);
         }
@@ -363,10 +435,9 @@ impl RewritingVisitor for CommonSubExprRewriter<'_> {
         mut node: Self::Node,
         arena: &mut Self::Arena,
     ) -> PolarsResult<Self::Node> {
-        let (id, count) = self
-            .candidate(node.node())
+        let id = self
+            .candidate(node.node(), arena)
             .expect("mutated node was not a CSE candidate");
-        debug_assert!(count > 1);
 
         node.assign(AExpr::col(cse_column_name(id)), arena);
         self.rewritten = true;
@@ -463,7 +534,10 @@ impl CommonSubExprOptimizer {
             self.visit_expression(ae_node, is_group_by, expr_arena)?;
         }
 
-        let has_sub_expr = self.se_count.values().any(|&count| count > 1);
+        let has_sub_expr = self.se_count.iter().any(|(&id, &occ)| {
+            let node = self.canonical_map.representative(id);
+            occ.should_extract(node, expr_arena)
+        });
 
         if has_sub_expr {
             let mut new_expr = Vec::with_capacity((expr.len() as f64 * 1.3) as usize);
