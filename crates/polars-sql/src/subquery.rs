@@ -12,7 +12,7 @@ use polars_lazy::prelude::*;
 use polars_plan::dsl::{SqlBinaryOp, SqlFunction};
 use polars_plan::plans::visitor::TreeWalker;
 use polars_plan::plans::{
-    ExprPushdownGroup, ExprToIRContext, NodeStats, align_time_zones,
+    ExprPushdownGroup, ExprToIRContext, NodeStats, align_operand_time_zones,
     attach_dataset_scan_statistics, cast_time_zone, is_elementwise_rec,
     is_inherently_nondeterministic, node_stats, to_expr_ir,
 };
@@ -2687,11 +2687,11 @@ fn try_prepare_join_keys(
         if l == r {
             continue;
         }
-        if let Some(aligned) = align_time_zones(&[l.clone(), r.clone()])
-            && aligned[0] == aligned[1]
+        if let Some((l_to, r_to)) = align_operand_time_zones(&l, &r, false, false)
+            && l_to == r_to
         {
-            *left = cast_time_zone(std::mem::take(left), &l, &aligned[0]);
-            *right = cast_time_zone(std::mem::take(right), &r, &aligned[1]);
+            *left = cast_time_zone(std::mem::take(left), &l, &l_to);
+            *right = cast_time_zone(std::mem::take(right), &r, &r_to);
             continue;
         }
         if !(l.is_primitive_numeric() && r.is_primitive_numeric()) {

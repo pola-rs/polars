@@ -1,5 +1,5 @@
 //! Time zones of the timestamps that meet in a SQL operation. SQL reads a timestamp without a
-//! time zone as UTC, and timestamps of different time zones meet in UTC. A cast between time
+//! time zone as UTC, and a result that takes timestamps of different time zones is in UTC. A cast between time
 //! zones, or to or from none, keeps the instant.
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
@@ -22,9 +22,10 @@ pub fn align_time_zones(dtypes: &[DataType]) -> Option<Vec<DataType>> {
     (aligned != dtypes).then_some(aligned)
 }
 
-/// [`align_time_zones`] of the operands of a comparison or a subtraction. An operand that reads
-/// no columns takes the time zones of the other, so that a filter on a column is not a filter on
-/// a cast of it.
+/// The types of the operands of a comparison or a subtraction, one of them with the time zones
+/// of the other. An operand that reads no columns takes those of the other, else a timestamp
+/// without a time zone stays as it is, so that a filter on a column is not a filter on a cast of
+/// it. `None` if nothing changes.
 pub fn align_operand_time_zones(
     left: &DataType,
     right: &DataType,
@@ -34,17 +35,18 @@ pub fn align_operand_time_zones(
     if left == right {
         return None;
     }
-    if right_is_constant {
-        let aligned = with_time_zones_of(right, left);
-        return (aligned != *right).then(|| (left.clone(), aligned));
-    }
-    if left_is_constant {
+    let cast_left = if left_is_constant != right_is_constant {
+        left_is_constant
+    } else {
+        has_time_zone(left) && !has_time_zone(right)
+    };
+    if cast_left {
         let aligned = with_time_zones_of(left, right);
-        return (aligned != *left).then(|| (aligned, right.clone()));
+        (aligned != *left).then(|| (aligned, right.clone()))
+    } else {
+        let aligned = with_time_zones_of(right, left);
+        (aligned != *right).then(|| (left.clone(), aligned))
     }
-    let aligned = align_time_zones(&[left.clone(), right.clone()])?;
-    let [left, right] = <[DataType; 2]>::try_from(aligned).unwrap();
-    Some((left, right))
 }
 
 /// `dtype` with the time zones that `other` has in the same places.
@@ -82,13 +84,28 @@ pub fn with_time_zones_of(dtype: &DataType, other: &DataType) -> DataType {
 
 /// Whether values of `dtype` are or hold timestamps.
 pub fn holds_timestamp(dtype: &DataType) -> bool {
+    holds(dtype, &|dtype| dtype.is_datetime())
+}
+
+/// Whether values of `dtype` are or hold timestamps with a time zone.
+fn has_time_zone(dtype: &DataType) -> bool {
+    holds(dtype, &|dtype| {
+        matches!(dtype, DataType::Datetime(_, Some(_)))
+    })
+}
+
+fn holds(dtype: &DataType, predicate: &dyn Fn(&DataType) -> bool) -> bool {
     match dtype {
-        DataType::Datetime(_, _) => true,
         #[cfg(feature = "dtype-struct")]
-        DataType::Struct(fields) => fields.iter_values().any(holds_timestamp),
+        DataType::Struct(fields) => fields.iter_values().any(|dtype| holds(dtype, predicate)),
         #[cfg(feature = "dtype-map")]
-        DataType::Map(key, value) => holds_timestamp(key) || holds_timestamp(value),
-        dtype => dtype.inner_dtype().is_some_and(holds_timestamp),
+        DataType::Map(key, value) => holds(key, predicate) || holds(value, predicate),
+        dtype => {
+            predicate(dtype)
+                || dtype
+                    .inner_dtype()
+                    .is_some_and(|dtype| holds(dtype, predicate))
+        },
     }
 }
 

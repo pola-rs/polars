@@ -4,8 +4,8 @@ use polars_core::prelude::*;
 use polars_core::utils::{get_numeric_upcast_supertype_lossless, try_get_supertype};
 use polars_lazy::prelude::*;
 use polars_plan::plans::{
-    AExpr, ExprToIRContext, ToFieldContext, align_operand_time_zones, align_time_zones,
-    cast_time_zone, cast_time_zone_node, node_to_expr, to_expr_ir,
+    AExpr, ExprToIRContext, ToFieldContext, align_operand_time_zones, cast_time_zone,
+    cast_time_zone_node, node_to_expr, to_expr_ir,
 };
 use polars_utils::arena::{Arena, Node};
 
@@ -86,12 +86,12 @@ pub(crate) fn sql_join_key_pair(
     if l_dtype == r_dtype || get_numeric_upcast_supertype_lossless(l_dtype, r_dtype).is_some() {
         return None;
     }
-    if let Some(aligned) = align_time_zones(&[l_dtype.clone(), r_dtype.clone()]) {
+    if let Some((l_to, r_to)) = align_operand_time_zones(l_dtype, r_dtype, false, false) {
         let (l, r) = (
-            cast_time_zone(l, l_dtype, &aligned[0]),
-            cast_time_zone(r, r_dtype, &aligned[1]),
+            cast_time_zone(l, l_dtype, &l_to),
+            cast_time_zone(r, r_dtype, &r_to),
         );
-        let pair = sql_join_key_pair(l.clone(), &aligned[0], r.clone(), &aligned[1], merging);
+        let pair = sql_join_key_pair(l.clone(), &l_to, r.clone(), &r_to, merging);
         return Some(pair.unwrap_or((l, r)));
     }
     // A decimal compares exactly with another decimal or an integer at the larger scale.

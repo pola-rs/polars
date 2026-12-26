@@ -18,7 +18,8 @@ use polars_lazy::prelude::*;
 use polars_plan::dsl::function_expr::StructFunction;
 use polars_plan::plans::visitor::TreeWalker;
 use polars_plan::plans::{
-    ExprToIRContext, align_time_zones, cast_time_zone, is_elementwise_rec, to_expr_ir,
+    ExprToIRContext, align_operand_time_zones, align_time_zones, cast_time_zone,
+    is_elementwise_rec, to_expr_ir, with_time_zones_of,
 };
 use polars_plan::prelude::*;
 use polars_plan::utils::expr_to_leaf_column_names_iter;
@@ -3368,7 +3369,11 @@ impl SQLContext {
         let mut lf = self.execute_isolated(|ctx| ctx.process_query(left, &operand_query))?;
         let mut rf = self.execute_isolated(|ctx| ctx.process_query(right, &operand_query))?;
         let by_name = matches!(quantifier, SetQuantifier::ByName);
-        (lf, rf) = self.align_set_operands(lf, rf, by_name)?;
+        // The result has the rows, and so the types, of the left input.
+        (lf, rf) = self.align_set_operands(lf, rf, by_name, |dtypes| {
+            let right = with_time_zones_of(&dtypes[1], &dtypes[0]);
+            (right != dtypes[1]).then(|| vec![dtypes[0].clone(), right])
+        })?;
         let lf_schema = self.get_frame_schema(&mut lf)?;
         let rf_schema = self.get_frame_schema(&mut rf)?;
 
@@ -3452,12 +3457,14 @@ impl SQLContext {
         self.process_order_by(lf, &query.order_by, None, &OutputAliases::new())
     }
 
-    /// The inputs of a set operation with timestamps of matching columns in one time zone.
+    /// The inputs of a set operation with timestamps of matching columns in one time zone, as
+    /// `align` gives it.
     fn align_set_operands(
         &mut self,
         mut lf: LazyFrame,
         mut rf: LazyFrame,
         by_name: bool,
+        align: impl Fn(&[DataType]) -> Option<Vec<DataType>>,
     ) -> PolarsResult<(LazyFrame, LazyFrame)> {
         let lf_schema = self.get_frame_schema(&mut lf)?;
         let rf_schema = self.get_frame_schema(&mut rf)?;
@@ -3469,7 +3476,7 @@ impl SQLContext {
             };
             vec![Some(owned(left)), right.map(owned)]
         });
-        let aligned = align_frames(vec![lf, rf], columns);
+        let aligned = align_frames(vec![lf, rf], columns, align);
         Ok(<[LazyFrame; 2]>::try_from(aligned).ok().unwrap().into())
     }
 
@@ -3492,7 +3499,7 @@ impl SQLContext {
             quantifier,
             SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None
         );
-        (lf, rf) = self.align_set_operands(lf, rf, by_name)?;
+        (lf, rf) = self.align_set_operands(lf, rf, by_name, align_time_zones)?;
 
         let opts = UnionArgs {
             parallel: true,
@@ -3751,7 +3758,7 @@ impl SQLContext {
                 .map(|schema| Some((name.clone(), schema.get(&name)?.clone())))
                 .collect()
         });
-        let frames = align_frames(frames, columns);
+        let frames = align_frames(frames, columns, align_time_zones);
         let opts = UnionArgs {
             parallel: true,
             to_supertypes: true,
@@ -5646,21 +5653,21 @@ impl SQLContext {
         let mut exprs = Vec::new();
         for key in keys {
             let right = format!("{key}{}", join_suffix(r_name));
-            if !schema.contains(&key) || !schema.contains(&right) {
+            let (Some(left_dtype), Some(right_dtype)) = (schema.get(&key), schema.get(&right))
+            else {
                 continue;
-            }
+            };
             let left = hidden_from_column();
             exprs.push(col(&key).alias(&left));
-            let mut keys = [col(&key), col(&right)];
-            align_values(&mut keys, |e| Ok(resolve_expr_dtype(e, Some(&schema))))?;
-            let same_dtype = resolve_expr_dtype(&keys[0], Some(&schema))
-                == resolve_expr_dtype(&keys[1], Some(&schema));
-            let [left_key, right_key] = keys;
             // The right key itself where the types match keeps a filter on it pushed down.
-            let merged = match full {
-                true => coalesce(&[left_key, right_key]),
-                false if same_dtype => right_key,
-                false => coalesce(&[right_key, left_key]),
+            let merged = if full {
+                let mut keys = [col(&key), col(&right)];
+                align_values(&mut keys, |e| Ok(resolve_expr_dtype(e, Some(&schema))))?;
+                coalesce(&keys)
+            } else if with_time_zones_of(right_dtype, left_dtype) == *left_dtype {
+                col(&right)
+            } else {
+                coalesce(&[col(&right), col(&key)])
             };
             exprs.push(merged.alias(&key));
             for relation in left_relations {
@@ -10396,8 +10403,7 @@ fn asof_key_pair(
     if l_dtype == r_dtype {
         return Ok((l, r));
     }
-    if let Some(aligned) = align_time_zones(&[l_dtype.clone(), r_dtype.clone()]) {
-        let [l_to, r_to] = <[DataType; 2]>::try_from(aligned).unwrap();
+    if let Some((l_to, r_to)) = align_operand_time_zones(l_dtype, r_dtype, false, false) {
         let (l, r) = (
             cast_time_zone(l, l_dtype, &l_to),
             cast_time_zone(r, r_dtype, &r_to),
@@ -13047,6 +13053,14 @@ fn assigned_value(value: Expr, source: &DataType, target: &DataType) -> Option<E
     if !assignable(source, target, true) {
         return None;
     }
+    #[cfg(feature = "dtype-map")]
+    if source.is_map() {
+        return Some(cast_time_zone(
+            value,
+            source,
+            &with_time_zones_of(source, target),
+        ));
+    }
     if target.is_integer() && source.is_decimal() {
         // By the fraction: `round` keeps the scale, which may leave no room for the integer.
         let whole = value.clone().strict_cast(DataType::Int128);
@@ -13087,7 +13101,9 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (List(source) | Array(source, _), List(target)) => assignable(source, target, false),
         #[cfg(feature = "dtype-map")]
         (Map(source_key, source), Map(target_key, target)) => {
-            source_key == target_key && assignable(source, target, false)
+            let same_key = source_key == target_key
+                || (top && with_time_zones_of(source_key, target_key) == **target_key);
+            same_key && assignable(source, target, false)
         },
         (Struct(source), Struct(target)) => {
             source.len() == target.len()

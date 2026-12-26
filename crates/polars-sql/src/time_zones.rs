@@ -55,7 +55,8 @@ fn meeting_types(
     let mut dtypes = Vec::with_capacity(values.len());
     let (mut n_timestamps, mut n_unknown) = (0, 0);
     let mut excluded = false;
-    let (mut has_string, mut has_offset, mut has_other_zone) = (false, false, false);
+    let (mut has_string, mut has_offset) = (false, false);
+    let (mut has_utc, mut has_other_zone) = (false, false);
     for value in values {
         let dtype = match value {
             // A string literal takes the type of the other values.
@@ -71,8 +72,10 @@ fn meeting_types(
         match dtype {
             Some(dtype) if holds_timestamp(&dtype) => {
                 n_timestamps += 1;
-                has_other_zone |=
-                    matches!(&dtype, DataType::Datetime(_, Some(zone)) if *zone != TimeZone::UTC);
+                if let DataType::Datetime(_, Some(zone)) = &dtype {
+                    has_utc |= *zone == TimeZone::UTC;
+                    has_other_zone |= *zone != TimeZone::UTC;
+                }
                 dtypes.push(dtype);
             },
             Some(DataType::Unknown(UnknownKind::Any)) | None => {
@@ -97,7 +100,7 @@ fn meeting_types(
         _ if excluded => Meeting::Aligned,
         // A string is read in the time zone of the timestamps that are known, which must then
         // be that of the result.
-        _ if has_offset || (has_string && has_other_zone) => Meeting::Aligned,
+        _ if !has_utc && (has_offset || (has_string && has_other_zone)) => Meeting::Aligned,
         _ => Meeting::Unknown,
     })
 }
@@ -222,9 +225,11 @@ pub(crate) fn deferred_case(conditions: Vec<Expr>, mut values: Vec<Expr>) -> Exp
 
 /// Casts the columns of `frames` that hold timestamps of different time zones, matching the
 /// columns by `columns`: for each result column its name and type in each frame, if it is there.
+/// `align` gives the types to cast to, if any.
 pub(crate) fn align_frames(
     frames: Vec<LazyFrame>,
     columns: impl IntoIterator<Item = Vec<Option<(PlSmallStr, DataType)>>>,
+    align: impl Fn(&[DataType]) -> Option<Vec<DataType>>,
 ) -> Vec<LazyFrame> {
     let mut casts: Vec<Vec<Expr>> = vec![Vec::new(); frames.len()];
     for column in columns {
@@ -235,7 +240,7 @@ pub(crate) fn align_frames(
                     .map_or(DataType::Null, |(_, dtype)| dtype.clone())
             })
             .collect();
-        let Some(aligned) = align_time_zones(&dtypes) else {
+        let Some(aligned) = align(&dtypes) else {
             continue;
         };
         for (i, (column, to)) in column.into_iter().zip(&aligned).enumerate() {

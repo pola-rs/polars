@@ -25,7 +25,8 @@ use polars_plan::constants::get_literal_name;
 use polars_plan::dsl::functions::{DurationArgs, duration};
 use polars_plan::dsl::string::StringNameSpace;
 use polars_plan::plans::{
-    DynLiteralValue, align_time_zones, cast_time_zone, holds_timestamp, with_time_zones_of,
+    DynLiteralValue, align_operand_time_zones, align_time_zones, cast_time_zone, holds_timestamp,
+    with_time_zones_of,
 };
 use polars_plan::prelude::{has_expr, typed_lit};
 use polars_plan::utils::expr_output_name;
@@ -2440,9 +2441,9 @@ impl SQLExprVisitor<'_> {
         // The comparison casts keep the order of the values, except as handled here.
         let mut values = first().as_expr();
         if let Some(dtype) = &left_dtype
-            && let Some(aligned) = align_time_zones(&[dtype.clone(), values_dtype.clone()])
+            && let Some((left_to, values_to)) =
+                align_operand_time_zones(dtype, &values_dtype, false, false)
         {
-            let [left_to, values_to] = <[DataType; 2]>::try_from(aligned).unwrap();
             left = cast_time_zone(left, dtype, &left_to);
             values = cast_time_zone(values, &values_dtype, &values_to);
             (left_dtype, values_dtype) = (Some(left_to), values_to);

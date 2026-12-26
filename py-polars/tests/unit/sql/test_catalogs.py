@@ -5755,11 +5755,12 @@ def test_delete_catalog_table_types(lake: CountingCatalog) -> None:
     assert keys() == [1, None]
     ctx.execute("DELETE FROM typed WHERE ts = '2023-01-01 00:00:00'")
     assert keys() == [1, None]
-    # a timestamp without a time zone fails as in a SELECT
-    with pytest.raises(pl.exceptions.SchemaError):
-        ctx.execute("DELETE FROM typed WHERE ts = TIMESTAMP '2024-01-01 00:00:00'")
+    # a timestamp without a time zone is in UTC, as in a SELECT
+    ctx.execute("DELETE FROM typed WHERE ts <> TIMESTAMP '2024-01-01 00:00:00'")
     assert keys() == [1, None]
-    ctx.execute("DELETE FROM typed WHERE f < 1.0")
+    ctx.execute(
+        "DELETE FROM typed WHERE ts = TIMESTAMP '2024-01-01 00:00:00' AND f < 1.0"
+    )
     assert keys() == [None]
     # a reason of the conversion itself
     with pytest.raises(SQLInterfaceError, match=re.escape("`st.a = 1`: nested field")):
@@ -7683,6 +7684,18 @@ def test_merge_catalog_table_key_filter(lake: CountingCatalog) -> None:
     narrow = pl.Schema({"k": pl.Int8, "v": pl.String})
     big = pl.DataFrame({"a": [1000]})
     assert _merge_key_filter(big, [("k", pl.col("a"))], table, narrow) == AlwaysFalse()
+    # a timestamp narrows a column of another time zone, but not of another unit
+    table = lake.create_table(
+        ("tpch", "times"), schema=pl.Schema({"k": pl.Datetime("us")}).to_arrow()
+    )
+    now = pl.DataFrame({"a": [datetime(2020, 1, 1)]})
+    key = pl.col("a").cast(pl.Datetime("us", "UTC"))
+    target = pl.Schema({"k": pl.Datetime("us")})
+    row_filter = _merge_key_filter(now, [("k", key)], table, target)
+    assert row_filter == _merge_key_filter(now, [("k", pl.col("a"))], table, target)
+    assert row_filter != AlwaysTrue()
+    key = pl.col("a").cast(pl.Datetime("ns", "UTC"))
+    assert _merge_key_filter(now, [("k", key)], table, target) == AlwaysTrue()
 
 
 @pytest.mark.write_disk

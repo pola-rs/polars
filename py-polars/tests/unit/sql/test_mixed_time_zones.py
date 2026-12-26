@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import polars as pl
 from polars.exceptions import SchemaError
 from polars.testing import assert_frame_equal
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 NAIVE = pl.Datetime("us")
 UTC = pl.Datetime("us", "UTC")
@@ -345,6 +348,10 @@ def test_string_with_offset_and_unknown_type(t: pl.DataFrame) -> None:
     with pytest.raises(SchemaError):
         df.select(expr)
 
+    # With a known UTC timestamp the result is in UTC.
+    expr = pl.sql_expr(f"LEAST(ts2, '2020-01-01T02:00:00+01:00', {UTC_LITERAL})")
+    assert df.select(expr.dt.hour()).to_series()[0] == 1
+
 
 def test_array_contains_unknown_types() -> None:
     null = pl.List(pl.Null)
@@ -357,10 +364,37 @@ def test_array_contains_unknown_types() -> None:
     assert_frame_equal(df.select(pl.sql_expr(query)), expected)
 
 
-def test_right_join_using_filter_reaches_right_input() -> None:
-    lf = pl.LazyFrame({"ts": [datetime(2020, 1, 1), datetime(2020, 1, 2)]})
-    ctx = pl.SQLContext(l=lf, r=lf.cast(UTC))
-    query = f"SELECT ts FROM l RIGHT JOIN r USING (ts) WHERE ts >= {UTC_LITERAL}"
-    result = ctx.execute(query.replace(" 01:00:00", ""))
-    assert "coalesce" not in result.explain()
-    assert result.collect().height == 1
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT a.ts FROM t a ASOF JOIN u b MATCH_CONDITION (a.ts >= b.ts)",
+        "SELECT a.ts FROM u b JOIN t a ON a.ts = b.ts",
+        "SELECT ts FROM t NATURAL JOIN u",
+        "SELECT ts FROM u RIGHT JOIN t USING (ts)",
+        "SELECT ts FROM t INTERSECT SELECT ts FROM u",
+        "SELECT ts FROM t EXCEPT SELECT ts + INTERVAL '1 day' FROM u WHERE ts > '2020-01-02'",
+        "SELECT ts FROM t WHERE ts IN (SELECT ts FROM u)",
+        f"SELECT ts FROM t WHERE ts <= COALESCE(ts, {UTC_LITERAL})",
+    ],
+)
+def test_filter_reaches_timestamps_without_time_zone(
+    query: str, tmp_path: Path
+) -> None:
+    # The other side of a comparison is cast, so a filter on `t.ts` reaches the scan.
+    path = tmp_path / "t.parquet"
+    df = pl.DataFrame({"ts": [datetime(2020, 1, i) for i in (1, 2, 3)]})
+    df.write_parquet(path)
+    ctx = pl.SQLContext(t=pl.scan_parquet(path), u=df.lazy().cast(UTC))
+    result = ctx.execute(f"SELECT * FROM ({query}) WHERE ts >= {LITERAL} ORDER BY ts")
+    selection = result.explain().partition("SELECTION: ")[2].partition("\n")[0]
+    assert 'col("ts") >= 2020-01-02 01:00:00' in selection
+    assert_frame_equal(result.collect(), df[2:])
+
+
+def test_write_map_with_keys_of_other_time_zone() -> None:
+    with pl.SQLContext() as ctx:
+        ctx.execute("CREATE TABLE s (m MAP(TIMESTAMP, INT))")
+        ctx.execute(f"INSERT INTO s SELECT MAP {{{UTC_LITERAL}: 1}}")
+        ctx.execute(f"UPDATE s SET m = MAP {{{UTC_LITERAL}: 2}}")
+        res = ctx.execute(f"SELECT m[{LITERAL}] AS x FROM s", eager=True)
+    assert res.rows() == [(2,)]
