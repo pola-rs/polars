@@ -573,6 +573,7 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                                 &self.init_lock,
                                 &self.waiting_for_init,
                             ) {
+                                K::drop_in_place(EntryHeader::key_ptr(new_entry_ptr));
                                 EntryHeader::free(new_entry_ptr);
                                 header
                                     .abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
