@@ -7660,6 +7660,21 @@ def test_write_catalog_table_map_keys_of_other_time_zone(lake: CountingCatalog) 
     day = datetime(2020, 1, 1)
     assert table_rows(lake, "tpch", "ts") == [([({"at": day, "l": [day]}, 1)],)]
 
+    # a map in the key
+    for name, dtype, key, expected in (
+        ("mm", "MAP(TIMESTAMP, INT)", f"MAP {{{ts}: 1}}", [(day, 1)]),
+        ("mv", "MAP(INT, TIMESTAMP)", f"MAP {{1: {ts}}}", [(1, day)]),
+        (
+            "ms",
+            "STRUCT<m MAP(TIMESTAMP, INT)>",
+            f"{{'m': MAP {{{ts}: 1}}}}",
+            {"m": [(day, 1)]},
+        ),
+    ):
+        ctx.execute(f"CREATE TABLE {name} (m MAP({dtype}, INT))")
+        ctx.execute(f"INSERT INTO {name} SELECT MAP {{{key}: 2}}")
+        assert table_rows(lake, "tpch", name) == [([(expected, 2)],)]
+
     ctx.execute("CREATE TABLE tn (k BIGINT, s STRUCT<m MAP(TIMESTAMP, BIGINT)>)")
     ctx.execute(f"INSERT INTO tn SELECT 1, {{'m': MAP {{{ts}: 1}}}}")
     assert table_rows(lake, "tpch", "tn") == [(1, {"m": [(day, 1)]})]

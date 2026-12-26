@@ -3987,7 +3987,7 @@ def _assignable(
 
 def _equal_but_time_zones(source: PolarsDataType, target: PolarsDataType) -> bool:
     """Whether the types differ at most in the time zones of their timestamps."""
-    from polars.datatypes import Array, Datetime, List, Struct
+    from polars.datatypes import Array, Datetime, List, Map, Struct
 
     if isinstance(source, Datetime) and isinstance(target, Datetime):
         return source.time_unit == target.time_unit
@@ -3996,6 +3996,10 @@ def _equal_but_time_zones(source: PolarsDataType, target: PolarsDataType) -> boo
     if isinstance(source, Array) and isinstance(target, Array):
         return source.size == target.size and _equal_but_time_zones(
             source.inner, target.inner
+        )
+    if isinstance(source, Map) and isinstance(target, Map):
+        return _equal_but_time_zones(source.key, target.key) and _equal_but_time_zones(
+            source.value, target.value
         )
     if isinstance(source, Struct) and isinstance(target, Struct):
         return len(source.fields) == len(target.fields) and all(
