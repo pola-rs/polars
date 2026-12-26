@@ -3918,11 +3918,15 @@ def _rounded(expr: Expr, source: PolarsDataType, target: PolarsDataType) -> Expr
     """
     from decimal import Decimal as PyDecimal
 
-    from polars.datatypes import Decimal, Int128
+    from polars.datatypes import Decimal, Int128, List, Map, Struct
     from polars.functions import lit, when
 
     if not _assignable(source, target, top=True):
         return None
+    if isinstance(source, Map) and isinstance(target, Map) and source.key != target.key:
+        # a cast can't change the keys of a map
+        entry = Struct({"key": target.key, "value": source.value})
+        return expr.map.entries().cast(List(entry)).list.to_map()
     if target.is_integer() and isinstance(source, Decimal):
         # half away from zero, by the fraction: `round` keeps the scale, which may leave
         # no room for the integer
@@ -3970,9 +3974,15 @@ def _assignable(
         return True
     if isinstance(source, (List, Array)) and isinstance(target, List):
         return _assignable(source.inner, target.inner)
-    # a map's keys keep their type: only its values widen
+    # a map's keys keep their type, except for the time zone at the top level
     if isinstance(source, Map) and isinstance(target, Map):
-        return source.key == target.key and _assignable(source.value, target.value)
+        same_key = source.key == target.key or (
+            top
+            and isinstance(source.key, Datetime)
+            and isinstance(target.key, Datetime)
+            and source.key.time_unit == target.key.time_unit
+        )
+        return same_key and _assignable(source.value, target.value)
     if isinstance(source, Struct) and isinstance(target, Struct):
         return [f.name for f in source.fields] == [
             f.name for f in target.fields

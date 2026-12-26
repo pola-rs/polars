@@ -348,6 +348,19 @@ def test_string_with_offset_and_unknown_type(t: pl.DataFrame) -> None:
     with pytest.raises(SchemaError):
         df.select(expr)
 
+    # A string next to timestamps that are known to differ is a timestamp in UTC.
+    ts2 = "CAST(ts2 AS TIMESTAMP)"
+    for query in (
+        f"LEAST(ts, {ts2}, {UTC_LITERAL}, '2030-01-01')",
+        f"CASE WHEN id > 0 THEN {ts2} WHEN id > 1 THEN {UTC_LITERAL} ELSE '2030-01-01' END",
+    ):
+        assert df.select(pl.sql_expr(query)).to_series().dtype == UTC
+
+    # The type of the sum is unknown, but not that it is in UTC.
+    expr = pl.sql_expr(f"COALESCE(ts2, {UTC_LITERAL} + d, '2020-01-01T00:00:00Z')")
+    durations = df.with_columns(d=pl.duration(days=1))
+    assert durations.select(expr).height == df.height
+
     # With a known UTC timestamp the result is in UTC.
     expr = pl.sql_expr(f"LEAST(ts2, '2020-01-01T02:00:00+01:00', {UTC_LITERAL})")
     assert df.select(expr.dt.hour()).to_series()[0] == 1
@@ -389,6 +402,35 @@ def test_filter_reaches_timestamps_without_time_zone(
     selection = result.explain().partition("SELECTION: ")[2].partition("\n")[0]
     assert 'col("ts") >= 2020-01-02 01:00:00' in selection
     assert_frame_equal(result.collect(), df[2:])
+
+
+@pytest.mark.parametrize("how", ["INNER", "LEFT", "RIGHT", "FULL"])
+@pytest.mark.parametrize(("left", "right"), [(SYDNEY, UTC), (UTC, NAIVE), (NAIVE, UTC)])
+def test_natural_join_time_zone_as_using(
+    how: str, left: pl.Datetime, right: pl.Datetime
+) -> None:
+    ts = pl.Series("ts", [datetime(2020, 1, 1), datetime(2020, 1, 2)]).to_frame()
+    ctx = pl.SQLContext(
+        l=in_zone(ts, "ts", left), r=in_zone(ts[1:], "ts", right), eager=True
+    )
+    natural = ctx.execute(f"SELECT ts FROM l NATURAL {how} JOIN r ORDER BY ts")
+    using = ctx.execute(f"SELECT ts FROM l {how} JOIN r USING (ts) ORDER BY ts")
+    assert_frame_equal(natural, using)
+    expected = {"FULL": UTC, "RIGHT": right}.get(how, left)
+    assert natural.schema == {"ts": expected}
+
+
+@pytest.mark.parametrize("unit", ["ms", "ns"])
+def test_right_join_using_other_unit_and_time_zone(unit: str) -> None:
+    ts = pl.DataFrame({"ts": [datetime(2020, 1, 1)]})
+    ctx = pl.SQLContext(
+        l=ts.cast(pl.Datetime(unit)),  # type: ignore[arg-type]
+        r=in_zone(ts, "ts", UTC),
+        eager=True,
+    )
+    res = ctx.execute("SELECT ts FROM l RIGHT JOIN r USING (ts)")
+    assert_frame_equal(res, in_zone(ts, "ts", UTC).cast(res.schema))
+    assert res.schema["ts"].time_zone == "UTC"  # type: ignore[attr-defined]
 
 
 def test_write_map_with_keys_of_other_time_zone() -> None:

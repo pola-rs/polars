@@ -7641,6 +7641,22 @@ def test_merge_catalog_table_key_filter_kinds(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_write_catalog_table_map_keys_of_other_time_zone(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE tm (k BIGINT, m MAP(TIMESTAMP, BIGINT))")
+    ts = "TIMESTAMPTZ '2020-01-01'"
+    ctx.execute(f"INSERT INTO tm SELECT 1, MAP {{{ts}: 1}}")
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 1)])]
+    ctx.execute(f"UPDATE tm SET m = MAP {{{ts}: 2}}")
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 2)])]
+    ctx.execute(
+        f"MERGE INTO tm USING (SELECT 1 AS k, MAP {{{ts}: 3::BIGINT}} AS m) s "
+        "ON tm.k = s.k WHEN MATCHED THEN UPDATE SET m = s.m"
+    )
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 3)])]
+
+
+@pytest.mark.write_disk
 def test_merge_registered_frame_refused(lake: CountingCatalog) -> None:
     ctx = merge_ctx(lake)
     with pytest.raises(SQLInterfaceError, match="supported only for catalog tables"):

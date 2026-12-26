@@ -5667,7 +5667,8 @@ impl SQLContext {
             } else if with_time_zones_of(right_dtype, left_dtype) == *left_dtype {
                 col(&right)
             } else {
-                coalesce(&[col(&right), col(&key)])
+                let left_to = with_time_zones_of(left_dtype, right_dtype);
+                coalesce(&[col(&right), cast_time_zone(col(&key), left_dtype, &left_to)])
             };
             exprs.push(merged.alias(&key));
             for relation in left_relations {
@@ -7362,17 +7363,36 @@ impl SQLContext {
                 key => key.to_field(schema).ok().map(|f| f.dtype),
             };
             for (l, r) in left_on.iter_mut().zip(right_on.iter_mut()) {
-                let (Some(l_dtype), Some(r_dtype)) = (
+                let (Some(mut l_dtype), Some(mut r_dtype)) = (
                     key_dtype(l, &tbl_left.schema),
                     key_dtype(r, &tbl_right.schema),
                 ) else {
                     continue;
                 };
-                let Some((l_cast, r_cast)) =
-                    sql_join_key_pair(l.clone(), &l_dtype, r.clone(), &r_dtype, true)
-                else {
+                let (mut l_cast, mut r_cast) = (l.clone(), r.clone());
+                // The time zone of a coalesced key column is that of the input it comes from.
+                if coalesced {
+                    let (l_to, r_to) = match join_type {
+                        JoinType::Full => align_time_zones(&[l_dtype.clone(), r_dtype.clone()])
+                            .map(|dtypes| <[DataType; 2]>::try_from(dtypes).unwrap().into())
+                            .unwrap_or_else(|| (l_dtype.clone(), r_dtype.clone())),
+                        JoinType::Right => {
+                            (with_time_zones_of(&l_dtype, &r_dtype), r_dtype.clone())
+                        },
+                        _ => (l_dtype.clone(), with_time_zones_of(&r_dtype, &l_dtype)),
+                    };
+                    l_cast = cast_time_zone(l_cast, &l_dtype, &l_to);
+                    r_cast = cast_time_zone(r_cast, &r_dtype, &r_to);
+                    (l_dtype, r_dtype) = (l_to, r_to);
+                }
+                if let Some(pair) =
+                    sql_join_key_pair(l_cast.clone(), &l_dtype, r_cast.clone(), &r_dtype, true)
+                {
+                    (l_cast, r_cast) = pair;
+                }
+                if l_cast == *l && r_cast == *r {
                     continue;
-                };
+                }
                 // A coalesced key column takes the common type.
                 if coalesced && let (Expr::Column(l_name), Expr::Column(r_name)) = (&*l, &*r) {
                     left_frame = left_frame.with_column(l_cast.alias(l_name.clone()));

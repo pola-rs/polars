@@ -8,6 +8,7 @@ use polars_plan::plans::{
     align_operand_time_zones, align_time_zones, cast_time_zone, holds_timestamp,
 };
 use polars_plan::utils::{expr_to_leaf_column_names_iter, has_expr};
+use polars_utils::UnitVec;
 
 use crate::types::strip_utc_offset;
 
@@ -37,6 +38,28 @@ fn excludes_timestamps(dtype: &DataType) -> bool {
 /// types may hold text.
 fn rules_out_timestamps(dtype: &DataType) -> bool {
     excludes_timestamps(dtype) && !dtype.is_string() && !dtype.is_nested()
+}
+
+/// Whether the values of `expr`, whose type may be unknown, come from UTC timestamps in it.
+pub(crate) fn gives_utc(expr: &Expr) -> bool {
+    let is_utc = |dtype: &DataType| matches!(dtype, DataType::Datetime(_, Some(zone)) if *zone == TimeZone::UTC);
+    match expr {
+        Expr::Literal(lv) => is_utc(&lv.get_datatype()),
+        Expr::Cast { expr, dtype, .. } => match dtype.as_literal() {
+            Some(dtype) if !dtype.is_string() => is_utc(dtype),
+            _ => gives_utc(expr),
+        },
+        Expr::BinaryExpr { left, op, right } => match op {
+            Operator::Plus => gives_utc(left) || gives_utc(right),
+            Operator::Minus => gives_utc(left),
+            _ => false,
+        },
+        expr => {
+            let mut inputs = UnitVec::new();
+            expr.nodes(&mut inputs);
+            inputs.into_iter().any(gives_utc)
+        },
+    }
 }
 
 fn meeting_types(
@@ -79,6 +102,7 @@ fn meeting_types(
                 dtypes.push(dtype);
             },
             Some(DataType::Unknown(UnknownKind::Any)) | None => {
+                has_utc |= gives_utc(value);
                 // A selector may stand for several values.
                 let is_selector = has_expr(value, |e| matches!(e, Expr::Selector(_)));
                 n_unknown += 1 + usize::from(is_selector);

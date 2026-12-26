@@ -724,9 +724,14 @@ pub(crate) fn read_temporal_strings(
         }
         common = match common {
             None => Some(dtype),
-            Some(acc) => match try_get_supertype(&acc, &dtype) {
-                Ok(dtype) if is_readable(&dtype) => Some(dtype),
-                _ => return Ok(()),
+            Some(acc) => {
+                let dtypes = [acc, dtype];
+                let [l, r] =
+                    align_time_zones(&dtypes).map_or(dtypes, |aligned| aligned.try_into().unwrap());
+                match try_get_supertype(&l, &r) {
+                    Ok(dtype) if is_readable(&dtype) => Some(dtype),
+                    _ => return Ok(()),
+                }
             },
         };
     }
