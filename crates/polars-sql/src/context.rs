@@ -511,6 +511,9 @@ pub struct SQLContext {
     /// The local time that `CURRENT_DATE` and friends read in the current statement, set on
     /// first use. Shared with the contexts of its subqueries.
     statement_time: Arc<OnceLock<NaiveDateTime>>,
+    /// The UTC time that `CURRENT_TIMESTAMP` and `NOW()` read in the current statement, set on
+    /// first use. Shared with the contexts of its subqueries.
+    statement_timestamp_utc: Arc<OnceLock<NaiveDateTime>>,
     /// Whether a qualifier may only name a relation that a `FROM` declares, also before any
     /// `FROM` is processed. Kept by the contexts of subqueries.
     pub(crate) strict_relations: bool,
@@ -615,6 +618,7 @@ impl Default for SQLContext {
             catalog_names: Default::default(),
             catalog_spellings: Default::default(),
             statement_time: Default::default(),
+            statement_timestamp_utc: Default::default(),
             strict_relations: false,
             nesting: 0,
             select_aliases: Default::default(),
@@ -2331,6 +2335,7 @@ impl SQLContext {
     /// nested contexts share.
     fn start_statement(&mut self) {
         self.statement_time = Default::default();
+        self.statement_timestamp_utc = Default::default();
         self.view_frames = Default::default();
         self.table_datasets = Default::default();
     }
@@ -2376,6 +2381,14 @@ impl SQLContext {
         *self
             .statement_time
             .get_or_init(|| chrono::Local::now().naive_local().trunc_subsecs(6))
+    }
+
+    /// The UTC time, to microseconds, that `CURRENT_TIMESTAMP` and `NOW()` read in the current
+    /// statement.
+    pub(crate) fn statement_timestamp_utc(&self) -> NaiveDateTime {
+        *self
+            .statement_timestamp_utc
+            .get_or_init(|| chrono::Utc::now().naive_utc().trunc_subsecs(6))
     }
 
     /// Add a function registry to the SQLContext.
@@ -2461,6 +2474,7 @@ impl SQLContext {
             catalog_names: self.catalog_names.clone(),
             catalog_spellings: self.catalog_spellings.clone(),
             statement_time: self.statement_time.clone(),
+            statement_timestamp_utc: self.statement_timestamp_utc.clone(),
             params: self.params.clone(),
             strict_relations: self.strict_relations,
             nesting: self.nesting + 1,
@@ -3021,6 +3035,7 @@ impl SQLContext {
             allow_file_reads: self.allow_file_reads,
             default_credential_provider: self.default_credential_provider,
             statement_time: self.statement_time.clone(),
+            statement_timestamp_utc: self.statement_timestamp_utc.clone(),
             ..Default::default()
         }
     }

@@ -202,3 +202,113 @@ fn iss_23134() -> PolarsResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn iss_31598_current_timestamp_is_utc() -> PolarsResult<()> {
+    use chrono::Utc;
+
+    let mut ctx = SQLContext::new();
+    let df = ctx
+        .execute(
+            "SELECT CURRENT_TIMESTAMP AS ct, NOW() AS nw, \
+             CAST(CURRENT_TIMESTAMP AS TIMESTAMPTZ) AS ct_tz, LOCALTIMESTAMP AS lt",
+        )?
+        .collect()?;
+
+    let utc_tz = Some(TimeZone::UTC);
+    assert_eq!(
+        df.schema().get("ct"),
+        Some(&DataType::Datetime(TimeUnit::Microseconds, utc_tz.clone()))
+    );
+    assert_eq!(
+        df.schema().get("nw"),
+        Some(&DataType::Datetime(TimeUnit::Microseconds, utc_tz.clone()))
+    );
+    assert_eq!(
+        df.schema().get("ct_tz"),
+        Some(&DataType::Datetime(TimeUnit::Microseconds, utc_tz))
+    );
+    assert_eq!(
+        df.schema().get("lt"),
+        Some(&DataType::Datetime(TimeUnit::Microseconds, None))
+    );
+
+    let datetime_us = |name: &str| -> i64 {
+        match df.column(name).unwrap().get(0).unwrap() {
+            AnyValue::Datetime(v, TimeUnit::Microseconds, _)
+            | AnyValue::DatetimeOwned(v, TimeUnit::Microseconds, _) => v,
+            other => panic!("expected microseconds datetime for {name}, found {other:?}"),
+        }
+    };
+    let ct = datetime_us("ct");
+    let ct_tz = datetime_us("ct_tz");
+    assert_eq!(ct, ct_tz);
+
+    let utc_now = Utc::now().timestamp_micros();
+    let diff = ct.abs_diff(utc_now);
+    assert!(
+        diff < 5_000_000,
+        "CURRENT_TIMESTAMP should be the current UTC instant (off by {diff}µs)"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn iss_31598_current_timestamp_not_local_wall_clock() -> PolarsResult<()> {
+    if std::env::var("ISS_31598_TZ_TEST").as_deref() == Ok("1") {
+        return iss_31598_current_timestamp_not_local_wall_clock_inner();
+    }
+
+    let exe = std::env::current_exe().map_err(|e| polars_err!(ComputeError: "{e}"))?;
+    let output = std::process::Command::new(exe)
+        .env("TZ", "Australia/Brisbane")
+        .env("ISS_31598_TZ_TEST", "1")
+        .arg("iss_31598_current_timestamp_not_local_wall_clock")
+        .arg("--exact")
+        .output()
+        .map_err(|e| polars_err!(ComputeError: "{e}"))?;
+    assert!(
+        output.status.success(),
+        "subprocess failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn iss_31598_current_timestamp_not_local_wall_clock_inner() -> PolarsResult<()> {
+    use chrono::Utc;
+
+    let mut ctx = SQLContext::new();
+    let df = ctx
+        .execute("SELECT CURRENT_TIMESTAMP AS ct, LOCALTIMESTAMP AS lt")?
+        .collect()?;
+
+    let datetime_us = |name: &str| -> i64 {
+        match df.column(name).unwrap().get(0).unwrap() {
+            AnyValue::Datetime(v, TimeUnit::Microseconds, _)
+            | AnyValue::DatetimeOwned(v, TimeUnit::Microseconds, _) => v,
+            other => panic!("expected microseconds datetime for {name}, found {other:?}"),
+        }
+    };
+    let ct = datetime_us("ct");
+    let lt = datetime_us("lt");
+    let utc_now = Utc::now().timestamp_micros();
+
+    let ct_utc_diff = ct.abs_diff(utc_now);
+    let lt_utc_diff = lt.abs_diff(utc_now);
+    assert!(
+        ct_utc_diff < 5_000_000,
+        "CURRENT_TIMESTAMP should match UTC now (off by {ct_utc_diff}µs)"
+    );
+    assert!(
+        lt_utc_diff > 3_600_000_000,
+        "LOCALTIMESTAMP should be local wall clock, not UTC (off by only {lt_utc_diff}µs from UTC)"
+    );
+    assert_ne!(
+        ct, lt,
+        "CURRENT_TIMESTAMP and LOCALTIMESTAMP should differ off UTC"
+    );
+
+    Ok(())
+}

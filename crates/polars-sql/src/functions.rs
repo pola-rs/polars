@@ -389,12 +389,18 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT CURRENT_TIME;
     /// ```
     CurrentTime,
-    /// SQL 'current_timestamp' function (aliases: 'localtimestamp', 'now').
-    /// Returns the local date and time at the start of the statement, without a time zone.
+    /// SQL 'current_timestamp' function (alias: 'now').
+    /// Returns the UTC date and time at the start of the statement (`TIMESTAMPTZ`).
     /// ```sql
     /// SELECT CURRENT_TIMESTAMP, NOW();
     /// ```
     CurrentTimestamp,
+    /// SQL 'localtimestamp' function.
+    /// Returns the local date and time at the start of the statement, without a time zone.
+    /// ```sql
+    /// SELECT LOCALTIMESTAMP;
+    /// ```
+    LocalTimestamp,
     /// SQL 'date_part' function.
     /// Extracts a part of a date (or datetime) such as 'year', 'month', etc.
     /// ```sql
@@ -1562,7 +1568,8 @@ impl PolarsSQLFunctions {
             // ----
             "current_date" => Self::CurrentDate,
             "current_time" | "localtime" => Self::CurrentTime,
-            "current_timestamp" | "localtimestamp" | "now" => Self::CurrentTimestamp,
+            "current_timestamp" | "now" => Self::CurrentTimestamp,
+            "localtimestamp" => Self::LocalTimestamp,
             "date" => Self::Date,
             "date_diff" | "datediff" => Self::DateDiff,
             "date_part" => Self::DatePart,
@@ -2023,6 +2030,11 @@ impl SQLFunctionVisitor<'_> {
                 self.visit_nullary(|| lit(Scalar::new(DataType::Time, AnyValue::Time(time))))
             },
             CurrentTimestamp => {
+                let timestamp = datetime_to_timestamp_us(self.ctx.statement_timestamp_utc());
+                let dtype = DataType::Datetime(TimeUnit::Microseconds, Some(TimeZone::UTC));
+                self.visit_nullary(|| lit(timestamp).cast(dtype.clone()))
+            },
+            LocalTimestamp => {
                 let timestamp = datetime_to_timestamp_us(self.ctx.statement_time());
                 let dtype = DataType::Datetime(TimeUnit::Microseconds, None);
                 let value = AnyValue::Datetime(timestamp, TimeUnit::Microseconds, None);
