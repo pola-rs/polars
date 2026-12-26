@@ -734,7 +734,7 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
             let idx_in_group = entry_idx % size_of::<TagGroup>();
             let old_head = self.freelist_head.swap(entry_ptr, Ordering::AcqRel);
             state.store(
-                old_head.map_addr(|a| a | (old_state.addr() & INIT_BIT)),
+                old_head.map_addr(|a| a | DELETE_BIT | (old_state.addr() & INIT_BIT)),
                 Ordering::Release,
             );
             header
