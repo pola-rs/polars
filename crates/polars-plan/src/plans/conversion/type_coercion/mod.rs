@@ -850,9 +850,11 @@ impl OptimizationRule for TypeCoercionRule {
                         _ => {},
                     }
 
-                    // A decimal supertype may not hold every value, raise instead of
-                    // producing nulls.
-                    let literal_options = if super_type.leaf_dtype().is_decimal() {
+                    // A decimal or enum supertype may not hold every value, raise instead of
+                    // producing nulls. For an enum, a value outside its categories would
+                    // otherwise become null, e.g. `fill_null` would silently leave nulls.
+                    let leaf = super_type.leaf_dtype();
+                    let literal_options = if leaf.is_decimal() || leaf.is_enum() {
                         CastOptions::Strict
                     } else {
                         CastOptions::NonStrict
