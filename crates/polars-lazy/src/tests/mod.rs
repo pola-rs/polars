@@ -9,6 +9,8 @@ mod cse;
     feature = "dtype-date"
 ))]
 mod dynamic_group_by_placement;
+#[cfg(feature = "streaming")]
+mod hconcat_broadcast;
 #[cfg(feature = "parquet")]
 mod io;
 mod logical;

@@ -501,6 +501,7 @@ pub fn phys_props(
                     zip_behavior: match zip_behavior {
                         ZipBehavior::NullExtend => "NullExtend",
                         ZipBehavior::Broadcast => "Broadcast",
+                        ZipBehavior::BroadcastNullExtend => "BroadcastNullExtend",
                         ZipBehavior::Strict => "Strict",
                     }
                     .to_string(),
