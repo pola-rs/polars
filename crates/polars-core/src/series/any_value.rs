@@ -904,9 +904,7 @@ fn any_values_to_list(
                             Ok(casted) => builder.append_series(&casted)?,
                             Err(_) => {
                                 valid = false;
-                                for _ in 0..b.len() {
-                                    builder.append_null();
-                                }
+                                builder.append_null();
                             },
                         }
                     },

@@ -538,7 +538,8 @@ impl DataType {
 
     /// Return whether the cast to `to` makes sense.
     ///
-    /// If it `None`, we are not sure.
+    /// `Some(false)` means that the cast fails for every non-null value. If it is `None`, we are
+    /// not sure.
     pub fn can_cast_to(&self, to: &DataType) -> Option<bool> {
         if self == to {
             return Some(true);
@@ -551,8 +552,22 @@ impl DataType {
             return Some(true);
         }
 
+        // Types that never cast to or from a list or an array.
+        let is_flat = |dt: &DataType| {
+            dt.is_primitive_numeric()
+                || dt.is_bool()
+                || dt.is_string()
+                || dt.is_temporal()
+                || dt.is_decimal()
+                || dt.is_categorical()
+                || dt.is_enum()
+                || matches!(dt, DataType::BinaryOffset)
+        };
+
         use DataType as D;
         Some(match (self, to) {
+            (_, D::Null) => false,
+
             #[cfg(feature = "dtype-categorical")]
             (D::Categorical(_, _) | D::Enum(_, _), D::Binary)
             | (D::Binary, D::Categorical(_, _) | D::Enum(_, _)) => false, // TODO @ cat-rework: why can we not cast to Binary?
@@ -566,14 +581,75 @@ impl DataType {
             #[cfg(feature = "object")]
             (D::Object(_), _) | (_, D::Object(_)) => false,
 
+            // `ExtensionChunked` doesn't cast to other types.
+            #[cfg(feature = "dtype-extension")]
+            (D::Extension(_, _), _) => false,
+
+            // Only a list of bytes casts to and from binary.
+            (D::List(inner), D::Binary) | (D::Binary, D::List(inner)) => match inner.as_ref() {
+                D::UInt8 => true,
+                inner if inner.is_known() => false,
+                _ => return None,
+            },
+            (D::List(_), dt) | (dt, D::List(_)) if is_flat(dt) => false,
+            #[cfg(feature = "dtype-array")]
+            (D::Array(_, _), dt) | (dt, D::Array(_, _)) if is_flat(dt) || dt.is_binary() => false,
+
+            #[cfg(feature = "dtype-struct")]
+            (D::Struct(from_fields), D::Struct(to_fields)) => {
+                if from_fields.is_empty() {
+                    return Some(true);
+                }
+
+                // Fields are matched by name, as in `StructChunked::cast`.
+                let mut all_fields_cast = from_fields.len() == to_fields.len();
+                for (to_name, to_dtype) in to_fields.iter() {
+                    let Some(from_dtype) = from_fields.get(to_name) else {
+                        all_fields_cast = false;
+                        continue;
+                    };
+                    match from_dtype.can_cast_to(to_dtype) {
+                        Some(false) => return Some(false),
+                        Some(true) => {},
+                        None => all_fields_cast = false,
+                    }
+                }
+                if !all_fields_cast {
+                    return None;
+                }
+                true
+            },
+            // A struct only casts to a struct, or to a string by formatting it.
+            #[cfg(feature = "dtype-struct")]
+            (D::Struct(_), to) => {
+                if to.is_string() {
+                    return None;
+                }
+                false
+            },
+            // A non-nested value is cast into the single field of the struct.
+            #[cfg(feature = "dtype-struct")]
+            (from, D::Struct(fields)) if !from.is_nested() => {
+                if fields.len() != 1 {
+                    return Some(false);
+                }
+                return from.can_cast_to(fields.iter_values().next().unwrap());
+            },
+            #[cfg(feature = "dtype-struct")]
+            (from, D::Struct(_)) if from.is_list() || from.is_array() => false,
+
             (D::Boolean, dt) | (dt, D::Boolean) => match dt {
                 dt if dt.is_primitive_numeric() => true,
                 #[cfg(feature = "dtype-decimal")]
                 D::Decimal(_, _) => true,
                 D::String | D::Binary => true,
+                #[cfg(feature = "dtype-extension")]
+                D::Extension(_, _) => return None,
                 _ => false,
             },
 
+            // `Series::cast` keeps the inner dtype for a `List(Null)` target.
+            (from, D::List(to)) if to.is_null() && from.inner_dtype().is_some() => true,
             (D::List(from), D::List(to)) => from.can_cast_to(to)?,
             #[cfg(feature = "dtype-map")]
             (D::Map(from_key, from_value), D::Map(to_key, to_value)) => {
@@ -592,24 +668,11 @@ impl DataType {
             (D::Array(from, l_width), D::Array(to, r_width)) => {
                 l_width == r_width && from.can_cast_to(to)?
             },
-            #[cfg(feature = "dtype-struct")]
-            (D::Struct(l_fields), D::Struct(r_fields)) => {
-                if l_fields.is_empty() {
-                    return Some(true);
-                }
-
-                if l_fields.len() != r_fields.len() {
-                    return Some(false);
-                }
-
-                for (l, r) in l_fields.iter_field_refs().zip(r_fields.iter_field_refs()) {
-                    if !l.dtype().can_cast_to(r.dtype())? {
-                        return Some(false);
-                    }
-                }
-
-                true
-            },
+            #[cfg(feature = "dtype-array")]
+            (D::Array(from, _), D::List(to)) => from.can_cast_to(to)?,
+            // The width is only checked per value.
+            #[cfg(feature = "dtype-array")]
+            (D::List(from), D::Array(to, _)) => return from.can_cast_to(to).filter(|ok| !ok),
 
             #[cfg(feature = "dtype-union")]
             (D::Union(_), _) | (_, D::Union(_)) => self.ensure_union_cast(to).is_ok(),
@@ -617,6 +680,15 @@ impl DataType {
             // @NOTE: we are being conservative
             _ => return None,
         })
+    }
+
+    /// Error if casting to `to` fails for every non-null value, see [`DataType::can_cast_to`].
+    pub fn ensure_can_cast_to(&self, to: &DataType) -> PolarsResult<()> {
+        polars_ensure!(
+            self.can_cast_to(to) != Some(false),
+            InvalidOperation: "casting from {self:?} to {to:?} not supported"
+        );
+        Ok(())
     }
 
     pub fn implode(self) -> DataType {
