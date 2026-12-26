@@ -1192,6 +1192,31 @@ def test_when_then_fallible_arm_in_group_keeps_shape(engine: EngineType) -> None
         lf.select(expr).collect(engine=engine)
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_when_then_struct_field_strict_cast_in_group(engine: EngineType) -> None:
+    lf = pl.LazyFrame({"x": [1.0, -1.0]})
+
+    def make_expr(strict: bool) -> pl.Expr:
+        return (
+            pl.struct(a=pl.col("x"))
+            .struct.with_fields(
+                r=pl.when(pl.col("x") > 0)
+                .then(pl.field("a").cast(pl.Int64, strict=strict))
+                .otherwise(None)
+            )
+            .struct.field("r")
+        )
+
+    assert_frame_equal(
+        lf.group_by("x").agg(make_expr(True)).collect(engine=engine).sort("x"),
+        lf.group_by("x").agg(make_expr(False)).collect(engine=engine).sort("x"),
+    )
+    assert_frame_equal(
+        lf.select(make_expr(True).over("x")).collect(engine=engine),
+        lf.select(make_expr(False).over("x")).collect(engine=engine),
+    )
+
+
 def test_when_then_binary_offset_aggregated_lists() -> None:
     df = pl.DataFrame(
         {"g": [1, 1, 2, 2], "a": [1, 2, 3, 4], "m": [True, False, True, False]}
