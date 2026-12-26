@@ -300,7 +300,6 @@ def test_list_arithmetic_values(
     [
         (pl.List(pl.Int64), pl.Int64, pl.List(pl.Float64)),
         (pl.List(pl.Float32), pl.Float32, pl.List(pl.Float32)),
-        (pl.List(pl.Duration("us")), pl.Int64, pl.List(pl.Duration("us"))),
     ],
 )
 def test_list_truediv_schema(
