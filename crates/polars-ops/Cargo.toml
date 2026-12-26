@@ -39,6 +39,7 @@ regex-syntax = { workspace = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+serde_json_path = { version = "0.7.2", default-features = false, optional = true }
 strum_macros = { workspace = true }
 unicode-normalization = { workspace = true, optional = true }
 unicode-reverse = { workspace = true, optional = true }
@@ -139,7 +140,7 @@ string_pad = ["polars-core/strings"]
 string_normalize = ["polars-core/strings", "unicode-normalization"]
 string_reverse = ["polars-core/strings", "unicode-reverse"]
 string_to_integer = ["polars-core/strings"]
-extract_jsonpath = ["serde_json", "jsonpath_lib", "polars-json"]
+extract_jsonpath = ["serde_json", "jsonpath_lib", "polars-json", "dep:serde_json_path"]
 log = []
 hash = []
 reinterpret = ["polars-core/reinterpret"]
