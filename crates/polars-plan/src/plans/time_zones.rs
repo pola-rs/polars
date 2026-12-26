@@ -1,14 +1,9 @@
 //! Time zones of the timestamps that meet in a SQL operation. SQL reads a timestamp without a
-//! time zone as UTC, and a result that takes timestamps of different time zones is in UTC. A cast between time
-//! zones, or to or from none, keeps the instant.
-use polars_core::chunked_array::cast::CastOptions;
+//! time zone as UTC, and a result that takes timestamps of different time zones is in UTC. A
+//! cast between time zones, or to or from none, keeps the instant.
 use polars_core::prelude::*;
-use polars_utils::arena::{Arena, Node};
 
 use crate::dsl::Expr;
-use crate::plans::AExpr;
-#[cfg(feature = "dtype-map")]
-use crate::plans::{AExprBuilder, ExprIR, IRFunctionExpr, IRListFunction, IRMapFunction};
 
 /// `dtypes`, the types of values that take one type, each with its timestamps in the time zone
 /// they share, or in UTC where they differ. Timestamps in nested types align with those in the
@@ -111,51 +106,10 @@ fn holds(dtype: &DataType, predicate: &dyn Fn(&DataType) -> bool) -> bool {
 
 /// `expr`, of type `from`, cast to `to`, its type as [`align_time_zones`] gives it.
 pub fn cast_time_zone(expr: Expr, from: &DataType, to: &DataType) -> Expr {
-    if from == to {
-        return expr;
+    match from == to {
+        true => expr,
+        false => expr.cast(to.clone()),
     }
-    #[cfg(feature = "dtype-map")]
-    if let Some(entries) = realigned_map_entries(from, to) {
-        return expr.map_().entries().cast(entries).list().to_map();
-    }
-    expr.cast(to.clone())
-}
-
-/// [`cast_time_zone`] of a lowered expression.
-pub fn cast_time_zone_node(
-    expr: Node,
-    from: &DataType,
-    to: &DataType,
-    arena: &mut Arena<AExpr>,
-) -> Node {
-    if from == to {
-        return expr;
-    }
-    let cast = |expr: Node, dtype: DataType, arena: &mut Arena<AExpr>| {
-        arena.add(AExpr::Cast {
-            expr,
-            dtype,
-            options: CastOptions::NonStrict,
-        })
-    };
-    #[cfg(feature = "dtype-map")]
-    if let Some(entries_dtype) = realigned_map_entries(from, to) {
-        let map = ExprIR::from_node(expr, arena);
-        let entries = IRFunctionExpr::MapExpr(IRMapFunction::Entries);
-        let entries = AExprBuilder::function(vec![map], entries, arena).node();
-        let entries = ExprIR::from_node(cast(entries, entries_dtype, arena), arena);
-        let to_map = IRFunctionExpr::ListExpr(IRListFunction::ToMap);
-        return AExprBuilder::function(vec![entries], to_map, arena).node();
-    }
-    cast(expr, to.clone(), arena)
-}
-
-/// The type of the entries of the map `to`, if its keys differ from those of `from`: a map cast
-/// does not cast keys, so the map is built from its cast entries.
-#[cfg(feature = "dtype-map")]
-fn realigned_map_entries(from: &DataType, to: &DataType) -> Option<DataType> {
-    let ((from_key, _), (to_key, _)) = (from.as_map()?, to.as_map()?);
-    (from_key != to_key).then(|| to.map_storage_dtype())?
 }
 
 fn align(dtypes: &mut [DataType]) {

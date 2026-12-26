@@ -9,8 +9,6 @@ use polars_plan::plans::{
 };
 use polars_plan::utils::{expr_to_leaf_column_names_iter, has_expr};
 
-use crate::types::strip_utc_offset;
-
 /// The types of values that meet.
 enum Meeting {
     /// No time zones to align.
@@ -39,7 +37,7 @@ fn rules_out_timestamps(dtype: &DataType) -> bool {
     excludes_timestamps(dtype) && !dtype.is_string() && !dtype.is_nested()
 }
 
-/// Whether `expr`, whose type may be unknown, takes its values from UTC timestamps in it.
+/// Whether `expr`, of unknown type, may take its values from UTC timestamps in it.
 pub(crate) fn gives_utc(expr: &Expr) -> bool {
     let is_utc = |dtype: &DataType| matches!(dtype, DataType::Datetime(_, Some(zone)) if *zone == TimeZone::UTC);
     match expr {
@@ -63,12 +61,12 @@ pub(crate) fn gives_utc(expr: &Expr) -> bool {
                 gives_utc(&input[0])
             },
             // The results of the branches, without their conditions.
-            FunctionExpr::Sql(SqlFunction::Case) => input.iter().step_by(2).any(gives_utc),
+            FunctionExpr::Sql(SqlFunction::Case { .. }) => input.iter().step_by(2).any(gives_utc),
             FunctionExpr::Sql(
                 SqlFunction::Binary(SqlBinaryOp::Plus)
-                | SqlFunction::Coalesce
-                | SqlFunction::Greatest
-                | SqlFunction::Least,
+                | SqlFunction::Coalesce { .. }
+                | SqlFunction::Greatest { .. }
+                | SqlFunction::Least { .. },
             )
             | FunctionExpr::Coalesce
             | FunctionExpr::ShiftAndFill => input.iter().any(gives_utc),
@@ -94,16 +92,10 @@ fn meeting_types(
     let mut dtypes = Vec::with_capacity(values.len());
     let (mut n_timestamps, mut n_unknown) = (0, 0);
     let mut excluded = false;
-    let (mut has_string, mut has_offset) = (false, false);
-    let (mut has_utc, mut has_other_zone) = (false, false);
     for value in values {
         let dtype = match value {
             // A string literal takes the type of the other values.
-            Expr::Literal(lv) if let Some(s) = lv.extract_str() => {
-                has_string = true;
-                has_offset |= strip_utc_offset(s) != s;
-                Some(DataType::Null)
-            },
+            Expr::Literal(lv) if lv.extract_str().is_some() => Some(DataType::Null),
             Expr::Literal(lv) => Some(lv.get_datatype()),
             Expr::Cast { dtype, .. } if let Some(dtype) = dtype.as_literal() => Some(dtype.clone()),
             value => dtype_of(value)?,
@@ -111,14 +103,9 @@ fn meeting_types(
         match dtype {
             Some(dtype) if holds_timestamp(&dtype) => {
                 n_timestamps += 1;
-                if let DataType::Datetime(_, Some(zone)) = &dtype {
-                    has_utc |= *zone == TimeZone::UTC;
-                    has_other_zone |= *zone != TimeZone::UTC;
-                }
                 dtypes.push(dtype);
             },
             Some(DataType::Unknown(UnknownKind::Any)) | None => {
-                has_utc |= gives_utc(value);
                 // A selector may stand for several values.
                 let is_selector = has_expr(value, |e| matches!(e, Expr::Selector(_)));
                 n_unknown += 1 + usize::from(is_selector);
@@ -138,9 +125,6 @@ fn meeting_types(
         (0 | 1, 0) | (0, 1) => Meeting::Aligned,
         (_, 0) => Meeting::Known(dtypes),
         _ if excluded => Meeting::Aligned,
-        // A string is read in the time zone of the timestamps that are known, which must then
-        // be that of the result.
-        _ if !has_utc && (has_offset || (has_string && has_other_zone)) => Meeting::Aligned,
         _ => Meeting::Unknown,
     })
 }
@@ -251,8 +235,12 @@ pub(crate) fn align_membership(
 }
 
 /// `values` as a `CASE` over `conditions`, the last value being that of `ELSE`, resolved during
-/// lowering.
-pub(crate) fn deferred_case(conditions: Vec<Expr>, mut values: Vec<Expr>) -> Expr {
+/// lowering. See [`SqlFunction::Coalesce`] for `read_strings`.
+pub(crate) fn deferred_case(
+    conditions: Vec<Expr>,
+    mut values: Vec<Expr>,
+    read_strings: bool,
+) -> Expr {
     let otherwise = values.pop().unwrap();
     let mut input: Vec<Expr> = values
         .into_iter()
@@ -260,7 +248,7 @@ pub(crate) fn deferred_case(conditions: Vec<Expr>, mut values: Vec<Expr>) -> Exp
         .flat_map(|(value, condition)| [value, condition])
         .collect();
     input.push(otherwise);
-    Expr::n_ary(FunctionExpr::Sql(SqlFunction::Case), input)
+    Expr::n_ary(FunctionExpr::Sql(SqlFunction::Case { read_strings }), input)
 }
 
 /// Casts the columns of `frames` that hold timestamps of different time zones, matching the

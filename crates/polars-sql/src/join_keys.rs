@@ -1,11 +1,12 @@
 //! Join keys and `join_where` predicates over operands of different dtypes, which a SQL
 //! comparison compares in a common type but the engine join only upcasts losslessly.
+use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 use polars_core::utils::{get_numeric_upcast_supertype_lossless, try_get_supertype};
 use polars_lazy::prelude::*;
 use polars_plan::plans::{
-    AExpr, ExprToIRContext, ToFieldContext, align_operand_time_zones, cast_time_zone,
-    cast_time_zone_node, node_to_expr, to_expr_ir,
+    AExpr, ExprToIRContext, ToFieldContext, align_operand_time_zones, cast_time_zone, node_to_expr,
+    to_expr_ir,
 };
 use polars_utils::arena::{Arena, Node};
 
@@ -158,11 +159,16 @@ pub(crate) fn sql_join_where_predicate(
     {
         return predicate;
     }
-    for (node, from, to) in casts {
+    for (node, dtype) in casts {
         let input = arena.duplicate(node);
-        let cast = cast_time_zone_node(input, &from, &to, &mut arena);
-        let cast = arena.get(cast).clone();
-        arena.replace(node, cast);
+        arena.replace(
+            node,
+            AExpr::Cast {
+                expr: input,
+                dtype,
+                options: CastOptions::NonStrict,
+            },
+        );
     }
     node_to_expr(ir.node(), &arena)
 }
@@ -193,7 +199,7 @@ fn comparison_casts(
     left_schema: &Schema,
     joined_schema: &Schema,
     arena: &Arena<AExpr>,
-    casts: &mut Vec<(Node, DataType, DataType)>,
+    casts: &mut Vec<(Node, DataType)>,
 ) -> PolarsResult<Origin> {
     Ok(match arena.get(node) {
         AExpr::Column(name) if left_schema.contains(name) => Origin::Left,
@@ -216,12 +222,8 @@ fn comparison_casts(
                     right_origin == Origin::None,
                 );
                 if let Some((left_to, right_to)) = zones {
-                    casts.extend((left_to != left_dtype).then_some((left, left_dtype, left_to)));
-                    casts.extend((right_to != right_dtype).then_some((
-                        right,
-                        right_dtype,
-                        right_to,
-                    )));
+                    casts.extend((left_to != left_dtype).then_some((left, left_to)));
+                    casts.extend((right_to != right_dtype).then_some((right, right_to)));
                     return Ok(left_origin.union(right_origin));
                 }
                 if !matches!(
@@ -239,10 +241,10 @@ fn comparison_casts(
                 if rejected {
                     let dtype = try_get_supertype(&left_dtype, &right_dtype)?;
                     if dtype != left_dtype {
-                        casts.push((left, left_dtype, dtype.clone()));
+                        casts.push((left, dtype.clone()));
                     }
                     if dtype != right_dtype {
-                        casts.push((right, right_dtype, dtype));
+                        casts.push((right, dtype));
                     }
                 }
             }

@@ -13073,14 +13073,6 @@ fn assigned_value(value: Expr, source: &DataType, target: &DataType) -> Option<E
     if !assignable(source, target, true) {
         return None;
     }
-    #[cfg(feature = "dtype-map")]
-    if source.is_map() {
-        return Some(cast_time_zone(
-            value,
-            source,
-            &with_time_zones_of(source, target),
-        ));
-    }
     if target.is_integer() && source.is_decimal() {
         // By the fraction: `round` keeps the scale, which may leave no room for the integer.
         let whole = value.clone().strict_cast(DataType::Int128);
@@ -13121,9 +13113,7 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (List(source) | Array(source, _), List(target)) => assignable(source, target, false),
         #[cfg(feature = "dtype-map")]
         (Map(source_key, source), Map(target_key, target)) => {
-            let same_key = source_key == target_key
-                || (top && with_time_zones_of(source_key, target_key) == **target_key);
-            same_key && assignable(source, target, false)
+            source_key.equals_except_time_zones(target_key) && assignable(source, target, false)
         },
         (Struct(source), Struct(target)) => {
             source.len() == target.len()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -342,11 +343,10 @@ def test_mixed_time_zones_with_text(t: pl.DataFrame) -> None:
 def test_string_with_offset_and_unknown_type(t: pl.DataFrame) -> None:
     # The type of `ts2` decides whether the offset counts.
     df = in_zone(t, "ts2", UTC)
-    expr = pl.sql_expr(
-        "COALESCE(ts2, '2020-01-04 01:00:00+01:00', TIMESTAMP '2020-01-01')"
-    )
-    with pytest.raises(SchemaError):
-        df.select(expr)
+    query = "LEAST(ts2, '2000-01-01 01:00:00+01:00', TIMESTAMP '2020-01-01')"
+    for data in (t, df):
+        expected = data.sql(f"SELECT {query} AS x FROM self")
+        assert_frame_equal(data.select(x=pl.sql_expr(query)), expected)
 
     # A string next to timestamps that are known to differ is a timestamp in UTC.
     ts2 = "CAST(ts2 AS TIMESTAMP)"
@@ -367,6 +367,128 @@ def test_string_with_offset_and_unknown_type(t: pl.DataFrame) -> None:
     # With a known UTC timestamp the result is in UTC.
     expr = pl.sql_expr(f"LEAST(ts2, '2020-01-01T02:00:00+01:00', {UTC_LITERAL})")
     assert df.select(expr.dt.hour()).to_series()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # The difference is a duration, so the sum has the time zone of `ts`.
+        f"COALESCE(naive, ts + ({UTC_LITERAL} - ts), {{}})",
+        f"COALESCE(naive, ts - ({UTC_LITERAL} - ts), {{}})",
+        f"CASE WHEN id < 0 THEN naive WHEN id < 1 THEN {UTC_LITERAL} - d ELSE {{}} END",
+        f"IF(id < 0, ts + ({UTC_LITERAL} - ts), {{}})",
+        "GREATEST(naive, ts, ns, {})",
+        f"COALESCE(NULLIF({UTC_LITERAL} - d, {{}}), ts)",
+        f"NULLIF({{}}, ts + ({UTC_LITERAL} - ts))",
+        "COALESCE(naive, text, {})",
+        f"COALESCE(COALESCE(ts, {UTC_LITERAL} - d, {{}}), {{}})",
+    ],
+)
+@pytest.mark.parametrize("zone", [NAIVE, UTC, SYDNEY])
+@pytest.mark.parametrize("value", [None, datetime(2020, 1, 2)])
+def test_string_next_to_unknown_types_as_known(
+    query: str, zone: pl.Datetime, value: datetime | None
+) -> None:
+    df = (
+        pl.DataFrame(
+            {
+                "id": [1],
+                "naive": [None],
+                "ts": [value],
+                "ns": [None],
+                "d": [timedelta(1)],
+            },
+            schema_overrides={
+                "naive": NAIVE,
+                "ts": NAIVE,
+                "ns": pl.Datetime("ns"),
+            },
+        )
+        .cast({"ts": zone})
+        .with_columns(text=pl.lit(None, pl.String))
+    )
+    for text in ("2020-01-02 11:00:00+03:00", "2020-01-02 11:00:00", "2020-01-02"):
+        # `naive` is the only column of a known type.
+        q = query.replace("naive", "CAST(naive AS TIMESTAMP)").format(
+            *[f"'{text}'"] * 2
+        )
+        expected = df.sql(f"SELECT {q} AS x FROM self")
+        assert_frame_equal(df.select(x=pl.sql_expr(q)), expected)
+
+
+def test_string_next_to_unknown_types_per_column() -> None:
+    df = pl.DataFrame(
+        {"ts_a": [None], "ts_b": [None], "backup": [None]},
+        schema={"ts_a": NAIVE, "ts_b": UTC, "backup": NAIVE},
+    )
+    expr = pl.sql_expr(
+        "CASE WHEN FALSE THEN COLUMNS('^ts_') WHEN FALSE THEN CAST(backup AS TIMESTAMP) "
+        "ELSE '2024-01-01 03:00:00+02:00' END"
+    )
+    result = df.select(expr.name.keep())
+    assert result.schema == {"ts_a": NAIVE, "ts_b": UTC}
+    assert [s.dt.hour().item() for s in result] == [3, 1]
+
+
+def test_string_next_to_text_of_unknown_type() -> None:
+    df = pl.DataFrame(
+        {"label": [None], "ms": [None], "us": [None]},
+        schema={"label": pl.String, "ms": pl.Datetime("ms"), "us": NAIVE},
+    )
+    text = "2024-01-01 03:04:05.123456"
+    query = f"COALESCE(label, ms, CAST(us AS TIMESTAMP), '{text}')"
+    assert df.select(pl.sql_expr(query)).item() == text
+
+
+def test_string_next_to_integers_of_unknown_type() -> None:
+    df = pl.DataFrame(
+        {"epoch": [None, 7], "ts": [None, None]},
+        schema_overrides={"epoch": pl.Int64, "ts": NAIVE},
+    )
+    expr = pl.sql_expr("COALESCE(epoch, CAST(ts AS TIMESTAMP), '1970-01-02') // 1")
+    assert df.select(expr).to_series().to_list() == [86_400_000_000, 7]
+
+
+def test_string_with_other_digits_next_to_unknown_type() -> None:
+    # Full-width digits are no timestamp.
+    df = pl.DataFrame({"a": [None], "b": [None]}, schema={"a": NAIVE, "b": NAIVE})
+    text = "\uff12\uff10\uff12\uff14-01-01"
+    expr = pl.sql_expr(f"COALESCE(a, CAST(b AS TIMESTAMP), '{text}')")
+    assert df.select(expr).item() == text
+
+
+def test_nested_strings_next_to_unknown_types() -> None:
+    query = f"{UTC_LITERAL} - d"
+    for _ in range(24):
+        query = f"IF(id = 1, {query}, '2020-01-01')"
+    df = pl.DataFrame({"id": [1], "d": [timedelta(hours=1)]})
+    assert df.select(pl.sql_expr(query)).item().hour == 0
+
+
+def test_nested_map_keys_of_different_time_zones() -> None:
+    maps = [f"MAP {{{LITERAL}: 1}}", f"MAP {{{UTC_LITERAL}: 1}}"]
+    key = datetime(2020, 1, 2, 1, tzinfo=ZoneInfo("UTC"))
+    map_dtype = pl.Map(UTC, pl.Int32)
+    for wrap, dtype in (
+        ("{{'m': {}}}", pl.Struct({"m": map_dtype})),
+        ("{{'s': {{'m': {}}}}}", pl.Struct({"s": pl.Struct({"m": map_dtype})})),
+        ("MAP {{'k': {}}}", pl.Map(pl.String, map_dtype)),
+    ):
+        a, b = (wrap.format(m) for m in maps)
+        for query in (
+            f"SELECT {a} AS x UNION ALL SELECT {b}",
+            f"SELECT CASE WHEN i = 1 THEN {a} ELSE {b} END AS x FROM (VALUES (1), (2)) v(i)",
+            f"SELECT COALESCE({a}, {b}) AS x UNION ALL SELECT {b}",
+        ):
+            res = pl.sql(query, eager=True)
+            assert res.schema == {"x": dtype}, query
+            assert res["x"][0] == res["x"][1], query
+    lists = " UNION ALL ".join(
+        f"SELECT ARRAY_AGG(m) AS x FROM (SELECT {m} AS m)" for m in maps
+    )
+    res = pl.sql(lists, eager=True)
+    assert res.schema == {"x": pl.List(map_dtype)}
+    assert res["x"].to_list() == [[{key: 1}]] * 2
 
 
 def test_array_contains_unknown_types() -> None:
@@ -442,4 +564,9 @@ def test_write_map_with_keys_of_other_time_zone() -> None:
         ctx.execute(f"INSERT INTO s SELECT MAP {{{UTC_LITERAL}: 1}}")
         ctx.execute(f"UPDATE s SET m = MAP {{{UTC_LITERAL}: 2}}")
         res = ctx.execute(f"SELECT m[{LITERAL}] AS x FROM s", eager=True)
-    assert res.rows() == [(2,)]
+        assert res.rows() == [(2,)]
+
+        ctx.execute("CREATE TABLE n (s STRUCT<m MAP(TIMESTAMP, INT)>)")
+        ctx.execute(f"INSERT INTO n SELECT {{'m': MAP {{{UTC_LITERAL}: 3}}}}")
+        res = ctx.execute("SELECT s FROM n", eager=True)
+        assert res["s"].to_list() == [{"m": {datetime(2020, 1, 2, 1): 3}}]

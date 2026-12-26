@@ -688,11 +688,12 @@ pub(crate) fn temporal_string_as(expr: &Expr, dtype: Option<&DataType>) -> Expr 
 /// Reads the untyped string literals among `branches`, the values a CASE, IF or COALESCE
 /// can take, as the common Date, Datetime or Time type of the other branches: only if every
 /// other branch of a known type other than Null has such a type, at least one does, and each
-/// literal reads as ISO. Else `branches` are left as they are.
+/// literal reads as ISO. Else `branches` are left as they are. Returns whether the literals are
+/// left to be read as timestamps during lowering, as some of the types are unknown.
 pub(crate) fn read_temporal_strings(
     branches: &mut [Expr],
     mut dtype_of: impl FnMut(&Expr) -> PolarsResult<Option<DataType>>,
-) -> PolarsResult<()> {
+) -> PolarsResult<bool> {
     let is_string_literal = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.extract_str().is_some());
     let is_untyped_null = |e: &Expr| matches!(e, Expr::Literal(lv) if lv.is_null() && lv.get_datatype() == DataType::Null);
     let is_readable = |dtype: &DataType| {
@@ -702,9 +703,10 @@ pub(crate) fn read_temporal_strings(
         )
     };
     if !branches.iter().any(is_string_literal) {
-        return Ok(());
+        return Ok(false);
     }
     let mut common: Option<DataType> = None;
+    let mut has_unknown = false;
     for branch in branches
         .iter()
         .filter(|e| !is_string_literal(e) && !is_untyped_null(e))
@@ -714,6 +716,7 @@ pub(crate) fn read_temporal_strings(
             _ => None,
         };
         let dtype = dtype.map_or_else(|| dtype_of(branch), |dtype| Ok(Some(dtype)))?;
+        has_unknown |= dtype.is_none();
         let dtype = match dtype {
             Some(dtype) => dtype,
             None if gives_utc(branch) => {
@@ -725,7 +728,7 @@ pub(crate) fn read_temporal_strings(
             continue;
         }
         if !is_readable(&dtype) {
-            return Ok(());
+            return Ok(false);
         }
         common = match common {
             None => Some(dtype),
@@ -735,22 +738,25 @@ pub(crate) fn read_temporal_strings(
                     align_time_zones(&dtypes).map_or(dtypes, |aligned| aligned.try_into().unwrap());
                 match try_get_supertype(&l, &r) {
                     Ok(dtype) if is_readable(&dtype) => Some(dtype),
-                    _ => return Ok(()),
+                    _ => return Ok(false),
                 }
             },
         };
     }
     let Some(dtype) = common else {
-        return Ok(());
+        return Ok(false);
     };
     let readable = |e: &Expr| !is_string_literal(e) || iso_temporal_string(e, &dtype).is_some();
     if !branches.iter().all(readable) {
-        return Ok(());
+        return Ok(false);
+    }
+    if has_unknown && dtype.is_datetime() {
+        return Ok(true);
     }
     for branch in branches.iter_mut().filter(|e| is_string_literal(e)) {
         *branch = temporal_string_as(branch, Some(&dtype));
     }
-    Ok(())
+    Ok(false)
 }
 
 /// `expr`, if it is an ISO string literal, as a value of the temporal `dtype`.
@@ -3328,10 +3334,10 @@ impl SQLExprVisitor<'_> {
             results.push(self.visit_expr(&case_when.result)?);
         }
         let resolved_later = align_values(&mut results, |e| self.typed_expr_dtype(e))?;
-        read_temporal_strings(&mut results, |e| self.typed_expr_dtype(e))?;
-        if resolved_later {
+        let read_strings = read_temporal_strings(&mut results, |e| self.typed_expr_dtype(e))?;
+        if resolved_later || read_strings {
             results.rotate_left(1);
-            return Ok(deferred_case(whens, results));
+            return Ok(deferred_case(whens, results, read_strings));
         }
 
         let mut results = results.into_iter();

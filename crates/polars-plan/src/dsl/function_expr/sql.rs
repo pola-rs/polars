@@ -32,15 +32,17 @@ pub enum SqlFunction {
     /// The first input, with its timestamps in the time zone that it shares with the second
     /// (see `align_time_zones`).
     AlignTimeZone,
-    /// `COALESCE` of values aligned as in `AlignTimeZone`.
-    Coalesce,
-    /// `GREATEST` of values aligned as in `AlignTimeZone`.
-    Greatest,
-    /// `LEAST` of values aligned as in `AlignTimeZone`.
-    Least,
-    /// `CASE` with results aligned as in `AlignTimeZone`. The inputs are the result and the
+    /// `COALESCE` of values aligned as in `AlignTimeZone`. With `read_strings`, the string
+    /// literals, which are ISO timestamps, take the type of the other values if those are
+    /// timestamps.
+    Coalesce { read_strings: bool },
+    /// `GREATEST` of values as in `Coalesce`.
+    Greatest { read_strings: bool },
+    /// `LEAST` of values as in `Coalesce`.
+    Least { read_strings: bool },
+    /// `CASE` with results as the values in `Coalesce`. The inputs are the result and the
     /// condition of each branch, and the result of `ELSE`.
-    Case,
+    Case { read_strings: bool },
     /// A list of values aligned as in `AlignTimeZone`.
     List,
 }
@@ -102,10 +104,10 @@ impl Display for SqlFunction {
             #[cfg(feature = "dtype-map")]
             Self::MapGet => "sql_map_get",
             Self::AlignTimeZone => "sql_align_time_zone",
-            Self::Coalesce => "sql_coalesce",
-            Self::Greatest => "sql_greatest",
-            Self::Least => "sql_least",
-            Self::Case => "sql_case",
+            Self::Coalesce { .. } => "sql_coalesce",
+            Self::Greatest { .. } => "sql_greatest",
+            Self::Least { .. } => "sql_least",
+            Self::Case { .. } => "sql_case",
             Self::List => "sql_list",
         };
         f.write_str(name)

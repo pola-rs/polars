@@ -98,9 +98,9 @@ fn function_input_wildcard_expansion(function: &FunctionExpr) -> FunctionExpansi
             | F::MeanHorizontal { .. }
             | F::RowEncode { .. }
             | F::Sql(
-                SqlFunction::Coalesce
-                    | SqlFunction::Greatest
-                    | SqlFunction::Least
+                SqlFunction::Coalesce { .. }
+                    | SqlFunction::Greatest { .. }
+                    | SqlFunction::Least { .. }
                     | SqlFunction::List
             )
     );

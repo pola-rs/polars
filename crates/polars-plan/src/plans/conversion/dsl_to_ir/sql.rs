@@ -3,10 +3,7 @@
 use polars_core::utils::try_get_supertype;
 
 use super::*;
-use crate::plans::{
-    AExprBuilder, align_operand_time_zones, align_time_zones, cast_time_zone_node,
-    with_time_zones_of,
-};
+use crate::plans::{AExprBuilder, align_operand_time_zones, align_time_zones};
 use crate::utils::aexpr_to_leaf_names_iter;
 
 pub(super) fn lower_sql_function(
@@ -60,7 +57,8 @@ pub(super) fn lower_sql_function(
         #[cfg(feature = "dtype-map")]
         SqlFunction::MapGet => {
             if let DataType::Map(key, _) = e[0].dtype(ctx.schema, ctx.arena)?.clone() {
-                let dtype = with_time_zones_of(e[1].dtype(ctx.schema, ctx.arena)?, &key);
+                let dtype =
+                    crate::plans::with_time_zones_of(e[1].dtype(ctx.schema, ctx.arena)?, &key);
                 cast_time_zone_to(&mut e[1], &dtype, ctx)?;
             }
             let function = IRFunctionExpr::MapExpr(IRMapFunction::Get { needle_cast: None });
@@ -70,19 +68,31 @@ pub(super) fn lower_sql_function(
             align_values(&mut e, 1, ctx)?;
             Ok(e[0].node())
         },
-        SqlFunction::Coalesce => {
+        SqlFunction::Coalesce { read_strings } => {
+            if read_strings {
+                read_timestamp_strings(&mut e, 1, ctx)?;
+            }
             align_values(&mut e, 1, ctx)?;
             Ok(AExprBuilder::function(e, IRFunctionExpr::Coalesce, ctx.arena).node())
         },
-        SqlFunction::Greatest => {
+        SqlFunction::Greatest { read_strings } => {
+            if read_strings {
+                read_timestamp_strings(&mut e, 1, ctx)?;
+            }
             align_values(&mut e, 1, ctx)?;
             Ok(AExprBuilder::function(e, IRFunctionExpr::MaxHorizontal, ctx.arena).node())
         },
-        SqlFunction::Least => {
+        SqlFunction::Least { read_strings } => {
+            if read_strings {
+                read_timestamp_strings(&mut e, 1, ctx)?;
+            }
             align_values(&mut e, 1, ctx)?;
             Ok(AExprBuilder::function(e, IRFunctionExpr::MinHorizontal, ctx.arena).node())
         },
-        SqlFunction::Case => {
+        SqlFunction::Case { read_strings } => {
+            if read_strings {
+                read_timestamp_strings(&mut e, 2, ctx)?;
+            }
             align_values(&mut e, 2, ctx)?;
             let mut otherwise = e.pop().unwrap().node();
             for branch in e.chunks_exact(2).rev() {
@@ -116,6 +126,77 @@ fn align_values(e: &mut [ExprIR], step: usize, ctx: &mut ExprToIRContext) -> Pol
         }
     }
     Ok(())
+}
+
+/// Reads the string literals among every `step`th expression of `e`, which are ISO timestamps, as
+/// the type that the timestamps among the others share. Next to text they stay as they are.
+fn read_timestamp_strings(
+    e: &mut [ExprIR],
+    step: usize,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    #[cfg(all(feature = "strings", feature = "temporal"))]
+    {
+        let mut dtypes = Vec::with_capacity(e.len());
+        for e in e.iter().step_by(step) {
+            let dtype = e.dtype(ctx.schema, ctx.arena)?;
+            if dtype.is_date() || dtype.is_datetime() {
+                dtypes.push(dtype.clone());
+            } else if dtype.is_string() && string_literal(e, ctx.arena).is_none() {
+                return Ok(());
+            }
+        }
+        let dtypes = align_time_zones(&dtypes).unwrap_or(dtypes);
+        let shared = dtypes
+            .into_iter()
+            .map(Ok)
+            .reduce(|l, r| try_get_supertype(&l?, &r?));
+        let Some(dtype @ DataType::Datetime(_, _)) = shared.transpose()? else {
+            return Ok(());
+        };
+        for e in e.iter_mut().step_by(step) {
+            let Some(text) = string_literal(e, ctx.arena).filter(|text| text.is_ascii()) else {
+                continue;
+            };
+            let text = match text.split_at_checked(10) {
+                Some((date, "")) => format!("{date}T00:00:00"),
+                Some((date, time)) => {
+                    // A timestamp without a time zone ignores the UTC offset.
+                    let end = match &dtype {
+                        DataType::Datetime(_, None) => time.find(['Z', '+', '-']),
+                        _ => None,
+                    };
+                    format!("{date}T{}", &time[1..end.unwrap_or(time.len())])
+                },
+                None => continue,
+            };
+            let mut literal = |text: PlSmallStr| {
+                let literal = AExpr::Literal(Scalar::from(text).into());
+                ExprIR::from_node(ctx.arena.add(literal), ctx.arena)
+            };
+            let input = vec![literal(text.into()), literal("latest".into())];
+            let function = IRFunctionExpr::StringExpr(IRStringFunction::Strptime(
+                dtype.clone(),
+                StrptimeOptions::default(),
+            ));
+            let node = AExprBuilder::function(input, function, ctx.arena).node();
+            *e = ExprIR::new(node, e.output_name_inner().clone());
+        }
+        Ok(())
+    }
+    #[cfg(not(all(feature = "strings", feature = "temporal")))]
+    {
+        let _ = (e, step, ctx);
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "strings", feature = "temporal"))]
+fn string_literal<'a>(e: &ExprIR, arena: &'a Arena<AExpr>) -> Option<&'a str> {
+    match arena.get(e.node()) {
+        AExpr::Literal(lv) => lv.extract_str(),
+        _ => None,
+    }
 }
 
 /// The time zones of two operands, see [`align_operand_time_zones`].
@@ -175,13 +256,14 @@ fn cast_time_zone_to(
     dtype: &DataType,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<()> {
-    let from = e.dtype(ctx.schema, ctx.arena)?.clone();
-    if from == *dtype {
-        return Ok(());
+    if e.dtype(ctx.schema, ctx.arena)? != dtype {
+        let node = ctx.arena.add(AExpr::Cast {
+            expr: e.node(),
+            dtype: dtype.clone(),
+            options: CastOptions::NonStrict,
+        });
+        *e = ExprIR::new(node, e.output_name_inner().clone());
     }
-    let name = e.output_name_inner().clone();
-    let node = cast_time_zone_node(e.node(), &from, dtype, ctx.arena);
-    *e = ExprIR::new(node, name);
     Ok(())
 }
 
