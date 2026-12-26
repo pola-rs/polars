@@ -359,7 +359,10 @@ def test_string_with_offset_and_unknown_type(t: pl.DataFrame) -> None:
     # The type of the sum is unknown, but not that it is in UTC.
     expr = pl.sql_expr(f"COALESCE(ts2, {UTC_LITERAL} + d, '2020-01-01T00:00:00Z')")
     durations = df.with_columns(d=pl.duration(days=1))
-    assert durations.select(expr).height == df.height
+    assert durations.select(expr).to_series().dtype == UTC
+    query = f"LEAST({ts2}, {UTC_LITERAL} + d, '2000-01-01 04:00:00+02:00')"
+    result = durations.select(pl.sql_expr(query).dt.hour()).to_series()
+    assert result.to_list() == [2] * df.height
 
     # With a known UTC timestamp the result is in UTC.
     expr = pl.sql_expr(f"LEAST(ts2, '2020-01-01T02:00:00+01:00', {UTC_LITERAL})")

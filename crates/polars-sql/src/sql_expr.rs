@@ -65,7 +65,7 @@ use crate::positional_join::{attach_positional_aliases, extract_positional_joins
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::{is_correlated_subquery, strip_nested};
 use crate::time_travel::{TableVersions, extract_table_versions};
-use crate::time_zones::{align_operands, align_values, deferred_case};
+use crate::time_zones::{align_operands, align_values, deferred_case, gives_utc};
 use crate::types::{
     bitstring_to_bytes_literal, is_iso_date, is_iso_datetime, is_iso_time, map_sql_dtype_to_polars,
     sql_type_name, strip_utc_offset,
@@ -713,8 +713,13 @@ pub(crate) fn read_temporal_strings(
             Expr::Cast { dtype, .. } => dtype.as_literal().cloned(),
             _ => None,
         };
-        let Some(dtype) = dtype.map_or_else(|| dtype_of(branch), |dtype| Ok(Some(dtype)))? else {
-            continue;
+        let dtype = dtype.map_or_else(|| dtype_of(branch), |dtype| Ok(Some(dtype)))?;
+        let dtype = match dtype {
+            Some(dtype) => dtype,
+            None if gives_utc(branch) => {
+                DataType::Datetime(TimeUnit::Microseconds, Some(TimeZone::UTC))
+            },
+            None => continue,
         };
         if dtype.is_null() {
             continue;

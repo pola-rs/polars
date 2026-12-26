@@ -7655,6 +7655,11 @@ def test_write_catalog_table_map_keys_of_other_time_zone(lake: CountingCatalog) 
     )
     assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 3)])]
 
+    ctx.execute("CREATE TABLE ts (m MAP(STRUCT<at TIMESTAMP, l TIMESTAMP[]>, BIGINT))")
+    ctx.execute(f"INSERT INTO ts SELECT MAP {{{{'at': {ts}, 'l': [{ts}]}}: 1}}")
+    day = datetime(2020, 1, 1)
+    assert table_rows(lake, "tpch", "ts") == [([({"at": day, "l": [day]}, 1)],)]
+
 
 @pytest.mark.write_disk
 def test_merge_registered_frame_refused(lake: CountingCatalog) -> None:

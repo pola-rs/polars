@@ -3,12 +3,11 @@
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
-use polars_plan::dsl::{FunctionExpr, SqlFunction};
+use polars_plan::dsl::{AggExpr, FunctionExpr, SqlBinaryOp, SqlFunction};
 use polars_plan::plans::{
     align_operand_time_zones, align_time_zones, cast_time_zone, holds_timestamp,
 };
 use polars_plan::utils::{expr_to_leaf_column_names_iter, has_expr};
-use polars_utils::UnitVec;
 
 use crate::types::strip_utc_offset;
 
@@ -40,25 +39,42 @@ fn rules_out_timestamps(dtype: &DataType) -> bool {
     excludes_timestamps(dtype) && !dtype.is_string() && !dtype.is_nested()
 }
 
-/// Whether the values of `expr`, whose type may be unknown, come from UTC timestamps in it.
+/// Whether `expr`, whose type may be unknown, takes its values from UTC timestamps in it.
 pub(crate) fn gives_utc(expr: &Expr) -> bool {
     let is_utc = |dtype: &DataType| matches!(dtype, DataType::Datetime(_, Some(zone)) if *zone == TimeZone::UTC);
     match expr {
         Expr::Literal(lv) => is_utc(&lv.get_datatype()),
-        Expr::Cast { expr, dtype, .. } => match dtype.as_literal() {
-            Some(dtype) if !dtype.is_string() => is_utc(dtype),
-            _ => gives_utc(expr),
-        },
+        Expr::Cast { dtype, .. } => dtype.as_literal().is_some_and(is_utc),
         Expr::BinaryExpr { left, op, right } => match op {
             Operator::Plus => gives_utc(left) || gives_utc(right),
             Operator::Minus => gives_utc(left),
             _ => false,
         },
-        expr => {
-            let mut inputs = UnitVec::new();
-            expr.nodes(&mut inputs);
-            inputs.into_iter().any(gives_utc)
+        Expr::Ternary { truthy, falsy, .. } => gives_utc(truthy) || gives_utc(falsy),
+        Expr::Over { function, .. } => gives_utc(function),
+        Expr::Agg(
+            AggExpr::Min { input, .. }
+            | AggExpr::Max { input, .. }
+            | AggExpr::First(input)
+            | AggExpr::Last(input),
+        ) => gives_utc(input),
+        Expr::Function { input, function } => match function {
+            FunctionExpr::Sql(SqlFunction::Binary(SqlBinaryOp::Minus)) | FunctionExpr::Shift => {
+                gives_utc(&input[0])
+            },
+            // The results of the branches, without their conditions.
+            FunctionExpr::Sql(SqlFunction::Case) => input.iter().step_by(2).any(gives_utc),
+            FunctionExpr::Sql(
+                SqlFunction::Binary(SqlBinaryOp::Plus)
+                | SqlFunction::Coalesce
+                | SqlFunction::Greatest
+                | SqlFunction::Least,
+            )
+            | FunctionExpr::Coalesce
+            | FunctionExpr::ShiftAndFill => input.iter().any(gives_utc),
+            _ => false,
         },
+        _ => false,
     }
 }
 
