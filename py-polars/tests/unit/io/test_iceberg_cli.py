@@ -571,7 +571,8 @@ def test_cli_read_iceberg_skips_manifests(
 
 
 def test_cli_read_iceberg_filter_with_name_mapping(tmp_path: Path) -> None:
-    # A file without field IDs: the planner gets no filter.
+    # A file without field IDs, whose names now belong to other columns: its statistics
+    # are not used.
     tbl, _ = new_iceberg_table(
         tmp_path,
         schema=IcebergSchema(
@@ -707,11 +708,7 @@ def test_cli_read_iceberg_errors(tmp_path: Path) -> None:
         f"'{missing}'": ["IOError", "not found", path_of(missing).name],
         f"'{tbl.location()}'": ["IOError", "hint: give the path of a table metadata"],
         f"'{location}', snapshot_id => 1": ["'snapshot_id' is not supported in SQL"],
-        # Also with an invalid mapping: the first error is that of the planner.
-        f"'{edit_metadata(orc, set_invalid_mapping)}'": [
-            "InvalidOperationError",
-            "ORC",
-        ],
+        f"'{orc.metadata_location}'": ["InvalidOperationError", "ORC"],
         f"'{invalid_mapping}'": ["schema.name-mapping.default"],
         f"'{view}'": ["InvalidOperationError", "an Iceberg view, not of a table"],
     }.items():

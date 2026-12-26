@@ -107,6 +107,12 @@ if "polars.io_plugin.iceberg.v2" not in polars_iceberg._polars_io_plugin_ids:
             else NotImplementedError,
         )
 else:
+    # The plugin loads metadata paths, so PyIceberg's FileIO opens nothing.
+    test_scan_iceberg_metadata_path_file_cache = _xfail_copy(
+        test_scan_iceberg_metadata_path_file_cache,  # noqa: F405
+        "the plugin does not load metadata files with PyIceberg",
+        raises=AssertionError,
+    )
     # The plugin plans equality deletes of double partitions, which the PyIceberg
     # planner refuses (`pytest.raises` fails with `Failed`).
     test_scan_iceberg_equality_deletes_float_partitions = _xfail_copy(

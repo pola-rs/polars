@@ -339,6 +339,7 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
             name: dataset_provider_funcs::name,
             schema: dataset_provider_funcs::schema,
             has_tight_statistics: dataset_provider_funcs::has_tight_statistics,
+            pruning_filter: dataset_provider_funcs::pruning_filter,
             to_dataset_scan: dataset_provider_funcs::to_dataset_scan,
         });
 

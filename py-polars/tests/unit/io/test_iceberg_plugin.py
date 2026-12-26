@@ -518,13 +518,13 @@ def _plugin_scan_unsupported(*args: Any, **kwargs: Any) -> Any:
 
 
 def test_iceberg_plugin_unsupported_default_planner_falls_back(
-    metadata_path: str, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+    table: Any, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     plmonkeypatch.delenv("POLARS_ICEBERG_PLANNER")
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     plmonkeypatch.setattr(plr, "_iceberg_plugin_scan", _plugin_scan_unsupported)
     # Warnings are errors in the test suite.
-    assert_frame_equal(pl.scan_iceberg(metadata_path).collect(), TEST_DF)
+    assert_frame_equal(pl.scan_iceberg(table).collect(), TEST_DF)
     assert (
         "plugin planner unsupported, plan with PyIceberg: polars_iceberg: iceberg: "
         "unsupported: equality delete files" in capfd.readouterr().err
@@ -532,11 +532,11 @@ def test_iceberg_plugin_unsupported_default_planner_falls_back(
 
 
 def test_iceberg_plugin_unsupported_plugin_planner_raises(
-    metadata_path: str, plmonkeypatch: PlMonkeyPatch
+    table: Any, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     plmonkeypatch.setattr(plr, "_iceberg_plugin_scan", _plugin_scan_unsupported)
     with pytest.raises(NotImplementedError, match="equality delete files"):
-        pl.scan_iceberg(metadata_path).collect()
+        pl.scan_iceberg(table).collect()
 
 
 def test_iceberg_plugin_row_index(metadata_path: str) -> None:
@@ -1470,12 +1470,18 @@ def _fresh_metadata_file_cache() -> Any:
 def _scan_cache_stats(
     capfd: pytest.CaptureFixture[str], lf: pl.LazyFrame, expected: pl.DataFrame
 ) -> tuple[int, int, int] | None:
-    """Collect `lf` and return its metadata file cache (hits, misses, cached bytes)."""
+    """Collect `lf` and return its metadata file cache (hits, misses, cached bytes).
+
+    A metadata path reports its load and its plan; hits and misses are their sums.
+    """
     capfd.readouterr()
     assert_frame_equal(lf.collect(), expected, check_row_order=False)
     m = _CACHE_STATS.findall(capfd.readouterr().err)
-    assert len(m) <= 1
-    return tuple(map(int, m[0])) if m else None  # type: ignore[return-value]
+    assert len(m) <= 2
+    if not m:
+        return None
+    hits, misses, cached_bytes = zip(*(map(int, x) for x in m), strict=True)
+    return sum(hits), sum(misses), cached_bytes[-1]
 
 
 @pytest.mark.usefixtures("_fresh_metadata_file_cache")
