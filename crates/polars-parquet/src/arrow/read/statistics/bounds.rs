@@ -572,6 +572,7 @@ mod tests {
             max: None,
             null_count: None,
             distinct_count: None,
+            nan_count: None,
         };
         assert!(ParquetStatistics::deserialize(&thrift(vec![1, 2]), int32.clone()).is_err());
         let owned = ParquetStatistics::deserialize(&thrift(vec![1, 2, 3, 4]), int32).unwrap();

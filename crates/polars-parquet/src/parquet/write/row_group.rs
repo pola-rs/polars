@@ -1,11 +1,7 @@
 use std::io::Write;
 
-#[cfg(feature = "async")]
-use futures::AsyncWrite;
 use polars_parquet_format::{ColumnChunk, RowGroup};
 
-#[cfg(feature = "async")]
-use super::column_chunk::write_column_chunk_async;
 use super::column_chunk::{ColumnChunkEncryption, write_column_chunk};
 use super::page::{PageWriteSpec, is_data_page};
 use super::{DynIter, DynStreamingIterator};
@@ -143,72 +139,6 @@ where
             columns,
             total_byte_size,
             num_rows,
-            sorting_columns: None,
-            file_offset,
-            total_compressed_size: Some(total_compressed_size),
-            ordinal: ordinal.try_into().ok(),
-        },
-        specs,
-        bytes_written,
-    ))
-}
-
-#[cfg(feature = "async")]
-#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub async fn write_row_group_async<
-    'a,
-    W,
-    E, // external error any of the iterators may emit
->(
-    writer: &mut W,
-    mut offset: u64,
-    descriptors: &[ColumnDescriptor],
-    columns: DynIter<'a, std::result::Result<DynStreamingIterator<'a, CompressedPage, E>, E>>,
-    ordinal: usize,
-) -> ParquetResult<(RowGroup, Vec<Vec<PageWriteSpec>>, u64)>
-where
-    W: AsyncWrite + Unpin + Send,
-    ParquetError: From<E>,
-    E: std::error::Error,
-{
-    let column_iter = descriptors.iter().zip(columns);
-
-    let initial = offset;
-    let mut columns = vec![];
-    for (descriptor, page_iter) in column_iter {
-        let (column, page_specs, size) =
-            write_column_chunk_async(writer, offset, descriptor, page_iter?).await?;
-        offset += size;
-        columns.push((column, page_specs));
-    }
-    let bytes_written = offset - initial;
-
-    let num_rows = compute_num_rows(&columns)?;
-
-    // compute row group stats
-    let file_offset = columns
-        .first()
-        .map(|(column_chunk, _)| {
-            ColumnOffsetsMetadata::from_column_chunk(column_chunk).calc_row_group_file_offset()
-        })
-        .unwrap_or(None);
-
-    let total_byte_size = columns
-        .iter()
-        .map(|(c, _)| c.meta_data.as_ref().unwrap().total_uncompressed_size)
-        .sum();
-    let total_compressed_size = columns
-        .iter()
-        .map(|(c, _)| c.meta_data.as_ref().unwrap().total_compressed_size)
-        .sum();
-
-    let (columns, specs) = columns.into_iter().unzip();
-
-    Ok((
-        RowGroup {
-            columns,
-            total_byte_size,
-            num_rows: num_rows as i64,
             sorting_columns: None,
             file_offset,
             total_compressed_size: Some(total_compressed_size),

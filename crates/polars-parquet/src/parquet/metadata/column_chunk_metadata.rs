@@ -309,6 +309,7 @@ fn compact_stats_to_parquet(s: &CompactStatistics, footer_buf: &[u8]) -> Parquet
         min_value: s.min_value.map(|r| r.resolve(footer_buf).to_vec()),
         is_max_value_exact: s.is_max_value_exact,
         is_min_value_exact: s.is_min_value_exact,
+        nan_count: None,
     }
 }
 
