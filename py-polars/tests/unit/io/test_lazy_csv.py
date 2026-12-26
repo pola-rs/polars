@@ -1172,6 +1172,13 @@ def test_scan_csv_fetch_strategy(
     assert re.findall(r"fetch_strategy: (\w+)", capture) == [strategy]
 
 
+def _bytes_requested(capture: str) -> int:
+    return sum(
+        int(m)
+        for m in re.findall(r"^multi-scan.*total_bytes_requested=(\d+)", capture, re.M)
+    )
+
+
 @pytest.mark.write_disk
 def test_scan_csv_head_reads_ahead_progressively_30352(
     plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
@@ -1186,16 +1193,14 @@ def test_scan_csv_head_reads_ahead_progressively_30352(
     plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
     plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(chunk_size))
     plmonkeypatch.setenv("POLARS_CSV_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+    plmonkeypatch.setenv("POLARS_LOCAL_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
 
     capfd.readouterr()
     assert_frame_equal(pl.scan_csv(path).head(5).collect(), df.head(5))
     capture = capfd.readouterr().err
 
-    [line] = (x for x in capture.splitlines() if x.startswith("multi-scan"))
-    match = re.search(r"total_bytes_requested=(\d+)", line)
-    assert match is not None
     # Main fetches about the whole window for 5 rows.
-    assert int(match[1]) <= read_ahead_window // 2
+    assert _bytes_requested(capture) <= read_ahead_window // 2
 
 
 @pytest.mark.write_disk
@@ -1224,3 +1229,61 @@ def test_scan_csv_lines_progressive_slices(
             pl.scan_lines(paths[0]).slice(offset, length).collect()["line"].to_list()
             == lines[offset : offset + length]
         )
+
+
+# Debug only: release builds parse far more chunks before an early stop.
+@pytest.mark.debug
+@pytest.mark.write_disk
+def test_scan_csv_local_read_ahead_cap(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    chunk_size, n, scan_limit = 4 * 1024, 5_300, 64
+    path = tmp_path / "a.csv"
+    df = pl.select(a=pl.int_range(4 * n), b=pl.lit("x" * 50))
+    df.write_csv(path)
+    # 32 threads: a scan limit of 64 chunks, above the one per local file.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_MAX_THREADS", "32")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(chunk_size))
+    scan_var, local_var = (
+        "POLARS_CSV_CHUNK_PREFETCH_LIMIT",
+        "POLARS_LOCAL_CHUNK_PREFETCH_LIMIT",
+    )
+
+    queries: dict[str, tuple[Callable[[pl.LazyFrame], pl.LazyFrame], pl.DataFrame]] = {
+        # Past the cap, so the Progressive window reaches it.
+        "progressive": (lambda lf: lf.head(n), df.head(n)),
+        # Not pushed into the reader: Eager with an early stop.
+        "eager": (lambda lf: lf.filter(pl.col("a") >= 0).head(5), df.head(5)),
+    }
+    requested: dict[tuple[str, str], int] = {}
+    limits: dict[str, tuple[int, int]] = {}
+    # The scan's limit does not lift the local one; the local variable does.
+    for given, var in [("default", None), ("scan", scan_var), ("local", local_var)]:
+        for v in [scan_var, local_var]:
+            plmonkeypatch.delenv(v, raising=False)
+        if var is not None:
+            plmonkeypatch.setenv(var, str(scan_limit))
+        for name, (query, expected) in queries.items():
+            capfd.readouterr()
+            out = query(pl.scan_csv(path)).collect(engine="streaming")
+            capture = capfd.readouterr().err
+            assert_frame_equal(out, expected)
+            [(scan, local)] = re.findall(
+                r"prefetch_limit: (\d+), local_prefetch_limit: (\d+)", capture
+            )
+            limits[given] = (int(scan), int(local))
+            requested[given, name] = _bytes_requested(capture)
+
+    local_limit = limits["default"][1]
+    assert limits == {
+        "default": (scan_limit, local_limit),
+        "scan": (scan_limit, local_limit),
+        "local": (scan_limit, scan_limit),
+    }
+    assert local_limit < scan_limit
+    for name in queries:
+        extra = requested["local", name] - requested["default", name]
+        assert extra >= (scan_limit - local_limit) // 2 * chunk_size, name
