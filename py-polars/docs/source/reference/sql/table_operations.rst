@@ -167,39 +167,28 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 
     ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (TYPE iceberg, CATALOG 'default')
     ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
-        TYPE iceberg, URI '<address>' [, TOKEN '<token>']
+        TYPE iceberg, URI '<address>'
+        [, TOKEN '<token>'
+         | , AUTHORIZATION_TYPE 'sigv4', SIGV4_SERVICE '<service>', SIGV4_REGION '<region>']
     )
 
-* ``<warehouse>`` is the name of the warehouse in the catalog. With ``''``, the catalog uses its
-  default warehouse, if it has one.
-* ``CATALOG 'default'`` is the catalog that these environment variables name:
-
-  * ``POLARS_ICEBERG_REST_URI``: the address of the catalog.
-  * ``POLARS_ICEBERG_REST_TOKEN``: the token of the login, if the catalog requires one.
-  * ``POLARS_ICEBERG_REST_WAREHOUSE``: the warehouse to use if the statement has ``''``.
-
-  Change the address and the token together, as a new address gets the old token otherwise.
-* ``URI`` is the address of the catalog, before ``/v1/config``. The variables are not used with it.
-* ``TOKEN`` is for development and tests, as other programs may log or store the SQL text. Never put
-  your token into SQL that someone else wrote: it chooses the address that gets the token.
-* A token is not renewed: attach the catalog again with a new one and ``OR REPLACE``. It is not sent
-  over plain ``http``, except to this machine or with ``POLARS_ICEBERG_REST_ALLOW_HTTP=true``.
-* Use :meth:`SQLContext.register_catalog` for catalogs with another login, and to write.
-* Storage credentials come from the environment, as for ``read_parquet`` in SQL. Those that the
-  catalog offers are not used yet. In Python, export the credentials of an AWS profile with single
-  sign-on.
-* For S3 storage outside AWS, set ``AWS_ENDPOINT_URL``. All attached catalogs share it.
-* Attach only servers that you trust. A catalog can name any file, also one on this machine, and
-  your credentials are used to read it.
-* All reads of a table in one statement see the same state. A plan keeps that state when it runs
-  again, and cannot be serialized yet.
-* Read a snapshot with ``FOR VERSION AS OF <snapshot id>`` or ``AT (VERSION => <snapshot id>)``.
-  Branches, tags, timestamps and metadata tables are not supported.
-* Statements that change a table or list schemas and tables are refused.
-* A call fails after 60 seconds without an answer. ``POLARS_HTTP_READ_TIMEOUT_SECONDS`` changes
-  that.
-* ``IF NOT EXISTS`` keeps any catalog of that name. The default catalog stays as it is: set it with
-  :ref:`USE <use>`.
+* ``<warehouse>`` is the name of the warehouse in the catalog, or ``''`` for its default. With
+  ``CATALOG 'default'``, ``''`` takes it from ``POLARS_ICEBERG_REST_WAREHOUSE`` if that is set.
+* ``URI`` is the address of the catalog, before ``/v1/config``.
+* ``CATALOG 'default'`` takes the address from ``POLARS_ICEBERG_REST_URI`` and the token, if the catalog
+  needs one, from ``POLARS_ICEBERG_REST_TOKEN``. The options ``AUTHORIZATION_TYPE``, ``SIGV4_SERVICE``
+  and ``SIGV4_REGION`` have a variable of this form too.
+* ``TOKEN`` is for development and tests, as other programs may log the SQL text. Polars does not renew it.
+* ``AUTHORIZATION_TYPE 'sigv4'`` signs the requests with the AWS credentials of the environment or your
+  profile, for Glue (``SIGV4_SERVICE 'glue'``) and S3 Tables (``'s3tables'``). The catalog
+  sees your access key ID and session token, but not the secret key.
+* Storage credentials come from the environment, as for ``read_parquet`` in SQL. Those that the catalog
+  offers are not used yet.
+* Credentials are sent over ``https``, or to this machine. ``POLARS_ICEBERG_REST_ALLOW_HTTP=true`` also
+  allows ``http``.
+* Attach only catalogs that you trust: a catalog can name any file, also one on this machine.
+* Tables can only be read. Read a snapshot with ``FOR VERSION AS OF <snapshot id>``. Use
+  :meth:`SQLContext.register_catalog` to write.
 
 **Example:**
 
@@ -210,6 +199,12 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 
     ATTACH 'sales' AS prod (TYPE iceberg, CATALOG 'default')
     SELECT * FROM prod.public.orders
+
+    ATTACH '<account number>' AS glue (
+        TYPE iceberg, URI 'https://glue.eu-west-1.amazonaws.com/iceberg',
+        AUTHORIZATION_TYPE 'sigv4', SIGV4_SERVICE 'glue', SIGV4_REGION 'eu-west-1'
+    )
+    SELECT * FROM glue.sales.orders
 
 .. _call:
 
@@ -829,7 +824,8 @@ DETACH
 ------
 Detach a catalog attached with :ref:`ATTACH <attach>`. If it is the default catalog, there is no
 default catalog after it. A catalog attached with :meth:`SQLContext.register_catalog` is detached
-with :meth:`SQLContext.unregister_catalog`.
+with :meth:`SQLContext.unregister_catalog`. A lazy query that you made before keeps
+using the catalog and its login.
 
 .. code-block:: sql
 

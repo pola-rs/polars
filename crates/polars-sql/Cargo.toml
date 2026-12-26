@@ -46,6 +46,7 @@ binary_encoding = ["polars-lazy/binary_encoding"]
 bitwise = ["polars-lazy/bitwise"]
 # `ATTACH` of Iceberg REST catalogs.
 iceberg-rest = ["polars-catalog/rest"]
+aws = ["polars-catalog/aws"]
 # `read_csv` parses dates by default, which needs the temporal dtypes.
 csv = ["polars-lazy/csv", "polars-io/csv", "polars-io/temporal"]
 diagonal_concat = ["polars-lazy/diagonal_concat"]

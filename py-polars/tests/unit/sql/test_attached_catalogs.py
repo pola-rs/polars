@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -86,6 +87,20 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServ
         "POLARS_ICEBERG_REST_TOKEN",
         "POLARS_ICEBERG_REST_WAREHOUSE",
         "POLARS_ICEBERG_REST_ALLOW_HTTP",
+        "POLARS_ICEBERG_REST_AUTHORIZATION_TYPE",
+        "POLARS_ICEBERG_REST_SIGV4_SERVICE",
+        "POLARS_ICEBERG_REST_SIGV4_REGION",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_ROLE_ARN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SKIP_SIGNATURE",
+        "AWS_ENDPOINT_URL_STS",
+        "AWS_METADATA_ENDPOINT",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
     ]:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no_config"))
@@ -489,6 +504,9 @@ def test_ownership(server: RestServer, tmp_path: Path) -> None:
     assert ctx._ctxt.current_catalog() is None
 
 
+SIGV4 = "(TYPE iceberg, URI 'https://h', AUTHORIZATION_TYPE"
+
+
 @pytest.mark.parametrize(
     ("options", "message"),
     [
@@ -509,6 +527,15 @@ def test_ownership(server: RestServer, tmp_path: Path) -> None:
         ("(TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')", "_ALLOW_HTTP=true"),
         ("(TYPE iceberg, CLIENT_SECRET 's3cr3t')", "not support CLIENT_SECRET"),
         ("(TYPE iceberg, REGION 's3cr3t')", "unknown ATTACH option 'REGION'"),
+        (f"{SIGV4} 's3cr3t')", "takes 'sigv4' or 'none'"),
+        (f"{SIGV4} 'sigv4')", "needs SIGV4_SERVICE, .*_REST_SIGV4_SERVICE"),
+        (f"{SIGV4} 'sigv4', SIGV4_SERVICE 'glue')", "needs SIGV4_REGION"),
+        (f"{SIGV4} 'sigv4', TOKEN 's3cr3t')", "combined with TOKEN"),
+        (f"{SIGV4} 'none', SIGV4_REGION 'x')", "need AUTHORIZATION_TYPE 'sigv4'"),
+        (
+            f"{SIGV4} 'sigv4', SIGV4_SERVICE 's3cr3t/', SIGV4_REGION 'x')",
+            "are names such as",
+        ),
         ("(TYPE iceberg, URI = 's3cr3t')", "invalid ATTACH statement"),
         ("(TYPE iceberg, 's3cr3t' TOKEN)", "invalid ATTACH statement"),
     ],
@@ -759,3 +786,133 @@ def test_aws_profile_through_boto3(
         config_context.set_default_credential_provider(None)
         with pytest.raises(ComputeError, match="`credential_process`"):
             keys(attached(server), sql)
+
+
+def check_signature(url: str, headers: dict[str, str], key: str, secret: str) -> None:
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    scope, signed, signature = re.findall(r"=([^,]+)", headers["authorization"])
+    key_id, _, region, service, _ = scope.split("/")
+    assert (key_id, region, service) == (key, "eu-west-1", "glue")
+    assert "accept" in signed.split(";")
+    request = AWSRequest(
+        "GET", url, headers={name: headers[name] for name in signed.split(";")}
+    )
+    request.context["timestamp"] = headers["x-amz-date"]
+    auth = SigV4Auth(Credentials(key, secret), service, region)
+    text = auth.string_to_sign(request, auth.canonical_request(request))
+    assert auth.signature(text, request) == signature
+
+
+def test_sigv4(server: RestServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    server.create(["a b", "c", "x/%é"], kv([1]))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET)
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "token")
+    options = "AUTHORIZATION_TYPE 'SigV4', SIGV4_SERVICE 'glue'"
+    ctx = pl.SQLContext()
+    ctx.execute(
+        f"ATTACH 'arn:x/y z' AS c (TYPE iceberg, URI '{server.uri}', {options}, "
+        "SIGV4_REGION 'eu-west-1')"
+    )
+    # The same, from the environment. An option wins.
+    monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+    monkeypatch.setenv("POLARS_ICEBERG_REST_SIGV4_SERVICE", "other")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_SIGV4_REGION", "eu-west-1")
+    ctx.execute(f"ATTACH 'arn:x/y z' AS d (TYPE iceberg, CATALOG 'default', {options})")
+    sql = 'SELECT k FROM c."a b".c."x/%é" JOIN d."a b".c."x/%é" AS d USING (k)'
+    lf = ctx.execute(sql)
+    assert lf.collect().item() == 1
+    assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+    # One catalog: two requests.
+    assert len(server.log) == 2
+    for uri, headers in zip(server.log, server.headers, strict=True):
+        assert headers["x-amz-security-token"] == "token"
+        check_signature(server.origin + uri, headers, "key", SECRET)
+
+    server.on_request = lambda _: error(403, "key")
+    with pytest.raises(ComputeError, match="denies access to this table") as e:
+        ctx.execute(sql, eager=True)
+    assert "service 'glue' in 'eu-west-1'" in str(e.value)
+    assert "ATTACH OR REPLACE" not in str(e.value)
+    # Another key may be of another account.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "new")
+    with pytest.raises(ComputeError, match="again with ATTACH OR REPLACE"):
+        ctx.execute(sql, eager=True)
+    assert not any("=new/" in (login or "") for login in server.logins)
+    # A type in SQL leaves out the token and the other variables.
+    server.on_request = None
+    monkeypatch.setenv("POLARS_ICEBERG_REST_AUTHORIZATION_TYPE", "sigv4")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", SECRET)
+    ctx.execute(
+        "ATTACH 'w' AS e (TYPE iceberg, CATALOG 'default', AUTHORIZATION_TYPE 'none')"
+    )
+    sql = 'SELECT k FROM e."a b".c."x/%é"'
+    assert ctx.execute(sql, eager=True).item() == 1
+    assert server.logins[-1] is None
+    with pytest.raises(SQLInterfaceError, match="TOKEN or POLARS_ICEBERG_REST_TOKEN"):
+        ctx.execute("ATTACH 'w' AS f (TYPE iceberg, CATALOG 'default')")
+
+
+def test_sigv4_signs_each_try(
+    server: RestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    # The keys of a profile that only boto3 reads.
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps({"Version": 1, "AccessKeyId": "key", "SecretAccessKey": SECRET})
+    )
+    program = f"print(open('{credentials.as_posix()}').read())"
+    config = tmp_path / "config"
+    config.write_text(
+        f'[profile p]\ncredential_process = "{sys.executable}" -c "{program}"\n'
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")  # As if not set.
+    monkeypatch.setenv("AWS_SKIP_SIGNATURE", "true")  # Only for S3.
+    ctx = pl.SQLContext()
+    ctx.execute(
+        f"ATTACH 'w' AS c (TYPE iceberg, URI '{server.uri}', AUTHORIZATION_TYPE "
+        "'sigv4', SIGV4_SERVICE 'glue', SIGV4_REGION 'eu-west-1')"
+    )
+    # Never with another login.
+    for name in ["AWS_PROFILE", "AWS_ACCESS_KEY_ID"]:
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "other")
+            with pytest.raises(ComputeError, match="another AWS login than at ATTACH"):
+                keys(ctx, "SELECT k FROM c.ns.t")
+    assert server.log == []
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+
+    def on_request(uri: str) -> tuple[int, dict[str, str], str] | None:
+        if len(server.log) == 1:
+            return error(503, "X")
+        if "moved" not in uri and "config" in uri:
+            return 307, {"Location": f"{uri}&moved=1"}, ""
+        return None
+
+    server.on_request = on_request
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    assert len(server.log) == 4
+    for uri, headers in zip(server.log, server.headers, strict=True):
+        check_signature(server.origin + uri, headers, "key", SECRET)
+    # A refusal looks for other keys.
+    new = {"Version": 1, "AccessKeyId": "new", "SecretAccessKey": SECRET}
+    credentials.write_text(json.dumps(new))
+    server.on_request = lambda _: (
+        error(419, "X") if "=key/" in (server.logins[-1] or "") else None
+    )
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    before, after = server.logins[-2:]
+    assert "=key/" in (before or "")
+    assert "=new/" in (after or "")
+    check_signature(server.origin + server.log[-1], server.headers[-1], "new", SECRET)
+    # It tells when that fails.
+    credentials.unlink()
+    server.on_request = lambda _: error(403, "X")
+    with pytest.raises(ComputeError, match="Loading them again failed"):
+        keys(ctx, "SELECT k FROM c.ns.t")

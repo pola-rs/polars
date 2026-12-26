@@ -187,6 +187,19 @@ impl DefaultCredentialProvider {
             None => Ok(None),
         }
     }
+
+    /// The options that find the AWS login for requests other than to S3.
+    #[cfg(feature = "cloud")]
+    pub fn aws_login_options(&self) -> CloudOptions {
+        // Also with `AWS_SKIP_SIGNATURE`, which is about S3.
+        let provider = match self {
+            Self::Disabled => None,
+            Self::Auto => {
+                AutoInitConfig::for_path("s3://signer/").map(PlCredentialProvider::AutoInit)
+            },
+        };
+        CloudOptions::default().with_credential_provider(provider)
+    }
 }
 
 /// Whether the environment has a login or endpoint for `config` that is lost with Python's provider.
@@ -630,7 +643,7 @@ impl CloudOptions {
         error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
-    ) -> PolarsResult<impl object_store::ObjectStore> {
+    ) -> PolarsResult<object_store::aws::AmazonS3> {
         use object_store::client::ReqwestConnector;
 
         use super::credential_provider::IntoCredentialProvider;

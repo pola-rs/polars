@@ -10,6 +10,9 @@ const ATTACH_USAGE: &str = "ATTACH '<warehouse>' AS <name> (TYPE iceberg, URI '<
 const REST_URI: &str = "POLARS_ICEBERG_REST_URI";
 const REST_TOKEN: &str = "POLARS_ICEBERG_REST_TOKEN";
 const REST_WAREHOUSE: &str = "POLARS_ICEBERG_REST_WAREHOUSE";
+const REST_AUTHORIZATION_TYPE: &str = "POLARS_ICEBERG_REST_AUTHORIZATION_TYPE";
+const REST_SIGV4_SERVICE: &str = "POLARS_ICEBERG_REST_SIGV4_SERVICE";
+const REST_SIGV4_REGION: &str = "POLARS_ICEBERG_REST_SIGV4_REGION";
 
 pub(crate) enum AttachStatement {
     Attach(Attach),
@@ -136,12 +139,18 @@ impl Attach {
         let mut uri = None;
         let mut token = None;
         let mut catalog = None;
+        let mut authorization_type = None;
+        let mut service = None;
+        let mut region = None;
         for (key, value) in &self.options {
             let slot = match key.as_str() {
                 "TYPE" => &mut kind,
                 "URI" => &mut uri,
                 "TOKEN" => &mut token,
                 "CATALOG" => &mut catalog,
+                "AUTHORIZATION_TYPE" => &mut authorization_type,
+                "SIGV4_SERVICE" => &mut service,
+                "SIGV4_REGION" => &mut region,
                 "ENDPOINT" => polars_bail!(
                     SQLInterface: "ATTACH has no option ENDPOINT; give the address of the catalog with URI"
                 ),
@@ -150,11 +159,11 @@ impl Attach {
                 ),
                 "SECRET" | "CREDENTIAL" | "CLIENT_ID" | "CLIENT_SECRET" | "PASSWORD" => {
                     polars_bail!(
-                        SQLInterface: "ATTACH does not support {key}; a catalog without a login, or with a token, can be attached"
+                        SQLInterface: "ATTACH does not support {key}; a login is a TOKEN or AUTHORIZATION_TYPE 'sigv4'"
                     )
                 },
                 _ => polars_bail!(
-                    SQLInterface: "unknown ATTACH option '{key}'; valid options are TYPE, URI, TOKEN and CATALOG"
+                    SQLInterface: "unknown ATTACH option '{key}'; valid options are TYPE, URI, TOKEN, CATALOG, AUTHORIZATION_TYPE, SIGV4_SERVICE and SIGV4_REGION"
                 ),
             };
             polars_ensure!(
@@ -169,30 +178,34 @@ impl Attach {
             Some(_) => polars_bail!(SQLInterface: "unsupported ATTACH TYPE; supported is iceberg"),
             None => polars_bail!(SQLInterface: "ATTACH needs a TYPE; write `{ATTACH_USAGE}`"),
         }
-        let (uri, token, warehouse) = match (
+        let options = AccessOptions {
+            token: literal("TOKEN", token)?.map(str::to_string),
+            authorization_type: literal("AUTHORIZATION_TYPE", authorization_type)?
+                .map(str::to_string),
+            service: literal("SIGV4_SERVICE", service)?.map(str::to_string),
+            region: literal("SIGV4_REGION", region)?.map(str::to_string),
+        };
+        let (uri, warehouse, options) = match (
             literal("URI", uri)?,
-            literal("TOKEN", token)?,
+            options.token.is_some(),
             literal("CATALOG", catalog)?,
         ) {
-            (Some(uri), token, None) => (rest_uri(uri)?, token.map(str::to_string), None),
-            (None, None, Some("default")) => default_catalog(self.warehouse.is_empty())?,
-            (None, None, Some(_)) => polars_bail!(
+            (Some(uri), _, None) => (rest_uri(uri)?, None, options),
+            (None, false, Some("default")) => default_catalog(self.warehouse.is_empty(), options)?,
+            (None, false, Some(_)) => polars_bail!(
                 SQLInterface: "the ATTACH option CATALOG takes only 'default', the catalog of {REST_URI}"
             ),
             (Some(_), _, Some(_)) => polars_bail!(
                 SQLInterface: "the ATTACH options URI and CATALOG cannot be combined"
             ),
-            (None, Some(_), Some(_)) => polars_bail!(
+            (None, true, Some(_)) => polars_bail!(
                 SQLInterface: "the ATTACH options TOKEN and CATALOG cannot be combined; the token of CATALOG 'default' is in {REST_TOKEN}"
             ),
             (None, _, None) => polars_bail!(
                 SQLInterface: "ATTACH needs the address of the catalog; write `{ATTACH_USAGE}`, or CATALOG 'default' for the catalog of {REST_URI}"
             ),
         };
-        let login = match token {
-            Some(token) => Some(Login::bearer(&token)?),
-            None => None,
-        };
+        let login = options.login()?;
         let warehouse = match self.warehouse.as_str() {
             "" => warehouse,
             warehouse => Some(warehouse.to_string()),
@@ -202,6 +215,49 @@ impl Attach {
             warehouse: warehouse.map(PlSmallStr::from_string),
             login,
         })
+    }
+}
+
+/// The login options, of the statement or the environment.
+struct AccessOptions {
+    token: Option<String>,
+    authorization_type: Option<String>,
+    service: Option<String>,
+    region: Option<String>,
+}
+
+impl AccessOptions {
+    fn login(&self) -> PolarsResult<Option<Login>> {
+        let kind = (self.authorization_type.as_ref()).map(|kind| kind.to_ascii_lowercase());
+        let is_sigv4 = match kind.as_deref() {
+            None => false,
+            Some(kind @ ("none" | "sigv4")) => {
+                polars_ensure!(
+                    self.token.is_none(),
+                    SQLInterface: "AUTHORIZATION_TYPE '{kind}' cannot be combined with TOKEN or {REST_TOKEN}"
+                );
+                kind == "sigv4"
+            },
+            Some(_) => polars_bail!(
+                SQLInterface: "AUTHORIZATION_TYPE takes 'sigv4' or 'none'; a token needs no type"
+            ),
+        };
+        match (is_sigv4, &self.service, &self.region) {
+            (true, Some(service), Some(region)) => Login::sigv4(service, region).map(Some),
+            (true, service, _) => {
+                let (option, variable, example) = match service {
+                    None => ("SIGV4_SERVICE", REST_SIGV4_SERVICE, "glue' or 's3tables"),
+                    Some(_) => ("SIGV4_REGION", REST_SIGV4_REGION, "eu-west-1"),
+                };
+                polars_bail!(
+                    SQLInterface: "AUTHORIZATION_TYPE 'sigv4' needs {option}, such as '{example}', or {variable} for CATALOG 'default'"
+                )
+            },
+            (false, None, None) => self.token.as_deref().map(Login::bearer).transpose(),
+            (false, ..) => polars_bail!(
+                SQLInterface: "SIGV4_SERVICE and SIGV4_REGION need AUTHORIZATION_TYPE 'sigv4'"
+            ),
+        }
     }
 }
 
@@ -215,26 +271,44 @@ fn literal<'a>(key: &str, value: Option<&'a OptionValue>) -> PolarsResult<Option
     }
 }
 
-/// The address, token and, if needed, warehouse of the environment. Errors name variables, not
-/// values.
+/// The catalog of the environment, where `options` win. Errors do not quote values.
 fn default_catalog(
     needs_warehouse: bool,
-) -> PolarsResult<(PlSmallStr, Option<String>, Option<String>)> {
+    options: AccessOptions,
+) -> PolarsResult<(PlSmallStr, Option<String>, AccessOptions)> {
     let var = |name| match std::env::var_os(name).map(|value| value.into_string()) {
         None => Ok(None),
         Some(Ok(value)) if !value.is_empty() => Ok(Some(value)),
         Some(_) => polars_bail!(SQLInterface: "{name} is set, but empty or not valid text"),
     };
-    let (uri, token) = (var(REST_URI)?, var(REST_TOKEN)?);
-    let warehouse = match needs_warehouse {
-        true => var(REST_WAREHOUSE)?,
-        false => None,
-    };
-    let Some(uri) = uri else {
+    let Some(uri) = var(REST_URI)? else {
         polars_bail!(
             SQLInterface: "CATALOG 'default' needs the address of the catalog in {REST_URI}"
         );
     };
     let uri = rest_uri(&uri).map_err(|e| e.wrap_msg(|msg| format!("{REST_URI}: {msg}")))?;
-    Ok((uri, token, warehouse))
+    let or_var = |option: Option<String>, name| match option {
+        None => var(name),
+        option => Ok(option),
+    };
+    // A type in SQL leaves out what the environment has for another one.
+    let sql_type = (options.authorization_type.as_deref()).map(str::to_ascii_lowercase);
+    let sigv4_var = |option, name| match sql_type.as_deref() {
+        None | Some("sigv4") => or_var(option, name),
+        Some(_) => Ok(option),
+    };
+    let options = AccessOptions {
+        token: match sql_type {
+            None => var(REST_TOKEN)?,
+            Some(_) => None,
+        },
+        service: sigv4_var(options.service, REST_SIGV4_SERVICE)?,
+        region: sigv4_var(options.region, REST_SIGV4_REGION)?,
+        authorization_type: or_var(options.authorization_type, REST_AUTHORIZATION_TYPE)?,
+    };
+    let warehouse = match needs_warehouse {
+        true => var(REST_WAREHOUSE)?,
+        false => None,
+    };
+    Ok((uri, warehouse, options))
 }

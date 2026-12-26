@@ -38,6 +38,7 @@ rest = [
   "dep:serde_json",
   "dep:tokio",
 ]
+aws = ["polars-io?/aws"]
 
 [lints]
 workspace = true
