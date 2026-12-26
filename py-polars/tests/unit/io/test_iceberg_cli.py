@@ -593,6 +593,40 @@ def test_cli_read_iceberg_filter_with_name_mapping(tmp_path: Path) -> None:
     assert_frame_equal(query(f"SELECT * FROM {scan} WHERE a = 11"), expect)
 
 
+def test_cli_read_iceberg_reused_name_30689(tmp_path: Path) -> None:
+    tbl, _ = new_iceberg_table(
+        tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
+    )
+    path = tmp_path / "no-field-ids.parquet"
+    pq.write_table(pa.table({"a": [1, 2]}), path)
+    tbl.add_files([format_file_uri_iceberg(path)])
+    with tbl.update_schema() as update:
+        update.rename_column("a", "b")
+    aggregates = "SELECT MAX(b) AS m, COUNT(b) AS n FROM"
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    # From the statistics, as the file is not there.
+    content = path.read_bytes()
+    path.unlink()
+    assert query(f"{aggregates} {scan}").row(0) == (2, 2)
+    path.write_bytes(content)
+    # The file has the new `a` now, but its statistics are those of `b`.
+    with tbl.update_schema() as update:
+        update.add_column("a", LongType())
+    scan = f"read_iceberg('{tbl.metadata_location}')"
+    assert query(f"{aggregates} {scan}").row(0) == (None, 0)
+    assert query(f"SELECT a FROM {scan} WHERE b IS NULL")["a"].to_list() == [1, 2]
+
+    # Metadata of format version 1 can have only the current schema.
+    def edit(metadata: Any) -> None:
+        metadata["schema"] = metadata.pop("schemas")[-1]
+        metadata["partition-spec"] = []
+        metadata["format-version"] = 1
+        del metadata["current-schema-id"]
+
+    scan = f"read_iceberg('{edit_metadata(tbl, edit)}')"
+    assert query(f"{aggregates} {scan}").row(0) == (None, 0)
+
+
 def test_cli_read_iceberg_filters_keep_rows(tmp_path: Path) -> None:
     """Skipping files by a filter never changes the rows."""
     schema = IcebergSchema(
