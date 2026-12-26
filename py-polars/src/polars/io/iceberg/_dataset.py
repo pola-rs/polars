@@ -4,6 +4,7 @@ import copy
 import os
 import threading
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -59,6 +60,9 @@ from polars.io.scan_options.cast_options import ScanCastOptions
 from polars.meta.index_type import get_index_type
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from uuid import UUID
+
     import pyiceberg.catalog
     import pyiceberg.schema
     import pyiceberg.table
@@ -73,6 +77,25 @@ if TYPE_CHECKING:
     )
     from polars.io.iceberg._time_travel import TableVersion
     from polars.lazyframe.frame import LazyFrame
+
+_TABLE_READS: dict[int, set[UUID]] = {}
+
+
+@contextmanager
+def table_reads() -> Iterator[set[UUID]]:
+    """The uuids of the Iceberg tables that queries read meanwhile, on any thread."""
+    reads: set[UUID] = set()
+    _TABLE_READS[id(reads)] = reads
+    try:
+        yield reads
+    finally:
+        del _TABLE_READS[id(reads)]
+
+
+def _record_read(table_uuid: UUID) -> None:
+    for reads in list(_TABLE_READS.values()):
+        reads.add(table_uuid)
+
 
 # Iceberg v3 row lineage columns, with their reserved field IDs.
 ROW_ID = "_row_id"
@@ -510,6 +533,7 @@ class IcebergScanResolver:
         pyarrow_predicate: str | None = None,
     ) -> tuple[LazyFrame, str] | None:
         """Construct a LazyFrame scan."""
+        _record_read(self.table.get().metadata.table_uuid)
         names = self._file_position_names() or ()
         # Computed by the scan, not read from the table.
         if names:

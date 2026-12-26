@@ -10,11 +10,19 @@ from polars._utils.logging import eprint, verbose
 from polars.exceptions import InvalidOperationError
 from polars.io.cloud._utils import NoPickleOption
 from polars.io.iceberg._catalog_resolver import catalog_from
-from polars.io.iceberg._dataset import _load_catalog_table, _reusable_catalog
-from polars.lazyframe.resolver._resolver import LazyFrameResolver
+from polars.io.iceberg._dataset import (
+    _load_catalog_table,
+    _record_read,
+    _reusable_catalog,
+)
+from polars.lazyframe.resolver._resolver import (
+    LazyFrameResolver,
+    ResolvedLazyFrameProps,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from uuid import UUID
 
     import pyiceberg.catalog
     import pyiceberg.table
@@ -22,10 +30,7 @@ if TYPE_CHECKING:
     import polars as pl
     from polars._typing import SchemaDict
     from polars.io.iceberg._dataset import IcebergCatalogConfig
-    from polars.lazyframe.resolver._resolver import (
-        FilterExpr,
-        ResolvedLazyFrameProps,
-    )
+    from polars.lazyframe.resolver._resolver import FilterExpr
 
 # The tables of PyIceberg's `Table.inspect`.
 METADATA_TABLES = frozenset(
@@ -81,8 +86,8 @@ class IcebergMetadataTableResolver(LazyFrameResolver):
     catalog_config: IcebergCatalogConfig | str
     catalog_: NoPickleOption[pyiceberg.catalog.Catalog]
     display_name: str
-    # Loaded once, shared by schema() and resolve_lazyframe()
-    resolved_: NoPickleOption[pl.LazyFrame] = field(
+    # Loaded once with the table's uuid, shared by schema() and resolve_lazyframe()
+    resolved_: NoPickleOption[tuple[UUID, pl.LazyFrame]] = field(
         default_factory=lambda: NoPickleOption(None)
     )
     lock_: threading.Lock = field(default_factory=threading.Lock, compare=False)
@@ -109,7 +114,7 @@ class IcebergMetadataTableResolver(LazyFrameResolver):
         filter_columns: list[str],  # noqa: ARG002
         filter_drop_columns_idx: int | None,  # noqa: ARG002
         existing_resolved_version_key: str | None,  # noqa: ARG002
-    ) -> pl.LazyFrame | tuple[pl.LazyFrame | None, ResolvedLazyFrameProps]:
+    ) -> tuple[pl.LazyFrame, ResolvedLazyFrameProps]:
         """Return the metadata table."""
         lf = self._resolve()
         # An early cut. The caller still applies these and the filters.
@@ -117,7 +122,8 @@ class IcebergMetadataTableResolver(LazyFrameResolver):
             lf = lf.head(limit)
         if projection is not None:
             lf = lf.select(projection) if projection else lf.drop("*")
-        return lf
+        # a version makes every collect call this
+        return lf, ResolvedLazyFrameProps(version_key="loaded")
 
     def cse_eq(self, other: object) -> bool:
         # Only itself: another resolver may have loaded another snapshot.
@@ -126,12 +132,14 @@ class IcebergMetadataTableResolver(LazyFrameResolver):
     def _resolve(self) -> pl.LazyFrame:
         """Return the frame, loading it at the first call."""
         with self.lock_:
-            if (lf := self.resolved_.get()) is None:
-                lf = self._load()
-                self.resolved_.set(lf)
-            return lf
+            if (resolved := self.resolved_.get()) is None:
+                resolved = self._load()
+                self.resolved_.set(resolved)
+        table_uuid, lf = resolved
+        _record_read(table_uuid)
+        return lf
 
-    def _load(self) -> pl.LazyFrame:
+    def _load(self) -> tuple[UUID, pl.LazyFrame]:
         """Load the table and read its metadata table."""
         from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
 
@@ -150,7 +158,8 @@ class IcebergMetadataTableResolver(LazyFrameResolver):
                 f"IcebergMetadataTableResolver: {self.display_name}: "
                 f"metadata table {self.metadata_table!r}"
             )
-        return _metadata_frame(table, self.metadata_table, self.display_name)
+        lf = _metadata_frame(table, self.metadata_table, self.display_name)
+        return table.metadata.table_uuid, lf
 
 
 def _metadata_frame(
