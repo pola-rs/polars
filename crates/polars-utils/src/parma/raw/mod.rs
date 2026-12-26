@@ -499,7 +499,7 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
 
     fn try_find_or_insert_impl<E>(
         &self,
-        orig_probe_alloc: *mut AllocHeader<K, V>,
+        mut orig_probe_alloc: *mut AllocHeader<K, V>,
         mut prober: Prober,
         hash: usize,
         key: &K,
@@ -512,93 +512,101 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                 EntryHeader::free(p);
             });
 
-            let alloc = self.start_insert_attempt();
-            if alloc != orig_probe_alloc {
-                prober = Prober::new(hash);
-            }
-
-            let header = &*alloc;
-            let claim = DropGuard::new((), |()| {
-                header.abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
-            });
-
-            let tags = header.tags(alloc);
-            let entries = header.entries(alloc);
-            let group_mask = TagGroup::idx_mask(header.num_entries);
-            let mut needle = TagGroup::all_occupied(hash);
-
-            'probe_loop: loop {
-                let group_idx = prober.get() & group_mask;
-                let mut tag_group = TagGroup::load(tags.get_unchecked(group_idx));
-                let matches = tag_group.matches(&mut needle);
-                let empties = tag_group.empties();
-                let mut insert_locs = matches | empties;
-                while insert_locs.has_matches() {
-                    let idx_in_group = insert_locs.get();
-
-                    // Insert a new tag if this insert location.
-                    if empties.has_match_at(idx_in_group) {
-                        if !tags.get_unchecked(group_idx).try_occupy(
-                            &mut tag_group,
-                            idx_in_group,
-                            hash,
-                        ) {
-                            continue 'probe_loop;
-                        }
-                    }
-
-                    let entry_idx = size_of::<TagGroup>() * group_idx + idx_in_group;
-                    let entry = entries.get_unchecked(entry_idx);
-                    let mut entry_ptr = entry.load(Ordering::Acquire);
-                    if entry_ptr.addr() == UNCLAIMED {
-                        // Try to claim this entry.
-                        match entry.compare_exchange(
-                            entry_ptr,
-                            *new_entry,
-                            Ordering::Release,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => {
-                                DropGuard::dismiss(claim);
-                                let new_entry_ptr = DropGuard::dismiss(new_entry);
-                                header.finish_claim_attempt(
-                                    &self.alloc_lock,
-                                    &self.waiting_for_alloc,
-                                );
-                                return self.try_init_entry_val(hash, header, new_entry_ptr, val_f);
-                            },
-                            Err(ev) => entry_ptr = ev,
-                        }
-                    }
-
-                    // We couldn't claim the entry, see if our key is the same as
-                    // whoever claimed this entry, assuming it's not deleted.
-                    if entry_ptr.addr() != DELETED {
-                        let state = (*EntryHeader::state_ptr(entry_ptr)).load(Ordering::Acquire);
-                        if state.addr() & DELETE_BIT == 0
-                            && eq(K::get(EntryHeader::key_ptr(entry_ptr)))
-                        {
-                            // Give up our claim before waiting: the other thread's `val_f` may
-                            // need a rehash, which waits for all open claims.
-                            drop(claim);
-                            if EntryHeader::wait_for_init(
-                                entry_ptr,
-                                &self.init_lock,
-                                &self.waiting_for_init,
-                            ) {
-                                return Ok(entry_ptr);
-                            }
-
-                            // The entry was deleted, try again with a new claim.
-                            return self
-                                .try_find_or_insert_impl(alloc, prober, hash, key, val_f, eq);
-                        }
-                    }
-
-                    insert_locs.advance();
+            'claim_loop: loop {
+                let alloc = self.start_insert_attempt();
+                if alloc != orig_probe_alloc {
+                    orig_probe_alloc = alloc;
+                    prober = Prober::new(hash);
                 }
 
-                prober.advance();
+                let header = &*alloc;
+                let claim = DropGuard::new((), |()| {
+                    header.abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
+                });
+
+                let tags = header.tags(alloc);
+                let entries = header.entries(alloc);
+                let group_mask = TagGroup::idx_mask(header.num_entries);
+                let mut needle = TagGroup::all_occupied(hash);
+
+                'probe_loop: loop {
+                    let group_idx = prober.get() & group_mask;
+                    let mut tag_group = TagGroup::load(tags.get_unchecked(group_idx));
+                    let matches = tag_group.matches(&mut needle);
+                    let empties = tag_group.empties();
+                    let mut insert_locs = matches | empties;
+                    while insert_locs.has_matches() {
+                        let idx_in_group = insert_locs.get();
+
+                        // Insert a new tag if this insert location.
+                        if empties.has_match_at(idx_in_group) {
+                            if !tags.get_unchecked(group_idx).try_occupy(
+                                &mut tag_group,
+                                idx_in_group,
+                                hash,
+                            ) {
+                                continue 'probe_loop;
+                            }
+                        }
+
+                        let entry_idx = size_of::<TagGroup>() * group_idx + idx_in_group;
+                        let entry = entries.get_unchecked(entry_idx);
+                        let mut entry_ptr = entry.load(Ordering::Acquire);
+                        if entry_ptr.addr() == UNCLAIMED {
+                            // Try to claim this entry.
+                            match entry.compare_exchange(
+                                entry_ptr,
+                                *new_entry,
+                                Ordering::Release,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    DropGuard::dismiss(claim);
+                                    let new_entry_ptr = DropGuard::dismiss(new_entry);
+                                    header.finish_claim_attempt(
+                                        &self.alloc_lock,
+                                        &self.waiting_for_alloc,
+                                    );
+                                    return self.try_init_entry_val(
+                                        hash,
+                                        header,
+                                        new_entry_ptr,
+                                        val_f,
+                                    );
+                                },
+                                Err(ev) => entry_ptr = ev,
+                            }
+                        }
+
+                        // We couldn't claim the entry, see if our key is the same as
+                        // whoever claimed this entry, assuming it's not deleted.
+                        if entry_ptr.addr() != DELETED {
+                            let state =
+                                (*EntryHeader::state_ptr(entry_ptr)).load(Ordering::Acquire);
+                            if state.addr() & DELETE_BIT == 0
+                                && eq(K::get(EntryHeader::key_ptr(entry_ptr)))
+                            {
+                                // Give up our claim before waiting: the other thread's `val_f` may
+                                // need a rehash, which waits for all open claims.
+                                drop(claim);
+                                if EntryHeader::wait_for_init(
+                                    entry_ptr,
+                                    &self.init_lock,
+                                    &self.waiting_for_init,
+                                ) {
+                                    return Ok(entry_ptr);
+                                }
+
+                                // The entry was deleted, try again with a new claim.
+                                continue 'claim_loop;
+                            }
+                        }
+
+                        insert_locs.advance();
+                    }
+
+                    prober.advance();
+                }
             }
         }
     }
