@@ -206,9 +206,22 @@ def range_to_series(
     return range.alias(name)
 
 
-def range_to_slice(rng: range) -> slice:
-    """Return the given range as an equivalent slice."""
-    return slice(rng.start, rng.stop, rng.step)
+def range_to_slice(rng: range) -> slice | list[int]:
+    """
+    Return the given range as an equivalent slice.
+
+    A slice reads a negative start or stop as counting from the end, which a range
+    does not. When the slice would select different positions, the positions are
+    returned as a list instead.
+    """
+    start, stop, step = rng.start, rng.stop, rng.step
+    if start >= 0 and stop >= 0:
+        return slice(start, stop, step)
+    if rng and min(rng[0], rng[-1]) >= 0:
+        # a range that counts down and ends below position 0 still only visits
+        # non-negative positions: run the slice to the first position
+        return slice(start, None, step)
+    return list(rng)
 
 
 def _in_notebook() -> bool:
