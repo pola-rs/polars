@@ -62,7 +62,8 @@ fn wrapping_sum_with_mask_scalar<T: Zero + WrappingAdd + Copy>(vals: &[T], mask:
         .fold(T::zero(), |a, b| a.wrapping_add(&b))
 }
 
-fn wrapping_sum_with_mask_scalar_upcast<T, S>(vals: &[T], mask: &BitMask) -> S
+/// The sum of the values whose bit is set in `mask`, widened to `S`.
+pub fn wrapping_sum_with_mask_upcast<T, S>(vals: &[T], mask: &BitMask) -> S
 where
     T: NativeType + Zero + Into<S>,
     S: Zero + WrappingAdd + Copy,
@@ -194,7 +195,7 @@ where
 {
     let validity = arr.validity().filter(|_| arr.null_count() > 0);
     if let Some(mask) = validity {
-        wrapping_sum_with_mask_scalar_upcast(arr.values(), &BitMask::from_bitmap(mask))
+        wrapping_sum_with_mask_upcast(arr.values(), &BitMask::from_bitmap(mask))
     } else {
         arr.values()
             .iter()
