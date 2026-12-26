@@ -273,17 +273,65 @@ fn is_true(value: &str) -> bool {
 
 /// Whether the HTTP client and the signer of object store can parse `url`.
 #[cfg(feature = "aws")]
-fn is_url(url: &str) -> bool {
+pub(super) fn is_url(url: &str) -> bool {
     http::Uri::try_from(url).is_ok_and(|uri| uri.scheme().is_some())
         && reqwest::Url::parse(url).is_ok()
 }
 
 /// Whether a region can be a part of a host name on AWS.
 #[cfg(feature = "aws")]
-fn is_aws_region(text: &str) -> bool {
+pub(super) fn is_aws_region(text: &str) -> bool {
     !text.is_empty()
         && (text.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         && is_url(&format!("https://s3.{text}.amazonaws.com"))
+}
+
+/// The region of the bucket of `url` on AWS, if S3 tells it. With `needs_answer`, fails if not.
+#[cfg(feature = "aws")]
+pub(super) async fn bucket_region(
+    url: &PlRefPath,
+    needs_answer: bool,
+) -> PolarsResult<Option<String>> {
+    let key = crate::cloud::CloudLocation::new(url.clone(), false)?.bucket;
+    if let Some(region) = BUCKET_REGION.lock().unwrap().get(key.as_str()) {
+        return Ok(Some(region.to_string()));
+    }
+    // As object store reads it, without a user or port.
+    let parsed_url = reqwest::Url::parse(url.as_str()).map_err(to_compute_err)?;
+    let bucket = parsed_url.host_str().unwrap_or("");
+    // The certificate of AWS does not fit a name with a dot in the host.
+    let url = match bucket.contains('.') {
+        true => format!("https://s3.amazonaws.com/{bucket}"),
+        false => format!("https://{bucket}.s3.amazonaws.com"),
+    };
+    let result = with_concurrency_budget(1, || async {
+        // A single HEAD that is not retried.
+        let mut client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(v) = HttpTimeouts::from_env().connect {
+            client = client.connect_timeout(v);
+        }
+        client
+            .build()
+            .unwrap()
+            .head(url)
+            .send()
+            .await
+            .map_err(to_io_err)
+    })
+    .await?;
+    let status = result.status().as_u16();
+    let region = match result.headers().get("x-amz-bucket-region") {
+        Some(region) if !region.is_empty() => region,
+        _ if !needs_answer => return Ok(None),
+        _ => polars_bail!(
+            ComputeError: "S3 cannot tell the region of bucket '{bucket}' (status {status})"
+        ),
+    };
+    let region = std::str::from_utf8(region.as_bytes()).map_err(to_compute_err)?;
+    (BUCKET_REGION.lock().unwrap()).insert(key, region.into());
+    Ok(Some(region.to_string()))
 }
 
 impl CloudOptions {
@@ -629,6 +677,28 @@ impl CloudOptions {
         self
     }
 
+    /// Options for storage that only `storage` gives access to.
+    #[cfg(feature = "cloud")]
+    pub fn vended(storage: Arc<super::vended::VendedStorage>) -> Self {
+        Self {
+            credential_provider: Some(PlCredentialProvider::Vended(storage)),
+            ..Default::default()
+        }
+    }
+
+    /// Fails if these options are not for the storage of the files at `urls`.
+    pub fn check_locations<'a>(
+        &self,
+        urls: impl IntoIterator<Item = &'a PlRefPath>,
+    ) -> PolarsResult<()> {
+        #[cfg(feature = "cloud")]
+        if let Some(PlCredentialProvider::Vended(storage)) = &self.credential_provider {
+            return urls.into_iter().try_for_each(|url| storage.check(url));
+        }
+        let _ = urls;
+        Ok(())
+    }
+
     #[cfg(feature = "cloud")]
     pub fn with_credential_provider(
         mut self,
@@ -861,32 +931,8 @@ impl CloudOptions {
                         polars_warn!(
                             "'(default_)region' not set; polars will try to get it from bucket\n\nSet the region manually to silence this warning."
                         );
-                        // The bucket as object store reads it, without a user or port.
-                        let parsed_url =
-                            reqwest::Url::parse(url.as_str()).map_err(to_compute_err)?;
-                        let host = parsed_url.host_str().unwrap_or("");
-                        let result = with_concurrency_budget(1, || async {
-                            // A single HEAD that is not retried.
-                            let mut client = reqwest::Client::builder()
-                                .user_agent(USER_AGENT)
-                                .timeout(std::time::Duration::from_secs(30));
-                            if let Some(v) = HttpTimeouts::from_env().connect {
-                                client = client.connect_timeout(v);
-                            }
-                            client
-                                .build()
-                                .unwrap()
-                                .head(format!("https://{host}.s3.amazonaws.com"))
-                                .send()
-                                .await
-                                .map_err(to_io_err)
-                        })
-                        .await?;
-                        if let Some(region) = result.headers().get("x-amz-bucket-region") {
-                            let region =
-                                std::str::from_utf8(region.as_bytes()).map_err(to_compute_err)?;
-                            let mut bucket_region = BUCKET_REGION.lock().unwrap();
-                            bucket_region.insert(bucket, region.into());
+                        // After an error, the store is rebuilt with another lookup.
+                        if let Some(region) = bucket_region(&url, false).await? {
                             builder = builder.with_config(AmazonS3ConfigKey::Region, region)
                         }
                     }
