@@ -141,7 +141,12 @@ impl EnterPolarsExt for Python<'_> {
         match ret {
             Ok(Ok(ret)) => Ok(ret),
             Ok(Err(err)) => Err(PyErr::from(err.into())),
-            Err(QueryAborted::KeyboardInterrupt) => Err(PyKeyboardInterrupt::new_err("")),
+            Err(QueryAborted::KeyboardInterrupt) => {
+                // Consume the signal that Python still has pending, which would otherwise raise a
+                // second KeyboardInterrupt.
+                self.check_signals()?;
+                Err(PyKeyboardInterrupt::new_err(""))
+            },
             Err(QueryAborted::OocOutOfDisk) => Err(ComputeError::new_err(
                 "query aborted: out of disk space for spilling, see POLARS_OOC_DISK_BUDGET_MB and POLARS_OOC_MIN_FREE_DISK_MB",
             )),

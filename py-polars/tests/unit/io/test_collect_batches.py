@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import polars as pl
+from polars.exceptions import PanicException
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
@@ -46,6 +47,34 @@ def test_collect_batches() -> None:
         frames += [f]
 
     assert_frame_equal(pl.concat(frames), df)
+
+
+def _panics_on_last_row(n_rows: int) -> pl.LazyFrame:
+    def f(s: pl.Series) -> pl.Series:
+        if s[-1] == n_rows - 1:
+            # Raising this from Python panics in Rust.
+            msg = "engine panic"
+            raise PanicException(msg)
+        return s
+
+    return pl.LazyFrame({"a": range(n_rows)}).select(
+        pl.col("a").map_batches(f, return_dtype=pl.Int64, is_elementwise=True)
+    )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("lazy", [True, False])
+def test_collect_batches_raises_panic_31818(engine: EngineType, lazy: bool) -> None:
+    lf = _panics_on_last_row(10_000)
+    with pytest.raises(PanicException, match="engine panic"):
+        for _ in lf.collect_batches(engine=engine, chunk_size=100, lazy=lazy):
+            pass
+
+
+def test_collect_batches_arrow_c_stream_raises_panic_31818() -> None:
+    pa = pytest.importorskip("pyarrow")
+    with pytest.raises(OSError, match="engine panic"):
+        pa.table(_panics_on_last_row(10_000).collect_batches(chunk_size=100))
 
 
 def test_chunk_size() -> None:

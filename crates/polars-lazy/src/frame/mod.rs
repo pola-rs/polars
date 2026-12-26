@@ -776,7 +776,7 @@ impl LazyFrame {
         let ldf = self.sink_batches(
             PlanCallback::new(move |df| {
                 // Stop if receiver has closed.
-                let send_result = send.send(Ok(df));
+                let send_result = send.send(Ok(Ok(df)));
                 Ok(send_result.is_err())
             }),
             maintain_order,
@@ -785,8 +785,11 @@ impl LazyFrame {
         let runner = move || {
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                if let Err(e) = ldf.collect_with_engine(engine) {
-                    runner_send.send(Err(e)).ok();
+                let run = std::panic::AssertUnwindSafe(|| ldf.collect_with_engine(engine));
+                match std::panic::catch_unwind(run) {
+                    Ok(Ok(_)) => {},
+                    Ok(Err(e)) => drop(runner_send.send(Ok(Err(e)))),
+                    Err(panic) => drop(runner_send.send(Err(panic))),
                 }
             });
         };
@@ -2457,7 +2460,8 @@ fn to_planned_query(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>)
 }
 
 pub struct CollectBatches {
-    recv: Receiver<PolarsResult<DataFrame>>,
+    /// Holds a panic of the query as `Err`. The query is complete only when it ends without one.
+    recv: Receiver<std::thread::Result<PolarsResult<DataFrame>>>,
     runner: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
@@ -2475,6 +2479,9 @@ impl Iterator for CollectBatches {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.start();
-        self.recv.recv().ok()
+        match self.recv.recv().ok()? {
+            Ok(batch) => Some(batch),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 }
