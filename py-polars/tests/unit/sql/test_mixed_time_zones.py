@@ -733,6 +733,12 @@ def test_text_with_utc_offset_as_timestamp(t: pl.DataFrame) -> None:
         )
         assert df["h"].to_list() == [10, 1]
 
+    # Values with and without an offset in one column.
+    text = pl.DataFrame({"x": ["2020-01-01 10:00:00", "2020-01-01 11:00:00+00:00"]})
+    for dtype in ("TIMESTAMP", "TIMESTAMPTZ"):
+        df = text.sql(f"SELECT EXTRACT(HOUR FROM TRY_CAST(x AS {dtype})) h FROM self")
+        assert df["h"].to_list() == [10, 11]
+
 
 @pytest.mark.parametrize("how", ["INNER", "LEFT", "RIGHT", "FULL"])
 @pytest.mark.parametrize(("left", "right"), [(SYDNEY, UTC), (UTC, NAIVE), (NAIVE, UTC)])

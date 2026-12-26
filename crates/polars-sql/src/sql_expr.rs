@@ -443,10 +443,10 @@ fn parse_string_as_temporal(expr: Expr, dtype: &DataType, strict: bool) -> Optio
                 e.str()
                     .to_datetime(Some(*tu), Some(tz.clone()), options.clone(), lit("latest"))
             };
-            if !gives_utc(&e) {
+            if options.format.is_some() {
                 return parse(e);
             }
-            // The format is inferred once per column, and here only some values have an offset.
+            // The format is inferred once per column, but only some values may have an offset.
             let has_offset = e.clone().str().ends_with(lit(UTC_OFFSET));
             let only = |cond: Expr| when(cond).then(e.clone()).otherwise(lit(NULL));
             when(has_offset.clone())
