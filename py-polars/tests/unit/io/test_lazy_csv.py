@@ -559,7 +559,6 @@ c
     assert_frame_equal(out, expect)
 
 
-@pytest.mark.xfail(reason="Bug: https://github.com/pola-rs/polars/issues/17634")
 def test_scan_csv_with_column_names_nonexistent_file() -> None:
     path_str = "my-nonexistent-data.csv"
     path = Path(path_str)
@@ -980,10 +979,75 @@ def test_csv_new_columns_duplicate_names(lazy: bool) -> None:
 
 
 def test_scan_csv_with_column_names_duplicate_names() -> None:
+    lf = pl.scan_csv(
+        b"A,a\n1,2\n", with_column_names=lambda cols: [c.lower() for c in cols]
+    )
     with pytest.raises(pl.exceptions.DuplicateError, match="'a'"):
-        pl.scan_csv(
-            b"A,a\n1,2\n", with_column_names=lambda cols: [c.lower() for c in cols]
-        )
+        lf.collect_schema()
+
+
+def test_scan_csv_with_column_names_lazy_22282() -> None:
+    calls: list[list[str]] = []
+
+    def rename(names: list[str]) -> list[str]:
+        calls.append(names)
+        return [name.lower() for name in names]
+
+    lf = pl.scan_csv(
+        [b"", gzip.compress(b"A\n1\n"), gzip.compress(b"a\nx\n")],
+        with_column_names=rename,
+        row_index_name="idx",
+        raise_if_empty=False,
+    )
+    assert calls == []
+    expected = pl.DataFrame({"a": ["1", "x"]}).with_row_index("idx")
+    assert lf.collect_schema() == expected.schema
+    assert_frame_equal(lf.collect(), expected)
+    assert calls == [["A"]]
+
+
+def test_scan_csv_with_column_names_overlapping_override() -> None:
+    lf = pl.scan_csv(
+        b"a,b\n1,2\n",
+        with_column_names=lambda names: names[::-1],
+        schema_overrides={"b": pl.String},
+    )
+    assert_frame_equal(lf.collect(), pl.DataFrame({"b": ["1"], "a": [2]}))
+
+
+@pytest.mark.write_disk
+def test_scan_csv_with_column_names_schema_order(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+    path = tmp_path / "data.csv"
+    # The first download ends before the header.
+    path.write_bytes(b"#" + b"x" * 65536 + b"\na,b\n1,2\n")
+    lf = pl.scan_csv(
+        path,
+        comment_prefix="#",
+        schema={"b": pl.String, "a": pl.Int64},
+        with_column_names=lambda names: [s.upper() for s in names],
+    )
+    assert_frame_equal(lf.collect(), pl.DataFrame({"A": [1], "B": ["2"]}))
+
+
+def test_scan_csv_with_column_names_file_info_cache(foods_file_path: Path) -> None:
+    lf = pl.scan_csv(foods_file_path)
+    renamed = pl.scan_csv(
+        foods_file_path, with_column_names=lambda names: [s.upper() for s in names]
+    )
+    result = pl.concat([lf, renamed], how="horizontal_extend").collect()
+    df = pl.read_csv(foods_file_path)
+    assert_frame_equal(result, df.hstack(df.rename(str.upper)))
+
+
+def test_scan_csv_with_column_names_serialization() -> None:
+    lf = pl.scan_csv(
+        b"a\n1\n", with_column_names=lambda names: [s.upper() for s in names]
+    )
+    restored = pl.LazyFrame.deserialize(io.BytesIO(lf.serialize()))
+    assert_frame_equal(restored.collect(), pl.DataFrame({"A": [1]}))
 
 
 @pytest.mark.parametrize("lazy", [True, False])
