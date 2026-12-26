@@ -218,10 +218,11 @@ impl<K: Key + ?Sized, V> EntryHeader<K, V> {
             if p.is_null() {
                 std::alloc::handle_alloc_error(layout);
             }
+            let p = DropGuard::new(p, |p| std::alloc::dealloc(p.cast(), layout));
             let state = without_provenance_mut(hash & !(INIT_BIT | WAIT_BIT | DELETE_BIT));
-            Self::state_ptr(p).write(AtomicPtr::new(state));
-            key.init(Self::key_ptr(p));
-            p
+            Self::state_ptr(*p).write(AtomicPtr::new(state));
+            key.init(Self::key_ptr(*p));
+            DropGuard::dismiss(p)
         }
     }
 
@@ -506,7 +507,10 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
         mut eq: impl FnMut(&K) -> bool,
     ) -> Result<*mut EntryHeader<K, V>, E> {
         unsafe {
-            let new_entry_ptr = EntryHeader::<K, V>::new(hash, key);
+            let new_entry = DropGuard::new(EntryHeader::<K, V>::new(hash, key), |p| {
+                K::drop_in_place(EntryHeader::key_ptr(p));
+                EntryHeader::free(p);
+            });
 
             let alloc = self.start_insert_attempt();
             if alloc != orig_probe_alloc {
@@ -516,8 +520,6 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
             let header = &*alloc;
             let claim = DropGuard::new((), |()| {
                 header.abort_claim_attempt(&self.alloc_lock, &self.waiting_for_alloc);
-                K::drop_in_place(EntryHeader::key_ptr(new_entry_ptr));
-                EntryHeader::free(new_entry_ptr);
             });
 
             let tags = header.tags(alloc);
@@ -552,12 +554,13 @@ impl<K: Key + ?Sized, V> RawTable<K, V> {
                         // Try to claim this entry.
                         match entry.compare_exchange(
                             entry_ptr,
-                            new_entry_ptr,
+                            *new_entry,
                             Ordering::Release,
                             Ordering::Acquire,
                         ) {
                             Ok(_) => {
                                 DropGuard::dismiss(claim);
+                                let new_entry_ptr = DropGuard::dismiss(new_entry);
                                 header.finish_claim_attempt(
                                     &self.alloc_lock,
                                     &self.waiting_for_alloc,
