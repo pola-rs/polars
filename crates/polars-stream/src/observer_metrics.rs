@@ -33,7 +33,7 @@ impl StreamingQueryMetricsSnapshotter {
 
 impl QueryMetricsSnapshotter for StreamingQueryMetricsSnapshotter {
     fn snapshot(&self) -> MetricsSnapshotDescription {
-        let mut metrics = { self.metrics.lock().clone() };
+        let mut metrics = { self.metrics.lock().snapshot() };
         metrics.flush(&self.pipes);
 
         let nodes = self
@@ -41,7 +41,7 @@ impl QueryMetricsSnapshotter for StreamingQueryMetricsSnapshotter {
             .iter()
             .map(|(phys_key, graph_key)| {
                 let node = metrics.get(*graph_key).cloned().unwrap_or_default();
-                metrics_row(phys_key.data().as_ffi(), &node)
+                metrics_row(phys_key.data().as_ffi(), &node, metrics.query().start_ns)
             })
             .collect();
 
@@ -58,10 +58,19 @@ fn query_row(m: &QueryMetrics) -> QueryMetricsDescription {
         io_rx_active_ns: m.io_rx_active_ns,
         io_tx_active_ns: m.io_tx_active_ns,
         num_threads: m.num_threads,
+        wall_time_ns: m.wall_time_ns,
     }
 }
 
-fn metrics_row(phys_node_key: u64, m: &NodeMetrics) -> NodeMetricsDescription {
+fn metrics_row(
+    phys_node_key: u64,
+    m: &NodeMetrics,
+    query_start_ns: Option<u64>,
+) -> NodeMetricsDescription {
+    let active_span = m
+        .poll_span_ns
+        .zip(query_start_ns)
+        .map(|((first, last), start)| (first.saturating_sub(start), last.saturating_sub(start)));
     NodeMetricsDescription {
         phys_node_key,
         total_polls: m.total_polls,
@@ -103,5 +112,7 @@ fn metrics_row(phys_node_key: u64, m: &NodeMetrics) -> NodeMetricsDescription {
                 unspill_time_ns: s.unspill_time_ns,
             })
             .collect(),
+        first_active_ns: active_span.map(|(first, _)| first),
+        last_active_ns: active_span.map(|(_, last)| last),
     }
 }

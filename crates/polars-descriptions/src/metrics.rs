@@ -25,6 +25,11 @@ pub struct NodeMetricsDescription {
     pub done: bool,
     pub custom: Vec<CustomMetricDescription>,
     pub spill: Vec<SpillMetricsDescription>,
+    /// Time from the query start to the first poll of one of the node's tasks. `None` if none
+    /// finished a poll yet.
+    pub first_active_ns: Option<u64>,
+    /// Time from the query start to the end of the last poll of one of the node's tasks.
+    pub last_active_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +39,8 @@ pub struct QueryMetricsDescription {
     pub io_rx_active_ns: u64,
     pub io_tx_active_ns: u64,
     pub num_threads: u64,
+    /// Time the query has run, until it finished or until this snapshot.
+    pub wall_time_ns: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -360,7 +360,17 @@ pub fn execute_graph(
         }
     }
 
-    let result = run_graph(graph, &state, &node_states, metrics, &subphase_tasks_recv);
+    if let Some(metrics) = &metrics {
+        metrics.lock().start_execution();
+    }
+    let _end_execution = EndExecutionOnDrop(metrics.clone());
+    let result = run_graph(
+        graph,
+        &state,
+        &node_states,
+        metrics.clone(),
+        &subphase_tasks_recv,
+    );
     if let Err(e) = result {
         // The failed query's nodes, and the background tasks they hold, are dropped first: work
         // they hand to the query on drop (a source's cleanup) can then end, and ends before the
@@ -392,6 +402,16 @@ pub fn execute_graph(
     }
 
     Ok(out)
+}
+
+struct EndExecutionOnDrop(Option<Arc<Mutex<GraphMetrics>>>);
+
+impl Drop for EndExecutionOnDrop {
+    fn drop(&mut self) {
+        if let Some(metrics) = &self.0 {
+            metrics.lock().end_execution();
+        }
+    }
 }
 
 /// Runs the graph's phases until every pipe is done.
