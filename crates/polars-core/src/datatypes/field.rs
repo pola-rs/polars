@@ -321,9 +321,9 @@ impl DataType {
                 #[cfg(feature = "dtype-map")]
                 if let ArrowDataType::Struct(fields) = &inner.dtype
                     && let [key, value] = fields.as_slice()
-                    && let Ok(map) = DataType::map_from_key_value(
-                        &Self::from_arrow_field(key)?,
-                        &Self::from_arrow_field(value)?,
+                    && let Ok(map) = DataType::try_new_map(
+                        Self::from_arrow_field(key)?,
+                        Self::from_arrow_field(value)?,
                     )
                 {
                     return Ok(map);

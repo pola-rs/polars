@@ -129,11 +129,11 @@ fn common_dtype(left: &DataType, right: &DataType) -> Option<DataType> {
             D::Array(Box::new(common_dtype(a, b)?), *aw)
         },
         #[cfg(feature = "dtype-map")]
-        (D::Map(ak, a), D::Map(bk, b)) => {
-            if ak != bk || !ak.is_known() {
+        (D::Map(a), D::Map(b)) => {
+            if a.key() != b.key() || !a.key().is_known() {
                 return None;
             }
-            D::Map(ak.clone(), Box::new(common_dtype(a, b)?))
+            D::new_map(a.key().clone(), common_dtype(a.value(), b.value())?)
         },
         #[cfg(feature = "dtype-struct")]
         (D::Struct(a), D::Struct(b)) if a.len() == b.len() => {

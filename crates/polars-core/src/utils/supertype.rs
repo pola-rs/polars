@@ -454,7 +454,9 @@ pub fn get_supertype_with_options(
                 Some(Array(Box::new(st), *width_left))
             }
             #[cfg(feature = "dtype-map")]
-            (Map(key_left, value_left), Map(key_right, value_right)) => {
+            (Map(left), Map(right)) => {
+                let (key_left, value_left) = (left.key(), left.value());
+                let (key_right, value_right) = (right.key(), right.value());
                 // We forbid casting the key type, as it might collapse distinct keys into one.
                 if key_left != key_right
                     && !key_left.is_nested_null()
@@ -464,7 +466,7 @@ pub fn get_supertype_with_options(
                 }
                 let key = get_supertype(key_left, key_right)?;
                 let value = get_supertype(value_left, value_right)?;
-                Some(Map(Box::new(key), Box::new(value)))
+                Some(DataType::try_new_map(key, value).ok()?)
             }
             (List(inner), other) | (other, List(inner)) if options.allow_implode_list() => {
                 let st = get_supertype(inner, other)?;
@@ -619,9 +621,8 @@ fn cmp_variant_order(l: &DataType, r: &DataType) -> std::cmp::Ordering {
         #[cfg(feature = "dtype-struct")]
         (D::Struct(l), D::Struct(r)) => cmp_all(&mut l.iter_values(), &mut r.iter_values()),
         #[cfg(feature = "dtype-map")]
-        (D::Map(lk, lv), D::Map(rk, rv)) => {
-            cmp_variant_order(lk, rk).then_with(|| cmp_variant_order(lv, rv))
-        },
+        (D::Map(l), D::Map(r)) => cmp_variant_order(l.key(), r.key())
+            .then_with(|| cmp_variant_order(l.value(), r.value())),
         _ => std::cmp::Ordering::Equal,
     }
 }

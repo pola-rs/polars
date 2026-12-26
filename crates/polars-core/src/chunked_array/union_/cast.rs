@@ -305,9 +305,9 @@ impl DataType {
                 .try_for_each(|l| l.ensure_union_cast_rec(to)),
             // Map casts go through the `List(Struct {key, value})` storage, matching by name.
             #[cfg(feature = "dtype-map")]
-            (D::Map(..), _) => self.map_storage_dtype().unwrap().ensure_union_cast_rec(to),
+            (D::Map(map), _) => map.storage_dtype().ensure_union_cast_rec(to),
             #[cfg(feature = "dtype-map")]
-            (_, D::Map(..)) => self.ensure_union_cast_rec(&to.map_storage_dtype().unwrap()),
+            (_, D::Map(map)) => self.ensure_union_cast_rec(&map.storage_dtype()),
             #[cfg(feature = "dtype-extension")]
             (_, D::Extension(_, storage)) => self.ensure_union_cast_rec(storage),
             _ if self.contains_union() || to.contains_union() => Err(union_err()),

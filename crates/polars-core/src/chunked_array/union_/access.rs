@@ -185,13 +185,7 @@ impl Series {
                 let DataType::List(entries) = storage.dtype() else {
                     unreachable!()
                 };
-                let DataType::Struct(kv) = entries.as_ref() else {
-                    unreachable!()
-                };
-                let dtype = DataType::Map(
-                    Box::new(kv.get_at_index(0).unwrap().1.clone()),
-                    Box::new(kv.get_at_index(1).unwrap().1.clone()),
-                );
+                let dtype = MapDtype::try_from_named_entries(entries)?;
                 // SAFETY: replacing unions by structs keeps the entries, and with them the keys.
                 unsafe { MapChunked::from_storage_unchecked(dtype, storage) }.into_series()
             },

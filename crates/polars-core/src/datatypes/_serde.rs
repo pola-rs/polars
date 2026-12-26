@@ -147,10 +147,7 @@ impl From<&DataType> for SerializableDataType {
             #[cfg(feature = "dtype-union")]
             Union(flds) => Self::Union(flds.iter_fields().collect()),
             #[cfg(feature = "dtype-map")]
-            Map(key, value) => Self::Map(
-                Box::new(key.as_ref().into()),
-                Box::new(value.as_ref().into()),
-            ),
+            Map(map) => Self::Map(Box::new(map.key().into()), Box::new(map.value().into())),
             #[cfg(feature = "dtype-categorical")]
             Categorical(cats, _) => Self::Categorical {
                 name: cats.name().to_string(),
@@ -215,9 +212,7 @@ impl TryFrom<SerializableDataType> for DataType {
             #[cfg(feature = "dtype-union")]
             Union(flds) => DataType::try_new_union(flds)?,
             #[cfg(feature = "dtype-map")]
-            Map(key, value) => {
-                Self::Map(Box::new((*key).try_into()?), Box::new((*value).try_into()?))
-            },
+            Map(key, value) => DataType::try_new_map((*key).try_into()?, (*value).try_into()?)?,
             #[cfg(feature = "dtype-categorical")]
             Categorical {
                 name,
