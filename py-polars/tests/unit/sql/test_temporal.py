@@ -1695,6 +1695,31 @@ def test_date_compared_with_now_stays_a_date_filter() -> None:
     assert res.collect()["d"].to_list() == [date(2999, 1, 1)]
 
 
+def test_write_now_to_tables() -> None:
+    with pl.SQLContext() as ctx:
+        ctx.execute("CREATE TABLE t (id INT, ts TIMESTAMP, tz TIMESTAMPTZ, d DATE)")
+        ctx.execute(
+            "INSERT INTO t VALUES (1, NOW(), NOW(), NOW()), (2, NULL, NULL, NULL)"
+        )
+        ctx.execute(
+            "INSERT INTO t SELECT 3, COALESCE(ts, NOW()), COALESCE(tz, NOW()), d FROM t WHERE id = 2"
+        )
+        ctx.execute("UPDATE t SET ts = NOW(), tz = LOCALTIMESTAMP WHERE id = 2")
+        query = "SELECT ts, tz, ts = tz AS same FROM t WHERE ts <= NOW() ORDER BY id"
+        res = ctx.execute(query, eager=True)
+        assert res.schema == {
+            "ts": pl.Datetime("us"),
+            "tz": pl.Datetime("us", "UTC"),
+            "same": pl.Boolean,
+        }
+        assert res["same"].to_list() == [True, True, True]
+
+        ctx.execute("CREATE TABLE c AS SELECT NOW() AS ts")
+        assert ctx.execute("SELECT * FROM c").collect_schema() == {
+            "ts": pl.Datetime("us", "UTC")
+        }
+
+
 def test_current_timestamp_precision_unsupported() -> None:
     with pytest.raises(SQLInterfaceError):
         pl.sql("SELECT CURRENT_TIMESTAMP(3)", eager=True)
