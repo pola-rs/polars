@@ -1046,3 +1046,93 @@ def test_auto_structify_env_var_removed_28776(plmonkeypatch: PlMonkeyPatch) -> N
     result = df.select(pl.all())
 
     assert result.schema == pl.Schema({"v": pl.Int64, "v2": pl.Int64})
+
+
+def test_config_exit_restores_original_state_31558() -> None:
+    df = pl.DataFrame({"value": [42]})
+    # `apply_on_context_enter=True` defers the settings so that the baseline is
+    # observable before the context is entered.
+    config = pl.Config(tbl_hide_column_data_types=True, apply_on_context_enter=True)
+
+    # The value is shown before the settings apply, and again once the context exits.
+    assert "i64" in str(df)
+
+    with config:
+        assert "i64" not in str(df)
+    assert "i64" in str(df)
+
+
+def test_config_reenter_context_manager_31558() -> None:
+    df = pl.DataFrame({"value": [42]})
+    config = pl.Config(tbl_hide_column_data_types=True, apply_on_context_enter=True)
+
+    # The settings apply again on re-entry and are lifted again on its exit.
+    assert "i64" in str(df)
+
+    with config:
+        first = str(df)
+    assert "i64" not in first
+    assert "i64" in str(df)
+
+    with config:
+        second = str(df)
+    assert second == first
+    assert "i64" in str(df)
+
+
+def test_config_failed_reenter_restores_original_state_31558(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df = pl.DataFrame({"value": [42]})
+    config = pl.Config(tbl_hide_column_data_types=True, apply_on_context_enter=True)
+
+    with config:
+        assert "i64" not in str(df)
+    assert "i64" in str(df)
+
+    def fail(**_options: Any) -> None:
+        msg = "invalid option"
+        raise AttributeError(msg)
+
+    with monkeypatch.context() as m:
+        m.setattr(config, "_set_config_params", fail)
+        with pytest.raises(AttributeError, match="invalid option"), config:
+            pass
+
+    # A failed enter must not leave the nesting depth incremented.
+    with config:
+        assert "i64" not in str(df)
+    assert "i64" in str(df)
+
+
+def test_config_reenter_context_manager_nested_31558() -> None:
+    df = pl.DataFrame({"value": [42]})
+    config = pl.Config(tbl_hide_column_data_types=True)
+
+    with config:
+        assert "i64" not in str(df)
+        with config:
+            # The nested entry must not disturb the enclosing scope.
+            assert "i64" not in str(df)
+        assert "i64" not in str(df)
+    assert "i64" in str(df)
+
+
+def test_config_restore_defaults_reenter_context_manager_31558() -> None:
+    df = pl.DataFrame({"value": [42]})
+    pl.Config.set_tbl_rows(3)
+    restore_cfg = pl.Config(restore_defaults=True, tbl_hide_column_data_types=True)
+
+    # Constructing with restore_defaults=True already restored the defaults.
+    assert os.environ.get("POLARS_FMT_MAX_ROWS") is None
+    assert "i64" not in str(df)
+
+    with restore_cfg:
+        assert os.environ.get("POLARS_FMT_MAX_ROWS") is None
+        assert "i64" not in str(df)
+    assert os.environ.get("POLARS_FMT_MAX_ROWS") == "3"
+
+    with restore_cfg:
+        assert os.environ.get("POLARS_FMT_MAX_ROWS") is None
+        assert "i64" not in str(df)
+    assert os.environ.get("POLARS_FMT_MAX_ROWS") == "3"
