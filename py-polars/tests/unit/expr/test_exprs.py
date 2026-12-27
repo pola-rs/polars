@@ -46,6 +46,46 @@ def test_arg_true() -> None:
     res = df.select((pl.col("a") == 1).arg_true())
     expected = pl.DataFrame([pl.Series("a", [0, 1, 3], dtype=pl.get_index_type())])
     assert_frame_equal(res, expected)
+    assert res["a"].flags["SORTED_ASC"]
+
+
+def test_arg_true_slices_and_nulls() -> None:
+    total_len = 400
+    patterns: list[list[bool | None]] = [
+        [False] * total_len,
+        [True] * total_len,
+        [i % 19 == 0 for i in range(total_len)],  # sparse
+        [((i * 1103515245 + 12345) >> 16) & 1 == 1 for i in range(total_len)],  # ~50%
+        [None if i % 7 == 0 else i % 2 == 0 for i in range(total_len)],
+        [None if i % 7 == 0 else True for i in range(total_len)],
+        [None] * total_len,
+    ]
+    base = [pl.Series("m", p, dtype=pl.Boolean) for p in patterns]
+
+    def check(s: pl.Series, pat: list[bool | None]) -> None:
+        idx = [i for i, v in enumerate(pat) if v is True]
+        out = s.arg_true()
+        assert_series_equal(out, pl.Series("m", idx, dtype=pl.get_index_type()))
+        assert out.flags["SORTED_ASC"]
+
+    # Test around SPARSE_MAX_ONES (12), u64 boundaries, and unaligned offsets.
+    for length in (0, 1, 12, 13, 63, 64, 65, 127, 128, 129, 300):
+        for offset in (0, 1, 3, 8, 9, 65):
+            for s_full, pat in zip(base, patterns, strict=True):
+                check(s_full.slice(offset, length), pat[offset : offset + length])
+
+    # Multiple chunks with empty, all-null, and sliced arrays.
+    chunked = pl.concat(
+        [
+            base[3].slice(3, 70),
+            pl.Series("m", [], dtype=pl.Boolean),
+            pl.Series("m", [None, None], dtype=pl.Boolean),
+            base[4].slice(9, 140),
+            base[5].slice(65, 90),
+        ],
+        rechunk=False,
+    )
+    check(chunked, chunked.to_list())
 
 
 def test_suffix(fruits_cars: pl.DataFrame) -> None:
