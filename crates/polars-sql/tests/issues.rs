@@ -202,3 +202,45 @@ fn iss_23134() -> PolarsResult<()> {
 
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "timezones")]
+fn iss_31598_current_timestamp_is_utc() -> PolarsResult<()> {
+    let before = chrono::Utc::now().timestamp_micros();
+    let df = SQLContext::new()
+        .execute(
+            "SELECT CURRENT_TIMESTAMP AS ct, NOW() AS nw, \
+             CAST(CURRENT_TIMESTAMP AS TIMESTAMPTZ) AS ct_tz, LOCALTIMESTAMP AS lt",
+        )?
+        .collect()?;
+    let after = chrono::Utc::now().timestamp_micros();
+
+    let value = df.column("ct")?.datetime()?.phys.get(0);
+    assert!((before..=after).contains(&value.unwrap()));
+    for (name, time_zone) in [
+        ("ct", Some(TimeZone::UTC)),
+        ("nw", Some(TimeZone::UTC)),
+        ("ct_tz", Some(TimeZone::UTC)),
+        ("lt", None),
+    ] {
+        let column = df.column(name)?;
+        let dtype = DataType::Datetime(TimeUnit::Microseconds, time_zone);
+        assert_eq!(column.dtype(), &dtype, "{name}");
+        assert_eq!(column.datetime()?.phys.get(0), value, "{name}");
+    }
+
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "timezones")]
+fn iss_31598_current_timestamp_not_local_wall_clock() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("TZ", "Australia/Brisbane")
+        .args(["iss_31598_current_timestamp_is_utc", "--exact"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
