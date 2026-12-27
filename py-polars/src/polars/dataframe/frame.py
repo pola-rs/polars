@@ -4277,7 +4277,11 @@ class DataFrame:
               - "distinct_count": number of unique column values (default: `False`)
               - "null_count": number of null values in column (default: `True`)
         row_group_size
-            Size of the row groups in number of rows. Defaults to 512^2 rows.
+            Size of the row groups in number of rows. If None (default), rows are
+            written in groups of approximately 122,880 rows; the exact size depends
+            on how the input is chunked. The target can be tuned with the
+            `POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS` environment variable. When
+            `use_pyarrow` is True, PyArrow's default row group size applies instead.
         data_page_size
             Size of the data page in bytes. Defaults to 1024^2 bytes.
         use_pyarrow

@@ -2538,9 +2538,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
               - "null_count": number of null values in column (default: `True`)
         row_group_size
             Size of the row groups in number of rows.
-            If None (default), the chunks of the `DataFrame` are
-            used. Writing in smaller chunks may reduce memory pressure and improve
-            writing speeds.
+            If None (default), rows are written in groups of approximately
+            122,880 rows; the exact size depends on how the input is chunked.
+            The target can be tuned with the `POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS`
+            environment variable. Writing in smaller chunks may reduce memory
+            pressure and improve writing speeds.
         data_page_size
             Size limit of individual data pages.
             If not set defaults to 1024 * 1024 bytes
