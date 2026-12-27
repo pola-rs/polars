@@ -1048,6 +1048,28 @@ impl PyLazyFrame {
         Ok(ldf.into())
     }
 
+    #[pyo3(signature = (probability, seed=None))]
+    fn sample_probability(&self, probability: f64, seed: Option<u64>) -> PyResult<Self> {
+        use polars::lazy::dsl::{int_range, len, lit};
+
+        if !(0.0..=1.0).contains(&probability) {
+            return Err(PyValueError::new_err("probability must be between 0 and 1"));
+        }
+        let lf = self.ldf.read().clone();
+        if probability == 1.0 {
+            return Ok(lf.into());
+        }
+        if probability == 0.0 {
+            return Ok(lf.limit(0).into());
+        }
+
+        // Hash the position so batch boundaries and duplicate values don't affect sampling.
+        let seed = seed.unwrap_or_else(polars_core::random::get_global_random_u64);
+        let index = int_range(lit(0), len(), 1, IDX_DTYPE);
+        let threshold = (probability * (u64::MAX as f64)) as u64;
+        Ok(lf.filter(index.hash(seed).lt(lit(threshold))).into())
+    }
+
     fn filter(&self, predicate: PyExpr) -> Self {
         self.ldf.read().clone().filter(predicate.inner).into()
     }

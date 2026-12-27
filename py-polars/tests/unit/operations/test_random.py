@@ -66,6 +66,49 @@ def test_sample_df() -> None:
         df.sample(n=2, fraction=0.4)
 
 
+def test_sample_probability() -> None:
+    df = pl.DataFrame({"i": range(1000), "j": range(1, 1001)})
+    assert_frame_equal(df.sample(probability=0), df.clear())
+    assert_frame_equal(df.sample(probability=1), df)
+    assert_frame_equal(df.clear().sample(probability=0.5), df.clear())
+
+    out = df.sample(probability=0.25, seed=42)
+    assert 150 < out.height < 350
+    assert_frame_equal(out, df.filter(pl.col("i").is_in(out["i"].implode())))
+    assert_frame_equal(
+        df.head(500).sample(probability=0.25, seed=42),
+        out.filter(pl.col("i") < 500),
+    )
+
+
+@pytest.mark.parametrize("probability", [-0.1, 1.1, float("nan")])
+def test_sample_invalid_probability(probability: float) -> None:
+    with pytest.raises(ValueError, match="probability"):
+        pl.DataFrame({"i": [1]}).sample(probability=probability)
+
+
+def test_sample_probability_conflicts() -> None:
+    df = pl.DataFrame({"i": [1]})
+    with pytest.raises(ValueError, match="probability"):
+        df.sample(n=0, probability=0.5)
+    with pytest.raises(ValueError, match="probability"):
+        df.sample(fraction=0, probability=0.5)
+    with pytest.raises(ValueError, match="with_replacement"):
+        df.sample(probability=0.5, with_replacement=True)
+    with pytest.raises(ValueError, match="shuffle"):
+        df.sample(probability=0.5, shuffle=True)
+
+
+@pytest.mark.parametrize("probability", [0.0, 0.25, 0.75, 1.0])
+def test_sample_probability_streaming(probability: float) -> None:
+    df = pl.DataFrame({"index": range(100_000), "value": 1})
+    expected = df.sample(probability=probability, seed=42)
+    lf = pl.concat([df.head(37).lazy(), df.slice(37).lazy()])
+    query = lf.sample(probability=probability, seed=42)
+    assert_frame_equal(query.collect(engine="streaming"), expected)
+    assert_frame_equal(query.collect(engine="in-memory"), expected)
+
+
 def test_sample_n_expr() -> None:
     df = pl.DataFrame(
         {

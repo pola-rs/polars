@@ -7374,6 +7374,26 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             msg = f"`offset` input for `with_row_index` cannot be {issue}, got {offset}"
             raise ValueError(msg) from None
 
+    def sample(self, *, probability: float, seed: int | None = None) -> LazyFrame:
+        """
+        Sample rows in input order with a variable sample size.
+
+        .. engine-support:: in-memory, streaming
+
+        Parameters
+        ----------
+        probability
+            Probability of keeping each row, between 0 and 1.
+        seed
+            Seed for sampling. If omitted, a seed is drawn when the query is built.
+
+        Examples
+        --------
+        >>> lf = pl.LazyFrame({"a": range(100)})
+        >>> sample = lf.sample(probability=0.1, seed=42)
+        """
+        return self._from_pyldf(self._ldf.sample_probability(probability, seed))
+
     def gather_every(self, n: int, offset: int = 0) -> LazyFrame:
         """
         Take every nth row in the LazyFrame and return as a new LazyFrame.
