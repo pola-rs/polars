@@ -1,10 +1,14 @@
 use std::ffi::c_void;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::sync::LazyLock;
 
 use polars_async::ASYNC;
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind, FfiFuture, FfiResult, FfiStr, FutureExt};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
+use polars_utils::pl_path::PlRefPath;
+
+use crate::path::is_local;
 
 pub fn str_arg(s: FfiStr) -> Result<String, FfiError> {
     s.as_str().map(str::to_owned).map_err(|e| {
@@ -22,7 +26,35 @@ pub fn spawn_io<T: Send + 'static>(
     spawn_on(ASYNC.spawn(fut))
 }
 
-pub(crate) fn spawn_on<T: Send + 'static>(
+/// Whether `url` is a local path.
+pub fn is_local_url(url: &str) -> bool {
+    is_local(&PlRefPath::new(url))
+}
+
+/// Run `fut` on [`LOCAL_IO`] if it reads a local path, else on the Polars IO runtime.
+pub fn spawn_io_for<T: Send + 'static>(
+    local: bool,
+    fut: impl Future<Output = Result<T, FfiError>> + Send + 'static,
+) -> FfiFuture<FfiResult<T>> {
+    if local {
+        spawn_on(LOCAL_IO.spawn(fut))
+    } else {
+        spawn_io(fut)
+    }
+}
+
+/// The runtime of local file reads. `LocalFileSystem` reads on its runtime's blocking pool, and
+/// the caller may hold a thread of the Polars runtime's bounded blocking pool while it waits.
+static LOCAL_IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("polars-plugin-local-io")
+        .enable_time()
+        .build()
+        .expect("cannot start the runtime of local plugin reads")
+});
+
+fn spawn_on<T: Send + 'static>(
     task: tokio::task::JoinHandle<Result<T, FfiError>>,
 ) -> FfiFuture<FfiResult<T>> {
     let handle = AbortOnDropHandle(task);

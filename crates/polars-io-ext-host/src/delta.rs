@@ -1,20 +1,25 @@
-//! Host storage callbacks for the Delta I/O plugin contract (`delta.v1`).
+//! Host side of the Delta I/O plugin contract (`delta.v1`).
+mod plan;
+
 use std::ffi::c_void;
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
+pub use plan::{Plan, PlanError, plan};
 use polars_error::PolarsResult;
 use polars_io::cloud::{CloudOptions, object_path_from_str};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec, FutureExt,
 };
 use polars_io_ext_ffi::delta_v1::{Host, ListEntry, RangeRead, StorageHandle};
-use polars_utils::pl_path::{CloudScheme, PlRefPath};
+use polars_utils::pl_path::CloudScheme;
 
-use crate::ffi::spawn_on;
-use crate::path::is_local;
+use crate::error::storage_refusal;
 use crate::storage::TableStorage;
-use crate::{IoErrorKinds, guard_future, host_log, polars_to_ffi_err, ready, spawn_io, str_arg};
+use crate::{
+    IoErrorKinds, guard_future, host_log, is_local_url, polars_to_ffi_err, ready, spawn_io_for,
+    str_arg,
+};
 
 /// The storage of one Delta table, shared across plugin calls.
 pub struct DeltaStorage(TableStorage);
@@ -22,7 +27,20 @@ pub struct DeltaStorage(TableStorage);
 impl DeltaStorage {
     /// Bind storage options to the table URI. The store is opened on the first read.
     pub fn new(table_url: &str, cloud_options: Option<CloudOptions>) -> Result<Self, FfiError> {
-        TableStorage::new(&decode_url_path(table_url)?, cloud_options, "delta")
+        if matches!(
+            CloudScheme::from_path(table_url),
+            Some(CloudScheme::Http | CloudScheme::Https)
+        ) {
+            return Err(FfiError::new(
+                FfiErrorKind::INVALID_OPERATION,
+                "Delta tables over HTTP(S) are unsupported: HTTP storage cannot list the transaction log"
+                    .to_owned(),
+            ));
+        }
+        let table_url = decode_url_path(table_url)
+            .map_err(|error| FfiError::new(FfiErrorKind::INVALID_ARGUMENT, error.to_string()))?;
+        TableStorage::new(&table_url, cloud_options, "delta")
+            .map(TableStorage::confine_to_root)
             .map(Self)
             .map_err(polars_to_ffi_err)
     }
@@ -71,8 +89,11 @@ unsafe extern "C" fn get_storage(
         let storage = (|| {
             ctx.storage
                 .0
-                .check_url(&decode_url_path(&str_arg(url)?)?)
-                .map_err(polars_to_ffi_err)?;
+                .check_url(
+                    &decode_url_path(&str_arg(url)?)
+                        .map_err(|error| ctx.io_error_kinds.to_ffi_err(error))?,
+                )
+                .map_err(|error| ctx.io_error_kinds.to_ffi_err(error))?;
             Ok(Arc::new(CallStorage {
                 table: ctx.storage.clone(),
                 io_error_kinds: ctx.io_error_kinds.clone(),
@@ -112,33 +133,18 @@ fn on_store<T: Send + 'static, Fut: Future<Output = PolarsResult<T>> + Send + 's
     f: impl FnOnce(Arc<DeltaStorage>, String) -> Fut + Send + 'static,
 ) -> FfiFuture<FfiResult<T>> {
     let storage = unsafe { storage_arc(storage) };
-    let url = str_arg(url).and_then(|u| decode_url_path(&u));
-    let local = url.as_ref().is_ok_and(|u| is_local(&PlRefPath::new(u)));
+    let url = str_arg(url).and_then(|u| {
+        decode_url_path(&u).map_err(|error| storage.io_error_kinds.to_ffi_err(error))
+    });
+    let local = url.as_deref().is_ok_and(is_local_url);
     let task = async move {
         let url = url?;
         f(storage.table.clone(), url)
             .await
             .map_err(|e| storage.io_error_kinds.to_ffi_err(e))
     };
-    if local {
-        spawn_on(LOCAL_IO.spawn(task))
-    } else {
-        spawn_io(task)
-    }
+    spawn_io_for(local, task)
 }
-
-/// The runtime of local file reads. `LocalFileSystem` reads on its runtime's blocking pool
-/// (`spawn_blocking`). The caller of a plan call may itself hold a slot of the Polars runtime's
-/// bounded blocking pool (`POLARS_MAX_BLOCKING_THREAD_COUNT`: the callback of `sink_batches`, a
-/// `collect_async` query) and wait for the read: on that pool the two wait for each other. This
-/// runtime has a blocking pool of its own.
-static LOCAL_IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("polars-delta-local-io")
-        .build()
-        .expect("cannot start the runtime of local Delta reads")
-});
 
 unsafe extern "C" fn storage_get(
     storage: StorageHandle,
@@ -191,7 +197,14 @@ unsafe extern "C" fn storage_list(
         // The offset is a key of the same store. Validate it before resolving a missing prefix.
         let after = after
             .into_option()
-            .map(|a| object_path_from_str(&str_arg(a)?).map_err(polars_to_ffi_err))
+            .map(|a| {
+                object_path_from_str(&str_arg(a)?).map_err(|_| {
+                    let storage = unsafe { storage_arc(storage) };
+                    storage.io_error_kinds.to_ffi_err(storage_refusal(
+                        "Delta storage list offset is not a valid object key".to_owned(),
+                    ))
+                })
+            })
             .transpose();
         let after = match after {
             Ok(after) => after,
@@ -216,43 +229,13 @@ unsafe extern "C" fn storage_list(
 /// A URL names an object by its percent-encoded path; the store resolves
 /// object keys, which are the decoded segments (`has space`, not `has%20space`), as
 /// `object_store::path::Path::from_url_path` does.
-fn decode_url_path(url: &str) -> Result<String, FfiError> {
-    // HTTP paths are sent to the origin as URL paths, including their percent encoding.
-    if matches!(
-        CloudScheme::from_path(url),
-        Some(CloudScheme::Http | CloudScheme::Https)
-    ) {
-        return Ok(url.to_owned());
-    }
+fn decode_url_path(url: &str) -> PolarsResult<String> {
     let path_start = url.find("://").map_or(0, |i| {
         url[i + 3..].find('/').map_or(url.len(), |j| i + 3 + j)
     });
     let (head, path) = url.split_at(path_start);
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
-        match (
-            bytes[i],
-            bytes.get(i + 1).and_then(|&b| hex(b)),
-            bytes.get(i + 2).and_then(|&b| hex(b)),
-        ) {
-            (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            },
-            (b, ..) => {
-                out.push(b);
-                i += 1;
-            },
-        }
-    }
-    let path = String::from_utf8(out).map_err(|_| {
-        FfiError::new(
-            FfiErrorKind::OTHER,
-            format!("the path of {url} is not UTF-8 once decoded"),
-        )
+    let path = crate::path::decode_path(path).map_err(|_| {
+        storage_refusal("Delta storage URL path is not UTF-8 once decoded".to_owned())
     })?;
     Ok(format!("{head}{path}"))
 }
@@ -280,6 +263,68 @@ mod tests {
         assert_eq!(d("s3://bucket"), "s3://bucket");
         assert_eq!(d("/tmp/100%"), "/tmp/100%");
         assert!(decode_url_path("file:///tmp/%FF").is_err());
+    }
+
+    #[test]
+    fn dropping_unpolled_get_storage_releases_the_table_reference() {
+        let root = "file:///unused";
+        let table = Arc::new(DeltaStorage::new(root, None).unwrap());
+        let ctx = HostCtx::new(table.clone());
+        let host = ctx.host();
+
+        let future = unsafe { (host.get_storage)(host.ctx, FfiStr::new(root)) };
+        assert_eq!(Arc::strong_count(&table), 3);
+        drop(future);
+        assert_eq!(Arc::strong_count(&table), 2);
+    }
+
+    #[test]
+    fn dropping_pending_storage_future_releases_callback_state() {
+        let root = "file:///unused";
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(root, None).unwrap()));
+        let table = Arc::downgrade(&ctx.storage);
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let handle = unsafe { (host.get_storage)(host.ctx, FfiStr::new(root)) }
+                .await
+                .into_result()
+                .unwrap();
+            let (started, wait_for_start) = tokio::sync::oneshot::channel();
+            let (cancelled, wait_for_cancellation) = tokio::sync::oneshot::channel::<()>();
+            let future = on_store(
+                handle,
+                FfiStr::new("file:///unused/object"),
+                |table, _| async move {
+                    let (_cancelled, _table) = (cancelled, table);
+                    started.send(()).unwrap();
+                    std::future::pending::<PolarsResult<()>>().await
+                },
+            );
+
+            let timeout = Duration::from_secs(5);
+            tokio::time::timeout(timeout, wait_for_start)
+                .await
+                .expect("storage work did not start")
+                .unwrap();
+            drop(future);
+            unsafe { (host.storage_release)(handle) };
+            drop(ctx);
+            tokio::time::timeout(timeout, wait_for_cancellation)
+                .await
+                .expect("storage work was not cancelled")
+                .unwrap_err();
+            // The only local IO worker finishes dropping the task before running this one.
+            spawn_io_for(true, async { Ok(()) })
+                .await
+                .into_result()
+                .unwrap();
+            assert!(table.upgrade().is_none());
+        });
     }
 
     #[test]
@@ -338,10 +383,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(url.as_str(), None).unwrap()));
+        let root = format_file_uri(dir.to_str().unwrap());
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(root.as_str(), None).unwrap()));
         let ctx_ptr = &ctx as *const HostCtx as *const c_void;
         let handle = rt
-            .block_on(unsafe { get_storage(ctx_ptr, FfiStr::new(url.as_str())) })
+            .block_on(unsafe { get_storage(ctx_ptr, FfiStr::new(root.as_str())) })
             .into_result()
             .unwrap();
         let alias = format_file_uri(dir.join("./x.parquet").to_str().unwrap());
@@ -353,6 +399,11 @@ mod tests {
         assert_eq!(read(url.as_str(), 4).unwrap().bytes.as_slice(), b"4567");
         // Another object of the same length takes its place.
         replace_file(&file);
+        let whole = rt
+            .block_on(unsafe { storage_get(handle, FfiStr::new(url.as_str())) })
+            .into_result()
+            .unwrap();
+        assert_eq!(whole.as_slice(), b"abcdefgh");
         let err = read(alias.as_str(), 4).err().unwrap();
         assert!(err.message().contains("changed while"), "{}", err.message());
         assert!(err.message().contains("x.parquet"), "{}", err.message());
@@ -436,7 +487,7 @@ mod tests {
         assert!(Arc::ptr_eq(&unsafe { storage_arc(first) }.table, &kept));
         assert_eq!(read(first, 0).unwrap().bytes.as_slice(), b"0123");
 
-        // `dv_masks`: a context that starts with it hands out the same storage again.
+        // Another call that starts with it hands out the same storage again.
         let dv_ctx = HostCtx::new(kept.clone());
         let second = get(&dv_ctx, root.as_str()).unwrap();
         assert!(Arc::ptr_eq(&unsafe { storage_arc(second) }.table, &kept));
@@ -463,7 +514,7 @@ mod tests {
 
         // Credentials of the table's scheme are not lent for another.
         let err = get(&dv_ctx, "s3://bucket/t/").err().unwrap();
-        assert_eq!(err.kind(), FfiErrorKind::OTHER);
+        assert_eq!(err.kind(), FfiErrorKind::INVALID_ARGUMENT);
         assert_eq!(
             Arc::strong_count(&kept),
             1 + 2 + 2,
@@ -494,6 +545,17 @@ mod tests {
             "the first request cannot pick a bucket"
         );
         let handle = get("s3://bucket/t/").unwrap();
+        let root_error = rt
+            .block_on(unsafe { (host.storage_get)(handle, FfiStr::new("s3://bucket")) })
+            .into_result()
+            .err()
+            .unwrap();
+        assert_eq!(root_error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+        assert!(
+            root_error
+                .message()
+                .contains("outside the Delta table root")
+        );
         for url in ["s3://other/t/x", "file:///tmp/x"] {
             assert!(get(url).is_err(), "{url}");
             let error = rt
@@ -520,6 +582,250 @@ mod tests {
             );
         }
         unsafe { (host.storage_release)(handle) };
+    }
+
+    #[test]
+    fn confines_cloud_callbacks_to_the_table_prefix() {
+        let root = "s3://bucket/t%20able/";
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(root, None).unwrap()));
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let get = |url| {
+            rt.block_on(unsafe { (host.get_storage)(host.ctx, FfiStr::new(url)) })
+                .into_result()
+        };
+        let handle = get(root).unwrap();
+        let assert_refusal = |error: FfiError, message| {
+            assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+            assert!(error.message().contains(message), "{}", error.message());
+        };
+        for (url, message) in [
+            (
+                "s3://bucket/t%20able-sibling/file",
+                "outside the Delta table root",
+            ),
+            ("s3://bucket/outside", "outside the Delta table root"),
+            (
+                "s3://bucket/t%20able/%2e%2e/outside",
+                "changing its object key",
+            ),
+        ] {
+            assert_refusal(get(url).err().unwrap(), message);
+            assert_refusal(
+                rt.block_on(unsafe { (host.storage_get)(handle, FfiStr::new(url)) })
+                    .into_result()
+                    .err()
+                    .unwrap(),
+                message,
+            );
+        }
+        // A storage handle can be acquired for the root, but reads must name descendants.
+        let root_key = FfiStr::new(root.trim_end_matches('/'));
+        for error in [
+            rt.block_on(unsafe { (host.storage_get)(handle, root_key) })
+                .into_result()
+                .err()
+                .unwrap(),
+            rt.block_on(unsafe { (host.storage_get_range)(handle, root_key, 0, 1) })
+                .into_result()
+                .err()
+                .unwrap(),
+            rt.block_on(unsafe { (host.storage_head)(handle, root_key) })
+                .into_result()
+                .err()
+                .unwrap(),
+        ] {
+            assert_refusal(error, "outside the Delta table root");
+        }
+        let child_prefix = "s3://bucket/t%20able/_delta_log/";
+        let nested = get(child_prefix).unwrap();
+        assert_refusal(
+            rt.block_on(unsafe { (host.storage_get)(handle, FfiStr::new(child_prefix)) })
+                .into_result()
+                .err()
+                .unwrap(),
+            "changing its object key",
+        );
+        assert_refusal(
+            get("s3://bucket/t%20able/%FF").err().unwrap(),
+            "not UTF-8 once decoded",
+        );
+        assert_refusal(
+            rt.block_on(unsafe {
+                (host.storage_list)(
+                    handle,
+                    FfiStr::new(root),
+                    Some(FfiStr::new("other/a")).into(),
+                )
+            })
+            .into_result()
+            .err()
+            .unwrap(),
+            "storage list offset is outside the Delta table root",
+        );
+        assert_refusal(
+            rt.block_on(unsafe {
+                (host.storage_list)(handle, FfiStr::new(root), Some(FfiStr::new("../a")).into())
+            })
+            .into_result()
+            .err()
+            .unwrap(),
+            "list offset is not a valid object key",
+        );
+        unsafe {
+            (host.storage_release)(handle);
+            (host.storage_release)(nested);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confines_local_callbacks_and_preserves_the_table_root_alias() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("polars-delta-confined-{}", std::process::id()));
+        let table = dir.join("table");
+        std::fs::create_dir_all(table.join("_delta_log")).unwrap();
+        std::fs::write(table.join("_delta_log/0000.json"), b"commit").unwrap();
+        std::fs::write(table.join("_delta_log/0001.json#123"), b"staging").unwrap();
+        std::fs::write(dir.join("outside"), b"private").unwrap();
+        let alias = dir.join("alias");
+        symlink("table", &alias).unwrap();
+        let root = format_file_uri(alias.to_str().unwrap());
+        let ctx = HostCtx::new(Arc::new(DeltaStorage::new(root.as_str(), None).unwrap()));
+        let host = ctx.host();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = rt
+            .block_on(unsafe { (host.get_storage)(host.ctx, FfiStr::new(root.as_str())) })
+            .into_result()
+            .unwrap();
+        let get = |path: &str| {
+            let url = format!("{root}/{path}");
+            rt.block_on(unsafe { (host.storage_get)(handle, FfiStr::new(&url)) })
+                .into_result()
+        };
+        let list = |path: &str| {
+            let url = format!("{root}/{path}");
+            rt.block_on(unsafe { (host.storage_list)(handle, FfiStr::new(&url), FfiOption::None) })
+                .into_result()
+        };
+
+        assert_eq!(get("_delta_log/0000.json").unwrap().as_slice(), b"commit");
+        let listed = list("_delta_log").unwrap();
+        let [entry] = listed.as_slice() else {
+            panic!("expected one log entry")
+        };
+        assert!(
+            entry
+                .path
+                .as_slice()
+                .ends_with(b"/alias/_delta_log/0000.json")
+        );
+        let canonical_log = std::fs::canonicalize(table.join("_delta_log")).unwrap();
+        let canonical_uri = format_file_uri(canonical_log.to_str().unwrap());
+        let canonical_key = object_store::path::Path::from_absolute_path(&canonical_log).unwrap();
+        let list_after = |after: &str| {
+            rt.block_on(unsafe {
+                (host.storage_list)(
+                    handle,
+                    FfiStr::new(canonical_uri.as_str()),
+                    Some(FfiStr::new(after)).into(),
+                )
+            })
+            .into_result()
+        };
+        let listed = list_after(canonical_key.as_ref()).unwrap();
+        assert_eq!(listed.as_slice().len(), 1);
+        assert!(
+            listed.as_slice()[0]
+                .path
+                .as_slice()
+                .ends_with(b"/table/_delta_log/0000.json")
+        );
+        let commit = format!("{canonical_key}/0000.json");
+        assert!(list_after(&commit).unwrap().as_slice().is_empty());
+        assert!(
+            list_after("outside")
+                .err()
+                .unwrap()
+                .message()
+                .contains("outside the Delta table root")
+        );
+        let missing = get("_delta_log/_last_checkpoint").err().unwrap();
+        assert_eq!(missing.kind(), FfiErrorKind::NOT_FOUND);
+        assert!(list("missing").unwrap().as_slice().is_empty());
+        let outside = get("%2e%2e/outside").err().unwrap();
+        assert!(outside.message().contains("outside the Delta table root"));
+        let special = table.join("_delta_log/special");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&special)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Use a directory to check direct reads: a regression opening the FIFO could hang.
+        assert!(
+            get("_delta_log")
+                .err()
+                .unwrap()
+                .message()
+                .contains("regular files")
+        );
+        assert!(
+            list("_delta_log")
+                .err()
+                .unwrap()
+                .message()
+                .contains("special file")
+        );
+        std::fs::remove_file(special).unwrap();
+
+        let link = table.join("_delta_log/link");
+        symlink("0000.json", &link).unwrap();
+        let listed = list("_delta_log").unwrap();
+        let entry = listed
+            .as_slice()
+            .iter()
+            .find(|entry| entry.path.as_slice().ends_with(b"/alias/_delta_log/link"))
+            .unwrap();
+        assert_eq!(entry.size, 6);
+        assert_eq!(get("_delta_log/link").unwrap().as_slice(), b"commit");
+        std::fs::remove_file(&link).unwrap();
+
+        symlink(".", &link).unwrap();
+        let error = list("_delta_log").err().unwrap();
+        assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+        assert!(
+            error
+                .message()
+                .contains("only regular files through symlinks")
+        );
+        std::fs::remove_file(&link).unwrap();
+
+        symlink("../../outside", &link).unwrap();
+        assert!(
+            get("_delta_log/link")
+                .err()
+                .unwrap()
+                .message()
+                .contains("outside the Delta table root")
+        );
+        assert!(
+            list("_delta_log")
+                .err()
+                .unwrap()
+                .message()
+                .contains("outside the Delta table root")
+        );
+
+        unsafe { (host.storage_release)(handle) };
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

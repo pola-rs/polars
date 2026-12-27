@@ -412,7 +412,7 @@ fn create_physical_plan_impl(
             }))
         },
         Sink { input, payload } => match payload {
-            SinkTypeIR::Memory => Ok(Box::new(SinkExecutor {
+            SinkTypeIR::Memory { .. } => Ok(Box::new(SinkExecutor {
                 input: recurse!(input, state)?,
                 name: PlSmallStr::from_static("mem"),
                 f: Box::new(move |df, _state| Ok(Some(df))),
@@ -956,11 +956,15 @@ mod tests {
 
         let left_sink = ir.add(IR::Sink {
             input: cache,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         });
         let right_sink = ir.add(IR::Sink {
             input: cache,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         });
 
         let _multiplan = create_multiple_physical_plans(

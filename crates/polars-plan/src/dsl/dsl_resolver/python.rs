@@ -59,6 +59,14 @@ impl DslResolver {
             }),
         }
     }
+
+    /// The Python object of a Python resolver, or `None` for any other resolver.
+    pub fn as_python(&self) -> Option<&PythonObject> {
+        match &self.variant {
+            DslResolverVariant::Python(py_resolver) => Some(&py_resolver.resolver),
+            _ => None,
+        }
+    }
 }
 
 pub fn expr_to_py_filter_expr(

@@ -18,6 +18,7 @@ import os
 import pickle
 import re
 import struct
+import subprocess
 import sys
 import uuid
 import warnings
@@ -139,6 +140,21 @@ def metadata_path(table: Any) -> str:
 def test_iceberg_plugin_collect(metadata_path: str, engine: str) -> None:
     lf = pl.scan_iceberg(metadata_path)
     assert_frame_equal(lf.collect(engine=engine), TEST_DF)  # type: ignore[call-overload]
+
+
+def test_iceberg_plugin_one_blocking_thread(metadata_path: str) -> None:
+    # Planning holds the only blocking thread while the plugin reads.
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import sys, polars as pl; print(pl.scan_iceberg(sys.argv[1]).collect().height)",
+            metadata_path,
+        ],
+        env={**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "1"},
+        timeout=60,
+    )
+    assert out.strip() == b"5"
 
 
 def test_iceberg_plugin_collect_schema(metadata_path: str) -> None:

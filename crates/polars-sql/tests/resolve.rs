@@ -235,6 +235,33 @@ fn resolve_catalog_insert_partition_overwrite() {
 }
 
 #[test]
+fn resolve_catalog_insert_partition() {
+    let mut ctx = lake_context();
+    let query =
+        "INSERT OVERWRITE lake.sales.orders PARTITION (d = DATE '2026-01-01', k) SELECT a FROM df";
+    // An entry without a value needs dynamic mode.
+    let err = resolve_error(&mut ctx, query, &no_params());
+    assert!(err.contains("partition_overwrite = 'dynamic'"), "{err}");
+    let _response = ctx.execute("SET partition_overwrite = 'dynamic'").unwrap();
+    let CatalogAction::Write { partition, .. } = catalog(resolve(&mut ctx, query)) else {
+        panic!("expected a write")
+    };
+    assert_eq!(
+        partition,
+        [
+            PartitionEntry {
+                column: "d".into(),
+                value: Some(PartitionLiteral::Date("2026-01-01".into())),
+            },
+            PartitionEntry {
+                column: "k".into(),
+                value: None,
+            },
+        ]
+    );
+}
+
+#[test]
 fn resolve_catalog_insert_values_lazy() {
     let mut ctx = lake_context();
     let action = resolve(&mut ctx, "INSERT INTO lake.sales.orders VALUES (7), (8)");
@@ -501,6 +528,7 @@ fn deferred_context_change_error() {
         query: Arc::new("TRUNCATE df".to_string()),
         relations: vec![("df".into(), df.logical_plan)],
         catalog_tables: vec![],
+        default_credential_provider: None,
         // as after deserialization
         cached_stmt: Default::default(),
     };

@@ -67,6 +67,9 @@ pub(crate) struct GroupContextSplitter<'a> {
     /// Without GROUP BY there is one aggregated row even when there is no input row, so
     /// only that row can hold its value.
     pub(crate) subqueries_after_aggregation: bool,
+    /// Whether a correlated subquery outside the aggregates is read from the aggregated rows.
+    /// The rows of a grouping set that omits a key it reads have NULL for that key.
+    pub(crate) correlated_after_aggregation: bool,
     /// The subqueries that are read from the aggregated rows.
     pub(crate) subqueries_read_after: PlIndexSet<PlSmallStr>,
     pub(crate) aggregates: AggregateOutputs,
@@ -83,11 +86,16 @@ impl GroupContextSplitter<'_> {
     /// The scalar subquery that `expr` reads from the aggregated rows.
     fn subquery_read_after<'e>(&self, expr: &'e Expr) -> Option<&'e PlSmallStr> {
         match expr {
-            Expr::Agg(AggExpr::First(inner)) if self.subqueries_after_aggregation => {
-                match inner.as_ref() {
-                    Expr::Column(name) if self.subquery_names.contains(name) => Some(name),
-                    _ => None,
-                }
+            Expr::Agg(AggExpr::First(inner)) => match inner.as_ref() {
+                Expr::Column(name)
+                    if (self.subqueries_after_aggregation
+                        && self.subquery_names.contains(name))
+                        || (self.correlated_after_aggregation
+                            && is_correlated_result_col(name)) =>
+                {
+                    Some(name)
+                },
+                _ => None,
             },
             _ => None,
         }

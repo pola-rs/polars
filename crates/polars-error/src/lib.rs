@@ -420,7 +420,13 @@ impl PolarsError {
 
                 let cls = value.get_type();
 
-                let out = PyErr::from_type(cls, (msg,));
+                // Some exceptions, such as those of botocore, take no message: these stay as they are.
+                let Ok(out) = cls.call1((msg,)) else {
+                    return Python {
+                        error: error.clone(),
+                    };
+                };
+                let out = PyErr::from_value(out);
 
                 let out = if let Ok(out_with_traceback) = (|| {
                     out.clone_ref(py)

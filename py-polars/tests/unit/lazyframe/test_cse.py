@@ -2029,6 +2029,8 @@ def test_cse_opaque_python_distinct_config_not_merged() -> None:
         pl.col("a").shuffle(),
         pl.col("a").sample(fraction=1.0, with_replacement=True),
         pl.col("a").rank(method="random"),
+        pl.col("a").rolling_rank(20, method="random"),
+        pl.col("a").rolling_rank_by(pl.int_range(pl.len()), "20i", method="random"),
     ],
 )
 def test_cspe_nondeterministic_not_cached_28733(expr: pl.Expr) -> None:

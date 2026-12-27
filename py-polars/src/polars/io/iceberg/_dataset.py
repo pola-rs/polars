@@ -50,7 +50,9 @@ from polars.io.iceberg._utils import (
     filter_for_scan_schema,
     filter_for_truncate_overflow,
     filter_with_nan_ordering,
+    filter_without_fields,
     name_mapping_by_field_id,
+    reused_name_fields,
     try_convert_pyarrow_predicate,
 )
 from polars.io.scan_options.cast_options import ScanCastOptions
@@ -639,6 +641,24 @@ class IcebergScanResolver:
                 ]
 
         iceberg_table_filter = None
+        # Workaround for reused column names (#30689): their statistics are not used.
+        untrusted = (
+            reused_name_fields(tbl, iceberg_schema)
+            if self.use_metadata_statistics
+            and (pyarrow_predicate or filter_columns or statistics_columns)
+            else None
+        )
+        if untrusted is not None:
+            untrusted_columns = {field.name for field in untrusted[0].fields}
+            if filter_columns is not None:
+                filter_columns = [
+                    c for c in filter_columns if c not in untrusted_columns
+                ]
+            if statistics_columns is not None:
+                statistics_columns = [
+                    c for c in statistics_columns if c not in untrusted_columns
+                ]
+            snapshot_id_key += ":reused-names"
 
         if (
             pyarrow_predicate is not None
@@ -648,6 +668,10 @@ class IcebergScanResolver:
             iceberg_table_filter = try_convert_pyarrow_predicate(
                 pyarrow_predicate, iceberg_schema, require_table_fields=self.row_lineage
             )
+            if iceberg_table_filter is not None and untrusted is not None:
+                iceberg_table_filter = filter_without_fields(
+                    iceberg_table_filter, iceberg_schema, untrusted[0]
+                )
 
         if verbose:
             pyarrow_predicate_display = (
@@ -694,6 +718,14 @@ class IcebergScanResolver:
                 )
 
             return None
+
+        if verbose and untrusted is not None:
+            schema, reason = untrusted
+            eprint(
+                "IcebergScanResolver: to_dataset_scan(): not using the file statistics "
+                f"of columns {[field.name for field in schema.fields]}, more files may "
+                f"be read: {reason}"
+            )
 
         # Take from parameter first then envvar
         reader_override = self.reader_override or os.getenv(

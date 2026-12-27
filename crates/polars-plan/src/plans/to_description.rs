@@ -338,7 +338,7 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
                 });
 
             IrPropsDescription::Scan {
-                scan_type: <&str>::from(scan_type.as_ref()).to_string(),
+                scan_type: scan_type.name().to_string(),
                 num_sources: sources.len(),
                 first_source: sources
                     .first()
@@ -377,7 +377,7 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
         },
         IR::Sink { payload, .. } => IrPropsDescription::Sink {
             dest: match payload {
-                SinkTypeIR::Memory => SinkDestDescription::Memory,
+                SinkTypeIR::Memory { .. } => SinkDestDescription::Memory,
                 SinkTypeIR::Callback(_) => SinkDestDescription::Callback,
                 SinkTypeIR::File(f) => SinkDestDescription::File {
                     file_format: fmt_from_static_str(&f.file_format),

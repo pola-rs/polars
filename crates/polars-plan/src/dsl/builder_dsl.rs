@@ -151,6 +151,16 @@ impl DslBuilder {
         .into()
     }
 
+    pub fn scan_table(table: Arc<TableDataset>) -> DslBuilder {
+        DslPlan::Scan {
+            sources: ScanSources::default(),
+            unified_scan_args: Default::default(),
+            scan_type: Box::new(FileScanDsl::TableDataset { table }),
+            cached_ir: Default::default(),
+        }
+        .into()
+    }
+
     pub fn from_dsl_resolver(dsl_resolver: Arc<DslResolver>) -> DslBuilder {
         DslPlan::Resolver {
             resolver: dsl_resolver,

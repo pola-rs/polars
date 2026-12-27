@@ -5,7 +5,9 @@ use polars_arrow::array::{MutableBinaryViewArray, Utf8ViewArray};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_async::executor::ALLOW_RAYON_THREADS;
 use polars_core::frame::{DataFrame, UniqueKeepStrategy};
-use polars_core::prelude::{DataType, IntoColumn, PlHashMap, PlHashSet, SortMultipleOptions};
+use polars_core::prelude::{
+    DataType, ExplodeOptions, IntoColumn, PlHashMap, PlHashSet, SortMultipleOptions,
+};
 use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::series::Series;
@@ -158,6 +160,28 @@ pub fn build_row_idx_stream(
     };
     let with_row_idx_node_key = phys_sm.insert(PhysNode::new(Arc::new(output_schema), kind));
     PhysStream::first(with_row_idx_node_key)
+}
+
+pub fn build_explode_stream(
+    input: PhysStream,
+    columns: Arc<[PlSmallStr]>,
+    options: ExplodeOptions,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+) -> PolarsResult<PhysStream> {
+    let function = FunctionIR::Explode {
+        columns: columns.clone(),
+        options,
+        schema: Default::default(),
+    };
+    let output_schema = function.schema(input.output_schema(phys_sm))?.into_owned();
+    let kind = PhysNodeKind::Explode {
+        input,
+        columns,
+        options,
+    };
+    Ok(PhysStream::first(
+        phys_sm.insert(PhysNode::new(output_schema, kind)),
+    ))
 }
 
 /// Adds a row index as the last sort key, so that a top-k node (which is not stable) keeps the
@@ -445,7 +469,7 @@ fn lower_ir_inner(
         },
 
         IR::Sink { input, payload } => match payload {
-            SinkTypeIR::Memory => {
+            SinkTypeIR::Memory { .. } => {
                 disable_morsel_split.get_or_insert(true);
                 let phys_input = lower_ir!(*input)?;
                 PhysNodeKind::InMemorySink { input: phys_input }
@@ -493,7 +517,9 @@ fn lower_ir_inner(
                     IR::Sink { .. } => lower_ir!(input)?,
                     _ => lower_ir!(ir_arena.add(IR::Sink {
                         input,
-                        payload: SinkTypeIR::Memory
+                        payload: SinkTypeIR::Memory {
+                            maintain_order: true
+                        }
                     }))?,
                 };
                 sinks.push(phys_node_stream.node);
@@ -633,6 +659,16 @@ fn lower_ir_inner(
                     input: phys_input,
                     name,
                     offset,
+                },
+
+                FunctionIR::Explode {
+                    columns,
+                    options,
+                    schema: _,
+                } => PhysNodeKind::Explode {
+                    input: phys_input,
+                    columns,
+                    options,
                 },
 
                 function if function.is_streamable() => {
@@ -1003,6 +1039,7 @@ fn lower_ir_inner(
                                 bytes_per_source: bytes_per_source.clone(),
                                 pipeline_budget: std::sync::OnceLock::new(),
                                 shared_prefetch_wait_group_slot: Default::default(),
+                                scan_passes: Default::default(),
                                 file_read_context: std::sync::OnceLock::new(),
                                 io_metrics: std::sync::OnceLock::new(),
                                 task_metrics: std::sync::OnceLock::new(),
@@ -1014,8 +1051,10 @@ fn lower_ir_inner(
                     FileScanIR::Ipc {
                         options,
                         metadata: first_metadata,
+                        footer_read_size,
                     } => Arc::new(crate::nodes::io_sources::ipc::builder::IpcReaderBuilder {
                         options: Arc::new(options.clone()),
+                        footer_read_size: *footer_read_size,
                         field_selection: unified_scan_args.field_selection.clone(),
                         scan_schema: unified_scan_args
                             .field_selection

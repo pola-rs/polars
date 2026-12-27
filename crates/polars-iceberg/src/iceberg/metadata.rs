@@ -357,7 +357,7 @@ impl Table {
         let mut schemas = PlHashMap::default();
         for (id, json) in metadata.schemas() {
             let schema = Schema::new(id, json.fields.clone());
-            schema.validate(metadata.format_version)?;
+            schema.validate(metadata.format_version, &json.identifier_field_ids)?;
             if schemas.insert(id, Arc::new(schema)).is_some() {
                 return Err(invalid("schemas", format_args!("duplicate schema ID {id}")));
             }
@@ -870,6 +870,28 @@ mod tests {
                 vec![set("/schemas/0/fields/0/initial-default", json!("1"))],
                 Some("field 'a' (ID 1)"),
             ),
+            // Fields of type `unknown` must be optional, also list elements and map keys.
+            (
+                3,
+                vec![set("/schemas/0/fields/0/type", json!("unknown"))],
+                Some("field 'a' (ID 1): type unknown"),
+            ),
+            (
+                3,
+                vec![set(
+                    "/schemas/0/fields/0/type",
+                    json!({"type": "list", "element-id": 2, "element-required": true, "element": "unknown"}),
+                )],
+                Some("field 'element' (ID 2): type unknown"),
+            ),
+            (
+                3,
+                vec![set(
+                    "/schemas/0/fields/0/type",
+                    json!({"type": "list", "element-id": 2, "element-required": false, "element": "unknown"}),
+                )],
+                None,
+            ),
             // Duplicate field IDs.
             (
                 3,
@@ -922,6 +944,50 @@ mod tests {
                     "v{version} {edits:?}: {:?}",
                     e.map(|e| e.message().to_string())
                 ),
+            }
+        }
+
+        // Identifier fields, also of a schema that is not the current one.
+        let fields = json!([
+            {"id": 1, "name": "long", "required": true, "type": "long"},
+            {"id": 2, "name": "optional", "required": false, "type": "long"},
+            {"id": 3, "name": "float", "required": true, "type": "float"},
+            {"id": 4, "name": "double", "required": true, "type": "double"},
+            {"id": 5, "name": "struct", "required": true, "type": {"type": "struct", "fields": [
+                {"id": 6, "name": "a", "required": true, "type": "string"},
+                {"id": 7, "name": "b", "required": false, "type": {"type": "struct", "fields": [
+                    {"id": 8, "name": "c", "required": true, "type": "long"}
+                ]}}
+            ]}},
+            {"id": 9, "name": "list", "required": true, "type": {
+                "type": "list", "element-id": 10, "element-required": true, "element": {
+                    "type": "struct",
+                    "fields": [{"id": 11, "name": "d", "required": true, "type": "long"}]
+                }
+            }},
+            {"id": 12, "name": "map", "required": true, "type": {
+                "type": "map", "key-id": 13, "key": "long",
+                "value-id": 14, "value-required": true, "value": "long"
+            }}
+        ]);
+        for id in 0..=15 {
+            let mut doc = metadata(2);
+            let schema = json!({
+                "type": "struct",
+                "schema-id": 1,
+                "fields": fields,
+                "identifier-field-ids": [1, id]
+            });
+            doc["schemas"].as_array_mut().unwrap().push(schema);
+            let result = Table::parse(doc.to_string().as_bytes());
+            match result.err() {
+                None => assert!([1, 6].contains(&id), "{id}"),
+                Some(e) => {
+                    let expected = format!("schema 1: identifier field ID {id} is not");
+                    assert!(e.message().contains(&expected), "{}", e.message());
+                    assert!(![1, 6].contains(&id), "{id}");
+                    assert_eq!(e.kind(), FfiErrorKind::OTHER);
+                },
             }
         }
 

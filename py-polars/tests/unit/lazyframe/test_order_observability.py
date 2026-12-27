@@ -1071,3 +1071,17 @@ def test_when_then_predicate_order_contexts_30299(engine: EngineType) -> None:
     q = lf.select(pl.when(x > 1).then(1).otherwise(0).sum())
     assert "SORT" not in q.explain(engine=engine)
     assert q.collect(engine=engine).item() == 2
+
+
+def test_collect_maintain_order_false_drops_sort() -> None:
+    nodes = []
+
+    def callback(nt: Any, *_: Any) -> None:
+        nt.set_node(nt.get_inputs()[0])  # Skip the sink.
+        nodes.append(type(nt.view_current_node()).__name__)
+
+    lf = pl.LazyFrame({"a": [2, 3, 1]}).sort("a")
+    out = lf.collect(maintain_order=False, post_opt_callback=callback)  # type: ignore[call-overload]
+
+    assert nodes == ["DataFrameScan"]
+    assert_frame_equal(out, pl.DataFrame({"a": [1, 2, 3]}), check_row_order=False)

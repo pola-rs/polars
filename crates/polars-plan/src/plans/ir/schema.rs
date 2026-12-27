@@ -19,7 +19,7 @@ impl IR {
     pub fn name(&self) -> &'static str {
         use IR::*;
         match self {
-            Scan { scan_type, .. } => (&**scan_type).into(),
+            Scan { scan_type, .. } => scan_type.name(),
             #[cfg(feature = "python")]
             PythonScan { .. } => "python_scan",
             Slice { .. } => "slice",
@@ -38,7 +38,7 @@ impl IR {
             Union { .. } => "union",
             HConcat { .. } => "hconcat",
             Sink { payload, .. } => match payload {
-                SinkTypeIR::Memory => "sink (memory)",
+                SinkTypeIR::Memory { .. } => "sink (memory)",
                 SinkTypeIR::Callback(..) => "sink (callback)",
                 SinkTypeIR::File { .. } => "sink (file)",
                 SinkTypeIR::Partitioned { .. } => "sink (partition)",
@@ -102,7 +102,7 @@ impl IR {
             Distinct { input, .. }
             | Sink {
                 input,
-                payload: SinkTypeIR::Memory,
+                payload: SinkTypeIR::Memory { .. },
             } => return arena.get(*input).schema(arena),
             Sink { .. } | SinkMultiple { .. } => return Cow::Owned(Arc::new(Schema::default())),
             Slice { input, .. } => return arena.get(*input).schema(arena),
@@ -189,7 +189,7 @@ impl IR {
             | Distinct { input, .. }
             | Sink {
                 input,
-                payload: SinkTypeIR::Memory,
+                payload: SinkTypeIR::Memory { .. },
             }
             | Slice { input, .. }
             | Gather { input, .. } => IR::schema_with_cache(*input, arena, cache),

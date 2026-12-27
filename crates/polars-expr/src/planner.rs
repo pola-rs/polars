@@ -4,7 +4,9 @@ use polars_plan::prelude::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use recursive::recursive;
 
-use crate::dispatch::{explode_groups_udf, function_expr_to_groups_udf, function_expr_to_udf};
+use crate::dispatch::{
+    explode_groups_udf, function_expr_to_groups_udf, function_expr_to_udf, shift_groups_udf,
+};
 use crate::expressions as phys_expr;
 use crate::expressions::*;
 use crate::reduce::GroupedReduction;
@@ -729,6 +731,22 @@ fn create_physical_expr_inner(
                 .get(expression)
                 .to_field(&ToFieldContext::new(expr_arena, schema))?;
 
+            let groups_function = match &function {
+                IRFunctionExpr::Shift
+                    if !is_scalar
+                        && !output_field.dtype.is_nested()
+                        && !output_field.dtype.contains_objects()
+                        && matches!(expr_arena.get(input[1].node()), AExpr::Literal(_))
+                        // A Series literal is repeated for every group.
+                        && !has_aexpr(input[0].node(), expr_arena, |e| {
+                            matches!(e, AExpr::Literal(lv) if !lv.is_scalar())
+                        }) =>
+                {
+                    let dtype = output_field.dtype.clone().materialize_unknown(true)?;
+                    Some(shift_groups_udf(dtype))
+                },
+                function => function_expr_to_groups_udf(function),
+            };
             let udf = function_expr_to_udf(function.clone(), &input, expr_arena);
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
             let is_fallible = expr_arena.get(expression).is_fallible_top_level(expr_arena);
@@ -736,7 +754,7 @@ fn create_physical_expr_inner(
             Ok(Arc::new(ApplyExpr::new(
                 input,
                 ApplyFunction::Columns(udf.into_inner()),
-                function_expr_to_groups_udf(&function),
+                groups_function,
                 node_to_expr(expression, expr_arena),
                 options,
                 state.allow_threading,

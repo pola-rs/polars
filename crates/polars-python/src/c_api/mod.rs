@@ -320,6 +320,18 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     #[cfg(all(feature = "parquet", feature = "json"))]
     m.add_wrapped(wrap_pyfunction!(crate::io::delta_stats::_delta_file_stats))
         .unwrap();
+    #[cfg(feature = "cloud")]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::delta_plugin::_delta_plugin_plan
+    ))
+    .unwrap();
+    #[cfg(feature = "cloud")]
+    m.add(
+        "_DeltaMalformedTableError",
+        m.py()
+            .get_type::<crate::io::delta_plugin::_DeltaMalformedTableError>(),
+    )
+    .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_wrapped(wrap_pyfunction!(
         crate::io::iceberg_plugin::_iceberg_plugin_scan
@@ -328,6 +340,11 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_wrapped(wrap_pyfunction!(
         crate::io::iceberg_plugin::_iceberg_plugin_files_for_testing
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::iceberg_plugin::_iceberg_reused_name
     ))
     .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]

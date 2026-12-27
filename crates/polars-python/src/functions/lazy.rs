@@ -609,7 +609,13 @@ pub fn spearman_rank_corr(a: PyExpr, b: PyExpr, propagate_nans: bool) -> PyExpr 
 
 #[pyfunction]
 #[cfg(feature = "sql")]
-pub fn sql_expr(sql: &str) -> PyResult<PyExpr> {
-    let expr = polars::sql::sql_expr(sql).map_err(PyPolarsErr::from)?;
+pub fn sql_expr(
+    py: Python<'_>,
+    sql: &str,
+    default_credential_provider: crate::sql::PyDefaultCredentialProvider,
+) -> PyResult<PyExpr> {
+    let expr = py.enter_polars(|| {
+        polars::sql::sql_expr_with_default_credential_provider(sql, default_credential_provider.0)
+    })?;
     Ok(expr.into())
 }

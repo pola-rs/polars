@@ -20,7 +20,13 @@ static ALLOC: polars_ooc::Allocator = polars_ooc::Allocator;
 #[cfg(all(target_family = "unix", not(target_os = "emscripten")))]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 static mut MALLOC_CONF: *const std::ffi::c_char =
-    c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr();
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        // MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
+        // See https://github.com/pola-rs/polars/issues/31797.
+        c"dirty_decay_ms:500,muzzy_decay_ms:0".as_ptr()
+    } else {
+        c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr()
+    };
 
 // `POLARS_THP=1` adds transparent huge pages, which jemalloc supports only on Linux. An
 // `.init_array` entry with a priority runs before jemalloc's own, which has none.

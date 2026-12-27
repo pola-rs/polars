@@ -2949,6 +2949,13 @@ def test_scan_query_that_isnt_repeatable_counts_batches_of_other_dtypes(
     assert lf.collect()["x"].dtype == pl.Float64
 
 
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason=(
+        "before Python 3.12 a Polars thread that releases a plan takes the GIL, "
+        "which aborts the process while Python finalizes"
+    ),
+)
 @pytest.mark.parametrize("stop", ["head", "collect_batches", "held_iterator"])
 def test_scan_duckdb_stopped_early_exits_cleanly(tmp_path: Path, stop: str) -> None:
     # The cleanup of a stopped read ran on a thread of its own and outlived `collect()`;
@@ -3223,6 +3230,73 @@ def test_scan_in_an_atexit_hook_registered_before_the_first_scan(
     )
     assert out.returncode == 0, out.stderr
     assert f"rows {N_ROWS}" in out.stdout, out.stderr
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12),
+    reason="before Python 3.12 a Polars thread that releases a plan takes the GIL",
+)
+def test_scan_plan_released_on_a_polars_thread_does_not_take_the_gil(
+    tmp_path: Path,
+) -> None:
+    # A plan released on a Polars thread took the GIL to release its Python objects:
+    # the factory's destructor ran there, also while Python finalizes, which aborts
+    duckdb = pytest.importorskip("duckdb")
+    path = str(tmp_path / "t.duckdb")
+    with duckdb.connect(path) as conn:
+        conn.execute("CREATE TABLE t AS SELECT 1::BIGINT AS id")
+    code = textwrap.dedent(
+        f"""
+        import atexit, threading
+
+        started, finished, release, go = (threading.Event() for _ in range(4))
+        is_armed = False
+        drainer = None
+
+        def hook():
+            release.set()
+            if drainer is not None:
+                drainer.join(30)
+            print("destructor", "finished" if finished.is_set() else "running")
+
+        atexit.register(hook)
+
+        import duckdb
+        import polars as pl
+
+        class Factory:
+            def __call__(self):
+                if is_armed:
+                    go.wait()
+                return duckdb.connect({path!r}, read_only=True)
+
+            def __del__(self):
+                started.set()
+                release.wait()
+                finished.set()
+
+        def drain():
+            from polars_database import _lib
+
+            while not started.wait(0.01):
+                _lib.default_max_connections("duckdb")
+
+        lf = pl.scan_database("t", Factory(), schema={{"id": pl.Int64}})
+        lf.collect()
+        is_armed = True
+        query = lf.collect(background=True)
+        del lf
+        go.set()
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
+        assert started.wait(30)
+        """
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert out.returncode == 0, out.stderr
+    assert "destructor finished" in out.stdout, out.stdout + out.stderr
 
 
 def test_scan_live_duckdb_connection_is_released_with_the_frame(tmp_path: Path) -> None:

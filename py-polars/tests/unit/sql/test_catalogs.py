@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import pytest
 
 import polars as pl
 from polars.exceptions import (
+    ColumnNotFoundError,
     DuplicateError,
     InvalidOperationError,
     SQLInterfaceError,
@@ -2338,11 +2340,154 @@ def test_scope_exit_restores_default_catalog(lake: CountingCatalog) -> None:
         assert lineitem_rows() == 1
     assert lineitem_rows() == 2
 
-    # a default moved to a catalog attached before the scope stays
+    # a default moved to a catalog attached before the scope is restored
     ctx.register_catalog("other", lake, default_namespace="CH0010")
     with ctx:
         ctx.register_catalog("other", lake, default_namespace="CH0010", default=True)
-    assert lineitem_rows() == 1
+        assert lineitem_rows() == 1
+    assert lineitem_rows() == 2
+
+
+@pytest.mark.write_disk
+def test_use(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake, default=False)
+    with pytest.raises(SQLInterfaceError, match="'tpch' is not an attached catalog"):
+        ctx.execute("USE tpch.x")
+
+    def rows(name: str) -> int:
+        return int(ctx.execute(f"SELECT COUNT(*) FROM {name}", eager=True).item())
+
+    assert ctx.execute("USE lake", eager=True).rows() == [("USE lake",)]
+    assert rows("lineitem") == 2
+    # applies at `execute`, also for a lazy result
+    assert isinstance(ctx.execute("USE Lake.CH0010;"), pl.LazyFrame)
+    assert rows("lineitem") == rows("lake.lineitem") == 1
+    assert rows("tpch.lineitem") == 2
+    current = ctx.execute("SHOW SCHEMAS", eager=True).filter("current")
+    assert current["schema_name"].to_list() == ["CH0010"]
+    ctx.execute("USE tpch")
+    assert rows("lineitem") == 2
+    ctx.execute("USE CH0010")
+    assert rows("lineitem") == 1
+
+    # a catalog name wins over a namespace, and `lake` still has its default namespace
+    ctx.register_catalog("CH0010", lake)
+    ctx.execute("USE CH0010")
+    assert rows("lake.lineitem") == 2
+    ctx.execute("CALL lake.system.rewrite_manifests('lineitem')")
+    assert lake.loads[-1] == ("tpch", "lineitem")
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows("lineitem")
+
+    with pytest.raises(SQLInterfaceError, match="invalid name"):
+        ctx.execute('USE lake.""')
+    with pytest.raises(SQLInterfaceError, match="statement can be parsed at a time"):
+        ctx.execute("USE lake; SELECT 1")
+
+
+@pytest.mark.write_disk
+def test_use_then_write(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    tpch, upper = lake.list_tables("tpch"), lake.list_tables("CH0010")
+    ctx.execute("CREATE TABLE t AS SELECT 1 AS x")
+    ctx.execute("USE lake.CH0010")
+    ctx.execute("CREATE TABLE t AS SELECT 2 AS x")
+    ctx.execute("INSERT INTO lake.t VALUES (3)")
+    assert table_rows(lake, "CH0010", "t") == [(2,), (3,)]
+    ctx.execute("DROP TABLE lake.t")
+    assert lake.list_tables("CH0010") == upper
+    assert sorted(lake.list_tables("tpch")) == sorted([*tpch, ("tpch", "t")])
+    assert table_rows(lake, "tpch", "t") == [(1,)]
+
+
+@pytest.mark.write_disk
+def test_change_of_ambiguous_catalog_table(lake: CountingCatalog) -> None:
+    # refused as a read is: a registered table has the catalog table's dotted name
+    ctx = lake_ctx(lake)
+    ctx.register("lake.tpch.lineitem", pl.LazyFrame({"k": [0], "v": ["local"]}))
+    location = lake.load_table("tpch.lineitem").metadata_location
+    for query in [
+        "DROP TABLE lineitem",
+        "DROP TABLE IF EXISTS tpch.lineitem",
+        "TRUNCATE TABLE lake.lineitem",
+        "INSERT INTO tpch.lineitem VALUES (3, 'c')",
+        "ALTER TABLE lineitem DROP COLUMN v",
+        "ALTER TABLE lineitem CREATE BRANCH dev",
+        "MERGE INTO lineitem FOR VERSION AS OF 'main' USING (SELECT 1 AS n) AS s "
+        "ON k = n WHEN MATCHED THEN DELETE",
+    ]:
+        with pytest.raises(SQLInterfaceError, match="also the name of a registered"):
+            ctx.execute(query)
+    assert lake.load_table("tpch.lineitem").metadata_location == location
+
+    # accepted as a read is: a version names the catalog table only
+    for name in ["lineitem FOR VERSION AS OF 'main'", "lineitem.branch_main"]:
+        ctx.execute(f"INSERT INTO {name} VALUES (3, 'c'), (4, 'd')")
+        ctx.execute(f"DELETE FROM {name} WHERE k < 4")
+        ctx.execute(f"UPDATE {name} SET v = 'u' WHERE k = 4")
+        rows = ctx.execute(f"SELECT * FROM {name}", eager=True).rows()
+        assert rows == table_rows(lake, "tpch", "lineitem") == [(4, "u")]
+        ctx.execute(f"TRUNCATE TABLE {name}")
+        assert table_rows(lake, "tpch", "lineitem") == []
+
+
+@pytest.mark.write_disk
+def test_use_in_load_table(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = lake_ctx(lake)
+    load_table = lake.load_table
+
+    def use_and_load(identifier: Any) -> Any:
+        monkeypatch.undo()
+        ctx.execute("USE CH0010")
+        return load_table(identifier)
+
+    monkeypatch.setattr(lake, "load_table", use_and_load)
+    ctx.execute("INSERT OVERWRITE lineitem SELECT * FROM lineitem")
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b")]
+    # `USE` applies from the next statement
+    assert ctx.execute("SELECT v FROM lineitem", eager=True).item() == "upper"
+
+
+@pytest.mark.write_disk
+def test_use_in_scope(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake, default=False)
+
+    def rows() -> int:
+        return int(ctx.execute("SELECT COUNT(*) FROM lineitem", eager=True).item())
+
+    with ctx:
+        ctx.execute("USE lake.CH0010")
+        with ctx:
+            ctx.execute("USE tpch")
+            assert rows() == 2
+        assert rows() == 1
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
+
+    # another catalog that took the name is not the default
+    ctx.execute("USE lake")
+    with ctx:
+        ctx.register_catalog(
+            "lake", lake, default_namespace="tpch", storage_options={"a": "b"}
+        )
+        assert rows() == 2
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
+
+    # also if the same config object was changed
+    config = pl.io.iceberg.IcebergCatalogConfig.from_catalog(lake)
+    ctx.register_catalog("lake", config)
+    ctx.execute("USE lake.tpch")
+    with ctx:
+        assert rows() == 2
+    assert rows() == 2
+    with ctx:
+        config.properties["a"] = "b"
+        ctx.register_catalog("lake", config)
+    with pytest.raises(SQLInterfaceError, match="relation 'lineitem' was not found"):
+        rows()
 
 
 @pytest.mark.write_disk
@@ -4795,6 +4940,183 @@ def test_insert_overwrite_catalog_table_dynamic_bucket(lake: CountingCatalog) ->
     assert [row[0] for row in table_rows(lake, "tpch", "e")] == sorted([1, *kept])
 
 
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_partition(
+    lake: CountingCatalog, planner: str
+) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE e (id INT, a INT, b INT) PARTITION BY (a)")
+    ctx.execute("INSERT INTO e VALUES (1, 1, 5), (2, 1, NULL), (3, 2, 5)")
+    ctx.execute("ALTER TABLE e SET PARTITIONED BY (a, b)")
+    ctx.execute("INSERT INTO e VALUES (4, 2, NULL), (5, NULL, 5)")
+
+    def rows() -> list[tuple[Any, ...]]:
+        return table_rows(lake, "tpch", "e")
+
+    # The query gives the other columns in table order, also in files of older specs.
+    ctx.execute("INSERT OVERWRITE e PARTITION (a = 1, b = 5) SELECT 9")
+    assert rows() == [(2, 1, None), (3, 2, 5), (4, 2, None), (5, None, 5), (9, 1, 5)]
+    # One entry replaces every row with its value.
+    ctx.execute("INSERT OVERWRITE e PARTITION (b = 5) SELECT 8, 2")
+    assert rows() == [(2, 1, None), (4, 2, None), (8, 2, 5)]
+    # NULL matches only NULL.
+    ctx.execute("INSERT OVERWRITE e PARTITION (b = NULL) SELECT 7, 3")
+    assert rows() == [(7, 3, None), (8, 2, 5)]
+    # Without rows, the partition is emptied.
+    ctx.execute("INSERT OVERWRITE e PARTITION (a = 3) SELECT 1, 1 WHERE false")
+    assert rows() == [(8, 2, 5)]
+
+    # Dynamic mode replaces the full tuples written, entries without values do nothing.
+    ctx.execute("INSERT INTO e VALUES (6, 2, 6)")
+    ctx.execute("SET partition_overwrite = 'dynamic'")
+    ctx.execute("INSERT OVERWRITE e PARTITION (a = 2, b) SELECT 5, 5")
+    assert rows() == [(5, 2, 5), (6, 2, 6)]
+    ctx.execute("INSERT OVERWRITE e PARTITION (a, b) VALUES (4, 2, 6)")
+    assert rows() == [(4, 2, 6), (5, 2, 5)]
+
+
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_partition_values(
+    lake: CountingCatalog,
+) -> None:
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    ctx = lake_ctx(lake)
+    ctx.execute(
+        "CREATE TABLE t (id INT, n BIGINT NOT NULL, x DECIMAL(5, 2), s VARCHAR, "
+        "f BOOLEAN, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ) "
+        "PARTITION BY (n, x, s, f, d, ts, tz)"
+    )
+    row = (
+        "9007199254740993, 1.55, 'a', true, DATE '2026-01-01', "
+        "TIMESTAMP '2026-01-01 00:00:00', TIMESTAMPTZ '2026-01-01 08:00:00+00:00'"
+    )
+    near = (
+        "9007199254740992, 1.56, 'b', false, DATE '2026-01-02', "
+        "TIMESTAMP '2026-01-01 00:00:00.000001', TIMESTAMPTZ '2026-01-01 10:00:00+00:00'"
+    )
+    written = (
+        3,
+        9007199254740993,
+        Decimal("1.55"),
+        "a",
+        True,
+        date(2026, 1, 1),
+        datetime(2026, 1, 1),
+        datetime(2026, 1, 1, 8, tzinfo=UTC),
+    )
+    for value in [
+        # A NOT NULL column takes a value.
+        "n = 9007199254740993e0",
+        "x = '01.550'",
+        "s = 'a'",
+        "f = TRUE",
+        "d = TIMESTAMP '2026-01-01'",
+        "ts = '2026-01-01'",
+        "tz = TIMESTAMPTZ '2026-01-01 10:00:00+02:00'",
+    ]:
+        ctx.execute(f"INSERT OVERWRITE t SELECT 1, {row} UNION ALL SELECT 2, {near}")
+        column = value.split()[0]
+        ctx.execute(
+            f"INSERT OVERWRITE t PARTITION ({value}) "
+            f"SELECT * EXCLUDE ({column}) REPLACE (3 AS id) FROM t WHERE id = 1"
+        )
+        rows = table_rows(lake, "tpch", "t")
+        assert [r[0] for r in rows] == [2, 3], value
+        assert rows[1] == written, value
+
+
+@pytest.mark.write_disk
+def test_insert_overwrite_catalog_table_partition_time(lake: CountingCatalog) -> None:
+    from datetime import time
+
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE t (id INT, slot TIME) PARTITION BY (slot)")
+    for value in ["TIME '12:00:00.500001'", "'12:00:00.500001000'"]:
+        ctx.execute(
+            "INSERT OVERWRITE t SELECT 1, TIME '12:00:00.5' "
+            "UNION ALL SELECT 2, TIME '12:00:00.500001'"
+        )
+        ctx.execute(f"INSERT OVERWRITE t PARTITION (slot = {value}) SELECT 3")
+        assert table_rows(lake, "tpch", "t") == [
+            (1, time(12, 0, 0, 500000)),
+            (3, time(12, 0, 0, 500001)),
+        ], value
+    with pytest.raises(InvalidOperationError, match="finer than microseconds"):
+        ctx.execute(
+            "INSERT OVERWRITE t PARTITION (slot = TIME '12:00:00.0000001') SELECT 4"
+        )
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("statement", "error"),
+    [
+        (
+            "INSERT OVERWRITE t PARTITION (b) SELECT 1, 2",
+            "needs `SET partition_overwrite",
+        ),
+        ("INSERT OVERWRITE t (id) PARTITION (a = 1) SELECT 1", "a column list with"),
+        ("INSERT OVERWRITE t PARTITION (a = 1 + 1) SELECT 1, 2", "must be a literal"),
+        (
+            "INSERT OVERWRITE t PARTITION (a = TIME WITH TIME ZONE '1:00') SELECT 1, 2",
+            "has no time zone",
+        ),
+        ("INSERT OVERWRITE t PARTITION (A = 1) SELECT 1, 2", "did you mean 'a'"),
+        ("INSERT OVERWRITE t PARTITION (id = 1) SELECT 1, 2", "identity partition"),
+        ("INSERT OVERWRITE t PARTITION (fl = 1.0) SELECT 1, 2", "does not support"),
+        ("INSERT OVERWRITE t PARTITION (b = NULL) SELECT 1, 2", "is NOT NULL"),
+        ("INSERT OVERWRITE t PARTITION (x = '1.555') SELECT 1, 2", "would round"),
+        (
+            "INSERT OVERWRITE t PARTITION (ts = TIMESTAMP '2026-01-01 10:00:00.0000001') SELECT 1, 2",
+            "finer than microseconds",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (ts = TIMESTAMP '2026-01-01 10:00:00+02:00') SELECT 1, 2",
+            "a UTC offset needs TIMESTAMPTZ",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (tz = TIMESTAMP '2026-01-01 10:00:00') SELECT 1, 2",
+            "give the UTC offset",
+        ),
+        ("INSERT OVERWRITE t PARTITION (a = '1_000') SELECT 1, 2", "not a number"),
+        (
+            "INSERT OVERWRITE t PARTITION (d = DATE '2025-02-29') SELECT 1, 2",
+            "not a valid",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (ts = TIMESTAMP(3) '2026-01-01 10:00:00') SELECT 1, 2",
+            "takes no precision",
+        ),
+        (
+            "INSERT OVERWRITE t PARTITION (tz = TIMESTAMPTZ '2026-01-01 10:00:00+02:60') SELECT 1, 2",
+            "not a valid UTC offset",
+        ),
+        (
+            "INSERT OVERWRITE p PARTITION (a = 1) SELECT * EXCLUDE (a) FROM p",
+            "no columns",
+        ),
+        ("INSERT INTO frame PARTITION (a = 1) SELECT 1", "give the partition columns"),
+    ],
+)
+def test_insert_overwrite_catalog_table_partition_errors(
+    lake: CountingCatalog, statement: str, error: str
+) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute(
+        "CREATE TABLE t (id INT, a INT, b INT NOT NULL, x DECIMAL(5, 2), s VARCHAR, "
+        "d DATE, ts TIMESTAMP, tz TIMESTAMPTZ, fl DOUBLE) "
+        "PARTITION BY (a, b, x, s, d, ts, tz, fl)"
+    )
+    ctx.execute("CREATE TABLE p (a INT) PARTITION BY (a)")
+    ctx.register("frame", pl.LazyFrame({"a": [1], "v": [2]}))
+    with pytest.raises(
+        (SQLInterfaceError, ColumnNotFoundError, InvalidOperationError), match=error
+    ):
+        ctx.execute(statement)
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -4808,8 +5130,8 @@ def test_set_unsupported(query: str) -> None:
         pl.SQLContext().execute(query)
 
 
-def test_set_one_statement_context() -> None:
-    query = "SET partition_overwrite = 'dynamic'"
+@pytest.mark.parametrize("query", ["SET partition_overwrite = 'dynamic'", "USE lake"])
+def test_one_statement_context(query: str) -> None:
     for run in (pl.sql, pl.DataFrame().sql, pl.LazyFrame().sql):
         with pytest.raises(SQLInterfaceError, match="has no effect"):
             run(query)
@@ -5009,10 +5331,6 @@ def test_insert_catalog_table_required(lake: CountingCatalog) -> None:
         (
             "INSERT INTO lineitem PARTITION (v) SELECT 1, 'a'",
             "PARTITION \\(...\\)` is not supported",
-        ),
-        (
-            "INSERT OVERWRITE lineitem PARTITION (v = 'a') SELECT 1",
-            "partition_overwrite",
         ),
         ("INSERT INTO lineitem TABLE orders", "write `SELECT \\* FROM <name>`"),
         (
@@ -5898,12 +6216,16 @@ def test_merge_catalog_table_deletes_whole_file(
 
 @pytest.mark.write_disk
 @pytest.mark.usefixtures("planner")
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
 def test_delete_catalog_table_merge_on_read(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
     ctx.execute(
         "ALTER TABLE orders SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')"
     )
-    # copy-on-write, as UPDATE: no delete files
+    # a delete file, then every live row: the file goes
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         ctx.execute("DELETE FROM orders WHERE k = 1")
@@ -8388,7 +8710,7 @@ def test_catalog_ref_suffix_table_wins(
     monkeypatch.setattr(lake, "table_exists", unavailable)
     with pytest.raises(ServerError) as raised:
         ctx.execute("SELECT * FROM lake.tpch.t.branch_dev", eager=True)
-    assert "default_namespace 'tpch'" in raised.value.__notes__[-1]
+    assert "after `USE lake.tpch`" in raised.value.__notes__[-1]
 
 
 @pytest.mark.write_disk
@@ -12000,3 +12322,36 @@ def test_call_rewrite_data_files_equality_delete_threshold(
     # The snapshot before the rewrite still applies the delete.
     old = ctx.execute(f"SELECT * FROM e VERSION AS OF {before} ORDER BY k", eager=True)
     assert old.rows() == [(1, "a"), (3, "c"), (4, "d")]
+
+
+@pytest.mark.write_disk
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
+def test_delete_merge_on_read(lake: CountingCatalog, planner: str) -> None:
+    from pyiceberg.manifest import ManifestContent
+
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE t (k INT, v VARCHAR)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        "ALTER TABLE t SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')",
+        "ALTER TABLE t CREATE BRANCH dev",
+        "DELETE FROM t WHERE k IN (1, 3)",
+        "DELETE FROM t.branch_dev WHERE v = 'd'",
+    ]:
+        ctx.execute(statement)
+
+    assert ctx.execute("SELECT k FROM t ORDER BY k", eager=True).rows() == [(2,), (4,)]
+    query = "SELECT k FROM t.branch_dev ORDER BY k"
+    assert ctx.execute(query, eager=True).rows() == [(1,), (2,), (3,)]
+    table = lake.load_table(("tpch", "t"))
+    for ref in ["main", "dev"]:
+        snapshot = table.snapshot_by_name(ref)
+        assert snapshot is not None
+        assert snapshot.summary is not None
+        assert snapshot.summary.operation.value == "delete"
+        contents = [m.content for m in snapshot.manifests(table.io)]
+        assert contents.count(ManifestContent.DELETES) == 1
+    assert table_rows(lake, "tpch", "t") == [(2, "b"), (4, "d")]

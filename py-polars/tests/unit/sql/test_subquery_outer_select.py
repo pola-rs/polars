@@ -58,6 +58,11 @@ def frames() -> dict[str, pl.DataFrame]:
         # A column of the subquery's own relation shadows the outer one.
         "SELECT a FROM t WHERE a IN (SELECT q FROM u AS t)",
         "SELECT a FROM t WHERE a IN (SELECT a FROM t AS x WHERE x.a > 1)",
+        # The alias is read by HAVING.
+        "SELECT a FROM t WHERE b IN (SELECT t.b AS v FROM u HAVING v > 1)",
+        # Without FROM, a clause can remove the only row.
+        "SELECT b, (SELECT t.b WHERE FALSE) AS v FROM t",
+        "SELECT b, b IN (SELECT t.b WHERE b IS NULL) AS v FROM t",
     ],
 )
 def test_subquery_outer_select_item(
@@ -94,17 +99,12 @@ def test_subquery_outer_select_item_multiple_rows(
 @pytest.mark.parametrize(
     "query",
     [
-        # The alias is read by HAVING.
-        "SELECT a FROM t WHERE b IN (SELECT t.b AS v FROM u HAVING v > 1)",
         # A grouping set null-extends the item.
         "SELECT a FROM t WHERE 99 IN (SELECT t.b FROM u GROUP BY ROLLUP(1))",
         # The item reads the subquery's columns through a selector.
         "SELECT (SELECT COLUMNS('^p$') + t.b FROM u LIMIT 1) AS v FROM t",
         # The item numbers the rows of the subquery.
         "SELECT b, (SELECT ROW_NUMBER() + t.b FROM u LIMIT 1) AS v FROM t",
-        # Without FROM, a clause can remove the only row.
-        "SELECT b, (SELECT t.b WHERE FALSE) AS v FROM t",
-        "SELECT b, b IN (SELECT t.b WHERE b IS NULL) AS v FROM t",
         # The item depends on the grouping of the subquery.
         "SELECT b, (SELECT GROUPING(t.b) FROM u GROUP BY t.b) AS s FROM t GROUP BY b",
     ],

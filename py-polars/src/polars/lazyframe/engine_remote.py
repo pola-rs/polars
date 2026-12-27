@@ -189,10 +189,15 @@ class RemoteEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: bool = False,
+        maintain_order: bool = True,
         post_opt_callback: PostOptCallback | None = None,
     ) -> DataFrame:
         """Collect `lf` remotely, streaming the result back to this machine."""
-        self._reject_if_set(background=background, post_opt_callback=post_opt_callback)
+        self._reject_if_set(
+            background=background,
+            post_opt_callback=post_opt_callback,
+            maintain_order=not maintain_order,
+        )
         return self._target(lf).collect(optimizations=optimizations)
 
     def collect_batches(
