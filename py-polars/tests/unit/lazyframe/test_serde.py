@@ -213,6 +213,30 @@ def test_lf_serde_dataframe_as_byte_string_25707() -> None:
     assert len(df.lazy().serialize()) < 1.1 * len(df.serialize())
 
 
+def test_lf_serialize_partial_writes() -> None:
+    class PartialWriter(io.RawIOBase):
+        def __init__(self) -> None:
+            self.data = bytearray()
+            self.requested = 0
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b: bytes) -> int:  # type: ignore[override]
+            self.requested += len(b)
+            accepted = b[: 64 * 1024]
+            self.data += accepted
+            return len(accepted)
+
+    lf = pl.LazyFrame({"a": range(500_000)})
+    f = PartialWriter()
+    lf.serialize(f)
+
+    assert bytes(f.data) == lf.serialize()
+    # Retries must not copy the entire remaining buffer every time.
+    assert f.requested < 5 * len(f.data)
+
+
 def test_lf_collect_schema_does_not_change_serialize_25719() -> None:
     df = pl.DataFrame({"x": [1, 2, 3]})
 
