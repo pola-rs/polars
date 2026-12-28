@@ -527,6 +527,25 @@ def test_concat_horizontal_streaming_stops_on_height_mismatch(
     assert sum(batch_heights) < height
 
 
+def test_concat_horizontal_extend_streaming_matches_in_memory_across_morsels(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "3")
+    long = pl.LazyFrame({"a": range(10)})
+    short = pl.LazyFrame({"b": range(100, 104)})
+    unit = pl.LazyFrame({"c": [7]})
+    no_columns = pl.LazyFrame({"d": range(5)}).select()
+
+    for inputs in (
+        [unit, long, short],
+        [short, long, unit],
+        [long, short, no_columns],
+        [no_columns, short, unit],
+    ):
+        q = pl.concat(inputs, how="horizontal_extend")
+        assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
 def test_concat_horizontal_lazy_strict_raises_shape_error_27415(
     plmonkeypatch: PlMonkeyPatch,
 ) -> None:

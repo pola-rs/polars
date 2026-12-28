@@ -22,6 +22,12 @@ pub struct PythonOptionsDsl {
     #[allow(clippy::type_complexity)]
     pub schema_fn: Option<SpecialEq<Arc<Either<PythonFunction, Arc<Schema>>>>>,
     pub python_source: PythonScanSource,
+    /// Fields known to be natively typed Arrow timestamp[ms/us/ns] or date32, before importing
+    /// the schema (which loses the physical type of date64, timestamp[s] and extensions).
+    pub arrow_native_temporal_fields: Option<Arc<[PlSmallStr]>>,
+    /// Fields whose physical Arrow type is an extension type, which loads as its storage type but
+    /// which PyArrow cannot compare with a scalar of that type. Never pushed to PyArrow.
+    pub arrow_extension_fields: Option<Arc<[PlSmallStr]>>,
     pub validate_schema: bool,
     pub is_pure: bool,
     /// Optional custom name to display in explain output, eg: PYTHON[<name>].

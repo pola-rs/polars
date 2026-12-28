@@ -868,7 +868,7 @@ fn lower_ir_inner(
             let zip_behavior = if options.strict {
                 ZipBehavior::Strict
             } else if options.broadcast_unit_length {
-                ZipBehavior::Broadcast
+                ZipBehavior::BroadcastNullExtend
             } else {
                 ZipBehavior::NullExtend
             };

@@ -36,7 +36,7 @@ struct InputHead {
 
 impl InputHead {
     fn new(schema: Arc<Schema>, zip_behavior: ZipBehavior) -> Self {
-        let infer_broadcast = matches!(zip_behavior, ZipBehavior::Broadcast) || schema.is_empty();
+        let infer_broadcast = zip_behavior.broadcasts_unit_length() || schema.is_empty();
 
         Self {
             schema,
@@ -72,7 +72,7 @@ impl InputHead {
         if self.is_broadcast.is_none() {
             self.is_broadcast = Some(
                 self.shape() == (0, 0)
-                    || (matches!(zip_behavior, ZipBehavior::Broadcast) && self.total_len == 1),
+                    || (zip_behavior.broadcasts_unit_length() && self.total_len == 1),
             );
         }
         self.stream_exhausted = true;
@@ -163,6 +163,7 @@ impl ComputeNode for ZipNode {
         match self.zip_behavior {
             ZipBehavior::NullExtend => "zip-null-extend",
             ZipBehavior::Broadcast => "zip-broadcast",
+            ZipBehavior::BroadcastNullExtend => "zip-broadcast-null-extend",
             ZipBehavior::Strict => "zip-strict",
         }
     }
@@ -198,7 +199,7 @@ impl ComputeNode for ZipNode {
             all_broadcast &= input_head.is_broadcast == Some(true);
         }
 
-        if !matches!(self.zip_behavior, ZipBehavior::NullExtend) {
+        if self.zip_behavior.requires_equal_lengths() {
             // A finished nonbroadcast input bounds the remaining length of its peers.
             let exceeds_finished_len = send[0] != PortState::Done
                 && nonbroadcast_len.is_some_and(|len| {
@@ -316,10 +317,7 @@ impl ComputeNode for ZipNode {
                             if let Some(m) = h.morsels.front() {
                                 Some(m.height())
                             } else {
-                                should_break |= match self.zip_behavior {
-                                    ZipBehavior::NullExtend => false,
-                                    ZipBehavior::Broadcast | ZipBehavior::Strict => true,
-                                };
+                                should_break |= self.zip_behavior.requires_equal_lengths();
                                 None
                             }
                         } else {
@@ -389,7 +387,7 @@ impl ComputeNode for ZipNode {
                 }
                 // An empty input without columns also counts as a broadcast. Whether the others
                 // broadcast to its length of zero is up to the zip behavior, as in memory.
-                let unit_length_as_scalar = matches!(self.zip_behavior, ZipBehavior::Broadcast);
+                let unit_length_as_scalar = self.zip_behavior.broadcasts_unit_length();
                 let out_df = concat_df_horizontal(&out, false, false, unit_length_as_scalar)?;
                 out.clear();
 

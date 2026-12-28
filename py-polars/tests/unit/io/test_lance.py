@@ -339,3 +339,212 @@ def test_scan_lance_filter_pushdown_skips_files(
 
     # Filter not supported by lance.
     assert_raises_not_found(pl.scan_lance(ds).filter(pl.col("b").str.starts_with("1")))
+
+
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_scan_lance_timestamp_ms_index_lookup_pushdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    zone: str | None,
+) -> None:
+    import datetime as dt
+
+    import polars.io.lance._reader as reader
+
+    ds_path = tmp_path / "dataset.lance"
+    times = [dt.datetime(2024, 1, 1) + dt.timedelta(seconds=i) for i in range(20)]
+    table = pa.table(
+        {"t": pa.array(times, pa.timestamp("ms", zone)), "id": list(range(20))}
+    )
+    lance.write_dataset(table, ds_path, max_rows_per_file=5)
+    ds = lance.dataset(ds_path)
+    ds.create_scalar_index(column="t", index_type="BTREE")
+    ds = lance.dataset(ds_path)
+
+    rows_from_lance = 0
+    convert = reader.process_arrow_batch_to_polars_df
+
+    def count_rows(*, pyarrow_batch: pa.RecordBatch, **kwargs: Any) -> pl.DataFrame:
+        nonlocal rows_from_lance
+        rows_from_lance += pyarrow_batch.num_rows
+        return convert(pyarrow_batch=pyarrow_batch, **kwargs)
+
+    monkeypatch.setattr(reader, "process_arrow_batch_to_polars_df", count_rows)
+    monkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    expected = pl.from_arrow(table)
+    assert isinstance(expected, pl.DataFrame)
+    needle = pl.lit(times[7], pl.Datetime("ms", zone))
+    q = pl.scan_lance(ds).filter(pl.col("t") == needle)
+    assert_frame_equal(q.collect(), expected.filter(pl.col("t") == needle))
+    assert "filters pushed to lance: 1 / 1" in capfd.readouterr().err
+    # The lookup reaches Polars as exactly one row, not the whole dataset.
+    assert rows_from_lance == 1
+
+
+def test_scan_lance_timestamp_ms_beyond_nanosecond_range(tmp_path: Path) -> None:
+    # Lance converts timestamp literals to nanoseconds and overflows past ~2262.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table({"t": pa.array([0, 9_223_372_036_854_776], pa.timestamp("ms"))})
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    big = pl.lit(9_223_372_036_854_776, pl.Datetime("ms"))
+    q = pl.scan_lance(str(ds_path))
+    for predicate in (
+        pl.col("t") == big,
+        pl.col("t").is_in(
+            pl.Series([9_223_372_036_854_776]).cast(pl.Datetime("ms")).implode()
+        ),
+        pl.col("t").is_between(big, big),
+    ):
+        assert df.filter(predicate).height == 1
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_scan_lance_field_discovery_fetches_dataset_once_with_filters_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_path = tmp_path / "dataset.lance"
+    lance.write_dataset(pa.table({"a": [1, 2, 3]}), ds_path)
+
+    lookups = 0
+    latest_version = lance.LanceDataset.latest_version
+
+    def counting_latest_version(self: lance.LanceDataset) -> int:
+        nonlocal lookups
+        lookups += 1
+        return latest_version.fget(self)  # type: ignore[no-any-return, attr-defined]
+
+    monkeypatch.setattr(
+        lance.LanceDataset, "latest_version", property(counting_latest_version)
+    )
+
+    def count(q: pl.LazyFrame) -> tuple[int, int]:
+        nonlocal lookups
+        lookups = 0
+        q.collect()
+        first = lookups
+        lookups = 0
+        q.collect()
+        return first, lookups
+
+    # The field discovery for predicate conversion is not paid without a predicate,
+    # and with one it fetches the dataset once for both field lists.
+    unfiltered = count(pl.scan_lance(str(ds_path)))
+    assert unfiltered == (3, 2)
+    assert count(pl.scan_lance(str(ds_path)).filter(pl.col("a") > 1)) == (
+        unfiltered[0] + 1,
+        unfiltered[1] + 1,
+    )
+
+
+def test_scan_lance_zoned_timestamp_ms_beyond_nanosecond_range(tmp_path: Path) -> None:
+    # Lance converts timestamp literals to nanoseconds and overflows past ~2262.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table(
+        {"t": pa.array([0, 9_223_372_036_854_776], pa.timestamp("ms", tz="UTC"))}
+    )
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    big = pl.lit(9_223_372_036_854_776, pl.Datetime("ms", "UTC"))
+    q = pl.scan_lance(str(ds_path))
+    for predicate in (
+        pl.col("t") == big,
+        pl.col("t").is_in(
+            pl.Series([9_223_372_036_854_776]).cast(pl.Datetime("ms", "UTC")).implode()
+        ),
+        pl.col("t").is_between(big, big),
+    ):
+        assert df.filter(predicate).height == 1
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_scan_lance_is_in_nulls_equal_with_null_in_list(tmp_path: Path) -> None:
+    # Lance's `IN` list never matches a null row, unlike `nulls_equal`.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table(
+        {
+            "i": [5, None, 1],
+            "ms": pa.array([0, None, 1], pa.timestamp("ms")),
+            "us": pa.array([0, None, 1], pa.timestamp("us", "UTC")),
+        }
+    )
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    q = pl.scan_lance(str(ds_path))
+    for name in df.columns:
+        values = pl.Series([df[name][0], None], dtype=df.schema[name])
+        predicate = pl.col(name).is_in(values.implode(), nulls_equal=True)
+        assert df.filter(predicate).height == 2
+        assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
+def test_scan_lance_negated_is_in_nulls_equal_keeps_null_rows(tmp_path: Path) -> None:
+    # A null row is not in the list for `nulls_equal`, so its negation keeps it; Lance gives
+    # null there, so the test stays in Polars below anything but `&` and `|`.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table(
+        {
+            "i": [5, None, 1],
+            "us": pa.array([0, None, 1], pa.timestamp("us", "UTC")),
+            "ns": pa.array([0, None, 1000], pa.timestamp("ns", "UTC")),
+        }
+    )
+    lance.write_dataset(table, ds_path)
+
+    df = pl.from_arrow(table)
+    assert isinstance(df, pl.DataFrame)
+    q = pl.scan_lance(str(ds_path))
+    for name in df.columns:
+        values = pl.Series([df[name][0]], dtype=df.schema[name]).implode()
+        is_in = pl.col(name).is_in(values, nulls_equal=True)
+        for predicate in (~is_in, is_in == False, is_in & (pl.col("i") > 0)):  # noqa: E712
+            assert_frame_equal(q.filter(predicate).collect(), df.filter(predicate))
+
+
+@pytest.mark.parametrize("zone", [None, "UTC"])
+def test_scan_lance_nanosecond_is_in_uses_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zone: str | None
+) -> None:
+    import polars.io.lance._reader as reader
+
+    # Lance cannot filter by a nanosecond literal, but takes the same whole-microsecond
+    # instants as microseconds, and then uses the index.
+    ds_path = tmp_path / "dataset.lance"
+    table = pa.table(
+        {
+            "t": pa.array(range(0, 20_000, 1000), pa.timestamp("ns", zone)),
+            "id": list(range(20)),
+        }
+    )
+    lance.write_dataset(table, ds_path, max_rows_per_file=5)
+    ds = lance.dataset(ds_path)
+    ds.create_scalar_index(column="t", index_type="BTREE")
+    ds = lance.dataset(ds_path)
+
+    rows_from_lance = 0
+    convert = reader.process_arrow_batch_to_polars_df
+
+    def count_rows(*, pyarrow_batch: pa.RecordBatch, **kwargs: Any) -> pl.DataFrame:
+        nonlocal rows_from_lance
+        rows_from_lance += pyarrow_batch.num_rows
+        return convert(pyarrow_batch=pyarrow_batch, **kwargs)
+
+    monkeypatch.setattr(reader, "process_arrow_batch_to_polars_df", count_rows)
+
+    expected = pl.from_arrow(table)
+    assert isinstance(expected, pl.DataFrame)
+    haystack = pl.Series([7000], dtype=pl.Datetime("ns", zone))
+    predicate = pl.col("t").is_in(haystack.implode())
+    assert expected.filter(predicate).height == 1
+    assert_frame_equal(
+        pl.scan_lance(ds).filter(predicate).collect(), expected.filter(predicate)
+    )
+    assert rows_from_lance == 1

@@ -198,7 +198,7 @@ pub fn python_scan_predicate(
             use polars_core::config::verbose_print_sensitive;
             use polars_plan::plans::MintermIter;
             use polars_plan::plans::python::ArrowPredicate;
-            use polars_plan::plans::python::pyarrow::aexpr_to_pyarrow;
+            use polars_plan::plans::python::pyarrow::aexpr_to_pyarrow_with_native_temporal_fields;
             use polars_utils::python_function::PythonObject;
             use pyo3::prelude::*;
 
@@ -216,9 +216,23 @@ pub fn python_scan_predicate(
                         )?;
                         let mut combined: Option<Bound<'_, PyAny>> = None;
                         for node in MintermIter::new(e.node(), expr_arena) {
-                            if let Some(pa) =
-                                aexpr_to_pyarrow(py, &pc, node, expr_arena, &options.schema)
-                            {
+                            if let Some(pa) = aexpr_to_pyarrow_with_native_temporal_fields(
+                                py,
+                                &pc,
+                                node,
+                                expr_arena,
+                                &options.schema,
+                                options
+                                    .arrow_native_temporal_fields
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                                options
+                                    .arrow_extension_fields
+                                    .as_deref()
+                                    .unwrap_or_default(),
+                                // Plain PyArrow datasets keep timestamps in their own unit.
+                                false,
+                            ) {
                                 convertible_nodes.push(node);
                                 // Combine with and operator:
                                 // Need to catch error to satisfy rust, but I'm not sure how this would fail without
