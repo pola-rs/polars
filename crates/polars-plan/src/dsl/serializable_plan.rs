@@ -788,7 +788,8 @@ mod _serde_impl {
     use bytes::Bytes;
     use polars_core::frame::DataFrame;
     use polars_utils::chunked_bytes_cursor::FixedSizeChunkedBytesCursor;
-    use serde::de::Error;
+    use serde::de::value::SeqAccessDeserializer;
+    use serde::de::{Error, SeqAccess, Visitor};
     use serde::{Deserialize, Serialize};
 
     use super::DataFrameSerdeWrap;
@@ -800,6 +801,18 @@ mod _serde_impl {
                 usize::try_from(u32::MAX).unwrap(), // Limit for rmp_serde
                 |x| x.parse().unwrap(),
             )
+    }
+
+    /// Serializes as a byte string, a `&[u8]` would serialize every byte separately.
+    struct ByteChunk<'a>(&'a [u8]);
+
+    impl Serialize for ByteChunk<'_> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            serializer.serialize_bytes(self.0)
+        }
     }
 
     impl Serialize for DataFrameSerdeWrap {
@@ -816,15 +829,7 @@ mod _serde_impl {
                 .serialize_into_writer(&mut bytes)
                 .map_err(S::Error::custom)?;
 
-            // `Bytes` serializes as a byte string, a `&[u8]` would serialize every byte separately.
-            let bytes = Bytes::from(bytes);
-            let chunk_len = max_byte_slice_len();
-
-            serializer.collect_seq(
-                (0..bytes.len())
-                    .step_by(chunk_len)
-                    .map(|i| bytes.slice(i..bytes.len().min(i.saturating_add(chunk_len)))),
-            )
+            serializer.collect_seq(bytes.chunks(max_byte_slice_len()).map(ByteChunk))
         }
     }
 
@@ -833,18 +838,41 @@ mod _serde_impl {
         where
             D: serde::Deserializer<'de>,
         {
-            let bytes: Vec<Bytes> = Vec::deserialize(deserializer)?;
+            deserializer
+                .deserialize_seq(ChunksVisitor)
+                .map(|df| DataFrameSerdeWrap(Arc::new(df)))
+        }
+    }
 
-            let result = match bytes.as_slice() {
+    struct ChunksVisitor;
+
+    impl<'de> Visitor<'de> for ChunksVisitor {
+        type Value = DataFrame;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a sequence of byte strings")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<DataFrame, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            // Decodes from the borrowed bytes, avoids copying the entire payload.
+            if seq.size_hint() == Some(1) {
+                return seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &self));
+            }
+
+            let bytes: Vec<Bytes> = Vec::deserialize(SeqAccessDeserializer::new(seq))?;
+
+            match bytes.as_slice() {
                 [v] => DataFrame::deserialize_from_reader(&mut std::io::Cursor::new(v)),
                 _ => DataFrame::deserialize_from_reader(
                     &mut FixedSizeChunkedBytesCursor::try_new(bytes.as_slice()).unwrap(),
                 ),
-            };
-
-            result
-                .map(|x| DataFrameSerdeWrap(Arc::new(x)))
-                .map_err(D::Error::custom)
+            }
+            .map_err(A::Error::custom)
         }
     }
 }
