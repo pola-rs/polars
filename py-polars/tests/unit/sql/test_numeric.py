@@ -373,7 +373,7 @@ def test_literal_arithmetic_folds_exactly(expr: str) -> None:
     ],
 )
 def test_literal_arithmetic_folding_overflow(expr: str) -> None:
-    # folding raises where the same decimal arithmetic on columns would
+    # folding does not round, unlike decimal arithmetic on columns
     with pytest.raises(SQLInterfaceError, match="numeric value out of range"):
         pl.sql(f"SELECT {expr} AS x", eager=True)
 
@@ -386,7 +386,7 @@ def test_literal_arithmetic_folding_overflow(expr: str) -> None:
         # eligible children fold even when the parent cannot
         ("0.1 + 0.2 + a", D("1.3"), pl.Decimal(38, 1)),
         ("0.1 + 0.2 = 0.3", True, pl.Boolean),
-        # division is left to the engine, at scale max(s1, min(s1 + 6, 12))
+        # division is left to the engine, at scale max(s1, 16)
         ("0.5 / 0.25", D("2.0000000000000000"), pl.Decimal(38, 16)),
         ("1.5 + 0.5 / 2", D("1.7500000000000000"), pl.Decimal(38, 16)),
         # an exact literal combined with a float is approximate
@@ -478,8 +478,7 @@ def test_decimal_mul_div_result_scale() -> None:
 @pytest.mark.parametrize(
     ("expr", "expected", "dtype"),
     [
-        # scale max(s1, min(s1 + 6, 12)); Postgres gives 2.5000000000000000, since
-        # its division scale is value-dependent
+        # scale max(s1, 16)
         ("CAST(5.0 AS DECIMAL(2,1)) / 2", D("2.5000000000000000"), pl.Decimal(38, 16)),
         ("CAST(2.0 AS DECIMAL(2,1)) / 3", D("0.6666666666666667"), pl.Decimal(38, 16)),
         (
@@ -488,24 +487,26 @@ def test_decimal_mul_div_result_scale() -> None:
             pl.Decimal(38, 16),
         ),
         ("CAST(2 AS DECIMAL(5,0)) / 3", D("0.6666666666666667"), pl.Decimal(38, 16)),
-        # capped at 12
-        ("CAST(2 AS DECIMAL(10,7)) / 3", D("0.6666666666666667"), pl.Decimal(38, 16)),
-        # a dividend scale above 12 is kept
-        ("CAST(2 AS DECIMAL(20,14)) / 3", D("0.6666666666666667"), pl.Decimal(38, 16)),
-        # half-even: half-up would give ±0.000000000003
+        # a dividend scale above 16 is kept
         (
-            "CAST(0.000000000005 AS DECIMAL(38,12)) / 2",
-            D("0.0000000000025000"),
+            "CAST(2 AS DECIMAL(20,18)) / 3",
+            D("0.666666666666666667"),
+            pl.Decimal(38, 18),
+        ),
+        # half-even: half-up would give ±0.0000000000000003
+        (
+            "CAST(0.0000000000000005 AS DECIMAL(38,16)) / 2",
+            D("0.0000000000000002"),
             pl.Decimal(38, 16),
         ),
         (
-            "CAST(-0.000000000005 AS DECIMAL(38,12)) / 2",
-            D("-0.0000000000025000"),
+            "CAST(-0.0000000000000005 AS DECIMAL(38,16)) / 2",
+            D("-0.0000000000000002"),
             pl.Decimal(38, 16),
         ),
         (
-            "CAST(0.000000000015 AS DECIMAL(38,12)) / 2",
-            D("0.0000000000075000"),
+            "CAST(0.0000000000000015 AS DECIMAL(38,16)) / 2",
+            D("0.0000000000000008"),
             pl.Decimal(38, 16),
         ),
     ],
@@ -518,17 +519,103 @@ def test_decimal_div_scale_and_rounding(
     assert res.item() == expected
 
 
+def test_decimal_mul_scale_limit() -> None:
+    # A product is exact if the digits fit or if no operand has 16 or more decimals.
+    # Others are rounded half-even to the larger scale of the operands.
+    df = pl.DataFrame(
+        {
+            "a": [D("0.0000000001")],
+            "b": [D("0.0000000001")],
+            "q": [D("1.0000000000000005")],
+            "r": [D("0.1")],
+            "s": [D("2")],
+        },
+        schema={
+            "a": pl.Decimal(10, 10),
+            "b": pl.Decimal(38, 10),
+            "q": pl.Decimal(38, 16),
+            "r": pl.Decimal(19, 16),
+            "s": pl.Decimal(38, 25),
+        },
+    )
+    query = "a * a AS aa, b * b AS bb, r * r AS rr, q * r AS qr, q * s AS qs"
+    res = df.sql(f"SELECT {query} FROM self")
+    assert res.schema == {
+        "aa": pl.Decimal(38, 20),
+        "bb": pl.Decimal(38, 20),
+        "rr": pl.Decimal(38, 32),
+        "qr": pl.Decimal(38, 16),
+        "qs": pl.Decimal(38, 25),
+    }
+    assert res.row(0) == (
+        D("1e-20"),
+        D("1e-20"),
+        D("0.01"),
+        D("0.1000000000000000"),
+        D("2.000000000000001"),
+    )
+    assert_frame_equal(df.select(*pl.sql_expr(query.split(", "))), res)
+    assert df.sql("SELECT a / (a * a) AS x FROM self").item() == D(10**10)
+
+
+def test_decimal_chained_ratios() -> None:
+    df = pl.DataFrame(
+        {"price": [D("12345.67"), D("9876543.21")], "rate": [D("100.50"), D("7.25")]},
+        schema=dict.fromkeys(("price", "rate"), pl.Decimal(15, 2)),
+    )
+    res = df.sql(
+        """
+        SELECT
+          (price / rate) * (price / rate) * (rate / price) AS ratios,
+          price * (1 - rate / 100.0) * (1 + rate / 100.0) AS net
+        FROM self
+        """
+    )
+    assert res.schema == dict.fromkeys(("ratios", "net"), pl.Decimal(38, 16))
+    with localcontext() as ctx:
+        ctx.prec = 80
+        for (ratio, net), (price, rate) in zip(res.rows(), df.rows(), strict=True):
+            assert abs(ratio / (price / rate) - 1) < D("1e-9")
+            assert net == price * (1 - (rate / 100) ** 2)
+
+
+def test_decimal_ratio_with_large_integer() -> None:
+    n = 2**63 - 1
+    df = pl.DataFrame({"x": [1], "n": [n]})
+    res = df.sql(
+        """
+        SELECT
+          (n / 1.0) * 1.0000 AS product,
+          CASE WHEN x = 1 THEN x / 1.0 * 1.0000 ELSE n END AS branch
+        FROM self
+        """
+    )
+    assert res.rows() == [(D(n), D(1))]
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_decimal_sum_and_avg_of_quotients(engine: EngineType) -> None:
+    df = pl.DataFrame({"g": [1, 1, 1], "x": [9_500_000_000] * 3}).set_sorted("g")
+    lf = df.lazy().sql("SELECT SUM((x / 1.0) * (x / 1.0)) AS x FROM self GROUP BY g")
+    assert lf.collect(engine=engine).item() == D(270750000000000000000)
+
+    lf = pl.LazyFrame({"g": [1, 1], "x": [8999999999999998, -8999999999999997]})
+    for query in (
+        "SELECT AVG(x / 1000000.0) FROM self",
+        "SELECT AVG(x / 1000000.0) FROM self GROUP BY g",
+        "SELECT DISTINCT AVG(x / 1000000.0) OVER (PARTITION BY g) FROM self",
+    ):
+        assert lf.sql(query).collect(engine=engine).item() == 5e-7
+
+
 def test_decimal_mul_div_out_of_range() -> None:
     df = pl.DataFrame(
-        {"a": [D("1")], "big": [D(10**33)]},
-        schema={"a": pl.Decimal(38, 20), "big": pl.Decimal(38, 0)},
+        {"a": [D("10")], "big": [D(10**33)]},
+        schema={"a": pl.Decimal(38, 36), "big": pl.Decimal(38, 0)},
     )
-    match = "multiplication result scale 40 exceeds 38"
-    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
+    with pytest.raises(pl.exceptions.ComputeError, match="overflow in decimal"):
         df.sql("SELECT a * a FROM self")
-    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
-        df.select(pl.sql_expr("a * a"))
-    # 10^33 at scale 6 loses leading digits
+    # 10^33 at scale 16 loses leading digits
     with pytest.raises(pl.exceptions.ComputeError, match="overflow in decimal"):
         df.sql("SELECT big / 1 FROM self")
 
@@ -1375,4 +1462,4 @@ def test_decimal_div_preserves_precision_for_day_count() -> None:
     assert res.schema == pl.Schema({"a": pl.Decimal(38, 16), "b": pl.Float64()})
     a, b = res.row(0)
     assert a == D("0.4164383561643836")
-    assert b == pytest.approx(1.040489020443774)
+    assert b == pytest.approx(1.040489020443774, rel=1e-14)

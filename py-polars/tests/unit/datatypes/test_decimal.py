@@ -1248,7 +1248,7 @@ def test_decimal_mixed_scale_ops_no_lossy_cast() -> None:
         "SELECT a + b AS add, a - b AS sub, a * b AS mul, a / b AS div, "
         "a > b AS gt, a = b AS eq FROM self"
     )
-    # SQL `*` keeps the scale sum, `/` adds 6 digits to the dividend scale.
+    # SQL `*` keeps the scale sum, `/` has at least 16 decimals.
     sql_expected = expected.with_columns(
         mul=pl.lit(D("33299.99667"), pl.Decimal(38, 5)),
         div=pl.lit(D("300300.2702702702702703"), pl.Decimal(38, 16)),
