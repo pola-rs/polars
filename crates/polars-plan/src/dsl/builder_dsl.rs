@@ -116,11 +116,20 @@ impl DslBuilder {
         .into())
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[cfg(feature = "csv")]
     pub fn scan_csv(
         sources: ScanSources,
         options: impl Into<Arc<CsvReadOptions>>,
+        unified_scan_args: UnifiedScanArgs,
+    ) -> PolarsResult<Self> {
+        Self::scan_csv_with_schema_modify(sources, options, None, unified_scan_args)
+    }
+
+    #[cfg(feature = "csv")]
+    pub fn scan_csv_with_schema_modify(
+        sources: ScanSources,
+        options: impl Into<Arc<CsvReadOptions>>,
+        schema_modify: Option<PlanCallback<Schema, Schema>>,
         unified_scan_args: UnifiedScanArgs,
     ) -> PolarsResult<Self> {
         Ok(DslPlan::Scan {
@@ -128,6 +137,7 @@ impl DslBuilder {
             unified_scan_args: Box::new(unified_scan_args),
             scan_type: Box::new(FileScanDsl::Csv {
                 options: options.into(),
+                schema_modify,
             }),
             cached_ir: Default::default(),
         }

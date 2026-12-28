@@ -67,6 +67,8 @@ pub enum FileScanDsl {
     #[cfg(feature = "csv")]
     Csv {
         options: Arc<CsvReadOptions>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        schema_modify: Option<PlanCallback<Schema, Schema>>,
     },
 
     #[cfg(feature = "json")]

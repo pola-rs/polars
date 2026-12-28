@@ -803,7 +803,21 @@ fn rebuild_scan_from_expanded(
 
     **scan_type = match *resolved_scan_type.clone() {
         #[cfg(feature = "csv")]
-        FileScanDsl::Csv { options } => FileScanIR::Csv { options },
+        FileScanDsl::Csv {
+            mut options,
+            schema_modify,
+        } => {
+            if schema_modify.is_some() {
+                // The dataset already supplied the schema with the modified names.
+                let Some(either::Either::Right(schema)) = &file_info.reader_schema else {
+                    unreachable!()
+                };
+                let options = Arc::make_mut(&mut options);
+                options.column_names_overwrite = Some(schema.iter_names_cloned().collect());
+                options.schema = Some(schema.clone());
+            }
+            FileScanIR::Csv { options }
+        },
 
         #[cfg(feature = "ipc")]
         FileScanDsl::Ipc { options } => FileScanIR::Ipc {
