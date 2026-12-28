@@ -94,12 +94,13 @@ impl private::PrivateSeries for SeriesWrap<DurationChunked> {
     }
 
     #[cfg(feature = "algorithm_group_by")]
-    unsafe fn agg_sum(&self, groups: &GroupsType) -> Series {
-        self.0
+    unsafe fn agg_sum(&self, groups: &GroupsType) -> PolarsResult<Series> {
+        Ok(self
+            .0
             .physical()
             .agg_sum(groups)
             .into_duration(self.0.time_unit())
-            .into_series()
+            .into_series())
     }
 
     #[cfg(feature = "algorithm_group_by")]

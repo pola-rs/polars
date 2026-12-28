@@ -1,5 +1,5 @@
 use polars_compute::arithmetic::DivRounding;
-use polars_compute::decimal::{DEC128_MAX_PREC, dec128_fits};
+use polars_compute::decimal::{DEC128_MAX_PREC, Dec128Sum};
 use polars_compute::rolling::QuantileMethod;
 
 use super::*;
@@ -28,6 +28,12 @@ impl SeriesWrap<DecimalChunked> {
         f(self.0.physical())
     }
 
+    fn sum_physical(&self) -> Dec128Sum {
+        let mut sum = Dec128Sum::default();
+        self.0.physical().iter().flatten().for_each(|x| sum.add(x));
+        sum
+    }
+
     fn scale_factor(&self) -> u128 {
         10u128.pow(self.0.scale() as u32)
     }
@@ -46,9 +52,9 @@ impl SeriesWrap<DecimalChunked> {
         scalar
     }
 
-    fn agg_helper<F: Fn(&Int128Chunked) -> Series>(&self, f: F, precision: usize) -> Series {
+    fn agg_helper<F: Fn(&Int128Chunked) -> Series>(&self, f: F) -> Series {
         let agg_s = f(self.0.physical());
-        let scale = self.0.scale();
+        let (precision, scale) = (self.0.precision(), self.0.scale());
         match agg_s.dtype() {
             DataType::Int128 => {
                 let ca = agg_s.i128().unwrap();
@@ -146,21 +152,18 @@ impl private::PrivateSeries for SeriesWrap<DecimalChunked> {
     }
 
     #[cfg(feature = "algorithm_group_by")]
-    unsafe fn agg_sum(&self, groups: &GroupsType) -> Series {
-        self.agg_helper(
-            |ca| ca.agg_sum(groups),
-            polars_compute::decimal::DEC128_MAX_PREC,
-        )
+    unsafe fn agg_sum(&self, groups: &GroupsType) -> PolarsResult<Series> {
+        self.0.agg_sum(groups)
     }
 
     #[cfg(feature = "algorithm_group_by")]
     unsafe fn agg_min(&self, groups: &GroupsType) -> Series {
-        self.agg_helper(|ca| ca.agg_min(groups), self.0.precision())
+        self.agg_helper(|ca| ca.agg_min(groups))
     }
 
     #[cfg(feature = "algorithm_group_by")]
     unsafe fn agg_max(&self, groups: &GroupsType) -> Series {
-        self.agg_helper(|ca| ca.agg_max(groups), self.0.precision())
+        self.agg_helper(|ca| ca.agg_max(groups))
     }
 
     #[cfg(feature = "algorithm_group_by")]
@@ -175,7 +178,7 @@ impl private::PrivateSeries for SeriesWrap<DecimalChunked> {
 
     #[cfg(feature = "algorithm_group_by")]
     unsafe fn agg_list(&self, groups: &GroupsType) -> Series {
-        self.agg_helper(|ca| ca.agg_list(groups), self.0.precision())
+        self.agg_helper(|ca| ca.agg_list(groups))
     }
 
     #[cfg(feature = "algorithm_group_by")]
@@ -450,12 +453,8 @@ impl SeriesTrait for SeriesWrap<DecimalChunked> {
         let scale = *scale;
         let prec = DEC128_MAX_PREC;
         let sum = self
-            .0
-            .physical()
-            .iter()
-            .flatten()
-            .try_fold(0i128, i128::checked_add)
-            .filter(|sum| dec128_fits(*sum, prec))
+            .sum_physical()
+            .sum()
             .ok_or_else(|| polars_err!(ComputeError: "overflow in decimal addition in sum"))?;
         let av = AnyValue::Decimal(sum, prec, scale);
         Ok(Scalar::new(DataType::Decimal(prec, scale), av))
@@ -496,10 +495,10 @@ impl SeriesTrait for SeriesWrap<DecimalChunked> {
     }
 
     fn mean(&self) -> Option<f64> {
-        self.0
-            .physical()
-            .mean()
-            .map(|v| v / self.scale_factor() as f64)
+        if self.null_count() == self.len() {
+            return None;
+        }
+        self.sum_physical().mean(self.0.scale())
     }
     fn mean_reduce(&self) -> PolarsResult<Scalar> {
         Ok(Scalar::new(DataType::Float64, self.mean().into()))
