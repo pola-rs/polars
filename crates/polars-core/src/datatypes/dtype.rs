@@ -621,6 +621,67 @@ impl DataType {
         })
     }
 
+    /// Resolve the actual output [`DataType`] produced by casting a value of `self` to `target`.
+    ///
+    /// For most types this is `target.clone()`, except that casting a `Struct` to a non-`Struct`,
+    /// non-`String` dtype casts each inner field to `target` while preserving the outer `Struct`
+    /// (see `StructChunked::cast_impl`).
+    pub fn cast_output_dtype(&self, target: &DataType) -> DataType {
+        match (self, target) {
+            (_, DataType::Unknown(UnknownKind::Any)) => self.clone(),
+            #[cfg(feature = "dtype-struct")]
+            (DataType::Struct(_), DataType::String | DataType::Unknown(UnknownKind::Str)) => {
+                target.clone()
+            },
+            #[cfg(feature = "dtype-struct")]
+            (DataType::Struct(from_fields), DataType::Struct(to_fields)) => {
+                let mut changed = false;
+                let mut new_fields = Vec::with_capacity(to_fields.len());
+                for f in to_fields.iter_field_refs() {
+                    let out_dt = match from_fields.get(f.name()) {
+                        Some(from_dt) => from_dt.cast_output_dtype(f.dtype),
+                        None => f.dtype.clone(),
+                    };
+                    if &out_dt != f.dtype {
+                        changed = true;
+                    }
+                    new_fields.push((f.name().clone(), out_dt));
+                }
+                if changed {
+                    DataType::Struct(Arc::new(Schema::from_iter(new_fields)))
+                } else {
+                    target.clone()
+                }
+            },
+            #[cfg(feature = "dtype-struct")]
+            (DataType::Struct(from_fields), _) => {
+                let new_fields: Schema = from_fields
+                    .iter_field_refs()
+                    .map(|f| (f.name().clone(), f.dtype.cast_output_dtype(target)))
+                    .collect();
+                DataType::Struct(Arc::new(new_fields))
+            },
+            (DataType::List(from_inner), DataType::List(to_inner)) if !to_inner.is_null() => {
+                let out_inner = from_inner.cast_output_dtype(to_inner);
+                if &out_inner == to_inner.as_ref() {
+                    target.clone()
+                } else {
+                    DataType::List(Box::new(out_inner))
+                }
+            },
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(from_inner, _), DataType::Array(to_inner, to_width)) => {
+                let out_inner = from_inner.cast_output_dtype(to_inner);
+                if &out_inner == to_inner.as_ref() {
+                    target.clone()
+                } else {
+                    DataType::Array(Box::new(out_inner), *to_width)
+                }
+            },
+            _ => target.clone(),
+        }
+    }
+
     pub fn implode(self) -> DataType {
         DataType::List(Box::new(self))
     }
@@ -2356,5 +2417,34 @@ mod tests {
         expected.insert(DataType::Float64);
 
         assert_eq!(result, expected)
+    }
+
+    #[cfg(feature = "dtype-struct")]
+    #[test]
+    fn test_cast_output_dtype_struct() {
+        let s = DataType::Struct(Arc::new(Schema::from_iter([
+            (PlSmallStr::from_static("a"), DataType::Int32),
+            (PlSmallStr::from_static("b"), DataType::Float32),
+        ])));
+        assert_eq!(
+            s.cast_output_dtype(&DataType::Int64),
+            DataType::Struct(Arc::new(Schema::from_iter([
+                (PlSmallStr::from_static("a"), DataType::Int64),
+                (PlSmallStr::from_static("b"), DataType::Int64),
+            ])))
+        );
+        assert_eq!(s.cast_output_dtype(&DataType::String), DataType::String);
+
+        let nested = DataType::Struct(Arc::new(Schema::from_iter([(
+            PlSmallStr::from_static("outer"),
+            s.clone(),
+        )])));
+        assert_eq!(
+            nested.cast_output_dtype(&DataType::Int64),
+            DataType::Struct(Arc::new(Schema::from_iter([(
+                PlSmallStr::from_static("outer"),
+                s.cast_output_dtype(&DataType::Int64),
+            )])))
+        );
     }
 }

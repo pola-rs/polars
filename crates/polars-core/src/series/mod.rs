@@ -497,7 +497,8 @@ impl Series {
         // Always allow casting all nulls to other all nulls.
         let len = slf.len();
         if slf.null_count() == len {
-            return Ok(Series::full_null(slf.name().clone(), len, dtype));
+            let out_dtype = slf.dtype().cast_output_dtype(dtype);
+            return Ok(Series::full_null(slf.name().clone(), len, &out_dtype));
         }
 
         let new_options = match options {
