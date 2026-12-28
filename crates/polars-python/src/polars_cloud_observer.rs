@@ -93,8 +93,8 @@ impl QueryObserver for PolarsCloudObserver {
         let ir_bytes = rmp_serde::to_vec_named(&query.ir).unwrap_or_default();
         let phys_bytes = rmp_serde::to_vec_named(&query.physical).unwrap_or_default();
 
-        let py_guard: Option<PolarsCloudQueryFinishedGuard> = polars_utils::python_stack::attach(
-            |py| -> PyResult<Option<PolarsCloudQueryFinishedGuard>> {
+        let py_guard: Option<PolarsCloudQueryFinishedGuard> =
+            polars_utils::python_stack::attach(|py| {
                 let metric_poller_handle = CloudStreamingMetricsHandle {
                     metrics: query
                         .metrics_snapshotter
@@ -104,19 +104,18 @@ impl QueryObserver for PolarsCloudObserver {
                 let ir_py = PyBytes::new(py, &ir_bytes);
                 let phys_py = PyBytes::new(py, &phys_bytes);
 
-                let ret = self.observer.call_method1(
-                    py,
-                    "on_query_planned",
-                    (self.query_id, metric_poller_handle, ir_py, phys_py),
-                )?;
-
-                Ok((!ret.is_none(py)).then_some(ret))
-            },
-        )
-        .unwrap_or_else(|err| {
-            eprintln!("[PolarsCloudObserver]: on_query_planned failed: {err}");
-            None
-        });
+                self.observer
+                    .call_method1(
+                        py,
+                        "on_query_planned",
+                        (self.query_id, metric_poller_handle, ir_py, phys_py),
+                    )
+                    .inspect_err(|err| {
+                        eprintln!("[PolarsCloudObserver]: on_query_planned failed: {err}");
+                    })
+                    .ok()
+                    .filter(|guard| !guard.is_none(py))
+            });
 
         Box::new(CloudObserverGuard { py_guard })
     }

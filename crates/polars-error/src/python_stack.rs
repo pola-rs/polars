@@ -37,6 +37,9 @@ type Bounds = (usize, usize);
 thread_local! {
     /// What Python was told last on this thread.
     static TOLD: Cell<Option<Bounds>> = const { Cell::new(None) };
+
+    /// Whether Python called Polars on a stack of another library.
+    static IS_FOREIGN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Finds the functions of this Python. Call it when Polars is imported.
@@ -151,12 +154,39 @@ impl Drop for NewState {
     }
 }
 
+/// Whether another library made the current stack, as Ray does. Misses one above that of the thread.
+fn is_foreign_stack() -> bool {
+    // With musl, the main thread can grow below the end that `stacker` found.
+    cfg!(not(target_env = "musl")) && stacker::remaining_stack() == Some(0)
+}
+
+/// Runs Polars code for Python. Notes the stack before `stacker` switches to another one.
+pub fn enter<R>(f: impl FnOnce() -> R) -> R {
+    struct Leave;
+
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            IS_FOREIGN.set(false);
+        }
+    }
+
+    let _leave = (!IS_FOREIGN.get() && is_foreign_stack()).then(|| {
+        IS_FOREIGN.set(true);
+        Leave
+    });
+    f()
+}
+
 /// As [`Python::attach`], also if the thread is on a stack of `stacker`.
 #[expect(clippy::disallowed_methods)]
 pub fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
     let Some(&functions) = FUNCTIONS.get() else {
         return Python::attach(f);
     };
+    // Python has no function to read the bounds, so those of another library could not be restored.
+    if IS_FOREIGN.get() || is_foreign_stack() {
+        return Python::attach(f);
+    }
     stacker::maybe_grow(MIN_STACK, NEW_STACK, || {
         // SAFETY: Python was initialized.
         let is_finalizing = || unsafe { (functions.is_finalizing)() } != 0;
