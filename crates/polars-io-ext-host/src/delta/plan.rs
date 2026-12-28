@@ -20,6 +20,7 @@ pub struct Plan {
     pub header: OutputHeader,
     pub schema: Schema,
     pub files: DataFrame,
+    pub(super) storage: Arc<DeltaStorage>,
 }
 
 /// Planning errors the caller needs to distinguish when reporting or choosing a fallback.
@@ -71,6 +72,7 @@ fn plan_with(
                 header: OutputHeader::from_ffi(&output.header),
                 schema: import_struct_schema(output.schema, PLUGIN_NAME)?,
                 files: import_files(output.files)?,
+                storage: ctx.storage.clone(),
             })
         })
         .map_err(|error| match ctx.io_error_kinds.refusal() {
@@ -124,11 +126,20 @@ fn import_files(stream: ArrowArrayStream) -> PolarsResult<DataFrame> {
         arrays.push(array::new_empty_array(field.dtype.clone()));
     }
     let files = Series::try_from((field, arrays))?;
-    let columns = files
-        .struct_()?
-        .fields_as_series()
+    let fields = files.struct_()?.fields_as_series();
+    let has_deletion_vectors = fields.iter().any(|s| s.name() == "deletion_vector");
+    let columns = fields
         .into_iter()
-        .map(IntoColumn::into_column)
+        .map(|s| {
+            // Mask batches look up arbitrary file rows in these two columns.
+            if has_deletion_vectors
+                && matches!(s.name().as_str(), "deletion_vector" | "num_records")
+            {
+                s.rechunk().into_column()
+            } else {
+                s.into_column()
+            }
+        })
         .collect();
     DataFrame::new(files.len(), columns)
 }

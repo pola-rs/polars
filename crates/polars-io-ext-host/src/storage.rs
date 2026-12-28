@@ -78,13 +78,18 @@ impl TableStorage {
         self
     }
 
-    /// Compare range responses for the same key to detect object replacement.
+    #[cfg(feature = "delta")]
+    pub(crate) fn table_url(&self) -> &str {
+        self.table_url.as_str()
+    }
+
+    /// Compare responses for the same key to detect object replacement.
     fn check_unchanged(
         &self,
         path: &Path,
         canonicalized_url: Option<&PlRefPath>,
         e_tag: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> object_store::Result<()> {
         let Some(e_tag) = e_tag else { return Ok(()) };
         let mut tags = self.e_tags.lock().unwrap();
         let for_key = tags.per_key.get(path);
@@ -93,7 +98,10 @@ impl TableStorage {
             || for_url.is_some_and(|known| known != e_tag)
         {
             let name = canonicalized_url.map_or(path.as_ref(), PlRefPath::as_str);
-            return Err(format!("{name} changed while it was being read"));
+            return Err(object_store::Error::Generic {
+                store: self.error_store_name,
+                source: format!("{name} changed while it was being read").into(),
+            });
         }
         let record_url = for_url.is_none();
         if for_key.is_none() {
@@ -234,6 +242,23 @@ impl TableStorage {
         .await
     }
 
+    /// Read a whole object and check that its entity tag agrees with earlier checked reads.
+    #[cfg(feature = "delta")]
+    pub(crate) async fn get_checked(&self, url: &str) -> PolarsResult<Bytes> {
+        let loc = self.resolve_object(url).await?;
+        let path = &loc.path;
+        exec_once(&loc.store, path, |s| async move {
+            let got = s.get(path).await?;
+            self.check_unchanged(
+                path,
+                loc.canonicalized_url.as_ref(),
+                got.meta.e_tag.as_deref(),
+            )?;
+            got.bytes().await
+        })
+        .await
+    }
+
     /// Read a range and return the bytes and the size of the whole object.
     pub async fn get_range(&self, url: &str, range: Range<u64>) -> PolarsResult<(Bytes, u64)> {
         let loc = self.resolve_object(url).await?;
@@ -243,11 +268,7 @@ impl TableStorage {
         exec_once(&loc.store, path, |s| async move {
             let options = GetOptions::new().with_range(Some(range));
             let got = s.get_opts(path, options).await?;
-            self.check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())
-                .map_err(|e| object_store::Error::Generic {
-                    store: self.error_store_name,
-                    source: e.into(),
-                })?;
+            self.check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())?;
             let size = got.meta.size;
             Ok((got.bytes().await?, size))
         })

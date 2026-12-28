@@ -1,4 +1,6 @@
 use std::fs;
+use std::io::Write;
+use std::path::Path;
 
 use delta_kernel::arrow::datatypes::DataType;
 use delta_kernel::arrow::ffi::FFI_ArrowSchema;
@@ -21,7 +23,12 @@ unsafe extern "C" fn export_plan(
         let plan = unsafe { polars_delta::delta::plan_files(&*host, &request)? };
         let schema = FFI_ArrowSchema::try_from(DataType::Struct(plan.schema.fields().clone()))
             .map_err(|e| ffi_error(e.to_string()))?;
-        let reader = RecordBatchIterator::new(plan.batches.into_iter().map(Ok), plan.file_schema);
+        // Split the stream to exercise imports across batch boundaries.
+        let batches = plan
+            .batches
+            .into_iter()
+            .flat_map(|batch| (0..batch.num_rows()).map(move |i| Ok(batch.slice(i, 1))));
+        let reader = RecordBatchIterator::new(batches, plan.file_schema);
         let files = FFI_ArrowArrayStream::new(Box::new(reader));
         // SAFETY: both Arrow values use the contract's C layouts.
         Ok(Output {
@@ -35,13 +42,31 @@ unsafe extern "C" fn export_plan(
 
 static PLUGIN: Plugin = Plugin { plan: export_plan };
 
+fn install_plugin() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        assert!(registry::set_locator(Box::new(|package, id| {
+            assert_eq!(package, "polars_delta");
+            assert_eq!(id, delta_v1::ID);
+            Ok((&raw const PLUGIN).cast())
+        })));
+    });
+}
+
 // Planning reads the transaction log only. The add actions need no Parquet payloads.
 fn table(field: &str, adds: &str) -> (tempfile::TempDir, Request) {
+    make_table(
+        field,
+        adds,
+        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#,
+    )
+}
+
+fn make_table(field: &str, adds: &str, protocol: &str) -> (tempfile::TempDir, Request) {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("_delta_log");
     fs::create_dir(&log).unwrap();
     let schema = format!(r#"{{"type":"struct","fields":[{field}]}}"#);
-    let protocol = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
     let metadata = format!(
         r#"{{"metaData":{{"id":"test","format":{{"provider":"parquet","options":{{}}}},"schemaString":{schema:?},"partitionColumns":[],"configuration":{{}},"createdTime":0}}}}"#
     );
@@ -65,11 +90,7 @@ fn table(field: &str, adds: &str) -> (tempfile::TempDir, Request) {
 
 #[test]
 fn imports_file_plans_through_the_host() {
-    assert!(registry::set_locator(Box::new(|package, id| {
-        assert_eq!(package, "polars_delta");
-        assert_eq!(id, delta_v1::ID);
-        Ok((&raw const PLUGIN).cast())
-    })));
+    install_plugin();
     let (_nested_dir, mut request) = table(
         r#"{"name":"outer","type":{"type":"struct","fields":[{"name":"x","type":"long","nullable":true,"metadata":{}}]},"nullable":true,"metadata":{}}"#,
         r#"{"add":{"path":"nested.parquet","partitionValues":{},"size":5,"modificationTime":0,"dataChange":true,"stats":"{\"numRecords\":3,\"minValues\":{\"outer\":{\"x\":2}},\"maxValues\":{\"outer\":{\"x\":7}},\"nullCount\":{\"outer\":{\"x\":1}}}"}}
@@ -137,4 +158,205 @@ fn imports_file_plans_through_the_host() {
             .unwrap_or_else(|| panic!("missing {file}"));
         assert_eq!((records.get(row), counts.get(row)), expected, "{file}");
     }
+}
+
+#[test]
+fn reads_selected_deletion_vectors_from_a_file_plan() {
+    install_plugin();
+    let (dir, request) = make_table(
+        r#"{"name":"x","type":"long","nullable":true,"metadata":{}}"#,
+        "",
+        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["deletionVectors"],"writerFeatures":["deletionVectors"]}}"#,
+    );
+
+    // Pack vectors deleting rows 1 and 4, then rows 2 and 5.
+    let frame = [
+        0, 0, 0, 36, 0xd1, 0xd3, 0x39, 0x64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3a, 0x30, 0, 0,
+        1, 0, 0, 0, 0, 0, 1, 0, 16, 0, 0, 0, 1, 0, 4, 0, 0x27, 0x75, 0x01, 0x6e,
+    ];
+    let mut second_frame = frame;
+    second_frame[36..].copy_from_slice(&[2, 0, 5, 0, 0x2c, 0xdb, 0x9f, 0xc1]);
+    let mut packed = [[1].as_slice(), &frame, &second_frame].concat();
+    let relative = "percent%2520NB9%!*R(^lZqAtR/0{C?";
+    // The descriptor's UUID suffix is the last 20 bytes, before decoding the prefix.
+    let path = dir
+        .path()
+        .join("percent%20/deletion_vector_99d137a1-dbc5-4a7e-bec3-4419d6b88631.bin");
+    let absolute = url::Url::from_file_path(&path).unwrap();
+    let localhost = format!("FILE://LOCALHOST{}", absolute.path());
+    let single_slash = format!("FILE:{}", absolute.path());
+    let triple_slash = format!("FiLe://{}", absolute.path());
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("dv.bin");
+    fs::write(&outside, &packed).unwrap();
+    let outside = url::Url::from_file_path(outside).unwrap();
+    let outside = format!("file://localhost{}", outside.path());
+    let descriptor = |kind: &str, location: &str, offset: &str, size: i32, cardinality: i64| {
+        format!(
+            r#","deletionVector":{{"storageType":"{kind}","pathOrInlineDv":"{location}"{offset},"sizeInBytes":{size},"cardinality":{cardinality}}}"#
+        )
+    };
+    let mut adds = String::new();
+    let mut add = |path: &str, dv: &str, count: Option<i64>| {
+        let stats = count
+            .map(|count| format!(r#","stats":"{{\"numRecords\":{count}}}""#))
+            .unwrap_or_default();
+        adds.push_str(&format!(
+            r#"{{"add":{{"path":"{path}.parquet","partitionValues":{{}},"size":5,"modificationTime":0,"dataChange":true{stats}{dv}}}}}"#
+        ));
+        adds.push('\n');
+    };
+    let relative_dv = descriptor("u", relative, "", 36, 2);
+    add("default", &relative_dv, Some(6));
+    add(
+        "second",
+        &descriptor("p", &localhost, r#","offset":45"#, 36, 2),
+        Some(8),
+    );
+    add(
+        "single_slash",
+        &descriptor("p", &single_slash, "", 36, 2),
+        Some(6),
+    );
+    add(
+        "triple_slash",
+        &descriptor("p", &triple_slash, "", 36, 2),
+        Some(6),
+    );
+    add(
+        "zero",
+        &descriptor("p", absolute.as_str(), r#","offset":0"#, 36, 2),
+        Some(6),
+    );
+    add("outside", &descriptor("p", &outside, "", 36, 2), Some(6));
+    add("missing_count", &relative_dv, None);
+    add("large", &relative_dv, Some((1 << 30) + 1));
+    add("budget", &relative_dv, Some(1 << 30));
+    add("past_end", &relative_dv, Some(4));
+    add("plain", "", None);
+    // An inline vector deleting rows 3, 4, 7, 11, 18 and 29.
+    let inline = "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L";
+    add("inline", &descriptor("i", inline, "", 44, 6), Some(32));
+    add("empty", &descriptor("i", "", "", 0, 0), Some(3));
+
+    fs::write(
+        dir.path().join("_delta_log/00000000000000000001.json"),
+        adds,
+    )
+    .unwrap();
+    let plan = delta::plan(&request, None).unwrap();
+    for name in ["deletion_vector", "num_records"] {
+        assert_eq!(plan.files.column(name).unwrap().n_chunks(), 1, "{name}");
+    }
+    assert!(plan.files.column("path").unwrap().n_chunks() > 1);
+    let paths = plan.files.column("path").unwrap().str().unwrap();
+    let row = |name: &str| {
+        let file = format!("{name}.parquet");
+        (0..paths.len())
+            .find(|&row| {
+                paths
+                    .get(row)
+                    .and_then(|path| Path::new(path).file_name())
+                    .is_some_and(|name| name == file.as_str())
+            })
+            .unwrap()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let masks = |rows: &[usize]| runtime.block_on(plan.deletion_vector_masks(rows));
+
+    // Planning and selecting unrelated rows work even while the stored object is missing.
+    let first = masks(&[row("plain"), row("inline"), row("empty")]).unwrap();
+    assert!(first[0].is_none());
+    assert_eq!(
+        first[1]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, keep)| (!keep).then_some(i))
+            .collect::<Vec<_>>(),
+        [3, 4, 7, 11, 18, 29],
+    );
+    assert_eq!(first[1].as_ref().unwrap().len(), 32);
+    assert!(first[2].as_ref().unwrap().iter().eq([true; 3]));
+
+    let offset = plan
+        .files
+        .column("deletion_vector")
+        .unwrap()
+        .struct_()
+        .unwrap()
+        .field_by_name("offset")
+        .unwrap();
+    assert_eq!(offset.i32().unwrap().get(row("default")), Some(1));
+    assert_eq!(offset.i32().unwrap().get(row("zero")), Some(0));
+
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, &packed).unwrap();
+    let masks_in_order = masks(&[
+        row("second"),
+        row("default"),
+        row("single_slash"),
+        row("triple_slash"),
+    ])
+    .unwrap();
+    let first_frame = [true, false, true, true, false, true];
+    let second_frame = [true, true, false, true, true, false, true, true];
+    for (mask, expected) in masks_in_order.iter().zip([
+        second_frame.as_slice(),
+        &first_frame,
+        &first_frame,
+        &first_frame,
+    ]) {
+        assert!(mask.as_ref().unwrap().iter().eq(expected.iter().copied()));
+    }
+
+    for (name, message) in [
+        ("zero", "offset"),
+        ("outside", "outside the Delta table root"),
+        ("missing_count", "missing physical num_records"),
+        ("large", "physical num_records"),
+        ("past_end", "position outside"),
+    ] {
+        let error = masks(&[row(name)]).unwrap_err();
+        assert!(error.to_string().contains(message), "{name}: {error}");
+    }
+    let error = masks(&[row("budget"), row("default")]).unwrap_err();
+    assert!(error.to_string().contains("mask limit"), "{error}");
+    assert!(masks(&[plan.files.height()]).is_err());
+
+    let replacement = path.with_extension("new");
+    let file = fs::File::create(&replacement).unwrap();
+    packed[0] = 2;
+    (&file).write_all(&packed).unwrap();
+    let timestamp = path.metadata().unwrap().modified().unwrap();
+    file.set_modified(timestamp - std::time::Duration::from_secs(60))
+        .unwrap();
+    drop(file);
+    fs::remove_file(&path).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    let error = masks(&[row("default")]).unwrap_err();
+    assert!(error.to_string().contains("changed while"), "{error}");
+
+    let fresh = delta::plan(&request, None).unwrap();
+    let fresh_paths = fresh.files.column("path").unwrap().str().unwrap();
+    let default = (0..fresh_paths.len())
+        .find(|&row| {
+            fresh_paths
+                .get(row)
+                .is_some_and(|path| Path::new(path).ends_with("default.parquet"))
+        })
+        .unwrap();
+    let error = runtime
+        .block_on(fresh.deletion_vector_masks(&[default]))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing or invalid file version"),
+        "{error}"
+    );
 }
