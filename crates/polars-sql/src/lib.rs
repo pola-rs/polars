@@ -36,6 +36,7 @@ mod subquery_pull_up;
 mod table_function_args;
 mod table_functions;
 mod time_travel;
+mod time_zones;
 mod types;
 mod window_frames;
 
