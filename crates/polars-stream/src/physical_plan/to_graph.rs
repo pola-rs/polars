@@ -1498,6 +1498,7 @@ fn to_graph_rec<'a>(
             input_right,
             args,
             options,
+            pre_drop_schema,
         } => {
             let left_input_key = to_graph_rec(input_left.node, ctx)?;
             let right_input_key = to_graph_rec(input_right.node, ctx)?;
@@ -1511,10 +1512,11 @@ fn to_graph_rec<'a>(
             let left_node = lp_arena.add(left_lmdf.clone().as_ir_node(left_input_schema.clone()));
             let right_node =
                 lp_arena.add(right_lmdf.clone().as_ir_node(right_input_schema.clone()));
-            let join_node = lp_arena.add(IR::Join {
+            let output_schema = node.output_schema(0);
+            let mut root = lp_arena.add(IR::Join {
                 input_left: left_node,
                 input_right: right_node,
-                schema: node.output_schema(0).clone(),
+                schema: pre_drop_schema.as_ref().unwrap_or(output_schema).clone(),
                 options: Arc::new(JoinOptionsIR {
                     allow_parallel: true,
                     force_parallel: false,
@@ -1525,8 +1527,16 @@ fn to_graph_rec<'a>(
                 }),
             });
 
+            if pre_drop_schema.is_some() {
+                // The in-memory engine fuses this into the join.
+                root = lp_arena.add(IR::SimpleProjection {
+                    input: root,
+                    columns: output_schema.clone(),
+                });
+            }
+
             let executor = Mutex::new(create_physical_plan(
-                join_node,
+                root,
                 &mut lp_arena,
                 ctx.expr_arena,
                 Some(crate::dispatch::build_streaming_query_executor),

@@ -1,16 +1,24 @@
-"""Tests for column drops fused into joins on the streaming engine."""
+"""Tests for column drops fused into joins."""
 
 from __future__ import annotations
 
+from itertools import product
 from typing import TYPE_CHECKING
 
 import pytest
 
 import polars as pl
+from polars.exceptions import ComputeError
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from polars._typing import JoinBuildSide
+    from polars._typing import (
+        EngineType,
+        JoinBuildSide,
+        JoinStrategy,
+        JoinValidation,
+        MaintainOrderJoin,
+    )
     from tests.conftest import PlMonkeyPatch
 
 NO_OPT = pl.QueryOptFlags.none()
@@ -435,4 +443,141 @@ def test_ungrouped_asof_join_fused_drop_only_right_payload() -> None:
     assert_join_projection(physical_plan(query), "asof-join", "project 1 / 3: rp")
     assert_frame_equal(
         query.collect(engine="streaming"), pl.DataFrame({"rp": [None, 10, 10, 70]})
+    )
+
+
+# `v` is in both inputs, and there are matched, unmatched and null keys on both sides.
+UNIQUE_LEFT = pl.LazyFrame(
+    {"k": [3, 1, None, 5, 2], "v": [1, 2, 3, 4, 5], "a": list("abcde")}
+)
+UNIQUE_RIGHT = pl.LazyFrame(
+    {"k": [2, None, 7, 3, 1], "v": [6, 7, 8, 9, 10], "b": list("vwxyz")}
+)
+REPEATED_LEFT = pl.concat([UNIQUE_LEFT, UNIQUE_LEFT.with_columns(pl.col("v") + 20)])
+REPEATED_RIGHT = pl.concat([UNIQUE_RIGHT, UNIQUE_RIGHT.with_columns(pl.col("v") + 20)])
+
+
+def join_inputs(validate: JoinValidation) -> tuple[pl.LazyFrame, pl.LazyFrame]:
+    left = UNIQUE_LEFT if validate[0] == "1" else REPEATED_LEFT
+    right = UNIQUE_RIGHT if validate[-1] == "1" else REPEATED_RIGHT
+    return left, right
+
+
+@pytest.mark.parametrize("coalesce", [True, False, None])
+@pytest.mark.parametrize(
+    ("how", "validate"),
+    [
+        *((how, "m:m") for how in ("inner", "left", "right", "full", "semi", "anti")),
+        # The other joins do not support validation.
+        *(
+            (how, validate)
+            for how in ("inner", "left", "full")
+            for validate in ("1:1", "1:m", "m:1")
+        ),
+    ],
+)
+def test_join_key_drop_engine_parity(
+    how: JoinStrategy, validate: JoinValidation, coalesce: bool | None
+) -> None:
+    left, right = join_inputs(validate)
+    orders: list[MaintainOrderJoin] = ["none", "left_right", "right_left"]
+    for right_on, nulls_equal, maintain_order in product(
+        ["k", "k_r"], [False, True], orders
+    ):
+        joined = left.join(
+            right.rename({"k": right_on}),
+            left_on="k",
+            right_on=right_on,
+            how=how,
+            suffix="_R",
+            validate=validate,
+            nulls_equal=nulls_equal,
+            coalesce=coalesce,
+            maintain_order=maintain_order,
+        )
+        full = joined.collect(optimizations=NO_OPT, engine="in-memory")
+        payload = [c for c in full.columns if not c.startswith("k")]
+        # The last selection drops the column that causes the suffix.
+        for columns in (payload, payload[-2:]):
+            q = joined.select(columns)
+            expected = full.select(columns)
+            for out in (
+                q.collect(engine="in-memory"),
+                q.collect(engine="streaming"),
+                q.collect(optimizations=NO_OPT, engine="in-memory"),
+                q.collect(optimizations=NO_OPT, engine="streaming"),
+            ):
+                assert_frame_equal(
+                    out, expected, check_row_order=maintain_order != "none"
+                )
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "full"])
+@pytest.mark.parametrize("coalesce", [True, False])
+def test_in_memory_join_fused_drop(
+    how: JoinStrategy,
+    coalesce: bool,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    left, right = join_inputs("1:1")
+    joined = left.join(right, on="k", how=how, coalesce=coalesce, validate="1:1")
+    # Projection pushdown already removes an unused `k_right`, except for a full join.
+    width = 6 if how == "full" and not coalesce else 5
+    q = joined.select("v", "a", "v_right", "b")
+    projection = f"project 4 / {width}: v, a, v_right, b"
+
+    # The streaming engine falls back to the in-memory engine for the validation.
+    plan = physical_plan(q)
+    assert_join_projection(plan, "in-memory-join", projection)
+    assert 'label="select' not in plan
+
+    # The in-memory engine only shows the fused drop in its verbose output.
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    engines: list[EngineType] = ["in-memory", "streaming"]
+    for engine in engines:
+        capfd.readouterr()
+        q.collect(engine=engine)
+        assert f"join {projection}" in capfd.readouterr().err
+
+    # A reordering is not fused.
+    reordered = joined.select("b", "a")
+    assert 'label="select\\nb, a"' in physical_plan(reordered)
+    check(reordered)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("validate", ["1:1", "1:m", "m:1"])
+def test_join_key_drop_keeps_validation(
+    engine: EngineType, validate: JoinValidation
+) -> None:
+    q = REPEATED_LEFT.join(REPEATED_RIGHT, on="k", validate=validate).select("a", "b")
+    with pytest.raises(ComputeError, match=f"did not fulfill {validate} validation"):
+        q.collect(engine=engine)
+
+
+@pytest.mark.parametrize("validate", ["m:m", "1:1"])
+@pytest.mark.parametrize("how", ["inner", "left", "full"])
+def test_shared_join_different_drops(
+    how: JoinStrategy, validate: JoinValidation
+) -> None:
+    left, right = join_inputs(validate)
+    joined = left.join(
+        right, on="k", how=how, validate=validate, maintain_order="left_right"
+    )
+    full = joined.collect(optimizations=NO_OPT, engine="in-memory")
+    q = pl.concat(
+        [joined.select("a", "v_right"), joined.select("v", "b")], how="horizontal"
+    )
+    # Both drops read the same join.
+    plan = q.explain()
+    assert "CACHE" in plan
+    assert_frame_equal(
+        q.collect(engine="in-memory"), full.select("a", "v_right", "v", "b")
+    )
+    assert_frame_equal(
+        q.collect(engine="streaming"), full.select("a", "v_right", "v", "b")
+    )
+    assert_frame_equal(
+        q.collect(optimizations=NO_OPT), full.select("a", "v_right", "v", "b")
     )

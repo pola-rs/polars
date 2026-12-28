@@ -12,6 +12,9 @@ pub struct JoinExec {
     parallel: bool,
     args: JoinArgs,
     options: Option<JoinTypeOptions>,
+    /// The output columns to keep and the width before the drop, if a drop of columns was fused
+    /// into this join.
+    projection: Option<(Vec<PlSmallStr>, usize)>,
 }
 
 impl JoinExec {
@@ -24,6 +27,7 @@ impl JoinExec {
         parallel: bool,
         args: JoinArgs,
         options: Option<JoinTypeOptions>,
+        projection: Option<(Vec<PlSmallStr>, usize)>,
     ) -> Self {
         JoinExec {
             input_left: Some(input_left),
@@ -33,6 +37,7 @@ impl JoinExec {
             parallel,
             args,
             options,
+            projection,
         }
     }
 }
@@ -49,6 +54,14 @@ impl Executor for JoinExec {
         }
         if state.verbose() {
             eprintln!("join parallel: {}", self.parallel);
+            if let Some((names, len_before_drop)) = &self.projection {
+                eprintln!(
+                    "join project {} / {}: {}",
+                    names.len(),
+                    len_before_drop,
+                    names.join(", ")
+                );
+            }
         };
         let mut input_left = self.input_left.take().unwrap();
         let mut input_right = self.input_right.take().unwrap();
@@ -91,6 +104,7 @@ impl Executor for JoinExec {
             self.options.clone(),
             true,
             state.verbose(),
+            self.projection.as_ref().map(|(names, _)| names.as_slice()),
         );
 
         if state.verbose() {

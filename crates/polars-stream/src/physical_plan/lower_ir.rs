@@ -1851,6 +1851,7 @@ fn lower_ir_inner(
                     input_right: phys_right,
                     args,
                     options,
+                    pre_drop_schema: None,
                 }
             }
         },
