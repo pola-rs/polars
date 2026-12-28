@@ -2360,6 +2360,22 @@ def test_read_csv_decimal_type_decimal_comma_24414(chunk_override: None) -> None
     assert_frame_equal(out_dot, out)
 
 
+@pytest.mark.parametrize("encoding", ["windows-1252", "utf-16"])
+def test_read_csv_invalid_utf8_guesses_encoding(encoding: str) -> None:
+    data = "a\nPeña\n".encode(encoding)
+    with pytest.raises(ComputeError, match=f'try `encoding="{encoding}"`'):
+        pl.read_csv(data)
+
+    out = pl.read_csv(data, encoding=encoding)
+    assert out["a"].to_list() == ["Peña"]
+
+
+def test_read_csv_invalid_utf8_categorical() -> None:
+    data = "a\nPeña\n".encode("windows-1252")
+    with pytest.raises(ComputeError, match='try `encoding="windows-1252"`'):
+        pl.read_csv(data, schema={"a": pl.Categorical})
+
+
 def test_read_csv_dtypes_removed() -> None:
     msg = "It was renamed to 'schema_overrides'."
     with pytest.raises(ArgumentRemovedError, match=re.escape(msg)):
