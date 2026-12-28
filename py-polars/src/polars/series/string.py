@@ -14,7 +14,8 @@ from polars.datatypes.constants import N_INFER_DEFAULT
 from polars.series.utils import expr_dispatch
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
+    from typing import Literal
 
     from polars import Expr, Series
     from polars._plr import PySeries
@@ -675,14 +676,18 @@ class StringNameSpace(_NamespaceSuggestMixin):
         ]
         """
 
-    def decode(self, encoding: TransferEncoding, *, strict: bool = True) -> Series:
+    def decode(
+        self, encoding: TransferEncoding | Literal["percent"], *, strict: bool = True
+    ) -> Series:
         r"""
         Decode values using the provided encoding.
 
         Parameters
         ----------
-        encoding : {'hex', 'base64'}
-            The encoding to use.
+        encoding : {'hex', 'base64', 'percent'}
+            The encoding to use. With `'percent'`, every `%XX` escape is replaced
+            by the byte it encodes; other characters are kept as they are. A `%`
+            not followed by two hexadecimal digits cannot be decoded.
         strict
             Raise an error if the underlying value cannot be decoded,
             otherwise mask out with a null value.
@@ -728,6 +733,51 @@ class StringNameSpace(_NamespaceSuggestMixin):
         [
             "666f6f"
             "626172"
+            null
+        ]
+        """
+
+    def percent_encode(self, characters: str | Sequence[str] | None = None) -> Series:
+        """
+        Percent-encode (URL-encode) the UTF-8 bytes of string values.
+
+        Each encoded byte is replaced by `%XX`, where `XX` is its value in
+        uppercase hexadecimal. Non-ASCII bytes are always encoded.
+
+        Parameters
+        ----------
+        characters
+            The ASCII characters to encode, as a string or a sequence of strings.
+            If `None` (default), every ASCII character except the unreserved
+            characters of RFC 3986 (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_` and `~`)
+            is encoded.
+
+        Returns
+        -------
+        Series
+            Series of data type :class:`String`.
+
+        See Also
+        --------
+        decode : Decode values with `encoding="percent"`.
+
+        Examples
+        --------
+        >>> s = pl.Series(["a b&c", "naïve/x", None])
+        >>> s.str.percent_encode()
+        shape: (3,)
+        Series: '' [str]
+        [
+            "a%20b%26c"
+            "na%C3%AFve%2Fx"
+            null
+        ]
+        >>> s.str.percent_encode(" ")
+        shape: (3,)
+        Series: '' [str]
+        [
+            "a%20b&c"
+            "na%C3%AFve/x"
             null
         ]
         """

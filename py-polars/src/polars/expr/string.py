@@ -25,6 +25,9 @@ from polars.datatypes import Date, Datetime, Int64, Time, parse_into_datatype_ex
 from polars.exceptions import ChronoFormatWarning
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from typing import Literal
+
     from polars import Expr
     from polars._typing import (
         Ambiguous,
@@ -1404,14 +1407,18 @@ class ExprStringNameSpace(_NamespaceSuggestMixin):
         json_path_pyexpr = parse_into_expression(json_path, str_as_lit=True)
         return wrap_expr(self._pyexpr.str_json_path_match(json_path_pyexpr))
 
-    def decode(self, encoding: TransferEncoding, *, strict: bool = True) -> Expr:
+    def decode(
+        self, encoding: TransferEncoding | Literal["percent"], *, strict: bool = True
+    ) -> Expr:
         r"""
         Decode values using the provided encoding.
 
         Parameters
         ----------
-        encoding : {'hex', 'base64'}
-            The encoding to use.
+        encoding : {'hex', 'base64', 'percent'}
+            The encoding to use. With `'percent'`, every `%XX` escape is replaced
+            by the byte it encodes; other characters are kept as they are. A `%`
+            not followed by two hexadecimal digits cannot be decoded.
         strict
             Raise an error if the underlying value cannot be decoded,
             otherwise mask out with a null value.
@@ -1442,8 +1449,10 @@ class ExprStringNameSpace(_NamespaceSuggestMixin):
             return wrap_expr(self._pyexpr.str_hex_decode(strict))
         elif encoding == "base64":
             return wrap_expr(self._pyexpr.str_base64_decode(strict))
+        elif encoding == "percent":
+            return wrap_expr(self._pyexpr.str_percent_decode(strict))
         else:
-            msg = f"`encoding` must be one of {{'hex', 'base64'}}, got {encoding!r}"
+            msg = f"`encoding` must be one of {{'hex', 'base64', 'percent'}}, got {encoding!r}"
             raise ValueError(msg)
 
     def encode(self, encoding: TransferEncoding) -> Expr:
@@ -1484,6 +1493,57 @@ class ExprStringNameSpace(_NamespaceSuggestMixin):
         else:
             msg = f"`encoding` must be one of {{'hex', 'base64'}}, got {encoding!r}"
             raise ValueError(msg)
+
+    def percent_encode(self, characters: str | Sequence[str] | None = None) -> Expr:
+        """
+        Percent-encode (URL-encode) the UTF-8 bytes of string values.
+
+        Each encoded byte is replaced by `%XX`, where `XX` is its value in
+        uppercase hexadecimal. Non-ASCII bytes are always encoded.
+
+        Parameters
+        ----------
+        characters
+            The ASCII characters to encode, as a string or a sequence of strings.
+            If `None` (default), every ASCII character except the unreserved
+            characters of RFC 3986 (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_` and `~`)
+            is encoded.
+
+        .. engine-support:: in-memory, streaming, distributed
+
+        Returns
+        -------
+        Expr
+            Expression of data type :class:`String`.
+
+        See Also
+        --------
+        decode : Decode values with `encoding="percent"`.
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"query": ["a b&c", "naïve/x", None]})
+        >>> df.with_columns(
+        ...     default=pl.col("query").str.percent_encode(),
+        ...     spaces_only=pl.col("query").str.percent_encode(" "),
+        ... )
+        shape: (3, 3)
+        ┌─────────┬────────────────┬──────────────┐
+        │ query   ┆ default        ┆ spaces_only  │
+        │ ---     ┆ ---            ┆ ---          │
+        │ str     ┆ str            ┆ str          │
+        ╞═════════╪════════════════╪══════════════╡
+        │ a b&c   ┆ a%20b%26c      ┆ a%20b&c      │
+        │ naïve/x ┆ na%C3%AFve%2Fx ┆ na%C3%AFve/x │
+        │ null    ┆ null           ┆ null         │
+        └─────────┴────────────────┴──────────────┘
+        """
+        if characters is not None:
+            characters = "".join(characters)
+            if not characters.isascii():
+                msg = f"`characters` must only contain ASCII characters, got {characters!r}"
+                raise ValueError(msg)
+        return wrap_expr(self._pyexpr.str_percent_encode(characters))
 
     def extract(self, pattern: IntoExprColumn, group_index: int = 1) -> Expr:
         r"""

@@ -32,6 +32,7 @@ The following methods are available under the `expr.str` attribute.
     Expr.str.normalize
     Expr.str.pad_end
     Expr.str.pad_start
+    Expr.str.percent_encode
     Expr.str.replace
     Expr.str.replace_all
     Expr.str.replace_many

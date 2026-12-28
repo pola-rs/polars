@@ -87,6 +87,10 @@ pub enum StringFunction {
     Base64Encode,
     #[cfg(feature = "binary_encoding")]
     Base64Decode(bool),
+    #[cfg(feature = "string_encoding")]
+    PercentEncode(Option<PlSmallStr>),
+    #[cfg(feature = "binary_encoding")]
+    PercentDecode(bool),
     StartsWith,
     StripChars,
     StripCharsStart,
@@ -202,6 +206,10 @@ impl Display for StringFunction {
             Base64Encode => "base64_encode",
             #[cfg(feature = "binary_encoding")]
             Base64Decode(_) => "base64_decode",
+            #[cfg(feature = "string_encoding")]
+            PercentEncode(_) => "percent_encode",
+            #[cfg(feature = "binary_encoding")]
+            PercentDecode(_) => "percent_decode",
             Slice => "slice",
             StartsWith => "starts_with",
             StripChars => "strip_chars",

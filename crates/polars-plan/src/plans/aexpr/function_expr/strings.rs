@@ -93,6 +93,10 @@ pub enum IRStringFunction {
     Base64Encode,
     #[cfg(feature = "binary_encoding")]
     Base64Decode(bool),
+    #[cfg(feature = "string_encoding")]
+    PercentEncode(Option<PlSmallStr>),
+    #[cfg(feature = "binary_encoding")]
+    PercentDecode(bool),
     StartsWith,
     StripChars,
     StripCharsStart,
@@ -222,6 +226,10 @@ impl IRStringFunction {
             Base64Encode => mapper.with_same_dtype(),
             #[cfg(feature = "binary_encoding")]
             Base64Decode(_) => mapper.with_dtype(DataType::Binary),
+            #[cfg(feature = "string_encoding")]
+            PercentEncode(_) => mapper.with_same_dtype(),
+            #[cfg(feature = "binary_encoding")]
+            PercentDecode(_) => mapper.with_dtype(DataType::Binary),
             Uppercase | Lowercase | StripChars | StripCharsStart | StripCharsEnd | StripPrefix
             | StripSuffix | Slice | Head | Tail => mapper.with_same_dtype(),
             #[cfg(feature = "string_pad")]
@@ -303,9 +311,11 @@ impl IRStringFunction {
             #[cfg(feature = "dtype-decimal")]
             S::ToDecimal { .. } => FunctionOptions::elementwise(),
             #[cfg(feature = "string_encoding")]
-            S::HexEncode | S::Base64Encode => FunctionOptions::elementwise(),
+            S::HexEncode | S::Base64Encode | S::PercentEncode(_) => FunctionOptions::elementwise(),
             #[cfg(feature = "binary_encoding")]
-            S::HexDecode(_) | S::Base64Decode(_) => FunctionOptions::elementwise(),
+            S::HexDecode(_) | S::Base64Decode(_) | S::PercentDecode(_) => {
+                FunctionOptions::elementwise()
+            },
             S::Uppercase
             | S::Lowercase
             | S::StripChars
@@ -389,6 +399,10 @@ impl Display for IRStringFunction {
             Base64Encode => "base64_encode",
             #[cfg(feature = "binary_encoding")]
             Base64Decode(_) => "base64_decode",
+            #[cfg(feature = "string_encoding")]
+            PercentEncode(_) => "percent_encode",
+            #[cfg(feature = "binary_encoding")]
+            PercentDecode(_) => "percent_decode",
             Slice => "slice",
             StartsWith => "starts_with",
             StripChars => "strip_chars",

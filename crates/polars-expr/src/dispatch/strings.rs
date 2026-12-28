@@ -121,6 +121,10 @@ pub fn function_expr_to_udf(func: IRStringFunction) -> SpecialEq<Arc<dyn Columns
         Base64Encode => map!(strings::base64_encode),
         #[cfg(feature = "binary_encoding")]
         Base64Decode(strict) => map!(strings::base64_decode, strict),
+        #[cfg(feature = "string_encoding")]
+        PercentEncode(characters) => map!(strings::percent_encode, characters.as_deref()),
+        #[cfg(feature = "binary_encoding")]
+        PercentDecode(strict) => map!(strings::percent_decode, strict),
         #[cfg(feature = "dtype-decimal")]
         ToDecimal { scale } => map!(strings::to_decimal, scale),
         #[cfg(feature = "extract_jsonpath")]
@@ -1016,6 +1020,16 @@ pub(super) fn base64_encode(s: &Column) -> PolarsResult<Column> {
 #[cfg(feature = "binary_encoding")]
 pub(super) fn base64_decode(s: &Column, strict: bool) -> PolarsResult<Column> {
     s.str()?.base64_decode(strict).map(|ca| ca.into_column())
+}
+
+#[cfg(feature = "string_encoding")]
+pub(super) fn percent_encode(s: &Column, characters: Option<&str>) -> PolarsResult<Column> {
+    Ok(s.str()?.percent_encode(characters).into_column())
+}
+
+#[cfg(feature = "binary_encoding")]
+pub(super) fn percent_decode(s: &Column, strict: bool) -> PolarsResult<Column> {
+    s.str()?.percent_decode(strict).map(|ca| ca.into_column())
 }
 
 #[cfg(feature = "dtype-decimal")]
