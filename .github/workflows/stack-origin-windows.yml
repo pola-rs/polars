@@ -1,0 +1,73 @@
+name: Test Windows stack origin
+
+on:
+  pull_request:
+    types: [synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  stack-origin-windows:
+    if: ${{
+        github.repository == 'pola-rs/polars' &&
+        github.event.pull_request.number == 31228 &&
+        !github.event.pull_request.draft
+      }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: x64
+
+      - name: Check out the locked stacker revision
+        run: |
+          revision=$(python - <<'PY'
+          import re
+          import tomllib
+
+          with open("Cargo.lock", "rb") as lock:
+              stacker, = (pkg for pkg in tomllib.load(lock)["package"] if pkg["name"] == "stacker")
+          source = stacker.get("source", "")
+          match = re.fullmatch(
+              r"git\+https://github\.com/nameexhaustion/stacker\?rev=([0-9a-f]{40})#\1",
+              source,
+          )
+          if match is None:
+              raise SystemExit(f"Unexpected stacker source in Cargo.lock: {source!r}")
+          print(match[1], end="")
+          PY
+          )
+          checkout="$RUNNER_TEMP/stacker-origin"
+          git init "$checkout"
+          git -C "$checkout" fetch --depth=1 https://github.com/nameexhaustion/stacker "$revision"
+          git -C "$checkout" checkout --detach FETCH_HEAD
+          test "$(git -C "$checkout" rev-parse HEAD)" = "$revision"
+
+      - name: Test Polars stack policy on MSVC
+        run: |
+          rustc -vV
+          echo "RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+          export PYO3_PYTHON="$(python -c 'import sys; print(sys.executable, end="")')"
+          cargo test --locked --target x86_64-pc-windows-msvc -p polars-error --features python --lib -- --nocapture
+
+      - name: Test stacker on MSVC in debug and release
+        working-directory: ${{ runner.temp }}/stacker-origin
+        run: |
+          cargo test --target x86_64-pc-windows-msvc -- --nocapture
+          cargo test --locked --release --target x86_64-pc-windows-msvc -- --nocapture

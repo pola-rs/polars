@@ -28,7 +28,7 @@ impl PythonFileReaderBuilder {
     }
 
     pub fn explain_properties(&self) -> PolarsResult<PlIndexMap<String, String>> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let properties: Py<PyDict> = self
                 .builder
                 .call_method0(py, intern!(py, "explain_properties"))?
