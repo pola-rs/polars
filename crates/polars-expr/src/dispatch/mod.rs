@@ -422,6 +422,8 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        #[cfg(feature = "round_series")]
+        F::RoundTo { mode } => map_as_slice!(round::round_to, mode),
         F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),

@@ -244,8 +244,7 @@ pub(crate) enum PolarsSQLFunctions {
     /// ```
     Cbrt,
     /// SQL 'round' function.
-    /// Round a number to `n` decimals (default: 0) away from zero.
-    ///   .5 is rounded away from zero.
+    /// Round a number to `n` decimals (default: 0).
     /// ```sql
     /// SELECT ROUND(col1, 3) FROM df;
     /// ```
@@ -1931,15 +1930,22 @@ impl SQLFunctionVisitor<'_> {
                 let args = extract_args(function)?;
                 match args.len() {
                     1 => self.visit_unary(|e| sql_round(e, 0)),
-                    2 => self.try_visit_binary(|e, decimals| {
-                        Ok(sql_round(e, match decimals {
+                    2 => self.try_visit_binary(|e, decimals: Expr| {
+                        Ok(match decimals {
                             Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => {
-                                if n >= 0 { n as u32 } else {
-                                    polars_bail!(SQLInterface: "ROUND does not support negative decimals value ({})", args[1])
-                                }
+                                polars_ensure!(
+                                    n >= 0,
+                                    SQLInterface: "ROUND does not support negative decimals value ({})", args[1]
+                                );
+                                sql_round(e, u32::try_from(n).unwrap_or(u32::MAX))
                             },
-                            _ => polars_bail!(SQLSyntax: "invalid value for ROUND decimals ({})", args[1]),
-                        }))
+                            Expr::Literal(ref lv) if !lv.is_null() => {
+                                polars_bail!(SQLSyntax: "invalid value for ROUND decimals ({})", args[1])
+                            },
+                            decimals => {
+                                e.map_binary(FunctionExpr::Sql(SqlFunction::RoundTo), decimals)
+                            },
+                        })
                     }),
                     _ => polars_bail!(SQLSyntax: "ROUND expects 1-2 arguments (found {})", args.len()),
                 }

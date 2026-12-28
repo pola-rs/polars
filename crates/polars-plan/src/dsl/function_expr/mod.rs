@@ -342,6 +342,11 @@ pub enum FunctionExpr {
         decimals: u32,
         mode: RoundMode,
     },
+    /// Rounds the first input to the number of decimals in the second.
+    #[cfg(feature = "round_series")]
+    RoundTo {
+        mode: RoundMode,
+    },
     /// Decimal arithmetic producing `Decimal(38, scale)`, with the result rounded half-even.
     #[cfg(feature = "dtype-decimal")]
     DecimalArith {
@@ -748,6 +753,8 @@ impl Hash for FunctionExpr {
                 decimals.hash(state);
                 mode.hash(state);
             },
+            #[cfg(feature = "round_series")]
+            RoundTo { mode } => mode.hash(state),
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, scale } => {
                 op.hash(state);
@@ -1037,6 +1044,8 @@ impl Display for FunctionExpr {
             },
             #[cfg(feature = "round_series")]
             Round { .. } => "round",
+            #[cfg(feature = "round_series")]
+            RoundTo { .. } => "round_to",
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             Sql(func) => return Display::fmt(func, f),

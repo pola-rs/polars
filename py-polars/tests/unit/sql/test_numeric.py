@@ -198,6 +198,65 @@ def test_truncate_ndigits(decimals: int, expected: list[float]) -> None:
         assert_series_equal(out["n"], pl.Series("n", values=expected))
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_round_column_of_decimals_31770(engine: EngineType) -> None:
+    df = pl.DataFrame(
+        {
+            "x": [1.25, 3.25, -2.345, None, 2.5, 1e300, 0.12345],
+            "n": [0, 2, 1, 3, None, 400, 4],
+        }
+    ).with_columns(f=pl.col("x").cast(pl.Float32), i=pl.col("n") * 7)
+    query = """
+      SELECT
+        ROUND(x, n) AS a,
+        ROUND(1.98765e0, n) AS b,
+        ROUND(x, NULL) AS c,
+        ROUND(i, n) AS d
+      FROM self
+    """
+    res = df.lazy().sql(query).collect(engine=engine)
+    assert res.to_dict(as_series=False) == {
+        "a": [1.0, 3.25, -2.3, None, None, 1e300, 0.1234],
+        "b": [2.0, 1.99, 2.0, 1.988, None, 1.98765, 1.9876],
+        "c": [None] * 7,
+        "d": [0, 14, 7, 21, None, 2800, 28],
+    }
+    # Every row is rounded as with a literal.
+    for n in (0, 1, 2, 4):
+        for x in ("x", "f", "CAST(x % 10 AS DECIMAL(6, 3))"):
+            res = df.sql(
+                f"SELECT ROUND({x}, n) AS a, ROUND({x}, {n}) AS b FROM self WHERE n = {n}"
+            )
+            assert_series_equal(
+                res["a"], res["b"], check_names=False, check_dtypes=False
+            )
+
+
+@pytest.mark.parametrize("n", ["n", "0"])
+def test_round_null_decimal_31770(n: str) -> None:
+    query = f"""
+      SELECT ROUND(MAX(x), {n}) AS a FROM (VALUES (0, NULL), (1, 1.2)) AS t(n, x)
+      GROUP BY n ORDER BY n
+    """
+    res = pl.sql(query).collect(engine="streaming")
+    assert res["a"].to_list()[0] is None
+
+
+def test_round_column_of_decimals_groups_31770() -> None:
+    df = pl.DataFrame({"g": [1, 1, 2], "x": [1.234, 5.678, 9.876], "n": [1, 2, 2]})
+    query = """
+      SELECT g, SUM(ROUND(x, n)) AS a, ROUND(SUM(x), MIN(n)) AS b
+      FROM self GROUP BY g ORDER BY g
+    """
+    res = df.sql(query)
+    expected = pl.DataFrame({"g": [1, 2], "a": [6.88, 9.88], "b": [6.9, 9.88]})
+    assert_frame_equal(res, expected)
+    for n in ("n", "1 + 1", "NULL"):
+        res = df.clear().sql(f"SELECT ROUND(x, {n}) AS a FROM self")
+        assert res.schema == {"a": pl.Float64}
+        assert res.height == 0
+
+
 def test_round_ndigits_errors() -> None:
     df = pl.DataFrame({"n": [99.999]})
     with pl.SQLContext(df=df, eager=True) as ctx:
@@ -210,6 +269,16 @@ def test_round_ndigits_errors() -> None:
             SQLInterfaceError, match=r"ROUND .* negative decimals value \(-1\)"
         ):
             ctx.execute("SELECT ROUND(n,-1) AS n FROM df")
+
+        with pytest.raises(
+            pl.exceptions.InvalidOperationError, match="negative number of decimals"
+        ):
+            ctx.execute("SELECT ROUND(n, x) AS n FROM (SELECT n, -1 AS x FROM df) s")
+
+        with pytest.raises(
+            pl.exceptions.InvalidOperationError, match="expects an integer number"
+        ):
+            ctx.execute("SELECT ROUND(n, n) AS n FROM df")
 
         with pytest.raises(
             SQLSyntaxError, match=r"ROUND expects 1-2 arguments \(found 4\)"
