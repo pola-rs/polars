@@ -100,11 +100,12 @@ use crate::sql_visitors::{
     QualifyExpression, TableIdentifierCollector, alias_reads, check_ambiguous_column,
     check_for_ambiguous_column_refs, collect_grouping_calls, contains_random, draws_random_per_row,
     expr_contains_scalar_subquery, expr_contains_subquery, expr_has_window_functions,
-    expr_references_any_column, expr_refers_to_table, referenced_ctes, sql_expr_cols_all_in_schema,
+    expr_references_any_column, expr_refers_to_table, referenced_ctes, selects_columns,
+    sql_expr_cols_all_in_schema,
 };
 use crate::subquery::{
     LowerScope, RewriteStage, SubqueryBindings, desugar_quantified_subqueries,
-    is_correlated_subquery, quantified_as_exists, row_indexed_once,
+    is_correlated_subquery, quantified_as_exists, row_indexed_once, strip_nested,
 };
 use crate::subquery_pull_up::{NESTED_PREFIX, builtin_aggregate_call, select_values};
 use crate::table_functions::{PolarsTableFunctions, expand_home_dir, path_cloud_options};
@@ -6365,10 +6366,44 @@ impl SQLContext {
                     .as_ref()
                     .map_or(group_by_exprs, |expanded| &expanded.keys);
                 // Translate the group expressions, resolving ordinal values and SELECT aliases
-                group_by_keys = key_exprs
-                    .iter()
-                    .map(|e| self.resolve_group_by_key(e, &projections, &schema, true))
-                    .collect::<PolarsResult<_>>()?;
+                group_by_keys.reserve(key_exprs.len());
+                for e in key_exprs {
+                    // A grouping set may replace the values of a key by NULL, which a repeated
+                    // subquery outside the key would not see.
+                    if expanded.is_some() || !expr_contains_subquery(e) {
+                        group_by_keys.push(self.resolve_group_by_key(
+                            e,
+                            &projections,
+                            &schema,
+                            true,
+                        )?);
+                        continue;
+                    }
+                    if let Some(index) = repeated_select_item(e, &select_stmt.projection) {
+                        group_by_keys.push(strip_outer_alias(&projections[index]));
+                        continue;
+                    }
+                    let lowered;
+                    (lf, lowered) = self.lower_correlated_subqueries(
+                        lf,
+                        &schema,
+                        e,
+                        LowerScope::ScalarAndPredicates,
+                        &mut bindings,
+                        None,
+                    )?;
+                    schema = self.get_frame_schema(&mut lf)?;
+                    let mut key =
+                        self.resolve_group_by_key(&lowered, &projections, &schema, true)?;
+                    let names;
+                    (lf, names) =
+                        self.process_subqueries(lf, vec![&mut key], SubqueryShape::Broadcast)?;
+                    if !names.is_empty() {
+                        subquery_names.extend(names);
+                        schema = self.get_frame_schema(&mut lf)?;
+                    }
+                    group_by_keys.push(key);
+                }
                 if let Some(expanded) = expanded {
                     let (keys, sets) = canonicalize_keys(group_by_keys, expanded.sets);
                     group_by_keys = keys;
@@ -10851,6 +10886,22 @@ fn check_query_independent_value(expr: &SQLExpr, ctx: &SQLContext) -> PolarsResu
         SQLSyntax: "LIMIT/OFFSET/FETCH must be one value for the query, found {}", expr
     );
     Ok(())
+}
+
+/// The position in `projection` of the item that is `expr`, if each item before it gives one
+/// column.
+fn repeated_select_item(expr: &SQLExpr, projection: &[SelectItem]) -> Option<usize> {
+    projection
+        .iter()
+        .map_while(|item| match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
+                if !selects_columns(e) =>
+            {
+                Some(e)
+            },
+            _ => None,
+        })
+        .position(|item| strip_nested(item) == strip_nested(expr))
 }
 
 /// Reject a parsed expression that still carries an unresolved subquery, so that a
