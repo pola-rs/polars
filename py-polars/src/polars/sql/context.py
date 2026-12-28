@@ -2442,8 +2442,8 @@ def _merge_key_filter(
 ) -> pyiceberg.expressions.BooleanExpression:
     """A filter of `table` covering every row that a source row can match on the keys.
 
-    Only a key compared without loss narrows it: integers of the same signedness, or
-    strings, dates or timestamps of the same type. Another, or one PyIceberg can't
+    Only a key compared without loss narrows it: integers of the same signedness,
+    strings, dates, or timestamps of the same time unit. Another, or one PyIceberg can't
     express, leaves it as is.
     """
     from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And
@@ -2491,7 +2491,10 @@ def _merge_key_prunes(source: PolarsDataType, target: PolarsDataType) -> bool:
 
     if source.is_integer() and target.is_integer():
         return source.is_signed_integer() == target.is_signed_integer()
-    return source == target and isinstance(source, (String, Date, Datetime))
+    if isinstance(source, Datetime) and isinstance(target, Datetime):
+        # timestamps of different time zones compare by instant
+        return source.time_unit == target.time_unit
+    return source == target and isinstance(source, (String, Date))
 
 
 def _is_pattern(name: str) -> bool:
@@ -3967,9 +3970,11 @@ def _assignable(
         return True
     if isinstance(source, (List, Array)) and isinstance(target, List):
         return _assignable(source.inner, target.inner)
-    # a map's keys keep their type: only its values widen
+    # a map's keys keep their type, except for the time zone
     if isinstance(source, Map) and isinstance(target, Map):
-        return source.key == target.key and _assignable(source.value, target.value)
+        return _equal_but_time_zones(source.key, target.key) and _assignable(
+            source.value, target.value
+        )
     if isinstance(source, Struct) and isinstance(target, Struct):
         return [f.name for f in source.fields] == [
             f.name for f in target.fields
@@ -3978,6 +3983,30 @@ def _assignable(
             for a, b in zip(source.fields, target.fields, strict=True)
         )
     return False
+
+
+def _equal_but_time_zones(source: PolarsDataType, target: PolarsDataType) -> bool:
+    """Whether the types differ at most in the time zones of their timestamps."""
+    from polars.datatypes import Array, Datetime, List, Map, Struct
+
+    if isinstance(source, Datetime) and isinstance(target, Datetime):
+        return source.time_unit == target.time_unit
+    if isinstance(source, List) and isinstance(target, List):
+        return _equal_but_time_zones(source.inner, target.inner)
+    if isinstance(source, Array) and isinstance(target, Array):
+        return source.size == target.size and _equal_but_time_zones(
+            source.inner, target.inner
+        )
+    if isinstance(source, Map) and isinstance(target, Map):
+        return _equal_but_time_zones(source.key, target.key) and _equal_but_time_zones(
+            source.value, target.value
+        )
+    if isinstance(source, Struct) and isinstance(target, Struct):
+        return len(source.fields) == len(target.fields) and all(
+            a.name == b.name and _equal_but_time_zones(a.dtype, b.dtype)
+            for a, b in zip(source.fields, target.fields, strict=True)
+        )
+    return source == target
 
 
 def _drop_if_unchanged(

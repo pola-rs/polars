@@ -15,7 +15,10 @@ use polars_io::cloud::DefaultCredentialProvider;
 use polars_lazy::prelude::*;
 use polars_plan::dsl::function_expr::StructFunction;
 use polars_plan::plans::visitor::TreeWalker;
-use polars_plan::plans::{ExprToIRContext, is_elementwise_rec, to_expr_ir};
+use polars_plan::plans::{
+    ExprToIRContext, align_operand_time_zones, align_time_zones, cast_time_zone, holds_timestamp,
+    is_elementwise_rec, to_expr_ir, with_time_zones_of,
+};
 use polars_plan::prelude::*;
 use polars_plan::utils::expr_to_leaf_column_names_iter;
 use polars_utils::aliases::{PlHashSet, PlIndexSet};
@@ -107,6 +110,7 @@ use crate::time_travel::{
     VersionSpec, is_version_part, refuse_write_versions, split_version, take_write_version,
     unversioned_key, with_version,
 };
+use crate::time_zones::{align_frames, align_values};
 use crate::types::{map_sql_dtype_to_polars, sql_type_name};
 use crate::{col, unique_column_name};
 
@@ -506,7 +510,7 @@ pub struct SQLContext {
     catalog_names: Vec<RewrittenName>,
     /// The names the current statement wrote for its catalog tables, by position.
     catalog_spellings: CatalogSpellings,
-    /// The local time that `CURRENT_DATE` and friends read in the current statement, set on
+    /// The UTC time that `CURRENT_DATE` and friends read in the current statement, set on
     /// first use. Shared with the contexts of its subqueries.
     statement_time: Arc<OnceLock<NaiveDateTime>>,
     /// Whether a qualifier may only name a relation that a `FROM` declares, also before any
@@ -2368,12 +2372,12 @@ impl SQLContext {
         )
     }
 
-    /// The local time, to microseconds, that `CURRENT_DATE` and friends read in the current
+    /// The UTC time, to microseconds, that `CURRENT_DATE` and friends read in the current
     /// statement.
     pub(crate) fn statement_time(&self) -> NaiveDateTime {
         *self
             .statement_time
-            .get_or_init(|| chrono::Local::now().naive_local().trunc_subsecs(6))
+            .get_or_init(|| chrono::Utc::now().naive_utc().trunc_subsecs(6))
     }
 
     /// Add a function registry to the SQLContext.
@@ -3396,8 +3400,17 @@ impl SQLContext {
         let (first, second, mut pending) = Self::set_operands(left, right, *op, *quantifier);
         let mut lf = self.process_set_operand(first)?;
         let mut rf = self.process_set_operand(second)?;
-        if pending.is_empty() {
+        // Keep short INTERSECT chains left-associative so a small first input
+        // can reduce the work of subsequent joins. Balance longer chains for depth.
+        const MAX_LEFT_DEEP_INPUTS: usize = 8;
+        if pending.is_empty()
+            || (*op == SetOperator::Intersect && pending.len() + 2 <= MAX_LEFT_DEEP_INPUTS)
+        {
             lf = self.combine_except_intersect(lf, rf, op, quantifier)?;
+            while let Some(next) = pending.pop() {
+                rf = self.process_set_operand(next)?;
+                lf = self.combine_except_intersect(lf, rf, op, quantifier)?;
+            }
         } else {
             // Within a run of equal types, A EXCEPT B EXCEPT C can exclude
             // B and C in one anti join. Intersections can use a balanced tree.
@@ -3482,6 +3495,12 @@ impl SQLContext {
             _ => unreachable!("process_except_intersect is only reached for EXCEPT/INTERSECT"),
         };
 
+        let by_name = matches!(quantifier, SetQuantifier::ByName);
+        // The result has the rows, and so the types, of the left input.
+        (lf, rf) = self.align_set_operands(lf, rf, by_name, |dtypes| {
+            let right = with_time_zones_of(&dtypes[1], &dtypes[0]);
+            (right != dtypes[1]).then(|| vec![dtypes[0].clone(), right])
+        })?;
         let lf_schema = self.get_frame_schema(&mut lf)?;
         let rf_schema = self.get_frame_schema(&mut rf)?;
 
@@ -3565,6 +3584,15 @@ impl SQLContext {
         Ok(lf)
     }
 
+    // Align timestamps before finding a common type, including inside nested columns.
+    fn union_time_zones(left: &DataType, right: &DataType) -> Option<Vec<DataType>> {
+        if holds_timestamp(left) && holds_timestamp(right) {
+            align_time_zones(&[left.clone(), right.clone()])
+        } else {
+            None
+        }
+    }
+
     #[cfg(feature = "diagonal_concat")]
     fn union_by_name(
         &mut self,
@@ -3630,10 +3658,18 @@ impl SQLContext {
                     .entry(name.clone())
                     .or_insert_with(|| (dtype.clone(), Vec::new()));
                 if dtype != common {
-                    let st = try_get_supertype(common, dtype)?;
-                    let mut cast = |j: usize| {
+                    let aligned = Self::union_time_zones(common, dtype);
+                    let (left, right) = match &aligned {
+                        Some(types) => (&types[0], &types[1]),
+                        None => (&*common, dtype),
+                    };
+                    let st = try_get_supertype(left, right)?;
+                    let mut cast = |j: usize, from: &DataType, to: &DataType| {
                         let expr = casts[j].remove(name).unwrap_or_else(|| col(name.clone()));
-                        let expr = if st.leaf_dtype().is_decimal() {
+                        let expr = cast_time_zone(expr, from, to);
+                        let expr = if &st == to {
+                            expr
+                        } else if st.leaf_dtype().is_decimal() {
                             expr.strict_cast(st.clone())
                         } else {
                             expr.cast(st.clone())
@@ -3642,11 +3678,11 @@ impl SQLContext {
                     };
                     if st != *common {
                         for &j in indices.iter() {
-                            cast(j);
+                            cast(j, common, left);
                         }
                     }
                     if st != *dtype {
-                        cast(i);
+                        cast(i, dtype, right);
                     }
                     *common = st;
                 }
@@ -3655,6 +3691,29 @@ impl SQLContext {
             frames.push(frame);
         }
         finish(apply_casts(frames, casts))
+    }
+
+    /// The inputs of a set operation with timestamps of matching columns in one time zone, as
+    /// `align` gives it.
+    fn align_set_operands(
+        &mut self,
+        mut lf: LazyFrame,
+        mut rf: LazyFrame,
+        by_name: bool,
+        align: impl Fn(&[DataType]) -> Option<Vec<DataType>>,
+    ) -> PolarsResult<(LazyFrame, LazyFrame)> {
+        let lf_schema = self.get_frame_schema(&mut lf)?;
+        let rf_schema = self.get_frame_schema(&mut rf)?;
+        let owned = |(name, dtype): (&PlSmallStr, &DataType)| (name.clone(), dtype.clone());
+        let columns = lf_schema.iter().enumerate().map(|(i, left)| {
+            let right = match by_name {
+                true => rf_schema.get(left.0).map(|dtype| (left.0, dtype)),
+                false => rf_schema.get_at_index(i),
+            };
+            vec![Some(owned(left)), right.map(owned)]
+        });
+        let aligned = align_frames(vec![lf, rf], columns, align);
+        Ok(<[LazyFrame; 2]>::try_from(aligned).ok().unwrap().into())
     }
 
     fn process_union(
@@ -3670,6 +3729,9 @@ impl SQLContext {
             Self::set_operands(left, right, SetOperator::Union, *quantifier);
         let mut lf = self.process_set_operand(first)?;
         let mut rf = self.process_set_operand(second)?;
+        let by_name = !matches!(quantifier, All | Distinct | ImplicitDistinct);
+        (lf, rf) = self.align_set_operands(lf, rf, by_name, align_time_zones)?;
+
         let opts = UnionArgs {
             parallel: true,
             to_supertypes: true,
@@ -3691,12 +3753,43 @@ impl SQLContext {
                 frames.push(lf);
 
                 loop {
-                    let rf_schema = self.get_frame_schema(&mut rf)?;
+                    let mut rf_schema = self.get_frame_schema(&mut rf)?;
                     if schema.len() != rf_schema.len() {
                         polars_bail!(SQLInterface: "UNION requires equal number of columns in each table (use 'UNION BY NAME' to combine mismatched tables)")
                     }
                     if schema.iter_names().ne(rf_schema.iter_names()) {
                         rf = rf.rename(rf_schema.iter_names(), schema.iter_names(), true);
+                    }
+
+                    // A new time zone can change the prefix to UTC. Once it is UTC,
+                    // cast only the incoming frame so the run can keep growing.
+                    let mut left_casts = Vec::new();
+                    let mut right_casts = Vec::new();
+                    for ((name, l), r) in schema.iter().zip(rf_schema.iter_values()) {
+                        if l != r
+                            && let Some(types) = Self::union_time_zones(l, r)
+                        {
+                            if *l != types[0] {
+                                left_casts.push(cast_time_zone(col(name.clone()), l, &types[0]));
+                            }
+                            if *r != types[1] {
+                                right_casts.push(cast_time_zone(col(name.clone()), r, &types[1]));
+                            }
+                        }
+                    }
+                    if !left_casts.is_empty() {
+                        let prefix = if frames.len() == 1 {
+                            frames.pop().unwrap()
+                        } else {
+                            finish(frames)?
+                        };
+                        let mut prefix = prefix.with_columns(left_casts);
+                        schema = self.get_frame_schema(&mut prefix)?;
+                        frames = vec![prefix];
+                    }
+                    if !right_casts.is_empty() {
+                        rf = rf.with_columns(right_casts);
+                        rf_schema = self.get_frame_schema(&mut rf)?;
                     }
 
                     // Finish the current run before widening. For example, an integer
@@ -3932,7 +4025,7 @@ impl SQLContext {
             .filter(|&i| literal_columns[i].is_none())
             .collect();
         let name = |i: usize| format!("__POLARS_VALUES_{i}");
-        let frames = rows
+        let mut frames = rows
             .iter()
             .map(|row| {
                 let query = select_values(
@@ -3943,6 +4036,18 @@ impl SQLContext {
                 self.execute_isolated(|ctx| ctx.execute_query(&query))
             })
             .collect::<PolarsResult<Vec<_>>>()?;
+        let schemas = frames
+            .iter_mut()
+            .map(|lf| self.get_frame_schema(lf))
+            .collect::<PolarsResult<Vec<_>>>()?;
+        let columns = expression_columns.iter().map(|&i| {
+            let name = PlSmallStr::from_string(name(i));
+            schemas
+                .iter()
+                .map(|schema| Some((name.clone(), schema.get(&name)?.clone())))
+                .collect()
+        });
+        let frames = align_frames(frames, columns, align_time_zones);
         let opts = UnionArgs {
             parallel: true,
             to_supertypes: true,
@@ -5837,16 +5942,22 @@ impl SQLContext {
         let mut exprs = Vec::new();
         for key in keys {
             let right = format!("{key}{}", join_suffix(r_name));
-            if !schema.contains(&key) || !schema.contains(&right) {
+            let (Some(left_dtype), Some(right_dtype)) = (schema.get(&key), schema.get(&right))
+            else {
                 continue;
-            }
+            };
             let left = hidden_from_column();
             exprs.push(col(&key).alias(&left));
             // The right key itself where the types match keeps a filter on it pushed down.
-            let merged = match full {
-                true => coalesce(&[col(&key), col(&right)]),
-                false if schema.get(&key) == schema.get(&right) => col(&right),
-                false => coalesce(&[col(&right), col(&key)]),
+            let merged = if full {
+                let mut keys = [col(&key), col(&right)];
+                align_values(&mut keys, |e| Ok(resolve_expr_dtype(e, Some(&schema))))?;
+                coalesce(&keys)
+            } else if with_time_zones_of(right_dtype, left_dtype) == *left_dtype {
+                col(&right)
+            } else {
+                let left_to = with_time_zones_of(left_dtype, right_dtype);
+                coalesce(&[col(&right), cast_time_zone(col(&key), left_dtype, &left_to)])
             };
             exprs.push(merged.alias(&key));
             for relation in left_relations {
@@ -7545,17 +7656,36 @@ impl SQLContext {
                 key => key.to_field(schema).ok().map(|f| f.dtype),
             };
             for (l, r) in left_on.iter_mut().zip(right_on.iter_mut()) {
-                let (Some(l_dtype), Some(r_dtype)) = (
+                let (Some(mut l_dtype), Some(mut r_dtype)) = (
                     key_dtype(l, &tbl_left.schema),
                     key_dtype(r, &tbl_right.schema),
                 ) else {
                     continue;
                 };
-                let Some((l_cast, r_cast)) =
-                    sql_join_key_pair(l.clone(), &l_dtype, r.clone(), &r_dtype, true)
-                else {
+                let (mut l_cast, mut r_cast) = (l.clone(), r.clone());
+                // The time zone of a coalesced key column is that of the input it comes from.
+                if coalesced {
+                    let (l_to, r_to) = match join_type {
+                        JoinType::Full => align_time_zones(&[l_dtype.clone(), r_dtype.clone()])
+                            .map(|dtypes| <[DataType; 2]>::try_from(dtypes).unwrap().into())
+                            .unwrap_or_else(|| (l_dtype.clone(), r_dtype.clone())),
+                        JoinType::Right => {
+                            (with_time_zones_of(&l_dtype, &r_dtype), r_dtype.clone())
+                        },
+                        _ => (l_dtype.clone(), with_time_zones_of(&r_dtype, &l_dtype)),
+                    };
+                    l_cast = cast_time_zone(l_cast, &l_dtype, &l_to);
+                    r_cast = cast_time_zone(r_cast, &r_dtype, &r_to);
+                    (l_dtype, r_dtype) = (l_to, r_to);
+                }
+                if let Some(pair) =
+                    sql_join_key_pair(l_cast.clone(), &l_dtype, r_cast.clone(), &r_dtype, true)
+                {
+                    (l_cast, r_cast) = pair;
+                }
+                if l_cast == *l && r_cast == *r {
                     continue;
-                };
+                }
                 // A coalesced key column takes the common type.
                 if coalesced && let (Expr::Column(l_name), Expr::Column(r_name)) = (&*l, &*r) {
                     left_frame = left_frame.with_column(l_cast.alias(l_name.clone()));
@@ -10586,6 +10716,13 @@ fn asof_key_pair(
     if l_dtype == r_dtype {
         return Ok((l, r));
     }
+    if let Some((l_to, r_to)) = align_operand_time_zones(l_dtype, r_dtype, false, false) {
+        let (l, r) = (
+            cast_time_zone(l, l_dtype, &l_to),
+            cast_time_zone(r, r_dtype, &r_to),
+        );
+        return asof_key_pair(l, &l_to, r, &r_to);
+    }
     let supertype = try_get_supertype(l_dtype, r_dtype)?;
     if !matches!(supertype, DataType::Datetime(..) | DataType::Duration(_)) {
         return Ok((l.cast(supertype.clone()), r.cast(supertype)));
@@ -13273,7 +13410,7 @@ fn assignable(source: &DataType, target: &DataType, top: bool) -> bool {
         (List(source) | Array(source, _), List(target)) => assignable(source, target, false),
         #[cfg(feature = "dtype-map")]
         (Map(source_key, source), Map(target_key, target)) => {
-            source_key == target_key && assignable(source, target, false)
+            source_key.equals_except_time_zones(target_key) && assignable(source, target, false)
         },
         (Struct(source), Struct(target)) => {
             source.len() == target.len()
