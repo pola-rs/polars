@@ -714,6 +714,32 @@ def test_filter_reaches_timestamps_without_time_zone(
     assert_frame_equal(result.collect(), df[2:])
 
 
+def test_text_with_utc_offset_as_timestamp(t: pl.DataFrame) -> None:
+    df = in_zone(t, "ts", UTC)
+    query = "SELECT id FROM self WHERE CAST(CAST(ts AS VARCHAR) AS TIMESTAMP) = ts"
+    assert df.sql(query)["id"].to_list() == [1, 2, 4]
+
+    for parse in (
+        "CAST({} AS TIMESTAMP)",
+        "CAST({} AS TIMESTAMPTZ)",
+        "TIMESTAMP({})",
+        "TO_TIMESTAMP({})",
+    ):
+        value = parse.format(f"COALESCE(x, {UTC_LITERAL})")
+        df = pl.sql(
+            f"SELECT EXTRACT(HOUR FROM {value}) AS h "
+            "FROM (VALUES ('2020-01-01 10:00:00'), (NULL)) v(x)",
+            eager=True,
+        )
+        assert df["h"].to_list() == [10, 1]
+
+    # Values with and without an offset in one column.
+    text = pl.DataFrame({"x": ["2020-01-01 10:00:00", "2020-01-01 11:00:00+00:00"]})
+    for dtype in ("TIMESTAMP", "TIMESTAMPTZ"):
+        df = text.sql(f"SELECT EXTRACT(HOUR FROM TRY_CAST(x AS {dtype})) h FROM self")
+        assert df["h"].to_list() == [10, 11]
+
+
 @pytest.mark.parametrize("how", ["INNER", "LEFT", "RIGHT", "FULL"])
 @pytest.mark.parametrize(("left", "right"), [(SYDNEY, UTC), (UTC, NAIVE), (NAIVE, UTC)])
 def test_natural_join_time_zone_as_using(

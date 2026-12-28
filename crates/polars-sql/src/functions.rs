@@ -49,9 +49,9 @@ use crate::literal_folding::fold_scalar;
 use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
     decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
-    null_reading, numeric_length, order_by_sort_options, parse_extract_date_part, parse_sql_array,
-    parse_sql_expr, read_temporal_strings, read_year_first, resolve_expr_dtype, sql_binary,
-    sql_position, substring_offset, temporal_string_as,
+    null_reading, numeric_length, order_by_sort_options, parse_extract_date_part,
+    parse_naive_timestamp, parse_sql_array, parse_sql_expr, read_temporal_strings, read_year_first,
+    resolve_expr_dtype, sql_binary, sql_position, substring_offset, temporal_string_as,
 };
 use crate::sql_visitors::{contains_random, grouping_call_args};
 use crate::time_zones::{
@@ -381,23 +381,29 @@ pub(crate) enum PolarsSQLFunctions {
     // Temporal functions
     // ----
     /// SQL 'current_date' function.
-    /// Returns the local date at the start of the statement.
+    /// Returns the UTC date at the start of the statement.
     /// ```sql
     /// SELECT CURRENT_DATE;
     /// ```
     CurrentDate,
     /// SQL 'current_time' function (alias: 'localtime').
-    /// Returns the local time at the start of the statement.
+    /// Returns the UTC time at the start of the statement.
     /// ```sql
     /// SELECT CURRENT_TIME;
     /// ```
     CurrentTime,
-    /// SQL 'current_timestamp' function (aliases: 'localtimestamp', 'now').
-    /// Returns the local date and time at the start of the statement, without a time zone.
+    /// SQL 'current_timestamp' function (alias: 'now').
+    /// Returns the date and time at the start of the statement, in time zone UTC.
     /// ```sql
     /// SELECT CURRENT_TIMESTAMP, NOW();
     /// ```
     CurrentTimestamp,
+    /// SQL 'localtimestamp' function.
+    /// Returns the UTC date and time at the start of the statement, without a time zone.
+    /// ```sql
+    /// SELECT LOCALTIMESTAMP;
+    /// ```
+    LocalTimestamp,
     /// SQL 'date_part' function.
     /// Extracts a part of a date (or datetime) such as 'year', 'month', etc.
     /// ```sql
@@ -1565,7 +1571,8 @@ impl PolarsSQLFunctions {
             // ----
             "current_date" => Self::CurrentDate,
             "current_time" | "localtime" => Self::CurrentTime,
-            "current_timestamp" | "localtimestamp" | "now" => Self::CurrentTimestamp,
+            "current_timestamp" | "now" => Self::CurrentTimestamp,
+            "localtimestamp" => Self::LocalTimestamp,
             "date" => Self::Date,
             "date_diff" | "datediff" => Self::DateDiff,
             "date_part" => Self::DatePart,
@@ -2049,11 +2056,15 @@ impl SQLFunctionVisitor<'_> {
                     + time.nanosecond() as i64;
                 self.visit_nullary(|| lit(Scalar::new(DataType::Time, AnyValue::Time(time))))
             },
-            CurrentTimestamp => {
+            CurrentTimestamp | LocalTimestamp => {
                 let timestamp = datetime_to_timestamp_us(self.ctx.statement_time());
-                let dtype = DataType::Datetime(TimeUnit::Microseconds, None);
-                let value = AnyValue::Datetime(timestamp, TimeUnit::Microseconds, None);
-                self.visit_nullary(|| lit(Scalar::new(dtype.clone(), value.clone())))
+                let time_zone = match function_name {
+                    CurrentTimestamp => Some(TimeZone::UTC),
+                    _ => None,
+                };
+                let timestamp =
+                    Scalar::new_datetime(timestamp, TimeUnit::Microseconds, time_zone);
+                self.visit_nullary(|| lit(timestamp.clone()))
             },
             DateDiff => self.visit_date_diff(),
             DateTrunc => self.visit_date_trunc(),
@@ -2109,12 +2120,13 @@ impl SQLFunctionVisitor<'_> {
                 })
             },
             ToTimestamp => self.visit_parse_template("TO_TIMESTAMP", true, false, |e, options| {
-                e.str().to_datetime(
-                    Some(TimeUnit::Microseconds),
-                    None,
-                    options,
-                    lit("latest"),
-                )
+                let time_unit = Some(TimeUnit::Microseconds);
+                match options.format {
+                    None => parse_naive_timestamp(e, time_unit, options),
+                    Some(_) => e
+                        .str()
+                        .to_datetime(time_unit, None, options, lit("latest")),
+                }
             }),
 
             // ----
@@ -2459,7 +2471,7 @@ impl SQLFunctionVisitor<'_> {
                 let args = extract_args(function)?;
                 match args.len() {
                     1 => self.visit_year_first(false, |e, options| {
-                        e.str().to_datetime(None, None, options, lit("latest"))
+                        parse_naive_timestamp(e, None, options)
                     }),
                     2 => self
                         .visit_binary(|e, fmt| e.str().to_datetime(None, None, fmt, lit("latest"))),

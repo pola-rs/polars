@@ -436,11 +436,42 @@ fn parse_string_as_temporal(expr: Expr, dtype: &DataType, strict: bool) -> Optio
         },
         DataType::Time => expr.str().to_time(options),
         DataType::Datetime(tu, tz) => read_year_first(expr, false, strict, |e, options| {
-            e.str()
-                .to_datetime(Some(*tu), tz.clone(), options, lit("latest"))
+            let Some(tz) = tz else {
+                return parse_naive_timestamp(e, Some(*tu), options);
+            };
+            let parse = |e: Expr| {
+                e.str()
+                    .to_datetime(Some(*tu), Some(tz.clone()), options.clone(), lit("latest"))
+            };
+            if options.format.is_some() {
+                return parse(e);
+            }
+            // The format is inferred once per column, but only some values may have an offset.
+            let has_offset = e.clone().str().ends_with(lit(UTC_OFFSET));
+            let only = |cond: Expr| when(cond).then(e.clone()).otherwise(lit(NULL));
+            when(has_offset.clone())
+                .then(parse(only(has_offset.clone())))
+                .otherwise(parse(only(has_offset.not())))
         }),
         _ => return None,
     })
+}
+
+/// The offset at the end of the text of a UTC timestamp.
+const UTC_OFFSET: &str = "+00:00";
+
+/// Parses text as a timestamp without a time zone, which ignores the offset of UTC.
+pub(crate) fn parse_naive_timestamp(
+    expr: Expr,
+    time_unit: Option<TimeUnit>,
+    options: StrptimeOptions,
+) -> Expr {
+    expr.str().strip_suffix(lit(UTC_OFFSET)).str().to_datetime(
+        time_unit,
+        None,
+        options,
+        lit("latest"),
+    )
 }
 
 /// Parse `expr` where it is a year-first date (plus a time unless `date_only`).
@@ -1803,11 +1834,14 @@ impl SQLExprVisitor<'_> {
         let Expr::Literal(LiteralValue::Scalar(scalar)) = timestamp else {
             return None;
         };
-        let (timestamp, tu) = match scalar.value() {
-            AnyValue::Datetime(timestamp, tu, None)
-            | AnyValue::DatetimeOwned(timestamp, tu, None) => (*timestamp, *tu),
+        let (timestamp, tu, zone) = match scalar.value() {
+            AnyValue::Datetime(timestamp, tu, zone) => (*timestamp, *tu, *zone),
+            AnyValue::DatetimeOwned(timestamp, tu, zone) => (*timestamp, *tu, zone.as_deref()),
             _ => return None,
         };
+        if zone.is_some_and(|zone| *zone != TimeZone::UTC) {
+            return None;
+        }
         let (op, day) = date_bound(&op, timestamp, tu)?;
         let date = date.clone();
         let day = lit(Scalar::new(DataType::Date, AnyValue::Date(day)));
