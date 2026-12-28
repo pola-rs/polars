@@ -411,6 +411,10 @@ pub(crate) struct SQLExprVisitor<'a> {
     active_schema: Option<&'a Schema>,
 }
 
+fn is_number(dtype: &DataType) -> bool {
+    dtype.is_primitive_numeric() || dtype.is_decimal()
+}
+
 /// Cast a literal series to the target dtype; uses dedicated ops for
 /// `string → date/time/datetime` and `strict_cast` for everything else.
 fn cast_literal_series(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
@@ -420,7 +424,69 @@ fn cast_literal_series(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
         {
             parse_temporal_strings(s.str()?, dtype)
         },
-        _ => s.strict_cast(dtype),
+        _ => polars_ops::series::round_for_cast(s, dtype)?.strict_cast(dtype),
+    }
+}
+
+/// `expr`, rounded as the input of a SQL cast to `dtype`, see [`SqlFunction::RoundForCast`].
+pub(crate) fn round_for_cast(expr: Expr, dtype: &DataType) -> Expr {
+    if let Some(lv) = folded_literal(&expr)
+        && let Some(rounded) = round_literal_for_cast(&lv, dtype)
+    {
+        return Expr::Literal(rounded);
+    }
+    if dtype.satisfies_recursive(|dt| dt.is_integer() || dt.is_decimal()) {
+        expr.map_unary(FunctionExpr::Sql(SqlFunction::RoundForCast(dtype.clone())))
+    } else {
+        expr
+    }
+}
+
+/// The value of a literal, or of casts of one to number types that succeed.
+fn folded_literal(expr: &Expr) -> Option<LiteralValue> {
+    match expr {
+        Expr::Literal(lv) => Some(lv.clone()),
+        Expr::Cast {
+            expr,
+            dtype: DataTypeExpr::Literal(dtype),
+            options,
+        } if is_number(dtype) => {
+            let lv = folded_literal(expr)?;
+            let from = lv.get_datatype().materialize_unknown(true).ok()?;
+            let scalar = Scalar::new(from, lv.to_any_value()?.into_static());
+            Some(scalar.cast_with_options(dtype, *options).ok()?.into())
+        },
+        _ => None,
+    }
+}
+
+/// `lv` rounded for a cast to `dtype`, so that planning still folds the cast.
+fn round_literal_for_cast(lv: &LiteralValue, dtype: &DataType) -> Option<LiteralValue> {
+    let from = lv.get_datatype().materialize_unknown(true).ok()?;
+    if from.round_for_cast_dtype(dtype).is_none() {
+        return Some(lv.clone());
+    }
+    if let LiteralValue::Series(s) = lv {
+        let rounded = polars_ops::series::round_for_cast(s, dtype).ok()?;
+        return Some(LiteralValue::Series(SpecialEq::new(rounded)));
+    }
+    let s = Scalar::new(from, lv.to_any_value()?.into_static()).into_series(PlSmallStr::EMPTY);
+    let rounded = polars_ops::series::round_for_cast(&s, dtype).ok()?;
+    let value = rounded.get(0).ok()?.into_static();
+    Some(LiteralValue::Scalar(Scalar::new(
+        rounded.dtype().clone(),
+        value,
+    )))
+}
+
+/// `expr` without the [`round_for_cast`] around it.
+pub(crate) fn strip_round_for_cast(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Function {
+            input,
+            function: FunctionExpr::Sql(SqlFunction::RoundForCast(_)),
+        } => &input[0],
+        _ => expr,
     }
 }
 
@@ -873,16 +939,24 @@ impl SQLExprVisitor<'_> {
                     let dtype = map_sql_dtype_to_polars(data_type)?;
                     cast = Some(dtype.clone());
                     match extract_literal_with_op(expr, None) {
-                        // TRY_CAST of a string that is not year-first gives null
+                        // TRY_CAST of a value that doesn't fit gives null.
                         Some((v, op))
                             if matches!(kind, CastKind::TryCast | CastKind::SafeCast)
-                                && matches!(dtype, DataType::Date | DataType::Datetime(_, _)) =>
+                                && (dtype.is_temporal() || is_number(&dtype)) =>
                         {
                             let v = self.visit_any_value(v, op)?.into_static();
                             let s =
                                 series_from_literals(PlSmallStr::EMPTY, std::slice::from_ref(&v))?;
-                            let reads = cast_literal_series(&s, &dtype)
-                                .is_ok_and(|c| c.null_count() == s.null_count());
+                            let is_temporal_string =
+                                dtype.is_temporal() && s.dtype() == &DataType::String;
+                            let reads = if s.dtype().is_nested() {
+                                true
+                            } else if is_temporal_string {
+                                cast_literal_series(&s, &dtype).is_ok_and(|c| !c.has_nulls())
+                            } else {
+                                let c = polars_ops::series::round_for_cast(&s, &dtype)?;
+                                c.cast(&dtype)?.null_count() == s.null_count()
+                            };
                             Ok(if reads { v } else { AnyValue::Null })
                         },
                         Some((v, op)) => self.visit_any_value(v, op),
@@ -2850,6 +2924,7 @@ impl SQLExprVisitor<'_> {
         {
             return Ok(parsed);
         }
+        let expr = round_for_cast(expr, &polars_type);
         Ok(if strict {
             expr.strict_cast(polars_type)
         } else {
@@ -4166,7 +4241,8 @@ fn literal_value(expr: &Expr) -> Option<(DataType, AnyValue<'static>)> {
 fn is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(lv) => lv.is_scalar(),
-        Expr::Alias(inner, _) | Expr::Cast { expr: inner, .. } => is_constant(inner),
+        Expr::Alias(inner, _) => is_constant(inner),
+        Expr::Cast { expr: inner, .. } => is_constant(strip_round_for_cast(inner)),
         Expr::BinaryExpr { left, right, .. } => is_constant(left) && is_constant(right),
         Expr::Ternary {
             predicate,

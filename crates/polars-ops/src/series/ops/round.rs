@@ -38,6 +38,89 @@ fn rounded_decimal(
         .into_series())
 }
 
+/// Moves `x` to the next float away from zero if it lies exactly halfway between two
+/// decimals of the given scale. A float with more than about 15 digits stays as it is: the
+/// next one can be more than a decimal away.
+#[cfg(feature = "dtype-decimal")]
+fn move_off_tie(x: f64, scale: usize) -> f64 {
+    // `x * 10^scale` ends in exactly .5 only if `x * 2^(scale + 1)` is an odd integer.
+    let doubled = x * (1u64 << (scale + 1)) as f64;
+    let is_tie = (x * 10f64.powi(scale as i32)).abs() < (1u64 << 51) as f64
+        && doubled == doubled.trunc()
+        && doubled % 2.0 != 0.0;
+    match is_tie {
+        true if x > 0.0 => x.next_up(),
+        true => x.next_down(),
+        false => x,
+    }
+}
+
+/// Rounds `s` so that a cast to `dtype` gives the value of a SQL `CAST`. Decimals round half
+/// away from zero. Floats round half to even into an integer, and half away from zero into a
+/// decimal. Nested values round by element. The precision of `dtype` is left for the cast to
+/// check.
+pub fn round_for_cast(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
+    let Some(rounded) = s.dtype().round_for_cast_dtype(dtype) else {
+        return Ok(s.clone());
+    };
+    match (&rounded, dtype) {
+        #[cfg(feature = "dtype-decimal")]
+        (DataType::Decimal(precision, scale), _) => {
+            let ca = s.decimal()?;
+            let excess = ca.scale() - scale;
+            let values = ca.physical().apply_values(|v| {
+                polars_compute::decimal::div_128_pow10_round_half_away(v, excess)
+            });
+            Ok(values
+                .into_decimal_unchecked(*precision, *scale)
+                .into_series())
+        },
+        #[cfg(feature = "dtype-decimal")]
+        (_, DataType::Decimal(_, scale)) => {
+            // The cast rounds the exact value of the float.
+            let values = s.cast(&DataType::Float64)?;
+            let values = values.f64()?.apply_values(|v| move_off_tie(v, *scale));
+            Ok(values.into_series())
+        },
+        (_, dtype) if dtype.is_integer() => s.round(0, RoundMode::HalfToEven),
+        (_, DataType::List(inner)) => {
+            let s = match s.dtype() {
+                #[cfg(feature = "dtype-array")]
+                DataType::Array(from, _) => s.cast(&DataType::List(from.clone()))?,
+                #[cfg(feature = "dtype-map")]
+                DataType::Map(..) => s.map()?.storage().clone(),
+                _ => s.clone(),
+            };
+            // Only round the values that the lists hold.
+            let s = s.trim_lists_to_normalized_offsets().unwrap_or(s);
+            Ok(s.list()?
+                .apply_to_inner(&|s| round_for_cast(&s, inner))?
+                .into_series())
+        },
+        #[cfg(feature = "dtype-array")]
+        (_, DataType::Array(inner, _)) => Ok(s
+            .array()?
+            .apply_to_inner(&|s| round_for_cast(&s, inner))?
+            .into_series()),
+        #[cfg(feature = "dtype-struct")]
+        (_, DataType::Struct(fields)) => Ok(s
+            .struct_()?
+            .try_apply_fields(|s| match fields.get(s.name()) {
+                Some(dtype) => round_for_cast(s, dtype),
+                None => Ok(s.clone()),
+            })?
+            .into_series()),
+        #[cfg(feature = "dtype-map")]
+        (DataType::Map(..), DataType::Map(..)) => {
+            let storage = round_for_cast(s.map()?.storage(), &dtype.map_storage_dtype().unwrap())?;
+            Ok(MapChunked::try_from_storage(rounded, storage)?.into_series())
+        },
+        #[cfg(feature = "dtype-map")]
+        (_, DataType::Map(..)) => round_for_cast(s, &dtype.map_storage_dtype().unwrap()),
+        _ => polars_bail!(opq = round_for_cast, s.dtype()),
+    }
+}
+
 /// Rounds an integer half away from zero to `digits` significant digits, returning `None`
 /// if the result doesn't fit `T`.
 fn int_round_sig_figs<T: PrimInt>(v: T, digits: u32) -> Option<T> {

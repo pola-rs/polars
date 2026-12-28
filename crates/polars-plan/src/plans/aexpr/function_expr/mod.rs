@@ -325,6 +325,9 @@ pub enum IRFunctionExpr {
         decimals: u32,
         mode: RoundMode,
     },
+    /// See `round_for_cast` in polars-ops.
+    #[cfg(feature = "round_series")]
+    RoundForCast(DataType),
     #[cfg(feature = "dtype-decimal")]
     DecimalArith {
         op: DecimalArithOp,
@@ -747,6 +750,8 @@ impl Hash for IRFunctionExpr {
                 decimals.hash(state);
                 mode.hash(state);
             },
+            #[cfg(feature = "round_series")]
+            RoundForCast(dtype) => dtype.hash(state),
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, scale } => {
                 op.hash(state);
@@ -1067,6 +1072,8 @@ impl IRFunctionExpr {
             },
             #[cfg(feature = "round_series")]
             Round { .. } => "round",
+            #[cfg(feature = "round_series")]
+            RoundForCast(_) => "round_for_cast",
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
@@ -1480,9 +1487,12 @@ impl IRFunctionExpr {
                 }
             }),
             #[cfg(feature = "round_series")]
-            F::Round { .. } | F::RoundSF { .. } | F::Truncate { .. } | F::Floor | F::Ceil => {
-                FunctionOptions::elementwise()
-            },
+            F::Round { .. }
+            | F::RoundForCast(_)
+            | F::RoundSF { .. }
+            | F::Truncate { .. }
+            | F::Floor
+            | F::Ceil => FunctionOptions::elementwise(),
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),

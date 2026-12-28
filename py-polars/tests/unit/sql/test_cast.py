@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time
+from decimal import Decimal as D
 from typing import Any
 
 import pytest
@@ -136,7 +137,7 @@ def test_cast() -> None:
         (2, 2, 2, 0, 0, 0, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2, 0),
         (3, 3, 3, 1, 1, 1, 3, 3, 3, 3, 3, 1, 3, 3, 3, 3, 3, 3, 3, 1),
         (4, 4, 4, 0, 0, 0, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 4, 0),
-        (5, 5, 5, 1, 1, 1, 5, 5, 5, 5, 5, 1, 5, 5, 5, 5, 5, 5, 5, 1),
+        (6, 6, 6, 1, 1, 1, 5, 5, 5, 5, 5, 1, 5, 6, 6, 5, 6, 6, 5, 1),
     ]
     assert res.select(cs.string()).rows() == [
         ("1", "1.1", "true"),
@@ -676,3 +677,191 @@ def test_sql_expr_cast_string_to_struct_errors() -> None:
         SQLInterfaceError, match="CAST from str to STRUCT is not supported"
     ):
         pl.sql_expr("CAST(CAST(s AS VARCHAR) AS STRUCT<x INT>)")
+
+
+def test_cast_number_to_integer_rounds_31356() -> None:
+    df = pl.DataFrame(
+        {
+            "f": [0.7, -0.7, 0.5, 1.5, -2.5, None],
+            "d": ["0.7", "-0.7", "0.5", "1.5", "-2.5", None],
+        }
+    ).with_columns(pl.col("d").cast(pl.Decimal(38, 37)))
+    df = df.with_columns(pl.col("f").cast(pl.Float32).alias("f32"))
+
+    res = df.sql(
+        """
+        SELECT
+          CAST(f AS INTEGER) AS f,
+          f32::bigint AS f32,
+          TRY_CAST(d AS SMALLINT) AS d,
+          CAST(d AS DECIMAL(3, 0)) AS dec
+        FROM self
+        """
+    )
+    # Floats round half to even, decimals half away from zero.
+    even = [1, -1, 0, 2, -2, None]
+    away = [1, -1, 1, 2, -3, None]
+    expected = pl.DataFrame(
+        {"f": even, "f32": even, "d": away, "dec": away},
+        schema={
+            "f": pl.Int32,
+            "f32": pl.Int64,
+            "d": pl.Int16,
+            "dec": pl.Decimal(3, 0),
+        },
+    )
+    assert_frame_equal(res, expected)
+    assert df.select(pl.col("f", "d").cast(pl.Int64)).rows()[0] == (0, 0)
+
+
+def test_cast_number_to_integer_literals_31356() -> None:
+    res = pl.sql(
+        """
+        SELECT
+          CAST(CAST(0.7 AS DOUBLE PRECISION) AS INTEGER) AS a,
+          CAST(CAST(-0.7 AS DOUBLE PRECISION) AS INTEGER) AS b,
+          CAST(CAST(1.7 AS DECIMAL(5,1)) AS INTEGER) AS c,
+          CAST(1.7 AS INTEGER) AS d,
+          ARRAY[CAST(1.5 AS INTEGER), CAST(-0.5 AS INTEGER)] AS e,
+          ARRAY[1.5, 0.2]::int[] AS f
+        """,
+        eager=True,
+    )
+    assert res.rows() == [(1, -1, 2, 2, [2, -1], [2, 0])]
+
+
+def test_cast_rounds_out_of_range_31356() -> None:
+    df = pl.DataFrame({"f": [127.4, 127.6]})
+    assert df.sql("SELECT TRY_CAST(f AS TINYINT) f FROM self")["f"].to_list() == [
+        127,
+        None,
+    ]
+    with pytest.raises(InvalidOperationError, match="conversion from `f64` to `i8`"):
+        df.sql("SELECT CAST(f AS TINYINT) FROM self")
+
+    df = pl.DataFrame({"d": ["9.99"]}).cast(pl.Decimal(3, 2))
+    assert df.sql("SELECT TRY_CAST(d AS DECIMAL(2, 1)) d FROM self").item() is None
+    with pytest.raises(InvalidOperationError):
+        df.sql("SELECT CAST(d AS DECIMAL(2, 1)) FROM self")
+
+
+@pytest.mark.parametrize("dtype", [pl.Decimal(12, 5), pl.Float64])
+def test_cast_to_smaller_scale_rounds_half_away_31357(dtype: pl.DataType) -> None:
+    df = pl.DataFrame({"x": [2.03125, -2.03125, 0.09375, 2.03124, None]})
+    res = df.cast(dtype).sql("SELECT x::decimal(19, 4) AS x FROM self")
+    expected = pl.DataFrame(
+        {"x": ["2.0313", "-2.0313", "0.0938", "2.0312", None]}
+    ).cast(pl.Decimal(19, 4))
+    assert_frame_equal(res, expected)
+
+
+def test_cast_literal_to_smaller_scale_31357() -> None:
+    res = pl.sql(
+        """
+        SELECT
+          CAST(2.00025 AS DECIMAL(19,4)) AS a,
+          CAST(-2.00025 AS DECIMAL(19,4)) AS b,
+          CAST(CAST(0.125 AS DECIMAL(5,3)) AS DECIMAL(5,2)) AS c
+        """,
+        eager=True,
+    )
+    assert res.rows() == [(D("2.0003"), D("-2.0003"), D("0.13"))]
+
+
+def test_cast_nested_numbers_round() -> None:
+    df = pl.DataFrame(
+        {
+            "l": [[0.5, 1.7], None, [None, -0.7]],
+            "s": [{"a": 0.7, "b": 0.7}, None, {"a": -1.5, "b": -1.5}],
+        },
+        schema_overrides={"s": pl.Struct({"a": pl.Float64, "b": pl.Decimal(5, 1)})},
+    )
+    query = "SELECT l::int[] AS l, s::STRUCT<a FLOAT8, b INT> AS s FROM self"
+    expected = pl.DataFrame(
+        {
+            "l": [[0, 2], None, [None, -1]],
+            "s": [{"a": 0.7, "b": 1}, None, {"a": -1.5, "b": -2}],
+        },
+        schema={
+            "l": pl.List(pl.Int32),
+            "s": pl.Struct({"a": pl.Float64, "b": pl.Int32}),
+        },
+    )
+    assert_frame_equal(df.sql(query), expected)
+
+
+def test_cast_array_to_list_rounds() -> None:
+    df = pl.DataFrame({"a": [[1.7, 127.6]]}, schema={"a": pl.Array(pl.Float64, 2)})
+    out = df.sql("SELECT a::INT[] AS i, TRY_CAST(a AS TINYINT[]) AS t FROM self")
+    assert out.rows() == [([2, 128], [2, None])]
+    with pytest.raises(InvalidOperationError, match="128"):
+        df.sql("SELECT a::TINYINT[] FROM self")
+
+
+def test_cast_sliced_lists_rounds() -> None:
+    df = pl.DataFrame({"a": [[1.5], [2.5, 3.5], [None], [4.6]]}).slice(1, 2)
+    assert df.sql("SELECT a::INT[] AS i FROM self").rows() == [([2, 4],), ([None],)]
+
+
+def test_try_cast_in_array_literal_gives_null() -> None:
+    query = "SELECT ARRAY[TRY_CAST(127.6 AS TINYINT)] AS r, ARRAY[TRY_CAST('x' AS INT), 1] AS s"
+    assert pl.sql(query, eager=True).rows() == [([None], [None, 1])]
+
+
+def test_try_cast_in_array_literal_keeps_nested_values() -> None:
+    query = "SELECT ARRAY[TRY_CAST(? AS TINYINT[])] AS r"
+    assert pl.sql(
+        query, params=[[D("1.7"), D("9.6")]], eager=True
+    ).item().to_list() == [[2, 10]]
+
+
+def test_cast_map_values_round() -> None:
+    query = """
+      WITH t AS (SELECT MAP {'a': 2.5, 'b': 127.6} AS m)
+      SELECT TRY_CAST(m AS MAP(VARCHAR, TINYINT)) AS m FROM t
+    """
+    assert pl.sql(query, eager=True).item() == {"a": 3, "b": None}
+
+    query = """
+      WITH t AS (SELECT MAP {1.24: 1, 1.25: 2} AS m)
+      SELECT m::MAP(DECIMAL(4, 1), INT) AS m FROM t
+    """
+    assert pl.sql(query, eager=True).item() == {D("1.2"): 1, D("1.3"): 2}
+
+
+def test_cast_rounded_literal_is_folded() -> None:
+    a = pl.DataFrame({"i": [1, 2]})
+    b = pl.DataFrame({"k": [3, 4]})
+    for literal in ["1.6::INT", "1.6::DOUBLE::INT"]:
+        query = f"SELECT * FROM a JOIN b ON a.i + {literal} < b.k"
+        lf = pl.SQLContext(a=a, b=b).execute(query)
+        assert "CROSS" not in lf.explain()
+        assert lf.collect().rows() == [(1, 4)]
+
+    for literal in ["128.0::TINYINT", "128::DOUBLE::TINYINT"]:
+        query = f"SELECT COUNT(*) FROM a WHERE i > 10 AND i < {literal}"
+        with pytest.raises(InvalidOperationError):
+            pl.SQLContext(a=a).execute(query).collect(engine="streaming")
+
+
+def test_try_cast_in_array_literal_unsupported_cast_raises() -> None:
+    with pytest.raises(InvalidOperationError, match="not supported"):
+        pl.sql("SELECT ARRAY[TRY_CAST(X'31' AS INT)]", eager=True)
+
+
+def test_cast_meta_without_schema() -> None:
+    assert pl.sql_expr("x::INT").meta.is_length_preserving()
+
+
+def test_cast_of_correlated_count_31356() -> None:
+    # An empty group still counts 0 under casts.
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"k": [1, 2]}), b=pl.DataFrame({"k": [1, 1]}), eager=True
+    )
+    res = ctx.execute(
+        """
+        SELECT k, (SELECT CAST(COUNT(*) AS INTEGER)::bigint FROM b WHERE b.k = a.k) AS n
+        FROM a ORDER BY k
+        """
+    )
+    assert res.rows() == [(1, 2), (2, 0)]

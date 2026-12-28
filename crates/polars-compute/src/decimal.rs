@@ -284,6 +284,18 @@ fn div_128_pow10_round(x: i128, e: usize) -> i128 {
     if x < 0 { -ret } else { ret }
 }
 
+/// Returns round(x / 10^e), with e <= DEC128_MAX_PREC, rounding ties away from zero.
+#[inline]
+pub fn div_128_pow10_round_half_away(x: i128, e: usize) -> i128 {
+    if e == 0 {
+        return x;
+    }
+
+    let z = x.unsigned_abs() + ((POW10_I128[e] as u128) / 2); // Can't overflow.
+    let ret = div_128_pow10_impl(z, e).0 as i128;
+    if x < 0 { -ret } else { ret }
+}
+
 /// Returns x / 10^e, with e <= DEC128_MAX_PREC, rounding towards zero.
 #[inline]
 fn div_128_pow10_trunc(x: i128, e: usize) -> i128 {

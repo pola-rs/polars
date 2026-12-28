@@ -1152,6 +1152,8 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         IF::Round { decimals, mode } => F::Round { decimals, mode },
         #[cfg(feature = "dtype-decimal")]
         IF::DecimalArith { op, scale } => F::DecimalArith { op, scale },
+        #[cfg(feature = "round_series")]
+        IF::RoundForCast(dtype) => F::Sql(SqlFunction::RoundForCast(dtype)),
         IF::TruncArith(op) => F::TruncArith(op),
         IF::RaiseError => F::RaiseError,
         #[cfg(feature = "round_series")]

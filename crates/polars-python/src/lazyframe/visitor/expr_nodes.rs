@@ -2272,6 +2272,9 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 IRFunctionExpr::Round { decimals, mode } => {
                     ("round", decimals, Into::<&str>::into(mode)).tuple_into_py(py)
                 },
+                IRFunctionExpr::RoundForCast(dtype) => {
+                    ("round_for_cast", &Wrap(dtype.clone())).tuple_into_py(py)
+                },
                 IRFunctionExpr::DecimalArith { op, scale } => (op.name(), scale).tuple_into_py(py),
                 IRFunctionExpr::TruncArith(op) => (op.name(),).tuple_into_py(py),
                 IRFunctionExpr::RaiseError => ("raise_error",).tuple_into_py(py),

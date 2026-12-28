@@ -51,6 +51,21 @@ pub(super) fn lower_sql_function(
             let function = IRFunctionExpr::Round { decimals, mode };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
+        #[cfg(feature = "round_series")]
+        SqlFunction::RoundForCast(dtype) => {
+            let source = match e[0].dtype(ctx.schema, ctx.arena) {
+                Ok(source) => source.clone().materialize_unknown(true)?,
+                // `Expr.meta` converts without a schema.
+                Err(_) if !ctx.check_column_names => return Ok(e[0].node()),
+                Err(e) => return Err(e),
+            };
+            if source.round_for_cast_dtype(&dtype).is_none() {
+                return Ok(e[0].node());
+            }
+            cast_to(&mut e[0], &source, ctx)?;
+            let function = IRFunctionExpr::RoundForCast(dtype);
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
         #[cfg(feature = "is_in")]
         SqlFunction::ArrayContains => {
             align_membership(&mut e, 1, 0, ctx)?;

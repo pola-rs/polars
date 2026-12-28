@@ -858,8 +858,8 @@ new rows go to.
 
 Values fill the columns in order, or the listed columns. Other columns get NULL. A
 ``NOT NULL`` column of a catalog table needs a value. Numbers convert to any numeric type.
-A fraction going into an integer column rounds: a decimal half away from zero, a float half
-to even. ``CAST`` truncates instead. Dates and timestamps convert among themselves. Other
+A fraction going into an integer column rounds as with ``CAST``: a decimal half away from zero,
+a float half to even. Dates and timestamps convert among themselves. Other
 conversions need a ``CAST``. A value that does not fit raises an error.
 
 On a registered table, it returns the table with the new rows, and later statements in the
