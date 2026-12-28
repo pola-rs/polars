@@ -17,22 +17,22 @@ use crate::interop::arrow::to_rust::field_to_rust;
 use crate::prelude::{Wrap, get_lf};
 
 pub fn name(dataset_object: &PythonObject) -> PlSmallStr {
-    Python::attach(|py| {
+    let name = |py: Python<'_>| {
         PyResult::Ok(PlSmallStr::from_str(
             &dataset_object
                 .getattr(py, interned::DUNDER_CLASS.get(py))?
                 .getattr(py, interned::DUNDER_NAME.get(py))?
                 .extract::<PyBackedStr>(py)?,
         ))
-    })
-    .unwrap()
+    };
+    polars_utils::python_stack::attach(|py| name(py).unwrap())
 }
 
 pub fn schema(
     dataset_object: &PythonObject,
     py_scan_resolve_threadpool: &PyScanResolveThreadPool,
 ) -> PolarsResult<Arc<Schema>> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         extract_schema(
             py,
             py_scan_resolve_threadpool.spawn_call(
@@ -47,7 +47,7 @@ pub fn schema(
 }
 
 pub fn has_tight_statistics(dataset_object: &PythonObject) -> PolarsResult<bool> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let name = intern!(py, "has_tight_statistics");
         let object = dataset_object.bind(py);
         if !object.hasattr(name)? {
@@ -113,7 +113,7 @@ pub fn to_dataset_scan(
     pyarrow_predicate: Option<&str>,
     py_scan_resolve_threadpool: &PyScanResolveThreadPool,
 ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let kwargs = PyDict::new(py);
 
         kwargs.set_item(
