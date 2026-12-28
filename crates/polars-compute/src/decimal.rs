@@ -612,6 +612,21 @@ fn shr_round_even(n: u128, k: u32, sticky: bool) -> u128 {
 /// the exact value of x to nearest even. Returns None if the value doesn't fit.
 #[inline]
 pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
+    // Powers of 10 up to this one are exact as f64.
+    const MAX_EXACT_POW10: usize = 22;
+    const TWO_POW_52: f64 = (1u64 << 52) as f64;
+
+    let scaled = x * POW10_F64[s];
+    if s <= MAX_EXACT_POW10 && scaled.abs() < TWO_POW_52 {
+        // Below 2^52 every midpoint is an f64, so the multiply can round x * 10^s
+        // onto a midpoint but not past it. Only a midpoint needs the exact path.
+        let r = scaled.round_ties_even();
+        if (scaled - r).abs() != 0.5 {
+            return (r.abs() < POW10_F64[p])
+                .then(|| unsafe { r.to_int_unchecked::<i64>() } as i128);
+        }
+    }
+
     const TWO_POW_127: f64 = (1u128 << 127) as f64;
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if !(x.abs() < TWO_POW_127) {
@@ -633,7 +648,7 @@ pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
     let mag = if e >= 0 {
         // x is an integer below 2^127.
         ((m as u128) << e).checked_mul(pow)?
-    } else if s <= 22 {
+    } else if s <= MAX_EXACT_POW10 {
         // m * 10^s < 2^53 * 2^74.
         shr_round_even(m as u128 * pow, (-e) as u32, false)
     } else {
@@ -1594,6 +1609,15 @@ mod test {
         base.extend((0..64).map(|_| r.random_range(-1_000_000_000i64..1_000_000_000) as f64 / 1e5));
         base.extend((0..64).map(|_| r.random::<f64>()));
         base.extend((0..256).map(|_| f64::from_bits(r.random::<u64>())));
+        // Around midpoints, and where the scaled value reaches 2^52.
+        for (s, pow) in POW10_F64.iter().enumerate() {
+            let digits = r.random_range(1..=17);
+            let k = r.random_range(0..10u64.pow(digits));
+            let midpoint = format!("{k}5e-{}", s + 1).parse::<f64>().unwrap();
+            for x in [midpoint, (1u64 << 52) as f64 / pow] {
+                base.extend([x.next_down(), x, x.next_up()]);
+            }
+        }
         base.extend(base.clone().into_iter().map(|x| -x));
         base.extend([f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
         for &x in &base {
@@ -1613,8 +1637,8 @@ mod test {
         // The double 71.47265 is a bit above the midpoint, but x * 10^4 rounds to it.
         assert_eq!(f64_to_dec128(71.47265, 18, 4), Some(714727));
         assert_eq!(f64_to_dec128(300.65625, 18, 4), Some(3006562));
-        // 2^-76 * 10^22 is below 1/2 and shifts by exactly 128 bits.
-        assert_eq!(f64_to_dec128(2f64.powi(-76), 38, 22), Some(0));
+        // 2^-77 * 10^23 is above 1/2 and shifts by exactly 128 bits.
+        assert_eq!(f64_to_dec128(2f64.powi(-77), 38, 23), Some(1));
         assert_eq!(shr_round_even(1 << 127, 128, false), 0);
         assert_eq!(shr_round_even(1 << 127, 128, true), 1);
         assert_eq!(shr_round_even((1 << 127) - 1, 128, true), 0);
