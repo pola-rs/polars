@@ -184,7 +184,7 @@ impl FileProviderFunction {
             Self::Rust(func) => (func)(args),
             #[cfg(feature = "python")]
             Self::Python(object) => {
-                pyo3::Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     use polars_error::PolarsError;
                     use pyo3::intern;
                     use pyo3::types::{PyAnyMethods, PyDict};

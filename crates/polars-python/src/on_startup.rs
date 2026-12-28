@@ -38,13 +38,15 @@ fn python_function_caller_series(
     lambda: &Py<PyAny>,
 ) -> PolarsResult<Column> {
     ASYNC.block_in_place(|| {
-        Python::attach(|py| call_lambda_with_series(py, s, output_dtype, lambda))
+        polars_utils::python_stack::attach(|py| {
+            call_lambda_with_series(py, s, output_dtype, lambda)
+        })
     })
 }
 
 fn python_function_caller_df(df: DataFrame, lambda: &Py<PyAny>) -> PolarsResult<DataFrame> {
     ASYNC.block_in_place(|| {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let pypolars = polars(py).bind(py);
 
             // create a PySeries struct/object for Python
@@ -98,7 +100,7 @@ fn python_function_caller_df(df: DataFrame, lambda: &Py<PyAny>) -> PolarsResult<
 }
 
 fn warning_function(msg: &str, warning: PolarsWarning) {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let Some(warn_fn) = WARN_FUNCTION.get() else {
             eprintln!("{msg}");
             return;
@@ -204,7 +206,7 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
         });
 
         let object_converter = Arc::new(|av: AnyValue| {
-            let object = Python::attach(|py| ObjectValue {
+            let object = polars_utils::python_stack::attach(|py| ObjectValue {
                 inner: Wrap(av).into_py_any(py).unwrap(),
             });
             Box::new(object) as Box<dyn Any>
@@ -217,28 +219,28 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
             arr.get(idx).map(|v| AnyValue::Object(v))
         }
         fn with_gil(f: &mut dyn FnMut()) {
-            Python::attach(|_| f())
+            polars_utils::python_stack::attach(|_| f())
         }
 
         polars_utils::python_convert_registry::register_converters(PythonConvertRegistry {
             from_py: FromPythonConvertRegistry {
                 file_provider_result: Arc::new(|py_f| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         Ok(Box::new(py_f.extract::<Wrap<FileProviderReturn>>(py)?.0) as _)
                     })
                 }),
                 series: Arc::new(|py_f| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         Ok(Box::new(py_f.extract::<PySeries>(py)?.series.into_inner()) as _)
                     })
                 }),
                 df: Arc::new(|py_f| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         Ok(Box::new(py_f.extract::<PyDataFrame>(py)?.df.into_inner()) as _)
                     })
                 }),
                 dsl_plan: Arc::new(|py_f| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         Ok(Box::new(
                             py_f.extract::<PyLazyFrame>(py)?
                                 .ldf
@@ -248,32 +250,32 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
                     })
                 }),
                 schema: Arc::new(|py_f| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         Ok(Box::new(py_f.extract::<Wrap<polars_core::schema::Schema>>(py)?.0) as _)
                     })
                 }),
                 expr: Arc::new(|py_f| {
-                    Python::attach(|py| Ok(Box::new(py_f.extract::<PyExpr>(py)?.inner) as _))
+                    polars_utils::python_stack::attach(|py| Ok(Box::new(py_f.extract::<PyExpr>(py)?.inner) as _))
                 }),
                 dtype: Arc::new(|py_f| {
-                    Python::attach(|py| Ok(Box::new(py_f.extract::<Wrap<DataType>>(py)?.0) as _))
+                    polars_utils::python_stack::attach(|py| Ok(Box::new(py_f.extract::<Wrap<DataType>>(py)?.0) as _))
                 }),
             },
             to_py: polars_utils::python_convert_registry::ToPythonConvertRegistry {
                 df: Arc::new(|df| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         PyDataFrame::new(df.downcast_ref::<DataFrame>().unwrap().clone())
                             .into_py_any(py)
                     })
                 }),
                 series: Arc::new(|series| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         PySeries::new(series.downcast_ref::<Series>().unwrap().clone())
                             .into_py_any(py)
                     })
                 }),
                 dsl_plan: Arc::new(|dsl_plan| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         PyLazyFrame::from(LazyFrame::from(
                             dsl_plan
                                 .downcast_ref::<polars_plan::dsl::DslPlan>()
@@ -284,7 +286,7 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
                     })
                 }),
                 schema: Arc::new(|schema| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         Wrap(
                             schema
                                 .downcast_ref::<polars_core::schema::Schema>()
@@ -295,12 +297,12 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
                     })
                 }),
                 expr: Arc::new(|expr| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         PyExpr::from(expr.downcast_ref::<Expr>().unwrap().clone()).into_py_any(py)
                     })
                 }),
                 dtype: Arc::new(|dtype| {
-                    Python::attach(|py| {
+                    polars_utils::python_stack::attach(|py| {
                         (&Wrap(dtype.downcast_ref::<DataType>().unwrap().clone())).into_py_any(py)
                     })
                 }),
@@ -380,7 +382,7 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
 
         // Out-of-core cleaning.
         polars_ooc::init_ooc_cleaner();
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let atexit = py.import("atexit").unwrap();
             let flush_fn = PyCFunction::new_closure(py, None, None, |_args, _kwargs| {
                 polars_ooc::flush_ooc_cleanup();
