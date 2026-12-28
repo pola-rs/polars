@@ -35,7 +35,7 @@ impl std::hash::Hash for PythonObject {
 
 impl Clone for PythonObject {
     fn clone(&self) -> Self {
-        crate::python_stack::attach(|py| Self(self.0.clone_ref(py)))
+        Self(crate::python_stack::clone_ref(&self.0))
     }
 }
 

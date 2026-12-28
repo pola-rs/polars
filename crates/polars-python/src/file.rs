@@ -47,12 +47,12 @@ impl WritableTrait for PyFileLikeObject {
 
 impl Clone for PyFileLikeObject {
     fn clone(&self) -> Self {
-        polars_utils::python_stack::attach(|py| Self {
-            inner: self.inner.clone_ref(py),
+        Self {
+            inner: polars_utils::python_stack::clone_ref(&self.inner),
             expects_str: self.expects_str,
             has_flush: self.has_flush,
             start_offset: self.start_offset,
-        })
+        }
     }
 }
 

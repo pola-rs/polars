@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes
+import mmap
+import pickle
 import platform
 import sys
 import sysconfig
@@ -14,6 +16,7 @@ import pytest
 
 import polars as pl
 import polars._plr as plr
+from polars.io.plugins import register_io_source
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -109,42 +112,70 @@ def test_object_dropped_on_new_stack_is_destroyed_31814() -> None:
     assert destroyed == before + 1
 
 
+def knows_the_stack() -> bool:
+    nested: list[Any] = []
+    for _ in range(10_000):
+        nested = [nested]
+    try:
+        repr(nested)
+    except RecursionError:
+        return destroys_at_once()
+    return False
+
+
 @pytest.mark.skipif(
     platform.libc_ver()[0] != "glibc"
     or platform.machine() not in ("x86_64", "aarch64")
     or sys.version_info < (3, 14),
     reason="needs `makecontext` and a Python that knows its stack",
 )
+@pytest.mark.parametrize("lower", [True, False])
 def test_stack_of_another_library_is_kept_31814(
-    small_stack: Callable[[Callable[[], Any]], Any],
+    small_stack: Callable[[Callable[[], Any]], Any], lower: bool
 ) -> None:
     libc = ctypes.PyDLL(None)
-    size = 8 << 20
+    size = 16 << 20
+    # Less than there is, so that a failure cannot overflow the stack.
+    told = 512 << 10
     seen: list[bool] = []
 
     def on_other_stack(start: int) -> None:
         state = ctypes.c_void_p(libc.PyThreadState_Get())
         libc.PyUnstable_ThreadState_SetStackProtection(
-            state, ctypes.c_void_p(start), ctypes.c_size_t(size)
+            state, ctypes.c_void_p(start + size - told), ctypes.c_size_t(told)
         )
+        seen.append(knows_the_stack())
         lf = pl.LazyFrame({"x": [1]}).pipe_with_schema(lambda lf, _: lf)
         lf.collect_schema()
-        # Polars did not reset what Python knows.
-        seen.append(destroys_at_once())
-        pl.col("x").map_batches(lambda s: s).meta.serialize()
-        seen.append(destroys_at_once())
+        seen.append(knows_the_stack())
+        expr = pl.col("x").map_batches(lambda s: s)
+        pickle.dumps(expr)
+        if lower:
+            # Closing the file replaces what Python knows of a higher stack.
+            expr.meta.serialize()
+        seen.append(knows_the_stack())
+        # Copies the plan, with the Python function.
+        register_io_source(lambda *_: iter(()), schema={"x": pl.Int64}).filter(True)
+        seen.append(knows_the_stack())
         libc.PyUnstable_ThreadState_ResetStackProtection(state)
 
     def switch() -> None:
-        stack = ctypes.create_string_buffer(size)
-        start = ctypes.addressof(stack)
         attr = ctypes.create_string_buffer(256)
         end, unused = ctypes.c_size_t(), ctypes.c_size_t()
         libc.pthread_getattr_np(ctypes.c_size_t(threading.get_ident()), attr)
         libc.pthread_attr_getstack(attr, ctypes.byref(end), ctypes.byref(unused))
         libc.pthread_attr_destroy(attr)
-        if start > end.value:
-            pytest.skip("no lower stack")
+        # Linux uses the address that is asked for, if it is free.
+        for i in range(1, 10_000):
+            hint = end.value + (-i if lower else i) * size
+            flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            access = mmap.PROT_READ | mmap.PROT_WRITE
+            start = libc.mmap(hint, size, access, flags, -1, 0)
+            if start == hint:
+                break
+            libc.munmap(start, size)
+        else:
+            pytest.skip("no such stack")
         caller, other = (ctypes.create_string_buffer(8192) for _ in range(2))
         libc.getcontext(other)
         # The fields `uc_link` and `uc_stack` of `ucontext_t`.
@@ -153,7 +184,12 @@ def test_stack_of_another_library_is_kept_31814(
         entry = ctypes.PYFUNCTYPE(None)(lambda: on_other_stack(start))
         libc.makecontext(other, entry, 0)
         libc.swapcontext(caller, other)
+        libc.munmap(start, size)
 
+    address, length, number = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int
+    libc.mmap.argtypes = [address, length, number, number, number, ctypes.c_long]
+    libc.mmap.restype = ctypes.c_size_t
+    libc.munmap.argtypes = [address, length]
     libc.PyThreadState_Get.restype = ctypes.c_void_p
     small_stack(switch)
-    assert seen == [True, True]
+    assert seen == [True] * 4

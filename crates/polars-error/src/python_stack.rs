@@ -25,6 +25,7 @@ const TOLERANCE: usize = 4 << 10;
 struct StackProtection {
     is_finalizing: unsafe extern "C" fn() -> c_int,
     state: unsafe extern "C" fn() -> *mut PyThreadState,
+    attached_state: unsafe extern "C" fn() -> *mut PyThreadState,
     set: unsafe extern "C" fn(*mut PyThreadState, *mut c_void, usize) -> c_int,
     reset: unsafe extern "C" fn(*mut PyThreadState),
 }
@@ -34,12 +35,20 @@ static FUNCTIONS: OnceLock<StackProtection> = OnceLock::new();
 /// The lower end of a stack, and the size that is left.
 type Bounds = (usize, usize);
 
+/// The stack on which Python called Polars. Python knows it.
+#[derive(Clone, Copy)]
+enum Caller {
+    /// The lower end, as `stacker` sees it.
+    EndsAt(usize),
+    /// Another library made the stack, as Ray does. It lies below that of the thread.
+    Foreign,
+}
+
 thread_local! {
     /// What Python was told last on this thread.
     static TOLD: Cell<Option<Bounds>> = const { Cell::new(None) };
 
-    /// Whether Python called Polars on a stack of another library.
-    static IS_FOREIGN: Cell<bool> = const { Cell::new(false) };
+    static CALLER: Cell<Option<Caller>> = const { Cell::new(None) };
 }
 
 /// Finds the functions of this Python. Call it when Polars is imported.
@@ -57,6 +66,7 @@ pub fn init(py: Python<'_>) -> PyResult<()> {
     };
     let is_finalizing = address("Py_IsFinalizing")?;
     let state = address("PyGILState_GetThisThreadState")?;
+    let attached_state = address("PyThreadState_GetUnchecked")?;
     let set = address("PyUnstable_ThreadState_SetStackProtection")?;
     let reset = address("PyUnstable_ThreadState_ResetStackProtection")?;
     // SAFETY: the signatures in `cpython/pystate.h`.
@@ -64,6 +74,9 @@ pub fn init(py: Python<'_>) -> PyResult<()> {
         StackProtection {
             is_finalizing: std::mem::transmute::<usize, unsafe extern "C" fn() -> _>(is_finalizing),
             state: std::mem::transmute::<usize, unsafe extern "C" fn() -> _>(state),
+            attached_state: std::mem::transmute::<usize, unsafe extern "C" fn() -> _>(
+                attached_state,
+            ),
             set: std::mem::transmute::<usize, unsafe extern "C" fn(_, _, _) -> _>(set),
             reset: std::mem::transmute::<usize, unsafe extern "C" fn(_)>(reset),
         }
@@ -72,6 +85,8 @@ pub fn init(py: Python<'_>) -> PyResult<()> {
     Ok(())
 }
 
+/// Not inlined, as the position in a large frame can be far from the stack pointer.
+#[inline(never)]
 fn current_bounds() -> Option<Bounds> {
     let position = 0u8;
     let position = &raw const position as usize;
@@ -80,9 +95,13 @@ fn current_bounds() -> Option<Bounds> {
 }
 
 /// Whether Python knows the stack that ends at `end`.
-fn is_told(end: usize) -> bool {
-    TOLD.get()
-        .is_some_and(|told| told.0.abs_diff(end) < TOLERANCE)
+fn is_known(end: usize) -> bool {
+    let known = match (TOLD.get(), CALLER.get()) {
+        (Some((told, _)), _) => told,
+        (None, Some(Caller::EndsAt(caller))) => caller,
+        _ => return false,
+    };
+    known.abs_diff(end) < TOLERANCE
 }
 
 /// Keeps the thread attached, without the code that PyO3 runs when it attaches.
@@ -154,7 +173,7 @@ impl Drop for NewState {
     }
 }
 
-/// Whether another library made the current stack, as Ray does. Misses one above that of the thread.
+/// Whether the current stack lies below that of the thread, and is not of `stacker`.
 fn is_foreign_stack() -> bool {
     // With musl, the main thread can grow below the end that `stacker` found.
     cfg!(not(target_env = "musl")) && stacker::remaining_stack() == Some(0)
@@ -162,19 +181,36 @@ fn is_foreign_stack() -> bool {
 
 /// Runs Polars code for Python. Notes the stack before `stacker` switches to another one.
 pub fn enter<R>(f: impl FnOnce() -> R) -> R {
-    struct Leave;
+    struct Leave(Option<Caller>);
 
     impl Drop for Leave {
         fn drop(&mut self) {
-            IS_FOREIGN.set(false);
+            CALLER.set(self.0);
         }
     }
 
-    let _leave = (!IS_FOREIGN.get() && is_foreign_stack()).then(|| {
-        IS_FOREIGN.set(true);
-        Leave
-    });
+    let previous = CALLER.get();
+    let _leave = Leave(previous);
+    if is_foreign_stack() {
+        CALLER.set(Some(Caller::Foreign));
+    } else if previous.is_none() {
+        CALLER.set(current_bounds().map(|(end, _)| Caller::EndsAt(end)));
+    }
     f()
+}
+
+/// As [`Py::clone_ref`]. An attached thread destroys no objects here, so the stack does not matter.
+pub fn clone_ref<T>(object: &Py<T>) -> Py<T> {
+    let is_attached = FUNCTIONS.get().is_some_and(|functions| {
+        // SAFETY: Python is initialized, as there is an object.
+        !unsafe { (functions.attached_state)() }.is_null()
+    });
+    if is_attached {
+        // SAFETY: checked above.
+        object.clone_ref(unsafe { Python::assume_attached() })
+    } else {
+        attach(|py| object.clone_ref(py))
+    }
 }
 
 /// As [`Python::attach`], also if the thread is on a stack of `stacker`.
@@ -184,14 +220,14 @@ pub fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
         return Python::attach(f);
     };
     // Python has no function to read the bounds, so those of another library could not be restored.
-    if IS_FOREIGN.get() || is_foreign_stack() {
+    if matches!(CALLER.get(), Some(Caller::Foreign)) || is_foreign_stack() {
         return Python::attach(f);
     }
     stacker::maybe_grow(MIN_STACK, NEW_STACK, || {
         // SAFETY: Python was initialized.
         let is_finalizing = || unsafe { (functions.is_finalizing)() } != 0;
         let bounds = match current_bounds() {
-            Some(bounds) if !is_told(bounds.0) && !is_finalizing() => bounds,
+            Some(bounds) if !is_known(bounds.0) && !is_finalizing() => bounds,
             _ => return Python::attach(f),
         };
         // SAFETY: Python is initialized.

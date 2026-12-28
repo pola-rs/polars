@@ -801,9 +801,9 @@ pub struct ObjectValue {
 
 impl Clone for ObjectValue {
     fn clone(&self) -> Self {
-        polars_utils::python_stack::attach(|py| Self {
-            inner: self.inner.clone_ref(py),
-        })
+        Self {
+            inner: polars_utils::python_stack::clone_ref(&self.inner),
+        }
     }
 }
 
