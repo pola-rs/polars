@@ -512,7 +512,9 @@ def test_struct_values_matched_to_fields() -> None:
     assert_series_equal(pl.Series(values), pl.Series(merged, dtype=merged_dtype))
 
     # target fields given explicitly
-    df = pl.from_dicts([{"s": v} for v in values], schema={"s": dtype})
+    with pytest.raises(pl.exceptions.SchemaError, match="unexpected struct field"):
+        pl.from_dicts([{"s": v} for v in values], schema={"s": dtype}, strict=True)
+    df = pl.from_dicts([{"s": v} for v in values], schema={"s": dtype}, strict=False)
     assert df["s"].to_list() == expected
 
     # nested struct values
