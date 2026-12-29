@@ -747,15 +747,19 @@ impl PolarsObjectStore {
     }
 
     /// Fetch the whole object in a single request, without a HEAD for its size.
-    pub async fn get_all(
-        &self,
-        path: &Path,
-        strategy: ConcurrencyStrategy,
-    ) -> PolarsResult<Buffer<u8>> {
-        let (bytes, _) = self
-            .try_get_with_size(path, SizedRange::Full, strategy)
-            .await?;
-        Ok(bytes)
+    ///
+    /// Empty objects and backends ignoring the range fall back to HEAD + bounded range.
+    pub async fn get_all(&self, path: &Path, config: FetchConfig) -> PolarsResult<Buffer<u8>> {
+        match self
+            .try_get_with_size(path, SizedRange::Full, config.strategy)
+            .await
+        {
+            Err(e) if is_prefix_range_rejection(&e) => {},
+            out => return out.map(|(bytes, _)| bytes),
+        }
+
+        let size = self.head(path, config.strategy).await?.size as usize;
+        self.get_range(path, 0..size, config).await
     }
 
     /// Range request that also returns the total object size.
@@ -962,7 +966,7 @@ impl From<SizedRange> for object_store::GetRange {
     }
 }
 
-/// Whether a prefix range request was rejected rather than the object. Empty objects have
+/// Whether a prefix or full range request was rejected rather than the object. Empty objects have
 /// no satisfiable range: the backend answers 416, or `object_store` rejects the range against the
 /// size. Backends ignoring the range answer 200 instead of 206, the HEAD fallback then decides
 /// (e.g. an empty object needs no further request).

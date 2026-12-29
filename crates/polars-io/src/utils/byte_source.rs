@@ -39,7 +39,7 @@ pub trait ByteSource: Send + Sync {
     /// Fetch the first `n` bytes and the total size of the source, in a single request where
     /// supported. Returns fewer than `n` bytes if the source is smaller than `n`.
     async fn get_prefix(&self, n: usize) -> PolarsResult<(Buffer<u8>, usize)>;
-    /// Fetch the whole source. Object stores do so in a single request, which fails if it is empty.
+    /// Fetch the whole source, in a single request where supported.
     async fn get_all(&self) -> PolarsResult<Buffer<u8>> {
         // For buffers and local files, whose size is known.
         let size = self.get_size().await?;
@@ -749,9 +749,7 @@ impl ByteSource for ObjectStoreByteSource {
     }
 
     async fn get_all(&self) -> PolarsResult<Buffer<u8>> {
-        self.store
-            .get_all(&self.path, self.concurrency_strategy())
-            .await
+        self.store.get_all(&self.path, self.config).await
     }
 
     async fn get_range(&self, range: Range<usize>) -> PolarsResult<Buffer<u8>> {
