@@ -209,7 +209,7 @@ pub fn python_scan_predicate(
                 let mut convertible_nodes: Vec<Node> = vec![];
 
                 // Try converting all the nodes arena style
-                let pyarrow_predicate: Option<PythonObject> = Python::attach(
+                let pyarrow_predicate: Option<PythonObject> = polars_utils::python_stack::attach(
                     |py| -> PolarsResult<Option<PythonObject>> {
                         let pc = py.import("pyarrow.compute").map_err(
                             |e| polars_err!(ComputeError: "could not import pyarrow.compute: {}", e),
@@ -278,7 +278,7 @@ pub fn python_scan_predicate(
 
             verbose_print_sensitive(|| {
                 let predicate_pa_verbose_msg = match &options.predicate {
-                    PythonPredicate::PyArrow(p) => Python::attach(|py| {
+                    PythonPredicate::PyArrow(p) => polars_utils::python_stack::attach(|py| {
                         p.pyarrow_predicate
                             .bind(py)
                             .repr()
