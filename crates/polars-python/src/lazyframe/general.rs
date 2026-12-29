@@ -22,7 +22,7 @@ use polars_plan::dsl::dsl_resolver::DslResolver;
 use polars_plan::plans::{AExpr, HintIR, IR, Sorted};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::python_function::PythonObject;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyCapsule, PyDict, PyDictMethods, PyList, PyMapping};
@@ -1756,7 +1756,15 @@ impl PyCollectBatches {
 
     fn __next__(slf: PyRef<'_, Self>, py: Python) -> PyResult<Option<PyDataFrame>> {
         let inner = Arc::clone(&slf.inner);
-        py.enter_polars(|| PolarsResult::Ok(inner.lock().next().transpose()?.map(PyDataFrame::new)))
+        let batch = py.enter_polars(|| {
+            PolarsResult::Ok(inner.lock().next().transpose()?.map(PyDataFrame::new))
+        });
+        if matches!(&batch, Err(e) if e.is_instance_of::<PyKeyboardInterrupt>(py)) {
+            // Consume the signal that Python still has pending, which would otherwise raise a
+            // second KeyboardInterrupt. This runs signal handlers, so no locks may be held here.
+            py.check_signals()?;
+        }
+        batch
     }
 
     #[allow(unused_variables)]
