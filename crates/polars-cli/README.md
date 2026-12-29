@@ -1,8 +1,6 @@
 # polars
 
-`polars` runs SQL on files with the Polars engine, without Python. It is unstable: its options and
-output can still change. It replaces the earlier `polars-cli` (up to 0.9.0): there is no interactive
-shell, and `-o` is now `--format`.
+`polars` runs SQL on files with the Polars engine, without Python.
 
 ```shell
 polars -c "SELECT city, avg(temp) FROM 'weather/*.parquet' GROUP BY city"
@@ -10,6 +8,9 @@ polars -f report.sql --format csv > report.csv
 ```
 
 `polars --help` explains scripts, the options of each reader and the exit codes.
+
+It is unstable: its options and output can still change. It replaces the earlier `polars-cli` (up to
+0.9.0): there is no interactive shell, and `-o` is now `--format`.
 
 ## Install
 
@@ -86,12 +87,8 @@ Set `HTTPS_PROXY`. If the proxy inspects TLS, add its certificate to the system'
 
 - **Formats:** Parquet, CSV, NDJSON and Arrow IPC, named by path (`FROM 'data.parquet'`) or read
   with options through `read_parquet`, `read_csv`, `read_ndjson` and `read_ipc`.
-- **Iceberg tables:** the current snapshot, with `read_iceberg` (or `iceberg_scan`) and the path or
-  URL of the table's metadata file:
-  `FROM read_iceberg('s3://bucket/tbl/metadata/00002-<uuid>.metadata.json')`. `WHERE` skips data
-  files by their statistics; all manifests are read.
 - **Locations:** local files and globs, S3 and S3-compatible stores, Azure, Google Cloud Storage,
-  HTTP(S) and public Hugging Face repositories (`hf://`, except for Iceberg tables).
+  HTTP(S) and public Hugging Face repositories (`hf://`).
 - **Credentials:** keys in the environment, AWS profiles from `~/.aws` as the AWS CLI reads them
   (static keys, SSO, roles and `credential_process`), Google application-default credentials from
   `gcloud auth application-default login` or a service-account key, and the identity of the machine
@@ -101,8 +98,8 @@ Set `HTTPS_PROXY`. If the proxy inspects TLS, add its certificate to the system'
 
 These need Python Polars for now. They are planned for `polars` in later releases.
 
-- Delta Lake tables, catalogs, and older snapshots of Iceberg tables. Reading the Parquet files of a
-  Delta Lake or Iceberg table directly can return removed data.
+- Delta Lake and Iceberg tables, and catalogs. Until then, reading their files directly can return
+  removed data.
 - More credential sources, such as Azure CLI logins and AWS roles that need an MFA code, which
   Python Polars gets from `boto3`, `azure-identity` and `google-auth`.
 - Excel and databases.
