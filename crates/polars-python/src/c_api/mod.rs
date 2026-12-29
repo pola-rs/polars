@@ -351,6 +351,9 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<crate::io::iceberg_plugin::PyIcebergMetadataFileCache>()
         .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_class::<crate::io::iceberg_plugin::PyIcebergTable>()
+        .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add(
         "_IO_PLUGIN_IDS",
         polars_iceberg_host::SUPPORTED_IDS
