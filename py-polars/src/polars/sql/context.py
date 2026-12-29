@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     import pyiceberg.partitioning
     import pyiceberg.schema
     import pyiceberg.table
+    from pyiceberg.expressions import BooleanExpression
     from pyiceberg.table import FileScanTask
 
     from polars._plr import PyLazyFrame
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from polars.io.iceberg import IcebergCatalogConfig
     from polars.io.iceberg._dataset import IcebergTableWrap
     from polars.io.iceberg._delete import _WriteBase
+    from polars.io.iceberg._maintenance import PlannedCall
     from polars.io.iceberg._time_travel import TableVersion
     from polars.schema import Schema
 
@@ -665,6 +667,66 @@ class SQLContext(Generic[FrameType]):
         return self._ctxt.execute_with_catalog_tables(
             query, self._catalog_scans(query, probes, target), provider, params
         )
+
+    def _plan_call(self, query: str) -> PlannedCall:
+        """
+        Plan the `CALL` of `query`, for an engine that runs it in other processes.
+
+        Nothing is written or committed. The procedure's catalog must be registered by
+        its name only.
+        """
+        from polars.exceptions import InvalidOperationError
+        from polars.io.cloud.credential_provider._builder import (
+            _default_credential_provider,
+        )
+        from polars.io.iceberg._catalog_resolver import catalog_from
+        from polars.io.iceberg._maintenance import (
+            ManifestsRewrite,
+            PlannedCall,
+            plan_rewrite_data_files,
+        )
+
+        stmt = self._ctxt.catalog_statement(query)
+        if stmt is None or stmt["kind"] != "call":
+            msg = "expected a CALL of a catalog procedure"
+            raise SQLInterfaceError(msg)
+        _check_not_metadata_table(stmt)
+        name = stmt["catalog"]
+        config, _, storage_options = self._catalogs[name]
+        if config != name:
+            msg = (
+                f"catalog '{name}' is not registered by its name, to resolve elsewhere"
+            )
+            raise InvalidOperationError(msg)
+        catalog = catalog_from(config)
+        # as the statement wrote it: a loaded table can lose the dots in a part
+        identifier = tuple(stmt["identifier"])
+        if stmt["procedure"] == "rewrite_manifests":
+            spec_id = _rewrite_manifests_spec(stmt)
+            _load_procedure_table(catalog, stmt)
+            manifests = ManifestsRewrite(name, identifier, spec_id)
+            return PlannedCall(name, identifier, manifests=manifests)
+        if stmt["procedure"] != "rewrite_data_files":
+            msg = f"CALL {stmt['procedure']} can't be planned to run elsewhere"
+            raise NotImplementedError(msg)
+        provider = _default_credential_provider()
+        table, options, row_filter = _rewrite_data_files_args(
+            catalog,
+            stmt,
+            lambda condition, scan: wrap_expr(
+                self._ctxt.catalog_call_predicate(condition, scan._ldf, provider)
+            ),
+            storage_options,
+        )
+        rewrite = plan_rewrite_data_files(table, options=options, row_filter=row_filter)
+        sinks = (
+            []
+            if rewrite is None
+            else rewrite.sinks(
+                identifier, catalog=name, storage_options=storage_options
+            )
+        )
+        return PlannedCall(name, identifier, sinks=sinks)
 
     def _catalog_ref(
         self,
@@ -1740,12 +1802,8 @@ def _call_remove_orphan_files(
     )
 
 
-def _call_rewrite_manifests(
-    catalog: pyiceberg.catalog.Catalog, stmt: dict[str, Any]
-) -> DataFrame:
-    from polars.datatypes import Int32
-    from polars.io.iceberg._maintenance import rewrite_manifests
-
+def _rewrite_manifests_spec(stmt: dict[str, Any]) -> int | None:
+    """The `spec_id` of a `CALL rewrite_manifests`, whose arguments are checked."""
     args = stmt["args"]
     # checked before loading the table
     if "sort_by" in args:
@@ -1758,23 +1816,32 @@ def _call_rewrite_manifests(
         ):
             msg = f"CALL rewrite_manifests: `{arg}` must be {kind.__name__}, found {value!r}"
             raise SQLInterfaceError(msg)
-    table = _load_procedure_table(catalog, stmt)
     # `use_caching` tunes Spark's planning: no effect here
-    rewritten, added = rewrite_manifests(table, spec_id=args.get("spec_id"))
+    return args.get("spec_id")
+
+
+def _call_rewrite_manifests(
+    catalog: pyiceberg.catalog.Catalog, stmt: dict[str, Any]
+) -> DataFrame:
+    from polars.datatypes import Int32
+    from polars.io.iceberg._maintenance import rewrite_manifests
+
+    spec_id = _rewrite_manifests_spec(stmt)
+    table = _load_procedure_table(catalog, stmt)
+    rewritten, added = rewrite_manifests(table, spec_id=spec_id)
     return DataFrame(
         {"rewritten_manifests_count": [rewritten], "added_manifests_count": [added]},
         schema={"rewritten_manifests_count": Int32, "added_manifests_count": Int32},
     )
 
 
-def _call_rewrite_data_files(
+def _rewrite_data_files_args(
     catalog: pyiceberg.catalog.Catalog,
     stmt: dict[str, Any],
     predicate_of: Callable[[str, LazyFrame], Expr],
     storage_options: StorageOptionsDict | None,
-) -> DataFrame:
-    from polars.datatypes import Int32, Int64
-    from polars.io.iceberg._maintenance import rewrite_data_files
+) -> tuple[pyiceberg.table.Table, dict[str, str], BooleanExpression | None]:
+    """The table, options and row filter of a `CALL rewrite_data_files`, checked."""
     from polars.io.iceberg._utils import (
         UnconvertiblePredicateError,
         predicate_to_pyiceberg_delete_filter,
@@ -1823,6 +1890,21 @@ def _call_rewrite_data_files(
                 statement="CALL rewrite_data_files",
                 hint=False,
             ) from error
+    return table, options, row_filter
+
+
+def _call_rewrite_data_files(
+    catalog: pyiceberg.catalog.Catalog,
+    stmt: dict[str, Any],
+    predicate_of: Callable[[str, LazyFrame], Expr],
+    storage_options: StorageOptionsDict | None,
+) -> DataFrame:
+    from polars.datatypes import Int32, Int64
+    from polars.io.iceberg._maintenance import rewrite_data_files
+
+    table, options, row_filter = _rewrite_data_files_args(
+        catalog, stmt, predicate_of, storage_options
+    )
     rewritten, added, size = rewrite_data_files(
         table, options=options, row_filter=row_filter, storage_options=storage_options
     )

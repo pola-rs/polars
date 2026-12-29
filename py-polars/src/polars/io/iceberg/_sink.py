@@ -168,6 +168,21 @@ class _HandBack:
         raise TypeError(msg)
 
 
+@dataclass(kw_only=True)
+class _CompactFiles:
+    """In place of `replace_files`: the sink writes one group of a compaction.
+
+    The groups of a compaction are committed together, by
+    `commit_data_files_rewrite`. A sink never commits its own.
+    """
+
+    # the table for the commit, also with dots in a part of its name
+    identifier: tuple[str, ...]
+    replace: _ReplaceFiles
+    # files sized by rows instead of estimated bytes
+    max_rows_per_file: int
+
+
 class _PositionDeletes(_HandBack):
     """In place of `replace_files`: the sink writes position delete files.
 
@@ -2158,7 +2173,9 @@ class IcebergSinkState:
     # until a commit lands. Shared with the engine's copy, as `commit_result_df`.
     write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
-    replace_files: _ReplaceFiles | _HandBack | _ReplaceTable | None = None
+    replace_files: _ReplaceFiles | _HandBack | _CompactFiles | _ReplaceTable | None = (
+        None
+    )
     # Set once `commit()` knows its commit landed (or was already committed).
     committed: bool = False
 
@@ -2179,7 +2196,9 @@ class IcebergSinkState:
         compression_level: int | None = None,
         row_group_size: int | None = None,
         maintain_order: bool = True,
-        replace_files: _ReplaceFiles | _HandBack | _ReplaceTable | None = None,
+        replace_files: (
+            _ReplaceFiles | _HandBack | _CompactFiles | _ReplaceTable | None
+        ) = None,
         branch: str = "main",
     ) -> IcebergSinkState:
         if branch != "main" and (schema_mode is not None or create_if_not_exists):
@@ -2585,7 +2604,7 @@ class IcebergSinkState:
         approximate_bytes_per_file = 2 * 1024 * 1024 * 1024
         max_rows_per_file = (
             self.replace_files.max_rows_per_file
-            if isinstance(self.replace_files, _HandBack)
+            if isinstance(self.replace_files, (_HandBack, _CompactFiles))
             else None
         )
 
@@ -2829,6 +2848,12 @@ class IcebergSinkState:
             self.replace_files.files = sinked_files
             self.replace_files.sort_order_id = self.sort_order_id
             return
+
+        if isinstance(self.replace_files, _CompactFiles):
+            msg = (
+                "the groups of a compaction are committed together, not by their sinks"
+            )
+            raise RuntimeError(msg)  # noqa: TRY004
 
         if _already_committed(table.metadata, self.sink_uuid_str):
             if verbose:
