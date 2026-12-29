@@ -229,6 +229,21 @@ fn is_true(value: &str) -> bool {
     )
 }
 
+/// Whether the HTTP client and the signer of object store can parse `url`.
+#[cfg(feature = "aws")]
+fn is_url(url: &str) -> bool {
+    http::Uri::try_from(url).is_ok_and(|uri| uri.scheme().is_some())
+        && reqwest::Url::parse(url).is_ok()
+}
+
+/// Whether a region can be a part of a host name on AWS.
+#[cfg(feature = "aws")]
+fn is_aws_region(text: &str) -> bool {
+    !text.is_empty()
+        && (text.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && is_url(&format!("https://s3.{text}.amazonaws.com"))
+}
+
 impl CloudOptions {
     pub fn default_static_ref() -> &'static Self {
         static DEFAULT: LazyLock<CloudOptions> = LazyLock::new(|| CloudOptions {
@@ -674,6 +689,7 @@ impl CloudOptions {
         let unsigned = option(AmazonS3ConfigKey::SkipSignature).is_some_and(|v| is_true(&v));
         let endpoint_set = option(AmazonS3ConfigKey::Endpoint).is_some()
             || option(AmazonS3ConfigKey::S3Endpoint).is_some();
+        let mut has_credentials = provider_signs;
         if !provider_signs && !unsigned {
             let (key_id, secret_key) = (
                 from_options(AmazonS3ConfigKey::AccessKeyId),
@@ -730,6 +746,7 @@ impl CloudOptions {
             if let Some(provider) = credential {
                 // Replaces partial credentials in the environment, such as a session token.
                 builder = builder.with_credentials(provider);
+                has_credentials = true;
             }
         }
         // A Python provider object may use another profile; its own region and endpoint apply.
@@ -763,23 +780,10 @@ impl CloudOptions {
 
         // Object store panics on an endpoint that its HTTP client or its signer cannot parse: the S3
         // one, else the generic one, else the one it makes from the region.
-        let parses = |url: &str| {
-            http::Uri::try_from(url).is_ok_and(|uri| uri.scheme().is_some())
-                && reqwest::Url::parse(url).is_ok()
-        };
         let endpoint = (builder.get_config_value(&AmazonS3ConfigKey::S3Endpoint))
             .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
-        match (
-            endpoint,
-            builder.get_config_value(&AmazonS3ConfigKey::Region),
-        ) {
-            (Some(endpoint), _) if !parses(&endpoint) => {
-                polars_bail!(ComputeError: "AWS endpoint '{}' is not a URL", endpoint)
-            },
-            (None, Some(region)) if !parses(&format!("https://s3.{region}.amazonaws.com")) => {
-                polars_bail!(ComputeError: "AWS region '{}' is not valid", region)
-            },
-            _ => {},
+        if let Some(endpoint) = &endpoint {
+            polars_ensure!(is_url(endpoint), ComputeError: "AWS endpoint '{}' is not a URL", endpoint);
         }
 
         if polars_core::config::verbose() {
@@ -815,6 +819,10 @@ impl CloudOptions {
                         polars_warn!(
                             "'(default_)region' not set; polars will try to get it from bucket\n\nSet the region manually to silence this warning."
                         );
+                        // The bucket as object store reads it, without a user or port.
+                        let parsed_url =
+                            reqwest::Url::parse(url.as_str()).map_err(to_compute_err)?;
+                        let host = parsed_url.host_str().unwrap_or("");
                         let result = with_concurrency_budget(1, || async {
                             // A single HEAD that is not retried.
                             let mut client = reqwest::Client::builder()
@@ -826,7 +834,7 @@ impl CloudOptions {
                             client
                                 .build()
                                 .unwrap()
-                                .head(format!("https://{bucket}.s3.amazonaws.com"))
+                                .head(format!("https://{host}.s3.amazonaws.com"))
                                 .send()
                                 .await
                                 .map_err(to_io_err)
@@ -843,6 +851,25 @@ impl CloudOptions {
                 },
             };
         };
+
+        // S3 Express and web identity have hosts of their own, also with an endpoint. Other
+        // credentials win over web identity.
+        let get = |key| builder.get_config_value(&key);
+        let is_express = get(AmazonS3ConfigKey::S3Express).is_some_and(|v| is_true(&v));
+        let is_web_identity = !has_credentials
+            && get(AmazonS3ConfigKey::AccessKeyId).is_none()
+            && get(AmazonS3ConfigKey::SecretAccessKey).is_none()
+            && get(AmazonS3ConfigKey::WebIdentityTokenFile).is_some()
+            && get(AmazonS3ConfigKey::RoleArn).is_some()
+            && get(AmazonS3ConfigKey::StsEndpoint).is_none();
+        if let Some(region) = get(AmazonS3ConfigKey::Region)
+            && (endpoint.is_none() || !unsigned && (is_express || is_web_identity))
+        {
+            polars_ensure!(
+                is_aws_region(&region),
+                ComputeError: "AWS region '{}' is not valid", region
+            );
+        }
 
         let builder = builder.with_retry(self.retry_config.into());
 
