@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installs the `polars` CLI on Linux and macOS.
 #
-#   curl -LsSf https://install.pola.rs/cli/install.sh | sh
-#   curl -LsSf https://install.pola.rs/cli/0.10.0/install.sh | sh
+#   curl -LsSf https://install.polars.io/cli/install.sh | sh
+#   curl -LsSf https://install.polars.io/cli/0.10.0/install.sh | sh
 #
 # Environment:
 #   POLARS_CLI_VERSION       version to install; default: the version this script was released with
@@ -206,7 +206,7 @@ main() {
       builds=darwin
       ;;
     MINGW* | MSYS* | CYGWIN*)
-      die "on Windows, run in PowerShell: irm https://install.pola.rs/cli/install.ps1 | iex" 3
+      die "on Windows, run in PowerShell: irm https://install.polars.io/cli/install.ps1 | iex" 3
       ;;
     *) die "no polars build for $os" 3 ;;
   esac

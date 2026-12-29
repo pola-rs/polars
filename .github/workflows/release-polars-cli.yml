@@ -486,5 +486,5 @@ jobs:
           else
             gh release create "$TAG" release/* --draft --target "$SHA" --latest=false \
               --title "polars-cli $VERSION" \
-              --notes "Install with \`curl -LsSf https://install.pola.rs/cli/$VERSION/install.sh | sh\`, \`irm https://install.pola.rs/cli/$VERSION/install.ps1 | iex\`, \`uv tool install polars-cli\` or \`pipx install polars-cli\`, or download the archive for your platform."
+              --notes "Install with \`curl -LsSf https://install.polars.io/cli/$VERSION/install.sh | sh\`, \`irm https://install.polars.io/cli/$VERSION/install.ps1 | iex\`, \`uv tool install polars-cli\` or \`pipx install polars-cli\`, or download the archive for your platform."
           fi

@@ -16,13 +16,13 @@ polars -f report.sql --format csv > report.csv
 Linux and macOS:
 
 ```shell
-curl -LsSf https://install.pola.rs/cli/install.sh | sh
+curl -LsSf https://install.polars.io/cli/install.sh | sh
 ```
 
 Windows, in PowerShell:
 
 ```powershell
-irm https://install.pola.rs/cli/install.ps1 | iex
+irm https://install.polars.io/cli/install.ps1 | iex
 ```
 
 Any platform, with [uv](https://docs.astral.sh/uv/) (or `pipx install polars-cli`):
@@ -36,7 +36,7 @@ In a container image, with the static build, which runs even `FROM scratch`:
 ```dockerfile
 FROM debian:bookworm-slim AS polars
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
- && curl -LsSf https://install.pola.rs/cli/0.10.0/install.sh \
+ && curl -LsSf https://install.polars.io/cli/0.10.0/install.sh \
   | POLARS_CLI_BUILD=musl POLARS_CLI_INSTALL_DIR=/out sh
 
 FROM scratch
@@ -64,7 +64,7 @@ On x86-64, the processor needs AVX2; see [CPU](#cpu).
 Put the version in the URL:
 
 ```shell
-curl -LsSf https://install.pola.rs/cli/0.10.0/install.sh | sh
+curl -LsSf https://install.polars.io/cli/0.10.0/install.sh | sh
 ```
 
 Environment variables change the rest, such as the folder with `POLARS_CLI_INSTALL_DIR`. The top of

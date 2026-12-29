@@ -1,6 +1,6 @@
 name: Check polars-cli install
 
-# Installs the `polars` CLI through https://install.pola.rs, as users do. Daily: the Latest release of
+# Installs the `polars` CLI through https://install.polars.io, as users do. Daily: the Latest release of
 # pola-rs/polars-cli. The release workflow there calls this for a new version before making it Latest.
 
 on:
@@ -19,7 +19,7 @@ on:
 permissions: {}
 
 env:
-  INSTALL_URL: https://install.pola.rs/cli
+  INSTALL_URL: https://install.polars.io/cli
 
 jobs:
   plan:

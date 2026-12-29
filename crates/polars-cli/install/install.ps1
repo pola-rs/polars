@@ -1,7 +1,7 @@
 # Installs the `polars` CLI on Windows.
 #
-#   irm https://install.pola.rs/cli/install.ps1 | iex
-#   irm https://install.pola.rs/cli/0.10.0/install.ps1 | iex
+#   irm https://install.polars.io/cli/install.ps1 | iex
+#   irm https://install.polars.io/cli/0.10.0/install.ps1 | iex
 #
 # Environment:
 #   POLARS_CLI_VERSION       version to install; default: the version this script was released with
