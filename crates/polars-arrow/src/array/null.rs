@@ -172,9 +172,9 @@ impl std::fmt::Debug for NullArray {
 
 unsafe impl ToFfi for NullArray {
     fn buffers(&self) -> Vec<Option<*const u8>> {
-        // `None` is technically not required by the specification, but older C++ implementations require it, so leaving
-        // it here for backward compatibility
-        vec![None]
+        // The null layout has no buffers, not even a validity bitmap. Arrow C++ (and thus
+        // PyArrow) accepts this since at least 7.0, whereas Arrow-rs rejects any buffer.
+        vec![]
     }
 
     fn offset(&self) -> Option<usize> {
