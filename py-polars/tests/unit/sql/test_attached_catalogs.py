@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -567,6 +568,9 @@ def test_refused_statements(server: RestServer) -> None:
     assert server.log == []
 
 
+NO_EMPTY_VARIABLES = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows removes a variable that is set to nothing"
+)
 ATTACH_DEFAULT = "ATTACH '' AS c (TYPE iceberg, CATALOG 'default')"
 
 
@@ -622,8 +626,16 @@ def test_default_catalog(server: RestServer, monkeypatch: pytest.MonkeyPatch) ->
     [
         ({"TOKEN": SECRET}, "address of the catalog in POLARS_ICEBERG_REST_URI"),
         ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no user info"),
-        ({"URI": "https://h", "TOKEN": ""}, "POLARS_ICEBERG_REST_TOKEN is set, but"),
-        ({"URI": "https://h", "WAREHOUSE": ""}, "_WAREHOUSE is set, but"),
+        pytest.param(
+            {"URI": "https://h", "TOKEN": ""},
+            "POLARS_ICEBERG_REST_TOKEN is set, but",
+            marks=NO_EMPTY_VARIABLES,
+        ),
+        pytest.param(
+            {"URI": "https://h", "WAREHOUSE": ""},
+            "_WAREHOUSE is set, but",
+            marks=NO_EMPTY_VARIABLES,
+        ),
         ({"URI": "http://h", "TOKEN": SECRET}, "POLARS_ICEBERG_REST_ALLOW_HTTP=true"),
     ],
 )
