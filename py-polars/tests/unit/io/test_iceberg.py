@@ -11997,12 +11997,19 @@ def test_scan_iceberg_pruned_metadata_without_field_ids(
 
 
 @pytest.mark.write_disk
-def test_scan_iceberg_pruned_metadata_keeps_equality_delete_keys(
+def test_scan_iceberg_equality_deletes_pruned_metadata(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    # The delete key `k` is read even though only `v` is selected.
-    tbl = _equality_table(tmp_path)
-    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"]}))
+    # Selecting `v` keeps the delete key `k` and prunes `x`.
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(1, "k", LongType()),
+            NestedField(2, "v", StringType()),
+            NestedField(3, "x", LongType()),
+        ),
+    )
+    tbl.append(pa.table({"k": [1, 2], "v": ["a", "b"], "x": [3, 4]}))
     tbl = _add_equality_deletes(tbl, _keys(1), [1])
 
     plmonkeypatch.setenv("POLARS_PRUNE_PARQUET_METADATA", "1")
