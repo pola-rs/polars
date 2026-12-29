@@ -90,7 +90,8 @@ Exit codes:
   1    a statement failed
   2    the command line could not be used
   101  internal error (a bug)
-  130  interrupted
+  130  stopped by Ctrl-C (SIGINT). On Unix the process ends by the signal, as it
+       does by SIGTERM (143) and SIGHUP (129). A third signal ends it at once.
   141  the reader closed the output (SIGPIPE), as head does; the run stopped
 
 This command is unstable: its options and output can change in any release.";
