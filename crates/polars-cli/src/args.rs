@@ -48,7 +48,8 @@ The name iceberg_scan is accepted too.
 
 ATTACH makes the tables of an Iceberg REST catalog readable as c.<schema>.<table>,
 with the storage credentials of the environment. USE sets the current schema, and
-DETACH removes the catalog. Only catalogs without a login can be attached.
+DETACH removes the catalog. CATALOG 'default' in place of URI takes the address and
+the token of POLARS_ICEBERG_REST_URI and POLARS_ICEBERG_REST_TOKEN.
   polars -c \"ATTACH 'demo' AS c (TYPE iceberg, URI 'http://localhost:8181/catalog');
     SELECT * FROM c.sales.orders\"
 ";
