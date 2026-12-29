@@ -1,3 +1,4 @@
+use polars_error::polars_err;
 use polars_utils::IdxSize;
 
 use super::ListArray;
@@ -82,6 +83,31 @@ impl<O: Offset, B: ArrayBuilder> StaticArrayBuilder for ListArrayBuilder<O, B> {
             .subslice_extend_from_opt_validity(other.validity(), start, length);
     }
 
+    #[inline]
+    fn subslice_extend_repeated(
+        &mut self,
+        other: &ListArray<O>,
+        start: usize,
+        length: usize,
+        repeats: usize,
+        share: ShareStrategy,
+    ) {
+        match (length, repeats) {
+            // A single repeat (eg: a one-row run of a mask) is a plain extend.
+            (_, 1) => StaticArrayBuilder::subslice_extend(self, other, start, length, share),
+            // Repeating one list is repeating each list of the slice, which extends in bulk.
+            (1, _) => StaticArrayBuilder::subslice_extend_each_repeated(
+                self, other, start, length, repeats, share,
+            ),
+            _ => {
+                StaticArrayBuilder::reserve(self, length * repeats);
+                for _ in 0..repeats {
+                    StaticArrayBuilder::subslice_extend(self, other, start, length, share);
+                }
+            },
+        }
+    }
+
     fn subslice_extend_each_repeated(
         &mut self,
         other: &ListArray<O>,
@@ -95,9 +121,14 @@ impl<O: Offset, B: ArrayBuilder> StaticArrayBuilder for ListArrayBuilder<O, B> {
 
         let start_offset = other.offsets()[start].to_usize();
         let stop_offset = other.offsets()[start + length].to_usize();
+        // `try_push` doesn't check large offsets for overflow, so check the last one up front.
+        let values_len = (stop_offset - start_offset)
+            .checked_mul(repeats)
+            .filter(|&n| O::from_usize(self.offsets.last().to_usize().saturating_add(n)).is_some())
+            .ok_or_else(|| polars_err!(ComputeError: "overflow"))
+            .unwrap();
         self.offsets.reserve(length * repeats);
-        self.inner_builder
-            .reserve((stop_offset - start_offset) * repeats);
+        self.inner_builder.reserve(values_len);
         for offset_idx in start..start + length {
             let sublist_start = other_offsets[offset_idx].to_usize();
             let sublist_stop = other_offsets[offset_idx + 1].to_usize();
