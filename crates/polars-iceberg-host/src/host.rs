@@ -173,9 +173,11 @@ unsafe extern "C" fn storage_get(
                 },
                 _ => fetch().await?,
             };
-            if let Some(file) = metadata_file {
-                let _ = file.bytes.set(bytes.clone());
-            }
+            // Another read may have been first, and all of them have to see the same bytes.
+            let bytes = match metadata_file {
+                Some(file) => file.bytes.get_or_init(|| bytes).clone(),
+                None => bytes,
+            };
 
             Ok(FfiBuf::from_owner(bytes))
         })

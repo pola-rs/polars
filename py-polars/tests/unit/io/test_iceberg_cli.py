@@ -781,6 +781,11 @@ def test_cli_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         result = run_cli(f"{attach}; SELECT * FROM c.ns.t")
         assert b"(status 500 Broken of " in result.stderr
         assert server.take_log() == [config] * 6
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_BASE_MULTIPLIER", "-1")
+        monkeypatch.setenv("POLARS_CLOUD_RETRY_MAX_BACKOFF_MS", "1")
+        result = run_cli(f"{attach}; SELECT * FROM c.ns.t")
+        assert b"(status 500 Broken of " in result.stderr
+        assert server.take_log() == [config] * 6
         # The wait before a retry is part of the time for all of them.
         monkeypatch.setenv("POLARS_CLOUD_RETRY_INIT_BACKOFF_MS", "2000")
         monkeypatch.setenv("POLARS_CLOUD_RETRY_TIMEOUT_MS", "1000")
@@ -793,6 +798,7 @@ def test_cli_attach(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ["-c", "ATTACH 'w' AS c (TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')"],
         ["-c", "SELECT nope; ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
+        ["-c", "SELECT nope; ATTACH 'w' AS c (TYPE iceberg, URI 'https://u:s3cr3t@h')"],
         ["-c", "ATTACHX 'w' AS c (TYPE iceberg, TOKEN 's3cr3t')"],
         ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN 's3cr3t)"],
         ["-c", "ATTACH 'w' AS c (TYPE iceberg, TOKEN\n's3cr3t' oops)"],

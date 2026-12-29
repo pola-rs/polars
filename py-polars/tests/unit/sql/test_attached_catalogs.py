@@ -84,15 +84,18 @@ def test_names(server: RestServer) -> None:
     server.create(["ns", "t"], kv([1]))
     server.create(["ns", "sub", "t"], kv([2]))
     server.create(["n s", "x/%é"], kv([3]))
+    server.create(["ns", "a$b"], kv([4]))
     ctx = attached(server)
     assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
     assert keys(ctx, "SELECT k FROM c.ns.sub.t") == [2]
     assert keys(ctx, 'SELECT k FROM c."n s"."x/%é"') == [3]
+    assert keys(ctx, 'SELECT k FROM c.ns."a$b"') == [4]
     assert server.take_log() == [
         CONFIG,
         T,
         "namespaces/ns%1Fsub/tables/t",
         "namespaces/n%20s/tables/x%2F%25%C3%A9",
+        "namespaces/ns/tables/a%24b",
     ]
     ctx.execute("USE c.ns")
     assert keys(ctx, "SELECT k FROM t") == [1]
@@ -104,10 +107,46 @@ def test_names(server: RestServer) -> None:
     with pytest.raises(SQLInterfaceError, match="the same dotted name"):
         ctx.execute('SELECT * FROM c.a.b.t, c."a.b".t')
     ctx.execute("USE c")
+    # Also if the second is no table of the catalog.
+    for sql in ['SELECT * FROM c."ns.t"', 'TABLE c."ns.t"']:
+        with pytest.raises(SQLInterfaceError, match="the same dotted name"):
+            ctx.execute(f"SELECT * FROM c.ns.t UNION ALL {sql}")
     with pytest.raises(SQLInterfaceError, match="relation 't' was not found"):
         ctx.execute("SELECT * FROM t", eager=True)
     with pytest.raises(ComputeError, match="cannot be part of the name of a table"):
         ctx.execute('SELECT * FROM c."..".t', eager=True)
+
+
+def test_local_names_after_use(
+    server: RestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    server.create(["ns", "t.csv"], kv([2]))
+    monkeypatch.chdir(tmp_path)
+    pl.DataFrame({"k": [3]}).write_csv("t.csv")
+    ctx = attached(server)
+    ctx.execute("USE c.ns")
+    assert keys(ctx, "SELECT k FROM 't.csv'") == [3]
+    # The catalog gets no address, which can hold a signature.
+    for sql, message in [
+        ("SELECT * FROM", "was not found"),
+        ("DROP TABLE", "in single quotes is a file"),
+    ]:
+        with pytest.raises(SQLInterfaceError, match=message):
+            ctx.execute(f"{sql} 'https://h/t.parquet?sig={SECRET}'", eager=True)
+    ctx.register("l", pl.LazyFrame({"k": [4]}))
+    sql = "SELECT table_name FROM information_schema.columns"
+    assert ctx.execute(sql, eager=True).rows() == [("l",)]
+    assert server.log == []
+    assert keys(ctx, 'SELECT k FROM "t.csv"') == [2]
+    # The path is also the full name of the table.
+    pl.DataFrame({"k": [5]}).write_csv("c.ns.t.csv")
+    sql = "SELECT k FROM 'c.ns.t.csv' UNION ALL SELECT k FROM c.ns.\"t.csv\""
+    assert keys(ctx, sql) == [2, 5]
+    # Names in single quotes have no position in the parser.
+    pl.DataFrame({"k": [6], "t": [{"k": 7}]}).write_parquet("t.parquet")
+    sql = "SELECT k FROM 't' UNION ALL SELECT t.k FROM 't.parquet'"
+    assert keys(ctx, sql) == [1, 7]
 
 
 def test_one_lookup_per_statement(server: RestServer) -> None:
@@ -359,9 +398,11 @@ def test_signed_metadata_location(server: RestServer) -> None:
     ctx = attached(server)
     assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
     server.table["metadata"] = {"format-version": 99}
-    with pytest.raises(PolarsError, match=r"s3://b/m\.json") as info:
-        ctx.execute("SELECT * FROM c.ns.t", eager=True)
-    assert SECRET not in str(info.value)
+    for address in ["s3://b", f"https://u:{SECRET}@b", f"s3://u:{SECRET}@b"]:
+        server.table["metadata-location"] = f"{address}/m.json?sig={SECRET}#{SECRET}"
+        with pytest.raises(PolarsError, match=r"://b/m\.json") as info:
+            ctx.execute("SELECT * FROM c.ns.t", eager=True)
+        assert SECRET not in str(info.value)
 
 
 @pytest.mark.parametrize(

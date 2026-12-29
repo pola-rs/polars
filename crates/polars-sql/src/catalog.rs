@@ -22,6 +22,7 @@ use crate::show::ShowPattern;
 use crate::sql_expr::order_by_sort_options;
 use crate::sql_visitors::expr_references_any_column;
 use crate::subquery::strip_nested;
+use crate::table_functions::{is_quoted_location, quoted_file};
 use crate::time_travel::{VersionSpec, is_version_part, split_version, with_version};
 use crate::types::map_sql_dtype_to_polars;
 
@@ -1267,6 +1268,37 @@ pub(crate) type RewrittenName = (Vec<String>, Vec<String>);
 /// (its first part's span start), so a table is also known by the name written there.
 pub(crate) type CatalogSpellings = PlHashMap<(u64, u64), Vec<String>>;
 
+/// As `METADATA_TABLES` in Python.
+const METADATA_TABLES: [&str; 14] = [
+    "all_data_files",
+    "all_delete_files",
+    "all_files",
+    "all_manifests",
+    "data_files",
+    "delete_files",
+    "entries",
+    "files",
+    "history",
+    "manifests",
+    "metadata_log_entries",
+    "partitions",
+    "refs",
+    "snapshots",
+];
+
+/// Whether `name` is a metadata table such as `t$snapshots`. Other names can have a `$` too.
+pub(crate) fn is_metadata_table(name: &str) -> bool {
+    name.rsplit_once('$').is_some_and(|(table, kind)| {
+        !table.is_empty() && METADATA_TABLES.contains(&kind.to_lowercase().as_str())
+    })
+}
+
+/// Whether `parts` name `information_schema.columns`, which lists the tables of the context.
+pub(crate) fn is_built_in(parts: &[String]) -> bool {
+    matches!(parts, [schema, table] if schema.eq_ignore_ascii_case("information_schema")
+        && table.eq_ignore_ascii_case("columns"))
+}
+
 /// The position a rewritten name is known by in `CatalogSpellings`.
 pub(crate) fn name_position(name: &ObjectName) -> Option<(u64, u64)> {
     let start = name.0.first()?.as_ident()?.span.start;
@@ -1291,12 +1323,14 @@ pub(crate) fn rewrite_catalog_names(
         cte_scopes: Vec::new(),
         with_stack: Vec::new(),
         rewritten: Vec::new(),
+        unresolved: Vec::new(),
         spellings: CatalogSpellings::default(),
-        desugared: 0,
+        made_up_positions: 0,
     };
     if let ControlFlow::Break(err) = dyn_visit::visit_mut(stmt, &mut rewriter) {
         return Err(err);
     }
+    rewriter.check_unresolved()?;
     Ok((rewriter.rewritten, rewriter.spellings))
 }
 
@@ -1305,6 +1339,13 @@ pub(crate) fn ambiguous_name_error(written: &str, full: &[String]) -> PolarsErro
     polars_err!(
         SQLInterface: "table '{}' refers to catalog table '{}', which is also the name of a registered table, CTE or alias; rename one of them",
         written, display_name(full)
+    )
+}
+
+fn same_dotted_name_error(a: &[String], b: &[String]) -> PolarsError {
+    polars_err!(
+        SQLInterface: "tables {} and {} have the same dotted name, which SQL cannot tell apart",
+        display_name(a), display_name(b)
     )
 }
 
@@ -1343,9 +1384,11 @@ struct Rewriter<R, L> {
     /// The `WITH` clauses of the queries being visited, taken out while their bodies are visited.
     with_stack: Vec<Option<With>>,
     rewritten: Vec<RewrittenName>,
+    /// The names of tables that no catalog gives.
+    unresolved: Vec<Vec<String>>,
     spellings: CatalogSpellings,
-    /// The number of `TABLE x` desugared, which numbers their (made-up) name positions.
-    desugared: u64,
+    /// The number of names with a made-up position: of `TABLE x`, and names in single quotes.
+    made_up_positions: u64,
 }
 
 impl<R, L> Rewriter<R, L>
@@ -1360,13 +1403,10 @@ where
             .any(|cte| cte.eq_ignore_ascii_case(name))
     }
 
-    /// The full name of the catalog table that `parts` refers to: not a CTE or a local table.
-    fn resolve_name(&self, parts: &[String]) -> Option<Vec<String>> {
+    /// Whether `parts` names no built-in table, CTE or local table.
+    fn may_be_catalog_table(&self, parts: &[String]) -> bool {
         let written = parts.join(".");
-        if self.is_cte(&written) || (self.is_local)(&written) {
-            return None;
-        }
-        (self.resolve)(parts)
+        !(is_built_in(parts) || self.is_cte(&written) || (self.is_local)(&written))
     }
 
     /// Record `parts` as referring to the catalog table `full`. Tables are looked up by their
@@ -1385,15 +1425,36 @@ where
             .iter()
             .find(|(_, other)| other.join(".") == key && other != full)
         {
-            polars_bail!(
-                SQLInterface: "catalog tables {} and {} have the same dotted name, which SQL cannot tell apart",
-                display_name(other), display_name(full)
-            );
+            return Err(same_dotted_name_error(other, full));
         }
         if !self.rewritten.iter().any(|(written, _)| written == parts) {
             self.rewritten.push((parts.to_vec(), full.to_vec()));
         }
         Ok(())
+    }
+
+    /// An error if a name that no catalog gives has the dotted name of a catalog table.
+    fn check_unresolved(&self) -> PolarsResult<()> {
+        for parts in &self.unresolved {
+            let key = parts.join(".");
+            let is_same = |full: &[String]| {
+                full.len() == parts.len()
+                    && (full.iter().zip(parts)).all(|(a, b)| a.eq_ignore_ascii_case(b))
+            };
+            if let Some((_, full)) = (self.rewritten.iter())
+                .find(|(_, full)| full.join(".").eq_ignore_ascii_case(&key) && !is_same(full))
+            {
+                return Err(same_dotted_name_error(parts, full));
+            }
+        }
+        Ok(())
+    }
+
+    /// A span that no other name has. Line 0 is never a position in the query text.
+    fn made_up_span(&mut self) -> Span {
+        self.made_up_positions += 1;
+        let at = Location::new(0, self.made_up_positions);
+        Span::new(at, at)
     }
 
     /// Replace `TABLE x` of a catalog table by `SELECT * FROM x`, whose table name the visit
@@ -1411,11 +1472,12 @@ where
                     .chain(&table.table_name)
                     .cloned()
                     .collect();
-                if !parts.is_empty() && self.resolve_name(&parts).is_some() {
-                    // Line 0 is never a position in the query text.
-                    self.desugared += 1;
-                    let at = Location::new(0, self.desugared);
-                    *body = select_star_from(&parts, Span::new(at, at));
+                if parts.is_empty() || !self.may_be_catalog_table(&parts) {
+                    return;
+                }
+                match (self.resolve)(&parts) {
+                    Some(_) => *body = select_star_from(&parts, self.made_up_span()),
+                    None => self.unresolved.push(parts),
                 }
             },
             _ => {},
@@ -1500,9 +1562,13 @@ where
                 SQLInterface: "invalid table name {}", name
             ));
         }
-        let written = parts.join(".");
-        if self.is_cte(&written) || (self.is_local)(&written) {
+        // A path in single quotes is a file, also with a default catalog.
+        if quoted_file(name).is_some() || !self.may_be_catalog_table(&parts) {
             // a time travel clause is refused where the table is read
+            return ControlFlow::Continue(());
+        }
+        if is_quoted_location(name) {
+            self.unresolved.push(parts);
             return ControlFlow::Continue(());
         }
         let spec = match version
@@ -1524,14 +1590,20 @@ where
             if let Err(err) = self.record(&key, &full) {
                 return ControlFlow::Break(err);
             }
-            let span = name.0[0]
+            let mut span = name.0[0]
                 .as_ident()
                 .map_or_else(Span::empty, |ident| ident.span);
+            // The parser gives no position to a name in single quotes.
+            if span == Span::empty() {
+                span = self.made_up_span();
+            }
+            *name = object_name(&full, span);
             if let Some(position) = name_position(name) {
                 self.spellings.insert(position, parts);
             }
-            *name = object_name(&full, span);
             *version = None;
+        } else {
+            self.unresolved.push(parts);
         }
         ControlFlow::Continue(())
     }

@@ -262,8 +262,9 @@ impl RestCatalog {
             || defaults.has_credentials
             || !credentials.is_empty();
         let metadata = Bytes::copy_from_slice(answer.metadata.get().as_bytes());
+        let location = answer.metadata_location.as_deref().map(without_secrets);
         Ok(PinnedTable::Iceberg {
-            metadata_location: match answer.metadata_location.as_deref().map(without_query) {
+            metadata_location: match location.as_deref() {
                 None | Some("") => PlRefPath::new(format!("{ident}.metadata.json")),
                 Some(location) => PlRefPath::new(location),
             },
@@ -298,8 +299,10 @@ impl RestCatalog {
                 },
             }
             tokio::time::sleep(backoff).await;
-            backoff = Duration::from_secs_f64(backoff.as_secs_f64() * self.retry.backoff.base)
-                .min(self.retry.backoff.max_backoff);
+            // The environment gives the base, which may be negative or huge.
+            let max = self.retry.backoff.max_backoff;
+            backoff = Duration::try_from_secs_f64(backoff.as_secs_f64() * self.retry.backoff.base)
+                .map_or(max, |backoff| backoff.min(max));
         }
         unreachable!()
     }
@@ -431,9 +434,21 @@ fn origin(url: &Url) -> Option<String> {
         .map(|origin| origin.ascii_serialization())
 }
 
-/// `location` without its query and fragment, which may hold a signature. Errors show the rest.
-fn without_query(location: &str) -> &str {
-    location.split(['?', '#']).next().unwrap_or_default()
+/// `location` without its user info, query and fragment, which may hold a secret. Errors show the
+/// rest.
+fn without_secrets(location: &str) -> String {
+    let location = location.split(['?', '#']).next().unwrap_or_default();
+    if let Some((scheme, rest)) = location.split_once("://") {
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        // On Azure, the part before the `@` is the container.
+        let is_azure = ["az", "abfs", "abfss", "wasb", "wasbs"].contains(&scheme);
+        if let Some((user, host)) = host.rsplit_once('@')
+            && (!is_azure || user.contains(':'))
+        {
+            return format!("{scheme}://{host}{path}");
+        }
+    }
+    location.to_string()
 }
 
 fn is_aws(endpoint: &str) -> bool {
@@ -449,6 +464,12 @@ fn is_aws(endpoint: &str) -> bool {
 /// Whether `text` has a character that a URL parser drops, or that ends the path.
 fn has_special_char(text: &str) -> bool {
     text.contains(['?', '#', '\\']) || text.chars().any(char::is_control)
+}
+
+/// Whether a URL parser leaves `text` in a path as it is.
+fn is_kept_in_path(text: &str) -> bool {
+    let path = format!("/a{text}a");
+    Url::parse(&format!("http://h{path}")).is_ok_and(|url| url.as_str()[8..] == path)
 }
 
 /// Joins the parts of a namespace in a request.
@@ -467,7 +488,7 @@ impl Separator {
         match percent_decode_str(encoded).decode_utf8() {
             Ok(decoded)
                 if is_encoded
-                    && !has_special_char(encoded)
+                    && is_kept_in_path(encoded)
                     && !decoded.is_empty()
                     && !decoded.contains(['/', '?', '#', '\\']) =>
             {
@@ -490,17 +511,19 @@ impl Separator {
                 ComputeError: "'{part}' cannot be part of the name of a table in this catalog"
             );
         }
-        // The server splits the joined parts, which must not give another namespace.
+        let encode = |part: &PlSmallStr| utf8_percent_encode(part, URL_ENCODE_CHARSET).to_string();
+        let encoded: Vec<String> = ident.namespace.iter().map(encode).collect();
+        let namespace = encoded.join(&self.encoded);
+        // The server splits the joined parts, before or after it decodes them, which must not give
+        // another namespace.
         let joined = ident.namespace.join(self.decoded.as_str());
         polars_ensure!(
             joined.split(self.decoded.as_str()).eq(ident.namespace.iter().map(|part| part.as_str()))
+                && namespace.split(&self.encoded).eq(encoded.iter().map(|part| part.as_str()))
                 && !ident.namespace.iter().any(|part| part.contains('\x1F')),
             ComputeError: "the namespace '{}' cannot be named in this catalog, which separates its parts with '{}'",
             ident.namespace.join(".").escape_debug(), self.decoded.escape_debug()
         );
-        let encode = |part: &PlSmallStr| utf8_percent_encode(part, URL_ENCODE_CHARSET).to_string();
-        let namespace: Vec<String> = ident.namespace.iter().map(encode).collect();
-        let namespace = namespace.join(&self.encoded);
         Ok(format!(
             "namespaces/{namespace}/tables/{}",
             encode(&ident.name)
@@ -528,6 +551,8 @@ mod tests {
         // The namespace is split at the separator, the name of the table is not.
         assert!(path(Some("."), &["a.b", "t"]).is_err());
         assert!(path(Some("."), &["a\x1Fb", "t"]).is_err());
+        assert!(path(Some("20"), &["a b", "t"]).is_err());
+        assert!(path(Some(" "), &["a", "b", "t"]).is_err());
         assert!(path(Some("__"), &["a_", "b", "t"]).is_err());
         let encoded = path(Some("__"), &["a", "_b", "t__u"]).unwrap();
         assert_eq!(encoded, "namespaces/a___b/tables/t__u");

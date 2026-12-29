@@ -4778,6 +4778,28 @@ def table_rows(catalog: CountingCatalog, *identifier: str) -> list[tuple[Any, ..
 
 
 @pytest.mark.write_disk
+def test_local_names_are_no_catalog_tables(
+    lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ctx = lake_ctx(lake)
+    ctx.execute('CREATE TABLE "t.csv" AS SELECT 1 AS k')
+    pl.DataFrame({"k": [2]}).write_csv("t.csv")
+    assert ctx.execute("SELECT k FROM 't.csv'", eager=True).item() == 2
+    for statement in [
+        "INSERT INTO 't.csv' VALUES (3)",
+        "DELETE FROM 't.csv' WHERE k = 1",
+        "DROP TABLE 't.csv'",
+        "CREATE TABLE 'new.csv' AS SELECT 1 AS k",
+    ]:
+        with pytest.raises(SQLInterfaceError, match="in single quotes is a file"):
+            ctx.execute(statement)
+    with pytest.raises(SQLInterfaceError, match="cannot be changed"):
+        ctx.execute("DROP TABLE information_schema.columns")
+    assert table_rows(lake, "tpch", "t.csv") == [(1,)]
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize("name", ["lake.tpch.lineitem", "tpch.lineitem", "lineitem"])
 def test_insert_catalog_table(lake: CountingCatalog, name: str) -> None:
     ctx = lake_ctx(lake)

@@ -57,8 +57,9 @@ use crate::catalog::{
     MergeSourcePlan, Owner, PartitionOverwrite, RewrittenName, alter_table_column,
     alter_table_properties, ambiguous_name_error, call_parts, create_schema_options,
     create_table_columns, create_table_options, create_table_partitioning, display_name,
-    hint_unsupported_part, name_parts, name_position, partition_entries, refuse_at_alias,
-    refuse_at_name, rewrite_catalog_names, set_partitioning, set_sort_order, table_name_parts,
+    hint_unsupported_part, is_built_in, is_metadata_table, name_parts, name_position,
+    partition_entries, refuse_at_alias, refuse_at_name, rewrite_catalog_names, set_partitioning,
+    set_sort_order, table_name_parts,
 };
 use crate::copy::{self, CopyToStdout};
 use crate::dyn_visit::{self, visit_expressions, visit_expressions_mut};
@@ -107,7 +108,10 @@ use crate::subquery::{
     is_correlated_subquery, quantified_as_exists, row_indexed_once,
 };
 use crate::subquery_pull_up::{NESTED_PREFIX, builtin_aggregate_call, select_values};
-use crate::table_functions::{PolarsTableFunctions, expand_home_dir, path_cloud_options};
+use crate::table_functions::{
+    PolarsTableFunctions, expand_home_dir, is_quoted_location, path_cloud_options, quoted_file,
+    quoted_path,
+};
 use crate::time_travel::{
     VersionSpec, is_version_part, refuse_write_versions, split_version, take_write_version,
     unversioned_key, with_version,
@@ -959,6 +963,7 @@ impl SQLContext {
             return Ok(None);
         };
         if let Some(table) = self.catalogs.resolve(&parts) {
+            check_is_no_local_read(name)?;
             refuse_at_name(name)?;
             return Ok(Some(table));
         }
@@ -1176,7 +1181,7 @@ impl SQLContext {
             };
             let (name, namespace) = table.identifier.split_last().unwrap();
             polars_ensure!(
-                !name.contains('$'),
+                !is_metadata_table(name),
                 SQLInterface: "catalog '{}' has no metadata tables such as '{}'", table.catalog, name
             );
             let table_ref = TableRef {
@@ -2895,16 +2900,21 @@ impl SQLContext {
     }
 
     fn get_table_unaliased(&self, name: &str) -> PolarsResult<Option<LazyFrame>> {
+        if let Some(lf) = self.get_local_table(name)? {
+            return Ok(Some(lf));
+        }
+        Ok(get_ignoring_case(&self.catalog_tables, name)?.cloned())
+    }
+
+    /// The frame of the CTE, registered table or view `name`.
+    fn get_local_table(&self, name: &str) -> PolarsResult<Option<LazyFrame>> {
         if let Some(lf) = get_ignoring_case(&self.cte_map, name)? {
             return Ok(Some(lf.clone()));
         }
         if let Some(lf) = self.table_map.read().unwrap().get_ignoring_case(name)? {
             return Ok(Some(lf.clone()));
         }
-        if let Some(lf) = self.get_view(name)? {
-            return Ok(Some(lf));
-        }
-        Ok(get_ignoring_case(&self.catalog_tables, name)?.cloned())
+        self.get_view(name)
     }
 
     /// The file at the path that a name in single quotes gives, unless it is read as a table.
@@ -2931,13 +2941,8 @@ impl SQLContext {
         &self,
         name: &'a ObjectName,
     ) -> PolarsResult<Option<&'a str>> {
-        Ok(match quoted_path(name) {
-            Some(path)
-                if PolarsTableFunctions::reads_path(path)
-                    && self.get_table_unaliased(path)?.is_none() =>
-            {
-                Some(path)
-            },
+        Ok(match quoted_file(name) {
+            Some(path) if self.get_local_table(path)?.is_none() => Some(path),
             _ => None,
         })
     }
@@ -4572,6 +4577,7 @@ impl SQLContext {
             if self.registered_table_key(&tbl)?.is_some() {
                 continue;
             }
+            check_is_no_local_read(name)?;
             refuse_at_name(name)?;
             polars_ensure!(
                 names.len() == 1,
@@ -4651,6 +4657,7 @@ impl SQLContext {
         let Some(table) = name_parts(name).and_then(|parts| self.catalogs.resolve(&parts)) else {
             return Ok(None);
         };
+        check_is_no_local_read(name)?;
         refuse_at_name(name)?;
         Ok(Some((tbl, table)))
     }
@@ -10606,17 +10613,6 @@ fn expand_exprs(expr: Expr, schema: &Arc<Schema>) -> Vec<Expr> {
     }
 }
 
-/// The text of a name that is one part in single quotes.
-fn quoted_path(name: &ObjectName) -> Option<&str> {
-    match name.0.as_slice() {
-        [part] => part
-            .as_ident()
-            .filter(|ident| ident.quote_style == Some('\''))
-            .map(|ident| ident.value.as_str()),
-        _ => None,
-    }
-}
-
 /// Render an `ObjectName` (dot-separated identifier parts) back to a string.
 pub(crate) fn object_name_to_string(name: &ObjectName) -> String {
     name.0
@@ -10705,6 +10701,20 @@ pub(crate) fn rename_items(options: &WildcardAdditionalOptions) -> &[IdentWithAl
         Some(RenameSelectItem::Multiple(renames)) => renames,
         None => &[],
     }
+}
+
+/// Refuse a change of a catalog table by a name that a read does not look up in the catalog.
+fn check_is_no_local_read(name: &ObjectName) -> PolarsResult<()> {
+    // The path is not shown, as a URL can hold a secret.
+    polars_ensure!(
+        !is_quoted_location(name),
+        SQLInterface: "a path in single quotes is a file; write a catalog table of that name in double quotes"
+    );
+    polars_ensure!(
+        !name_parts(name).is_some_and(|parts| is_built_in(&parts)),
+        SQLInterface: "`information_schema.columns` cannot be changed; write the full name for a catalog table"
+    );
+    Ok(())
 }
 
 fn is_information_schema_columns(name: &str) -> bool {
