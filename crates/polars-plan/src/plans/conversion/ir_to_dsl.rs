@@ -1134,6 +1134,12 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         #[cfg(feature = "log")]
         IF::Log => F::Log,
         #[cfg(feature = "log")]
+        IF::Ln => F::Ln,
+        #[cfg(feature = "log")]
+        IF::Log2 => F::Log2,
+        #[cfg(feature = "log")]
+        IF::Log10 => F::Log10,
+        #[cfg(feature = "log")]
         IF::Log1p => F::Log1p,
         #[cfg(feature = "log")]
         IF::Exp => F::Exp,

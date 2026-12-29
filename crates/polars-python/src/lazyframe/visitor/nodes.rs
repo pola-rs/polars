@@ -35,7 +35,7 @@ fn check_sink_supported(payload: &SinkTypeIR) -> PyResult<()> {
     let file_format = match payload {
         SinkTypeIR::File(options) => &options.file_format,
         SinkTypeIR::Partitioned(options) => &options.file_format,
-        SinkTypeIR::Memory | SinkTypeIR::Callback(_) => return Ok(()),
+        SinkTypeIR::Memory { .. } | SinkTypeIR::Callback(_) => return Ok(()),
     };
     match file_format {
         #[cfg(feature = "parquet")]

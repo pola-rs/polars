@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use polars_core::error::{PolarsResult, polars_ensure, polars_err};
 use polars_core::schema::Schema;
 use polars_io::cloud::CloudOptions;
+use polars_utils::arena::{Arena, Node};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::dsl::DslPlan;
+use crate::plans::AExpr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum_macros::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -55,6 +57,9 @@ pub struct ScanRequest<'a> {
     pub limit: Option<usize>,
     /// All columns if `None`.
     pub projection: Option<&'a [PlSmallStr]>,
+    /// The filter, or a part of it, as [`PruningFilterFn`] gives it. Never with a limit. A provider
+    /// may weaken or drop it, never strengthen it, and plans only from the table and this text.
+    pub filter: Option<&'a str>,
     /// The columns of the filter, to return statistics for.
     pub filter_columns: Option<&'a [PlSmallStr]>,
     /// Other columns to return statistics for.
@@ -70,23 +75,43 @@ pub struct ScanResponse {
 pub type OpenTableFn =
     fn(&PinnedTable, &TableOpenOptions) -> PolarsResult<Arc<dyn TableScanProvider>>;
 
-static OPEN_ICEBERG: OnceLock<OpenTableFn> = OnceLock::new();
+/// A filter over columns of the schema as unbound text in the format's standard meaning. It holds
+/// for every row that the filter keeps, and may hold for more. Equal texts mean the same for a
+/// table. `None` if no part can be translated. No IO.
+pub type PruningFilterFn = fn(Node, &Arena<AExpr>, &Schema) -> Option<String>;
+
+/// What a table format implements outside of this crate.
+pub struct TableFormatFns {
+    pub open: OpenTableFn,
+    pub pruning_filter: PruningFilterFn,
+}
+
+static ICEBERG: OnceLock<TableFormatFns> = OnceLock::new();
 
 impl TableFormat {
-    fn open_fn(self) -> &'static OnceLock<OpenTableFn> {
+    fn fns(self) -> &'static OnceLock<TableFormatFns> {
         match self {
-            Self::Iceberg => &OPEN_ICEBERG,
+            Self::Iceberg => &ICEBERG,
         }
     }
 
-    /// Returns `false` if a function was set already, which is kept.
+    /// Returns `false` if the functions were set already, which are kept.
     #[must_use]
-    pub fn set_open_fn(self, open: OpenTableFn) -> bool {
-        self.open_fn().set(open).is_ok()
+    pub fn set_fns(self, fns: TableFormatFns) -> bool {
+        self.fns().set(fns).is_ok()
     }
 
     pub fn can_open(self) -> bool {
-        self.open_fn().get().is_some()
+        self.fns().get().is_some()
+    }
+
+    pub(crate) fn pruning_filter(
+        self,
+        filter: Node,
+        arena: &Arena<AExpr>,
+        schema: &Schema,
+    ) -> Option<String> {
+        (self.fns().get()?.pruning_filter)(filter, arena, schema)
     }
 }
 
@@ -152,7 +177,7 @@ impl TableDataset {
 
     fn open_impl(&self) -> PolarsResult<Arc<dyn TableScanProvider>> {
         let format: &str = self.format.into();
-        let open = self.format.open_fn().get().ok_or_else(
+        let fns = self.format.fns().get().ok_or_else(
             || polars_err!(ComputeError: "this process cannot read {format} tables: {}", self.path),
         )?;
         let table = match self.format {
@@ -160,7 +185,7 @@ impl TableDataset {
                 metadata_location: self.path.clone(),
             },
         };
-        open(&table, &self.options)
+        (fns.open)(&table, &self.options)
     }
 
     /// `expected` is the schema that the query was planned with.
@@ -221,11 +246,12 @@ mod tests {
     #[test]
     fn open_and_plan() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        assert!(TableFormat::Iceberg.set_open_fn(|_, _| {
-            match CALLS.fetch_add(1, Ordering::Relaxed) {
+        assert!(TableFormat::Iceberg.set_fns(TableFormatFns {
+            open: |_, _| match CALLS.fetch_add(1, Ordering::Relaxed) {
                 0 => polars_bail!(ComputeError: "no access"),
                 _ => Ok(Arc::new(Table)),
-            }
+            },
+            pruning_filter: |_, _, _| None,
         }));
         let table = TableDataset::iceberg(PlRefPath::new("s3://b/t"), TableOpenOptions::default());
 
@@ -238,6 +264,7 @@ mod tests {
         let request = ScanRequest {
             limit: None,
             projection: None,
+            filter: None,
             filter_columns: None,
             statistics_columns: None,
         };

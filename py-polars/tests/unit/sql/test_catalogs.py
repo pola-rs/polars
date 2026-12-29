@@ -5755,11 +5755,12 @@ def test_delete_catalog_table_types(lake: CountingCatalog) -> None:
     assert keys() == [1, None]
     ctx.execute("DELETE FROM typed WHERE ts = '2023-01-01 00:00:00'")
     assert keys() == [1, None]
-    # a timestamp without a time zone fails as in a SELECT
-    with pytest.raises(pl.exceptions.SchemaError):
-        ctx.execute("DELETE FROM typed WHERE ts = TIMESTAMP '2024-01-01 00:00:00'")
+    # a timestamp without a time zone is in UTC, as in a SELECT
+    ctx.execute("DELETE FROM typed WHERE ts <> TIMESTAMP '2024-01-01 00:00:00'")
     assert keys() == [1, None]
-    ctx.execute("DELETE FROM typed WHERE f < 1.0")
+    ctx.execute(
+        "DELETE FROM typed WHERE ts = TIMESTAMP '2024-01-01 00:00:00' AND f < 1.0"
+    )
     assert keys() == [None]
     # a reason of the conversion itself
     with pytest.raises(SQLInterfaceError, match=re.escape("`st.a = 1`: nested field")):
@@ -7640,6 +7641,48 @@ def test_merge_catalog_table_key_filter_kinds(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_write_catalog_table_map_keys_of_other_time_zone(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE tm (k BIGINT, m MAP(TIMESTAMP, BIGINT))")
+    ts = "TIMESTAMPTZ '2020-01-01'"
+    ctx.execute(f"INSERT INTO tm SELECT 1, MAP {{{ts}: 1}}")
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 1)])]
+    ctx.execute(f"UPDATE tm SET m = MAP {{{ts}: 2}}")
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 2)])]
+    ctx.execute(
+        f"MERGE INTO tm USING (SELECT 1 AS k, MAP {{{ts}: 3::BIGINT}} AS m) s "
+        "ON tm.k = s.k WHEN MATCHED THEN UPDATE SET m = s.m"
+    )
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 3)])]
+
+    ctx.execute("CREATE TABLE ts (m MAP(STRUCT<at TIMESTAMP, l TIMESTAMP[]>, BIGINT))")
+    ctx.execute(f"INSERT INTO ts SELECT MAP {{{{'at': {ts}, 'l': [{ts}]}}: 1}}")
+    day = datetime(2020, 1, 1)
+    assert table_rows(lake, "tpch", "ts") == [([({"at": day, "l": [day]}, 1)],)]
+
+    # a map in the key
+    for name, dtype, key, expected in (
+        ("mm", "MAP(TIMESTAMP, INT)", f"MAP {{{ts}: 1}}", [(day, 1)]),
+        ("mv", "MAP(INT, TIMESTAMP)", f"MAP {{1: {ts}}}", [(1, day)]),
+        (
+            "ms",
+            "STRUCT<m MAP(TIMESTAMP, INT)>",
+            f"{{'m': MAP {{{ts}: 1}}}}",
+            {"m": [(day, 1)]},
+        ),
+    ):
+        ctx.execute(f"CREATE TABLE {name} (m MAP({dtype}, INT))")
+        ctx.execute(f"INSERT INTO {name} SELECT MAP {{{key}: 2}}")
+        assert table_rows(lake, "tpch", name) == [([(expected, 2)],)]
+
+    ctx.execute("CREATE TABLE tn (k BIGINT, s STRUCT<m MAP(TIMESTAMP, BIGINT)>)")
+    ctx.execute(f"INSERT INTO tn SELECT 1, {{'m': MAP {{{ts}: 1}}}}")
+    assert table_rows(lake, "tpch", "tn") == [(1, {"m": [(day, 1)]})]
+    ctx.execute(f"UPDATE tn SET s = {{'m': MAP {{{ts}: 2}}}}")
+    assert table_rows(lake, "tpch", "tn") == [(1, {"m": [(day, 2)]})]
+
+
+@pytest.mark.write_disk
 def test_merge_registered_frame_refused(lake: CountingCatalog) -> None:
     ctx = merge_ctx(lake)
     with pytest.raises(SQLInterfaceError, match="supported only for catalog tables"):
@@ -7683,6 +7726,18 @@ def test_merge_catalog_table_key_filter(lake: CountingCatalog) -> None:
     narrow = pl.Schema({"k": pl.Int8, "v": pl.String})
     big = pl.DataFrame({"a": [1000]})
     assert _merge_key_filter(big, [("k", pl.col("a"))], table, narrow) == AlwaysFalse()
+    # a timestamp narrows a column of another time zone, but not of another unit
+    table = lake.create_table(
+        ("tpch", "times"), schema=pl.Schema({"k": pl.Datetime("us")}).to_arrow()
+    )
+    now = pl.DataFrame({"a": [datetime(2020, 1, 1)]})
+    key = pl.col("a").cast(pl.Datetime("us", "UTC"))
+    target = pl.Schema({"k": pl.Datetime("us")})
+    row_filter = _merge_key_filter(now, [("k", key)], table, target)
+    assert row_filter == _merge_key_filter(now, [("k", pl.col("a"))], table, target)
+    assert row_filter != AlwaysTrue()
+    key = pl.col("a").cast(pl.Datetime("ns", "UTC"))
+    assert _merge_key_filter(now, [("k", key)], table, target) == AlwaysTrue()
 
 
 @pytest.mark.write_disk

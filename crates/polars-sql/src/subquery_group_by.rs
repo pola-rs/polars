@@ -43,7 +43,6 @@ impl Inner<'_> {
             SQLExpr::Identifier(ident) => self.schema.contains(&ident.value),
             SQLExpr::CompoundIdentifier(parts) => {
                 match_qualifier(parts, self.names.iter()).is_some()
-                    || self.schema.contains(&parts[0].value)
             },
             _ => false,
         }

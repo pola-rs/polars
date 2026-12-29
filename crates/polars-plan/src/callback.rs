@@ -284,7 +284,7 @@ impl<Args: PlanCallbackArgs, Out: PlanCallbackOut> PlanCallback<Args, Out> {
         match self {
             #[cfg(feature = "python")]
             Self::Python(pyfn) => polars_core::runtime::ASYNC.block_in_place(|| {
-                pyo3::Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     let out = Out::from_pyany(pyfn.call1(py, (args.into_pyany(py)?,))?, py)?;
                     Ok(out)
                 })

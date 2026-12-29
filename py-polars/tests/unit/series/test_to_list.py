@@ -26,5 +26,5 @@ def test_to_list(s: pl.Series) -> None:
 
 def test_series_to_list_out_of_range_datetime() -> None:
     s = pl.Series([datetime.datetime(9999, 12, 31)]).dt.offset_by("1d")
-    with pytest.raises(ValueError, match="year"):
+    with pytest.raises(ValueError, match="datetime out of range"):
         s.to_list()

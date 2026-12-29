@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import polars as pl
-from polars.exceptions import SchemaError, ShapeError
+from polars.exceptions import ComputeError, SchemaError, ShapeError
 from polars.testing import assert_frame_equal, assert_series_equal
 
 
@@ -376,3 +376,102 @@ def test_shift_fill_value_datetime_literal_time_unit_31073(
         out = s.shift(1, fill_value=fill)
     expected = pl.Series("a", [fill, datetime(2020, 1, 1)], dtype=pl.Datetime("ms"))
     assert_series_equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pl.Series([1, 2, None, 4, 5, 6]),
+        pl.Series(["a", None, "a string of more than 12 bytes", "d", "e", "f"]),
+        pl.Series([True, None, False, True, True, False]),
+        pl.Series([[1], [], None, [4, 5], [None], [6]]),
+        pl.Series([{"x": 1}, None, {"x": None}, {"x": 4}, {"x": 5}, {"x": 6}]),
+        pl.Series(["a", "b", None, "a", "b", "a"], dtype=pl.Categorical),
+    ],
+    ids=lambda s: str(s.dtype.base_type()),
+)
+@pytest.mark.parametrize("n", [0, 1, -1, 2, -2, 5, -5, 2**63 - 1, -(2**63)])
+def test_shift_in_groups(values: pl.Series, n: int) -> None:
+    def shifted(v: list[Any], n: int) -> list[Any]:
+        k = min(abs(n), len(v))
+        return [None] * k + v[: len(v) - k] if n >= 0 else v[k:] + [None] * k
+
+    groups = ["b", "a", "b", "b", "c", "a"]
+    df = pl.DataFrame({"g": groups, "v": values})
+    v = values.to_list()
+    per_group = {
+        g: shifted([x for x, y in zip(v, groups, strict=True) if y == g], n)
+        for g in "abc"
+    }
+    out = df.group_by("g", maintain_order=True).agg(pl.col("v").shift(n))
+    assert out.schema["v"] == pl.List(values.dtype)
+    assert dict(out.iter_rows()) == per_group
+
+    rows = {g: iter(x) for g, x in per_group.items()}
+    out_over = df.select(pl.col("v").shift(n).over("g"))["v"]
+    assert out_over.dtype == values.dtype
+    assert out_over.to_list() == [next(rows[g]) for g in groups]
+
+
+def test_shift_in_groups_n_per_group() -> None:
+    df = pl.DataFrame({"g": [1, 1, 1, 2, 2, 3], "v": [1, 2, 3, 4, 5, 6]})
+    gb = df.group_by("g", maintain_order=True)
+    assert gb.agg(pl.col("v").shift(pl.col("g").first() - 2))["v"].to_list() == [
+        [2, 3, None],
+        [4, 5],
+        [None],
+    ]
+    # Some groups are empty after the filter.
+    assert gb.agg(pl.col("v").filter(pl.col("v") > 3).shift(1))["v"].to_list() == [
+        [],
+        [None, 4],
+        [None],
+    ]
+    assert gb.agg(
+        literal=pl.lit(5).shift(0), agg=pl.col("v").sum().shift(1)
+    ).rows() == [(1, 5, None), (2, 5, None), (3, 5, None)]
+    with pytest.raises(ComputeError, match="must not be null"):
+        gb.agg(pl.col("v").shift(pl.lit(None, dtype=pl.Int64)))
+    gathered = pl.col("v").gather(pl.col("g"), null_on_oob=True)
+    assert df.clear().group_by("g").agg(gathered.shift(1)).schema == {
+        "g": pl.Int64,
+        "v": pl.List(pl.Int64),
+    }
+
+
+def test_shift_series_literal_in_groups() -> None:
+    gb = pl.DataFrame({"g": [1, 1, 2]}).group_by("g", maintain_order=True)
+    out = gb.agg(
+        many=pl.lit(pl.Series([1, 2, 3])).shift(1),
+        one=pl.lit(pl.Series([1])).shift(0),
+        empty=pl.lit(pl.Series([], dtype=pl.Int64)).shift(1),
+    )
+    assert out.rows() == [(g, [None, 1, 2], [1], []) for g in (1, 2)]
+
+
+def test_shift_list_scalar_in_groups() -> None:
+    df = pl.DataFrame({"g": [1, 1], "s": [{"x": [1, 2]}, {"x": [3, 4]}]})
+    out = df.group_by("g").agg(
+        pl.col("s").first().struct.with_fields(pl.field("x").shift(1))
+    )
+    assert out.rows() == [(1, {"x": None})]
+
+
+def test_shift_in_groups_fast_explode() -> None:
+    gb = pl.DataFrame({"g": [1, 1, 2], "v": [1, 2, 3]}).group_by("g")
+    out = gb.agg(
+        shift=pl.col("v").shift().abs().shift(),
+        gather=pl.col("v").gather(pl.int_range(pl.len())),
+        empty=pl.col("v").filter(pl.col("v") < 3).shift(),
+    )
+    assert out["shift"].flags["FAST_EXPLODE"]
+    assert out["gather"].flags["FAST_EXPLODE"]
+    assert not out["empty"].flags["FAST_EXPLODE"]
+
+
+def test_shift_object_over() -> None:
+    df = pl.DataFrame(
+        {"g": [1, 1, 2], "v": pl.Series([{1}, {2}, {3}], dtype=pl.Object)}
+    )
+    out = df.select(pl.col("v").shift(1).over("g"))
+    assert out["v"].to_list() == [None, {1}, None]

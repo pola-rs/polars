@@ -2845,10 +2845,15 @@ def sql_expr(sql: str | Sequence[str]) -> Expr | list[Expr]:
     │ 1   ┆ 1   ┆ 1     │
     └─────┴─────┴───────┘
     """
+    from polars.io.cloud.credential_provider._builder import (
+        _default_credential_provider,
+    )
+
+    default_credential_provider = _default_credential_provider()
     if isinstance(sql, str):
-        return wrap_expr(plr.sql_expr(sql))
+        return wrap_expr(plr.sql_expr(sql, default_credential_provider))
     else:
-        return [wrap_expr(plr.sql_expr(q)) for q in sql]
+        return [wrap_expr(plr.sql_expr(q, default_credential_provider)) for q in sql]
 
 
 @unstable()

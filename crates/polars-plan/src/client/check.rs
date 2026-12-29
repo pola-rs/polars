@@ -36,7 +36,7 @@ pub(super) fn assert_cloud_eligible(dsl: &DslPlan) -> PolarsResult<()> {
             },
             DslPlan::Sink { payload, .. } => {
                 match payload {
-                    SinkType::Memory => {
+                    SinkType::Memory { .. } => {
                         return ineligible_error("contains memory sink");
                     },
                     SinkType::Callback(_) => {},

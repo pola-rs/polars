@@ -528,6 +528,7 @@ fn deferred_context_change_error() {
         query: Arc::new("TRUNCATE df".to_string()),
         relations: vec![("df".into(), df.logical_plan)],
         catalog_tables: vec![],
+        default_credential_provider: None,
         // as after deserialization
         cached_stmt: Default::default(),
     };

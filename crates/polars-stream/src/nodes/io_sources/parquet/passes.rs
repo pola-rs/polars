@@ -1,5 +1,35 @@
 //! Which predicate columns to decode in each pass over a row group.
 
+use std::sync::{Arc, Mutex};
+
+use polars_utils::aliases::PlHashMap;
+use polars_utils::pl_str::PlSmallStr;
+
+/// The names of the predicate columns, and whether the rest of the predicate reads other fields.
+pub(super) type PassesKey = (Vec<PlSmallStr>, bool);
+
+/// The predicate columns decoded in each pass, replanned after every row group.
+pub(super) type Passes = Mutex<Arc<Vec<Vec<usize>>>>;
+
+/// The passes of the files in a scan. Files with the same key share them, so that a file starts
+/// with the order measured on the files before it.
+#[derive(Clone, Default)]
+pub struct ScanPasses(Arc<Mutex<PlHashMap<PassesKey, Arc<Passes>>>>);
+
+impl ScanPasses {
+    pub(super) fn get_or_insert_with(
+        &self,
+        key: PassesKey,
+        init: impl FnOnce() -> Passes,
+    ) -> Arc<Passes> {
+        let mut passes = self.0.lock().unwrap();
+        passes
+            .entry(key)
+            .or_insert_with(|| Arc::new(init()))
+            .clone()
+    }
+}
+
 /// Above this share of rows kept by a pass, the next pass is merged into it.
 const STAGED_MAX_KEPT_PERCENT: usize = 85;
 

@@ -66,7 +66,7 @@ fn post_opt_callback(
     lp_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
 ) -> PolarsResult<()> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let nt = NodeTraverser::new(root, std::mem::take(lp_arena), std::mem::take(expr_arena));
 
         // Get a copy of the arenas.
@@ -294,7 +294,7 @@ impl PyLazyFrame {
         if let Some(lambda) = with_schema_modify {
             let f = |schema: Schema| {
                 let iter = schema.iter_names().map(|s| s.as_str());
-                Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     let names = PyList::new(py, iter).unwrap();
 
                     let out = lambda.call1(py, (names,)).expect("python function failed");
@@ -581,19 +581,23 @@ impl PyLazyFrame {
     }
 
     fn describe_plan(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_plan())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_plan())
     }
 
     fn describe_optimized_plan(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_optimized_plan())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_optimized_plan())
     }
 
     fn describe_plan_tree(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_plan_tree())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_plan_tree())
     }
 
     fn describe_optimized_plan_tree(&self, py: Python) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().describe_optimized_plan_tree())
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.describe_optimized_plan_tree())
     }
 
     /// Optimize and return retained `(source index, row group count)` pairs for tests,
@@ -630,12 +634,14 @@ impl PyLazyFrame {
     }
 
     fn to_dot(&self, py: Python<'_>, optimized: bool) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().to_dot(optimized))
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.to_dot(optimized))
     }
 
     #[cfg(feature = "streaming")]
     fn to_dot_streaming_phys(&self, py: Python, optimized: bool) -> PyResult<String> {
-        py.enter_polars(|| self.ldf.read().to_dot_streaming_phys(optimized))
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.to_dot_streaming_phys(optimized))
     }
 
     fn sort(
@@ -763,7 +769,7 @@ impl PyLazyFrame {
                     .map(PyDataFrame::new)
                     .map_err(PyPolarsErr::from);
 
-                Python::attach(|py| match result {
+                polars_utils::python_stack::attach(|py| match result {
                     Ok(df) => {
                         lambda.call1(py, (df,)).map_err(|err| err.restore(py)).ok();
                     },
@@ -990,6 +996,12 @@ impl PyLazyFrame {
         })
         .map(Into::into)
         .map_err(Into::into)
+    }
+
+    pub fn sink_memory(&self, py: Python<'_>, maintain_order: bool) -> PyResult<PyLazyFrame> {
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.sink_memory(maintain_order))
+            .map(Into::into)
     }
 
     #[pyo3(signature = (function, maintain_order, chunk_size))]
@@ -1642,7 +1654,10 @@ impl PyLazyFrame {
     }
 
     fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let schema = py.enter_polars(|| self.ldf.write().collect_schema())?;
+        // Planning can call into Python, so don't hold the lock while waiting for the GIL.
+        let mut ldf = self.ldf.read().clone();
+        let schema = py.enter_polars(|| ldf.collect_schema())?;
+        *self.ldf.write() = ldf;
 
         let schema_dict = PyDict::new(py);
         schema.iter_fields().for_each(|fld| {

@@ -370,7 +370,9 @@ pub fn optimize(
                     if !matches!(ir_arena.get(*root), IR::Sink { .. }) {
                         *root = ir_arena.add(IR::Sink {
                             input: *root,
-                            payload: SinkTypeIR::Memory,
+                            payload: SinkTypeIR::Memory {
+                                maintain_order: true,
+                            },
                         });
                     }
                 }
@@ -396,7 +398,9 @@ pub fn optimize(
                 if !matches!(ir, IR::Sink { .. }) {
                     tmp_top = ir_arena.add(IR::Sink {
                         input: root,
-                        payload: SinkTypeIR::Memory,
+                        payload: SinkTypeIR::Memory {
+                            maintain_order: true,
+                        },
                     });
                 }
                 simplify_ordering::simplify_and_fetch_orderings(&[tmp_top], ir_arena, expr_arena);

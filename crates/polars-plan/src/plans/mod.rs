@@ -31,6 +31,9 @@ pub use python::*;
 pub mod prune;
 mod schema;
 mod stats;
+#[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+mod temporal_strings;
+mod time_zones;
 mod to_description;
 pub mod visitor;
 
@@ -47,4 +50,7 @@ pub use lit::*;
 pub use optimizer::*;
 pub use schema::*;
 pub use stats::*;
+#[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+pub use temporal_strings::*;
+pub use time_zones::*;
 pub use to_description::*;

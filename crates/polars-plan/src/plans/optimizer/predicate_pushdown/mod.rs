@@ -642,9 +642,9 @@ impl PredicatePushDown {
                     self.pushdown_and_continue(lp, acc_predicates, lp_arena, expr_arena, true)?;
                 Ok(self.optional_apply_predicate(lp, local_predicates, lp_arena, expr_arena))
             },
-            lp @ Sink { .. } => {
+            Sink { ref payload, .. } => {
                 let orig_streaming = self.streaming;
-                self.streaming = true;
+                self.streaming |= payload.always_streaming();
 
                 DropGuard::new(self, |slf| slf.streaming = orig_streaming).pushdown_and_continue(
                     lp,
