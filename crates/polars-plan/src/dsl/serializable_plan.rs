@@ -798,7 +798,7 @@ mod _serde_impl {
         std::env::var("POLARS_SERIALIZE_LAZYFRAME_MAX_BYTE_SLICE_LEN")
             .as_deref()
             .map_or(
-                usize::try_from(u32::MAX).unwrap(), // Limit for rmp_serde
+                256 * 1024, // Bounds the read buffer of rmp_serde, must not exceed u32::MAX
                 |x| x.parse().unwrap(),
             )
     }

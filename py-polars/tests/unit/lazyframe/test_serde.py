@@ -213,7 +213,12 @@ def test_lf_serde_dataframe_as_byte_string_25707() -> None:
     assert len(df.lazy().serialize()) < 1.1 * len(df.serialize())
 
 
-def test_lf_serialize_partial_writes() -> None:
+def test_lf_serialize_partial_writes(plmonkeypatch: PlMonkeyPatch) -> None:
+    # Single chunk, the size of the writes must be bounded independently.
+    plmonkeypatch.setenv(
+        "POLARS_SERIALIZE_LAZYFRAME_MAX_BYTE_SLICE_LEN", str(4294967295)
+    )
+
     class PartialWriter(io.RawIOBase):
         def __init__(self) -> None:
             self.data = bytearray()
@@ -235,6 +240,28 @@ def test_lf_serialize_partial_writes() -> None:
     assert bytes(f.data) == lf.serialize()
     # Retries must not copy the entire remaining buffer every time.
     assert f.requested < 5 * len(f.data)
+
+
+def test_lf_deserialize_short_reads() -> None:
+    class ShortReader(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self.inner = io.BytesIO(data)
+            self.requested = 0
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            self.requested += size
+            return self.inner.read(min(size, 64 * 1024))
+
+    lf = pl.LazyFrame({"a": range(500_000)})
+    b = lf.serialize()
+    f = ShortReader(b)
+
+    assert_frame_equal(pl.LazyFrame.deserialize(f).collect(), lf.collect())
+    # Retries must not request the entire remaining frame every time.
+    assert f.requested < 5 * len(b)
 
 
 def test_lf_collect_schema_does_not_change_serialize_25719() -> None:
