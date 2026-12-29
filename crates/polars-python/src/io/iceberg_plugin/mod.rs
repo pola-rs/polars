@@ -9,7 +9,7 @@ use polars::prelude::{CastColumnsPolicy, CloudScheme, Schema};
 use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_iceberg_host::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
 use polars_iceberg_host::{
-    HostError, IcebergTable, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
+    HostError, IcebergTable, MetadataFile, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
 };
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
@@ -85,6 +85,39 @@ fn capsule_of<'a, 'py>(capsule: &'a Bound<'py, PyAny>) -> PyResult<&'a Bound<'py
                 .map_or_else(|_| "<unknown>".to_owned(), |n| n.to_string())
         ))
     })
+}
+
+/// Lets SQL read attached Iceberg catalogs. The first read loads the plugin.
+pub(crate) fn register_table_open() {
+    let _ = polars_plan::dsl::TableFormat::Iceberg.set_fns(polars_plan::dsl::TableFormatFns {
+        open: |table, snapshot_id, options| {
+            polars_iceberg_host::open_table(v2_plugin()?, table, snapshot_id, options)
+        },
+        pruning_filter: polars_iceberg_host::pruning_filter,
+    });
+}
+
+/// The `iceberg.v2` plugin of the installed `polars_iceberg`, kept after it loads.
+fn v2_plugin() -> PolarsResult<&'static iceberg_v2::Plugin> {
+    static PLUGIN: std::sync::OnceLock<&'static iceberg_v2::Plugin> = std::sync::OnceLock::new();
+    if let Some(plugin) = PLUGIN.get() {
+        return Ok(plugin);
+    }
+    let id = PluginId::IcebergV2.as_str();
+    let load = |py: Python<'_>| -> PyResult<_> {
+        let capsule = py
+            .import("polars.io.iceberg._plugin")?
+            .getattr("_plugin_capsule")?
+            .call1((vec![id],))?;
+        Ok(dispatch(capsule_of(&capsule)?).map_err(PyPolarsErr::from)?)
+    };
+    let planner = polars_utils::python_stack::attach(|py| {
+        load(py).map_err(|e| polars_err!(ComputeError: "{}", e))
+    })?;
+    match planner {
+        Planner::V2(plugin) => Ok(PLUGIN.get_or_init(|| plugin)),
+        Planner::V1(_) => unreachable!("the capsule of an iceberg.v2 ID"),
+    }
 }
 
 /// Testing only: the `files` rows of an `iceberg.v2` plan of the snapshot, unfiltered or with
@@ -277,7 +310,8 @@ impl PyIcebergTable {
         )?;
         let cache = scoped_cache(metadata_cache, metadata_cache_scope);
         py.enter_polars(move || {
-            IcebergTable::open(plugin, metadata_location, snapshot_id, cloud_options, cache)
+            let metadata_file = MetadataFile::new(metadata_location);
+            IcebergTable::open(plugin, metadata_file, snapshot_id, cloud_options, cache)
         })
         .map(Self)
     }

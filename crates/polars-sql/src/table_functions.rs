@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
@@ -13,7 +14,8 @@ use polars_plan::utils::expr_to_leaf_column_names_iter;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use sqlparser::ast::{
     Array as SQLArray, Expr as SQLExpr, FunctionArg as SQLFunctionArg,
-    FunctionArgExpr as SQLFunctionArgExpr, Value as SQLValue, ValueWithSpan as SQLValueWithSpan,
+    FunctionArgExpr as SQLFunctionArgExpr, ObjectName, Value as SQLValue,
+    ValueWithSpan as SQLValueWithSpan,
 };
 
 use crate::SQLContext;
@@ -92,7 +94,7 @@ impl FromStr for PolarsTableFunctions {
 
     #[allow(unreachable_code)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if TableFormat::Iceberg.can_open() {
+        if read_iceberg_enabled() {
             let function = |name| Ok(Self::ReadIceberg { name });
             match s.to_lowercase().as_str() {
                 "read_iceberg" => return function("read_iceberg"),
@@ -183,6 +185,27 @@ impl FileFormat {
         let (_, extension) = file_name.rsplit_once('.')?;
         Self::from_name(extension)
     }
+}
+
+/// The text of a name that is one part in single quotes.
+pub(crate) fn quoted_path(name: &ObjectName) -> Option<&str> {
+    match name.0.as_slice() {
+        [part] => part
+            .as_ident()
+            .filter(|ident| ident.quote_style == Some('\''))
+            .map(|ident| ident.value.as_str()),
+        _ => None,
+    }
+}
+
+/// The path of a file that a name in single quotes gives.
+pub(crate) fn quoted_file(name: &ObjectName) -> Option<&str> {
+    quoted_path(name).filter(|path| PolarsTableFunctions::reads_path(path))
+}
+
+/// Whether a name in single quotes gives a file or a URL, which no catalog may get to see.
+pub(crate) fn is_quoted_location(name: &ObjectName) -> bool {
+    quoted_file(name).is_some() || quoted_path(name).is_some_and(|path| path.contains("://"))
 }
 
 impl PolarsTableFunctions {
@@ -727,6 +750,17 @@ fn path_literal(expr: &SQLExpr) -> Option<PlRefPath> {
     }
 }
 
+static READ_ICEBERG: AtomicBool = AtomicBool::new(false);
+
+/// Enable `read_iceberg`, which needs [`TableFormat::set_fns`].
+pub fn enable_read_iceberg() {
+    READ_ICEBERG.store(true, Ordering::Relaxed);
+}
+
+fn read_iceberg_enabled() -> bool {
+    READ_ICEBERG.load(Ordering::Relaxed) && TableFormat::Iceberg.can_open()
+}
+
 fn read_iceberg(
     function: &'static str,
     args: &[SQLFunctionArg],
@@ -1000,7 +1034,7 @@ impl PolarsTableFunctions {
             "generate_series",
             "range",
         ];
-        if TableFormat::Iceberg.can_open() {
+        if read_iceberg_enabled() {
             keywords.extend(["read_iceberg", "iceberg_scan"]);
         }
         keywords

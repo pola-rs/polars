@@ -1,12 +1,13 @@
 //! Tables opened from their metadata file, for the dataset scans of `polars_plan`.
 use std::sync::{Arc, LazyLock};
 
+use polars_catalog::PinnedTable;
 use polars_core::schema::Schema;
-use polars_error::{PolarsResult, polars_err};
+use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::{iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{
-    CastColumnsPolicy, DslPlan, ExtraColumnsPolicy, MissingColumnsPolicy, PinnedTable, ScanRequest,
+    CastColumnsPolicy, DslPlan, ExtraColumnsPolicy, MissingColumnsPolicy, ScanRequest,
     ScanResponse, TableOpenOptions, TableScanProvider,
 };
 use polars_utils::pl_str::PlSmallStr;
@@ -64,16 +65,16 @@ pub struct IcebergTable {
 }
 
 impl IcebergTable {
-    /// Reads the metadata file. [`HostError::NotImplemented`] if another reader has to open the
-    /// table. Blocking.
+    /// Reads the metadata file, unless its bytes are known. [`HostError::NotImplemented`] if another
+    /// reader has to open the table. Blocking.
     pub fn open(
         plugin: &'static iceberg_v2::Plugin,
-        metadata_location: String,
+        metadata_file: MetadataFile,
         snapshot_id: Option<i64>,
         cloud_options: Option<CloudOptions>,
         metadata_cache: Option<ScopedMetadataCache>,
     ) -> HostResult<Self> {
-        let metadata_file = Arc::new(MetadataFile::new(metadata_location));
+        let metadata_file = Arc::new(metadata_file);
         let schema = v2::schema(
             plugin,
             request(&metadata_file, snapshot_id),
@@ -156,15 +157,25 @@ struct OpenTable {
     table: IcebergTable,
     cloud_options: Option<CloudOptions>,
     metadata_cache: Option<ScopedMetadataCache>,
+    storage_hint: Option<&'static str>,
 }
 
-/// Opens the current snapshot of an Iceberg table. Blocking.
+/// Opens an Iceberg table at the snapshot if given, else at the current one. Blocking.
 pub fn open_table(
     plugin: &'static iceberg_v2::Plugin,
     table: &PinnedTable,
+    snapshot_id: Option<i64>,
     options: &TableOpenOptions,
 ) -> PolarsResult<Arc<dyn TableScanProvider>> {
-    let PinnedTable::Iceberg { metadata_location } = table;
+    let PinnedTable::Iceberg {
+        metadata_location,
+        metadata,
+        storage_hint,
+    } = table;
+    let storage_hint = *storage_hint;
+    // Such as the directory of the table.
+    let may_be_directory =
+        metadata.get().is_none() && !metadata_location.as_str().contains(".metadata.json");
     let cloud_options = options.cloud_options.clone();
     // Files read with given options are not cached: other options may not give access.
     let metadata_cache = match &cloud_options {
@@ -180,27 +191,34 @@ pub fn open_table(
     };
     let table = IcebergTable::open(
         plugin,
-        metadata_location.to_string(),
-        None,
+        MetadataFile::with_bytes(metadata_location.to_string(), metadata.clone()),
+        snapshot_id,
         cloud_options.clone(),
         metadata_cache.clone(),
     )
     .map_err(|e| {
-        let e = e.into_polars();
-        // Such as the directory of the table.
-        if metadata_location.as_str().contains(".metadata.json") {
-            e
-        } else {
-            e.with_hint(
+        let e = with_storage_hint(e.into_polars(), storage_hint);
+        match may_be_directory {
+            true => e.with_hint(
                 "give the path of a table metadata file, such as 't/metadata/v2.metadata.json'",
-            )
+            ),
+            false => e,
         }
     })?;
     Ok(Arc::new(OpenTable {
         table,
         cloud_options,
         metadata_cache,
+        storage_hint,
     }))
+}
+
+/// `e` with `hint` if it is an error of the storage.
+fn with_storage_hint(e: PolarsError, hint: Option<&'static str>) -> PolarsError {
+    match hint {
+        Some(hint) if matches!(e, PolarsError::IO { .. }) => e.with_hint(hint),
+        _ => e,
+    }
 }
 
 fn request(metadata_file: &MetadataFile, snapshot_id: Option<i64>) -> iceberg_v2::Request {
@@ -245,7 +263,7 @@ impl TableScanProvider for OpenTable {
         });
         let scan = (self.table)
             .scan(plugin_request, self.cloud_options.clone(), metadata_cache)
-            .map_err(HostError::into_polars)?;
+            .map_err(|e| with_storage_hint(e.into_polars(), self.storage_hint))?;
         Ok(ScanResponse { scan })
     }
 }

@@ -235,8 +235,9 @@ format: ``.csv``, ``.parquet``, ``.ipc`` / ``.arrow`` / ``.feather``, or ``.ndjs
 ``.jsonl``. The path can be a glob or a cloud URL, and a leading ``~`` is the home directory.
 The file is read with the defaults of the ``read_csv``, ``read_parquet``, ``read_ipc`` or
 ``read_ndjson`` table function; call that function to pass options, or to read a path that
-does not end in such an extension. A table of the same name comes first, and any other name
-in quotes is looked up as a table. To run untrusted SQL, turn off reading and writing files
+does not end in such an extension. A registered table, view or CTE of the same name comes
+first; a catalog table of that name needs double quotes or its full name. Any other name in
+quotes is looked up as a table. To run untrusted SQL, turn off reading and writing files
 and URLs with ``SQLContext(allow_file_reads=False, allow_file_writes=False)``.
 
 .. code-block:: sql
