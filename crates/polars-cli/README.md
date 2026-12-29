@@ -32,20 +32,6 @@ Any platform, with [uv](https://docs.astral.sh/uv/) (or `pipx install polars-cli
 uv tool install polars-cli
 ```
 
-In a container image, with the static build, which runs even `FROM scratch`:
-
-```dockerfile
-FROM debian:bookworm-slim AS polars
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
- && curl -LsSf https://install.polars.io/cli/0.10.0/install.sh \
-  | POLARS_CLI_BUILD=musl POLARS_CLI_INSTALL_DIR=/out sh
-
-FROM scratch
-COPY --from=polars /out/polars /polars
-COPY --from=polars /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-ENTRYPOINT ["/polars"]
-```
-
 The installer verifies the download and, if `polars` is not on your `PATH` yet, prints how to add
 it. Run it again to update.
 
@@ -56,7 +42,7 @@ it. Run it again to update.
 - **macOS:** installs to `~/.local/bin`. Needs macOS 10.14 on Intel, 11 on Apple silicon.
 - **Windows:** installs to `%LOCALAPPDATA%\Programs\polars`. Needs Windows 10.
 - **Containers:** HTTPS and cloud reads use the system's root certificates, so the image needs them,
-  as copied above or from its `ca-certificates` package.
+  for example from its `ca-certificates` package.
 
 On x86-64, the processor needs AVX2; see [CPU](#cpu).
 
