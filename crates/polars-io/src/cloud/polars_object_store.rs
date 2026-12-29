@@ -746,6 +746,18 @@ impl PolarsObjectStore {
         Ok((bytes, size))
     }
 
+    /// Fetch the whole object in a single request, without a HEAD for its size.
+    pub async fn get_all(
+        &self,
+        path: &Path,
+        strategy: ConcurrencyStrategy,
+    ) -> PolarsResult<Buffer<u8>> {
+        let (bytes, _) = self
+            .try_get_with_size(path, SizedRange::Full, strategy)
+            .await?;
+        Ok(bytes)
+    }
+
     /// Range request that also returns the total object size.
     async fn try_get_with_size(
         &self,
@@ -775,12 +787,12 @@ impl PolarsObjectStore {
     ) -> PolarsResult<(Buffer<u8>, usize)> {
         let metrics = self.io_metrics();
 
-        // A prefix range is clamped to the object size, so it is accounted for once the response
-        // carries the size, once across retries.
+        // The bytes of a prefix or full range depend on the object size, so they are accounted for
+        // once the response carries the size, once across retries.
         if let SizedRange::Suffix(n) = range {
             metrics.add_bytes_requested(n as u64);
         }
-        let prefix_requested_recorded = &std::sync::atomic::AtomicBool::new(false);
+        let requested_recorded = &std::sync::atomic::AtomicBool::new(false);
 
         let io_session = metrics.start_rx_session();
 
@@ -801,10 +813,15 @@ impl PolarsObjectStore {
                 // `get_opts()` rewrites this from `Content-Range`: the full object size.
                 let size = response.meta.size as usize;
 
-                if let SizedRange::Prefix(n) = range
-                    && !prefix_requested_recorded.swap(true, std::sync::atomic::Ordering::Relaxed)
+                let requested = match range {
+                    SizedRange::Full => Some(size),
+                    SizedRange::Prefix(n) => Some(n.min(size)),
+                    SizedRange::Suffix(_) => None,
+                };
+                if let Some(n) = requested
+                    && !requested_recorded.swap(true, std::sync::atomic::Ordering::Relaxed)
                 {
-                    metrics.add_bytes_requested(n.min(size) as u64);
+                    metrics.add_bytes_requested(n as u64);
                 }
 
                 let bytes = response.bytes().await?;
@@ -916,6 +933,8 @@ fn is_suffix_range_rejection(err: &PolarsError) -> bool {
 /// Range request forms whose response carries the total object size in its `Content-Range`.
 #[derive(Clone, Copy, Debug)]
 enum SizedRange {
+    /// The whole object.
+    Full,
     /// The first `n` bytes.
     Prefix(usize),
     /// The last `n` bytes.
@@ -923,9 +942,10 @@ enum SizedRange {
 }
 
 impl SizedRange {
-    /// Number of bytes requested.
+    /// Number of bytes requested, 0 if unknown.
     fn len(self) -> usize {
         match self {
+            Self::Full => 0,
             Self::Prefix(n) | Self::Suffix(n) => n,
         }
     }
@@ -934,6 +954,8 @@ impl SizedRange {
 impl From<SizedRange> for object_store::GetRange {
     fn from(value: SizedRange) -> Self {
         match value {
+            // Not a GET without a range: the stall timer does not cover those.
+            SizedRange::Full => Self::Offset(0),
             SizedRange::Prefix(n) => Self::Bounded(0..n as u64),
             SizedRange::Suffix(n) => Self::Suffix(n as u64),
         }
