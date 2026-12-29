@@ -85,7 +85,7 @@ impl DataFrameUdf for polars_utils::python_function::PythonFunction {
     }
 
     fn display_str(&self) -> PlSmallStr {
-        pyo3::Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             use polars_utils::format_pl_smallstr;
             use pyo3::intern;
             use pyo3::pybacked::PyBackedStr;

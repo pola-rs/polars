@@ -137,7 +137,9 @@ impl EnterPolarsExt for Python<'_> {
             std::hint::cold_path();
             schedule_polars_timeout(self)
         });
-        let ret = self.detach(|| catch_polars_abort(AssertUnwindSafe(f)));
+        let ret = self.detach(|| {
+            polars_utils::python_stack::enter(|| catch_polars_abort(AssertUnwindSafe(f)))
+        });
         match ret {
             Ok(Ok(ret)) => Ok(ret),
             Ok(Err(err)) => Err(PyErr::from(err.into())),

@@ -18,7 +18,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<polars_plan::dsl::SinkTarget> {
         if let Ok(v) = ob.extract::<PyBackedStr>() {
             Ok(Wrap(polars::prelude::SinkTarget::Path(PlRefPath::new(&*v))))
         } else {
-            let writer = Python::attach(|py| {
+            let writer = polars_utils::python_stack::attach(|py| {
                 let py_f = ob.to_owned();
                 PyResult::Ok(
                     crate::file::try_get_pyfile(py, py_f, true)?

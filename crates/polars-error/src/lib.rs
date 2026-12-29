@@ -17,6 +17,8 @@ pub use warning::*;
 
 #[cfg(feature = "python")]
 mod python;
+#[cfg(feature = "python")]
+pub mod python_stack;
 
 enum ErrorStrategy {
     Panic,
@@ -406,7 +408,7 @@ impl PolarsError {
                 attachment: attachment.clone(),
             },
             #[cfg(feature = "python")]
-            Python { error } => pyo3::Python::attach(|py| {
+            Python { error } => python_stack::attach(|py| {
                 use pyo3::types::{PyAnyMethods, PyStringMethods};
                 use pyo3::{IntoPyObject, PyErr};
 

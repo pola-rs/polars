@@ -2591,6 +2591,37 @@ def _iceberg_reused_name(
     mapping: str, schemas: pylist[str], read_schema: str
 ) -> tuple[pylist[int], str] | None: ...
 
+class PyIcebergTable:
+    def __init__(
+        self,
+        capsule: Any,
+        *,
+        metadata_location: str,
+        snapshot_id: int | None,
+        storage_options: Any,
+        credential_provider: Any,
+        metadata_cache: PyIcebergMetadataFileCache | None,
+        metadata_cache_scope: str | None,
+    ) -> None: ...
+    def schema(self) -> dict[str, Any]: ...
+    def current_schema(self) -> str | None: ...
+    def properties(self) -> dict[str, str]: ...
+    def metadata_bytes(self) -> bytes: ...
+    def scan(
+        self,
+        *,
+        limit: int | None,
+        projection: pylist[str] | None,
+        filter_columns: pylist[str] | None,
+        statistics_columns: pylist[str] | None,
+        row_filter: str | None,
+        testing_fail: str | None,
+        storage_options: Any,
+        credential_provider: Any,
+        metadata_cache: PyIcebergMetadataFileCache | None,
+        metadata_cache_scope: str | None,
+    ) -> PyLazyFrame: ...
+
 class PyIcebergMetadataFileCache:
     def __init__(self, max_bytes: int) -> None: ...
     @property
@@ -2912,6 +2943,7 @@ class PySQLContext:
     ) -> pylist[str]: ...
 
 # testing
+def _drop_on_new_stack_for_testing(class_: type) -> int | None: ...
 def assert_series_equal_py(
     left: PySeries,
     right: PySeries,

@@ -1,20 +1,20 @@
 //! Python bindings of `polars_iceberg_host`, the host side of the Iceberg I/O plugin.
 //!
 //! `IcebergScanResolver` (Python) obtains the capsule of the newest plugin ID shared with
-//! [`SUPPORTED_IDS`] and calls [`_iceberg_plugin_scan`]. Dispatch is by exact capsule name; any
-//! other name is refused.
+//! [`SUPPORTED_IDS`] and calls [`_iceberg_plugin_scan`], or opens a [`PyIcebergTable`]. Dispatch
+//! is by exact capsule name; any other name is refused.
 use std::sync::Arc;
 
-use polars::prelude::{CastColumnsPolicy, CloudScheme};
+use polars::prelude::{CastColumnsPolicy, CloudScheme, Schema};
 use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_iceberg_host::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
 use polars_iceberg_host::{
-    HostError, NameMapping, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
+    HostError, IcebergTable, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
 };
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyCapsuleMethods};
+use pyo3::types::{IntoPyDict, PyBytes, PyCapsule, PyCapsuleMethods, PyDict};
 
 use crate::dataframe::PyDataFrame;
 use crate::error::PyPolarsErr;
@@ -126,7 +126,7 @@ pub fn _iceberg_reused_name(
     read_schema: &str,
 ) -> Option<(Vec<i64>, String)> {
     let schemas = schemas.iter().map(|s| s.as_str());
-    polars_iceberg_host::find_reused_names(mapping, schemas, read_schema)
+    polars_iceberg_host::find_reused_names(mapping, schemas, Some(read_schema))
         .map(|reused| (reused.field_ids().collect(), reused.to_string()))
 }
 
@@ -192,14 +192,7 @@ pub fn _iceberg_plugin_scan(
     let cloud_options = storage_options
         .extract_opt_cloud_options(CloudScheme::from_path(source_url), credential_provider)?;
     let cast_columns_policy = cast_options.0;
-    // Metadata files are cached only for a scan whose storage configuration has a scope.
-    let metadata_cache = metadata_cache
-        .zip(metadata_cache_scope)
-        .map(|(cache, scope)| ScopedMetadataCache {
-            cache: cache.0.clone(),
-            scope,
-            stats: Default::default(),
-        });
+    let metadata_cache = scoped_cache(metadata_cache, metadata_cache_scope);
 
     let request = iceberg_v2::Request {
         v1: iceberg_v1::Request {
@@ -231,12 +224,116 @@ pub fn _iceberg_plugin_scan(
         cloud_options,
         metadata_cache,
         cast_columns_policy,
-        name_mapping: NameMapping::Given(name_mapping),
+        metadata_file: None,
+        name_mapping,
         row_lineage,
     };
     let dsl = py.enter_polars(move || polars_iceberg_host::scan(planner, &request, options))?;
 
     Ok(polars::prelude::LazyFrame::from(dsl).into())
+}
+
+/// Metadata files are cached only for a scan whose storage configuration has a scope.
+fn scoped_cache(
+    cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
+    scope: Option<String>,
+) -> Option<ScopedMetadataCache> {
+    cache.zip(scope).map(|(cache, scope)| ScopedMetadataCache {
+        cache: cache.0.clone(),
+        scope,
+        stats: Default::default(),
+    })
+}
+
+/// An Iceberg table loaded from its metadata file without PyIceberg.
+#[pyclass(frozen)]
+pub struct PyIcebergTable(IcebergTable);
+
+#[pymethods]
+impl PyIcebergTable {
+    /// Raises `NotImplementedError` if PyIceberg has to load the table.
+    #[new]
+    #[pyo3(signature = (
+        capsule, *, metadata_location, snapshot_id, storage_options, credential_provider,
+        metadata_cache, metadata_cache_scope
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        capsule: &Bound<'_, PyAny>,
+        metadata_location: String,
+        snapshot_id: Option<i64>,
+        storage_options: OptPyCloudOptions,
+        credential_provider: Option<Py<PyAny>>,
+        metadata_cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
+        metadata_cache_scope: Option<String>,
+    ) -> PyResult<Self> {
+        let Planner::V2(plugin) = dispatch(capsule_of(capsule)?).map_err(PyPolarsErr::from)? else {
+            return Err(PyValueError::new_err("expected an iceberg.v2 capsule"));
+        };
+        let cloud_options = storage_options.extract_opt_cloud_options(
+            CloudScheme::from_path(&metadata_location),
+            credential_provider,
+        )?;
+        let cache = scoped_cache(metadata_cache, metadata_cache_scope);
+        py.enter_polars(move || {
+            IcebergTable::open(plugin, metadata_location, snapshot_id, cloud_options, cache)
+        })
+        .map(Self)
+    }
+
+    fn schema(&self) -> Wrap<Schema> {
+        Wrap((**self.0.schema()).clone())
+    }
+
+    fn current_schema(&self) -> Option<&str> {
+        self.0.current_schema()
+    }
+
+    fn properties<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.0.properties().into_py_dict(py)
+    }
+
+    fn metadata_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.0.metadata_bytes())
+    }
+
+    #[pyo3(signature = (
+        *, limit, projection, filter_columns, statistics_columns, row_filter, testing_fail,
+        storage_options, credential_provider, metadata_cache, metadata_cache_scope
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn scan(
+        &self,
+        py: Python<'_>,
+        limit: Option<u64>,
+        projection: Option<Vec<String>>,
+        filter_columns: Option<Vec<String>>,
+        statistics_columns: Option<Vec<String>>,
+        row_filter: Option<String>,
+        testing_fail: Option<String>,
+        storage_options: OptPyCloudOptions,
+        credential_provider: Option<Py<PyAny>>,
+        metadata_cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
+        metadata_cache_scope: Option<String>,
+    ) -> PyResult<PyLazyFrame> {
+        let cloud_options = storage_options.extract_opt_cloud_options(
+            CloudScheme::from_path(self.0.metadata_location()),
+            credential_provider,
+        )?;
+        let cache = scoped_cache(metadata_cache, metadata_cache_scope);
+        let request = iceberg_v1::Request {
+            limit,
+            projection,
+            filter_columns,
+            statistics_columns,
+            row_filter,
+            testing_fail,
+            ..Default::default()
+        };
+        let dsl = py.enter_polars(|| self.0.scan(request, cloud_options, cache))?;
+        Ok(polars::prelude::LazyFrame::from(dsl).into())
+    }
 }
 
 /// Handle to a [`MetadataFileCache`], owned by Python's `IcebergMetadataFileCache`.

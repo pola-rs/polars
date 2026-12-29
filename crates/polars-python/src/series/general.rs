@@ -402,7 +402,7 @@ impl PySeries {
     }
 
     fn get_chunks(&self) -> PyResult<Vec<Py<PyAny>>> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let wrap_s = py_modules::polars(py).getattr(py, "wrap_s").unwrap();
             flatten_series(&self.series.read())
                 .into_iter()

@@ -22,7 +22,7 @@ use polars_plan::dsl::dsl_resolver::DslResolver;
 use polars_plan::plans::{AExpr, HintIR, IR, Sorted};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::python_function::PythonObject;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyCapsule, PyDict, PyDictMethods, PyList, PyMapping};
@@ -66,7 +66,7 @@ fn post_opt_callback(
     lp_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
 ) -> PolarsResult<()> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let nt = NodeTraverser::new(root, std::mem::take(lp_arena), std::mem::take(expr_arena));
 
         // Get a copy of the arenas.
@@ -294,7 +294,7 @@ impl PyLazyFrame {
         if let Some(lambda) = with_schema_modify {
             let f = |schema: Schema| {
                 let iter = schema.iter_names().map(|s| s.as_str());
-                Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     let names = PyList::new(py, iter).unwrap();
 
                     let out = lambda.call1(py, (names,)).expect("python function failed");
@@ -769,7 +769,7 @@ impl PyLazyFrame {
                     .map(PyDataFrame::new)
                     .map_err(PyPolarsErr::from);
 
-                Python::attach(|py| match result {
+                polars_utils::python_stack::attach(|py| match result {
                     Ok(df) => {
                         lambda.call1(py, (df,)).map_err(|err| err.restore(py)).ok();
                     },
@@ -1771,7 +1771,15 @@ impl PyCollectBatches {
 
     fn __next__(slf: PyRef<'_, Self>, py: Python) -> PyResult<Option<PyDataFrame>> {
         let inner = Arc::clone(&slf.inner);
-        py.enter_polars(|| PolarsResult::Ok(inner.lock().next().transpose()?.map(PyDataFrame::new)))
+        let batch = py.enter_polars(|| {
+            PolarsResult::Ok(inner.lock().next().transpose()?.map(PyDataFrame::new))
+        });
+        if matches!(&batch, Err(e) if e.is_instance_of::<PyKeyboardInterrupt>(py)) {
+            // Consume the signal that Python still has pending, which would otherwise raise a
+            // second KeyboardInterrupt. This runs signal handlers, so no locks may be held here.
+            py.check_signals()?;
+        }
+        batch
     }
 
     #[allow(unused_variables)]
