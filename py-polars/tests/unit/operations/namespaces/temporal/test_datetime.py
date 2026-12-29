@@ -1749,3 +1749,19 @@ def test_date_parts_out_of_range() -> None:
     assert out["year"].to_list() == [1677, 2262, None, 1970]
     assert out["month"].to_list() == [9, 4, None, 1]
     assert out["ordinal_day"].to_list() == [264, 101, None, 1]
+
+
+def test_dt_min_deprecated() -> None:
+    values = [date(2022, 1, 1), date(2022, 1, 2), date(2024, 5, 15)]
+    s = pl.Series(values)
+    with pytest.deprecated_call():
+        result = s.dt.min()
+    assert result == s.min()
+
+
+def test_dt_max_deprecated() -> None:
+    values = [date(2022, 1, 1), date(2022, 1, 2), date(2024, 5, 15)]
+    s = pl.Series(values)
+    with pytest.deprecated_call():
+        result = s.dt.max()
+    assert result == s.max()

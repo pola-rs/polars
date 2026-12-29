@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from polars._utils.deprecation import deprecated
 from polars._utils.expired import getattr_fallback, raise_for_removed_attributes
 from polars._utils.unstable import unstable
 from polars._utils.various import _NamespaceSuggestMixin
@@ -137,28 +138,36 @@ class DateTimeNameSpace(_NamespaceSuggestMixin):
         ]
         """
 
+    @deprecated("`Series.dt.min` is deprecated; use `Series.min` instead.")
     def min(self) -> dt.date | dt.datetime | dt.timedelta | None:
         """
         Return minimum as Python datetime.
 
+        .. deprecated:: 2.3.0
+            Use `Series.min` instead.
+
         Examples
         --------
         >>> from datetime import date
         >>> s = pl.Series([date(2001, 1, 1), date(2001, 1, 2), date(2001, 1, 3)])
-        >>> s.dt.min()
+        >>> s.dt.min()  # doctest: +SKIP
         datetime.date(2001, 1, 1)
         """
         return wrap_s(self._s).min()  # type: ignore[return-value]
 
+    @deprecated("`Series.dt.max` is deprecated; use `Series.max` instead.")
     def max(self) -> dt.date | dt.datetime | dt.timedelta | None:
         """
         Return maximum as Python datetime.
+
+        .. deprecated:: 2.3.0
+             Use `Series.max` instead.
 
         Examples
         --------
         >>> from datetime import date
         >>> s = pl.Series([date(2001, 1, 1), date(2001, 1, 2), date(2001, 1, 3)])
-        >>> s.dt.max()
+        >>> s.dt.max()  # doctest: +SKIP
         datetime.date(2001, 1, 3)
         """
         return wrap_s(self._s).max()  # type: ignore[return-value]
