@@ -88,6 +88,8 @@ String
      - Converts a string to a Date using a PostgreSQL template.
    * - :ref:`TO_TIMESTAMP <to_timestamp>`
      - Converts a string to a Datetime using a PostgreSQL template.
+   * - :ref:`TRANSLATE <translate>`
+     - Replaces or removes single characters of a string.
    * - :ref:`TRIM <trim>`
      - Strips characters from the left and/or right of a string.
    * - :ref:`TRY_STRPTIME <try_strptime>`
@@ -1242,6 +1244,31 @@ unless a strftime-compatible formatting string is provided as the second paramet
     # │ 2077.02.28 ┆ 2077-02-28 │
     # └────────────┴────────────┘
 
+
+.. _translate:
+
+TRANSLATE
+---------
+Replaces each character of `from` by the character at the same position in `to`, or removes it if
+`to` has no character there. `from` and `to` must be constants.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"foo": ["(020) 555-1234", "020.555.1234"]})
+    df.sql("""
+      SELECT foo, TRANSLATE(foo, '. ()', '--') AS bar FROM self
+    """)
+    # shape: (2, 2)
+    # ┌────────────────┬──────────────┐
+    # │ foo            ┆ bar          │
+    # │ ---            ┆ ---          │
+    # │ str            ┆ str          │
+    # ╞════════════════╪══════════════╡
+    # │ (020) 555-1234 ┆ 020-555-1234 │
+    # │ 020.555.1234   ┆ 020-555-1234 │
+    # └────────────────┴──────────────┘
 
 .. _trim:
 

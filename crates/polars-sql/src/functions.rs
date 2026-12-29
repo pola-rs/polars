@@ -730,6 +730,13 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT TIMESTAMP('2021-15-03T00:01:02.333', '%Y-%d-%m %H:%M:%S') FROM df;
     /// ```
     Timestamp,
+    /// SQL 'translate' function.
+    /// Replaces each character of the second argument by the one at the same position in the
+    /// third, or removes it if there is none.
+    /// ```sql
+    /// SELECT TRANSLATE(col1, 'abc', 'xy') FROM df;
+    /// ```
+    Translate,
     /// SQL 'upper' function.
     /// Returns an uppercased column.
     /// ```sql
@@ -1278,7 +1285,7 @@ impl PolarsSQLFunctions {
             | Normalize | OctetLength | RegexpExtract | RegexpLike | RegexpMatches
             | RegexpSubstr | RegexpReplace | Replace | Repeat | Reverse | Right | RightPad
             | RightTrim | SplitPart | StartsWith | StrPos | Substring | StringToArray
-            | Strptime | TryStrptime | Time | Timestamp | Unicode | Upper => true,
+            | Strptime | TryStrptime | Time | Timestamp | Translate | Unicode | Upper => true,
             _ => false,
         }
     }
@@ -1486,6 +1493,7 @@ impl PolarsSQLFunctions {
             "to_date",
             "to_timestamp",
             "total",
+            "translate",
             "trunc",
             "truncate",
             "try_strptime",
@@ -1652,6 +1660,7 @@ impl PolarsSQLFunctions {
             "try_strptime" => Self::TryStrptime,
             "substr" => Self::Substring,
             "time" => Self::Time,
+            "translate" => Self::Translate,
             "upper" => Self::Upper,
             "unicode" => Self::Unicode,
 
@@ -2540,6 +2549,10 @@ impl SQLFunctionVisitor<'_> {
                     _ => polars_bail!(SQLSyntax: "SUBSTR expects 2-3 arguments (found {})", args.len()),
                 }
             },
+            Translate => self.try_visit_variadic(|args| match args {
+                [e, from, to] => translate(e, from, to),
+                _ => polars_bail!(SQLSyntax: "TRANSLATE expects 3 arguments (found {})", args.len()),
+            }),
             Upper => self.visit_unary(|e| e.str().to_uppercase()),
             Unicode => self.visit_unary(|e| code_point(e, -1)),
 
@@ -4837,6 +4850,50 @@ fn regexp_replace(
         e.replace_all(pat, replacement, false)
     } else {
         e.replace(pat, replacement, false)
+    })
+}
+
+/// `TRANSLATE`: replace each character of `from` by the one at the same position in `to`, or
+/// remove it if `to` is shorter.
+fn translate(e: &Expr, from: &Expr, to: &Expr) -> PolarsResult<Expr> {
+    // `None` for NULL.
+    let constant = |arg: &Expr, name: &str| -> PolarsResult<Option<String>> {
+        polars_ensure!(
+            is_constant_key(arg),
+            SQLInterface: "TRANSLATE takes only a constant '{}' string (found {})", name, arg
+        );
+        let Expr::Literal(value) = fold_scalar(arg.clone())? else {
+            unreachable!()
+        };
+        polars_ensure!(
+            matches!(value.get_datatype(), DataType::String | DataType::Null),
+            SQLSyntax: "TRANSLATE expects a string for '{}' (found {})", name, arg
+        );
+        Ok(value.extract_str().map(str::to_string))
+    };
+    let from_to = constant(from, "from")?.zip(constant(to, "to")?);
+    let is_null = from_to.is_none();
+    let (from, to) = from_to.unwrap_or_default();
+
+    let replacements = to
+        .chars()
+        .map(String::from)
+        .chain(std::iter::repeat(String::new()));
+    let (patterns, replacements): (Vec<_>, Vec<_>) =
+        from.chars().map(String::from).zip(replacements).unzip();
+    let list = |values: Vec<String>| lit(Scalar::new_list(Series::new(PlSmallStr::EMPTY, values)));
+    // `leftmost` gives the first of a repeated character priority.
+    let translated = e
+        .clone()
+        .str()
+        .replace_many(list(patterns), list(replacements), false, true);
+    Ok(if is_null {
+        // NULL, still reading the string, so that an aggregate stays one.
+        when(lit(false))
+            .then(translated)
+            .otherwise(lit(LiteralValue::untyped_null()))
+    } else {
+        translated
     })
 }
 
