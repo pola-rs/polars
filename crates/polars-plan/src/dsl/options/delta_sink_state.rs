@@ -47,7 +47,7 @@ mod _python_impl {
     use pyo3::exceptions::PyValueError;
     use pyo3::pybacked::PyBackedStr;
     use pyo3::types::PyString;
-    use pyo3::{Borrowed, Bound, FromPyObject, IntoPyObject, Py, PyAny, PyErr, PyResult, Python};
+    use pyo3::{Borrowed, Bound, FromPyObject, IntoPyObject, Py, PyAny, PyErr, PyResult};
 
     use super::{DeltaCommitMode, DeltaSinkState};
     use crate::dsl::sink::{SinkedPathsCallbackArgs, commit_sinked_files};
@@ -66,7 +66,7 @@ mod _python_impl {
         }
 
         pub(crate) fn into_sink_state_obj(self) -> PyResult<Py<PyAny>> {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 polars_utils::python_convert_registry::get_python_convert_registry()
                     .py_delta_sink_state_class(py)
                     .call(py, (), Some(&self.into_pyobject(py)?))

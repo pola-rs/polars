@@ -4,6 +4,7 @@ use std::sync::Arc;
 use polars::prelude::{DslPlan, PlSmallStr, Schema};
 use polars_core::config;
 use polars_error::PolarsResult;
+use polars_plan::dsl::PruningFilterFn;
 use polars_plan::plans::PyScanResolveThreadPool;
 use polars_utils::python_function::PythonObject;
 use pyo3::conversion::FromPyObject;
@@ -17,22 +18,22 @@ use crate::interop::arrow::to_rust::field_to_rust;
 use crate::prelude::{Wrap, get_lf};
 
 pub fn name(dataset_object: &PythonObject) -> PlSmallStr {
-    Python::attach(|py| {
+    let name = |py: Python<'_>| {
         PyResult::Ok(PlSmallStr::from_str(
             &dataset_object
                 .getattr(py, interned::DUNDER_CLASS.get(py))?
                 .getattr(py, interned::DUNDER_NAME.get(py))?
                 .extract::<PyBackedStr>(py)?,
         ))
-    })
-    .unwrap()
+    };
+    polars_utils::python_stack::attach(|py| name(py).unwrap())
 }
 
 pub fn schema(
     dataset_object: &PythonObject,
     py_scan_resolve_threadpool: &PyScanResolveThreadPool,
 ) -> PolarsResult<Arc<Schema>> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         extract_schema(
             py,
             py_scan_resolve_threadpool.spawn_call(
@@ -47,7 +48,7 @@ pub fn schema(
 }
 
 pub fn has_tight_statistics(dataset_object: &PythonObject) -> PolarsResult<bool> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let name = intern!(py, "has_tight_statistics");
         let object = dataset_object.bind(py);
         if !object.hasattr(name)? {
@@ -56,6 +57,20 @@ pub fn has_tight_statistics(dataset_object: &PythonObject) -> PolarsResult<bool>
         object.call_method0(name)?.extract::<bool>()
     })
     .map_err(Into::into)
+}
+
+/// Gives Iceberg expressions, if the provider has a `takes_iceberg_filter` that is true.
+pub fn pruning_filter(dataset_object: &PythonObject) -> PolarsResult<Option<PruningFilterFn>> {
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    if polars_utils::python_stack::attach(|py| {
+        let name = intern!(py, "takes_iceberg_filter");
+        let object = dataset_object.bind(py);
+        PyResult::Ok(object.hasattr(name)? && object.call_method0(name)?.extract::<bool>()?)
+    })? {
+        return Ok(Some(polars_iceberg_host::pruning_filter));
+    }
+    let _ = dataset_object;
+    Ok(None)
 }
 
 pub fn extract_schema(py: Python<'_>, schema_obj: Py<PyAny>) -> PolarsResult<Arc<Schema>> {
@@ -111,9 +126,10 @@ pub fn to_dataset_scan(
     filter_columns: Option<&[PlSmallStr]>,
     statistics_columns: Option<&[PlSmallStr]>,
     pyarrow_predicate: Option<&str>,
+    table_filter: Option<&str>,
     py_scan_resolve_threadpool: &PyScanResolveThreadPool,
 ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let kwargs = PyDict::new(py);
 
         kwargs.set_item(
@@ -157,6 +173,10 @@ pub fn to_dataset_scan(
 
         if let Some(pyarrow_predicate) = pyarrow_predicate {
             kwargs.set_item(intern!(py, "pyarrow_predicate"), pyarrow_predicate)?;
+        }
+
+        if let Some(table_filter) = table_filter {
+            kwargs.set_item(intern!(py, "iceberg_filter"), table_filter)?;
         }
 
         let Some((scan, version)): Option<(Py<PyAny>, Wrap<PlSmallStr>)> =

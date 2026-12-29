@@ -373,6 +373,18 @@ impl IRFunctionExpr {
                 Ok(field)
             },
             #[cfg(feature = "log")]
+            Ln => mapper
+                .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "ln")?
+                .map_to_float_dtype(),
+            #[cfg(feature = "log")]
+            Log2 => mapper
+                .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "log2")?
+                .map_to_float_dtype(),
+            #[cfg(feature = "log")]
+            Log10 => mapper
+                .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "log10")?
+                .map_to_float_dtype(),
+            #[cfg(feature = "log")]
             Log1p => mapper
                 .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "log1p")?
                 .map_to_float_dtype(),

@@ -75,6 +75,51 @@ pub trait LogSeries: SeriesSealed {
         }
     }
 
+    /// Compute the natural logarithm of all elements in the input array.
+    fn ln(&self) -> PolarsResult<Series> {
+        let s = self.as_series();
+        match s.dtype() {
+            dt if dt.is_float() => with_match_physical_float_polars_type!(dt, |$T| {
+                let ca: &ChunkedArray<$T> = s.as_ref().as_ref();
+                Ok(ca.apply_values(|v| v.ln()).into_series())
+            }),
+            dt if dt.is_integer() || dt.is_decimal() || dt.is_bool() => {
+                s.cast(&DataType::Float64)?.ln()
+            },
+            dt => polars_bail!(opq = ln, dt),
+        }
+    }
+
+    /// Compute the base 2 logarithm of all elements in the input array.
+    fn log2(&self) -> PolarsResult<Series> {
+        let s = self.as_series();
+        match s.dtype() {
+            dt if dt.is_float() => with_match_physical_float_polars_type!(dt, |$T| {
+                let ca: &ChunkedArray<$T> = s.as_ref().as_ref();
+                Ok(ca.apply_values(|v| v.log2()).into_series())
+            }),
+            dt if dt.is_integer() || dt.is_decimal() || dt.is_bool() => {
+                s.cast(&DataType::Float64)?.log2()
+            },
+            dt => polars_bail!(opq = log2, dt),
+        }
+    }
+
+    /// Compute the base 10 logarithm of all elements in the input array.
+    fn log10(&self) -> PolarsResult<Series> {
+        let s = self.as_series();
+        match s.dtype() {
+            dt if dt.is_float() => with_match_physical_float_polars_type!(dt, |$T| {
+                let ca: &ChunkedArray<$T> = s.as_ref().as_ref();
+                Ok(ca.apply_values(|v| v.log10()).into_series())
+            }),
+            dt if dt.is_integer() || dt.is_decimal() || dt.is_bool() => {
+                s.cast(&DataType::Float64)?.log10()
+            },
+            dt => polars_bail!(opq = log10, dt),
+        }
+    }
+
     /// Compute the natural logarithm of all elements plus one in the input array
     fn log1p(&self) -> PolarsResult<Series> {
         let s = self.as_series();

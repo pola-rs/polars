@@ -159,7 +159,12 @@ def to_py_datetime(
     if time_zone is None:
         return EPOCH + td
     else:
-        dt = EPOCH_UTC + td
+        try:
+            dt = EPOCH_UTC + td
+        except OverflowError:
+            # a UTC date just beyond year 9999 can still be in range locally
+            dt = EPOCH_UTC + (td - timedelta(days=1))
+            return _localize_datetime(dt, time_zone) + timedelta(days=1)
         return _localize_datetime(dt, time_zone)
 
 

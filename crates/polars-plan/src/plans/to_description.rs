@@ -377,7 +377,7 @@ pub fn ir_props(ir: &IR, expr_arena: &Arena<AExpr>) -> IrPropsDescription {
         },
         IR::Sink { payload, .. } => IrPropsDescription::Sink {
             dest: match payload {
-                SinkTypeIR::Memory => SinkDestDescription::Memory,
+                SinkTypeIR::Memory { .. } => SinkDestDescription::Memory,
                 SinkTypeIR::Callback(_) => SinkDestDescription::Callback,
                 SinkTypeIR::File(f) => SinkDestDescription::File {
                     file_format: fmt_from_static_str(&f.file_format),

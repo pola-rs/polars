@@ -97,6 +97,12 @@ fn function_input_wildcard_expansion(function: &FunctionExpr) -> FunctionExpansi
             | F::SumHorizontal { .. }
             | F::MeanHorizontal { .. }
             | F::RowEncode { .. }
+            | F::Sql(
+                SqlFunction::Coalesce
+                    | SqlFunction::Greatest
+                    | SqlFunction::Least
+                    | SqlFunction::List
+            )
     );
     let mut allow_empty_inputs = matches!(
         function,

@@ -77,7 +77,11 @@ pub fn register_plugin_function(
 }
 
 #[pyfunction]
-pub fn __register_startup_deps(warn_function: Py<PyAny>) {
+pub fn __register_startup_deps(py: Python<'_>, warn_function: Py<PyAny>) {
+    // Python code also runs without it.
+    _ = polars_utils::python_stack::init(py);
+    // Found here, as a thread could otherwise wait for it while it holds the GIL.
+    std::sync::LazyLock::force(&polars_utils::python_function::PYTHON3_VERSION);
     #[cfg(feature = "object")]
     unsafe {
         crate::on_startup::register_startup_deps(true, warn_function)

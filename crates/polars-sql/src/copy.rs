@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use polars_core::prelude::*;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_lazy::prelude::*;
 use sqlparser::ast::{CopyLegacyOption, CopyOption};
 
@@ -73,6 +74,7 @@ pub(crate) fn read_rows(
     schema: &Schema,
     options: &[CopyOption],
     legacy_options: &[CopyLegacyOption],
+    default_credential_provider: &Option<DefaultCredentialProvider>,
 ) -> PolarsResult<(FileFormat, Option<LazyFrame>)> {
     let (format, csv_options) = format_and_csv_options(Some(path), options, legacy_options)?;
 
@@ -81,14 +83,16 @@ pub(crate) fn read_rows(
         use polars_io::csv::read::NullValues;
         use polars_utils::pl_path::PlRefPath;
 
-        use crate::table_functions::expand_home_dir;
+        use crate::table_functions::{expand_home_dir, path_cloud_options};
 
         let path = expand_home_dir(PlRefPath::new(path))?;
+        let cloud_options = path_cloud_options(default_credential_provider, &path)?;
         // As in Postgres: no header unless the statement says so, fields by position, an
         // unquoted empty field is NULL and a quoted one an empty string.
         let mut header = false;
         // One file, as in Postgres: no glob, so a missing file is an error.
         let mut reader = LazyCsvReader::new_paths(vec![path].into())
+            .with_cloud_options(cloud_options)
             .with_glob(false)
             .with_has_header(false)
             .with_schema(Some(Arc::new(schema.clone())))

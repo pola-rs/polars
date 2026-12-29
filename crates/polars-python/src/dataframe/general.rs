@@ -403,7 +403,7 @@ impl PyDataFrame {
             }?;
 
             let function = move |df: DataFrame| {
-                Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     let pypolars = polars(py).bind(py);
                     let pydf = PyDataFrame::new(df);
                     let python_df_wrapper =

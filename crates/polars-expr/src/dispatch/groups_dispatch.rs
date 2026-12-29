@@ -2,20 +2,21 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use polars_arrow::array::PrimitiveArray;
+use polars_arrow::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
 use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_arrow::offset::OffsetsBuffer;
 use polars_arrow::trusted_len::TrustMyLength;
 use polars_compute::rolling::QuantileMethod;
 use polars_compute::unique::{AmortizedUnique, amortized_unique_from_dtype};
-use polars_core::error::{PolarsResult, polars_bail, polars_ensure};
+use polars_core::error::{PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_core::frame::DataFrame;
 use polars_core::frame::group_by::aggregations::GroupQuantile;
 use polars_core::prelude::row_encode::encode_rows_unordered;
 use polars_core::prelude::{
-    AnyValue, BooleanChunked, ChunkCast, Column, CompatLevel, DataType, ExplodeOptions,
-    Float64Chunked, GroupPositions, GroupsIdx, GroupsType, IDX_DTYPE, IntoColumn, IntoSeries,
-    LargeListArray, ListChunked, QuantileFractionDtypes, cast_quantile_fractions,
+    AnyValue, BooleanChunked, ChunkCast, ChunkNestingUtils, Column, CompatLevel, DataType,
+    ExplodeOptions, Float64Chunked, GroupPositions, GroupsIdx, GroupsType, IDX_DTYPE, IntoColumn,
+    IntoSeries, LargeListArray, ListChunked, QuantileFractionDtypes, cast_quantile_fractions,
     explode_with_row_offsets, extract_quantiles,
 };
 use polars_core::runtime::RAYON;
@@ -74,6 +75,78 @@ pub fn reverse<'a>(
         ac.with_groups(positions);
     });
 
+    Ok(ac)
+}
+
+pub fn shift<'a>(
+    inputs: &[Arc<dyn PhysicalExpr>],
+    df: &DataFrame,
+    groups: &'a GroupPositions,
+    state: &ExecutionState,
+    dtype: &DataType,
+) -> PolarsResult<AggregationContext<'a>> {
+    assert_eq!(inputs.len(), 2);
+
+    let mut ac = inputs[0].evaluate_on_groups(df, groups, state)?;
+    if groups.is_empty() {
+        let name = ac.get_values().name().clone();
+        let out = Column::full_null(name, 0, &dtype.clone().implode());
+        ac.state = AggState::AggregatedList(out);
+        ac.with_update_groups(UpdateGroups::WithSeriesLen);
+        return Ok(ac);
+    }
+    let n = inputs[1].evaluate(df, state)?;
+    polars_ensure!(n.len() == 1, ComputeError: "n must be a single value.");
+    let n = n
+        .cast(&DataType::Int64)?
+        .i64()?
+        .get(0)
+        .ok_or_else(|| polars_err!(ComputeError: "shift value 'n' must not be null."))?;
+
+    let lists = ac.aggregated_as_list();
+    let lists = lists
+        .as_ref()
+        .trim_lists_to_normalized_offsets()
+        .unwrap_or_else(|| lists.as_ref().clone())
+        .rechunk()
+        .into_owned();
+    let arr = lists.downcast_as_array();
+    let values = arr.values();
+    let mut builder = make_builder(values.dtype());
+    builder.reserve(values.len());
+    let max_nulls = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+    let mut has_empty = false;
+    for (start, len) in arr.offsets().offset_and_length_iter() {
+        has_empty |= len == 0;
+        let num_nulls = max_nulls.min(len);
+        let num_kept = len - num_nulls;
+        if n >= 0 {
+            builder.extend_nulls(num_nulls);
+            builder.subslice_extend(values.as_ref(), start, num_kept, ShareStrategy::Never);
+        } else {
+            builder.subslice_extend(
+                values.as_ref(),
+                start + num_nulls,
+                num_kept,
+                ShareStrategy::Never,
+            );
+            builder.extend_nulls(num_nulls);
+        }
+    }
+    // SAFETY: the values keep their dtype.
+    let shifted = unsafe {
+        Series::from_chunks_and_dtype_unchecked(
+            lists.name().clone(),
+            vec![builder.freeze()],
+            lists.inner_dtype(),
+        )
+    };
+    let mut out = lists.with_inner_values(&shifted);
+    if !has_empty && !lists.has_nulls() {
+        out.set_fast_explode();
+    }
+    ac.state = AggState::AggregatedList(out.into_column());
+    ac.with_update_groups(UpdateGroups::WithSeriesLen);
     Ok(ac)
 }
 

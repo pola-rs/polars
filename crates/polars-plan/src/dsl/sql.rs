@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use polars_error::PolarsResult;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_utils::arena::Arena;
 use polars_utils::pl_str::PlSmallStr;
 
@@ -40,16 +41,19 @@ pub type SqlCatalogTable = (Arc<[PlSmallStr]>, Arc<[PlSmallStr]>, DslPlan);
 /// Implemented by `polars-sql` and registered through [`set_sql_resolver`], as `polars-plan`
 /// cannot depend on `polars-sql`.
 pub trait SqlResolver: Send + Sync {
-    /// `relations` are the named relations the query may reference, and `catalog_tables` the
-    /// catalog tables it reads (name as written, full name, scan). The arenas are those of the
-    /// ongoing DSL -> IR conversion.
+    /// `relations` are the named relations the query may reference, `catalog_tables` the
+    /// catalog tables it reads (name as written, full name, scan) and
+    /// `default_credential_provider` is that of its paths. The arenas are those of the ongoing
+    /// DSL -> IR conversion.
     ///
     /// `cached` holds the already-parsed `query` when the node has not been deserialized.
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         &self,
         query: &str,
         relations: Vec<(PlSmallStr, DslPlan)>,
         catalog_tables: Vec<SqlCatalogTable>,
+        default_credential_provider: Option<DefaultCredentialProvider>,
         cached: Option<&(dyn Any + Send + Sync)>,
         lp_arena: &mut Arena<IR>,
         expr_arena: &mut Arena<AExpr>,

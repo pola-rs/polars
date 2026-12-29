@@ -6,7 +6,9 @@ use polars_core::prelude::*;
 use polars_lazy::frame::LazyFrame;
 #[cfg(feature = "parquet")]
 use polars_plan::dsl::ScanSources;
-use polars_plan::dsl::{PinnedTable, ScanRequest, ScanResponse, TableFormat, TableScanProvider};
+use polars_plan::dsl::{
+    PinnedTable, ScanRequest, ScanResponse, TableFormat, TableFormatFns, TableScanProvider,
+};
 use polars_sql::SQLContext;
 use polars_sql::keywords::all_functions;
 
@@ -66,10 +68,13 @@ fn read_iceberg() {
     assert!(error.contains("'read_iceberg' is not supported"), "{error}");
 
     let register = || {
-        TableFormat::Iceberg.set_open_fn(|table, _options| {
-            let PinnedTable::Iceberg { metadata_location } = table;
-            OPENED.fetch_add(1, Ordering::Relaxed);
-            Ok(Arc::new(Table(metadata_location.as_str().into())))
+        TableFormat::Iceberg.set_fns(TableFormatFns {
+            open: |table, _options| {
+                let PinnedTable::Iceberg { metadata_location } = table;
+                OPENED.fetch_add(1, Ordering::Relaxed);
+                Ok(Arc::new(Table(metadata_location.as_str().into())))
+            },
+            pruning_filter: |_, _, _| None,
         })
     };
     assert!(register());

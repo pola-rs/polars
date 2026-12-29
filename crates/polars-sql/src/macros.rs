@@ -1448,7 +1448,7 @@ fn table_names(table: &TableWithJoins, names: &mut Vec<RelationName>) {
 }
 
 /// The outermost expressions of `node`.
-fn root_exprs<T: Visit>(node: &T) -> Vec<*const SQLExpr> {
+pub(crate) fn root_exprs<T: Visit>(node: &T) -> Vec<*const SQLExpr> {
     struct Roots {
         depth: usize,
         roots: Vec<*const SQLExpr>,
