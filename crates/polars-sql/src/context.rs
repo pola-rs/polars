@@ -3400,69 +3400,65 @@ impl SQLContext {
         let (first, second, mut pending) = Self::set_operands(left, right, *op, *quantifier);
         let mut lf = self.process_set_operand(first)?;
         let mut rf = self.process_set_operand(second)?;
-        // Keep short INTERSECT chains left-associative so a small first input
-        // can reduce the work of subsequent joins. Balance longer chains for depth.
-        const MAX_LEFT_DEEP_INPUTS: usize = 8;
-        if pending.is_empty()
-            || (*op == SetOperator::Intersect && pending.len() + 2 <= MAX_LEFT_DEEP_INPUTS)
-        {
+        if pending.is_empty() {
             lf = self.combine_except_intersect(lf, rf, op, quantifier)?;
-            while let Some(next) = pending.pop() {
-                rf = self.process_set_operand(next)?;
-                lf = self.combine_except_intersect(lf, rf, op, quantifier)?;
-            }
         } else {
-            // Within a run of equal types, A EXCEPT B EXCEPT C can exclude
-            // B and C in one anti join. Intersections can use a balanced tree.
-            let mut rights = Vec::with_capacity(pending.len() + 1);
+            let mut frames = Vec::with_capacity(pending.len() + 2);
             let mut schema = self.get_frame_schema(&mut lf)?;
+            frames.push(lf);
             loop {
                 let right_schema = self.get_frame_schema(&mut rf)?;
                 let same_types = schema.iter_values().eq(right_schema.iter_values());
                 if same_types {
-                    if schema.iter_names().ne(right_schema.iter_names()) {
+                    // Only EXCEPT concatenates the right inputs before joining.
+                    if *op == SetOperator::Except
+                        && schema.iter_names().ne(right_schema.iter_names())
+                    {
                         rf = rf.rename(right_schema.iter_names(), schema.iter_names(), true);
                     }
-                    rights.push(rf);
+                    frames.push(rf);
                 } else {
                     // Apply type conversions and width checks in the original order.
-                    if !rights.is_empty() {
-                        let rhs = self.combine_set_rights(std::mem::take(&mut rights), op)?;
-                        lf = self.combine_except_intersect(lf, rhs, op, quantifier)?;
-                    }
-                    lf = self.combine_except_intersect(lf, rf, op, quantifier)?;
+                    let prefix = self.combine_set_run(frames, op, quantifier)?;
+                    frames = vec![self.combine_except_intersect(prefix, rf, op, quantifier)?];
                 }
                 let Some(next) = pending.pop() else { break };
                 rf = self.process_set_operand(next)?;
                 if !same_types {
-                    schema = self.get_frame_schema(&mut lf)?;
+                    schema = self.get_frame_schema(&mut frames[0])?;
                 }
             }
-            if !rights.is_empty() {
-                let rhs = self.combine_set_rights(rights, op)?;
-                lf = self.combine_except_intersect(lf, rhs, op, quantifier)?;
-            }
+            lf = self.combine_set_run(frames, op, quantifier)?;
         }
         self.process_order_by(lf, order_by, None, &OutputAliases::new())
     }
 
     #[cfg(feature = "semi_anti_join")]
-    fn combine_set_rights(
+    fn combine_set_run(
         &mut self,
         mut frames: Vec<LazyFrame>,
         op: &SetOperator,
+        quantifier: &SetQuantifier,
     ) -> PolarsResult<LazyFrame> {
         if frames.len() == 1 {
             return Ok(frames.pop().unwrap());
         }
         if *op == SetOperator::Except {
-            return concat(
-                frames,
-                UnionArgs {
-                    maintain_order: false,
-                    ..Default::default()
-                },
-            );
+            // A EXCEPT B EXCEPT C can exclude B and C in one anti join.
+            let mut inputs = frames.into_iter();
+            let lf = inputs.next().unwrap();
+            let rf = if inputs.len() == 1 {
+                inputs.next().unwrap()
+            } else {
+                concat(
+                    inputs.as_slice(),
+                    UnionArgs {
+                        maintain_order: false,
+                        ..Default::default()
+                    },
+                )?
+            };
+            return self.combine_except_intersect(lf, rf, op, quantifier);
         }
         // Pair neighboring inputs to keep the join depth logarithmic.
         while frames.len() > 1 {
@@ -3470,9 +3466,7 @@ impl SQLContext {
             let mut inputs = frames.into_iter();
             while let Some(lf) = inputs.next() {
                 next.push(match inputs.next() {
-                    Some(rf) => {
-                        self.combine_except_intersect(lf, rf, op, &SetQuantifier::Distinct)?
-                    },
+                    Some(rf) => self.combine_except_intersect(lf, rf, op, quantifier)?,
                     None => lf,
                 });
             }

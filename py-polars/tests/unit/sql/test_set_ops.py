@@ -847,3 +847,64 @@ def test_union_by_name_distinct_before_cast_31726() -> None:
         ["-0.0", "end"],
         ["0.0", "end"],
     )
+
+
+@pytest.fixture
+def set_op_time_zones() -> pl.SQLContext:
+    def frame(ms: int, zone: str) -> pl.DataFrame:
+        return pl.DataFrame({"ts": [ms]}, schema={"ts": pl.Datetime("ms", zone)})
+
+    # The first and last inputs represent the same instant in different zones.
+    return pl.SQLContext(
+        a=frame(0, "Asia/Tokyo"),
+        b=frame(1, "Asia/Tokyo"),
+        c=frame(2, "Europe/Paris"),
+        d=frame(0, "America/New_York"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [("UNION", [0, 1, 2]), ("UNION ALL", [0, 0, 1, 2])],
+)
+def test_union_chain_time_zones_31726(
+    set_op_time_zones: pl.SQLContext, op: str, expected: list[int]
+) -> None:
+    sql = f"""
+        SELECT ts FROM a
+        {op} SELECT ts FROM b
+        {op} SELECT ts AS other FROM c
+        {op} SELECT ts FROM d
+        ORDER BY ts
+    """
+    assert_frame_equal(
+        set_op_time_zones.execute(sql, eager=True),
+        pl.DataFrame({"ts": expected}, schema={"ts": pl.Datetime("ms", "UTC")}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [
+        ("UNION BY NAME", [0, 2, None]),
+        ("UNION DISTINCT BY NAME", [0, 2, None]),
+        ("UNION ALL BY NAME", [0, 0, 2, None]),
+    ],
+)
+def test_union_by_name_chain_time_zones_31726(
+    set_op_time_zones: pl.SQLContext, op: str, expected: list[int | None]
+) -> None:
+    sql = f"""
+        SELECT ts, 1 AS id FROM a
+        {op} SELECT 1 AS id FROM b
+        {op} SELECT 1 AS id, ts FROM c
+        {op} SELECT ts, 1 AS id FROM d
+        ORDER BY ts NULLS LAST
+    """
+    assert_frame_equal(
+        set_op_time_zones.execute(sql, eager=True),
+        pl.DataFrame(
+            {"ts": expected, "id": [1] * len(expected)},
+            schema={"ts": pl.Datetime("ms", "UTC"), "id": pl.Int32},
+        ),
+    )
