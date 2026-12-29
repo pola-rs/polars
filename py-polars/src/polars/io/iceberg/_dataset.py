@@ -688,7 +688,9 @@ class IcebergScanResolver:
         iceberg_filter: str | None = None,
     ) -> tuple[LazyFrame, str] | None:
         """Construct a LazyFrame scan."""
-        _record_read(self.table.get().metadata.table_uuid)
+        # Loads the table with PyIceberg, so only if a statement asks for it.
+        if _TABLE_READS:
+            _record_read(self.table.get().metadata.table_uuid)
         names = self._file_position_names() or ()
         # Computed by the scan, not read from the table.
         if names:
