@@ -2,6 +2,7 @@ use std::any::Any;
 use std::sync::{Arc, Once};
 
 use polars_error::PolarsResult;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_lazy::prelude::LazyFrame;
 use polars_plan::dsl::{DslPlan, SqlCatalogTable, SqlResolver, set_sql_resolver};
 use polars_plan::plans::{AExpr, IR};
@@ -19,11 +20,13 @@ impl SqlResolver for DslSqlResolver {
         query: &str,
         relations: Vec<(PlSmallStr, DslPlan)>,
         catalog_tables: Vec<SqlCatalogTable>,
+        default_credential_provider: Option<DefaultCredentialProvider>,
         cached: Option<&(dyn Any + Send + Sync)>,
         lp_arena: &mut Arena<IR>,
         expr_arena: &mut Arena<AExpr>,
     ) -> PolarsResult<DslPlan> {
         let mut ctx = SQLContext::new();
+        ctx.set_default_credential_provider(default_credential_provider);
         for (name, plan) in relations {
             ctx.register(&name, LazyFrame::from(plan));
         }

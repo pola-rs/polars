@@ -388,12 +388,16 @@ impl MapChunked {
         to_value: &DataType,
         options: CastOptions,
     ) -> PolarsResult<Series> {
-        let cast_key = self
-            .key_dtype()
-            .matches_map_key_type(to_key)
-            .map_err(|_| {
-                polars_err!(InvalidOperation: "cannot cast Map key `{}` to `{to_key}`", self.key_dtype())
-            })?;
+        let key = self.key_dtype();
+        // A cast to another time zone keeps the physical keys, so they stay unique.
+        let keeps_keys = key.equals_except_time_zones(to_key);
+        let cast_key = if keeps_keys {
+            key != to_key
+        } else {
+            key.matches_map_key_type(to_key).map_err(
+                |_| polars_err!(InvalidOperation: "cannot cast Map key `{key}` to `{to_key}`"),
+            )?
+        };
 
         let dtype = DataType::Map(Box::new(to_key.clone()), Box::new(to_value.clone()));
         dtype.ensure_valid_map_dtype()?;
@@ -422,11 +426,11 @@ impl MapChunked {
         );
         let dtype = map_dtype_of_storage(storage.dtype());
 
-        if cast_key {
+        if cast_key && !keeps_keys {
             // Decimal rescaling can merge distinct keys even when schemas match.
             Ok(Self::try_from_storage(dtype, storage)?.into_series())
         } else {
-            // SAFETY: keys and row assignments are preserved; cast values remain valid.
+            // SAFETY: physical keys and row assignments are preserved; cast values remain valid.
             Ok(unsafe { Self::from_storage_unchecked(dtype, storage) }.into_series())
         }
     }

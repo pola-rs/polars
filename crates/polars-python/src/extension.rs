@@ -30,7 +30,7 @@ impl ExtensionTypeFactory for PyExtensionTypeFactory {
         storage: &DataType,
         metadata: Option<&str>,
     ) -> Box<dyn ExtensionTypeImpl> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let typ_obj = self
                 .cls
                 .bind(py)

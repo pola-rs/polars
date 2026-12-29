@@ -312,7 +312,9 @@ mod tests {
 
             let left_sink = ir_arena.add(IR::Sink {
                 input: cache,
-                payload: SinkTypeIR::Memory,
+                payload: SinkTypeIR::Memory {
+                    maintain_order: true,
+                },
             });
 
             // Throw in an unreachable node
@@ -329,13 +331,17 @@ mod tests {
 
             let right_sink = ir_arena.add(IR::Sink {
                 input: sort,
-                payload: SinkTypeIR::Memory,
+                payload: SinkTypeIR::Memory {
+                    maintain_order: true,
+                },
             });
 
             // Throw in an unused sink
             let extra_sink = ir_arena.add(IR::Sink {
                 input: cache,
-                payload: SinkTypeIR::Memory,
+                payload: SinkTypeIR::Memory {
+                    maintain_order: true,
+                },
             });
 
             Self {

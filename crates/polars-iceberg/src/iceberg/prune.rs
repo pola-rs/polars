@@ -81,6 +81,10 @@ impl Pruner {
         matches!(self.filter, Bound::True)
     }
 
+    pub fn matches_nothing(&self) -> bool {
+        matches!(self.filter, Bound::False)
+    }
+
     /// Whether a manifest might contain matching data files, from its partition summaries.
     pub fn manifest_might_match(
         &self,
@@ -646,7 +650,8 @@ pub fn decode_bound(b: &[u8], ty: &PrimitiveType) -> Option<Lit> {
         },
         P::Float | P::Double => match b.len() {
             4 => Lit::Float(f64::from(f32::from_le_bytes(b.try_into().ok()?))),
-            8 => Lit::Float(f64::from_le_bytes(b.try_into().ok()?)),
+            8 if *ty == P::Double => Lit::Float(f64::from_le_bytes(b.try_into().ok()?)),
+            // Doubles in a float column are rounded when read, possibly beyond these bounds.
             _ => return None,
         },
         P::String => Lit::Str(std::str::from_utf8(b).ok()?.to_owned()),
@@ -674,6 +679,7 @@ fn datum_to_lit(d: &Datum, ty: &PrimitiveType) -> Option<Lit> {
         (Datum::Int(v), _) => Lit::Int(i64::from(*v)),
         (Datum::Long(v), _) => Lit::Int(*v),
         (Datum::Float(v), _) => Lit::Float(f64::from(*v)),
+        (Datum::Double(_), P::Float) => return None,
         (Datum::Double(v), _) => Lit::Float(*v),
         (Datum::String(s), P::String) => Lit::Str(s.clone()),
         (Datum::Bytes(b) | Datum::Fixed(b), P::Decimal { .. }) => decode_bound(b, ty)?,
@@ -1046,6 +1052,42 @@ mod tests {
             &spec,
             &schema
         ));
+    }
+
+    #[test]
+    fn doubles_of_a_float_column_are_unknown() {
+        use PrimitiveType::{Double, Float};
+
+        // A file with the double 0.1, read as the larger `0.1f32`.
+        let value = f64::from(0.1f32);
+        let double = 0.1f64.to_le_bytes().to_vec();
+        let float = |v: f32| v.to_le_bytes().to_vec();
+        for (op, lit) in [(Op::Eq, value), (Op::Gt, 0.1), (Op::In, value)] {
+            let p = Predicate {
+                field_id: 0,
+                ty: Float,
+                op,
+                lits: vec![Lit::Float(lit)],
+            };
+            let might_match = |lower, upper| {
+                let summary = &summary_manifest(lower, upper).partitions[0];
+                let summary = FieldSummary {
+                    contains_nan: Some(false),
+                    ..summary.clone()
+                };
+                summary_might_match(&p, &summary, &Float)
+            };
+            assert!(might_match(double.clone(), double.clone()));
+            assert!(might_match(float(0.1), float(0.1)));
+            assert!(!might_match(float(-1.0), float(0.0)));
+        }
+
+        assert_eq!(decode_bound(&double, &Float), None);
+        assert_eq!(decode_bound(&double, &Double), Some(Lit::Float(0.1)));
+        assert_eq!(decode_bound(&float(0.1), &Double), Some(Lit::Float(value)));
+        assert_eq!(datum_to_lit(&Datum::Double(0.1), &Float), None);
+        let datum = Datum::Float(0.1);
+        assert_eq!(datum_to_lit(&datum, &Float), Some(Lit::Float(value)));
     }
 
     #[test]

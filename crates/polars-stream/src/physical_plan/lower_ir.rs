@@ -469,7 +469,7 @@ fn lower_ir_inner(
         },
 
         IR::Sink { input, payload } => match payload {
-            SinkTypeIR::Memory => {
+            SinkTypeIR::Memory { .. } => {
                 disable_morsel_split.get_or_insert(true);
                 let phys_input = lower_ir!(*input)?;
                 PhysNodeKind::InMemorySink { input: phys_input }
@@ -517,7 +517,9 @@ fn lower_ir_inner(
                     IR::Sink { .. } => lower_ir!(input)?,
                     _ => lower_ir!(ir_arena.add(IR::Sink {
                         input,
-                        payload: SinkTypeIR::Memory
+                        payload: SinkTypeIR::Memory {
+                            maintain_order: true
+                        }
                     }))?,
                 };
                 sinks.push(phys_node_stream.node);
@@ -1037,6 +1039,7 @@ fn lower_ir_inner(
                                 bytes_per_source: bytes_per_source.clone(),
                                 pipeline_budget: std::sync::OnceLock::new(),
                                 shared_prefetch_wait_group_slot: Default::default(),
+                                scan_passes: Default::default(),
                                 file_read_context: std::sync::OnceLock::new(),
                                 io_metrics: std::sync::OnceLock::new(),
                                 task_metrics: std::sync::OnceLock::new(),
@@ -1138,11 +1141,11 @@ fn lower_ir_inner(
                     FileScanIR::ExternalReaderBuilder { external } => match external {
                         #[cfg(feature = "python")]
                         ExternalReaderBuilder::Python(builder) => {
-                            use pyo3::Python;
                             use pyo3::types::PyDict;
 
-                            let py_multi_scan_context =
-                                Python::attach(|py| Arc::new(PyDict::new(py).unbind()));
+                            let py_multi_scan_context = polars_utils::python_stack::attach(|py| {
+                                Arc::new(PyDict::new(py).unbind())
+                            });
 
                             Arc::new(io_sources::external_python::PythonFileReaderBuilder::new(
                                 builder.clone(),

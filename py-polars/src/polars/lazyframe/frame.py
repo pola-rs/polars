@@ -2059,6 +2059,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         *,
         engine: EngineType = "auto",
         background: Literal[True],
+        maintain_order: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
     ) -> InProcessQuery: ...
 
@@ -2068,6 +2069,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         *,
         engine: EngineType = "auto",
         background: Literal[False] = False,
+        maintain_order: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
     ) -> DataFrame: ...
 
@@ -2085,6 +2087,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         *,
         engine: EngineType = "auto",
         background: bool = False,
+        maintain_order: bool = True,
         optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS,
         **_kwargs: Any,
     ) -> DataFrame | InProcessQuery:
@@ -2132,6 +2135,13 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             .. warning::
                 Background mode is considered **unstable**. It may be changed
                 at any point without it being considered a breaking change.
+        maintain_order
+            Maintain the row order of the result. If set to `False`, the rows can be
+            returned in any order. This may be faster.
+
+            .. warning::
+                This functionality is considered **unstable**. It may be changed at any
+                point without it being considered a breaking change.
         optimizations
             The optimization passes done during query optimization.
 
@@ -2231,6 +2241,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             self,
             optimizations=optimizations,
             background=background,
+            maintain_order=maintain_order,
             post_opt_callback=post_opt_callback,
         )
 

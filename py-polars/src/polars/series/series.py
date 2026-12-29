@@ -1857,9 +1857,19 @@ class Series(metaclass=_Meta):
         """
         return self._s.all(ignore_nulls=ignore_nulls)
 
-    def log(self, base: float | Series = math.e) -> Series:
+    def log(self, base: float | Series | None = None) -> Series:
         """
         Compute the logarithm to a given base.
+
+        Parameters
+        ----------
+        base
+            Given base. If `None` (default), compute the natural logarithm (base e).
+
+        See Also
+        --------
+        log2 : Compute the base 2 logarithm, more accurately than `log(2)`.
+        log10 : Compute the base 10 logarithm, more accurately than `log(10)`.
 
         Examples
         --------
@@ -1915,6 +1925,23 @@ class Series(metaclass=_Meta):
             1.0
             4.0
             9.0
+        ]
+        """
+
+    def log2(self) -> Series:
+        """
+        Compute the base 2 logarithm of the input array, element-wise.
+
+        Examples
+        --------
+        >>> s = pl.Series([1, 2, 4])
+        >>> s.log2()
+        shape: (3,)
+        Series: '' [f64]
+        [
+            0.0
+            1.0
+            2.0
         ]
         """
 

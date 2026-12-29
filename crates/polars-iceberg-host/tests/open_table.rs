@@ -29,6 +29,7 @@ fn metadata_file_overwritten_after_open() {
         let request = ScanRequest {
             limit: None,
             projection: None,
+            filter: None,
             filter_columns: None,
             statistics_columns: None,
         };

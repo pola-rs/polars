@@ -480,10 +480,13 @@ pub struct TaskScope<'scope, 'env: 'scope> {
 impl<'scope> TaskScope<'scope, '_> {
     // Not Drop because that extends lifetimes.
     fn destroy(&self) {
-        // Make sure all tasks are cancelled.
-        for (_, t) in self.cancel_handles.lock().drain() {
-            t.cancel();
-        }
+        // Make sure all tasks are cancelled. If cancelling one panics the guard cancels
+        // the rest while unwinding, where another panic aborts the process.
+        let mut cancel_handles = self.cancel_handles.lock();
+        let mut remaining = DropGuard::new(cancel_handles.drain(), |remaining| {
+            remaining.for_each(|(_, t)| t.cancel())
+        });
+        remaining.by_ref().for_each(|(_, t)| t.cancel());
     }
 
     fn clear_completed_tasks(&self) {

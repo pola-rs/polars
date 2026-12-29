@@ -9,11 +9,11 @@ Temporal
      - Description
 
    * - :ref:`CURRENT_DATE <current_date>`
-     - Returns the local date at the start of the statement.
+     - Returns the UTC date at the start of the statement.
    * - :ref:`CURRENT_TIME <current_time>`
-     - Returns the local time at the start of the statement.
+     - Returns the UTC time at the start of the statement.
    * - :ref:`CURRENT_TIMESTAMP <current_timestamp>`
-     - Returns the local date and time at the start of the statement.
+     - Returns the date and time at the start of the statement, in time zone UTC.
    * - :ref:`DATE_DIFF <date_diff>`
      - Counts the boundaries of a part, such as 'day' or 'month', crossed from a start to an end value.
    * - :ref:`DATE_PART <date_part>`
@@ -38,7 +38,7 @@ Temporal
 
 CURRENT_DATE
 ------------
-Returns the local date at the start of the statement, as a Date. All calls in a statement,
+Returns the UTC date at the start of the statement, as a Date. All calls in a statement,
 including its subqueries, return the same value. A lazy query reads the clock when its SQL is
 translated, which can be before it is collected (for example, when its schema is read). A
 table that is itself a lazy SQL query reads the clock separately.
@@ -62,7 +62,7 @@ table that is itself a lazy SQL query reads the clock separately.
 
 CURRENT_TIME
 ------------
-Returns the local time at the start of the statement, as a Time. `LOCALTIME` is an alias.
+Returns the UTC time at the start of the statement, as a Time. `LOCALTIME` is an alias.
 
 **Example:**
 
@@ -74,8 +74,13 @@ Returns the local time at the start of the statement, as a Time. `LOCALTIME` is 
 
 CURRENT_TIMESTAMP
 -----------------
-Returns the local date and time at the start of the statement, as a Datetime with
-microsecond precision and no time zone. `LOCALTIMESTAMP` and `NOW()` are aliases.
+Returns the date and time at the start of the statement, as a Datetime with microsecond
+precision and time zone UTC. `NOW()` is an alias. `LOCALTIMESTAMP` returns the same UTC date
+and time without a time zone.
+
+SQL reads a timestamp without a time zone as UTC. Timestamps of different time zones, or with
+and without one, can be used together: they are compared as instants, and a result that takes
+values of both, such as that of `COALESCE` or `UNION`, is in UTC.
 
 **Example:**
 

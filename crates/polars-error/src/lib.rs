@@ -17,6 +17,8 @@ pub use warning::*;
 
 #[cfg(feature = "python")]
 mod python;
+#[cfg(feature = "python")]
+pub mod python_stack;
 
 enum ErrorStrategy {
     Panic,
@@ -406,7 +408,7 @@ impl PolarsError {
                 attachment: attachment.clone(),
             },
             #[cfg(feature = "python")]
-            Python { error } => pyo3::Python::attach(|py| {
+            Python { error } => python_stack::attach(|py| {
                 use pyo3::types::{PyAnyMethods, PyStringMethods};
                 use pyo3::{IntoPyObject, PyErr};
 
@@ -420,7 +422,13 @@ impl PolarsError {
 
                 let cls = value.get_type();
 
-                let out = PyErr::from_type(cls, (msg,));
+                // Some exceptions, such as those of botocore, take no message: these stay as they are.
+                let Ok(out) = cls.call1((msg,)) else {
+                    return Python {
+                        error: error.clone(),
+                    };
+                };
+                let out = PyErr::from_value(out);
 
                 let out = if let Ok(out_with_traceback) = (|| {
                     out.clone_ref(py)

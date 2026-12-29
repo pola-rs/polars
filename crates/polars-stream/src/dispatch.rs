@@ -25,7 +25,9 @@ pub fn build_streaming_query_executor(
         IR::Sink { .. } => node,
         _ => ir_arena.add(IR::Sink {
             input: node,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         }),
     };
 

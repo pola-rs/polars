@@ -3,6 +3,7 @@ use std::ops::ControlFlow;
 
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
+use polars_plan::plans::{align_time_zones, cast_time_zone};
 use polars_utils::aliases::PlHashSet;
 #[cfg(feature = "pivot")]
 use polars_utils::format_pl_smallstr;
@@ -184,11 +185,20 @@ impl SQLContext {
             .filter(|name| !sources.contains(name))
             .cloned()
             .collect();
+        let dtypes: Vec<DataType> = sources
+            .iter()
+            .map(|source| schema.get(source).unwrap().clone())
+            .collect();
+        let aligned = align_time_zones(&dtypes);
+        let aligned = aligned.as_ref().unwrap_or(&dtypes);
         let select = index.iter().map(|name| col(name.clone())).chain(
             sources
                 .iter()
+                .zip(dtypes.iter().zip(aligned))
                 .zip(&copies)
-                .map(|(source, copy)| col(source.clone()).alias(copy.clone())),
+                .map(|((source, (from, to)), copy)| {
+                    cast_time_zone(col(source.clone()), from, to).alias(copy.clone())
+                }),
         );
         let strings = |names: &[PlSmallStr]| {
             let names: Vec<&str> = names.iter().map(PlSmallStr::as_str).collect();

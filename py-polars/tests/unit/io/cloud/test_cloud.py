@@ -510,6 +510,34 @@ def test_http_store_cache_size(cache_size: int, plmonkeypatch: PlMonkeyPatch) ->
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize("cache_size", [1, None])
+def test_object_store_cache_size(
+    cache_size: int | None, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.delenv("POLARS_OBJECT_STORE_CACHE_SIZE", raising=False)
+    if cache_size is not None:
+        plmonkeypatch.setenv("POLARS_OBJECT_STORE_CACHE_SIZE", str(cache_size))
+    df = pl.DataFrame({"a": [1]})
+
+    with _http_file_server({"/bucket/x.parquet": _parquet_bytes(df)}) as (
+        endpoint,
+        requests,
+    ):
+        assert_frame_equal(_scan_s3_endpoint(endpoint).collect(), df)
+        n = len(requests)
+        # Other options give another store.
+        for i in range(9):
+            _scan_s3_endpoint(endpoint, aws_region=f"region-{i}").collect()
+        m = len(requests)
+        assert_frame_equal(_scan_s3_endpoint(endpoint).collect(), df)
+
+    # The first store keeps its connections as long as it is cached.
+    first = {port for port, _ in requests[:n]}
+    last = {port for port, _ in requests[m:]}
+    assert bool(last & first) == (cache_size is None)
+
+
+@pytest.mark.slow
 def test_cloud_connection_refused_error() -> None:
     # A refused connect takes about 2 s on Windows, longer than the default stall
     # timeout. The timeout is read once per process, so it is disabled in a new one.

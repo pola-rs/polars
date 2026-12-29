@@ -341,7 +341,9 @@ impl IRPlan {
             _ => {
                 self.lp_top = self.lp_arena.add(IR::Sink {
                     input: self.lp_top,
-                    payload: SinkTypeIR::Memory,
+                    payload: SinkTypeIR::Memory {
+                        maintain_order: true,
+                    },
                 })
             },
         }

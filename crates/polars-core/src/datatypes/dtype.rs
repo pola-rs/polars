@@ -578,7 +578,9 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             (D::Map(from_key, from_value), D::Map(to_key, to_value)) => {
                 // Same key rule as `MapChunked::cast_with_options`.
-                from_key.matches_map_key_type(to_key).is_ok() && from_value.can_cast_to(to_value)?
+                (from_key.matches_map_key_type(to_key).is_ok()
+                    || from_key.equals_except_time_zones(to_key))
+                    && from_value.can_cast_to(to_value)?
             },
             #[cfg(feature = "dtype-map")]
             (from @ D::Map(_, _), D::List(to)) => {
@@ -1599,6 +1601,30 @@ impl DataType {
     /// are incompatible.
     pub fn matches_schema_type(&self, schema_type: &DataType) -> PolarsResult<bool> {
         self.matches_schema_type_impl(schema_type, false)
+    }
+
+    /// Whether the types differ at most in the time zones of their Datetimes.
+    pub fn equals_except_time_zones(&self, other: &DataType) -> bool {
+        match (self, other) {
+            (DataType::Datetime(l, _), DataType::Datetime(r, _)) => l == r,
+            (DataType::List(l), DataType::List(r)) => l.equals_except_time_zones(r),
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(l, l_width), DataType::Array(r, r_width)) => {
+                l_width == r_width && l.equals_except_time_zones(r)
+            },
+            #[cfg(feature = "dtype-struct")]
+            (DataType::Struct(l), DataType::Struct(r)) => {
+                l.len() == r.len()
+                    && l.iter_field_refs().zip(r.iter_field_refs()).all(|(l, r)| {
+                        l.name() == r.name() && l.dtype.equals_except_time_zones(r.dtype)
+                    })
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::Map(l_key, l_value), DataType::Map(r_key, r_value)) => {
+                l_key.equals_except_time_zones(r_key) && l_value.equals_except_time_zones(r_value)
+            },
+            (l, r) => l == r,
+        }
     }
 
     /// Like [`DataType::matches_schema_type`] for the key of a Map being cast to the key

@@ -858,6 +858,13 @@ impl OptimizationRule for TypeCoercionRule {
                         CastOptions::NonStrict
                     };
                     for (e, dtype) in input.iter_mut().zip(dtypes) {
+                        #[cfg(all(feature = "index_of", feature = "dtype-categorical"))]
+                        if matches!(&function, IRFunctionExpr::IndexOf)
+                            && (super_type.is_categorical() || super_type.is_enum())
+                            && dtype.is_string()
+                        {
+                            continue;
+                        }
                         cast_expr_ir(e, &dtype, &super_type, expr_arena, literal_options)?;
                     }
                 }

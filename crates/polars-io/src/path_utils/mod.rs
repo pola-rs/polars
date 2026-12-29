@@ -249,6 +249,26 @@ fn is_expanded_file(path: &PlRefPath, expanded: &PlRefPath) -> bool {
     path == expanded
 }
 
+/// The bucket, region and key of `bucket-name.s3.region-code.amazonaws.com/key-name`.
+// See https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#virtual-hosted-style-access
+#[cfg(feature = "aws")]
+pub(crate) fn s3_virtual_hosted_parts(after_scheme: &str) -> Option<(&str, &str, &str)> {
+    let bucket_end = after_scheme.find(".s3.")?;
+    let offset = bucket_end + 4;
+    // Search after offset to prevent matching `.s3.amazonaws.com` (legacy global endpoint URL without region).
+    let region_end = offset + after_scheme[offset..].find(".amazonaws.com/")?;
+
+    // Do not convert if '?' (this can be query parameters for AWS presigned URLs).
+    if after_scheme[..region_end].contains('/') || after_scheme.contains('?') {
+        return None;
+    }
+
+    let bucket = &after_scheme[..bucket_end];
+    let region = &after_scheme[bucket_end + 4..region_end];
+    let key = &after_scheme[region_end + 15..];
+    Some((bucket, region, key))
+}
+
 /// Recursively traverses directories and expands globs if `glob` is `true`.
 pub async fn expand_paths(
     paths: &[PlRefPath],
@@ -479,23 +499,7 @@ pub async fn expand_paths_hive(
                     if let Some(p) = (|| {
                         use crate::cloud::CloudConfig;
 
-                        // See https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html#virtual-hosted-style-access
-                        // Path format: https://bucket-name.s3.region-code.amazonaws.com/key-name
-                        let after_scheme = path.strip_scheme();
-
-                        let bucket_end = after_scheme.find(".s3.")?;
-                        let offset = bucket_end + 4;
-                        // Search after offset to prevent matching `.s3.amazonaws.com` (legacy global endpoint URL without region).
-                        let region_end = offset + after_scheme[offset..].find(".amazonaws.com/")?;
-
-                        // Do not convert if '?' (this can be query parameters for AWS presigned URLs).
-                        if after_scheme[..region_end].contains('/') || after_scheme.contains('?') {
-                            return None;
-                        }
-
-                        let bucket = &after_scheme[..bucket_end];
-                        let region = &after_scheme[bucket_end + 4..region_end];
-                        let key = &after_scheme[region_end + 15..];
+                        let (bucket, region, key) = s3_virtual_hosted_parts(path.strip_scheme())?;
 
                         if let CloudConfig::Aws(configs) = cloud_options
                             .get_or_insert_default()

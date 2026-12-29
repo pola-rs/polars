@@ -20,7 +20,7 @@ test = false
 [dependencies]
 polars-arrow = { workspace = true, features = ["io_ipc"] }
 polars-iceberg = { path = "../polars-iceberg", optional = true }
-polars-iceberg-host = { workspace = true, optional = true, features = ["parquet"] }
+polars-iceberg-host = { workspace = true, optional = true, features = ["filter", "parquet"] }
 polars-ooc = { workspace = true, features = ["fast_alloc"] }
 polars-plan = { workspace = true, optional = true }
 

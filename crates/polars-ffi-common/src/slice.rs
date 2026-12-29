@@ -9,7 +9,7 @@ use crate::FfiSafe;
 #[repr(C)]
 pub struct FfiSlice<'a, T: FfiSafe> {
     ptr: NonNull<T>,
-    len: u64,
+    len: usize,
     _borrow: PhantomData<&'a [T]>,
 }
 
@@ -17,7 +17,7 @@ pub struct FfiSlice<'a, T: FfiSafe> {
 #[repr(C)]
 pub struct FfiSliceMut<'a, T: FfiSafe> {
     ptr: NonNull<T>,
-    len: u64,
+    len: usize,
     _borrow: PhantomData<&'a mut [T]>,
 }
 
@@ -34,7 +34,7 @@ impl<'a, T: FfiSafe> From<&'a [T]> for FfiSlice<'a, T> {
     fn from(slice: &'a [T]) -> Self {
         Self {
             ptr: NonNull::from(slice).cast(),
-            len: u64::try_from(slice.len()).unwrap(),
+            len: slice.len(),
             _borrow: PhantomData,
         }
     }
@@ -42,16 +42,14 @@ impl<'a, T: FfiSafe> From<&'a [T]> for FfiSlice<'a, T> {
 
 impl<'a, T: FfiSafe> From<FfiSlice<'a, T>> for &'a [T] {
     fn from(slice: FfiSlice<'a, T>) -> Self {
-        unsafe {
-            std::slice::from_raw_parts(slice.ptr.as_ptr(), usize::try_from(slice.len).unwrap())
-        }
+        unsafe { std::slice::from_raw_parts(slice.ptr.as_ptr(), slice.len) }
     }
 }
 
 impl<'a, T: FfiSafe> From<&'a mut [T]> for FfiSliceMut<'a, T> {
     fn from(slice: &'a mut [T]) -> Self {
         Self {
-            len: u64::try_from(slice.len()).unwrap(),
+            len: slice.len(),
             ptr: NonNull::from(slice).cast(),
             _borrow: PhantomData,
         }
@@ -60,9 +58,7 @@ impl<'a, T: FfiSafe> From<&'a mut [T]> for FfiSliceMut<'a, T> {
 
 impl<'a, T: FfiSafe> From<FfiSliceMut<'a, T>> for &'a mut [T] {
     fn from(slice: FfiSliceMut<'a, T>) -> Self {
-        unsafe {
-            std::slice::from_raw_parts_mut(slice.ptr.as_ptr(), usize::try_from(slice.len).unwrap())
-        }
+        unsafe { std::slice::from_raw_parts_mut(slice.ptr.as_ptr(), slice.len) }
     }
 }
 
@@ -98,15 +94,13 @@ impl<T: FfiSafe> Deref for FfiSliceMut<'_, T> {
     type Target = [T];
 
     fn deref(&self) -> &[T] {
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), usize::try_from(self.len).unwrap()) }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
 impl<T: FfiSafe> DerefMut for FfiSliceMut<'_, T> {
     fn deref_mut(&mut self) -> &mut [T] {
-        unsafe {
-            std::slice::from_raw_parts_mut(self.ptr.as_ptr(), usize::try_from(self.len).unwrap())
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
 
