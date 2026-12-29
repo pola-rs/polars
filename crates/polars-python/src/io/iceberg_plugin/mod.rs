@@ -10,6 +10,7 @@ use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_iceberg_host::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
 use polars_iceberg_host::{
     HostError, IcebergTable, MetadataFile, PLUGIN_NAME, Planner, SUPPORTED_IDS, ScanOptions,
+    StorageOptions,
 };
 use polars_io_ext_ffi::{PluginId, iceberg_v1, iceberg_v2};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
@@ -146,8 +147,9 @@ pub fn _iceberg_plugin_files_for_testing(
         },
         schema_id: None,
     };
-    let files =
-        py.enter_polars(move || polars_iceberg_host::files_for_testing(plugin, &request, None))?;
+    let files = py.enter_polars(move || {
+        polars_iceberg_host::files_for_testing(plugin, &request, StorageOptions::Given(None))
+    })?;
     Ok(files.into())
 }
 
@@ -254,7 +256,7 @@ pub fn _iceberg_plugin_scan(
     });
 
     let options = ScanOptions {
-        cloud_options,
+        storage: StorageOptions::Given(cloud_options.map(Arc::new)),
         metadata_cache,
         cast_columns_policy,
         metadata_file: None,
@@ -308,10 +310,11 @@ impl PyIcebergTable {
             CloudScheme::from_path(&metadata_location),
             credential_provider,
         )?;
+        let storage = StorageOptions::Given(cloud_options.map(Arc::new));
         let cache = scoped_cache(metadata_cache, metadata_cache_scope);
         py.enter_polars(move || {
             let metadata_file = MetadataFile::new(metadata_location);
-            IcebergTable::open(plugin, metadata_file, snapshot_id, cloud_options, cache)
+            IcebergTable::open(plugin, metadata_file, snapshot_id, storage, cache)
         })
         .map(Self)
     }
@@ -355,6 +358,7 @@ impl PyIcebergTable {
             CloudScheme::from_path(self.0.metadata_location()),
             credential_provider,
         )?;
+        let storage = StorageOptions::Given(cloud_options.map(Arc::new));
         let cache = scoped_cache(metadata_cache, metadata_cache_scope);
         let request = iceberg_v1::Request {
             limit,
@@ -365,7 +369,7 @@ impl PyIcebergTable {
             testing_fail,
             ..Default::default()
         };
-        let dsl = py.enter_polars(|| self.0.scan(request, cloud_options, cache))?;
+        let dsl = py.enter_polars(|| self.0.scan(request, storage, cache))?;
         Ok(polars::prelude::LazyFrame::from(dsl).into())
     }
 }
