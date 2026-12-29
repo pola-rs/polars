@@ -109,6 +109,7 @@ def rewrite_manifests(
     from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
     from pyiceberg.table import Table
 
+    from polars.io.iceberg._credentials import renewing_file_io
     from polars.io.iceberg._sink import (
         _SINK_UUID_PROPERTY,
         _AlreadyCommitted,
@@ -161,7 +162,8 @@ def rewrite_manifests(
         table.name(),
         table.metadata,
         table.metadata_location,
-        table.io,
+        # Vended credentials may expire while the manifests are read and written.
+        renewing_file_io(table),
         catalog,  # type: ignore[arg-type]
         table.config,
     )
@@ -721,7 +723,7 @@ def rewrite_data_files(
     from pyiceberg.table import Table
 
     from polars.io.iceberg._cache import commit_file_io, release_commit_file_io
-    from polars.io.iceberg._credentials import refresh_file_io
+    from polars.io.iceberg._credentials import renewing_file_io
     from polars.io.iceberg._delete import _candidate_tasks, _WriteBase
     from polars.io.iceberg._planning import plan_files
     from polars.io.iceberg._sink import (
@@ -780,29 +782,27 @@ def rewrite_data_files(
     state = IcebergSinkState.new(table, storage_options=storage_options)
     sink_uuid = state.sink_uuid_str
     catalog = _SinkCatalog(table.catalog, sink_uuid, verbose=False)
+    # Vended credentials may expire while the groups are written, and while the
+    # commit rewrites the manifests of the removed files.
+    commit_io = commit_file_io(renewing_file_io(table))
     # the commit's base: the snapshot planned on, also if `table` is refreshed
     wrapped = Table(
         table.name(),
         table.metadata,
         table.metadata_location,
-        table.io,
+        commit_io,
         catalog,  # type: ignore[arg-type]
         table.config,
     )
     written: list[tuple[list[_IcebergSinkedFile], int | None]] = []
     producers: list[Any] = []
     landed = False
-    commit_io = table.io
     try:
         # one by one: a failed group keeps the earlier ones' files for the cleanup
         written.extend(
             _write_group(table, group, binpack, storage_options, sink_uuid)
             for group in groups
         )
-        # vended credentials may have expired while the groups were written
-        refresh_file_io(table)
-        commit_io = commit_file_io(table.io)
-        wrapped.io = commit_io
         with _replace_transaction(wrapped, sink_uuid, replace, "main") as tx:
             _assert_replace_base(tx, replace)
             added = [
@@ -1290,6 +1290,7 @@ def _delete_expired_files(
     from pyiceberg.utils.properties import property_as_bool
 
     from polars._warnings import issue_warning
+    from polars.io.iceberg._credentials import renewing_file_io
 
     def keep_files(reason: str) -> ExpiredFiles:
         issue_warning(
@@ -1315,7 +1316,8 @@ def _delete_expired_files(
     ]
     if not removed:
         return ExpiredFiles()
-    io = table.io
+    # Vended credentials may expire while manifests are read and files are deleted.
+    io = renewing_file_io(table)
     executor = ExecutorFactory.get_or_create()
 
     # Kept: the names of kept manifest lists, manifests and statistics.
@@ -1559,6 +1561,7 @@ def remove_orphan_files(
     """
     from polars._warnings import issue_warning
     from polars.exceptions import InvalidOperationError
+    from polars.io.iceberg._credentials import renewing_file_io
 
     _refuse_without_gc(table.metadata, name, _ORPHANS_REFUSED)
     _refuse_refs_loading(table, name, _ORPHANS_REFUSED)
@@ -1573,21 +1576,25 @@ def remove_orphan_files(
         raise InvalidOperationError(msg)
     table_location = table.location().rstrip("/")
     root = table_location if location is None else location.rstrip("/")
-    _check_location(table.io, root, table_location, name)
+    # Vended credentials may expire during the run. The listing and the deletes use
+    # the filesystem of the FileIO itself: `renewed()`.
+    io = renewing_file_io(table)
+    _check_location(io.renewed(), root, table_location, name)
 
     before = table.metadata
     # The files referenced before the listing must all be in it.
     referenced = _readable_references(table, name)
     referenced_location = table.metadata_location
     try:
-        listed = _list_files(table.io, root)
+        # The listing cannot renew them underway: it fails if it outlasts them.
+        listed = _list_files(io.renewed(force=True), root)
     except NotImplementedError:
         raise
     except Exception as error:
         msg = f"{_ORPHANS_REFUSED.format(name)}: listing '{root}' failed ({error})"
         raise InvalidOperationError(msg) from error
     _check_listing(
-        table.io,
+        io.renewed(),
         listed,
         referenced,
         table.metadata_location,
@@ -1609,7 +1616,7 @@ def remove_orphan_files(
             referenced = referenced | _readable_references(current_table, name)
             referenced_location = current_table.metadata_location
         orphans = _orphans(
-            table.io,
+            io.renewed(),
             listed,
             referenced,
             current,
@@ -1637,7 +1644,7 @@ def remove_orphan_files(
     from pyiceberg.utils.concurrent import ExecutorFactory
 
     deleted = ExecutorFactory.get_or_create().map(
-        lambda f: _delete_listed(table.io, root, f), orphans
+        lambda f: _delete_listed(io.renewed(), root, f), orphans
     )
     failed = sum(not done for done in deleted)
     if failed:
@@ -1857,8 +1864,11 @@ def _referenced_files(table: pyiceberg.table.Table) -> set[str]:
     """
     from pyiceberg.utils.concurrent import ExecutorFactory
 
+    from polars.io.iceberg._credentials import renewing_file_io
+
     metadata = table.metadata
-    io = table.io
+    # Vended credentials may expire while the manifests are read.
+    io = renewing_file_io(table)
     paths: set[str] = set()
     manifests: dict[str, Any] = {}
     for snapshot in metadata.snapshots:
