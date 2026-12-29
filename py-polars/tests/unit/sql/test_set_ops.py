@@ -850,7 +850,7 @@ def test_union_by_name_distinct_before_cast_31726() -> None:
 
 
 @pytest.fixture
-def set_op_time_zones() -> pl.SQLContext:
+def set_op_time_zones() -> pl.SQLContext[pl.LazyFrame]:
     def frame(ms: int, zone: str) -> pl.DataFrame:
         return pl.DataFrame({"ts": [ms]}, schema={"ts": pl.Datetime("ms", zone)})
 
@@ -868,7 +868,7 @@ def set_op_time_zones() -> pl.SQLContext:
     [("UNION", [0, 1, 2]), ("UNION ALL", [0, 0, 1, 2])],
 )
 def test_union_chain_time_zones_31726(
-    set_op_time_zones: pl.SQLContext, op: str, expected: list[int]
+    set_op_time_zones: pl.SQLContext[pl.LazyFrame], op: str, expected: list[int]
 ) -> None:
     sql = f"""
         SELECT ts FROM a
@@ -892,7 +892,7 @@ def test_union_chain_time_zones_31726(
     ],
 )
 def test_union_by_name_chain_time_zones_31726(
-    set_op_time_zones: pl.SQLContext, op: str, expected: list[int | None]
+    set_op_time_zones: pl.SQLContext[pl.LazyFrame], op: str, expected: list[int | None]
 ) -> None:
     sql = f"""
         SELECT ts, 1 AS id FROM a
