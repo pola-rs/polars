@@ -156,6 +156,7 @@ parquet = [
   "polars-mem-engine/parquet",
   "polars-io/parquet_kms",
   "dep:parquet-key-management",
+  "polars-iceberg-host?/filter",
   "polars-iceberg-host?/parquet",
 ]
 ipc = ["polars/ipc", "polars-mem-engine/ipc"]
@@ -200,7 +201,7 @@ extract_jsonpath = ["polars/extract_jsonpath"]
 pivot = ["polars/pivot"]
 top_k = ["polars/top_k"]
 propagate_nans = ["polars/propagate_nans"]
-sql = ["polars/sql"]
+sql = ["polars/sql", "find_many"]
 performant = ["polars/performant"]
 timezones = ["polars/timezones"]
 cse = ["polars/cse"]

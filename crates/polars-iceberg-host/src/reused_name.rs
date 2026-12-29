@@ -19,9 +19,11 @@
 //! name need no support. A fix of the mapping is not enough: existing tables keep theirs.
 use std::fmt;
 
+use polars_io_ext_ffi::iceberg_v1;
 use polars_utils::aliases::{InitHashMaps, PlHashMap, PlHashSet};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde_json::Value;
 
 use crate::name_mapping::{MappedField, Object};
 
@@ -49,6 +51,82 @@ impl ReusedNames {
     }
 }
 
+/// The columns whose statistics are not used, because of reused names.
+pub(crate) struct Untrusted {
+    pub(crate) reason: ReusedNames,
+    /// `None`: all.
+    columns: Option<PlHashSet<String>>,
+}
+
+impl Untrusted {
+    /// `read_schema` is `None` if it is not known, or if schemas of the table were removed: they
+    /// can have had other fields with the name.
+    pub(crate) fn new(reason: ReusedNames, read_schema: Option<&str>) -> Self {
+        let ids: PlHashSet<i64> = reason.field_ids().collect();
+        let columns = match read_schema.and_then(parse) {
+            Some(Type::Struct { fields }) => Some(
+                (fields.into_iter())
+                    .filter(|field| has_id(field, &ids))
+                    .map(|field| field.name)
+                    .collect(),
+            ),
+            _ => None,
+        };
+        Self { reason, columns }
+    }
+
+    /// Leaves out the filters and statistics of these columns.
+    pub(crate) fn remove_from(&self, request: &mut iceberg_v1::Request) {
+        let filter = request.row_filter.take();
+        let has_statistics = filter.is_some()
+            | request.filter_columns.is_some()
+            | request.statistics_columns.is_some();
+        request.row_filter = filter
+            .and_then(|filter| serde_json::from_str(&filter).ok())
+            .map(|filter| self.filter(filter).to_string());
+        let columns = [&mut request.filter_columns, &mut request.statistics_columns];
+        for columns in columns.into_iter().flatten() {
+            columns.retain(|column| !self.has(column));
+        }
+        if request.verbose && has_statistics {
+            let reason = &self.reason;
+            let columns = match &self.columns {
+                Some(columns) => format!("of columns {columns:?}"),
+                None => "of any column".to_owned(),
+            };
+            eprintln!(
+                "iceberg: not using the file statistics {columns}, more files may be read: {reason}"
+            );
+        }
+    }
+
+    fn has(&self, column: &str) -> bool {
+        (self.columns.as_ref()).is_none_or(|columns| columns.contains(column))
+    }
+
+    /// The part of `filter`, an Iceberg expression of [`crate::pruning_filter`], on other columns.
+    fn filter(&self, filter: Value) -> Value {
+        let Value::Object(mut expr) = filter else {
+            return filter;
+        };
+        for side in ["left", "right"] {
+            if let Some(term) = expr.remove(side) {
+                expr.insert(side.to_owned(), self.filter(term));
+            }
+        }
+        match expr.get("term").and_then(Value::as_str) {
+            // The name of a column has no dot there.
+            Some(term) if self.has(term.split('.').next().unwrap()) => Value::Bool(true),
+            _ => Value::Object(expr),
+        }
+    }
+}
+
+fn has_id(field: &Field, ids: &PlHashSet<i64>) -> bool {
+    ids.contains(&field.id)
+        || matches!(&field.ty, Type::Struct { fields } if fields.iter().any(|f| has_id(f, ids)))
+}
+
 impl fmt::Display for ReusedNames {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ReusedName {
@@ -70,12 +148,12 @@ impl fmt::Display for ReusedNames {
     }
 }
 
-/// The reused names that can affect a field of `read_schema`. `schemas` are all of the table. `None`
-/// also if the JSON can't be read, and if the environment allows reused names.
+/// The reused names that can affect a field of `read_schema`, if it is known. `schemas` are all of
+/// the table. `None` also if the JSON can't be read, and if the environment allows reused names.
 pub fn find_reused_names<'a>(
     mapping: &str,
     schemas: impl IntoIterator<Item = &'a str>,
-    read_schema: &str,
+    read_schema: Option<&str>,
 ) -> Option<ReusedNames> {
     if std::env::var(ALLOW_VAR).is_ok_and(|v| v == "1") {
         return None;
@@ -83,17 +161,22 @@ pub fn find_reused_names<'a>(
     let mapping: Vec<Object<MappedField>> = parse(mapping)?;
     let mut mapped = PlHashMap::new();
     add_names(&mapping, None, &mut mapped);
-    let read_schema: Type = parse(read_schema)?;
+    let read_schema: Option<Type> = match read_schema {
+        Some(schema) => Some(parse(schema)?),
+        None => None,
+    };
     let mut read_names = PlHashMap::new();
-    add_field_names(&read_schema, &mut read_names);
+    if let Some(schema) = &read_schema {
+        add_field_names(schema, &mut read_names);
+    }
+    let is_read = |id: i64| read_schema.is_none() || read_names.contains_key(&id);
     let schemas: Vec<Type> = schemas.into_iter().filter_map(parse).collect();
     let mut names = PlHashMap::new();
     schemas.iter().for_each(|s| add_field_names(s, &mut names));
     // A file has statistics for `id`, and for `mapped_id` if that had another name before.
     let affects = |id: i64, mapped_id: i64| {
-        read_names.contains_key(&id)
-            || read_names.contains_key(&mapped_id)
-                && names.get(&mapped_id).is_some_and(|names| names.len() > 1)
+        is_read(id)
+            || is_read(mapped_id) && names.get(&mapped_id).is_some_and(|names| names.len() > 1)
     };
     let mut out = vec![];
     for schema in &schemas {
@@ -187,13 +270,16 @@ mod tests {
             |id: i64, name: &str| format!(r#"{{"id": {id}, "name": "{name}", "type": "long"}}"#);
         let find = |mapping: &str, schemas: &[String]| {
             let read_schema = schemas.last().unwrap();
-            find_reused_names(mapping, schemas.iter().map(|s| s.as_str()), read_schema).map(
-                |ReusedNames(names)| {
-                    assert_eq!(names.len(), 1);
-                    let name = names.into_iter().next().unwrap();
-                    (name.name, name.mapped_id, name.schema_id)
-                },
+            find_reused_names(
+                mapping,
+                schemas.iter().map(|s| s.as_str()),
+                Some(read_schema),
             )
+            .map(|ReusedNames(names)| {
+                assert_eq!(names.len(), 1);
+                let name = names.into_iter().next().unwrap();
+                (name.name, name.mapped_id, name.schema_id)
+            })
         };
 
         let names = r#"[{"field-id": 1, "names": ["b"]}, {"field-id": 2, "names": ["a"]}]"#;
