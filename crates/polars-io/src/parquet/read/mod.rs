@@ -29,11 +29,10 @@ consider compiling with polars-bigidx feature (pip install polars[rt64]), \
 or set 'streaming'")
 }
 
+#[cfg(feature = "cloud")]
 pub use async_impl::ParquetObjectStore;
 pub use options::{ParallelStrategy, ParquetOptions};
-use polars_error::PolarsError;
-#[cfg(feature = "cloud")]
-use polars_error::polars_err;
+use polars_error::{PolarsError, polars_err};
 pub use polars_parquet::arrow::read::infer_schema;
 pub use polars_parquet::read::FileMetadata;
 pub use read_impl::try_set_sorted_flag;

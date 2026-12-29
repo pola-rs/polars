@@ -897,8 +897,8 @@ fn list_nesting_mismatch_is_refused() -> PolarsResult<()> {
     )]);
     let err = read_with_schema(&data, mismatched, None).unwrap_err();
     assert!(
-        err.to_string().contains("nesting mismatch"),
-        "unexpected error: {err}"
+        format!("{err:#}").contains("nesting mismatch"),
+        "unexpected error: {err:#}"
     );
 
     Ok(())
@@ -1080,7 +1080,7 @@ fn masked_read_refuses_chunk_with_wrong_number_of_rows() -> PolarsResult<()> {
             let mask = Bitmap::from_iter((0..mask_len).map(|i| i == 0));
             let err =
                 filtered_roundtrip(array.clone(), false, p_read::Filter::Mask(mask)).unwrap_err();
-            assert!(err.to_string().contains(&message), "{err}");
+            assert!(format!("{err:#}").contains(&message), "{err:#}");
         }
     }
     Ok(())
