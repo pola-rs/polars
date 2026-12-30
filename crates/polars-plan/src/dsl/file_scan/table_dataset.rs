@@ -39,6 +39,11 @@ pub trait TableScanProvider: Send + Sync {
     /// Whether a scan may have tight statistics, to answer aggregates from.
     fn has_tight_statistics(&self) -> bool;
 
+    /// Called for each scan of the table in a query, also if it reuses an earlier plan.
+    fn on_scan(&self) -> PolarsResult<()> {
+        Ok(())
+    }
+
     /// Plans a scan. Blocking.
     fn plan(&self, request: &ScanRequest) -> PolarsResult<ScanResponse>;
 }

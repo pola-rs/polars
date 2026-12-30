@@ -92,10 +92,20 @@ fn capsule_of<'a, 'py>(capsule: &'a Bound<'py, PyAny>) -> PyResult<&'a Bound<'py
 pub(crate) fn register_table_open() {
     let _ = polars_plan::dsl::TableFormat::Iceberg.set_fns(polars_plan::dsl::TableFormatFns {
         open: |table, snapshot_id, options| {
-            polars_iceberg_host::open_table(v2_plugin()?, table, snapshot_id, options)
+            polars_iceberg_host::open_table(v2_plugin()?, table, snapshot_id, options, record_read)
         },
         pruning_filter: polars_iceberg_host::pruning_filter,
     });
+}
+
+/// Records the scan of an attached table, as Python does for the tables it reads.
+fn record_read(table_uuid: &str) -> PolarsResult<()> {
+    polars_utils::python_stack::attach(|py| {
+        py.import("polars.io.iceberg._dataset")
+            .and_then(|module| module.call_method1("_record_native_read", (table_uuid,)))
+            .map(|_| ())
+            .map_err(|e| polars_err!(ComputeError: "{}", e))
+    })
 }
 
 /// The `iceberg.v2` plugin of the installed `polars_iceberg`, kept after it loads.
