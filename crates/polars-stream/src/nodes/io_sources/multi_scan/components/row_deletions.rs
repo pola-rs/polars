@@ -421,9 +421,7 @@ impl DeletionFilesProvider {
                                                             io_metrics,
                                                         )
                                                         .await?;
-                                                    let len = byte_source.get_size().await?;
-
-                                                    byte_source.get_range(0..len).await
+                                                    byte_source.get_all().await
                                                 }
                                             }));
 

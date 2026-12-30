@@ -1,0 +1,43 @@
+[package]
+name = "polars-catalog"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+description = "Tables of catalogs, and the states that a query reads them in, for Polars."
+
+[dependencies]
+polars-async = { workspace = true, optional = true }
+polars-config = { workspace = true, optional = true }
+polars-error = { workspace = true }
+polars-io = { workspace = true, optional = true, features = ["http"] }
+polars-utils = { workspace = true }
+
+bytes = { workspace = true }
+object_store = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
+tokio = { workspace = true, optional = true, features = ["time"] }
+url = { workspace = true }
+
+[features]
+default = []
+# `RestCatalog`: the tables of an Iceberg REST catalog.
+rest = [
+  "dep:polars-async",
+  "dep:polars-config",
+  "dep:polars-io",
+  "dep:object_store",
+  "dep:percent-encoding",
+  "dep:reqwest",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:tokio",
+]
+
+[lints]
+workspace = true
