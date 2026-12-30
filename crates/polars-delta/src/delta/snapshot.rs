@@ -10,7 +10,7 @@ use delta_kernel::utils::try_parse_uri;
 use delta_kernel::{Engine, KernelError, KernelResult, Snapshot};
 use futures::executor::block_on;
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
-use polars_io_ext_ffi::delta_v1::{OutputHeader, Request};
+use polars_io_ext_ffi::delta_v2::{OutputHeader, Request};
 use url::Url;
 
 use super::engine::{HostEngine, check_url};

@@ -1,5 +1,5 @@
 use polars::prelude::{CloudScheme, Schema};
-use polars_io_ext_ffi::delta_v1::Request;
+use polars_io_ext_ffi::delta_v2::Request;
 use polars_io_ext_host::delta::{Plan, PlanError, plan};
 use pyo3::exceptions::{PyImportError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;

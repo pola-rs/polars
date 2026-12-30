@@ -1,6 +1,7 @@
 //! The aligned file table: one row per data file in Kernel's scan order, from
 //! `Scan::scan_metadata`. Typed partition values and statistics are Kernel's own
 //! (`partitionValues_parsed`, `stats_parsed`); this module assembles the file table.
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{
@@ -19,7 +20,7 @@ use delta_kernel::schema::{DataType as KernelType, PrimitiveType, StructType};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{FilteredEngineData, KernelError};
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
-use polars_io_ext_ffi::delta_v1::OutputHeader;
+use polars_io_ext_ffi::delta_v2::OutputHeader;
 use url::{Position, Url};
 
 use crate::delta::error::from_kernel;
@@ -199,9 +200,10 @@ impl OpenedSnapshot {
     pub(super) fn files(
         &self,
         header: &OutputHeader,
+        statistics_columns: Option<&[String]>,
         log: &dyn Fn(String),
     ) -> PluginResult<(SchemaRef, Vec<RecordBatch>)> {
-        let result = self.replay_files(header, log);
+        let result = self.replay_files(header, statistics_columns, log);
         if let Some(refusal) = self.storage.refusal() {
             return Err(from_kernel(
                 "cannot read the log",
@@ -214,6 +216,7 @@ impl OpenedSnapshot {
     fn replay_files(
         &self,
         header: &OutputHeader,
+        statistics_columns: Option<&[String]>,
         log: &dyn Fn(String),
     ) -> PluginResult<(SchemaRef, Vec<RecordBatch>)> {
         let t_all = std::time::Instant::now();
@@ -273,11 +276,19 @@ impl OpenedSnapshot {
                 // Kernel leaves the bounds out when no requested column has any (binary).
                 let get = |n: &str| all.iter().find(|f| f.name() == n).map(|f| f.data_type());
                 let empty = DataType::Struct(Fields::empty());
-                // Partition columns have no statistics here.
-                let without_partitions = |dt: &DataType| match dt {
-                    DataType::Struct(f) => DataType::Struct(
-                        f.iter()
-                            .filter(|f| !partition_columns.contains(f.name()))
+                let requested = statistics_columns
+                    .map(|columns| columns.iter().map(String::as_str).collect::<BTreeSet<_>>());
+                // Kernel's statistics schema already follows the table schema order.
+                let selected = |dt: &DataType| match dt {
+                    DataType::Struct(fields) => DataType::Struct(
+                        fields
+                            .iter()
+                            .filter(|f| {
+                                !partition_columns.contains(f.name())
+                                    && requested
+                                        .as_ref()
+                                        .is_none_or(|cols| cols.contains(f.name().as_str()))
+                            })
                             .cloned()
                             .collect(),
                     ),
@@ -285,9 +296,9 @@ impl OpenedSnapshot {
                 };
                 get("nullCount").map(|nc| {
                     vec![
-                        without_partitions(get("minValues").unwrap_or(&empty)),
-                        without_partitions(get("maxValues").unwrap_or(&empty)),
-                        without_partitions(nc),
+                        selected(get("minValues").unwrap_or(&empty)),
+                        selected(get("maxValues").unwrap_or(&empty)),
+                        selected(nc),
                     ]
                 })
             },

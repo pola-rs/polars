@@ -25,12 +25,16 @@ delta_kernel_default_engine = { version = "=0.30.1", default-features = false, f
 futures = { workspace = true }
 object_store = { workspace = true }
 polars-io-ext-ffi = { workspace = true, features = ["delta"] }
+pyo3 = { workspace = true, optional = true, features = ["abi3-py310", "extension-module"] }
 url = "2"
 
 [dev-dependencies]
 polars-io-ext-host = { workspace = true, features = ["delta"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[features]
+python = ["dep:pyo3"]
 
 [lints]
 workspace = true

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use delta_kernel::arrow::compute::concat_batches;
 use polars_io_ext_ffi::common::{FfiBuf, FfiFuture, FfiResult, FfiStr, FutureExt};
-use polars_io_ext_ffi::delta_v1::{Request, StorageHandle};
+use polars_io_ext_ffi::delta_v2::{PlanRequest, Request, StorageHandle};
 use polars_io_ext_host::delta::{DeltaStorage, HostCtx};
 
 use super::*;
@@ -46,7 +46,7 @@ fn local_host(request: &Request) -> HostCtx {
 }
 
 fn plan(request: &Request) -> FilePlan {
-    unsafe { plan_files(&local_host(request).host(), request) }.unwrap()
+    unsafe { plan_files(&local_host(request).host(), request, None) }.unwrap()
 }
 
 fn all_files(plan: &FilePlan) -> RecordBatch {
@@ -164,7 +164,7 @@ fn checkpoint_replay_stays_at_the_opened_version_after_append() {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    let (schema, batches) = opened.files(&header, &|_| {}).unwrap();
+    let (schema, batches) = opened.files(&header, None, &|_| {}).unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
     let mut expected: BTreeMap<PathBuf, _> = BTreeMap::from([
         (
@@ -199,7 +199,7 @@ fn checkpoint_replay_stays_at_the_opened_version_after_append() {
         version: Some(0),
         ..request
     };
-    let error = unsafe { plan_files(&vtable, &old) }.unwrap_err();
+    let error = unsafe { plan_files(&vtable, &old, None) }.unwrap_err();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT);
 }
 
@@ -324,13 +324,13 @@ fn deletion_vector_offsets_follow_log_and_feature() {
     let malformed = add("inline", "i", "00000", r#","offset":0"#);
     commit(root, 0, &format!("{DV_PROTOCOL}\n{meta}\n{malformed}"));
     let host = local_host(&request);
-    let error = unsafe { plan_files(&host.host(), &request) }.unwrap_err();
+    let error = unsafe { plan_files(&host.host(), &request, None) }.unwrap_err();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
     assert!(error.message().contains("inline"));
 
     for vector in [p, add("unknown", "x", "unused", "")] {
         commit(root, 0, &format!("{PROTOCOL}\n{meta}\n{vector}"));
-        let error = unsafe { plan_files(&host.host(), &request) }.unwrap_err();
+        let error = unsafe { plan_files(&host.host(), &request, None) }.unwrap_err();
         assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
         assert!(
             error
@@ -362,7 +362,7 @@ fn a_refusal_during_replay_survives_a_successful_read_on_the_same_storage() {
     let meta = metadata(&field("x", r#"\"long\""#), "", "");
     commit(root, 0, &format!("{PROTOCOL}\n{meta}"));
     let host = TestHost::new();
-    let vtable = polars_io_ext_ffi::delta_v1::Host {
+    let vtable = polars_io_ext_ffi::delta_v2::Host {
         storage_get: refuse_once,
         ..host.vtable()
     };
@@ -376,15 +376,29 @@ fn a_refusal_during_replay_survives_a_successful_read_on_the_same_storage() {
     assert!(opened.storage.refusal().is_none());
 
     REFUSE_NEXT.store(true, Ordering::Relaxed);
-    let error = opened.files(&header, &|_| {}).unwrap_err();
+    let error = opened.files(&header, None, &|_| {}).unwrap_err();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
     assert!(error.message().contains("log replay read refused"));
     assert!(!REFUSE_NEXT.load(Ordering::Relaxed));
 
     // The callback has recovered and Kernel can now finish replay. The request's
     // recorded refusal still wins over the successful result.
-    assert!(opened.replay_files(&header, &|_| {}).is_ok());
-    let error = opened.files(&header, &|_| {}).unwrap_err();
+    assert!(opened.replay_files(&header, None, &|_| {}).is_ok());
+    let error = opened.files(&header, None, &|_| {}).unwrap_err();
+    assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+    assert!(error.message().contains("log replay read refused"));
+    REFUSE_NEXT.store(true, Ordering::Relaxed);
+    let pin = PlanRequest {
+        table_uri: request.table_uri,
+        version: header.version,
+        statistics_columns: None,
+        verbose: false,
+    };
+    let error = pin
+        .with_ffi(|request| unsafe { (crate::delta::PLUGIN_V2.plan)(&vtable, request) })
+        .into_result()
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
     assert!(error.message().contains("log replay read refused"));
 }

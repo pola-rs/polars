@@ -1,17 +1,17 @@
-//! Safe wrappers around the host functions of `delta.v1`.
+//! Safe wrappers around the host functions of `delta.v2`.
 use std::sync::{Arc, OnceLock};
 
 use polars_io_ext_ffi::common::{FfiBuf, FfiError, FfiErrorKind, FfiOption, FfiStr};
-use polars_io_ext_ffi::delta_v1::{self, ListEntry, StorageHandle};
+use polars_io_ext_ffi::delta_v2::{self, ListEntry, StorageHandle};
 
 use super::error::RefusedRead;
 
 pub type PluginResult<T> = Result<T, FfiError>;
 
-/// Access to the host for the duration of one `plan` call.
+/// Access to the host for the duration of one plugin call.
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
-    vtable: &'a delta_v1::Host,
+    vtable: &'a delta_v2::Host,
 }
 
 impl<'a> Host<'a> {
@@ -20,7 +20,7 @@ impl<'a> Host<'a> {
     /// be used after that call returns. A [`Storage`] obtained from it may be: it keeps a copy
     /// of the storage callbacks (`storage_*`), which stay valid until the storage is released
     /// (when its last clone drops); `ctx` and `log` are copied with it but never used after the call.
-    pub unsafe fn from_raw(vtable: *const delta_v1::Host) -> PluginResult<Host<'a>> {
+    pub unsafe fn from_raw(vtable: *const delta_v2::Host) -> PluginResult<Host<'a>> {
         if vtable.is_null() {
             return Err(FfiError::new(
                 FfiErrorKind::OTHER,
@@ -54,7 +54,7 @@ impl<'a> Host<'a> {
 }
 
 struct StorageInner {
-    vtable: delta_v1::Host,
+    vtable: delta_v2::Host,
     handle: StorageHandle,
     refusal: OnceLock<RefusedRead>,
 }
@@ -80,7 +80,7 @@ impl Storage {
         self.0.refusal.get()
     }
 
-    fn vtable(&self) -> &delta_v1::Host {
+    fn vtable(&self) -> &delta_v2::Host {
         &self.0.vtable
     }
 

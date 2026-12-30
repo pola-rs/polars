@@ -285,7 +285,7 @@ mod tests {
     };
     use polars_io::cloud::{AmazonS3ConfigKey, CloudOptions};
     use polars_io_ext_ffi::common::FfiStr;
-    use polars_io_ext_ffi::delta_v1::OutputHeader;
+    use polars_io_ext_ffi::delta_v2::OutputHeader;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
