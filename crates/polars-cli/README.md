@@ -38,7 +38,7 @@ it. Run it again to update.
 ### Docker
 
 ```shell
-docker run --rm -v "$PWD:/workspace" polarsinc/polars-cli -c "SELECT * FROM 'data.parquet'"
+docker run --rm -v "${PWD}:/workspace" polarsinc/polars-cli -c "SELECT * FROM 'data.parquet'"
 ```
 
 This reads files from the current folder.
