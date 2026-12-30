@@ -23,6 +23,11 @@ Convert a value to a different datatype.
 
 Note that the more compact PostgreSQL `<expr>::type` syntax is also supported.
 
+A number cast to an integer or to a `DECIMAL` with fewer decimals rounds to the nearest value.
+Halfway between two values, a decimal rounds away from zero (`2.5` to `3`), as does a float cast
+to `DECIMAL`. A float cast to an integer rounds to the even one (`2.5` to `2`). To drop the
+fraction instead, use `CAST(TRUNC(x) AS INTEGER)`.
+
 **Example:**
 
 .. code-block:: python

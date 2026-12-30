@@ -46,6 +46,7 @@ use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
 use crate::lateral::name_items;
 use crate::sql_expr::{
     order_by_sort_options, parse_sql_expr, reduced_subquery, sql_in_membership, sql_is_in,
+    strip_round_for_cast,
 };
 use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, has_column_selector,
@@ -4988,6 +4989,7 @@ fn widening_integer_casts(expr: &Expr, schema: &Schema) -> bool {
             let Some(to) = dtype.as_literal() else {
                 return false;
             };
+            let inner = strip_round_for_cast(inner);
             inner.to_field(schema).is_ok_and(|from| {
                 from.dtype.is_integer()
                     && to.is_integer()
@@ -5003,7 +5005,7 @@ fn widening_integer_casts(expr: &Expr, schema: &Schema) -> bool {
 fn agg_output_root(expr: &Expr) -> &Expr {
     match expr {
         Expr::Alias(inner, _) => agg_output_root(inner.as_ref()),
-        Expr::Cast { expr: inner, .. } => agg_output_root(inner.as_ref()),
+        Expr::Cast { expr: inner, .. } => agg_output_root(strip_round_for_cast(inner)),
         other => other,
     }
 }

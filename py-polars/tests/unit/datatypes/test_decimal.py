@@ -1631,7 +1631,8 @@ def test_float_to_decimal_is_correctly_rounded_30074() -> None:
     assert pl.select(pl.lit(71.47265).cast(pl.Decimal(18, 4))).item() == D("71.4727")
     ctx = pl.SQLContext(df=s.to_frame("x"))
     sql = ctx.execute("SELECT CAST(x AS DECIMAL(18, 4)) AS x FROM df", eager=True)
-    assert sql["x"].to_list() == expected
+    # SQL rounds a midpoint away from zero.
+    assert sql["x"].to_list() == [*expected[:-1], D("300.6563")]
 
     # The double 2.675 is a bit below 2.675.
     assert pl.Series([2.675]).cast(pl.Decimal(10, 2)).item() == D("2.67")

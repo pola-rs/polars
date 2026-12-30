@@ -233,7 +233,13 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         | F::XLogY { .. } => false,
         F::Unique(_) => false,
         #[cfg(feature = "round_series")]
-        F::Round { .. } | F::RoundSF { .. } | F::Truncate { .. } | F::Floor | F::Ceil => false,
+        F::Round { .. }
+        | F::RoundForCast { .. }
+        | F::RoundTo { .. }
+        | F::RoundSF { .. }
+        | F::Truncate { .. }
+        | F::Floor
+        | F::Ceil => false,
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { .. } => false,
         F::TruncArith(_) => false,
