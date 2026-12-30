@@ -35,6 +35,14 @@ uv tool install polars-cli
 The installer verifies the download and, if `polars` is not on your `PATH` yet, prints how to add
 it. Run it again to update.
 
+### Docker
+
+```shell
+docker run --rm -v "${PWD}:/workspace" polarsinc/polars-cli -c "SELECT * FROM 'data.parquet'"
+```
+
+This reads files from the current folder.
+
 ### Platform notes
 
 - **Linux:** installs to `~/.local/bin`. Runs on any distribution, Alpine included: the installer
