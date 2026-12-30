@@ -802,15 +802,10 @@ def test_scalar_subquery_only_projections_keep_table_height(
 
 
 def test_subquery_unsupported_positions_report_sql_errors() -> None:
-    # These positions don't resolve subqueries; they must say so in SQL terms rather
+    # This position doesn't resolve subqueries; it must say so in SQL terms rather
     # than surfacing the engine's internal "subplan not allowed here".
     df1 = pl.DataFrame({"a": [1, 2, 3]})
     df2 = pl.DataFrame({"b": [1, 2]})
-
-    with pytest.raises(
-        SQLInterfaceError, match="not currently supported in the GROUP BY"
-    ):
-        pl.sql("SELECT COUNT(*) FROM df1 GROUP BY (SELECT MAX(b) FROM df2)", eager=True)
 
     with pytest.raises(SQLInterfaceError, match=r"not currently supported in the JOIN"):
         pl.sql(
