@@ -2831,3 +2831,26 @@ def test_removed_methods(name: str | Callable[[pl.Series], None], match: str) ->
     else:
         with pytest.raises(AttributeRemovedError, match=re.escape(match)):
             name(pl.Series())
+
+
+def test_series_numeric_like_object_dtype_independent_of_prior_construction() -> None:
+    class V:
+        def __init__(self, v: object) -> None:
+            self.v = v
+
+        def __index__(self) -> int:
+            if not isinstance(self.v, int):
+                msg = "not an integer"
+                raise TypeError(msg)
+            return self.v
+
+        def __float__(self) -> float:
+            return float(self.v)  # type: ignore[arg-type]
+
+    s = pl.Series([V(1)])
+    assert s.dtype == pl.Int64
+    assert s.to_list() == [1]
+
+    s = pl.Series([V(1.5), V(2.5)])
+    assert s.dtype == pl.Float64
+    assert s.to_list() == [1.5, 2.5]

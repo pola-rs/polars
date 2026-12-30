@@ -981,18 +981,39 @@ pub(crate) fn py_object_to_any_value(
                 return Ok(get_decimal as InitFn);
             }
 
-            // support NumPy scalars
-            if ob.extract::<i64>().is_ok() || ob.extract::<u64>().is_ok() {
-                return Ok(get_int as InitFn);
-            } else if ob.extract::<f64>().is_ok() {
-                return Ok(get_float as InitFn);
-            }
-
+            // Support NumPy scalars and other numeric-like objects. Whether such a value is an
+            // int or a float depends on the value itself, so it is probed per value rather
+            // than being decided (and cached) per type.
             if allow_object {
-                Ok(get_object as InitFn)
+                Ok(get_numeric_probe_or_object as InitFn)
             } else {
-                Err(PyValueError::new_err(format!("Cannot convert {ob}")))
+                Ok(get_numeric_probe as InitFn)
             }
+        }
+    }
+
+    /// Probes the value (not its type) to choose between int and float.
+    fn get_numeric_probe(ob: &Bound<'_, PyAny>, strict: bool) -> PyResult<AnyValue<'static>> {
+        if ob.extract::<i64>().is_ok() || ob.extract::<u64>().is_ok() {
+            get_int(ob, strict)
+        } else if ob.extract::<f64>().is_ok() {
+            get_float(ob, strict)
+        } else {
+            Err(PyValueError::new_err(format!("Cannot convert {ob}")))
+        }
+    }
+
+    /// Like `get_numeric_probe`, but falls back to an object value when neither applies.
+    fn get_numeric_probe_or_object(
+        ob: &Bound<'_, PyAny>,
+        strict: bool,
+    ) -> PyResult<AnyValue<'static>> {
+        if ob.extract::<i64>().is_ok() || ob.extract::<u64>().is_ok() {
+            get_int(ob, strict)
+        } else if ob.extract::<f64>().is_ok() {
+            get_float(ob, strict)
+        } else {
+            get_object(ob, strict)
         }
     }
 
