@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 use polars_catalog::PinnedTable;
 use polars_core::schema::Schema;
 use polars_error::{PolarsError, PolarsResult, polars_err};
-use polars_io::cloud::CloudOptions;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_io_ext_ffi::{iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{
     CastColumnsPolicy, DslPlan, ExtraColumnsPolicy, MissingColumnsPolicy, ScanRequest,
@@ -15,7 +15,7 @@ use polars_utils::pl_str::PlSmallStr;
 use crate::metadata_cache::{MetadataFileCache, ScopedMetadataCache};
 use crate::name_mapping::TableMetadata;
 use crate::reused_name::Untrusted;
-use crate::{FieldNames, HostError, HostResult, MetadataFile, ScanOptions, v2};
+use crate::{FieldNames, HostError, HostResult, MetadataFile, ScanOptions, StorageOptions, v2};
 
 /// As `ScanCastOptions._default_iceberg()` in Python.
 const CAST_COLUMNS_POLICY: CastColumnsPolicy = CastColumnsPolicy {
@@ -71,14 +71,14 @@ impl IcebergTable {
         plugin: &'static iceberg_v2::Plugin,
         metadata_file: MetadataFile,
         snapshot_id: Option<i64>,
-        cloud_options: Option<CloudOptions>,
+        storage: StorageOptions,
         metadata_cache: Option<ScopedMetadataCache>,
     ) -> HostResult<Self> {
         let metadata_file = Arc::new(metadata_file);
         let schema = v2::schema(
             plugin,
             request(&metadata_file, snapshot_id),
-            cloud_options,
+            storage,
             metadata_cache,
             metadata_file.clone(),
         )?;
@@ -126,7 +126,7 @@ impl IcebergTable {
     pub fn scan(
         &self,
         request: iceberg_v1::Request,
-        cloud_options: Option<CloudOptions>,
+        storage: StorageOptions,
         metadata_cache: Option<ScopedMetadataCache>,
     ) -> HostResult<DslPlan> {
         let mut plugin_request = self::request(&self.metadata_file, self.snapshot_id);
@@ -141,7 +141,7 @@ impl IcebergTable {
             untrusted.remove_from(v1);
         }
         let options = ScanOptions {
-            cloud_options,
+            storage,
             metadata_cache,
             cast_columns_policy: CAST_COLUMNS_POLICY,
             metadata_file: Some(self.metadata_file.clone()),
@@ -155,7 +155,7 @@ impl IcebergTable {
 /// A table with the storage options and cache of its scans.
 struct OpenTable {
     table: IcebergTable,
-    cloud_options: Option<CloudOptions>,
+    storage: StorageOptions,
     metadata_cache: Option<ScopedMetadataCache>,
     storage_hint: Option<&'static str>,
 }
@@ -176,24 +176,35 @@ pub fn open_table(
     // Such as the directory of the table.
     let may_be_directory =
         metadata.get().is_none() && !metadata_location.as_str().contains(".metadata.json");
-    let cloud_options = options.cloud_options.clone();
+    let storage = match (&options.cloud_options, options.default_credential_provider) {
+        (Some(cloud_options), _) => StorageOptions::Given(Some(Arc::new(cloud_options.clone()))),
+        (None, None | Some(DefaultCredentialProvider::Disabled)) => StorageOptions::Given(None),
+        (None, Some(provider @ DefaultCredentialProvider::Auto)) => {
+            StorageOptions::Default(provider)
+        },
+    };
     // Files read with given options are not cached: other options may not give access.
-    let metadata_cache = match &cloud_options {
-        None => Some(ScopedMetadataCache {
+    let scope = match &storage {
+        StorageOptions::Given(None) => Some("environment"),
+        StorageOptions::Default(_) => Some("auto"),
+        StorageOptions::Given(Some(_)) => None,
+    };
+    let metadata_cache = match scope {
+        Some(scope) => Some(ScopedMetadataCache {
             cache: METADATA_CACHE
                 .as_ref()
                 .map_err(|msg| polars_err!(ComputeError: "{msg}"))?
                 .clone(),
-            scope: "environment".to_owned(),
+            scope: scope.to_owned(),
             stats: Default::default(),
         }),
-        Some(_) => None,
+        None => None,
     };
     let table = IcebergTable::open(
         plugin,
         MetadataFile::with_bytes(metadata_location.to_string(), metadata.clone()),
         snapshot_id,
-        cloud_options.clone(),
+        storage.clone(),
         metadata_cache.clone(),
     )
     .map_err(|e| {
@@ -207,7 +218,7 @@ pub fn open_table(
     })?;
     Ok(Arc::new(OpenTable {
         table,
-        cloud_options,
+        storage,
         metadata_cache,
         storage_hint,
     }))
@@ -262,7 +273,7 @@ impl TableScanProvider for OpenTable {
             ..cache
         });
         let scan = (self.table)
-            .scan(plugin_request, self.cloud_options.clone(), metadata_cache)
+            .scan(plugin_request, self.storage.clone(), metadata_cache)
             .map_err(|e| with_storage_hint(e.into_polars(), self.storage_hint))?;
         Ok(ScanResponse { scan })
     }

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use object_store::ObjectStoreExt;
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
-use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
+use polars_io::cloud::{CloudLocation, PolarsObjectStore, build_object_store};
 use polars_io_ext_ffi::common::{FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiResult, FfiStr};
 use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
 use polars_io_ext_ffi::iceberg_v2::path_to_open;
@@ -19,12 +19,11 @@ use polars_utils::pl_path::PlRefPath;
 
 use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
 use crate::name_mapping::view_error;
-use crate::{HostError, HostResult};
+use crate::{HostError, HostResult, StorageOptions};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
 struct HostCtx {
-    /// `storage_options` and credential provider of the scan.
-    pub cloud_options: Option<CloudOptions>,
+    pub storage: StorageOptions,
     pub metadata_cache: Option<ScopedMetadataCache>,
     pub metadata_file: Option<Arc<MetadataFile>>,
     pub io_error_kinds: IoErrorKinds,
@@ -89,7 +88,7 @@ unsafe extern "C" fn host_get_storage(
                 .map_err(polars_to_ffi_err)?;
 
             let storage = Arc::new(HostStorage {
-                cloud_options: ctx.cloud_options.clone(),
+                options: ctx.storage.clone(),
                 metadata_cache: ctx.metadata_cache.clone(),
                 metadata_file: ctx.metadata_file.clone(),
                 io_error_kinds: ctx.io_error_kinds.clone(),
@@ -100,7 +99,7 @@ unsafe extern "C" fn host_get_storage(
 }
 
 struct HostStorage {
-    cloud_options: Option<CloudOptions>,
+    options: StorageOptions,
     metadata_cache: Option<ScopedMetadataCache>,
     metadata_file: Option<Arc<MetadataFile>>,
     io_error_kinds: IoErrorKinds,
@@ -114,8 +113,9 @@ struct ResolvedLocation {
 impl HostStorage {
     async fn resolve(&self, url: &str) -> PolarsResult<ResolvedLocation> {
         let url = PlRefPath::new(url);
+        let options = self.options.for_paths(std::iter::once(&url))?;
         let (CloudLocation { prefix, .. }, store) =
-            build_object_store(url.clone(), self.cloud_options.as_ref(), false).await?;
+            build_object_store(url.clone(), options.as_deref(), false).await?;
         let path = object_path(&url, &prefix)?;
 
         Ok(ResolvedLocation { store, path })
@@ -212,13 +212,13 @@ unsafe extern "C" fn storage_head(
 pub(crate) fn call_plugin<O>(
     plugin_name: &str,
     verbose: bool,
-    cloud_options: Option<CloudOptions>,
+    storage: StorageOptions,
     metadata_cache: Option<ScopedMetadataCache>,
     metadata_file: Option<Arc<MetadataFile>>,
     plan: impl FnOnce(&Host) -> FfiResult<O>,
 ) -> HostResult<O> {
     let ctx = HostCtx {
-        cloud_options,
+        storage,
         metadata_cache,
         metadata_file,
         io_error_kinds: Default::default(),
