@@ -14,7 +14,7 @@ pub(super) fn round_for_cast(c: &Column, dtype: &DataType, strict: bool) -> Pola
 
 pub(super) fn round_to(c: &mut [Column], mode: RoundMode) -> PolarsResult<Column> {
     c[0].try_apply_broadcasting_binary_elementwise(&c[1], |s, decimals| {
-        round_series_to(s, decimals.i64()?, mode)
+        round_series_to(s, decimals, mode)
     })
 }
 

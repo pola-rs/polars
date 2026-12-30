@@ -242,6 +242,19 @@ def test_round_null_decimal_31770(n: str) -> None:
     assert res["a"].to_list()[0] is None
 
 
+@pytest.mark.parametrize("dtype", [pl.UInt64, pl.Int128, pl.UInt128])
+def test_round_large_number_of_decimals_31770(dtype: PolarsDataType) -> None:
+    data = {"x": [1.25, 1.25, 1.25], "n": [1, 2**63, None]}
+    df = pl.DataFrame(data, schema={"x": pl.Float64, "n": dtype})
+    res = df.sql("SELECT ROUND(x, n) AS a FROM self")
+    assert res["a"].to_list() == [1.2, 1.25, None]
+
+
+@pytest.mark.parametrize("expr", ["ROUND(x)", "ROUND(x, 2)", "ROUND(x, n)"])
+def test_round_meta_without_schema(expr: str) -> None:
+    assert pl.sql_expr(expr).meta.is_length_preserving()
+
+
 def test_round_column_of_decimals_groups_31770() -> None:
     df = pl.DataFrame({"g": [1, 1, 2], "x": [1.234, 5.678, 9.876], "n": [1, 2, 2]})
     query = """

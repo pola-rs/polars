@@ -7,6 +7,7 @@ use polars_defs::expr::RoundMode;
 use polars_utils::broadcast::broadcast_len;
 use polars_utils::float16::pf16;
 
+use crate::series::clip_max;
 use crate::series::ops::SeriesSealed;
 
 /// The precision of a rounded `Decimal(precision, _)`: rounding away from zero can carry
@@ -124,9 +125,17 @@ pub fn round_for_cast(s: &Series, dtype: &DataType, strict: bool) -> PolarsResul
 /// digit is above `1e-341`.
 const MAX_DECIMALS: i64 = 341;
 
-/// Rounds each value to the number of decimals at the same row, null for a null number.
+/// Rounds each value to the integer number of decimals at the same row, null for a null number.
 /// Either input can have length 1.
-pub fn round_to(s: &Series, decimals: &Int64Chunked, mode: RoundMode) -> PolarsResult<Series> {
+pub fn round_to(s: &Series, decimals: &Series, mode: RoundMode) -> PolarsResult<Series> {
+    let decimals = match decimals.dtype() {
+        DataType::UInt64 | DataType::UInt128 | DataType::Int128 => {
+            let max = Series::new(PlSmallStr::EMPTY, [MAX_DECIMALS]);
+            clip_max(decimals, &max)?.strict_cast(&DataType::Int64)?
+        },
+        _ => decimals.strict_cast(&DataType::Int64)?,
+    };
+    let decimals = decimals.i64()?;
     let len = broadcast_len([s.len(), decimals.len()])?;
     let dtype = match s.dtype() {
         #[cfg(feature = "dtype-decimal")]

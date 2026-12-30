@@ -884,6 +884,44 @@ def test_nested_array_literal_values_fit_common_type(elements: str) -> None:
         pl.sql(f"SELECT ARRAY[{elements}]", eager=True)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "fits", "too_large"),
+    [
+        ("STRUCT<x INT>[]", [{"x": 1}], [{"x": 9.7}]),
+        ("STRUCT<y INT, x INT>[]", [{"y": 1, "x": 1}], [{"y": 1, "x": 9.7}]),
+        ("STRUCT<x INT>[][]", [[{"x": 1}]], [[None, {"x": 9.7}]]),
+    ],
+)
+def test_nested_array_literal_struct_values_fit_common_type(
+    dtype: str, fits: list[Any], too_large: list[Any]
+) -> None:
+    decimal = dtype.replace("x INT", "x DECIMAL(38, 37)")
+    query = f"SELECT ARRAY[CAST(? AS {decimal}), CAST(? AS {dtype})] AS a"
+    with pytest.raises(SQLInterfaceError, match="don't fit their common type"):
+        pl.sql(query, params=[fits, too_large], eager=True)
+
+
+def test_nested_array_literal_struct_with_added_field() -> None:
+    params = [[{"a": 1}, None], [{"b": 2.5, "a": None}, {"b": None, "a": 1.5}]]
+    res = pl.sql("SELECT ARRAY[?, ?] AS a", params=params, eager=True)
+    assert res.item().to_list() == [
+        [{"b": None, "a": 1.0}, None],
+        [{"b": 2.5, "a": None}, {"b": None, "a": 1.5}],
+    ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "VALUES (MAP {'a': 10::INT}), (MAP {'a': 0::DECIMAL(38, 37)})",
+        "SELECT MAP {'a': ARRAY[10::INT], 'b': ARRAY[0::DECIMAL(38, 37)]}",
+    ],
+)
+def test_map_literal_values_fit_common_type(query: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="don't fit their common type"):
+        pl.sql(query, eager=True)
+
+
 def test_try_cast_in_list_compares_like_cast() -> None:
     df = pl.DataFrame({"x": [2**53 + 1]})
     for cast in ["CAST", "TRY_CAST"]:
