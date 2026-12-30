@@ -162,23 +162,27 @@ impl DeletionVectorReader {
         }
 
         let storage = self.storage.clone();
-        spawn_io_task(is_local_url(storage.0.table_url()), async move {
-            let groups = resolve_groups(&storage.0, stored).await?;
-            // Drop the bytes of each object before opening the next one.
-            for group in groups.into_values() {
-                let bytes = storage.0.get_checked(&group.aliases).await?;
-                polars_ensure!(
-                    bytes.first() == Some(&1),
-                    ComputeError: "Delta deletion vector: missing or invalid file version"
-                );
-                for (spec, offset) in group.records {
-                    masks[spec.output_index] = Some(stored_mask(&spec, &bytes, offset)?);
-                }
-            }
-            Ok(masks)
+        let local = is_local_url(storage.0.table_url());
+        let groups = spawn_io_task(local, {
+            let storage = storage.clone();
+            async move { resolve_groups(&storage.0, stored).await }
         })
         .await
-        .map_err(to_compute_err)?
+        .map_err(to_compute_err)??;
+        for StoredGroup { aliases, records } in groups.into_values() {
+            let storage = storage.clone();
+            let bytes = spawn_io_task(local, async move { storage.0.get_checked(&aliases).await })
+                .await
+                .map_err(to_compute_err)??;
+            polars_ensure!(
+                bytes.first() == Some(&1),
+                ComputeError: "Delta deletion vector: missing or invalid file version"
+            );
+            for (spec, offset) in records {
+                masks[spec.output_index] = Some(stored_mask(&spec, &bytes, offset)?);
+            }
+        }
+        Ok(masks)
     }
 }
 
@@ -275,7 +279,7 @@ fn stored_mask(spec: &MaskSpec, bytes: &[u8], offset: usize) -> PolarsResult<Bit
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use polars_core::df;
@@ -429,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_packed_vectors_once_with_refreshed_planning_credentials() {
+    fn reads_packed_vectors_once_after_planning_gets_and_retries() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -439,9 +443,56 @@ mod tests {
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let requests = async move {
                 let packed = [[1].as_slice(), &FRAME, &SECOND_FRAME].concat();
-                for (path, key, body) in [
-                    ("log", "initial", b"log".as_slice()),
-                    ("packed", "renewed", packed.as_slice()),
+                for (path, key, range, status, content_range, size, body) in [
+                    // Interrupt the body after headers. The store retries with a bounded range.
+                    (
+                        "log",
+                        "planning",
+                        "bytes=0-",
+                        "206 Partial Content",
+                        "bytes 0-2/3",
+                        3,
+                        &b""[..],
+                    ),
+                    (
+                        "log",
+                        "planning",
+                        "bytes=0-2",
+                        "206 Partial Content",
+                        "bytes 0-2/3",
+                        3,
+                        &b"log"[..],
+                    ),
+                    (
+                        "ignored",
+                        "planning",
+                        "bytes=0-",
+                        "200 OK",
+                        "",
+                        3,
+                        &b"log"[..],
+                    ),
+                    ("ignored", "planning", "", "200 OK", "", 3, &b"log"[..]),
+                    (
+                        "empty",
+                        "planning",
+                        "bytes=0-",
+                        "416 Range Not Satisfiable",
+                        "bytes */0",
+                        0,
+                        &b""[..],
+                    ),
+                    ("empty", "planning", "", "200 OK", "", 0, &b""[..]),
+                    (
+                        "packed",
+                        "renewed",
+                        "bytes=0-",
+                        "206 Partial Content",
+                        "bytes 0-88/89",
+                        packed.len(),
+                        packed.as_slice(),
+                    ),
+                    ("unconfined", "renewed", "", "200 OK", "", 3, &b"log"[..]),
                 ] {
                     let (socket, _) = listener.accept().await.unwrap();
                     let mut connection = BufReader::new(socket);
@@ -458,9 +509,21 @@ mod tests {
                         "{request}"
                     );
                     assert!(request.contains(&format!("Credential={key}/")), "{request}");
+                    let request_range = request
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("range").then(|| value.trim())
+                        })
+                        .unwrap_or("");
+                    assert_eq!(request_range, range, "{request}");
+                    let content_range = if content_range.is_empty() {
+                        String::new()
+                    } else {
+                        format!("Content-Range: {content_range}\r\n")
+                    };
                     let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"test\"\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nConnection: close\r\n\r\n",
-                        body.len()
+                        "HTTP/1.1 {status}\r\nContent-Length: {size}\r\n{content_range}ETag: \"test\"\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nConnection: close\r\n\r\n",
                     );
                     connection.write_all(header.as_bytes()).await.unwrap();
                     connection.write_all(body).await.unwrap();
@@ -468,16 +531,16 @@ mod tests {
                 // Any additional request must fail instead of getting another response.
             };
 
-            let provider_calls = Arc::new(AtomicUsize::new(0));
+            let planning_finished = Arc::new(AtomicBool::new(false));
             let provider = PlCredentialProvider::from_func({
-                let provider_calls = provider_calls.clone();
+                let planning_finished = planning_finished.clone();
                 move || {
-                    let initial = provider_calls.fetch_add(1, Ordering::Relaxed) == 0;
+                    let planning_finished = planning_finished.load(Ordering::Relaxed);
                     Box::pin(async move {
-                        let (key, expiry) = if initial {
-                            ("initial", 0)
-                        } else {
+                        let (key, expiry) = if planning_finished {
                             ("renewed", u64::MAX)
+                        } else {
+                            ("planning", 0)
                         };
                         Ok((
                             ObjectStoreCredential::Aws(Arc::new(AwsCredential {
@@ -499,21 +562,27 @@ mod tests {
                 .with_credential_provider(Some(provider));
             let client = async move {
                 let root = "s3://dv-test-bucket/table/";
-                let storage = Arc::new(DeltaStorage::new(root, Some(options)).unwrap());
+                let storage = Arc::new(DeltaStorage::new(root, Some(options.clone())).unwrap());
                 let ctx = HostCtx::new(storage.clone());
                 let host = ctx.host();
                 let handle = unsafe { (host.get_storage)(host.ctx, FfiStr::new(root)) }
                     .await
                     .into_result()
                     .unwrap();
-                let log = unsafe {
-                    (host.storage_get)(handle, FfiStr::new("s3://dv-test-bucket/table/log"))
+                for (path, body) in [
+                    ("log", &b"log"[..]),
+                    ("ignored", &b"log"[..]),
+                    ("empty", &b""[..]),
+                ] {
+                    let url = format!("{root}{path}");
+                    let bytes = unsafe { (host.storage_get)(handle, FfiStr::new(&url)) }
+                        .await
+                        .into_result()
+                        .unwrap();
+                    assert_eq!(bytes.as_slice(), body);
                 }
-                .await
-                .into_result()
-                .unwrap();
-                assert_eq!(log.as_slice(), b"log");
                 unsafe { (host.storage_release)(handle) };
+                planning_finished.store(true, Ordering::Relaxed);
 
                 let descriptors = df!(
                     "storage_type" => ["p", "p"],
@@ -555,6 +624,16 @@ mod tests {
                         .iter()
                         .eq([true, false, true, true, false, true])
                 );
+
+                let bytes = spawn_io_task(false, async move {
+                    TableStorage::new(root, Some(options), "test")?
+                        .get("s3://dv-test-bucket/table/unconfined")
+                        .await
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(bytes.as_ref(), b"log");
             };
             let (done, completed) = futures::channel::oneshot::channel();
             std::thread::spawn(move || {
@@ -563,7 +642,6 @@ mod tests {
             });
             let ((), result) = futures::join!(requests, completed);
             result.unwrap();
-            assert_eq!(provider_calls.load(Ordering::Relaxed), 2);
         };
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), check)

@@ -101,11 +101,12 @@ use crate::sql_visitors::{
     QualifyExpression, TableIdentifierCollector, alias_reads, check_ambiguous_column,
     check_for_ambiguous_column_refs, collect_grouping_calls, contains_random, draws_random_per_row,
     expr_contains_scalar_subquery, expr_contains_subquery, expr_has_window_functions,
-    expr_references_any_column, expr_refers_to_table, referenced_ctes, sql_expr_cols_all_in_schema,
+    expr_references_any_column, expr_refers_to_table, referenced_ctes, selects_columns,
+    sql_expr_cols_all_in_schema,
 };
 use crate::subquery::{
     LowerScope, RewriteStage, SubqueryBindings, desugar_quantified_subqueries,
-    is_correlated_subquery, quantified_as_exists, row_indexed_once,
+    is_correlated_subquery, quantified_as_exists, row_indexed_once, strip_nested,
 };
 use crate::subquery_pull_up::{NESTED_PREFIX, builtin_aggregate_call, select_values};
 use crate::table_functions::{
@@ -6823,10 +6824,44 @@ impl SQLContext {
                     .as_ref()
                     .map_or(group_by_exprs, |expanded| &expanded.keys);
                 // Translate the group expressions, resolving ordinal values and SELECT aliases
-                group_by_keys = key_exprs
-                    .iter()
-                    .map(|e| self.resolve_group_by_key(e, &projections, &schema, true))
-                    .collect::<PolarsResult<_>>()?;
+                group_by_keys.reserve(key_exprs.len());
+                for e in key_exprs {
+                    // A grouping set may replace the values of a key by NULL, which a repeated
+                    // subquery outside the key would not see.
+                    if expanded.is_some() || !expr_contains_subquery(e) {
+                        group_by_keys.push(self.resolve_group_by_key(
+                            e,
+                            &projections,
+                            &schema,
+                            true,
+                        )?);
+                        continue;
+                    }
+                    if let Some(index) = repeated_select_item(e, &select_stmt.projection) {
+                        group_by_keys.push(strip_outer_alias(&projections[index]));
+                        continue;
+                    }
+                    let lowered;
+                    (lf, lowered) = self.lower_correlated_subqueries(
+                        lf,
+                        &schema,
+                        e,
+                        LowerScope::ScalarAndPredicates,
+                        &mut bindings,
+                        None,
+                    )?;
+                    schema = self.get_frame_schema(&mut lf)?;
+                    let mut key =
+                        self.resolve_group_by_key(&lowered, &projections, &schema, true)?;
+                    let names;
+                    (lf, names) =
+                        self.process_subqueries(lf, vec![&mut key], SubqueryShape::Broadcast)?;
+                    if !names.is_empty() {
+                        subquery_names.extend(names);
+                        schema = self.get_frame_schema(&mut lf)?;
+                    }
+                    group_by_keys.push(key);
+                }
                 if let Some(expanded) = expanded {
                     let (keys, sets) = canonicalize_keys(group_by_keys, expanded.sets);
                     group_by_keys = keys;
@@ -8455,8 +8490,8 @@ impl SQLContext {
         Ok(true)
     }
 
-    /// Plan the scalar subqueries of `conjunct`, a condition that reads both inputs of a
-    /// join, as columns of the input that the comparison operand holding them reads (else
+    /// Plan the scalar and `EXISTS` subqueries of `conjunct`, a condition that reads both inputs
+    /// of a join, as columns of the input that the comparison operand holding them reads (else
     /// the left input), and return the condition reading those columns, whose names are
     /// added to `columns`. `None` if it has a correlated or another kind of subquery.
     fn lift_uncorrelated_subqueries(
@@ -8468,7 +8503,7 @@ impl SQLContext {
     ) -> PolarsResult<Option<SQLExpr>> {
         struct Lift {
             subquery_depth: usize,
-            subqueries: Vec<(PlSmallStr, Box<Query>)>,
+            subqueries: Vec<(PlSmallStr, SQLExpr)>,
         }
 
         impl VisitorMut for Lift {
@@ -8496,12 +8531,13 @@ impl SQLContext {
 
             fn post_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
                 if self.subquery_depth == 0
-                    && let SQLExpr::Subquery(query) = expr
+                    && matches!(expr, SQLExpr::Subquery(_) | SQLExpr::Exists { .. })
                 {
                     let name =
                         format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name());
-                    self.subqueries.push((name.clone(), query.clone()));
-                    *expr = SQLExpr::Identifier(Ident::with_quote('"', name.as_str()));
+                    let column = SQLExpr::Identifier(Ident::with_quote('"', name.as_str()));
+                    self.subqueries
+                        .push((name, std::mem::replace(expr, column)));
                 }
                 ControlFlow::Continue(())
             }
@@ -8540,7 +8576,13 @@ impl SQLContext {
             || left_subqueries
                 .iter()
                 .chain(&right_subqueries)
-                .any(|(_, query)| is_correlated_subquery(query, self.catalog_spellings()))
+                .any(|(_, subquery)| {
+                    matches!(
+                        subquery,
+                        SQLExpr::Subquery(query) | SQLExpr::Exists { subquery: query, .. }
+                            if is_correlated_subquery(query, self.catalog_spellings())
+                    )
+                })
         {
             return Ok(None);
         }
@@ -8549,12 +8591,12 @@ impl SQLContext {
         Ok(Some(lifted))
     }
 
-    /// Add the values of the uncorrelated scalar `subqueries` to `tbl` as the columns they
+    /// Add the values of the uncorrelated `subqueries` to `tbl` as the columns they
     /// name, and those names to `columns`.
     fn add_subquery_columns(
         &mut self,
         tbl: &mut TableInfo,
-        subqueries: Vec<(PlSmallStr, Box<Query>)>,
+        subqueries: Vec<(PlSmallStr, SQLExpr)>,
         columns: &mut Vec<PlSmallStr>,
     ) -> PolarsResult<()> {
         if subqueries.is_empty() {
@@ -8562,9 +8604,7 @@ impl SQLContext {
         }
         let mut values = subqueries
             .iter()
-            .map(|(_, query)| {
-                parse_sql_expr(&SQLExpr::Subquery(query.clone()), self, Some(&tbl.schema))
-            })
+            .map(|(_, subquery)| parse_sql_expr(subquery, self, Some(&tbl.schema)))
             .collect::<PolarsResult<Vec<_>>>()?;
         let (frame, placeholders) = self.process_subqueries(
             tbl.frame.clone(),
@@ -11312,6 +11352,22 @@ fn check_query_independent_value(expr: &SQLExpr, ctx: &SQLContext) -> PolarsResu
         SQLSyntax: "LIMIT/OFFSET/FETCH must be one value for the query, found {}", expr
     );
     Ok(())
+}
+
+/// The position in `projection` of the item that is `expr`, if each item before it gives one
+/// column.
+fn repeated_select_item(expr: &SQLExpr, projection: &[SelectItem]) -> Option<usize> {
+    projection
+        .iter()
+        .map_while(|item| match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }
+                if !selects_columns(e) =>
+            {
+                Some(e)
+            },
+            _ => None,
+        })
+        .position(|item| strip_nested(item) == strip_nested(expr))
 }
 
 /// Reject a parsed expression that still carries an unresolved subquery, so that a

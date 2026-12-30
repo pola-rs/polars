@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures::TryStreamExt;
+#[cfg(feature = "delta")]
+use object_store::GetRange;
 use object_store::path::Path;
-use object_store::{GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt};
 #[cfg(feature = "delta")]
 use polars_error::to_compute_err;
 use polars_error::{PolarsError, PolarsResult, polars_bail};
@@ -240,7 +242,7 @@ impl TableStorage {
         let loc = self.resolve_object(url).await?;
         let path = &loc.path;
         exec_once(&loc.store, path, |s| async move {
-            s.get(path).await?.bytes().await
+            self.get_whole(s, path).await?.bytes().await
         })
         .await
     }
@@ -251,7 +253,7 @@ impl TableStorage {
         let loc = &aliases[0];
         let path = &loc.path;
         exec_once(&loc.store, path, |s| async move {
-            let got = s.get(path).await?;
+            let got = self.get_whole(s, path).await?;
             self.check_unchanged(
                 path,
                 aliases
@@ -262,6 +264,23 @@ impl TableStorage {
             got.bytes().await
         })
         .await
+    }
+
+    async fn get_whole(
+        &self,
+        store: &dyn ObjectStore,
+        path: &Path,
+    ) -> object_store::Result<GetResult> {
+        // Confined Delta cloud storage uses an open-ended range to enable the HTTP stall timer.
+        #[cfg(feature = "delta")]
+        if self.confined && !is_local(&self.table_url) {
+            let options = GetOptions::new().with_range(Some(GetRange::Offset(0)));
+            match store.get_opts(path, options).await {
+                Err(ref err) if rejects_whole_range(err) => {},
+                result => return result,
+            }
+        }
+        store.get(path).await
     }
 
     /// Read a range and return the bytes and the size of the whole object.
@@ -351,6 +370,17 @@ fn with_bucket_separator(url: PlRefPath) -> PlRefPath {
     } else {
         url
     }
+}
+
+#[cfg(feature = "delta")]
+fn rejects_whole_range(err: &object_store::Error) -> bool {
+    // Match object_store's private errors for empty objects and origins that ignore Range.
+    std::iter::successors(Some(err as &dyn std::error::Error), |e| e.source()).any(|e| {
+        let msg = e.to_string();
+        msg.starts_with("Server returned non-2xx status code: 416 Range Not Satisfiable:")
+            || msg.starts_with("Wanted range starting at")
+            || msg == "Received non-partial response when range requested"
+    })
 }
 
 /// The store handles its configured retries. The table keeps the same store on errors.
