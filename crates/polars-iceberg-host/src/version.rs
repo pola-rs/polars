@@ -1,5 +1,6 @@
 //! The snapshot that a version of a table reads, chosen as `_time_travel.py` chooses it for
 //! tables that PyIceberg loads.
+use polars_error::{PolarsResult, polars_bail, polars_err};
 use polars_plan::dsl::TableVersion;
 use serde::Deserialize;
 
@@ -30,16 +31,38 @@ pub(crate) struct SnapshotEntry {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct Ref {
-    snapshot_id: i64,
+    pub(crate) snapshot_id: i64,
     #[serde(rename = "type")]
-    kind: String,
+    pub(crate) kind: String,
+    pub(crate) max_ref_age_ms: Option<i64>,
+    pub(crate) min_snapshots_to_keep: Option<i32>,
+    pub(crate) max_snapshot_age_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) struct MetadataLogEntry {
+    pub(crate) metadata_file: String,
+    pub(crate) timestamp_ms: i64,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) struct SnapshotLogEntry {
-    snapshot_id: i64,
-    timestamp_ms: i64,
+    pub(crate) snapshot_id: i64,
+    pub(crate) timestamp_ms: i64,
+}
+
+impl Ref {
+    pub(crate) fn branch(snapshot_id: i64) -> Self {
+        Self {
+            snapshot_id,
+            kind: "branch".to_owned(),
+            max_ref_age_ms: None,
+            min_snapshots_to_keep: None,
+            max_snapshot_age_ms: None,
+        }
+    }
 }
 
 impl TableMetadata {
@@ -49,12 +72,56 @@ impl TableMetadata {
         schema_id
     }
 
-    fn current_snapshot_id(&self) -> Option<i64> {
+    pub(crate) fn current_snapshot_id(&self) -> Option<i64> {
         self.current_snapshot_id.filter(|id| *id != -1)
     }
 
     fn has_snapshot(&self, id: i64) -> bool {
         self.snapshots.iter().flatten().any(|s| s.snapshot_id == id)
+    }
+
+    /// An error without a supported format version, or without a required field that the host reads.
+    pub(crate) fn check_required(&self) -> PolarsResult<()> {
+        if let Some(version) = self.format_version.filter(|v| !matches!(v, 1..=3)) {
+            polars_bail!(ComputeError: "unsupported Iceberg table format version {version}");
+        }
+        let has_schemas = self.schemas.as_ref().is_some_and(|s| !s.is_empty())
+            || (self.format_version == Some(1) && self.schema.is_some());
+        let fields = [
+            ("format-version", self.format_version.is_some()),
+            ("location", self.location.is_some()),
+            ("last-updated-ms", self.last_updated_ms.is_some()),
+            ("last-column-id", self.last_column_id.is_some()),
+            ("schemas", has_schemas),
+        ];
+        match fields.iter().find(|(_, is_present)| !is_present) {
+            None => Ok(()),
+            Some((name, _)) => Err(
+                polars_err!(ComputeError: "invalid Iceberg table metadata: missing field `{name}`"),
+            ),
+        }
+    }
+
+    /// An error if the current snapshot or a reference is not valid, as in a read of the table.
+    pub(crate) fn check_refs(&self) -> PolarsResult<()> {
+        let current = self.current_snapshot_id();
+        let refs = || self.refs.iter().flatten();
+        if let Some(id) = current.filter(|id| !self.has_snapshot(*id)) {
+            polars_bail!(ComputeError: "invalid Iceberg table metadata: current snapshot {id} not found");
+        }
+        if let Some((_, main)) = refs().find(|(name, _)| *name == "main")
+            && Some(main.snapshot_id) != current
+        {
+            polars_bail!(
+                ComputeError: "invalid Iceberg table metadata: snapshot {} of branch main is not the current snapshot",
+                main.snapshot_id
+            );
+        }
+        if let Some((name, _)) = refs().find(|(_, r)| !matches!(r.kind.as_str(), "branch" | "tag"))
+        {
+            polars_bail!(ComputeError: "invalid Iceberg table metadata: '{name}' is not a branch or tag");
+        }
+        Ok(())
     }
 
     /// As PyIceberg: a table with a current snapshot has a `main` branch.

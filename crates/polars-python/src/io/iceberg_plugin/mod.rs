@@ -95,6 +95,8 @@ pub(crate) fn register_table_open() {
             polars_iceberg_host::open_table(v2_plugin()?, table, version, options, record_read)
         },
         pruning_filter: polars_iceberg_host::pruning_filter,
+        metadata_table: |table, name| polars_iceberg_host::metadata_table(table, name, record_read),
+        metadata_table_schema: polars_iceberg_host::metadata_table_schema,
     });
 }
 

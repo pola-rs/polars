@@ -5,6 +5,7 @@ use polars_catalog::PinnedTable;
 use polars_core::schema::Schema;
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::DefaultCredentialProvider;
+use polars_io::cloud::vended::without_secrets;
 use polars_io_ext_ffi::{iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{
     CastColumnsPolicy, DslPlan, ExtraColumnsPolicy, MissingColumnsPolicy, ScanRequest,
@@ -256,6 +257,7 @@ struct OpenTable {
     storage: StorageOptions,
     metadata_cache: Option<ScopedMetadataCache>,
     storage_hint: Option<&'static str>,
+    from_catalog: bool,
     on_scan: OnScanFn,
 }
 
@@ -275,6 +277,8 @@ pub fn open_table(
         metadata,
         cloud_options,
         storage_hint,
+        from_catalog,
+        ..
     } = table;
     let storage_hint = *storage_hint;
     // Such as the directory of the table.
@@ -314,7 +318,7 @@ pub fn open_table(
         metadata_cache.clone(),
     )
     .map_err(|e| {
-        let e = with_storage_hint(e.into_polars(), storage_hint);
+        let e = with_storage_hint(e, storage_hint);
         match may_be_directory {
             true => e.with_hint(
                 "give the path of a table metadata file, such as 't/metadata/v2.metadata.json'",
@@ -327,16 +331,17 @@ pub fn open_table(
         storage,
         metadata_cache,
         storage_hint,
+        from_catalog: *from_catalog,
         on_scan,
     }))
 }
 
 /// Adds `hint` to an error of the storage, unless the plugin did.
-fn with_storage_hint(e: PolarsError, hint: Option<&'static str>) -> PolarsError {
+fn with_storage_hint(e: HostError, hint: Option<&'static str>) -> PolarsError {
+    let is_storage = matches!(e, HostError::Polars(PolarsError::IO { .. }));
+    let e = e.into_polars();
     match hint {
-        Some(hint) if matches!(e, PolarsError::IO { .. }) && !e.to_string().contains(hint) => {
-            e.with_hint(hint)
-        },
+        Some(hint) if is_storage && !e.to_string().contains(hint) => e.with_hint(hint),
         _ => e,
     }
 }
@@ -357,17 +362,6 @@ fn request(
             ..Default::default()
         },
         schema_id,
-    }
-}
-
-/// An HTTP(S) URL without its query and fragment, which may hold a signature. Another location is
-/// unchanged: its path can contain `?`.
-fn without_query(location: &str) -> &str {
-    let is_http = (location.split_once("://"))
-        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
-    match location.find(['?', '#']) {
-        Some(end) if is_http => &location[..end],
-        _ => location,
     }
 }
 
@@ -411,12 +405,17 @@ impl TableScanProvider for OpenTable {
                 self.storage.clone(),
                 metadata_cache,
             )
-            .map_err(|e| with_storage_hint(e.into_polars(), self.storage_hint))?;
+            .map_err(|e| with_storage_hint(e, self.storage_hint))?;
         if polars_config::config().verbose() {
             // As `IcebergScanResolver` in Python.
+            let load = if self.from_catalog {
+                "catalog"
+            } else {
+                "plugin"
+            };
             eprintln!(
-                "iceberg: {}: load: plugin, plan: plugin, read: native",
-                without_query(self.table.metadata_location())
+                "iceberg: {}: load: {load}, plan: plugin, read: native",
+                without_secrets(self.table.metadata_location())
             );
         }
         Ok(ScanResponse { scan })
