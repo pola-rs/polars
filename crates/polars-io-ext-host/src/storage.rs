@@ -155,6 +155,24 @@ impl TableStorage {
         Ok(())
     }
 
+    /// Validate a Delta vector's location without reading the object or opening a store.
+    #[cfg(feature = "delta")]
+    pub(crate) fn check_object_url(&self, url: &str) -> PolarsResult<()> {
+        let url = PlRefPath::new(url);
+        let url = url.to_absolute_path()?;
+        self.check_location(&url)?;
+        if !is_local(&url) {
+            return confinement::check_cloud_path(&self.table_url, &url, false);
+        }
+        match confinement::local_file_key(&self.table_url, &url) {
+            // A missing vector only matters if collection later selects the file.
+            Err(PolarsError::IO { error, .. }) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(())
+            },
+            result => result.map(drop),
+        }
+    }
+
     async fn resolve(&self, url: &str, is_list: bool) -> PolarsResult<Option<Resolved>> {
         let url = PlRefPath::new(url);
         let url = url.to_absolute_path()?.into_owned();

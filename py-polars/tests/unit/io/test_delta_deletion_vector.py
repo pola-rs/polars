@@ -671,7 +671,10 @@ def test_scan_delta_dv_read_at_plan_time(tmp_path: Path) -> None:
     strict=True,
     reason="canary: file_uris() and deletion_vector() both url-encode paths",
 )
-def test_scan_delta_dv_percent_encoded_path_canary(tmp_path: Path) -> None:
+def test_scan_delta_dv_percent_encoded_path_canary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     path = tmp_path / "file#1_delta"
     df = pl.DataFrame({"a": range(5)})
     create_dv_table(path, df.to_arrow(), deleted_rows=[1, 3])
@@ -1087,6 +1090,7 @@ def test_scan_delta_dv_requires_deltalake_version(
 
     import deltalake
 
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     monkeypatch.setattr(deltalake, "__version__", "1.4.1")
 
     with pytest.raises(ImportError, match=r"deltalake >= 1.4.2"):

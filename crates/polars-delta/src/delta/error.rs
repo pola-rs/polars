@@ -115,6 +115,7 @@ fn kind(error: &KernelError) -> FfiErrorKind {
             .find_map(|e| e.downcast_ref::<object_store::Error>())
             .map_or(FfiErrorKind::OTHER, storage_kind),
         KernelError::MissingProtocol
+        | KernelError::InvalidProtocol(_)
         | KernelError::MissingMetadata
         | KernelError::MissingMetadataAndProtocol
         | KernelError::Arrow(ArrowError::JsonError(_))
@@ -127,7 +128,6 @@ fn kind(error: &KernelError) -> FfiErrorKind {
             _ => FfiErrorKind::INVALID_OPERATION,
         },
         KernelError::Unsupported(_)
-        | KernelError::InvalidProtocol(_)
         | KernelError::InvalidLogSegment(_)
         | KernelError::InvalidColumnMappingMode(_)
         | KernelError::Schema(_) => FfiErrorKind::INVALID_OPERATION,
@@ -140,7 +140,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrapped_refusal_is_final() {
+    fn invalid_protocol_and_wrapped_refusal_are_final() {
+        assert_eq!(
+            kind(&KernelError::invalid_protocol(
+                "invalid minimum reader version"
+            )),
+            FfiErrorKind::INVALID_ARGUMENT,
+        );
         for source in [
             KernelError::generic_err(RefusedRead::CrossOrigin),
             KernelError::ObjectStore(object_store::Error::Generic {

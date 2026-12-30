@@ -36,6 +36,8 @@ def _get_delta_lake_table(
     version: int | str | datetime | None = None,
     storage_options: StorageOptionsDict | None = None,
     delta_table_options: dict[str, Any] | None = None,
+    *,
+    resolved: bool = False,
 ) -> deltalake.DeltaTable:
     """
     Initialize a Delta lake table for use in read and scan operations.
@@ -72,7 +74,7 @@ def _get_delta_lake_table(
         return table_path
     if delta_table_options is None:
         delta_table_options = {}
-    resolved_uri = _resolve_delta_lake_uri(table_path)
+    resolved_uri = str(table_path) if resolved else _resolve_delta_lake_uri(table_path)
     if not isinstance(version, (str, datetime)):
         dl_tbl = deltalake.DeltaTable(
             resolved_uri,

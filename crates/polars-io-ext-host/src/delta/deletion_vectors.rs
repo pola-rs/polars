@@ -3,16 +3,17 @@ use std::sync::Arc;
 use object_store::path::Path;
 use polars_arrow::array::Array;
 use polars_arrow::bitmap::Bitmap;
-use polars_core::prelude::DataFrame;
+use polars_core::prelude::{DataFrame, StringChunked};
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err};
 use polars_io::deletion_vector::{
     DELETION_VECTOR_MAGIC, RoaringPositions, decode_framed_deletion_vector,
     decode_portable_roaring64,
 };
-use polars_utils::aliases::PlHashMap;
+use polars_utils::aliases::{PlHashMap, PlHashSet};
 use uuid::Uuid;
 
-use super::{DeltaStorage, Plan, decode_url_path};
+use super::{DeltaStorage, Plan, PlanError, decode_url_path};
+use crate::error::storage_refusal_message;
 use crate::ffi::{is_local_url, spawn_io_task};
 use crate::storage::{Resolved, TableStorage};
 
@@ -74,10 +75,36 @@ async fn resolve_groups(
 }
 
 impl DeletionVectorReader {
-    /// Read keep masks in row order from a batch with `deletion_vector` and `num_records`.
-    /// A null descriptor returns `None`. A mask covers every physical row with deleted rows
-    /// unset. Split requests that exceed the 128 MiB batch limit.
-    pub async fn masks(&self, files: &DataFrame) -> PolarsResult<Vec<Option<Bitmap>>> {
+    /// Validate every descriptor and the total retained mask size before exposing a native plan.
+    pub fn preflight(&self, files: &DataFrame) -> Result<(), PlanError> {
+        if files.get_column_index("deletion_vector").is_none() {
+            return Ok(());
+        }
+        let mut checked = PlHashSet::default();
+        self.visit_descriptors(files, |_, stored| {
+            if let Some((url, _)) = stored
+                && !checked.contains(&url)
+            {
+                self.storage.0.check_object_url(&url)?;
+                checked.insert(url);
+            }
+            Ok(())
+        })
+        .map_err(|error| match error {
+            PlanError::Polars(error) => match storage_refusal_message(&error) {
+                Some(message) => PlanError::MalformedTable(message.to_owned()),
+                None => PlanError::Polars(error),
+            },
+            error => error,
+        })?;
+        Ok(())
+    }
+
+    fn visit_descriptors(
+        &self,
+        files: &DataFrame,
+        mut visit: impl FnMut(MaskSpec, Option<(String, usize)>) -> PolarsResult<()>,
+    ) -> Result<StringChunked, PlanError> {
         let dv = files.column("deletion_vector")?.struct_()?;
         let validity = dv
             .downcast_iter()
@@ -96,10 +123,11 @@ impl DeletionVectorReader {
         let cardinality = field("cardinality")?.i64()?;
         let counts = files.column("num_records")?.i64()?;
 
-        let mut mask_bytes = 0;
-        let mut inline = Vec::new();
-        let mut stored = PlHashMap::<String, StoredRecords>::default();
-        let mut masks = vec![None; files.height()];
+        let malformed = |message: String| {
+            PlanError::MalformedTable(format!("Delta deletion vector: {message}"))
+        };
+        let mut mask_bytes = 0usize;
+        let mut unsupported = None;
         let descriptors = validity
             .zip(kind.iter())
             .zip(location.iter())
@@ -116,45 +144,102 @@ impl DeletionVectorReader {
             let (Some(kind), Some(location), Some(size), Some(cardinality)) =
                 (kind, location, size, cardinality)
             else {
-                polars_bail!(ComputeError: "Delta deletion vector: missing descriptor field for file row {}", row);
+                return Err(malformed(format!(
+                    "missing descriptor field for file row {row}"
+                )));
             };
-            let count = count.ok_or_else(|| {
-                polars_err!(ComputeError: "Delta deletion vector: missing physical num_records for file row {}", row)
-            })?;
-            polars_ensure!(
-                (0..=MAX_MASK_ROWS as i64).contains(&count),
-                ComputeError: "Delta deletion vector: physical num_records {} is outside 0..={}", count, MAX_MASK_ROWS
-            );
             let empty = kind == "i" && size == 0 && location.is_empty() && cardinality == 0;
-            polars_ensure!(
-                (empty || size >= 12) && (0..=count).contains(&cardinality),
-                ComputeError: "Delta deletion vector: invalid descriptor size or cardinality for file row {}", row
-            );
-            let spec = MaskSpec {
-                output_index: row,
-                rows: count as usize,
-                cardinality: cardinality as u64,
-                size: size as usize,
-            };
-            mask_bytes += spec.rows.div_ceil(8);
-            polars_ensure!(
-                mask_bytes <= MAX_BATCH_MASK_BYTES,
-                ComputeError: "Delta deletion vector: batch exceeds the {}-byte mask limit; split the request", MAX_BATCH_MASK_BYTES
-            );
-
-            if kind == "i" {
-                polars_ensure!(offset.is_none(), ComputeError: "Delta deletion vector: inline descriptor has an offset");
-                inline.push((spec, location));
+            if !(empty || size >= 12) || cardinality < 0 || count.is_some_and(|n| cardinality > n) {
+                return Err(malformed(format!(
+                    "invalid descriptor size or cardinality for file row {row}"
+                )));
+            }
+            let stored = if kind == "i" {
+                if offset.is_some() {
+                    return Err(malformed("inline descriptor has an offset".to_owned()));
+                }
+                if location.len() != (size as usize).div_ceil(4) * 5 {
+                    return Err(malformed("inline size mismatch".to_owned()));
+                }
+                None
             } else {
                 let offset = offset.filter(|&offset| offset >= 1).ok_or_else(|| {
-                    polars_err!(ComputeError: "Delta deletion vector: stored offset must be after the version byte")
+                    malformed("stored offset must be after the version byte".to_owned())
                 })?;
-                let url = stored_url(kind, location, self.storage.0.table_url())?;
-                stored.entry(url).or_default().push((spec, offset as usize));
+                let url = stored_url(kind, location, self.storage.0.table_url())
+                    .map_err(|error| PlanError::MalformedTable(error.to_string()))?;
+                Some((url, offset as usize))
+            };
+            let rows = match count {
+                Some(count) if count <= MAX_MASK_ROWS as i64 => count as usize,
+                Some(count) => {
+                    unsupported.get_or_insert_with(|| format!(
+                        "Delta deletion vector: physical num_records {count} is outside 0..={MAX_MASK_ROWS}"
+                    ));
+                    0
+                },
+                None => {
+                    unsupported.get_or_insert_with(|| {
+                        format!(
+                            "Delta deletion vector: missing physical num_records for file row {row}"
+                        )
+                    });
+                    0
+                },
+            };
+            mask_bytes = mask_bytes.saturating_add(rows.div_ceil(8));
+            if mask_bytes > MAX_BATCH_MASK_BYTES {
+                unsupported.get_or_insert_with(|| format!(
+                    "Delta deletion vector: batch exceeds the {MAX_BATCH_MASK_BYTES}-byte mask limit; split the request"
+                ));
             }
+            // A malformed or refused descriptor must take priority over an unsupported plan.
+            visit(
+                MaskSpec {
+                    output_index: row,
+                    rows,
+                    cardinality: cardinality as u64,
+                    size: size as usize,
+                },
+                stored,
+            )?;
         }
+        match unsupported {
+            Some(message) => Err(PlanError::Unsupported(message)),
+            None => Ok(location.clone()),
+        }
+    }
 
-        for (spec, encoded) in inline {
+    /// Read masks from a blocking caller, such as a Python scan callback.
+    pub fn masks_blocking(&self, files: &DataFrame) -> PolarsResult<Vec<Option<Bitmap>>> {
+        futures::executor::block_on(self.masks(files))
+    }
+
+    /// Read keep masks in row order from a batch with `deletion_vector` and `num_records`.
+    /// A null descriptor returns `None`. A mask covers every physical row with deleted rows
+    /// unset. Split requests that exceed the 128 MiB batch limit.
+    pub async fn masks(&self, files: &DataFrame) -> PolarsResult<Vec<Option<Bitmap>>> {
+        let mut inline = Vec::new();
+        let mut stored = PlHashMap::<String, StoredRecords>::default();
+        let locations = self
+            .visit_descriptors(files, |spec, source| {
+                if let Some((url, offset)) = source {
+                    stored.entry(url).or_default().push((spec, offset));
+                } else {
+                    inline.push(spec);
+                }
+                Ok(())
+            })
+            .map_err(|error| match error {
+                PlanError::MalformedTable(message) | PlanError::Unsupported(message) => {
+                    polars_err!(ComputeError: "{}", message)
+                },
+                PlanError::Polars(error) => error,
+                _ => unreachable!("unexpected deletion vector validation error"),
+            })?;
+        let mut masks = vec![None; files.height()];
+        for spec in inline {
+            let encoded = locations.get(spec.output_index).unwrap();
             masks[spec.output_index] = Some(inline_mask(&spec, encoded)?);
         }
         if stored.is_empty() {
@@ -295,6 +380,55 @@ mod tests {
 
     use super::*;
     use crate::delta::HostCtx;
+
+    #[test]
+    fn preflights_mask_limits_before_allocating_and_keeps_malformed_errors() {
+        let reader = DeletionVectorReader {
+            storage: Arc::new(DeltaStorage::new("s3://bucket/table", None).unwrap()),
+        };
+        let make_files = |counts: [Option<i64>; 2], offset: i32, stored_path: &str| {
+            let fields = df!(
+                "storage_type" => ["i", "p"],
+                "path_or_inline_dv" => ["", stored_path],
+                "offset" => [None, Some(offset)],
+                "size_in_bytes" => [0i32, 36],
+                "cardinality" => [0i64, 1],
+            )
+            .unwrap();
+            let dv = StructChunked::from_columns("deletion_vector".into(), 2, fields.columns())
+                .unwrap()
+                .into_series()
+                .into_column();
+            let mut files = df!("num_records" => counts).unwrap();
+            files.with_column(dv).unwrap();
+            files
+        };
+        let path = "s3://bucket/table/vector.bin";
+        let max = MAX_MASK_ROWS as i64;
+        assert!(
+            reader
+                .preflight(&make_files([Some(max - 8), Some(8)], 1, path))
+                .is_ok()
+        );
+        for (counts, expected) in [
+            ([Some(max), Some(1)], "batch exceeds"),
+            ([Some(max + 1), Some(1)], "outside"),
+            ([None, Some(1)], "missing physical num_records"),
+        ] {
+            assert!(matches!(
+                reader.preflight(&make_files(counts, 1, path)),
+                Err(PlanError::Unsupported(message)) if message.contains(expected)
+            ));
+        }
+        assert!(matches!(
+            reader.preflight(&make_files([None, Some(1)], 0, path)),
+            Err(PlanError::MalformedTable(message)) if message.contains("stored offset")
+        ));
+        assert!(matches!(
+            reader.preflight(&make_files([None, Some(1)], 1, "s3://bucket/outside.bin")),
+            Err(PlanError::MalformedTable(message)) if message.contains("outside the Delta table root")
+        ));
+    }
 
     // A portable one-position bitmap for row 2. Delta pads the inline body to 36 bytes.
     const SINGLE: [u8; 34] = [
