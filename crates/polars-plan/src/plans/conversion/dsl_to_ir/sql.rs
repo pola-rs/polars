@@ -48,7 +48,7 @@ pub(super) fn lower_sql_function(
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
         #[cfg(feature = "round_series")]
-        SqlFunction::RoundForCast(dtype) => {
+        SqlFunction::RoundForCast { dtype, strict } => {
             let source = match e[0].dtype(ctx.schema, ctx.arena) {
                 Ok(source) => source.clone().materialize_unknown(true)?,
                 // `Expr.meta` converts without a schema.
@@ -59,7 +59,7 @@ pub(super) fn lower_sql_function(
                 return Ok(e[0].node());
             }
             cast_to(&mut e[0], &source, ctx)?;
-            let function = IRFunctionExpr::RoundForCast(dtype);
+            let function = IRFunctionExpr::RoundForCast { dtype, strict };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
         #[cfg(feature = "round_series")]

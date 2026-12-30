@@ -551,7 +551,7 @@ impl DataType {
                 (scale < *from_scale).then_some(DataType::Decimal(precision, scale))
             },
             (from, to) if from.is_float() && to.is_integer() => Some(from.clone()),
-            (from, to) if from.is_float() && to.is_decimal() => Some(DataType::Float64),
+            (from, to) if from.is_float() && to.is_decimal() => Some(to.clone()),
             (DataType::List(from), DataType::List(to)) => {
                 Some(DataType::List(Box::new(from.round_for_cast_dtype(to)?)))
             },
@@ -580,14 +580,16 @@ impl DataType {
             },
             #[cfg(feature = "dtype-map")]
             (DataType::Map(from_key, from_value), DataType::Map(to_key, to_value)) => {
-                let key = from_key.round_for_cast_dtype(to_key);
-                let value = from_value.round_for_cast_dtype(to_value);
-                (key.is_some() || value.is_some()).then(|| {
-                    DataType::Map(
-                        key.map_or_else(|| from_key.clone(), Box::new),
-                        value.map_or_else(|| from_value.clone(), Box::new),
-                    )
-                })
+                if from_key.round_for_cast_dtype(to_key).is_some() {
+                    // Rounded keys can be equal. The entries stay a list, so that the cast
+                    // checks all values before it merges those keys.
+                    from_key.matches_map_key_type(to_key).ok()?;
+                    return self
+                        .map_storage_dtype()?
+                        .round_for_cast_dtype(&to.map_storage_dtype()?);
+                }
+                let value = from_value.round_for_cast_dtype(to_value)?;
+                Some(DataType::Map(from_key.clone(), Box::new(value)))
             },
             #[cfg(feature = "dtype-map")]
             (DataType::Map(..), DataType::List(_)) => {

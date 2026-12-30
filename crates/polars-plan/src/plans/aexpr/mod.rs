@@ -386,7 +386,8 @@ impl AExpr {
                 IRFunctionExpr::DecimalArith { .. } => true,
                 IRFunctionExpr::TruncArith(_) => true,
                 #[cfg(feature = "round_series")]
-                IRFunctionExpr::RoundTo { .. } => true,
+                IRFunctionExpr::RoundTo { .. }
+                | IRFunctionExpr::RoundForCast { strict: true, .. } => true,
                 IRFunctionExpr::RaiseError => true,
                 #[cfg(feature = "strings")]
                 IRFunctionExpr::StringExpr(f) => match f {

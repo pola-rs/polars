@@ -8,8 +8,8 @@ pub(super) fn round(c: &Column, decimals: u32, mode: RoundMode) -> PolarsResult<
     c.try_apply_unary_elementwise(|s| s.round(decimals, mode))
 }
 
-pub(super) fn round_for_cast(c: &Column, dtype: &DataType) -> PolarsResult<Column> {
-    c.try_apply_unary_elementwise(|s| polars_ops::series::round_for_cast(s, dtype))
+pub(super) fn round_for_cast(c: &Column, dtype: &DataType, strict: bool) -> PolarsResult<Column> {
+    c.try_apply_unary_elementwise(|s| polars_ops::series::round_for_cast(s, dtype, strict))
 }
 
 pub(super) fn round_to(c: &mut [Column], mode: RoundMode) -> PolarsResult<Column> {

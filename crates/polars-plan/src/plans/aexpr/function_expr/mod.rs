@@ -327,7 +327,10 @@ pub enum IRFunctionExpr {
     },
     /// See `round_for_cast` in polars-ops.
     #[cfg(feature = "round_series")]
-    RoundForCast(DataType),
+    RoundForCast {
+        dtype: DataType,
+        strict: bool,
+    },
     /// Rounds the first input to the number of decimals in the second.
     #[cfg(feature = "round_series")]
     RoundTo {
@@ -756,7 +759,10 @@ impl Hash for IRFunctionExpr {
                 mode.hash(state);
             },
             #[cfg(feature = "round_series")]
-            RoundForCast(dtype) => dtype.hash(state),
+            RoundForCast { dtype, strict } => {
+                dtype.hash(state);
+                strict.hash(state);
+            },
             #[cfg(feature = "round_series")]
             RoundTo { mode } => mode.hash(state),
             #[cfg(feature = "dtype-decimal")]
@@ -1080,7 +1086,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "round_series")]
             Round { .. } => "round",
             #[cfg(feature = "round_series")]
-            RoundForCast(_) => "round_for_cast",
+            RoundForCast { .. } => "round_for_cast",
             #[cfg(feature = "round_series")]
             RoundTo { .. } => "round_to",
             #[cfg(feature = "dtype-decimal")]
@@ -1497,7 +1503,7 @@ impl IRFunctionExpr {
             }),
             #[cfg(feature = "round_series")]
             F::Round { .. }
-            | F::RoundForCast(_)
+            | F::RoundForCast { .. }
             | F::RoundTo { .. }
             | F::RoundSF { .. }
             | F::Truncate { .. }

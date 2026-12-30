@@ -234,7 +234,7 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         F::Unique(_) => false,
         #[cfg(feature = "round_series")]
         F::Round { .. }
-        | F::RoundForCast(_)
+        | F::RoundForCast { .. }
         | F::RoundTo { .. }
         | F::RoundSF { .. }
         | F::Truncate { .. }

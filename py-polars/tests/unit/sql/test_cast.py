@@ -755,6 +755,37 @@ def test_cast_to_smaller_scale_rounds_half_away_31357(dtype: pl.DataType) -> Non
     assert_frame_equal(res, expected)
 
 
+def test_cast_large_float_to_decimal_rounds_half_away_31357() -> None:
+    # These midpoints are exact, and the next float is more than 0.01 away.
+    df = pl.DataFrame({"x": [100000000000000.125, -100000000000000.125, None]})
+    res = df.sql(
+        """
+        SELECT
+          x::DECIMAL(17, 2) AS x,
+          100000000000000.125::DOUBLE::DECIMAL(17, 2) AS lit
+        FROM self
+        """
+    )
+    up = D("100000000000000.13")
+    assert res.rows() == [(up, up), (-up, up), (None, up)]
+
+
+def test_cast_float_to_decimal_out_of_range() -> None:
+    df = pl.DataFrame({"x": [float("inf"), float("nan"), 1e8, 0.125]})
+    res = df.sql("SELECT TRY_CAST(x AS DECIMAL(9, 2)) AS x FROM self")
+    assert res["x"].to_list() == [None, None, None, D("0.13")]
+    for x in df["x"][:3]:
+        with pytest.raises(InvalidOperationError, match=r"`f64` to `decimal\[9,2\]`"):
+            pl.DataFrame({"x": [x]}).sql("SELECT x::DECIMAL(9, 2) FROM self")
+
+    # A value below a null row doesn't raise.
+    lists = pl.DataFrame({"x": [[1e300], [0.125]]}).select(
+        pl.when(pl.col("x").list.first() < 1).then("x")
+    )
+    res = lists.sql("SELECT x::DECIMAL(9, 2)[] AS x FROM self")
+    assert res["x"].to_list() == [None, [D("0.13")]]
+
+
 def test_cast_literal_to_smaller_scale_31357() -> None:
     res = pl.sql(
         """
@@ -808,11 +839,66 @@ def test_try_cast_in_array_literal_gives_null() -> None:
     assert pl.sql(query, eager=True).rows() == [([None], [None, 1])]
 
 
+@pytest.mark.parametrize(
+    ("elements", "expected"),
+    [
+        ("-TRY_CAST(127.6 AS TINYINT)", [None]),
+        ("-TRY_CAST(256 AS UTINYINT)", [None]),
+        # The value doesn't change how the types are combined.
+        ("TRY_CAST(127.4 AS TINYINT), 1::INT", [127, 1]),
+        ("TRY_CAST(127.6 AS TINYINT), 1::INT", [None, 1]),
+        ("-TRY_CAST(300 AS TINYINT), 1::INT", [None, 1]),
+        ("TRY_CAST('x' AS DATE), '2024-02-01'", [None, date(2024, 2, 1)]),
+        (
+            "TRY_CAST('x' AS TIMESTAMP(3)), 5::TIMESTAMP(6)",
+            [None, datetime(1970, 1, 1, 0, 0, 0, 5)],
+        ),
+    ],
+)
+def test_try_cast_in_array_literal_with_other_types(
+    elements: str, expected: list[Any]
+) -> None:
+    assert pl.sql(f"SELECT ARRAY[{elements}] AS r", eager=True).rows() == [(expected,)]
+
+
+@pytest.mark.parametrize("value", ["'0'", "'x'"])
+def test_try_cast_in_array_literal_type_errors_ignore_value(value: str) -> None:
+    query = f"SELECT ARRAY[TRY_CAST({value} AS DECIMAL(38, 37)), %s] AS r"
+    with pytest.raises(SQLInterfaceError, match="expected consistent dtypes"):
+        pl.sql(query % "'10'::INT", eager=True)
+    with pytest.raises(SQLInterfaceError, match="don't fit their common type"):
+        pl.sql(query % "10::INT", eager=True)
+
+
+@pytest.mark.parametrize(
+    "elements",
+    [
+        "ARRAY[10::INT], ARRAY[0::DECIMAL(38, 37)]",
+        "NULL::DECIMAL(38, 37)[], ARRAY[10::INT]",
+        "ARRAY[ARRAY[10::INT]], ARRAY[ARRAY[0::DECIMAL(38, 37)]]",
+        "NULL::TIMESTAMP(9)[], ARRAY['1500-01-01'::TIMESTAMP(3)]",
+    ],
+)
+def test_nested_array_literal_values_fit_common_type(elements: str) -> None:
+    with pytest.raises(SQLInterfaceError, match="don't fit their common type"):
+        pl.sql(f"SELECT ARRAY[{elements}]", eager=True)
+
+
+def test_try_cast_in_list_compares_like_cast() -> None:
+    df = pl.DataFrame({"x": [2**53 + 1]})
+    for cast in ["CAST", "TRY_CAST"]:
+        query = f"SELECT x IN ({cast}(2 AS DOUBLE), {2**53}::BIGINT) FROM self"
+        assert df.sql(query).item() is False
+
+
 def test_try_cast_in_array_literal_keeps_nested_values() -> None:
     query = "SELECT ARRAY[TRY_CAST(? AS TINYINT[])] AS r"
     assert pl.sql(
         query, params=[[D("1.7"), D("9.6")]], eager=True
     ).item().to_list() == [[2, 10]]
+    assert pl.sql(
+        query, params=[[D("1.7"), D("127.6")]], eager=True
+    ).item().to_list() == [[2, None]]
 
 
 def test_cast_map_values_round() -> None:
@@ -829,6 +915,18 @@ def test_cast_map_values_round() -> None:
     assert pl.sql(query, eager=True).item() == {D("1.2"): 1, D("1.3"): 2}
 
 
+def test_cast_map_checks_values_of_equal_rounded_keys() -> None:
+    query = "WITH t AS (SELECT MAP {1.21: 200, 1.22: 2} AS m) SELECT %s AS m FROM t"
+    with pytest.raises(InvalidOperationError, match="200"):
+        pl.sql(query % "m::MAP(DECIMAL(4, 1), TINYINT)", eager=True)
+
+    for cast in [
+        "TRY_CAST(m AS MAP(DECIMAL(4, 1), TINYINT))",
+        "m::MAP(DECIMAL(4, 1), INT)",
+    ]:
+        assert pl.sql(query % cast, eager=True).item() == {D("1.2"): 2}
+
+
 def test_cast_rounded_literal_is_folded() -> None:
     a = pl.DataFrame({"i": [1, 2]})
     b = pl.DataFrame({"k": [3, 4]})
@@ -838,7 +936,7 @@ def test_cast_rounded_literal_is_folded() -> None:
         assert "CROSS" not in lf.explain()
         assert lf.collect().rows() == [(1, 4)]
 
-    for literal in ["128.0::TINYINT", "128::DOUBLE::TINYINT"]:
+    for literal in ["128.0::TINYINT", "128::DOUBLE::TINYINT", "10e0::DECIMAL(3, 2)"]:
         query = f"SELECT COUNT(*) FROM a WHERE i > 10 AND i < {literal}"
         with pytest.raises(InvalidOperationError):
             pl.SQLContext(a=a).execute(query).collect(engine="streaming")

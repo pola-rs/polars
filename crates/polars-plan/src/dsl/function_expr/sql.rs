@@ -26,9 +26,10 @@ pub enum SqlFunction {
     #[cfg(feature = "round_series")]
     Round { decimals: u32 },
     /// The input of a `CAST` to the given type, rounded as in Postgres: decimals half away
-    /// from zero, and floats half to even into an integer.
+    /// from zero, and floats half to even into an integer. If `strict`, a value that doesn't
+    /// fit raises.
     #[cfg(feature = "round_series")]
-    RoundForCast(DataType),
+    RoundForCast { dtype: DataType, strict: bool },
     /// `ROUND` to the number of decimals in the second input.
     #[cfg(feature = "round_series")]
     RoundTo,
@@ -110,7 +111,7 @@ impl Display for SqlFunction {
             #[cfg(feature = "round_series")]
             Self::Round { .. } => "sql_round",
             #[cfg(feature = "round_series")]
-            Self::RoundForCast(_) => "sql_round_for_cast",
+            Self::RoundForCast { .. } => "sql_round_for_cast",
             #[cfg(feature = "round_series")]
             Self::RoundTo => "sql_round_to",
             #[cfg(feature = "is_in")]

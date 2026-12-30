@@ -417,7 +417,7 @@ impl IRFunctionExpr {
                 dt => dt.clone(),
             }),
             #[cfg(feature = "round_series")]
-            RoundForCast(to) => {
+            RoundForCast { dtype: to, .. } => {
                 mapper.map_dtype(|dt| dt.round_for_cast_dtype(to).unwrap_or_else(|| dt.clone()))
             },
             #[cfg(feature = "round_series")]

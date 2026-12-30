@@ -13074,7 +13074,7 @@ fn assigned_value(value: Expr, source: &DataType, target: &DataType) -> Option<E
         return None;
     }
     if target.is_integer() {
-        return Some(round_for_cast(value, target));
+        return Some(round_for_cast(value, target, true));
     }
     Some(value)
 }

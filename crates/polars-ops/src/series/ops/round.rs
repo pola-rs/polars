@@ -1,5 +1,7 @@
 use num_traits::{AsPrimitive, PrimInt};
+use polars_core::prelude::arity::unary_elementwise;
 use polars_core::prelude::*;
+use polars_core::utils::handle_casting_failures;
 use polars_core::{with_match_physical_float_polars_type, with_match_physical_integer_polars_type};
 use polars_defs::expr::RoundMode;
 use polars_utils::broadcast::broadcast_len;
@@ -39,34 +41,17 @@ fn rounded_decimal(
         .into_series())
 }
 
-/// Moves `x` to the next float away from zero if it lies exactly halfway between two
-/// decimals of the given scale. A float with more than about 15 digits stays as it is: the
-/// next one can be more than a decimal away.
-#[cfg(feature = "dtype-decimal")]
-fn move_off_tie(x: f64, scale: usize) -> f64 {
-    // `x * 10^scale` ends in exactly .5 only if `x * 2^(scale + 1)` is an odd integer.
-    let doubled = x * (1u64 << (scale + 1)) as f64;
-    let is_tie = (x * 10f64.powi(scale as i32)).abs() < (1u64 << 51) as f64
-        && doubled == doubled.trunc()
-        && doubled % 2.0 != 0.0;
-    match is_tie {
-        true if x > 0.0 => x.next_up(),
-        true => x.next_down(),
-        false => x,
-    }
-}
-
 /// Rounds `s` so that a cast to `dtype` gives the value of a SQL `CAST`. Decimals round half
 /// away from zero. Floats round half to even into an integer, and half away from zero into a
-/// decimal. Nested values round by element. The precision of `dtype` is left for the cast to
-/// check.
-pub fn round_for_cast(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
+/// decimal. Nested values round by element. The precision of a decimal is left for the cast to
+/// check. A float that doesn't fit the decimal type raises if `strict`, else it becomes null.
+pub fn round_for_cast(s: &Series, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
     let Some(rounded) = s.dtype().round_for_cast_dtype(dtype) else {
         return Ok(s.clone());
     };
     match (&rounded, dtype) {
         #[cfg(feature = "dtype-decimal")]
-        (DataType::Decimal(precision, scale), _) => {
+        (DataType::Decimal(precision, scale), _) if s.dtype().is_decimal() => {
             let ca = s.decimal()?;
             let excess = ca.scale() - scale;
             let values = ca.physical().apply_values(|v| {
@@ -77,11 +62,18 @@ pub fn round_for_cast(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
                 .into_series())
         },
         #[cfg(feature = "dtype-decimal")]
-        (_, DataType::Decimal(_, scale)) => {
-            // The cast rounds the exact value of the float.
+        (_, DataType::Decimal(precision, scale)) => {
             let values = s.cast(&DataType::Float64)?;
-            let values = values.f64()?.apply_values(|v| move_off_tie(v, *scale));
-            Ok(values.into_series())
+            let rounded: Int128Chunked = unary_elementwise(values.f64()?, |v| {
+                polars_compute::decimal::f64_to_dec128_round_half_away(v?, *precision, *scale)
+            });
+            let rounded = rounded
+                .into_decimal_unchecked(*precision, *scale)
+                .into_series();
+            if strict && rounded.null_count() != s.null_count() {
+                handle_casting_failures(s, &rounded)?;
+            }
+            Ok(rounded)
         },
         (_, dtype) if dtype.is_integer() => s.round(0, RoundMode::HalfToEven),
         (_, DataType::List(inner)) => {
@@ -94,30 +86,36 @@ pub fn round_for_cast(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
             };
             // Only round the values that the lists hold.
             let s = s.trim_lists_to_normalized_offsets().unwrap_or(s);
+            let s = s.propagate_nulls().unwrap_or(s);
             Ok(s.list()?
-                .apply_to_inner(&|s| round_for_cast(&s, inner))?
+                .apply_to_inner(&|s| round_for_cast(&s, inner, strict))?
                 .into_series())
         },
         #[cfg(feature = "dtype-array")]
-        (_, DataType::Array(inner, _)) => Ok(s
-            .array()?
-            .apply_to_inner(&|s| round_for_cast(&s, inner))?
-            .into_series()),
+        (_, DataType::Array(inner, _)) => {
+            let s = s.propagate_nulls().unwrap_or_else(|| s.clone());
+            Ok(s.array()?
+                .apply_to_inner(&|s| round_for_cast(&s, inner, strict))?
+                .into_series())
+        },
         #[cfg(feature = "dtype-struct")]
-        (_, DataType::Struct(fields)) => Ok(s
-            .struct_()?
-            .try_apply_fields(|s| match fields.get(s.name()) {
-                Some(dtype) => round_for_cast(s, dtype),
-                None => Ok(s.clone()),
-            })?
-            .into_series()),
+        (_, DataType::Struct(fields)) => {
+            let s = s.propagate_nulls().unwrap_or_else(|| s.clone());
+            Ok(s.struct_()?
+                .try_apply_fields(|s| match fields.get(s.name()) {
+                    Some(dtype) => round_for_cast(s, dtype, strict),
+                    None => Ok(s.clone()),
+                })?
+                .into_series())
+        },
         #[cfg(feature = "dtype-map")]
         (DataType::Map(..), DataType::Map(..)) => {
-            let storage = round_for_cast(s.map()?.storage(), &dtype.map_storage_dtype().unwrap())?;
+            let to = dtype.map_storage_dtype().unwrap();
+            let storage = round_for_cast(s.map()?.storage(), &to, strict)?;
             Ok(MapChunked::try_from_storage(rounded, storage)?.into_series())
         },
         #[cfg(feature = "dtype-map")]
-        (_, DataType::Map(..)) => round_for_cast(s, &dtype.map_storage_dtype().unwrap()),
+        (_, DataType::Map(..)) => round_for_cast(s, &dtype.map_storage_dtype().unwrap(), strict),
         _ => polars_bail!(opq = round_for_cast, s.dtype()),
     }
 }
