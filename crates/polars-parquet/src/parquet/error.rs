@@ -1,5 +1,7 @@
 //! Contains [`Error`]
 
+use polars_error::PolarsError;
+
 /// List of features whose non-activation may cause a runtime error.
 /// Used to indicate which lack of feature caused [`Error::FeatureNotActive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,6 +35,8 @@ pub enum ParquetError {
     WouldOverAllocate,
     /// An error related to Parquet modular encryption, e.g. an invalid key or failed decryption
     Encryption(String),
+    /// An error of Polars code that the reader or writer calls, e.g. of a predicate
+    Polars(PolarsError),
 }
 
 impl ParquetError {
@@ -47,7 +51,14 @@ impl ParquetError {
     }
 }
 
-impl std::error::Error for ParquetError {}
+impl std::error::Error for ParquetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ParquetError::Polars(error) => error.source(),
+            _ => None,
+        }
+    }
+}
 
 impl std::fmt::Display for ParquetError {
     fn fmt(&self, fmt: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -73,6 +84,7 @@ impl std::fmt::Display for ParquetError {
             ParquetError::Encryption(message) => {
                 write!(fmt, "Encryption error: {message}")
             },
+            ParquetError::Polars(error) => std::fmt::Display::fmt(error, fmt),
         }
     }
 }
@@ -144,14 +156,17 @@ macro_rules! encryption_err {
 /// A specialized `Result` for Parquet errors.
 pub type ParquetResult<T> = std::result::Result<T, ParquetError>;
 
-impl From<ParquetError> for polars_error::PolarsError {
-    fn from(e: ParquetError) -> polars_error::PolarsError {
-        polars_error::PolarsError::ComputeError(format!("parquet: {e}").into())
+impl From<ParquetError> for PolarsError {
+    fn from(e: ParquetError) -> PolarsError {
+        match e {
+            ParquetError::Polars(error) => error,
+            e => polars_error::to_compute_err(e).context("parquet"),
+        }
     }
 }
 
-impl From<polars_error::PolarsError> for ParquetError {
-    fn from(e: polars_error::PolarsError) -> ParquetError {
-        ParquetError::OutOfSpec(format!("OOM: {e}"))
+impl From<PolarsError> for ParquetError {
+    fn from(e: PolarsError) -> ParquetError {
+        ParquetError::Polars(e)
     }
 }

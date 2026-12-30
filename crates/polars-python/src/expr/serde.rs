@@ -6,7 +6,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::PyExpr;
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::exceptions::ComputeError;
 use crate::file::get_file_like;
 use crate::utils::EnterPolarsExt;
@@ -18,7 +18,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_compact_into(&mut bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+                .map_err(PyPolarsErr::from)
         })?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -26,8 +26,7 @@ impl PyExpr {
     fn __setstate__(&mut self, state: &Bound<PyAny>) -> PyResult<()> {
         let bytes = state.extract::<PyBackedBytes>()?;
         self.inner = state.py().enter_polars(|| {
-            Expr::deserialize_compact_from(&mut &*bytes)
-                .map_err(|e| PyPolarsErr::Other(format!("{e}")))
+            Expr::deserialize_compact_from(&mut &*bytes).map_err(PyPolarsErr::from)
         })?;
         Ok(())
     }
@@ -38,7 +37,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_binary_into(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(polars_err_as::<ComputeError>)
         })
     }
 
@@ -49,7 +48,7 @@ impl PyExpr {
         py.enter_polars(|| {
             self.inner
                 .serialize_json_into(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(polars_err_as::<ComputeError>)
         })
     }
 
@@ -58,8 +57,7 @@ impl PyExpr {
     fn deserialize_binary(py: Python<'_>, py_f: Py<PyAny>) -> PyResult<PyExpr> {
         let mut reader = BufReader::new(get_file_like(py_f, false)?);
         let expr = py.enter_polars(|| {
-            Expr::deserialize_binary_from(&mut reader)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+            Expr::deserialize_binary_from(&mut reader).map_err(polars_err_as::<ComputeError>)
         })?;
         Ok(expr.into())
     }

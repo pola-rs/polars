@@ -9,7 +9,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyCapsule, PyTuple, PyType};
 
 use super::PySeries;
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::utils::EnterPolarsExt as _;
 
 /// Import `__arrow_c_array__` across Python boundary
@@ -102,8 +102,7 @@ pub(crate) fn open_stream_capsule(
                 .as_ptr() as _,
             ArrowArrayStream::empty(),
         ));
-        ArrowArrayStreamReader::try_new(stream_ptr)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+        ArrowArrayStreamReader::try_new(stream_ptr).map_err(polars_err_as::<PyValueError>)
     }
 }
 

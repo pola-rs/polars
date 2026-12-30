@@ -7,7 +7,7 @@ use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{
     IcebergColumn, IcebergColumnType, IcebergSchema, IcebergSchemaRef,
 };
-use polars_error::{PolarsResult, polars_err};
+use polars_error::{PolarsContext, PolarsResult, polars_err};
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::{
     CastColumnsPolicy, ColumnMapping, FieldSelection, MissingColumnsPolicy, ScanFieldSelection,
@@ -352,9 +352,7 @@ impl ProjectionBuilder {
                     missing_column_defaults: missing_column_defaults.map(Arc::new),
                 })
             })()
-            .map_err(|e| {
-                e.wrap_msg(|msg| format!("failed to resolve Iceberg column mapping: {msg}"))
-            })?,
+            .context("failed to resolve Iceberg column mapping")?,
         })
     }
 

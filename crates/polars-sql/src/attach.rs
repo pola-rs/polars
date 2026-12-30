@@ -286,7 +286,7 @@ fn default_catalog(
             SQLInterface: "CATALOG 'default' needs the address of the catalog in {REST_URI}"
         );
     };
-    let uri = rest_uri(&uri).map_err(|e| e.wrap_msg(|msg| format!("{REST_URI}: {msg}")))?;
+    let uri = rest_uri(&uri).map_err(|e| e.context(format!("invalid {REST_URI}")))?;
     let or_var = |option: Option<String>, name| match option {
         None => var(name),
         option => Ok(option),

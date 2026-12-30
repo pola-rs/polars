@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use polars_core::error::{PolarsResult, polars_err};
+use polars_core::error::{PolarsErrorKind, PolarsResult};
 use polars_core::prelude::{
     Column, InitHashMaps, IntoColumn, PlIndexMap, StringChunked, StructChunked,
 };
@@ -164,9 +164,10 @@ pub(super) fn map_field_names(
         .map(|s| {
             let mut s = s.clone();
             let name = s.name();
-            let new_name = function.call(name.clone()).map_err(
-                |e| polars_err!(ComputeError: "'name.map_fields' produced an error: {e}."),
-            )?;
+            let new_name = function.call(name.clone()).map_err(|e| {
+                e.with_kind(PolarsErrorKind::ComputeError)
+                    .context("'name.map_fields' produced an error")
+            })?;
             s.rename(new_name);
             Ok(s)
         })

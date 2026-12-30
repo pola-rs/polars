@@ -7,7 +7,7 @@ use super::*;
 
 /// Given two data types, determine the data type that both types can safely be cast to.
 ///
-/// Returns a [`PolarsError::ComputeError`] if no such data type exists.
+/// Returns a [`PolarsErrorKind::ComputeError`] if no such data type exists.
 pub fn try_get_supertype(l: &DataType, r: &DataType) -> PolarsResult<DataType> {
     get_supertype(l, r).ok_or_else(
         || polars_err!(SchemaMismatch: "failed to determine supertype of {} and {}", l, r),

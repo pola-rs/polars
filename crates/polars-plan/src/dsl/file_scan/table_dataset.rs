@@ -227,12 +227,12 @@ impl TableDataset {
         (fns.open)(&table, snapshot_id, &self.options).map_err(|e| self.name_table(e))
     }
 
-    /// `e` with the name of the catalog table in front.
+    /// Adds the name of the catalog table to `e`.
     fn name_table(&self, e: PolarsError) -> PolarsError {
         match &self.source {
             TableSource::Path(_) => e,
             TableSource::Catalog { name, .. } => {
-                e.wrap_msg(|msg| format!("catalog table '{name}': {msg}"))
+                e.context(format!("could not read catalog table '{name}'"))
             },
         }
     }

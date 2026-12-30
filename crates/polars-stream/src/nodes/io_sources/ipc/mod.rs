@@ -18,7 +18,7 @@ use polars_core::utils::polars_arrow::io::ipc::read::{
     BlockReader, FileMetadata, ProjectionInfo, prepare_projection, read_file_metadata,
 };
 use polars_error::constants::LENGTH_LIMIT_MSG;
-use polars_error::{ErrString, PolarsError, PolarsResult, polars_err, polars_warn};
+use polars_error::{PolarsError, PolarsResult, polars_err, polars_warn};
 use polars_io::cloud::CloudOptions;
 use polars_io::ipc::IpcScanOptions;
 use polars_io::ipc::pl_ipc_metadata::{POLARS_IPC_METADATA_KEY, PlIpcMetadata};
@@ -56,11 +56,11 @@ mod record_batch_data_fetch;
 mod record_batch_decode;
 mod statistics;
 
-const ROW_COUNT_OVERFLOW_ERR: PolarsError = PolarsError::ComputeError(ErrString::new_static(
-    "\
+fn row_count_overflow_err() -> PolarsError {
+    polars_err!(ComputeError: "\
 IPC file produces more than 2^32 rows; \
-consider compiling with polars-bigidx feature (pip install polars[rt64])",
-));
+consider compiling with polars-bigidx feature (pip install polars[rt64])")
+}
 
 struct IpcFileReader {
     scan_source: ScanSource,
@@ -602,7 +602,7 @@ impl FileReader for IpcFileReader {
                     let row_offset = *record_batch_data.row_offset.get_or_insert(next_row_offset);
                     next_row_offset = row_offset
                         .checked_add(record_batch_data.num_rows)
-                        .ok_or(ROW_COUNT_OVERFLOW_ERR)?;
+                        .ok_or_else(row_count_overflow_err)?;
 
                     let record_batch_decoder = record_batch_decoder.clone();
                     let decode_fut = executor::spawn(TaskPriority::High, metrics, async move {
@@ -660,7 +660,7 @@ impl FileReader for IpcFileReader {
                     let row_offset = *record_batch_data.row_offset.get_or_insert(next_row_offset);
                     next_row_offset = row_offset
                         .checked_add(record_batch_data.num_rows)
-                        .ok_or(ROW_COUNT_OVERFLOW_ERR)?;
+                        .ok_or_else(row_count_overflow_err)?;
 
                     // Backpressure: blocks the fetch drain until a slot frees.
                     let slot = decode_slots.clone().acquire_owned().await.unwrap();

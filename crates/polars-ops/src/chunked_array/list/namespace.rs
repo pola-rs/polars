@@ -39,13 +39,11 @@ fn cast_rhs(other: &mut [Column], inner_type: &DataType, dtype: &DataType) -> Po
         }
         if s.dtype() != dtype {
             *s = s.cast(dtype).map_err(|e| {
-                polars_err!(
-                    SchemaMismatch:
-                    "cannot concat `{}` into a list of `{}`: {}",
-                    s.dtype(),
-                    dtype,
-                    e
-                )
+                e.with_kind(PolarsErrorKind::SchemaMismatch)
+                    .context(format!(
+                        "cannot concat `{}` into a list of `{dtype}`",
+                        s.dtype(),
+                    ))
             })?;
         }
     }

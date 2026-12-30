@@ -209,11 +209,12 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyLazyFrame {
         let b = s.extract::<Bound<'_, PyBytes>>()?;
         let b = b.as_bytes();
 
-        let lp = DslPlan::deserialize_versioned(b).map_err(
-            |e| PyPolarsErr::Other(
-                format!("Error when deserializing LazyFrame. This may be due to mismatched polars versions. {e}")
-            ))
-            ?;
+        let lp = DslPlan::deserialize_versioned(b).map_err(|e| {
+            PyPolarsErr::from(
+                e.context("error when deserializing LazyFrame")
+                    .with_hint("this may be due to mismatched polars versions"),
+            )
+        })?;
 
         Ok(PyLazyFrame(LazyFrame::from(lp)))
     }
@@ -228,11 +229,12 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyExpr {
 
         let e: Expr = pl_serialize::SerializeOptions::default()
             .deserialize_from_reader::<Expr, &[u8], false>(&*s)
-            .map_err(
-            |e| PyPolarsErr::Other(
-                format!("Error when deserializing 'Expr'. This may be due to mismatched polars versions. {e}")
-            )
-        )?;
+            .map_err(|e| {
+                PyPolarsErr::from(
+                    e.context("error when deserializing 'Expr'")
+                        .with_hint("this may be due to mismatched polars versions"),
+                )
+            })?;
 
         Ok(PyExpr(e))
     }

@@ -33,8 +33,12 @@ impl DataType {
         })
     }
 
+    /// Hint for errors about JSON that should hold a union.
+    pub const JSON_UNION_HINT: &str = "in JSON a union is an object whose only key is its variant, \
+        e.g. {\"<variant>\": value}";
+
     /// Adds to `err`, raised while reading `column` of this dtype from JSON, how a union is
-    /// written there: readers decode a union as a struct, and their errors name the struct.
+    /// written there. Readers decode a union as a struct, and their errors name the struct.
     pub fn json_union_context(&self, err: PolarsError, column: &str) -> PolarsError {
         if !self.contains_union() {
             return err;
@@ -44,13 +48,8 @@ impl DataType {
         } else {
             format!("column '{column}' of type `{self}`")
         };
-        err.context(
-            format!(
-                "while reading {what} from JSON, where a union is an object whose only key is \
-                 its variant, e.g. {{\"<variant>\": value}}"
-            )
-            .into(),
-        )
+        err.with_hint(Self::JSON_UNION_HINT)
+            .context(format!("error while reading {what} from JSON"))
     }
 
     /// The dtype a JSON reader decodes into before [`Series::from_json_decoded`].

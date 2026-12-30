@@ -353,8 +353,7 @@ impl DslPlan {
         writer.write_all(&le_minor)?;
         writer.write_all(DSL_SCHEMA_HASH.as_bytes())?;
         let serializable_plan = serializable_plan::SerializableDslPlan::from(self);
-        pl_serialize::serialize_dsl(writer, &serializable_plan)
-            .map_err(|e| polars_err!(ComputeError: "serialization failed\n\nerror: {e}"))
+        pl_serialize::serialize_dsl(writer, &serializable_plan).context("serialization failed")
     }
 
     #[cfg(feature = "serde")]
@@ -430,8 +429,7 @@ impl DslPlan {
         }
 
         let serializable_plan: serializable_plan::SerializableDslPlan =
-            pl_serialize::deserialize_dsl(reader)
-                .map_err(|e| polars_err!(ComputeError: "deserialization failed\n\nerror: {e}"))?;
+            pl_serialize::deserialize_dsl(reader).context("deserialization failed")?;
         (&serializable_plan).try_into()
     }
 

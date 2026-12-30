@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use crate::PySeries;
 use crate::conversion::any_value::py_object_to_any_value;
 use crate::conversion::{Wrap, py_int_to_u128};
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::interop::arrow::to_rust::array_to_rust;
 use crate::prelude::ObjectValue;
 use crate::utils::EnterPolarsExt;
@@ -261,16 +261,11 @@ fn convert_to_avs(
 /// Error for a failed (strict) Series construction from AnyValues.
 pub(crate) fn construction_error(err: PolarsError) -> PyErr {
     // Out-of-range values (eg: temporal values overflowing their time unit) raise as-is
-    let mut root = &err;
-    while let PolarsError::Context { error, .. } = root {
-        root = error;
-    }
-    if matches!(root, PolarsError::InvalidOperation(_)) {
+    if err.kind() == PolarsErrorKind::InvalidOperation {
         return PyPolarsErr::from(err).into();
     }
-    PyTypeError::new_err(format!(
-        "{err}\n\nHint: Try setting `strict=False` to allow passing data with mixed types."
-    ))
+    let err = err.with_hint("Try setting `strict=False` to allow passing data with mixed types.");
+    polars_err_as::<PyTypeError>(err)
 }
 
 #[pymethods]

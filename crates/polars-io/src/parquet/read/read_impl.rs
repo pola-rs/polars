@@ -19,7 +19,7 @@ use crate::RowIndex;
 use crate::hive::materialize_hive_partitions;
 use crate::mmap::{MmapBytesReader, ReaderBytes};
 use crate::parquet::metadata::FileMetadataRef;
-use crate::parquet::read::ROW_COUNT_OVERFLOW_ERR;
+use crate::parquet::read::row_count_overflow_err;
 use crate::utils::slice::split_slice_at_file;
 
 #[cfg(debug_assertions)]
@@ -313,7 +313,7 @@ fn rg_to_dfs_par_over_rg(
             split_slice_at_file(&mut n_rows_processed, n_rows_this_file, slice.0, slice_end);
         rows_scanned = rows_scanned
             .checked_add(n_rows_this_file as IdxSize)
-            .ok_or(ROW_COUNT_OVERFLOW_ERR)?;
+            .ok_or_else(row_count_overflow_err)?;
 
         *rows_read += rg_slice.1 as IdxSize;
 

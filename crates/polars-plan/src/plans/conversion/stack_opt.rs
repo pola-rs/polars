@@ -45,13 +45,9 @@ fn add_expr_context(
     root: Node,
     expr_arena: &Arena<AExpr>,
 ) -> PolarsError {
-    let display = |n| {
-        ExprIRDisplay::display_node(n, expr_arena)
-            .to_string()
-            .into()
-    };
-    err.with_expr_context(display(node))
-        .with_expr_context(display(root))
+    let display = |n| ExprIRDisplay::display_node(n, expr_arena).to_string();
+    err.with_expression(display(node))
+        .with_expression(display(root))
 }
 
 impl ConversionOptimizer {
@@ -295,11 +291,7 @@ impl ConversionOptimizer {
         // After type coercion, as it can make an argument a scalar.
         for &root in &self.roots {
             ensure_scalar_arguments(root, expr_arena).map_err(|e| {
-                e.with_expr_context(
-                    ExprIRDisplay::display_node(root, expr_arena)
-                        .to_string()
-                        .into(),
-                )
+                e.with_expression(ExprIRDisplay::display_node(root, expr_arena).to_string())
             })?;
         }
 

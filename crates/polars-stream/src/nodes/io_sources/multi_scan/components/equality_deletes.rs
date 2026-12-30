@@ -13,7 +13,7 @@ use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, PlHashSet};
 use polars_core::schema::Schema;
 use polars_core::schema::iceberg::{IcebergSchema, IcebergSchemaRef};
-use polars_error::{PolarsResult, polars_bail, polars_ensure};
+use polars_error::{PolarsContext, PolarsResult, polars_bail, polars_ensure};
 use polars_io::cloud::CloudOptions;
 use polars_plan::dsl::default_values::IcebergDefaultFieldValues;
 use polars_plan::dsl::deletion::{
@@ -276,9 +276,7 @@ impl EqualityDeletes {
                 },
             )
             .await
-            .map_err(|e| {
-                e.wrap_msg(|msg| format!("iceberg equality delete keys of {data_path}: {msg}"))
-            })
+            .with_context(|| format!("could not apply Iceberg equality deletes to '{data_path}'"))
         };
         let (maps, ()) = futures::try_join!(
             self.group_maps(&groups, &cloud_options, num_pipelines),
@@ -397,8 +395,11 @@ impl EqualityDeletes {
             },
         )
         .await
-        .map_err(|e| {
-            e.wrap_msg(|msg| format!("iceberg equality delete file {}: {msg}", file.path))
+        .with_context(|| {
+            format!(
+                "could not read Iceberg equality delete file '{}'",
+                file.path
+            )
         })?;
         Ok((file.data_sequence_number, encoded))
     }

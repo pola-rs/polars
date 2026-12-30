@@ -27,6 +27,7 @@ pytest.importorskip("pyiceberg.catalog.sql")
 import pyarrow as pa
 from pyiceberg.types import StringType
 
+from tests.unit.conftest import full_error_text
 from tests.unit.io.cloud.conftest import s3  # noqa: F401
 from tests.unit.io.iceberg_rest import (
     SECRET,
@@ -301,7 +302,7 @@ def test_redirects(server: RestServer, tmp_path: Path) -> None:
         )
         with pytest.raises(ComputeError, match=match) as info:
             ctx.execute("SELECT * FROM c.ns.t", eager=True)
-        assert SECRET not in str(info.value)
+        assert SECRET not in full_error_text(info.value)
         assert other.log == []
     # Within the server.
     server.on_request = lambda uri: (
@@ -418,7 +419,7 @@ def test_offered_credentials(server: RestServer) -> None:
         path.unlink()
     with pytest.raises(OSError, match="offers its own storage credentials") as info:
         ctx.execute("SELECT k FROM c.ns.gone", eager=True)
-    assert SECRET not in str(info.value)
+    assert SECRET not in full_error_text(info.value)
 
 
 def test_signed_metadata_location(server: RestServer) -> None:
@@ -431,7 +432,7 @@ def test_signed_metadata_location(server: RestServer) -> None:
         server.table["metadata-location"] = f"{address}/m.json?sig={SECRET}#{SECRET}"
         with pytest.raises(PolarsError, match=r"://b/m\.json") as info:
             ctx.execute("SELECT * FROM c.ns.t", eager=True)
-        assert SECRET not in str(info.value)
+        assert SECRET not in full_error_text(info.value)
 
 
 @pytest.mark.parametrize(
@@ -453,7 +454,7 @@ def test_error_answers(server: RestServer, answer: Any, message: str) -> None:
     ctx = attached(server)
     with pytest.raises(ComputeError, match=message) as info:
         ctx.execute("SELECT * FROM c.ns.t", eager=True)
-    assert SECRET not in str(info.value)
+    assert SECRET not in full_error_text(info.value)
 
 
 @pytest.mark.parametrize("status", [400, 404])
@@ -546,7 +547,7 @@ def test_refused_options(
     monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
     with pytest.raises(PolarsError, match=message) as info:
         pl.SQLContext().execute(f"ATTACH 'w' AS c {options}")
-    assert SECRET not in str(info.value)
+    assert SECRET not in full_error_text(info.value)
 
 
 @pytest.mark.parametrize(
@@ -561,14 +562,14 @@ def test_refused_options(
 def test_no_secrets_in_parser_errors(sql: str) -> None:
     with pytest.raises(SQLInterfaceError, match="cannot be parsed") as info:
         pl.SQLContext().execute(sql)
-    assert SECRET not in str(info.value)
+    assert SECRET not in full_error_text(info.value)
 
 
 @pytest.mark.parametrize("how", ["EXPLAIN", "DESCRIBE"])
 def test_no_secrets_in_refused_statements(how: str) -> None:
     with pytest.raises(SQLInterfaceError, match="queries only") as info:
         pl.SQLContext().execute(f"{how} ATTACH (TOKEN = 's3cr3t') AS c")
-    assert SECRET not in str(info.value)
+    assert SECRET not in full_error_text(info.value)
 
 
 @pytest.mark.parametrize(
@@ -679,7 +680,7 @@ def test_refused_environment(
         monkeypatch.setenv(f"POLARS_ICEBERG_REST_{name}", value)
     with pytest.raises(SQLInterfaceError, match=message) as info:
         pl.SQLContext().execute(ATTACH_DEFAULT)
-    assert SECRET not in str(info.value)
+    assert SECRET not in full_error_text(info.value)
 
 
 def test_token_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -721,14 +722,16 @@ def test_login_required(server: RestServer) -> None:
     ctx = attached(server)
     with pytest.raises(ComputeError, match="requires a login") as e:
         ctx.execute("SELECT * FROM c.ns.t", eager=True)
-    assert "the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN" in str(e.value)
+    assert "the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN" in full_error_text(
+        e.value
+    )
 
     ctx.execute(attach_sql(server.uri, "e", token=SECRET))
     with pytest.raises(
         ComputeError, match=r"refuses the token, .* \(status 401 of"
     ) as e:
         ctx.execute("SELECT * FROM e.ns.t", eager=True)
-    assert SECRET not in str(e.value)
+    assert SECRET not in full_error_text(e.value)
 
 
 def test_aws_profile_through_boto3(
@@ -835,8 +838,8 @@ def test_sigv4(server: RestServer, monkeypatch: pytest.MonkeyPatch) -> None:
     server.on_request = lambda _: error(403, "key")
     with pytest.raises(ComputeError, match="denies access to this table") as e:
         ctx.execute(sql, eager=True)
-    assert "service 'glue' in 'eu-west-1'" in str(e.value)
-    assert "ATTACH OR REPLACE" not in str(e.value)
+    assert "service 'glue' in 'eu-west-1'" in full_error_text(e.value)
+    assert "ATTACH OR REPLACE" not in full_error_text(e.value)
     # Another key may be of another account.
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "new")
     with pytest.raises(ComputeError, match="again with ATTACH OR REPLACE"):

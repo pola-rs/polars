@@ -919,7 +919,7 @@ pub trait PhysicalExpr: Send + Sync {
     fn evaluate(&self, df: &DataFrame, state: &ExecutionState) -> PolarsResult<Column> {
         self.evaluate_impl(df, state).map_err(|e| {
             if let Some(expr) = self.as_expression() {
-                e.with_expr_context(expr.to_string().into())
+                e.with_expression(expr.to_string())
             } else {
                 e
             }
@@ -960,7 +960,7 @@ pub trait PhysicalExpr: Send + Sync {
         self.evaluate_on_groups_impl(df, groups, state)
             .map_err(|e| {
                 if let Some(expr) = self.as_expression() {
-                    e.with_expr_context(expr.to_string().into())
+                    e.with_expression(expr.to_string())
                 } else {
                     e
                 }

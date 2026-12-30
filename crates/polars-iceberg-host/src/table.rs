@@ -3,7 +3,7 @@ use std::sync::{Arc, LazyLock};
 
 use polars_catalog::PinnedTable;
 use polars_core::schema::Schema;
-use polars_error::{PolarsError, PolarsResult, polars_err};
+use polars_error::{PolarsError, PolarsErrorKind, PolarsResult, polars_err};
 use polars_io::cloud::DefaultCredentialProvider;
 use polars_io_ext_ffi::{iceberg_v1, iceberg_v2};
 use polars_plan::dsl::{
@@ -227,7 +227,7 @@ pub fn open_table(
 /// `e` with `hint` if it is an error of the storage.
 fn with_storage_hint(e: PolarsError, hint: Option<&'static str>) -> PolarsError {
     match hint {
-        Some(hint) if matches!(e, PolarsError::IO { .. }) => e.with_hint(hint),
+        Some(hint) if matches!(e.kind(), PolarsErrorKind::IO(_)) => e.with_hint(hint),
         _ => e,
     }
 }

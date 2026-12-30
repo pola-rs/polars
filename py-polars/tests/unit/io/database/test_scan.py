@@ -18,6 +18,7 @@ import pytest
 
 import polars as pl
 from polars.testing import assert_frame_equal
+from tests.unit.conftest import full_error_text
 from tests.unit.io.database._scan_corpus import check_filter_ids, planned_sql
 
 if TYPE_CHECKING:
@@ -279,7 +280,7 @@ def test_scan_secrets_not_in_explain(shop_db: Path) -> None:
     )
     with pytest.raises(Exception) as exc:
         lf.collect()
-    assert "hunter2" not in str(exc.value)
+    assert "hunter2" not in full_error_text(exc.value)
 
 
 def test_scan_errors(shop_uri: str) -> None:
@@ -700,7 +701,7 @@ def test_scan_errors_dont_leak_passwords() -> None:
     ]:
         with pytest.raises(Exception) as exc:
             pl.scan_database("t", uri).collect()
-        assert "Sekr3t" not in str(exc.value), uri
+        assert "Sekr3t" not in full_error_text(exc.value), uri
 
 
 @pytest.mark.parametrize("driver", ["adbc", "sqlite3"])

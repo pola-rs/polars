@@ -191,7 +191,7 @@ unsafe extern "C" fn get_next(iter: *mut ArrowArrayStream, array: *mut ArrowArra
             0
         },
         Some(Err(err)) => {
-            private.error = Some(error_cstring(&err.to_string()));
+            private.error = Some(error_cstring(&err.report()));
             CALLBACK_ERROR
         },
         None => {

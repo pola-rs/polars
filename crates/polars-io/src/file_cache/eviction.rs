@@ -193,7 +193,7 @@ impl EvictionManager {
                     },
                     Err(err) => {
                         if verbose {
-                            eprintln!("[EvictionManager] error updating file list: {err}");
+                            eprintln!("[EvictionManager] error updating file list: {err:#}");
                         }
                     },
                 }
@@ -230,29 +230,11 @@ impl EvictionManager {
     }
 
     fn update_file_list(&mut self) -> PolarsResult<()> {
-        let data_files_iter = match std::fs::read_dir(self.data_dir.as_std_path()) {
-            Ok(v) => v,
-            Err(e) => {
-                let msg = format!("failed to read data directory: {e}");
+        let data_files_iter = std::fs::read_dir(self.data_dir.as_std_path())
+            .map_err(|e| PolarsError::from(e).context("failed to read data directory"))?;
 
-                return Err(PolarsError::IO {
-                    error: e.into(),
-                    msg: Some(msg.into()),
-                });
-            },
-        };
-
-        let metadata_files_iter = match std::fs::read_dir(self.metadata_dir.as_std_path()) {
-            Ok(v) => v,
-            Err(e) => {
-                let msg = format!("failed to read metadata directory: {e}");
-
-                return Err(PolarsError::IO {
-                    error: e.into(),
-                    msg: Some(msg.into()),
-                });
-            },
-        };
+        let metadata_files_iter = std::fs::read_dir(self.metadata_dir.as_std_path())
+            .map_err(|e| PolarsError::from(e).context("failed to read metadata directory"))?;
 
         let mut files_to_remove = Vec::with_capacity(
             data_files_iter

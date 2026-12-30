@@ -344,7 +344,7 @@ pub fn table_info(
             Ok(df) => Some(df),
             Err(e) => {
                 if verbose {
-                    eprintln!("[scan_database]: catalog lookup of {what} failed: {e}");
+                    eprintln!("[scan_database]: catalog lookup of {what} failed: {e:#}");
                 }
                 // Some Databricks objects (federated tables, restricted metadata) refuse
                 // EXTENDED but list their columns: the plain statement is enough here.
@@ -557,7 +557,7 @@ pub fn trino_positional_types(
         Ok(df) => df,
         Err(e) => {
             if polars_core::config::verbose() {
-                eprintln!("[scan_database]: lookup of the query's types failed: {e}");
+                eprintln!("[scan_database]: lookup of the query's types failed: {e:#}");
             }
             return None;
         },
@@ -631,7 +631,7 @@ pub fn query_info(
         Ok(df) => Some(df),
         Err(e) => {
             if verbose {
-                eprintln!("[scan_database]: lookup of the query's {what} failed: {e}");
+                eprintln!("[scan_database]: lookup of the query's {what} failed: {e:#}");
             }
             None
         },
@@ -735,7 +735,7 @@ pub fn query_info(
         let _ = session.query("SET TRANSACTION READ WRITE");
         let r = session.query(&created);
         if verbose && let Err(e) = r {
-            eprintln!("[scan_database]: {created}: {e}");
+            eprintln!("[scan_database]: {created}: {e:#}");
         }
         if let Some(df) = run(session, "types", &format!("SHOW COLUMNS FROM {tmp}")) {
             for row in 0..df.height() {
@@ -966,7 +966,7 @@ fn mssql_query_masked_columns(
         },
         Err(e) => {
             if verbose {
-                eprintln!("[scan_database]: lookup of the query's masked columns failed: {e}");
+                eprintln!("[scan_database]: lookup of the query's masked columns failed: {e:#}");
             }
             let any = session.query(&format!(
                 "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.masked_columns mc \
@@ -1415,7 +1415,7 @@ fn duckdb_search_places(session: &mut dyn DatabaseSession) -> Vec<(String, Strin
         Ok(df) => (cell_str(df, 0, 0), cell_str(df, 1, 0), cell_str(df, 2, 0)),
         Err(e) => {
             if polars_core::config::verbose() {
-                eprintln!("[scan_database]: reading DuckDB's search path failed: {e}");
+                eprintln!("[scan_database]: reading DuckDB's search path failed: {e:#}");
             }
             (None, None, None)
         },
@@ -1579,7 +1579,7 @@ pub fn view_definition(
         Ok(df) => Some(df),
         Err(e) => {
             if verbose {
-                eprintln!("[scan_database]: catalog lookup of a view failed: {e}");
+                eprintln!("[scan_database]: catalog lookup of a view failed: {e:#}");
             }
             None
         },
@@ -1988,12 +1988,12 @@ fn databricks_view(
         Ok(df) => df,
         Err(e) => {
             if verbose {
-                eprintln!("[scan_database]: catalog lookup of a view failed: {e}");
+                eprintln!("[scan_database]: catalog lookup of a view failed: {e:#}");
             }
             // The name the query reads is not found: nothing to inspect (the query itself
             // reports it). Inside a view's text, a name that doesn't resolve may be hiding
             // a view.
-            let msg = e.to_string().to_ascii_lowercase();
+            let msg = format!("{e:#}").to_ascii_lowercase();
             let missing = msg.contains("table_or_view_not_found")
                 || msg.contains("cannot be found")
                 || msg.contains("table or view not found");
@@ -2216,7 +2216,7 @@ pub fn volatile_functions(
         Ok(df) => df,
         Err(e) => {
             if polars_core::config::verbose() {
-                eprintln!("[scan_database]: catalog lookup of functions failed: {e}");
+                eprintln!("[scan_database]: catalog lookup of functions failed: {e:#}");
             }
             return None;
         },
@@ -2256,7 +2256,7 @@ pub fn shadowing_macros(session: &mut dyn DatabaseSession) -> Option<Vec<(String
         Ok(df) => df,
         Err(e) => {
             if polars_core::config::verbose() {
-                eprintln!("[scan_database]: catalog lookup of shadowing macros failed: {e}");
+                eprintln!("[scan_database]: catalog lookup of shadowing macros failed: {e:#}");
             }
             return None;
         },

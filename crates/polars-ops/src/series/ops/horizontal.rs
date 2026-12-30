@@ -159,7 +159,7 @@ fn min_max_binary_columns(left: &Column, right: &Column, min: bool) -> PolarsRes
 }
 
 pub fn max_horizontal(columns: &[Column]) -> PolarsResult<Option<Column>> {
-    broadcast_len(columns.iter()).context("max_horizontal")?;
+    broadcast_len(columns.iter()).operation("max_horizontal")?;
 
     let max_fn = |acc: &Column, s: &Column| min_max_binary_columns(acc, s, false);
 
@@ -185,7 +185,7 @@ pub fn max_horizontal(columns: &[Column]) -> PolarsResult<Option<Column>> {
 }
 
 pub fn min_horizontal(columns: &[Column]) -> PolarsResult<Option<Column>> {
-    broadcast_len(columns.iter()).context("min_horizontal")?;
+    broadcast_len(columns.iter()).operation("min_horizontal")?;
 
     let min_fn = |acc: &Column, s: &Column| min_max_binary_columns(acc, s, true);
 
@@ -214,7 +214,7 @@ pub fn sum_horizontal(
     columns: &[Column],
     null_strategy: NullStrategy,
 ) -> PolarsResult<Option<Column>> {
-    broadcast_len(columns.iter()).context("sum_horizontal")?;
+    broadcast_len(columns.iter()).operation("sum_horizontal")?;
     let ignore_nulls = null_strategy == NullStrategy::Ignore;
 
     let apply_null_strategy = |s: Series| -> PolarsResult<Series> {
@@ -292,7 +292,7 @@ pub fn mean_horizontal(
     columns: &[Column],
     null_strategy: NullStrategy,
 ) -> PolarsResult<Option<Column>> {
-    broadcast_len(columns.iter()).context("mean_horizontal")?;
+    broadcast_len(columns.iter()).operation("mean_horizontal")?;
 
     let (numeric_columns, non_numeric_columns): (Vec<_>, Vec<_>) = columns.iter().partition(|s| {
         let dtype = s.dtype();

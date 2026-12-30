@@ -1511,26 +1511,40 @@ mod test {
             )
             .boxed()
         };
-        let nests: [(&str, &dyn Fn(ArrayRef) -> ArrayRef); 4] = [
-            ("top-level", &|arr| arr),
-            ("list", &nest_in_list),
-            ("struct", &nest_in_struct),
-            ("map", &nest_in_map),
+        // A name, how to nest, and the expected context of the error.
+        type Nest<'a> = (&'a str, &'a dyn Fn(ArrayRef) -> ArrayRef, &'a str);
+        let nests: [Nest; 4] = [
+            ("top-level", &|arr| arr, ""),
+            (
+                "list",
+                &nest_in_list,
+                "could not convert 'm[]' from Arrow: ",
+            ),
+            (
+                "struct",
+                &nest_in_struct,
+                "could not convert 'm.f' from Arrow: ",
+            ),
+            (
+                "map",
+                &nest_in_map,
+                "could not convert 'm.value' from Arrow: ",
+            ),
         ];
 
         for (null_key, message) in [
             (false, "Map entries cannot be null"),
             (true, "Map keys cannot be null"),
         ] {
-            for (depth, nest) in &nests {
+            for (depth, nest, context) in &nests {
                 let arr = nest(malformed_arrow_map(null_key));
                 // Nested cases must not panic in `to_physical_and_dtype`.
                 let err = Series::try_from((PlSmallStr::from_static("m"), arr))
                     .err()
                     .unwrap();
                 assert!(
-                    err.to_string().contains(message),
-                    "{depth}: expected `{message}`, got `{err}`"
+                    format!("{err:#}").starts_with(&format!("{context}{message}")),
+                    "{depth}: expected `{context}{message}`, got `{err:#}`"
                 );
             }
         }

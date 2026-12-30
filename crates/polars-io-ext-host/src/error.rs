@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use polars_error::PolarsError;
+use polars_error::{PolarsError, PolarsErrorKind};
 use polars_io_ext_ffi::common::{FfiError, FfiErrorKind};
 
 type RecordedError = (String, Option<std::io::ErrorKind>);
@@ -55,11 +55,7 @@ impl IoErrorKinds {
 
     pub fn to_ffi_err(&self, e: PolarsError) -> FfiError {
         #[cfg(feature = "delta")]
-        if let PolarsError::IO { error, .. } = &e
-            && let Some(refusal) = error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<StorageRefusal>())
-        {
+        if let Some(refusal) = e.find_cause::<StorageRefusal>() {
             self.0.lock().unwrap().push((refusal.0.clone(), None));
             return FfiError::new(FfiErrorKind::INVALID_ARGUMENT, refusal.0.clone());
         }
@@ -80,8 +76,8 @@ pub fn polars_to_ffi_err(e: PolarsError) -> FfiError {
 
 /// Also returns the kind of an IO error.
 fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKind>) {
-    let io_kind = match &e {
-        PolarsError::IO { error, .. } => Some(error.kind()),
+    let io_kind = match e.kind() {
+        PolarsErrorKind::IO(kind) => Some(kind),
         _ => None,
     };
     let kind = match io_kind {
@@ -89,5 +85,5 @@ fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKin
         Some(_) => FfiErrorKind::IO,
         None => FfiErrorKind::OTHER,
     };
-    (FfiError::new(kind, e.to_string()), io_kind)
+    (FfiError::new(kind, e.report()), io_kind)
 }

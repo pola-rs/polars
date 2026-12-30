@@ -74,7 +74,7 @@ pub fn hor_str_concat(
     }
 
     // Calculate the post-broadcast length and ensure everything is consistent.
-    let len = broadcast_len(cas.iter()).context("hor_str_concat")?;
+    let len = broadcast_len(cas.iter()).operation("hor_str_concat")?;
 
     let mut builder = StringChunkedBuilder::new(cas[0].name().clone(), len);
 

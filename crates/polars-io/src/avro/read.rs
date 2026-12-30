@@ -2,7 +2,6 @@ use std::io::{Read, Seek};
 
 use polars_arrow::io::avro::{self, read};
 use polars_arrow::record_batch::RecordBatch;
-use polars_core::error::to_compute_err;
 use polars_core::prelude::*;
 
 use crate::prelude::*;
@@ -44,8 +43,7 @@ impl<R: Read + Seek> AvroReader<R> {
 
     /// Get arrow schema of the avro File, this is faster than a polars schema.
     pub fn arrow_schema(&mut self) -> PolarsResult<ArrowSchema> {
-        let metadata =
-            avro::avro_schema::read::read_metadata(&mut self.reader).map_err(to_compute_err)?;
+        let metadata = avro::avro_schema::read::read_metadata(&mut self.reader)?;
         let schema = read::infer_schema(&metadata.record)?;
         Ok(schema)
     }

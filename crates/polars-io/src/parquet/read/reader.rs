@@ -117,13 +117,9 @@ impl<R: MmapBytesReader> ParquetReader<R> {
             Ok(())
         })()
         .map_err(|e| {
-            if !allow_missing_columns && matches!(e, PolarsError::ColumnNotFound(_)) {
-                e.wrap_msg(|s| {
-                    format!(
-                        "error with column selection, \
-                        consider passing `missing_columns='insert'`: {s}"
-                    )
-                })
+            if !allow_missing_columns && e.kind() == PolarsErrorKind::ColumnNotFound {
+                e.with_hint("consider passing `missing_columns='insert'`")
+                    .context("error with column selection")
             } else {
                 e
             }

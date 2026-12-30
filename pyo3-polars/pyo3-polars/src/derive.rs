@@ -24,7 +24,7 @@ where
 }
 
 pub fn _update_last_error(err: PolarsError) {
-    let msg = format!("{err}");
+    let msg = err.report();
     let msg = CString::new(msg).unwrap();
     LAST_ERROR.with(|prev| *prev.borrow_mut() = msg)
 }

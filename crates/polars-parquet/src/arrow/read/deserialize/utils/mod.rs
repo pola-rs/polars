@@ -411,12 +411,12 @@ pub(super) trait Decoder: Sized {
             let mask = predicate
                 .predicate
                 .try_evaluate(ignore_validity_array.as_ref())
-                .map_err(|e| ParquetError::InvalidParameter(e.to_string()))?;
+                .map_err(ParquetError::from)?;
 
             if predicate
                 .predicate
                 .evaluate_null()
-                .map_err(|e| ParquetError::InvalidParameter(e.to_string()))?
+                .map_err(ParquetError::from)?
             {
                 polars_arrow::bitmap::or_not(&mask, validity)
             } else {
@@ -430,18 +430,18 @@ pub(super) trait Decoder: Sized {
             let valid_mask = predicate
                 .predicate
                 .try_evaluate(valid_array.as_ref())
-                .map_err(|e| ParquetError::InvalidParameter(e.to_string()))?;
+                .map_err(ParquetError::from)?;
 
             let null_is_true = predicate
                 .predicate
                 .evaluate_null()
-                .map_err(|e| ParquetError::InvalidParameter(e.to_string()))?;
+                .map_err(ParquetError::from)?;
             polars_compute::boolean::deposit_boolean_kernel(&valid_mask, validity, null_is_true)
         } else {
             predicate
                 .predicate
                 .try_evaluate(intermediate_array.as_ref())
-                .map_err(|e| ParquetError::InvalidParameter(e.to_string()))?
+                .map_err(ParquetError::from)?
         };
 
         let filtered =

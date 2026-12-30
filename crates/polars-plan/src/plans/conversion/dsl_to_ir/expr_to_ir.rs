@@ -127,7 +127,7 @@ pub(super) fn to_aexpr_impl(
     expr: &Expr,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<(Node, PlSmallStr)> {
-    to_aexpr_impl_inner(expr, ctx).map_err(|e| e.with_expr_context(expr.to_string().into()))
+    to_aexpr_impl_inner(expr, ctx).map_err(|e| e.with_expression(expr.to_string()))
 }
 
 #[recursive]

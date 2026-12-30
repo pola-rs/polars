@@ -87,7 +87,10 @@ pub trait Utf8JsonPathImpl: AsString {
             .take(number_of_rows.unwrap_or(ca.len()));
 
         polars_json::ndjson::infer_iter(values_iter)
-            .map_err(|e| polars_err!(ComputeError: "error inferring JSON: {}", e))
+            .map_err(|e| {
+                e.with_kind(PolarsErrorKind::ComputeError)
+                    .context("error inferring JSON")
+            })
             .and_then(|d| DataType::from_arrow_dtype(&d))
     }
 
@@ -121,7 +124,10 @@ pub trait Utf8JsonPathImpl: AsString {
             ca.len(),
             allow_extra_fields_in_struct,
         )
-        .map_err(|e| polars_err!(ComputeError: "error deserializing JSON: {}", e));
+        .map_err(|e| {
+            e.with_kind(PolarsErrorKind::ComputeError)
+                .context("error deserializing JSON")
+        });
         let union_context = |e| match &dtype {
             Some(dt) => dt.json_union_context(e, ""),
             None => e,

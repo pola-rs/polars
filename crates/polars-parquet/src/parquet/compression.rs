@@ -104,7 +104,7 @@ pub fn compress(
         CompressionOptions::Zstd(level) => {
             let level = level.map(|v| v.compression_level()).unwrap_or_default();
             polars_utils::compression::zstd::compress(input_buf, output_buf, level)
-                .map_err(|e| ParquetError::InvalidParameter(e.to_string()))
+                .map_err(ParquetError::from)
         },
         #[cfg(not(feature = "zstd"))]
         CompressionOptions::Zstd(_) => Err(ParquetError::FeatureNotActive(

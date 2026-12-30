@@ -182,6 +182,21 @@ fn a_failing_statement_reports_on_stderr() {
 }
 
 #[test]
+fn runtime_error_details_with_verbose() {
+    let sql = "SELECT CAST(s AS INT) AS v FROM (VALUES ('x')) AS t (s)";
+    let message = "InvalidOperationError: conversion from `str` to `i32` failed in column 's' \
+                   for 1 out of 1 values: [\"x\"]\n  \
+                   = expression: col(\"s\").strict_cast(Int32)\n";
+    assert_eq!(run(&["-c", sql]), (1, String::new(), message.to_string()));
+    let details = "\nThis error occurred in the following expression:\n\t\
+                   col(\"s\").strict_cast(Int32)\n";
+    assert_eq!(
+        run(&["--verbose", "-c", sql]),
+        (1, String::new(), format!("{message}{details}"))
+    );
+}
+
+#[test]
 fn a_syntax_error_is_located_in_the_script() {
     let (code, _, err) = run(&["-c", "SELECT 1;\nSELECT 1 +* 2"]);
     assert_eq!(code, 1);

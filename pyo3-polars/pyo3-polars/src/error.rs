@@ -1,6 +1,7 @@
 use std::fmt::{Debug, Formatter};
 
 use polars::prelude::PolarsError;
+use polars_error::PolarsErrorKind;
 use pyo3::create_exception;
 use pyo3::exceptions::{
     PyAssertionError, PyException, PyIOError, PyIndexError, PyRuntimeError, PyValueError,
@@ -19,35 +20,27 @@ pub enum PyPolarsErr {
 impl std::convert::From<PyPolarsErr> for PyErr {
     fn from(err: PyPolarsErr) -> PyErr {
         fn convert(err: PolarsError) -> PyErr {
-            match err {
-                PolarsError::AssertionError(error) => PyAssertionError::new_err(error.to_string()),
-                PolarsError::ComputeError(err) => ComputeError::new_err(err.to_string()),
-                PolarsError::NoData(err) => NoDataError::new_err(err.to_string()),
-                PolarsError::ShapeMismatch(err) => ShapeError::new_err(err.to_string()),
-                PolarsError::SchemaMismatch(err) => SchemaError::new_err(err.to_string()),
-                PolarsError::IO { error, .. } => PyIOError::new_err(error.to_string()),
-                PolarsError::OutOfBounds(err) => PyIndexError::new_err(err.to_string()),
-                PolarsError::InvalidOperation(err) => PyValueError::new_err(err.to_string()),
-                PolarsError::Duplicate(err) => DuplicateError::new_err(err.to_string()),
-                PolarsError::ColumnNotFound(err) => ColumnNotFound::new_err(err.to_string()),
-                PolarsError::SchemaFieldNotFound(err) => {
-                    SchemaFieldNotFound::new_err(err.to_string())
-                },
-                PolarsError::StructFieldNotFound(err) => {
-                    StructFieldNotFound::new_err(err.to_string())
-                },
-                PolarsError::StringCacheMismatch(err) => {
-                    StringCacheMismatchError::new_err(err.to_string())
-                },
-                PolarsError::SQLInterface(err) => SQLInterface::new_err(err.to_string()),
-                PolarsError::SQLSyntax(err) => SQLSyntax::new_err(err.to_string()),
-                PolarsError::Context { .. }
-                | PolarsError::ExprContext { .. }
-                | PolarsError::Attached { .. } => {
-                    let tmp = PyPolarsErr::Polars(err.context_trace());
-                    PyErr::from(tmp)
-                },
-                PolarsError::Python { error } => error.0,
+            if let Some(original) = err.py_err() {
+                return Python::attach(|py| original.clone_ref(py));
+            }
+            use PolarsErrorKind as K;
+            let message = err.report();
+            match err.kind() {
+                K::AssertionError => PyAssertionError::new_err(message),
+                K::ComputeError => ComputeError::new_err(message),
+                K::NoData => NoDataError::new_err(message),
+                K::ShapeMismatch => ShapeError::new_err(message),
+                K::SchemaMismatch => SchemaError::new_err(message),
+                K::IO(_) => PyIOError::new_err(message),
+                K::OutOfBounds => PyIndexError::new_err(message),
+                K::InvalidOperation => PyValueError::new_err(message),
+                K::Duplicate => DuplicateError::new_err(message),
+                K::ColumnNotFound => ColumnNotFound::new_err(message),
+                K::SchemaFieldNotFound => SchemaFieldNotFound::new_err(message),
+                K::StructFieldNotFound => StructFieldNotFound::new_err(message),
+                K::StringCacheMismatch => StringCacheMismatchError::new_err(message),
+                K::SQLInterface => SQLInterface::new_err(message),
+                K::SQLSyntax => SQLSyntax::new_err(message),
             }
         }
 

@@ -17,7 +17,7 @@ pub fn concat_list(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
 
     let inner_dtype = inner_dtype.as_ref();
 
-    let output_height = broadcast_len(args.iter()).context("concat_list")?;
+    let output_height = broadcast_len(args.iter()).operation("concat_list")?;
     // If there is a `List` column with a single NULL, the output will be entirely NULL.
     let mut return_all_null = false;
     // Indicates whether all `arrays` have unit length

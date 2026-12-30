@@ -497,11 +497,11 @@ pub fn cast_columns(
             let cast = col
                 .cast_with_options(dtype, CastOptions::Strict)
                 .map_err(|e| {
-                    polars_err!(
-                        SchemaMismatch:
-                        "database column '{name}' is {} but {dtype} was planned: {e}",
-                        col.dtype()
-                    )
+                    e.with_kind(PolarsErrorKind::SchemaMismatch)
+                        .context(format!(
+                            "database column '{name}' is {} but {dtype} was planned",
+                            col.dtype()
+                        ))
                 })?;
             if overrides.is_none_or(|o| !o.contains(name)) {
                 check_numeric_exact(col, &cast)?;

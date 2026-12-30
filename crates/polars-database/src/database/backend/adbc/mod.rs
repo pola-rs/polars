@@ -15,7 +15,7 @@ use polars_arrow::array::{Array, StructArray};
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::ffi::{ArrowArrayStream, ArrowArrayStreamReader};
 use polars_core::frame::DataFrame;
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err};
 
 pub use self::manifest::{FoundDriver, find_driver, manifest_search_dirs};
 use super::{
@@ -121,7 +121,8 @@ impl AdbcBackend {
             secrets.retain(|s| !s.is_empty());
             secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
             secrets.dedup();
-            e.wrap_msg(|m| redact(m, &secrets))
+            // The causes can hold the secrets too: only their redacted text is kept.
+            PolarsError::new(e.kind(), redact(&format!("{e:#}"), &secrets))
         })
     }
 }

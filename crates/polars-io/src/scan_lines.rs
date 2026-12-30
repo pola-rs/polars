@@ -141,7 +141,6 @@ fn split_lines_to_rows_impl(bytes: Buffer<u8>, max_row_size: usize) -> PolarsRes
 #[cfg(test)]
 mod tests {
     use polars_buffer::Buffer;
-    use polars_error::PolarsError;
 
     use crate::scan_lines::split_lines_to_rows_impl;
 
@@ -180,14 +179,10 @@ EEEEEFFFFFGGGGGHHHHH
             )]]
         );
 
-        let PolarsError::ComputeError(err_str) =
-            split_lines_to_rows_impl(Buffer::from_static(data), 19).unwrap_err()
-        else {
-            unreachable!()
-        };
+        let err = split_lines_to_rows_impl(Buffer::from_static(data), 19).unwrap_err();
 
         assert_eq!(
-            &*err_str,
+            err.to_string(),
             "line byte length 20 exceeds max row byte length 19"
         );
     }

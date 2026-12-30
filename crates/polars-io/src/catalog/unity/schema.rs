@@ -72,13 +72,10 @@ pub fn parse_type_json_str(type_json: &str) -> PolarsResult<DataType> {
     let decoded: ColumnTypeJson = decode_json_response(type_json.as_bytes())?;
 
     parse_type_json(&decoded).map_err(|e| {
-        e.wrap_msg(|e| {
-            format!(
-                "error parsing type response: {}, type_json: {}",
-                e,
-                TruncateErrorDetail(type_json)
-            )
-        })
+        e.context(format!(
+            "error parsing type response, type_json: {}",
+            TruncateErrorDetail(type_json)
+        ))
     })
 }
 

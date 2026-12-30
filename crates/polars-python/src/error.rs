@@ -1,24 +1,26 @@
 use std::error::Error;
-use std::fmt::{Debug, Display, Formatter, Write as _};
+use std::fmt::{Debug, Display, Formatter};
 use std::io::ErrorKind;
 
 use polars::prelude::PolarsError;
-use polars_error::PolarsWarning;
-use pyo3::PyTypeInfo;
+use polars_error::{PolarsErrorKind, PolarsWarning};
+use polars_utils::python_stack::attach;
 use pyo3::exceptions::{
-    PyConnectionAbortedError, PyConnectionError, PyConnectionRefusedError, PyConnectionResetError,
-    PyDeprecationWarning, PyFileExistsError, PyFileNotFoundError, PyIOError, PyPermissionError,
-    PyRuntimeError, PyTimeoutError, PyUserWarning,
+    PyAssertionError, PyBaseException, PyConnectionAbortedError, PyConnectionError,
+    PyConnectionRefusedError, PyConnectionResetError, PyDeprecationWarning, PyFileExistsError,
+    PyFileNotFoundError, PyIOError, PyPermissionError, PyRuntimeError, PyTimeoutError,
+    PyUserWarning,
 };
 use pyo3::prelude::*;
 use pyo3::pyclass::PyClassGuardError;
+use pyo3::{PyTypeInfo, intern};
 
 use crate::Wrap;
 use crate::exceptions::{
     CategoricalRemappingWarning, ColumnNotFoundError, ComputeError, DuplicateError,
     InvalidOperationError, MapWithoutReturnDtypeWarning, NoDataError, OutOfBoundsError,
-    SQLInterfaceError, SQLSyntaxError, SchemaError, SchemaFieldNotFoundError, ShapeError,
-    StringCacheMismatchError, StructFieldNotFoundError,
+    PolarsError as PolarsPyError, SQLInterfaceError, SQLSyntaxError, SchemaError,
+    SchemaFieldNotFoundError, ShapeError, StringCacheMismatchError, StructFieldNotFoundError,
 };
 
 pub enum PyPolarsErr {
@@ -67,94 +69,142 @@ impl<'a, 'py> From<PyClassGuardError<'a, 'py>> for PyPolarsErr {
 
 impl From<PyPolarsErr> for PyErr {
     fn from(err: PyPolarsErr) -> PyErr {
-        use PyPolarsErr::*;
         match err {
-            Polars(err) => match err {
-                PolarsError::AssertionError(err) => {
-                    pyo3::exceptions::PyAssertionError::new_err(err.to_string())
-                },
-                PolarsError::ColumnNotFound(name) => ColumnNotFoundError::new_err(name.to_string()),
-                PolarsError::ComputeError(err) => ComputeError::new_err(err.to_string()),
-                PolarsError::Duplicate(err) => DuplicateError::new_err(err.to_string()),
-                PolarsError::InvalidOperation(err) => {
-                    InvalidOperationError::new_err(err.to_string())
-                },
-                PolarsError::IO { error, msg } => {
-                    let (mut msg, mut source) = if let Some(msg) = msg {
-                        (msg.to_string(), Some(&*error as &(dyn Error + 'static)))
-                    } else {
-                        (error.to_string(), error.source())
-                    };
-                    // This error might have an underlying PolarsError, so
-                    // if we can find one of those, use it instead.
-                    // Otherwise, append the causes not already in the message.
-                    let mut causes: Vec<String> = Vec::new();
-                    while let Some(error) = source {
-                        if let Some(e) = error.downcast_ref::<PolarsError>() {
-                            return PyPolarsErr::Polars(e.to_owned()).into();
-                        }
-                        let s = error.to_string();
-                        let dup = match causes.last() {
-                            None => msg.contains(&s),
-                            Some(c) => *c == s,
-                        };
-                        if !dup {
-                            causes.push(s);
-                        }
-                        source = error.source();
-                    }
-                    if !causes.is_empty() {
-                        // Same layout as anyhow's Debug output.
-                        msg.push_str("\n\nCaused by:");
-                        if let [c] = causes.as_slice() {
-                            msg.push_str("\n    ");
-                            msg.push_str(c);
-                        } else {
-                            for (i, c) in causes.iter().enumerate() {
-                                write!(msg, "\n{i:>5}: {c}").unwrap();
-                            }
-                        }
-                    }
-                    match error.kind() {
-                        ErrorKind::NotFound => PyFileNotFoundError::new_err(msg),
-                        ErrorKind::PermissionDenied => PyPermissionError::new_err(msg),
-                        ErrorKind::AlreadyExists => PyFileExistsError::new_err(msg),
-                        ErrorKind::ConnectionRefused => PyConnectionRefusedError::new_err(msg),
-                        ErrorKind::ConnectionReset => PyConnectionResetError::new_err(msg),
-                        ErrorKind::ConnectionAborted => PyConnectionAbortedError::new_err(msg),
-                        ErrorKind::TimedOut => PyTimeoutError::new_err(msg),
-                        ErrorKind::NotConnected
-                        | ErrorKind::HostUnreachable
-                        | ErrorKind::NetworkUnreachable => PyConnectionError::new_err(msg),
-                        _ => PyIOError::new_err(msg),
-                    }
-                },
-                PolarsError::NoData(err) => NoDataError::new_err(err.to_string()),
-                PolarsError::OutOfBounds(err) => OutOfBoundsError::new_err(err.to_string()),
-                PolarsError::SQLInterface(name) => SQLInterfaceError::new_err(name.to_string()),
-                PolarsError::SQLSyntax(name) => SQLSyntaxError::new_err(name.to_string()),
-                PolarsError::SchemaFieldNotFound(name) => {
-                    SchemaFieldNotFoundError::new_err(name.to_string())
-                },
-                PolarsError::SchemaMismatch(err) => SchemaError::new_err(err.to_string()),
-                PolarsError::ShapeMismatch(err) => ShapeError::new_err(err.to_string()),
-                PolarsError::StringCacheMismatch(err) => {
-                    StringCacheMismatchError::new_err(err.to_string())
-                },
-                PolarsError::StructFieldNotFound(name) => {
-                    StructFieldNotFoundError::new_err(name.to_string())
-                },
-                PolarsError::Context { .. }
-                | PolarsError::ExprContext { .. }
-                | PolarsError::Attached { .. } => {
-                    let tmp = PyPolarsErr::Polars(err.context_trace());
-                    PyErr::from(tmp)
-                },
-                PolarsError::Python { error } => error.0,
-            },
-            Python(err) => err,
-            err => PyRuntimeError::new_err(format!("{:?}", err)),
+            PyPolarsErr::Polars(err) => attach(|py| polars_err_to_py(py, &err)),
+            PyPolarsErr::Python(err) => err,
+            err => PyRuntimeError::new_err(format!("{err:?}")),
         }
+    }
+}
+
+/// `err` as a Python exception.
+///
+/// The class follows the kind of `err`, and the message joins the messages of its Polars layers.
+/// The errors of other libraries that caused it are its `__cause__` chain.
+///
+/// If a Python exception caused `err`, that same exception is returned instead. The messages above
+/// it are then added as one note.
+///
+/// [`PolarsError::notes`] are added as notes in both cases.
+fn polars_err_to_py(py: Python<'_>, err: &PolarsError) -> PyErr {
+    to_noted_exception(py, err, &new_exception)
+}
+
+/// As the conversion of [`PyPolarsErr`], with class `T` instead of the one of the error's kind.
+pub(crate) fn polars_err_as<T: PyTypeInfo>(err: PolarsError) -> PyErr {
+    attach(|py| to_noted_exception(py, &err, &|_, message| PyErr::new::<T, _>(message)))
+}
+
+type NewException<'a> = &'a dyn Fn(PolarsErrorKind, String) -> PyErr;
+
+fn to_noted_exception(py: Python<'_>, err: &PolarsError, new: NewException<'_>) -> PyErr {
+    let mut notes = Vec::new();
+    let py_err = to_exception(py, err, new, &mut notes);
+    notes.extend(err.notes());
+    if !notes.is_empty() {
+        add_notes(py_err.value(py), notes);
+    }
+    py_err
+}
+
+/// The exception of [`polars_err_to_py`] without notes, made with `new`. Messages of `err` that
+/// are not in the exception are added to `notes`.
+fn to_exception(
+    py: Python<'_>,
+    err: &PolarsError,
+    new: NewException<'_>,
+    notes: &mut Vec<String>,
+) -> PyErr {
+    match err.py_err().map(|original| original.clone_ref(py)) {
+        Some(original) => {
+            let mut messages: Vec<_> = err.layers().map(|layer| layer.to_string()).collect();
+            // The root adds nothing if it wraps the Python exception directly.
+            if messages
+                .last()
+                .is_some_and(|root| *root == original.to_string())
+            {
+                messages.pop();
+            }
+            if !messages.is_empty() {
+                notes.push(messages.join(": "));
+            }
+            original
+        },
+        None => {
+            let py_err = new(err.kind(), err.layers_message());
+            if let Some(cause) = cause_to_py(py, &err.foreign_causes()) {
+                py_err.set_cause(py, Some(cause));
+            }
+            py_err
+        },
+    }
+}
+
+/// The first of `causes` as an exception, with the others as its chain of causes.
+fn cause_to_py(py: Python<'_>, causes: &[&(dyn Error + 'static)]) -> Option<PyErr> {
+    let (cause, causes) = causes.split_first()?;
+    let message = cause.to_string();
+    let py_err = match cause.downcast_ref::<std::io::Error>() {
+        Some(error) => new_io_exception(error.kind(), message),
+        None => PolarsPyError::new_err(message),
+    };
+    if let Some(cause) = cause_to_py(py, causes) {
+        py_err.set_cause(py, Some(cause));
+    }
+    Some(py_err)
+}
+
+/// Adds the notes that `exception` doesn't have: it can be converted more than once.
+fn add_notes(exception: &Bound<'_, PyBaseException>, notes: Vec<String>) {
+    let py = exception.py();
+    let present: Vec<String> = exception
+        .getattr(intern!(py, "__notes__"))
+        .and_then(|notes| notes.extract())
+        .unwrap_or_default();
+    for note in notes {
+        // Python prints notes without a blank line between them.
+        let note = format!("\n{note}");
+        if !present.contains(&note) {
+            // The error itself matters more than a failure to annotate it.
+            let _ = exception.call_method1(intern!(py, "add_note"), (note,));
+        }
+    }
+}
+
+fn new_exception(kind: PolarsErrorKind, message: String) -> PyErr {
+    use PolarsErrorKind as K;
+    match kind {
+        K::AssertionError => PyAssertionError::new_err(message),
+        K::ColumnNotFound => ColumnNotFoundError::new_err(message),
+        K::ComputeError => ComputeError::new_err(message),
+        K::Duplicate => DuplicateError::new_err(message),
+        K::InvalidOperation => InvalidOperationError::new_err(message),
+        K::IO(kind) => new_io_exception(kind, message),
+        K::NoData => NoDataError::new_err(message),
+        K::OutOfBounds => OutOfBoundsError::new_err(message),
+        K::SQLInterface => SQLInterfaceError::new_err(message),
+        K::SQLSyntax => SQLSyntaxError::new_err(message),
+        K::SchemaFieldNotFound => SchemaFieldNotFoundError::new_err(message),
+        K::SchemaMismatch => SchemaError::new_err(message),
+        K::ShapeMismatch => ShapeError::new_err(message),
+        K::StringCacheMismatch => StringCacheMismatchError::new_err(message),
+        K::StructFieldNotFound => StructFieldNotFoundError::new_err(message),
+    }
+}
+
+fn new_io_exception(kind: ErrorKind, message: String) -> PyErr {
+    match kind {
+        ErrorKind::NotFound => PyFileNotFoundError::new_err(message),
+        ErrorKind::PermissionDenied => PyPermissionError::new_err(message),
+        ErrorKind::AlreadyExists => PyFileExistsError::new_err(message),
+        ErrorKind::ConnectionRefused => PyConnectionRefusedError::new_err(message),
+        ErrorKind::ConnectionReset => PyConnectionResetError::new_err(message),
+        ErrorKind::ConnectionAborted => PyConnectionAbortedError::new_err(message),
+        ErrorKind::TimedOut => PyTimeoutError::new_err(message),
+        ErrorKind::NotConnected | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+            PyConnectionError::new_err(message)
+        },
+        _ => PyIOError::new_err(message),
     }
 }
 
@@ -172,7 +222,7 @@ impl Debug for PyPolarsErr {
 #[macro_export]
 macro_rules! raise_err(
     ($msg:expr, $err:ident) => {{
-        Err(PolarsError::$err($msg.into())).map_err(PyPolarsErr::from)?;
+        Err(polars_error::polars_err!($err: $msg)).map_err(PyPolarsErr::from)?;
         unreachable!()
     }}
 );

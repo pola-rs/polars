@@ -508,7 +508,7 @@ impl<Field, Metadata> Schema<Field, Metadata> {
         Ok(i)
     }
 
-    /// Build a [`PolarsError::ColumnNotFound`] for `name`, listing available columns
+    /// Build a `ColumnNotFound` error for `name`, listing available columns
     /// and a "did you mean" suggestion when one is close enough.
     pub fn column_not_found_err(&self, name: &str) -> PolarsError {
         let suggestion = did_you_mean(name, self.iter_names().map(|s| s.as_str()));

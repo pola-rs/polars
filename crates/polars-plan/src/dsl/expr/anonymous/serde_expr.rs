@@ -63,7 +63,7 @@ impl Serialize for SpecialEq<Arc<dyn AnonymousColumnsUdf>> {
         let mut buf = vec![];
         self.as_ref()
             .try_serialize(&mut buf)
-            .map_err(|e| S::Error::custom(format!("{e}")))?;
+            .map_err(|e| S::Error::custom(format!("{e:#}")))?;
         serializer.serialize_bytes(&buf)
     }
 }
@@ -121,7 +121,7 @@ impl<'a> Deserialize<'a> for SpecialEq<Arc<dyn AnonymousColumnsUdf>> {
         use serde::de::Error;
         deserialize_map_bytes(deserializer, |buf| {
             deserialize_column_udf(&buf)
-                .map_err(|e| D::Error::custom(format!("{e}")))
+                .map_err(|e| D::Error::custom(format!("{e:#}")))
                 .map(SpecialEq::new)
         })?
     }
@@ -135,7 +135,7 @@ impl<'a> Deserialize<'a> for SpecialEq<Arc<dyn AnonymousAgg>> {
         use serde::de::Error;
         deserialize_map_bytes(deserializer, |buf| {
             deserialize_anon_agg(&buf)
-                .map_err(|e| D::Error::custom(format!("{e}")))
+                .map_err(|e| D::Error::custom(format!("{e:#}")))
                 .map(SpecialEq::new)
         })?
     }

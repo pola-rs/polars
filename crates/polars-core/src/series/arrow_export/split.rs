@@ -398,7 +398,7 @@ mod tests {
         let mut batches = RecordBatchIter::new(Cow::Borrowed(&df), CompatLevel::newest(), false);
 
         let err = batches.next().unwrap().unwrap_err();
-        assert!(matches!(err, PolarsError::ShapeMismatch(_)), "{err}");
+        assert_eq!(err.kind(), PolarsErrorKind::ShapeMismatch, "{err}");
     }
 
     /// Exporting a one-row piece must not read its row, which on `rt32` panics for a map with
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert!(batches[0].is_ok());
         let err = batches[1].as_ref().unwrap_err();
-        assert!(matches!(err, PolarsError::InvalidOperation(_)), "{err}");
+        assert_eq!(err.kind(), PolarsErrorKind::InvalidOperation, "{err}");
     }
 
     #[test]
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert!(batches[0].is_ok());
         let err = batches[1].as_ref().unwrap_err();
-        assert!(matches!(err, PolarsError::InvalidOperation(_)), "{err}");
+        assert_eq!(err.kind(), PolarsErrorKind::InvalidOperation, "{err}");
     }
 
     #[test]

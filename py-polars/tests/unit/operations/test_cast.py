@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 import operator
-import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -16,7 +15,7 @@ from polars._utils.constants import MS_PER_SECOND, NS_PER_SECOND, US_PER_SECOND
 from polars.exceptions import ComputeError, InvalidOperationError
 from polars.testing import assert_frame_equal
 from polars.testing.asserts.series import assert_series_equal
-from tests.unit.conftest import INTEGER_DTYPES, NUMERIC_DTYPES
+from tests.unit.conftest import INTEGER_DTYPES, NUMERIC_DTYPES, error_notes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1128,12 +1127,12 @@ def test_strict_cast_nested() -> None:
 
 def test_cast_to_list_not_supported() -> None:
     s = pl.Series("a", [1, 2, 3], dtype=pl.Int32)
-    msg = (
-        "casting from Int32 to list type is not supported\n"
+    with pytest.raises(InvalidOperationError) as exc:
+        s.cast(pl.List(pl.Int32))
+    assert str(exc.value) == "casting from Int32 to list type is not supported"
+    assert error_notes(exc.value)[0] == (
         "Hint: Use pl.list(expr) to turn the Int32 column into a column of single-element lists."
     )
-    with pytest.raises(InvalidOperationError, match=rf"^{re.escape(msg)}$"):
-        s.cast(pl.List(pl.Int32))
 
 
 @pytest.mark.parametrize(

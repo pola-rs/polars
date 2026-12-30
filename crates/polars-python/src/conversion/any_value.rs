@@ -36,7 +36,7 @@ use super::datetime::{
     nanos_since_midnight_to_naivetime,
 };
 use super::{ObjectValue, Wrap, struct_dict};
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::interned;
 use crate::py_modules::{pl_series, pl_utils};
 use crate::series::PySeries;
@@ -792,8 +792,8 @@ pub(crate) fn py_object_to_any_value(
                 avs.push(py_object_to_any_value(&item?, strict, true, None)?);
             }
 
-            let (dtype, _n_dtypes) = any_values_to_supertype_and_n_dtypes(&avs)
-                .map_err(|e| PyTypeError::new_err(e.to_string()))?;
+            let (dtype, _n_dtypes) =
+                any_values_to_supertype_and_n_dtypes(&avs).map_err(polars_err_as::<PyTypeError>)?;
             let s = Series::from_any_values_and_dtype(PlSmallStr::EMPTY, &avs, &dtype, strict)
                 .map_err(construction_error)?;
             Ok(AnyValue::List(s))

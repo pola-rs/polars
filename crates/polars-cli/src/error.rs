@@ -1,4 +1,4 @@
-use polars::error::{ErrorAttachment, SqlLocationKind};
+use polars::error::{PolarsErrorKind, SqlLocationKind};
 use polars::prelude::PolarsError;
 
 use crate::script::{Script, Statement};
@@ -51,8 +51,7 @@ impl ErrorRecord {
         statement: &Statement,
         script: &Script,
     ) -> Self {
-        let root = root(error);
-        let mut message = message_of(root);
+        let mut message = format!("{error:#}");
         let statement_start = script.location_of(statement.offset);
         let mut location = error.sql_location().and_then(|location| {
             let kind = match &location.kind {
@@ -78,27 +77,13 @@ impl ErrorRecord {
             location = source_location(LocationKind::Exact, start, end, script);
         }
 
-        let text = error
-            .clone()
-            .retain_attachments(|a| {
-                !matches!(
-                    a,
-                    ErrorAttachment::SqlLocation(_) | ErrorAttachment::Hint(_)
-                )
-            })
-            .to_string();
-        // A Python error's text is rebuilt: keep all of it.
-        let details = text
-            .strip_prefix(&root.to_string())
-            .unwrap_or(&text)
-            .trim_start_matches('\n')
-            .to_string();
+        let details = error.details().join("\n\n");
 
         Self {
             class: class_of(error),
             message,
             location,
-            expression: innermost_expression(error),
+            expression: error.expressions().first().map(|expr| expr.to_string()),
             hints: error.hints().into_iter().map(String::from).collect(),
             details,
             statement: number,
@@ -198,91 +183,57 @@ fn token_width(line: &str, column: usize) -> usize {
     }
 }
 
-fn root(error: &PolarsError) -> &PolarsError {
-    match error {
-        PolarsError::Context { error, .. }
-        | PolarsError::ExprContext { error, .. }
-        | PolarsError::Attached { error, .. } => root(error),
-        error => error,
-    }
-}
-
-/// The message of `root`, without the words of its class that its `Display` adds.
-fn message_of(root: &PolarsError) -> String {
-    use PolarsError::*;
-    match root {
-        AssertionError(msg)
-        | ColumnNotFound(msg)
-        | ComputeError(msg)
-        | Duplicate(msg)
-        | InvalidOperation(msg)
-        | NoData(msg)
-        | OutOfBounds(msg)
-        | SchemaFieldNotFound(msg)
-        | SchemaMismatch(msg)
-        | ShapeMismatch(msg)
-        | SQLInterface(msg)
-        | SQLSyntax(msg)
-        | StringCacheMismatch(msg)
-        | StructFieldNotFound(msg) => msg.to_string(),
-        IO { msg: Some(msg), .. } => msg.to_string(),
-        error => error.to_string(),
-    }
-}
-
-fn innermost_expression(error: &PolarsError) -> Option<String> {
-    let mut expression = None;
-    let mut error = error;
-    loop {
-        match error {
-            PolarsError::ExprContext { error: e, expr } => {
-                expression = Some(expr.to_string());
-                error = e;
-            },
-            PolarsError::Context { error: e, .. } | PolarsError::Attached { error: e, .. } => {
-                error = e
-            },
-            _ => return expression,
-        }
-    }
-}
-
 /// The class name of an error, named as the exceptions of Python Polars are.
 fn class_of(error: &PolarsError) -> &'static str {
-    use PolarsError::*;
-    match error {
-        AssertionError(_) => "AssertionError",
-        ColumnNotFound(_) => "ColumnNotFoundError",
-        Duplicate(_) => "DuplicateError",
-        InvalidOperation(_) => "InvalidOperationError",
-        IO { .. } => "IOError",
-        NoData(_) => "NoDataError",
-        OutOfBounds(_) => "OutOfBoundsError",
-        SchemaFieldNotFound(_) => "SchemaFieldNotFoundError",
-        SchemaMismatch(_) => "SchemaError",
-        ShapeMismatch(_) => "ShapeError",
-        SQLInterface(_) => "SQLInterfaceError",
-        SQLSyntax(_) => "SQLSyntaxError",
-        StringCacheMismatch(_) => "StringCacheMismatchError",
-        StructFieldNotFound(_) => "StructFieldNotFoundError",
-        Context { error, .. } | ExprContext { error, .. } | Attached { error, .. } => {
-            class_of(error)
-        },
-        // `ComputeError`, and the variants that exist only with other feature sets.
-        _ => "ComputeError",
+    use PolarsErrorKind::*;
+    match error.kind() {
+        AssertionError => "AssertionError",
+        ColumnNotFound => "ColumnNotFoundError",
+        Duplicate => "DuplicateError",
+        InvalidOperation => "InvalidOperationError",
+        IO(_) => "IOError",
+        NoData => "NoDataError",
+        OutOfBounds => "OutOfBoundsError",
+        SchemaFieldNotFound => "SchemaFieldNotFoundError",
+        SchemaMismatch => "SchemaError",
+        ShapeMismatch => "ShapeError",
+        SQLInterface => "SQLInterfaceError",
+        SQLSyntax => "SQLSyntaxError",
+        StringCacheMismatch => "StringCacheMismatchError",
+        StructFieldNotFound => "StructFieldNotFoundError",
+        ComputeError => "ComputeError",
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use polars::error::ErrString;
     use polars::prelude::polars_err;
 
     use super::*;
 
     #[test]
     fn class_of_wrapped_error() {
-        let error = polars_err!(ColumnNotFound: "x").context(ErrString::from("while planning"));
+        let error = polars_err!(ColumnNotFound: "x").context("while planning");
         assert_eq!(class_of(&error), "ColumnNotFoundError");
+    }
+
+    #[test]
+    fn record_of_layered_error() {
+        let error = polars_err!(ComputeError: "inner")
+            .with_expression("a")
+            .with_hint("h")
+            .context("outer")
+            .with_expression("a + b");
+        let script = Script::new("SELECT 1".to_string());
+        let statement = script.statements().next().unwrap();
+        let record = ErrorRecord::from_polars(&error, 1, &statement, &script);
+        assert_eq!(record.message, "outer: inner");
+        assert_eq!(record.expression.as_deref(), Some("a"));
+        assert_eq!(record.hints, ["h"]);
+        assert_eq!(
+            record.details,
+            "This error occurred in the following expression:\n\ta\n\
+             while evaluating this larger expression:\n\ta + b"
+        );
     }
 }

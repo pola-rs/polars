@@ -24,9 +24,7 @@ pub(super) fn linear_space(s: &[Column], closed: ClosedInterval) -> PolarsResult
     let num_samples = num_samples.get(0).unwrap();
     let num_samples = num_samples
         .extract::<u64>()
-        .ok_or(PolarsError::ComputeError(
-            format!("'num_samples' must be non-negative integer, got {num_samples}").into(),
-        ))?;
+        .ok_or_else(|| polars_err!(ComputeError: "'num_samples' must be non-negative integer, got {num_samples}"))?;
 
     match (start.dtype(), end.dtype()) {
         (DataType::Float32, DataType::Float32) => new_linear_space_f32(
@@ -50,12 +48,9 @@ pub(super) fn linear_space(s: &[Column], closed: ClosedInterval) -> PolarsResult
             new_linear_space_f64(start as f64, end as f64, num_samples, closed, name.clone())
                 .map(|s| s.cast(&dt).unwrap().into_column())
         },
-        (dt1, dt2) if !dt1.is_primitive_numeric() || !dt2.is_primitive_numeric() => {
-            Err(PolarsError::ComputeError(
-                format!("'start' and 'end' have incompatible dtypes, got {dt1:?} and {dt2:?}")
-                    .into(),
-            ))
-        },
+        (dt1, dt2) if !dt1.is_primitive_numeric() || !dt2.is_primitive_numeric() => Err(
+            polars_err!(ComputeError: "'start' and 'end' have incompatible dtypes, got {dt1:?} and {dt2:?}"),
+        ),
         (_, _) => new_linear_space_f64(
             start.extract::<f64>().unwrap(),
             end.extract::<f64>().unwrap(),
@@ -162,12 +157,9 @@ pub(super) fn linear_spaces(
             );
             out.cast(&to_type)
         },
-        (dt1, dt2) if !dt1.is_primitive_numeric() || !dt2.is_primitive_numeric() => {
-            Err(PolarsError::ComputeError(
-                format!("'start' and 'end' have incompatible dtypes, got {dt1:?} and {dt2:?}")
-                    .into(),
-            ))
-        },
+        (dt1, dt2) if !dt1.is_primitive_numeric() || !dt2.is_primitive_numeric() => Err(
+            polars_err!(ComputeError: "'start' and 'end' have incompatible dtypes, got {dt1:?} and {dt2:?}"),
+        ),
         (_, _) => {
             let start = start.strict_cast(&DataType::Float64)?;
             let end = end.strict_cast(&DataType::Float64)?;

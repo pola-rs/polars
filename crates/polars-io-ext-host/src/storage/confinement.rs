@@ -2,11 +2,10 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
 
 use object_store::ObjectMeta;
 use object_store::path::Path;
-use polars_error::{PolarsError, PolarsResult, polars_err};
+use polars_error::{PolarsError, PolarsErrorKind, PolarsResult, polars_err};
 use polars_io::cloud::CloudLocation;
 use polars_utils::pl_path::PlRefPath;
 
@@ -65,10 +64,7 @@ fn local_key(path: &FsPath) -> PolarsResult<Path> {
 }
 
 fn local_error(error: std::io::Error, path: &FsPath) -> PolarsError {
-    PolarsError::IO {
-        msg: Some(format!("{error}: {}", path.display()).into()),
-        error: Arc::new(error),
-    }
+    polars_utils::io::_limit_path_len_io_err(path, error)
 }
 
 fn logical_local_key(url: &PlRefPath) -> PolarsResult<Path> {
@@ -92,7 +88,7 @@ pub(super) fn local_list(
         }
     }
     let (root, prefix) = match checked_local_path(table, url, true) {
-        Err(PolarsError::IO { error, .. }) if error.kind() == ErrorKind::NotFound => {
+        Err(e) if e.kind() == PolarsErrorKind::IO(ErrorKind::NotFound) => {
             return Ok(Vec::new());
         },
         result => result?,

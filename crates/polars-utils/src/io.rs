@@ -88,10 +88,7 @@ mod tests {
     }
 
     fn io_error_of(err: &PolarsError) -> &io::Error {
-        match err {
-            PolarsError::IO { error, .. } => error,
-            other => panic!("expected an IO error, got {other:?}"),
-        }
+        err.find_cause().expect("expected an IO error")
     }
 
     #[test]
@@ -113,7 +110,7 @@ mod tests {
     #[test]
     fn display_truncates_long_paths() {
         let path = PathBuf::from(format!("/{}/file.parquet", "a".repeat(200)));
-        let msg = _limit_path_len_io_err(&path, permission_denied()).to_string();
+        let msg = format!("{:#}", _limit_path_len_io_err(&path, permission_denied()));
 
         assert!(
             msg.starts_with("Permission denied (os error 13): ..."),

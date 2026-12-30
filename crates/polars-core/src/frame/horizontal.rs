@@ -161,7 +161,7 @@ pub fn concat_df_horizontal(
 
 #[cfg(test)]
 mod tests {
-    use polars_error::PolarsError;
+    use polars_error::PolarsErrorKind;
 
     #[test]
     fn test_hstack_mut_empty_frame_height_validation() {
@@ -174,7 +174,7 @@ mod tests {
         ]);
 
         assert!(
-            matches!(result, Err(PolarsError::ShapeMismatch(_))),
+            result.is_err_and(|e| e.kind() == PolarsErrorKind::ShapeMismatch),
             "expected shape mismatch error"
         );
         // Ensure the DataFrame is not mutated in the error case.

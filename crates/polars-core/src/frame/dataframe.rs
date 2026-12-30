@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
-use polars_error::{PolarsResult, polars_bail};
+use polars_error::{PolarsContext, PolarsResult, polars_bail};
 use polars_utils::broadcast::broadcast_len;
 
 use super::validation::validate_columns_slice;
@@ -118,8 +118,7 @@ impl DataFrame {
     }
 
     pub fn new(height: usize, columns: Vec<Column>) -> PolarsResult<Self> {
-        validate_columns_slice(height, &columns)
-            .map_err(|e| e.wrap_msg(|e| format!("could not create a new DataFrame: {e}")))?;
+        validate_columns_slice(height, &columns).context("could not create a new DataFrame")?;
 
         Ok(unsafe { DataFrame::_new_unchecked_impl(height, columns) })
     }

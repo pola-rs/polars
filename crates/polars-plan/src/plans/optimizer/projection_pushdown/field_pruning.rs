@@ -1433,7 +1433,7 @@ fn expr_dtype(
             // keeps the old dtype, which is wrong if the fields of the expression were pruned.
             debug_assert!(
                 false,
-                "struct-field pruning: dtype of rewritten expression: {err}"
+                "struct-field pruning: dtype of rewritten expression: {err:#}"
             );
             None
         },

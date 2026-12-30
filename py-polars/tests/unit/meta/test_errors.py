@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import re
+import traceback
 from datetime import date, datetime, time, tzinfo
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -25,7 +26,7 @@ from polars.exceptions import (
     StructFieldNotFoundError,
 )
 from polars.testing import assert_frame_equal
-from tests.unit.conftest import TEMPORAL_DTYPES
+from tests.unit.conftest import TEMPORAL_DTYPES, error_notes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -879,21 +880,97 @@ def test_planning_error_names_expression(
     lf = pl.LazyFrame({"a": [1, 2], "b": [1, 2]})
     with pytest.raises(error) as exc:
         query(lf).collect_schema()
-    msg = str(exc.value)
-    assert f"This error occurred in the following expression:\n\t{inner}\n" in msg
-    assert f"while evaluating this larger expression:\n\t{outer}\n" in msg
+    assert (
+        f"This error occurred in the following expression:\n\t{inner}\n"
+        f"while evaluating this larger expression:\n\t{outer}"
+    ) in error_notes(exc.value)
 
 
 def test_planning_error_shows_the_plan_until_the_failure() -> None:
     lf = pl.LazyFrame({"a": [1, 2]}).select(pl.col("nope"))
     with pytest.raises(ColumnNotFoundError) as exc:
         lf.collect()
-    msg = str(exc.value)
-    assert msg.startswith('unable to find column "nope"; valid columns: ["a"]\n\n')
+    assert str(exc.value) == 'unable to find column "nope"; valid columns: ["a"]'
 
-    plan = msg.index("Resolved plan until failure:\n\n\t---> FAILED HERE RESOLVING ")
-    expr = msg.index(
-        'This error occurred in the following expression:\n\tcol("nope")\n'
+    plan, expr, stack = error_notes(exc.value)
+    assert plan.startswith(
+        "Resolved plan until failure:\n\n\t---> FAILED HERE RESOLVING 'select' <---\n"
     )
-    stack = msg.index("This error occurred with the following context stack:\n")
-    assert plan < expr < stack
+    assert expr == 'This error occurred in the following expression:\n\tcol("nope")'
+    assert stack.startswith("This error occurred with the following context stack:\n")
+
+
+def test_context_is_joined_into_the_message() -> None:
+    a = pl.DataFrame({"a": [1, 2], "b": [1, 2]})
+    with pytest.raises(SchemaError, match=r"^failed to vstack column 'a': .+"):
+        a.vstack(pl.DataFrame({"a": ["x"], "b": [1]}))
+
+
+def test_python_exception_notes_added_once() -> None:
+    original = ConnectionError("down")
+
+    def fail(_: int) -> int:
+        raise original
+
+    df = pl.DataFrame({"a": [1]})
+    for _ in range(2):
+        with pytest.raises(ConnectionError) as exc:
+            df.select(pl.col("a").map_elements(fail, return_dtype=pl.Int64))
+        assert exc.value is original
+    assert error_notes(original) == [
+        'This error occurred in the following expression:\n\tcol("a").python_udf()'
+    ]
+
+
+def test_nested_error_names_the_path() -> None:
+    original = ValueError("no creds")
+
+    def creds() -> None:
+        raise original
+
+    with pytest.raises(ValueError) as exc:
+        pl.scan_parquet(
+            "s3://bucket/x.parquet",
+            credential_provider=creds,  # type: ignore[arg-type]
+            storage_options={
+                "endpoint_url": "http://127.0.0.1:1",
+                "aws_region": "us-east-1",
+            },
+        ).collect()
+    assert exc.value is original
+    assert error_notes(original)[0] == (
+        "object-store error: credential-provider-aws failed (path: s3://bucket/x.parquet)"
+    )
+
+
+def test_expression_named_once() -> None:
+    lf = pl.LazyFrame({"a": [1]}).select(
+        pl.col("a").bin_intervals([1, None], labels=["a", "b", "c"])
+    )
+    with pytest.raises(ComputeError) as exc:
+        lf.collect()
+    assert str(exc.value) == "breakpoints cannot contain nulls"
+
+
+def test_notes_separated_by_blank_lines() -> None:
+    with pytest.raises(ColumnNotFoundError) as exc:
+        pl.LazyFrame({"a": [1]}).select("b").collect()
+    text = "".join(traceback.format_exception_only(exc.value))
+    assert "\n\nThis error occurred in the following expression:" in text
+    assert "\n\nThis error occurred with the following context stack:" in text
+
+
+def test_predicate_error_through_parquet_reader() -> None:
+    f = io.BytesIO()
+    pl.DataFrame({"a": ["1", "x"]}).write_parquet(f)
+    f.seek(0)
+    with pytest.raises(InvalidOperationError, match=r"^conversion from `str`") as exc:
+        pl.scan_parquet(f).filter(pl.col("a").cast(pl.Int64) > 0).collect()
+    assert 'col("a").strict_cast(Int64)' in error_notes(exc.value)[0]
+
+
+def test_function_name_in_note_not_message() -> None:
+    a, b = pl.Series([1, 2]), pl.Series([1, 2, 3])
+    with pytest.raises(ShapeError, match=r"^can't compute broadcast length") as exc:
+        pl.select(pl.max_horizontal(a, b))
+    assert any("[1] max_horizontal" in note for note in exc.value.__notes__)

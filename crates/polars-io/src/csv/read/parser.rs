@@ -1165,26 +1165,21 @@ pub(super) fn parse_lines(
         let bytes_offset = offset + field.as_ptr() as usize - start;
         let unparsable = String::from_utf8_lossy(field);
         let column_name = schema.get_at_index(column_idx).unwrap().0;
-        polars_err!(
-            ComputeError:
-            "could not parse `{}` as dtype `{}` at column '{}' (column number {})\n\n\
-            The current offset in the file is {} bytes.\n\
-            \n\
-            You might want to try:\n\
-            - increasing `infer_schema_length` (e.g. `infer_schema_length=10000`),\n\
-            - increasing `infer_schema_files` (e.g. `infer_schema_files=50`),\n\
-            - specifying correct dtype with the `schema_overrides` argument\n\
-            - setting `ignore_errors` to `True`,\n\
-            - adding `{}` to the `null_values` list.\n\n\
-            Original error: ```{}```",
-            &unparsable,
-            buf.dtype(),
-            column_name,
-            column_idx + 1,
-            bytes_offset,
-            &unparsable,
-            e
-        )
+        e.with_kind(PolarsErrorKind::ComputeError)
+            .with_hint(format!(
+                "you might want to try:\n\
+                - increasing `infer_schema_length` (e.g. `infer_schema_length=10000`),\n\
+                - increasing `infer_schema_files` (e.g. `infer_schema_files=50`),\n\
+                - specifying correct dtype with the `schema_overrides` argument\n\
+                - setting `ignore_errors` to `True`,\n\
+                - adding `{unparsable}` to the `null_values` list."
+            ))
+            .context(format!(
+                "could not parse `{unparsable}` as dtype `{}` at column '{column_name}' \
+                (column number {}), file offset {bytes_offset} bytes",
+                buf.dtype(),
+                column_idx + 1,
+            ))
     };
 
     let n_fields = projection.len();

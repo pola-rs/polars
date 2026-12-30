@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_error::{PolarsContext, PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_utils::aliases::{InitHashMaps, PlHashMap, PlHashSet};
 use serde::Deserialize;
 
@@ -167,7 +167,7 @@ impl DeletionVectorBlob {
     /// Decodes the blob's bytes, checking its `cardinality` property when present.
     pub fn decode<'a>(&self, bytes: &'a [u8]) -> PolarsResult<RoaringPositions<'a>> {
         self.decode_impl(bytes)
-            .map_err(|e| e.wrap_msg(|m| format!("{m} (blob at offset {})", self.offset)))
+            .with_context(|| format!("invalid deletion vector at offset {}", self.offset))
     }
 
     fn decode_impl<'a>(&self, bytes: &'a [u8]) -> PolarsResult<RoaringPositions<'a>> {
@@ -235,7 +235,7 @@ mod tests {
         let decode = |i: usize| blobs[i].decode(blobs[i].bytes(&file).unwrap());
         assert_eq!(decode(1).unwrap().cardinality(), 26);
         let err = decode(0).err().unwrap();
-        assert!(err.to_string().contains("CRC"), "{err}");
+        assert!(err.innermost_layer().to_string().contains("CRC"), "{err:#}");
 
         let err = read_footer(&puffin(&[&FRAMED], &json, true)).err().unwrap();
         assert!(
@@ -267,7 +267,7 @@ mod tests {
             ),
         ] {
             let err = decode(blob).err().unwrap();
-            assert!(err.to_string().contains(msg), "{msg}: {err}");
+            assert!(format!("{err:#}").contains(msg), "{msg}: {err:#}");
         }
     }
 }

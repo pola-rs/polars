@@ -986,7 +986,7 @@ pub fn try_rewrite_join_type(
         candidate.args.how = new_join_type.clone();
         candidate.args.coalesce = coalesce;
         match det_join_schema(schema_left, schema_right, &candidate) {
-            Err(PolarsError::Duplicate(_)) => return Ok(None),
+            Err(e) if e.kind() == PolarsErrorKind::Duplicate => return Ok(None),
             result => Some(result?),
         }
     } else {

@@ -136,14 +136,13 @@ mod memory_mapped_hidden {
 }
 
 fn check_mmap_err(err: PolarsError) -> PolarsResult<()> {
-    if let PolarsError::ComputeError(s) = &err {
-        if s.as_ref() == "memory_map can only be done on uncompressed IPC files" {
-            eprintln!(
-                "Could not memory_map compressed IPC file, defaulting to normal read. \
+    if err.innermost_layer().to_string() == "memory_map can only be done on uncompressed IPC files"
+    {
+        eprintln!(
+            "Could not memory_map compressed IPC file, defaulting to normal read. \
                 Toggle off 'memory_map' to silence this warning."
-            );
-            return Ok(());
-        }
+        );
+        return Ok(());
     }
     Err(err)
 }

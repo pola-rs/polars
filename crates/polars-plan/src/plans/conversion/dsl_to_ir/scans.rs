@@ -2252,7 +2252,7 @@ impl SourcesToFileInfo {
                             },
                         ))
                     }
-                    .context(failed_here!(parquet scan))?
+                    .operation(failed_here!(parquet scan))?
                 }
             },
             #[cfg(feature = "ipc")]
@@ -2288,7 +2288,7 @@ impl SourcesToFileInfo {
                     },
                 ))
             }
-            .context(failed_here!(ipc scan))?,
+            .operation(failed_here!(ipc scan))?,
             #[cfg(feature = "csv")]
             FileScanDsl::Csv { mut options } => {
                 let mut file_info = if let Some(schema) = options.schema.clone() {
@@ -2327,7 +2327,7 @@ impl SourcesToFileInfo {
 
                 PolarsResult::Ok((file_info, FileScanIR::Csv { options }))
             }
-            .context(failed_here!(csv scan))?,
+            .operation(failed_here!(csv scan))?,
             #[cfg(feature = "json")]
             FileScanDsl::NDJson { options } => {
                 let mut file_info = if let Some(schema) = options.schema.clone() {
@@ -2364,7 +2364,7 @@ impl SourcesToFileInfo {
 
                 PolarsResult::Ok((file_info, FileScanIR::NDJson { options }))
             }
-            .context(failed_here!(ndjson scan))?,
+            .operation(failed_here!(ndjson scan))?,
             #[cfg(feature = "python")]
             FileScanDsl::PythonDataset { dataset_object } => async {
                 if crate::dsl::DATASET_PROVIDER_VTABLE.get().is_none() {
@@ -2375,13 +2375,13 @@ impl SourcesToFileInfo {
                 dataset_file_info(dataset, schema, unified_scan_args, exact_row_count).await
             }
             .await
-            .context(failed_here!(python dataset scan))?,
+            .operation(failed_here!(python dataset scan))?,
             FileScanDsl::TableDataset { table } => {
                 let dataset = Dataset::Table(Arc::clone(&table));
                 let schema = move || Ok(table.open()?.schema());
                 dataset_file_info(dataset, schema, unified_scan_args, exact_row_count)
                     .await
-                    .context(failed_here!(table scan))?
+                    .operation(failed_here!(table scan))?
             },
             #[cfg(feature = "scan_lines")]
             FileScanDsl::Lines { name } => {

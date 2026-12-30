@@ -76,7 +76,7 @@ impl TableMetadata {
         file.bytes()
             .ok_or_else(|| polars_err!(ComputeError: "the planner did not read the file"))
             .and_then(|bytes| Self::parse(bytes, MAX_METADATA_BYTES))
-            .map_err(|e| e.wrap_msg(|msg| format!("{msg}: {}", file.location())))
+            .map_err(|e| in_file(e, file))
     }
 
     fn parse(bytes: &[u8], limit: u64) -> PolarsResult<Self> {
@@ -155,7 +155,11 @@ fn check_is_table(metadata: &TableMetadata) -> PolarsResult<()> {
 pub(crate) fn view_error(file: &MetadataFile) -> Option<PolarsError> {
     let metadata = parse_metadata(file.bytes()?, MAX_METADATA_BYTES).ok()?;
     let error = check_is_table(&metadata).err()?;
-    Some(error.wrap_msg(|msg| format!("{msg}: {}", file.location())))
+    Some(in_file(error, file))
+}
+
+fn in_file(error: PolarsError, file: &MetadataFile) -> PolarsError {
+    error.context(format!("could not read {}", file.location()))
 }
 
 fn parse_mapping(json: &str) -> Result<FieldNames, String> {

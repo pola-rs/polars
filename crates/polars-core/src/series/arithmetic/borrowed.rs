@@ -506,7 +506,7 @@ pub fn _struct_arithmetic<F: FnMut(&Series, &Series) -> PolarsResult<Series>>(
             Ok(rhs.try_apply_fields(|rhs| func(s, rhs))?.into_series())
         },
         _ => {
-            let len = broadcast_len([s, rhs]).context("struct arithmetic")?;
+            let len = broadcast_len([s, rhs]).operation("struct arithmetic")?;
             let s = s.broadcast_to(len)?;
             let rhs = rhs.broadcast_to(len)?;
 

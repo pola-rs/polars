@@ -80,10 +80,7 @@ pub fn to_rust_df(
             .filter_map(|(k, v)| (v > 1).then_some(k))
             .collect();
 
-        PyPolarsErr::Polars(PolarsError::Duplicate(
-            format!("column appears more than once; names must be unique: {duplicate_fields:?}")
-                .into(),
-        ))
+        PyPolarsErr::Polars(polars_err!(Duplicate: "column appears more than once; names must be unique: {duplicate_fields:?}"))
     })?;
 
     if rb.is_empty() {

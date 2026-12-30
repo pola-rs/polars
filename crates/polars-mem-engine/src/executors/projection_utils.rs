@@ -331,7 +331,7 @@ pub(super) fn check_expand_literals(
                     name. If this is the case, try renaming the columns with \
                     `.alias(\"new_name\")` to avoid duplicate column names."
                 );
-                return Err(PolarsError::Duplicate(msg.into()));
+                return Err(polars_err!(Duplicate: msg));
             }
         }
     }

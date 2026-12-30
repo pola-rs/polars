@@ -32,9 +32,8 @@ pub fn ensure_scalar_arguments(node: Node, arena: &Arena<AExpr>) -> PolarsResult
     let mut inputs: UnitVec<Node> = unitvec![];
     while let Some((node, struct_field)) = stack.pop() {
         let aexpr = arena.get(node);
-        ensure_node_scalar_arguments(aexpr, arena, struct_field).map_err(|e| {
-            e.with_expr_context(ExprIRDisplay::display_node(node, arena).to_string().into())
-        })?;
+        ensure_node_scalar_arguments(aexpr, arena, struct_field)
+            .map_err(|e| e.with_expression(ExprIRDisplay::display_node(node, arena).to_string()))?;
 
         match aexpr {
             AExpr::Eval { evaluation, .. } => {

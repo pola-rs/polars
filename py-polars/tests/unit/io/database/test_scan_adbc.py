@@ -18,6 +18,7 @@ import pytest
 
 import polars as pl
 from polars.testing import assert_frame_equal
+from tests.unit.conftest import full_error_text
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -110,7 +111,7 @@ def test_adbc_redacts_rejected_credentials(edge_db: str) -> None:
         pl.scan_database(
             "t", edge_db, driver="adbc", connect_options={"password": "s3cr3t-pw"}
         ).collect()
-    assert "s3cr3t-pw" not in str(e.value)
+    assert "s3cr3t-pw" not in full_error_text(e.value)
 
 
 def test_adbc_rejects_driver_manager_arguments(edge_db: str) -> None:

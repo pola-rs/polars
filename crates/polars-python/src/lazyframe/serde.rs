@@ -3,6 +3,7 @@ use std::io::{BufReader, BufWriter, Read};
 use pyo3::prelude::*;
 
 use super::PyLazyFrame;
+use crate::error::polars_err_as;
 use crate::exceptions::ComputeError;
 use crate::file::get_file_like;
 use crate::prelude::*;
@@ -27,7 +28,7 @@ impl PyLazyFrame {
         let plan = self.ldf.read().logical_plan.clone();
         py.enter_polars(|| {
             plan.serialize_json_into(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(polars_err_as::<ComputeError>)
         })
     }
 
@@ -61,8 +62,7 @@ impl PyLazyFrame {
         let json = unsafe { std::mem::transmute::<&'_ str, &'static str>(json.as_str()) };
 
         let lp = py.enter_polars(|| {
-            DslPlan::deserialize_json_from_str(json)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+            DslPlan::deserialize_json_from_str(json).map_err(polars_err_as::<ComputeError>)
         })?;
         Ok(LazyFrame::from(lp).into())
     }

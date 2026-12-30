@@ -51,7 +51,7 @@ use pyo3::pybacked::PyBackedStr;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{IntoPyDict, PyDict, PyList, PyMapping, PySequence, PyString, PyTuple};
 
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::expr::PyExpr;
 use crate::file::{PythonScanSourceInput, get_python_scan_source_input};
 #[cfg(feature = "object")]
@@ -1207,8 +1207,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<ApproxQuantileMethod> {
 
     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         let s = ob.extract::<PyBackedStr>()?;
-        let parsed =
-            ApproxQuantileMethod::from_str(&s).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let parsed = ApproxQuantileMethod::from_str(&s).map_err(polars_err_as::<PyValueError>)?;
         Ok(Wrap(parsed))
     }
 }

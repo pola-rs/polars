@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 import polars as pl
+from tests.unit.conftest import full_error_text
 from tests.unit.io.database._scan_corpus import EDGE_SCHEMA, planned_sql
 
 pytest.importorskip("polars_database")
@@ -496,7 +497,7 @@ def test_secrets_absent(
         with pytest.raises(Exception) as exc:
             lf.collect()
     out, err = capfd.readouterr()
-    assert SECRET not in str(exc.value)
+    assert SECRET not in full_error_text(exc.value)
     assert SECRET not in out + err
 
 
@@ -513,7 +514,7 @@ def test_secret_from_credential_provider_absent(
     with pl.Config(verbose=True), pytest.raises(Exception) as exc:
         lf.collect()
     out, err = capfd.readouterr()
-    assert SECRET not in str(exc.value) + out + err
+    assert SECRET not in full_error_text(exc.value) + out + err
 
 
 def test_plan_with_password_hides_it() -> None:

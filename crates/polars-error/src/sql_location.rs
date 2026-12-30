@@ -1,5 +1,3 @@
-use std::fmt::Write;
-
 /// A position in SQL text, counted from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SqlPosition {
@@ -102,33 +100,25 @@ impl SqlLocation {
         }
     }
 
-    pub(crate) fn write_after_message(&self, out: &mut String) {
+    /// The location as text for users. `None` for a statement without text.
+    pub(crate) fn note(&self) -> Option<String> {
         let SqlPosition { line, column } = self.start;
-        match &self.kind {
+        Some(match &self.kind {
             SqlLocationKind::Exact if !self.line.is_empty() => {
                 let (excerpt, caret) = excerpt(&self.line, column.saturating_sub(1) as usize);
                 let label = format!("LINE {line}: ");
                 let indent = " ".repeat(label.len() + caret);
-                write!(
-                    out,
-                    "\n\nSQL at line {line}, column {column}:\n{label}{excerpt}\n{indent}^"
-                )
+                format!("SQL at line {line}, column {column}:\n{label}{excerpt}\n{indent}^")
             },
-            SqlLocationKind::Exact => write!(out, "\n\nSQL at line {line}, column {column}."),
-            SqlLocationKind::Clause(clause) => write!(
-                out,
-                "\n\nIn the {clause} clause at line {line}, column {column}."
-            ),
-            SqlLocationKind::Statement if self.line.is_empty() => Ok(()),
+            SqlLocationKind::Exact => format!("SQL at line {line}, column {column}."),
+            SqlLocationKind::Clause(clause) => {
+                format!("In the {clause} clause at line {line}, column {column}.")
+            },
+            SqlLocationKind::Statement if self.line.is_empty() => return None,
             SqlLocationKind::Statement => {
-                write!(
-                    out,
-                    "\n\nIn the SQL statement: {}",
-                    excerpt(&self.line, 0).0
-                )
+                format!("In the SQL statement: {}", excerpt(&self.line, 0).0)
             },
-        }
-        .unwrap()
+        })
     }
 }
 

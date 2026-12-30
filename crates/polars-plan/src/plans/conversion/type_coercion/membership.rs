@@ -138,8 +138,8 @@ See https://github.com/pola-rs/polars/issues/22149 for more information."
 
     let type_left_materialized = type_left.materialize_unknown(false)?;
     let Some(type_other_inner) = type_other.inner_dtype() else {
-        polars_bail!(InvalidOperation: "'{op}' cannot check for {type_left_materialized:?} values in {type_other:?} data.\n\
-        Hint: container dtype ({type_other:?}) must be nested{}", map_hint(form, &type_other, None));
+        let err = polars_err!(InvalidOperation: "'{op}' cannot check for {type_left_materialized:?} values in {type_other:?} data.").with_hint(format!("container dtype ({type_other:?}) must be nested"));
+        return Err(with_map_hint(err, form, &type_other, None));
     };
 
     resolve_needle(
@@ -149,12 +149,7 @@ See https://github.com/pola-rs/polars/issues/22149 for more information."
         op,
         &type_other,
     )
-    .map_err(
-        |err| match map_hint(form, &type_other, Some(type_other_inner)) {
-            "" => err,
-            hint => err.wrap_msg(|msg| format!("{msg}{hint}")),
-        },
-    )
+    .map_err(|err| with_map_hint(err, form, &type_other, Some(type_other_inner)))
 }
 
 /// Resolve membership compatibility and coercion from operand dtypes alone.
@@ -167,14 +162,14 @@ fn resolve_needle(
 ) -> PolarsResult<Option<IsInTypeCoercionResult>> {
     use IsInTypeCoercionResult as R;
 
-    let fail = |hint: &str| -> PolarsError {
+    let fail = |detail: &str| -> PolarsError {
         match container {
             Container::Sequence => polars_err!(
-                InvalidOperation: "'{op}' cannot check for {needle:?} values in {container_dtype:?} data{hint}",
+                InvalidOperation: "'{op}' cannot check for {needle:?} values in {container_dtype:?} data{detail}",
             ),
             #[cfg(feature = "dtype-map")]
             Container::Map => polars_err!(
-                InvalidOperation: "'{op}' cannot look up a {needle:?} key in a Map with {element:?} keys{hint}",
+                InvalidOperation: "'{op}' cannot look up a {needle:?} key in a Map with {element:?} keys{detail}",
             ),
         }
     };
@@ -209,15 +204,15 @@ fn resolve_needle(
                 Container::Sequence => {
                     // We disabled lossy coercion of the operands in 2.0.
                     let lossy_supertype = try_get_supertype(n, e)?;
-                    fail(&format!(
-                        ".\nHint: Before version 2.0, Polars would perform this check by lossily \
+                    fail("").with_hint(format!(
+                        "Before version 2.0, Polars would perform this check by lossily \
                         coercing the operands to {lossy_supertype:?}. However, since Polars 2.0, \
                         for '{op}' it is required to explicitly cast (one of) the operands to a \
                         compatible type."
                     ))
                 },
                 #[cfg(feature = "dtype-map")]
-                Container::Map => fail(&format!("\nHint: cast the key to {e:?} first.")),
+                Container::Map => fail("").with_hint(format!("cast the key to {e:?} first.")),
             });
         },
 
@@ -244,10 +239,11 @@ fn resolve_needle(
 
         (DataType::Datetime(needle_unit, needle_tz), DataType::Datetime(unit, tz)) => {
             if needle_tz.is_some() != tz.is_some() {
-                return Err(fail(
-                    ", as one is time-zone-aware and the other is not\n\
-                    Hint: use `dt.replace_time_zone` to give both sides a time zone, or neither.",
-                ));
+                return Err(
+                    fail(", as one is time-zone-aware and the other is not").with_hint(
+                        "use `dt.replace_time_zone` to give both sides a time zone, or neither.",
+                    ),
+                );
             }
             // Instants compare across zones. The kernel compares physical values, and a Map key
             // must match the stored dtype exactly; the cast keeps the instant either way.
@@ -315,19 +311,20 @@ fn with_inner(container: &DataType, inner: DataType) -> DataType {
 
 /// Point an `is_in` on a Map at the Map namespace.
 #[cfg(feature = "is_in")]
-fn map_hint(
+fn with_map_hint(
+    err: PolarsError,
     form: MembershipForm,
     container: &DataType,
     element: Option<&DataType>,
-) -> &'static str {
+) -> PolarsError {
     #[cfg(feature = "dtype-map")]
     if !form.is_contains()
         && (matches!(container, DataType::Map(..)) || matches!(element, Some(DataType::Map(..))))
     {
-        return "\nHint: use `map.contains_key` to search a Map by its keys.";
+        return err.with_hint("use `map.contains_key` to search a Map by its keys");
     }
     let _ = (form, container, element);
-    ""
+    err
 }
 
 /// Apply membership or Map lookup casts chosen by `resolve`.

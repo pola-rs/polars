@@ -6,7 +6,7 @@ use polars_io::mmap::ReaderBytes;
 use pyo3::prelude::*;
 
 use super::PyDataFrame;
-use crate::error::PyPolarsErr;
+use crate::error::{PyPolarsErr, polars_err_as};
 use crate::exceptions::ComputeError;
 use crate::file::{get_file_like, get_mmap_bytes_reader};
 use crate::utils::EnterPolarsExt;
@@ -44,7 +44,7 @@ impl PyDataFrame {
             self.df
                 .read()
                 .serialize_into_json(&mut writer)
-                .map_err(|err| ComputeError::new_err(err.to_string()))
+                .map_err(polars_err_as::<ComputeError>)
         })
     }
 
@@ -57,8 +57,8 @@ impl PyDataFrame {
         py.enter_polars(move || {
             let mmap_read: ReaderBytes = (&mut mmap_bytes_r).into();
             let bytes = mmap_read.deref();
-            let df = DataFrame::deserialize_from_json(bytes)
-                .map_err(|err| ComputeError::new_err(err.to_string()))?;
+            let df =
+                DataFrame::deserialize_from_json(bytes).map_err(polars_err_as::<ComputeError>)?;
             PyResult::Ok(df.into())
         })
     }

@@ -486,7 +486,7 @@ impl RestCatalog {
                     Some(e) => {
                         format!(
                             " Loading them again failed: {}",
-                            self.without_login(&e.to_string(), sent)
+                            self.without_login(&format!("{e:#}"), sent)
                         )
                     },
                     None if identity.is_current() => String::new(),

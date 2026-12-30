@@ -1,6 +1,5 @@
-use std::fmt::Display;
+use std::fmt::{Display, Write};
 use std::ops::Range;
-use std::sync::Arc;
 use std::time::Instant;
 
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
@@ -11,7 +10,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use polars_buffer::Buffer;
 use polars_core::config;
 use polars_core::prelude::{InitHashMaps, PlHashMap};
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::{PolarsError, PolarsResult, find_cause};
 use polars_utils::pl_path::PlRefPath;
 use tokio::io::AsyncWriteExt;
 
@@ -91,6 +90,18 @@ pub fn io_error_kind_from_source(error: &(dyn std::error::Error + 'static)) -> s
 
 impl From<PolarsObjectStoreError> for std::io::Error {
     fn from(value: PolarsObjectStoreError) -> Self {
+        // An error of a credential provider keeps its kind, its attachments and its message.
+        if let Some(error) = find_cause::<PolarsError>(&value.source) {
+            let store = match &value.source {
+                object_store::Error::Generic { store, .. } => *store,
+                _ => "request",
+            };
+            let mut message = format!("object-store error: {store} failed");
+            if !value.base_url.as_str().is_empty() {
+                write!(message, " (path: {})", value.base_url).unwrap();
+            }
+            return error.clone().context(message).into();
+        }
         let kind = object_store_error_kind(&value.source);
         std::io::Error::new(kind, value)
     }
@@ -98,10 +109,7 @@ impl From<PolarsObjectStoreError> for std::io::Error {
 
 impl From<PolarsObjectStoreError> for PolarsError {
     fn from(value: PolarsObjectStoreError) -> Self {
-        PolarsError::IO {
-            error: Arc::new(value.into()),
-            msg: None,
-        }
+        std::io::Error::from(value).into()
     }
 }
 
@@ -216,12 +224,9 @@ mod inner {
                         .await
                         .map_err(|e| {
                             let url = self.inner.builder.path();
-                            e.wrap_msg(|e| {
-                                format!(
-                                    "attempt to rebuild object store failed: {e} \
-                                     (store built for: {url})"
-                                )
-                            })
+                            e.context(format!(
+                                "attempt to rebuild object store failed (store built for: {url})"
+                            ))
                         })?;
             }
 
@@ -263,7 +268,7 @@ mod inner {
                 let store = self.rebuild_inner(&store).await.map_err(|e| {
                     // The failing request first, then the rebuild error.
                     let orig_err = self.error_context(path).attach_err_info(orig_err);
-                    e.wrap_msg(|e| format!("{orig_err}; {e}"))
+                    e.context(format!("{:#}", PolarsError::from(orig_err)))
                 })?;
                 Cow::Owned(store)
             } else {
@@ -279,13 +284,12 @@ mod inner {
                 {
                     // Note: This error is intended for Python audiences. The logic for retrieving
                     // these keys exist only on the Python side.
-                    e.wrap_msg(|e| {
-                        format!(
-                            "{e}; note: if you are using Python, consider setting \
-POLARS_AUTO_USE_AZURE_STORAGE_ACCOUNT_KEY=1 if you would like polars to try to retrieve \
-and use the storage account keys from Azure CLI to authenticate"
-                        )
-                    })
+                    e.with_hint(
+                        "if you are using Python, consider setting \
+                        POLARS_AUTO_USE_AZURE_STORAGE_ACCOUNT_KEY=1 if you would like polars to \
+                        try to retrieve and use the storage account keys from Azure CLI to \
+                        authenticate",
+                    )
                 } else {
                     e
                 }
@@ -696,7 +700,7 @@ impl PolarsObjectStore {
 
                     if config::verbose() {
                         eprintln!(
-                            "[PolarsObjectStore]: suffix range request rejected ({e}), \
+                            "[PolarsObjectStore]: suffix range request rejected ({e:#}), \
                             falling back to head + range request"
                         );
                     }
@@ -927,7 +931,7 @@ impl PolarsObjectStore {
 /// Whether the error is about the suffix range rather than the object. Azure rejects them
 /// client-side, backends ignoring the header answer 200 instead of 206, strict ones answer 416.
 fn is_suffix_range_rejection(err: &PolarsError) -> bool {
-    let msg = err.to_string();
+    let msg = format!("{err:#}");
 
     msg.contains("does not support suffix range requests")
         || msg.contains("Received non-partial response")

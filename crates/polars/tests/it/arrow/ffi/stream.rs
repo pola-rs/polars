@@ -1,7 +1,7 @@
 use polars_arrow::array::*;
 use polars_arrow::datatypes::Field;
 use polars_arrow::ffi;
-use polars_error::{PolarsError, PolarsResult};
+use polars_error::{PolarsErrorKind, PolarsResult};
 
 fn _test_round_trip(arrays: Vec<Box<dyn Array>>) -> PolarsResult<()> {
     let field = Field::new("a".into(), arrays[0].dtype().clone(), true);
@@ -38,7 +38,7 @@ fn stream_reader_try_new_invalid_argument_error_on_released_stream() {
     let reader = unsafe { ffi::ArrowArrayStreamReader::try_new(released_stream) };
     // poor man's assert_matches:
     match reader {
-        Err(PolarsError::InvalidOperation(_)) => {},
+        Err(e) if e.kind() == PolarsErrorKind::InvalidOperation => {},
         _ => panic!("ArrowArrayStreamReader::try_new did not return an InvalidArgumentError"),
     }
 }

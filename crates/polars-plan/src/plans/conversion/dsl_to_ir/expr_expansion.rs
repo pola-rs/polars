@@ -287,7 +287,7 @@ fn expand_expression_rec(
     opt_flags: &mut OptFlags,
 ) -> PolarsResult<usize> {
     expand_expression_rec_inner(expr, ignored_selector_columns, schema, out, opt_flags)
-        .map_err(|e| e.with_expr_context(expr.to_string().into()))
+        .map_err(|e| e.with_expression(expr.to_string()))
 }
 
 fn expand_expression_rec_inner(

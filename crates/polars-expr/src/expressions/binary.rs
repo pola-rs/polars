@@ -81,7 +81,7 @@ fn try_apply_struct_numeric_operator(
         _ => return None,
     };
     Some((|| {
-        let len = broadcast_len([struct_column, numeric]).context("struct arithmetic")?;
+        let len = broadcast_len([struct_column, numeric]).operation("struct arithmetic")?;
         let struct_column = struct_column.broadcast_to(len)?;
         let mut cast_cache: PlHashMap<DataType, Column> = PlHashMap::new();
         let mut out = struct_column

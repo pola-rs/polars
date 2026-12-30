@@ -131,8 +131,6 @@ fn scatter_impl(
             let values = values.str()?;
             ca.scatter(idx, values.iter())
         },
-        _ => Err(PolarsError::ComputeError(
-            format!("not yet implemented for dtype: {logical_dtype}").into(),
-        )),
+        _ => Err(polars_err!(ComputeError: "not yet implemented for dtype: {logical_dtype}")),
     }
 }

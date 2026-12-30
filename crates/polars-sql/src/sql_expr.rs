@@ -73,9 +73,9 @@ use crate::{SQLContext, col, struct_field, unique_column_name};
 #[inline]
 #[cold]
 #[must_use]
-/// Convert a Display-able error to PolarsError::SQLInterface
+/// An SQL interface error with the text of `err`.
 pub fn to_sql_interface_err(err: impl Display) -> PolarsError {
-    PolarsError::SQLInterface(err.to_string().into())
+    polars_err!(SQLInterface: err.to_string())
 }
 
 /// The time travel clauses taken out of a query before it is parsed, which sqlparser does not

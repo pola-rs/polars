@@ -199,17 +199,12 @@ where
     use polars_error::to_compute_err;
     use polars_utils::error::TruncateErrorDetail;
 
-    serde_json::from_slice(bytes)
-        .map_err(to_compute_err)
-        .map_err(|e| {
-            e.wrap_msg(|e| {
-                format!(
-                    "error decoding response: {}, response value: {}",
-                    e,
-                    TruncateErrorDetail(&String::from_utf8_lossy(bytes))
-                )
-            })
-        })
+    serde_json::from_slice(bytes).map_err(|e| {
+        to_compute_err(e).context(format!(
+            "error decoding response, response value: {}",
+            TruncateErrorDetail(&String::from_utf8_lossy(bytes))
+        ))
+    })
 }
 
 #[cfg(test)]

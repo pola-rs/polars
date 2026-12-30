@@ -7,7 +7,9 @@
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::ffi;
 use polars_core::prelude::*;
-use polars_error::{PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_error::{
+    PolarsError, PolarsErrorKind, PolarsResult, polars_bail, polars_ensure, polars_err,
+};
 pub use polars_io_ext_ffi::common::{ArrowSchema, FfiError, FfiErrorKind};
 #[cfg(feature = "io_plugin_ffi")]
 use polars_io_ext_ffi::{file_reader_v1, lazyframe_resolver_v1, registry};
@@ -37,30 +39,27 @@ pub fn lazyframe_resolver_v1(
 /// (an invalid operation error without the Python bindings).
 pub fn ffi_err_to_polars(e: FfiError, package: &str) -> PolarsError {
     let msg = e.message();
-    let kind = e.kind();
-    match kind {
-        FfiErrorKind::COLUMN_NOT_FOUND => PolarsError::ColumnNotFound(msg.into()),
-        FfiErrorKind::COMPUTE => PolarsError::ComputeError(msg.into()),
-        FfiErrorKind::INVALID_OPERATION => PolarsError::InvalidOperation(msg.into()),
+    let kind = match e.kind() {
+        FfiErrorKind::COLUMN_NOT_FOUND => PolarsErrorKind::ColumnNotFound,
+        FfiErrorKind::COMPUTE => PolarsErrorKind::ComputeError,
+        FfiErrorKind::INVALID_OPERATION => PolarsErrorKind::InvalidOperation,
         #[cfg(feature = "python")]
         FfiErrorKind::INVALID_INPUT => {
-            pyo3::exceptions::PyValueError::new_err(msg.to_string()).into()
+            return pyo3::exceptions::PyValueError::new_err(msg.to_string()).into();
         },
         #[cfg(not(feature = "python"))]
-        FfiErrorKind::INVALID_INPUT => PolarsError::InvalidOperation(msg.into()),
-        FfiErrorKind::SCHEMA_MISMATCH => PolarsError::SchemaMismatch(msg.into()),
-        FfiErrorKind::SHAPE_MISMATCH => PolarsError::ShapeMismatch(msg.into()),
-        FfiErrorKind::NO_DATA => PolarsError::NoData(msg.into()),
-        FfiErrorKind::OUT_OF_BOUNDS => PolarsError::OutOfBounds(msg.into()),
-        FfiErrorKind::DUPLICATE => PolarsError::Duplicate(msg.into()),
-        FfiErrorKind::SQL_INTERFACE => PolarsError::SQLInterface(msg.into()),
-        FfiErrorKind::SQL_SYNTAX => PolarsError::SQLSyntax(msg.into()),
-        FfiErrorKind::IO => PolarsError::IO {
-            error: std::sync::Arc::new(std::io::Error::other(msg)),
-            msg: None,
-        },
-        kind => polars_err!(ComputeError: "{package} ({}): {msg}", kind.name()),
-    }
+        FfiErrorKind::INVALID_INPUT => PolarsErrorKind::InvalidOperation,
+        FfiErrorKind::SCHEMA_MISMATCH => PolarsErrorKind::SchemaMismatch,
+        FfiErrorKind::SHAPE_MISMATCH => PolarsErrorKind::ShapeMismatch,
+        FfiErrorKind::NO_DATA => PolarsErrorKind::NoData,
+        FfiErrorKind::OUT_OF_BOUNDS => PolarsErrorKind::OutOfBounds,
+        FfiErrorKind::DUPLICATE => PolarsErrorKind::Duplicate,
+        FfiErrorKind::SQL_INTERFACE => PolarsErrorKind::SQLInterface,
+        FfiErrorKind::SQL_SYNTAX => PolarsErrorKind::SQLSyntax,
+        FfiErrorKind::IO => return std::io::Error::other(msg).into(),
+        kind => return polars_err!(ComputeError: "{package} ({}): {msg}", kind.name()),
+    };
+    PolarsError::new(kind, msg.to_string())
 }
 
 /// Imports an Arrow struct schema from a plugin as a schema.
@@ -79,4 +78,47 @@ pub fn import_struct_schema(schema: ArrowSchema, package: &str) -> PolarsResult<
         )
     };
     Schema::try_from_iter_check_duplicates(fields.iter().map(Field::try_from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_error_keeps_kind() {
+        for (ffi, kind) in [
+            (
+                FfiErrorKind::COLUMN_NOT_FOUND,
+                PolarsErrorKind::ColumnNotFound,
+            ),
+            (FfiErrorKind::COMPUTE, PolarsErrorKind::ComputeError),
+            (
+                FfiErrorKind::INVALID_OPERATION,
+                PolarsErrorKind::InvalidOperation,
+            ),
+            (
+                FfiErrorKind::SCHEMA_MISMATCH,
+                PolarsErrorKind::SchemaMismatch,
+            ),
+            (FfiErrorKind::SHAPE_MISMATCH, PolarsErrorKind::ShapeMismatch),
+            (FfiErrorKind::NO_DATA, PolarsErrorKind::NoData),
+            (FfiErrorKind::OUT_OF_BOUNDS, PolarsErrorKind::OutOfBounds),
+            (FfiErrorKind::DUPLICATE, PolarsErrorKind::Duplicate),
+            (FfiErrorKind::SQL_INTERFACE, PolarsErrorKind::SQLInterface),
+            (FfiErrorKind::SQL_SYNTAX, PolarsErrorKind::SQLSyntax),
+            (
+                FfiErrorKind::IO,
+                PolarsErrorKind::IO(std::io::ErrorKind::Other),
+            ),
+        ] {
+            let error = ffi_err_to_polars(FfiError::new(ffi, "x".to_string()), "plugin");
+            assert_eq!((error.kind(), error.to_string().as_str()), (kind, "x"));
+        }
+        let error = ffi_err_to_polars(
+            FfiError::new(FfiErrorKind::OTHER, "x".to_string()),
+            "plugin",
+        );
+        assert_eq!(error.kind(), PolarsErrorKind::ComputeError);
+        assert!(error.to_string().starts_with("plugin ("), "{error}");
+    }
 }

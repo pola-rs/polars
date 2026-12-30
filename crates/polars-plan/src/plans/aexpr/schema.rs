@@ -44,7 +44,7 @@ impl AExpr {
     pub fn to_field_impl(&self, ctx: &ToFieldContext) -> PolarsResult<Field> {
         self.to_field_impl_inner(ctx).map_err(|e| {
             let expr = ExprIRDisplay::display_aexpr(self, ctx.arena).to_string();
-            e.with_expr_context(expr.into())
+            e.with_expression(expr)
         })
     }
 
@@ -129,7 +129,7 @@ impl AExpr {
                 };
                 fields
                     .get_field(name)
-                    .ok_or_else(|| PolarsError::StructFieldNotFound(name.to_string().into()))
+                    .ok_or_else(|| polars_err!(StructFieldNotFound: name.to_string()))
             },
             Literal(sv) => Ok(match sv {
                 LiteralValue::Series(s) => s.field().into_owned(),
