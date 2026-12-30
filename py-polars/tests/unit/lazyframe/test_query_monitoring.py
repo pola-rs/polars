@@ -377,12 +377,15 @@ def test_metrics_handle_snapshot() -> None:
     snap = msgpack.unpackb(handle.snapshot_query_metrics(), raw=False)
 
     # An in-memory source does no IO.
-    assert snap["query"] == {
+    query = snap["query"]
+    wall_time_ns = query.pop("wall_time_ns")
+    assert query == {
         "io_total_active_ns": 0,
         "io_rx_active_ns": 0,
         "io_tx_active_ns": 0,
         "num_threads": pl.thread_pool_size(),
     }
+    assert wall_time_ns > 0
 
     rows = snap["nodes"]
     assert isinstance(rows, list)
@@ -391,6 +394,11 @@ def test_metrics_handle_snapshot() -> None:
     assert expected_keys <= set(rows[0].keys())
     assert any(r["done"] for r in rows)
     assert sum(r["rows_sent"] for r in rows) > 0
+
+    active = [r for r in rows if r["first_active_ns"] is not None]
+    assert len(active) > 0
+    for r in active:
+        assert r["first_active_ns"] <= r["last_active_ns"] <= wall_time_ns
 
 
 def test_metrics_handle_snapshot_in_memory_engine() -> None:
@@ -410,6 +418,7 @@ def test_metrics_handle_snapshot_in_memory_engine() -> None:
             "io_rx_active_ns": 0,
             "io_tx_active_ns": 0,
             "num_threads": 0,
+            "wall_time_ns": 0,
         },
         "nodes": [],
     }

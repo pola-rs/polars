@@ -152,8 +152,11 @@ pub trait Runnable<M>: Send + Sync {
     /// Gives the metadata for this task.
     fn metadata(&self) -> &M;
 
-    /// Runs a task, and returns true if the task is done.
-    fn run(self: Arc<Self>) -> bool;
+    /// Runs a task.
+    ///
+    /// `on_polled` is called with whether the task is done after its future was polled, while
+    /// the task is locked: before it can be polled again or joined.
+    fn run(self: Arc<Self>, on_polled: Option<&dyn Fn(bool)>);
 
     /// Schedules this task.
     fn schedule(self: Arc<Self>);
@@ -171,9 +174,10 @@ where
         &self.metadata
     }
 
-    fn run(self: Arc<Self>) -> bool {
+    fn run(self: Arc<Self>, on_polled: Option<&dyn Fn(bool)>) {
         let mut data = self.data.lock();
 
+        let mut polled = false;
         let poll_result = match &mut *data {
             TaskData::Polling(future, waker) => {
                 self.state.start_running();
@@ -182,12 +186,18 @@ where
                 let mut ctx = Context::from_waker(waker);
                 catch_unwind(AssertUnwindSafe(|| {
                     try_raise_polars_abort();
+                    polled = true;
                     fut.poll(&mut ctx)
                 }))
             },
-            TaskData::Cancelled => return true,
+            TaskData::Cancelled => return,
             _ => unreachable!("invalid TaskData when polling"),
         };
+        if !polled {
+            self.metadata.on_cancel();
+        } else if let Some(on_polled) = on_polled {
+            on_polled(!matches!(poll_result, Ok(Poll::Pending)));
+        }
 
         *data = match poll_result {
             Err(error) => TaskData::Panic(error),
@@ -198,13 +208,12 @@ where
                     let schedule = self.schedule;
                     (schedule)(self.into_dyn());
                 }
-                return false;
+                return;
             },
         };
 
         drop(data);
         self.join_waker.wake();
-        true
     }
 
     fn schedule(self: Arc<Self>) {

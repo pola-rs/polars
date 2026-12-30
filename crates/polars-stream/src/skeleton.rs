@@ -238,6 +238,7 @@ impl StreamingQuery {
             m.flush(&graph.pipes);
 
             let mut total_query_ns = 0;
+            let mut total_poll_ns = 0;
             let mut lines = Vec::new();
             for phys_node_key in phys_sm.keys() {
                 let Some(graph_node_key) = phys_to_graph.get(phys_node_key) else {
@@ -250,6 +251,17 @@ impl StreamingQuery {
                 let total_ns =
                     node_metrics.total_poll_time_ns + node_metrics.total_state_update_time_ns;
                 let total_time = Duration::from_nanos(total_ns);
+                let active = match node_metrics.poll_span_ns {
+                    Some((first, last)) => {
+                        let span_ns = last - first;
+                        format!(
+                            "active({:.2?}, threads={:.1}), ",
+                            Duration::from_nanos(span_ns),
+                            threads_busy(node_metrics.total_poll_time_ns, span_ns)
+                        )
+                    },
+                    None => String::new(),
+                };
                 let poll_time = Duration::from_nanos(node_metrics.total_poll_time_ns);
                 let update_time = Duration::from_nanos(node_metrics.total_state_update_time_ns);
                 let max_poll_time = Duration::from_nanos(node_metrics.max_poll_time_ns);
@@ -310,7 +322,7 @@ impl StreamingQuery {
 
                 lines.push(
                     (total_time, format!(
-                        "{name}: tot({total_time:.2?}), \
+                        "{name}: tot({total_time:.2?}), {active}\
                                  poll({poll_time:.2?}, n={total_polls}, max={max_poll_time:.2?}, stolen={perc_stolen:.1}%), \
                                  update({update_time:.2?}, n={total_updates}, max={max_update_time:.2?}), \
                                  recv(row={rows_received}, morsel={morsels_received}, max={max_received}), \
@@ -324,6 +336,7 @@ impl StreamingQuery {
                 );
 
                 total_query_ns += total_ns;
+                total_poll_ns += node_metrics.total_poll_time_ns;
             }
             lines.sort_by_key(|(tot, _)| Reverse(*tot));
 
@@ -333,8 +346,9 @@ impl StreamingQuery {
             let io_rx = Duration::from_nanos(query_metrics.io_rx_active_ns);
             let io_tx = Duration::from_nanos(query_metrics.io_tx_active_ns);
             let num_threads = query_metrics.num_threads;
+            let busy = threads_busy(total_poll_ns, query_metrics.wall_time_ns);
             eprintln!(
-                "Streaming query took {query_elapsed:.2?} ({total_query_time:.2?} CPU on {num_threads} threads, {io_total:.2?} IO active: {io_rx:.2?} rx, {io_tx:.2?} tx), detailed breakdown:"
+                "Streaming query took {query_elapsed:.2?} ({total_query_time:.2?} CPU on {num_threads} threads, {busy:.1} busy, {io_total:.2?} IO active: {io_rx:.2?} rx, {io_tx:.2?} tx), detailed breakdown:"
             );
             for (_tot, line) in lines {
                 eprintln!("{line}");
@@ -367,4 +381,12 @@ impl StreamingQuery {
             )),
         }
     }
+}
+
+/// The average number of threads that polled tasks during `wall_ns`.
+fn threads_busy(poll_ns: u64, wall_ns: u64) -> f64 {
+    if wall_ns == 0 {
+        return 0.0;
+    }
+    poll_ns as f64 / wall_ns as f64
 }
