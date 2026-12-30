@@ -901,6 +901,11 @@ def test_nested_array_literal_struct_values_fit_common_type(
         pl.sql(query, params=[fits, too_large], eager=True)
 
 
+def test_struct_literal_field_converts_to_common_type() -> None:
+    res = pl.sql("VALUES ({'x': ARRAY[1]}), ({'x': 'hi'})", eager=True)
+    assert res.rows() == [({"x": "[1]"},), ({"x": "hi"},)]
+
+
 def test_nested_array_literal_struct_with_added_field() -> None:
     params = [[{"a": 1}, None], [{"b": 2.5, "a": None}, {"b": None, "a": 1.5}]]
     res = pl.sql("SELECT ARRAY[?, ?] AS a", params=params, eager=True)

@@ -9,7 +9,6 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::ops::{ControlFlow, Div};
-use std::slice;
 
 use polars_compute::cast::temporal::{
     MICROSECONDS_IN_DAY, MILLISECONDS_IN_DAY, NANOSECONDS_IN_DAY,
@@ -4197,53 +4196,19 @@ fn series_from_typed_literals(
             return series_from_typed_literals(name, &values, aligned);
         },
     };
-    let s = Series::from_any_values_and_dtype(name, values, &dtype, false)?;
-    let n_null = values.iter().filter(|v| v.is_null()).count();
-    polars_ensure!(
-        s.null_count() == n_null && values.iter().all(|v| nested_values_fit(v, &dtype)),
-        SQLInterface: "literal values don't fit their common type {}", dtype
-    );
-    Ok(s)
+    series_of_common_dtype(name, values, &dtype)
 }
 
-/// Whether the values inside the nested literal `value` fit the common type `dtype`.
-fn nested_values_fit(value: &AnyValue, dtype: &DataType) -> bool {
-    let from = value.dtype();
-    if !dtype.is_nested() || value.is_null() || from == *dtype {
-        return true;
-    }
-    Series::from_any_values_and_dtype(PlSmallStr::EMPTY, slice::from_ref(value), &from, true)
-        .is_ok_and(|s| values_fit(&s, dtype))
-}
-
-/// Whether a cast of `s` to `dtype` keeps all values. Unlike in a strict cast, the structs of
-/// `dtype` can have more fields, in another order.
-fn values_fit(s: &Series, dtype: &DataType) -> bool {
-    if s.dtype() == dtype {
-        return true;
-    }
-    match (s.dtype(), dtype) {
-        (DataType::List(_), DataType::List(inner)) => {
-            // Only check the values that the lists hold.
-            let s = s.propagate_nulls().unwrap_or_else(|| s.clone());
-            let s = s.trim_lists_to_normalized_offsets().unwrap_or(s);
-            values_fit(&s.list().unwrap().get_inner(), inner)
-        },
-        (DataType::Struct(_), DataType::Struct(fields)) => {
-            let s = s.propagate_nulls().unwrap_or_else(|| s.clone());
-            s.struct_().unwrap().fields_as_series().iter().all(|s| {
-                fields
-                    .get(s.name())
-                    .is_some_and(|dtype| values_fit(s, dtype))
-            })
-        },
-        #[cfg(feature = "dtype-map")]
-        (DataType::Map(..), DataType::Map(..)) => values_fit(
-            s.map().unwrap().storage(),
-            &dtype.map_storage_dtype().unwrap(),
-        ),
-        _ => s.strict_cast(dtype).is_ok(),
-    }
+/// A Series of `dtype` of the literal `values`, raising if a value doesn't fit it.
+fn series_of_common_dtype(
+    name: PlSmallStr,
+    values: &[AnyValue],
+    dtype: &DataType,
+) -> PolarsResult<Series> {
+    let s = Series::from_any_values_and_dtype_checked(values, dtype).map_err(
+        |_| polars_err!(SQLInterface: "literal values don't fit their common type {}", dtype),
+    )?;
+    Ok(s.with_name(name))
 }
 
 /// The literal `value`, of type `from`, cast to `to` (see [`cast_time_zone`]).
@@ -4340,13 +4305,7 @@ fn series_of_literals(
         try_get_supertype(&acc, dtype)
     })?;
     let values: Vec<AnyValue> = values.into_iter().map(|(_, value)| value).collect();
-    let s = Series::from_any_values_and_dtype(name.into(), &values, &dtype, false)?;
-    let n_null = values.iter().filter(|v| v.is_null()).count();
-    polars_ensure!(
-        s.null_count() == n_null && values.iter().all(|v| nested_values_fit(v, &dtype)),
-        SQLInterface: "literal values don't fit their common type {}", dtype
-    );
-    Ok(s)
+    series_of_common_dtype(name.into(), &values, &dtype)
 }
 
 /// Refuse map keys that repeat, compared as the map compares them.
