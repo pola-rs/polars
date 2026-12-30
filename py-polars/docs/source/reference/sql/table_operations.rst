@@ -170,22 +170,24 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
         TYPE iceberg, URI '<address>'
         [, TOKEN '<token>'
          | , AUTHORIZATION_TYPE 'sigv4', SIGV4_SERVICE '<service>', SIGV4_REGION '<region>']
+        [, ACCESS_DELEGATION_MODE 'none']
     )
 
 * ``<warehouse>`` is the name of the warehouse in the catalog, or ``''`` for its default. With
   ``CATALOG 'default'``, ``''`` takes it from ``POLARS_ICEBERG_REST_WAREHOUSE`` if that is set.
 * ``URI`` is the address of the catalog, before ``/v1/config``.
 * ``CATALOG 'default'`` takes the address from ``POLARS_ICEBERG_REST_URI`` and the token, if the catalog
-  needs one, from ``POLARS_ICEBERG_REST_TOKEN``. The options ``AUTHORIZATION_TYPE``, ``SIGV4_SERVICE``
-  and ``SIGV4_REGION`` have a variable of this form too.
+  needs one, from ``POLARS_ICEBERG_REST_TOKEN``. The options ``AUTHORIZATION_TYPE``, ``SIGV4_SERVICE``,
+  ``SIGV4_REGION`` and ``ACCESS_DELEGATION_MODE`` have a variable of this form too.
 * ``TOKEN`` is for development and tests, as other programs may log the SQL text. Polars does not renew it.
 * ``AUTHORIZATION_TYPE 'sigv4'`` signs the requests with the AWS credentials of the environment or your
   profile, for Glue (``SIGV4_SERVICE 'glue'``) and S3 Tables (``'s3tables'``). The catalog
   sees your access key ID and session token, but not the secret key.
-* Storage credentials come from the environment, as for ``read_parquet`` in SQL. Those that the catalog
-  offers are not used yet.
+* Polars reads the tables with the storage credentials that the catalog sends, and renews them. If the
+  catalog sends none, or with ``ACCESS_DELEGATION_MODE 'none'``, they come from the environment, as for
+  ``read_parquet`` in SQL.
 * Credentials are sent over ``https``, or to this machine. ``POLARS_ICEBERG_REST_ALLOW_HTTP=true`` also
-  allows ``http``.
+  allows ``http``. The storage credentials of a catalog on ``http`` may go over ``http`` too.
 * Attach only catalogs that you trust: a catalog can name any file, also one on this machine.
 * Tables can only be read. Read a snapshot with ``FOR VERSION AS OF <snapshot id>``. Use
   :meth:`SQLContext.register_catalog` to write.

@@ -175,13 +175,16 @@ pub fn open_table(
     let PinnedTable::Iceberg {
         metadata_location,
         metadata,
+        cloud_options,
         storage_hint,
     } = table;
     let storage_hint = *storage_hint;
     // Such as the directory of the table.
     let may_be_directory =
         metadata.get().is_none() && !metadata_location.as_str().contains(".metadata.json");
-    let storage = match (&options.cloud_options, options.default_credential_provider) {
+    // Those of the catalog win over the default.
+    let cloud_options = (options.cloud_options.as_ref()).or(cloud_options.as_ref());
+    let storage = match (cloud_options, options.default_credential_provider) {
         (Some(cloud_options), _) => StorageOptions::Given(Some(Arc::new(cloud_options.clone()))),
         (None, None | Some(DefaultCredentialProvider::Disabled)) => StorageOptions::Given(None),
         (None, Some(provider @ DefaultCredentialProvider::Auto)) => {
@@ -230,10 +233,12 @@ pub fn open_table(
     }))
 }
 
-/// `e` with `hint` if it is an error of the storage.
+/// Adds `hint` to an error of the storage, unless the plugin did.
 fn with_storage_hint(e: PolarsError, hint: Option<&'static str>) -> PolarsError {
     match hint {
-        Some(hint) if matches!(e, PolarsError::IO { .. }) => e.with_hint(hint),
+        Some(hint) if matches!(e, PolarsError::IO { .. }) && !e.to_string().contains(hint) => {
+            e.with_hint(hint)
+        },
         _ => e,
     }
 }

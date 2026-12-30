@@ -454,7 +454,8 @@ impl VendedStorage {
                     (Some(region), _) => Some(region.clone()),
                     (None, Some(_)) => None,
                     // An error is not kept: the next query asks again.
-                    (None, None) => super::options::bucket_region(url, true).await?,
+                    (None, None) => (super::options::bucket_region(url, true).await)
+                        .map_err(|e| e.with_hint(self.hint))?,
                 };
                 if let Some(region) = &region {
                     polars_ensure!(

@@ -39,7 +39,7 @@ from tests.unit.io.test_iceberg import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from tests.unit.io.cloud.conftest import CountingS3
     from tests.unit.io.iceberg_rest import RestServer
@@ -90,6 +90,7 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServ
         "POLARS_ICEBERG_REST_AUTHORIZATION_TYPE",
         "POLARS_ICEBERG_REST_SIGV4_SERVICE",
         "POLARS_ICEBERG_REST_SIGV4_REGION",
+        "POLARS_ICEBERG_REST_ACCESS_DELEGATION_MODE",
         "AWS_PROFILE",
         "AWS_DEFAULT_PROFILE",
         "AWS_ROLE_ARN",
@@ -405,9 +406,14 @@ def test_offered_credentials(server: RestServer) -> None:
         "config": {"s3.access-key-id": SECRET, "s3.secret-access-key": SECRET},
         "storage-credentials": [{"prefix": "s3://", "config": {"x": SECRET}}],
     }
-    ctx = attached(server)
+    ctx = pl.SQLContext()
+    ctx.execute(
+        f"ATTACH 'w' AS c (TYPE iceberg, URI '{server.uri}', "
+        "ACCESS_DELEGATION_MODE 'none')"
+    )
     lf = ctx.execute("SELECT k FROM c.ns.t")
     assert lf.collect().item() == 1
+    assert "x-iceberg-access-delegation" not in server.headers[-1]
     assert "c.ns.t" in lf.explain(optimized=False)
     assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
     with pytest.raises(ComputeError, match=r"'c\.ns\.t' cannot be serialized"):
@@ -416,9 +422,198 @@ def test_offered_credentials(server: RestServer) -> None:
     location = gone.location().removeprefix("file://")
     for path in Path(location, "metadata").glob("*.avro"):
         path.unlink()
-    with pytest.raises(OSError, match="offers its own storage credentials") as info:
+    with pytest.raises(OSError, match="came from the environment") as info:
         ctx.execute("SELECT k FROM c.ns.gone", eager=True)
     assert SECRET not in str(info.value)
+
+
+def on_s3(server: RestServer, storage: CountingS3) -> list[str]:
+    """Keep new tables on `storage`. Returns the access keys of Polars, as they come."""
+    server.warehouse = f"s3://{uuid.uuid4().hex}"
+    storage.client.create_bucket(Bucket=server.warehouse.removeprefix("s3://"))
+    server.catalog.properties.update(
+        {
+            "s3.endpoint": storage.endpoint,
+            "s3.region": "us-east-1",
+            "s3.access-key-id": "writer",
+            "s3.secret-access-key": "x",
+            # The test server cannot read the uploads of PyArrow.
+            "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO",
+        }
+    )
+    used: list[str] = []
+
+    def on_request(environ: dict[str, Any]) -> Any:
+        key = environ["HTTP_AUTHORIZATION"].split("=")[1].split("/")[0]
+        if key != "writer":
+            used.append(key)
+        is_refused = key == "refused" and environ["PATH_INFO"].endswith(".parquet")
+        return f"<Token>{SECRET * 2}</Token>".encode() if is_refused else None
+
+    storage.on_request = on_request
+    return used
+
+
+def vended(key: str, prefix: str, expiry: str = "") -> dict[str, Any]:
+    config = {
+        "s3.access-key-id": key,
+        "s3.secret-access-key": SECRET,
+        "s3.session-token": SECRET * 2,
+        "s3.session-token-expires-at-ms": expiry,
+    }
+    return {"prefix": prefix, "config": config}
+
+
+FAR = "99999999999999"
+
+
+def test_vended_credentials(
+    server: RestServer,
+    s3: CountingS3,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    used = on_s3(server, s3)
+    for name in ["t", "u"]:
+        server.create(["ns", name], kv([1]))
+    # Nothing comes from the environment.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "env")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWS_SKIP_SIGNATURE", "true")
+    server.config["overrides"] = {
+        "s3.endpoint": s3.endpoint,
+        "s3.access-key-id": "all",
+        "s3.secret-access-key": "x",
+    }
+    bucket = server.warehouse
+    server.table = {
+        "config": {"s3.access-key-id": "table", "s3.secret-access-key": "x"},
+        "storage-credentials": [
+            vended("bucket", bucket),
+            vended("t", f"{bucket}/t1", FAR),
+            vended("other", "s3://other"),
+        ],
+    }
+    ctx = attached(server)
+    used.clear()
+    sql = "SELECT k FROM c.ns.t"
+    lf = ctx.execute(sql)
+    assert lf.collect().item() == 1
+    assert set(used) == {"t"}
+    assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+    delegation = [h.get("x-iceberg-access-delegation") for h in server.headers]
+    assert delegation == [None, "vended-credentials"]
+    used.clear()
+    assert keys(ctx, "SELECT k FROM c.ns.u") == [1]
+    assert set(used) == {"bucket"}
+
+    # The next statement has new keys, after some that the storage refuses.
+    server.table["storage-credentials"] = [vended("refused", bucket)]
+    with pytest.raises(OSError, match="ACCESS_DELEGATION_MODE 'none'") as e:
+        ctx.execute(sql, eager=True)
+    assert SECRET not in str(e.value)
+    server.table["storage-credentials"] = []
+    used.clear()
+    assert keys(ctx, sql) == [1]
+    assert set(used) == {"table"}
+
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+    ctx = attached(server)
+    metadata = server.catalog.load_table(("ns", "t")).metadata.model_dump(mode="json")
+    server.table = {
+        "metadata": {**metadata, "location": f"s3://u:{SECRET}@b/t#{SECRET}"},
+        "storage-credentials": [vended("other", "s3://other")],
+    }
+    with pytest.raises(
+        ComputeError, match=r"no storage credentials that Polars can use.* s3://b/t\."
+    ) as info:
+        ctx.execute(sql, eager=True)
+    assert SECRET not in str(info.value)
+
+
+def test_vended_credentials_are_renewed(
+    server: RestServer,
+    s3: CountingS3,  # noqa: F811
+) -> None:
+    used = on_s3(server, s3)
+    server.create(["ns", "t"], kv([1]))
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+
+    loads: list[str] = []
+
+    def on_second_load(action: Callable[[], Any]) -> None:
+        """The first load gives keys that are no longer valid."""
+        server.table = {
+            "storage-credentials": [vended("expired", server.warehouse, "1000")]
+        }
+        loads.clear()
+
+        def on_request(uri: str) -> None:
+            if uri.endswith(T):
+                loads.append(uri)
+                if len(loads) == 2:
+                    action()
+
+        server.on_request = on_request
+
+    new = {"storage-credentials": [vended("new", server.warehouse, FAR)]}
+    on_second_load(lambda: setattr(server, "table", new))
+    ctx = attached(server)
+    used.clear()
+    lf = ctx.execute("SELECT k FROM c.ns.t")
+    lf.collect_schema()
+    ctx.execute("DETACH c")
+    assert lf.collect().item() == 1
+    assert set(used) == {"new"}
+    assert len(loads) == 2
+
+    # Not with the keys of another table that has the name.
+    def replace_table() -> None:
+        server.catalog.drop_table(("ns", "t"))
+        server.create(["ns", "t"], kv([2]))
+
+    on_second_load(replace_table)
+    ctx = attached(server)
+    with pytest.raises(OSError, match="no more storage credentials"):
+        ctx.execute("SELECT k FROM c.ns.t", eager=True)
+
+
+def test_vended_credentials_are_for_one_location(
+    server: RestServer,
+    s3: CountingS3,  # noqa: F811
+) -> None:
+    on_s3(server, s3)
+    server.create(["ns", "t"], kv([1]))
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+    # A prefix that has the metadata of the table and not its data.
+    prefix = f"{server.warehouse}/t1/metadata"
+    metadata = server.catalog.load_table(("ns", "t")).metadata.model_dump(mode="json")
+    server.table = {
+        "metadata": {**metadata, "location": prefix},
+        "storage-credentials": [vended("x", prefix)],
+    }
+    with pytest.raises(ComputeError, match=r"outside the storage(?s:.*)MODE 'none'"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
+    # Other files of the table are in another store.
+    data = vended("y", f"{server.warehouse}/archive")
+    data["config"]["s3.endpoint"] = "http://127.0.0.1:1"
+    server.table = {"storage-credentials": [vended("x", server.warehouse), data]}
+    with pytest.raises(ComputeError, match="in several stores"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
+    data["config"]["s3.endpoint"] = f"{s3.endpoint}/"
+    assert keys(attached(server), "SELECT k FROM c.ns.t") == [1]
+    # A region that cannot be part of the address of S3.
+    server.config["overrides"] = {"s3.region": "xn--"}
+    server.table = {"storage-credentials": [vended("x", server.warehouse)]}
+    with pytest.raises(ComputeError, match="region 'xn--' is not valid"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+    # No keys at all: those of the environment.
+    config = {"s3.region": "x", "s3.session-token-expires-at-ms": "1"}
+    entry = {"prefix": server.warehouse, "config": config}
+    server.table = {"storage-credentials": [entry]}
+    with pytest.raises(ComputeError, match="Set AWS_ENDPOINT_URL"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
 
 
 def test_signed_metadata_location(server: RestServer) -> None:
@@ -440,7 +635,10 @@ def test_signed_metadata_location(server: RestServer) -> None:
         (error(401, "NotAuthorizedException"), "requires a login"),
         # The body is cut off.
         ((401, {"Content-Length": "9"}, ""), "requires a login"),
-        (error(403, "ForbiddenException"), "denies access to this table"),
+        (
+            error(403, "ForbiddenException"),
+            r"denies access to this table(?s:.*)ACCESS_DELEGATION_MODE 'none'",
+        ),
         (
             error(400, f"a/{SECRET}"),
             r"refuses the request \(status 400 of(?s:.*)POLARS_VERBOSE_SENSITIVE=1",
@@ -531,6 +729,11 @@ SIGV4 = "(TYPE iceberg, URI 'https://h', AUTHORIZATION_TYPE"
         (f"{SIGV4} 'sigv4')", "needs SIGV4_SERVICE, .*_REST_SIGV4_SERVICE"),
         (f"{SIGV4} 'sigv4', SIGV4_SERVICE 'glue')", "needs SIGV4_REGION"),
         (f"{SIGV4} 'sigv4', TOKEN 's3cr3t')", "combined with TOKEN"),
+        ("(TYPE iceberg, URI 'h://h', ACCESS_DELEGATION_MODE 'x')", "must be a URL"),
+        (
+            "(TYPE iceberg, URI 'http://h', ACCESS_DELEGATION_MODE 's3cr3t')",
+            "takes 'vended_credentials'",
+        ),
         (f"{SIGV4} 'none', SIGV4_REGION 'x')", "need AUTHORIZATION_TYPE 'sigv4'"),
         (
             f"{SIGV4} 'sigv4', SIGV4_SERVICE 's3cr3t/', SIGV4_REGION 'x')",
@@ -797,6 +1000,8 @@ def check_signature(url: str, headers: dict[str, str], key: str, secret: str) ->
     key_id, _, region, service, _ = scope.split("/")
     assert (key_id, region, service) == (key, "eu-west-1", "glue")
     assert "accept" in signed.split(";")
+    delegation = "x-iceberg-access-delegation"
+    assert (delegation in signed) == (delegation in headers) == ("/tables/" in url)
     request = AWSRequest(
         "GET", url, headers={name: headers[name] for name in signed.split(";")}
     )

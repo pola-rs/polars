@@ -13,6 +13,7 @@ const REST_WAREHOUSE: &str = "POLARS_ICEBERG_REST_WAREHOUSE";
 const REST_AUTHORIZATION_TYPE: &str = "POLARS_ICEBERG_REST_AUTHORIZATION_TYPE";
 const REST_SIGV4_SERVICE: &str = "POLARS_ICEBERG_REST_SIGV4_SERVICE";
 const REST_SIGV4_REGION: &str = "POLARS_ICEBERG_REST_SIGV4_REGION";
+const REST_ACCESS_DELEGATION_MODE: &str = "POLARS_ICEBERG_REST_ACCESS_DELEGATION_MODE";
 
 pub(crate) enum AttachStatement {
     Attach(Attach),
@@ -142,6 +143,7 @@ impl Attach {
         let mut authorization_type = None;
         let mut service = None;
         let mut region = None;
+        let mut delegation = None;
         for (key, value) in &self.options {
             let slot = match key.as_str() {
                 "TYPE" => &mut kind,
@@ -151,6 +153,7 @@ impl Attach {
                 "AUTHORIZATION_TYPE" => &mut authorization_type,
                 "SIGV4_SERVICE" => &mut service,
                 "SIGV4_REGION" => &mut region,
+                "ACCESS_DELEGATION_MODE" => &mut delegation,
                 "ENDPOINT" => polars_bail!(
                     SQLInterface: "ATTACH has no option ENDPOINT; give the address of the catalog with URI"
                 ),
@@ -163,7 +166,7 @@ impl Attach {
                     )
                 },
                 _ => polars_bail!(
-                    SQLInterface: "unknown ATTACH option '{key}'; valid options are TYPE, URI, TOKEN, CATALOG, AUTHORIZATION_TYPE, SIGV4_SERVICE and SIGV4_REGION"
+                    SQLInterface: "unknown ATTACH option '{key}'; valid options are TYPE, URI, TOKEN, CATALOG, AUTHORIZATION_TYPE, SIGV4_SERVICE, SIGV4_REGION and ACCESS_DELEGATION_MODE"
                 ),
             };
             polars_ensure!(
@@ -184,6 +187,7 @@ impl Attach {
                 .map(str::to_string),
             service: literal("SIGV4_SERVICE", service)?.map(str::to_string),
             region: literal("SIGV4_REGION", region)?.map(str::to_string),
+            delegation: literal("ACCESS_DELEGATION_MODE", delegation)?.map(str::to_string),
         };
         let (uri, warehouse, options) = match (
             literal("URI", uri)?,
@@ -214,16 +218,18 @@ impl Attach {
             uri,
             warehouse: warehouse.map(PlSmallStr::from_string),
             login,
+            use_vended_credentials: options.use_vended_credentials()?,
         })
     }
 }
 
-/// The login options, of the statement or the environment.
+/// The login and storage options, of the statement or the environment.
 struct AccessOptions {
     token: Option<String>,
     authorization_type: Option<String>,
     service: Option<String>,
     region: Option<String>,
+    delegation: Option<String>,
 }
 
 impl AccessOptions {
@@ -256,6 +262,21 @@ impl AccessOptions {
             (false, None, None) => self.token.as_deref().map(Login::bearer).transpose(),
             (false, ..) => polars_bail!(
                 SQLInterface: "SIGV4_SERVICE and SIGV4_REGION need AUTHORIZATION_TYPE 'sigv4'"
+            ),
+        }
+    }
+
+    fn use_vended_credentials(&self) -> PolarsResult<bool> {
+        match self
+            .delegation
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("vended_credentials") => Ok(true),
+            Some("none") => Ok(false),
+            Some(_) => polars_bail!(
+                SQLInterface: "ACCESS_DELEGATION_MODE takes 'vended_credentials' or 'none'"
             ),
         }
     }
@@ -305,6 +326,7 @@ fn default_catalog(
         service: sigv4_var(options.service, REST_SIGV4_SERVICE)?,
         region: sigv4_var(options.region, REST_SIGV4_REGION)?,
         authorization_type: or_var(options.authorization_type, REST_AUTHORIZATION_TYPE)?,
+        delegation: or_var(options.delegation, REST_ACCESS_DELEGATION_MODE)?,
     };
     let warehouse = match needs_warehouse {
         true => var(REST_WAREHOUSE)?,
