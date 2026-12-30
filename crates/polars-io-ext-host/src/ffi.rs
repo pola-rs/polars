@@ -23,7 +23,7 @@ pub fn str_arg(s: FfiStr) -> Result<String, FfiError> {
 pub fn spawn_io<T: Send + 'static>(
     fut: impl Future<Output = Result<T, FfiError>> + Send + 'static,
 ) -> FfiFuture<FfiResult<T>> {
-    spawn_on(ASYNC.spawn(fut))
+    spawn_on(spawn_io_task(false, fut))
 }
 
 /// Whether `url` is a local path.
@@ -36,11 +36,18 @@ pub fn spawn_io_for<T: Send + 'static>(
     local: bool,
     fut: impl Future<Output = Result<T, FfiError>> + Send + 'static,
 ) -> FfiFuture<FfiResult<T>> {
-    if local {
-        spawn_on(LOCAL_IO.spawn(fut))
+    spawn_on(spawn_io_task(local, fut))
+}
+
+pub(crate) fn spawn_io_task<T: Send + 'static>(
+    local: bool,
+    fut: impl Future<Output = T> + Send + 'static,
+) -> AbortOnDropHandle<T> {
+    AbortOnDropHandle(if local {
+        LOCAL_IO.spawn(fut)
     } else {
-        spawn_io(fut)
-    }
+        ASYNC.spawn(fut)
+    })
 }
 
 /// The runtime of local file reads. `LocalFileSystem` reads on its runtime's blocking pool, and
@@ -55,10 +62,8 @@ static LOCAL_IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 });
 
 fn spawn_on<T: Send + 'static>(
-    task: tokio::task::JoinHandle<Result<T, FfiError>>,
+    handle: AbortOnDropHandle<Result<T, FfiError>>,
 ) -> FfiFuture<FfiResult<T>> {
-    let handle = AbortOnDropHandle(task);
-
     async move {
         match handle.await {
             Ok(result) => result.into(),

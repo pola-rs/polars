@@ -12,6 +12,7 @@ from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
+    SQLInterfaceError,
     SQLSyntaxError,
 )
 from polars.testing import assert_frame_equal
@@ -1834,3 +1835,53 @@ def test_aggregate_order_by(engine: EngineType) -> None:
         df.sql("SELECT SUM(a ORDER BY SUM(a)) FROM self")
     with pytest.raises(ColumnNotFoundError, match="missing"):
         df.sql("SELECT FIRST(1 ORDER BY missing) FROM self")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT (SELECT t.a % 2) AS p, COUNT(*) AS n FROM t GROUP BY (SELECT t.a % 2)",
+        "SELECT COUNT(*) AS n FROM t GROUP BY (SELECT t.a % 2)",
+        "SELECT {v} AS p, COUNT(*) AS n FROM t GROUP BY {v}",
+        "SELECT g, {v} AS p, SUM(a) AS n FROM t GROUP BY g, {v}",
+        "SELECT {v} + 1 AS p, COUNT(*) AS n FROM t GROUP BY {v} + 1 HAVING COUNT(*) > 1",
+        "SELECT COUNT(*) AS n FROM t GROUP BY {v}",
+        "SELECT COUNT(*) AS n, a + (SELECT 1) AS p FROM t GROUP BY a + (SELECT 1)",
+        "SELECT (SELECT MAX(v) FROM u) AS p, COUNT(*) AS n FROM t GROUP BY (SELECT MAX(v) FROM u)",
+        "SELECT a IN (SELECT k FROM u WHERE v = 5) AS p, COUNT(*) AS n FROM t GROUP BY a IN (SELECT k FROM u WHERE v = 5)",
+        "SELECT {v} AS p, COUNT(*) AS n FROM t WHERE FALSE GROUP BY {v}",
+    ],
+)
+def test_group_by_subquery_31851(query: str) -> None:
+    frames = {
+        "t": pl.DataFrame({"a": [1, 2, 3, 3], "g": [1, 2, 1, 2]}),
+        "u": pl.DataFrame({"k": [1, 2, 3], "v": [5, 6, 5]}),
+    }
+    assert_sql_matches(
+        frames,
+        query=query.format(v="(SELECT v FROM u WHERE u.k = t.a)"),
+        compare_with="duckdb",
+        check_row_order=False,
+        engines=["in-memory", "streaming"],
+    )
+
+
+def test_group_by_subquery_in_grouping_set_31851() -> None:
+    t = pl.DataFrame({"a": [1, 2, 3, 3]})
+    ctx = pl.SQLContext(t=t)
+    with pytest.raises(SQLInterfaceError, match="not currently supported in the GROUP"):
+        ctx.execute(
+            "SELECT COUNT(*) FROM t GROUP BY ROLLUP(a + (SELECT 1))", eager=True
+        )
+    query = "SELECT (SELECT t.a) AS p, a FROM t GROUP BY GROUPING SETS ((p), (a))"
+    assert ctx.execute(query, eager=True).height == 6
+
+
+def test_group_by_subquery_alias_of_other_key_31851() -> None:
+    t = pl.DataFrame({"a": [1, 1, 3]})
+    query = """
+      SELECT NOT EXISTS (SELECT COUNT(*) FROM t) AS a, COUNT(*) AS n
+      FROM t GROUP BY t.a, NOT EXISTS (SELECT COUNT(*) FROM t) ORDER BY n
+    """
+    res = pl.SQLContext(t=t).execute(query, eager=True)
+    assert res.rows() == [(False, 1), (False, 2)]

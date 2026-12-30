@@ -22,7 +22,9 @@ bytes = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+uuid = { workspace = true, optional = true }
 walkdir = { version = "2", optional = true }
+z85 = { version = "3", optional = true }
 
 [features]
 default = []
@@ -31,7 +33,9 @@ delta = [
   "table-storage",
   "dep:polars-arrow",
   "dep:polars-core",
+  "dep:uuid",
   "dep:walkdir",
+  "dep:z85",
   "polars-io/io_plugin_ffi_common",
   "polars-core/dtype-struct",
   "polars-io-ext-ffi/delta",
@@ -39,3 +43,7 @@ delta = [
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+polars-io = { workspace = true, features = ["aws"] }
+tokio = { workspace = true, features = ["io-util", "net"] }

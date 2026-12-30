@@ -46,9 +46,9 @@ struct StableStore {
     inner: Arc<dyn ObjectStore>,
 }
 
-struct Resolved {
+pub(crate) struct Resolved {
     store: Arc<StableStore>,
-    path: Path,
+    pub(crate) path: Path,
     canonicalized_url: Option<PlRefPath>,
 }
 
@@ -78,30 +78,41 @@ impl TableStorage {
         self
     }
 
-    /// Compare range responses for the same key to detect object replacement.
-    fn check_unchanged(
+    #[cfg(feature = "delta")]
+    pub(crate) fn table_url(&self) -> &str {
+        self.table_url.as_str()
+    }
+
+    /// Compare responses for the same key to detect object replacement.
+    fn check_unchanged<'a>(
         &self,
         path: &Path,
-        canonicalized_url: Option<&PlRefPath>,
+        canonicalized_urls: impl IntoIterator<Item = &'a PlRefPath> + Clone,
         e_tag: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> object_store::Result<()> {
         let Some(e_tag) = e_tag else { return Ok(()) };
         let mut tags = self.e_tags.lock().unwrap();
+        let changed_url = canonicalized_urls.clone().into_iter().find(|&url| {
+            tags.canonicalized_urls
+                .get(url)
+                .is_some_and(|known| known != e_tag)
+        });
         let for_key = tags.per_key.get(path);
-        let for_url = canonicalized_url.and_then(|url| tags.canonicalized_urls.get(url));
-        if for_key.is_some_and(|known| known != e_tag)
-            || for_url.is_some_and(|known| known != e_tag)
-        {
-            let name = canonicalized_url.map_or(path.as_ref(), PlRefPath::as_str);
-            return Err(format!("{name} changed while it was being read"));
+        if for_key.is_some_and(|known| known != e_tag) || changed_url.is_some() {
+            let name = changed_url.map_or(path.as_ref(), PlRefPath::as_str);
+            return Err(object_store::Error::Generic {
+                store: self.error_store_name,
+                source: format!("{name} changed while it was being read").into(),
+            });
         }
-        let record_url = for_url.is_none();
         if for_key.is_none() {
             tags.per_key.insert(path.clone(), e_tag.to_owned());
         }
-        if let Some(url) = canonicalized_url.filter(|_| record_url) {
-            tags.canonicalized_urls
-                .insert(url.clone(), e_tag.to_owned());
+        for url in canonicalized_urls {
+            if !tags.canonicalized_urls.contains_key(url) {
+                tags.canonicalized_urls
+                    .insert(url.clone(), e_tag.to_owned());
+            }
         }
         Ok(())
     }
@@ -234,6 +245,25 @@ impl TableStorage {
         .await
     }
 
+    /// Read a whole object and check that its entity tag agrees with earlier checked reads.
+    #[cfg(feature = "delta")]
+    pub(crate) async fn get_checked(&self, aliases: &[Resolved]) -> PolarsResult<Bytes> {
+        let loc = &aliases[0];
+        let path = &loc.path;
+        exec_once(&loc.store, path, |s| async move {
+            let got = s.get(path).await?;
+            self.check_unchanged(
+                path,
+                aliases
+                    .iter()
+                    .filter_map(|alias| alias.canonicalized_url.as_ref()),
+                got.meta.e_tag.as_deref(),
+            )?;
+            got.bytes().await
+        })
+        .await
+    }
+
     /// Read a range and return the bytes and the size of the whole object.
     pub async fn get_range(&self, url: &str, range: Range<u64>) -> PolarsResult<(Bytes, u64)> {
         let loc = self.resolve_object(url).await?;
@@ -243,11 +273,7 @@ impl TableStorage {
         exec_once(&loc.store, path, |s| async move {
             let options = GetOptions::new().with_range(Some(range));
             let got = s.get_opts(path, options).await?;
-            self.check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())
-                .map_err(|e| object_store::Error::Generic {
-                    store: self.error_store_name,
-                    source: e.into(),
-                })?;
+            self.check_unchanged(path, canonicalized_url, got.meta.e_tag.as_deref())?;
             let size = got.meta.size;
             Ok((got.bytes().await?, size))
         })
@@ -309,7 +335,7 @@ impl TableStorage {
         .await
     }
 
-    async fn resolve_object(&self, url: &str) -> PolarsResult<Resolved> {
+    pub(crate) async fn resolve_object(&self, url: &str) -> PolarsResult<Resolved> {
         // Only listing a missing local prefix can return None.
         Ok(self.resolve(url, false).await?.unwrap())
     }

@@ -954,6 +954,72 @@ def test_string_replace() -> None:
             ctx.execute("SELECT REPLACE(words,'coffee') FROM df").collect()
 
 
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ("'12345', '143', 'ax'", "a2x5"),
+        ("'abcabc', 'abb', 'X'", "XcXc"),
+        ("'aa', 'aa', 'xy'", "xx"),
+        ("'ab', 'ab', 'ba'", "ba"),
+        ("'aba', 'ab', ''", ""),
+        ("'abc', 'a', 'xyz'", "xbc"),
+        ("'abc', '', 'xyz'", "abc"),
+        ("'', 'a', 'b'", ""),
+        ("'a.b*c', '.*', '-+'", "a-b+c"),
+        ("'héllo a😀b', 'é😀b', 'e€😀'", "hello a€😀"),
+        ("'e\u0301', 'e', 'E'", "E\u0301"),
+        ("'a' || CHR(10) || 'b', CHR(13) || CHR(10), ' '", "ab"),
+        ("NULL, 'a', 'b'", None),
+        ("'abc', NULL, 'b'", None),
+        ("'abc', 'a', CAST(NULL AS VARCHAR)", None),
+    ],
+)
+def test_string_translate(args: str, expected: str | None) -> None:
+    # The expected values are those of Postgres.
+    assert pl.sql(f"SELECT TRANSLATE({args}) AS x", eager=True).rows() == [(expected,)]
+
+
+def test_string_translate_column() -> None:
+    df = pl.DataFrame({"g": [1, 1, 2], "s": ["abc", None, "cab"]})
+    res = df.sql(
+        """
+        SELECT s, TRANSLATE(s, 'ab', 'x') AS a, TRANSLATE(s, NULL, 'x') AS b FROM self
+        """
+    )
+    expected = pl.DataFrame(
+        {"s": ["abc", None, "cab"], "a": ["xc", None, "cx"], "b": [None, None, None]},
+        schema_overrides={"b": pl.String},
+    )
+    assert_frame_equal(res, expected)
+
+    res = df.sql(
+        """
+        SELECT g, TRANSLATE(MAX(s), 'ab', 'x') AS a, TRANSLATE(MAX(s), 'a', NULL) AS b
+        FROM self WHERE TRANSLATE(s, 'abc', '') = '' GROUP BY g ORDER BY g
+        """
+    )
+    assert res.rows() == [(1, "xc", None), (2, "cx", None)]
+
+
+@pytest.mark.parametrize(
+    ("args", "error", "match"),
+    [
+        ("s, 'a'", SQLSyntaxError, r"TRANSLATE expects 3 arguments \(found 2\)"),
+        ("s, s, 'a'", SQLInterfaceError, "takes only a constant 'from' string"),
+        ("s, 'a', s", SQLInterfaceError, "takes only a constant 'to' string"),
+        ("s, 1, 'a'", SQLSyntaxError, "expects a string for 'from'"),
+        ("s, 'a', 1", SQLSyntaxError, "expects a string for 'to'"),
+        ("s, CAST(NULL AS INT), 'a'", SQLSyntaxError, "expects a string for 'from'"),
+        ("i, 'a', 'b'", InvalidOperationError, "i64"),
+        ("i, 'a', NULL", InvalidOperationError, "i64"),
+    ],
+)
+def test_string_translate_errors(args: str, error: type[Exception], match: str) -> None:
+    df = pl.DataFrame({"s": ["a"], "i": [1]})
+    with pytest.raises(error, match=match):
+        df.sql(f"SELECT TRANSLATE({args}) FROM self")
+
+
 def test_string_split() -> None:
     df = pl.DataFrame({"s": ["xx,yy,zz", "abc,,xyz", "", None]})
     res = df.sql("SELECT *, STRING_TO_ARRAY(s,',') AS s_array FROM self")

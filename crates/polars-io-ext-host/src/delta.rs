@@ -1,10 +1,12 @@
 //! Host side of the Delta I/O plugin contract (`delta.v1`).
+mod deletion_vectors;
 mod plan;
 
 use std::ffi::c_void;
 use std::future::Future;
 use std::sync::Arc;
 
+pub use deletion_vectors::DeletionVectorReader;
 pub use plan::{Plan, PlanError, plan};
 use polars_error::PolarsResult;
 use polars_io::cloud::{CloudOptions, object_path_from_str};
