@@ -53,7 +53,12 @@ def _check_reader_protocol(
         msg = f"delta table requires reader version {min_reader_version}, polars supports up to {_MAX_READER_VERSION}"
         raise DeltaProtocolError(msg)
     if min_reader_version >= 3 and reader_features is not None:
-        missing_features = {*reader_features}.difference(_SUPPORTED_FEATURES)
+        from deltalake.table import SUPPORTED_READER_FEATURES
+
+        # v2Checkpoint is log-only: deltalake replays the checkpoint. Allow it
+        # when the installed deltalake lists it (python-v1.7.0+).
+        supported = _SUPPORTED_FEATURES | ({"v2Checkpoint"} & SUPPORTED_READER_FEATURES)
+        missing_features = {*reader_features}.difference(supported)
         if len(missing_features) > 0:
             msg = f"delta table requires reader features {sorted(missing_features)}, which polars does not support"
             raise DeltaProtocolError(msg)
