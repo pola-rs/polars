@@ -9299,7 +9299,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         one or more workers via several strategies
         for distributed compute.
 
-        Read more in the `Announcement post <https://pola.rs/posts/polars-cloud-what-we-are-building/>`_
+        Read more in the `Announcement post <https://polars.io/posts/polars-cloud-what-we-are-building/>`_
 
         Parameters
         ----------

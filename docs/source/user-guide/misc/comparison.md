@@ -6,7 +6,7 @@ between some of the more popular data processing tools and Polars, to help make 
 decision on which tool to use.
 
 You can find performance benchmarks of these tools in this
-[Polars blog post](https://pola.rs/posts/benchmarks/) or in the
+[Polars blog post](https://polars.io/posts/benchmarks/) or in the
 [db-benchmark maintained by DuckDB Labs](https://duckdblabs.github.io/db-benchmark/). You can also
 run the benchmarks yourself using the
 [polars-benchmark](https://github.com/pola-rs/polars-benchmark) repository.
@@ -55,9 +55,9 @@ datasets, but its architecture carries the overhead of distributed execution int
 including those that fit on a single machine. Polars is a suite of engines behind a single API: the
 in-memory and streaming engines are built for optimal performance on a single machine, while the
 distributed engine scales the same syntax across a cluster, available as
-[Polars Nanook](https://pola.rs/nanook/), which runs in your own AWS account or on your own
+[Polars Nanook](https://polars.io/nanook/), which runs in your own AWS account or on your own
 infrastructure (Kubernetes or bare metal). See the
-[Polars Nanook documentation](https://docs.nanook.pola.rs/).
+[Polars Nanook documentation](https://docs.nanook.polars.io/).
 
 With Spark, data scientists and engineers typically work with different tools (pandas and PySpark),
 so deploying a pipeline often requires refactoring by engineers. With Polars, the same code runs in

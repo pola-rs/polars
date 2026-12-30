@@ -25,9 +25,10 @@ Basic usage:
    │ Charlie ┆ 35  ┆ Tokyo  │
    └─────────┴─────┴────────┘
 
-User Guide: https://docs.pola.rs/
-Python API Documentation: https://docs.pola.rs/api/python/stable/
+User Guide: https://docs.polars.io/
+Python API Documentation: https://docs.polars.io/api/python/stable/reference/index.html
 Source Code: https://github.com/pola-rs/polars
+Agent Skill (for writing Polars code with AI agents): https://github.com/polars-inc/skills
 """  # noqa: D400, W505, D205
 
 import contextlib

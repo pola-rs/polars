@@ -56,7 +56,7 @@ default-members = [
 version = "0.55.1"
 authors = ["Ritchie Vink <ritchie46@gmail.com>"]
 edition = "2024"
-homepage = "https://www.pola.rs/"
+homepage = "https://polars.io/"
 license = "MIT"
 repository = "https://github.com/pola-rs/polars"
 

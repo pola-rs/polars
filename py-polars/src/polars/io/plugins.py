@@ -74,7 +74,7 @@ def register_io_source(
     """
     Register your IO plugin and initialize a LazyFrame.
 
-    See the `user guide <https://docs.pola.rs/user-guide/plugins/io_plugins>`_
+    See the `user guide <https://docs.polars.io/user-guide/plugins/io_plugins/>`_
     for more information about plugins.
 
     .. warning::
