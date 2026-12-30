@@ -29,6 +29,9 @@ pub enum SqlFunction {
     /// from zero, and floats half to even into an integer.
     #[cfg(feature = "round_series")]
     RoundForCast(DataType),
+    /// `ROUND` to the number of decimals in the second input.
+    #[cfg(feature = "round_series")]
+    RoundTo,
     /// `ARRAY_CONTAINS`, with the timestamps of the array and the value in one time zone.
     #[cfg(feature = "is_in")]
     ArrayContains,
@@ -108,6 +111,8 @@ impl Display for SqlFunction {
             Self::Round { .. } => "sql_round",
             #[cfg(feature = "round_series")]
             Self::RoundForCast(_) => "sql_round_for_cast",
+            #[cfg(feature = "round_series")]
+            Self::RoundTo => "sql_round_to",
             #[cfg(feature = "is_in")]
             Self::ArrayContains => "sql_array_contains",
             #[cfg(feature = "dtype-map")]

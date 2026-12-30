@@ -43,11 +43,7 @@ pub(super) fn lower_sql_function(
         },
         #[cfg(feature = "round_series")]
         SqlFunction::Round { decimals } => {
-            let mode = if e[0].dtype(ctx.schema, ctx.arena)?.is_decimal() {
-                RoundMode::HalfAwayFromZero
-            } else {
-                RoundMode::default()
-            };
+            let mode = round_mode(&e[0], ctx)?;
             let function = IRFunctionExpr::Round { decimals, mode };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
@@ -64,6 +60,18 @@ pub(super) fn lower_sql_function(
             }
             cast_to(&mut e[0], &source, ctx)?;
             let function = IRFunctionExpr::RoundForCast(dtype);
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
+        #[cfg(feature = "round_series")]
+        SqlFunction::RoundTo => {
+            let decimals = e[1].dtype(ctx.schema, ctx.arena)?;
+            polars_ensure!(
+                decimals.is_integer() || decimals.is_null(),
+                InvalidOperation: "ROUND expects an integer number of decimals, got {}", decimals
+            );
+            cast_to(&mut e[1], &DataType::Int64, ctx)?;
+            let mode = round_mode(&e[0], ctx)?;
+            let function = IRFunctionExpr::RoundTo { mode };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
         #[cfg(feature = "is_in")]
@@ -134,6 +142,16 @@ pub(super) fn lower_sql_function(
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
     }
+}
+
+/// How SQL `ROUND` breaks ties.
+#[cfg(feature = "round_series")]
+fn round_mode(e: &ExprIR, ctx: &ExprToIRContext) -> PolarsResult<RoundMode> {
+    Ok(if e.dtype(ctx.schema, ctx.arena)?.is_decimal() {
+        RoundMode::HalfAwayFromZero
+    } else {
+        RoundMode::default()
+    })
 }
 
 /// Casts every `step`th expression of `e` to the time zone the values share, see
