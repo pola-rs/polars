@@ -4763,7 +4763,7 @@ impl SQLContext {
                     self.allow_file_reads,
                     SQLInterface: "`ATTACH` gives access to files, which this context does not allow"
                 );
-                let owner = attached_owner(&attach)?;
+                let owner = attached_owner(&attach, &self.default_credential_provider)?;
                 let edit = ContextEdit::Attach {
                     name: attach.name.clone(),
                     owner,
@@ -13725,16 +13725,23 @@ enum StatementKind {
 
 /// The client of the catalog that `attach` names. It sends nothing yet.
 #[cfg(feature = "iceberg-rest")]
-fn attached_owner(attach: &Attach) -> PolarsResult<Owner> {
+fn attached_owner(
+    attach: &Attach,
+    default_credential_provider: &Option<DefaultCredentialProvider>,
+) -> PolarsResult<Owner> {
     let source = attach.source()?;
+    let provider = default_credential_provider.unwrap_or(DefaultCredentialProvider::Disabled);
     Ok(Owner::Attached {
-        catalog: Arc::new(polars_catalog::rest::RestCatalog::new(&source)?),
+        catalog: Arc::new(polars_catalog::rest::RestCatalog::new(&source, provider)?),
         source,
     })
 }
 
 #[cfg(not(feature = "iceberg-rest"))]
-fn attached_owner(attach: &Attach) -> PolarsResult<Owner> {
+fn attached_owner(
+    attach: &Attach,
+    _default_credential_provider: &Option<DefaultCredentialProvider>,
+) -> PolarsResult<Owner> {
     attach.source()?;
     polars_bail!(SQLInterface: "`ATTACH` is not supported in this build of Polars")
 }
