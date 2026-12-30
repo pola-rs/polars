@@ -11940,11 +11940,12 @@ def partitioned_table(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
 
 
 def write_groups_apart(
-    monkeypatch: pytest.MonkeyPatch, table: str = "tpch.p"
+    monkeypatch: pytest.MonkeyPatch, table: str = "tpch.p", *, elsewhere: bool = False
 ) -> list[tuple[Any, list[Any]]]:
     """Run a `CALL` as a distributed engine: each group alone, and nothing committed.
 
     Returns the state of each group's sink, as another process gets it, with its files.
+    With `elsewhere`, each sink runs as in another process, which loads the table.
     """
     from polars.io.iceberg._sink import IcebergSinkState
 
@@ -11959,6 +11960,8 @@ def write_groups_apart(
     with monkeypatch.context() as m:
         m.setattr(IcebergSinkState, "commit", hand_over)
         for sink in sinks:
+            if elsewhere:
+                sink = pickle.loads(pickle.dumps(sink))
             sink.collect()
     return written
 
@@ -12113,6 +12116,115 @@ def test_rewrite_data_files_groups_apart_sent_again_after_rename(
 
 
 @pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_failed_commit_keeps_files(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import polars.io.iceberg._sink as sink
+    from polars.io.iceberg._maintenance import commit_data_files_rewrite
+
+    lake = lake_by_name
+    partitioned_table(lake)
+    groups = write_groups_apart(monkeypatch)
+    written = {Path(path).name for _, files in groups for path, *_ in files}
+    before = lake.load_table(("tpch", "p"))
+
+    def fail(*args: Any) -> Any:
+        msg = "storage is away"
+        raise OSError(msg)
+
+    # an error of this call only: one sent before may be about to commit the files
+    with monkeypatch.context() as m:
+        m.setattr(sink, "_data_files_for_commit", fail)
+        with pytest.raises(OSError, match="storage is away") as error:
+            commit_data_files_rewrite(groups)
+    assert "data files kept under" in "".join(error.value.__notes__)
+    assert lake.load_table(("tpch", "p")).metadata == before.metadata
+    assert unreferenced_parquet_files(lake, "tpch", "p") == written
+
+    # and the call can be sent again
+    snapshot_id = commit_data_files_rewrite(groups)
+    assert snapshot_id == lake.load_table(("tpch", "p")).metadata.current_snapshot_id
+    assert [k for k, _ in table_rows(lake, "tpch", "p")] == [1, 2, 3, 4]
+    assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_written_for_another_spec(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.exceptions import ValidationException
+
+    from polars.io.iceberg._maintenance import commit_data_files_rewrite
+
+    lake = lake_by_name
+    partitioned_table(lake)
+    groups = write_groups_apart(monkeypatch)
+    before = lake.load_table(("tpch", "p"))
+    # a sink that loaded the table while it had another partition spec, which the
+    # table no longer has by the commit
+    groups[1][0].partition_spec_id += 1
+
+    with pytest.raises(ValidationException, match="partition spec changed"):
+        commit_data_files_rewrite(groups)
+    assert lake.load_table(("tpch", "p")).metadata == before.metadata
+    assert unreferenced_parquet_files(lake, "tpch", "p") == set()
+
+
+@pytest.mark.write_disk
+@pytest.mark.skipif(
+    not importlib.metadata.version("pyiceberg").startswith("0.12."),
+    reason="merge-on-read deletes are written with PyIceberg 0.12",
+)
+def test_rewrite_data_files_groups_apart_no_rows_sent_again_after_expiry(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.iceberg._maintenance import commit_data_files_rewrite
+
+    lake = lake_by_name
+    ctx = lake_ctx(lake)
+    for statement in [
+        "CREATE TABLE e (k INT)",
+        "INSERT INTO e VALUES (1), (2)",
+        "ALTER TABLE e SET TBLPROPERTIES ('write.delete.mode' = 'merge-on-read')",
+        "DELETE FROM e WHERE k = 1",
+        "DELETE FROM e WHERE k = 2",
+    ]:
+        ctx.execute(statement)
+    # the file keeps its rows, which are all deleted
+    assert len(live_files(lake, "tpch", "e")) == 1
+
+    groups = write_groups_apart(monkeypatch, "tpch.e")
+    assert commit_data_files_rewrite(groups) is not None
+    assert live_files(lake, "tpch", "e") == []
+    # the commit wrote no file to find it by, once its snapshot has expired
+    ctx.execute("INSERT INTO e VALUES (3)")
+    ctx.execute(f"CALL system.expire_snapshots('e', {LATER})")
+    after = lake.load_table(("tpch", "e"))
+    assert len(after.metadata.snapshots) == 1
+
+    assert commit_data_files_rewrite(groups) is None
+    assert lake.load_table(("tpch", "e")).metadata == after.metadata
+    assert table_rows(lake, "tpch", "e") == [(3,)]
+
+
+def test_sinked_files_for_commit_windows_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from polars.io.iceberg._sink import _sinked_files_for_commit
+
+    files: list[Any] = [
+        ("file:///C:/lake/x.parquet", 1, 2, b"", None),
+        ("s3://lake/x.parquet", 1, 2, b"", None),
+    ]
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "win32")
+        committed = _sinked_files_for_commit(files)
+    assert [path for path, *_ in committed] == [
+        "file://C:/lake/x.parquet",
+        "s3://lake/x.parquet",
+    ]
+    assert [rest for _, *rest in committed] == [rest for _, *rest in files]
+
+
+@pytest.mark.write_disk
 def test_rewrite_data_files_group_does_not_commit_alone(
     lake_by_name: CountingCatalog,
 ) -> None:
@@ -12134,6 +12246,7 @@ def test_rewrite_data_files_group_does_not_commit_alone(
 def test_plan_call_dotted_namespace(
     lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import polars.io.iceberg._dataset as dataset
     from polars.io.iceberg._maintenance import commit_data_files_rewrite
 
     identifier = ("a.b", "t")
@@ -12143,7 +12256,17 @@ def test_plan_call_dotted_namespace(
     table.append(frame)
     table.append(frame)
 
-    groups = write_groups_apart(monkeypatch, 'lake."a.b".t')
+    def no_static_table(*args: Any) -> Any:
+        msg = "the table is loaded from its catalog"
+        raise AssertionError(msg)
+
+    # another process loads the table for the sink and for its scan: from the catalog,
+    # by the parts of its name
+    lake_by_name.loads.clear()
+    with monkeypatch.context() as m:
+        m.setattr(dataset, "_load_static_table", no_static_table)
+        groups = write_groups_apart(monkeypatch, 'lake."a.b".t', elsewhere=True)
+    assert set(lake_by_name.loads) == {identifier}
     lake_by_name.loads.clear()
     commit_data_files_rewrite(groups)
     assert lake_by_name.loads[0] == identifier

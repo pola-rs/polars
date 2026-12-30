@@ -1263,6 +1263,18 @@ def _data_file_from_sink_metadata(
     return data_file
 
 
+def _sinked_files_for_commit(
+    sinked_files: list[_IcebergSinkedFile],
+) -> list[_IcebergSinkedFile]:
+    """The files as the engine handed them over, with their paths as committed."""
+    if sys.platform != "win32":
+        return sinked_files
+    return [
+        (f"file://{path[8:]}" if path.startswith("file:///") else path, *rest)  # type: ignore[misc]
+        for path, *rest in sinked_files
+    ]
+
+
 def _data_files_for_commit(
     transaction: Transaction,
     sinked_files: list[_IcebergSinkedFile],
@@ -2393,6 +2405,13 @@ class IcebergSinkState:
 
         return self.table_.get()  # type: ignore[return-value]
 
+    def _table_identifier(self) -> str | tuple[str, ...]:
+        """The table in its catalog: a compaction keeps the parts of its name."""
+        if isinstance(self.replace_files, _CompactFiles):
+            # `table_name` would be split at the dots in a part
+            return self.replace_files.identifier
+        return self.table_name
+
     def _load_or_create_table(
         self, catalog: pyiceberg.catalog.Catalog
     ) -> pyiceberg.table.Table:
@@ -2401,7 +2420,7 @@ class IcebergSinkState:
         # Load first: this also runs at commit time, possibly in another process,
         # where the table normally exists already.
         try:
-            return catalog.load_table(self.table_name)
+            return catalog.load_table(self._table_identifier())
         except NoSuchTableError:
             # the files were written for a table that is gone
             if not self.create_if_not_exists or self.table_uuid is not None:
@@ -2834,14 +2853,7 @@ class IcebergSinkState:
         )
         from pyiceberg.table import StagedTable, Table
 
-        if sys.platform == "win32":
-            sinked_files = [
-                (
-                    f"file://{path[8:]}" if path.startswith("file:///") else path,
-                    *rest,
-                )
-                for path, *rest in sinked_files
-            ]
+        sinked_files = _sinked_files_for_commit(sinked_files)
 
         if isinstance(self.replace_files, _HandBack):
             # the engine resolved a copy of this state, which has the sort order

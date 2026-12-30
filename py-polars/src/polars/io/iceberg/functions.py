@@ -328,11 +328,14 @@ def _scan_iceberg_files(
     storage_options: StorageOptionsDict | None,
     *,
     positions: tuple[str, str] | None = None,
+    descriptor: IcebergCatalogTableDescriptor | None = None,
 ) -> LazyFrame:
     """Scan every row of exactly the files of `tasks`, planned on `table`.
 
     With `positions` = (file id, position) names, each row also gets the index of its
     task in `tasks` (UInt32) and its physical position in its file, before deletes.
+    With `descriptor`, another process loads the table from its catalog, instead of
+    from the metadata file of `table` with the storage options only.
 
     Raises a `ComputeError` when collected if the native reader can't read them.
     """
@@ -341,7 +344,7 @@ def _scan_iceberg_files(
     dataset = IcebergScanResolver(
         table=IcebergTableWrap(
             table_=NoPickleOption(table),
-            table_descriptor_=None,
+            table_descriptor_=descriptor,
             serializer=IcebergScanTableSerializer(),
             iceberg_storage_properties=storage_options,
         ),

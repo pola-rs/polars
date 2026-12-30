@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
     import pyiceberg.table
     from pyiceberg.expressions import BooleanExpression
-    from pyiceberg.manifest import ManifestEntry, ManifestFile
+    from pyiceberg.manifest import DataFile, ManifestEntry, ManifestFile
     from pyiceberg.table import FileScanTask, Transaction
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.typedef import Record
@@ -270,25 +270,77 @@ def _landed(
 
 
 def _landed_files(
-    table: pyiceberg.table.Table, table_uuid: str | None, paths: list[str]
-) -> pyiceberg.table.Table | None:
-    """The table in `table`'s catalog, if a snapshot of it has one of the files `paths`.
+    table: pyiceberg.table.Table,
+    table_uuid: str | None,
+    paths: list[str],
+    replaced: list[DataFile],
+) -> tuple[pyiceberg.table.Table, bool]:
+    """The table in `table`'s catalog, and whether a commit of the files `paths` landed.
 
-    Finds a commit whose own snapshot has expired, and the commit's uuid with it.
-    `table_uuid` is of the table that the files were written for.
+    It did if a snapshot has one of them, which finds a commit whose own snapshot has
+    expired, and the commit's uuid with it. A commit that wrote no file landed, or has
+    nothing left to do, once none of the `replaced` files is live. `table_uuid` is of
+    the table that the files were written for.
     """
     from pyiceberg.exceptions import CommitStateUnknownException
 
     msg = "an Iceberg commit sent before may have landed"
     try:
         current = table.catalog.load_table(table.name())
-        referenced = _referenced_files(current)
+        if paths:
+            landed = not _referenced_files(current).isdisjoint(paths)
+        else:
+            landed = _live_data_files(current).isdisjoint(
+                data_file.file_path for data_file in replaced
+            )
     except Exception as error:
         raise CommitStateUnknownException(msg) from error
     if str(current.metadata.table_uuid) != table_uuid:
         # the files can be in use by the table under another name
         raise CommitStateUnknownException(msg)
-    return None if referenced.isdisjoint(paths) else current
+    return current, landed
+
+
+def _live_data_files(table: pyiceberg.table.Table) -> set[str]:
+    """The paths of the data files of the current snapshot of `table`."""
+    from pyiceberg.manifest import ManifestContent
+
+    from polars.io.iceberg._credentials import renewing_file_io
+
+    snapshot = table.current_snapshot()
+    if snapshot is None:
+        return set()
+    # Vended credentials may expire while the manifests are read.
+    io = renewing_file_io(table)
+    return {
+        entry.data_file.file_path
+        for manifest in snapshot.manifests(io)
+        if manifest.content == ManifestContent.DATA
+        for entry in manifest.fetch_manifest_entry(io, discard_deleted=True)
+    }
+
+
+def _refused_for_every_call(
+    error: Exception, current: pyiceberg.table.Table, replace: _ReplaceFiles
+) -> bool:
+    """Whether `error` refuses the commit of `replace` for a call sent before as well.
+
+    A conflict with a commit to `current` after the planned snapshot does: a call that
+    has not seen it commits onto an older branch head, which the catalog refuses. An
+    error that only this call met does not. Nor does a planned snapshot that expired,
+    which leaves the branch head as the other call saw it.
+    """
+    from pyiceberg.exceptions import ValidationException
+    from pyiceberg.table.snapshots import ancestors_of
+
+    if not isinstance(error, ValidationException):
+        return False
+    metadata = current.metadata
+    head = metadata.snapshot_by_name("main")
+    return head is not None and any(
+        snapshot.snapshot_id == replace.snapshot_id
+        for snapshot in ancestors_of(head, metadata)
+    )
 
 
 def _target_size(metadata: TableMetadata) -> int:
@@ -809,9 +861,15 @@ class DataFilesRewrite:
         resolves. The sinks do not commit. `commit_data_files_rewrite` commits what all
         of them wrote.
         """
+        from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
         from polars.io.iceberg._sink import IcebergSinkState, _CompactFiles
         from polars.io.iceberg.functions import _scan_iceberg_files
 
+        # another process loads the table for the scan as for the sink: by the parts of
+        # its name, from the catalog, which also vends and renews its credentials
+        descriptor = IcebergCatalogTableDescriptor(
+            table_identifier=identifier, catalog_config=catalog
+        )
         sinks = []
         sink_uuid = None
         for group in self.groups:
@@ -829,7 +887,9 @@ class DataFilesRewrite:
             sink_uuid = sink_uuid or state.sink_uuid_str
             state.sink_uuid_str = sink_uuid
             state.table_ = NoPickleOption(self.table)
-            scan = _scan_iceberg_files(self.table, group.tasks, storage_options)
+            scan = _scan_iceberg_files(
+                self.table, group.tasks, storage_options, descriptor=descriptor
+            )
             sinks.append(state.attach_sink(scan))
         return sinks
 
@@ -982,18 +1042,23 @@ def commit_data_files_rewrite(
     call for groups that were committed before does nothing. Returns the id of the
     snapshot, None if it has expired.
     """
+    from pyiceberg.exceptions import ValidationException
+
     from polars.io.iceberg._catalog_resolver import resolve_catalog
     from polars.io.iceberg._sink import (
         _already_committed,
         _committed_snapshot_id,
         _CompactFiles,
         _remove_files,
+        _sinked_files_for_commit,
     )
 
     state = groups[0][0]
     if any(s.sink_uuid_str != state.sink_uuid_str for s, _ in groups):
         msg = "the groups are of different compactions"
         raise ValueError(msg)
+    # the sinks do not commit, which gives the paths their committed form
+    groups = [(s, _sinked_files_for_commit(files)) for s, files in groups]
     parts = [s.replace_files for s, _ in groups]
     assert all(isinstance(part, _CompactFiles) for part in parts)
     replace = dataclasses.replace(
@@ -1009,8 +1074,35 @@ def commit_data_files_rewrite(
         ]:
             _remove_files(state.storage_file_io(), empty)
         written = [([f for f in files if f[1]], s.sort_order_id) for s, files in groups]
+        if refusal := _written_for_another_base(groups, replace):
+            # for every call with these groups: no other one commits the files
+            _remove_files(
+                state.storage_file_io(), [f[0] for files, _ in written for f in files]
+            )
+            raise ValidationException(refusal)
         table = _commit_rewrite(table, replace, written, state, sent_before=True)
     return _committed_snapshot_id(table.metadata, state.sink_uuid_str)
+
+
+def _written_for_another_base(
+    groups: list[tuple[IcebergSinkState, list[_IcebergSinkedFile]]],
+    replace: _ReplaceFiles,
+) -> str | None:
+    """Why the files of `groups` cannot be committed as planned, if they cannot.
+
+    Each sink loads the table itself, and writes for the schema and partition spec
+    that it finds: the commit only sees those of the table as it is by then.
+    """
+    table_uuid = groups[0][0].table_uuid
+    for state, _ in groups:
+        if state.table_uuid != table_uuid:
+            return "the groups of the compaction were written for different tables"
+        if (
+            state.schema_id != replace.schema_id
+            or state.partition_spec_id != replace.spec_id
+        ):
+            return "the table schema or partition spec changed during the write"
+    return None
 
 
 def _commit_rewrite(
@@ -1026,7 +1118,8 @@ def _commit_rewrite(
     `written` has the files and the sort order of each group. `table` can be newer than
     the snapshot that the groups were planned on, and is not refreshed: the table with
     the commit is returned. With `sent_before`, another call may have committed the
-    same files: they are only removed if the table does not have them.
+    same files, or be about to: they are only removed if the table does not have them
+    and the commit is refused for every call.
     """
     from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
     from pyiceberg.table import Table
@@ -1102,9 +1195,20 @@ def _commit_rewrite(
         paths = [file[0] for files, _ in written for file in files]
         if sent_before:
             with _note_kept_files(state):
-                current = _landed_files(table, state.table_uuid, paths)
-            if current is not None:
+                current, committed = _landed_files(
+                    table, state.table_uuid, paths, replace.data_files
+                )
+            if committed:
                 return current
+            if not _refused_for_every_call(error, current, replace):
+                # a call sent before may be about to commit the files, and this one
+                # can be sent again
+                location, _ = state.written_files_dir()
+                error.add_note(
+                    f"the compaction was not committed; data files kept under "
+                    f"'{location}'"
+                )
+                raise
         # by path: the object-storage layout shares directories with other writers
         _remove_files(state.storage_file_io(), paths)
         raise
