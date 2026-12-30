@@ -13,8 +13,11 @@ use sqlparser::ast::{
 };
 use sqlparser::keywords::ALL_KEYWORDS;
 
-use crate::context::{RelationName, is_using_left_key, match_qualifier, object_name_to_string};
+use crate::catalog::CatalogSpellings;
+use crate::context::{RelationName, is_hidden_from_column, match_qualifier, object_name_to_string};
 use crate::dyn_visit::{self, visit_expressions};
+use crate::subquery::is_correlated_subquery;
+use crate::subquery_pull_up::expr_subquery;
 
 // ---------------------------------------------------------------------------
 // FindTableIdentifier
@@ -274,8 +277,9 @@ pub(crate) fn check_ambiguous_column(
     let mut tables: Vec<_> = joined_aliases
         .iter()
         .filter(|(t, cols)| {
-            // A hidden USING key is the relation's own column.
-            cols.get(col).is_some_and(|name| !is_using_left_key(name))
+            // A hidden column is the relation's own.
+            cols.get(col)
+                .is_some_and(|name| !is_hidden_from_column(name))
                 && !using_cols.iter().any(|(ut, uc)| ut == *t && uc == col)
         })
         .map(|(t, _)| t.as_str())
@@ -867,6 +871,15 @@ pub(crate) fn expr_contains_scalar_subquery(expr: &SQLExpr) -> bool {
     expr_contains(expr, |e| matches!(e, SQLExpr::Subquery(_)))
 }
 
+fn is_random_call(expr: &SQLExpr) -> bool {
+    matches!(expr, SQLExpr::Function(func) if func
+        .name
+        .0
+        .last()
+        .and_then(|p| p.as_ident())
+        .is_some_and(|i| i.value.eq_ignore_ascii_case("random")))
+}
+
 /// Finds a `RANDOM()` call, outside the subqueries unless `in_subqueries`.
 struct RandomFinder {
     in_subqueries: bool,
@@ -887,13 +900,7 @@ impl SQLVisitor for RandomFinder {
     }
 
     fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
-        let is_random = matches!(expr, SQLExpr::Function(func) if func
-            .name
-            .0
-            .last()
-            .and_then(|p| p.as_ident())
-            .is_some_and(|i| i.value.eq_ignore_ascii_case("random")));
-        if (self.in_subqueries || self.query_depth == 0) && is_random {
+        if (self.in_subqueries || self.query_depth == 0) && is_random_call(expr) {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -907,6 +914,53 @@ pub(crate) fn contains_random(node: &(impl Visit + ?Sized), in_subqueries: bool)
     let mut finder = RandomFinder {
         in_subqueries,
         query_depth: 0,
+    };
+    dyn_visit::visit(node, &mut finder).is_break()
+}
+
+/// Check if `node` calls `RANDOM()`, other than in an uncorrelated subquery expression, which is
+/// evaluated once.
+pub(crate) fn draws_random_per_row(
+    node: &(impl Visit + ?Sized),
+    spellings: &CatalogSpellings,
+) -> bool {
+    struct Finder<'a> {
+        spellings: &'a CatalogSpellings,
+        /// Per subquery expression around the current node: whether it is evaluated once.
+        once: Vec<bool>,
+    }
+
+    impl SQLVisitor for Finder<'_> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+            if let Some(subquery) = expr_subquery(expr) {
+                if let SQLExpr::InSubquery { expr: lhs, .. } = expr
+                    && !self.once.contains(&true)
+                {
+                    dyn_visit::visit(lhs.as_ref(), self)?;
+                }
+                self.once
+                    .push(!is_correlated_subquery(subquery, self.spellings));
+            }
+            if is_random_call(expr) && !self.once.contains(&true) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+
+        fn post_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+            if expr_subquery(expr).is_some() {
+                self.once.pop();
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut finder = Finder {
+        spellings,
+        once: Vec::new(),
     };
     dyn_visit::visit(node, &mut finder).is_break()
 }

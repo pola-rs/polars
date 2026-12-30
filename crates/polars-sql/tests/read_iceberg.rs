@@ -1,14 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use polars_catalog::PinnedTable;
 use polars_core::prelude::*;
 #[cfg(feature = "parquet")]
 use polars_lazy::frame::LazyFrame;
 #[cfg(feature = "parquet")]
 use polars_plan::dsl::ScanSources;
-use polars_plan::dsl::{
-    PinnedTable, ScanRequest, ScanResponse, TableFormat, TableFormatFns, TableScanProvider,
-};
+use polars_plan::dsl::{ScanRequest, ScanResponse, TableFormat, TableFormatFns, TableScanProvider};
 use polars_sql::SQLContext;
 use polars_sql::keywords::all_functions;
 
@@ -69,8 +68,10 @@ fn read_iceberg() {
 
     let register = || {
         TableFormat::Iceberg.set_fns(TableFormatFns {
-            open: |table, _options| {
-                let PinnedTable::Iceberg { metadata_location } = table;
+            open: |table, _snapshot_id, _options| {
+                let PinnedTable::Iceberg {
+                    metadata_location, ..
+                } = table;
                 OPENED.fetch_add(1, Ordering::Relaxed);
                 Ok(Arc::new(Table(metadata_location.as_str().into())))
             },
@@ -79,6 +80,8 @@ fn read_iceberg() {
     };
     assert!(register());
     assert!(!register());
+    assert!(!is_listed());
+    polars_sql::enable_read_iceberg();
     assert!(is_listed());
     assert!(SQLContext::new().execute(create_macro).is_err());
     let error = call(ctx, "scan_iceberg", "'t'").unwrap_err();

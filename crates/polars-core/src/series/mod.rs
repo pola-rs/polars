@@ -469,6 +469,16 @@ impl Series {
 
                     Some(D::Struct(new_fields))
                 },
+                #[cfg(feature = "dtype-map")]
+                D::Map(key, value) => {
+                    let (new_key, new_value) = (cast_dtype(key), cast_dtype(value));
+                    (new_key.is_some() || new_value.is_some()).then(|| {
+                        D::Map(
+                            new_key.map_or_else(|| key.clone(), Box::new),
+                            new_value.map_or_else(|| value.clone(), Box::new),
+                        )
+                    })
+                },
                 _ => None,
             }
         }

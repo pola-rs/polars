@@ -33,7 +33,8 @@ use sqlparser::ast::{
 
 use crate::SQLContext;
 use crate::context::{
-    RelationName, combine_conditions, is_correlated_result_col, is_using_left_key, match_qualifier,
+    RelationName, combine_conditions, is_correlated_result_col, is_hidden_from_column,
+    match_qualifier,
 };
 use crate::dyn_visit::{self, visit_expressions};
 use crate::functions::PolarsSQLFunctions;
@@ -197,6 +198,10 @@ impl SQLContext {
         let SetExpr::Select(select) = subquery.body.as_ref() else {
             return None;
         };
+        // Without the item, the subquery may read no outer column and then draws once.
+        if !select.from.is_empty() && self.draws_random(subquery) {
+            return None;
+        }
         let [SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }] =
             select.projection.as_slice()
         else {
@@ -369,7 +374,7 @@ impl SQLContext {
         let wildcard_items: Vec<(&str, SQLExpr)> = if is_wildcard {
             schema
                 .iter_names()
-                .filter(|name| !is_correlated_result_col(name) && !is_using_left_key(name))
+                .filter(|name| !is_correlated_result_col(name) && !is_hidden_from_column(name))
                 .map(|name| {
                     (
                         name.as_str(),

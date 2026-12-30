@@ -169,12 +169,11 @@ ctx.execute(
 )
 ```
 
-`DELETE`, `UPDATE` and `MERGE` rewrite the data files that hold matching rows (copy-on-write). On an
-Iceberg v2 table with the property `write.delete.mode` set to `merge-on-read`, `DELETE` instead
-writes a position delete file for each data file with a matching row, and the data files stay.
-Delete files are always written per data file: `write.delete.granularity` is not read. If another
-writer adds delete files for any of those data files before the `DELETE` commits, the `DELETE` is
-refused and nothing is deleted.
+`DELETE`, `UPDATE` and `MERGE` rewrite the data files that hold matching rows (copy-on-write). An
+Iceberg v2 table can ask for merge-on-read instead, with the properties `write.delete.mode`,
+`write.update.mode` and `write.merge.mode`. The data files then stay: a position delete file marks
+the changed rows of each data file, and new rows go to new data files. Tables partitioned on a
+double column do not support this yet.
 
 See `SQLContext.register_catalog` for the details.
 

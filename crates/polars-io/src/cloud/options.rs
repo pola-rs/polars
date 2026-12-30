@@ -158,6 +158,35 @@ impl DefaultCredentialProvider {
             Ok(None)
         }
     }
+
+    /// The options of one scan of `paths`.
+    pub fn cloud_options_of_all<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a PlRefPath> + Clone,
+    ) -> PolarsResult<Option<CloudOptions>> {
+        // Paths of different clouds get no options, as one set cannot fit them all. A local path or
+        // a plain web address fits any set, as it takes no credentials.
+        let cloud_of = |path: &PlRefPath| {
+            CloudType::from_path(path).filter(|t| !matches!(t, CloudType::File | CloudType::Http))
+        };
+        let mut clouds = paths.clone().filter_map(cloud_of);
+        let first = clouds.next();
+        if clouds.any(|cloud| Some(cloud) != first) {
+            return Ok(None);
+        }
+        // The `https://` form of an S3 path gives the region of all.
+        let has_region = |path: &&PlRefPath| {
+            matches!(path.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
+                && cloud_of(path).is_some()
+        };
+        let path = (paths.clone().find(has_region))
+            .or_else(|| paths.clone().find(|path| cloud_of(path).is_some()))
+            .or(paths.clone().next());
+        match path {
+            Some(path) => self.cloud_options(path),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Whether the environment has a login or endpoint for `config` that is lost with Python's provider.
@@ -256,7 +285,7 @@ pub struct CloudRetryConfig {
     pub retry_base_multiplier: Option<TotalOrdWrap<f64>>,
 }
 
-#[cfg(any(feature = "aws", feature = "gcp", feature = "azure"))]
+#[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
 impl From<CloudRetryConfig> for object_store::RetryConfig {
     fn from(value: CloudRetryConfig) -> Self {
         use std::time::Duration;
@@ -450,21 +479,55 @@ impl CloudType {
 
 pub static USER_AGENT: &str = concat!("polars", "/", env!("CARGO_PKG_VERSION"),);
 
+/// As `AmazonS3Builder::from_env`, but empty values count as unset, as in botocore.
+#[cfg(feature = "aws")]
+fn aws_env_config() -> impl Iterator<Item = (AmazonS3ConfigKey, String)> {
+    std::env::vars_os().filter_map(|(key, value)| {
+        let (key, value) = (key.to_str()?, value.to_str()?);
+        if !key.starts_with("AWS_") || value.is_empty() {
+            return None;
+        }
+        let key = key.to_ascii_lowercase().parse().ok()?;
+        Some((key, value.to_string()))
+    })
+}
+
+/// Whether the environment or the selected AWS profile sets the endpoint of S3 requests.
+#[cfg(feature = "cloud")]
+pub fn env_sets_s3_endpoint() -> bool {
+    #[cfg(feature = "aws")]
+    {
+        use AmazonS3ConfigKey::{Endpoint, S3Endpoint};
+        aws_env_config().any(|(key, _)| matches!(key, Endpoint | S3Endpoint))
+            || (super::aws_profile::load_aws_profile(None)
+                .values
+                .endpoint_url)
+                .is_some()
+    }
+    #[cfg(not(feature = "aws"))]
+    false
+}
+
 /// HTTP client timeouts from the environment, in whole seconds. 0 disables a timeout.
 #[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
-struct HttpTimeouts {
+pub struct HttpTimeouts {
     /// DNS lookup, TCP connect and TLS handshake.
-    connect: Option<std::time::Duration>,
+    pub connect: Option<std::time::Duration>,
     /// Wait for the response headers, then each gap between reads of the body. The header
     /// timer starts when the request is created, so it also limits sending a request body.
-    read: Option<std::time::Duration>,
+    pub read: Option<std::time::Duration>,
     /// One request attempt up to the end of the response body, whatever its progress.
-    request: Option<std::time::Duration>,
+    pub request: Option<std::time::Duration>,
 }
 
 #[cfg(any(feature = "aws", feature = "gcp", feature = "azure", feature = "http"))]
 impl HttpTimeouts {
     fn from_env() -> Self {
+        Self::from_env_or_read(0)
+    }
+
+    /// From the environment, with a default for the read timeout in seconds.
+    pub fn from_env_or_read(default_read: u64) -> Self {
         fn secs(name: &str, default: u64) -> Option<std::time::Duration> {
             let secs = std::env::var(name).map_or(default, |x| {
                 x.parse::<u64>()
@@ -475,7 +538,7 @@ impl HttpTimeouts {
 
         Self {
             connect: secs("POLARS_HTTP_CONNECT_TIMEOUT_SECONDS", 10),
-            read: secs("POLARS_HTTP_READ_TIMEOUT_SECONDS", 0),
+            read: secs("POLARS_HTTP_READ_TIMEOUT_SECONDS", default_read),
             request: secs("POLARS_HTTP_REQUEST_TIMEOUT_SECONDS", 0),
         }
     }
@@ -575,18 +638,9 @@ impl CloudOptions {
         let opt_credential_provider =
             self.initialized_credential_provider(clear_cached_credentials)?;
 
-        // As `AmazonS3Builder::from_env`, but empty values count as unset, as in botocore.
         let mut builder = AmazonS3Builder::new();
-        for (key, value) in std::env::vars_os() {
-            if let (Some(key), Some(value)) = (key.to_str(), value.to_str()) {
-                if let (true, false, Ok(key)) = (
-                    key.starts_with("AWS_"),
-                    value.is_empty(),
-                    key.to_ascii_lowercase().parse::<AmazonS3ConfigKey>(),
-                ) {
-                    builder = builder.with_config(key, value);
-                }
-            }
+        for (key, value) in aws_env_config() {
+            builder = builder.with_config(key, value);
         }
         let mut builder = builder
             .with_client_options(get_client_options())
@@ -608,16 +662,18 @@ impl CloudOptions {
         // A Python provider may step aside.
         let provider_signs = match &opt_credential_provider {
             #[cfg(feature = "python")]
-            Some(PlCredentialProvider::Python(object)) => pyo3::Python::attach(|py| {
-                let Ok(func_object) = object
-                    .unwrap_as_provider_ref()
-                    .getattr(py, "_can_use_as_provider")
-                else {
-                    return PolarsResult::Ok(true);
-                };
+            Some(PlCredentialProvider::Python(object)) => {
+                polars_utils::python_stack::attach(|py| {
+                    let Ok(func_object) = object
+                        .unwrap_as_provider_ref()
+                        .getattr(py, "_can_use_as_provider")
+                    else {
+                        return PolarsResult::Ok(true);
+                    };
 
-                Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
-            })?,
+                    Ok(func_object.call0(py)?.extract::<bool>(py).unwrap())
+                })?
+            },
             provider => provider.is_some(),
         };
 

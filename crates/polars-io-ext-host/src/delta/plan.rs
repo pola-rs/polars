@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::{array, ffi};
-use polars_core::prelude::{DataFrame, IntoColumn, Schema, Series};
-use polars_error::{PolarsError, PolarsResult, polars_ensure};
+use polars_core::prelude::{DataFrame, Schema, Series};
+use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
 use polars_io::cloud::CloudOptions;
 use polars_io::io_plugin_ffi::{ffi_err_to_polars, import_struct_schema};
 use polars_io_ext_ffi::common::{ArrowArrayStream, FfiError, FfiErrorKind};
@@ -20,6 +20,7 @@ pub struct Plan {
     pub header: OutputHeader,
     pub schema: Schema,
     pub files: DataFrame,
+    pub(super) storage: Arc<DeltaStorage>,
 }
 
 /// Planning errors the caller needs to distinguish when reporting or choosing a fallback.
@@ -67,10 +68,25 @@ fn plan_with(
         });
     output
         .and_then(|output| {
+            let header = OutputHeader::from_ffi(&output.header);
+            let schema = import_struct_schema(output.schema, PLUGIN_NAME)?;
+            let files = import_files(output.files)?;
+            if header
+                .reader_features
+                .as_ref()
+                .is_some_and(|features| features.iter().any(|f| f == "deletionVectors"))
+                && files.column("deletion_vector").is_err()
+            {
+                return Err(
+                    polars_err!(ComputeError: "Delta plan is missing the deletion_vector column")
+                        .into(),
+                );
+            }
             Ok(Plan {
-                header: OutputHeader::from_ffi(&output.header),
-                schema: import_struct_schema(output.schema, PLUGIN_NAME)?,
-                files: import_files(output.files)?,
+                header,
+                schema,
+                files,
+                storage: ctx.storage.clone(),
             })
         })
         .map_err(|error| match ctx.io_error_kinds.refusal() {
@@ -124,12 +140,7 @@ fn import_files(stream: ArrowArrayStream) -> PolarsResult<DataFrame> {
         arrays.push(array::new_empty_array(field.dtype.clone()));
     }
     let files = Series::try_from((field, arrays))?;
-    let columns = files
-        .struct_()?
-        .fields_as_series()
-        .into_iter()
-        .map(IntoColumn::into_column)
-        .collect();
+    let columns = files.struct_()?.fields_as_columns();
     DataFrame::new(files.len(), columns)
 }
 

@@ -23,7 +23,7 @@ use polars_plan::dsl::functions::{
 };
 use polars_plan::dsl::{FunctionExpr, RangeFunction, Selector, SqlBinaryOp, SqlFunction};
 use polars_plan::plans::{
-    DynLiteralValue, LiteralValue, RowEncodingOutputType, RowEncodingVariant,
+    DynLiteralValue, LiteralValue, RowEncodingOutputType, RowEncodingVariant, holds_timestamp,
 };
 use polars_plan::prelude::StrptimeOptions;
 use polars_plan::utils::has_expr;
@@ -38,7 +38,7 @@ use sqlparser::ast::{
 };
 use sqlparser::tokenizer::Span;
 
-use crate::context::{is_correlated_result_col, is_using_left_key};
+use crate::context::{is_correlated_result_col, is_hidden_from_column};
 use crate::datetime_template::{ParseFormat, format_with_template, parse_format};
 use crate::group_context::{
     ValueOverNoRows, has_marked_aggregate, is_marked_aggregate, mark_aggregate,
@@ -49,11 +49,14 @@ use crate::literal_folding::fold_scalar;
 use crate::sql_expr::{
     adjust_one_indexed_param, approximate_literal, clip_substring_length, decimal_literal,
     decimal_literal_to_f64, interval_to_duration, null_as_string, null_on_null_length,
-    null_reading, numeric_length, order_by_sort_options, parse_extract_date_part, parse_sql_array,
-    parse_sql_expr, read_temporal_strings, read_year_first, resolve_expr_dtype, sql_binary,
-    sql_position, substring_offset, temporal_string_as,
+    null_reading, numeric_length, order_by_sort_options, parse_extract_date_part,
+    parse_naive_timestamp, parse_sql_array, parse_sql_expr, read_temporal_strings, read_year_first,
+    resolve_expr_dtype, sql_binary, sql_position, substring_offset, temporal_string_as,
 };
 use crate::sql_visitors::{contains_random, grouping_call_args};
+use crate::time_zones::{
+    align_membership, align_operands, align_typed_pair, align_values, deferred_case,
+};
 use crate::types::sql_type_name;
 use crate::window_frames::{MAX_ROW_OFFSET, is_frame_aggregate};
 use crate::{SQLContext, col};
@@ -378,19 +381,19 @@ pub(crate) enum PolarsSQLFunctions {
     // Temporal functions
     // ----
     /// SQL 'current_date' function.
-    /// Returns the local date at the start of the statement.
+    /// Returns the UTC date at the start of the statement.
     /// ```sql
     /// SELECT CURRENT_DATE;
     /// ```
     CurrentDate,
     /// SQL 'current_time' function (alias: 'localtime').
-    /// Returns the local time at the start of the statement.
+    /// Returns the UTC time at the start of the statement.
     /// ```sql
     /// SELECT CURRENT_TIME;
     /// ```
     CurrentTime,
     /// SQL 'current_timestamp' function (alias: 'now').
-    /// Returns the UTC date and time at the start of the statement (`TIMESTAMPTZ`).
+    /// Returns the UTC date and time at the start of the statement, in time zone UTC.
     /// ```sql
     /// SELECT CURRENT_TIMESTAMP, NOW();
     /// ```
@@ -727,6 +730,13 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT TIMESTAMP('2021-15-03T00:01:02.333', '%Y-%d-%m %H:%M:%S') FROM df;
     /// ```
     Timestamp,
+    /// SQL 'translate' function.
+    /// Replaces each character of the second argument by the one at the same position in the
+    /// third, or removes it if there is none.
+    /// ```sql
+    /// SELECT TRANSLATE(col1, 'abc', 'xy') FROM df;
+    /// ```
+    Translate,
     /// SQL 'upper' function.
     /// Returns an uppercased column.
     /// ```sql
@@ -944,11 +954,17 @@ pub(crate) enum PolarsSQLFunctions {
     /// ```
     MinBy,
     /// SQL 'stddev' function.
-    /// Returns the standard deviation of all the elements in the grouping.
+    /// Returns the sample standard deviation of all the elements in the grouping.
     /// ```sql
     /// SELECT STDDEV(col1) FROM df;
     /// ```
     StdDev,
+    /// SQL 'stddev_pop' function.
+    /// Returns the population standard deviation of all the elements in the grouping.
+    /// ```sql
+    /// SELECT STDDEV_POP(col1) FROM df;
+    /// ```
+    StdDevPop,
     /// SQL 'string_agg' function (also known as `GROUP_CONCAT`).
     /// Concatenates the input string values into a single string,
     /// separated by the given delimiter (`,` if unspecified).
@@ -971,8 +987,14 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT TOTAL(col1) FROM df;
     /// ```
     Total,
+    /// SQL 'var_pop' function.
+    /// Returns the population variance of all the elements in the grouping.
+    /// ```sql
+    /// SELECT VAR_POP(col1) FROM df;
+    /// ```
+    VarPop,
     /// SQL 'variance' function.
-    /// Returns the variance of all the elements in the grouping.
+    /// Returns the sample variance of all the elements in the grouping.
     /// ```sql
     /// SELECT VARIANCE(col1) FROM df;
     /// ```
@@ -1263,7 +1285,7 @@ impl PolarsSQLFunctions {
             | Normalize | OctetLength | RegexpExtract | RegexpLike | RegexpMatches
             | RegexpSubstr | RegexpReplace | Replace | Repeat | Reverse | Right | RightPad
             | RightTrim | SplitPart | StartsWith | StrPos | Substring | StringToArray
-            | Strptime | TryStrptime | Time | Timestamp | Unicode | Upper => true,
+            | Strptime | TryStrptime | Time | Timestamp | Translate | Unicode | Upper => true,
             _ => false,
         }
     }
@@ -1450,8 +1472,10 @@ impl PolarsSQLFunctions {
             "sqrt",
             "starts_with",
             "stddev",
+            "stddev_pop",
             "stddev_samp",
             "stdev",
+            "stdev_pop",
             "stdev_samp",
             "strftime",
             "string_agg",
@@ -1469,6 +1493,7 @@ impl PolarsSQLFunctions {
             "to_date",
             "to_timestamp",
             "total",
+            "translate",
             "trunc",
             "truncate",
             "try_strptime",
@@ -1477,6 +1502,7 @@ impl PolarsSQLFunctions {
             "unnest",
             "upper",
             "var",
+            "var_pop",
             "var_samp",
             "variance",
             "version",
@@ -1634,6 +1660,7 @@ impl PolarsSQLFunctions {
             "try_strptime" => Self::TryStrptime,
             "substr" => Self::Substring,
             "time" => Self::Time,
+            "translate" => Self::Translate,
             "upper" => Self::Upper,
             "unicode" => Self::Unicode,
 
@@ -1667,10 +1694,12 @@ impl PolarsSQLFunctions {
             "percentile_cont" => Self::PercentileCont,
             "percentile_disc" => Self::PercentileDisc,
             "stdev" | "stddev" | "stdev_samp" | "stddev_samp" => Self::StdDev,
+            "stdev_pop" | "stddev_pop" => Self::StdDevPop,
             "string_agg" | "listagg" | "group_concat" => Self::StringAgg,
             "sum" => Self::Sum,
             "total" => Self::Total,
             "var" | "variance" | "var_samp" => Self::Variance,
+            "var_pop" => Self::VarPop,
 
             // ----
             // Array functions
@@ -1790,8 +1819,8 @@ impl PolarsSQLFunctions {
             ApproxQuantile => ValueOverNoRows::Null,
             ArbitraryValue | ArrayAgg | Avg | BoolAnd | BoolOr | Corr | CovarPop | CovarSamp
             | First | Last | Max | MaxBy | Median | Min | MinBy | PercentileCont
-            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StringAgg | Sum
-            | Variance => ValueOverNoRows::Null,
+            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StdDevPop | StringAgg
+            | Sum | VarPop | Variance => ValueOverNoRows::Null,
             // Without OVER, FIRST_VALUE is FIRST.
             FirstValue => ValueOverNoRows::Null,
             _ => return None,
@@ -1972,16 +2001,22 @@ impl SQLFunctionVisitor<'_> {
             // Conditional functions
             // ----
             Error => self.visit_unary(|e| e.cast(DataType::String).raise_error()),
-            Coalesce => self.visit_temporal_variadic(|exprs: &[Expr]| Ok(coalesce(exprs))),
-            Greatest => self.visit_temporal_variadic(|exprs: &[Expr]| max_horizontal(exprs)),
+            Coalesce => self.visit_temporal_variadic(SqlFunction::Coalesce, |e| Ok(coalesce(e))),
+            Greatest => self.visit_temporal_variadic(SqlFunction::Greatest, |e| max_horizontal(e)),
             If => {
                 let args = extract_args(function)?;
                 match args.len() {
                     3 => {
                         let mut exprs = self.parse_variadic_args()?;
-                        read_temporal_strings(&mut exprs[1..], |e| self.arg_dtype(e))?;
+                        let resolved_later = align_values(&mut exprs[1..], |e| self.arg_dtype(e))?;
+                        let read_strings =
+                            read_temporal_strings(&mut exprs[1..], |e| self.arg_dtype(e))?;
                         let [cond, then, otherwise] = <[Expr; 3]>::try_from(exprs).unwrap();
-                        self.apply_window_spec(when(cond).then(then).otherwise(otherwise))
+                        self.apply_window_spec(if resolved_later || read_strings {
+                            deferred_case(vec![cond], vec![then, otherwise])
+                        } else {
+                            when(cond).then(then).otherwise(otherwise)
+                        })
                     },
                     _ => {
                         polars_bail!(SQLSyntax: "IF expects 3 arguments (found {})", args.len()
@@ -1992,22 +2027,40 @@ impl SQLFunctionVisitor<'_> {
             IfNull => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    2 => self.visit_temporal_variadic(|exprs: &[Expr]| Ok(coalesce(exprs))),
+                    2 => self.visit_temporal_variadic(SqlFunction::Coalesce, |e| Ok(coalesce(e))),
                     _ => {
                         polars_bail!(SQLSyntax: "IFNULL expects 2 arguments (found {})", args.len())
                     },
                 }
             },
-            Least => self.visit_temporal_variadic(|exprs: &[Expr]| min_horizontal(exprs)),
+            Least => self.visit_temporal_variadic(SqlFunction::Least, |e| min_horizontal(e)),
             NullIf => {
                 let args = extract_args(function)?;
                 match args.len() {
-                    2 => self.visit_temporal_variadic(|exprs: &[Expr]| {
-                        let [l, r] = exprs else { unreachable!() };
-                        Ok(when(l.clone().eq(r.clone()))
-                            .then(lit(LiteralValue::untyped_null()))
-                            .otherwise(l.clone()))
-                    }),
+                    2 => {
+                        let mut args = self.parse_variadic_args()?;
+                        let read_strings =
+                            read_temporal_strings(&mut args, |e| self.arg_dtype(e))?;
+                        // A string that is compared with the value is read by the comparison.
+                        if read_strings && matches!(args[0], Expr::Literal(_)) {
+                            return self.apply_window_spec(Expr::n_ary(
+                                FunctionExpr::Sql(SqlFunction::NullIf),
+                                args,
+                            ));
+                        }
+                        let [value, other] = <[Expr; 2]>::try_from(args).unwrap();
+                        let (mut l, mut r) = (value.clone(), other);
+                        let equal = if align_operands(&mut l, &mut r, |e| self.arg_dtype(e))? {
+                            sql_binary(l, SqlBinaryOp::Eq, r)
+                        } else {
+                            l.eq(r)
+                        };
+                        self.apply_window_spec(
+                            when(equal)
+                                .then(lit(LiteralValue::untyped_null()))
+                                .otherwise(value),
+                        )
+                    },
                     _ => {
                         polars_bail!(SQLSyntax: "NULLIF expects 2 arguments (found {})", args.len())
                     },
@@ -2031,14 +2084,18 @@ impl SQLFunctionVisitor<'_> {
             },
             CurrentTimestamp => {
                 let timestamp = datetime_to_timestamp_us(self.ctx.statement_timestamp_utc());
-                let dtype = DataType::Datetime(TimeUnit::Microseconds, Some(TimeZone::UTC));
-                self.visit_nullary(|| lit(timestamp).cast(dtype.clone()))
+                let timestamp = Scalar::new_datetime(
+                    timestamp,
+                    TimeUnit::Microseconds,
+                    Some(TimeZone::UTC),
+                );
+                self.visit_nullary(|| lit(timestamp.clone()))
             },
             LocalTimestamp => {
                 let timestamp = datetime_to_timestamp_us(self.ctx.statement_time());
-                let dtype = DataType::Datetime(TimeUnit::Microseconds, None);
-                let value = AnyValue::Datetime(timestamp, TimeUnit::Microseconds, None);
-                self.visit_nullary(|| lit(Scalar::new(dtype.clone(), value.clone())))
+                let timestamp =
+                    Scalar::new_datetime(timestamp, TimeUnit::Microseconds, None);
+                self.visit_nullary(|| lit(timestamp.clone()))
             },
             DateDiff => self.visit_date_diff(),
             DateTrunc => self.visit_date_trunc(),
@@ -2094,12 +2151,13 @@ impl SQLFunctionVisitor<'_> {
                 })
             },
             ToTimestamp => self.visit_parse_template("TO_TIMESTAMP", true, false, |e, options| {
-                e.str().to_datetime(
-                    Some(TimeUnit::Microseconds),
-                    None,
-                    options,
-                    lit("latest"),
-                )
+                let time_unit = Some(TimeUnit::Microseconds);
+                match options.format {
+                    None => parse_naive_timestamp(e, time_unit, options),
+                    Some(_) => e
+                        .str()
+                        .to_datetime(time_unit, None, options, lit("latest")),
+                }
             }),
 
             // ----
@@ -2444,7 +2502,7 @@ impl SQLFunctionVisitor<'_> {
                 let args = extract_args(function)?;
                 match args.len() {
                     1 => self.visit_year_first(false, |e, options| {
-                        e.str().to_datetime(None, None, options, lit("latest"))
+                        parse_naive_timestamp(e, None, options)
                     }),
                     2 => self
                         .visit_binary(|e, fmt| e.str().to_datetime(None, None, fmt, lit("latest"))),
@@ -2496,6 +2554,10 @@ impl SQLFunctionVisitor<'_> {
                     _ => polars_bail!(SQLSyntax: "SUBSTR expects 2-3 arguments (found {})", args.len()),
                 }
             },
+            Translate => self.try_visit_variadic(|args| match args {
+                [e, from, to] => translate(e, from, to),
+                _ => polars_bail!(SQLSyntax: "TRANSLATE expects 3 arguments (found {})", args.len()),
+            }),
             Upper => self.visit_unary(|e| e.str().to_uppercase()),
             Unicode => self.visit_unary(|e| code_point(e, -1)),
 
@@ -2549,16 +2611,18 @@ impl SQLFunctionVisitor<'_> {
             MinBy => self.visit_binary(Expr::min_by),
             PercentileCont | PercentileDisc => self.visit_percentile(&function_name),
             StdDev => self.visit_spread_aggregate(|e| e.std(1)),
+            StdDevPop => self.visit_unary_aggregate(|e| e.std(0)),
             StringAgg => self.visit_string_agg(),
             Sum => self.visit_sum(),
             Total => self.visit_total(),
+            VarPop => self.visit_unary_aggregate(|e| e.var(0)),
             Variance => self.visit_spread_aggregate(|e| e.var(1)),
 
             // ----
             // Array functions
             // ----
             ArrayAgg => self.visit_arr_agg(),
-            ArrayContains => self.visit_binary::<Expr>(|e, s| e.list().contains(s, true)),
+            ArrayContains => self.visit_array_contains(),
             ArrayInnerProduct => self.visit_array_inner_product(),
             ArrayGet => {
                 // note: SQL is 1-indexed, not 0-indexed
@@ -2649,7 +2713,7 @@ impl SQLFunctionVisitor<'_> {
                                 .iter_names()
                                 .filter(|name| {
                                     rx.is_match(name)
-                                        && !is_using_left_key(name)
+                                        && !is_hidden_from_column(name)
                                         && !is_correlated_result_col(name)
                                 })
                                 .cloned()
@@ -2668,7 +2732,7 @@ impl SQLFunctionVisitor<'_> {
                         let hidden: Vec<PlSmallStr> = active_schema
                             .iter()
                             .flat_map(|schema| schema.iter_names())
-                            .filter(|name| is_using_left_key(name) || is_correlated_result_col(name))
+                            .filter(|name| is_hidden_from_column(name) || is_correlated_result_col(name))
                             .cloned()
                             .collect();
                         Ok(match hidden.is_empty() {
@@ -2849,12 +2913,26 @@ impl SQLFunctionVisitor<'_> {
                 } else {
                     value.shift(lit(shift))
                 };
+                let mut values = [shifted, default];
+                let resolved_later = align_values(&mut values, |e| self.arg_dtype(e))?;
+                let [shifted, default] = values;
                 let (row_index, n) = window_row_index();
                 let in_partition = row_index
                     .clone()
                     .gt_eq(lit(shift))
                     .and(row_index.lt(n + lit(shift)));
-                when(in_partition).then(shifted).otherwise(default)
+                if resolved_later {
+                    // A string stays text.
+                    let values = [shifted, default].map(|e| match e {
+                        Expr::Literal(lv) if lv.extract_str().is_some() => {
+                            Expr::Literal(lv).cast(DataType::String)
+                        },
+                        e => e,
+                    });
+                    deferred_case(vec![in_partition], values.to_vec())
+                } else {
+                    when(in_partition).then(shifted).otherwise(default)
+                }
             },
         };
         self.apply_window_spec(expr)
@@ -2914,7 +2992,7 @@ impl SQLFunctionVisitor<'_> {
             ApproxCountDistinct => true,
             ArbitraryValue | ArrayAgg | Corr | CovarPop | CovarSamp | Last | MaxBy | Median
             | MinBy | PercentileCont | PercentileDisc | QuantileCont | QuantileDisc | StdDev
-            | StringAgg | Variance => true,
+            | StdDevPop | StringAgg | VarPop | Variance => true,
             Count => is_distinct,
             _ => false,
         };
@@ -2978,6 +3056,33 @@ impl SQLFunctionVisitor<'_> {
         Ok(())
     }
 
+    /// `ARRAY_CONTAINS(array, value)`, which finds a NULL value.
+    fn visit_array_contains(&mut self) -> PolarsResult<Expr> {
+        let args = extract_args(self.func)?;
+        let [FunctionArgExpr::Expr(array), FunctionArgExpr::Expr(value)] = args.as_slice() else {
+            return self.not_supported_error();
+        };
+        let array = self.parse_sql_arg(array)?;
+        let value = self.parse_sql_arg(value)?;
+        let array_dtype = self.arg_dtype(&array)?;
+        let value_dtype = self.arg_dtype(&value)?;
+        let expr = match (array_dtype, value_dtype) {
+            (Some(DataType::List(element)), Some(dtype)) => {
+                let element = (element.as_ref(), array);
+                let [array, value] = align_membership(element, (&dtype, value));
+                array.list().contains(value, true)
+            },
+            (array_dtype, value_dtype)
+                if array_dtype.as_ref().is_none_or(holds_timestamp)
+                    && value_dtype.as_ref().is_none_or(holds_timestamp) =>
+            {
+                array.map_binary(FunctionExpr::Sql(SqlFunction::ArrayContains), value)
+            },
+            _ => array.list().contains(value, true),
+        };
+        self.apply_window_spec(expr)
+    }
+
     /// `DATE_DIFF(part, start, end)`.
     fn visit_date_diff(&mut self) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
@@ -3017,6 +3122,8 @@ impl SQLFunctionVisitor<'_> {
             },
             _ => (start, end),
         };
+        let (start_dtype, end_dtype) = (self.arg_dtype(&start)?, self.arg_dtype(&end)?);
+        let [(start, _), (end, _)] = align_typed_pair((start, start_dtype), (end, end_dtype))?;
         self.apply_window_spec(date_diff(start, end, unit))
     }
 
@@ -3197,8 +3304,8 @@ impl SQLFunctionVisitor<'_> {
         self.apply_window_spec(e)
     }
 
-    /// An aggregate whose value over a constant is that constant, if any row is read, as MIN
-    /// or AVG.
+    /// An aggregate whose value over a constant is the same for any number of rows, if any row
+    /// is read, as MIN, AVG or VAR_POP.
     fn aggregate_value(
         &mut self,
         sql_expr: &SQLExpr,
@@ -3296,7 +3403,7 @@ impl SQLFunctionVisitor<'_> {
         f(e, dtype).and_then(|e| self.apply_window_spec(e))
     }
 
-    /// Like `visit_unary`, for an aggregate whose value over a constant is that constant.
+    /// Like `visit_unary`, for an [`Self::aggregate_value`] aggregate.
     fn visit_unary_aggregate(&mut self, f: impl Fn(Expr) -> Expr) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
         let sql_expr = match args.as_slice() {
@@ -3308,7 +3415,7 @@ impl SQLFunctionVisitor<'_> {
         self.apply_window_spec(e)
     }
 
-    /// Like `visit_unary`, for STDDEV or VARIANCE: over two or more rows, the sample spread of
+    /// Like `visit_unary`, for STDDEV_SAMP or VAR_SAMP: over two or more rows, the sample spread of
     /// a constant is that of two copies of it (0, or NaN for a value that is not finite).
     fn visit_spread_aggregate(&mut self, f: impl Fn(Expr) -> Expr) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
@@ -3366,8 +3473,10 @@ impl SQLFunctionVisitor<'_> {
 
     /// [`Self::visit_variadic`] for a function whose arguments share one type, such as
     /// `COALESCE(date_col, '2020-01-01')`: see [`read_temporal_strings`].
+    /// `deferred` is the function to use if some of the argument types are unknown.
     fn visit_temporal_variadic(
         &mut self,
+        deferred: SqlFunction,
         f: impl Fn(&[Expr]) -> PolarsResult<Expr>,
     ) -> PolarsResult<Expr> {
         let mut expr_args = self.parse_variadic_args()?;
@@ -3376,8 +3485,13 @@ impl SQLFunctionVisitor<'_> {
             SQLSyntax: "{} expects at least 1 argument (found 0)",
             self.func.name.to_string().to_uppercase()
         );
-        read_temporal_strings(&mut expr_args, |e| self.arg_dtype(e))?;
-        self.apply_window_spec(f(&expr_args)?)
+        let resolved_later = align_values(&mut expr_args, |e| self.arg_dtype(e))?;
+        let read_strings = read_temporal_strings(&mut expr_args, |e| self.arg_dtype(e))?;
+        self.apply_window_spec(if resolved_later || read_strings {
+            Expr::n_ary(FunctionExpr::Sql(deferred), expr_args)
+        } else {
+            f(&expr_args)?
+        })
     }
 
     fn parse_variadic_args(&mut self) -> PolarsResult<Vec<Expr>> {
@@ -4744,6 +4858,50 @@ fn regexp_replace(
     })
 }
 
+/// `TRANSLATE`: replace each character of `from` by the one at the same position in `to`, or
+/// remove it if `to` is shorter.
+fn translate(e: &Expr, from: &Expr, to: &Expr) -> PolarsResult<Expr> {
+    // `None` for NULL.
+    let constant = |arg: &Expr, name: &str| -> PolarsResult<Option<String>> {
+        polars_ensure!(
+            is_constant_key(arg),
+            SQLInterface: "TRANSLATE takes only a constant '{}' string (found {})", name, arg
+        );
+        let Expr::Literal(value) = fold_scalar(arg.clone())? else {
+            unreachable!()
+        };
+        polars_ensure!(
+            matches!(value.get_datatype(), DataType::String | DataType::Null),
+            SQLSyntax: "TRANSLATE expects a string for '{}' (found {})", name, arg
+        );
+        Ok(value.extract_str().map(str::to_string))
+    };
+    let from_to = constant(from, "from")?.zip(constant(to, "to")?);
+    let is_null = from_to.is_none();
+    let (from, to) = from_to.unwrap_or_default();
+
+    let replacements = to
+        .chars()
+        .map(String::from)
+        .chain(std::iter::repeat(String::new()));
+    let (patterns, replacements): (Vec<_>, Vec<_>) =
+        from.chars().map(String::from).zip(replacements).unzip();
+    let list = |values: Vec<String>| lit(Scalar::new_list(Series::new(PlSmallStr::EMPTY, values)));
+    // `leftmost` gives the first of a repeated character priority.
+    let translated = e
+        .clone()
+        .str()
+        .replace_many(list(patterns), list(replacements), false, true);
+    Ok(if is_null {
+        // NULL, still reading the string, so that an aggregate stays one.
+        when(lit(false))
+            .then(translated)
+            .otherwise(lit(LiteralValue::untyped_null()))
+    } else {
+        translated
+    })
+}
+
 /// Convert a SQL regex replacement string to the Polars syntax: `\1` and `\&` refer to
 /// capture groups, and `$` is a literal character.
 fn sql_regex_replacement(s: &str) -> String {
@@ -4813,20 +4971,19 @@ pub(crate) fn series_expr(
         )
     };
     match args {
-        [start, stop, SQLExpr::Interval(interval)] => temporal_series(
-            parse(start)?.0,
-            parse(stop)?.0,
-            interval_to_duration(interval, false)?,
-        ),
+        [start, stop, SQLExpr::Interval(interval)] => {
+            let [(start, _), (stop, _)] = align_typed_pair(parse(start)?, parse(stop)?)?;
+            temporal_series(start, stop, interval_to_duration(interval, false)?)
+        },
         [stop] => Ok(int_series(lit(0i64), parse(stop)?.0, lit(1i64))),
         [start, stop] => Ok(int_series(parse(start)?.0, parse(stop)?.0, lit(1i64))),
         [start, stop, step] => {
-            let (start, start_dtype) = parse(start)?;
-            let (stop, stop_dtype) = parse(stop)?;
+            let (start, stop) = (parse(start)?, parse(stop)?);
             let (step, step_dtype) = parse(step)?;
             let Some(DataType::Duration(_)) = step_dtype else {
-                return Ok(int_series(start, stop, step));
+                return Ok(int_series(start.0, stop.0, step));
             };
+            let [(start, start_dtype), (stop, stop_dtype)] = align_typed_pair(start, stop)?;
             let (Some(start_dtype), Some(stop_dtype)) = (start_dtype, stop_dtype) else {
                 // Without a schema, a constant step is folded for `datetime_ranges`.
                 polars_ensure!(

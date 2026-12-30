@@ -85,6 +85,21 @@ def sqlcatalog_uses_null_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(params=["copy-on-write", "merge-on-read"])
+def write_mode(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The mode of `UPDATE` and `MERGE` on the tables that the test creates."""
+    mode: str = request.param
+    create_table = CountingCatalog.create_table
+
+    def with_mode(self: Any, *args: Any, properties: Any = (), **kwargs: Any) -> Any:
+        modes = {"write.update.mode": mode, "write.merge.mode": mode}
+        kwargs["properties"] = {**modes, **dict(properties)}
+        return create_table(self, *args, **kwargs)
+
+    monkeypatch.setattr(CountingCatalog, "create_table", with_mode)
+    return mode
+
+
 @pytest.fixture
 def lake(tmp_path: Path) -> CountingCatalog:
     catalog = CountingCatalog(
@@ -4778,6 +4793,28 @@ def table_rows(catalog: CountingCatalog, *identifier: str) -> list[tuple[Any, ..
 
 
 @pytest.mark.write_disk
+def test_local_names_are_no_catalog_tables(
+    lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ctx = lake_ctx(lake)
+    ctx.execute('CREATE TABLE "t.csv" AS SELECT 1 AS k')
+    pl.DataFrame({"k": [2]}).write_csv("t.csv")
+    assert ctx.execute("SELECT k FROM 't.csv'", eager=True).item() == 2
+    for statement in [
+        "INSERT INTO 't.csv' VALUES (3)",
+        "DELETE FROM 't.csv' WHERE k = 1",
+        "DROP TABLE 't.csv'",
+        "CREATE TABLE 'new.csv' AS SELECT 1 AS k",
+    ]:
+        with pytest.raises(SQLInterfaceError, match="in single quotes is a file"):
+            ctx.execute(statement)
+    with pytest.raises(SQLInterfaceError, match="cannot be changed"):
+        ctx.execute("DROP TABLE information_schema.columns")
+    assert table_rows(lake, "tpch", "t.csv") == [(1,)]
+
+
+@pytest.mark.write_disk
 @pytest.mark.parametrize("name", ["lake.tpch.lineitem", "tpch.lineitem", "lineitem"])
 def test_insert_catalog_table(lake: CountingCatalog, name: str) -> None:
     ctx = lake_ctx(lake)
@@ -5755,11 +5792,12 @@ def test_delete_catalog_table_types(lake: CountingCatalog) -> None:
     assert keys() == [1, None]
     ctx.execute("DELETE FROM typed WHERE ts = '2023-01-01 00:00:00'")
     assert keys() == [1, None]
-    # a timestamp without a time zone fails as in a SELECT
-    with pytest.raises(pl.exceptions.SchemaError):
-        ctx.execute("DELETE FROM typed WHERE ts = TIMESTAMP '2024-01-01 00:00:00'")
+    # a timestamp without a time zone is in UTC, as in a SELECT
+    ctx.execute("DELETE FROM typed WHERE ts <> TIMESTAMP '2024-01-01 00:00:00'")
     assert keys() == [1, None]
-    ctx.execute("DELETE FROM typed WHERE f < 1.0")
+    ctx.execute(
+        "DELETE FROM typed WHERE ts = TIMESTAMP '2024-01-01 00:00:00' AND f < 1.0"
+    )
     assert keys() == [None]
     # a reason of the conversion itself
     with pytest.raises(SQLInterfaceError, match=re.escape("`st.a = 1`: nested field")):
@@ -6278,6 +6316,7 @@ def update_ctx(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
 T_ROWS = [(1, "a", 10), (2, "b", 20), (3, "c", 30), (4, "d", None)]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
@@ -6373,7 +6412,7 @@ def test_catalog_dml_macros(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_update_catalog_table_files(
-    lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    write_mode: str, lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pyiceberg.table.snapshots import Operation
 
@@ -6399,11 +6438,11 @@ def test_update_catalog_table_files(
         }
 
     before, n_snapshots = data_files(), len(snapshots())
-    # only the file with a match is replaced, in one OVERWRITE snapshot
+    # only the file with a match is replaced, or none, in one OVERWRITE snapshot
     ctx.execute("UPDATE t SET v = 'x' WHERE k = 3")
     assert planner_checks == []
     after = data_files()
-    assert len(before & after) == 1
+    assert len(before & after) == (1 if write_mode == "copy-on-write" else 2)
     assert len(after - before) == 1
     assert [s.summary.operation for s in snapshots()[n_snapshots:]] == [
         Operation.OVERWRITE
@@ -6422,18 +6461,21 @@ def test_update_catalog_table_files(
 
 
 @pytest.mark.write_disk
-def test_update_catalog_table_partitioned(lake: CountingCatalog) -> None:
+def test_update_catalog_table_partitioned(
+    write_mode: str, lake: CountingCatalog
+) -> None:
     ctx = lake_ctx(lake)
     ctx.execute("CREATE TABLE p (k INT, part VARCHAR) PARTITION BY (part)")
     ctx.execute("INSERT INTO p VALUES (1, 'x'), (2, 'x'), (3, 'y')")
     table = lake.load_table(("tpch", "p"))
     before = {t.file.file_path for t in table.scan().plan_files()}
-    # a row moves to another partition; the untouched partition keeps its file
+    # a row moves to another partition; an unchanged file stays
     ctx.execute("UPDATE p SET part = 'y' WHERE k = 1")
     table = lake.load_table(("tpch", "p"))
     tasks = list(table.scan().plan_files())
     assert {t.file.partition[0] for t in tasks} == {"x", "y"}
-    assert len({t.file.file_path for t in tasks} & before) == 1
+    kept = {t.file.file_path for t in tasks} & before
+    assert len(kept) == (1 if write_mode == "copy-on-write" else 2)
     assert table_rows(lake, "tpch", "p") == [(1, "y"), (2, "x"), (3, "y")]
     rows = table.scan(row_filter="part = 'y'").to_arrow().to_pylist()
     assert sorted(r["k"] for r in rows) == [1, 3]
@@ -6616,6 +6658,7 @@ def test_write_catalog_table_v3_refused(
     assert table_rows(lake, "tpch", "orders") == ORDERS
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_update_catalog_table_concurrent(tmp_path: Path) -> None:
     from pyiceberg.exceptions import ValidationException
@@ -6640,6 +6683,7 @@ def test_update_catalog_table_concurrent(tmp_path: Path) -> None:
     assert table_rows(lake, "tpch", "lineitem") == rows
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     ("properties", "refused"),
@@ -6691,6 +6735,7 @@ def test_update_catalog_table_isolation_level(
         ]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize("change", ["schema", "equality deletes"])
 def test_update_catalog_table_refused_on_retry(
@@ -6802,12 +6847,16 @@ def test_update_catalog_table_pattern_column_names(lake: CountingCatalog) -> Non
 
 
 @pytest.mark.write_disk
-def test_update_catalog_table_partition_pruning(lake: CountingCatalog) -> None:
+def test_update_catalog_table_partition_pruning(
+    write_mode: str, lake: CountingCatalog
+) -> None:
     import pyarrow as pa
     from pyiceberg.partitioning import PartitionField, PartitionSpec
     from pyiceberg.schema import Schema
     from pyiceberg.transforms import IdentityTransform
     from pyiceberg.types import DoubleType, IntegerType, NestedField
+
+    from polars.io.iceberg._maintenance import _pyiceberg_rounds_doubles
 
     schema = Schema(
         NestedField(1, "k", IntegerType()),
@@ -6825,14 +6874,20 @@ def test_update_catalog_table_partition_pruning(lake: CountingCatalog) -> None:
         )
     ctx = lake_ctx(lake)
     # PyIceberg reads a DOUBLE partition value as float32: no file may be pruned on it
-    ctx.execute("UPDATE dbl SET k = 10 WHERE x = 0.1")
-    assert table_rows(lake, "tpch", "dbl")[-1] == (10, 0.1, 0)
+    update = "UPDATE dbl SET k = 10 WHERE x = 0.1"
+    if write_mode == "merge-on-read" and _pyiceberg_rounds_doubles():
+        with pytest.raises(NotImplementedError, match="DOUBLE partition values"):
+            ctx.execute(update)
+    else:
+        ctx.execute(update)
+        assert table_rows(lake, "tpch", "dbl")[-1] == (10, 0.1, 0)
     # a NULL partition value under OR fails PyIceberg's planning: plan without it
     ctx.execute("UPDATE nulls SET k = 20 WHERE p < 1 OR k = 3")
     rows = [(2, 2.0, 5), (20, 0.1, 0), (20, None, None)]
     assert table_rows(lake, "tpch", "nulls") == rows
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     "summary",
@@ -6876,6 +6931,7 @@ def test_update_catalog_table_position_deletes(
     assert lake.load_table(("tpch", "d")).current_snapshot() == table.current_snapshot()
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 @pytest.mark.parametrize("change", ["delete", "position delete", "partition spec"])
 def test_update_catalog_table_replaced_file_changed(
@@ -6941,6 +6997,7 @@ def merge_ctx(lake: CountingCatalog) -> pl.SQLContext[pl.LazyFrame]:
     return ctx
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
@@ -7073,7 +7130,7 @@ def test_merge_catalog_table_sources(
 
 
 @pytest.mark.write_disk
-def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
+def test_merge_catalog_table_files(write_mode: str, lake: CountingCatalog) -> None:
     from pyiceberg.table.snapshots import Operation
 
     ctx = merge_ctx(lake)
@@ -7088,14 +7145,15 @@ def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
         }
 
     before, n_snapshots = data_files(), len(snapshots())
-    # only the file with a changed row is replaced, inserts added, in one snapshot
+    # only the file with a changed row is replaced, or none, inserts added, in one
+    # snapshot
     ctx.execute(
         "MERGE INTO t USING (VALUES (3, 'x'), (7, 'y')) AS s(k, v) ON t.k = s.k "
         "WHEN MATCHED THEN UPDATE SET v = s.v "
         "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)"
     )
     after = data_files()
-    assert len(before & after) == 1
+    assert len(before & after) == (1 if write_mode == "copy-on-write" else 2)
     assert [s.summary.operation for s in snapshots()[n_snapshots:]] == [
         Operation.OVERWRITE
     ]
@@ -7128,7 +7186,9 @@ def test_merge_catalog_table_files(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
-def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
+def test_merge_catalog_table_noncontiguous_files(
+    write_mode: str, lake: CountingCatalog
+) -> None:
     from polars.sql.context import _merge_target
 
     ctx = lake_ctx(lake)
@@ -7151,7 +7211,7 @@ def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
         "MERGE INTO m USING (VALUES (11, 'x'), (3, 'y')) AS s(k, v) ON m.k = s.k "
         "WHEN MATCHED THEN UPDATE SET v = s.v"
     )
-    assert len(before & data_files()) == 1
+    assert len(before & data_files()) == (1 if write_mode == "copy-on-write" else 3)
     assert table_rows(lake, "tpch", "m") == [
         (1, "a"),
         (2, "a"),
@@ -7162,6 +7222,7 @@ def test_merge_catalog_table_noncontiguous_files(lake: CountingCatalog) -> None:
     ]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_changed_twice(lake: CountingCatalog) -> None:
     ctx = merge_ctx(lake)
@@ -7640,6 +7701,48 @@ def test_merge_catalog_table_key_filter_kinds(lake: CountingCatalog) -> None:
 
 
 @pytest.mark.write_disk
+def test_write_catalog_table_map_keys_of_other_time_zone(lake: CountingCatalog) -> None:
+    ctx = lake_ctx(lake)
+    ctx.execute("CREATE TABLE tm (k BIGINT, m MAP(TIMESTAMP, BIGINT))")
+    ts = "TIMESTAMPTZ '2020-01-01'"
+    ctx.execute(f"INSERT INTO tm SELECT 1, MAP {{{ts}: 1}}")
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 1)])]
+    ctx.execute(f"UPDATE tm SET m = MAP {{{ts}: 2}}")
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 2)])]
+    ctx.execute(
+        f"MERGE INTO tm USING (SELECT 1 AS k, MAP {{{ts}: 3::BIGINT}} AS m) s "
+        "ON tm.k = s.k WHEN MATCHED THEN UPDATE SET m = s.m"
+    )
+    assert table_rows(lake, "tpch", "tm") == [(1, [(datetime(2020, 1, 1), 3)])]
+
+    ctx.execute("CREATE TABLE ts (m MAP(STRUCT<at TIMESTAMP, l TIMESTAMP[]>, BIGINT))")
+    ctx.execute(f"INSERT INTO ts SELECT MAP {{{{'at': {ts}, 'l': [{ts}]}}: 1}}")
+    day = datetime(2020, 1, 1)
+    assert table_rows(lake, "tpch", "ts") == [([({"at": day, "l": [day]}, 1)],)]
+
+    # a map in the key
+    for name, dtype, key, expected in (
+        ("mm", "MAP(TIMESTAMP, INT)", f"MAP {{{ts}: 1}}", [(day, 1)]),
+        ("mv", "MAP(INT, TIMESTAMP)", f"MAP {{1: {ts}}}", [(1, day)]),
+        (
+            "ms",
+            "STRUCT<m MAP(TIMESTAMP, INT)>",
+            f"{{'m': MAP {{{ts}: 1}}}}",
+            {"m": [(day, 1)]},
+        ),
+    ):
+        ctx.execute(f"CREATE TABLE {name} (m MAP({dtype}, INT))")
+        ctx.execute(f"INSERT INTO {name} SELECT MAP {{{key}: 2}}")
+        assert table_rows(lake, "tpch", name) == [([(expected, 2)],)]
+
+    ctx.execute("CREATE TABLE tn (k BIGINT, s STRUCT<m MAP(TIMESTAMP, BIGINT)>)")
+    ctx.execute(f"INSERT INTO tn SELECT 1, {{'m': MAP {{{ts}: 1}}}}")
+    assert table_rows(lake, "tpch", "tn") == [(1, {"m": [(day, 1)]})]
+    ctx.execute(f"UPDATE tn SET s = {{'m': MAP {{{ts}: 2}}}}")
+    assert table_rows(lake, "tpch", "tn") == [(1, {"m": [(day, 2)]})]
+
+
+@pytest.mark.write_disk
 def test_merge_registered_frame_refused(lake: CountingCatalog) -> None:
     ctx = merge_ctx(lake)
     with pytest.raises(SQLInterfaceError, match="supported only for catalog tables"):
@@ -7683,8 +7786,21 @@ def test_merge_catalog_table_key_filter(lake: CountingCatalog) -> None:
     narrow = pl.Schema({"k": pl.Int8, "v": pl.String})
     big = pl.DataFrame({"a": [1000]})
     assert _merge_key_filter(big, [("k", pl.col("a"))], table, narrow) == AlwaysFalse()
+    # a timestamp narrows a column of another time zone, but not of another unit
+    table = lake.create_table(
+        ("tpch", "times"), schema=pl.Schema({"k": pl.Datetime("us")}).to_arrow()
+    )
+    now = pl.DataFrame({"a": [datetime(2020, 1, 1)]})
+    key = pl.col("a").cast(pl.Datetime("us", "UTC"))
+    target = pl.Schema({"k": pl.Datetime("us")})
+    row_filter = _merge_key_filter(now, [("k", key)], table, target)
+    assert row_filter == _merge_key_filter(now, [("k", pl.col("a"))], table, target)
+    assert row_filter != AlwaysTrue()
+    key = pl.col("a").cast(pl.Datetime("ns", "UTC"))
+    assert _merge_key_filter(now, [("k", key)], table, target) == AlwaysTrue()
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_concurrent(tmp_path: Path) -> None:
     from pyiceberg.exceptions import ValidationException
@@ -7722,8 +7838,22 @@ def test_merge_catalog_table_concurrent(tmp_path: Path) -> None:
     [
         ({}, True),
         ({"write.update.isolation-level": "snapshot"}, False),
-        # MERGE reads UPDATE's property, as PyIceberg maps an overwrite to it
+        # copy-on-write reads UPDATE's property, as PyIceberg maps an overwrite to it
         ({"write.delete.isolation-level": "snapshot"}, True),
+        (
+            {
+                "write.merge.mode": "merge-on-read",
+                "write.merge.isolation-level": "snapshot",
+            },
+            False,
+        ),
+        (
+            {
+                "write.merge.mode": "merge-on-read",
+                "write.update.isolation-level": "snapshot",
+            },
+            True,
+        ),
     ],
 )
 def test_merge_catalog_table_isolation_level(
@@ -7755,6 +7885,7 @@ def test_merge_catalog_table_isolation_level(
     assert table_rows(lake, "tpch", "lineitem") == rows
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_position_deletes(lake: CountingCatalog) -> None:
     from tests.unit.io.test_iceberg import _add_position_deletes
@@ -7775,6 +7906,7 @@ def test_merge_catalog_table_position_deletes(lake: CountingCatalog) -> None:
     assert table_rows(lake, "tpch", "d") == [(1, "x"), (3, "c")]
 
 
+@pytest.mark.usefixtures("write_mode")
 @pytest.mark.write_disk
 def test_merge_catalog_table_partitioned(lake: CountingCatalog) -> None:
     ctx = lake_ctx(lake)
@@ -9150,7 +9282,7 @@ def test_catalog_branch_replace_from_newer_table(
         table.manage_snapshots().create_branch(parent, "dev").commit()
     before = lake.load_table(("tpch", "t")).snapshot_by_name("dev")
     # Committed on the table as it is now, as a sink loaded elsewhere would.
-    newer = _WriteBase(lake.load_table(("tpch", "t")), "dev", base.snapshot_id)
+    newer = dataclasses.replace(base, table=lake.load_table(("tpch", "t")))
     match = {"deleted": "deleted rows", "rolled back": "no longer extends"}
     with pytest.raises(ValidationException, match=match.get(change)):
         _write_rows(
@@ -9703,6 +9835,41 @@ MANIFEST_COUNTS = {
 }
 
 
+def renewed_at_every_use(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, bool]]:
+    """
+    Give a table a new FileIO at every use of its renewing FileIO.
+
+    Returns the FileIOs given, each with whether its renewal was forced.
+    """
+    import polars.io.iceberg._credentials as credentials
+
+    renewals: list[tuple[Any, bool]] = []
+    monkeypatch.setattr(credentials, "_FILE_IO_CHECK_SECONDS", 0)
+
+    def renew_file_io(tbl: Any, current: Any = None, *, force: bool = False) -> None:
+        tbl.io = type(tbl.io)(tbl.io.properties)
+        renewals.append((tbl.io, force))
+
+    monkeypatch.setattr(credentials, "renew_file_io", renew_file_io)
+    return renewals
+
+
+def recorded_avro_reads(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The FileIOs that manifest lists and manifests are read with, at each read."""
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    read_with: list[Any] = []
+    new_input = PyArrowFileIO.new_input
+
+    def recording_new_input(self: Any, location: str) -> Any:
+        if location.endswith(".avro"):
+            read_with.append(self)
+        return new_input(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "new_input", recording_new_input)
+    return read_with
+
+
 @pytest.mark.write_disk
 @pytest.mark.parametrize(
     "statement",
@@ -9734,6 +9901,35 @@ def test_call_rewrite_manifests(lake: CountingCatalog, statement: str) -> None:
     # older snapshots still read their own manifests
     query = f"SELECT COUNT(*) FROM lineitem VERSION AS OF {before.snapshot_id}"
     assert ctx.execute(query, eager=True).item() == 3
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_manifests_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    renewals = renewed_at_every_use(monkeypatch)
+    written_with: list[Any] = []
+    new_output = PyArrowFileIO.new_output
+
+    def recording_new_output(self: Any, location: str) -> Any:
+        if location.endswith(".avro"):
+            written_with.append(self)
+        return new_output(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "new_output", recording_new_output)
+
+    res = ctx.execute("CALL lake.system.rewrite_manifests('lineitem')", eager=True)
+
+    assert_frame_equal(res, pl.DataFrame([[2], [1]], schema=MANIFEST_COUNTS))
+    # Vended credentials may expire while manifests are read and written: the new
+    # manifest is written with renewed ones, and so is the manifest list after it.
+    assert len(written_with) == 2
+    assert {id(io) for io in written_with} <= {id(io) for io, _ in renewals}
+    assert written_with[0] is not written_with[1]
 
 
 @pytest.mark.write_disk
@@ -9856,6 +10052,45 @@ def test_call_expire_snapshots(lake: CountingCatalog, tmp_path: Path) -> None:
     assert table_rows(lake, "tpch", "lineitem") == [(2, "b"), (3, "c")]
     with pytest.raises(ValueError, match="snapshot ID not found"):
         ctx.execute(f"SELECT * FROM lineitem FOR VERSION AS OF {old[0]}", eager=True)
+
+
+@pytest.mark.write_disk
+def test_call_expire_snapshots_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    ctx.execute("DELETE FROM lineitem WHERE k = 1")
+    renewals = renewed_at_every_use(monkeypatch)
+    read_with = recorded_avro_reads(monkeypatch)
+    deleted_with: list[Any] = []
+    delete = PyArrowFileIO.delete
+
+    def recording_delete(self: Any, location: Any) -> None:
+        deleted_with.append(self)
+        delete(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "delete", recording_delete)
+
+    res = ctx.execute(
+        f"CALL lake.system.expire_snapshots(table => 'lineitem', older_than => {LATER})",
+        eager=True,
+    )
+
+    # A data file, a manifest and two manifest lists.
+    assert sum(res.row(0)) == 4
+    # Vended credentials may expire during the cleanup, long after the table was
+    # loaded: each delete uses the table's FileIO as renewed by then.
+    renewed = {id(io) for io, _ in renewals}
+    assert len(deleted_with) == 4
+    assert len({id(io) for io in deleted_with}) == 4
+    assert {id(io) for io in deleted_with} <= renewed
+    # So does each read of a manifest list or manifest before them.
+    assert read_with
+    assert len({id(io) for io in read_with}) == len(read_with)
+    assert {id(io) for io in read_with} <= renewed
 
 
 @pytest.mark.write_disk
@@ -10621,6 +10856,54 @@ def test_call_remove_orphan_files_delete_fails(
 
 
 @pytest.mark.write_disk
+def test_call_remove_orphan_files_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import polars.io.iceberg._maintenance as maintenance
+
+    strays = [lineitem_dir(tmp_path, "failed-run", f"{i}.parquet") for i in range(2)]
+    for stray in strays:
+        stray.write_bytes(b"x")
+    aged(*strays)
+    renewals = renewed_at_every_use(monkeypatch)
+    read_with = recorded_avro_reads(monkeypatch)
+    listed_with: list[Any] = []
+    deleted_with: list[Any] = []
+    list_files = maintenance._list_files
+    delete_listed = maintenance._delete_listed
+
+    def recording_list(io: Any, root: str) -> Any:
+        listed_with.append(io)
+        return list_files(io, root)
+
+    def recording_delete(io: Any, root: str, file: Any) -> bool:
+        deleted_with.append(io)
+        return delete_listed(io, root, file)
+
+    monkeypatch.setattr(maintenance, "_list_files", recording_list)
+    monkeypatch.setattr(maintenance, "_delete_listed", recording_delete)
+
+    res = lake_ctx(lake).execute(
+        "CALL lake.system.remove_orphan_files('lineitem')", eager=True
+    )
+
+    assert local_paths(res) == strays
+    assert not any(stray.exists() for stray in strays)
+    # The listing cannot renew the credentials underway: it starts with new ones,
+    # also if those of the table are not expiring yet.
+    forced = [id(io) for io, force in renewals if force]
+    assert [id(io) for io in listed_with] == forced
+    assert len(forced) == 1
+    # Each delete uses the table's FileIO as renewed by then.
+    assert len({id(io) for io in deleted_with}) == 2
+    assert {id(io) for io in deleted_with} <= {id(io) for io, _ in renewals}
+    # So does each read of a manifest list or manifest, for the referenced files.
+    assert read_with
+    assert len({id(io) for io in read_with}) == len(read_with)
+    assert {id(io) for io in read_with} <= {id(io) for io, _ in renewals}
+
+
+@pytest.mark.write_disk
 def test_call_remove_orphan_files_referenced_meanwhile(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -11180,6 +11463,40 @@ def test_call_rewrite_data_files(lake: CountingCatalog, statement: str) -> None:
     ]
     query = f"SELECT COUNT(*) FROM p VERSION AS OF {before.snapshot_id}"
     assert ctx.execute(query, eager=True).item() == 5
+
+
+@pytest.mark.write_disk
+def test_call_rewrite_data_files_renews_storage_credentials(
+    lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    renewals = renewed_at_every_use(monkeypatch)
+    written_with: list[Any] = []
+    new_output = PyArrowFileIO.new_output
+
+    def recording_new_output(self: Any, location: str) -> Any:
+        if location.endswith(".avro"):
+            written_with.append(self)
+        return new_output(self, location)
+
+    monkeypatch.setattr(PyArrowFileIO, "new_output", recording_new_output)
+
+    res = ctx.execute(
+        "CALL system.rewrite_data_files('lineitem', 'binpack', NULL, "
+        "map('rewrite-all', 'true'))",
+        eager=True,
+    )
+
+    assert res.rows()[0][:2] == (2, 1)
+    # Vended credentials may expire while the commit rewrites the manifests of the
+    # removed files: each manifest is written with renewed ones, and so is the
+    # manifest list after them.
+    assert len(written_with) > 1
+    assert {id(io) for io in written_with} <= {id(io) for io, _ in renewals}
+    assert len({id(io) for io in written_with}) == len(written_with)
 
 
 @pytest.mark.write_disk

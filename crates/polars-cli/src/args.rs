@@ -45,6 +45,13 @@ An Iceberg table is read with read_iceberg, given the path or URL of its
 metadata file. It reads the current snapshot of that file and has no options.
 The name iceberg_scan is accepted too.
   polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json')\"
+
+ATTACH makes the tables of an Iceberg REST catalog readable as c.<schema>.<table>,
+with the storage credentials of the environment. USE sets the current schema, and
+DETACH removes the catalog. CATALOG 'default' in place of URI takes the address and
+the token of POLARS_ICEBERG_REST_URI and POLARS_ICEBERG_REST_TOKEN.
+  polars -c \"ATTACH 'demo' AS c (TYPE iceberg, URI 'http://localhost:8181/catalog');
+    SELECT * FROM c.sales.orders\"
 ";
 
 /// The help after the list of each reader's options.
@@ -83,7 +90,8 @@ Exit codes:
   1    a statement failed
   2    the command line could not be used
   101  internal error (a bug)
-  130  interrupted
+  130  stopped by Ctrl-C (SIGINT). On Unix the process ends by the signal, as it
+       does by SIGTERM (143) and SIGHUP (129). A third signal ends it at once.
   141  the reader closed the output (SIGPIPE), as head does; the run stopped
 
 This command is unstable: its options and output can change in any release.";

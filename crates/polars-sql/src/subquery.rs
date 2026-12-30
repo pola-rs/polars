@@ -9,10 +9,12 @@ use polars_core::prelude::*;
 use polars_core::utils::try_get_supertype;
 use polars_defs::join::{JoinCoalesce, JoinType, MaintainOrderJoin};
 use polars_lazy::prelude::*;
+use polars_plan::dsl::{SqlBinaryOp, SqlFunction};
 use polars_plan::plans::visitor::TreeWalker;
 use polars_plan::plans::{
-    ExprPushdownGroup, ExprToIRContext, NodeStats, attach_dataset_scan_statistics,
-    is_elementwise_rec, is_inherently_nondeterministic, node_stats, to_expr_ir,
+    ExprPushdownGroup, ExprToIRContext, NodeStats, align_operand_time_zones,
+    attach_dataset_scan_statistics, cast_time_zone, is_elementwise_rec,
+    is_inherently_nondeterministic, node_stats, to_expr_ir,
 };
 use polars_plan::prelude::{AggExpr, DslPlan, Selector};
 use polars_plan::utils::{expr_to_leaf_column_names_iter, has_expr};
@@ -51,11 +53,30 @@ use crate::sql_visitors::{
 };
 use crate::subquery_outer_select::{calls_query_function, reads_inner_column, when_then};
 use crate::subquery_pull_up::{
-    ReadAs, ScopeColumns, derived_table, has_aggregate, select_values, sql_function,
+    ReadAs, ScopeColumns, derived_table, expr_subquery, has_aggregate, select_values, sql_function,
 };
 use crate::{SQLContext, col, unique_column_name};
 
 impl SQLContext {
+    /// Whether every outer row needs its own evaluation of `subquery`, even if another row has
+    /// the same values: it is correlated and calls `RANDOM()`. Only a LATERAL join evaluates a
+    /// subquery that way; the other rewrites evaluate it per value or per inner row.
+    pub(crate) fn evaluates_per_outer_row(&self, subquery: &Query) -> bool {
+        self.draws_random(subquery) && is_correlated_subquery(subquery, self.catalog_spellings())
+    }
+
+    /// Whether `evaluates_per_outer_row` holds for a subquery of `expr`.
+    pub(crate) fn has_subquery_per_outer_row(&self, expr: &SQLExpr) -> bool {
+        visit_expressions(expr, |e| {
+            if expr_subquery(e).is_some_and(|subquery| self.evaluates_per_outer_row(subquery)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
     // Entry point: offer each WHERE conjunct to the rewrites, returning the
     // (possibly join-extended) frame together with the conjuncts left for the
     // ordinary filter path. In `KeepTrue` mode each top-level AND-conjunct is
@@ -98,7 +119,8 @@ impl SQLContext {
                 let mut early = Vec::new();
                 for conj in plain {
                     let parsed = parse_sql_expr(conj, self, Some(schema))?;
-                    if stage.offers(&parsed, schema) {
+                    // A filter with `RANDOM()` can't move below a join, so it runs last.
+                    if stage.offers(&parsed, schema) && !contains_random(conj, false) {
                         early.push(parsed);
                     } else {
                         residual.push(conj);
@@ -163,6 +185,9 @@ impl SQLContext {
         filter_mode: FilterMode,
         schema: &Schema,
     ) -> PolarsResult<Option<LazyFrame>> {
+        if expr_subquery(conj).is_some_and(|subquery| self.evaluates_per_outer_row(subquery)) {
+            return Ok(None);
+        }
         let removing = filter_mode == FilterMode::RemoveTrue;
         match conj {
             SQLExpr::Exists { subquery, negated } => {
@@ -1165,6 +1190,52 @@ impl SQLContext {
         Ok((lowering.lf, rewritten))
     }
 
+    /// `lf`, the rows of the grouping sets, with the correlated subqueries `names` of `bindings`
+    /// evaluated for these rows. `keys` are the grouped columns, each with its name in `lf`.
+    pub(crate) fn lower_on_grouped_rows<'a>(
+        &mut self,
+        mut lf: LazyFrame,
+        keys: impl Iterator<Item = (&'a PlSmallStr, &'a PlSmallStr)>,
+        names: &PlIndexSet<PlSmallStr>,
+        bindings: &SubqueryBindings,
+    ) -> PolarsResult<LazyFrame> {
+        // The subqueries read the keys by their names in the FROM, which other columns may have.
+        let hidden: Vec<(PlSmallStr, PlSmallStr)> = self
+            .get_frame_schema(&mut lf)?
+            .iter_names()
+            .map(|name| (name.clone(), unique_column_name()))
+            .collect();
+        let columns: Vec<Expr> = hidden
+            .iter()
+            .map(|(name, hidden)| col(name.clone()).alias(hidden.clone()))
+            .chain(keys.map(|(column, name)| col(name.clone()).alias(column.clone())))
+            .collect();
+        let mut lf = lf.select(columns);
+        let schema = self.get_frame_schema(&mut lf)?;
+        let mut columns: Vec<Expr> = hidden
+            .into_iter()
+            .map(|(name, hidden)| col(hidden).alias(name))
+            .collect();
+        let mut lowering = CorrelatedLowering {
+            ctx: self,
+            lf,
+            outer_schema: &schema,
+            scope: LowerScope::ScalarAndPredicates,
+            bindings: &mut SubqueryBindings::new(),
+            join_tree: None,
+            query_depth: 0,
+            skips: Vec::new(),
+            changed: false,
+        };
+        for (subquery, kind, name) in bindings.iter().filter(|(_, _, name)| names.contains(name)) {
+            let Some(lowered) = lowering.lower(subquery, kind.clone())? else {
+                polars_bail!(SQLSyntax: "a subquery outside an aggregate can only read the GROUP BY keys of the query around it: {}", subquery);
+            };
+            columns.push(col(lowered).alias(name.clone()));
+        }
+        Ok(lowering.lf.select(columns))
+    }
+
     // Lower the correlated subqueries of a `JOIN ... ON` condition against the
     // input they read, one conjunct at a time, so that the condition reads
     // plain columns of the inputs. A conjunct that `correlated_join_side`
@@ -1184,6 +1255,11 @@ impl SQLContext {
         let mut changed = false;
         let mut conjuncts = Vec::new();
         for original in flatten_and_conditions(on) {
+            // Each pair of rows draws its own values.
+            if self.has_subquery_per_outer_row(original) {
+                conjuncts.push(original.clone());
+                continue;
+            }
             let prepared =
                 self.pull_up_nested_in(ScopeColumns::Join(tbl_left, tbl_right), original);
             let conj = prepared.as_ref().unwrap_or(original);
@@ -2043,10 +2119,7 @@ impl SQLContext {
         subquery: &Query,
         kind: &SubqueryKind,
     ) -> PolarsResult<Option<(LazyFrame, PlSmallStr)>> {
-        // Outer rows with the same values share one value, which `RANDOM()` must not do.
-        if !is_correlated_subquery(subquery, self.catalog_spellings())
-            || contains_random(subquery, true)
-        {
+        if !is_correlated_subquery(subquery, self.catalog_spellings()) {
             return Ok(None);
         }
         let mut subquery = subquery.clone();
@@ -2589,10 +2662,10 @@ fn build_semi_anti_join(
 }
 
 // The keys of a semi / anti join standing in for a comparison, numeric pairs cast
-// to their supertype as the comparison would. `None` for a pair the join cannot
-// stand in for: not elementwise over columns, reading no column, holding an
-// untyped literal (whose type the comparison would take from the other operand),
-// of unresolvable types, or of different non-numeric types.
+// to their supertype and timestamps to one time zone as the comparison would. `None`
+// for a pair the join cannot stand in for: not elementwise over columns, reading no
+// column, holding an untyped literal (whose type the comparison would take from the
+// other operand), of unresolvable types, or of other different types.
 fn try_prepare_join_keys(
     outer_schema: &Schema,
     inner_schema: &Schema,
@@ -2612,6 +2685,13 @@ fn try_prepare_join_keys(
         let l = left.to_field(outer_schema).ok()?.dtype;
         let r = right.to_field(inner_schema).ok()?.dtype;
         if l == r {
+            continue;
+        }
+        if let Some((l_to, r_to)) = align_operand_time_zones(&l, &r, false, false)
+            && l_to == r_to
+        {
+            *left = cast_time_zone(std::mem::take(left), &l, &l_to);
+            *right = cast_time_zone(std::mem::take(right), &r, &r_to);
             continue;
         }
         if !(l.is_primitive_numeric() && r.is_primitive_numeric()) {
@@ -3686,6 +3766,16 @@ pub(crate) fn output_name(expr: &SQLExpr) -> Option<PlSmallStr> {
                 SQLDataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => {
                     "timestamp"
                 },
+                SQLDataType::Bool | SQLDataType::Boolean => "bool",
+                SQLDataType::SmallInt(_) | SQLDataType::Int2(_) => "int2",
+                SQLDataType::Int(_) | SQLDataType::Integer(_) | SQLDataType::Int4(_) => "int4",
+                SQLDataType::BigInt(_) | SQLDataType::Int8(_) => "int8",
+                SQLDataType::Real | SQLDataType::Float4 => "float4",
+                SQLDataType::Double(_) | SQLDataType::DoublePrecision | SQLDataType::Float8 => {
+                    "float8"
+                },
+                SQLDataType::Decimal(_) | SQLDataType::Numeric(_) => "numeric",
+                SQLDataType::Varchar(_) => "varchar",
                 _ => return None,
             },
             _ => return None,
@@ -3969,6 +4059,12 @@ impl CorrelatedLowering<'_> {
         {
             return Ok(None);
         }
+        if self.ctx.evaluates_per_outer_row(subquery) {
+            let lowered =
+                self.ctx
+                    .try_join_subquery(&self.lf, self.outer_schema, subquery, &kind)?;
+            return Ok(lowered.map(|(lf, name)| self.bind(subquery, kind, lf, name)));
+        }
         let read_as = match kind {
             SubqueryKind::Scalar => ReadAs::Value,
             SubqueryKind::Exists | SubqueryKind::In(_) => ReadAs::Set,
@@ -4008,12 +4104,20 @@ impl CorrelatedLowering<'_> {
                 .try_join_subquery(&self.lf, self.outer_schema, original, &kind)?,
             lowered => lowered,
         };
-        let Some((new_lf, name)) = lowered else {
-            return Ok(None);
-        };
-        self.lf = new_lf;
-        self.bindings.push((original.clone(), kind, name.clone()));
-        Ok(Some(name))
+        Ok(lowered.map(|(lf, name)| self.bind(original, kind, lf, name)))
+    }
+
+    /// Continues with `lf`, which has the value of `subquery` in the column `name`.
+    fn bind(
+        &mut self,
+        subquery: &Query,
+        kind: SubqueryKind,
+        lf: LazyFrame,
+        name: PlSmallStr,
+    ) -> PlSmallStr {
+        self.lf = lf;
+        self.bindings.push((subquery.clone(), kind, name.clone()));
+        name
     }
 
     /// Replace `expr` by the column of its lowering when it is a lowerable subquery.
@@ -4023,7 +4127,9 @@ impl CorrelatedLowering<'_> {
             return ControlFlow::Continue(());
         }
         // The parts of the rewritten expression are visited next.
-        if let SQLExpr::Exists { subquery, negated } = &*expr {
+        if let SQLExpr::Exists { subquery, negated } = &*expr
+            && !self.ctx.evaluates_per_outer_row(subquery)
+        {
             match self.ctx.rewrite_exists(subquery, *negated) {
                 Ok(Some(rewritten)) => {
                     *expr = rewritten;
@@ -4176,6 +4282,11 @@ fn non_equi_correlated_aggregate(
                 e,
                 Expr::BinaryExpr {
                     op: Operator::Eq | Operator::EqValidity,
+                    ..
+                } | Expr::Function {
+                    function: FunctionExpr::Sql(SqlFunction::Binary(
+                        SqlBinaryOp::Eq | SqlBinaryOp::EqMissing
+                    )),
                     ..
                 }
             )

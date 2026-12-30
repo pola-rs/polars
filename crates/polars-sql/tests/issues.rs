@@ -204,16 +204,18 @@ fn iss_23134() -> PolarsResult<()> {
 }
 
 #[test]
+#[cfg(feature = "timezones")]
 fn iss_31598_current_timestamp_is_utc() -> PolarsResult<()> {
     use chrono::Utc;
 
-    let mut ctx = SQLContext::new();
-    let df = ctx
+    let before = chrono::Utc::now().timestamp_micros();
+    let df = SQLContext::new()
         .execute(
             "SELECT CURRENT_TIMESTAMP AS ct, NOW() AS nw, \
              CAST(CURRENT_TIMESTAMP AS TIMESTAMPTZ) AS ct_tz, LOCALTIMESTAMP AS lt",
         )?
         .collect()?;
+    let after = chrono::Utc::now().timestamp_micros();
 
     let utc_tz = Some(TimeZone::UTC);
     assert_eq!(
@@ -241,20 +243,17 @@ fn iss_31598_current_timestamp_is_utc() -> PolarsResult<()> {
         }
     };
     let ct = datetime_us("ct");
+    let nw = datetime_us("nw");
     let ct_tz = datetime_us("ct_tz");
+    assert_eq!(ct, nw);
     assert_eq!(ct, ct_tz);
-
-    let utc_now = Utc::now().timestamp_micros();
-    let diff = ct.abs_diff(utc_now);
-    assert!(
-        diff < 5_000_000,
-        "CURRENT_TIMESTAMP should be the current UTC instant (off by {diff}µs)"
-    );
+    assert!((before..=after).contains(&ct));
 
     Ok(())
 }
 
 #[test]
+#[cfg(feature = "timezones")]
 fn iss_31598_current_timestamp_not_local_wall_clock() -> PolarsResult<()> {
     if std::env::var("ISS_31598_TZ_TEST").as_deref() == Ok("1") {
         return iss_31598_current_timestamp_not_local_wall_clock_inner();
@@ -276,11 +275,11 @@ fn iss_31598_current_timestamp_not_local_wall_clock() -> PolarsResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "timezones")]
 fn iss_31598_current_timestamp_not_local_wall_clock_inner() -> PolarsResult<()> {
     use chrono::Utc;
 
-    let mut ctx = SQLContext::new();
-    let df = ctx
+    let df = SQLContext::new()
         .execute("SELECT CURRENT_TIMESTAMP AS ct, LOCALTIMESTAMP AS lt")?
         .collect()?;
 
