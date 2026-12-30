@@ -264,21 +264,34 @@ def test_lf_deserialize_short_reads() -> None:
     assert f.requested < 5 * len(b)
 
 
-def test_lf_serialize_rejected_write() -> None:
+@pytest.mark.parametrize("rows", [1, 10_000])
+def test_lf_serialize_rejected_write(rows: int) -> None:
     class RejectingWriter(io.RawIOBase):
+        calls = 0
+
         def writable(self) -> bool:
             return True
 
         def write(self, b: bytes) -> int:  # type: ignore[override]
-            msg = "disk full"
-            raise OSError(msg)
+            self.calls += 1
+            if self.calls == 1:
+                msg = "disk full"
+                raise OSError(msg)
+            return len(b)
 
-    # Small enough to only be written when the write buffer is drained.
-    lf = pl.LazyFrame({"a": [1]})
-    assert len(lf.serialize()) < 8 * 1024
+    # Small plans write on the final drain. Large plans write during serialization.
+    lf = pl.LazyFrame({"a": [-1] * rows})
+    size = len(lf.serialize())
+    if rows == 1:
+        assert size < 8 * 1024
+    else:
+        assert size > 8 * 1024
 
-    with pytest.raises(pl.exceptions.ComputeError, match="disk full"):
-        lf.serialize(RejectingWriter())
+    writer = RejectingWriter()
+    match = "disk full" if rows == 1 else "serialization failed"
+    with pytest.raises(ComputeError, match=match):
+        lf.serialize(writer)
+    assert writer.calls == 1
 
 
 def test_lf_collect_schema_does_not_change_serialize_25719() -> None:
