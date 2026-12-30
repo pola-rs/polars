@@ -6,7 +6,7 @@ use polars_arrow::types::NativeType;
 use super::super::utils;
 use super::{ClosureDecoderFunction, DecoderFunction, PrimitiveDecoder, UnitDecoderFunction};
 use crate::parquet::encoding::{Encoding, byte_stream_split, hybrid_rle};
-use crate::parquet::error::ParquetResult;
+use crate::parquet::error::{ParquetError, ParquetResult};
 use crate::parquet::page::{DataPage, DictPage, split_buffer, split_plain_buffer_values};
 use crate::parquet::types::{NativeType as ParquetNativeType, decode};
 use crate::read::Filter;
@@ -240,7 +240,13 @@ where
 
                 unspecialized_decode(
                     num_rows,
-                    || Ok(iter.next().unwrap()),
+                    || {
+                        iter.next().ok_or_else(|| {
+                            ParquetError::oos(
+                                "Byte stream split page has fewer values than expected",
+                            )
+                        })
+                    },
                     filter,
                     state.page_validity,
                     state.is_optional,

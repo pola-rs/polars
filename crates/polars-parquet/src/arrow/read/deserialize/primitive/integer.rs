@@ -368,7 +368,13 @@ where
 
                 unspecialized_decode(
                     num_rows,
-                    || Ok(iter.next().unwrap()),
+                    || {
+                        iter.next().ok_or_else(|| {
+                            ParquetError::oos(
+                                "Byte stream split page has fewer values than expected",
+                            )
+                        })
+                    },
                     filter,
                     state.page_validity,
                     state.is_optional,

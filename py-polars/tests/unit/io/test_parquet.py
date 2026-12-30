@@ -6056,6 +6056,105 @@ def test_parquet_nested_dictionary_multipage(tmp_path: Path) -> None:
     assert data_pages == 2, f"Expected 2 data pages, got {data_pages}"
 
 
+@pytest.mark.parametrize(
+    ("encoding", "pattern", "offset", "byte", "msg"),
+    [
+        # DELTA_BINARY_PACKED header: <block size 256> <4 miniblocks> <count 1000> <0>.
+        ("delta", b"\x80\x02\x04\xe8\x07\x00", 0, 0x8A, "block size 266"),
+        ("delta", b"\x80\x02\x04\xe8\x07\x00", 2, 0x00, "0 miniblocks"),
+        ("delta", b"\x80\x02\x04\xe8\x07\x00", 2, 0x05, "5 miniblocks"),
+        ("delta", b"\x80\x02\x04\xe8\x07\x00", 2, 0x10, "16 miniblocks"),
+        # Dictionary indices: <bit width 1> <one bitpacked run of 8 groups>.
+        ("dictionary", b"\x01\x11" + b"\xaa" * 8, 0, 33, "bit width 33 exceeds 32"),
+        ("dictionary", b"\x01\x11" + b"\xaa" * 8, 0, 255, "bit width 255 exceeds 32"),
+    ],
+)
+def test_read_parquet_malformed_page_raises_30923(
+    encoding: str, pattern: bytes, offset: int, byte: int, msg: str, tmp_path: Path
+) -> None:
+    path = tmp_path / "malformed.parquet"
+    n = 1000 if encoding == "delta" else 64
+    pq.write_table(
+        pa.table(
+            {"a": list(range(n)) if encoding == "delta" else [i % 2 for i in range(n)]},
+            schema=pa.schema([pa.field("a", pa.int64(), nullable=False)]),
+        ),
+        path,
+        use_dictionary=encoding == "dictionary",
+        column_encoding={"a": "DELTA_BINARY_PACKED"} if encoding == "delta" else None,
+        compression="none",
+        data_page_version="1.0",
+        write_statistics=False,
+    )
+    data = bytearray(path.read_bytes())
+    assert data.count(pattern) == 1
+
+    data[data.index(pattern) + offset] = byte
+    path.write_bytes(data)
+    with pytest.raises(pl.exceptions.ComputeError, match=msg):
+        pl.read_parquet(path)
+
+
+def test_read_parquet_dictionary_page_without_bit_width(tmp_path: Path) -> None:
+    def write_without_indices(values: list[int | None], pattern: bytes) -> Path:
+        path = tmp_path / "no_bit_width.parquet"
+        pq.write_table(
+            pa.table({"a": pa.array(values, pa.int64())}),
+            path,
+            use_dictionary=True,
+            compression="none",
+            data_page_version="1.0",
+            write_statistics=False,
+        )
+        data = bytearray(path.read_bytes())
+        assert data.count(pattern) == 1
+        # Lengthen the definition levels over the indices, bit width included.
+        data[data.index(pattern)] = len(pattern) - 4
+        path.write_bytes(data)
+        return path
+
+    # A page of only nulls has no indices to read: <u32 level length 2>
+    # <RLE run of 8 nulls> <bit width 0>.
+    path = write_without_indices([None] * 8, b"\x02\x00\x00\x00\x10\x00\x00")
+    assert_series_equal(
+        pl.read_parquet(path).to_series(), pl.Series("a", [None] * 8, pl.Int64)
+    )
+
+    # A page with a value does: <u32 level length 2> <bit-packed levels>
+    # <bit width 1> <RLE run of index 0>.
+    path = write_without_indices(
+        [None] * 7 + [5], b"\x02\x00\x00\x00\x03\x80\x01\x02\x00"
+    )
+    with pytest.raises(pl.exceptions.ComputeError, match="without a bit width"):
+        pl.read_parquet(path)
+
+
+@pytest.mark.parametrize("dtype", [pa.float64(), pa.int64()])
+def test_read_parquet_byte_stream_split_page_short_of_values(
+    dtype: pa.DataType, tmp_path: Path
+) -> None:
+    path = tmp_path / "short.parquet"
+    pq.write_table(
+        pa.table({"a": pa.array([1, None, 2, None], dtype)}),
+        path,
+        use_dictionary=False,
+        column_encoding={"a": "BYTE_STREAM_SPLIT"},
+        compression="none",
+        data_page_version="1.0",
+        write_statistics=False,
+    )
+    data = bytearray(path.read_bytes())
+    # <u32 level length 2> <bit-packed levels 1, 0, 1, 0>
+    pattern = b"\x02\x00\x00\x00\x03\x05"
+    assert data.count(pattern) == 1
+
+    # Mark a third value valid, while the page holds two.
+    data[data.index(pattern) + 5] = 0b0111
+    path.write_bytes(data)
+    with pytest.raises(pl.exceptions.ComputeError, match="fewer values than expected"):
+        pl.read_parquet(path)
+
+
 def test_parquet_dict_and_data_page_offset_26531(tmp_path: Path) -> None:
     df = pl.DataFrame(
         {

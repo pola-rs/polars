@@ -953,16 +953,30 @@ pub(super) fn dict_indices_decoder(
     null_count: usize,
 ) -> ParquetResult<hybrid_rle::HybridRleDecoder<'_>> {
     let indices_buffer = split_buffer(page)?.values;
+    let num_indices = page.num_values() - null_count;
 
     // SPEC: Data page format: the bit width used to encode the entry ids stored as 1 byte (max bit width = 32),
     // SPEC: followed by the values encoded using RLE/Bit packed described above (with the given bit width).
-    let bit_width = indices_buffer[0];
-    let indices_buffer = &indices_buffer[1..];
+    let (bit_width, indices_buffer) = match indices_buffer.split_first() {
+        Some((&bit_width, indices_buffer)) => (bit_width, indices_buffer),
+        // A page of only nulls has no indices to read, so it may omit the bit width too.
+        None if num_indices == 0 => (0, indices_buffer),
+        None => {
+            return Err(ParquetError::oos(
+                "Dictionary-encoded page without a bit width",
+            ));
+        },
+    };
+    if bit_width > 32 {
+        return Err(ParquetError::oos(format!(
+            "Dictionary-encoded page bit width {bit_width} exceeds 32"
+        )));
+    }
 
     Ok(hybrid_rle::HybridRleDecoder::new(
         indices_buffer,
         bit_width as u32,
-        page.num_values() - null_count,
+        num_indices,
     ))
 }
 
