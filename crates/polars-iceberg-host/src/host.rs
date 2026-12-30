@@ -33,15 +33,17 @@ struct HostCtx {
 /// A table metadata file. Its bytes are kept from the first read.
 pub struct MetadataFile {
     location: String,
-    bytes: OnceLock<Bytes>,
+    bytes: Arc<OnceLock<Bytes>>,
 }
 
 impl MetadataFile {
     pub fn new(location: String) -> Self {
-        Self {
-            location,
-            bytes: OnceLock::new(),
-        }
+        Self::with_bytes(location, Default::default())
+    }
+
+    /// A file whose bytes are shared with others that read it, and may be read already.
+    pub fn with_bytes(location: String, bytes: Arc<OnceLock<Bytes>>) -> Self {
+        Self { location, bytes }
     }
 
     pub(crate) fn location(&self) -> &str {
@@ -171,9 +173,11 @@ unsafe extern "C" fn storage_get(
                 },
                 _ => fetch().await?,
             };
-            if let Some(file) = metadata_file {
-                let _ = file.bytes.set(bytes.clone());
-            }
+            // Another read may have been first, and all of them have to see the same bytes.
+            let bytes = match metadata_file {
+                Some(file) => file.bytes.get_or_init(|| bytes).clone(),
+                None => bytes,
+            };
 
             Ok(FfiBuf::from_owner(bytes))
         })

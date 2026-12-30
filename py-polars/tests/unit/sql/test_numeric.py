@@ -260,6 +260,50 @@ def test_stddev_variance() -> None:
         )
 
 
+def test_population_stddev_variance_31768() -> None:
+    df = pl.DataFrame(
+        {
+            "g": [1, 1, 1, 2, 2, 3],
+            "x": [1.0, 2.0, 4.0, None, 5.0, None],
+            "n": [1, 3, None, 7, 7, None],
+        }
+    )
+    aggs = """
+        VAR_POP(x) AS vx,
+        STDDEV_POP(x) AS sx,
+        STDEV_POP(n) AS sn,
+        VAR_POP(x) FILTER (WHERE n > 1) AS vf
+    """
+    # DuckDB has no `STDEV_POP`.
+    duckdb_aggs = aggs.replace("STDEV_POP", "STDDEV_POP")
+
+    for query in [
+        "SELECT {} FROM self",
+        "SELECT {} FROM self WHERE g > 9",
+        "SELECT g, {} FROM self GROUP BY g ORDER BY g",
+    ]:
+        assert_sql_matches(
+            df,
+            query=query.format(duckdb_aggs),
+            compare_with="duckdb",
+            check_dtypes=True,
+            engines=["in-memory", "streaming"],
+        )
+        assert_frame_equal(
+            df.sql(query.format(aggs)), df.sql(query.format(duckdb_aggs))
+        )
+
+    assert_sql_matches(
+        df,
+        query="""
+            SELECT g, x, VAR_POP(x) OVER (PARTITION BY g) AS v, STDDEV_POP(x) OVER () AS s
+            FROM self ORDER BY g, x NULLS LAST
+        """,
+        compare_with="duckdb",
+        engines=["in-memory", "streaming"],
+    )
+
+
 def test_decimal_literal_arithmetic_is_exact() -> None:
     df = pl.DataFrame(
         {

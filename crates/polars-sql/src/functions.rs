@@ -730,6 +730,13 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT TIMESTAMP('2021-15-03T00:01:02.333', '%Y-%d-%m %H:%M:%S') FROM df;
     /// ```
     Timestamp,
+    /// SQL 'translate' function.
+    /// Replaces each character of the second argument by the one at the same position in the
+    /// third, or removes it if there is none.
+    /// ```sql
+    /// SELECT TRANSLATE(col1, 'abc', 'xy') FROM df;
+    /// ```
+    Translate,
     /// SQL 'upper' function.
     /// Returns an uppercased column.
     /// ```sql
@@ -947,11 +954,17 @@ pub(crate) enum PolarsSQLFunctions {
     /// ```
     MinBy,
     /// SQL 'stddev' function.
-    /// Returns the standard deviation of all the elements in the grouping.
+    /// Returns the sample standard deviation of all the elements in the grouping.
     /// ```sql
     /// SELECT STDDEV(col1) FROM df;
     /// ```
     StdDev,
+    /// SQL 'stddev_pop' function.
+    /// Returns the population standard deviation of all the elements in the grouping.
+    /// ```sql
+    /// SELECT STDDEV_POP(col1) FROM df;
+    /// ```
+    StdDevPop,
     /// SQL 'string_agg' function (also known as `GROUP_CONCAT`).
     /// Concatenates the input string values into a single string,
     /// separated by the given delimiter (`,` if unspecified).
@@ -974,8 +987,14 @@ pub(crate) enum PolarsSQLFunctions {
     /// SELECT TOTAL(col1) FROM df;
     /// ```
     Total,
+    /// SQL 'var_pop' function.
+    /// Returns the population variance of all the elements in the grouping.
+    /// ```sql
+    /// SELECT VAR_POP(col1) FROM df;
+    /// ```
+    VarPop,
     /// SQL 'variance' function.
-    /// Returns the variance of all the elements in the grouping.
+    /// Returns the sample variance of all the elements in the grouping.
     /// ```sql
     /// SELECT VARIANCE(col1) FROM df;
     /// ```
@@ -1266,7 +1285,7 @@ impl PolarsSQLFunctions {
             | Normalize | OctetLength | RegexpExtract | RegexpLike | RegexpMatches
             | RegexpSubstr | RegexpReplace | Replace | Repeat | Reverse | Right | RightPad
             | RightTrim | SplitPart | StartsWith | StrPos | Substring | StringToArray
-            | Strptime | TryStrptime | Time | Timestamp | Unicode | Upper => true,
+            | Strptime | TryStrptime | Time | Timestamp | Translate | Unicode | Upper => true,
             _ => false,
         }
     }
@@ -1453,8 +1472,10 @@ impl PolarsSQLFunctions {
             "sqrt",
             "starts_with",
             "stddev",
+            "stddev_pop",
             "stddev_samp",
             "stdev",
+            "stdev_pop",
             "stdev_samp",
             "strftime",
             "string_agg",
@@ -1472,6 +1493,7 @@ impl PolarsSQLFunctions {
             "to_date",
             "to_timestamp",
             "total",
+            "translate",
             "trunc",
             "truncate",
             "try_strptime",
@@ -1480,6 +1502,7 @@ impl PolarsSQLFunctions {
             "unnest",
             "upper",
             "var",
+            "var_pop",
             "var_samp",
             "variance",
             "version",
@@ -1637,6 +1660,7 @@ impl PolarsSQLFunctions {
             "try_strptime" => Self::TryStrptime,
             "substr" => Self::Substring,
             "time" => Self::Time,
+            "translate" => Self::Translate,
             "upper" => Self::Upper,
             "unicode" => Self::Unicode,
 
@@ -1670,10 +1694,12 @@ impl PolarsSQLFunctions {
             "percentile_cont" => Self::PercentileCont,
             "percentile_disc" => Self::PercentileDisc,
             "stdev" | "stddev" | "stdev_samp" | "stddev_samp" => Self::StdDev,
+            "stdev_pop" | "stddev_pop" => Self::StdDevPop,
             "string_agg" | "listagg" | "group_concat" => Self::StringAgg,
             "sum" => Self::Sum,
             "total" => Self::Total,
             "var" | "variance" | "var_samp" => Self::Variance,
+            "var_pop" => Self::VarPop,
 
             // ----
             // Array functions
@@ -1793,8 +1819,8 @@ impl PolarsSQLFunctions {
             ApproxQuantile => ValueOverNoRows::Null,
             ArbitraryValue | ArrayAgg | Avg | BoolAnd | BoolOr | Corr | CovarPop | CovarSamp
             | First | Last | Max | MaxBy | Median | Min | MinBy | PercentileCont
-            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StringAgg | Sum
-            | Variance => ValueOverNoRows::Null,
+            | PercentileDisc | QuantileCont | QuantileDisc | StdDev | StdDevPop | StringAgg
+            | Sum | VarPop | Variance => ValueOverNoRows::Null,
             // Without OVER, FIRST_VALUE is FIRST.
             FirstValue => ValueOverNoRows::Null,
             _ => return None,
@@ -2523,6 +2549,10 @@ impl SQLFunctionVisitor<'_> {
                     _ => polars_bail!(SQLSyntax: "SUBSTR expects 2-3 arguments (found {})", args.len()),
                 }
             },
+            Translate => self.try_visit_variadic(|args| match args {
+                [e, from, to] => translate(e, from, to),
+                _ => polars_bail!(SQLSyntax: "TRANSLATE expects 3 arguments (found {})", args.len()),
+            }),
             Upper => self.visit_unary(|e| e.str().to_uppercase()),
             Unicode => self.visit_unary(|e| code_point(e, -1)),
 
@@ -2576,9 +2606,11 @@ impl SQLFunctionVisitor<'_> {
             MinBy => self.visit_binary(Expr::min_by),
             PercentileCont | PercentileDisc => self.visit_percentile(&function_name),
             StdDev => self.visit_spread_aggregate(|e| e.std(1)),
+            StdDevPop => self.visit_unary_aggregate(|e| e.std(0)),
             StringAgg => self.visit_string_agg(),
             Sum => self.visit_sum(),
             Total => self.visit_total(),
+            VarPop => self.visit_unary_aggregate(|e| e.var(0)),
             Variance => self.visit_spread_aggregate(|e| e.var(1)),
 
             // ----
@@ -2955,7 +2987,7 @@ impl SQLFunctionVisitor<'_> {
             ApproxCountDistinct => true,
             ArbitraryValue | ArrayAgg | Corr | CovarPop | CovarSamp | Last | MaxBy | Median
             | MinBy | PercentileCont | PercentileDisc | QuantileCont | QuantileDisc | StdDev
-            | StringAgg | Variance => true,
+            | StdDevPop | StringAgg | VarPop | Variance => true,
             Count => is_distinct,
             _ => false,
         };
@@ -3267,8 +3299,8 @@ impl SQLFunctionVisitor<'_> {
         self.apply_window_spec(e)
     }
 
-    /// An aggregate whose value over a constant is that constant, if any row is read, as MIN
-    /// or AVG.
+    /// An aggregate whose value over a constant is the same for any number of rows, if any row
+    /// is read, as MIN, AVG or VAR_POP.
     fn aggregate_value(
         &mut self,
         sql_expr: &SQLExpr,
@@ -3366,7 +3398,7 @@ impl SQLFunctionVisitor<'_> {
         f(e, dtype).and_then(|e| self.apply_window_spec(e))
     }
 
-    /// Like `visit_unary`, for an aggregate whose value over a constant is that constant.
+    /// Like `visit_unary`, for an [`Self::aggregate_value`] aggregate.
     fn visit_unary_aggregate(&mut self, f: impl Fn(Expr) -> Expr) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
         let sql_expr = match args.as_slice() {
@@ -3378,7 +3410,7 @@ impl SQLFunctionVisitor<'_> {
         self.apply_window_spec(e)
     }
 
-    /// Like `visit_unary`, for STDDEV or VARIANCE: over two or more rows, the sample spread of
+    /// Like `visit_unary`, for STDDEV_SAMP or VAR_SAMP: over two or more rows, the sample spread of
     /// a constant is that of two copies of it (0, or NaN for a value that is not finite).
     fn visit_spread_aggregate(&mut self, f: impl Fn(Expr) -> Expr) -> PolarsResult<Expr> {
         let args = extract_args(self.func)?;
@@ -4818,6 +4850,50 @@ fn regexp_replace(
         e.replace_all(pat, replacement, false)
     } else {
         e.replace(pat, replacement, false)
+    })
+}
+
+/// `TRANSLATE`: replace each character of `from` by the one at the same position in `to`, or
+/// remove it if `to` is shorter.
+fn translate(e: &Expr, from: &Expr, to: &Expr) -> PolarsResult<Expr> {
+    // `None` for NULL.
+    let constant = |arg: &Expr, name: &str| -> PolarsResult<Option<String>> {
+        polars_ensure!(
+            is_constant_key(arg),
+            SQLInterface: "TRANSLATE takes only a constant '{}' string (found {})", name, arg
+        );
+        let Expr::Literal(value) = fold_scalar(arg.clone())? else {
+            unreachable!()
+        };
+        polars_ensure!(
+            matches!(value.get_datatype(), DataType::String | DataType::Null),
+            SQLSyntax: "TRANSLATE expects a string for '{}' (found {})", name, arg
+        );
+        Ok(value.extract_str().map(str::to_string))
+    };
+    let from_to = constant(from, "from")?.zip(constant(to, "to")?);
+    let is_null = from_to.is_none();
+    let (from, to) = from_to.unwrap_or_default();
+
+    let replacements = to
+        .chars()
+        .map(String::from)
+        .chain(std::iter::repeat(String::new()));
+    let (patterns, replacements): (Vec<_>, Vec<_>) =
+        from.chars().map(String::from).zip(replacements).unzip();
+    let list = |values: Vec<String>| lit(Scalar::new_list(Series::new(PlSmallStr::EMPTY, values)));
+    // `leftmost` gives the first of a repeated character priority.
+    let translated = e
+        .clone()
+        .str()
+        .replace_many(list(patterns), list(replacements), false, true);
+    Ok(if is_null {
+        // NULL, still reading the string, so that an aggregate stays one.
+        when(lit(false))
+            .then(translated)
+            .otherwise(lit(LiteralValue::untyped_null()))
+    } else {
+        translated
     })
 }
 

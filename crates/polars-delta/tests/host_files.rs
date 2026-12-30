@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use delta_kernel::arrow::datatypes::DataType;
 use delta_kernel::arrow::ffi::FFI_ArrowSchema;
@@ -160,28 +161,35 @@ fn imports_file_plans_through_the_host() {
     }
 }
 
+fn deletion_vector_table(adds: &str) -> (tempfile::TempDir, Request) {
+    make_table(
+        r#"{"name":"x","type":"long","nullable":true,"metadata":{}}"#,
+        adds,
+        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["deletionVectors"],"writerFeatures":["deletionVectors"]}}"#,
+    )
+}
+
+// A stored vector deleting rows 1 and 4.
+const FRAME: [u8; 44] = [
+    0, 0, 0, 36, 0xd1, 0xd3, 0x39, 0x64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3a, 0x30, 0, 0, 1,
+    0, 0, 0, 0, 0, 1, 0, 16, 0, 0, 0, 1, 0, 4, 0, 0x27, 0x75, 0x01, 0x6e,
+];
+const UUID_Z85: &str = "NB9%!*R(^lZqAtR/0{C?";
+const DV_FILE: &str = "deletion_vector_99d137a1-dbc5-4a7e-bec3-4419d6b88631.bin";
+const KEEP_MASK: [bool; 6] = [true, false, true, true, false, true];
+
 #[test]
 fn reads_selected_deletion_vectors_from_a_file_plan() {
     install_plugin();
-    let (dir, request) = make_table(
-        r#"{"name":"x","type":"long","nullable":true,"metadata":{}}"#,
-        "",
-        r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["deletionVectors"],"writerFeatures":["deletionVectors"]}}"#,
-    );
+    let (dir, request) = deletion_vector_table("");
 
     // Pack vectors deleting rows 1 and 4, then rows 2 and 5.
-    let frame = [
-        0, 0, 0, 36, 0xd1, 0xd3, 0x39, 0x64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3a, 0x30, 0, 0,
-        1, 0, 0, 0, 0, 0, 1, 0, 16, 0, 0, 0, 1, 0, 4, 0, 0x27, 0x75, 0x01, 0x6e,
-    ];
-    let mut second_frame = frame;
+    let mut second_frame = FRAME;
     second_frame[36..].copy_from_slice(&[2, 0, 5, 0, 0x2c, 0xdb, 0x9f, 0xc1]);
-    let mut packed = [[1].as_slice(), &frame, &second_frame].concat();
-    let relative = "percent%2520NB9%!*R(^lZqAtR/0{C?";
+    let mut packed = [[1].as_slice(), &FRAME, &second_frame].concat();
+    let relative = format!("percent%2520{UUID_Z85}");
     // The descriptor's UUID suffix is the last 20 bytes, before decoding the prefix.
-    let path = dir
-        .path()
-        .join("percent%20/deletion_vector_99d137a1-dbc5-4a7e-bec3-4419d6b88631.bin");
+    let path = dir.path().join("percent%20").join(DV_FILE);
     let absolute = url::Url::from_file_path(&path).unwrap();
     let localhost = format!("FILE://LOCALHOST{}", absolute.path());
     let single_slash = format!("FILE:{}", absolute.path());
@@ -206,8 +214,9 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
         ));
         adds.push('\n');
     };
-    let relative_dv = descriptor("u", relative, "", 36, 2);
+    let relative_dv = descriptor("u", &relative, "", 36, 2);
     add("default", &relative_dv, Some(6));
+    add("no_prefix", &descriptor("u", UUID_Z85, "", 36, 2), Some(8));
     add(
         "second",
         &descriptor("p", &localhost, r#","offset":45"#, 36, 2),
@@ -245,11 +254,10 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
     )
     .unwrap();
     let plan = delta::plan(&request, None).unwrap();
-    for name in ["deletion_vector", "num_records"] {
-        assert_eq!(plan.files.column(name).unwrap().n_chunks(), 1, "{name}");
-    }
-    assert!(plan.files.column("path").unwrap().n_chunks() > 1);
-    let paths = plan.files.column("path").unwrap().str().unwrap();
+    let reader = plan.deletion_vector_reader().clone();
+    let files = plan.files.clone();
+    drop(plan);
+    let paths = files.column("path").unwrap().str().unwrap();
     let row = |name: &str| {
         let file = format!("{name}.parquet");
         (0..paths.len())
@@ -265,7 +273,25 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
         .enable_all()
         .build()
         .unwrap();
-    let masks = |rows: &[usize]| runtime.block_on(plan.deletion_vector_masks(rows));
+    let selected = files.select(["deletion_vector", "num_records"]).unwrap();
+    let masks = |rows: &[usize]| {
+        let mut batch = selected.slice(0..0);
+        for &row in rows {
+            batch.vstack_mut(&selected.slice(row..row + 1)).unwrap();
+        }
+        runtime.block_on(reader.masks(&batch))
+    };
+    assert!(masks(&[]).unwrap().is_empty());
+    for missing in ["deletion_vector", "num_records"] {
+        let batch = selected.drop(missing).unwrap();
+        assert!(
+            runtime
+                .block_on(reader.masks(&batch))
+                .unwrap_err()
+                .to_string()
+                .contains(missing)
+        );
+    }
 
     // Planning and selecting unrelated rows work even while the stored object is missing.
     let first = masks(&[row("plain"), row("inline"), row("empty")]).unwrap();
@@ -283,8 +309,7 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
     assert_eq!(first[1].as_ref().unwrap().len(), 32);
     assert!(first[2].as_ref().unwrap().iter().eq([true; 3]));
 
-    let offset = plan
-        .files
+    let offset = selected
         .column("deletion_vector")
         .unwrap()
         .struct_()
@@ -296,20 +321,28 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
 
     fs::create_dir(path.parent().unwrap()).unwrap();
     fs::write(&path, &packed).unwrap();
+    fs::write(
+        dir.path().join(DV_FILE),
+        [[1].as_slice(), &second_frame].concat(),
+    )
+    .unwrap();
     let masks_in_order = masks(&[
         row("second"),
         row("default"),
+        row("no_prefix"),
         row("single_slash"),
         row("triple_slash"),
+        row("second"),
     ])
     .unwrap();
-    let first_frame = [true, false, true, true, false, true];
-    let second_frame = [true, true, false, true, true, false, true, true];
+    let second_mask = [true, true, false, true, true, false, true, true];
     for (mask, expected) in masks_in_order.iter().zip([
-        second_frame.as_slice(),
-        &first_frame,
-        &first_frame,
-        &first_frame,
+        second_mask.as_slice(),
+        &KEEP_MASK,
+        &second_mask,
+        &KEEP_MASK,
+        &KEEP_MASK,
+        &second_mask,
     ]) {
         assert!(mask.as_ref().unwrap().iter().eq(expected.iter().copied()));
     }
@@ -326,14 +359,13 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
     }
     let error = masks(&[row("budget"), row("default")]).unwrap_err();
     assert!(error.to_string().contains("mask limit"), "{error}");
-    assert!(masks(&[plan.files.height()]).is_err());
 
     let replacement = path.with_extension("new");
     let file = fs::File::create(&replacement).unwrap();
     packed[0] = 2;
     (&file).write_all(&packed).unwrap();
     let timestamp = path.metadata().unwrap().modified().unwrap();
-    file.set_modified(timestamp - std::time::Duration::from_secs(60))
+    file.set_modified(timestamp - Duration::from_secs(60))
         .unwrap();
     drop(file);
     fs::remove_file(&path).unwrap();
@@ -351,7 +383,11 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
         })
         .unwrap();
     let error = runtime
-        .block_on(fresh.deletion_vector_masks(&[default]))
+        .block_on(
+            fresh
+                .deletion_vector_reader()
+                .masks(&fresh.files.slice(default..default + 1)),
+        )
         .unwrap_err();
     assert!(
         error
@@ -359,4 +395,42 @@ fn reads_selected_deletion_vectors_from_a_file_plan() {
             .contains("missing or invalid file version"),
         "{error}"
     );
+}
+
+#[test]
+fn reads_local_deletion_vector_from_blocking_thread() {
+    install_plugin();
+    let adds = format!(
+        r#"{{"add":{{"path":"data.parquet","partitionValues":{{}},"size":5,"modificationTime":0,"dataChange":true,"stats":"{{\"numRecords\":6}}","deletionVector":{{"storageType":"u","pathOrInlineDv":"vectors{UUID_Z85}","sizeInBytes":36,"cardinality":2}}}}}}"#
+    );
+    let (dir, request) = deletion_vector_table(&adds);
+    let vectors = dir.path().join("vectors");
+    fs::create_dir(&vectors).unwrap();
+    fs::write(vectors.join(DV_FILE), [[1].as_slice(), &FRAME].concat()).unwrap();
+    let plan = delta::plan(&request, None).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    let masks = runtime
+        .block_on(async {
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(async {
+                    // Time out inside the caller to free the thread before runtime shutdown.
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        plan.deletion_vector_reader().masks(&plan.files),
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap()
+        })
+        .expect("local deletion vector read stalled on the only blocking thread")
+        .unwrap();
+    assert!(masks[0].as_ref().unwrap().iter().eq(KEEP_MASK));
 }

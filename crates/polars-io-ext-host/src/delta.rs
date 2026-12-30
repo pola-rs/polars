@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::future::Future;
 use std::sync::Arc;
 
+pub use deletion_vectors::DeletionVectorReader;
 pub use plan::{Plan, PlanError, plan};
 use polars_error::PolarsResult;
 use polars_io::cloud::{CloudOptions, object_path_from_str};

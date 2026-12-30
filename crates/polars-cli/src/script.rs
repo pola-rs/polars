@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use polars::sql::may_hold_secret;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Location as TokenLocation, Token, TokenWithSpan, Tokenizer, Word};
@@ -114,6 +115,11 @@ impl Script {
             offset: range.start,
             kind: *kind,
         })
+    }
+
+    /// Whether no part of the script may be shown.
+    pub(crate) fn may_hold_secret(&self) -> bool {
+        may_hold_secret(&self.text)
     }
 
     /// Line `number` of the script, counted from 1.

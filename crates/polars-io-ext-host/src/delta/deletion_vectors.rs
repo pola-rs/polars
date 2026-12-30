@@ -1,5 +1,10 @@
+use std::sync::Arc;
+
+use object_store::path::Path;
+use polars_arrow::array::Array;
 use polars_arrow::bitmap::Bitmap;
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
+use polars_core::prelude::DataFrame;
+use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err};
 use polars_io::deletion_vector::{
     DELETION_VECTOR_MAGIC, RoaringPositions, decode_framed_deletion_vector,
     decode_portable_roaring64,
@@ -7,7 +12,9 @@ use polars_io::deletion_vector::{
 use polars_utils::aliases::PlHashMap;
 use uuid::Uuid;
 
-use super::{Plan, decode_url_path};
+use super::{DeltaStorage, Plan, decode_url_path};
+use crate::ffi::{is_local_url, spawn_io_task};
+use crate::storage::{Resolved, TableStorage};
 
 const MAX_MASK_ROWS: usize = 1 << 30;
 const MAX_BATCH_MASK_BYTES: usize = MAX_MASK_ROWS / 8;
@@ -30,32 +37,51 @@ impl MaskSpec {
     }
 }
 
-impl Plan {
-    /// Read keep masks for the selected rows of `files`, in request order. A file without a
-    /// vector returns `None`. Each mask includes every physical row, with deleted rows unset.
-    /// A batch can allocate up to 128 MiB of mask data. Split larger requests into batches.
-    pub async fn deletion_vector_masks(
-        &self,
-        file_rows: &[usize],
-    ) -> PolarsResult<Vec<Option<Bitmap>>> {
-        polars_ensure!(
-            file_rows.iter().all(|&row| row < self.files.height()),
-            OutOfBounds: "Delta deletion vector: file row outside the plan"
-        );
-        let mut masks = vec![None; file_rows.len()];
-        if file_rows.is_empty() {
-            return Ok(masks);
-        }
+/// Reads deletion vectors using the storage pinned during planning.
+#[derive(Clone)]
+pub struct DeletionVectorReader {
+    storage: Arc<DeltaStorage>,
+}
 
-        let Ok(column) = self.files.column("deletion_vector") else {
-            polars_ensure!(
-                !self.header.reader_features.as_ref().is_some_and(|features| features.iter().any(|f| f == "deletionVectors")),
-                ComputeError: "Delta plan is missing the deletion_vector column"
-            );
-            return Ok(masks);
-        };
-        let dv = column.struct_()?;
-        let validity = dv.rechunk_validity();
+impl Plan {
+    pub fn deletion_vector_reader(&self) -> DeletionVectorReader {
+        DeletionVectorReader {
+            storage: self.storage.clone(),
+        }
+    }
+}
+
+type StoredRecords = Vec<(MaskSpec, usize)>;
+
+#[derive(Default)]
+struct StoredGroup {
+    aliases: Vec<Resolved>,
+    records: StoredRecords,
+}
+
+async fn resolve_groups(
+    storage: &TableStorage,
+    stored: PlHashMap<String, StoredRecords>,
+) -> PolarsResult<PlHashMap<Path, StoredGroup>> {
+    let mut groups = PlHashMap::<Path, StoredGroup>::default();
+    for (url, records) in stored {
+        let resolved = storage.resolve_object(&url).await?;
+        let group = groups.entry(resolved.path.clone()).or_default();
+        group.aliases.push(resolved);
+        group.records.extend(records);
+    }
+    Ok(groups)
+}
+
+impl DeletionVectorReader {
+    /// Read keep masks in row order from a batch with `deletion_vector` and `num_records`.
+    /// A null descriptor returns `None`. A mask covers every physical row with deleted rows
+    /// unset. Split requests that exceed the 128 MiB batch limit.
+    pub async fn masks(&self, files: &DataFrame) -> PolarsResult<Vec<Option<Bitmap>>> {
+        let dv = files.column("deletion_vector")?.struct_()?;
+        let validity = dv
+            .downcast_iter()
+            .flat_map(|chunk| (0..chunk.len()).map(|i| chunk.is_valid(i)));
         let fields = dv.fields_as_series();
         let field = |name: &str| {
             fields
@@ -68,24 +94,31 @@ impl Plan {
         let offset = field("offset")?.i32()?;
         let size = field("size_in_bytes")?.i32()?;
         let cardinality = field("cardinality")?.i64()?;
-        let counts = self.files.column("num_records")?.i64()?;
+        let counts = files.column("num_records")?.i64()?;
 
         let mut mask_bytes = 0;
         let mut inline = Vec::new();
-        let mut stored = PlHashMap::<String, Vec<(MaskSpec, usize)>>::default();
-        for (output_index, &row) in file_rows.iter().enumerate() {
-            if validity.as_ref().is_some_and(|valid| !valid.get_bit(row)) {
+        let mut stored = PlHashMap::<String, StoredRecords>::default();
+        let mut masks = vec![None; files.height()];
+        let descriptors = validity
+            .zip(kind.iter())
+            .zip(location.iter())
+            .zip(offset.iter())
+            .zip(size.iter())
+            .zip(cardinality.iter())
+            .zip(counts.iter());
+        for (row, ((((((valid, kind), location), offset), size), cardinality), count)) in
+            descriptors.enumerate()
+        {
+            if !valid {
                 continue;
             }
-            let (Some(kind), Some(location), Some(size), Some(cardinality)) = (
-                kind.get(row),
-                location.get(row),
-                size.get(row),
-                cardinality.get(row),
-            ) else {
+            let (Some(kind), Some(location), Some(size), Some(cardinality)) =
+                (kind, location, size, cardinality)
+            else {
                 polars_bail!(ComputeError: "Delta deletion vector: missing descriptor field for file row {}", row);
             };
-            let count = counts.get(row).ok_or_else(|| {
+            let count = count.ok_or_else(|| {
                 polars_err!(ComputeError: "Delta deletion vector: missing physical num_records for file row {}", row)
             })?;
             polars_ensure!(
@@ -98,7 +131,7 @@ impl Plan {
                 ComputeError: "Delta deletion vector: invalid descriptor size or cardinality for file row {}", row
             );
             let spec = MaskSpec {
-                output_index,
+                output_index: row,
                 rows: count as usize,
                 cardinality: cardinality as u64,
                 size: size as usize,
@@ -109,7 +142,6 @@ impl Plan {
                 ComputeError: "Delta deletion vector: batch exceeds the {}-byte mask limit; split the request", MAX_BATCH_MASK_BYTES
             );
 
-            let offset = offset.get(row);
             if kind == "i" {
                 polars_ensure!(offset.is_none(), ComputeError: "Delta deletion vector: inline descriptor has an offset");
                 inline.push((spec, location));
@@ -125,18 +157,28 @@ impl Plan {
         for (spec, encoded) in inline {
             masks[spec.output_index] = Some(inline_mask(&spec, encoded)?);
         }
-        // One checked read per object. Drop its bytes before opening the next one.
-        for (url, group) in stored {
-            let bytes = self.storage.0.get_checked(&url).await?;
-            polars_ensure!(
-                bytes.first() == Some(&1),
-                ComputeError: "Delta deletion vector: missing or invalid file version"
-            );
-            for (spec, offset) in group {
-                masks[spec.output_index] = Some(stored_mask(&spec, &bytes, offset)?);
-            }
+        if stored.is_empty() {
+            return Ok(masks);
         }
-        Ok(masks)
+
+        let storage = self.storage.clone();
+        spawn_io_task(is_local_url(storage.0.table_url()), async move {
+            let groups = resolve_groups(&storage.0, stored).await?;
+            // Drop the bytes of each object before opening the next one.
+            for group in groups.into_values() {
+                let bytes = storage.0.get_checked(&group.aliases).await?;
+                polars_ensure!(
+                    bytes.first() == Some(&1),
+                    ComputeError: "Delta deletion vector: missing or invalid file version"
+                );
+                for (spec, offset) in group.records {
+                    masks[spec.output_index] = Some(stored_mask(&spec, &bytes, offset)?);
+                }
+            }
+            Ok(masks)
+        })
+        .await
+        .map_err(to_compute_err)?
     }
 }
 
@@ -233,7 +275,6 @@ fn stored_mask(spec: &MaskSpec, bytes: &[u8], offset: usize) -> PolarsResult<Bit
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -249,7 +290,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::delta::{DeltaStorage, HostCtx};
+    use crate::delta::HostCtx;
 
     // A portable one-position bitmap for row 2. Delta pads the inline body to 36 bytes.
     const SINGLE: [u8; 34] = [
@@ -308,6 +349,83 @@ mod tests {
         spec.size -= 1;
         let error = stored_mask(&spec, &FRAME, 0).unwrap_err();
         assert!(error.to_string().contains("length"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn groups_canonical_aliases_and_checks_each_tag() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("polars-delta-dv-alias-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let packed = [[1].as_slice(), &FRAME, &SECOND_FRAME].concat();
+        fs::write(dir.join("first"), &packed).unwrap();
+        fs::write(dir.join("second"), &packed).unwrap();
+        symlink("first", dir.join("alias")).unwrap();
+        let root = dir.to_str().unwrap();
+        let first = format!("{root}/first");
+        let second = format!("{root}/second");
+        let alias = format!("{root}/alias");
+        let storage = DeltaStorage::new(root, None).unwrap();
+        let records = |url: &str| {
+            [
+                (
+                    url.to_owned(),
+                    vec![(
+                        MaskSpec {
+                            output_index: 0,
+                            rows: 6,
+                            cardinality: 2,
+                            size: 36,
+                        },
+                        1,
+                    )],
+                ),
+                (
+                    alias.clone(),
+                    vec![(
+                        MaskSpec {
+                            output_index: 1,
+                            rows: 7,
+                            cardinality: 2,
+                            size: 36,
+                        },
+                        45,
+                    )],
+                ),
+            ]
+            .into_iter()
+            .collect()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let groups = resolve_groups(&storage.0, records(&first)).await.unwrap();
+            assert_eq!(groups.len(), 1);
+            let group = groups.into_values().next().unwrap();
+            assert_eq!(group.aliases.len(), 2);
+            let bytes = storage.0.get_checked(&group.aliases).await.unwrap();
+            for (spec, offset) in group.records {
+                let mask = stored_mask(&spec, &bytes, offset).unwrap();
+                let expected: &[bool] = if offset == 1 {
+                    &[true, false, true, true, false, true]
+                } else {
+                    &[true, true, false, true, true, false, true]
+                };
+                assert!(mask.iter().eq(expected.iter().copied()));
+            }
+
+            fs::remove_file(dir.join("alias")).unwrap();
+            symlink("second", dir.join("alias")).unwrap();
+            let groups = resolve_groups(&storage.0, records(&second)).await.unwrap();
+            let group = groups.into_values().next().unwrap();
+            let error = storage.0.get_checked(&group.aliases).await.unwrap_err();
+            assert!(error.to_string().contains("alias changed while"), "{error}");
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -379,7 +497,7 @@ mod tests {
                     ("aws_allow_http".parse().unwrap(), "true"),
                 ])
                 .with_credential_provider(Some(provider));
-            let client = async {
+            let client = async move {
                 let root = "s3://dv-test-bucket/table/";
                 let storage = Arc::new(DeltaStorage::new(root, Some(options)).unwrap());
                 let ctx = HostCtx::new(storage.clone());
@@ -400,7 +518,7 @@ mod tests {
                 let descriptors = df!(
                     "storage_type" => ["p", "p"],
                     "path_or_inline_dv" => ["s3://dv-test-bucket/table/packed"; 2],
-                    "offset" => [1i32, 45],
+                    "offset" => [45i32, 1],
                     "size_in_bytes" => [36i32; 2],
                     "cardinality" => [2i64; 2],
                 )
@@ -410,7 +528,7 @@ mod tests {
                         .unwrap()
                         .into_series()
                         .into_column();
-                let mut files = df!("num_records" => [6i64, 7]).unwrap();
+                let mut files = df!("num_records" => [7i64, 6]).unwrap();
                 files.with_column(dv).unwrap();
                 let plan = Plan {
                     header: OutputHeader::default(),
@@ -418,7 +536,11 @@ mod tests {
                     files,
                     storage,
                 };
-                let masks = plan.deletion_vector_masks(&[1, 0]).await.unwrap();
+                let masks = plan
+                    .deletion_vector_reader()
+                    .masks(&plan.files)
+                    .await
+                    .unwrap();
                 assert!(
                     masks[0]
                         .as_ref()
@@ -434,7 +556,13 @@ mod tests {
                         .eq([true, false, true, true, false, true])
                 );
             };
-            futures::join!(requests, client);
+            let (done, completed) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                futures::executor::block_on(client);
+                done.send(()).unwrap();
+            });
+            let ((), result) = futures::join!(requests, completed);
+            result.unwrap();
             assert_eq!(provider_calls.load(Ordering::Relaxed), 2);
         };
         runtime.block_on(async {

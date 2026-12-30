@@ -127,6 +127,9 @@ impl<'a> Translator<'a> {
             let (term, _) = self.term(arg)?;
             (!negated).then(|| json!({"type": name, "term": term}))
         };
+        // Reading the files raises for other types.
+        let supports_is_nan =
+            |arg| (self.term(arg)).is_some_and(|(_, dtype)| dtype.is_primitive_numeric());
         use IRBooleanFunction as B;
         match (function, input.as_slice()) {
             (IRFunctionExpr::Boolean(B::Not), [arg]) if !negated => self.predicate(*arg, true),
@@ -137,8 +140,12 @@ impl<'a> Translator<'a> {
             (IRFunctionExpr::Boolean(B::IsNotNull), [arg]) if self.is_column(*arg) => {
                 unary("not-null", *arg)
             },
-            (IRFunctionExpr::Boolean(B::IsNan), [arg]) => unary("is-nan", *arg),
-            (IRFunctionExpr::Boolean(B::IsNotNan), [arg]) => unary("not-nan", *arg),
+            (IRFunctionExpr::Boolean(B::IsNan), [arg]) if supports_is_nan(*arg) => {
+                unary("is-nan", *arg)
+            },
+            (IRFunctionExpr::Boolean(B::IsNotNan), [arg]) if supports_is_nan(*arg) => {
+                unary("not-nan", *arg)
+            },
             (IRFunctionExpr::Boolean(B::IsBetween { closed }), [arg, low, high]) if !negated => {
                 let (lower, upper) = match closed {
                     ClosedInterval::Both => (Operator::GtEq, Operator::LtEq),
@@ -152,13 +159,14 @@ impl<'a> Translator<'a> {
             },
             (
                 IRFunctionExpr::Boolean(B::IsIn {
-                    nulls_equal: false,
+                    nulls_equal,
                     needle_cast: None,
                 }),
                 [arg, list],
             ) => {
                 let (term, dtype) = self.comparable(*arg)?;
-                let values = self.values(*list, dtype)?;
+                // A NULL in the list matches nothing.
+                let values = self.values(*list, dtype, !nulls_equal && !negated)?;
                 let name = if negated { "not-in" } else { "in" };
                 Some(json!({"type": name, "term": term, "values": values}))
             },
@@ -182,7 +190,8 @@ impl<'a> Translator<'a> {
             None => (self.comparable(right)?, op.swap_operands()?, left),
         };
         let name = match op {
-            Operator::Eq => "eq",
+            // The value is not NULL.
+            Operator::Eq | Operator::EqValidity => "eq",
             Operator::NotEq => "not-eq",
             Operator::Lt => "lt",
             Operator::LtEq => "lt-eq",
@@ -194,7 +203,11 @@ impl<'a> Translator<'a> {
         // NaN equals NaN, and is larger than other values.
         let is_nan = json!({"type": "is-nan", "term": term});
         if value.is_nan() {
-            return (op == Operator::Eq).then_some(is_nan);
+            return match name {
+                "eq" => Some(is_nan),
+                "not-eq" => Some(json!({"type": "not-nan", "term": term})),
+                _ => None,
+            };
         }
         let comparison = json!({"type": name, "term": term, "value": literal(value, dtype)?});
         Some(match op {
@@ -263,8 +276,8 @@ impl<'a> Translator<'a> {
         }
     }
 
-    /// The list of an `is_in`.
-    fn values(&self, node: Node, dtype: &DataType) -> Option<Vec<Value>> {
+    /// The list of an `is_in`. `None` with a NULL, unless these are dropped.
+    fn values(&self, node: Node, dtype: &DataType, drop_nulls: bool) -> Option<Vec<Value>> {
         let values = match self.arena.get(node) {
             AExpr::Literal(LiteralValue::Scalar(scalar)) => match scalar.value() {
                 AnyValue::List(values) => values.clone(),
@@ -280,6 +293,11 @@ impl<'a> Translator<'a> {
             },
             _ => return None,
         };
+        let values = if drop_nulls {
+            values.drop_nulls()
+        } else {
+            values
+        };
         if values.is_empty() || values.len() > MAX_IN_VALUES {
             return None;
         }
@@ -293,7 +311,7 @@ fn literal(value: &AnyValue, dtype: &DataType) -> Option<Value> {
         (DataType::Boolean, AnyValue::Boolean(v)) => json!(v),
         (DataType::Int32, AnyValue::Int32(v)) => json!(v),
         (DataType::Int64, AnyValue::Int64(v)) => json!(v),
-        // Not float: its files can hold doubles (`float_downcast`).
+        (DataType::Float32, AnyValue::Float32(v)) if v.is_finite() => json!(f64::from(v)),
         (DataType::Float64, AnyValue::Float64(v)) if v.is_finite() => json!(v),
         (DataType::String, AnyValue::String(v)) => json!(v),
         (DataType::Decimal(_, scale), AnyValue::Decimal(v, _, value_scale)) => {
@@ -418,6 +436,7 @@ mod tests {
                 typed_lit(1i64).lt(col("l")),
                 json!({"type": "gt", "term": "l", "value": 1}),
             ),
+            (col("l").eq_missing(typed_lit(1i64)), eq("l", json!(1))),
             (col("b").not(), eq("b", json!(false))),
             (field("x").eq(typed_lit(1i64)), eq("st.x", json!(1))),
             // Parts that are not translated.
@@ -443,6 +462,14 @@ mod tests {
                 col("g").eq(typed_lit(f64::NAN)),
                 json!({"type": "is-nan", "term": "g"}),
             ),
+            (
+                col("g").neq(typed_lit(f64::NAN)),
+                json!({"type": "not-nan", "term": "g"}),
+            ),
+            (
+                col("f").eq(typed_lit(0.1f32)),
+                eq("f", json!(0.10000000149011612)),
+            ),
             (col("dec").eq(dec(-5, 2)), eq("dec", json!("-0.05"))),
             (col("dec").eq(dec(1234, 0)), eq("dec", json!("1234.00"))),
             (col("dec").eq(dec(-12300, 4)), eq("dec", json!("-1.23"))),
@@ -467,6 +494,14 @@ mod tests {
                 json!({"type": "not-in", "term": "l", "values": [1, 2]}),
             ),
             (
+                col("l").is_in(list([1i64, 2]), true),
+                json!({"type": "in", "term": "l", "values": [1, 2]}),
+            ),
+            (
+                col("l").is_in(list([Some(1i64), None]), false),
+                json!({"type": "in", "term": "l", "values": [1]}),
+            ),
+            (
                 col("d").is_in(
                     lit(Series::new(PlSmallStr::EMPTY, [0i32])
                         .cast(&DataType::Date)
@@ -488,7 +523,7 @@ mod tests {
 
         let null = value(DataType::Int64, AnyValue::Null);
         for filter in [
-            col("f").eq(typed_lit(0.1f32)),
+            col("f").lt(typed_lit(f32::INFINITY)),
             col("dec").eq(dec(12345, 4)),
             one.clone().or(unknown()),
             one.clone().or(two.clone().and(unknown()).or(unknown())),
@@ -498,7 +533,9 @@ mod tests {
             col("l").cast(DataType::Int32).eq(typed_lit(1i32)),
             col("l").eq(typed_lit(1i32)),
             col("l").eq(null),
-            col("l").eq_missing(typed_lit(1i64)),
+            col("dec").is_nan(),
+            col("l").eq_missing(value(DataType::Int64, AnyValue::Null)),
+            col("l").neq_missing(typed_lit(1i64)),
             col("g").gt(typed_lit(f64::NAN)),
             col("g").lt(typed_lit(f64::INFINITY)),
             col("t").gt(value(DataType::Time, AnyValue::Time(5_001))),
@@ -512,8 +549,8 @@ mod tests {
             field("y.z").eq(typed_lit(1i64)),
             field("x").is_null(),
             field("ts").gt(datetime(1, us)),
-            col("l").is_in(list([1i64]), true),
-            col("l").is_in(list([Some(1i64), None]), false),
+            col("l").is_in(list([Some(1i64), None]), true),
+            col("l").is_in(list([Some(1i64), None]), false).not(),
             col("l").is_in(list([0i64; 0]), false).not(),
             col("l").is_in(list([0i64; MAX_IN_VALUES + 1]), false),
             col("g").is_in(list([f64::NAN]), false),
