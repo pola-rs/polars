@@ -539,8 +539,8 @@ jobs:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: inputs.dry-run == false
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          username: ${{ secrets.DOCKERHUB_POLARS_CLI_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_POLARS_CLI_TOKEN }}
 
       - name: Build and push the image
         if: inputs.dry-run == false
