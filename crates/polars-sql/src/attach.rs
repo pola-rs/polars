@@ -13,6 +13,10 @@ const REST_WAREHOUSE: &str = "POLARS_ICEBERG_REST_WAREHOUSE";
 const REST_AUTHORIZATION_TYPE: &str = "POLARS_ICEBERG_REST_AUTHORIZATION_TYPE";
 const REST_SIGV4_SERVICE: &str = "POLARS_ICEBERG_REST_SIGV4_SERVICE";
 const REST_SIGV4_REGION: &str = "POLARS_ICEBERG_REST_SIGV4_REGION";
+const REST_CLIENT_ID: &str = "POLARS_ICEBERG_REST_CLIENT_ID";
+const REST_CLIENT_SECRET: &str = "POLARS_ICEBERG_REST_CLIENT_SECRET";
+const REST_OAUTH2_SERVER_URI: &str = "POLARS_ICEBERG_REST_OAUTH2_SERVER_URI";
+const REST_OAUTH2_SCOPE: &str = "POLARS_ICEBERG_REST_OAUTH2_SCOPE";
 const REST_ACCESS_DELEGATION_MODE: &str = "POLARS_ICEBERG_REST_ACCESS_DELEGATION_MODE";
 
 pub(crate) enum AttachStatement {
@@ -160,11 +164,14 @@ impl Attach {
                 "CATALOG_TYPE" => polars_bail!(
                     SQLInterface: "the ATTACH option CATALOG_TYPE is not needed; URI or CATALOG selects a REST catalog"
                 ),
-                "SECRET" | "CREDENTIAL" | "CLIENT_ID" | "CLIENT_SECRET" | "PASSWORD" => {
+                "CLIENT_ID" | "CLIENT_SECRET" | "OAUTH2_SERVER_URI" | "OAUTH2_SCOPE" => {
                     polars_bail!(
-                        SQLInterface: "ATTACH does not support {key}; a login is a TOKEN or AUTHORIZATION_TYPE 'sigv4'"
+                        SQLInterface: "ATTACH does not take {key}, which AUTHORIZATION_TYPE 'oauth2' reads from POLARS_ICEBERG_REST_{key}"
                     )
                 },
+                "SECRET" | "CREDENTIAL" | "PASSWORD" => polars_bail!(
+                    SQLInterface: "ATTACH does not support {key}; a login is a TOKEN or AUTHORIZATION_TYPE 'sigv4' or 'oauth2'"
+                ),
                 _ => polars_bail!(
                     SQLInterface: "unknown ATTACH option '{key}'; valid options are TYPE, URI, TOKEN, CATALOG, AUTHORIZATION_TYPE, SIGV4_SERVICE, SIGV4_REGION and ACCESS_DELEGATION_MODE"
                 ),
@@ -188,6 +195,7 @@ impl Attach {
             service: literal("SIGV4_SERVICE", service)?.map(str::to_string),
             region: literal("SIGV4_REGION", region)?.map(str::to_string),
             delegation: literal("ACCESS_DELEGATION_MODE", delegation)?.map(str::to_string),
+            ..Default::default()
         };
         let (uri, warehouse, options) = match (
             literal("URI", uri)?,
@@ -209,7 +217,7 @@ impl Attach {
                 SQLInterface: "ATTACH needs the address of the catalog; write `{ATTACH_USAGE}`, or CATALOG 'default' for the catalog of {REST_URI}"
             ),
         };
-        let login = options.login()?;
+        let login = options.login(&uri)?;
         let warehouse = match self.warehouse.as_str() {
             "" => warehouse,
             warehouse => Some(warehouse.to_string()),
@@ -224,46 +232,86 @@ impl Attach {
 }
 
 /// The login and storage options, of the statement or the environment.
+#[derive(Default)]
 struct AccessOptions {
     token: Option<String>,
     authorization_type: Option<String>,
     service: Option<String>,
     region: Option<String>,
+    /// Only from the environment, as SQL could send the secret to another address.
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    server_uri: Option<String>,
+    scope: Option<String>,
     delegation: Option<String>,
 }
 
 impl AccessOptions {
-    fn login(&self) -> PolarsResult<Option<Login>> {
+    fn login(&self, uri: &str) -> PolarsResult<Option<Login>> {
         let kind = (self.authorization_type.as_ref()).map(|kind| kind.to_ascii_lowercase());
-        let is_sigv4 = match kind.as_deref() {
-            None => false,
-            Some(kind @ ("none" | "sigv4")) => {
-                polars_ensure!(
-                    self.token.is_none(),
-                    SQLInterface: "AUTHORIZATION_TYPE '{kind}' cannot be combined with TOKEN or {REST_TOKEN}"
-                );
-                kind == "sigv4"
-            },
-            Some(_) => polars_bail!(
-                SQLInterface: "AUTHORIZATION_TYPE takes 'sigv4' or 'none'; a token needs no type"
-            ),
-        };
-        match (is_sigv4, &self.service, &self.region) {
-            (true, Some(service), Some(region)) => Login::sigv4(service, region).map(Some),
-            (true, service, _) => {
-                let (option, variable, example) = match service {
-                    None => ("SIGV4_SERVICE", REST_SIGV4_SERVICE, "glue' or 's3tables"),
-                    Some(_) => ("SIGV4_REGION", REST_SIGV4_REGION, "eu-west-1"),
-                };
-                polars_bail!(
-                    SQLInterface: "AUTHORIZATION_TYPE 'sigv4' needs {option}, such as '{example}', or {variable} for CATALOG 'default'"
-                )
-            },
-            (false, None, None) => self.token.as_deref().map(Login::bearer).transpose(),
-            (false, ..) => polars_bail!(
-                SQLInterface: "SIGV4_SERVICE and SIGV4_REGION need AUTHORIZATION_TYPE 'sigv4'"
-            ),
+        polars_ensure!(
+            matches!(kind.as_deref(), None | Some("none" | "sigv4" | "oauth2")),
+            SQLInterface: "AUTHORIZATION_TYPE takes 'sigv4', 'oauth2' or 'none'; a token needs no type"
+        );
+        if let Some(kind) = &kind {
+            polars_ensure!(
+                self.token.is_none(),
+                SQLInterface: "AUTHORIZATION_TYPE '{kind}' cannot be combined with TOKEN or {REST_TOKEN}"
+            );
         }
+        let kind = kind.as_deref();
+        polars_ensure!(
+            kind == Some("sigv4") || (self.service.is_none() && self.region.is_none()),
+            SQLInterface: "SIGV4_SERVICE and SIGV4_REGION need AUTHORIZATION_TYPE 'sigv4'"
+        );
+        let oauth2 = [
+            (REST_CLIENT_ID, &self.client_id),
+            (REST_CLIENT_SECRET, &self.client_secret),
+            (REST_OAUTH2_SERVER_URI, &self.server_uri),
+            (REST_OAUTH2_SCOPE, &self.scope),
+        ];
+        if kind != Some("oauth2")
+            && let Some((name, _)) = oauth2.iter().find(|(_, value)| value.is_some())
+        {
+            polars_bail!(SQLInterface: "{name} needs AUTHORIZATION_TYPE 'oauth2'");
+        }
+        match kind {
+            Some("sigv4") => self.sigv4().map(Some),
+            Some("oauth2") => self.oauth2(uri).map(Some),
+            Some(_) => Ok(None),
+            None => self.token.as_deref().map(Login::bearer).transpose(),
+        }
+    }
+
+    fn sigv4(&self) -> PolarsResult<Login> {
+        let (option, variable, example) = match (&self.service, &self.region) {
+            (Some(service), Some(region)) => return Login::sigv4(service, region),
+            (None, _) => ("SIGV4_SERVICE", REST_SIGV4_SERVICE, "glue' or 's3tables"),
+            (_, None) => ("SIGV4_REGION", REST_SIGV4_REGION, "eu-west-1"),
+        };
+        polars_bail!(
+            SQLInterface: "AUTHORIZATION_TYPE 'sigv4' needs {option}, such as '{example}', or {variable} for CATALOG 'default'"
+        )
+    }
+
+    fn oauth2(&self, uri: &str) -> PolarsResult<Login> {
+        let Some(client_secret) = &self.client_secret else {
+            polars_bail!(
+                SQLInterface: "AUTHORIZATION_TYPE 'oauth2' needs CATALOG 'default' and the client secret in {REST_CLIENT_SECRET}"
+            );
+        };
+        let Some(server_uri) = &self.server_uri else {
+            polars_bail!(
+                SQLInterface: "AUTHORIZATION_TYPE 'oauth2' needs the address of the login server in {REST_OAUTH2_SERVER_URI}, often {uri}/v1/oauth/tokens"
+            );
+        };
+        Login::oauth2(
+            server_uri,
+            self.client_id.clone(),
+            client_secret.clone(),
+            self.scope.clone(),
+        )
+        .map_err(|e| e.wrap_msg(|msg| format!("{REST_OAUTH2_SERVER_URI}: {msg}")))
     }
 
     fn use_vended_credentials(&self) -> PolarsResult<bool> {
@@ -318,6 +366,10 @@ fn default_catalog(
         None | Some("sigv4") => or_var(option, name),
         Some(_) => Ok(option),
     };
+    let oauth2_var = |name| match sql_type.as_deref() {
+        None | Some("oauth2") => var(name),
+        Some(_) => Ok(None),
+    };
     let options = AccessOptions {
         token: match sql_type {
             None => var(REST_TOKEN)?,
@@ -325,6 +377,10 @@ fn default_catalog(
         },
         service: sigv4_var(options.service, REST_SIGV4_SERVICE)?,
         region: sigv4_var(options.region, REST_SIGV4_REGION)?,
+        client_id: oauth2_var(REST_CLIENT_ID)?,
+        client_secret: oauth2_var(REST_CLIENT_SECRET)?,
+        server_uri: oauth2_var(REST_OAUTH2_SERVER_URI)?,
+        scope: oauth2_var(REST_OAUTH2_SCOPE)?,
         authorization_type: or_var(options.authorization_type, REST_AUTHORIZATION_TYPE)?,
         delegation: or_var(options.delegation, REST_ACCESS_DELEGATION_MODE)?,
     };

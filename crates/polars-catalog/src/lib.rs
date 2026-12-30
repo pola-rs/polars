@@ -15,6 +15,8 @@
 //! [`CatalogSource`] is the catalog, [`TableIdent`] the namespace and table, [`TableRef`] both.
 mod attempt_cell;
 #[cfg(feature = "rest")]
+mod oauth2;
+#[cfg(feature = "rest")]
 pub mod rest;
 #[cfg(feature = "rest")]
 mod vending;
@@ -109,15 +111,15 @@ pub enum CatalogSource {
 }
 
 impl CatalogSource {
-    /// A number that is the same for equal sources and tokens, in this process only.
+    /// The same for equal sources and logins, within this process.
     pub fn id(&self) -> u64 {
         let Self::Rest { login, .. } = self;
-        let token = login.as_ref().and_then(Login::token);
-        HASHER.hash_one((self, token))
+        let secret = login.as_ref().and_then(Login::secret);
+        HASHER.hash_one((self, secret))
     }
 }
 
-/// A login. `Debug` and `Hash` leave out a token.
+/// A login. `Debug` and `Hash` leave out secrets.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Login {
     Bearer {
@@ -129,13 +131,32 @@ pub enum Login {
         region: PlSmallStr,
         identity: AwsIdentity,
     },
+    /// A token of a login server, for a client ID and secret.
+    OAuth2(OAuth2Login),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuth2Login {
+    /// Some servers need only the secret.
+    client_id: Option<String>,
+    client_secret: String,
+    /// The address that gives the tokens. Its query may hold a secret.
+    server_uri: PlSmallStr,
+    scope: Option<String>,
+}
+
+impl OAuth2Login {
+    #[cfg(feature = "rest")]
+    fn shown_uri(&self) -> &str {
+        self.server_uri.split('?').next().unwrap()
+    }
 }
 
 impl Login {
     /// Errors do not quote the token.
     pub fn bearer(token: &str) -> PolarsResult<Self> {
         polars_ensure!(
-            !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+            is_token(token),
             SQLInterface: "the token of a catalog must be one word of ASCII characters, without `Bearer`"
         );
         Ok(Self::Bearer {
@@ -155,12 +176,31 @@ impl Login {
         })
     }
 
-    fn token(&self) -> Option<&str> {
+    pub fn oauth2(
+        server_uri: &str,
+        client_id: Option<String>,
+        client_secret: String,
+        scope: Option<String>,
+    ) -> PolarsResult<Self> {
+        Ok(Self::OAuth2(OAuth2Login {
+            client_id,
+            client_secret,
+            server_uri: web_address(server_uri, "the login server")?.as_str().into(),
+            scope,
+        }))
+    }
+
+    fn secret(&self) -> Option<&str> {
         match self {
             Self::Bearer { token } => Some(token),
             Self::SigV4 { .. } => None,
+            Self::OAuth2(login) => Some(&login.client_secret),
         }
     }
+}
+
+fn is_token(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn is_name(text: &str) -> bool {
@@ -178,6 +218,7 @@ impl fmt::Debug for Login {
                 .field("service", service)
                 .field("region", region)
                 .finish(),
+            Self::OAuth2(_) => f.debug_struct("OAuth2").finish_non_exhaustive(),
         }
     }
 }
@@ -185,13 +226,16 @@ impl fmt::Debug for Login {
 impl Hash for Login {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
-        if let Self::SigV4 {
-            service,
-            region,
-            identity,
-        } = self
-        {
-            (service, region, identity).hash(state);
+        match self {
+            Self::Bearer { .. } => {},
+            Self::SigV4 {
+                service,
+                region,
+                identity,
+            } => (service, region, identity).hash(state),
+            Self::OAuth2(login) => {
+                (&login.server_uri, &login.client_id, &login.scope).hash(state);
+            },
         }
     }
 }
@@ -205,20 +249,29 @@ pub struct TableRef {
 
 /// The address of a REST catalog in one spelling. Errors do not quote it.
 pub fn rest_uri(uri: &str) -> PolarsResult<PlSmallStr> {
+    let url = web_address(uri, "a catalog")?;
+    polars_ensure!(
+        url.query().is_none(),
+        SQLInterface: "the address of a catalog must have no query."
+    );
+    Ok(PlSmallStr::from_str(url.as_str().trim_end_matches('/')))
+}
+
+/// The address of `what`. Errors do not quote it.
+fn web_address(uri: &str, what: &str) -> PolarsResult<Url> {
     let url = Url::parse(uri).ok().filter(|url| url.has_host());
     let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) else {
         polars_bail!(
-            SQLInterface: "the address of a catalog must be a URL such as https://<host>/<path>."
+            SQLInterface: "the address of {what} must be a URL such as https://<host>/<path>."
         );
     };
     polars_ensure!(
         url.username().is_empty()
             && url.password().is_none()
-            && url.query().is_none()
             && url.fragment().is_none(),
-        SQLInterface: "the address of a catalog must have no user info, query or fragment."
+        SQLInterface: "the address of {what} must have no user info or fragment."
     );
-    Ok(PlSmallStr::from_str(url.as_str().trim_end_matches('/')))
+    Ok(url)
 }
 
 /// One immutable state of a table, of which the metadata may be loaded. Not serializable.

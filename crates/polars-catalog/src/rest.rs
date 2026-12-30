@@ -29,6 +29,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use url::{Host, Url};
 
+use crate::oauth2::TokenSource;
 use crate::vending::{self, TableKeys};
 use crate::{
     AttemptCell, Catalog, CatalogSource, Login, PinnedTable, TableIdent, is_name, rest_uri,
@@ -36,15 +37,18 @@ use crate::{
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_RETRIES: usize = 5;
-const READ_TIMEOUT_SECONDS: u64 = 60;
+pub(crate) const READ_TIMEOUT_SECONDS: u64 = 60;
 
 const ALLOW_HTTP: &str = "POLARS_ICEBERG_REST_ALLOW_HTTP";
 
 const LOGIN_HINT: &str = "Use the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN. AWS needs \
-    AUTHORIZATION_TYPE 'sigv4'.";
+    AUTHORIZATION_TYPE 'sigv4', a client secret 'oauth2'.";
 
-const MESSAGE_HINT: &str =
+pub(crate) const MESSAGE_HINT: &str =
     "Start with POLARS_VERBOSE_SENSITIVE=1 to see the message of the server.";
+
+pub(crate) const SCOPE_HINT: &str =
+    "Some servers need a scope, in POLARS_ICEBERG_REST_OAUTH2_SCOPE.";
 
 const CREDENTIALS_HINT: &str = "The storage credentials came from the environment, not from the \
     catalog, by ACCESS_DELEGATION_MODE 'none'.";
@@ -87,6 +91,8 @@ struct Session {
     /// For [`Login::SigV4`].
     #[cfg(feature = "aws")]
     signer: Option<polars_io::cloud::AwsSigner>,
+    /// For [`Login::OAuth2`].
+    tokens: Option<TokenSource>,
     use_vended_credentials: bool,
     client: reqwest::Client,
     retry: RetryConfig,
@@ -306,6 +312,13 @@ impl Session {
                         provider.aws_login_options(),
                         check,
                     ))
+                },
+                _ => None,
+            },
+            tokens: match login {
+                Some(Login::OAuth2(login)) => {
+                    let client = new_client(login.shown_uri(), true)?;
+                    Some(TokenSource::new(login.clone(), client, retry.clone()))
                 },
                 _ => None,
             },
@@ -536,9 +549,10 @@ impl Session {
         {
             return signer.refresh(version).await;
         }
-        #[cfg(not(feature = "aws"))]
-        let _ = (status, version);
-        Ok(false)
+        match &self.tokens {
+            Some(tokens) if matches!(status.as_u16(), 401 | 419) => tokens.refresh(version).await,
+            _ => Ok(false),
+        }
     }
 
     /// One answer, after the redirects within the server, and the login it is for.
@@ -570,6 +584,12 @@ impl Session {
                 },
                 #[cfg(not(feature = "aws"))]
                 Some(Login::SigV4 { .. }) => unreachable!(),
+                Some(Login::OAuth2(_)) => {
+                    let token;
+                    (token, sent.version) = self.tokens.as_ref().unwrap().token().await?;
+                    request = request.bearer_auth(&token);
+                    sent.secrets = vec![token];
+                },
             }
             let response = match request.headers(headers).send().await {
                 Ok(response) => response,
@@ -679,6 +699,17 @@ impl Session {
                     "Signed for the service '{service}' in '{region}', with {login}.{failed}"
                 )))
             },
+            (Some(Login::OAuth2(_)), 401 | 403 | 419) => {
+                let tokens = self.tokens.as_ref().unwrap();
+                let mut hint = format!("The token came from {}.", tokens.login().shown_uri());
+                if let Some(e) = refresh_error {
+                    let e = tokens.redact(&e.to_string());
+                    hint.push_str(&format!(" Getting a new one failed: {e}"));
+                } else if tokens.login().scope.is_none() {
+                    hint.push_str(&format!(" {SCOPE_HINT}"));
+                }
+                Some(Cow::Owned(hint))
+            },
             _ => None,
         };
         let text = match (status.as_u16(), call) {
@@ -686,6 +717,9 @@ impl Session {
             (401 | 419, _) if self.login.is_none() => "the catalog requires a login",
             (401 | 419, _) if matches!(self.login, Some(Login::SigV4 { .. })) => {
                 "the catalog refuses the AWS credentials"
+            },
+            (401 | 419, _) if self.tokens.is_some() => {
+                "the catalog refuses the token of the login server"
             },
             (401 | 419, _) => {
                 "the catalog refuses the token, which may have expired; use a new one with `ATTACH OR REPLACE`"
@@ -739,13 +773,14 @@ impl Session {
         // Longest first, as one may contain another.
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         let text = (secrets.into_iter()).fold(text.to_string(), |text, secret| {
-            text.replace(secret.as_str(), "<token>")
+            without_secret(&text, secret, "<token>")
         });
         let text = text.as_str();
         match &self.login {
-            Some(Login::Bearer { token }) => text.replace(token, "<token>"),
+            Some(Login::Bearer { token }) => without_secret(text, token, "<token>"),
             #[cfg(feature = "aws")]
             Some(Login::SigV4 { .. }) => self.signer.as_ref().unwrap().redact(text),
+            Some(Login::OAuth2(_)) => self.tokens.as_ref().unwrap().redact(text),
             _ => text.to_string(),
         }
     }
@@ -767,7 +802,7 @@ enum Call {
 }
 
 /// When to send a request again, as the object stores do.
-struct Retries<'a> {
+pub(crate) struct Retries<'a> {
     config: &'a RetryConfig,
     start: Instant,
     backoff: Duration,
@@ -775,7 +810,7 @@ struct Retries<'a> {
 }
 
 impl<'a> Retries<'a> {
-    fn new(config: &'a RetryConfig) -> Self {
+    pub(crate) fn new(config: &'a RetryConfig) -> Self {
         Self {
             config,
             start: Instant::now(),
@@ -784,12 +819,12 @@ impl<'a> Retries<'a> {
         }
     }
 
-    fn may_retry(&self) -> bool {
+    pub(crate) fn may_retry(&self) -> bool {
         self.count < self.config.max_retries
             && self.start.elapsed() + self.backoff < self.config.retry_timeout
     }
 
-    async fn wait(&mut self) {
+    pub(crate) async fn wait(&mut self) {
         tokio::time::sleep(self.backoff).await;
         let config = &self.config.backoff;
         // The environment gives the base, which may be negative or huge.
@@ -801,7 +836,7 @@ impl<'a> Retries<'a> {
 }
 
 /// A client for `uri`. The caller follows redirects, to check their address.
-fn new_client(uri: &str, has_login: bool) -> PolarsResult<reqwest::Client> {
+pub(crate) fn new_client(uri: &str, has_login: bool) -> PolarsResult<reqwest::Client> {
     let timeouts = HttpTimeouts::from_env_or_read(READ_TIMEOUT_SECONDS);
     let mut client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
@@ -826,8 +861,14 @@ fn new_client(uri: &str, has_login: bool) -> PolarsResult<reqwest::Client> {
     client.build().map_err(to_compute_err)
 }
 
+/// `text` with `mask` for `secret`, also as it is in a URL.
+pub(crate) fn without_secret(text: &str, secret: &str, mask: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    text.replace(secret, mask).replace(&encoded, mask)
+}
+
 /// Why there is no answer, without the address.
-fn transport_error(e: reqwest::Error) -> String {
+pub(crate) fn transport_error(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut msg = e.to_string();
     let mut source = e.source();
@@ -839,7 +880,7 @@ fn transport_error(e: reqwest::Error) -> String {
 }
 
 /// The error code of a server, if it looks like one.
-fn code(text: Option<&str>) -> String {
+pub(crate) fn code(text: Option<&str>) -> String {
     let is_code = |text: &&str| {
         !text.is_empty()
             && text.len() <= 64
@@ -849,7 +890,7 @@ fn code(text: Option<&str>) -> String {
         .map_or(String::new(), |text| format!(" {text}"))
 }
 
-fn is_transient(status: StatusCode) -> bool {
+pub(crate) fn is_transient(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
 }
 
@@ -956,6 +997,29 @@ impl Separator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_hides_the_token_of_its_request() {
+        let login = Login::oauth2("http://127.0.0.1:1", None, "secret".to_string(), None);
+        let session = Session::new(
+            &CatalogSource::Rest {
+                uri: "https://h".into(),
+                warehouse: None,
+                login: Some(login.unwrap()),
+                use_vended_credentials: true,
+            },
+            DefaultCredentialProvider::Disabled,
+        )
+        .unwrap();
+        // A token that is no longer in the history of the login.
+        let sent = Sent {
+            version: 1,
+            secrets: vec!["tgone".to_string()],
+        };
+        let body = br#"{"error": {"type": "tgone", "code": 403}}"#;
+        let error = session.status_error(StatusCode::FORBIDDEN, body, Call::Table, None, &sent);
+        assert!(!error.to_string().contains("tgone"));
+    }
 
     #[test]
     fn storage_over_http() {
