@@ -1586,7 +1586,7 @@ class Series(metaclass=_Meta):
                 # Generalized ufuncs will operate on the whole array, so
                 # missing data can corrupt the results.
                 if self.has_nulls():
-                    msg = "can't pass a Series with missing data to a generalized ufunc, as it might give unexpected results. See https://docs.pola.rs/user-guide/expressions/missing-data/ for suggestions on how to remove or fill in missing data."
+                    msg = "can't pass a Series with missing data to a generalized ufunc, as it might give unexpected results. See https://docs.polars.io/user-guide/expressions/missing-data/ for suggestions on how to remove or fill in missing data."
                     raise ComputeError(msg)
                 # If the input and output are the same size, e.g. "(n)->(n)" we
                 # can allocate ourselves and save a copy. If they're different,

@@ -9,7 +9,7 @@
   },
   "MESSAGES": {
     "success": "PR title OK!",
-    "failure": "Invalid PR title! Please update according to the contributing guidelines: https://docs.pola.rs/development/contributing/#pull-requests",
+    "failure": "Invalid PR title! Please update according to the contributing guidelines: https://docs.polars.io/development/contributing/#pull-requests",
     "notice": ""
   }
 }

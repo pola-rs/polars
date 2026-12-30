@@ -1659,7 +1659,7 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
         Query metrics are collected and sent to Polars Nanook, letting you inspect
         the performance of your queries from the dashboard. This requires:
 
-        - A Polars Nanook account. Sign up at https://pola.rs/nanook/ (calling this
+        - A Polars Nanook account. Sign up at https://polars.io/nanook/ (calling this
           method triggers a browser-based login if you are not already
           authenticated).
         - The ``polars-nanook`` package installed in this environment

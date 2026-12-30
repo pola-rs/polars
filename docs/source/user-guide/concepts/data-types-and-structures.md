@@ -77,7 +77,7 @@ dataframe, but formats the output differently from `head`. Here, each line of th
 to a single column, making it easier to inspect wider dataframes:
 
 === ":fontawesome-brands-python: Python"
-[:material-api: `glimpse`](https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.glimpse.html)
+[:material-api: `glimpse`](https://docs.polars.io/api/python/stable/reference/dataframe/api/polars.DataFrame.glimpse.html)
 
 ```python
 --8<-- "python/user-guide/concepts/data-types-and-structures.py:glimpse"
