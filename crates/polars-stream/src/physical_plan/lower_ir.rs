@@ -1917,13 +1917,20 @@ fn lower_ir_inner(
                 .iter()
                 .map(|name| ExprIR::from_column_name(name.clone(), expr_arena))
                 .collect_vec();
+            // A when/then with no supertype keeps `Unknown` in the plan while the
+            // evaluated column has the taken arm's dtype. Row encoding panics on
+            // that plan dtype.
+            let unknown_key_dtype = key_names
+                .iter()
+                .any(|name| !input_schema.get(name).unwrap().is_known());
 
             // Sorted unique node, the fastest strategy.
             let are_keys_sorted = ctx
                 .sortedness
                 .are_keys_sorted_any(input, &keys, expr_arena, input_schema.as_ref())
                 .is_some();
-            if are_keys_sorted
+            if !unknown_key_dtype
+                && are_keys_sorted
                 && matches!(
                     options.keep_strategy,
                     UniqueKeepStrategy::First | UniqueKeepStrategy::Any
@@ -1946,7 +1953,8 @@ fn lower_ir_inner(
 
             // Lower memory pressure option using is_first_distinct + filter.
             #[cfg(feature = "is_first_distinct")]
-            if options.maintain_order
+            if !unknown_key_dtype
+                && options.maintain_order
                 && matches!(
                     options.keep_strategy,
                     UniqueKeepStrategy::First | UniqueKeepStrategy::Any
@@ -1982,9 +1990,12 @@ fn lower_ir_inner(
                 return Ok(stream);
             }
 
-            if options.maintain_order && options.keep_strategy == UniqueKeepStrategy::Last {
-                // Unfortunately the order-preserving groupby always orders by the first occurrence
-                // of the group so we can't lower this and have to fallback.
+            if unknown_key_dtype
+                || (options.maintain_order && options.keep_strategy == UniqueKeepStrategy::Last)
+            {
+                // In-memory distinct groups by the evaluated column dtype. Streaming
+                // group-by encodes the plan dtype, and an order-preserving "last"
+                // keep cannot be expressed as a streaming group-by.
                 let input_schema = phys_input.output_schema(phys_sm).clone();
                 let lmdf = Arc::new(LateMaterializedDataFrame::default());
                 let mut lp_arena = Arena::default();
@@ -2469,4 +2480,68 @@ fn key_value_ranges(
             column_value_range(input, name, ir_arena, expr_arena)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use polars_core::df;
+    use polars_core::frame::DataFrame;
+    use polars_core::prelude::{AnyValue, DataType, NamedFrom, Scalar, Series};
+    use polars_defs::join::{JoinArgs, JoinType};
+    use polars_error::PolarsResult;
+    use polars_plan::dsl::functions::{col, lit};
+    use polars_plan::dsl::{DistinctOptionsDSL, DslPlan, JoinCondition, JoinOptions, when};
+    use polars_plan::plans::options::ProjectionOptions;
+    use polars_utils::pl_str::PlSmallStr;
+
+    use crate::run_query;
+
+    fn collect_plan(plan: DslPlan) -> PolarsResult<DataFrame> {
+        let mut ir = plan.to_alp()?;
+        ir.ensure_root_node_is_sink();
+        Ok(run_query(ir.lp_top, &mut ir.lp_arena, &mut ir.expr_arena, None)?.unwrap_single())
+    }
+
+    #[test]
+    fn test_streaming_unique_when_float_and_list_branches() {
+        let df = df!("c0" => [1i64, 2]).unwrap();
+        let scan = Arc::new(DslPlan::DataFrameScan {
+            schema: df.schema().clone(),
+            df: Arc::new(df),
+        });
+        let list = Series::new(PlSmallStr::EMPTY, [0i64, 1]);
+        let value = when(col("c0").gt(lit(0)))
+            .then(lit(1.0f64))
+            .otherwise(lit(Scalar::new(
+                DataType::List(Box::new(DataType::Int64)),
+                AnyValue::List(list),
+            )))
+            .alias("c1");
+        let plan = DslPlan::Distinct {
+            input: Arc::new(DslPlan::Select {
+                expr: vec![value],
+                input: Arc::new(DslPlan::Join {
+                    input_left: scan.clone(),
+                    input_right: scan,
+                    condition: JoinCondition::Equi {
+                        left_on: vec![],
+                        right_on: vec![],
+                    },
+                    options: Arc::new(JoinOptions {
+                        args: JoinArgs::new(JoinType::Cross),
+                        ..JoinOptions::default()
+                    }),
+                }),
+                options: ProjectionOptions::default(),
+            }),
+            options: DistinctOptionsDSL::default(),
+        };
+        let out = collect_plan(plan).unwrap();
+        assert_eq!(out.height(), 1);
+        let column = out.column("c1").unwrap();
+        assert_eq!(column.dtype(), &DataType::Float64);
+        assert_eq!(column.f64().unwrap().get(0), Some(1.0));
+    }
 }
