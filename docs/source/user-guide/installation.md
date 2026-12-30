@@ -48,8 +48,16 @@ Any platform, with [uv](https://docs.astral.sh/uv/) (or `pipx install polars-cli
 uv tool install polars-cli
 ```
 
-Pin a version with `https://install.polars.io/cli/0.10.0/install.sh`. Downloads:
-[releases page](https://github.com/pola-rs/polars-cli/releases).
+With Docker, on files in the current folder:
+
+```shell
+docker run --rm -v "${PWD}:/workspace" polarsinc/polars-cli -c "SELECT * FROM 'data.parquet'"
+```
+
+Pin a version with `https://install.polars.io/cli/<version>/install.sh` or
+`polarsinc/polars-cli:<version>`, where `<version>` is a release number in the form
+`MAJOR.MINOR.PATCH`, as listed on the
+[releases page](https://github.com/pola-rs/polars-cli/releases), which also has the downloads.
 
 ## Big Index
 
