@@ -94,8 +94,8 @@ use crate::show::{
 };
 use crate::sql_expr::{
     convert_int_literal_for_string, is_string_expr, order_by_sort_options, parse_sql_array,
-    parse_sql_expr, resolve_compound_identifier, resolve_expr_dtype, series_from_literals,
-    sql_parser,
+    parse_sql_expr, resolve_compound_identifier, resolve_expr_dtype, round_for_cast,
+    series_from_literals, sql_parser,
 };
 use crate::sql_visitors::{
     QualifyExpression, TableIdentifierCollector, alias_reads, check_ambiguous_column,
@@ -13594,19 +13594,8 @@ fn assigned_value(value: Expr, source: &DataType, target: &DataType) -> Option<E
     if !assignable(source, target, true) {
         return None;
     }
-    if target.is_integer() && source.is_decimal() {
-        // By the fraction: `round` keeps the scale, which may leave no room for the integer.
-        let whole = value.clone().strict_cast(DataType::Int128);
-        let fraction = value - whole.clone();
-        let adjust = when(fraction.clone().gt_eq(Scalar::new_decimal(5, 1, 1).lit()))
-            .then(lit(1))
-            .when(fraction.lt_eq(Scalar::new_decimal(-5, 1, 1).lit()))
-            .then(lit(-1))
-            .otherwise(lit(0));
-        return Some(whole + adjust);
-    }
-    if target.is_integer() && source.is_float() {
-        return Some(value.round(0, RoundMode::HalfToEven));
+    if target.is_integer() {
+        return Some(round_for_cast(value, target, true));
     }
     Some(value)
 }
