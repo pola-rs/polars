@@ -916,3 +916,42 @@ def test_sigv4_signs_each_try(
     server.on_request = lambda _: error(403, "X")
     with pytest.raises(ComputeError, match="Loading them again failed"):
         keys(ctx, "SELECT k FROM c.ns.t")
+
+
+@pytest.mark.parametrize("source", ["c.ns.t", "scanned", "c.ns.u"])
+def test_merge_source_reads_target(
+    server: RestServer, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    from pyiceberg.exceptions import ValidationException
+
+    from polars.io.iceberg._sink import IcebergSinkState
+
+    target = server.create(["ns", "t"], kv([1, 3]))
+    server.create(["ns", "u"], kv([1, 3]))
+    with target.transaction() as tx:
+        tx.set_properties({"write.merge.mode": "merge-on-read"})
+    ctx = attached(server).register_catalog("lake", server.catalog)
+    # opened before the statement
+    scanned = ctx.execute("SELECT k FROM c.ns.t", eager=False)
+    scanned.collect()
+    ctx.register("scanned", scanned)
+
+    commit = IcebergSinkState.commit
+
+    def commit_after_delete(self: IcebergSinkState, files: Any) -> Any:
+        monkeypatch.setattr(IcebergSinkState, "commit", commit)
+        server.catalog.load_table("ns.t").delete()
+        return commit(self, files)
+
+    monkeypatch.setattr(IcebergSinkState, "commit", commit_after_delete)
+    merge = (
+        f"MERGE INTO lake.ns.t AS t USING (SELECT k + 10 AS k FROM {source}) AS s "
+        "ON t.k = s.k WHEN NOT MATCHED THEN INSERT VALUES (s.k)"
+    )
+    if source == "c.ns.u":
+        ctx.execute(merge)
+        assert keys(ctx, "SELECT k FROM lake.ns.t") == [11, 13]
+    else:
+        with pytest.raises(ValidationException, match="source of the MERGE reads"):
+            ctx.execute(merge)
+        assert keys(ctx, "SELECT k FROM lake.ns.t") == []

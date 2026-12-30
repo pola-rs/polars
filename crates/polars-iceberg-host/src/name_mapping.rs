@@ -63,6 +63,7 @@ pub(crate) struct TableMetadata {
     /// The current schema. Files of format version 1 can have this one only.
     schema: Option<Box<RawValue>>,
     current_schema_id: Option<i32>,
+    pub(crate) table_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]

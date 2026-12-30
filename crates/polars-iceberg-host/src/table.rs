@@ -158,7 +158,11 @@ struct OpenTable {
     storage: StorageOptions,
     metadata_cache: Option<ScopedMetadataCache>,
     storage_hint: Option<&'static str>,
+    on_scan: OnScanFn,
 }
+
+/// Called with the UUID of a table for each scan of it.
+pub type OnScanFn = fn(&str) -> PolarsResult<()>;
 
 /// Opens an Iceberg table at the snapshot if given, else at the current one. Blocking.
 pub fn open_table(
@@ -166,6 +170,7 @@ pub fn open_table(
     table: &PinnedTable,
     snapshot_id: Option<i64>,
     options: &TableOpenOptions,
+    on_scan: OnScanFn,
 ) -> PolarsResult<Arc<dyn TableScanProvider>> {
     let PinnedTable::Iceberg {
         metadata_location,
@@ -221,6 +226,7 @@ pub fn open_table(
         storage,
         metadata_cache,
         storage_hint,
+        on_scan,
     }))
 }
 
@@ -254,6 +260,14 @@ impl TableScanProvider for OpenTable {
 
     fn has_tight_statistics(&self) -> bool {
         true
+    }
+
+    fn on_scan(&self) -> PolarsResult<()> {
+        // A table of format version 1 can have none.
+        match &self.table.metadata.table_uuid {
+            Some(table_uuid) => (self.on_scan)(table_uuid),
+            None => Ok(()),
+        }
     }
 
     fn plan(&self, request: &ScanRequest) -> PolarsResult<ScanResponse> {

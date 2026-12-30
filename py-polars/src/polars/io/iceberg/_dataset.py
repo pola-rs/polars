@@ -109,6 +109,12 @@ def _record_read(table_uuid: UUID) -> None:
         reads.add(table_uuid)
 
 
+def _record_native_read(table_uuid: str) -> None:
+    """As `_record_read`, called from Rust for a table of an attached catalog."""
+    if _TABLE_READS:
+        _record_read(uuid.UUID(table_uuid))
+
+
 # Iceberg v3 row lineage columns, with their reserved field IDs.
 ROW_ID = "_row_id"
 LAST_UPDATED_SEQUENCE_NUMBER = "_last_updated_sequence_number"
