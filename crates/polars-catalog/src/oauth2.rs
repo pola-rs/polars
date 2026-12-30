@@ -396,7 +396,7 @@ mod tests {
         let Ok(Login::OAuth2(login)) = login else {
             unreachable!()
         };
-        let client = new_client(&login.server_uri, true).unwrap();
+        let client = new_client(&login.server_uri, true, false).unwrap();
         let mut source = TokenSource::new(login, client, Default::default());
         let now = Instant::now();
         *source.state.get_mut().unwrap() = State {

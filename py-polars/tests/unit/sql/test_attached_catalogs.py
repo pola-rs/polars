@@ -121,6 +121,14 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServ
         yield server
 
 
+@pytest.fixture(autouse=True)
+def catalogs_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Not the file of this user.
+    path = tmp_path / "catalogs.toml"
+    monkeypatch.setenv("POLARS_CATALOGS_FILE", str(path))
+    return path
+
+
 def test_names(server: RestServer) -> None:
     server.create(["ns", "t"], kv([1]))
     server.create(["ns", "sub", "t"], kv([2]))
@@ -756,7 +764,7 @@ LOGIN = "(TYPE iceberg, URI 'https://h', AUTHORIZATION_TYPE"
         ("(TYPE iceberg, URI x)", "string in single quotes"),
         ("(TYPE iceberg, URI 'https://s3cr3t@h')", "no user info"),
         ("(TYPE iceberg, ENDPOINT 'http://h')", "with URI"),
-        ("(TYPE iceberg, CATALOG 's3cr3t')", "takes only 'default'"),
+        ("(TYPE iceberg, CATALOG 's3cr3t')", "needs catalogs.toml, which is not at"),
         ("(TYPE iceberg, URI 'http://h', CATALOG 'default')", "cannot be combined"),
         ("(TYPE iceberg, CATALOG 'default', TOKEN 's3cr3t')", "cannot be combined"),
         ("(TYPE iceberg, TOKEN 's3cr3t')", "needs the address"),
@@ -917,6 +925,11 @@ OAUTH2 = {
         ({"TOKEN": SECRET}, "address of the catalog in POLARS_ICEBERG_REST_URI"),
         ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no query"),
         pytest.param(
+            {"URI": ""},
+            "POLARS_ICEBERG_REST_URI is set, but",
+            marks=NO_EMPTY_VARIABLES,
+        ),
+        pytest.param(
             {"URI": "https://h", "TOKEN": ""},
             "POLARS_ICEBERG_REST_TOKEN is set, but",
             marks=NO_EMPTY_VARIABLES,
@@ -996,7 +1009,7 @@ def test_login_required(server: RestServer) -> None:
     ctx = attached(server)
     with pytest.raises(ComputeError, match="requires a login") as e:
         ctx.execute("SELECT * FROM c.ns.t", eager=True)
-    assert "the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN" in str(e.value)
+    assert "the option TOKEN, POLARS_ICEBERG_REST_TOKEN, or" in str(e.value)
 
     ctx.execute(attach_sql(server.uri, "e", token=SECRET))
     with pytest.raises(
@@ -1136,6 +1149,13 @@ def test_sigv4(server: RestServer, monkeypatch: pytest.MonkeyPatch) -> None:
     assert server.logins[-1] is None
     with pytest.raises(SQLInterfaceError, match="TOKEN or POLARS_ICEBERG_REST_TOKEN"):
         ctx.execute("ATTACH 'w' AS f (TYPE iceberg, CATALOG 'default')")
+    # An option in SQL needs no type there.
+    monkeypatch.delenv("POLARS_ICEBERG_REST_TOKEN")
+    ctx.execute(
+        "ATTACH 'w' AS f (TYPE iceberg, CATALOG 'default', SIGV4_REGION 'us-east-1')"
+    )
+    assert ctx.execute(sql.replace("e.", "f.", 1), eager=True).item() == 1
+    assert "/us-east-1/other/" in str(server.logins[-1])
 
 
 def test_sigv4_signs_each_try(
@@ -1674,3 +1694,261 @@ def test_versions(server: RestServer) -> None:
         message = str(path_error.value).splitlines()[0][:40]
         assert message in str(attached_error.value)
         assert "catalog table 'c.ns.t'" in str(attached_error.value)
+
+
+ATTACH_PROD = "ATTACH '' AS p (TYPE iceberg, CATALOG 'prod')"
+
+
+def test_catalogs_file(
+    server: RestServer,
+    catalogs_file: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    # The variables are not for the entries.
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", "unused")
+    monkeypatch.setenv("PROD_SECRET", SECRET)
+    monkeypatch.delenv("UNSET_TOKEN", raising=False)
+    with (
+        rest_server(tmp_path / "other") as other,
+        rest_server(tmp_path / "login") as login,
+    ):
+        other.create(["ns", "t"], kv([2]))
+        login.on_request = lambda _: token("t1", 3600)
+        catalogs_file.write_text(
+            f"""
+[prod]
+uri = "{server.uri}"
+warehouse = "w"
+authorization_type = "oauth2"
+oauth2_server_uri = "{login.uri}/tokens"
+client_secret = {{ env = "PROD_SECRET" }}
+oauth2_scope = "read"
+
+[dev]
+uri = "{other.uri}"
+token = "dev"
+
+[anon]
+uri = "{other.uri}"
+token = {{ env = "UNSET_TOKEN" }}
+"""
+        )
+        ctx = pl.SQLContext()
+        ctx.execute(ATTACH_PROD)
+        ctx.execute("ATTACH 'x' AS d (TYPE iceberg, CATALOG 'dev')")
+        # SQL wins, and a secret of another login is not read.
+        ctx.execute(
+            "ATTACH 'y' AS a (TYPE iceberg, CATALOG 'anon', AUTHORIZATION_TYPE 'none')"
+        )
+        # The file is read by `ATTACH` only.
+        catalogs_file.write_text("[broken")
+        monkeypatch.setenv("PROD_SECRET", "new")
+        sql = """
+            SELECT k FROM p.ns.t UNION ALL SELECT k FROM d.ns.t
+            UNION ALL SELECT k FROM a.ns.t
+        """
+        assert keys(ctx, sql) == [1, 2, 2]
+        assert server.take_log() == [CONFIG, T]
+        assert sorted(other.take_log()) == sorted(
+            ["config?warehouse=x", T, "config?warehouse=y", T]
+        )
+        assert server.logins == ["Bearer t1"] * 2
+        assert sorted(map(str, other.logins)) == ["Bearer dev"] * 2 + ["None"] * 2
+        (form,) = login.forms
+        assert (form["client_secret"], form["scope"]) == (SECRET, "read")
+        # A name that is taken reads nothing, but the options are checked.
+        attach = ATTACH_PROD.replace("ATTACH", "ATTACH IF NOT EXISTS")
+        ctx.execute(attach)
+        for options, message in [
+            (", TOKEN 's3cr3t'", "cannot be combined"),
+            (", ACCESS_DELEGATION_MODE 'x'", "takes 'vended_credentials'"),
+        ]:
+            with pytest.raises(SQLInterfaceError, match=message):
+                ctx.execute(attach.replace("'prod'", f"'prod'{options}"))
+        with pytest.raises(SQLInterfaceError, match="needs SIGV4_SERVICE"):
+            ctx.execute(f"ATTACH IF NOT EXISTS '' AS p {LOGIN} 'sigv4')")
+
+
+def test_default_catalog_of_file(
+    server: RestServer, catalogs_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    catalogs_file.write_text(f'[default]\nuri = "{server.uri}"\nwarehouse = "w"\n')
+    monkeypatch.setenv("POLARS_ICEBERG_REST_WAREHOUSE", "unused")
+    ctx = pl.SQLContext()
+    ctx.execute(ATTACH_DEFAULT)
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    assert server.take_log() == [CONFIG, T]
+
+    # With the variable, the file is not read.
+    catalogs_file.write_text("[broken")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+    ctx.execute(ATTACH_DEFAULT.replace("ATTACH", "ATTACH OR REPLACE"))
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    assert server.take_log() == ["config?warehouse=unused", T]
+
+
+def test_catalogs_file_over_http(
+    catalogs_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def attach(entry: str) -> None:
+        catalogs_file.write_text(f"[prod]\n{entry}\n")
+        pl.SQLContext().execute(ATTACH_PROD)
+
+    monkeypatch.delenv("POLARS_ICEBERG_REST_ALLOW_HTTP", raising=False)
+    catalog = 'uri = "http://10.0.0.1"\ntoken = "t"'
+    login = (
+        'uri = "https://h"\nauthorization_type = "oauth2"\nclient_secret = "s"\n'
+        'oauth2_server_uri = "http://10.0.0.1/t"'
+    )
+    for entry in [catalog, login]:
+        with pytest.raises(SQLInterfaceError, match="allow_http = true in the entry"):
+            attach(entry)
+        attach(f"{entry}\nallow_http = true")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_ALLOW_HTTP", "1")
+    attach(catalog)
+    with pytest.raises(SQLInterfaceError, match="over plain http"):
+        attach(f"{catalog}\nallow_http = false")
+
+
+URI = 'uri = "https://h"'
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "message"),
+    [
+        (None, "default", r"in POLARS_ICEBERG_REST_URI, or an entry \[default\] in"),
+        ('[a]\nx = "s3cr3t', "a", r"is not valid TOML \(line 2, column \d+\): "),
+        (
+            'token = "s3cr3t"\n[a]',
+            "a",
+            r"key outside an entry, or an array of tables \(line 1, column 1\)",
+        ),
+        (f'token = {{ env = "X" }}\n[a]\n{URI}', "a", "key outside an entry"),
+        (
+            f"[a]\n{URI}",
+            "s3cr3t",
+            "no entry of the name in CATALOG; its entries are a",
+        ),
+        (f"[a.b]\n{URI}", "a.b", r"written in quotes, as \[\"a.b\"\]"),
+        (f"[a.b]\n{URI}", "a", "has the table b "),
+        (f"[a]\n{URI}\nregion = 1", "a", "has the key region .* which is not known"),
+        (f'[a]\n{URI}\n"s3cr3t x" = 1', "a", "has a key .* which is not known"),
+        (
+            f'[a]\n{URI}\ncredential = "i:s3cr3t"',
+            "a",
+            "write client_id and client_secret",
+        ),
+        (f'[a]\n{URI}\nrest.signing-region = "x"', "a", "write sigv4_region"),
+        (f'[a]\n{URI}\nscope = "x"', "a", "write oauth2_scope"),
+        (f'[a]\n{URI}\n"s3.endpoint" = "x"', "a", "s3.endpoint .*no storage login"),
+        (
+            f'[a]\n{URI}\ntype = "delta"',
+            "a",
+            "type in the entry \\[a\\] .* only 'iceberg'",
+        ),
+        (f'[a]\n{URI}\nallow_http = "yes"', "a", "takes true or false"),
+        (f'[a]\n{URI}\ntoken = {{ env = "" }}', "a", r"takes a string, or \{ env"),
+        (
+            f'[a]\n{URI}\ntoken = {{ env = "s3cr3t" }}',
+            "a",
+            r"token in the entry \[a\] .* reads a variable, which is not set",
+        ),
+        pytest.param(
+            f'[a]\n{URI}\ntoken = {{ env = "EMPTY_X" }}',
+            "a",
+            "reads EMPTY_X, which is empty",
+            marks=NO_EMPTY_VARIABLES,
+        ),
+        ('[a]\ntoken = "s3cr3t"', "a", "has no uri"),
+        (
+            '[a]\nuri = "https://s3cr3t@h"',
+            "a",
+            r"uri in the entry \[a\] .* no user info",
+        ),
+        (
+            f'[a]\n{URI}\ntoken = "s3cr3t"\nauthorization_type = "sigv4"',
+            "a",
+            r"the entry \[a\] .* has the keys of two logins",
+        ),
+        (
+            f'[a]\n{URI}\nauthorization_type = "sigv4"\nsigv4_service = "glue"',
+            "a",
+            r"needs SIGV4_REGION, .* or sigv4_region in the entry \[a\]",
+        ),
+        (
+            f'[a]\n{URI}\nauthorization_type = "oauth2"\nclient_secret = ""\n'
+            'oauth2_server_uri = "https://l/t"',
+            "a",
+            r"client_secret in the entry \[a\] .* is empty",
+        ),
+        (
+            f'[a]\n{URI}\nclient_secret = "s3cr3t"',
+            "a",
+            "needs AUTHORIZATION_TYPE 'oauth2'",
+        ),
+    ],
+)
+def test_refused_catalogs_file(
+    text: str | None,
+    name: str,
+    message: str,
+    catalogs_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("POLARS_ICEBERG_REST_URI", raising=False)
+    monkeypatch.delenv(SECRET, raising=False)
+    monkeypatch.setenv("EMPTY_X", "")
+    if text is not None:
+        catalogs_file.write_text(text)
+    with pytest.raises(SQLInterfaceError, match=message) as info:
+        pl.SQLContext().execute(f"ATTACH '' AS c (TYPE iceberg, CATALOG '{name}')")
+    assert SECRET not in str(info.value)
+
+
+def test_catalogs_file_place(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def attach() -> None:
+        pl.SQLContext().execute(ATTACH_PROD)
+
+    entry = f"[prod]\n{URI}\n"
+    monkeypatch.delenv("POLARS_CATALOGS_FILE")
+    home, config = tmp_path / "home", tmp_path / "config"
+    for name in ["HOME", "USERPROFILE"]:
+        monkeypatch.setenv(name, str(home))
+    for name in ["XDG_CONFIG_HOME", "LOCALAPPDATA"]:
+        monkeypatch.setenv(name, str(config))
+    if sys.platform == "darwin":
+        config = home / "Library/Application Support"
+    path = config / "polars" / "catalogs.toml"
+    path.parent.mkdir(parents=True)
+    path.write_text(entry)
+    attach()
+
+    home.mkdir(exist_ok=True)
+    (home / "other.toml").write_text(entry)
+    monkeypatch.setenv("POLARS_CATALOGS_FILE", str(Path("~") / "other.toml"))
+    attach()
+    monkeypatch.setenv("POLARS_CATALOGS_FILE", "other.toml")
+    with pytest.raises(SQLInterfaceError, match="must be an absolute path"):
+        attach()
+
+
+@NO_EMPTY_VARIABLES
+def test_no_catalogs_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("POLARS_CATALOGS_FILE", "")
+    with pytest.raises(SQLInterfaceError, match="the empty POLARS_CATALOGS_FILE"):
+        pl.SQLContext().execute(ATTACH_PROD)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no file modes")
+def test_catalogs_file_writable_by_all(catalogs_file: Path) -> None:
+    catalogs_file.write_text(f"[prod]\n{URI}\n")
+    catalogs_file.chmod(0o664)
+    pl.SQLContext().execute(ATTACH_PROD)
+    catalogs_file.chmod(0o666)
+    with pytest.raises(
+        SQLInterfaceError, match="every user of this machine can change"
+    ):
+        pl.SQLContext().execute(ATTACH_PROD)

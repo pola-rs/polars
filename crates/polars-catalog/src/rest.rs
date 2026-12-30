@@ -39,16 +39,17 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_RETRIES: usize = 5;
 pub(crate) const READ_TIMEOUT_SECONDS: u64 = 60;
 
-const ALLOW_HTTP: &str = "POLARS_ICEBERG_REST_ALLOW_HTTP";
+const LOGIN_HINT: &str = "Use the option TOKEN, POLARS_ICEBERG_REST_TOKEN, or the key token in \
+    catalogs.toml. AWS needs AUTHORIZATION_TYPE 'sigv4', a client secret 'oauth2'.";
 
-const LOGIN_HINT: &str = "Use the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN. AWS needs \
-    AUTHORIZATION_TYPE 'sigv4', a client secret 'oauth2'.";
+const HTTP_HINT: &str = "To allow http, set POLARS_ICEBERG_REST_ALLOW_HTTP=true, or \
+    allow_http = true in the entry of catalogs.toml.";
 
 pub(crate) const MESSAGE_HINT: &str =
     "Start with POLARS_VERBOSE_SENSITIVE=1 to see the message of the server.";
 
-pub(crate) const SCOPE_HINT: &str =
-    "Some servers need a scope, in POLARS_ICEBERG_REST_OAUTH2_SCOPE.";
+pub(crate) const SCOPE_HINT: &str = "Some servers need a scope, in \
+     POLARS_ICEBERG_REST_OAUTH2_SCOPE or the key oauth2_scope of catalogs.toml.";
 
 const CREDENTIALS_HINT: &str = "The storage credentials came from the environment, not from the \
     catalog, by ACCESS_DELEGATION_MODE 'none'.";
@@ -94,6 +95,7 @@ struct Session {
     /// For [`Login::OAuth2`].
     tokens: Option<TokenSource>,
     use_vended_credentials: bool,
+    allow_http: bool,
     client: reqwest::Client,
     retry: RetryConfig,
 }
@@ -303,6 +305,7 @@ impl Session {
             warehouse,
             login,
             use_vended_credentials,
+            allow_http,
         } = source;
         polars_ensure!(
             cfg!(feature = "aws") || !matches!(login, Some(Login::SigV4 { .. })),
@@ -337,13 +340,14 @@ impl Session {
             },
             tokens: match login {
                 Some(Login::OAuth2(login)) => {
-                    let client = new_client(login.shown_uri(), true)?;
+                    let client = new_client(login.shown_uri(), true, *allow_http)?;
                     Some(TokenSource::new(login.clone(), client, retry.clone()))
                 },
                 _ => None,
             },
             use_vended_credentials: *use_vended_credentials,
-            client: new_client(uri, login.is_some())?,
+            allow_http: *allow_http,
+            client: new_client(uri, login.is_some(), *allow_http)?,
             retry,
         })
     }
@@ -516,13 +520,18 @@ impl Session {
         let url = (rest_uri(address).ok()).ok_or_else(
             || polars_err!(ComputeError: "the catalog gives an address for its storage that is not valid"),
         )?;
-        polars_ensure!(
-            !url.starts_with("http:")
-                || self.uri.starts_with("http:")
-                || is_this_machine(&url)
-                || env_allows_http(),
-            ComputeError: "the storage keys of the catalog would go over plain http to {url}, where others can read them. Set {ALLOW_HTTP}=true, or use your own keys with the ATTACH option ACCESS_DELEGATION_MODE 'none'."
-        );
+        let is_allowed = !url.starts_with("http:")
+            || self.uri.starts_with("http:")
+            || is_this_machine(&url)
+            || self.allow_http;
+        if !is_allowed {
+            let error = polars_err!(
+                ComputeError: "the storage keys of the catalog would go over plain http to {url}, where others can read them"
+            );
+            return Err(error.with_hint(format!(
+                "{HTTP_HINT} Then use ATTACH OR REPLACE. Or use your own keys, with ACCESS_DELEGATION_MODE 'none'."
+            )));
+        }
         // In the spelling that was checked.
         *endpoint = Some(url.to_string());
         Ok(())
@@ -986,16 +995,22 @@ impl<'a> Retries<'a> {
 }
 
 /// A client for `uri`. The caller follows redirects, to check their address.
-pub(crate) fn new_client(uri: &str, has_login: bool) -> PolarsResult<reqwest::Client> {
+pub(crate) fn new_client(
+    uri: &str,
+    has_login: bool,
+    allow_http: bool,
+) -> PolarsResult<reqwest::Client> {
     let timeouts = HttpTimeouts::from_env_or_read(READ_TIMEOUT_SECONDS);
     let mut client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none());
     if has_login && !uri.starts_with("https:") {
-        polars_ensure!(
-            is_this_machine(uri) || env_allows_http(),
-            SQLInterface: "the login would go over plain http to {uri}, where others can read it; use https, or set {ALLOW_HTTP}=true"
-        );
+        if !(is_this_machine(uri) || allow_http) {
+            let error = polars_err!(
+                SQLInterface: "the login would go over plain http to {uri}, where others can read it; use https"
+            );
+            return Err(error.with_hint(HTTP_HINT));
+        }
         // A proxy could read the login.
         client = client.no_proxy();
     }
@@ -1051,10 +1066,6 @@ fn is_this_machine(uri: &str) -> bool {
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     })
-}
-
-fn env_allows_http() -> bool {
-    std::env::var(ALLOW_HTTP).is_ok_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// The scheme, host and port of an address, which are safe to show.
@@ -1173,6 +1184,7 @@ mod tests {
                 warehouse: None,
                 login: Some(login.unwrap()),
                 use_vended_credentials: true,
+                allow_http: false,
             },
             DefaultCredentialProvider::Disabled,
         )
@@ -1189,13 +1201,14 @@ mod tests {
 
     #[test]
     fn storage_over_http() {
-        let check = |uri: &str, endpoint: &str| {
+        let check_with = |uri: &str, endpoint: &str, allow_http| {
             let session = Session::new(
                 &CatalogSource::Rest {
                     uri: uri.into(),
                     warehouse: None,
                     login: None,
                     use_vended_credentials: true,
+                    allow_http,
                 },
                 DefaultCredentialProvider::Disabled,
             );
@@ -1205,11 +1218,14 @@ mod tests {
             };
             session.unwrap().check_storage(&mut cloud)
         };
+        let check = |uri, endpoint| check_with(uri, endpoint, false);
         assert!(check("http://h", "http://s:9000").is_ok());
         assert!(check("https://h", "http://localhost:9000").is_ok());
         assert!(check("https://h", "https://s").is_ok());
         assert!(check("https://h", "http://s:9000").is_err());
         assert!(check("http://h", "s:9000").is_err());
+        // Allowed when attached, whatever the environment says later.
+        assert!(check_with("https://h", "http://s:9000", true).is_ok());
     }
 
     #[test]
