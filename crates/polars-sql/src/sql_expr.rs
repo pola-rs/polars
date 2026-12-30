@@ -3150,9 +3150,6 @@ impl SQLExprVisitor<'_> {
 
                 // note: SQL is 1-indexed, so we need to adjust the offsets accordingly
                 let result = match (start.clone(), length.clone()) {
-                    (Expr::Literal(lv), _) | (_, Expr::Literal(lv)) if lv.is_null() => {
-                        null_reading(Some(DataType::String), &[e, start, length])
-                    },
                     (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n)))) if n < 0 => {
                         polars_bail!(SQLSyntax: "SUBSTR does not support negative length ({})", n)
                     },
@@ -3162,7 +3159,7 @@ impl SQLExprVisitor<'_> {
                     (Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))), _) => e
                         .str()
                         .slice(lit(0), (length + lit(n - 1)).clip_min(lit(0))),
-                    (Expr::Literal(_), _) => {
+                    (Expr::Literal(v), _) if !v.is_null() => {
                         polars_bail!(SQLSyntax: "invalid 'start' for SUBSTRING")
                     },
                     (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_)))) => {
@@ -3178,19 +3175,18 @@ impl SQLExprVisitor<'_> {
                             .otherwise(e.str().slice(adjusted_start, length))
                     },
                 };
-                Ok(null_on_null_length(result, &raw_length))
+                Ok(null_on_null_args(result, &[&raw_length]))
             },
             // SUBSTRING(expr FROM start)
             (Some(from_expr), None) => {
                 let start = self.visit_expr(from_expr)?;
 
                 Ok(match start {
-                    Expr::Literal(lv) if lv.is_null() => null_reading(Some(DataType::String), &[e]),
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) if n <= 0 => e,
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => {
                         e.str().slice(lit(n - 1), lit(LiteralValue::untyped_null()))
                     },
-                    Expr::Literal(_) => {
+                    Expr::Literal(v) if !v.is_null() => {
                         polars_bail!(SQLSyntax: "invalid 'start' for SUBSTRING")
                     },
                     _ => e.str().slice(
@@ -3716,26 +3712,6 @@ pub(crate) fn sql_position(e: Expr, substring: Expr) -> Expr {
         .otherwise(found.fill_null(typed_lit(0i64)))
 }
 
-/// A NULL of `dtype`, for a call with a NULL argument. An aggregate in `inputs` is still read,
-/// so that the call stays an aggregate; the first one names the result.
-pub(crate) fn null_reading(dtype: Option<DataType>, inputs: &[Expr]) -> Expr {
-    let null = match &dtype {
-        Some(dtype) => Scalar::null(dtype.clone()).lit(),
-        None => lit(LiteralValue::untyped_null()),
-    };
-    let read = |e: Expr| match &dtype {
-        Some(dtype) => e.cast(dtype.clone()),
-        None => e,
-    };
-    inputs
-        .iter()
-        .rev()
-        .filter(|e| has_marked_aggregate(e))
-        .fold(null, |acc, e| {
-            when(lit(false)).then(read(e.clone())).otherwise(acc)
-        })
-}
-
 /// The 0-indexed offset of a 1-indexed SUBSTRING start.
 pub(crate) fn substring_offset(start: Expr) -> Expr {
     start.strict_cast(DataType::Int64) - lit(1)
@@ -3755,15 +3731,19 @@ pub(crate) fn numeric_length(length: Expr) -> Expr {
     length + Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(0)))
 }
 
-/// `result`, or NULL where the SUBSTRING `length` is NULL, which `str.slice` reads as the rest
-/// of the string.
-pub(crate) fn null_on_null_length(result: Expr, length: &Expr) -> Expr {
-    match (&result, length) {
-        (Expr::Literal(lv), _) if lv.is_null() => result,
-        (_, Expr::Literal(_)) => result,
-        _ => when(length.clone().is_not_null())
-            .then(result)
+/// `call`, or NULL where one of `args` is NULL.
+pub(crate) fn null_on_null_args(call: Expr, args: &[&Expr]) -> Expr {
+    let has_args = args
+        .iter()
+        // A constant other than NULL needs no check.
+        .filter(|e| !matches!(e, Expr::Literal(lv) if !lv.is_null()))
+        .map(|e| (*e).clone().is_not_null())
+        .reduce(Expr::and);
+    match has_args {
+        Some(has_args) => when(has_args)
+            .then(call)
             .otherwise(lit(LiteralValue::untyped_null())),
+        None => call,
     }
 }
 

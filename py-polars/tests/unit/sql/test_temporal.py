@@ -1226,6 +1226,16 @@ def test_date_trunc_date_and_null() -> None:
         "hour": [datetime(2024, 5, 17, 1), None],
         "null_part": [None, None],
     }
+    out = df.sql(
+        """
+        SELECT
+          DATE_TRUNC('month', (SELECT MAX(d) FROM self)) AS month,
+          DATE_TRUNC(NULL, (SELECT MAX(d) FROM self)) AS null_part
+        FROM self LIMIT 1
+        """
+    )
+    assert out.rows() == [(datetime(2024, 5, 1), None)]
+    assert out.dtypes == [pl.Datetime("us"), pl.Datetime("us")]
 
 
 def test_date_trunc_input_type_in_clauses() -> None:
@@ -1280,8 +1290,6 @@ def test_date_trunc_errors() -> None:
         df.sql("SELECT DATE_TRUNC(part, dtm) FROM self")
     with pytest.raises(SQLInterfaceError, match="DATE_TRUNC cannot determine the type"):
         pl.sql_expr("DATE_TRUNC('day', dtm)")
-    with pytest.raises(SQLInterfaceError, match="DATE_TRUNC cannot determine the type"):
-        df.sql("SELECT DATE_TRUNC('hour', (SELECT DATE '2024-05-17')) FROM self")
 
 
 def test_date_diff() -> None:
