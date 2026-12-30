@@ -173,7 +173,8 @@ class _CompactFiles:
     """In place of `replace_files`: the sink writes one group of a compaction.
 
     The groups of a compaction are committed together, by
-    `commit_data_files_rewrite`. A sink never commits its own.
+    `commit_data_files_rewrite`. A sink never commits its own. Without data files to
+    replace there is nothing to compact, and the sink writes no files.
     """
 
     # the table for the commit, also with dots in a part of its name
@@ -181,6 +182,18 @@ class _CompactFiles:
     replace: _ReplaceFiles
     # files sized by rows instead of estimated bytes
     max_rows_per_file: int
+
+
+@dataclass(kw_only=True)
+class _RewriteManifests:
+    """In place of `replace_files`: the commit rewrites the table's manifests.
+
+    The sink gets no rows, and writes no files.
+    """
+
+    # the table for the commit, also with dots in a part of its name
+    identifier: tuple[str, ...]
+    spec_id: int | None
 
 
 class _PositionDeletes(_HandBack):
@@ -2185,9 +2198,14 @@ class IcebergSinkState:
     # until a commit lands. Shared with the engine's copy, as `commit_result_df`.
     write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
-    replace_files: _ReplaceFiles | _HandBack | _CompactFiles | _ReplaceTable | None = (
-        None
-    )
+    replace_files: (
+        _ReplaceFiles
+        | _HandBack
+        | _CompactFiles
+        | _RewriteManifests
+        | _ReplaceTable
+        | None
+    ) = None
     # Set once `commit()` knows its commit landed (or was already committed).
     committed: bool = False
 
@@ -2209,7 +2227,12 @@ class IcebergSinkState:
         row_group_size: int | None = None,
         maintain_order: bool = True,
         replace_files: (
-            _ReplaceFiles | _HandBack | _CompactFiles | _ReplaceTable | None
+            _ReplaceFiles
+            | _HandBack
+            | _CompactFiles
+            | _RewriteManifests
+            | _ReplaceTable
+            | None
         ) = None,
         branch: str = "main",
     ) -> IcebergSinkState:
@@ -2406,8 +2429,8 @@ class IcebergSinkState:
         return self.table_.get()  # type: ignore[return-value]
 
     def _table_identifier(self) -> str | tuple[str, ...]:
-        """The table in its catalog: a compaction keeps the parts of its name."""
-        if isinstance(self.replace_files, _CompactFiles):
+        """The table in its catalog: maintenance keeps the parts of its name."""
+        if isinstance(self.replace_files, (_CompactFiles, _RewriteManifests)):
             # `table_name` would be split at the dots in a part
             return self.replace_files.identifier
         return self.table_name
@@ -2538,6 +2561,11 @@ class IcebergSinkState:
 
         if isinstance(self.replace_files, _PositionDeletes):
             return self._attach_position_deletes(plf, table, write_dir)
+        if isinstance(self.replace_files, _RewriteManifests) or (
+            isinstance(self.replace_files, _CompactFiles)
+            and not self.replace_files.replace.data_files
+        ):
+            return self._attach_no_files(plf, write_dir)
 
         if self.schema_mode == "overwrite" and table.spec().fields:
             msg = "schema_mode='overwrite' is not supported for partitioned Iceberg tables"
@@ -2682,6 +2710,26 @@ class IcebergSinkState:
             credential_provider=credential_provider,
             lazy=True,
         )._ldf
+
+    def _attach_no_files(self, plf: PyLazyFrame, write_dir: str) -> PyLazyFrame:
+        """Sink zero rows, for a state that only commits."""
+        import polars as pl
+
+        base_path = self.sink_base_path(
+            object_storage_enabled=False, write_dir=write_dir
+        )
+        return (
+            wrap_ldf(plf)
+            .sink_parquet(
+                pl.PartitionBy(
+                    _normalize_windows_iceberg_file_uri(base_path),
+                    # without a key, the sink would write a file without rows
+                    key=pl.lit(0).alias("key"),
+                ),
+                lazy=True,
+            )
+            ._ldf
+        )
 
     def _attach_position_deletes(
         self, plf: PyLazyFrame, table: pyiceberg.table.Table, write_dir: str
@@ -2870,6 +2918,18 @@ class IcebergSinkState:
         if _already_committed(table.metadata, self.sink_uuid_str):
             if verbose:
                 eprint("IcebergSinkState[commit]: already committed, skipping")
+            return
+
+        if isinstance(self.replace_files, _RewriteManifests):
+            from polars.io.iceberg._maintenance import rewrite_manifests
+
+            rewritten, _ = rewrite_manifests(
+                table,
+                spec_id=self.replace_files.spec_id,
+                commit_uuid=self.sink_uuid_str,
+            )
+            if rewritten:
+                table.refresh()
             return
 
         original_metadata_location = table.metadata_location

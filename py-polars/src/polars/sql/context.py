@@ -50,7 +50,6 @@ if TYPE_CHECKING:
     from polars.io.iceberg import IcebergCatalogConfig
     from polars.io.iceberg._dataset import IcebergTableWrap
     from polars.io.iceberg._delete import _WriteBase
-    from polars.io.iceberg._maintenance import PlannedCall
     from polars.io.iceberg._time_travel import TableVersion
     from polars.schema import Schema
 
@@ -668,12 +667,12 @@ class SQLContext(Generic[FrameType]):
             query, self._catalog_scans(query, probes, target), provider, params
         )
 
-    def _plan_call(self, query: str) -> PlannedCall:
+    def _plan_call(self, query: str) -> list[LazyFrame]:
         """
         Plan the `CALL` of `query`, for an engine that runs it in other processes.
 
-        Nothing is written or committed. The procedure's catalog must be registered by
-        its name only.
+        Returns the sinks to run, at least one. Nothing is written or committed yet. The
+        procedure's catalog must be registered by its name only.
         """
         from polars.exceptions import InvalidOperationError
         from polars.io.cloud.credential_provider._builder import (
@@ -681,9 +680,8 @@ class SQLContext(Generic[FrameType]):
         )
         from polars.io.iceberg._catalog_resolver import catalog_from
         from polars.io.iceberg._maintenance import (
-            ManifestsRewrite,
-            PlannedCall,
             plan_rewrite_data_files,
+            rewrite_manifests_sink,
         )
 
         stmt = self._ctxt.catalog_statement(query)
@@ -703,9 +701,10 @@ class SQLContext(Generic[FrameType]):
         identifier = tuple(stmt["identifier"])
         if stmt["procedure"] == "rewrite_manifests":
             spec_id = _rewrite_manifests_spec(stmt)
-            _load_procedure_table(catalog, stmt)
-            manifests = ManifestsRewrite(name, identifier, spec_id)
-            return PlannedCall(name, identifier, manifests=manifests)
+            table = _load_procedure_table(catalog, stmt)
+            return [
+                rewrite_manifests_sink(table, identifier, catalog=name, spec_id=spec_id)
+            ]
         if stmt["procedure"] != "rewrite_data_files":
             msg = f"CALL {stmt['procedure']} can't be planned to run elsewhere"
             raise NotImplementedError(msg)
@@ -719,14 +718,7 @@ class SQLContext(Generic[FrameType]):
             storage_options,
         )
         rewrite = plan_rewrite_data_files(table, options=options, row_filter=row_filter)
-        sinks = (
-            []
-            if rewrite is None
-            else rewrite.sinks(
-                identifier, catalog=name, storage_options=storage_options
-            )
-        )
-        return PlannedCall(name, identifier, sinks=sinks)
+        return rewrite.sinks(identifier, catalog=name, storage_options=storage_options)
 
     def _catalog_ref(
         self,
