@@ -55,6 +55,7 @@ pub fn _delta_plugin_plan<'py>(
         header,
         schema,
         files,
+        ..
     } = py.enter_polars(move || plan(&request, cloud_options))?;
 
     let dict = PyDict::new(py);
