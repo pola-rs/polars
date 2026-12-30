@@ -12,6 +12,7 @@ use polars_async::ASYNC;
 use polars_error::{
     PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err,
 };
+use polars_io::cloud::vended::without_secrets;
 use polars_io::cloud::{
     CloudRetryConfig, DefaultCredentialProvider, HttpTimeouts, USER_AGENT, env_sets_s3_endpoint,
 };
@@ -682,23 +683,6 @@ fn origin(url: &Url) -> Option<String> {
     Some(url.origin())
         .filter(|origin| origin.is_tuple())
         .map(|origin| origin.ascii_serialization())
-}
-
-/// `location` without its user info, query and fragment, which may hold a secret. Errors show the
-/// rest.
-fn without_secrets(location: &str) -> String {
-    let location = location.split(['?', '#']).next().unwrap_or_default();
-    if let Some((scheme, rest)) = location.split_once("://") {
-        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        // On Azure, the part before the `@` is the container.
-        let is_azure = ["az", "abfs", "abfss", "wasb", "wasbs"].contains(&scheme);
-        if let Some((user, host)) = host.rsplit_once('@')
-            && (!is_azure || user.contains(':'))
-        {
-            return format!("{scheme}://{host}{path}");
-        }
-    }
-    location.to_string()
 }
 
 fn is_aws(endpoint: &str) -> bool {
