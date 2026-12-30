@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::hash::Hash;
 
 use polars_core::hashing::_HASHMAP_INIT_SIZE;
@@ -504,8 +505,10 @@ pub trait AsofJoinBy: IntoDf {
             right_key = right_on;
         }
 
-        let left_asof = _asof_key_to_physical(left_key)?;
-        let right_asof = _asof_key_to_physical(right_key)?;
+        // Physical keys drop the time unit. Compare mixed units on the finer scale.
+        let (left_key, right_key) = align_asof_temporal_keys(left_key, right_key)?;
+        let left_asof = _asof_key_to_physical(left_key.as_ref())?;
+        let right_asof = _asof_key_to_physical(right_key.as_ref())?;
         let right_asof_name = right_asof.name();
         let left_asof_name = left_asof.name();
         _check_asof_columns(
@@ -605,6 +608,31 @@ pub trait AsofJoinBy: IntoDf {
 
 impl AsofJoinBy for DataFrame {}
 
+/// Rescale mixed Datetime or Duration keys onto the finer unit.
+///
+/// A coarser unit collapses distinct instants, so it is not a valid asof order.
+/// Datetime keys are aligned only when the time zones match.
+fn align_asof_temporal_keys<'a>(
+    left: &'a Series,
+    right: &'a Series,
+) -> PolarsResult<(Cow<'a, Series>, Cow<'a, Series>)> {
+    let target = match (left.dtype(), right.dtype()) {
+        (DataType::Datetime(lu, ltz), DataType::Datetime(ru, rtz)) if ltz == rtz => {
+            DataType::Datetime((*lu).min(*ru), ltz.clone())
+        },
+        (DataType::Duration(lu), DataType::Duration(ru)) => DataType::Duration((*lu).min(*ru)),
+        _ => return Ok((Cow::Borrowed(left), Cow::Borrowed(right))),
+    };
+    if left.dtype() == &target && right.dtype() == &target {
+        Ok((Cow::Borrowed(left), Cow::Borrowed(right)))
+    } else {
+        Ok((
+            Cow::Owned(left.cast(&target)?),
+            Cow::Owned(right.cast(&target)?),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -640,6 +668,31 @@ mod test {
             Vec::from(out),
             &[None, Some(2), Some(3), Some(4), None, None]
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "dtype-datetime")]
+    #[test]
+    fn test_asof_by_mixed_datetime_units_do_not_match_future() -> PolarsResult<()> {
+        let us = DataType::Datetime(TimeUnit::Microseconds, None);
+        let ms = DataType::Datetime(TimeUnit::Milliseconds, None);
+        let mut left = df!("t" => [1_000i64, 1_000_000], "g" => [1i32, 1])?;
+        let mut right = df!("t" => [1_000i64], "g" => [1i32], "v" => [42i32])?;
+        left.try_apply("t", |s| s.cast(&us))?;
+        right.try_apply("t", |s| s.cast(&ms))?;
+
+        let out = left.join_asof_by(
+            &right,
+            "t",
+            "t",
+            ["g"],
+            ["g"],
+            AsofStrategy::Backward,
+            None,
+            true,
+            false,
+        )?;
+        assert_eq!(Vec::from(out.column("v")?.i32()?), &[None, Some(42)]);
         Ok(())
     }
 
