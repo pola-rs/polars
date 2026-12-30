@@ -104,6 +104,7 @@ def test_zip_with_bad_input_type() -> None:
         ),
         # one sublist: the inner list builder also repeats in bulk
         (pl.List(pl.List(pl.Int64)), [[1, None]], [None, [], [[2]], [[3], None]]),
+        (pl.List(pl.List(pl.Int64)), [None], [None, [], [[2]], [[3], None]]),
         (pl.List(pl.List(pl.Int64)), [[1], None, []], [None, [[2]], [[3], None]]),
     ],
 )

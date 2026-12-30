@@ -93,6 +93,8 @@ impl<O: Offset, B: ArrayBuilder> StaticArrayBuilder for ListArrayBuilder<O, B> {
         share: ShareStrategy,
     ) {
         match (length, repeats) {
+            // Nothing to add (eg: `repeat_by` with a count of zero).
+            (_, 0) => {},
             // A single repeat (eg: a one-row run of a mask) is a plain extend.
             (_, 1) => StaticArrayBuilder::subslice_extend(self, other, start, length, share),
             // Repeating one list is repeating each list of the slice, which extends in bulk.
@@ -124,7 +126,10 @@ impl<O: Offset, B: ArrayBuilder> StaticArrayBuilder for ListArrayBuilder<O, B> {
         // `try_push` doesn't check large offsets for overflow, so check the last one up front.
         let values_len = (stop_offset - start_offset)
             .checked_mul(repeats)
-            .filter(|&n| O::from_usize(self.offsets.last().to_usize().saturating_add(n)).is_some())
+            .filter(|&n| {
+                let last_offset = self.offsets.last().to_usize().checked_add(n);
+                last_offset.and_then(O::from_usize).is_some()
+            })
             .ok_or_else(|| polars_err!(ComputeError: "overflow"))
             .unwrap();
         self.offsets.reserve(length * repeats);
