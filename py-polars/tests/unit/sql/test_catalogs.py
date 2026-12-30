@@ -11986,6 +11986,9 @@ def test_rewrite_data_files_groups_apart_commit_once(
 
     groups = write_groups_apart()
     assert len(groups) == 2
+    # how an engine knows which sinks to commit together
+    assert all(state.grouped_commit for state, _ in groups)
+    assert len({state.sink_uuid_str for state, _ in groups}) == 1
     assert lake.load_table(("tpch", "p")).metadata == before.metadata
 
     snapshot_id = commit_data_files_rewrite(groups)
@@ -12281,6 +12284,7 @@ def test_plan_call_rewrite_manifests(lake_by_name: CountingCatalog) -> None:
 
     # the sink writes no files, only its commit does something
     [(state, files)] = run_apart(call, elsewhere=True)
+    assert not state.grouped_commit
     assert files == []
     assert unreferenced_parquet_files(lake, "tpch", "p") == set()
     assert lake.load_table(("tpch", "p")).metadata == before.metadata

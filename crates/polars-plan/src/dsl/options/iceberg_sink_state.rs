@@ -43,6 +43,10 @@ pub struct IcebergSinkState {
     pub branch: PlSmallStr,
 
     pub sink_uuid_str: String,
+    /// The sink does not commit its files itself: they are committed together with those of the
+    /// other sinks that have the same `sink_uuid_str`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub grouped_commit: bool,
 
     #[cfg(feature = "python")]
     pub table_: Option<PythonObject>, // NoPickleOption[pyiceberg.table.Table]

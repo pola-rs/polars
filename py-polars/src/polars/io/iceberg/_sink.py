@@ -2205,6 +2205,9 @@ class IcebergSinkState:
     write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
     replace_files: _SinkReplaceFiles | None = None
+    # The sink's files are committed with those of the other sinks that have the same
+    # `sink_uuid_str`, not by `commit()`. For engines, which can't read `replace_files`.
+    grouped_commit: bool = False
     # Set once `commit()` knows its commit landed (or was already committed).
     committed: bool = False
 
@@ -2336,6 +2339,7 @@ class IcebergSinkState:
             commit_result_df=NoPickleOption(),
             write_dirs=None,
             replace_files=replace_files,
+            grouped_commit=isinstance(replace_files, _CompactFiles),
         )
 
     @staticmethod
