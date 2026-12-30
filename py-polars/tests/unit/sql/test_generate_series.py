@@ -356,3 +356,7 @@ def test_series_interval_expression_step() -> None:
     assert res["d"].to_list() == [[datetime(2024, 1, 1)]]
     res = df.select(pl.sql_expr("generate_series(d, d, CAST(NULL AS INTERVAL))"))
     assert res["d"].to_list() == [None]
+    # The series has the type of its bounds.
+    df = df.with_columns(ns=pl.lit(datetime(2024, 1, 2), dtype=pl.Datetime("ns")))
+    res = df.select(pl.sql_expr("generate_series(d, ns, CAST(NULL AS INTERVAL))"))
+    assert res.schema == {"d": pl.List(pl.Datetime("ns"))}
