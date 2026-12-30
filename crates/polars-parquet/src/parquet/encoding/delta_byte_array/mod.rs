@@ -16,7 +16,7 @@ mod tests {
         encode(data.clone().into_iter(), &mut buffer);
 
         // "Hello", then "Helicopter" as the first 3 bytes of "Hello" and "icopter".
-        let decoder = Decoder::try_new(&buffer)?;
+        let decoder = Decoder::try_new(&buffer, None)?;
         assert_eq!(decoder.values(), b"Helloicopter");
         assert_eq!(decoder.prefix_lengths.collect::<Vec<i64>>()?, [0, 3]);
         assert_eq!(decoder.suffix_lengths.collect::<Vec<i64>>()?, [5, 7]);

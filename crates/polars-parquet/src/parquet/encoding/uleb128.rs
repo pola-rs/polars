@@ -56,6 +56,15 @@ pub fn decode(values: &[u8]) -> (u64, usize) {
     (result, consumed)
 }
 
+/// The number of bytes of the integer `values` starts with, or `None` unless that integer is
+/// complete and fits in a `u64`.
+pub fn checked_len(values: &[u8]) -> Option<usize> {
+    let len = values.iter().position(|&byte| byte < 0x80)? + 1;
+    // A `u64` takes at most 10 bytes, the last of which holds only its top bit. Checking this
+    // after the scan rather than in it keeps the scan loop tight.
+    (len < 10 || (len == 10 && values[9] <= 1)).then_some(len)
+}
+
 /// Encodes `value` in ULEB128 into `container`. The exact number of bytes written
 /// depends on `value`, and cannot be determined upfront. The maximum number of bytes
 /// required are 10.

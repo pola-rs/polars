@@ -17,7 +17,7 @@ use super::dictionary_encoded::append_validity;
 use super::{BasicDecompressor, InitNested, NestedState, PredicateFilter};
 use crate::parquet::encoding::hybrid_rle::{self, HybridRleChunk, HybridRleDecoder};
 use crate::parquet::error::{ParquetError, ParquetResult};
-use crate::parquet::page::{DataPage, DictPage, split_buffer};
+use crate::parquet::page::{DataPage, DictPage, FormatEncoding, split_buffer};
 use crate::parquet::schema::Repetition;
 use crate::read::expr::{ParquetScalar, SpecializedParquetColumnExpr};
 
@@ -32,11 +32,13 @@ pub(crate) struct State<'a, D: Decoder> {
 pub(crate) trait StateTranslation<'a, D: Decoder>: Sized {
     type PlainDecoder;
 
+    /// `num_values` is an upper bound on the page's non-null values. Delta encodings cap their
+    /// headers at it, so they need the exact count.
     fn new(
         decoder: &D,
         page: &'a DataPage,
         dict: Option<&'a D::Dict>,
-        page_validity: Option<&Bitmap>,
+        num_values: usize,
     ) -> ParquetResult<Self>;
     fn num_rows(&self) -> usize;
 }
@@ -54,7 +56,10 @@ impl<'a, D: Decoder> State<'a, D> {
             page_validity = decode_page_validity(pv, None)?;
         }
 
-        let translation = D::Translation::new(decoder, page, dict, page_validity.as_ref())?;
+        let num_values = page_validity
+            .as_ref()
+            .map_or(page.num_values(), Bitmap::set_bits);
+        let translation = D::Translation::new(decoder, page, dict, num_values)?;
 
         Ok(Self {
             dict,
@@ -69,8 +74,28 @@ impl<'a, D: Decoder> State<'a, D> {
         page: &'a DataPage,
         dict: Option<&'a D::Dict>,
         mut page_validity: Option<Bitmap>,
+        def_levels: &[u16],
     ) -> ParquetResult<Self> {
-        let translation = D::Translation::new(decoder, page, dict, None)?;
+        let max_def_level = page.descriptor.max_def_level as u16;
+        // Match the raw encoding, as `page.encoding()` panics on IDs that the Null decoder ignores.
+        let is_delta = matches!(
+            page.header().encoding(),
+            FormatEncoding::DELTA_BINARY_PACKED
+                | FormatEncoding::DELTA_LENGTH_BYTE_ARRAY
+                | FormatEncoding::DELTA_BYTE_ARRAY
+        );
+        // Delta headers are checked against all the page's non-null leaves, which a range can
+        // leave out of page_validity. Without a nullable level, every leaf has a value and
+        // `def_levels` may be left empty.
+        let num_values = if is_delta && max_def_level > 0 {
+            def_levels
+                .iter()
+                .filter(|&&def| def == max_def_level)
+                .count()
+        } else {
+            page.num_values()
+        };
+        let translation = D::Translation::new(decoder, page, dict, num_values)?;
 
         let is_optional =
             page.descriptor.primitive_type.field_info.repetition == Repetition::Optional;
@@ -950,7 +975,7 @@ impl<D: Decoder> PageDecoder<D> {
 #[inline]
 pub(super) fn dict_indices_decoder(
     page: &DataPage,
-    null_count: usize,
+    num_values: usize,
 ) -> ParquetResult<hybrid_rle::HybridRleDecoder<'_>> {
     let indices_buffer = split_buffer(page)?.values;
 
@@ -962,7 +987,7 @@ pub(super) fn dict_indices_decoder(
     Ok(hybrid_rle::HybridRleDecoder::new(
         indices_buffer,
         bit_width as u32,
-        page.num_values() - null_count,
+        num_values,
     ))
 }
 

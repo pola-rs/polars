@@ -217,28 +217,54 @@ fn gather_block<'a, G: DeltaGatherer>(
 }
 
 impl<'a> Decoder<'a> {
-    pub fn try_new(mut values: &'a [u8]) -> ParquetResult<(Self, &'a [u8])> {
-        let header_err = || ParquetError::oos("Insufficient bytes for Delta encoding header");
+    /// Decode at most `max_values` of an embedded stream, whose end must be unambiguous.
+    pub fn try_new(values: &'a [u8], max_values: Option<usize>) -> ParquetResult<(Self, &'a [u8])> {
+        Self::try_new_inner(values, max_values, false)
+    }
+
+    /// Decode at most `num_values` of a page. A capped page must not leave encoded bytes behind.
+    pub fn try_new_page(values: &'a [u8], num_values: usize) -> ParquetResult<Self> {
+        Self::try_new_inner(values, Some(num_values), true).map(|(decoder, _)| decoder)
+    }
+
+    fn try_new_inner(
+        mut values: &'a [u8],
+        max_values: Option<usize>,
+        is_page: bool,
+    ) -> ParquetResult<(Self, &'a [u8])> {
+        let header_err =
+            || ParquetError::oos("Truncated or overlong varint in delta encoding header");
+        // Saturate values beyond `usize`, which the checks below then reject or cap.
+        let read_usize = |values: &[u8]| -> ParquetResult<(usize, usize)> {
+            uleb128::checked_len(values).ok_or_else(header_err)?;
+            let (value, consumed) = uleb128::decode(values);
+            Ok((usize::try_from(value).unwrap_or(usize::MAX), consumed))
+        };
 
         // header:
         // <block size in values> <number of miniblocks in a block> <total value count> <first value>
 
-        let (values_per_block, consumed) = uleb128::decode(values);
-        let values_per_block = values_per_block as usize;
-        values = values.get(consumed..).ok_or_else(header_err)?;
+        let (values_per_block, consumed) = read_usize(values)?;
+        values = &values[consumed..];
 
         assert_eq!(values_per_block % 128, 0);
 
-        let (num_miniblocks_per_block, consumed) = uleb128::decode(values);
-        let num_miniblocks_per_block = num_miniblocks_per_block as usize;
-        values = values.get(consumed..).ok_or_else(header_err)?;
+        let (num_miniblocks_per_block, consumed) = read_usize(values)?;
+        values = &values[consumed..];
 
-        let (total_count, consumed) = uleb128::decode(values);
-        let total_count = total_count as usize;
-        values = values.get(consumed..).ok_or_else(header_err)?;
+        let (claimed_count, consumed) = read_usize(values)?;
+        values = &values[consumed..];
 
+        let total_count = claimed_count.min(max_values.unwrap_or(claimed_count));
+        // A count that uses more bytes than the page count needs can consume the first value.
+        if claimed_count > total_count && consumed > (total_count.max(1).ilog2() / 7 + 1) as usize {
+            return Err(ParquetError::oos(format!(
+                "Delta encoding header claims {claimed_count} values in a {consumed}-byte varint, longer than a count of {total_count} needs",
+            )));
+        }
+        uleb128::checked_len(values).ok_or_else(header_err)?;
         let (first_value, consumed) = zigzag_leb128::decode(values);
-        values = values.get(consumed..).ok_or_else(header_err)?;
+        values = &values[consumed..];
 
         assert_eq!(values_per_block % num_miniblocks_per_block, 0);
         assert_eq!((values_per_block / num_miniblocks_per_block) % 32, 0);
@@ -252,6 +278,7 @@ impl<'a> Decoder<'a> {
         // other places.
 
         let mut rem = values;
+        let mut last_unused_bitwidths: &[u8] = &[];
         if total_count > 1 {
             let mut num_values_left = total_count - 1;
             while num_values_left > 0 {
@@ -275,16 +302,17 @@ impl<'a> Decoder<'a> {
                 // block:
                 // <min delta> <list of bitwidths of miniblocks> <miniblocks>
 
-                let (_, consumed) = zigzag_leb128::decode(rem);
-                rem = rem.get(consumed..).ok_or_else(|| {
-                    ParquetError::oos("No min-delta value in delta encoding miniblock")
+                let consumed = uleb128::checked_len(rem).ok_or_else(|| {
+                    ParquetError::oos("Truncated or overlong min delta in delta encoding block")
                 })?;
+                rem = &rem[consumed..];
 
                 if rem.len() < num_miniblocks_per_block {
                     return Err(ParquetError::oos(
                         "Not enough bitwidths available in delta encoding",
                     ));
                 }
+                last_unused_bitwidths = &rem[num_remaining_mini_blocks..num_miniblocks_per_block];
                 if let Some(err_bitwidth) = rem
                     .get(..num_remaining_mini_blocks)
                     .expect("num_remaining_mini_blocks <= num_miniblocks_per_block")
@@ -316,6 +344,27 @@ impl<'a> Decoder<'a> {
         }
 
         let values = &values[..values.len() - rem.len()];
+
+        if claimed_count > total_count && is_page && !rem.is_empty() {
+            return Err(ParquetError::oos(format!(
+                "Trailing bytes in delta-encoded integer page: {} bytes follow its {total_count} values, but its header claims {claimed_count}",
+                rem.len(),
+            )));
+        }
+        // Embedded streams need a proven end to locate the data after them. Extra claimed values
+        // end at the same byte only if they fit unused miniblocks with zero width.
+        // The first value is in the header. Only subsequent deltas occupy miniblocks.
+        let miniblocks_for = |count: usize| count.saturating_sub(1).div_ceil(values_per_miniblock);
+        if claimed_count > total_count
+            && !is_page
+            && !last_unused_bitwidths
+                .get(..miniblocks_for(claimed_count) - miniblocks_for(total_count))
+                .is_some_and(|bitwidths| bitwidths.iter().all(|&bitwidth| bitwidth == 0))
+        {
+            return Err(ParquetError::oos(format!(
+                "Delta encoding header claims {claimed_count} values, but its page holds at most {total_count}",
+            )));
+        }
 
         let decoder = Self {
             num_miniblocks_per_block,
@@ -741,7 +790,7 @@ mod tests {
         // first_value: 2 <=z> 1
         let data = &[128, 1, 4, 1, 2];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(&r[..], &[1]);
@@ -762,7 +811,7 @@ mod tests {
         // bit_width: 0
         let data = &[128, 1, 4, 5, 2, 2, 0, 0, 0, 0];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(expected, r);
@@ -793,7 +842,7 @@ mod tests {
             1, 2, 3,
         ];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(expected, r);
@@ -839,7 +888,7 @@ mod tests {
             -2, 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50,
         ];
 
-        let (decoder, rem) = Decoder::try_new(data).unwrap();
+        let (decoder, rem) = Decoder::try_new(data, None).unwrap();
         let r = decoder.collect::<Vec<_>>().unwrap();
 
         assert_eq!(&expected[..], &r[..]);

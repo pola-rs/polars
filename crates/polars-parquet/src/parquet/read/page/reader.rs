@@ -484,7 +484,7 @@ pub(super) fn finish_page(
 }
 
 /// The number of values of a data page, or 0 for other pages. Errors if it is negative, as the
-/// decoders read it as a `usize`.
+/// decoders read it as a `usize`, or more than its column chunk has left, as they allocate by it.
 pub(super) fn get_page_num_values(
     header: &ParquetPageHeader,
     reader: &PageReader,
@@ -518,6 +518,13 @@ pub(super) fn get_page_num_values(
     if num_values < 0 {
         return Err(ParquetError::oos(format!(
             "A data page of column '{}' has a negative number of values ({num_values})",
+            reader.column_path(),
+        )));
+    }
+    let num_values_left = reader.total_num_values - reader.seen_num_values;
+    if i64::from(num_values) > num_values_left {
+        return Err(ParquetError::oos(format!(
+            "A data page of column '{}' has {num_values} values, but its column chunk has {num_values_left} left",
             reader.column_path(),
         )));
     }

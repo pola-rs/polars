@@ -36,12 +36,12 @@ impl<'a, T: DictionaryKey + IndexMapping<Output = T::AlignedBytes>>
         _decoder: &CategoricalDecoder<T>,
         page: &'a DataPage,
         dict: Option<&'a <CategoricalDecoder<T> as Decoder>::Dict>,
-        page_validity: Option<&Bitmap>,
+        num_values: usize,
     ) -> ParquetResult<Self> {
         match (page.encoding(), dict) {
-            (Encoding::PlainDictionary | Encoding::RleDictionary, Some(_)) => Ok(Self::Dictionary(
-                dict_indices_decoder(page, page_validity.map_or(0, |bm| bm.unset_bits()))?,
-            )),
+            (Encoding::PlainDictionary | Encoding::RleDictionary, Some(_)) => {
+                Ok(Self::Dictionary(dict_indices_decoder(page, num_values)?))
+            },
             (Encoding::Plain, _) => {
                 let values = split_buffer(page)?.values;
                 let num_values = page.num_values();

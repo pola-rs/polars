@@ -37,7 +37,7 @@ impl<'a> utils::StateTranslation<'a, BinaryDecoder> for StateTranslation<'a> {
         decoder: &BinaryDecoder,
         page: &'a DataPage,
         dict: Option<&'a <BinaryDecoder as Decoder>::Dict>,
-        page_validity: Option<&Bitmap>,
+        num_values: usize,
     ) -> ParquetResult<Self> {
         match (page.encoding(), dict) {
             (Encoding::Plain, _) => {
@@ -52,8 +52,7 @@ impl<'a> utils::StateTranslation<'a, BinaryDecoder> for StateTranslation<'a> {
                 Ok(Self::Plain(values, decoder.size))
             },
             (Encoding::PlainDictionary | Encoding::RleDictionary, Some(_)) => {
-                let values =
-                    dict_indices_decoder(page, page_validity.map_or(0, |bm| bm.unset_bits()))?;
+                let values = dict_indices_decoder(page, num_values)?;
                 Ok(Self::Dictionary(values))
             },
             _ => Err(utils::not_implemented(page)),
