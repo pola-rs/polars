@@ -1,4 +1,4 @@
-"""Merge-on-read deletes of Iceberg v2 tables (`write.delete.mode=merge-on-read`)."""
+"""Merge-on-read writes of Iceberg v2 tables (`write.*.mode=merge-on-read`)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from pyiceberg.manifest import DataFileContent, ManifestContent, ManifestEntrySt
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema as IcebergSchema
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.types import LongType, NestedField
+from pyiceberg.types import LongType, NestedField, StringType
 
 import polars as pl
 import polars.selectors as cs
@@ -37,6 +37,7 @@ from tests.unit.io.test_iceberg import (  # noqa: F401
 from tests.unit.io.test_iceberg_delete import DATA, SCHEMA, new_table, read
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     import pyiceberg.table
@@ -868,10 +869,17 @@ def test_merge_on_read_delete_fails_after_commit(
     assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
 
 
-def test_merge_on_read_delete_lost_response(
-    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+@pytest.mark.parametrize(
+    ("statement", "rows"),
+    [
+        ("DELETE FROM t WHERE k = 1", [(2, "a")]),
+        ("UPDATE t SET v = 'x' WHERE k = 1", [(1, "x"), (2, "a")]),
+    ],
+)
+def test_merge_on_read_lost_response(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, statement: str, rows: list[Any]
 ) -> None:
-    table = merge_on_read(new_table(tmp_path))
+    table = kv_table(tmp_path, {1: "a", 2: "a"})
     catalog_class = type(table.catalog)
     commit_table = catalog_class.commit_table
 
@@ -884,12 +892,12 @@ def test_merge_on_read_delete_lost_response(
     plmonkeypatch.setattr(catalog_class, "commit_table", lands_then_fails)
 
     # the sink finds its commit landed
-    pl.delete_iceberg(table, pl.col("id") == 1)
+    execute(table, statement)
 
-    table = table.catalog.load_table(table.name())
-    assert_frame_equal(read(table), DATA.remove(pl.col("id") == 1))
+    assert kv_rows(table) == rows
     assert len(delete_entries(table)) == 1
     assert not orphans(tmp_path, table)
+    assert not metadata_orphans(tmp_path, table)
 
 
 def test_merge_on_read_delete_retries_used_up(tmp_path: Path) -> None:
@@ -1085,6 +1093,376 @@ def test_merge_on_read_delete_concurrent_change(
     assert not orphans(tmp_path, table)
     table = table.catalog.load_table(table.name())
     assert read(table)["id"].to_list().count(1) == (2 if change == "append" else 1)
+
+
+KV_SCHEMA = IcebergSchema(
+    NestedField(1, "k", LongType()), NestedField(2, "v", StringType())
+)
+
+
+def kv_table(
+    tmp_path: Path, *files: dict[int, str], properties: dict[str, str] | None = None
+) -> pyiceberg.table.Table:
+    """Table `t`, merge-on-read for every statement, with a data file per dict."""
+    modes = {f"write.{s}.mode": "merge-on-read" for s in ("delete", "update", "merge")}
+    table, _ = new_iceberg_table(
+        tmp_path, schema=KV_SCHEMA, name="t", properties={**modes, **(properties or {})}
+    )
+    for rows in files:
+        append_kv(table, rows)
+    return table
+
+
+def append_kv(table: pyiceberg.table.Table, rows: dict[int, str]) -> None:
+    df = pl.DataFrame({"k": list(rows), "v": list(rows.values())})
+    table.append(df.to_arrow().cast(schema_to_pyarrow(KV_SCHEMA)))
+
+
+def execute(table: pyiceberg.table.Table, query: str) -> None:
+    ctx = pl.SQLContext().register_catalog(
+        "lake", table.catalog, default_namespace=table.name()[0], default=True
+    )
+    ctx.execute(query)
+    table.refresh()
+
+
+def kv_rows(table: pyiceberg.table.Table) -> list[tuple[int, str]]:
+    """The rows as read natively and by PyIceberg."""
+    table = stale(table)
+    rows = sorted(pl.scan_iceberg(table).collect().rows())
+    assert sorted(pl.DataFrame(table.scan().to_arrow()).rows()) == rows
+    return rows
+
+
+def deleted_positions(table: pyiceberg.table.Table) -> dict[str, list[int]]:
+    """The positions that the last commit's delete files hold, by data file."""
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    out: dict[str, list[int]] = {}
+    for entry in delete_entries(table):
+        if entry.snapshot_id == snapshot.snapshot_id:
+            with table.io.new_input(entry.data_file.file_path).open() as f:
+                rows = pq.read_table(io.BytesIO(f.read()))
+            (path,) = set(rows["file_path"].to_pylist())
+            assert entry.data_file.lower_bounds[FILE_PATH_ID] == path.encode()
+            out[path] = rows["pos"].to_pylist()
+    return out
+
+
+def before_commit(plmonkeypatch: PlMonkeyPatch, change: Callable[[], None]) -> None:
+    """Have another writer make `change` once a statement has written its files."""
+    from polars.io.iceberg._sink import IcebergSinkState, _HandBack
+
+    commit = IcebergSinkState.commit
+
+    def commit_after_change(self: IcebergSinkState, files: Any) -> Any:
+        if not isinstance(self.replace_files, _HandBack):
+            plmonkeypatch.setattr(IcebergSinkState, "commit", commit)
+            change()
+        return commit(self, files)
+
+    plmonkeypatch.setattr(IcebergSinkState, "commit", commit_after_change)
+
+
+def test_merge_on_read_merge(tmp_path: Path) -> None:
+    table = kv_table(tmp_path, {5: "c", 1: "c", 3: "c"}, {1: "b"}, {1: "a", 2: "a"})
+    files = [f.file_path for f in data_files(table)]
+    # scanned last
+    path = max(data_files(table), key=lambda f: f.record_count).file_path
+    assert files[-1] == path
+
+    # only that file changes; keys 2 and 3 match, so they are not inserted
+    execute(
+        table,
+        "MERGE INTO t USING (VALUES (1, 'x'), (2, 'y'), (3, 'y'), (4, 'z')) AS s(k, v) "
+        "ON t.k = s.k WHEN MATCHED AND t.v = 'c' AND s.k = 1 THEN UPDATE SET v = s.v "
+        "WHEN MATCHED AND s.k = 3 THEN DO NOTHING "
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)",
+    )
+    rows = [(1, "a"), (1, "b"), (1, "x"), (2, "a"), (3, "c"), (4, "z"), (5, "c")]
+    assert kv_rows(table) == rows
+    assert set(files) < {f.file_path for f in data_files(table)}
+    assert deleted_positions(table) == {path: [1]}
+    s = summary(table)
+    assert s["operation"] == "overwrite"
+    assert (s["added-records"], s["added-position-deletes"]) == ("2", "1")
+
+    # one source row changes a row in each of three files
+    execute(
+        table,
+        "MERGE INTO t USING (VALUES (1, 'all')) AS s(k, v) ON t.k = s.k "
+        "WHEN MATCHED AND t.v = 'b' THEN DELETE "
+        "WHEN MATCHED THEN UPDATE SET v = s.v || t.v",
+    )
+    rows = [(1, "alla"), (1, "allx"), (2, "a"), (3, "c"), (4, "z"), (5, "c")]
+    assert kv_rows(table) == rows
+
+    # inserts only
+    execute(
+        table,
+        "MERGE INTO t USING (VALUES (1, 'n'), (6, 'n')) AS s(k, v) ON t.k = s.k "
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)",
+    )
+    assert kv_rows(table) == [*rows, (6, "n")]
+    assert summary(table)["operation"] == "append"
+    assert not orphans(tmp_path, table)
+    assert not metadata_orphans(tmp_path, table)
+
+
+def test_merge_on_read_merge_across_files(tmp_path: Path) -> None:
+    files = [dict.fromkeys(range(i, 400, 4), "a") for i in range(4)]
+    table = kv_table(tmp_path, *files)
+    first_key = {
+        f.file_path: int.from_bytes(f.lower_bounds[1], "little")
+        for f in data_files(table)
+    }
+
+    # the changed rows of the files alternate in the order of the source
+    execute(
+        table,
+        "MERGE INTO t USING (SELECT k + 1 AS k, 'x' AS v FROM t WHERE k < 299) AS s "
+        "ON t.k = s.k WHEN MATCHED AND s.k <= 150 THEN DELETE "
+        "WHEN MATCHED THEN UPDATE SET v = s.v",
+    )
+
+    rows = [(0, "a"), *((k, "x" if k < 300 else "a") for k in range(151, 400))]
+    assert kv_rows(table) == rows
+    expected = {
+        path: [pos for pos in range(100) if 0 < first + 4 * pos < 300]
+        for path, first in first_key.items()
+    }
+    assert deleted_positions(table) == expected
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE t SET v = 'q' WHERE k IN (1, 2, 4)",
+        "MERGE INTO t USING (VALUES (1), (2), (4)) AS s(k) ON t.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = 'q'",
+    ],
+)
+def test_merge_on_read_update_partition_specs(tmp_path: Path, statement: str) -> None:
+    table = kv_table(tmp_path, {1: "p", 2: "q", 3: "p"})
+    pl.delete_iceberg(table, pl.col("k") == 2)
+    with table.update_spec() as update:
+        update.add_identity("v")
+    append_kv(table, {4: "p", 5: "q"})
+    by_path = {f.file_path: f for f in data_files(table)}
+
+    execute(table, statement)
+
+    # key 2 stays deleted, keys 1 and 4 move to partition q
+    assert kv_rows(table) == [(1, "q"), (3, "p"), (4, "q"), (5, "q")]
+    (added,) = [f for f in data_files(table) if f.file_path not in by_path]
+    assert (added.spec_id, added.partition[0], added.record_count) == (1, "q", 2)
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    new = [e for e in delete_entries(table) if e.snapshot_id == snapshot.snapshot_id]
+    assert sorted(e.data_file.spec_id for e in new) == [0, 1]
+    for delete_file in (e.data_file for e in new):
+        data_file = by_path[delete_file.lower_bounds[FILE_PATH_ID].decode()]
+        assert delete_file.spec_id == data_file.spec_id
+        assert delete_file.partition == data_file.partition
+
+
+@pytest.mark.parametrize("isolation", ["serializable", "snapshot"])
+@pytest.mark.parametrize("mode", ["merge-on-read", "copy-on-write"])
+def test_merge_on_read_merge_concurrent_delete_of_match(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, isolation: str, mode: str
+) -> None:
+    properties = {
+        "write.merge.isolation-level": isolation,
+        "write.delete.mode": mode,
+    }
+    table = kv_table(tmp_path, {1: "a", 2: "a"}, {3: "a"}, properties=properties)
+    other = stale(table)
+    before_commit(plmonkeypatch, lambda: pl.delete_iceberg(other, pl.col("k") == 1))
+
+    # key 1 matches and does not change: once deleted, it should have been inserted
+    with pytest.raises(ValidationException, match="with matched rows") as exc:
+        execute(
+            table,
+            "MERGE INTO t USING (VALUES (1, 'b'), (3, 'b'), (4, 'b')) AS s(k, v) "
+            "ON t.k = s.k WHEN MATCHED AND s.k = 3 THEN DELETE "
+            "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)",
+        )
+
+    assert any("no rows of table 't' were merged" in n for n in exc.value.__notes__)
+    assert kv_rows(table) == [(2, "a"), (3, "a")]
+    assert not orphans(tmp_path, table)
+    assert not metadata_orphans(tmp_path, table)
+
+
+@pytest.mark.parametrize("isolation", ["serializable", "snapshot"])
+@pytest.mark.parametrize("source", ["t", "registered", "t$files", "collected"])
+def test_merge_on_read_merge_reads_target(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, isolation: str, source: str
+) -> None:
+    properties = {"write.merge.isolation-level": isolation}
+    table = kv_table(tmp_path, {1: "a", 3: "a"}, properties=properties)
+    other = stale(table)
+    ctx = pl.SQLContext(registered=pl.scan_iceberg(stale(table))).register_catalog(
+        "lake", table.catalog, default_namespace=table.name()[0], default=True
+    )
+    column = "record_count * 10" if source == "t$files" else "k"
+    # a metadata table that was read before
+    collected = ctx.execute('SELECT record_count * 10 AS k FROM "t$files"', eager=False)
+    collected.collect()
+    ctx.register("collected", collected)
+    merge = (
+        f'MERGE INTO t USING (SELECT {column} AS k FROM "{source}") AS s '
+        "ON t.k = s.k + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k + 1, 'b')"
+    )
+    before_commit(plmonkeypatch, lambda: pl.delete_iceberg(other, pl.col("k") == 1))
+
+    if isolation == "serializable":
+        # the source read the row that is deleted
+        with pytest.raises(ValidationException, match="source of the MERGE reads"):
+            ctx.execute(merge)
+        assert kv_rows(table) == [(3, "a")]
+    else:
+        ctx.execute(merge)
+        assert len(kv_rows(table)) > 1
+    assert not orphans(tmp_path, table)
+
+
+def test_merge_on_read_isolation_of_shared_table(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    from polars.io.iceberg import _delete
+
+    table = kv_table(tmp_path, {1: "a", 2: "a"})
+    other = stale(table)
+    candidate_tasks = _delete._candidate_tasks
+
+    def refreshed(*args: Any) -> Any:
+        tasks = candidate_tasks(*args)
+        append_kv(other, {1: "b"})
+        set_properties(other, {"write.delete.isolation-level": "snapshot"})
+        # the caller's table, which the statement writes to
+        table.refresh()
+        return tasks
+
+    plmonkeypatch.setattr(_delete, "_candidate_tasks", refreshed)
+    with pytest.raises(ValidationException, match="added data files"):
+        pl.delete_iceberg(table, pl.col("k") == 1)
+
+    assert kv_rows(table) == [(1, "a"), (1, "b"), (2, "a")]
+
+
+def test_merge_on_read_merge_empty_table(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    table = kv_table(tmp_path)
+    other = stale(table)
+    insert = (
+        "MERGE INTO t USING (VALUES (1, '{}')) AS s(k, v) ON t.k = s.k "
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)"
+    )
+
+    def insert_and_expire() -> None:
+        execute(other, insert.format("other"))
+        snapshot = other.current_snapshot()
+        assert snapshot is not None
+        append_kv(other, {9: "other"})
+        other.maintenance.expire_snapshots().by_id(snapshot.snapshot_id).commit()
+
+    before_commit(plmonkeypatch, insert_and_expire)
+    with pytest.raises(ValidationException, match="added data files"):
+        execute(table, insert.format("mine"))
+
+    assert kv_rows(table) == [(1, "other"), (9, "other")]
+
+
+@pytest.mark.parametrize("object_storage", ["false", "true"])
+def test_merge_on_read_merge_twice_at_once(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, object_storage: str
+) -> None:
+    properties = {"write.object-storage.enabled": object_storage}
+    table = kv_table(tmp_path, {1: "a"}, properties=properties)
+    other = stale(table)
+    upsert = (
+        "MERGE INTO t USING (VALUES (1, '{0}'), (2, '{0}')) AS s(k, v) ON t.k = s.k "
+        "WHEN MATCHED AND s.v = 'update' THEN UPDATE SET v = s.v "
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)"
+    )
+
+    def insert() -> None:
+        execute(other, upsert.format("insert"))
+        # the statement keeps the isolation level it was planned with
+        set_properties(other, {"write.merge.isolation-level": "snapshot"})
+
+    before_commit(plmonkeypatch, insert)
+
+    with pytest.raises(ValidationException, match="added data files"):
+        execute(table, upsert.format("update"))
+
+    assert kv_rows(table) == [(1, "a"), (2, "insert")]
+    assert not orphans(tmp_path, table)
+    assert not metadata_orphans(tmp_path, table)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE t SET v = 'x' WHERE k = 1",
+        "MERGE INTO t USING (VALUES (1, 'x')) AS s(k, v) ON t.k = s.k "
+        "WHEN MATCHED THEN UPDATE SET v = s.v",
+    ],
+)
+def test_merge_on_read_update_retry(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, statement: str
+) -> None:
+    table = kv_table(tmp_path, {1: "a", 2: "a"}, {8: "a", 9: "a"})
+    other = stale(table)
+
+    def unrelated_changes() -> None:
+        append_kv(other, {7: "b"})
+        pl.delete_iceberg(other, pl.col("k") == 9)
+
+    before_commit(plmonkeypatch, unrelated_changes)
+    execute(table, statement)
+
+    assert kv_rows(table) == [(1, "x"), (2, "a"), (7, "b"), (8, "a")]
+    # both new manifests have the sequence number of the snapshot that landed
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    new = [
+        m
+        for m in snapshot.manifests(table.io)
+        if m.added_snapshot_id == snapshot.snapshot_id
+    ]
+    assert {m.content for m in new} == {ManifestContent.DATA, ManifestContent.DELETES}
+    assert {m.sequence_number for m in new} == {snapshot.sequence_number}
+    assert not orphans(tmp_path, table)
+    assert not metadata_orphans(tmp_path, table)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_merge_on_read_update_second_sink_fails(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, error: type[BaseException]
+) -> None:
+    from polars.io.iceberg._sink import IcebergSinkState, _HandBack
+
+    table = kv_table(tmp_path, {1: "a", 2: "a"})
+    commit = IcebergSinkState.commit
+
+    def fails(self: IcebergSinkState, files: Any) -> Any:
+        if type(self.replace_files) is _HandBack:
+            # the delete file and the data file are written
+            assert len(orphans(tmp_path, table)) == 2
+            raise error
+        return commit(self, files)
+
+    plmonkeypatch.setattr(IcebergSinkState, "commit", fails)
+    with pytest.raises(error) as exc:
+        execute(table, "UPDATE t SET v = 'x' WHERE k = 1")
+
+    (note,) = exc.value.__notes__
+    assert "no rows of table 't' were updated" in note
+    assert kv_rows(table) == [(1, "a"), (2, "a")]
+    assert not orphans(tmp_path, table)
 
 
 @pytest.mark.parametrize(
