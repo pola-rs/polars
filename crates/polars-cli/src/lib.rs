@@ -24,6 +24,7 @@ mod error;
 mod iceberg;
 mod printer;
 mod script;
+pub mod signals;
 
 pub use args::{Args, Input};
 pub use error::{ErrorRecord, Location};
@@ -42,6 +43,7 @@ pub mod exit_code {
     pub const USAGE: u8 = 2;
     /// A statement panicked, which is a bug.
     pub const INTERNAL_ERROR: u8 = 101;
+    /// A stop signal stopped the run; the process then ends by it.
     pub const INTERRUPTED: u8 = 130;
     /// The reader closed the output, as `head` does: 128 + SIGPIPE.
     pub const OUTPUT_CLOSED: u8 = 141;
@@ -149,6 +151,11 @@ where
 
     for (index, statement) in script.statements().enumerate() {
         let number = index + 1;
+        // A stop before any catcher was active.
+        if crate::signals::received().is_some() {
+            let _ = printer.event(Event::Interrupted);
+            return exit_code::INTERRUPTED;
+        }
         // Printing is inside both guards: rendering a result can panic, and writing it can
         // abort the query as running it can.
         let outcome = catch_unwind(AssertUnwindSafe(|| {
