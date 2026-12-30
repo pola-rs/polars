@@ -12526,6 +12526,87 @@ def test_scan_iceberg_null_count_beyond_u32(tmp_path: Path) -> None:
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize("mixed", [False, True], ids=["container_counts", "mixed"])
+def test_scan_iceberg_container_null_counts_31402(tmp_path: Path, mixed: bool) -> None:
+    # DuckDB writes null counts for struct, list and map columns themselves.
+    tbl, _ = new_iceberg_table(
+        tmp_path,
+        schema=IcebergSchema(
+            NestedField(
+                1,
+                "s",
+                StructType(
+                    NestedField(2, "x", LongType()),
+                    NestedField(3, "t", StructType(NestedField(4, "y", LongType()))),
+                ),
+            ),
+            NestedField(5, "l", ListType(6, LongType(), element_required=False)),
+            NestedField(
+                7, "m", MapType(8, StringType(), 9, LongType(), value_required=False)
+            ),
+            NestedField(10, "i", LongType()),
+        ),
+    )
+    schema = tbl.schema()
+    files = [
+        (
+            {
+                "s": [{"x": None, "t": {"y": None}}, {"x": 1, "t": {"y": 2}}],
+                "l": [[None], [1]],
+                "m": [[("a", None)], [("b", 1)]],
+                "i": [None, 1],
+            },
+            {"s": 0, "s.x": 1, "s.t": 0, "s.t.y": 1, "l": 0, "l.element": 1}
+            | {"m": 0, "m.key": 0, "m.value": 1, "i": 1},
+        ),
+        (
+            {
+                "s": [None, {"x": 1, "t": {"y": 2}}],
+                "l": [None, [2]],
+                "m": [None, [("c", 2)]],
+                "i": [2, 3],
+            },
+            {"s": 1, "s.x": 1, "s.t": 1, "s.t.y": 1, "l": 1, "l.element": 1}
+            | {"m": 1, "m.key": 1, "m.value": 1, "i": 0},
+        ),
+    ]
+    for i, (rows, counts) in enumerate(files):
+        tbl = _append_hand_built_data_file(
+            tbl,
+            pa.table(rows, schema=schema_to_pyarrow(schema)),
+            null_value_counts={}
+            if mixed and i == 0
+            else {schema.find_field(k).field_id: v for k, v in counts.items()},
+        )
+
+    # Only the struct's counts are unknown.
+    stats = resolved_table_statistics(tbl, filter_columns=["s", "l", "m", "i"])
+    assert stats is not None
+    assert stats["s_nc"].null_count() == 2
+    assert set(stats.select("l_nc", "m_nc", "i_nc").rows()) == {
+        (None, None, None) if mixed else (0, 0, 1),
+        (1, 1, 0),
+    }
+
+    lf = pl.scan_iceberg(tbl)
+    expected = lf.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))
+    assert expected.height == 4
+    x = pl.col("s").struct.field("x")
+    for predicate in [
+        x.is_null(),
+        x.is_not_null(),
+        x == 1,
+        pl.col("s").struct.field("t").struct.field("y").is_null(),
+        pl.col("s").is_null(),
+        pl.col("l").is_null(),
+        pl.col("l").is_not_null(),
+        pl.col("m").is_null(),
+        pl.col("m").is_not_null(),
+    ]:
+        assert_frame_equal(lf.filter(predicate).collect(), expected.filter(predicate))
+
+
+@pytest.mark.write_disk
 def test_scan_iceberg_metadata_file_removed_after_load(tmp_path: Path) -> None:
     # E.g. by `write.metadata.previous-versions-max` after newer commits.
     tbl, _ = new_iceberg_table(
