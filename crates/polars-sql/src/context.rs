@@ -8455,8 +8455,8 @@ impl SQLContext {
         Ok(true)
     }
 
-    /// Plan the scalar subqueries of `conjunct`, a condition that reads both inputs of a
-    /// join, as columns of the input that the comparison operand holding them reads (else
+    /// Plan the scalar and `EXISTS` subqueries of `conjunct`, a condition that reads both inputs
+    /// of a join, as columns of the input that the comparison operand holding them reads (else
     /// the left input), and return the condition reading those columns, whose names are
     /// added to `columns`. `None` if it has a correlated or another kind of subquery.
     fn lift_uncorrelated_subqueries(
@@ -8468,7 +8468,7 @@ impl SQLContext {
     ) -> PolarsResult<Option<SQLExpr>> {
         struct Lift {
             subquery_depth: usize,
-            subqueries: Vec<(PlSmallStr, Box<Query>)>,
+            subqueries: Vec<(PlSmallStr, SQLExpr)>,
         }
 
         impl VisitorMut for Lift {
@@ -8496,12 +8496,13 @@ impl SQLContext {
 
             fn post_visit_expr(&mut self, expr: &mut SQLExpr) -> ControlFlow<()> {
                 if self.subquery_depth == 0
-                    && let SQLExpr::Subquery(query) = expr
+                    && matches!(expr, SQLExpr::Subquery(_) | SQLExpr::Exists { .. })
                 {
                     let name =
                         format_pl_smallstr!("{CORRELATED_COL_PREFIX}{}", unique_column_name());
-                    self.subqueries.push((name.clone(), query.clone()));
-                    *expr = SQLExpr::Identifier(Ident::with_quote('"', name.as_str()));
+                    let column = SQLExpr::Identifier(Ident::with_quote('"', name.as_str()));
+                    self.subqueries
+                        .push((name, std::mem::replace(expr, column)));
                 }
                 ControlFlow::Continue(())
             }
@@ -8540,7 +8541,13 @@ impl SQLContext {
             || left_subqueries
                 .iter()
                 .chain(&right_subqueries)
-                .any(|(_, query)| is_correlated_subquery(query, self.catalog_spellings()))
+                .any(|(_, subquery)| {
+                    matches!(
+                        subquery,
+                        SQLExpr::Subquery(query) | SQLExpr::Exists { subquery: query, .. }
+                            if is_correlated_subquery(query, self.catalog_spellings())
+                    )
+                })
         {
             return Ok(None);
         }
@@ -8549,12 +8556,12 @@ impl SQLContext {
         Ok(Some(lifted))
     }
 
-    /// Add the values of the uncorrelated scalar `subqueries` to `tbl` as the columns they
+    /// Add the values of the uncorrelated `subqueries` to `tbl` as the columns they
     /// name, and those names to `columns`.
     fn add_subquery_columns(
         &mut self,
         tbl: &mut TableInfo,
-        subqueries: Vec<(PlSmallStr, Box<Query>)>,
+        subqueries: Vec<(PlSmallStr, SQLExpr)>,
         columns: &mut Vec<PlSmallStr>,
     ) -> PolarsResult<()> {
         if subqueries.is_empty() {
@@ -8562,9 +8569,7 @@ impl SQLContext {
         }
         let mut values = subqueries
             .iter()
-            .map(|(_, query)| {
-                parse_sql_expr(&SQLExpr::Subquery(query.clone()), self, Some(&tbl.schema))
-            })
+            .map(|(_, subquery)| parse_sql_expr(subquery, self, Some(&tbl.schema)))
             .collect::<PolarsResult<Vec<_>>>()?;
         let (frame, placeholders) = self.process_subqueries(
             tbl.frame.clone(),
