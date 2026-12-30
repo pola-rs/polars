@@ -9115,6 +9115,7 @@ class Expr(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -9227,6 +9228,7 @@ class Expr(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -9341,6 +9343,7 @@ class Expr(metaclass=_Meta):
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window, after being normalized to sum to
             1.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -9453,6 +9456,7 @@ class Expr(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -9568,6 +9572,7 @@ class Expr(metaclass=_Meta):
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window after being normalized to sum to
             1.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -9686,6 +9691,7 @@ class Expr(metaclass=_Meta):
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window after being normalized to sum to
             1.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -9801,6 +9807,7 @@ class Expr(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.
@@ -9919,6 +9926,7 @@ class Expr(metaclass=_Meta):
         weights
             An optional slice with the same length as the window that will be multiplied
             elementwise with the values in the window.
+            Not supported if the column contains null values.
         min_samples
             The number of values in the window that should be non-null before computing
             a result. If set to `None` (default), it will be set equal to `window_size`.

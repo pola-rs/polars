@@ -2241,6 +2241,29 @@ def test_rolling_weighted_median_all_zero_weights_in_centered_window_29170() -> 
     assert_series_equal(result, expected)
 
 
+@pytest.mark.parametrize("dtype", [pl.Int64, pl.Float64])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("a").rolling_min(2, weights=[1.0, 2.0]),
+        pl.col("a").rolling_max(2, weights=[1.0, 2.0]),
+        pl.col("a").rolling_mean(2, weights=[1.0, 2.0]),
+        pl.col("a").rolling_sum(2, weights=[1.0, 2.0]),
+        pl.col("a").rolling_std(2, weights=[1.0, 2.0]),
+        pl.col("a").rolling_var(2, weights=[1.0, 2.0]),
+        pl.col("a").rolling_median(2, weights=[1.0, 2.0]),
+        pl.col("a").rolling_quantile(0.5, window_size=2, weights=[1.0, 2.0]),
+    ],
+)
+def test_rolling_weights_with_nulls_raises(
+    expr: pl.Expr, dtype: PolarsDataType
+) -> None:
+    df = pl.DataFrame({"a": [1, None, 3]}, schema={"a": dtype})
+
+    with pytest.raises(InvalidOperationError, match="`weights` are not supported"):
+        df.select(expr)
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("with_nulls", [True, False])
 def test_rolling_sum_non_finite_23115(with_nulls: bool) -> None:
