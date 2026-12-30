@@ -389,7 +389,8 @@ pub fn resolve_join(
                 consider using 4 weeks"
             );
             use DataType::*;
-            match key_dtype()? {
+            let dtype = key_dtype()?;
+            match dtype {
                 Datetime(tu, _) | Duration(tu) => {
                     let tolerance = duration.duration(tu);
                     options.tolerance = Some(Scalar::from(tolerance))
@@ -403,8 +404,10 @@ pub fn resolve_join(
                     options.tolerance = Some(Scalar::from(tolerance))
                 },
                 _ => {
-                    panic!(
-                        "can only use timedelta string language with Date/Datetime/Duration/Time dtypes"
+                    polars_bail!(
+                        InvalidOperation:
+                        "asof join with a duration-string tolerance requires a Date, Datetime, Duration, or Time key, got {}",
+                        dtype.pretty_format()
                     )
                 },
             }
@@ -786,4 +789,47 @@ fn normalize_asof_tolerance(tolerance: &Scalar, key_dtype: &DataType) -> Option<
         None => value.extract::<u128>()?,
     };
     Some(Scalar::from(distance.min(max_distance) as u64))
+}
+
+#[cfg(all(test, feature = "asof_join"))]
+mod tests {
+    use std::sync::Arc;
+
+    use polars_core::prelude::*;
+    use polars_defs::join::{AsOfOptions, JoinArgs, JoinType};
+
+    use crate::dsl::{DslPlan, Expr, JoinCondition, JoinOptions};
+
+    fn asof_plan(df: DataFrame, tolerance: &str) -> DslPlan {
+        let scan = Arc::new(DslPlan::DataFrameScan {
+            schema: df.schema().clone(),
+            df: Arc::new(df),
+        });
+        let mut asof = AsOfOptions::default();
+        asof.tolerance_str = Some(tolerance.into());
+        DslPlan::Join {
+            input_left: scan.clone(),
+            input_right: scan,
+            condition: JoinCondition::Equi {
+                left_on: vec![Expr::Column("t".into())],
+                right_on: vec![Expr::Column("t".into())],
+            },
+            options: Arc::new(JoinOptions {
+                allow_parallel: true,
+                force_parallel: false,
+                args: JoinArgs::new(JoinType::AsOf(Box::new(asof))),
+            }),
+        }
+    }
+
+    #[test]
+    fn test_asof_duration_tolerance_on_integer_key_is_invalid_operation() {
+        let df = DataFrame::new_infer_height(vec![Column::new("t".into(), &[1i64])]).unwrap();
+        // `to_alp` wraps the InvalidOperation in plan context, same as `collect_schema`.
+        let msg = asof_plan(df, "1s").to_alp().unwrap_err().to_string();
+        assert!(
+            msg.contains("duration-string tolerance") && msg.contains("i64"),
+            "{msg}"
+        );
+    }
 }
