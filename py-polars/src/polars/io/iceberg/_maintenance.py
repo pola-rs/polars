@@ -269,6 +269,28 @@ def _landed(
     return current if _already_committed(current.metadata, commit_uuid) else None
 
 
+def _landed_files(
+    table: pyiceberg.table.Table, table_uuid: str | None, paths: list[str]
+) -> pyiceberg.table.Table | None:
+    """The table in `table`'s catalog, if a snapshot of it has one of the files `paths`.
+
+    Finds a commit whose own snapshot has expired, and the commit's uuid with it.
+    `table_uuid` is of the table that the files were written for.
+    """
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    msg = "an Iceberg commit sent before may have landed"
+    try:
+        current = table.catalog.load_table(table.name())
+        referenced = _referenced_files(current)
+    except Exception as error:
+        raise CommitStateUnknownException(msg) from error
+    if str(current.metadata.table_uuid) != table_uuid:
+        # the files can be in use by the table under another name
+        raise CommitStateUnknownException(msg)
+    return None if referenced.isdisjoint(paths) else current
+
+
 def _target_size(metadata: TableMetadata) -> int:
     value = metadata.properties.get("commit.manifest.target-size-bytes")
     if not value:
@@ -987,7 +1009,7 @@ def commit_data_files_rewrite(
         ]:
             _remove_files(state.storage_file_io(), empty)
         written = [([f for f in files if f[1]], s.sort_order_id) for s, files in groups]
-        table = _commit_rewrite(table, replace, written, state)
+        table = _commit_rewrite(table, replace, written, state, sent_before=True)
     return _committed_snapshot_id(table.metadata, state.sink_uuid_str)
 
 
@@ -996,12 +1018,15 @@ def _commit_rewrite(
     replace: _ReplaceFiles,
     written: list[tuple[list[_IcebergSinkedFile], int | None]],
     state: IcebergSinkState,
+    *,
+    sent_before: bool = False,
 ) -> pyiceberg.table.Table:
     """Replace the files of `replace` by the `written` ones, or remove those.
 
     `written` has the files and the sort order of each group. `table` can be newer than
     the snapshot that the groups were planned on, and is not refreshed: the table with
-    the commit is returned.
+    the commit is returned. With `sent_before`, another call may have committed the
+    same files: they are only removed if the table does not have them.
     """
     from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
     from pyiceberg.table import Table
@@ -1074,10 +1099,14 @@ def _commit_rewrite(
         # PyIceberg removes the manifests of some refusals only; twice is a no-op
         for producer in producers:
             producer._clean_all_uncommitted()
+        paths = [file[0] for files, _ in written for file in files]
+        if sent_before:
+            with _note_kept_files(state):
+                current = _landed_files(table, state.table_uuid, paths)
+            if current is not None:
+                return current
         # by path: the object-storage layout shares directories with other writers
-        _remove_files(
-            state.storage_file_io(), [file[0] for files, _ in written for file in files]
-        )
+        _remove_files(state.storage_file_io(), paths)
         raise
     finally:
         release_commit_file_io(commit_io)

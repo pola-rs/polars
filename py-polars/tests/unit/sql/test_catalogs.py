@@ -12071,6 +12071,48 @@ def test_rewrite_data_files_groups_apart_conflict(
 
 
 @pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_sent_again_after_expiry(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from polars.io.iceberg._maintenance import commit_data_files_rewrite
+
+    lake = lake_by_name
+    ctx = partitioned_table(lake)
+    groups = write_groups_apart(monkeypatch)
+    commit_data_files_rewrite(groups)
+    # the uuid of the commit goes with its snapshot, the files stay in use
+    ctx.execute("INSERT INTO p VALUES (5, 'a')")
+    ctx.execute(f"CALL system.expire_snapshots('p', {LATER})")
+    after = lake.load_table(("tpch", "p"))
+    assert len(after.metadata.snapshots) == 1
+
+    assert commit_data_files_rewrite(groups) is None
+    assert lake.load_table(("tpch", "p")).metadata == after.metadata
+    assert [k for k, _ in table_rows(lake, "tpch", "p")] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.write_disk
+def test_rewrite_data_files_groups_apart_sent_again_after_rename(
+    lake_by_name: CountingCatalog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pyiceberg.exceptions import CommitStateUnknownException
+
+    from polars.io.iceberg._maintenance import commit_data_files_rewrite
+
+    lake = lake_by_name
+    partitioned_table(lake)
+    groups = write_groups_apart(monkeypatch)
+    commit_data_files_rewrite(groups)
+    lake.rename_table(("tpch", "p"), ("tpch", "renamed"))
+    # another table of the name does not have the files, the renamed one does
+    partitioned_table(lake)
+
+    with pytest.raises(CommitStateUnknownException):
+        commit_data_files_rewrite(groups)
+    assert [k for k, _ in table_rows(lake, "tpch", "renamed")] == [1, 2, 3, 4]
+
+
+@pytest.mark.write_disk
 def test_rewrite_data_files_group_does_not_commit_alone(
     lake_by_name: CountingCatalog,
 ) -> None:
