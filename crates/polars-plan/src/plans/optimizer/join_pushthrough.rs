@@ -229,6 +229,7 @@ struct Candidate {
     inner_schema: Arc<Schema>,
     outer_schema: Arc<Schema>,
     output_schema: Arc<Schema>,
+    drops_columns: bool,
 }
 
 /// Match the pattern at `join` and check that the rewrite keeps the schema and the
@@ -367,6 +368,7 @@ fn candidate(join: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) -> Opt
         inner_schema,
         outer_schema,
         output_schema: output_schema.clone(),
+        drops_columns,
     })
 }
 
@@ -392,6 +394,7 @@ fn try_push(
         inner_schema,
         outer_schema,
         output_schema,
+        drops_columns,
     } = candidate(join, ir_arena, expr_arena)?;
 
     let inner = ir_arena.add(IR::Join {
@@ -422,6 +425,7 @@ fn try_push(
     // deeper push is forgone: keeping it fused is worth more.
     let placeable_here = |predicate: &ExprIR, expr_arena: &Arena<AExpr>| {
         check_input_node(predicate.node(), &inner_schema, expr_arena)
+            && (!drops_columns || check_input_node(predicate.node(), &output_schema, expr_arena))
     };
     let deeper = try_push(inner, top_filter.clone(), ir_arena, expr_arena, stats);
     let (inner, unplaced) = match deeper {

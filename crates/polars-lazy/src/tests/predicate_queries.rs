@@ -318,3 +318,62 @@ fn test_push_join_col_predicates_to_both_sides_semi_12565() -> PolarsResult<()> 
     assert_eq!(out, expected);
     Ok(())
 }
+
+#[test]
+fn test_join_order_dropped_column_31920() -> PolarsResult<()> {
+    let orders = df! { "id" => [1i64], "status" => [7i64] }?.lazy();
+    let notes = df! { "id" => [1i64] }?.lazy();
+    let shipments = df! { "id" => [1i64], "status" => [2i64] }?.lazy();
+
+    let wanted_7 = df! { "id" => [1i64], "expected" => [7i64] }?.lazy();
+    let out_7 = orders
+        .clone()
+        .join(
+            notes.clone(),
+            [col("id")],
+            [col("id")],
+            JoinArgs::new(JoinType::Left),
+        )?
+        .select([col("id")])
+        .join(
+            shipments.clone(),
+            [col("id")],
+            [col("id")],
+            JoinArgs::new(JoinType::Left),
+        )?
+        .join(
+            wanted_7,
+            [col("id")],
+            [col("id")],
+            JoinArgs::new(JoinType::Inner),
+        )?
+        .filter(col("status").eq(col("expected")))
+        .collect()?;
+    assert_eq!(out_7.height(), 0);
+
+    let wanted_2 = df! { "id" => [1i64], "expected" => [2i64] }?.lazy();
+    let out_2 = orders
+        .join(notes, [col("id")], [col("id")], JoinArgs::new(JoinType::Left))?
+        .select([col("id")])
+        .join(
+            shipments,
+            [col("id")],
+            [col("id")],
+            JoinArgs::new(JoinType::Left),
+        )?
+        .join(
+            wanted_2,
+            [col("id")],
+            [col("id")],
+            JoinArgs::new(JoinType::Inner),
+        )?
+        .filter(col("status").eq(col("expected")))
+        .collect()?;
+    let expected = df! {
+        "id" => [1i64],
+        "status" => [2i64],
+        "expected" => [2i64],
+    }?;
+    assert_eq!(out_2, expected);
+    Ok(())
+}
