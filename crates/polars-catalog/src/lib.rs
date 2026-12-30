@@ -44,6 +44,53 @@ impl fmt::Display for TableIdent {
     }
 }
 
+/// Hashes differ per process.
+static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+/// The AWS login that the environment selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AwsIdentity(u64);
+
+impl AwsIdentity {
+    fn from_env() -> Self {
+        const VARIABLES: [&str; 14] = [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_ROLE_ARN",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "AWS_ENDPOINT_URL_STS",
+            "AWS_METADATA_ENDPOINT",
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+        ];
+        // Empty counts as not set.
+        let get = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+        Self(HASHER.hash_one(VARIABLES.map(get)))
+    }
+
+    /// Whether the environment still selects this login.
+    #[cfg(feature = "rest")]
+    fn is_current(self) -> bool {
+        self == Self::from_env()
+    }
+
+    /// Fails if the environment now selects another login.
+    #[cfg(all(feature = "rest", feature = "aws"))]
+    fn check(self) -> PolarsResult<()> {
+        polars_ensure!(
+            self.is_current(),
+            ComputeError: "the environment selects another AWS login than at ATTACH, such as with AWS_PROFILE or AWS_ACCESS_KEY_ID. Attach the catalog again with ATTACH OR REPLACE."
+        );
+        Ok(())
+    }
+}
+
 /// The identity of a catalog. Never an alias.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CatalogSource {
@@ -59,17 +106,24 @@ pub enum CatalogSource {
 impl CatalogSource {
     /// A number that is the same for equal sources and tokens, in this process only.
     pub fn id(&self) -> u64 {
-        static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
         let Self::Rest { login, .. } = self;
-        let token = login.as_ref().map(|login| login.token.as_str());
-        STATE.hash_one((self, token))
+        let token = login.as_ref().and_then(Login::token);
+        HASHER.hash_one((self, token))
     }
 }
 
-/// A login with a bearer token. `Debug` and `Hash` leave out the token.
+/// A login. `Debug` and `Hash` leave out a token.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Login {
-    token: String,
+pub enum Login {
+    Bearer {
+        token: String,
+    },
+    /// Requests signed with the AWS credentials of this process.
+    SigV4 {
+        service: PlSmallStr,
+        region: PlSmallStr,
+        identity: AwsIdentity,
+    },
 }
 
 impl Login {
@@ -79,20 +133,62 @@ impl Login {
             !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
             SQLInterface: "the token of a catalog must be one word of ASCII characters, without `Bearer`"
         );
-        Ok(Self {
+        Ok(Self::Bearer {
             token: token.to_string(),
         })
     }
+
+    pub fn sigv4(service: &str, region: &str) -> PolarsResult<Self> {
+        polars_ensure!(
+            is_name(service) && is_name(region),
+            SQLInterface: "the service and the region of an AWS signature are names such as 'glue' and 'eu-west-1'"
+        );
+        Ok(Self::SigV4 {
+            service: service.into(),
+            region: region.into(),
+            identity: AwsIdentity::from_env(),
+        })
+    }
+
+    fn token(&self) -> Option<&str> {
+        match self {
+            Self::Bearer { token } => Some(token),
+            Self::SigV4 { .. } => None,
+        }
+    }
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty() && (text.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl fmt::Debug for Login {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Login").finish_non_exhaustive()
+        match self {
+            Self::Bearer { .. } => f.debug_struct("Bearer").finish_non_exhaustive(),
+            Self::SigV4 {
+                service, region, ..
+            } => f
+                .debug_struct("SigV4")
+                .field("service", service)
+                .field("region", region)
+                .finish(),
+        }
     }
 }
 
 impl Hash for Login {
-    fn hash<H: Hasher>(&self, _state: &mut H) {}
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        if let Self::SigV4 {
+            service,
+            region,
+            identity,
+        } = self
+        {
+            (service, region, identity).hash(state);
+        }
+    }
 }
 
 /// A table of a catalog.

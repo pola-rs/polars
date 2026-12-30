@@ -1,4 +1,5 @@
 //! Read-only client of an Iceberg REST catalog. Answers can hold secrets: no error quotes one.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
@@ -8,13 +9,17 @@ use bytes::Bytes;
 use object_store::RetryConfig;
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
 use polars_async::ASYNC;
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err};
-use polars_io::cloud::{CloudRetryConfig, HttpTimeouts, USER_AGENT, env_sets_s3_endpoint};
+use polars_error::{
+    PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err,
+};
+use polars_io::cloud::{
+    CloudRetryConfig, DefaultCredentialProvider, HttpTimeouts, USER_AGENT, env_sets_s3_endpoint,
+};
 use polars_io::utils::URL_ENCODE_CHARSET;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, LOCATION};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, LOCATION};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
@@ -27,14 +32,13 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_RETRIES: usize = 5;
 const READ_TIMEOUT_SECONDS: u64 = 60;
 
-/// The variable that allows a token over plain `http`.
 const ALLOW_HTTP: &str = "POLARS_ICEBERG_REST_ALLOW_HTTP";
 
-const LOGIN_HINT: &str = "Attach it again with `ATTACH OR REPLACE` and the option TOKEN, or set \
-    POLARS_ICEBERG_REST_TOKEN for CATALOG 'default'.";
+const LOGIN_HINT: &str = "Use the option TOKEN, or set POLARS_ICEBERG_REST_TOKEN. AWS needs \
+    AUTHORIZATION_TYPE 'sigv4'.";
 
 const MESSAGE_HINT: &str =
-    "Start with POLARS_VERBOSE_SENSITIVE=1 in the environment to see the message of the server.";
+    "Start with POLARS_VERBOSE_SENSITIVE=1 to see the message of the server.";
 
 const CREDENTIALS_HINT: &str = "The catalog offers its own storage credentials, which Polars \
     does not use yet. Set storage credentials in the environment.";
@@ -45,9 +49,19 @@ pub struct RestCatalog {
     uri: PlSmallStr,
     warehouse: Option<PlSmallStr>,
     login: Option<Login>,
+    /// For [`Login::SigV4`].
+    #[cfg(feature = "aws")]
+    signer: Option<polars_io::cloud::AwsSigner>,
     client: reqwest::Client,
     retry: RetryConfig,
     config: AttemptCell<Arc<Config>>,
+}
+
+#[derive(Default)]
+struct Sent {
+    version: usize,
+    /// Its secrets, which the login may have forgotten when the answer comes.
+    secrets: Vec<String>,
 }
 
 /// What the config call sets for the requests and the tables.
@@ -133,46 +147,50 @@ fn is_true(value: &str) -> bool {
 }
 
 impl RestCatalog {
-    /// Sends nothing yet. Refuses a token that others could read on its way.
-    pub fn new(source: &CatalogSource) -> PolarsResult<Self> {
+    /// Refuses a login that others could read on its way.
+    ///
+    /// `provider` finds the AWS login of [`Login::SigV4`].
+    pub fn new(source: &CatalogSource, provider: DefaultCredentialProvider) -> PolarsResult<Self> {
+        #[cfg(not(feature = "aws"))]
+        let _ = provider;
         let CatalogSource::Rest {
             uri,
             warehouse,
             login,
         } = source;
-        let timeouts = HttpTimeouts::from_env_or_read(READ_TIMEOUT_SECONDS);
-        // Redirects are followed by hand, to check their address.
-        let mut client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none());
-        if login.is_some() && !uri.starts_with("https:") {
-            polars_ensure!(
-                is_this_machine(uri)
-                    || std::env::var(ALLOW_HTTP).is_ok_and(|v| v.eq_ignore_ascii_case("true")),
-                SQLInterface: "the token would go over plain http to {uri}, where others can read it; use https, or set {ALLOW_HTTP}=true"
-            );
-            // A proxy could read the token.
-            client = client.no_proxy();
-        }
-        if let Some(connect) = timeouts.connect {
-            client = client.connect_timeout(connect);
-        }
-        if let Some(read) = timeouts.read {
-            client = client.read_timeout(read);
-        }
-        if let Some(request) = timeouts.request {
-            client = client.timeout(request);
-        }
+        polars_ensure!(
+            cfg!(feature = "aws") || !matches!(login, Some(Login::SigV4 { .. })),
+            SQLInterface: "AUTHORIZATION_TYPE 'sigv4' needs the feature `aws`"
+        );
         let env_sets_retries = std::env::var_os("POLARS_CLOUD_MAX_RETRIES").is_some();
+        let retry = RetryConfig::from(CloudRetryConfig {
+            max_retries: (!env_sets_retries).then_some(MAX_RETRIES),
+            ..Default::default()
+        });
         Ok(Self {
             uri: uri.clone(),
             warehouse: warehouse.clone(),
             login: login.clone(),
-            client: client.build().map_err(to_compute_err)?,
-            retry: RetryConfig::from(CloudRetryConfig {
-                max_retries: (!env_sets_retries).then_some(MAX_RETRIES),
-                ..Default::default()
-            }),
+            #[cfg(feature = "aws")]
+            signer: match login {
+                Some(Login::SigV4 {
+                    service,
+                    region,
+                    identity,
+                }) => {
+                    let identity = *identity;
+                    let check = move || identity.check();
+                    Some(polars_io::cloud::AwsSigner::new(
+                        service,
+                        region,
+                        provider.aws_login_options(),
+                        check,
+                    ))
+                },
+                _ => None,
+            },
+            client: new_client(uri, login.is_some())?,
+            retry,
             config: AttemptCell::default(),
         })
     }
@@ -180,7 +198,9 @@ impl RestCatalog {
     async fn load_config(&self) -> PolarsResult<Arc<Config>> {
         let mut url = self.parse(&format!("{}/v1/config", self.uri))?;
         if let Some(warehouse) = &self.warehouse {
-            url.query_pairs_mut().append_pair("warehouse", warehouse);
+            // Not `+` for a space, which an AWS signature does not allow.
+            let warehouse = utf8_percent_encode(warehouse, URL_ENCODE_CHARSET);
+            url.set_query(Some(&format!("warehouse={warehouse}")));
         }
         let answer = self.get(url, Call::Config).await?;
         let answer: ConfigAnswer = self.parse_json(&answer)?;
@@ -299,52 +319,78 @@ impl RestCatalog {
 
     /// The body of a successful answer. Retries as the object stores do.
     async fn get(&self, url: Url, call: Call) -> PolarsResult<Bytes> {
-        let start = Instant::now();
-        let mut backoff = self.retry.backoff.init_backoff;
-        for retries in 0.. {
-            let answer = self.get_once(url.clone()).await?;
-            let may_retry = retries < self.retry.max_retries
-                && start.elapsed() + backoff < self.retry.retry_timeout;
+        let mut retries = Retries::new(&self.retry);
+        let mut may_refresh = true;
+        loop {
+            let (answer, sent) = self.get_once(url.clone()).await?;
+            let may_retry = retries.may_retry();
             match answer {
                 Ok((status, body)) if status.is_success() => return Ok(body),
                 Ok((status, _)) if may_retry && is_transient(status) => {},
-                Ok((status, body)) => return Err(self.status_error(status, &body, call)),
+                Ok((status, body)) => {
+                    let refreshed = match may_refresh {
+                        true => self.refresh_login(status, sent.version).await,
+                        false => Ok(false),
+                    };
+                    if let Ok(true) = refreshed {
+                        may_refresh = false;
+                        retries.count += 1;
+                        continue;
+                    }
+                    let error = self.status_error(status, &body, call, refreshed.err(), &sent);
+                    return Err(error);
+                },
                 // No connection, such as a wrong address, or no answer in time.
                 Err(e) if may_retry && !e.is_connect() && !e.is_timeout() => {},
-                Err(e) => {
-                    let e = e.without_url();
-                    let mut msg = e.to_string();
-                    let mut source = e.source();
-                    while let Some(e) = source {
-                        msg.push_str(&format!(": {e}"));
-                        source = e.source();
-                    }
-                    polars_bail!(ComputeError: "cannot reach the catalog at {}: {msg}", self.uri)
-                },
+                Err(e) => polars_bail!(
+                    ComputeError: "cannot reach the catalog at {}: {}", self.uri, transport_error(e)
+                ),
             }
-            tokio::time::sleep(backoff).await;
-            // The environment gives the base, which may be negative or huge.
-            let max = self.retry.backoff.max_backoff;
-            backoff = Duration::try_from_secs_f64(backoff.as_secs_f64() * self.retry.backoff.base)
-                .map_or(max, |backoff| backoff.min(max));
+            retries.wait().await;
         }
-        unreachable!()
     }
 
-    /// One answer, after the redirects within the server.
-    async fn get_once(&self, mut url: Url) -> PolarsResult<reqwest::Result<(StatusCode, Bytes)>> {
+    /// Whether there is another login than the one at `version`, which was refused.
+    async fn refresh_login(&self, status: StatusCode, version: usize) -> PolarsResult<bool> {
+        #[cfg(feature = "aws")]
+        if let Some(signer) = &self.signer
+            // AWS answers 400 to an expired one.
+            && matches!(status.as_u16(), 400 | 401 | 403 | 419)
+        {
+            return signer.refresh(version).await;
+        }
+        #[cfg(not(feature = "aws"))]
+        let _ = (status, version);
+        Ok(false)
+    }
+
+    /// One answer, after the redirects within the server, and the login it is for.
+    async fn get_once(
+        &self,
+        mut url: Url,
+    ) -> PolarsResult<(reqwest::Result<(StatusCode, Bytes)>, Sent)> {
+        let mut sent = Sent::default();
         for _ in 0..=MAX_REDIRECTS {
             self.check_origin(&url)?;
-            let mut request = self
-                .client
-                .get(url.clone())
-                .header(ACCEPT, "application/json");
-            if let Some(login) = &self.login {
-                request = request.bearer_auth(&login.token);
+            let mut request = self.client.get(url.clone());
+            #[cfg_attr(not(feature = "aws"), allow(unused_mut))]
+            let mut headers =
+                HeaderMap::from_iter([(ACCEPT, HeaderValue::from_static("application/json"))]);
+            match &self.login {
+                None => {},
+                Some(Login::Bearer { token }) => request = request.bearer_auth(token),
+                #[cfg(feature = "aws")]
+                Some(Login::SigV4 { .. }) => {
+                    let signer = self.signer.as_ref().unwrap();
+                    (headers, sent.version, sent.secrets) =
+                        signer.sign_get(url.as_str(), headers).await?;
+                },
+                #[cfg(not(feature = "aws"))]
+                Some(Login::SigV4 { .. }) => unreachable!(),
             }
-            let response = match request.send().await {
+            let response = match request.headers(headers).send().await {
                 Ok(response) => response,
-                Err(e) => return Ok(Err(e)),
+                Err(e) => return Ok((Err(e), sent)),
             };
             let status = response.status();
             let target = (response.headers().get(LOCATION))
@@ -358,7 +404,7 @@ impl RestCatalog {
                         Err(_) if !status.is_success() => Ok(Bytes::new()),
                         body => body,
                     };
-                    return Ok(body.map(|body| (status, body)));
+                    return Ok((body.map(|body| (status, body)), sent));
                 },
             }
         }
@@ -396,7 +442,7 @@ impl RestCatalog {
         Ok(())
     }
 
-    fn parse_json<'a, T: Deserialize<'a>>(&self, answer: &'a Bytes) -> PolarsResult<T> {
+    fn parse_json<'a, T: Deserialize<'a>>(&self, answer: &'a [u8]) -> PolarsResult<T> {
         // The error of the parser may quote the answer.
         serde_json::from_slice(answer).map_err(|e| {
             polars_err!(
@@ -411,7 +457,9 @@ impl RestCatalog {
         status: StatusCode,
         body: &[u8],
         call: Call,
-    ) -> polars_error::PolarsError {
+        refresh_error: Option<PolarsError>,
+        sent: &Sent,
+    ) -> PolarsError {
         let warehouse = match &self.warehouse {
             Some(warehouse) => format!("warehouse '{warehouse}'"),
             None => "no warehouse given".to_string(),
@@ -419,12 +467,42 @@ impl RestCatalog {
         let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
         let error = &error["error"];
         let message = error["message"].as_str();
-        let mut hint = None;
+        // A wrong service or region looks like a wrong login.
+        let mut hint = match (&self.login, status.as_u16()) {
+            (None, 401 | 403 | 419) => Some(Cow::Borrowed(LOGIN_HINT)),
+            (
+                Some(Login::SigV4 {
+                    service,
+                    region,
+                    identity,
+                }),
+                400 | 401 | 403 | 419,
+            ) => {
+                let login = match identity.is_current() {
+                    true => "the AWS login of the environment",
+                    false => "the AWS login at ATTACH, which the environment no longer selects",
+                };
+                let failed = match refresh_error.filter(|_| identity.is_current()) {
+                    Some(e) => {
+                        format!(
+                            " Loading them again failed: {}",
+                            self.without_login(&e.to_string(), sent)
+                        )
+                    },
+                    None if identity.is_current() => String::new(),
+                    None => " Attach the catalog again with ATTACH OR REPLACE.".to_string(),
+                };
+                Some(Cow::Owned(format!(
+                    "Signed for the service '{service}' in '{region}', with {login}.{failed}"
+                )))
+            },
+            _ => None,
+        };
         let text = match (status.as_u16(), call) {
             (400, Call::Config) => &format!("the catalog refuses the request, {warehouse}"),
-            (401 | 419, _) if self.login.is_none() => {
-                hint = Some(LOGIN_HINT);
-                "the catalog requires a login"
+            (401 | 419, _) if self.login.is_none() => "the catalog requires a login",
+            (401 | 419, _) if matches!(self.login, Some(Login::SigV4 { .. })) => {
+                "the catalog refuses the AWS credentials"
             },
             (401 | 419, _) => {
                 "the catalog refuses the token, which may have expired; use a new one with `ATTACH OR REPLACE`"
@@ -436,7 +514,7 @@ impl RestCatalog {
             ),
             (404, Call::Table) => "not found, or it is a view",
             _ => {
-                hint = message.map(|_| MESSAGE_HINT);
+                hint = hint.or(message.map(|_| MESSAGE_HINT.into()));
                 match status.is_client_error() {
                     true => "the catalog refuses the request",
                     false => "the catalog cannot answer",
@@ -449,12 +527,15 @@ impl RestCatalog {
             eprintln!(
                 "iceberg REST catalog at {}: {}",
                 self.uri,
-                self.without_token(message)
+                self.without_login(message, sent)
             );
         }
-        let kind = (error["type"].as_str().map(|kind| self.without_token(kind)))
-            .filter(|kind| kind.len() <= 64 && kind.chars().all(|c| c.is_ascii_alphanumeric()))
-            .map_or(String::new(), |kind| format!(" {kind}"));
+        let kind = code(
+            error["type"]
+                .as_str()
+                .map(|kind| self.without_login(kind, sent))
+                .as_deref(),
+        );
         let error =
             polars_err!(ComputeError: "{text} (status {}{kind} of {})", status.as_u16(), self.uri);
         match hint {
@@ -463,11 +544,20 @@ impl RestCatalog {
         }
     }
 
-    /// `text` of the server, which may quote the token.
-    fn without_token(&self, text: &str) -> String {
+    /// `text` without the secrets of the login.
+    fn without_login(&self, text: &str, sent: &Sent) -> String {
+        let mut secrets: Vec<&String> = sent.secrets.iter().filter(|s| !s.is_empty()).collect();
+        // Longest first, as one may contain another.
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        let text = (secrets.into_iter()).fold(text.to_string(), |text, secret| {
+            text.replace(secret.as_str(), "<token>")
+        });
+        let text = text.as_str();
         match &self.login {
-            Some(login) => text.replace(&login.token, "<token>"),
-            None => text.to_string(),
+            Some(Login::Bearer { token }) => text.replace(token, "<token>"),
+            #[cfg(feature = "aws")]
+            Some(Login::SigV4 { .. }) => self.signer.as_ref().unwrap().redact(text),
+            _ => text.to_string(),
         }
     }
 }
@@ -487,6 +577,89 @@ enum Call {
     Table,
 }
 
+/// When to send a request again, as the object stores do.
+struct Retries<'a> {
+    config: &'a RetryConfig,
+    start: Instant,
+    backoff: Duration,
+    count: usize,
+}
+
+impl<'a> Retries<'a> {
+    fn new(config: &'a RetryConfig) -> Self {
+        Self {
+            config,
+            start: Instant::now(),
+            backoff: config.backoff.init_backoff,
+            count: 0,
+        }
+    }
+
+    fn may_retry(&self) -> bool {
+        self.count < self.config.max_retries
+            && self.start.elapsed() + self.backoff < self.config.retry_timeout
+    }
+
+    async fn wait(&mut self) {
+        tokio::time::sleep(self.backoff).await;
+        let config = &self.config.backoff;
+        // The environment gives the base, which may be negative or huge.
+        let max = config.max_backoff;
+        self.backoff = Duration::try_from_secs_f64(self.backoff.as_secs_f64() * config.base)
+            .map_or(max, |backoff| backoff.min(max));
+        self.count += 1;
+    }
+}
+
+/// A client for `uri`. The caller follows redirects, to check their address.
+fn new_client(uri: &str, has_login: bool) -> PolarsResult<reqwest::Client> {
+    let timeouts = HttpTimeouts::from_env_or_read(READ_TIMEOUT_SECONDS);
+    let mut client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none());
+    if has_login && !uri.starts_with("https:") {
+        polars_ensure!(
+            is_this_machine(uri) || env_allows_http(),
+            SQLInterface: "the login would go over plain http to {uri}, where others can read it; use https, or set {ALLOW_HTTP}=true"
+        );
+        // A proxy could read the login.
+        client = client.no_proxy();
+    }
+    if let Some(connect) = timeouts.connect {
+        client = client.connect_timeout(connect);
+    }
+    if let Some(read) = timeouts.read {
+        client = client.read_timeout(read);
+    }
+    if let Some(request) = timeouts.request {
+        client = client.timeout(request);
+    }
+    client.build().map_err(to_compute_err)
+}
+
+/// Why there is no answer, without the address.
+fn transport_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(e) = source {
+        msg.push_str(&format!(": {e}"));
+        source = e.source();
+    }
+    msg
+}
+
+/// The error code of a server, if it looks like one.
+fn code(text: Option<&str>) -> String {
+    let is_code = |text: &&str| {
+        !text.is_empty()
+            && text.len() <= 64
+            && (text.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    text.filter(is_code)
+        .map_or(String::new(), |text| format!(" {text}"))
+}
+
 fn is_transient(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
 }
@@ -498,6 +671,10 @@ fn is_this_machine(uri: &str) -> bool {
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     })
+}
+
+fn env_allows_http() -> bool {
+    std::env::var(ALLOW_HTTP).is_ok_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// The scheme, host and port of an address, which are safe to show.

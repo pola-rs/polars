@@ -17,7 +17,7 @@ from uuid import uuid4
 import pytest
 
 import polars as pl
-from polars.exceptions import ArgumentRemovedError
+from polars.exceptions import ArgumentRemovedError, ComputeError
 from polars.io.cloud._utils import _is_aws_cloud
 from polars.testing import assert_frame_equal
 from tests.unit.io.conftest import format_file_uri
@@ -105,6 +105,44 @@ def test_is_aws_cloud() -> None:
         scheme="https",
         first_scan_path="https://bucket.s3.eu-west-1.amazonaws.com/key?",
     )
+
+
+def test_s3_region_check(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        plmonkeypatch.delenv(name)
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
+    plmonkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+    keys = {"access_key_id": "x", "secret_access_key": "x"}
+    unsigned = {"skip_signature": "true"}
+
+    def scan(path: str, **options: Any) -> None:
+        pl.scan_parquet(
+            path, storage_options=options, credential_provider=None, glob=False
+        ).collect()
+
+    for region in ["h#", "xn--", ""]:
+        with pytest.raises(ComputeError, match=f"region '{region}' is not valid"):
+            scan("s3://b/f", **keys, region=region)
+    with pytest.raises(ComputeError, match="region 'h#' is not valid"):
+        scan("https://b.s3.h#.amazonaws.com/f", **keys)
+
+    express = "s3://b--use1-az1--x-s3/f"
+    file = _parquet_bytes(pl.DataFrame({"a": [1]}))
+    files = {"/b/f": file, "/b--use1-az1--x-s3/f": file}
+    with _http_file_server(files) as (endpoint, _):
+        # S3 Express and web identity have a host with the region, if they sign.
+        scan(express, **unsigned, region="", endpoint_url=endpoint, s3_express="true")
+        with pytest.raises(ComputeError, match="region '' is not valid"):
+            scan(express, **keys, region="", endpoint_url=endpoint, s3_express="true")
+
+        plmonkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(tmp_path / "absent"))
+        plmonkeypatch.setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/x")
+        for login in [keys, unsigned]:
+            scan("s3://b/f", **login, region="", endpoint_url=endpoint)
+        with pytest.raises(ComputeError, match="region '' is not valid"):
+            scan("s3://b/f", region="", endpoint_url=endpoint)
 
 
 @pytest.mark.slow
