@@ -193,7 +193,10 @@ fn open_pins_a_version_across_appends_and_fails_after_cleanup_or_replacement() {
         .unwrap()
         .get(0)
         .unwrap();
-    assert!(path.ends_with("/old.parquet"), "{path}");
+    assert!(
+        std::path::Path::new(path).ends_with("old.parquet"),
+        "{path}"
+    );
 
     let v0_path = log.join("00000000000000000000.json");
     let v0 = fs::read_to_string(&v0_path).unwrap();
