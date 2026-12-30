@@ -40,9 +40,7 @@ class NameSpace(Generic[NS]):
         if instance is None:
             return self._ns
 
-        ns_instance = self._ns(instance)  # type: ignore[call-arg]
-        setattr(instance, self._accessor, ns_instance)
-        return ns_instance
+        return self._ns(instance)  # type: ignore[call-arg]
 
 
 def _create_namespace(
