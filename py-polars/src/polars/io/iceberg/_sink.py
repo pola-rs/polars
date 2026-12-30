@@ -251,6 +251,12 @@ class _ReplaceTable:
         raise TypeError(msg)
 
 
+# What a sink's `replace_files` can be.
+_SinkReplaceFiles: TypeAlias = (
+    _ReplaceFiles | _HandBack | _CompactFiles | _RewriteManifests | _ReplaceTable
+)
+
+
 def _create_namespace_if_not_exists(
     catalog: pyiceberg.catalog.Catalog,
     namespace: tuple[str, ...],
@@ -478,6 +484,7 @@ class _SinkCatalog:
 
 _SPEC_CHANGED = "the partition spec changed during the write"
 _SCHEMA_CHANGED = "the table schema changed during the write"
+_SCHEMA_OR_SPEC_CHANGED = "the table schema or partition spec changed during the write"
 _TABLE_RECREATED = "the table was dropped and created again during the write"
 
 
@@ -780,8 +787,7 @@ def _replace_transaction(
                 metadata.current_schema_id != replace.schema_id
                 or metadata.default_spec_id != replace.spec_id
             ):
-                msg = "the table schema or partition spec changed during the write"
-                raise ValidationException(msg)
+                raise ValidationException(_SCHEMA_OR_SPEC_CHANGED)
             if check is not None:
                 check(metadata)
             _check_replace_base(self._table, replace, branch)
@@ -2198,14 +2204,7 @@ class IcebergSinkState:
     # until a commit lands. Shared with the engine's copy, as `commit_result_df`.
     write_dirs: _WriteDirs | None
     # Data files the commit replaces, instead of appending or overwriting.
-    replace_files: (
-        _ReplaceFiles
-        | _HandBack
-        | _CompactFiles
-        | _RewriteManifests
-        | _ReplaceTable
-        | None
-    ) = None
+    replace_files: _SinkReplaceFiles | None = None
     # Set once `commit()` knows its commit landed (or was already committed).
     committed: bool = False
 
@@ -2226,14 +2225,7 @@ class IcebergSinkState:
         compression_level: int | None = None,
         row_group_size: int | None = None,
         maintain_order: bool = True,
-        replace_files: (
-            _ReplaceFiles
-            | _HandBack
-            | _CompactFiles
-            | _RewriteManifests
-            | _ReplaceTable
-            | None
-        ) = None,
+        replace_files: _SinkReplaceFiles | None = None,
         branch: str = "main",
     ) -> IcebergSinkState:
         if branch != "main" and (schema_mode is not None or create_if_not_exists):

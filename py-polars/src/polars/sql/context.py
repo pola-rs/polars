@@ -708,17 +708,20 @@ class SQLContext(Generic[FrameType]):
         if stmt["procedure"] != "rewrite_data_files":
             msg = f"CALL {stmt['procedure']} can't be planned to run elsewhere"
             raise NotImplementedError(msg)
-        provider = _default_credential_provider()
+        predicate_of = self._call_predicate_of(_default_credential_provider())
         table, options, row_filter = _rewrite_data_files_args(
-            catalog,
-            stmt,
-            lambda condition, scan: wrap_expr(
-                self._ctxt.catalog_call_predicate(condition, scan._ldf, provider)
-            ),
-            storage_options,
+            catalog, stmt, predicate_of, storage_options
         )
         rewrite = plan_rewrite_data_files(table, options=options, row_filter=row_filter)
         return rewrite.sinks(identifier, catalog=name, storage_options=storage_options)
+
+    def _call_predicate_of(
+        self, provider: str | None
+    ) -> Callable[[str, LazyFrame], Expr]:
+        """The expression of a `CALL`'s SQL condition, on the scan of its table."""
+        return lambda condition, scan: wrap_expr(
+            self._ctxt.catalog_call_predicate(condition, scan._ldf, provider)
+        )
 
     def _catalog_ref(
         self,
@@ -920,12 +923,7 @@ class SQLContext(Generic[FrameType]):
             _check_ref_statement(stmt, ref)
         if stmt["kind"] == "call":
             return _call_catalog_procedure(
-                catalog,
-                stmt,
-                lambda condition, scan: wrap_expr(
-                    self._ctxt.catalog_call_predicate(condition, scan._ldf, provider)
-                ),
-                storage_options,
+                catalog, stmt, self._call_predicate_of(provider), storage_options
             ).lazy()
         if stmt["kind"] == "drop_table":
             response = _drop_catalog_table(catalog, stmt)

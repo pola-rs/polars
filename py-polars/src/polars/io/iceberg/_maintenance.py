@@ -270,7 +270,7 @@ def _landed_files(
         if paths:
             landed = not _referenced_files(current).isdisjoint(paths)
         else:
-            landed = _live_data_files(current).isdisjoint(
+            landed = _live_data_file_paths(current).isdisjoint(
                 data_file.file_path for data_file in replaced
             )
     except Exception as error:
@@ -281,7 +281,7 @@ def _landed_files(
     return current, landed
 
 
-def _live_data_files(table: pyiceberg.table.Table) -> set[str]:
+def _live_data_file_paths(table: pyiceberg.table.Table) -> set[str]:
     """The paths of the data files of the current snapshot of `table`."""
     from pyiceberg.manifest import ManifestContent
 
@@ -988,9 +988,7 @@ def rewrite_data_files(
         )
     except Exception:
         # by path: the object-storage layout shares directories with other writers
-        _remove_files(
-            state.storage_file_io(), [file[0] for files, _ in written for file in files]
-        )
+        _remove_files(state.storage_file_io(), _written_paths(written))
         raise
     replace = rewrite.replace_files(rewrite.groups)
     _commit_rewrite(table, replace, written, state)
@@ -1027,31 +1025,29 @@ def commit_data_files_rewrite(
     if any(s.sink_uuid_str != state.sink_uuid_str for s, _ in groups):
         msg = "the groups are of different compactions"
         raise ValueError(msg)
-    # the sinks do not commit, which gives the paths their committed form
-    groups = [(s, _sinked_files_for_commit(files)) for s, files in groups]
-    parts = [s.replace_files for s, _ in groups]
-    assert all(isinstance(part, _CompactFiles) for part in parts)
+    parts = []
+    for s, _ in groups:
+        assert isinstance(s.replace_files, _CompactFiles)
+        parts.append(s.replace_files)
     replace = dataclasses.replace(
-        parts[0].replace,  # type: ignore[union-attr]
-        data_files=[f for part in parts for f in part.replace.data_files],  # type: ignore[union-attr]
+        parts[0].replace,
+        data_files=[f for part in parts for f in part.replace.data_files],
     )
     if not replace.data_files:
         return None
-    table = resolve_catalog(state.catalog_name).load_table(parts[0].identifier)  # type: ignore[union-attr]
+    table = resolve_catalog(state.catalog_name).load_table(parts[0].identifier)
     state.table_ = NoPickleOption(table)
     if not _already_committed(table.metadata, state.sink_uuid_str):
-        # a group whose rows were all deleted leaves no file
-        if empty := [
-            path for _, files in groups for path, rows, *_ in files if not rows
-        ]:
-            _remove_files(state.storage_file_io(), empty)
-        written = [([f for f in files if f[1]], s.sort_order_id) for s, files in groups]
+        # the sinks do not commit, which gives the paths their committed form
+        groups = [(s, _sinked_files_for_commit(files)) for s, files in groups]
         if refusal := _written_for_another_base(groups, replace):
             # for every call with these groups: no other one commits the files
             _remove_files(
-                state.storage_file_io(), [f[0] for files, _ in written for f in files]
+                state.storage_file_io(),
+                [path for _, files in groups for path, *_ in files],
             )
             raise ValidationException(refusal)
+        written = [(_with_rows(state, files), s.sort_order_id) for s, files in groups]
         table = _commit_rewrite(table, replace, written, state, sent_before=True)
     return _committed_snapshot_id(table.metadata, state.sink_uuid_str)
 
@@ -1065,6 +1061,8 @@ def _written_for_another_base(
     Each sink loads the table itself, and writes for the schema and partition spec
     that it finds: the commit only sees those of the table as it is by then.
     """
+    from polars.io.iceberg._sink import _SCHEMA_OR_SPEC_CHANGED
+
     table_uuid = groups[0][0].table_uuid
     for state, _ in groups:
         if state.table_uuid != table_uuid:
@@ -1073,8 +1071,28 @@ def _written_for_another_base(
             state.schema_id != replace.schema_id
             or state.partition_spec_id != replace.spec_id
         ):
-            return "the table schema or partition spec changed during the write"
+            return _SCHEMA_OR_SPEC_CHANGED
     return None
+
+
+def _written_paths(
+    written: list[tuple[list[_IcebergSinkedFile], int | None]],
+) -> list[str]:
+    return [path for files, _ in written for path, *_ in files]
+
+
+def _with_rows(
+    state: IcebergSinkState, files: list[_IcebergSinkedFile]
+) -> list[_IcebergSinkedFile]:
+    """The `files` of a group that have rows; the others are removed.
+
+    A group whose rows were all deleted leaves a file without rows.
+    """
+    from polars.io.iceberg._sink import _remove_files
+
+    if empty := [path for path, rows, *_ in files if rows == 0]:
+        _remove_files(state.storage_file_io(), empty)
+    return [f for f in files if f[1] > 0]
 
 
 def _commit_rewrite(
@@ -1164,7 +1182,7 @@ def _commit_rewrite(
         # PyIceberg removes the manifests of some refusals only; twice is a no-op
         for producer in producers:
             producer._clean_all_uncommitted()
-        paths = [file[0] for files, _ in written for file in files]
+        paths = _written_paths(written)
         if sent_before:
             with _note_kept_files(state):
                 current, committed = _landed_files(
@@ -1214,7 +1232,7 @@ def _write_group(
 
     Uncommitted. Returns the written files and their sort order.
     """
-    from polars.io.iceberg._sink import IcebergSinkState, _HandBack, _remove_files
+    from polars.io.iceberg._sink import IcebergSinkState, _HandBack
     from polars.io.iceberg.functions import _scan_iceberg_files
 
     hand_back = _HandBack(max_rows_per_file=group.max_rows_per_file)
@@ -1231,10 +1249,7 @@ def _write_group(
             error.add_note(f"data files may remain under '{remaining}'")
         raise
     assert hand_back.files is not None
-    # a group whose rows were all deleted leaves no file
-    if empty := [path for path, rows, *_ in hand_back.files if rows == 0]:
-        _remove_files(state.storage_file_io(), empty)
-    return [f for f in hand_back.files if f[1] > 0], hand_back.sort_order_id
+    return _with_rows(state, hand_back.files), hand_back.sort_order_id
 
 
 def _as_compaction(producer: Any) -> None:
