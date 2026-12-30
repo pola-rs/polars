@@ -10,8 +10,8 @@ pub(crate) fn register() {
     static REGISTERED: Once = Once::new();
     REGISTERED.call_once(|| {
         let is_set = TableFormat::Iceberg.set_fns(TableFormatFns {
-            open: |table, snapshot_id, options| {
-                open_table(&PLUGIN_V2, table, snapshot_id, options, |_| Ok(()))
+            open: |table, version, options| {
+                open_table(&PLUGIN_V2, table, version, options, |_| Ok(()))
             },
             pruning_filter,
         });

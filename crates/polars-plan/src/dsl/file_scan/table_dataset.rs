@@ -21,6 +21,19 @@ pub enum TableFormat {
     Iceberg,
 }
 
+/// Which state of a table a scan reads, if not the current one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum TableVersion {
+    /// A snapshot by its ID.
+    Snapshot(i64),
+    /// A branch or tag by its name.
+    Ref(String),
+    /// The state current on the main branch at this time, in microseconds since the epoch.
+    Timestamp(i64),
+}
+
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
@@ -68,9 +81,12 @@ pub struct ScanResponse {
     pub scan: DslPlan,
 }
 
-/// Opens a table, at the snapshot if given, else at its current one. Blocking.
-pub type OpenTableFn =
-    fn(&PinnedTable, Option<i64>, &TableOpenOptions) -> PolarsResult<Arc<dyn TableScanProvider>>;
+/// Opens a table at the version if given, else at its current one. Blocking.
+pub type OpenTableFn = fn(
+    &PinnedTable,
+    Option<&TableVersion>,
+    &TableOpenOptions,
+) -> PolarsResult<Arc<dyn TableScanProvider>>;
 
 /// A filter over columns of the schema as unbound text in the format's standard meaning. It holds
 /// for every row that the filter keeps, and may hold for more. Equal texts mean the same for a
@@ -119,17 +135,22 @@ pub struct TableDataset {
     format: TableFormat,
     #[cfg_attr(feature = "dsl-schema", schemars(with = "TableSourceSchema"))]
     source: TableSource,
+    version: Option<TableVersion>,
     options: TableOpenOptions,
+    /// The bytes of the metadata file of a path, shared with the other versions of the path.
+    #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
+    metadata: Arc<OnceLock<bytes::Bytes>>,
     #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
     opened: AttemptCell<Arc<dyn TableScanProvider>>,
 }
 
 /// Where a table comes from.
+#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum TableSource {
     /// The table metadata file.
     Path(PlRefPath),
-    /// A table of a catalog, at a snapshot if given.
+    /// A table of a catalog.
     #[cfg_attr(
         feature = "serde",
         serde(skip_deserializing, serialize_with = "refuse_catalog_scan")
@@ -138,7 +159,6 @@ enum TableSource {
         binding: Arc<TableBinding>,
         /// The name in SQL, with that of the catalog.
         name: PlRefPath,
-        snapshot_id: Option<i64>,
     },
 }
 
@@ -155,7 +175,6 @@ enum TableSourceSchema {
 fn refuse_catalog_scan<S: serde::Serializer>(
     _binding: &Arc<TableBinding>,
     name: &PlRefPath,
-    _snapshot_id: &Option<i64>,
     _serializer: S,
 ) -> Result<S::Ok, S::Error> {
     Err(serde::ser::Error::custom(format!(
@@ -164,11 +183,17 @@ fn refuse_catalog_scan<S: serde::Serializer>(
 }
 
 impl TableDataset {
-    pub fn iceberg(metadata_location: PlRefPath, options: TableOpenOptions) -> Self {
+    pub fn iceberg(
+        metadata_location: PlRefPath,
+        version: Option<TableVersion>,
+        options: TableOpenOptions,
+    ) -> Self {
         Self {
             format: TableFormat::Iceberg,
             source: TableSource::Path(metadata_location),
+            version,
             options,
+            metadata: Default::default(),
             opened: Default::default(),
         }
     }
@@ -178,17 +203,27 @@ impl TableDataset {
         format: TableFormat,
         binding: Arc<TableBinding>,
         name: PlRefPath,
-        snapshot_id: Option<i64>,
+        version: Option<TableVersion>,
         options: TableOpenOptions,
     ) -> Self {
         Self {
             format,
-            source: TableSource::Catalog {
-                binding,
-                name,
-                snapshot_id,
-            },
+            source: TableSource::Catalog { binding, name },
+            version,
             options,
+            metadata: Default::default(),
+            opened: Default::default(),
+        }
+    }
+
+    /// The table of `other` at `version`, from the metadata file that `other` reads.
+    pub fn at(other: &TableDataset, version: TableVersion) -> Self {
+        Self {
+            format: other.format,
+            source: other.source.clone(),
+            version: Some(version),
+            options: other.options.clone(),
+            metadata: other.metadata.clone(),
             opened: Default::default(),
         }
     }
@@ -221,15 +256,18 @@ impl TableDataset {
         let fns = self.format.fns().get().ok_or_else(
             || polars_err!(ComputeError: "this process cannot read {format} tables: {}", self.path()),
         )?;
-        let (table, snapshot_id) = match &self.source {
-            TableSource::Path(path) => (PinnedTable::iceberg(path.clone()), None),
-            TableSource::Catalog {
-                binding,
-                snapshot_id,
-                ..
-            } => (binding.pin().map_err(|e| self.name_table(e))?, *snapshot_id),
+        let table = match &self.source {
+            TableSource::Path(path) => PinnedTable::Iceberg {
+                metadata_location: path.clone(),
+                metadata: self.metadata.clone(),
+                cloud_options: None,
+                storage_hint: None,
+            },
+            TableSource::Catalog { binding, .. } => {
+                binding.pin().map_err(|e| self.name_table(e))?
+            },
         };
-        (fns.open)(&table, snapshot_id, &self.options).map_err(|e| self.name_table(e))
+        (fns.open)(&table, self.version.as_ref(), &self.options).map_err(|e| self.name_table(e))
     }
 
     /// `e` with the name of the catalog table in front.
@@ -265,6 +303,7 @@ impl fmt::Debug for TableDataset {
         f.debug_struct("TableDataset")
             .field("format", &self.format)
             .field("path", self.path())
+            .field("version", &self.version)
             .finish_non_exhaustive()
     }
 }
@@ -309,7 +348,11 @@ mod tests {
             },
             pruning_filter: |_, _, _| None,
         }));
-        let table = TableDataset::iceberg(PlRefPath::new("s3://b/t"), TableOpenOptions::default());
+        let table = TableDataset::iceberg(
+            PlRefPath::new("s3://b/t"),
+            None,
+            TableOpenOptions::default(),
+        );
 
         // A failed open is tried again, a successful one is kept.
         assert!(table.open().is_err());

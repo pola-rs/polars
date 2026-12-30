@@ -16,6 +16,7 @@ use serde_json::value::RawValue;
 
 use crate::host::MetadataFile;
 use crate::reused_name::{Untrusted, find_reused_names};
+use crate::version::{Ref, SchemaId, SnapshotEntry, SnapshotLogEntry};
 
 /// Names by field ID.
 pub type FieldNames = PlHashMap<u32, Vec<PlSmallStr>>;
@@ -57,19 +58,20 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 pub(crate) struct TableMetadata {
     /// Only views have one.
     view_uuid: Option<IgnoredAny>,
+    pub(crate) format_version: Option<u8>,
     pub(crate) properties: Option<serde_json::Map<String, Value>>,
     /// All schemas, past and current. Used by [`Self::reused_name`].
     schemas: Option<Vec<Box<RawValue>>>,
     /// The current schema. Files of format version 1 can have this one only.
-    schema: Option<Box<RawValue>>,
-    current_schema_id: Option<i32>,
+    pub(crate) schema: Option<Box<RawValue>>,
     pub(crate) table_uuid: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct SchemaId {
-    schema_id: Option<i32>,
+    // For time travel.
+    /// `-1` is none.
+    pub(crate) current_snapshot_id: Option<i64>,
+    pub(crate) current_schema_id: Option<i32>,
+    pub(crate) snapshots: Option<Vec<SnapshotEntry>>,
+    pub(crate) refs: Option<PlHashMap<String, Ref>>,
+    pub(crate) snapshot_log: Option<Vec<SnapshotLogEntry>>,
 }
 
 impl TableMetadata {
@@ -105,16 +107,20 @@ impl TableMetadata {
         (self.schemas.iter().flatten().chain(&self.schema)).map(|s| s.get())
     }
 
-    /// The current schema, as JSON.
-    pub(crate) fn current_schema(&self) -> Option<&str> {
-        let current = self.current_schema_id?;
-        (self.all_schemas()).find(|schema| schema_id(schema) == Some(current))
+    fn schema(&self, id: i32) -> Option<&str> {
+        (self.all_schemas()).find(|schema| schema_id(schema) == Some(id))
     }
 
-    /// Workaround for reused column names (#30689). `is_current`: read with the current schema.
-    pub(crate) fn untrusted(&self, is_current: bool) -> Option<Untrusted> {
+    /// The current schema, as JSON.
+    pub(crate) fn current_schema(&self) -> Option<&str> {
+        self.schema(self.current_schema_id?)
+    }
+
+    /// Workaround for reused column names (#30689). `read_schema`: the ID of the schema read, if
+    /// known.
+    pub(crate) fn untrusted(&self, read_schema: Option<i32>) -> Option<Untrusted> {
         let mapping = self.name_mapping_json()?.as_str()?;
-        let read_schema = self.current_schema().filter(|_| is_current);
+        let read_schema = read_schema.and_then(|id| self.schema(id));
         let reused = find_reused_names(mapping, self.all_schemas(), read_schema)?;
         // IDs are given in order, from 0.
         let ids: PlHashSet<i32> = self.all_schemas().filter_map(schema_id).collect();

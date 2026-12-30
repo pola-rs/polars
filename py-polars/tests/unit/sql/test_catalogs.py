@@ -8498,6 +8498,34 @@ def history(
     return lake_ctx(lake), ids
 
 
+def keys_at(lake: CountingCatalog, at: str, name: str = "hist") -> Any:
+    """
+    The `k` of a table at a UTC time, or the error.
+
+    The same for a catalog table, for a `Table`, and for a metadata file, which the
+    plugin loads.
+    """
+    from pyiceberg.table import StaticTable
+
+    time = datetime.fromisoformat(at).replace(tzinfo=UTC)
+    sql = f"SELECT k FROM {name} FOR TIMESTAMP AS OF '{time.isoformat()}'"
+    path = lake.load_table(("tpch", name)).metadata_location
+    scans: list[Callable[[], pl.LazyFrame]] = [
+        lambda: lake_ctx(lake).execute(sql),
+        lambda: pl.scan_iceberg(StaticTable.from_metadata(path), as_of=time),
+        lambda: pl.scan_iceberg(path, as_of=time),
+    ]
+    out: list[Any] = []
+    for scan in scans:
+        try:
+            out.append(sorted(scan().collect()["k"]))
+        except ValueError as e:
+            # Only a catalog may not have sent a snapshot.
+            out.append(str(e).split("\n")[0].split(", or the catalog did not")[0])
+    assert out[1:] == out[:1] * 2
+    return out[0]
+
+
 @pytest.mark.slow
 @pytest.mark.write_disk
 @pytest.mark.usefixtures("planner")
@@ -9482,19 +9510,11 @@ def test_catalog_time_travel_expired_history(
     ctx, ids = history
     table = lake.load_table(("tpch", "hist"))
     table.manage_snapshots().remove_branch("b1").commit()
-    # the snapshot current from 01:00 to 02:00 expires
+    # the snapshot current from 01:00 to 02:00 expires, which leaves a gap in the log
     table.maintenance.expire_snapshots().by_id(ids[1]).commit()
-
-    def at(ts: str) -> list[int]:
-        query = f"SELECT k FROM hist FOR TIMESTAMP AS OF TIMESTAMP '{ts}'"
-        return sorted(ctx.execute(query, eager=True)["k"])
-
-    assert at("2024-01-01 02:30:00") == [0, 1, 2]
-    with pytest.raises(ValueError, match=r"snapshot .*, current then, has expired"):
-        at("2024-01-01 01:30:00")
-    # the metadata file of the time names the snapshot current then
-    assert at("2024-01-01 00:30:00") == [0]
-    # expiry also removed it from the snapshot log: no trace of it is left
+    assert keys_at(lake, "2024-01-01 01:30:00") == [0]
+    assert keys_at(lake, "2024-01-01 02:30:00") == [0, 1, 2]
+    # no trace of it is left
     with pytest.raises(ValueError, match=r"snapshot ID not found: \d+\n"):
         ctx.execute(f"SELECT k FROM hist FOR VERSION AS OF {ids[1]}", eager=True)
 
@@ -9519,16 +9539,16 @@ def test_catalog_time_travel_statistics(
 def test_catalog_time_travel_rollback_then_expiry(
     lake: CountingCatalog, history: tuple[pl.SQLContext[pl.LazyFrame], list[int]]
 ) -> None:
-    ctx, ids = history
+    _, ids = history
     table = lake.load_table(("tpch", "hist"))
     table.manage_snapshots().rollback_to_snapshot(ids[0]).commit()
-    query = "SELECT k FROM hist FOR TIMESTAMP AS OF TIMESTAMP '2024-01-01 02:30:00'"
     # the third snapshot was current until the rollback
-    assert sorted(ctx.execute(query, eager=True)["k"]) == [0, 1, 2]
+    assert keys_at(lake, "2024-01-01 02:30:00") == [0, 1, 2]
+    assert keys_at(lake, "2024-01-01 03:00:00") == [0]
     table = lake.load_table(("tpch", "hist"))
     table.maintenance.expire_snapshots().by_id(ids[2]).commit()
-    with pytest.raises(ValueError, match=r"history at .* is not available"):
-        ctx.execute(query, eager=True)
+    assert keys_at(lake, "2024-01-01 02:30:00") == [0, 1]
+    assert keys_at(lake, "2024-01-01 03:00:00") == [0]
 
 
 @pytest.mark.write_disk
@@ -9585,28 +9605,6 @@ def test_catalog_time_travel_serialized_before_resolving(
 
 
 @pytest.mark.write_disk
-def test_catalog_time_travel_set_current_then_expiry(
-    lake: CountingCatalog, history: tuple[pl.SQLContext[pl.LazyFrame], list[int]]
-) -> None:
-    import pyarrow as pa
-
-    ctx, ids = history
-    table = lake.load_table(("tpch", "hist"))
-    # a commit on a branch from the first snapshot, made current on main later
-    table.manage_snapshots().create_branch(ids[0], "side").commit()
-    table.append(pa.table({"k": pa.array([9], pa.int64())}), branch="side")
-    side = table.refs()["side"].snapshot_id
-    table.manage_snapshots().remove_branch("b1").set_current_snapshot(side).commit()
-    query = "SELECT k FROM hist FOR TIMESTAMP AS OF TIMESTAMP '2024-01-01 01:30:00'"
-    assert sorted(ctx.execute(query, eager=True)["k"]) == [0, 1]
-    table.maintenance.expire_snapshots().by_ids(ids[1:]).commit()
-    # the first snapshot is the parent of the one made current, but was not current
-    # until then
-    with pytest.raises(ValueError, match=r"history at .* is not available"):
-        ctx.execute(query, eager=True)
-
-
-@pytest.mark.write_disk
 @pytest.mark.usefixtures("planner")
 def test_catalog_time_travel_reads(
     history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
@@ -9652,77 +9650,74 @@ def test_catalog_time_travel_rollback_commit_then_age_expiry(
     clock: dict[str, int],
     history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
 ) -> None:
-    ctx, ids = history
+    _, ids = history
     table = lake.load_table(("tpch", "hist"))
     table.manage_snapshots().remove_tag("v1").remove_branch("b1").commit()
     clock["ms"] = T0_MS + 4 * HOUR_MS
     table.manage_snapshots().rollback_to_snapshot(ids[0]).commit()
     clock["ms"] = T0_MS + 5 * HOUR_MS
     pl.DataFrame({"k": [7]}).write_iceberg(table, mode="append")
-    query = "SELECT k FROM hist FOR TIMESTAMP AS OF TIMESTAMP '2024-01-01 04:30:00'"
     # the first snapshot was current again after the rollback
-    assert sorted(ctx.execute(query, eager=True)["k"]) == [0]
+    assert keys_at(lake, "2024-01-01 04:30:00") == [0]
     clock["ms"] = T0_MS + 6 * HOUR_MS
     table.maintenance.expire_snapshots().older_than(
         datetime(2024, 1, 1, 0, 30, tzinfo=UTC)
     ).commit()
-    with pytest.raises(ValueError, match=r"snapshot .*, current then, has expired"):
-        ctx.execute(query, eager=True)
+    # both entries of the first snapshot are gone
+    assert keys_at(lake, "2024-01-01 04:30:00") == [0, 1, 2]
+    error = keys_at(lake, "2024-01-01 00:30:00")
+    assert "no snapshot at or before 2024-01-01 00:30:00+00:00" in error
 
 
 @pytest.mark.write_disk
-def test_catalog_time_travel_metadata_log_limits(
+def test_catalog_time_travel_reads_current_metadata_file(
     lake: CountingCatalog,
     clock: dict[str, int],
     history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
 ) -> None:
-    ctx, _ = history
-
-    def at(ts: str) -> list[int]:
-        query = f"SELECT k FROM hist FOR TIMESTAMP AS OF TIMESTAMP '{ts}'"
-        return sorted(ctx.execute(query, eager=True)["k"])
-
-    # a commit without a new snapshot keeps the answers
-    clock["ms"] = T0_MS + 4 * HOUR_MS
-    ctx.execute("ALTER TABLE hist SET TBLPROPERTIES ('owner' = 'x')")
-    assert at("2024-01-01 01:30:00") == [0, 1]
-    # older than the metadata log
-    ctx.execute(
-        "ALTER TABLE hist SET TBLPROPERTIES ('write.metadata.previous-versions-max' = '2')"
-    )
-    clock["ms"] = T0_MS + 5 * HOUR_MS
-    ctx.execute("INSERT INTO hist VALUES (3)")
-    assert at("2024-01-01 05:30:00") == [0, 1, 2, 3]
-    with pytest.raises(ValueError, match="oldest recorded metadata file is from"):
-        at("2024-01-01 01:30:00")
-
-
-@pytest.mark.write_disk
-def test_catalog_time_travel_metadata_files(
-    lake: CountingCatalog,
-    clock: dict[str, int],
-    history: tuple[pl.SQLContext[pl.LazyFrame], list[int]],
-) -> None:
-    import gzip
-
-    from polars.io.iceberg._time_travel import _read_metadata
-
-    ctx, _ = history
+    ctx, ids = history
     table = lake.load_table(("tpch", "hist"))
-    logged = [e.metadata_file for e in table.metadata.metadata_log]
+    table.manage_snapshots().rollback_to_snapshot(ids[0]).commit()
+    clock["ms"] = T0_MS + 4 * HOUR_MS
+    ctx.execute("CREATE OR REPLACE TABLE hist AS SELECT 7 AS k")
+    table = lake.load_table(("tpch", "hist"))
+    for entry in table.metadata.metadata_log:
+        Path(entry.metadata_file.removeprefix("file://")).unlink()
+    assert keys_at(lake, "2024-01-01 01:30:00") == [0, 1]
+    assert keys_at(lake, "2024-01-01 02:30:00") == [0, 1, 2]
+    assert keys_at(lake, "2024-01-01 03:30:00") == [0]
+    assert keys_at(lake, "2024-01-01 04:00:00") == [7]
 
-    # older writers name gzipped metadata files `*.metadata.json.gz`
-    path = Path(logged[-1].removeprefix("file://"))
-    with gzip.open(f"{path}.gz", "wb") as g:
-        g.write(path.read_bytes())
-    old = _read_metadata(table, logged[-1] + ".gz", "")
-    assert old.table_uuid == table.metadata.table_uuid
 
-    # a logged file that is gone
-    query = "SELECT k FROM hist FOR TIMESTAMP AS OF TIMESTAMP '2024-01-01 01:30:00'"
-    Path(logged[2].removeprefix("file://")).unlink()
-    with pytest.raises(ValueError, match="could not be read"):
-        ctx.execute(query, eager=True)
+@pytest.mark.write_disk
+def test_catalog_time_travel_edited_logs(
+    lake: CountingCatalog, history: tuple[pl.SQLContext[pl.LazyFrame], list[int]]
+) -> None:
+    location = lake.load_table(("tpch", "hist")).metadata_location
+    metadata = json.loads(Path(location.removeprefix("file://")).read_text())
+    log = metadata["snapshot-log"]
+
+    def write(name: str, log: list[dict[str, int]]) -> None:
+        """Register a copy of the table with another snapshot log."""
+        copy = location.replace("/metadata/", f"/{name}/")
+        path = Path(copy.removeprefix("file://"))
+        path.parent.mkdir()
+        path.write_text(json.dumps({**metadata, "snapshot-log": log}))
+        lake.register_table(("tpch", name), copy)
+
+    # an entry of a snapshot that is not in the metadata
+    write("dangling", [*log[:2], {**log[2], "snapshot-id": 5}])
+    assert keys_at(lake, "2024-01-01 01:30:00", "dangling") == [0, 1]
+    error = keys_at(lake, "2024-01-01 02:30:00", "dangling")
+    assert "snapshot 5, current then, has expired" in error
+
+    # a log that ends before the current snapshot
+    write("short", log[:2])
+    assert keys_at(lake, "2024-01-01 02:30:00", "short") == [0, 1]
+
+    write("without", [])
+    error = keys_at(lake, "2024-01-01 02:30:00", "without")
+    assert "the table has no snapshot log" in error
 
 
 @pytest.mark.write_disk
@@ -9733,24 +9728,20 @@ def test_catalog_time_travel_commit_times(
 ) -> None:
     import pyarrow as pa
 
-    ctx, ids = history
+    _, ids = history
     table = lake.load_table(("tpch", "hist"))
-
-    def at(ts: str) -> list[int]:
-        query = f"SELECT k FROM hist FOR TIMESTAMP AS OF TIMESTAMP '{ts}'"
-        return sorted(ctx.execute(query, eager=True)["k"])
 
     def row(k: int) -> pa.Table:
         return pa.table({"k": pa.array([k], pa.int64())})
 
-    # one transaction adding two snapshots: only its end state was ever current
+    # one transaction adding two snapshots: PyIceberg logs both
     clock["ms"] = T0_MS + 4 * HOUR_MS
     with table.transaction() as tx:
         tx.append(row(3))
         clock["ms"] = T0_MS + 5 * HOUR_MS
         tx.append(row(4))
-    assert at("2024-01-01 04:30:00") == [0, 1, 2]
-    assert at("2024-01-01 05:00:00") == [0, 1, 2, 3, 4]
+    assert keys_at(lake, "2024-01-01 04:30:00") == [0, 1, 2, 3]
+    assert keys_at(lake, "2024-01-01 05:00:00") == [0, 1, 2, 3, 4]
 
     # a commit on a branch, made current later
     table = lake.load_table(("tpch", "hist"))
@@ -9758,23 +9749,23 @@ def test_catalog_time_travel_commit_times(
     clock["ms"] = T0_MS + 7 * HOUR_MS
     side = table.refs()["b1"].snapshot_id
     table.manage_snapshots().set_current_snapshot(side).commit()
-    assert at("2024-01-01 06:59:59") == [0, 1, 2, 3, 4]
-    assert at("2024-01-01 07:00:00") == [0, 1, 5]
+    assert keys_at(lake, "2024-01-01 06:59:59") == [0, 1, 2, 3, 4]
+    assert keys_at(lake, "2024-01-01 07:00:00") == [0, 1, 5]
 
     # two commits in one millisecond: the later one
     clock["ms"] = T0_MS + 8 * HOUR_MS
     table = lake.load_table(("tpch", "hist"))
     table.manage_snapshots().set_current_snapshot(ids[0]).commit()
     table.manage_snapshots().set_current_snapshot(ids[2]).commit()
-    assert at("2024-01-01 08:00:00") == [0, 1, 2]
+    assert keys_at(lake, "2024-01-01 08:00:00") == [0, 1, 2]
 
-    # a commit stamped before its predecessor
-    clock["ms"] = T0_MS + 10 * HOUR_MS
-    ctx.execute("ALTER TABLE hist SET TBLPROPERTIES ('a' = '1')")
-    clock["ms"] = T0_MS + 9 * HOUR_MS
-    ctx.execute("ALTER TABLE hist SET TBLPROPERTIES ('b' = '1')")
-    with pytest.raises(ValueError, match="out of order"):
-        at("2024-01-01 09:30:00")
+    # as PyIceberg at each time of the history
+    for entry in table.history():
+        snapshot = table.snapshot_as_of_timestamp(entry.timestamp_ms)
+        rows = table.scan(snapshot_id=snapshot.snapshot_id).to_arrow()
+        time = datetime.fromtimestamp(entry.timestamp_ms / 1000, tz=UTC)
+        expected = sorted(rows["k"].to_pylist())
+        assert keys_at(lake, time.replace(tzinfo=None).isoformat()) == expected
 
 
 @pytest.mark.write_disk

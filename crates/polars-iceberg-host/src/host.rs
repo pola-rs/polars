@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use object_store::ObjectStoreExt;
+use polars_async::ASYNC;
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{CloudLocation, PolarsObjectStore, build_object_store};
@@ -19,7 +20,7 @@ use polars_utils::pl_path::PlRefPath;
 
 use crate::metadata_cache::{ScopedMetadataCache, is_cacheable};
 use crate::name_mapping::view_error;
-use crate::{HostError, HostResult, StorageOptions};
+use crate::{HostError, HostResult, PLUGIN_NAME, StorageOptions};
 
 /// State shared with the plugin for the duration of one `plan` call; [`Host::ctx`] points to it.
 struct HostCtx {
@@ -123,6 +124,59 @@ impl HostStorage {
 
         Ok(ResolvedLocation { store, path })
     }
+
+    /// The bytes of a file, through the metadata cache if it is immutable.
+    async fn get(&self, url: &str) -> Result<Bytes, FfiError> {
+        let fetch = || async {
+            let to_ffi_err = |e| self.io_error_kinds.to_ffi_err(e);
+            let loc = self.resolve(url).await.map_err(to_ffi_err)?;
+            let path = &loc.path;
+
+            loc.store
+                .exec_with_rebuild_retry_on_err(path, |s| async move {
+                    s.get(path).await?.bytes().await
+                })
+                .await
+                .map_err(to_ffi_err)
+        };
+
+        match &self.metadata_cache {
+            Some(c) if is_cacheable(url) => {
+                let key = format!("{}:{url}", c.scope);
+                c.cache.get_or_fetch(&key, &c.stats, fetch).await
+            },
+            _ => fetch().await,
+        }
+    }
+}
+
+/// Reads a metadata file, unless its bytes are known. Blocking.
+pub(crate) fn read_metadata_file(
+    file: &MetadataFile,
+    options: StorageOptions,
+    metadata_cache: Option<ScopedMetadataCache>,
+) -> HostResult<()> {
+    if file.bytes().is_some() {
+        return Ok(());
+    }
+    let storage = Arc::new(HostStorage {
+        options,
+        metadata_cache,
+        metadata_file: None,
+        io_error_kinds: Default::default(),
+    });
+    let location = path_to_open(file.location()).into_owned();
+    let local = is_local_url(&location);
+    let read = {
+        let storage = storage.clone();
+        spawn_io_for(local, async move { storage.get(&location).await })
+    };
+    let bytes = ASYNC.block_in_place_on(read).into_result().map_err(|e| {
+        let io_kind = storage.io_error_kinds.kind_of(&e.message());
+        ffi_to_host_err(e, PLUGIN_NAME, io_kind)
+    })?;
+    file.bytes.get_or_init(|| bytes);
+    Ok(())
 }
 
 unsafe fn storage_arc(storage: StorageHandle) -> Arc<HostStorage> {
@@ -156,31 +210,11 @@ unsafe extern "C" fn storage_get(
             if let Some(bytes) = metadata_file.and_then(|file| file.bytes()) {
                 return Ok(FfiBuf::from_owner(bytes.clone()));
             }
-            let fetch = || async {
-                let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
-                let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
-                let path = &loc.path;
-
-                loc.store
-                    .exec_with_rebuild_retry_on_err(path, |s| async move {
-                        s.get(path).await?.bytes().await
-                    })
-                    .await
-                    .map_err(to_ffi_err)
-            };
-
-            let bytes = match &storage.metadata_cache {
-                Some(c) if is_cacheable(&url) => {
-                    let key = format!("{}:{url}", c.scope);
-                    c.cache.get_or_fetch(&key, &c.stats, fetch).await?
-                },
-                _ => fetch().await?,
-            };
+            let mut bytes = storage.get(&url).await?;
             // Another read may have been first, and all of them have to see the same bytes.
-            let bytes = match metadata_file {
-                Some(file) => file.bytes.get_or_init(|| bytes).clone(),
-                None => bytes,
-            };
+            if let Some(file) = metadata_file {
+                bytes = file.bytes.get_or_init(|| bytes).clone();
+            }
 
             Ok(FfiBuf::from_owner(bytes))
         })
