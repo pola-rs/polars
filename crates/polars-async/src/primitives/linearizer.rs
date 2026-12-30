@@ -130,4 +130,8 @@ impl<T: Ord> Inserter<T> {
     pub async fn insert(&mut self, value: T) -> Result<(), T> {
         self.sender.send(value).await.map_err(|e| e.0)
     }
+
+    pub async fn closed(&self) {
+        self.sender.closed().await;
+    }
 }
