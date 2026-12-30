@@ -158,6 +158,35 @@ impl DefaultCredentialProvider {
             Ok(None)
         }
     }
+
+    /// The options of one scan of `paths`.
+    pub fn cloud_options_of_all<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a PlRefPath> + Clone,
+    ) -> PolarsResult<Option<CloudOptions>> {
+        // Paths of different clouds get no options, as one set cannot fit them all. A local path or
+        // a plain web address fits any set, as it takes no credentials.
+        let cloud_of = |path: &PlRefPath| {
+            CloudType::from_path(path).filter(|t| !matches!(t, CloudType::File | CloudType::Http))
+        };
+        let mut clouds = paths.clone().filter_map(cloud_of);
+        let first = clouds.next();
+        if clouds.any(|cloud| Some(cloud) != first) {
+            return Ok(None);
+        }
+        // The `https://` form of an S3 path gives the region of all.
+        let has_region = |path: &&PlRefPath| {
+            matches!(path.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
+                && cloud_of(path).is_some()
+        };
+        let path = (paths.clone().find(has_region))
+            .or_else(|| paths.clone().find(|path| cloud_of(path).is_some()))
+            .or(paths.clone().next());
+        match path {
+            Some(path) => self.cloud_options(path),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Whether the environment has a login or endpoint for `config` that is lost with Python's provider.

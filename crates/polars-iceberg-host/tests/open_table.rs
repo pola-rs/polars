@@ -21,7 +21,10 @@ fn metadata_file_overwritten_after_open() {
     for cloud_options in [None, Some(CloudOptions::default())] {
         let table = PinnedTable::iceberg(path.to_str().unwrap().into());
         std::fs::write(&path, metadata).unwrap();
-        let options = TableOpenOptions { cloud_options };
+        let options = TableOpenOptions {
+            cloud_options,
+            ..Default::default()
+        };
         let provider = open_table(&PLUGIN_V2, &table, None, &options).unwrap();
         std::fs::write(&path, metadata.replace("\"k\"", "\"l\"")).unwrap();
 

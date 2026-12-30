@@ -1200,7 +1200,7 @@ impl SQLContext {
                 binding,
                 PlRefPath::new(table.full_name().join(".")),
                 snapshot_id,
-                TableOpenOptions::default(),
+                self.table_open_options(),
             );
             let scan = DslBuilder::scan_table(Arc::new(dataset)).build();
             scans.insert(read.key.join("."), scan.into());
@@ -2482,12 +2482,19 @@ impl SQLContext {
         self.group_scope = Default::default();
     }
 
+    fn table_open_options(&self) -> TableOpenOptions {
+        TableOpenOptions {
+            cloud_options: None,
+            default_credential_provider: self.default_credential_provider,
+        }
+    }
+
     /// The Iceberg table with its metadata file at `path`, which a statement opens once.
     pub(crate) fn iceberg_table(&self, path: PlRefPath) -> Arc<TableDataset> {
         let mut datasets = self.table_datasets.lock().unwrap();
         datasets
             .entry(path.clone())
-            .or_insert_with(|| Arc::new(TableDataset::iceberg(path, TableOpenOptions::default())))
+            .or_insert_with(|| Arc::new(TableDataset::iceberg(path, self.table_open_options())))
             .clone()
     }
 

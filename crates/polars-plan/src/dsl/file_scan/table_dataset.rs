@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use polars_catalog::{AttemptCell, PinnedTable, TableBinding};
 use polars_core::error::{PolarsError, PolarsResult, polars_ensure, polars_err};
 use polars_core::schema::Schema;
-use polars_io::cloud::CloudOptions;
+use polars_io::cloud::{CloudOptions, DefaultCredentialProvider};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
@@ -25,8 +25,11 @@ pub enum TableFormat {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct TableOpenOptions {
-    /// `None`: credentials come from the environment.
     pub cloud_options: Option<CloudOptions>,
+    /// For the files of a table without `cloud_options`. `None`: the store builder finds the
+    /// credentials.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub default_credential_provider: Option<DefaultCredentialProvider>,
 }
 
 /// An opened table. It never changes.

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import pickle
 import sys
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +26,7 @@ pytest.importorskip("pyiceberg.catalog.sql")
 import pyarrow as pa
 from pyiceberg.types import StringType
 
+from tests.unit.io.cloud.conftest import s3  # noqa: F401
 from tests.unit.io.iceberg_rest import (
     SECRET,
     attach_sql,
@@ -36,6 +40,7 @@ from tests.unit.io.test_iceberg import (
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from tests.unit.io.cloud.conftest import CountingS3
     from tests.unit.io.iceberg_rest import RestServer
 
 pytestmark = [
@@ -697,3 +702,60 @@ def test_login_required(server: RestServer) -> None:
     ) as e:
         ctx.execute("SELECT * FROM e.ns.t", eager=True)
     assert SECRET not in str(e.value)
+
+
+def test_aws_profile_through_boto3(
+    s3: CountingS3,  # noqa: F811
+    server: RestServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in [name for name in os.environ if name.startswith("AWS_")]:
+        monkeypatch.delenv(name)
+    server.warehouse = f"s3://{uuid.uuid4().hex}"
+    s3.client.create_bucket(Bucket=server.warehouse.removeprefix("s3://"))
+    server.catalog.properties |= {
+        "s3.endpoint": s3.endpoint,
+        "s3.region": "us-east-1",
+        "s3.access-key-id": "writer",
+        "s3.secret-access-key": "x",
+        # The test server cannot read the uploads of PyArrow.
+        "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO",
+    }
+    server.create(["ns", "t"], kv([1, 2]))
+
+    # The keys of a profile that only boto3 reads.
+    keys_of_profile = {"Version": 1, "AccessKeyId": "profile", "SecretAccessKey": "x"}
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(json.dumps(keys_of_profile))
+    program = f"print(open('{credentials.as_posix()}').read())"
+    config = tmp_path / "config"
+    config.write_text(
+        f"[profile p]\nregion = us-east-1\nendpoint_url = {s3.endpoint}\n"
+        f'credential_process = "{sys.executable}" -c "{program}"\n'
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "absent"))
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    monkeypatch.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
+
+    # The files that the profile reads.
+    read: list[str] = []
+
+    def on_request(environ: dict[str, Any]) -> None:
+        if "Credential=profile/" in environ.get("HTTP_AUTHORIZATION", ""):
+            read.append(environ["PATH_INFO"].rsplit(".", 1)[-1])
+
+    s3.on_request = on_request
+    sql = "SELECT k FROM c.ns.t"
+    assert keys(attached(server), sql) == [1, 2]
+    assert set(read) == {"avro", "parquet"}
+    # The next statement has the manifests in its cache.
+    read.clear()
+    assert keys(attached(server), sql) == [1, 2]
+    assert set(read) == {"parquet"}
+
+    with pl.Config() as config_context:
+        config_context.set_default_credential_provider(None)
+        with pytest.raises(ComputeError, match="`credential_process`"):
+            keys(attached(server), sql)

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
 use polars_core::prelude::{DataFrame, PolarsError, PolarsResult, polars_bail, polars_ensure};
-use polars_io::cloud::{CloudOptions, CloudType, DefaultCredentialProvider};
+use polars_io::cloud::{CloudOptions, DefaultCredentialProvider};
 use polars_io::path_utils::decode_file_uri_paths;
 #[cfg(feature = "csv")]
 use polars_lazy::prelude::LazyCsvReader;
@@ -704,26 +704,8 @@ pub(crate) fn scan_cloud_options(
     default_credential_provider: &Option<DefaultCredentialProvider>,
     paths: &[PlRefPath],
 ) -> PolarsResult<Option<CloudOptions>> {
-    // Paths of different clouds get no options, as one set cannot fit them all. A local path or
-    // a plain web address fits any set, as it takes no credentials.
-    let cloud_of = |path: &PlRefPath| {
-        CloudType::from_path(path).filter(|t| !matches!(t, CloudType::File | CloudType::Http))
-    };
-    let mut clouds = paths.iter().filter_map(cloud_of);
-    let first = clouds.next();
-    if clouds.any(|cloud| Some(cloud) != first) {
-        return Ok(None);
-    }
-    // The `https://` form of an S3 path gives the region of all.
-    let has_region = |path: &&PlRefPath| {
-        matches!(path.scheme(), Some(CloudScheme::Http | CloudScheme::Https))
-            && cloud_of(path).is_some()
-    };
-    let path = (paths.iter().find(has_region))
-        .or_else(|| paths.iter().find(|path| cloud_of(path).is_some()))
-        .or(paths.first());
-    match path {
-        Some(path) => path_cloud_options(default_credential_provider, path),
+    match default_credential_provider {
+        Some(provider) => provider.cloud_options_of_all(paths.iter()),
         None => Ok(None),
     }
 }
