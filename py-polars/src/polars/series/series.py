@@ -784,8 +784,8 @@ class Series(metaclass=_Meta):
             assert f is not None
             return self._from_pyseries(f(td))
 
-        elif isinstance(self.dtype, (Categorical, Enum)) and not isinstance(
-            other, Series
+        elif isinstance(self.dtype, (Categorical, Enum)) and not is_sequence(
+            other, include_series=True
         ):
             other = Series([other])
 

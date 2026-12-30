@@ -6,6 +6,7 @@ import pickle
 import re
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -342,6 +343,13 @@ def test_compare_categorical_single_non_existent(
     s_cat = pl.Series(["d"], dtype=dtype)
     assert_series_equal(op(s, s_cat), expected)
     assert_series_equal(op(s, s_cat.cast(pl.String)), expected)
+
+
+@pytest.mark.parametrize("values", [["a", "x"], ("a", "x"), np.array(["a", "x"])])
+def test_compare_categorical_with_sequence(values: object) -> None:
+    s = pl.Series(["a", "b"], dtype=pl.Categorical(pl.Categories.random()))
+    assert_series_equal(s == values, pl.Series([True, False]))
+    assert_series_equal(s != values, pl.Series([False, True]))
 
 
 @pytest.mark.parametrize(
