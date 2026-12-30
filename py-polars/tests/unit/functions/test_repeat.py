@@ -80,6 +80,16 @@ def test_repeat_n_non_integer(n: Any) -> None:
         pl.repeat(1, n=pl.lit(n), eager=True)
 
 
+@pytest.mark.parametrize(
+    "n",
+    [1.5, 2.0, date(1971, 1, 2), "3", True, None],
+)
+def test_repeat_n_non_integer_with_input(n: Any) -> None:
+    q = pl.LazyFrame({"a": [1, 2]}).select(pl.col("a").sum(), pl.repeat(1, n=pl.lit(n)))
+    with pytest.raises(SchemaError, match="expected expression of dtype 'integer'"):
+        q.collect()
+
+
 def test_repeat_n_empty() -> None:
     df = pl.DataFrame(schema={"a": pl.Int32})
     with pytest.raises(ShapeError, match="'n' must be a scalar value"):
@@ -89,6 +99,12 @@ def test_repeat_n_empty() -> None:
 def test_repeat_n_negative() -> None:
     with pytest.raises(ComputeError, match="could not parse value '-1' as a size"):
         pl.repeat(1, n=-1, eager=True)
+
+
+def test_repeat_n_negative_lazy() -> None:
+    q = pl.LazyFrame().select(pl.repeat(1, n=-1))
+    with pytest.raises(ComputeError, match="could not parse value '-1' as a size"):
+        q.collect()
 
 
 @pytest.mark.parametrize(
@@ -428,7 +444,7 @@ def test_repeat_nonscalar_value(value: pl.Series) -> None:
 
 @pytest.mark.parametrize("n", [[], [1, 2]])
 def test_repeat_nonscalar_n(n: list[int]) -> None:
-    df = pl.DataFrame({"n": n})
+    df = pl.DataFrame({"n": n}, schema={"n": pl.Int64})
     with pytest.raises(ShapeError, match="'n' must be a scalar value"):
         df.select(pl.repeat("a", pl.col("n")))
 

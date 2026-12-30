@@ -1,68 +1,101 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
-use polars_arrow::datatypes::ArrowDataType;
+use polars_arrow::datatypes::{ArrowDataType, Field};
 use polars_arrow::offset::OffsetsBuffer;
 use polars_arrow::types::NativeType;
 use polars_buffer::Buffer;
+use polars_compute::gather::gather_child;
 use polars_dtype::categorical::CatNative;
 
-use self::encode::fixed_size;
+use self::encode::{fixed_size, union_variant_ctx};
 use self::row::{RowEncodingCategoricalContext, RowEncodingOptions};
 use self::variable::utf8::decode_str;
 use super::*;
 use crate::fixed::numeric::FixedLengthEncoding;
-use crate::fixed::{boolean, decimal, numeric};
+use crate::fixed::{boolean, decimal, numeric, packed};
+use crate::layout::RowEncodingLayout;
 use crate::variable::{binary, no_order, utf8};
 
 /// Decode `rows` into a arrow format
 /// # Safety
 /// This will not do any bound checks. Caller must ensure the `rows` are valid
-/// encodings.
-pub unsafe fn decode_rows_from_binary<'a>(
-    arr: &'a BinaryArray<i64>,
-    opts: &[RowEncodingOptions],
-    dicts: &[Option<RowEncodingContext>],
-    dtypes: &[ArrowDataType],
-    rows: &mut Vec<&'a [u8]>,
+/// encodings of `layout`.
+pub unsafe fn decode_rows_from_array(
+    rows: &dyn Array,
+    layout: &RowEncodingLayout,
 ) -> Vec<ArrayRef> {
-    assert_eq!(arr.null_count(), 0);
-    rows.clear();
-    let values = arr.values().as_slice();
-    let offsets = arr.offsets();
-    rows.extend(
-        offsets[..offsets.len() - 1]
-            .iter()
-            .map(|&start| values.get_unchecked(start as usize..)),
-    );
-    decode_rows(rows, opts, dicts, dtypes)
+    assert_decodable(layout);
+    if layout.is_pass_through() {
+        let rows = match layout.fields()[0].dtype {
+            ArrowDataType::Utf8View => rows
+                .as_any()
+                .downcast_ref::<BinaryViewArray>()
+                .unwrap()
+                .to_utf8view_unchecked()
+                .boxed(),
+            _ => rows.to_boxed(),
+        };
+        return vec![rows];
+    }
+
+    assert_eq!(rows.null_count(), 0);
+    match layout.dtype() {
+        ArrowDataType::LargeBinary => {
+            let arr = rows.as_any().downcast_ref::<BinaryArray<i64>>().unwrap();
+            let values = arr.values().as_slice();
+            let offsets = arr.offsets();
+            let mut rows: Vec<&[u8]> = offsets[..offsets.len() - 1]
+                .iter()
+                .map(|&start| values.get_unchecked(start as usize..))
+                .collect();
+            decode_rows(&mut rows, layout)
+        },
+        ArrowDataType::BinaryView => {
+            let arr = rows.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            let mut rows: Vec<&[u8]> = arr.values_iter().collect();
+            decode_rows(&mut rows, layout)
+        },
+        _ => packed::decode(rows, layout),
+    }
 }
 
-/// Decode `rows` into a arrow format
+/// Decode `rows` into a arrow format. Only for layouts whose rows are bytes and not the column
+/// itself.
 ///
 /// A row slice may extend past the end of that row.
 ///
 /// # Safety
 /// This will not do any bound checks. Caller must ensure the `rows` are valid
-/// encodings.
+/// encodings of `layout`.
 pub unsafe fn decode_rows(
-    // the rows will be updated while the data is decoded
+    // the rows may be advanced while the data is decoded
     rows: &mut [&[u8]],
-    opts: &[RowEncodingOptions],
-    dicts: &[Option<RowEncodingContext>],
-    dtypes: &[ArrowDataType],
+    layout: &RowEncodingLayout,
 ) -> Vec<ArrayRef> {
-    assert_eq!(opts.len(), dtypes.len());
-    assert_eq!(dicts.len(), dtypes.len());
-
-    dtypes
+    assert!(!layout.is_pass_through() && !layout.is_packed());
+    assert_decodable(layout);
+    layout
+        .fields()
         .iter()
-        .zip(opts)
-        .zip(dicts)
-        .map(|((dtype, opt), dict)| decode(rows, *opt, dict.as_ref(), dtype))
+        .map(|f| decode(rows, f.opt, f.ctx.as_ref(), &f.dtype))
         .collect()
 }
 
+fn assert_decodable(layout: &RowEncodingLayout) {
+    assert!(
+        layout
+            .fields()
+            .iter()
+            .all(|f| !f.opt.contains(RowEncodingOptions::HASH_ONLY)),
+        "cannot decode hash-only rows"
+    );
+}
+
 unsafe fn decode_validity(rows: &mut [&[u8]], opt: RowEncodingOptions) -> Option<Bitmap> {
+    if !opt.encode_nulls() {
+        return None;
+    }
+
     // 2 loop system to avoid the overhead of allocating the bitmap if all the elements are valid.
 
     let null_sentinel = opt.null_sentinel();
@@ -101,6 +134,15 @@ fn dtype_and_data_to_encoded_item_len(
     }
 
     use ArrowDataType as D;
+
+    // Lexically ordered categoricals are encoded as their string.
+    if let Some(RowEncodingContext::Categorical(ctx)) = dict
+        && !ctx.is_enum
+        && matches!(dtype, D::UInt8 | D::UInt16 | D::UInt32)
+    {
+        return unsafe { utf8::len_from_buffer(data, opt) };
+    }
+
     match dtype {
         D::Binary | D::LargeBinary | D::BinaryView | D::Utf8 | D::LargeUtf8 | D::Utf8View
             if opt.contains(RowEncodingOptions::NO_ORDER) =>
@@ -127,8 +169,8 @@ fn dtype_and_data_to_encoded_item_len(
 
         D::FixedSizeBinary(_) => todo!(),
         D::FixedSizeList(fsl_field, width) => {
-            let mut data = &data[1..];
-            let mut item_len = 1; // validity byte
+            let mut item_len = opt.encode_nulls() as usize;
+            let mut data = &data[item_len..];
 
             for _ in 0..*width {
                 let len = dtype_and_data_to_encoded_item_len(
@@ -143,8 +185,8 @@ fn dtype_and_data_to_encoded_item_len(
             item_len
         },
         D::Struct(struct_fields) => {
-            let mut data = &data[1..];
-            let mut item_len = 1; // validity byte
+            let mut item_len = opt.encode_nulls() as usize;
+            let mut data = &data[item_len..];
 
             let field_dict_at = |idx: usize| -> Option<&RowEncodingContext> {
                 match dict {
@@ -164,6 +206,19 @@ fn dtype_and_data_to_encoded_item_len(
                 item_len += len;
             }
             item_len
+        },
+
+        D::LargeUnion(fields) => {
+            if data[0] == opt.null_sentinel() {
+                return 1;
+            }
+            let t = opt.union_variant(data[0]);
+            1 + dtype_and_data_to_encoded_item_len(
+                fields[t].dtype(),
+                &data[1..],
+                opt.into_nested(),
+                union_variant_ctx(dict, t),
+            )
         },
 
         D::Union(_) => todo!(),
@@ -363,6 +418,8 @@ unsafe fn decode(
             .to_boxed()
         },
 
+        D::LargeUnion(fields) => decode_union(rows, opt, dict, dtype, fields).to_boxed(),
+
         dt => {
             if matches!(dt, D::Int128) {
                 if let Some(dict) = dict {
@@ -380,4 +437,85 @@ unsafe fn decode(
             })
         },
     }
+}
+
+unsafe fn decode_union(
+    rows: &mut [&[u8]],
+    opt: RowEncodingOptions,
+    dict: Option<&RowEncodingContext>,
+    dtype: &ArrowDataType,
+    fields: &[Field],
+) -> LargeUnionArray {
+    let mut nested_rows: Vec<Vec<&[u8]>> = vec![Vec::new(); fields.len()];
+    let mut types = Vec::with_capacity(rows.len());
+    let mut offsets = Vec::with_capacity(rows.len());
+    let mut validity = BitmapBuilder::with_capacity(rows.len());
+    // Null slots take a placeholder in child 0, so its offsets count them too.
+    let mut num_child0_slots = 0;
+    for row in rows.iter_mut() {
+        let byte = row[0];
+        *row = &row[1..];
+        if byte == opt.null_sentinel() {
+            types.push(0);
+            offsets.push(num_child0_slots);
+            num_child0_slots += 1;
+            validity.push(false);
+            continue;
+        }
+        let t = opt.union_variant(byte);
+        let len = dtype_and_data_to_encoded_item_len(
+            fields[t].dtype(),
+            row,
+            opt.into_nested(),
+            union_variant_ctx(dict, t),
+        );
+        let v;
+        (v, *row) = row.split_at_unchecked(len);
+        if t == 0 {
+            offsets.push(num_child0_slots);
+            num_child0_slots += 1;
+        } else {
+            offsets.push(nested_rows[t].len() as i64);
+        }
+        nested_rows[t].push(v);
+        types.push(t as i8);
+        validity.push(true);
+    }
+
+    let mut children: Vec<ArrayRef> = fields
+        .iter()
+        .zip(nested_rows)
+        .enumerate()
+        .map(|(t, (field, mut rows))| {
+            decode(
+                &mut rows,
+                opt.into_nested(),
+                union_variant_ctx(dict, t),
+                field.dtype(),
+            )
+        })
+        .collect();
+
+    let validity = validity.into_opt_validity();
+    if let Some(validity) = &validity {
+        let mut positions = ChildPositions::new(children[0].len());
+        let mut next = 0;
+        for (&t, is_valid) in types.iter().zip(validity.iter()) {
+            if !is_valid {
+                positions.push(None);
+            } else if t == 0 {
+                positions.push(Some(next));
+                next += 1;
+            }
+        }
+        children[0] = gather_child(children[0].as_ref(), positions);
+    }
+
+    LargeUnionArray::new_unchecked(
+        dtype.clone(),
+        types.into(),
+        offsets.into(),
+        children,
+        validity,
+    )
 }

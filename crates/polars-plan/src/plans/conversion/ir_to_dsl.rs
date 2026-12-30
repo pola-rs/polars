@@ -2,24 +2,66 @@ use polars_utils::format_pl_smallstr;
 
 use super::*;
 
-/// converts a node from the AExpr arena to Expr
-#[recursive]
+/// Converts a node from the AExpr arena to Expr.
 pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
+    node_to_expr_rec(node, expr_arena, &Scope::Root)
+}
+
+// Pushdown can rewrite an input without changing the name a body reads it by.
+// Resolve each input in the enclosing scope, not the body that reads it.
+enum Scope<'a> {
+    Root,
+    Eval(&'a [ExprIR], &'a Scope<'a>),
+    #[cfg(feature = "dtype-union")]
+    UnionMatch(&'a [(UnionMatchCapture, Node)], &'a Scope<'a>),
+}
+
+#[recursive]
+fn node_to_expr_rec(node: Node, expr_arena: &Arena<AExpr>, scope: &Scope<'_>) -> Expr {
+    let recurse = |n| node_to_expr_rec(n, expr_arena, scope);
+    let exprs = |input: Vec<ExprIR>| {
+        input
+            .into_iter()
+            .map(|e| e.to_expr_with(expr_arena, recurse))
+            .collect()
+    };
     let expr = expr_arena.get(node).clone();
 
     match expr {
         AExpr::Element => Expr::Element,
         AExpr::Explode { expr, options } => Expr::Explode {
-            input: Arc::new(node_to_expr(expr, expr_arena)),
+            input: Arc::new(recurse(expr)),
             options,
         },
         AExpr::Column(a) => Expr::Column(a),
+        AExpr::EvalColumn(name) => {
+            if let Scope::Eval(columns, outer) = scope
+                && let Some(input) = columns.iter().find(|c| c.output_name() == &name)
+            {
+                return input.to_expr_with(expr_arena, |n| node_to_expr_rec(n, expr_arena, outer));
+            }
+            Expr::Column(name)
+        },
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(capture) => {
+            let Scope::UnionMatch(inputs, outer) = scope else {
+                return capture.to_expr();
+            };
+            let &(_, input) = inputs.iter().find(|(c, _)| c == &capture).unwrap();
+            let resolve = |n| node_to_expr_rec(n, expr_arena, outer);
+            match capture {
+                UnionMatchCapture::Column(name) => {
+                    ExprIR::new(input, OutputName::Alias(name)).to_expr_with(expr_arena, resolve)
+                },
+                _ => resolve(input),
+            }
+        },
         #[cfg(feature = "dtype-struct")]
         AExpr::StructField(a) => Expr::Field(Arc::new([a])),
         AExpr::Literal(s) => Expr::Literal(s),
         AExpr::BinaryExpr { left, op, right } => {
-            let l = node_to_expr(left, expr_arena);
-            let r = node_to_expr(right, expr_arena);
+            let l = recurse(left);
+            let r = recurse(right);
             Expr::BinaryExpr {
                 left: Arc::new(l),
                 op,
@@ -31,7 +73,7 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             dtype,
             options: strict,
         } => {
-            let exp = node_to_expr(expr, expr_arena);
+            let exp = recurse(expr);
             Expr::Cast {
                 expr: Arc::new(exp),
                 dtype: dtype.into(),
@@ -39,7 +81,7 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             }
         },
         AExpr::Sort { expr, options } => {
-            let exp = node_to_expr(expr, expr_arena);
+            let exp = recurse(expr);
             Expr::Sort {
                 expr: Arc::new(exp),
                 options,
@@ -51,8 +93,8 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             returns_scalar,
             null_on_oob,
         } => {
-            let expr = node_to_expr(expr, expr_arena);
-            let idx = node_to_expr(idx, expr_arena);
+            let expr = recurse(expr);
+            let idx = recurse(idx);
             Expr::Gather {
                 expr: Arc::new(expr),
                 idx: Arc::new(idx),
@@ -65,11 +107,8 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             by,
             sort_options,
         } => {
-            let expr = node_to_expr(expr, expr_arena);
-            let by = by
-                .iter()
-                .map(|node| node_to_expr(*node, expr_arena))
-                .collect();
+            let expr = recurse(expr);
+            let by = by.into_iter().map(recurse).collect();
             Expr::SortBy {
                 expr: Arc::new(expr),
                 by,
@@ -77,8 +116,8 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             }
         },
         AExpr::Filter { input, by } => {
-            let input = node_to_expr(input, expr_arena);
-            let by = node_to_expr(by, expr_arena);
+            let input = recurse(input);
+            let by = recurse(by);
             Expr::Filter {
                 input: Arc::new(input),
                 by: Arc::new(by),
@@ -88,56 +127,47 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             IRAggExpr::Min {
                 input,
                 propagate_nans,
+                propagate_nulls,
             } => {
-                let exp = node_to_expr(input, expr_arena);
-                AggExpr::Min {
-                    input: Arc::new(exp),
+                let exp = recurse(input);
+                let agg = AggExpr::Min {
+                    input: Arc::new(exp.clone()),
                     propagate_nans,
                 }
-                .into()
+                .into();
+                if propagate_nulls {
+                    null_if_has_nulls(exp, agg)
+                } else {
+                    agg
+                }
             },
             IRAggExpr::Max {
                 input,
                 propagate_nans,
+                propagate_nulls,
             } => {
-                let exp = node_to_expr(input, expr_arena);
-                AggExpr::Max {
-                    input: Arc::new(exp),
+                let exp = recurse(input);
+                let agg = AggExpr::Max {
+                    input: Arc::new(exp.clone()),
                     propagate_nans,
                 }
-                .into()
+                .into();
+                if propagate_nulls {
+                    null_if_has_nulls(exp, agg)
+                } else {
+                    agg
+                }
             },
 
-            IRAggExpr::Mean(expr) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::Mean(Arc::new(exp)).into()
-            },
-            IRAggExpr::Median(expr) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::Median(Arc::new(exp)).into()
-            },
-            IRAggExpr::NUnique(expr) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::NUnique(Arc::new(exp)).into()
-            },
-            IRAggExpr::First(expr) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::First(Arc::new(exp)).into()
-            },
-            IRAggExpr::FirstNonNull(expr) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::FirstNonNull(Arc::new(exp)).into()
-            },
-            IRAggExpr::Last(expr) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::Last(Arc::new(exp)).into()
-            },
-            IRAggExpr::LastNonNull(expr) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::LastNonNull(Arc::new(exp)).into()
-            },
+            IRAggExpr::Mean(expr) => AggExpr::Mean(Arc::new(recurse(expr))).into(),
+            IRAggExpr::Median(expr) => AggExpr::Median(Arc::new(recurse(expr))).into(),
+            IRAggExpr::NUnique(expr) => AggExpr::NUnique(Arc::new(recurse(expr))).into(),
+            IRAggExpr::First(expr) => AggExpr::First(Arc::new(recurse(expr))).into(),
+            IRAggExpr::FirstNonNull(expr) => AggExpr::FirstNonNull(Arc::new(recurse(expr))).into(),
+            IRAggExpr::Last(expr) => AggExpr::Last(Arc::new(recurse(expr))).into(),
+            IRAggExpr::LastNonNull(expr) => AggExpr::LastNonNull(Arc::new(recurse(expr))).into(),
             IRAggExpr::Item { input, allow_empty } => {
-                let exp = node_to_expr(input, expr_arena);
+                let exp = recurse(input);
                 AggExpr::Item {
                     input: Arc::new(exp),
                     allow_empty,
@@ -148,7 +178,7 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
                 input,
                 maintain_order,
             } => {
-                let exp = node_to_expr(input, expr_arena);
+                let exp = recurse(input);
                 AggExpr::Implode {
                     input: Arc::new(exp),
                     maintain_order,
@@ -159,7 +189,7 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
                 input,
                 null_on_empty,
             } => {
-                let exp = node_to_expr(input, expr_arena);
+                let exp = recurse(input);
                 if null_on_empty {
                     when(exp.clone().count().gt(lit(0)))
                         .then(exp.sum())
@@ -168,19 +198,13 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
                     exp.sum()
                 }
             },
-            IRAggExpr::Std(expr, ddof) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::Std(Arc::new(exp), ddof).into()
-            },
-            IRAggExpr::Var(expr, ddof) => {
-                let exp = node_to_expr(expr, expr_arena);
-                AggExpr::Var(Arc::new(exp), ddof).into()
-            },
+            IRAggExpr::Std(expr, ddof) => AggExpr::Std(Arc::new(recurse(expr)), ddof).into(),
+            IRAggExpr::Var(expr, ddof) => AggExpr::Var(Arc::new(recurse(expr)), ddof).into(),
             IRAggExpr::Count {
                 input,
                 include_nulls,
             } => {
-                let input = node_to_expr(input, expr_arena);
+                let input = recurse(input);
                 AggExpr::Count {
                     input: Arc::new(input),
                     include_nulls,
@@ -193,9 +217,9 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             truthy,
             falsy,
         } => {
-            let p = node_to_expr(predicate, expr_arena);
-            let t = node_to_expr(truthy, expr_arena);
-            let f = node_to_expr(falsy, expr_arena);
+            let p = recurse(predicate);
+            let t = recurse(truthy);
+            let f = recurse(falsy);
 
             Expr::Ternary {
                 predicate: Arc::new(p),
@@ -208,7 +232,7 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             fmt_str,
             function: _,
         } => {
-            let inputs = expr_irs_to_exprs(input.clone(), expr_arena);
+            let inputs = exprs(input);
             Expr::Display {
                 inputs,
                 fmt_str: fmt_str.clone(),
@@ -219,8 +243,9 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             function,
             options,
             fmt_str,
+            output_field: _,
         } => Expr::AnonymousFunction {
-            input: expr_irs_to_exprs(input, expr_arena),
+            input: exprs(input),
             function,
             options,
             fmt_str,
@@ -229,10 +254,15 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             expr,
             evaluation,
             variant,
-        } => Expr::Eval {
-            expr: Arc::new(node_to_expr(expr, expr_arena)),
-            evaluation: Arc::new(node_to_expr(evaluation, expr_arena)),
-            variant,
+            columns,
+        } => {
+            let evaluation =
+                node_to_expr_rec(evaluation, expr_arena, &Scope::Eval(&columns, scope));
+            Expr::Eval {
+                expr: Arc::new(recurse(expr)),
+                evaluation: Arc::new(evaluation),
+                variant,
+            }
         },
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval {
@@ -240,16 +270,35 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             evaluation,
             variant,
         } => Expr::StructEval {
-            expr: Arc::new(node_to_expr(expr, expr_arena)),
-            evaluation: expr_irs_to_exprs(evaluation, expr_arena),
+            expr: Arc::new(recurse(expr)),
+            evaluation: exprs(evaluation),
             variant,
+        },
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch {
+            expr,
+            names,
+            arms,
+            default,
+            inputs,
+        } => {
+            let scope = Scope::UnionMatch(&inputs, scope);
+            let branch = |n| node_to_expr_rec(n, expr_arena, &scope);
+            Expr::UnionMatch {
+                expr: Arc::new(recurse(expr)),
+                arms: names
+                    .into_iter()
+                    .zip(arms.into_iter().map(branch))
+                    .collect(),
+                default: default.map(branch).map(Arc::new),
+            }
         },
         AExpr::Function {
             input,
             function,
             options: _,
         } => {
-            let input = expr_irs_to_exprs(input, expr_arena);
+            let input = exprs(input);
             ir_function_to_dsl(input, function)
         },
         #[cfg(feature = "dynamic_group_by")]
@@ -260,8 +309,8 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             offset,
             closed_window,
         } => {
-            let function = Arc::new(node_to_expr(function, expr_arena));
-            let index_column = Arc::new(node_to_expr(index_column, expr_arena));
+            let function = Arc::new(recurse(function));
+            let index_column = Arc::new(recurse(index_column));
             Expr::Rolling {
                 function,
                 index_column,
@@ -275,16 +324,17 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             partition_by,
             order_by,
             mapping,
+            may_reorder,
         } => {
-            let function = Arc::new(node_to_expr(function, expr_arena));
-            let partition_by = nodes_to_exprs(&partition_by, expr_arena);
-            let order_by =
-                order_by.map(|(n, options)| (Arc::new(node_to_expr(n, expr_arena)), options));
+            let function = Arc::new(recurse(function));
+            let partition_by = partition_by.into_iter().map(recurse).collect();
+            let order_by = order_by.map(|(n, options)| (Arc::new(recurse(n)), options));
             Expr::Over {
                 function,
                 partition_by,
                 order_by,
                 mapping,
+                may_reorder,
             }
         },
         AExpr::Slice {
@@ -292,16 +342,31 @@ pub fn node_to_expr(node: Node, expr_arena: &Arena<AExpr>) -> Expr {
             offset,
             length,
         } => Expr::Slice {
-            input: Arc::new(node_to_expr(input, expr_arena)),
-            offset: Arc::new(node_to_expr(offset, expr_arena)),
-            length: Arc::new(node_to_expr(length, expr_arena)),
+            input: Arc::new(recurse(input)),
+            offset: Arc::new(recurse(offset)),
+            length: Arc::new(recurse(length)),
         },
         AExpr::Len => Expr::Len,
     }
 }
 
-fn nodes_to_exprs(nodes: &[Node], expr_arena: &Arena<AExpr>) -> Vec<Expr> {
-    nodes.iter().map(|n| node_to_expr(*n, expr_arena)).collect()
+fn null_if_has_nulls(input: Expr, agg: Expr) -> Expr {
+    when(input.has_nulls())
+        .then(lit(LiteralValue::untyped_null()))
+        .otherwise(agg)
+}
+
+fn total_min_max_by_to_dsl(input: Vec<Expr>, nulls_largest: bool, is_max: bool) -> Expr {
+    let [expr, by] = <[Expr; 2]>::try_from(input).unwrap();
+    let sorted = expr.sort_by(
+        [by],
+        SortMultipleOptions::default().with_nulls_last(nulls_largest),
+    );
+    if is_max {
+        sorted.last()
+    } else {
+        sorted.first()
+    }
 }
 
 pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
@@ -350,6 +415,17 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
                 IB::Contains => B::Contains,
                 IB::StartsWith => B::StartsWith,
                 IB::EndsWith => B::EndsWith,
+                IB::Find => B::Find,
+                #[cfg(feature = "find_many")]
+                IB::FindMany {
+                    ascii_case_insensitive,
+                    overlapping,
+                    leftmost,
+                } => B::FindMany {
+                    ascii_case_insensitive,
+                    overlapping,
+                    leftmost,
+                },
                 #[cfg(feature = "binary_encoding")]
                 IB::HexDecode(v) => B::HexDecode(v),
                 #[cfg(feature = "binary_encoding")]
@@ -399,6 +475,15 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
                 IM::Get { .. } => M::Get,
             })
         },
+        #[cfg(feature = "dtype-union")]
+        IF::UnionExpr(f) => F::UnionExpr(match f {
+            IRUnionFunction::Tag => UnionFunction::Tag,
+            IRUnionFunction::Field(name) => UnionFunction::Field(name),
+            IRUnionFunction::Value { dtype, variant } => UnionFunction::Value {
+                variant,
+                dtype: Some(DataTypeExpr::Literal(dtype)),
+            },
+        }),
         #[cfg(feature = "dtype-extension")]
         IF::Extension(f) => {
             use ExtensionFunction as E;
@@ -467,7 +552,15 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
             use IRStringFunction as IB;
             use StringFunction as B;
             F::StringExpr(match f {
-                IB::Format { format, insertions } => B::Format { format, insertions },
+                IB::Format {
+                    format,
+                    insertions,
+                    specs,
+                } => B::Format {
+                    format,
+                    insertions,
+                    specs,
+                },
                 #[cfg(feature = "concat_str")]
                 IB::ConcatHorizontal {
                     delimiter,
@@ -498,6 +591,8 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
                 IB::ToInteger { dtype, strict } => B::ToInteger { dtype, strict },
                 IB::LenBytes => B::LenBytes,
                 IB::LenChars => B::LenChars,
+                IB::FromCodePoint => B::FromCodePoint,
+                IB::ToCodePoint => B::ToCodePoint,
                 IB::Lowercase => B::Lowercase,
                 #[cfg(feature = "extract_jsonpath")]
                 IB::JsonDecode(dtype) => B::JsonDecode(dtype.into()),
@@ -665,6 +760,7 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
                     B::ReplaceTimeZone(time_zone, non_existent)
                 },
                 IB::Combine(time_unit) => B::Combine(time_unit),
+                IB::DateDiff(unit) => B::DateDiff(unit),
                 IB::DatetimeFunction {
                     time_unit,
                     time_zone,
@@ -773,12 +869,17 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         },
         #[cfg(feature = "row_hash")]
         IF::Hash(seed) => F::Hash(seed),
+        IF::Mm3Hash => F::Mm3Hash,
         #[cfg(feature = "arg_where")]
         IF::ArgWhere => F::ArgWhere,
         #[cfg(feature = "index_of")]
         IF::IndexOf => F::IndexOf,
         #[cfg(feature = "search_sorted")]
-        IF::SearchSorted { side, descending } => F::SearchSorted { side, descending },
+        IF::SearchSorted {
+            side,
+            descending,
+            returns_scalar: _,
+        } => F::SearchSorted { side, descending },
         #[cfg(feature = "range")]
         IF::Range(f) => {
             use IRRangeFunction as IR;
@@ -958,8 +1059,18 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
             descending,
             nulls_last,
         },
-        IF::MinBy => F::MinBy,
-        IF::MaxBy => F::MaxBy,
+        IF::MinBy {
+            order: MinMaxByOrder::SkipNulls,
+        } => F::MinBy,
+        IF::MaxBy {
+            order: MinMaxByOrder::SkipNulls,
+        } => F::MaxBy,
+        IF::MinBy {
+            order: MinMaxByOrder::Total { nulls_largest },
+        } => return total_min_max_by_to_dsl(input, nulls_largest, false),
+        IF::MaxBy {
+            order: MinMaxByOrder::Total { nulls_largest },
+        } => return total_min_max_by_to_dsl(input, nulls_largest, true),
         IF::Product => F::Product,
         #[cfg(feature = "rank")]
         IF::Rank { options, seed } => F::Rank { options, seed },
@@ -1019,7 +1130,15 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         #[cfg(feature = "log")]
         IF::Entropy { base, normalize } => F::Entropy { base, normalize },
         #[cfg(feature = "log")]
+        IF::XLogY { base } => F::XLogY { base },
+        #[cfg(feature = "log")]
         IF::Log => F::Log,
+        #[cfg(feature = "log")]
+        IF::Ln => F::Ln,
+        #[cfg(feature = "log")]
+        IF::Log2 => F::Log2,
+        #[cfg(feature = "log")]
+        IF::Log10 => F::Log10,
         #[cfg(feature = "log")]
         IF::Log1p => F::Log1p,
         #[cfg(feature = "log")]
@@ -1034,6 +1153,7 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         #[cfg(feature = "dtype-decimal")]
         IF::DecimalArith { op, scale } => F::DecimalArith { op, scale },
         IF::TruncArith(op) => F::TruncArith(op),
+        IF::RaiseError => F::RaiseError,
         #[cfg(feature = "round_series")]
         IF::RoundSF { digits } => F::RoundSF { digits },
         #[cfg(feature = "round_series")]
@@ -1232,12 +1352,33 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         IF::Reinterpret(dtype) => F::Reinterpret(None, Some(dtype)),
         IF::ExtendConstant => F::ExtendConstant,
 
-        IF::RowEncode(_, v) => F::RowEncode(v),
+        IF::RowEncode {
+            dtypes: _,
+            variant,
+            output,
+            encode_nulls,
+            propagate_nulls,
+        } => F::RowEncode {
+            variant,
+            output,
+            encode_nulls,
+            propagate_nulls,
+        },
         #[cfg(feature = "dtype-struct")]
-        IF::RowDecode(fs, v) => F::RowDecode(
-            fs.into_iter().map(|f| (f.name, f.dtype.into())).collect(),
-            v,
-        ),
+        IF::RowDecode {
+            fields,
+            variant,
+            output,
+            encode_nulls,
+        } => F::RowDecode {
+            fields: fields
+                .into_iter()
+                .map(|f| (f.name, f.dtype.into()))
+                .collect(),
+            variant,
+            output,
+            encode_nulls,
+        },
         IF::DynamicPred { pred, .. } | IF::DynamicSkipBatch { pred } => {
             return Expr::Display {
                 inputs: input,

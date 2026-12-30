@@ -505,6 +505,28 @@ def test_concat_horizontal_zero_width_height_mismatch_26876() -> None:
         q.collect()
 
 
+@pytest.mark.may_fail_cloud  # reason: non-pure map_batches
+def test_concat_horizontal_streaming_stops_on_height_mismatch(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "1")
+    height = 32 * pl.thread_pool_size()
+    batch_heights: list[int] = []
+
+    def record_height(batch: pl.DataFrame) -> pl.DataFrame:
+        batch_heights.append(batch.height)
+        return batch
+
+    short = pl.LazyFrame({"a": [1]})
+    long = pl.LazyFrame({"b": range(height)}).map_batches(
+        record_height, streamable=True
+    )
+    with pytest.raises(ShapeError):
+        pl.concat([short, long], how="horizontal").collect(engine="streaming")
+
+    assert sum(batch_heights) < height
+
+
 def test_concat_horizontal_lazy_strict_raises_shape_error_27415(
     plmonkeypatch: PlMonkeyPatch,
 ) -> None:
@@ -614,3 +636,9 @@ def test_concat_horizontal_strict_pruned_input_before_cache(
     q = pl.concat([inner, shared.select("b")], how="horizontal_extend")
 
     assert_frame_equal(q.collect(), pl.DataFrame({"a": [1], "b": [2]}))
+
+
+@pytest.mark.parametrize("how", ["horizontal", "horizontal_extend"])
+def test_concat_horizontal_empty_frame_without_columns(how: ConcatMethod) -> None:
+    lf = pl.concat([pl.LazyFrame(height=0), pl.LazyFrame(height=1)], how=how)
+    assert lf.select(pl.len()).collect().item() == 1

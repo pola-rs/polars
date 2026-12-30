@@ -8,7 +8,7 @@ use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
 use polars_io::metrics::IOMetrics;
-use polars_io::utils::byte_source::{self, DynByteSourceBuilder, FileReadContext};
+use polars_io::utils::byte_source::{DynByteSourceBuilder, FileReadContext};
 use polars_plan::dsl::ScanSource;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
@@ -19,11 +19,14 @@ use crate::nodes::io_sources::multi_scan::reader_interface::capabilities::Reader
 use crate::nodes::io_sources::ndjson::NDJsonFileReader;
 use crate::nodes::io_sources::ndjson::builder::ndjson_reader_capabilities;
 use crate::nodes::io_sources::ndjson::chunk_reader::ChunkReaderBuilder;
+use crate::nodes::io_sources::shared::file_init::CLOUD_PRE_INIT_LIMIT;
 
 pub struct LineReaderBuilder {
     pub prefetch_limit: RelaxedCell<usize>,
     pub prefetch_semaphore: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
+    /// Read-ahead carried across the scan's files, see `ChunkPrefetchSync::progressive_carry`.
+    pub progressive_carry: Arc<std::sync::atomic::AtomicUsize>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
     pub task_metrics: std::sync::OnceLock<Arc<TaskMetricAggregator>>,
     pub file_read_context: std::sync::OnceLock<FileReadContext>,
@@ -84,6 +87,10 @@ impl FileReaderBuilder for LineReaderBuilder {
         self.io_metrics.set(io_metrics).ok().unwrap()
     }
 
+    fn preferred_remote_pre_init(&self) -> Option<usize> {
+        Some(CLOUD_PRE_INIT_LIMIT)
+    }
+
     fn build_file_reader(
         &self,
         source: ScanSource,
@@ -91,7 +98,7 @@ impl FileReaderBuilder for LineReaderBuilder {
         _scan_source_idx: usize,
     ) -> PolarsResult<Box<dyn FileReader>> {
         use crate::metrics::OptIOMetrics;
-        use crate::nodes::io_sources::ndjson::ChunkPrefetchSync;
+        use crate::nodes::io_sources::shared::file_init::ChunkPrefetchSync;
 
         let scan_source = source;
         let chunk_reader_builder = ChunkReaderBuilder::Lines;
@@ -107,28 +114,9 @@ impl FileReaderBuilder for LineReaderBuilder {
             } else if scan_source.is_buffer() {
                 DynByteSourceBuilder::Mmap
             } else {
-                let read_context = self.file_read_context.get_or_init(|| {
-                    let cfg = polars_config::config();
-                    let enable_o_direct = cfg.direct_io();
-                    let concurrency = cfg.file_read_concurrency().max(1) as usize;
-                    let fadv = cfg.file_posix_fadv();
-
-                    if verbose {
-                        eprintln!(
-                            "[LineReaderBuilder]: file read_context as configured: \
-                                read_concurrency: {concurrency}, \
-                                posix_fadv: {fadv}, \
-                                o_direct: {enable_o_direct}"
-                        );
-                    }
-
-                    FileReadContext {
-                        enable_o_direct,
-                        concurrency,
-                        permits: byte_source::global_read_permits(),
-                        advice: fadv,
-                    }
-                });
+                let read_context = self
+                    .file_read_context
+                    .get_or_init(|| FileReadContext::from_config("LineReaderBuilder"));
                 DynByteSourceBuilder::FilePread(read_context.clone())
             };
 
@@ -144,6 +132,7 @@ impl FileReaderBuilder for LineReaderBuilder {
                 prefetch_limit: self.prefetch_limit.load(),
                 prefetch_semaphore: Arc::clone(self.prefetch_semaphore.get().unwrap()),
                 shared_prefetch_wait_group_slot: Arc::clone(&self.shared_prefetch_wait_group_slot),
+                progressive_carry: Arc::clone(&self.progressive_carry),
                 prev_all_spawned: None,
                 current_all_spawned: None,
             },

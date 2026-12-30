@@ -1,11 +1,10 @@
 from collections import OrderedDict
 import os
-from typing import List, Optional, Set
+from typing import Any, List, Optional, Set
 import yaml
 import logging
 
-
-from mkdocs_macros.plugin import MacrosPlugin
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 # Supported Languages and their metadata
 LANGUAGES = OrderedDict(
@@ -26,6 +25,15 @@ LANGUAGES = OrderedDict(
 # Load all links to reference docs
 with open("docs/source/_build/API_REFERENCE_LINKS.yml", "r") as f:
     API_REFERENCE_LINKS = yaml.load(f, Loader=yaml.CLoader)
+
+# Downloaded with the GeoPolars guides by `fetch_geo.sh`
+GEO_API_REFERENCE_LINKS = "docs/source/_build/API_REFERENCE_LINKS.geo.yml"
+if os.path.exists(GEO_API_REFERENCE_LINKS):
+    with open(GEO_API_REFERENCE_LINKS, "r") as f:
+        for language, geo_links in yaml.load(f, Loader=yaml.CLoader).items():
+            # Polars links win on a name clash
+            polars_links = API_REFERENCE_LINKS.get(language, {})
+            API_REFERENCE_LINKS[language] = geo_links | polars_links
 
 
 def create_feature_flag_link(feature_name: str) -> str:
@@ -74,7 +82,7 @@ def create_api_function_link(language: str, function_key: str) -> Optional[str]:
         function_key (str): Key to the specific function
 
     Returns:
-        str: If the function is found than the link else None
+        str: If the function is found then the link else None
     """
     info = API_REFERENCE_LINKS.get(language, {}).get(function_key)
 
@@ -107,7 +115,7 @@ def code_tab(
         api_functions (List[str]): List of api functions which should be linked
 
     Returns:
-        str: A markdown formatted string represented a single tab
+        str: A markdown formatted string representing a single tab
     """
     language = language_info["code_name"]
 
@@ -124,7 +132,7 @@ def code_tab(
     snippets_file_name = f"{base_path}:{section}" if section else f"{base_path}"
 
     # See Content Tabs for details https://squidfunk.github.io/mkdocs-material/reference/content-tabs/
-    return f"""=== \":fontawesome-brands-{language_info['icon_name']}: {language_info['display_name']}\"
+    return f"""=== \":fontawesome-brands-{language_info["icon_name"]}: {language_info["display_name"]}\"
     {language_headers}
     ```{language}
     --8<-- \"{snippets_file_name}\"
@@ -132,7 +140,7 @@ def code_tab(
     """
 
 
-def define_env(env: MacrosPlugin) -> None:
+def define_env(env: Any) -> None:
     @env.macro
     def code_header(
         language: str, section: str = [], api_functions: List[str] = []
@@ -151,7 +159,7 @@ def define_env(env: MacrosPlugin) -> None:
             if (link := create_api_function_link(language, f))
         ]
         language_headers = " ·".join(api_functions + feature_flags_links)
-        return f"""=== \":fontawesome-brands-{language_info['icon_name']}: {language_info['display_name']}\"
+        return f"""=== \":fontawesome-brands-{language_info["icon_name"]}: {language_info["display_name"]}\"
     {language_headers}"""
 
     @env.macro

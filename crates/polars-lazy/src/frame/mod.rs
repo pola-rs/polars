@@ -41,6 +41,7 @@ pub use polars_plan::frame::{AllowedOptimizations, OptFlags};
 use polars_plan::plans::ExecutionHooks;
 use polars_plan::prelude::ir_plan_to_description;
 use polars_utils::pl_str::PlSmallStr;
+use polars_utils::slice_enum::Slice;
 
 use crate::frame::cached_arenas::CachedArena;
 use crate::prelude::*;
@@ -362,7 +363,7 @@ impl LazyFrame {
             by_exprs,
             sort_options.with_order_reversed().with_nulls_last(true),
         )
-        .slice(0, k)
+        .slice(Slice::head(k as usize))
     }
 
     pub fn bottom_k<E: AsRef<[Expr]>>(
@@ -373,7 +374,7 @@ impl LazyFrame {
     ) -> Self {
         // this will optimize to bottom-k
         self.sort_by_exprs(by_exprs, sort_options.with_nulls_last(true))
-            .slice(0, k)
+            .slice(Slice::head(k as usize))
     }
 
     /// Reverse the `DataFrame` from top to bottom.
@@ -612,11 +613,17 @@ impl LazyFrame {
     }
 
     // post_opt: A function that is called after optimization. This can be used to modify the IR jit.
+    //
+    // The plan is optimized as for the GPU engine, the one consumer of such callbacks
+    // (cudf-polars): it does not support every optimization (e.g. struct-field pruning, as it
+    // ignores the field selection of scans).
     pub fn _collect_post_opt<P>(self, post_opt: P) -> PolarsResult<DataFrame>
     where
         P: FnOnce(Node, &mut Arena<IR>, &mut Arena<AExpr>) -> PolarsResult<()>,
     {
-        let (mut state, mut physical_plan, _) = self.prepare_collect_post_opt(false, post_opt)?;
+        let (mut state, mut physical_plan, _) = self
+            .with_gpu(true)
+            .prepare_collect_post_opt(false, post_opt)?;
         physical_plan.execute(&mut state)
     }
 
@@ -637,7 +644,7 @@ impl LazyFrame {
             Engine::Streaming => Engine::Streaming,
             _ if std::env::var("POLARS_FORCE_STREAMING").as_deref() == Ok("1") => Engine::Streaming,
             Engine::Auto => {
-                if self.opt_state.eager() {
+                if self.opt_state.eager() || cfg!(not(feature = "streaming")) {
                     Engine::InMemory
                 } else {
                     Engine::Streaming
@@ -769,7 +776,7 @@ impl LazyFrame {
         let ldf = self.sink_batches(
             PlanCallback::new(move |df| {
                 // Stop if receiver has closed.
-                let send_result = send.send(Ok(df));
+                let send_result = send.send(Ok(Ok(df)));
                 Ok(send_result.is_err())
             }),
             maintain_order,
@@ -778,8 +785,11 @@ impl LazyFrame {
         let runner = move || {
             // We use spawn_blocking here as it has a high blocking thread pool limit.
             polars_core::runtime::ASYNC.spawn_blocking(move || {
-                if let Err(e) = ldf.collect_with_engine(engine) {
-                    runner_send.send(Err(e)).ok();
+                let run = std::panic::AssertUnwindSafe(|| ldf.collect_with_engine(engine));
+                match std::panic::catch_unwind(run) {
+                    Ok(Ok(_)) => {},
+                    Ok(Err(e)) => drop(runner_send.send(Ok(Err(e)))),
+                    Err(panic) => drop(runner_send.send(Err(panic))),
                 }
             });
         };
@@ -792,6 +802,23 @@ impl LazyFrame {
             collect_batches.start();
         }
         Ok(collect_batches)
+    }
+
+    /// Add an in-memory sink to the query plan. This does not execute the query.
+    ///
+    /// If `maintain_order` is false, collecting the query may return the rows in any order.
+    pub fn sink_memory(mut self, maintain_order: bool) -> PolarsResult<Self> {
+        polars_ensure!(
+            !matches!(self.logical_plan, DslPlan::Sink { .. }),
+            InvalidOperation: "cannot create a sink on top of another sink"
+        );
+
+        self.logical_plan = DslPlan::Sink {
+            input: Arc::new(self.logical_plan),
+            payload: SinkType::Memory { maintain_order },
+        };
+
+        Ok(self)
     }
 
     pub fn sink_batches(
@@ -1496,7 +1523,7 @@ impl LazyFrame {
     /// Match or evolve to a certain schema.
     pub fn match_to_schema(
         self,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
         per_column: Arc<[MatchToSchemaPerColumn]>,
         extra_columns: ExtraColumnsPolicy,
     ) -> LazyFrame {
@@ -1510,7 +1537,7 @@ impl LazyFrame {
 
     pub fn pipe_with_schema(
         self,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     ) -> Self {
         let opt_state = self.get_opt_state();
         let lp = self
@@ -1523,7 +1550,7 @@ impl LazyFrame {
     pub fn pipe_with_schemas(
         self,
         others: Vec<LazyFrame>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     ) -> Self {
         let opt_state = self.get_opt_state();
         let lp = self
@@ -1723,46 +1750,39 @@ impl LazyFrame {
         Self::from_logical_plan(lp, opt_state)
     }
 
-    /// Slice the DataFrame using an offset (starting row) and a length.
+    /// Slice the DataFrame.
     ///
-    /// If `offset` is negative, it is counted from the end of the DataFrame. For
-    /// instance, `lf.slice(-5, 3)` gets three rows, starting at the row fifth from the
-    /// end.
+    /// The slice is given as a [`Slice`] or as an `(offset, len)` tuple. A negative `offset`
+    /// counts from the end of the DataFrame: `lf.slice((-5i64, 3))` gets three rows, starting at
+    /// the row fifth from the end. [`Slice::skip`] gives a slice that runs to the end, or `None`
+    /// for an offset of 0.
     ///
-    /// If `offset` and `len` are such that the slice extends beyond the end of the
-    /// DataFrame, the portion between `offset` and the end will be returned. In this
-    /// case, the number of rows in the returned DataFrame will be less than `len`.
-    pub fn slice(self, offset: i64, len: IdxSize) -> LazyFrame {
+    /// If the slice extends beyond the end of the DataFrame, only the rows up to the end are
+    /// returned.
+    pub fn slice(self, slice: impl Into<Slice>) -> LazyFrame {
         let opt_state = self.get_opt_state();
-        let lp = self.get_plan_builder().slice(offset, len).build();
+        let lp = self.get_plan_builder().slice(slice.into()).build();
         Self::from_logical_plan(lp, opt_state)
     }
 
     /// Remove all the rows of the LazyFrame.
     pub fn clear(self) -> LazyFrame {
-        self.slice(0, 0)
+        self.slice(Slice::EMPTY)
     }
 
     /// Get the first row.
-    ///
-    /// Equivalent to `self.slice(0, 1)`.
     pub fn first(self) -> LazyFrame {
-        self.slice(0, 1)
+        self.slice(Slice::head(1))
     }
 
     /// Get the last row.
-    ///
-    /// Equivalent to `self.slice(-1, 1)`.
     pub fn last(self) -> LazyFrame {
-        self.slice(-1, 1)
+        self.slice(Slice::tail(1))
     }
 
     /// Get the last `n` rows.
-    ///
-    /// Equivalent to `self.slice(-(n as i64), n)`.
     pub fn tail(self, n: IdxSize) -> LazyFrame {
-        let neg_tail = -(n as i64);
-        self.slice(neg_tail, n)
+        self.slice(Slice::tail(n as usize))
     }
 
     #[cfg(feature = "pivot")]
@@ -1807,7 +1827,7 @@ impl LazyFrame {
 
     /// Limit the DataFrame to the first `n` rows.
     pub fn limit(self, n: IdxSize) -> LazyFrame {
-        self.slice(0, n)
+        self.slice(Slice::head(n as usize))
     }
 
     /// Apply a function/closure once the logical plan get executed.
@@ -1851,7 +1871,7 @@ impl LazyFrame {
         self,
         function: polars_utils::python_function::PythonFunction,
         optimizations: AllowedOptimizations,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         validate_output: bool,
     ) -> LazyFrame {
         let opt_state = self.get_opt_state();
@@ -2103,7 +2123,7 @@ impl LazyGroupBy {
     ///
     /// **It is not recommended that you use this as materializing the DataFrame is very
     /// expensive.**
-    pub fn apply(self, f: PlanCallback<DataFrame, DataFrame>, schema: SchemaRef) -> LazyFrame {
+    pub fn apply(self, f: PlanCallback<DataFrame, DataFrame>, schema: Arc<Schema>) -> LazyFrame {
         if !self.predicates.is_empty() {
             panic!("not yet implemented: `apply` cannot be used with `having` predicates");
         }
@@ -2440,7 +2460,8 @@ fn to_planned_query(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>)
 }
 
 pub struct CollectBatches {
-    recv: Receiver<PolarsResult<DataFrame>>,
+    /// Holds a panic of the query as `Err`. The query is complete only when it ends without one.
+    recv: Receiver<std::thread::Result<PolarsResult<DataFrame>>>,
     runner: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
@@ -2458,6 +2479,9 @@ impl Iterator for CollectBatches {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.start();
-        self.recv.recv().ok()
+        match self.recv.recv().ok()? {
+            Ok(batch) => Some(batch),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 }

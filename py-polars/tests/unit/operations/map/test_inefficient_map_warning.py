@@ -26,7 +26,7 @@ from polars.exceptions import PolarsInefficientMapWarning
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 MY_CONSTANT = 3
 MY_DICT = {0: "a", 1: "b", 2: "c", 3: "d", 4: "e"}
@@ -164,6 +164,7 @@ TEST_CASES = [
     ("e", "lambda x: math.log(x)", 'pl.col("e").log()', None),
     ("e", "lambda x: math.log10(x)", 'pl.col("e").log10()', None),
     ("e", "lambda x: math.log1p(x)", 'pl.col("e").log1p()', None),
+    ("e", "lambda x: math.log2(x)", 'pl.col("e").log2()', None),
     ("e", "lambda x: math.radians(x)", 'pl.col("e").radians()', None),
     ("e", "lambda x: math.sin(x)", 'pl.col("e").sin()', None),
     ("e", "lambda x: math.sinh(x)", 'pl.col("e").sinh()', None),
@@ -189,6 +190,7 @@ TEST_CASES = [
     ("e", "lambda x: np.log(x)", 'pl.col("e").log()', None),
     ("e", "lambda x: np.log10(x)", 'pl.col("e").log10()', None),
     ("e", "lambda x: np.log1p(x)", 'pl.col("e").log1p()', None),
+    ("e", "lambda x: np.log2(x)", 'pl.col("e").log2()', None),
     ("e", "lambda x: np.radians(x)", 'pl.col("e").radians()', None),
     ("a", "lambda x: np.sign(x)", 'pl.col("a").sign()', None),
     ("a", "lambda x: np.sin(x) + 1", 'pl.col("a").sin() + 1', None),
@@ -768,7 +770,7 @@ def test_string_containment_series_alias_matches_warning() -> None:
 
 
 def test_containment_suggestion_rechecks_captured_values() -> None:
-    values: Any = "abc"
+    values: str | list[str] | Iterator[str] = "abc"
     MY_STRING = ["a", "z"]  # shadows the module-level string
 
     def func(x: Any) -> bool:
@@ -788,7 +790,7 @@ def test_containment_suggestion_rechecks_captured_values() -> None:
     assert parser.to_expression("text") == (
         'pl.col("text").str.contains(values, literal=True)'
     )
-    values = 2
+    values = ["a"]
     assert parser.to_expression("text") is None
 
     parser = BytecodeParser(lambda x: x in MY_STRING, map_target="expr")

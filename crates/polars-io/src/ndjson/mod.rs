@@ -32,15 +32,20 @@ pub fn infer_schema<R: std::io::BufRead>(
         polars_bail!(ComputeError: "NDJSON line expected to contain JSON object: {dtype}");
     }
 
-    let schema = StructArray::get_fields(&dtype.to_arrow(CompatLevel::newest()))
+    StructArray::get_fields(&dtype.to_arrow(CompatLevel::newest()))
         .iter()
-        .map(Into::<Field>::into)
-        .collect();
-    Ok(schema)
+        .map(|f| Ok((f.name.clone(), DataType::from_arrow_field(f)?)))
+        .collect()
 }
 
 /// Count the number of rows. The slice passed must represent the entire file.
 /// This does not check if the lines are valid NDJSON - it assumes that is the case.
 pub fn count_rows(full_bytes: &[u8]) -> usize {
     json_lines(full_bytes).count()
+}
+
+/// Returns the length of the longest prefix of `bytes` that only holds complete rows, i.e. up to
+/// and including the last line break.
+pub fn complete_rows_len(bytes: &[u8]) -> usize {
+    memchr::memrchr(b'\n', bytes).map_or(0, |i| i + 1)
 }

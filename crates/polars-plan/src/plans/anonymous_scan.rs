@@ -8,8 +8,8 @@ use crate::dsl::Expr;
 pub struct AnonymousScanArgs {
     pub n_rows: Option<usize>,
     pub with_columns: Option<Arc<[PlSmallStr]>>,
-    pub schema: SchemaRef,
-    pub output_schema: Option<SchemaRef>,
+    pub schema: Arc<Schema>,
+    pub output_schema: Option<Arc<Schema>>,
     pub predicate: Option<Expr>,
 }
 
@@ -20,7 +20,7 @@ pub trait AnonymousScan: Send + Sync {
 
     /// function to supply the schema.
     /// Allows for an optional infer schema argument for data sources with dynamic schemas
-    fn schema(&self, _infer_schema_length: Option<usize>) -> PolarsResult<SchemaRef> {
+    fn schema(&self, _infer_schema_length: Option<usize>) -> PolarsResult<Arc<Schema>> {
         polars_bail!(ComputeError: "must supply either a schema or a schema function");
     }
     /// Specify if the scan provider should allow predicate pushdowns.

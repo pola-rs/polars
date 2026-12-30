@@ -709,3 +709,35 @@ fn test_join_non_equi_range() {
         "expected = {expected:?}\nactual={actual:?}"
     );
 }
+
+#[test]
+fn typed_null_query_param() {
+    // a null value acts as NULL, also when it has a type
+    let mut ctx = create_ctx();
+    let params = QueryParams::Positional(vec![Scalar::null(DataType::Int64)]);
+    let df = ctx
+        .execute_with_params("SELECT COUNT($1) AS n FROM df", &params)
+        .unwrap()
+        .collect()
+        .unwrap();
+    assert_eq!(df.column("n").unwrap().i64().unwrap().get(0), Some(0));
+}
+
+#[test]
+fn with_write_not_deferred() {
+    // Only a query that reads is deferred, so `execute` rejects these at once.
+    let mut ctx = create_ctx();
+    for (query, message) in [
+        (
+            "WITH a AS (SELECT 1 AS x) DELETE FROM df",
+            "DELETE does not support a WITH clause",
+        ),
+        (
+            "WITH a AS (SELECT 1 AS x) MERGE INTO df USING a ON df.a = a.x WHEN MATCHED THEN DELETE",
+            "WITH before MERGE is not yet supported",
+        ),
+    ] {
+        let err = ctx.execute(query).err().unwrap().to_string();
+        assert!(err.contains(message), "{query}: {err}");
+    }
+}

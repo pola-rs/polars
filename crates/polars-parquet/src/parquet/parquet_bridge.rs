@@ -370,11 +370,15 @@ pub enum PrimitiveLogicalType {
         is_adjusted_to_utc: bool,
     },
     Integer(IntegerType),
+    /// Parquet's `UNKNOWN` logical type: a column whose values are always `Null`.
     Unknown,
     Json,
     Bson,
     Uuid,
     Float16,
+    /// An unrecognised logical type (not the always-null `Unknown`);
+    /// the leaf is read as its physical type.
+    Unrecognized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -382,14 +386,23 @@ pub enum PrimitiveLogicalType {
 pub enum GroupLogicalType {
     Map,
     List,
+    /// An unrecognised logical type; the group is read as a plain struct.
+    Unrecognized,
 }
 
-impl From<GroupLogicalType> for ParquetLogicalType {
-    fn from(type_: GroupLogicalType) -> Self {
-        match type_ {
+impl TryFrom<GroupLogicalType> for ParquetLogicalType {
+    type Error = ParquetError;
+
+    fn try_from(type_: GroupLogicalType) -> Result<Self, Self::Error> {
+        Ok(match type_ {
             GroupLogicalType::Map => ParquetLogicalType::MAP(Default::default()),
             GroupLogicalType::List => ParquetLogicalType::LIST(Default::default()),
-        }
+            GroupLogicalType::Unrecognized => {
+                return Err(ParquetError::not_supported(
+                    "Cannot write an unrecognized logical type",
+                ));
+            },
+        })
     }
 }
 
@@ -471,9 +484,11 @@ impl TryFrom<ParquetLogicalType> for GroupLogicalType {
     }
 }
 
-impl From<PrimitiveLogicalType> for ParquetLogicalType {
-    fn from(type_: PrimitiveLogicalType) -> Self {
-        match type_ {
+impl TryFrom<PrimitiveLogicalType> for ParquetLogicalType {
+    type Error = ParquetError;
+
+    fn try_from(type_: PrimitiveLogicalType) -> Result<Self, Self::Error> {
+        Ok(match type_ {
             PrimitiveLogicalType::String => ParquetLogicalType::STRING(Default::default()),
             PrimitiveLogicalType::Enum => ParquetLogicalType::ENUM(Default::default()),
             PrimitiveLogicalType::Decimal(precision, scale) => {
@@ -509,7 +524,12 @@ impl From<PrimitiveLogicalType> for ParquetLogicalType {
             PrimitiveLogicalType::Bson => ParquetLogicalType::BSON(Default::default()),
             PrimitiveLogicalType::Uuid => ParquetLogicalType::UUID(Default::default()),
             PrimitiveLogicalType::Float16 => ParquetLogicalType::FLOAT16(Default::default()),
-        }
+            PrimitiveLogicalType::Unrecognized => {
+                return Err(ParquetError::not_supported(
+                    "Cannot write an unrecognized logical type",
+                ));
+            },
+        })
     }
 }
 
@@ -540,7 +560,7 @@ mod tests {
             Uuid,
         ];
         for a in a {
-            let c: ParquetLogicalType = a.into();
+            let c: ParquetLogicalType = a.try_into()?;
             let e: PrimitiveLogicalType = c.try_into()?;
             assert_eq!(e, a);
         }

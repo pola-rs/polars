@@ -222,6 +222,13 @@ def test_unique_with_bad_subset(
         df.unique(subset=subset)
 
 
+def test_unique_repeated_subset_column() -> None:
+    lf = pl.LazyFrame({"a": [1, 1, 2], "b": [1, 2, 3]})
+    q = lf.unique(subset=[pl.col("a"), pl.col("a")], keep="first", maintain_order=True)
+    out = q.collect(optimizations=pl.QueryOptFlags.none())
+    assert_frame_equal(out, pl.DataFrame({"a": [1, 2], "b": [1, 3]}))
+
+
 def test_categorical_unique_19409() -> None:
     df = pl.DataFrame({"x": [str(n % 50) for n in range(127)]}).cast(pl.Categorical)
     uniq = df.unique()

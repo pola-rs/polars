@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import decimal
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 from zoneinfo import ZoneInfo
 
@@ -61,12 +61,14 @@ from polars.datatypes import (
     UInt32,
     UInt64,
     UInt128,
+    Union,
 )
 from polars.testing.parametric.strategies._utils import flexhash
 from polars.testing.parametric.strategies.dtype import (
     _DEFAULT_ARRAY_WIDTH_LIMIT,
     _DEFAULT_ENUM_CATEGORIES_LIMIT,
     _DEFAULT_MAP_SIZE_LIMIT,
+    _union_kind,
 )
 
 if TYPE_CHECKING:
@@ -112,7 +114,7 @@ def floats(
     allow_nan: bool = True,
     allow_infinity: bool = True,
 ) -> SearchStrategy[float]:
-    """Create a strategy for generating integers."""
+    """Create a strategy for generating floats."""
     return st.floats(
         width=bit_width, allow_nan=allow_nan, allow_infinity=allow_infinity
     )
@@ -196,7 +198,7 @@ def datetimes(
         max_value=max_value,
         timezones=st.just(time_zone_info),
         allow_imaginary=False,
-    ).map(lambda dt: dt.astimezone(timezone.utc).replace(tzinfo=None))
+    ).map(lambda dt: dt.astimezone(UTC).replace(tzinfo=None))
 
 
 def durations(time_unit: TimeUnit = "us") -> SearchStrategy[timedelta]:
@@ -515,6 +517,19 @@ def data(
     elif dtype == Struct:
         fields = getattr(dtype, "fields", None) or [Field("f0", Null())]
         strategy = structs(fields, allow_null=allow_null, **kwargs)
+    elif dtype == Union:
+        fields = getattr(dtype, "fields", None) or []
+        if len({_union_kind(f.dtype) for f in fields}) < len(fields):
+            msg = (
+                f"cannot generate data for {dtype}: a Python value picks the variant"
+                " of its kind, so the variants must be of distinct kinds"
+            )
+            raise InvalidArgument(msg)
+        strategy = (
+            st.one_of([data(f.dtype, allow_null=allow_null, **kwargs) for f in fields])
+            if fields
+            else nulls()
+        )
     elif isinstance(dtype, BaseExtension):
         strategy = data(dtype.ext_storage(), allow_null=allow_null, **kwargs)
     else:

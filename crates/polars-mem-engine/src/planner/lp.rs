@@ -209,7 +209,7 @@ pub fn python_scan_predicate(
                 let mut convertible_nodes: Vec<Node> = vec![];
 
                 // Try converting all the nodes arena style
-                let pyarrow_predicate: Option<PythonObject> = Python::attach(
+                let pyarrow_predicate: Option<PythonObject> = polars_utils::python_stack::attach(
                     |py| -> PolarsResult<Option<PythonObject>> {
                         let pc = py.import("pyarrow.compute").map_err(
                             |e| polars_err!(ComputeError: "could not import pyarrow.compute: {}", e),
@@ -278,7 +278,7 @@ pub fn python_scan_predicate(
 
             verbose_print_sensitive(|| {
                 let predicate_pa_verbose_msg = match &options.predicate {
-                    PythonPredicate::PyArrow(p) => Python::attach(|py| {
+                    PythonPredicate::PyArrow(p) => polars_utils::python_stack::attach(|py| {
                         p.pyarrow_predicate
                             .bind(py)
                             .repr()
@@ -325,6 +325,17 @@ pub fn python_scan_predicate(
     Ok((predicate, predicate_serialized))
 }
 
+/// CSE adds its columns with a non-broadcasting `HStack`. If these columns can be
+/// shorter than the DataFrame, the DataFrame cannot be split by chunks.
+fn has_short_cse_input(input: Node, lp_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) -> bool {
+    match lp_arena.get(input) {
+        IR::HStack { exprs, options, .. } if !options.should_broadcast => {
+            !exprs.iter().all(|e| e.is_length_preserving(expr_arena))
+        },
+        _ => false,
+    }
+}
+
 #[recursive]
 fn create_physical_plan_impl(
     root: Node,
@@ -356,12 +367,27 @@ fn create_physical_plan_impl(
         };
     }
 
+    // A slice that wasn't pushed into a scan runs on the streaming engine with it, so that
+    // only the sliced rows are collected.
+    let slice_of_streaming_scan = matches!(
+        lp_arena.get(root),
+        IR::Slice { input, .. } if matches!(
+            lp_arena.get(*input),
+            IR::Scan { scan_type, .. } if matches!(
+                scan_type.as_ref(),
+                FileScanIR::ExternalReaderBuilder { .. }
+            )
+        )
+    );
+
     let logical_plan = if state.has_cache_parent
+        || slice_of_streaming_scan
         || matches!(
             lp_arena.get(root),
             IR::Scan { .. } // Needed for the streaming impl
                 | IR::Cache { .. } // Needed for plans branching from the same cache node
                 | IR::GroupBy { .. } // Needed for the streaming impl
+                | IR::Recursive { .. } // Needed for the streaming impl
                 | IR::Sink { // Needed for the streaming impl
                     payload:
                         SinkTypeIR::File(_) | SinkTypeIR::Partitioned { .. },
@@ -386,7 +412,7 @@ fn create_physical_plan_impl(
             }))
         },
         Sink { input, payload } => match payload {
-            SinkTypeIR::Memory => Ok(Box::new(SinkExecutor {
+            SinkTypeIR::Memory { .. } => Ok(Box::new(SinkExecutor {
                 input: recurse!(input, state)?,
                 name: PlSmallStr::from_static("mem"),
                 f: Box::new(move |df, _state| Ok(Some(df))),
@@ -445,12 +471,17 @@ fn create_physical_plan_impl(
 
             Ok(Box::new(executors::HConcatExec { inputs, options }))
         },
-        Slice { input, offset, len } => {
+        Slice { .. } if slice_of_streaming_scan => {
+            get_streaming_executor_builder()(root, lp_arena, expr_arena)
+        },
+        Slice { input, slice } => {
             let input = recurse!(input, state)?;
-            Ok(Box::new(executors::SliceExec { input, offset, len }))
+            Ok(Box::new(executors::SliceExec { input, slice }))
         },
         Filter { input, predicate } => {
-            let streamable = is_elementwise_rec(predicate.node(), expr_arena);
+            // Only a predicate with the frame height can be evaluated per chunk.
+            let streamable = is_elementwise_rec(predicate.node(), expr_arena)
+                && predicate.is_length_preserving(expr_arena);
             let input_schema = lp_arena.get(input).schema(lp_arena).into_owned();
             let input = recurse!(input, state)?;
             let mut state = ExpressionConversionState::new(true);
@@ -492,6 +523,7 @@ fn create_physical_plan_impl(
                         expr_arena,
                         output_schema.as_ref().unwrap_or(&file_info.schema),
                         None, // hive_schema
+                        None, // file_path_col
                         &mut expr_conversion_state,
                         create_skip_batch_predicate,
                         false,
@@ -533,17 +565,18 @@ fn create_physical_plan_impl(
             ..
         } => {
             let input_schema = lp_arena.get(input).schema(lp_arena).into_owned();
+            let short_cse_input = has_short_cse_input(input, lp_arena, expr_arena);
             let input = recurse!(input, state)?;
             let mut state =
                 ExpressionConversionState::new(RAYON.current_num_threads() > expr.len());
             let phys_expr =
                 create_physical_expressions_from_irs(&expr, expr_arena, &input_schema, &mut state)?;
 
-            let allow_vertical_parallelism = options.should_broadcast && expr.iter().all(|e| is_elementwise_rec(e.node(), expr_arena))
-                // If all columns are literal we would get a 1 row per thread.
-                && !phys_expr.iter().all(|p| {
-                    p.is_literal()
-                });
+            let allow_vertical_parallelism = options.should_broadcast
+                && !short_cse_input
+                && expr.iter().all(|e| is_elementwise_rec(e.node(), expr_arena))
+                // Splitting by chunks keeps the height only if some column has the frame height.
+                && expr.iter().any(|e| e.is_length_preserving(expr_arena));
 
             Ok(Box::new(executors::ProjectionExec {
                 input,
@@ -579,7 +612,7 @@ fn create_physical_plan_impl(
             Ok(Box::new(executors::SortExec {
                 input,
                 by_column,
-                slice: slice.map(|t| (t.0, t.1)),
+                slice: slice.map(|(slice, _dp)| slice),
                 sort_options,
             }))
         },
@@ -797,9 +830,11 @@ fn create_physical_plan_impl(
             options,
         } => {
             let input_schema = lp_arena.get(input).schema(lp_arena).into_owned();
+            let short_cse_input = has_short_cse_input(input, lp_arena, expr_arena);
             let input = recurse!(input, state)?;
 
             let allow_vertical_parallelism = options.should_broadcast
+                && !short_cse_input
                 && exprs
                     .iter()
                     .all(|e| is_elementwise_rec(e.node(), expr_arena));
@@ -885,6 +920,9 @@ fn create_physical_plan_impl(
             Ok(Box::new(exec))
         },
         UnoptimizedDispatch { .. } => get_streaming_executor_builder()(root, lp_arena, expr_arena),
+        Recursive { .. } => get_streaming_executor_builder()(root, lp_arena, expr_arena),
+        // Only in the step of a `Recursive`, which runs on the streaming engine.
+        WorkingTableScan { .. } => unreachable!(),
         Resolver { resolved_ir, .. } => {
             let node = resolved_ir.expect("IR::Resolver not resolved at create_physical_plan_impl");
             recurse!(node, state)
@@ -918,11 +956,15 @@ mod tests {
 
         let left_sink = ir.add(IR::Sink {
             input: cache,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         });
         let right_sink = ir.add(IR::Sink {
             input: cache,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         });
 
         let _multiplan = create_multiple_physical_plans(

@@ -10,6 +10,7 @@ use polars_io::external_reader::ExternalReaderBuilder;
 use polars_io::ipc::IpcScanOptions;
 #[cfg(feature = "parquet")]
 use polars_io::parquet::read::ParquetOptions;
+use polars_utils::slice_enum::Slice;
 use polars_utils::unique_id::UniqueId;
 
 use crate::dsl::dsl_resolver::DslResolver;
@@ -150,6 +151,16 @@ impl DslBuilder {
         .into()
     }
 
+    pub fn scan_table(table: Arc<TableDataset>) -> DslBuilder {
+        DslPlan::Scan {
+            sources: ScanSources::default(),
+            unified_scan_args: Default::default(),
+            scan_type: Box::new(FileScanDsl::TableDataset { table }),
+            cached_ir: Default::default(),
+        }
+        .into()
+    }
+
     pub fn from_dsl_resolver(dsl_resolver: Arc<DslResolver>) -> DslBuilder {
         DslPlan::Resolver {
             resolver: dsl_resolver,
@@ -245,7 +256,7 @@ impl DslBuilder {
 
     pub fn match_to_schema(
         self,
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
         per_column: Arc<[MatchToSchemaPerColumn]>,
         extra_columns: ExtraColumnsPolicy,
     ) -> Self {
@@ -261,13 +272,14 @@ impl DslBuilder {
     pub fn pipe_with_schema(
         self,
         others: Vec<DslPlan>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
     ) -> Self {
         let mut input = vec![self.0];
         input.extend(others);
         DslPlan::PipeWithSchema {
             input: Arc::from(input),
             callback,
+            cached_output: Default::default(),
         }
         .into()
     }
@@ -297,7 +309,7 @@ impl DslBuilder {
         keys: Vec<Expr>,
         predicates: Vec<Expr>,
         aggs: E,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
         maintain_order: bool,
         #[cfg(feature = "dynamic_group_by")] dynamic_options: Option<DynamicGroupOptions>,
         #[cfg(feature = "dynamic_group_by")] rolling_options: Option<RollingGroupOptions>,
@@ -410,11 +422,10 @@ impl DslBuilder {
         .into()
     }
 
-    pub fn slice(self, offset: i64, len: IdxSize) -> Self {
+    pub fn slice(self, slice: Slice) -> Self {
         DslPlan::Slice {
             input: Arc::new(self.0),
-            offset,
-            len,
+            slice,
         }
         .into()
     }
@@ -468,7 +479,7 @@ impl DslBuilder {
         self,
         function: PythonFunction,
         optimizations: AllowedOptimizations,
-        schema: Option<SchemaRef>,
+        schema: Option<Arc<Schema>>,
         validate_output: bool,
     ) -> Self {
         DslPlan::MapFunction {

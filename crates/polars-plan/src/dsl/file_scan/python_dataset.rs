@@ -1,12 +1,12 @@
 use std::fmt::Debug;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use polars_core::error::PolarsResult;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
 
-use crate::dsl::DslPlan;
+use crate::dsl::{DslPlan, PruningFilterFn};
 use crate::plans::PyScanResolveThreadPool;
 
 /// This is for `polars-python` to inject so that the implementation can be done there:
@@ -19,7 +19,13 @@ pub struct PythonDatasetProviderVTable {
     pub schema: fn(
         dataset_object: &PythonObject,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
-    ) -> PolarsResult<SchemaRef>,
+    ) -> PolarsResult<Arc<Schema>>,
+
+    pub has_tight_statistics: fn(dataset_object: &PythonObject) -> PolarsResult<bool>,
+
+    /// Translates a filter to an Iceberg expression. `None` if the provider only takes PyArrow
+    /// code. No IO.
+    pub pruning_filter: fn(dataset_object: &PythonObject) -> PolarsResult<Option<PruningFilterFn>>,
 
     #[expect(clippy::type_complexity)]
     pub to_dataset_scan: fn(
@@ -28,7 +34,9 @@ pub struct PythonDatasetProviderVTable {
         limit: Option<usize>,
         projection: Option<&[PlSmallStr]>,
         filter_columns: Option<&[PlSmallStr]>,
+        statistics_columns: Option<&[PlSmallStr]>,
         pyarrow_predicate: Option<&str>,
+        table_filter: Option<&str>,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
     ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>>,
 }
@@ -59,20 +67,33 @@ impl PythonDatasetProvider {
     pub fn schema(
         &self,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
-    ) -> PolarsResult<SchemaRef> {
+    ) -> PolarsResult<Arc<Schema>> {
         (dataset_provider_vtable().unwrap().schema)(
             &self.dataset_object,
             py_scan_resolve_threadpool,
         )
     }
 
+    /// Whether the expansion may have tight statistics, to answer aggregates from. False for
+    /// providers that do not say.
+    pub fn has_tight_statistics(&self) -> PolarsResult<bool> {
+        (dataset_provider_vtable().unwrap().has_tight_statistics)(&self.dataset_object)
+    }
+
+    pub fn pruning_filter(&self) -> PolarsResult<Option<PruningFilterFn>> {
+        (dataset_provider_vtable().unwrap().pruning_filter)(&self.dataset_object)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn to_dataset_scan(
         &self,
         existing_resolved_version_key: Option<&str>,
         limit: Option<usize>,
         projection: Option<&[PlSmallStr]>,
         filter_columns: Option<&[PlSmallStr]>,
+        statistics_columns: Option<&[PlSmallStr]>,
         pyarrow_predicate: Option<&str>,
+        table_filter: Option<&str>,
         py_scan_resolve_threadpool: &PyScanResolveThreadPool,
     ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
         (dataset_provider_vtable().unwrap().to_dataset_scan)(
@@ -81,7 +102,9 @@ impl PythonDatasetProvider {
             limit,
             projection,
             filter_columns,
+            statistics_columns,
             pyarrow_predicate,
+            table_filter,
             py_scan_resolve_threadpool,
         )
     }

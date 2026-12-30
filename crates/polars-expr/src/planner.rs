@@ -1,10 +1,12 @@
 use polars_core::prelude::*;
-use polars_plan::constants::{get_literal_name, get_pl_element_name, get_pl_structfields_name};
+use polars_plan::constants::{get_literal_name, get_pl_structfields_name};
 use polars_plan::prelude::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use recursive::recursive;
 
-use crate::dispatch::{function_expr_to_groups_udf, function_expr_to_udf};
+use crate::dispatch::{
+    explode_groups_udf, function_expr_to_groups_udf, function_expr_to_udf, shift_groups_udf,
+};
 use crate::expressions as phys_expr;
 use crate::expressions::*;
 use crate::reduce::GroupedReduction;
@@ -28,7 +30,7 @@ fn ok_checker(_i: usize, _state: &ExpressionConversionState) -> PolarsResult<()>
 pub fn create_physical_expressions_from_irs(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>> {
     create_physical_expressions_check_state(exprs, expr_arena, schema, state, ok_checker)
@@ -37,7 +39,7 @@ pub fn create_physical_expressions_from_irs(
 pub(crate) fn create_physical_expressions_check_state<F>(
     exprs: &[ExprIR],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
     checker: F,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>>
@@ -59,7 +61,7 @@ where
 pub(crate) fn create_physical_expressions_from_nodes(
     exprs: &[Node],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>> {
     create_physical_expressions_from_nodes_check_state(exprs, expr_arena, schema, state, ok_checker)
@@ -68,7 +70,7 @@ pub(crate) fn create_physical_expressions_from_nodes(
 pub(crate) fn create_physical_expressions_from_nodes_check_state<F>(
     exprs: &[Node],
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     state: &mut ExpressionConversionState,
     checker: F,
 ) -> PolarsResult<Vec<Arc<dyn PhysicalExpr>>>
@@ -90,7 +92,7 @@ where
 #[derive(Copy, Clone)]
 pub struct ExpressionConversionState {
     // settings per context
-    // they remain activate between
+    // they remain active between
     // expressions
     pub allow_threading: bool,
     pub has_windows: bool,
@@ -129,7 +131,7 @@ impl ExpressionConversionState {
 pub fn create_physical_expr(
     expr_ir: &ExprIR,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Arc<dyn PhysicalExpr>> {
     let phys_expr = create_physical_expr_inner(expr_ir.node(), expr_arena, schema, state)?;
@@ -149,7 +151,7 @@ pub fn create_physical_expr(
 pub fn create_window_expr(
     expression: Node,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<WindowExpr> {
     let aexpr = expr_arena.get(expression);
@@ -158,6 +160,7 @@ pub fn create_window_expr(
         partition_by,
         order_by,
         mapping,
+        may_reorder: _,
     } = aexpr.clone()
     else {
         polars_bail!(InvalidOperation: "expected a window expression")
@@ -194,6 +197,11 @@ pub fn create_window_expr(
             apply_columns.push(PlSmallStr::from_static("len"))
         } else if has_aexpr(function, expr_arena, |e| matches!(e, AExpr::Element)) {
             apply_columns.push(PlSmallStr::from_static("element"))
+        } else if let Some((_, AExpr::EvalColumn(name))) = expr_arena
+            .iter(function)
+            .find(|(_, e)| matches!(e, AExpr::EvalColumn(_)))
+        {
+            apply_columns.push(name.clone())
         } else {
             let e = node_to_expr(function, expr_arena);
             polars_bail!(
@@ -247,7 +255,7 @@ pub fn create_window_expr(
 fn create_physical_expr_inner(
     expression: Node,
     expr_arena: &mut Arena<AExpr>,
-    schema: &SchemaRef, // Schema of the input.
+    schema: &Arc<Schema>, // Schema of the input.
     state: &mut ExpressionConversionState,
 ) -> PolarsResult<Arc<dyn PhysicalExpr>> {
     use AExpr::*;
@@ -314,6 +322,12 @@ fn create_physical_expr_inner(
             column.clone(),
             node_to_expr(expression, expr_arena),
             schema.clone(),
+        ))),
+        #[cfg(feature = "dtype-union")]
+        UnionMatchInput(_) => unreachable!("bound to a column when its `union.match` is planned"),
+        EvalColumn(column) => Ok(Arc::new(EvalColumnExpr::new(
+            column.clone(),
+            node_to_expr(expression, expr_arena),
         ))),
         Element => {
             let output_field = expr_arena
@@ -391,9 +405,20 @@ fn create_physical_expr_inner(
                 .to_field(&ToFieldContext::new(expr_arena, schema))?;
 
             let groupby = GroupByMethod::from(agg.clone());
+            let propagate_nulls = matches!(
+                agg,
+                IRAggExpr::Min {
+                    propagate_nulls: true,
+                    ..
+                } | IRAggExpr::Max {
+                    propagate_nulls: true,
+                    ..
+                }
+            );
             let agg_type = AggregationType {
                 groupby,
                 allow_threading,
+                propagate_nulls,
             };
 
             Ok(Arc::new(AggregationExpr::new(
@@ -424,6 +449,7 @@ fn create_physical_expr_inner(
             let agg_type = AggregationType {
                 groupby,
                 allow_threading: state.allow_threading,
+                propagate_nulls: false,
             };
 
             Ok(Arc::new(AggregationExpr::new(
@@ -434,18 +460,18 @@ fn create_physical_expr_inner(
         },
         Function {
             input: inputs,
-            function: function @ (IRFunctionExpr::MinBy | IRFunctionExpr::MaxBy),
+            function: function @ (IRFunctionExpr::MinBy { .. } | IRFunctionExpr::MaxBy { .. }),
             options: _,
         } => {
             assert!(inputs.len() == 2);
-            let new_minmax_by = match function {
-                IRFunctionExpr::MinBy => AggMinMaxByExpr::new_min_by,
-                IRFunctionExpr::MaxBy => AggMinMaxByExpr::new_max_by,
-                _ => unreachable!(), // guaranteed by pattern
-            };
             let input = create_physical_expr_inner(inputs[0].node(), expr_arena, schema, state)?;
             let by = create_physical_expr_inner(inputs[1].node(), expr_arena, schema, state)?;
-            return Ok(Arc::new(new_minmax_by(input, by)));
+            let expr = match function {
+                IRFunctionExpr::MinBy { order } => AggMinMaxByExpr::new_min_by(input, by, order),
+                IRFunctionExpr::MaxBy { order } => AggMinMaxByExpr::new_max_by(input, by, order),
+                _ => unreachable!(), // guaranteed by pattern
+            };
+            return Ok(Arc::new(expr));
         },
         Cast {
             expr,
@@ -477,20 +503,37 @@ fn create_physical_expr_inner(
             let falsy_phys = create_physical_expr_inner(falsy, expr_arena, schema, state)?;
             lit_count += state.local.has_lit as u8;
 
-            let mask_truthy = is_elementwise_rec(truthy, expr_arena)
-                && !matches!(expr_arena.get(truthy), AExpr::Column(_) | AExpr::Literal(_));
-            let mask_falsy = is_elementwise_rec(falsy, expr_arena)
-                && !matches!(expr_arena.get(falsy), AExpr::Column(_) | AExpr::Literal(_));
-            let truthy_mask_columns = if mask_truthy {
-                aexpr_to_leaf_names(truthy, expr_arena)
-            } else {
-                Vec::new()
+            // `StructField` reads the whole struct from the execution state rather
+            // than from the filtered columns.
+            let is_struct_field = |ae: &AExpr| match ae {
+                #[cfg(feature = "dtype-struct")]
+                AExpr::StructField(_) => true,
+                _ => false,
             };
-            let falsy_mask_columns = if mask_falsy {
-                aexpr_to_leaf_names(falsy, expr_arena)
-            } else {
-                Vec::new()
+            let filter_columns = |arm: Node| {
+                let can_filter = is_elementwise_rec(arm, expr_arena)
+                    && !matches!(expr_arena.get(arm), AExpr::Column(_) | AExpr::Literal(_))
+                    && !expr_arena.iter(arm).any(|(_, ae)| is_struct_field(ae));
+                if can_filter {
+                    aexpr_to_leaf_names(arm, expr_arena)
+                } else {
+                    Vec::new()
+                }
             };
+            let arm_height = |arm: Node| {
+                if is_input_independent_scalar_rec(arm, expr_arena) {
+                    ArmHeight::Constant
+                } else if is_scalar_ae(arm, expr_arena) {
+                    ArmHeight::Scalar
+                } else {
+                    ArmHeight::Unknown
+                }
+            };
+            let truthy_filter_columns = filter_columns(truthy);
+            let falsy_filter_columns = filter_columns(falsy);
+            // The condition guards against errors in the rows it doesn't select.
+            let always_filter =
+                is_fallible_rec(truthy, expr_arena) || is_fallible_rec(falsy, expr_arena);
 
             // The output dtype is the supertype of the arms, which normally is
             // resolved by the zip. As the ternary may return an arm as-is we
@@ -508,8 +551,12 @@ fn create_physical_expr_inner(
                 node_to_expr(expression, expr_arena),
                 state.allow_threading && lit_count < 2,
                 is_scalar,
-                truthy_mask_columns,
-                falsy_mask_columns,
+                truthy_filter_columns,
+                falsy_filter_columns,
+                always_filter,
+                always_filter && is_elementwise_rec(expression, expr_arena),
+                arm_height(truthy),
+                arm_height(falsy),
                 output_dtype,
             )))
         },
@@ -542,42 +589,60 @@ fn create_physical_expr_inner(
             function,
             options,
             fmt_str: _,
+            output_field,
         } => {
             let is_scalar = is_scalar_ae(expression, expr_arena);
-            let output_field = expr_arena
-                .get(expression)
-                .to_field(&ToFieldContext::new(expr_arena, schema))?;
-
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
 
             let function = function.clone().materialize()?;
-            let function = function.into_inner().as_column_udf();
+            let function = function.into_inner().as_column_udf(output_field.dtype());
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
-                SpecialEq::new(function),
+                ApplyFunction::Columns(function),
                 None,
                 node_to_expr(expression, expr_arena),
                 options,
                 state.allow_threading,
                 schema.clone(),
-                output_field,
+                Arc::unwrap_or_clone(output_field),
                 is_scalar,
                 true,
+                false,
+                false,
             )))
         },
         Eval {
             expr,
             evaluation,
             variant,
+            columns,
         } => {
             let is_scalar = is_scalar_ae(expression, expr_arena);
             let evaluation_is_scalar = is_scalar_ae(evaluation, expr_arena);
-            let evaluation_is_elementwise = is_elementwise_rec(evaluation, expr_arena);
-            // @NOTE: This is actually also something the downstream apply code should care about.
-            let mut pd_group = ExprPushdownGroup::Pushable;
-            pd_group.update_with_expr_rec(expr_arena.get(evaluation), expr_arena, None);
-            let evaluation_is_fallible = matches!(pd_group, ExprPushdownGroup::Fallible);
+            let inputs_are_elementwise = is_elementwise_rec(expr, expr_arena)
+                && columns
+                    .iter()
+                    .all(|c| is_elementwise_rec(c.node(), expr_arena));
+            let evaluation_is_fallible = is_fallible_rec(evaluation, expr_arena);
+            let use_elementwise_path = is_elementwise_rec(evaluation, expr_arena)
+                && !(evaluation_is_scalar && !columns.is_empty());
+            // These make groups of their own, in which the columns are read from the rows of the
+            // frame of the evaluation.
+            let evaluation_has_subgroups = expr_arena.iter(evaluation).any(|(_, ae)| match ae {
+                AExpr::Over { .. } => true,
+                // A value per list is read from the rows if it is broadcast over the rows of a
+                // nested evaluation.
+                AExpr::Eval { expr, columns, .. } => {
+                    !columns.is_empty() && !is_scalar_ae(*expr, expr_arena)
+                },
+                #[cfg(feature = "dynamic_group_by")]
+                AExpr::Rolling { .. } => true,
+                #[cfg(feature = "dtype-struct")]
+                AExpr::StructEval { .. } => true,
+                _ => false,
+            });
+            let reads_frame_rows = use_elementwise_path || evaluation_has_subgroups;
 
             let output_field = expr_arena
                 .get(expression)
@@ -586,23 +651,28 @@ fn create_physical_expr_inner(
                 .get(expr)
                 .to_field(&ToFieldContext::new(expr_arena, schema))?;
             let expr = create_physical_expr_inner(expr, expr_arena, schema, state)?;
-
             let element_dtype = variant.element_dtype(&input_field.dtype)?;
-            let mut eval_schema = schema.as_ref().clone();
-            eval_schema.insert(get_pl_element_name(), element_dtype.clone());
+            let eval_schema = eval_schema(&columns, element_dtype, schema, expr_arena)?;
+            let columns = columns
+                .iter()
+                .map(|c| create_physical_expr(c, expr_arena, schema, state))
+                .collect::<PolarsResult<Vec<_>>>()?;
             let evaluation =
                 create_physical_expr_inner(evaluation, expr_arena, &Arc::new(eval_schema), state)?;
 
             Ok(Arc::new(EvalExpr::new(
                 expr,
+                columns,
                 evaluation,
                 variant,
                 node_to_expr(expression, expr_arena),
                 output_field,
                 is_scalar,
                 evaluation_is_scalar,
-                evaluation_is_elementwise,
                 evaluation_is_fallible,
+                use_elementwise_path,
+                reads_frame_rows,
+                inputs_are_elementwise,
             )))
         },
         #[cfg(feature = "dtype-struct")]
@@ -622,7 +692,7 @@ fn create_physical_expr_inner(
             let input = create_physical_expr_inner(expr, expr_arena, schema, state)?;
 
             let mut eval_schema = schema.as_ref().clone();
-            eval_schema.insert(get_pl_structfields_name(), input_field.dtype().clone());
+            eval_schema.with_column(get_pl_structfields_name(), input_field.dtype().clone());
             let eval_schema = Arc::new(eval_schema);
 
             let evaluation = evaluation
@@ -640,6 +710,16 @@ fn create_physical_expr_inner(
                 state.allow_threading,
             )))
         },
+        #[cfg(feature = "dtype-union")]
+        UnionMatch {
+            expr,
+            names,
+            arms,
+            default,
+            inputs,
+        } => create_union_match(
+            expression, expr, &names, &arms, default, &inputs, expr_arena, schema, state,
+        ),
         Function {
             input,
             function,
@@ -651,14 +731,30 @@ fn create_physical_expr_inner(
                 .get(expression)
                 .to_field(&ToFieldContext::new(expr_arena, schema))?;
 
+            let groups_function = match &function {
+                IRFunctionExpr::Shift
+                    if !is_scalar
+                        && !output_field.dtype.is_nested()
+                        && !output_field.dtype.contains_objects()
+                        && matches!(expr_arena.get(input[1].node()), AExpr::Literal(_))
+                        // A Series literal is repeated for every group.
+                        && !has_aexpr(input[0].node(), expr_arena, |e| {
+                            matches!(e, AExpr::Literal(lv) if !lv.is_scalar())
+                        }) =>
+                {
+                    let dtype = output_field.dtype.clone().materialize_unknown(true)?;
+                    Some(shift_groups_udf(dtype))
+                },
+                function => function_expr_to_groups_udf(function),
+            };
             let udf = function_expr_to_udf(function.clone(), &input, expr_arena);
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
             let is_fallible = expr_arena.get(expression).is_fallible_top_level(expr_arena);
 
             Ok(Arc::new(ApplyExpr::new(
                 input,
-                udf,
-                function_expr_to_groups_udf(&function),
+                ApplyFunction::Columns(udf.into_inner()),
+                groups_function,
                 node_to_expr(expression, expr_arena),
                 options,
                 state.allow_threading,
@@ -666,6 +762,8 @@ fn create_physical_expr_inner(
                 output_field,
                 is_scalar,
                 is_fallible,
+                inputs_are_row_wise(&function),
+                varies_per_row(&function),
             )))
         },
 
@@ -686,9 +784,9 @@ fn create_physical_expr_inner(
         },
         Explode { expr, options } => {
             let input = create_physical_expr_inner(expr, expr_arena, schema, state)?;
-            let function = SpecialEq::new(Arc::new(
+            let function = ApplyFunction::Columns(Arc::new(
                 move |c: &mut [polars_core::frame::column::Column]| c[0].explode(options),
-            ) as Arc<dyn ColumnsUdf>);
+            ));
 
             let output_field = expr_arena
                 .get(expression)
@@ -697,7 +795,7 @@ fn create_physical_expr_inner(
             Ok(Arc::new(ApplyExpr::new(
                 vec![input],
                 function,
-                None,
+                Some(explode_groups_udf(options)),
                 node_to_expr(expression, expr_arena),
                 FunctionOptions::groupwise(),
                 state.allow_threading,
@@ -705,7 +803,207 @@ fn create_physical_expr_inner(
                 output_field,
                 false,
                 false,
+                false,
+                false,
             )))
         },
     }
+}
+
+/// Whether the per-group scalar inputs of `function` can be repeated over their groups
+/// (`ApplyExpr::apply_multiple_scalar_broadcast`). Being elementwise is not enough:
+/// - every output row must depend only on the same row of every input (not `is_in`, `replace`);
+/// - the kernel must give the same values for a unit input as for its repeat (not `pow`);
+/// - a full-length input must cost about as much as a call per group (not `str.contains`).
+///
+/// TODO: formalize as a `FunctionFlags` bit.
+fn inputs_are_row_wise(function: &IRFunctionExpr) -> bool {
+    use IRFunctionExpr as F;
+    match function {
+        F::FillNull
+        | F::Coalesce
+        | F::MaxHorizontal
+        | F::MinHorizontal
+        | F::SumHorizontal { .. }
+        | F::MeanHorizontal { .. }
+        | F::TruncArith(_) => true,
+        #[cfg(feature = "round_series")]
+        F::Clip { .. } => true,
+        #[cfg(feature = "trigonometry")]
+        F::Atan2 => true,
+        #[cfg(feature = "log")]
+        F::Log => true,
+        #[cfg(feature = "dtype-decimal")]
+        F::DecimalArith { .. } => true,
+        #[cfg(feature = "is_between")]
+        F::Boolean(IRBooleanFunction::IsBetween { .. }) => true,
+        #[cfg(feature = "is_close")]
+        F::Boolean(IRBooleanFunction::IsClose { .. }) => true,
+        #[cfg(feature = "concat_str")]
+        F::StringExpr(IRStringFunction::ConcatHorizontal { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Whether the function can give equal rows different results within one call, which a result
+/// that only changes between calls (`DynamicPred`) doesn't.
+fn varies_per_row(function: &IRFunctionExpr) -> bool {
+    match function {
+        #[cfg(feature = "list_sample")]
+        IRFunctionExpr::ListExpr(IRListFunction::Sample { seed: None, .. }) => true,
+        #[cfg(feature = "ffi_plugin")]
+        IRFunctionExpr::FfiPlugin {
+            is_deterministic, ..
+        } => !is_deterministic,
+        _ => false,
+    }
+}
+
+/// Binds a branch to its frame, recording which captures and variant values it reads.
+#[cfg(feature = "dtype-union")]
+#[recursive]
+fn bind_union_match_branch(
+    node: Node,
+    inputs: &[(UnionMatchCapture, Node)],
+    reads: &mut PlIndexSet<usize>,
+    element: Option<&mut bool>,
+    expr_arena: &mut Arena<AExpr>,
+) -> Node {
+    let ae = expr_arena.get(node);
+    let capture = match (ae, element) {
+        (AExpr::UnionMatchInput(capture), _) => {
+            reads.insert(inputs.iter().position(|(c, _)| c == capture).unwrap());
+            capture.clone()
+        },
+        (AExpr::Element, Some(reads_element)) => {
+            *reads_element = true;
+            UnionMatchCapture::Element
+        },
+        (_, mut element) => {
+            // `inputs` includes `struct.with_fields` evaluations but not nested eval bodies or arms.
+            let mut nodes = polars_utils::UnitVec::new();
+            ae.inputs(&mut nodes);
+            let mut changed = false;
+            for n in nodes.iter_mut() {
+                let new =
+                    bind_union_match_branch(*n, inputs, reads, element.as_deref_mut(), expr_arena);
+                changed |= new != *n;
+                *n = new;
+            }
+            if !changed {
+                return node;
+            }
+            let ae = match expr_arena.get(node).clone() {
+                #[cfg(feature = "dtype-struct")]
+                ae @ AExpr::StructEval { .. } => ae.replace_children(&nodes),
+                ae => ae.replace_inputs(&nodes),
+            };
+            return expr_arena.add(ae);
+        },
+    };
+    let column = expr_arena.add(AExpr::Column(capture.local_name()));
+    match capture {
+        UnionMatchCapture::Column(_) | UnionMatchCapture::Element => column,
+        #[cfg(feature = "dtype-struct")]
+        UnionMatchCapture::Field(name) => AExprBuilder::function(
+            vec![ExprIR::from_node(column, expr_arena)],
+            IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(name)),
+            expr_arena,
+        )
+        .node(),
+        #[cfg(not(feature = "dtype-struct"))]
+        UnionMatchCapture::Field(_) => unreachable!(),
+    }
+}
+
+/// Plans `union.match` as an elementwise function of the union and its captures.
+#[cfg(feature = "dtype-union")]
+#[allow(clippy::too_many_arguments)]
+fn create_union_match(
+    expression: Node,
+    union: Node,
+    names: &[PlSmallStr],
+    arms: &[Node],
+    default: Option<Node>,
+    inputs: &[(UnionMatchCapture, Node)],
+    expr_arena: &mut Arena<AExpr>,
+    schema: &Arc<Schema>,
+    state: &mut ExpressionConversionState,
+) -> PolarsResult<Arc<dyn PhysicalExpr>> {
+    let ctx = ToFieldContext::new(expr_arena, schema);
+    let output_field = expr_arena.get(expression).to_field(&ctx)?;
+    let DataType::Union(fields) = expr_arena.get(union).to_dtype(&ctx)? else {
+        polars_bail!(InvalidOperation: "`union.match` requires a Union dtype");
+    };
+
+    // Lowering checks that the arms are unique and exhaustive unless there is a default.
+    assert_eq!(names.len(), arms.len());
+    assert!(arms.len() <= fields.len());
+    let default_branch = arms.len() as u8;
+    let mut branch_of = vec![default_branch; fields.len()];
+    let mut branches = Vec::with_capacity(arms.len() + usize::from(default.is_some()));
+    for (i, &node) in arms.iter().chain(&default).enumerate() {
+        let variant = names.get(i);
+        let (mut reads, mut reads_element) = (PlIndexSet::new(), false);
+        let element = variant.map(|_| &mut reads_element);
+        let node = bind_union_match_branch(node, inputs, &mut reads, element, expr_arena);
+        let mut reads: Vec<usize> = reads.into_iter().collect();
+        reads.sort_unstable();
+
+        let read_inputs: Vec<_> = reads.iter().map(|&i| inputs[i].clone()).collect();
+        let mut branch_schema = union_match_schema(&read_inputs, schema, expr_arena)?;
+        let mut element = None;
+        if let Some(name) = variant {
+            let tag = fields.try_index_of(name)?;
+            assert_eq!(branch_of[tag], default_branch);
+            branch_of[tag] = i as u8;
+            if reads_element {
+                branch_schema = union_arm_schema(&branch_schema, &fields, name)?;
+                element = Some(tag);
+            }
+        }
+        let expr = create_physical_expr_inner(node, expr_arena, &Arc::new(branch_schema), state)?;
+        branches.push(MatchBranch {
+            expr,
+            element,
+            inputs: reads,
+        });
+    }
+    assert!(branch_of.iter().all(|&i| (i as usize) < branches.len()));
+
+    let input_nodes = std::iter::once(union).chain(inputs.iter().map(|(_, node)| *node));
+    let physical_inputs = input_nodes
+        .map(|n| create_physical_expr_inner(n, expr_arena, schema, state))
+        .collect::<PolarsResult<Vec<_>>>()?;
+
+    let is_fallible = arms
+        .iter()
+        .chain(&default)
+        .any(|&node| is_fallible_rec(node, expr_arena));
+    let varies_per_row = arms.iter().chain(&default).any(|node| {
+        expr_arena.iter(*node).any(
+            |(_, ae)| matches!(ae, AExpr::Function { function, .. } if varies_per_row(function)),
+        )
+    });
+    let kernel = UnionMatchKernel {
+        branches,
+        branch_of,
+        inputs: inputs.iter().map(|(capture, _)| capture.clone()).collect(),
+        dtype: output_field.dtype().clone(),
+        allow_threading: state.allow_threading,
+    };
+    Ok(Arc::new(ApplyExpr::new(
+        physical_inputs,
+        ApplyFunction::UnionMatch(Arc::new(kernel)),
+        None,
+        node_to_expr(expression, expr_arena),
+        FunctionOptions::elementwise(),
+        state.allow_threading,
+        schema.clone(),
+        output_field,
+        is_scalar_ae(expression, expr_arena),
+        is_fallible,
+        false,
+        varies_per_row,
+    )))
 }

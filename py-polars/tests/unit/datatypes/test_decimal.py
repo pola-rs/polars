@@ -4,6 +4,7 @@ import io
 import itertools
 import operator
 from dataclasses import dataclass
+from decimal import ROUND_HALF_EVEN
 from decimal import Decimal as D
 from math import ceil, floor
 from random import choice, randrange, seed
@@ -158,6 +159,104 @@ def test_decimal_cast() -> None:
     assert result.to_dict(as_series=False) == expected
 
 
+def test_decimal_cast_to_int_truncates_24841() -> None:
+    s = pl.Series(
+        ["1.5", "2.5", "10.51", "-1.5", "-10.99", "0.999999999"],
+        dtype=pl.Decimal(38, 9),
+    )
+    expected = [1, 2, 10, -1, -10, 0]
+    assert s.cast(pl.Int64).to_list() == expected
+    assert [pl.select(pl.lit(v).cast(pl.Int64)).item() for v in s] == expected
+
+
+@pytest.mark.parametrize(
+    ("scale", "cases"),
+    [
+        (
+            1,
+            [
+                ("0.5", 0),
+                ("-0.5", 0),
+                ("1.5", 1),
+                ("-1.5", -1),
+                ("9999999999999999999999999999999999999.9", 10**37 - 1),
+                ("-9999999999999999999999999999999999999.9", -(10**37) + 1),
+            ],
+        ),
+        (
+            9,
+            [
+                ("0.5", 0),
+                ("-0.5", 0),
+                ("2.5", 2),
+                ("-2.5", -2),
+                ("0.999999999", 0),
+                ("-0.999999999", 0),
+                ("1.000000001", 1),
+                ("-1.000000001", -1),
+                ("9.999999999", 9),
+                ("-9.999999999", -9),
+                ("10.000000000", 10),
+                ("-10.000000000", -10),
+                ("18446744073.709551615", 18446744073),
+                ("18446744073.709551616", 18446744073),
+                ("-18446744073.709551616", -18446744073),
+                ("99999999999999999999999999999.999999999", 10**29 - 1),
+                ("-99999999999999999999999999999.999999999", -(10**29) + 1),
+            ],
+        ),
+        (
+            19,
+            [
+                ("0.5", 0),
+                ("-0.5", 0),
+                ("1.9999999999999999999", 1),
+                ("-1.9999999999999999999", -1),
+                ("2.0000000000000000000", 2),
+                ("-2.0000000000000000000", -2),
+                ("1.8446744073709551616", 1),
+                ("9999999999999999999.9999999999999999999", 10**19 - 1),
+                ("-9999999999999999999.9999999999999999999", -(10**19) + 1),
+            ],
+        ),
+        (
+            20,
+            [
+                ("0.5", 0),
+                ("-0.5", 0),
+                ("1.5", 1),
+                ("-1.5", -1),
+                ("0.99999999999999999999", 0),
+                ("-0.99999999999999999999", 0),
+                ("1.00000000000000000001", 1),
+                ("-1.00000000000000000001", -1),
+                ("999999999999999999.99999999999999999999", 10**18 - 1),
+                ("-999999999999999999.99999999999999999999", -(10**18) + 1),
+            ],
+        ),
+        (
+            38,
+            [
+                ("0.5", 0),
+                ("-0.5", 0),
+                ("0.99999999999999999999999999999999999999", 0),
+                ("-0.99999999999999999999999999999999999999", 0),
+            ],
+        ),
+    ],
+)
+def test_decimal_cast_to_int_truncation_boundaries(
+    scale: int, cases: list[tuple[str, int]]
+) -> None:
+    dtype = pl.Decimal(38, scale)
+    s = pl.Series([v for v, _ in cases], dtype=dtype)
+    expected = [e for _, e in cases]
+    assert s.cast(pl.Int128).to_list() == expected
+    assert [
+        pl.select(pl.lit(v, dtype=dtype).cast(pl.Int128)).item() for v in s
+    ] == expected
+
+
 def test_decimal_cast_no_scale() -> None:
     with pytest.raises(TypeError):
         pl.Series().cast(pl.Decimal)
@@ -205,6 +304,7 @@ def test_decimal_eq_number() -> None:
     assert_series_equal(a == 1, pl.Series([False, False, False]))
     assert_series_equal(a == 1.5, pl.Series([True, False, False]))
     assert_series_equal(a == D("1.5"), pl.Series([True, False, False]))
+    assert_series_equal(a == D("1E+1"), pl.Series([False, False, True]))
     assert_series_equal(a == pl.Series([D("1.5")]), pl.Series([True, False, False]))
 
 
@@ -737,7 +837,6 @@ def test_decimal_arithmetic_int_schema_29104(
         assert schema[name] == pl.Decimal(38, 4)
 
 
-@pytest.mark.may_fail_lazy_schema  # TODO: precision
 def test_decimal_horizontal_20482() -> None:
     b = pl.LazyFrame(
         {
@@ -966,6 +1065,13 @@ def test_decimal_agg() -> None:
     )
 
 
+def test_decimal_frame_median() -> None:
+    df = pl.DataFrame({"x": [D("1.5"), D("2.5")]})
+    expected = pl.DataFrame({"x": [2.0]})
+    assert_frame_equal(df.median(), expected)
+    assert_frame_equal(df.lazy().median().collect(), expected)
+
+
 def test_string_to_decimal_combined_prec_scale_24801() -> None:
     values = ["0.01", "10.0"]
     s = pl.Series(values).str.to_decimal()
@@ -1055,6 +1161,44 @@ def test_decimal_group_by_mean_sum_past_i128(
     if engine == "streaming":
         with pytest.raises(ComputeError, match="overflow in decimal addition in sum"):
             lf.group_by("g").agg(pl.col("d").sum()).collect(engine=engine)
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_decimal_mean_sum_ignore_values_under_nulls(
+    engine: Literal["streaming", "in-memory"],
+) -> None:
+    # The null slots hold 1000, which must not be added.
+    values = [1, 1000, 3, 1000, 5]
+    validity = [True, False, True, False, True]
+    data = pa.py_buffer(b"".join(v.to_bytes(16, "little", signed=True) for v in values))
+    mask = pa.array(validity).buffers()[1]
+    arr = pa.Array.from_buffers(pa.decimal128(38, 0), len(values), [mask, data])
+    chunk = pl.Series("d", arr)
+    dtype = pl.Decimal(38, 0)
+    all_null = pl.Series("d", [None, None, None], dtype=dtype)
+    last = pl.Series("d", [D(7)], dtype=dtype)
+    # `chunk[1:]` starts in the middle of a validity byte.
+    s = pl.concat([chunk, chunk[1:], all_null, last], rechunk=False)
+    assert s.n_chunks() == 4
+
+    q = s.to_frame().lazy().select(sum=pl.col("d").sum(), mean=pl.col("d").mean())
+    expected = pl.DataFrame(
+        {"sum": [D(24)], "mean": [4.0]}, schema={"sum": dtype, "mean": pl.Float64}
+    )
+    assert_frame_equal(q.collect(engine=engine), expected)
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_decimal_mean_sum_past_i128_across_chunks(
+    engine: Literal["streaming", "in-memory"],
+) -> None:
+    dtype = pl.Decimal(38, 0)
+    big = pl.Series("d", [D(10**38 - 1)], dtype=dtype)
+    s = pl.concat([big, big, big], rechunk=False).to_frame().lazy()
+    out = s.select(pl.col("d").mean()).collect(engine=engine)
+    assert out.item() == pytest.approx(1e38)
+    with pytest.raises(ComputeError, match="overflow in decimal addition in sum"):
+        s.select(pl.col("d").sum()).collect(engine=engine)
 
 
 def _mixed_scale_frame() -> pl.DataFrame:
@@ -1467,6 +1611,40 @@ def test_decimal_to_float_is_correctly_rounded() -> None:
     assert pl.select(pl.lit(x).cast(pl.Float64)).item() == 0.9728340843400927
     big = pl.Series([D("1" * 30 + "." + "3" * 8)], dtype=pl.Decimal(38, 8))
     assert big.cast(pl.Float64).item() == float("1" * 30 + "." + "3" * 8)
+
+
+def test_float_to_decimal_is_correctly_rounded_30074() -> None:
+    # The magnitudes are a bit above the midpoint, but |x| * 10^4 rounds to it.
+    xs = [71.47265, 203.99725, 203.84985, -71.47265]
+    # 300.65625 is exactly a midpoint and rounds to even.
+    xs += [300.65625]
+    s = pl.Series(xs)
+    expected = [D(x).quantize(D("0.0001"), rounding=ROUND_HALF_EVEN) for x in xs]
+    assert expected == [
+        D("71.4727"),
+        D("203.9973"),
+        D("203.8499"),
+        D("-71.4727"),
+        D("300.6562"),
+    ]
+    assert s.cast(pl.Decimal(18, 4)).to_list() == expected
+    assert pl.select(pl.lit(71.47265).cast(pl.Decimal(18, 4))).item() == D("71.4727")
+    ctx = pl.SQLContext(df=s.to_frame("x"))
+    sql = ctx.execute("SELECT CAST(x AS DECIMAL(18, 4)) AS x FROM df", eager=True)
+    assert sql["x"].to_list() == expected
+
+    # The double 2.675 is a bit below 2.675.
+    assert pl.Series([2.675]).cast(pl.Decimal(10, 2)).item() == D("2.67")
+
+    # the scaled value must fit the precision
+    assert pl.Series([99999.5, 99999.4]).cast(
+        pl.Decimal(5, 0), strict=False
+    ).to_list() == [None, D("99999")]
+    assert pl.Series([1e30, 1e-30]).cast(
+        pl.Decimal(38, 38), strict=False
+    ).to_list() == [None, D("1e-30")]
+    with pytest.raises(InvalidOperationError):
+        pl.Series([1e17]).cast(pl.Decimal(18, 4))
 
 
 def test_decimal_is_in_exact() -> None:

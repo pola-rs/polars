@@ -1,6 +1,6 @@
 import pickle
 from collections import OrderedDict
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal as PyDecimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -171,6 +171,11 @@ def test_selector_by_dtype(df: pl.DataFrame) -> None:
     # expected errors
     with pytest.raises(TypeError):
         df.select(cs.by_dtype(999))  # type: ignore[arg-type]
+    with pytest.raises(
+        TypeError,
+        match=r"^cannot parse input <class 'complex'> into Polars selector$",
+    ):
+        cs.by_dtype(complex)
 
 
 def test_selector_by_index(df: pl.DataFrame) -> None:
@@ -935,6 +940,26 @@ def test_array_selector() -> None:
         df.select(cs.array(inner=cs.by_name("???")))
 
 
+def test_nested_selector_set_operations() -> None:
+    df = pl.DataFrame(
+        [
+            pl.Series("a", [], pl.List(pl.Int32)),
+            pl.Series("b", [], pl.List(pl.UInt32)),
+            pl.Series("c", [], pl.List(pl.String)),
+        ]
+    )
+
+    ints, signed = cs.integer(), cs.signed_integer()
+    assert df.select(cs.list(inner=ints & signed)).columns == ["a"]
+    assert df.select(cs.list(inner=ints | cs.string())).columns == ["a", "b", "c"]
+    assert df.select(cs.list(inner=ints - signed)).columns == ["b"]
+    assert df.select(cs.list(inner=ints ^ signed)).columns == ["b"]
+
+    dtype_expr = pl.Int32.to_dtype_expr()
+    assert pl.select(dtype_expr.matches(ints & signed)).item()
+    assert not pl.select(dtype_expr.matches(ints ^ signed)).item()
+
+
 def test_enum_selector() -> None:
     df = pl.DataFrame(
         [
@@ -1127,7 +1152,7 @@ def test_list_eval_selector_23667() -> None:
 
 def test_datetime_selectors_23767() -> None:
     df = pl.DataFrame(
-        {"a": [datetime(2020, 1, 1)], "b": [datetime(2020, 1, 2, tzinfo=timezone.utc)]}
+        {"a": [datetime(2020, 1, 1)], "b": [datetime(2020, 1, 2, tzinfo=UTC)]}
     )
 
     assert df.select(pl.selectors.datetime("us", time_zone=None)).columns == ["a"]

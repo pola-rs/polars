@@ -144,6 +144,33 @@ def test_map_cast_key_dtype_is_rejected() -> None:
         s.cast(pl.Map(pl.Int64, pl.Int64))
 
 
+@pytest.mark.parametrize("zone", ["UTC", "Australia/Sydney"])
+def test_map_cast_key_time_zone(zone: str) -> None:
+    naive, zoned = pl.Datetime("us"), pl.Datetime("us", zone)
+    rows = [{datetime(2020, 1, 1): 1}, {}, None]
+    s = pl.Series("m", rows, dtype=pl.Map(naive, pl.Int64))
+    entries = pl.List(pl.Struct({"key": zoned, "value": pl.Int64}))
+    expected = s.map.entries().cast(entries).list.to_map()
+
+    to = pl.Map(zoned, pl.Int64)
+    assert_series_equal(s.cast(to), expected)
+    assert_series_equal(s.cast(to).cast(s.dtype), s)
+    nested = s.implode().to_frame().to_struct("s")
+    assert_series_equal(
+        nested.cast(pl.Struct({"m": pl.List(to)})),
+        expected.implode().to_frame().to_struct("s"),
+    )
+    key = pl.Struct({"t": pl.List(naive)})
+    s = pl.Series([[{"key": {"t": [datetime(2020, 1, 1)]}, "value": 1}]]).cast(
+        pl.Map(key, pl.Int64)
+    )
+    to = pl.Map(pl.Struct({"t": pl.List(zoned)}), pl.Int64)
+    assert s.cast(to).dtype == to
+
+    with pytest.raises(InvalidOperationError, match="cannot cast Map key"):
+        s.cast(pl.Map(pl.Struct({"t": pl.List(pl.Datetime("ns", zone))}), pl.Int64))
+
+
 def test_map_cast_from_entries_canonicalizes_duplicate_keys() -> None:
     # Duplicates keep the first position and the last value.
     s = pl.Series(
@@ -624,6 +651,20 @@ def test_map_arrow_export_is_a_map_type() -> None:
     assert not field.type.key_field.nullable
 
 
+def test_sliced_list_of_maps_shares_its_list_child_on_export() -> None:
+    pa = pytest.importorskip("pyarrow")
+    s = pl.Series(
+        [[{"a": 1}], [{"b": 2}, {"c": 3}], [{"d": 4}]],
+        dtype=pl.List(MAP),
+    ).slice(1, 1)
+
+    exported = pa.table(s.to_frame()).column(0).chunk(0)
+
+    assert exported.to_pylist() == [[[("b", 2)], [("c", 3)]]]
+    # Trimming the child would copy the offsets.
+    assert len(exported.values) == 4
+
+
 def test_map_arrow_import_matches_entries_positionally() -> None:
     pa = pytest.importorskip("pyarrow")
     # Only Arrow and Parquet do this. The names carry no meaning there, so they are
@@ -636,6 +677,23 @@ def test_map_arrow_import_matches_entries_positionally() -> None:
     assert s.dtype == pl.Map(pl.String, pl.Int64)
     assert s.to_list() == [{"a": 1}]
     assert s.cast(ENTRIES).to_list() == [[{"key": "a", "value": 1}]]
+
+
+def test_map_arrow_import_same_named_key_and_value() -> None:
+    pa = pytest.importorskip("pyarrow")
+    map_type = pa.map_(
+        pa.field("x", pa.string(), nullable=False), pa.field("x", pa.int64())
+    )
+    tbl = pa.table({"m": pa.array([[("a", 1)]], type=map_type)})
+    expected = pl.Schema({"m": pl.Map(pl.String, pl.Int64)})
+    assert pl.Schema(tbl.schema) == expected
+    assert pl.from_arrow(tbl)["m"].to_list() == [{"a": 1}]  # type: ignore[index]
+
+    buf = io.BytesIO()
+    with pa.ipc.new_file(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    assert pl.scan_ipc(buf.getvalue()).collect_schema() == expected
+    assert pl.read_ipc(buf.getvalue())["m"].to_list() == [{"a": 1}]
 
 
 def test_map_arrow_import_keeps_duplicate_keys() -> None:
@@ -651,6 +709,42 @@ def test_map_arrow_import_keeps_duplicate_keys() -> None:
     ]
     # Eventually, we build a Python dict, which keeps only the last value
     assert s.to_list() == [{"a": 2}]
+
+
+def test_map_arrow_import_unsupported_value_raises() -> None:
+    pa = pytest.importorskip("pyarrow")
+    interval = pa.array([pa.MonthDayNano([1, 2, 3])], pa.month_day_nano_interval())
+    arr = pa.MapArray.from_arrays(
+        pa.array([0, 1], pa.int32()), pa.array([1], pa.int32()), interval
+    )
+    with pytest.raises(ComputeError, match="could not import"):
+        pl.from_arrow(arr)
+
+
+def test_map_scalar_materialization_keeps_entries() -> None:
+    pa = pytest.importorskip("pyarrow")
+    tbl = pa.table(
+        {"m": pa.array([[("a", 1), ("a", 2)]], type=pa.map_(pa.string(), pa.int64()))}
+    )
+    s = pl.from_arrow(tbl)["m"]  # type: ignore[index]
+    out = pl.DataFrame({"i": range(3)}).with_columns(m=pl.lit(s).first())
+    # A broadcast row materializes with the same entries as the column it came from.
+    expected = [[{"key": "a", "value": 1}, {"key": "a", "value": 2}]] * 3
+    assert out["m"].cast(ENTRIES).to_list() == expected
+
+
+def test_map_python_dict_keys_colliding_after_cast_are_deduplicated() -> None:
+    d = {1: 10, "1": 20, "b": 2}
+    for s in (
+        pl.DataFrame([{"m": d}], schema={"m": MAP}, strict=False)["m"],
+        pl.Series("m", [d], dtype=MAP, strict=False),
+    ):
+        assert s.to_arrow().to_pylist() == [[("1", 20), ("b", 2)]]
+        assert s.map.get("1").to_list() == [20]
+
+        out = pl.DataFrame({"x": [1, 2]}).with_columns(m=pl.lit(s).first())
+        assert out["m"].to_arrow().to_pylist() == [[("1", 20), ("b", 2)]] * 2
+        assert out["m"].map.get("1").to_list() == [20, 20]
 
 
 def _ipc_buffer(s: pl.Series) -> IO[bytes]:
@@ -1505,7 +1599,7 @@ def test_map_json_read_extension_of_map(path: str) -> None:
     assert s.to_list() == [{"b": 1, "a": 2}, None]
 
 
-@pytest.mark.parametrize("path", ["read_ndjson", "scan_ndjson"])
+@pytest.mark.parametrize("path", JSON_READ_PATHS)
 def test_map_json_read_array_values(path: str) -> None:
     dtype = pl.Map(pl.String, pl.Array(pl.Int64, 2))
     s = read_json_column(path, ['{"a":[1,2],"b":null}', "null"], dtype)

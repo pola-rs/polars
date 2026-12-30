@@ -5,6 +5,7 @@ use polars_core::prelude::*;
 #[cfg(feature = "dtype-categorical")]
 use polars_core::with_match_categorical_physical_type;
 use polars_core::with_match_physical_numeric_polars_type;
+use polars_utils::total_ord::TotalOrd;
 
 pub fn _merge_sorted_dfs(
     left: &DataFrame,
@@ -77,6 +78,11 @@ fn merge_series(lhs: &Series, rhs: &Series, merge_indicator: &[bool]) -> PolarsR
             let rhs = rhs.binary().unwrap();
             merge_ca(lhs, rhs, merge_indicator).into_series()
         },
+        BinaryOffset => {
+            let lhs = lhs.binary_offset().unwrap();
+            let rhs = rhs.binary_offset().unwrap();
+            merge_ca(lhs, rhs, merge_indicator).into_series()
+        },
         #[cfg(feature = "dtype-extension")]
         Extension(typ, _) => {
             let lhs = lhs.ext().unwrap();
@@ -117,7 +123,7 @@ fn merge_series(lhs: &Series, rhs: &Series, merge_indicator: &[bool]) -> PolarsR
                         .map(|merged| merged.with_name(lhs.name().clone()))
                 })
                 .collect::<PolarsResult<Vec<_>>>()?;
-            StructChunked::from_series(PlSmallStr::EMPTY, new_fields[0].len(), new_fields.iter())
+            StructChunked::from_series(PlSmallStr::EMPTY, merge_indicator.len(), new_fields.iter())
                 .unwrap()
                 .with_outer_validity(validity)
                 .into_series()
@@ -187,8 +193,10 @@ where
 }
 
 fn series_to_merge_indicator(lhs: &Series, rhs: &Series) -> PolarsResult<Vec<bool>> {
+    // A Categorical sorts by its strings. An Enum sorts by category position, so it falls
+    // through to its physical values below.
     #[cfg(feature = "dtype-categorical")]
-    if lhs.dtype().is_categorical() || lhs.dtype().is_enum() {
+    if lhs.dtype().is_categorical() {
         let cat_phys = lhs.dtype().cat_physical().unwrap();
         with_match_categorical_physical_type!(cat_phys, |$C| {
             let lhs = lhs.cat::<$C>().unwrap();
@@ -246,11 +254,11 @@ fn series_to_merge_indicator(lhs: &Series, rhs: &Series) -> PolarsResult<Vec<boo
 // get a boolean values, left: true, right: false
 // that indicate from which side we should take a value
 fn get_merge_indicator<T>(
-    mut a_iter: impl ExactSizeIterator<Item = T>,
-    mut b_iter: impl ExactSizeIterator<Item = T>,
+    a_iter: impl ExactSizeIterator<Item = T>,
+    b_iter: impl ExactSizeIterator<Item = T>,
 ) -> Vec<bool>
 where
-    T: PartialOrd + Default + Copy,
+    T: TotalOrd + Copy,
 {
     const A_INDICATOR: bool = true;
     const B_INDICATOR: bool = false;
@@ -264,53 +272,28 @@ where
         return vec![A_INDICATOR; a_len];
     }
 
-    let mut current_a = T::default();
     let cap = a_len + b_len;
     let mut out = Vec::with_capacity(cap);
 
-    let mut current_b = b_iter.next().unwrap();
-
-    for a in &mut a_iter {
-        current_a = a;
-        if a <= current_b {
+    let mut a_iter = a_iter.peekable();
+    let mut b_iter = b_iter.peekable();
+    while a_iter.peek().is_some() && b_iter.peek().is_some() {
+        if TotalOrd::tot_le(a_iter.peek().unwrap(), b_iter.peek().unwrap()) {
             out.push(A_INDICATOR);
-            continue;
-        }
-        out.push(B_INDICATOR);
-
-        loop {
-            if let Some(b) = b_iter.next() {
-                current_b = b;
-                if b >= a {
-                    out.push(A_INDICATOR);
-                    break;
-                }
-                out.push(B_INDICATOR);
-                continue;
-            }
-            // b is depleted fill with a indicator
-            let remaining = cap - out.len();
-            out.extend(std::iter::repeat_n(A_INDICATOR, remaining));
-            return out;
+            a_iter.next();
+        } else {
+            out.push(B_INDICATOR);
+            b_iter.next();
         }
     }
-    if current_a < current_b {
-        out.push(B_INDICATOR);
-    }
-    // check if current value already is added
-    if *out.last().unwrap() == A_INDICATOR {
-        out.push(B_INDICATOR);
-    }
-    // take remaining
-    out.extend(b_iter.map(|_| B_INDICATOR));
-    assert_eq!(out.len(), b_len + a_len);
-
+    assert!(a_iter.peek().is_some() != b_iter.peek().is_some());
+    out.resize(cap, a_iter.peek().is_some());
     out
 }
 
 #[test]
 fn test_merge_sorted() {
-    fn get_merge_indicator_sliced<T: PartialOrd + Default + Copy>(a: &[T], b: &[T]) -> Vec<bool> {
+    fn get_merge_indicator_sliced<T: TotalOrd + Copy>(a: &[T], b: &[T]) -> Vec<bool> {
         get_merge_indicator(a.iter().copied(), b.iter().copied())
     }
 

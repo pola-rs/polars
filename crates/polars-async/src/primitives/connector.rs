@@ -241,6 +241,11 @@ pin_project! {
 unsafe impl<T: Send, S: Sync> Send for SendFuture<'_, T, S> {}
 
 impl<T: Send, S: Sync> SenderExt<T, S> {
+    /// Whether the receiver has closed the connector.
+    pub fn is_closed(&self) -> bool {
+        self.connector.state.load(Ordering::Relaxed) & CLOSED_BIT != 0
+    }
+
     /// Returns a future that when awaited will send the value to the [`ReceiverExt`].
     /// Returns Err(value) if the connector is closed.
     #[must_use]
@@ -310,7 +315,7 @@ impl<T, S> std::future::Future for RecvFuture<'_, T, S> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         assert!(
             !self.done,
-            "re-poll after Poll::Ready in connector SendFuture"
+            "re-poll after Poll::Ready in connector RecvFuture"
         );
         unsafe { self.connector.poll_recv(cx.waker()) }
     }

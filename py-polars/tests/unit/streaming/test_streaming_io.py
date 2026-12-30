@@ -12,8 +12,6 @@ if TYPE_CHECKING:
 
     from tests.conftest import PlMonkeyPatch
 
-pytestmark = pytest.mark.xdist_group("streaming")
-
 
 @pytest.mark.write_disk
 def test_streaming_parquet_glob_5900(df: pl.DataFrame, tmp_path: Path) -> None:
@@ -248,6 +246,7 @@ def test_streaming_empty_parquet_16523(tmp_path: Path) -> None:
     assert q.join(q2, on="a").collect(engine="streaming").shape == (0, 1)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "method",
     ["parquet", "csv", "ipc", "ndjson"],

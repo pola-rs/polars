@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import warnings
 from decimal import Decimal
@@ -37,6 +38,27 @@ def write_ipc(df: pl.DataFrame, is_stream: bool, *args: Any, **kwargs: Any) -> A
         return df.write_ipc_stream(*args, **kwargs)
     else:
         return df.write_ipc(*args, **kwargs)
+
+
+def test_read_ipc_stream_duplicate_struct_field_names() -> None:
+    dtype = pa.struct([("a", pa.int64()), ("a", pa.int64())])
+    tbl = pa.table({"x": pa.array([{"a": 1}], type=dtype)})
+    buf = io.BytesIO()
+    with pa.ipc.new_stream(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    with pytest.raises(pl.exceptions.DuplicateError, match="multiple fields"):
+        pl.read_ipc_stream(buf.getvalue())
+
+
+@pytest.mark.parametrize("is_stream", [False, True])
+def test_read_ipc_duplicate_column_names(is_stream: bool) -> None:
+    tbl = pa.table([pa.array([1]), pa.array(["x"])], names=["a", "a"])
+    buf = io.BytesIO()
+    new_writer = pa.ipc.new_stream if is_stream else pa.ipc.new_file
+    with new_writer(buf, tbl.schema) as writer:
+        writer.write_table(tbl)
+    with pytest.raises(pl.exceptions.DuplicateError, match="column 'a' is duplicate"):
+        read_ipc(is_stream, buf.getvalue())
 
 
 @pytest.mark.parametrize("compression", COMPRESSIONS)
@@ -558,7 +580,7 @@ def test_categorical_lexical_sort_2732() -> None:
 def test_enum_scan_21564() -> None:
     s = pl.Series("a", ["A"], pl.Enum(["A"]))
 
-    # DataFrame with a an enum field
+    # DataFrame with an enum field
     f = io.BytesIO()
     s.to_frame().write_ipc(f)
 
@@ -597,6 +619,45 @@ def test_read_ipc_compressed_empty_bitmap_27532() -> None:
     f.seek(0)
 
     assert_frame_equal(pl.read_ipc(f), pl.DataFrame(schema={"bool": pl.Boolean}))
+
+
+def test_read_ipc_uncompressed_buffers_in_compressed_file_30080() -> None:
+    # Written by arrow-rs with LZ4_FRAME compression. arrow-rs stores a buffer
+    # uncompressed (uncompressed length -1) when compressing does not make it
+    # smaller, as is the case for both buffers of this column.
+    data = base64.b64decode(
+        "QVJST1cxAAD/////eAAAABAAAAAAAAoADAAKAAkABAAKAAAAEAAAAAABBAAIAAgAAAAEAAgAAAAE"
+        "AAAAAQAAABQAAAAQABQAEAAOAA8ABAAAAAgAEAAAABwAAAAMAAAAAAABBxwAAAAAAAAACAAMAAgA"
+        "BAAIAAAAAgAAACYAAAABAAAAYwAAAP////+QAAAAEAAAAAwAFAASABEABAAIAAwAAAAcAAAASAAA"
+        "AAAAAAAAAwQADAAcABAADAAIAAQADAAAAFgAAAAsAAAAEAAAAAMAAAAAAAAAAAAAAAEAAAADAAAA"
+        "AAAAAAEAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAkAAAAAAAAAEAAAAAAAAAA4AAAAAAAAAAQABAAE"
+        "AAAA//////////8FAAAAAAAAAP//////////V8bIMGdiAcXl5ErAChMSAAAAAAAAAAAAAAAAAAAA"
+        "AABP/oBu5pwYAc91jCGOHPT//////wAAAAAUAAAAAAAAAAwAFAASAAwACAAEAAwAAABsAAAAiAAA"
+        "ABAAAAAAAAQACAAIAAAABAAIAAAABAAAAAEAAAAUAAAAEAAUABAADgAPAAQAAAAIABAAAAAcAAAA"
+        "DAAAAAAAAQccAAAAAAAAAAgADAAIAAQACAAAAAIAAAAmAAAAAQAAAGMAAAABAAAAiAAAAAAAAACY"
+        "AAAAAAAAAEgAAAAAAAAAAAAAAAAAAACoAAAAQVJST1cx"
+    )
+    expected = pl.DataFrame(
+        {
+            "c": [
+                Decimal("938475610293847561029384756102938.47"),
+                None,
+                Decimal("-617283940516273849506172839405162.73"),
+            ]
+        },
+        schema={"c": pl.Decimal(38, 2)},
+    )
+
+    assert_frame_equal(pl.read_ipc(io.BytesIO(data)), expected)
+    assert_frame_equal(pl.read_ipc(io.BytesIO(data), n_rows=2), expected.head(2))
+    assert_frame_equal(
+        pl.scan_ipc(io.BytesIO(data)).head(2).collect(), expected.head(2)
+    )
+
+    # The stream format is the file without its leading magic and its footer.
+    footer_len = int.from_bytes(data[-10:-6], "little")
+    stream = data[8 : len(data) - 10 - footer_len]
+    assert_frame_equal(pl.read_ipc_stream(io.BytesIO(stream)), expected)
 
 
 def test_read_ipc_pyarrow() -> None:

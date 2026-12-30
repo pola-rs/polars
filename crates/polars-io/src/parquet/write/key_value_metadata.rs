@@ -16,7 +16,7 @@ pub struct ParquetMetadataContext<'a> {
     pub arrow_schema: &'a str,
 }
 
-/// Key/value pairs that can be attached to a Parquet file as file-level metadtaa.
+/// Key/value pairs that can be attached to a Parquet file as file-level metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
@@ -99,6 +99,16 @@ impl KeyValueMetadata {
             Self::DynamicPython(py_func) => py_func.call(ctx),
         }
     }
+
+    /// Whether the metadata may set `key`; dynamic metadata is only known when the file is finished.
+    pub fn may_contain(&self, key: &str) -> bool {
+        match self {
+            Self::Static(kv) => kv.iter().any(|kv| kv.key == key),
+            Self::DynamicRust(_) => true,
+            #[cfg(feature = "python")]
+            Self::DynamicPython(_) => true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -162,8 +172,8 @@ mod python_impl {
     use polars_error::{PolarsResult, to_compute_err};
     use polars_parquet::write::KeyValue;
     use polars_utils::python_function::PythonObject;
+    use pyo3::pyclass;
     use pyo3::types::PyAnyMethods;
-    use pyo3::{PyResult, Python, pyclass};
     use serde::{Deserialize, Serialize};
 
     use super::ParquetMetadataContext;
@@ -187,10 +197,11 @@ mod python_impl {
     impl PythonKeyValueMetadataFunction {
         pub fn call(&self, ctx: ParquetMetadataContext) -> PolarsResult<Vec<KeyValue>> {
             let ctx = PythonParquetMetadataContext::from_key_value_metadata_context(ctx);
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 let args = (ctx,);
-                let out: Vec<(String, String)> =
-                    self.0.call1(py, args)?.into_bound(py).extract()?;
+                let out: Vec<(String, String)> = (self.0.call1(py, args))
+                    .and_then(|out| out.into_bound(py).extract())
+                    .map_err(to_compute_err)?;
                 let result = out
                     .into_iter()
                     .map(|item| KeyValue {
@@ -198,9 +209,8 @@ mod python_impl {
                         value: Some(item.1),
                     })
                     .collect::<Vec<_>>();
-                PyResult::Ok(result)
+                Ok(result)
             })
-            .map_err(to_compute_err)
         }
     }
 

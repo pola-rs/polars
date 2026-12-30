@@ -32,6 +32,8 @@ use std::cmp::Ordering;
 
 use polars_error::{PolarsResult, polars_ensure};
 
+use crate::arithmetic::DivRounding;
+
 /// The maximum precision of a Decimal128.
 pub const DEC128_MAX_PREC: usize = 38;
 
@@ -246,36 +248,50 @@ fn mul_128_pow10(x: i128, e: usize) -> Option<i128> {
     x.checked_mul(POW10_I128[e])
 }
 
+/// Returns (floor(n / 10^e), n % 10^e == 0), with 1 <= e <= DEC128_MAX_PREC
+/// and n <= 2^127 + 10^e / 2.
+#[inline]
+fn div_128_pow10_impl(n: u128, e: usize) -> (u128, bool) {
+    // Most values fit in 64 bits, where a single division replaces the
+    // 128x128 widening multiply.
+    if n <= u64::MAX as u128 && POW10_I128[e] <= u64::MAX as i128 {
+        let d = POW10_I128[e] as u64;
+        let nu = n as u64;
+        return ((nu / d) as u128, nu.is_multiple_of(d));
+    }
+
+    let c = POW10_127_INV_MUL[e];
+    let s = POW10_127_SHIFT[e];
+    let (lo, hi) = widening_mul_128(n, c);
+    (hi >> s, lo < c && (hi << (128 - s)) == 0)
+}
+
 /// Returns round(x / 10^e), with e <= DEC128_MAX_PREC, rounding to nearest even.
 #[inline]
-fn div_128_pow10(x: i128, e: usize) -> i128 {
+fn div_128_pow10_round(x: i128, e: usize) -> i128 {
     if e == 0 {
         return x;
     }
 
     let n = x.unsigned_abs();
     let z = n + ((POW10_I128[e] as u128) / 2); // Can't overflow.
-
-    // Most values fit in 64 bits, where a single division replaces the
-    // 128x128 widening multiply.
-    if z <= u64::MAX as u128 && POW10_I128[e] <= u64::MAX as i128 {
-        let d = POW10_I128[e] as u64;
-        let zu = z as u64;
-        let mut ret = (zu / d) as i128;
-        // z = n + d/2, so d divides z iff n is exactly halfway; round to even.
-        if zu.is_multiple_of(d) && ret % 2 == 1 {
-            ret -= 1;
-        }
-        return if x < 0 { -ret } else { ret };
-    }
-
-    let c = POW10_127_INV_MUL[e];
-    let s = POW10_127_SHIFT[e];
-    let (lo, hi) = widening_mul_128(z, c);
-    let mut ret = (hi >> s) as i128;
-    if lo < c && ret % 2 == 1 && (hi << (128 - s)) == 0 {
+    let (q, is_multiple) = div_128_pow10_impl(z, e);
+    let mut ret = q as i128;
+    // z = n + 10^e/2, so 10^e divides z iff n is exactly halfway; round to even.
+    if is_multiple && ret % 2 == 1 {
         ret -= 1;
     }
+    if x < 0 { -ret } else { ret }
+}
+
+/// Returns x / 10^e, with e <= DEC128_MAX_PREC, rounding towards zero.
+#[inline]
+fn div_128_pow10_trunc(x: i128, e: usize) -> i128 {
+    if e == 0 {
+        return x;
+    }
+
+    let ret = div_128_pow10_impl(x.unsigned_abs(), e).0 as i128;
     if x < 0 { -ret } else { ret }
 }
 
@@ -523,9 +539,11 @@ pub fn i64_binary_values(
     Some(out)
 }
 
+/// Converts a Decimal128 with the given scale to an integer, truncating
+/// towards zero.
 #[inline]
 pub fn dec128_to_i128(x: i128, s: usize) -> i128 {
-    if s == 0 { x } else { div_128_pow10(x, s) }
+    div_128_pow10_trunc(x, s)
 }
 
 /// Converts an i128 to a Decimal128 with the given precision and scale,
@@ -576,17 +594,86 @@ where
     std::str::from_utf8(&buf[..len]).unwrap().parse().unwrap()
 }
 
-/// Converts a f64 to a Decimal128 with the given precision and scale, returning
-/// None if the value doesn't fit.
+/// Returns round(n / 2^k) for 1 <= k, rounding to nearest even. `sticky` says
+/// whether there are non-zero bits below the lowest bit of n.
+#[inline(always)]
+fn shr_round_even(n: u128, k: u32, sticky: bool) -> u128 {
+    if k >= 128 {
+        // n / 2^k < 1, and it is only above 1/2 if k == 128 and n > 2^127.
+        return (k == 128 && (n > 1 << 127 || (n == 1 << 127 && sticky))) as u128;
+    }
+    let q = n >> k;
+    let rem = n & ((1 << k) - 1);
+    let half = 1 << (k - 1);
+    q + (rem > half || (rem == half && (sticky || q & 1 == 1))) as u128
+}
+
+/// Converts a f64 to a Decimal128 with the given precision and scale, rounding
+/// the exact value of x to nearest even. Returns None if the value doesn't fit.
 #[inline]
 pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
-    // TODO: correctly rounded result. This rounds multiple times.
+    // Powers of 10 up to this one are exact as f64.
+    const MAX_EXACT_POW10: usize = 22;
+    const TWO_POW_52: f64 = (1u64 << 52) as f64;
+
+    let scaled = x * POW10_F64[s];
+    if s <= MAX_EXACT_POW10 && scaled.abs() < TWO_POW_52 {
+        // Below 2^52 every midpoint is an f64, so the multiply can round x * 10^s
+        // onto a midpoint but not past it. Only a midpoint needs the exact path.
+        let r = scaled.round_ties_even();
+        if (scaled - r).abs() != 0.5 {
+            return (r.abs() < POW10_F64[p])
+                .then(|| unsafe { r.to_int_unchecked::<i64>() } as i128);
+        }
+    }
+
+    const TWO_POW_127: f64 = (1u128 << 127) as f64;
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    if !(x.abs() < POW10_F64[p]) {
+    if !(x.abs() < TWO_POW_127) {
         // Comparison will fail for NaN, making us return None.
         return None;
     }
-    unsafe { Some((x * POW10_F64[s]).round_ties_even().to_int_unchecked()) }
+
+    // |x| = m * 2^e exactly.
+    let bits = x.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7FF) as i32;
+    let frac = bits & ((1 << 52) - 1);
+    let (m, e) = if biased_exp == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1 << 52), biased_exp - 1075)
+    };
+
+    let pow = POW10_I128[s] as u128;
+    let mag = if e >= 0 {
+        // x is an integer below 2^127.
+        ((m as u128) << e).checked_mul(pow)?
+    } else if s <= MAX_EXACT_POW10 {
+        // m * 10^s < 2^53 * 2^74.
+        shr_round_even(m as u128 * pow, (-e) as u32, false)
+    } else {
+        let (lo, hi) = widening_mul_128(m as u128, pow);
+        let k = (-e) as u32;
+        if hi == 0 {
+            shr_round_even(lo, k, false)
+        } else {
+            // Drop the d lowest bits so the rest fits in a u128. If k <= d the
+            // result is at least 2^127, which never fits.
+            let d = 128 - hi.leading_zeros();
+            if k <= d {
+                return None;
+            }
+            let n = (hi << (128 - d)) | (lo >> d);
+            let sticky = lo & ((1 << d) - 1) != 0;
+            shr_round_even(n, k - d, sticky)
+        }
+    };
+
+    if mag >= POW10_I128[p] as u128 {
+        return None;
+    }
+    let r = mag as i128;
+    Some(if x.is_sign_negative() { -r } else { r })
 }
 
 /// Converts between two Decimal128s, with a new precision and scale, returning
@@ -594,7 +681,7 @@ pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
 #[inline]
 pub fn dec128_rescale(x: i128, old_s: usize, new_p: usize, new_s: usize) -> Option<i128> {
     let r = if new_s < old_s {
-        div_128_pow10(x, old_s - new_s)
+        div_128_pow10_round(x, old_s - new_s)
     } else if new_s > old_s {
         mul_128_pow10(x, new_s - old_s)?
     } else {
@@ -709,7 +796,7 @@ fn i256_to_dec128(x: I256, s: usize, s_out: usize) -> Option<i128> {
 #[inline]
 fn i128_to_dec128_scaled(x: i128, s: usize, s_out: usize) -> Option<i128> {
     let r = match s_out.cmp(&s) {
-        Ordering::Less => div_128_pow10(x, s - s_out),
+        Ordering::Less => div_128_pow10_round(x, s - s_out),
         Ordering::Equal => x,
         Ordering::Greater => x.checked_mul(POW10_I128[s_out - s])?,
     };
@@ -899,7 +986,13 @@ fn dec128_div_scaled_wide(l: i128, sl: usize, r: i128, sr: usize, s_out: usize) 
 /// The integer quotient q and remainder of l (scale sl) by r (scale sr), with
 /// l = q * r + rem and the remainder at scale max(sl, sr). Truncating gives the
 /// remainder the sign of l, flooring the sign of r. Returns None if r is zero.
-fn dec128_divrem(l: i128, sl: usize, r: i128, sr: usize, floor: bool) -> Option<(I256, I256)> {
+fn dec128_divrem(
+    l: i128,
+    sl: usize,
+    r: i128,
+    sr: usize,
+    rounding: DivRounding,
+) -> Option<(I256, I256)> {
     if r == 0 {
         return None;
     }
@@ -917,7 +1010,7 @@ fn dec128_divrem(l: i128, sl: usize, r: i128, sr: usize, floor: bool) -> Option<
         None => (zero, lm),
     };
     let neg = (l < 0) != (r < 0);
-    if floor && neg && rem != zero {
+    if rounding == DivRounding::Floor && neg && rem != zero {
         let q = I256 {
             neg: true,
             mag: q.add(U256::from_u128(1)),
@@ -938,7 +1031,7 @@ fn dec128_divrem(l: i128, sl: usize, r: i128, sr: usize, floor: bool) -> Option<
 }
 
 /// Returns the remainder of Decimal128s l (scale sl) and r (scale sr) at scale
-/// s_out, rounded to nearest even: with the sign of r if `floor`, else with the
+/// s_out, rounded to nearest even: with the sign of r when flooring, else with the
 /// sign of l. Returns None if r is zero or the result doesn't fit a Decimal128.
 pub fn dec128_rem_scaled(
     l: i128,
@@ -946,14 +1039,14 @@ pub fn dec128_rem_scaled(
     r: i128,
     sr: usize,
     s_out: usize,
-    floor: bool,
+    rounding: DivRounding,
 ) -> Option<i128> {
-    let (_, rem) = dec128_divrem(l, sl, r, sr, floor)?;
+    let (_, rem) = dec128_divrem(l, sl, r, sr, rounding)?;
     i256_to_dec128(rem, sl.max(sr), s_out)
 }
 
 /// Returns the integer quotient of Decimal128s l (scale sl) and r (scale sr),
-/// rounded down if `floor`, else toward zero, as a Decimal128 at scale s_out.
+/// rounded per `rounding`, as a Decimal128 at scale s_out.
 /// Returns None if r is zero or the result doesn't fit a Decimal128.
 pub fn dec128_int_div_scaled(
     l: i128,
@@ -961,9 +1054,9 @@ pub fn dec128_int_div_scaled(
     r: i128,
     sr: usize,
     s_out: usize,
-    floor: bool,
+    rounding: DivRounding,
 ) -> Option<i128> {
-    let (q, _) = dec128_divrem(l, sl, r, sr, floor)?;
+    let (q, _) = dec128_divrem(l, sl, r, sr, rounding)?;
     i256_to_dec128(q, 0, s_out)
 }
 
@@ -1256,8 +1349,8 @@ impl DecimalFmtBuffer {
 mod test {
     use std::sync::LazyLock;
 
+    use bigdecimal::num_bigint::BigInt;
     use bigdecimal::{BigDecimal, RoundingMode};
-    use num_bigint::BigInt;
     use num_traits::Signed;
     use polars_utils::aliases::PlHashSet;
     use rand::prelude::*;
@@ -1330,7 +1423,7 @@ mod test {
         sl: usize,
         r: i128,
         sr: usize,
-        floor: bool,
+        rounding: DivRounding,
     ) -> Option<(BigInt, BigInt, usize)> {
         if r == 0 {
             return None;
@@ -1341,7 +1434,10 @@ mod test {
         // BigInt division truncates toward zero.
         let mut q = &a / &b;
         let mut m = &a - &q * &b;
-        if floor && m != BigInt::from(0) && m.is_negative() != b.is_negative() {
+        if rounding == DivRounding::Floor
+            && m != BigInt::from(0)
+            && m.is_negative() != b.is_negative()
+        {
             q -= 1u8;
             m += &b;
         }
@@ -1354,9 +1450,9 @@ mod test {
         r: i128,
         sr: usize,
         s_out: usize,
-        floor: bool,
+        rounding: DivRounding,
     ) -> Option<i128> {
-        let (_, m, s) = divrem_oracle(l, sl, r, sr, floor)?;
+        let (_, m, s) = divrem_oracle(l, sl, r, sr, rounding)?;
         bigdecimal_to_dec128(
             &BigDecimal::from_bigint(m, s as i64),
             DEC128_MAX_PREC,
@@ -1370,24 +1466,24 @@ mod test {
         r: i128,
         sr: usize,
         s_out: usize,
-        floor: bool,
+        rounding: DivRounding,
     ) -> Option<i128> {
-        let (q, _, _) = divrem_oracle(l, sl, r, sr, floor)?;
+        let (q, _, _) = divrem_oracle(l, sl, r, sr, rounding)?;
         big_to_dec128(q * pow10_big(s_out))
     }
 
     fn check_all_scaled(l: i128, sl: usize, r: i128, sr: usize, s_out: usize) {
         let ctx = format!("l={l}, sl={sl}, r={r}, sr={sr}, s_out={s_out}");
-        for floor in [false, true] {
+        for rounding in [DivRounding::Trunc, DivRounding::Floor] {
             assert_eq!(
-                dec128_rem_scaled(l, sl, r, sr, s_out, floor),
-                rem_oracle(l, sl, r, sr, s_out, floor),
-                "rem floor={floor} {ctx}"
+                dec128_rem_scaled(l, sl, r, sr, s_out, rounding),
+                rem_oracle(l, sl, r, sr, s_out, rounding),
+                "rem {rounding:?} {ctx}"
             );
             assert_eq!(
-                dec128_int_div_scaled(l, sl, r, sr, s_out, floor),
-                int_div_oracle(l, sl, r, sr, s_out, floor),
-                "int_div floor={floor} {ctx}"
+                dec128_int_div_scaled(l, sl, r, sr, s_out, rounding),
+                int_div_oracle(l, sl, r, sr, s_out, rounding),
+                "int_div {rounding:?} {ctx}"
             );
         }
         assert_eq!(
@@ -1490,6 +1586,68 @@ mod test {
         );
     }
 
+    fn f64_to_dec128_oracle(x: f64, p: usize, s: usize) -> Option<i128> {
+        if !x.is_finite() {
+            return None;
+        }
+        let (m, e, sign) = num_traits::Float::integer_decode(x);
+        let n = BigInt::from(m) * pow10_big(s) * sign;
+        let r = if e >= 0 {
+            n << e
+        } else {
+            round_half_even_div(&n, &(BigInt::from(1u8) << -e))
+        };
+        (r.abs() < BigInt::from(POW10_I128[p])).then(|| r.try_into().unwrap())
+    }
+
+    #[test]
+    fn test_f64_to_dec128_is_correctly_rounded() {
+        let mut r = SmallRng::seed_from_u64(42);
+        let mut base: Vec<f64> = vec![0.0, 5e-324, f64::MIN_POSITIVE, 0.5, 1.5, 2.5, 0.1];
+        base.extend((0..=DEC128_MAX_PREC).map(|e| POW10_F64[e]));
+        base.extend((0..=DEC128_MAX_PREC).map(|e| 0.5 / POW10_F64[e]));
+        base.extend((0..64).map(|_| r.random_range(-1_000_000_000i64..1_000_000_000) as f64 / 1e5));
+        base.extend((0..64).map(|_| r.random::<f64>()));
+        base.extend((0..256).map(|_| f64::from_bits(r.random::<u64>())));
+        // Around midpoints, and where the scaled value reaches 2^52.
+        for (s, pow) in POW10_F64.iter().enumerate() {
+            let digits = r.random_range(1..=17);
+            let k = r.random_range(0..10u64.pow(digits));
+            let midpoint = format!("{k}5e-{}", s + 1).parse::<f64>().unwrap();
+            for x in [midpoint, (1u64 << 52) as f64 / pow] {
+                base.extend([x.next_down(), x, x.next_up()]);
+            }
+        }
+        base.extend(base.clone().into_iter().map(|x| -x));
+        base.extend([f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+        for &x in &base {
+            for s in 0..=DEC128_MAX_PREC {
+                for p in [s.max(1), 18, DEC128_MAX_PREC] {
+                    if p < s {
+                        continue;
+                    }
+                    assert_eq!(
+                        f64_to_dec128(x, p, s),
+                        f64_to_dec128_oracle(x, p, s),
+                        "{x:?} p={p} s={s}"
+                    );
+                }
+            }
+        }
+        // The double 71.47265 is a bit above the midpoint, but x * 10^4 rounds to it.
+        assert_eq!(f64_to_dec128(71.47265, 18, 4), Some(714727));
+        assert_eq!(f64_to_dec128(300.65625, 18, 4), Some(3006562));
+        // 2^-77 * 10^23 is above 1/2 and shifts by exactly 128 bits.
+        assert_eq!(f64_to_dec128(2f64.powi(-77), 38, 23), Some(1));
+        assert_eq!(shr_round_even(1 << 127, 128, false), 0);
+        assert_eq!(shr_round_even(1 << 127, 128, true), 1);
+        assert_eq!(shr_round_even((1 << 127) - 1, 128, true), 0);
+        assert_eq!(shr_round_even(u128::MAX, 129, true), 0);
+        assert_eq!(shr_round_even(3 << 126, 127, false), 2);
+        assert_eq!(shr_round_even(1 << 126, 127, false), 0);
+        assert_eq!(shr_round_even(1 << 126, 127, true), 1);
+    }
+
     #[test]
     fn test_scaled_arith_targeted() {
         let max = POW10_I128[DEC128_MAX_PREC] - 1;
@@ -1537,31 +1695,32 @@ mod test {
         // Remainder and integer quotient: truncating follows the dividend's sign,
         // flooring the divisor's.
         let (rem, idiv) = (dec128_rem_scaled, dec128_int_div_scaled);
-        assert_eq!(rem(-75, 1, 2, 0, 1, false), Some(-15));
-        assert_eq!(rem(-75, 1, 2, 0, 1, true), Some(5));
-        assert_eq!(rem(75, 1, -2, 0, 1, false), Some(15));
-        assert_eq!(rem(75, 1, -2, 0, 1, true), Some(-5));
-        assert_eq!(rem(-80, 1, 2, 0, 1, true), Some(0));
-        assert_eq!(idiv(-75, 1, 2, 0, 0, false), Some(-3));
-        assert_eq!(idiv(-75, 1, 2, 0, 0, true), Some(-4));
-        assert_eq!(idiv(75, 1, -2, 0, 0, true), Some(-4));
-        assert_eq!(idiv(7, 0, 2, 0, 2, true), Some(300));
+        use DivRounding::{Floor, Trunc};
+        assert_eq!(rem(-75, 1, 2, 0, 1, Trunc), Some(-15));
+        assert_eq!(rem(-75, 1, 2, 0, 1, Floor), Some(5));
+        assert_eq!(rem(75, 1, -2, 0, 1, Trunc), Some(15));
+        assert_eq!(rem(75, 1, -2, 0, 1, Floor), Some(-5));
+        assert_eq!(rem(-80, 1, 2, 0, 1, Floor), Some(0));
+        assert_eq!(idiv(-75, 1, 2, 0, 0, Trunc), Some(-3));
+        assert_eq!(idiv(-75, 1, 2, 0, 0, Floor), Some(-4));
+        assert_eq!(idiv(75, 1, -2, 0, 0, Floor), Some(-4));
+        assert_eq!(idiv(7, 0, 2, 0, 2, Floor), Some(300));
         // Aligning 10^37 to scale 1 exceeds 38 digits: 10^37 % 0.3 = 0.1.
-        assert_eq!(rem(POW10_I128[37], 0, 3, 1, 1, false), Some(1));
-        assert_eq!(idiv(POW10_I128[37], 0, 3, 1, 0, false), Some(p38 / 3));
+        assert_eq!(rem(POW10_I128[37], 0, 3, 1, 1, Trunc), Some(1));
+        assert_eq!(idiv(POW10_I128[37], 0, 3, 1, 0, Trunc), Some(p38 / 3));
         // 10^37 aligned to scale 38 exceeds a u128: 10^-38 % 10^37 = 10^-38.
-        assert_eq!(rem(1, 38, POW10_I128[37], 0, 38, false), Some(1));
-        assert_eq!(rem(-1, 38, POW10_I128[37], 0, 38, false), Some(-1));
-        assert_eq!(idiv(-1, 38, POW10_I128[37], 0, 0, false), Some(0));
-        assert_eq!(idiv(-1, 38, POW10_I128[37], 0, 0, true), Some(-1));
+        assert_eq!(rem(1, 38, POW10_I128[37], 0, 38, Trunc), Some(1));
+        assert_eq!(rem(-1, 38, POW10_I128[37], 0, 38, Trunc), Some(-1));
+        assert_eq!(idiv(-1, 38, POW10_I128[37], 0, 0, Trunc), Some(0));
+        assert_eq!(idiv(-1, 38, POW10_I128[37], 0, 0, Floor), Some(-1));
         // Flooring it would need 75 digits.
-        assert_eq!(rem(-1, 38, POW10_I128[37], 0, 38, true), None);
-        assert_eq!(idiv(max, 0, 1, 38, 0, true), None);
-        assert_eq!(rem(max, 0, -max, 0, 0, true), Some(0));
+        assert_eq!(rem(-1, 38, POW10_I128[37], 0, 38, Floor), None);
+        assert_eq!(idiv(max, 0, 1, 38, 0, Floor), None);
+        assert_eq!(rem(max, 0, -max, 0, 0, Floor), Some(0));
         // |i128::MIN + 1| = 2^127 - 1, which is 1 mod 3.
-        assert_eq!(rem(i128::MIN + 1, 0, 3, 0, 0, false), Some(-1));
-        assert_eq!(rem(1, 0, 0, 0, 0, false), None);
-        assert_eq!(idiv(1, 0, 0, 3, 0, true), None);
+        assert_eq!(rem(i128::MIN + 1, 0, 3, 0, 0, Trunc), Some(-1));
+        assert_eq!(rem(1, 0, 0, 0, 0, Trunc), None);
+        assert_eq!(idiv(1, 0, 0, 3, 0, Floor), None);
 
         // Results at the precision boundary.
         assert_eq!(dec128_add_scaled(max - 1, 0, 1, 0, 0), Some(max));

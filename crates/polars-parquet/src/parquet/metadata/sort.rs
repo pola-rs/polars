@@ -56,7 +56,7 @@ fn get_logical_sort_order(logical_type: &PrimitiveLogicalType) -> SortOrder {
         Date => SortOrder::Signed,
         Time { .. } => SortOrder::Signed,
         Timestamp { .. } => SortOrder::Signed,
-        Unknown => SortOrder::Undefined,
+        Unknown | Unrecognized => SortOrder::Undefined,
         Uuid => SortOrder::Unsigned,
         Float16 => SortOrder::Signed,
     }

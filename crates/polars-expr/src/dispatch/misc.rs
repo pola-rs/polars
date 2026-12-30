@@ -1,12 +1,8 @@
 #[cfg(feature = "approx_quantile")]
 use polars_compute::approx_quantile::ApproxQuantileMethod;
 use polars_core::error::{PolarsResult, polars_bail, polars_ensure, polars_err};
-use polars_core::prelude::row_encode::{
-    _get_rows_encoded_ca, _get_rows_encoded_ca_unordered, encode_rows_vertical_par_ordered,
-    encode_rows_vertical_par_unordered,
-};
+use polars_core::prelude::row_encode::encode_rows_with_layout_par;
 use polars_core::prelude::*;
-use polars_core::runtime::RAYON;
 use polars_core::scalar::Scalar;
 use polars_core::series::Series;
 use polars_core::series::ops::NullBehavior;
@@ -22,13 +18,16 @@ use polars_plan::dsl::ReshapeDimension;
 use polars_plan::plans::FusedOperator;
 #[cfg(feature = "cov")]
 use polars_plan::plans::IRCorrelationMethod;
-use polars_plan::plans::{AExprSorted, DynamicPredWeakRef, RowEncodingVariant};
+use polars_plan::plans::{
+    AExprSorted, DynamicPredWeakRef, MinMaxByOrder, RowEncodingOutputType, RowEncodingVariant,
+};
 #[cfg(feature = "cutqcut")]
 use polars_plan::plans::{IRBinMethod, IRBinOptions};
-use polars_row::RowEncodingOptions;
 use polars_utils::IdxSize;
 use polars_utils::broadcast::broadcast_len;
 use polars_utils::pl_str::PlSmallStr;
+
+use crate::expressions::arg_min_max_total;
 
 #[cfg(feature = "abs")]
 pub(super) fn abs(s: &Column) -> PolarsResult<Column> {
@@ -51,9 +50,11 @@ pub(super) fn approx_quantile_sketch(
     s: &Column,
     method: &ApproxQuantileMethod,
     error: f64,
+    failure_probability: f64,
 ) -> PolarsResult<Column> {
     let input = s.as_materialized_series_maintain_scalar();
-    let out = polars_ops::prelude::approx_quantile_sketch(&input, error, method)?;
+    let out =
+        polars_ops::prelude::approx_quantile_sketch(&input, method, error, failure_probability)?;
     Ok(out.into_column())
 }
 
@@ -204,43 +205,9 @@ pub(super) fn drop_nulls(s: &Column) -> PolarsResult<Column> {
 pub fn quantile(s: &[Column], method: QuantileMethod) -> PolarsResult<Column> {
     assert!(s.len() == 2);
     let input = &s[0];
-    let quantile = s[1].as_materialized_series();
-    polars_ensure!(!quantile.is_empty(), ComputeError:
-        "the 'quantile' expression input should produce a single quantile or a list of quantiles, \
-        got an empty input"
-    );
-    polars_ensure!(quantile.len() == 1, ComputeError:
-        "polars does not support varying quantiles yet, \
-        make sure the 'quantile' expression input produces a single quantile or a list of quantiles"
-    );
-
-    match quantile.dtype() {
-        DataType::List(_) => {
-            let list = quantile.list()?;
-            let inner_s = list.get_as_series(0).ok_or_else(
-                || polars_err!(ComputeError: "quantile expression contains null values"),
-            )?;
-            if inner_s.has_nulls() {
-                polars_bail!(ComputeError: "quantile expression contains null values");
-            }
-
-            let v: Vec<f64> = inner_s
-                .cast(&DataType::Float64)?
-                .f64()?
-                .into_no_null_iter()
-                .collect();
-
-            input
-                .quantiles_reduce(&v, method)
-                .map(|sc| sc.into_column(input.name().clone()))
-        },
-        _ => {
-            let q: f64 = quantile.get(0).unwrap().try_extract()?;
-            input
-                .quantile_reduce(q, method)
-                .map(|sc| sc.into_column(input.name().clone()))
-        },
-    }
+    let fraction = s[1].as_materialized_series();
+    let out = quantile_reduce_fraction(input.as_materialized_series(), fraction, method)?;
+    Ok(out.into_column(input.name().clone()))
 }
 
 #[cfg(feature = "mode")]
@@ -308,27 +275,37 @@ pub(super) fn arg_sort(s: &Column, descending: bool, nulls_last: bool) -> Polars
         .into_column())
 }
 
-pub(super) fn min_by(s: &[Column]) -> PolarsResult<Column> {
+pub(super) fn min_by(s: &[Column], order: MinMaxByOrder) -> PolarsResult<Column> {
     assert!(s.len() == 2);
     let input = &s[0];
     let by = &s[1];
     if input.len() != by.len() {
         polars_bail!(ShapeMismatch: "'by' column in `min_by` operation has incorrect length (got {}, expected {})", by.len(), input.len());
     }
-    match by.as_materialized_series().arg_min() {
+    let by = by.as_materialized_series();
+    let idx = match order {
+        MinMaxByOrder::SkipNulls => by.arg_min(),
+        MinMaxByOrder::Total { nulls_largest } => arg_min_max_total(by, false, nulls_largest)?,
+    };
+    match idx {
         Some(idx) => Ok(input.new_from_index(idx, 1)),
         None => Ok(Series::new_null(input.name().clone(), 1).into_column()),
     }
 }
 
-pub(super) fn max_by(s: &[Column]) -> PolarsResult<Column> {
+pub(super) fn max_by(s: &[Column], order: MinMaxByOrder) -> PolarsResult<Column> {
     assert!(s.len() == 2);
     let input = &s[0];
     let by = &s[1];
     if input.len() != by.len() {
         polars_bail!(ShapeMismatch: "'by' column in `max_by` operation has incorrect length (got {}, expected {})", by.len(), input.len());
     }
-    match by.as_materialized_series().arg_max() {
+    let by = by.as_materialized_series();
+    let idx = match order {
+        MinMaxByOrder::SkipNulls => by.arg_max(),
+        MinMaxByOrder::Total { nulls_largest } => arg_min_max_total(by, true, nulls_largest)?,
+    };
+    match idx {
         Some(idx) => Ok(input.new_from_index(idx, 1)),
         None => Ok(Series::new_null(input.name().clone(), 1).into_column()),
     }
@@ -369,24 +346,29 @@ pub(super) fn hist(
 
 #[cfg(feature = "replace")]
 pub(super) fn replace(s: &[Column]) -> PolarsResult<Column> {
-    polars_ops::series::replace(s[0].as_materialized_series(), s[1].list()?, s[2].list()?)
+    // A broadcast scalar is one list of values, not one per row.
+    let old = s[1].as_materialized_series_maintain_scalar();
+    let new = s[2].as_materialized_series_maintain_scalar();
+    polars_ops::series::replace(s[0].as_materialized_series(), old.list()?, new.list()?)
         .map(Column::from)
 }
 
 #[cfg(feature = "replace")]
 pub(super) fn replace_strict(s: &[Column], return_dtype: Option<DataType>) -> PolarsResult<Column> {
+    let old = s[1].as_materialized_series_maintain_scalar();
+    let new = s[2].as_materialized_series_maintain_scalar();
     match s.get(3) {
         Some(default) => polars_ops::series::replace_or_default(
             s[0].as_materialized_series(),
-            s[1].list()?,
-            s[2].list()?,
+            old.list()?,
+            new.list()?,
             default.as_materialized_series(),
             return_dtype,
         ),
         None => polars_ops::series::replace_strict(
             s[0].as_materialized_series(),
-            s[1].list()?,
-            s[2].list()?,
+            old.list()?,
+            new.list()?,
             return_dtype,
         ),
     }
@@ -437,6 +419,10 @@ pub(super) fn row_hash(c: &Column, seed: u64) -> PolarsResult<Column> {
         .into_column())
 }
 
+pub(super) fn mm3_hash(c: &Column) -> PolarsResult<Column> {
+    polars_ops::series::mm3_hash(c.as_materialized_series()).map(Column::from)
+}
+
 #[cfg(feature = "arg_where")]
 pub(super) fn arg_where(s: &mut [Column]) -> PolarsResult<Column> {
     use polars_core::utils::polars_arrow::bitmap::utils::SlicesIterator;
@@ -483,58 +469,51 @@ pub(super) fn arg_where(s: &mut [Column]) -> PolarsResult<Column> {
 /// first column. Will use binary search if possible, as an optimization.
 pub(super) fn index_of(s: &mut [Column]) -> PolarsResult<Column> {
     use polars_core::series::IsSorted;
-    use polars_ops::series::index_of as index_of_op;
-    let series = if let Column::Scalar(ref sc) = s[0] {
-        // We only care about the first value:
-        &sc.as_single_value_series()
-    } else {
-        s[0].as_materialized_series()
-    };
+    use polars_ops::series::{SearchSortedSide, index_of as index_of_op, search_sorted};
 
+    let series = s[0].as_materialized_series_maintain_scalar();
     let needle_s = &s[1];
     polars_ensure!(
         needle_s.len() == 1,
         InvalidOperation: "needle of `index_of` can only contain a single value, found {} values",
         needle_s.len()
     );
-    let needle = Scalar::new(
-        needle_s.dtype().clone(),
-        needle_s.get(0).unwrap().into_static(),
-    );
-
-    let is_sorted_flag = series.is_sorted_flag();
-    let result = match is_sorted_flag {
-        // If the Series is sorted, we can use an optimized binary search to
-        // find the value.
-        IsSorted::Ascending | IsSorted::Descending if !needle.is_null() => {
-            use polars_ops::series::SearchSortedSide;
-
-            polars_ops::series::search_sorted(
-                series,
-                needle_s.as_materialized_series(),
-                SearchSortedSide::Left,
-                IsSorted::Descending == is_sorted_flag,
-            )?
-            .get(0)
-            .and_then(|idx| {
-                // search_sorted() gives an index even if it's not an exact
-                // match! So we want to make sure it actually found the value.
-                if series.get(idx as usize).ok()? == needle.as_any_value() {
-                    Some(idx as usize)
-                } else {
-                    None
-                }
-            })
-        },
-        _ => index_of_op(series, needle)?,
+    // A cast would register a missing string. Only a real null can match a null.
+    #[cfg(feature = "dtype-categorical")]
+    let needle_s = if needle_s.dtype().is_string()
+        && let DataType::Categorical(_, map) | DataType::Enum(_, map) = series.dtype()
+    {
+        let value = match needle_s.get(0)?.extract_str() {
+            None => AnyValue::Null,
+            Some(s) => match map.get_cat(s) {
+                None => return Ok(Column::full_null(series.name().clone(), 1, &IDX_DTYPE)),
+                Some(id) if series.dtype().is_enum() => AnyValue::EnumOwned(id, map.clone()),
+                Some(id) => AnyValue::CategoricalOwned(id, map.clone()),
+            },
+        };
+        &Scalar::new(series.dtype().clone(), value).into_column(PlSmallStr::EMPTY)
+    } else {
+        needle_s
     };
-
-    let av = match result {
-        None => AnyValue::Null,
-        Some(idx) => AnyValue::from(idx as IdxSize),
+    let needle = needle_s.get(0)?;
+    let sorted = series.is_sorted_flag();
+    let result = if sorted != IsSorted::Not && !needle.is_null() {
+        // The insertion point is only a match if it holds the needle.
+        search_sorted(
+            &series,
+            needle_s.as_materialized_series(),
+            SearchSortedSide::Left,
+            sorted == IsSorted::Descending,
+        )?
+        .get(0)
+        .map(|i| i as usize)
+        .filter(|&i| series.get(i).is_ok_and(|v| v == needle))
+    } else {
+        let needle = Scalar::new(needle_s.dtype().clone(), needle.into_static());
+        index_of_op(&series, needle)?
     };
-    let scalar = Scalar::new(IDX_DTYPE, av);
-    Ok(Column::new_scalar(series.name().clone(), scalar, 1))
+    let index = Scalar::new(IDX_DTYPE, result.map(|i| i as IdxSize).into());
+    Ok(index.into_column(series.name().clone()))
 }
 
 #[cfg(feature = "search_sorted")]
@@ -681,6 +660,10 @@ pub(super) fn drop_nans(s: Column) -> PolarsResult<Column> {
 
 #[cfg(feature = "round_series")]
 pub(super) fn clip(s: &[Column], has_min: bool, has_max: bool) -> PolarsResult<Column> {
+    if s[0].dtype().is_null() {
+        let name = s[0].name().clone();
+        return Ok(Column::full_null(name, broadcast_len(s)?, &DataType::Null));
+    }
     match (has_min, has_max) {
         (true, true) => polars_ops::series::clip(
             s[0].as_materialized_series(),
@@ -734,6 +717,17 @@ pub fn as_list(s: &mut [Column]) -> PolarsResult<Column> {
         .map(IntoColumn::into_column)
 }
 
+pub(super) fn raise_error(s: &Column) -> PolarsResult<Column> {
+    if let Some(idx) = s.first_non_null() {
+        polars_bail!(ComputeError: "{}", s.str()?.get(idx).unwrap());
+    }
+    Ok(Column::full_null(
+        s.name().clone(),
+        s.len(),
+        &DataType::Null,
+    ))
+}
+
 /// The truncated remainder or quotient. Decimals (with integers) use the exact decimal
 /// kernels; other operands have been cast to one numeric type.
 pub(super) fn trunc_arith(
@@ -750,6 +744,7 @@ fn trunc_arith_series(
     rhs: &Series,
     op: polars_plan::dsl::TruncArithOp,
 ) -> PolarsResult<Series> {
+    use polars_compute::arithmetic::DivRounding;
     use polars_plan::dsl::TruncArithOp;
 
     Ok(if lhs.dtype().is_decimal() || rhs.dtype().is_decimal() {
@@ -758,8 +753,8 @@ fn trunc_arith_series(
             let (l, r) = polars_core::series::arithmetic::coerce_lhs_rhs_numeric_op(lhs, rhs)?;
             let (l, r) = (l.decimal()?, r.decimal()?);
             match op {
-                TruncArithOp::Rem => l.rem_with(r, false)?,
-                TruncArithOp::IntDiv => l.int_div_with_scale(r, 0, false)?,
+                TruncArithOp::Rem => l.rem_with(r, DivRounding::Trunc)?,
+                TruncArithOp::IntDiv => l.int_div_with_scale(r, 0, DivRounding::Trunc)?,
             }
             .into_series()
         }
@@ -884,6 +879,37 @@ pub(super) fn log(columns: &[Column]) -> PolarsResult<Column> {
 
     assert_eq!(columns.len(), 2);
     Column::try_apply_broadcasting_binary_elementwise(&columns[0], &columns[1], Series::log)
+}
+
+#[cfg(feature = "log")]
+pub(super) fn x_log_y(columns: &[Column], base: f64) -> PolarsResult<Column> {
+    use polars_ops::series::LogSeries;
+
+    assert_eq!(columns.len(), 2);
+    Column::try_apply_broadcasting_binary_elementwise(&columns[0], &columns[1], |x, y| {
+        x.x_log_y(y, base)
+    })
+}
+
+#[cfg(feature = "log")]
+pub(super) fn ln(s: &Column) -> PolarsResult<Column> {
+    use polars_ops::series::LogSeries;
+
+    Ok(s.as_materialized_series().ln()?.into())
+}
+
+#[cfg(feature = "log")]
+pub(super) fn log2(s: &Column) -> PolarsResult<Column> {
+    use polars_ops::series::LogSeries;
+
+    Ok(s.as_materialized_series().log2()?.into())
+}
+
+#[cfg(feature = "log")]
+pub(super) fn log10(s: &Column) -> PolarsResult<Column> {
+    use polars_ops::series::LogSeries;
+
+    Ok(s.as_materialized_series().log10()?.into())
 }
 
 #[cfg(feature = "log")]
@@ -1219,12 +1245,13 @@ pub(super) fn ewm_sum_by(
     .map(Column::from)
 }
 
-const ROW_ENCODE_PAR_MIN_ROWS: usize = 1 << 16;
-
 pub fn row_encode(
     c: &mut [Column],
     dts: Vec<DataType>,
     variant: RowEncodingVariant,
+    output: RowEncodingOutputType,
+    encode_nulls: Option<Vec<bool>>,
+    propagate_nulls: bool,
 ) -> PolarsResult<Column> {
     assert_eq!(c.len(), dts.len());
 
@@ -1241,42 +1268,10 @@ pub fn row_encode(
         c.broadcast_in_place_to(length)?;
     }
 
-    let parallel = length >= ROW_ENCODE_PAR_MIN_ROWS && RAYON.current_num_threads() > 1;
-    match variant {
-        RowEncodingVariant::Unordered if parallel => {
-            encode_rows_vertical_par_unordered(c).map(|ca| ca.rechunk().into_owned())
-        },
-        RowEncodingVariant::Unordered => _get_rows_encoded_ca_unordered(PlSmallStr::EMPTY, c),
-        RowEncodingVariant::Ordered {
-            descending,
-            nulls_last,
-            broadcast_nulls,
-        } => {
-            let descending = descending.unwrap_or_else(|| vec![false; c.len()]);
-            let nulls_last = nulls_last.unwrap_or_else(|| vec![false; c.len()]);
-            let broadcast_nulls = broadcast_nulls.unwrap_or(false);
-
-            assert_eq!(c.len(), descending.len());
-            assert_eq!(c.len(), nulls_last.len());
-
-            if parallel {
-                encode_rows_vertical_par_ordered(c, &descending, &nulls_last, broadcast_nulls)
-                    .map(|ca| ca.rechunk().into_owned())
-            } else {
-                _get_rows_encoded_ca(
-                    PlSmallStr::EMPTY,
-                    c,
-                    &descending,
-                    &nulls_last,
-                    broadcast_nulls,
-                )
-            }
-        },
-    }
-    .map(|ca| {
-        ca.with_name(PlSmallStr::from_static("row_encoded"))
-            .into_column()
-    })
+    let name = PlSmallStr::from_static("row_encoded");
+    let layout = output.layout(&dts, &variant, encode_nulls.as_deref())?;
+    let rows = encode_rows_with_layout_par(c, &layout, propagate_nulls)?.rechunk();
+    Ok(rows.with_name(name).into_column())
 }
 
 #[cfg(feature = "dtype-struct")]
@@ -1284,42 +1279,16 @@ pub fn row_decode(
     c: &mut [Column],
     fields: Vec<Field>,
     variant: RowEncodingVariant,
+    output: RowEncodingOutputType,
+    encode_nulls: Option<Vec<bool>>,
 ) -> PolarsResult<Column> {
     use polars_core::prelude::row_encode::row_encoding_decode;
 
     assert_eq!(c.len(), 1);
-    let ca = c[0].binary_offset()?;
-
-    let mut opts = Vec::with_capacity(fields.len());
-    match variant {
-        RowEncodingVariant::Unordered => opts.extend(std::iter::repeat_n(
-            RowEncodingOptions::new_unsorted(),
-            fields.len(),
-        )),
-        RowEncodingVariant::Ordered {
-            descending,
-            nulls_last,
-            broadcast_nulls,
-        } => {
-            let descending = descending.unwrap_or_else(|| vec![false; fields.len()]);
-            let nulls_last = nulls_last.unwrap_or_else(|| vec![false; fields.len()]);
-            if broadcast_nulls.is_some() {
-                polars_bail!(InvalidOperation: "broadcast_nulls is not supported for row_decode.");
-            }
-
-            assert_eq!(fields.len(), descending.len());
-            assert_eq!(fields.len(), nulls_last.len());
-
-            opts.extend(
-                descending
-                    .into_iter()
-                    .zip(nulls_last)
-                    .map(|(d, n)| RowEncodingOptions::new_sorted(d, n)),
-            )
-        },
-    }
-
-    row_encoding_decode(ca, &fields, &opts).map(IntoColumn::into_column)
+    let dtypes: Vec<DataType> = fields.iter().map(|f| f.dtype().clone()).collect();
+    let layout = output.layout(&dtypes, &variant, encode_nulls.as_deref())?;
+    row_encoding_decode(c[0].as_materialized_series(), &fields, &layout)
+        .map(IntoColumn::into_column)
 }
 
 pub fn repeat(args: &[Column]) -> PolarsResult<Column> {

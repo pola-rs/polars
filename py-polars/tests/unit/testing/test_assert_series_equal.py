@@ -24,6 +24,7 @@ def test_assert_series_equal_parametric(s: pl.Series) -> None:
     assert_series_equal(s, s)
 
 
+@pytest.mark.slow
 @given(data=st.data())
 def test_assert_series_equal_parametric_array(data: st.DataObject) -> None:
     inner = data.draw(dtypes(excluded_dtypes=[pl.Categorical]))
@@ -376,7 +377,7 @@ def test_assert_series_equal_temporal(data1: Any, data2: Any) -> None:
             pl.Series([[[[0.2, math.nan, 3.0]]]]),
             pl.Series([[[[0.2, math.nan, 3.00000001]]]]),
             {"abs_tol": 0.1},
-            id="double_nested_list_of_float__and_nan_abs_tol_high",
+            id="double_nested_list_of_float_and_nan_abs_tol_high",
         ),
         pytest.param(
             pl.Series([[[[[0.2, 3.0]]]]]),

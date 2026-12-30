@@ -6,9 +6,12 @@
 //!   `row_counts` reads the remaining row counts without retaining their footers;
 //!   `sampled` prioritizes requested heavy sources and samples the rest;
 //!   `full` reads every footer.
-//! - Splitting resolution for schema-provided scans and expanded datasets reads
-//!   source 0 and heavy sources under `sampled` or `full`. Under `none` or
-//!   `row_counts` it reads nothing. It does not infer statistics.
+//! - Planning resolution for schema-provided scans and expanded datasets reads
+//!   source 0 and heavy sources under `sampled` or `full`, to split them by row
+//!   group. When Polars keeps the statistics of sampled row groups
+//!   (`POLARS_SCAN_CHUNK_STATISTICS`), it also reads an evenly spaced sample of the
+//!   other sources, up to the footer budget, under both modes. Under `none` or
+//!   `row_counts` it reads nothing.
 //!
 //! Both passes respect the footer budget when sampling or selecting heavy sources.
 
@@ -19,6 +22,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use polars_core::config::verbose;
 use polars_core::error::{PolarsResult, feature_gated};
+use polars_io::parquet::encryption::{ParquetDecryption, file_decryption_properties};
 use polars_io::parquet::metadata::FileMetadataRef;
 
 use crate::dsl::MetadataPerSource;
@@ -145,13 +149,14 @@ pub(crate) async fn read_footers(
     sources: &ScanSources,
     indices: &[usize],
     cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    decryption: Option<&ParquetDecryption>,
 ) -> Vec<(usize, FileMetadataRef)> {
     let mut futures = indices
         .iter()
         .map(|&i| async move {
             (
                 i,
-                read_parquet_metadata(sources.at(i), cloud_options)
+                read_parquet_metadata(sources.at(i), cloud_options, decryption)
                     .await
                     .ok(),
             )
@@ -168,11 +173,15 @@ pub(crate) async fn read_footers(
 }
 
 /// Read source 0 and heavy-source footers for splitting under `sampled` or `full`.
-pub(crate) async fn resolve_for_splitting(
+/// With `statistics`, also read a sample of the other footers up to the footer
+/// budget, for the column statistics they hold.
+pub(crate) async fn resolve_for_planning(
     sources: &ScanSources,
     bytes: &[u64],
     n_parts: NonZeroU32,
+    statistics: bool,
     cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    decryption: Option<&ParquetDecryption>,
 ) -> MetadataPerSource {
     use polars_config::ResolveMode;
 
@@ -196,12 +205,12 @@ pub(crate) async fn resolve_for_splitting(
             n_sources,
             Some(bytes),
             Some(n_parts),
-            false,
+            statistics,
         ))
         .collect();
 
     MetadataPerSource::new(
-        read_footers(sources, &indices, cloud_options).await,
+        read_footers(sources, &indices, cloud_options, decryption).await,
         n_sources,
     )
 }
@@ -210,6 +219,7 @@ pub(crate) async fn resolve_for_splitting(
 pub(crate) async fn read_parquet_metadata(
     source: ScanSourceRef<'_>,
     #[allow(unused)] cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    decryption: Option<&ParquetDecryption>,
 ) -> PolarsResult<FileMetadataRef> {
     if source.is_cloud_url() {
         #[allow(unused)]
@@ -217,13 +227,18 @@ pub(crate) async fn read_parquet_metadata(
         feature_gated!("cloud", {
             let mut reader =
                 polars_io::prelude::ParquetObjectStore::from_uri(path.clone(), cloud_options, None)
-                    .await?;
+                    .await?
+                    .with_decryption(decryption)?;
             reader.get_metadata().await.cloned()
         })
     } else {
         let memslice = source.to_memslice()?;
         let mut cursor = Cursor::new(memslice);
-        let md = polars_parquet::parquet::read::read_metadata(&mut cursor)?;
+        let md = polars_parquet::parquet::read::read_metadata_with_decryption(
+            &mut cursor,
+            file_decryption_properties(decryption)?.as_ref(),
+            None,
+        )?;
         Ok(std::sync::Arc::new(md))
     }
 }
@@ -232,6 +247,7 @@ pub(crate) async fn read_parquet_metadata(
 pub(crate) async fn read_parquet_num_rows(
     source: ScanSourceRef<'_>,
     #[allow(unused)] cloud_options: Option<&polars_io::cloud::CloudOptions>,
+    decryption: Option<&ParquetDecryption>,
 ) -> PolarsResult<i64> {
     if source.is_cloud_url() {
         #[allow(unused)]
@@ -239,12 +255,17 @@ pub(crate) async fn read_parquet_num_rows(
         feature_gated!("cloud", {
             let mut reader =
                 polars_io::prelude::ParquetObjectStore::from_uri(path.clone(), cloud_options, None)
-                    .await?;
+                    .await?
+                    .with_decryption(decryption)?;
             reader.num_rows_only().await
         })
     } else {
         let memslice = source.to_memslice()?;
         let mut cursor = Cursor::new(memslice);
-        polars_parquet::parquet::read::read_num_rows(&mut cursor).map_err(Into::into)
+        polars_parquet::parquet::read::read_num_rows(
+            &mut cursor,
+            file_decryption_properties(decryption)?.as_ref(),
+        )
+        .map_err(Into::into)
     }
 }

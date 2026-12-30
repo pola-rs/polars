@@ -1,11 +1,11 @@
 use std::pin::Pin;
-#[cfg(feature = "python")]
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "python")]
+use futures::future::BoxFuture;
 use polars_buffer::Buffer;
 use polars_core::runtime::ASYNC;
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
@@ -34,7 +34,7 @@ fn py_dsl_resolver_vtable() -> &'static PyDslResolverVTable {
 }
 
 pub struct PyDslResolverVTable {
-    pub extract_schema: fn(py: Python<'_>, schema: Py<PyAny>) -> PolarsResult<SchemaRef>,
+    pub extract_schema: fn(py: Python<'_>, schema: Py<PyAny>) -> PolarsResult<Arc<Schema>>,
     pub to_py_plexpr: fn(py: Python<'_>, expr: Expr) -> Py<PyAny>,
     pub extract_py_resolved_dsl:
         fn(py: Python<'_>, py_resolved_node: Py<PyAny>) -> PolarsResult<ResolvedDsl>,
@@ -57,6 +57,14 @@ impl DslResolver {
             variant: DslResolverVariant::Python(PythonDslResolver {
                 resolver: dsl_resolver,
             }),
+        }
+    }
+
+    /// The Python object of a Python resolver, or `None` for any other resolver.
+    pub fn as_python(&self) -> Option<&PythonObject> {
+        match &self.variant {
+            DslResolverVariant::Python(py_resolver) => Some(&py_resolver.resolver),
+            _ => None,
         }
     }
 }
@@ -127,9 +135,7 @@ fn to_py_resolve_dsl_args<'py>(
     )?;
     py_resolve_dsl_kwargs.set_item(intern!(py, "projection"), projection.as_deref())?;
 
-    let limit = slice
-        .filter(|(offset, _)| *offset >= 0)
-        .map(|(offset, len)| offset as u128 + len as u128);
+    let limit = slice.and_then(|slice| slice.end_position());
 
     py_resolve_dsl_kwargs.set_item(intern!(py, "limit"), limit)?;
 
@@ -159,7 +165,7 @@ fn to_py_resolve_dsl_args<'py>(
 
 impl DslResolverTrait for PythonDslResolver {
     fn name(&self) -> PolarsResult<PlSmallStr> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             Ok(PlSmallStr::from_str(
                 &self
                     .resolver
@@ -175,11 +181,12 @@ impl DslResolverTrait for PythonDslResolver {
         #[cfg(feature = "python")] py_dsl_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,
-    ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<SchemaRef>> + Send>>> {
-        let schema_fn = Python::attach(|py| self.resolver.getattr(py, "schema"))?;
+    ) -> PolarsResult<BoxFuture<'static, PolarsResult<Arc<Schema>>>> {
+        let schema_fn =
+            polars_utils::python_stack::attach(|py| self.resolver.getattr(py, "schema"))?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 (py_dsl_resolver_vtable().extract_schema)(
                     py,
                     py_dsl_resolve_threadpool.spawn_call(py, &schema_fn, (), None)?,
@@ -196,12 +203,12 @@ impl DslResolverTrait for PythonDslResolver {
         filters_eir: Buffer<ExprIR>,
         existing_resolved_version_key: Option<PlSmallStr>,
         expr_arena: &Arena<AExpr>,
-        resolver_schema: SchemaRef,
+        resolver_schema: Arc<Schema>,
         #[cfg(feature = "python")] py_dsl_resolve_threadpool: Arc<
             polars_utils::python_thread_pool::PyThreadPool,
         >,
     ) -> PolarsResult<Pin<Box<dyn Future<Output = PolarsResult<ResolvedDsl>> + Send>>> {
-        let (resolve_dsl_fn, kwargs) = Python::attach(|py| {
+        let (resolve_dsl_fn, kwargs) = polars_utils::python_stack::attach(|py| {
             PolarsResult::Ok((
                 self.resolver
                     .getattr(py, intern!(py, "resolve_lazyframe"))?,
@@ -218,7 +225,7 @@ impl DslResolverTrait for PythonDslResolver {
         })?;
 
         let fut = AbortOnDropHandle(ASYNC.spawn_blocking(move || {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 let py_resolved_dsl = py_dsl_resolve_threadpool.spawn_call(
                     py,
                     &resolve_dsl_fn,
@@ -234,7 +241,7 @@ impl DslResolverTrait for PythonDslResolver {
     }
 
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             PolarsResult::Ok(
                 self.resolver
                     .getattr(py, intern!(py, "cse_eq"))?

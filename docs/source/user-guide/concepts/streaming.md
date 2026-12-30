@@ -12,6 +12,9 @@ argument to `collect`:
 
 {{code_block('user-guide/concepts/streaming','streaming',['collect'])}}
 
+When the data does not fit in memory, the streaming engine spills to disk. See
+[Spilling to disk](../lazy/spilling.md) for how to configure this.
+
 ## Inspecting a streaming query
 
 Polars can run many operations in a streaming manner. Some operations are inherently non-streaming,
@@ -32,6 +35,6 @@ how memory intensive the operation can be.
 
 ## Monitoring a streaming query
 
-The streaming engine can report per-node runtime metrics to Polars Cloud, letting you inspect where
+The streaming engine can report per-node runtime metrics to Polars Nanook, letting you inspect where
 a query spends its time from the dashboard, so that you can uncover bottlenecks and improve its
 performance. See [Query monitoring](../misc/monitoring.md).

@@ -19,10 +19,3 @@ pub(crate) use stack_opt::ConversionOptimizer;
 
 use crate::constants::get_len_name;
 use crate::prelude::*;
-
-fn expr_irs_to_exprs(expr_irs: Vec<ExprIR>, expr_arena: &Arena<AExpr>) -> Vec<Expr> {
-    expr_irs
-        .into_iter()
-        .map(|e| e.to_expr(expr_arena))
-        .collect()
-}

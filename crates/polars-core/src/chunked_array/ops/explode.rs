@@ -3,6 +3,7 @@ use polars_arrow::array::*;
 use polars_arrow::bitmap::utils::set_bit_unchecked;
 use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_arrow::legacy::array::SlicedArray;
+use polars_arrow::offset::{Offsets, OffsetsBuffer};
 
 use crate::prelude::*;
 use crate::series::implementations::null::NullChunked;
@@ -232,6 +233,65 @@ impl ExplodeByOffsets for BooleanChunked {
     }
 }
 
+/// Number of rows `explode` emits for one row of the offsets returned by `explode_and_offsets`.
+#[inline]
+fn exploded_len(start: i64, end: i64, is_valid: bool, options: ExplodeOptions) -> usize {
+    if start == end {
+        ((is_valid && options.empty_as_null) || (!is_valid && options.keep_nulls)) as usize
+    } else {
+        (end - start) as usize
+    }
+}
+
+/// Return where each row of a List or Array `Series` starts in the output of `explode`, followed
+/// by the length of that output. Unlike [`explode_with_row_offsets`], do not explode `s`.
+pub fn exploded_row_offsets(
+    s: &Series,
+    options: ExplodeOptions,
+) -> PolarsResult<OffsetsBuffer<i64>> {
+    // A null row may cover values, but explodes to at most a single null.
+    let row_len = |len: usize, is_valid: bool| {
+        exploded_len(0, if is_valid { len as i64 } else { 0 }, is_valid, options)
+    };
+    let mut offsets = Offsets::<i64>::with_capacity(s.len());
+    match s.dtype() {
+        DataType::List(_) => {
+            for arr in s.list()?.downcast_iter() {
+                offsets.try_extend_from_lengths(
+                    arr.offsets()
+                        .lengths()
+                        .enumerate()
+                        .map(|(i, len)| row_len(len, arr.is_valid(i))),
+                )?;
+            }
+        },
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(_, width) => {
+            for arr in s.array()?.downcast_iter() {
+                offsets.try_extend_from_lengths(
+                    (0..arr.len()).map(|i| row_len(*width, arr.is_valid(i))),
+                )?;
+            }
+        },
+        dt => polars_bail!(opq = explode, dt),
+    }
+    Ok(offsets.into())
+}
+
+/// Explode a List or Array `Series`, also returning its [`exploded_row_offsets`].
+pub fn explode_with_row_offsets(
+    s: &Series,
+    options: ExplodeOptions,
+) -> PolarsResult<(Series, OffsetsBuffer<i64>)> {
+    let row_offsets = exploded_row_offsets(s, options)?;
+    let out = s.explode(options)?;
+    polars_ensure!(
+        *row_offsets.last() as usize == out.len(),
+        ComputeError: "explode produced {} rows, expected {}", out.len(), row_offsets.last()
+    );
+    Ok((out, row_offsets))
+}
+
 /// Convert Arrow array offsets to indexes of the original list
 pub(crate) fn offsets_to_indexes(
     offsets: &[i64],
@@ -255,19 +315,8 @@ pub(crate) fn offsets_to_indexes(
                     break;
                 }
 
-                if offset_start == offset_end {
-                    if options.empty_as_null {
-                        // if the previous offset is equal to the current offset, we have an empty
-                        // list and we duplicate the previous index
-                        idx.push(last_idx);
-                    }
-                } else {
-                    let width = (offset_end - offset_start) as usize;
-                    for _ in 0..width {
-                        idx.push(last_idx);
-                    }
-                }
-
+                let n = exploded_len(*offset_start, *offset_end, true, options);
+                idx.extend(std::iter::repeat_n(last_idx, n));
                 last_idx += 1;
             }
         },
@@ -281,19 +330,8 @@ pub(crate) fn offsets_to_indexes(
                     break;
                 }
 
-                if offset_start == offset_end {
-                    if (is_valid && options.empty_as_null) || (!is_valid && options.keep_nulls) {
-                        // if the previous offset is equal to the current offset, we have an empty
-                        // list and we duplicate the previous index
-                        idx.push(last_idx);
-                    }
-                } else {
-                    let width = (offset_end - offset_start) as usize;
-                    for _ in 0..width {
-                        idx.push(last_idx);
-                    }
-                }
-
+                let n = exploded_len(*offset_start, *offset_end, is_valid, options);
+                idx.extend(std::iter::repeat_n(last_idx, n));
                 last_idx += 1;
             }
         },
@@ -338,7 +376,7 @@ mod test {
         assert_eq!(out, &[1, 2, 3, 3, 1, 2]);
 
         // sliced explode
-        let exploded = ca.slice(0, 1).explode(ExplodeOptions {
+        let exploded = ca.slice(Slice::head(1)).explode(ExplodeOptions {
             empty_as_null: true,
             keep_nulls: true,
         })?;

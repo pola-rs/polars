@@ -13,7 +13,7 @@ use crate::BYTES_SPILLED_TO_DISK;
 ///   <pid>/                     <- process directory (one per OS process)
 ///     spill-<ctx>-<uuid>.ipc   <- individual spill file (unique per spill)
 /// ```
-static SPILL_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+pub(crate) static SPILL_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     let spill_dir = polars_config::config().ooc_spill_dir();
     let process_dir = spill_dir.join(std::process::id().to_string());
     create_dir_owner_only(&process_dir).unwrap_or_else(|e| {
@@ -45,6 +45,10 @@ impl SpillFile {
         &self.path
     }
 
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     pub fn creation_aborted(mut self) {
         BYTES_SPILLED_TO_DISK.fetch_sub(self.size);
         core::mem::take(&mut self.path);
@@ -66,6 +70,7 @@ impl Drop for SpillFile {
 
 struct SpillCleaner {
     send_rq: Sender<CleanRequest>,
+    pid: u32,
 }
 
 impl SpillCleaner {
@@ -106,7 +111,10 @@ static SPILL_CLEANER: LazyLock<SpillCleaner> = LazyLock::new(|| {
         .spawn(move || SpillCleaner::run(recv_rq))
         .expect("failed to spawn polars-ooc cleaner thread");
 
-    SpillCleaner { send_rq }
+    SpillCleaner {
+        send_rq,
+        pid: std::process::id(),
+    }
 });
 
 enum CleanRequest {
@@ -147,6 +155,11 @@ pub fn init_ooc_cleaner() {
 
 /// Wait for all dead files for out-of-core execution to be cleaned up.
 pub fn flush_ooc_cleanup() {
+    // A forked child does not inherit the cleaner thread, nothing would answer.
+    if SPILL_CLEANER.pid != std::process::id() {
+        return;
+    }
+
     let (ack_send, ack_recv) = channel();
     if SPILL_CLEANER
         .send_rq

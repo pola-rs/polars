@@ -1,7 +1,11 @@
+from __future__ import annotations
+
 import hypothesis.strategies as st
+import pytest
 from hypothesis import given
 
 import polars as pl
+from polars.testing.parametric import series
 from polars.testing.parametric.strategies.dtype import dtypes
 
 
@@ -10,6 +14,7 @@ def test_dtypes(dtype: pl.DataType) -> None:
     assert isinstance(dtype, pl.DataType)
 
 
+@pytest.mark.slow
 @given(dtype=dtypes(nesting_level=0))
 def test_dtypes_nesting_level(dtype: pl.DataType) -> None:
     assert not dtype.is_nested()
@@ -20,6 +25,7 @@ def test_dtypes_allow_time_zones(dtype: pl.DataType) -> None:
     assert getattr(dtype, "time_zone", None) is None
 
 
+@pytest.mark.slow
 @given(st.data())
 def test_dtypes_allowed(data: st.DataObject) -> None:
     allowed_dtype = data.draw(dtypes())
@@ -27,6 +33,7 @@ def test_dtypes_allowed(data: st.DataObject) -> None:
     assert result == allowed_dtype
 
 
+@pytest.mark.slow
 @given(st.data())
 def test_dtypes_excluded(data: st.DataObject) -> None:
     excluded_dtype = data.draw(dtypes())
@@ -57,3 +64,17 @@ def test_dtypes_allowed_instantiated(dtype: pl.DataType) -> None:
 @given(dtype=dtypes(allowed_dtypes=[pl.List(pl.List), pl.Int64]))
 def test_dtypes_allowed_uninstantiated_nested(dtype: pl.DataType) -> None:
     assert dtype in (pl.List, pl.Int64)
+
+
+@given(st.data())
+def test_dtypes_union(data: st.DataObject) -> None:
+    allowed = [pl.Union, pl.Int8, pl.Int64, pl.Float32, pl.String, pl.Enum, pl.List]
+    dtype = data.draw(
+        dtypes(allowed_dtypes=allowed, nesting_level=2).filter(
+            lambda dt: isinstance(dt, pl.Union)
+        )
+    )
+    assert isinstance(dtype, pl.Union)
+    assert 1 <= len(dtype.fields) <= 3
+    # A Python value picks the variant of its kind, so the kinds must be distinct.
+    assert data.draw(series(dtype=dtype, min_size=1)).dtype == dtype

@@ -22,6 +22,7 @@ The following methods are available under the `expr.str` attribute.
     Expr.str.extract_many
     Expr.str.find
     Expr.str.find_many
+    Expr.str.from_code_point
     Expr.str.head
     Expr.str.join
     Expr.str.json_decode
@@ -47,6 +48,7 @@ The following methods are available under the `expr.str` attribute.
     Expr.str.strip_suffix
     Expr.str.strptime
     Expr.str.tail
+    Expr.str.to_code_point
     Expr.str.to_date
     Expr.str.to_datetime
     Expr.str.to_decimal

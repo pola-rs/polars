@@ -44,10 +44,9 @@ impl<R: Read + Seek + Write> FileWriter<R> {
             .offset
             .try_into()
             .map_err(|_| polars_err!(oos = "the block's offset must be a positive number"))?;
-        let meta_data_length: u64 = last_block
-            .meta_data_length
-            .try_into()
-            .map_err(|_| polars_err!(oos = "the block's offset must be a positive number"))?;
+        let meta_data_length: u64 = last_block.meta_data_length.try_into().map_err(|_| {
+            polars_err!(oos = "the block's meta data length must be a positive number")
+        })?;
         let body_length: u64 = last_block
             .body_length
             .try_into()

@@ -1,20 +1,35 @@
 Aggregate
 =========
 
+An aggregate accepts an ``ORDER BY`` in its arguments, as in ``FIRST(x ORDER BY y)``. The
+aggregates that depend on the order of their values (``ANY_VALUE``, ``FIRST``, ``LAST``,
+``MAX_BY``, ``MIN_BY``, as well as ``ARRAY_AGG`` and ``STRING_AGG``) read them in that order;
+for the others, such as ``SUM``, it has no effect.
+
 .. list-table::
    :header-rows: 1
    :widths: 20 60
 
    * - Function
      - Description
+   * - :ref:`ANY_VALUE <any_value>`
+     - Returns a non-null element of the grouping.
+   * - :ref:`APPROX_COUNT_DISTINCT <approx_count_distinct>`
+     - Returns an approximation of the number of distinct non-null elements in the grouping.
    * - :ref:`APPROX_QUANTILE <approx_quantile>`
      - Returns an approximation of the given quantile of the grouping.
    * - :ref:`AVG <avg>`
      - Returns the average (mean) of all the elements in the grouping.
+   * - :ref:`BOOL_AND <bool_and>`
+     - Returns true if all non-null elements of the grouping are true.
+   * - :ref:`BOOL_OR <bool_or>`
+     - Returns true if any non-null element of the grouping is true.
    * - :ref:`CORR <corr>`
      - Returns the Pearson correlation coefficient between two columns.
    * - :ref:`COUNT <count>`
      - Returns the amount of elements in the grouping.
+   * - :ref:`COUNT_IF <count_if>`
+     - Returns the number of elements in the grouping for which the condition is true.
    * - :ref:`COVAR <covar>`
      - Returns the covariance between two columns.
    * - :ref:`FIRST <first>`
@@ -23,17 +38,23 @@ Aggregate
      - Returns the last element of the grouping.
    * - :ref:`MAX <max>`
      - Returns the greatest (maximum) of all the elements in the grouping.
+   * - :ref:`MAX_BY <max_by>`
+     - Returns the value of the first expression at the row where the second is greatest.
    * - :ref:`MEDIAN <median>`
      - Returns the median element from the grouping.
    * - :ref:`MIN <min>`
      - Returns the smallest (minimum) of all the elements in the grouping.
+   * - :ref:`MIN_BY <min_by>`
+     - Returns the value of the first expression at the row where the second is smallest.
    * - :ref:`QUANTILE_CONT <quantile_cont>`
      - Returns the continuous quantile element from the grouping (interpolated value between two closest values).
    * - :ref:`QUANTILE_DISC <quantile_disc>`
      - Divides the [0, 1] interval into equal-length subintervals, each corresponding to a value, and returns the
        value associated with the subinterval where the quantile value falls.
    * - :ref:`STDDEV <stddev>`
-     - Returns the standard deviation of all the elements in the grouping.
+     - Returns the sample standard deviation of all the elements in the grouping.
+   * - :ref:`STDDEV_POP <stddev_pop>`
+     - Returns the population standard deviation of all the elements in the grouping.
    * - :ref:`STRING_AGG <string_agg>`
      - Concatenates the input string values into a single string, separated by a delimiter.
    * - :ref:`SUM <sum>`
@@ -41,7 +62,9 @@ Aggregate
    * - :ref:`TOTAL <total>`
      - Returns the sum of all the elements in the grouping, returning zero (rather than null) if there are no non-null values.
    * - :ref:`VARIANCE <variance>`
-     - Returns the variance of all the elements in the grouping.
+     - Returns the sample variance of all the elements in the grouping.
+   * - :ref:`VAR_POP <var_pop>`
+     - Returns the population variance of all the elements in the grouping.
 
 
 .. _filter:
@@ -55,8 +78,8 @@ so multiple aggregates in the same ``SELECT`` can see different row sets.
 
 .. note::
 
-   ``FILTER`` can be combined with ``OVER`` only for ``SUM``, ``COUNT``, ``MIN``, ``MAX``,
-   ``AVG`` and ``TOTAL``.
+   ``FILTER`` can be combined with ``OVER`` only for ``SUM``, ``COUNT``, ``COUNT_IF``, ``MIN``,
+   ``MAX``, ``BOOL_AND``, ``BOOL_OR``, ``AVG`` and ``TOTAL``.
 
 **Example:**
 
@@ -89,6 +112,53 @@ so multiple aggregates in the same ``SELECT`` can see different row sets.
     # │ B        ┆ 120   ┆ 100        ┆ 20        ┆ 2     │
     # └──────────┴───────┴────────────┴───────────┴───────┘
 
+
+.. _any_value:
+
+ANY_VALUE
+---------
+Returns a non-null element of the grouping, or null if there is none.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"foo": ["a", "b", "a", "b"], "bar": [None, 20, 30, 40]})
+    df.sql("""
+      SELECT foo, ANY_VALUE(bar) AS any_bar FROM self GROUP BY foo ORDER BY foo
+    """)
+    # shape: (2, 2)
+    # ┌─────┬─────────┐
+    # │ foo ┆ any_bar │
+    # │ --- ┆ ---     │
+    # │ str ┆ i64     │
+    # ╞═════╪═════════╡
+    # │ a   ┆ 30      │
+    # │ b   ┆ 20      │
+    # └─────┴─────────┘
+
+.. _approx_count_distinct:
+
+APPROX_COUNT_DISTINCT
+---------------------
+Returns an approximation of the number of distinct non-null elements in the grouping.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"foo": ["a", "b", "a", "c", None]})
+    df.sql("""
+      SELECT APPROX_COUNT_DISTINCT(foo) AS n_foo FROM self
+    """)
+    # shape: (1, 1)
+    # ┌───────┐
+    # │ n_foo │
+    # │ ---   │
+    # │ i64   │
+    # ╞═══════╡
+    # │ 3     │
+    # └───────┘
 
 .. _approx_quantile:
 
@@ -147,6 +217,54 @@ Returns the average (mean) of all the elements in the grouping.
     # │ 25.0    │
     # └─────────┘
 
+.. _bool_and:
+
+BOOL_AND
+--------
+Returns true if all non-null elements of the grouping are true (alias: ``EVERY``).
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"foo": ["a", "a", "b", "b"], "bar": [True, False, True, None]})
+    df.sql("""
+      SELECT foo, BOOL_AND(bar) AS all_bar FROM self GROUP BY foo ORDER BY foo
+    """)
+    # shape: (2, 2)
+    # ┌─────┬─────────┐
+    # │ foo ┆ all_bar │
+    # │ --- ┆ ---     │
+    # │ str ┆ bool    │
+    # ╞═════╪═════════╡
+    # │ a   ┆ false   │
+    # │ b   ┆ true    │
+    # └─────┴─────────┘
+
+.. _bool_or:
+
+BOOL_OR
+-------
+Returns true if any non-null element of the grouping is true.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"foo": ["a", "a", "b", "b"], "bar": [False, False, True, None]})
+    df.sql("""
+      SELECT foo, BOOL_OR(bar) AS any_bar FROM self GROUP BY foo ORDER BY foo
+    """)
+    # shape: (2, 2)
+    # ┌─────┬─────────┐
+    # │ foo ┆ any_bar │
+    # │ --- ┆ ---     │
+    # │ str ┆ bool    │
+    # ╞═════╪═════════╡
+    # │ a   ┆ false   │
+    # │ b   ┆ true    │
+    # └─────┴─────────┘
+
 .. _corr:
 
 CORR
@@ -202,6 +320,30 @@ Returns the amount of elements in the grouping.
     # ╞═══════╪══════════════╡
     # │ 4     ┆ 3            │
     # └───────┴──────────────┘
+
+.. _count_if:
+
+COUNT_IF
+--------
+Returns the number of elements in the grouping for which the condition is true.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"foo": ["a", "a", "b", "b"], "bar": [10, 20, 30, 40]})
+    df.sql("""
+      SELECT foo, COUNT_IF(bar > 15) AS n_big FROM self GROUP BY foo ORDER BY foo
+    """)
+    # shape: (2, 2)
+    # ┌─────┬───────┐
+    # │ foo ┆ n_big │
+    # │ --- ┆ ---   │
+    # │ str ┆ i64   │
+    # ╞═════╪═══════╡
+    # │ a   ┆ 1     │
+    # │ b   ┆ 2     │
+    # └─────┴───────┘
 
 .. _covar:
 
@@ -301,6 +443,30 @@ Returns the greatest (maximum) of all the elements in the grouping.
     # │ 40      │
     # └─────────┘
 
+.. _max_by:
+
+MAX_BY
+------
+Returns the value of the first expression at the row where the second expression is greatest
+(alias: ``ARG_MAX``).
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"name": ["x", "y", "z"], "price": [10, 30, 20]})
+    df.sql("""
+      SELECT MAX_BY(name, price) AS most_expensive FROM self
+    """)
+    # shape: (1, 1)
+    # ┌────────────────┐
+    # │ most_expensive │
+    # │ ---            │
+    # │ str            │
+    # ╞════════════════╡
+    # │ y              │
+    # └────────────────┘
+
 .. _median:
 
 MEDIAN
@@ -347,6 +513,30 @@ Returns the smallest (minimum) of all the elements in the grouping.
     # │ 10      │
     # └─────────┘
 
+
+.. _min_by:
+
+MIN_BY
+------
+Returns the value of the first expression at the row where the second expression is smallest
+(alias: ``ARG_MIN``).
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"name": ["x", "y", "z"], "price": [10, 30, 20]})
+    df.sql("""
+      SELECT MIN_BY(name, price) AS cheapest FROM self
+    """)
+    # shape: (1, 1)
+    # ┌──────────┐
+    # │ cheapest │
+    # │ ---      │
+    # │ str      │
+    # ╞══════════╡
+    # │ x        │
+    # └──────────┘
 
 .. _quantile_cont:
 
@@ -435,6 +625,38 @@ Returns the sample standard deviation of all the elements in the grouping.
     # │ f64      ┆ f64      │
     # ╞══════════╪══════════╡
     # │ 6.429101 ┆ 5.686241 │
+    # └──────────┴──────────┘
+
+.. _stddev_pop:
+
+STDDEV_POP
+----------
+Returns the population standard deviation of all the elements in the grouping.
+
+.. admonition:: Aliases
+
+   `STDEV_POP`
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame(
+        {
+            "foo": [10, 20, 8],
+            "bar": [10, 7, 18],
+        }
+    )
+    df.sql("""
+      SELECT STDDEV_POP(foo) AS foo_std, STDDEV_POP(bar) AS bar_std FROM self
+    """)
+    # shape: (1, 2)
+    # ┌──────────┬──────────┐
+    # │ foo_std  ┆ bar_std  │
+    # │ ---      ┆ ---      │
+    # │ f64      ┆ f64      │
+    # ╞══════════╪══════════╡
+    # │ 5.249339 ┆ 4.642796 │
     # └──────────┴──────────┘
 
 .. _string_agg:
@@ -546,7 +768,7 @@ The result preserves the summed column's dtype.
 
 VARIANCE
 --------
-Returns the variance of all the elements in the grouping.
+Returns the sample variance of all the elements in the grouping.
 
 .. admonition:: Aliases
 
@@ -572,4 +794,32 @@ Returns the variance of all the elements in the grouping.
     # │ f64       ┆ f64       │
     # ╞═══════════╪═══════════╡
     # │ 41.333333 ┆ 32.333333 │
+    # └───────────┴───────────┘
+
+.. _var_pop:
+
+VAR_POP
+-------
+Returns the population variance of all the elements in the grouping.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame(
+        {
+            "foo": [10, 20, 8],
+            "bar": [10, 7, 18],
+        }
+    )
+    df.sql("""
+      SELECT VAR_POP(foo) AS foo_var, VAR_POP(bar) AS bar_var FROM self
+    """)
+    # shape: (1, 2)
+    # ┌───────────┬───────────┐
+    # │ foo_var   ┆ bar_var   │
+    # │ ---       ┆ ---       │
+    # │ f64       ┆ f64       │
+    # ╞═══════════╪═══════════╡
+    # │ 27.555556 ┆ 21.555556 │
     # └───────────┴───────────┘

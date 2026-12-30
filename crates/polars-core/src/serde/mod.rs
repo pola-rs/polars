@@ -27,7 +27,7 @@ mod test {
         Ok(())
     }
 
-    /// test using the `DeserializedOwned` trait
+    /// test using the `DeserializeOwned` trait
     #[test]
     fn test_serde_owned() {
         let ca = UInt32Chunked::new("foo".into(), &[Some(1), None, Some(2)]);
@@ -69,7 +69,7 @@ mod test {
         assert!(df.equals_missing(&out));
     }
 
-    /// test using the `DeserializedOwned` trait
+    /// test using the `DeserializeOwned` trait
     #[test]
     fn test_serde_df_owned_json() {
         let df = sample_dataframe();
@@ -90,13 +90,13 @@ mod test {
                 AnyValue::Null,
                 AnyValue::String("1:3"),
             ],
-            vec![
+            Arc::new(Schema::from_iter(vec![
                 Field::new("fld_1".into(), DataType::String),
                 Field::new("fld_2".into(), DataType::String),
                 Field::new("fld_3".into(), DataType::String),
-            ],
+            ])),
         )));
-        let dtype = DataType::Struct(vec![
+        let dtype = DataType::new_struct(vec![
             Field::new("fld_1".into(), DataType::String),
             Field::new("fld_2".into(), DataType::String),
             Field::new("fld_3".into(), DataType::String),
@@ -107,11 +107,11 @@ mod test {
                 AnyValue::String("2:2"),
                 AnyValue::String("2:3"),
             ],
-            vec![
+            Arc::new(Schema::from_iter(vec![
                 Field::new("fld_1".into(), DataType::String),
                 Field::new("fld_2".into(), DataType::String),
                 Field::new("fld_3".into(), DataType::String),
-            ],
+            ])),
         )));
         let row_3 = AnyValue::Null;
 

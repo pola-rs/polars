@@ -1,6 +1,6 @@
 use super::*;
 
-fn nodes_to_schemas(inputs: &[Node], lp_arena: &mut Arena<IR>) -> Vec<SchemaRef> {
+fn nodes_to_schemas(inputs: &[Node], lp_arena: &mut Arena<IR>) -> Vec<Arc<Schema>> {
     inputs
         .iter()
         .map(|n| lp_arena.get(*n).schema(lp_arena).into_owned())
@@ -103,7 +103,7 @@ pub(super) fn convert_st_union(
 
             if !exprs.is_empty() {
                 let expr = to_expr_irs(
-                    exprs,
+                    &exprs,
                     &mut ExprToIRContext::new_with_opt_eager(expr_arena, &input_schema, opt_flags),
                 )?;
                 let lp = IRBuilder::new(*input, expr_arena, lp_arena)
@@ -121,7 +121,7 @@ pub(super) fn convert_st_union(
 pub(super) fn h_concat_schema(
     inputs: &[Node],
     lp_arena: &mut Arena<IR>,
-) -> PolarsResult<SchemaRef> {
+) -> PolarsResult<Arc<Schema>> {
     let schemas = nodes_to_schemas(inputs, lp_arena);
     let combined_schema = merge_schemas(&schemas)?;
     Ok(Arc::new(combined_schema))

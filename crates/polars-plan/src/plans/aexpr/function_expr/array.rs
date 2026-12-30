@@ -1,6 +1,7 @@
 #[cfg(feature = "array_to_struct")]
 use polars_buffer::Buffer;
-use polars_core::utils::{slice_offsets, try_get_supertype};
+use polars_core::utils::try_get_supertype;
+use polars_utils::slice_enum::Slice;
 
 use super::*;
 
@@ -137,12 +138,11 @@ impl IRArrayFunction {
                     polars_bail!(InvalidOperation: "expected Array type, got: {dtype}")
                 };
 
-                Ok(DataType::Struct(
+                DataType::try_new_struct(
                     fields
                         .iter()
-                        .map(|name| Field::new(name.clone(), inner.as_ref().clone()))
-                        .collect(),
-                ))
+                        .map(|name| Field::new(name.clone(), inner.as_ref().clone())),
+                )
             }),
         }
     }
@@ -185,7 +185,7 @@ fn map_array_dtype_to_list_dtype(datatype: &DataType) -> PolarsResult<DataType> 
     if let DataType::Array(inner, _) = datatype {
         Ok(DataType::List(inner.clone()))
     } else {
-        polars_bail!(ComputeError: "expected array dtype")
+        polars_bail!(ComputeError: "expected array dtype, got {}", datatype)
     }
 }
 
@@ -202,8 +202,8 @@ fn map_to_array_fixed_length(
             }.try_into().map_err(|_| {
                 polars_err!(OutOfBounds: "length must be a non-negative integer, got: {}", length)
             })?;
-            let (_, slice_offset) = slice_offsets(*offset, length, *array_len);
-            Ok(DataType::Array(inner.clone(), slice_offset))
+            let width = Slice::from((*offset, length)).resolve(*array_len).len();
+            Ok(DataType::Array(inner.clone(), width))
         } else {
             polars_bail!(ComputeError: "expected array dtype, got {}", datatype);
         }

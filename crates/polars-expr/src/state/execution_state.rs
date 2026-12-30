@@ -109,12 +109,22 @@ struct CachedValue {
     df: DataFrame,
 }
 
+/// The columns read in an `eval`, with a row per group of its evaluation.
+pub struct EvalColumns {
+    pub columns: DataFrame,
+    /// The address of the groups of the evaluation, to tell them apart from groups made inside
+    /// it, such as those of a window.
+    pub groups: usize,
+    /// Whether the frame of the evaluation has the columns with a row per element.
+    pub has_rows: bool,
+}
+
 /// State/ cache that is maintained during the Execution of the physical plan.
 #[derive(Clone)]
 pub struct ExecutionState {
     // cached by a `.cache` call and kept in memory for the duration of the plan.
     df_cache: Arc<RwLock<PlHashMap<UniqueId, Arc<CachedValue>>>>,
-    pub schema_cache: Arc<RwLock<Option<SchemaRef>>>,
+    pub schema_cache: Arc<RwLock<Option<Arc<Schema>>>>,
     /// Used by Window Expressions to cache intermediate state
     pub window_cache: Arc<WindowCache>,
     // every join/union split gets an increment to distinguish between schema state
@@ -125,6 +135,7 @@ pub struct ExecutionState {
     #[cfg(feature = "dtype-struct")]
     pub with_fields_ac: Option<Arc<AggregationContext<'static>>>,
     pub element: Arc<Option<(Column, Option<Bitmap>)>>,
+    pub eval_columns: Arc<Option<EvalColumns>>,
     stop: Arc<RelaxedCell<bool>>,
 }
 
@@ -145,6 +156,7 @@ impl ExecutionState {
             #[cfg(feature = "dtype-struct")]
             with_fields_ac: Default::default(),
             element: Default::default(),
+            eval_columns: Default::default(),
             stop: Arc::new(RelaxedCell::from(false)),
         }
     }
@@ -171,6 +183,7 @@ impl ExecutionState {
             flags: self.flags.clone(),
             // Retain input values for `pl.element` in Eval context
             element: self.element.clone(),
+            eval_columns: self.eval_columns.clone(),
             #[cfg(feature = "dtype-struct")]
             with_fields: self.with_fields.clone(),
             #[cfg(feature = "dtype-struct")]
@@ -179,7 +192,7 @@ impl ExecutionState {
         }
     }
 
-    pub fn set_schema(&self, schema: SchemaRef) {
+    pub fn set_schema(&self, schema: Arc<Schema>) {
         let mut lock = self.schema_cache.write().unwrap();
         *lock = Some(schema);
     }
@@ -191,7 +204,7 @@ impl ExecutionState {
     }
 
     /// Get the schema.
-    pub fn get_schema(&self) -> Option<SchemaRef> {
+    pub fn get_schema(&self) -> Option<Arc<Schema>> {
         let lock = self.schema_cache.read().unwrap();
         lock.clone()
     }

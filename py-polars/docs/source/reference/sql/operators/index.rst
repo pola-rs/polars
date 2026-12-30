@@ -912,13 +912,15 @@ Indexing
    * - Operator
      - Description
    * - :ref:`-> <op_arrow>`
-     - Access a struct field by name or index, returning the native type.
+     - Access a struct field by name or index, returning the native type (or a JSON string value).
    * - :ref:`->> <op_long_arrow>`
-     - Access a struct field by name or index, returning a string.
+     - Access a struct field (or a JSON string value) by name or index, returning a string.
    * - :ref:`#>, #>> <op_hash_arrow>`
-     - Access a struct field by path, returning the native type or a string.
+     - Access a struct field (or a JSON string value) by path, returning the native type or a string.
    * - :ref:`[n] <op_subscript>`
-     - Access an array element by index (1-indexed).
+     - Access an array element by index (1-indexed), or a map value by key.
+   * - :ref:`[m:n] <op_slice>`
+     - Take a slice of an array (1-indexed, both bounds included).
 
 
 .. _op_arrow:
@@ -966,6 +968,26 @@ Indexing
     # │ 25  │
     # └─────┘
 
+On a string column the operators read JSON text: a name is an object key, an integer is an array
+index (negative from the end) and a name that starts with `$` is a JSONPath. Both `->` and `->>`
+return the value as a string, without the quotes of a JSON string.
+
+.. code-block:: python
+
+    df = pl.DataFrame(
+        {"data": ['{"name": "Alice", "tags": ["a", "b"]}', '{"name": "Bob", "tags": []}']}
+    )
+    df.sql("SELECT data ->> 'name' AS name, data -> 'tags' ->> 0 AS first_tag FROM self")
+    # shape: (2, 2)
+    # ┌───────┬───────────┐
+    # │ name  ┆ first_tag │
+    # │ ---   ┆ ---       │
+    # │ str   ┆ str       │
+    # ╞═══════╪═══════════╡
+    # │ Alice ┆ a         │
+    # │ Bob   ┆ null      │
+    # └───────┴───────────┘
+
 
 .. _op_hash_arrow:
 
@@ -993,7 +1015,8 @@ Indexing
 
 .. _op_subscript:
 
-``[n]``: Access an array element by index. SQL array indices are 1-based.
+``[n]``: Access an array element by index. SQL array indices are 1-based. On a map, ``m[k]``
+gives the value of key ``k``, or ``NULL`` if the map does not have it.
 
 **Example:**
 
@@ -1010,3 +1033,27 @@ Indexing
     # │ 10    ┆ 30   │
     # │ 40    ┆ 60   │
     # └───────┴──────┘
+
+
+.. _op_slice:
+
+``[m:n]``: Take the elements of an array from position ``m`` to position ``n``, both included.
+Positions are 1-based, and a negative position counts from the end (``-1`` is the last
+element). Without ``m`` the slice starts at the first element, without ``n`` it ends at the
+last.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"arr": [[10, 20, 30, 40], [50, 60]]})
+    df.sql("SELECT arr[2:3] AS middle, arr[:2] AS head, arr[-2:] AS tail FROM self")
+    # shape: (2, 3)
+    # ┌───────────┬───────────┬───────────┐
+    # │ middle    ┆ head      ┆ tail      │
+    # │ ---       ┆ ---       ┆ ---       │
+    # │ list[i64] ┆ list[i64] ┆ list[i64] │
+    # ╞═══════════╪═══════════╪═══════════╡
+    # │ [20, 30]  ┆ [10, 20]  ┆ [30, 40]  │
+    # │ [60]      ┆ [50, 60]  ┆ [50, 60]  │
+    # └───────────┴───────────┴───────────┘

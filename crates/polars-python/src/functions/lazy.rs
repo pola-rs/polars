@@ -23,12 +23,12 @@ macro_rules! set_unwrapped_or_0 {
 }
 
 #[pyfunction]
-pub fn rolling_corr(x: PyExpr, y: PyExpr, window_size: IdxSize, min_periods: IdxSize) -> PyExpr {
+pub fn rolling_corr(x: PyExpr, y: PyExpr, window_size: IdxSize, min_samples: IdxSize) -> PyExpr {
     dsl::rolling_corr(
         x.inner,
         y.inner,
         RollingCovOptions {
-            min_periods,
+            min_samples,
             window_size,
             ddof: None,
         },
@@ -41,14 +41,14 @@ pub fn rolling_cov(
     x: PyExpr,
     y: PyExpr,
     window_size: IdxSize,
-    min_periods: IdxSize,
+    min_samples: IdxSize,
     ddof: u8,
 ) -> PyExpr {
     dsl::rolling_cov(
         x.inner,
         y.inner,
         RollingCovOptions {
-            min_periods,
+            min_samples,
             window_size,
             ddof: Some(ddof),
         },
@@ -107,6 +107,12 @@ pub fn coalesce(exprs: Vec<PyExpr>) -> PyExpr {
 #[pyfunction]
 pub fn col(name: &str) -> PyExpr {
     dsl::col(name).into()
+}
+
+/// The column `name`; unlike `col`, a name such as `^a$` or `*` is not a selector.
+#[pyfunction]
+pub fn col_exact(name: &str) -> PyExpr {
+    Expr::Column(name.into()).into()
 }
 
 #[pyfunction]
@@ -187,7 +193,7 @@ pub fn collect_all_with_callback(
                     })
                     .map_err(PyPolarsErr::from);
 
-            Python::attach(|py| match result {
+            polars_utils::python_stack::attach(|py| match result {
                 Ok(dfs) => {
                     lambda.call1(py, (dfs,)).map_err(|err| err.restore(py)).ok();
                 },
@@ -309,6 +315,11 @@ pub fn cum_reduce(
 
     let func = PlanCallback::new_python(PythonObject(lambda));
     dsl::cum_reduce_exprs(func, exprs, returns_scalar, return_dtype.map(|v| v.inner)).into()
+}
+
+#[pyfunction]
+pub fn date_diff(start: PyExpr, end: PyExpr, unit: Wrap<DateDiffUnit>) -> PyExpr {
+    dsl::date_diff(start.inner, end.inner, unit.0).into()
 }
 
 #[pyfunction]
@@ -598,7 +609,13 @@ pub fn spearman_rank_corr(a: PyExpr, b: PyExpr, propagate_nans: bool) -> PyExpr 
 
 #[pyfunction]
 #[cfg(feature = "sql")]
-pub fn sql_expr(sql: &str) -> PyResult<PyExpr> {
-    let expr = polars::sql::sql_expr(sql).map_err(PyPolarsErr::from)?;
+pub fn sql_expr(
+    py: Python<'_>,
+    sql: &str,
+    default_credential_provider: crate::sql::PyDefaultCredentialProvider,
+) -> PyResult<PyExpr> {
+    let expr = py.enter_polars(|| {
+        polars::sql::sql_expr_with_default_credential_provider(sql, default_credential_provider.0)
+    })?;
     Ok(expr.into())
 }

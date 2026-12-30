@@ -5,6 +5,8 @@ use polars_compute::gather::take_unchecked;
 
 use crate::prelude::*;
 
+/// Check that two dtypes have the same struct fields: same names, same order, nested in
+/// lists and arrays. Field dtypes are not compared.
 pub fn check_is_valid_struct_cast(
     input_dtype: &DataType,
     output_dtype: &DataType,
@@ -16,8 +18,8 @@ pub fn check_is_valid_struct_cast(
         polars_err!(
             InvalidOperation:
             "cast from `{}` to `{}` failed in column '{}': {}\n\n\
-            Ensure that any output struct has the same number of fields as the input, and that all struct field names in the output are present in the input.\n\
-            Use `strict=False` to force the cast, and Polars will select the first n fields from the struct.",
+            A strict cast requires the output struct to have the same field names as the input, in the same order.\n\
+            Use `strict=False` to match fields by name: output fields missing from the input become null, and extra input fields are dropped.",
             input_dtype,
             output_dtype,
             output_name,
@@ -36,7 +38,7 @@ pub fn check_is_valid_struct_cast(
                     r_fields.len(),
                 )));
             }
-            for (l, r) in Iterator::zip(l_fields.iter(), r_fields.iter()) {
+            for (l, r) in Iterator::zip(l_fields.iter_field_refs(), r_fields.iter_field_refs()) {
                 if l.name() != r.name() {
                     return Err(err(&format!(
                         "structs field name mismatch: {} vs {}",
@@ -61,6 +63,51 @@ pub fn check_is_valid_struct_cast(
             check_is_valid_struct_cast(input_dtype, output_dtype, output_name)
         },
         _ => Ok(()),
+    }
+}
+
+/// Return `input_dtype` with its struct fields reordered and completed as in `output_dtype`,
+/// matched by name.
+///
+/// Matched fields keep their `input_dtype` dtype and missing fields get their `output_dtype`
+/// dtype. A struct with fields that are not in `output_dtype` loses them if `drop_extra_fields`,
+/// and is left as is otherwise. A non-strict cast to the result, followed by a strict cast to
+/// `output_dtype`, aligns struct fields by name while value conversions stay strict.
+pub fn match_struct_fields(
+    input_dtype: &DataType,
+    output_dtype: &DataType,
+    drop_extra_fields: bool,
+) -> DataType {
+    use DataType as D;
+
+    let recurse = |l: &DataType, r: &DataType| match_struct_fields(l, r, drop_extra_fields);
+    match (input_dtype, output_dtype) {
+        #[cfg(feature = "dtype-struct")]
+        (D::Struct(l_fields), D::Struct(r_fields)) => {
+            if !drop_extra_fields && !l_fields.iter_names().all(|l| r_fields.contains(l)) {
+                return input_dtype.clone();
+            }
+            D::Struct(
+                r_fields
+                    .map_values(|r| match l_fields.get(r.name()) {
+                        Some(l) => recurse(l, r.dtype()),
+                        None => r.dtype().clone(),
+                    })
+                    .into(),
+            )
+        },
+        (D::List(l), D::List(r)) => D::List(Box::new(recurse(l, r))),
+        #[cfg(feature = "dtype-array")]
+        (D::Array(l, width), D::Array(r, _) | D::List(r)) => {
+            D::Array(Box::new(recurse(l, r)), *width)
+        },
+        #[cfg(feature = "dtype-array")]
+        (D::List(l), D::Array(r, _)) => D::List(Box::new(recurse(l, r))),
+        #[cfg(feature = "dtype-map")]
+        (D::Map(l_key, l_value), D::Map(_, r_value)) => {
+            D::Map(l_key.clone(), Box::new(recurse(l_value, r_value)))
+        },
+        _ => input_dtype.clone(),
     }
 }
 
@@ -140,8 +187,8 @@ pub fn handle_array_casting_failures(input: &dyn Array, output: &dyn Array) -> P
     polars_bail!(
         InvalidOperation:
         "conversion from `{}` to `{}` failed for {} out of {} values: {}",
-        DataType::from_arrow(input.dtype(), None),
-        DataType::from_arrow(output.dtype(), None),
+        DataType::from_arrow(input.dtype(), None)?,
+        DataType::from_arrow(output.dtype(), None)?,
         num_failures,
         input.len(),
         Series::try_from((PlSmallStr::EMPTY, failures))?,

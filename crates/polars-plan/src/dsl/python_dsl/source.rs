@@ -2,10 +2,9 @@ use std::sync::Arc;
 
 use either::Either;
 use polars_core::error::{PolarsResult, polars_err};
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonFunction;
-use pyo3::prelude::*;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +18,8 @@ pub struct PythonOptionsDsl {
     /// The generator should produce Polars DataFrame's.
     pub scan_fn: Option<PythonFunction>,
     /// Either the schema fn or schema is set.
-    pub schema_fn: Option<SpecialEq<Arc<Either<PythonFunction, SchemaRef>>>>,
+    #[allow(clippy::type_complexity)]
+    pub schema_fn: Option<SpecialEq<Arc<Either<PythonFunction, Arc<Schema>>>>>,
     pub python_source: PythonScanSource,
     pub validate_schema: bool,
     pub is_pure: bool,
@@ -30,9 +30,9 @@ pub struct PythonOptionsDsl {
 }
 
 impl PythonOptionsDsl {
-    pub fn get_schema(&self) -> PolarsResult<SchemaRef> {
+    pub fn get_schema(&self) -> PolarsResult<Arc<Schema>> {
         match self.schema_fn.as_ref().expect("should be set").as_ref() {
-            Either::Left(func) => Python::attach(|py| {
+            Either::Left(func) => polars_utils::python_stack::attach(|py| {
                 let schema = func
                     .0
                     .call0(py)

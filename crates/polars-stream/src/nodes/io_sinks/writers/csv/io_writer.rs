@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use polars_async::executor;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::prelude::{CsvWriterOptions, ExternalCompression, UTF8_BOM, csv_header};
 
@@ -16,7 +16,7 @@ pub struct IOWriter {
         SinkMorselPermit,
     )>,
     pub reuse_serializer_tx: tokio::sync::mpsc::Sender<MorselSerializer>,
-    pub schema: SchemaRef,
+    pub schema: Arc<Schema>,
     pub options: Arc<CsvWriterOptions>,
 }
 
@@ -30,7 +30,7 @@ impl IOWriter {
             options,
         } = self;
 
-        let (mut target, sync_on_close) = file.await?;
+        let (mut target, sync_on_close, finish) = file.await?;
 
         // TODO: Refactor to avoid doing compression work on a tokio async thread here.
         let (mut writer, finish_writer) =
@@ -62,6 +62,8 @@ impl IOWriter {
 
             let _ = reuse_serializer_tx.send(serializer).await;
         }
+
+        finish.wait().await?;
 
         if let Some(finish_writer) = &finish_writer {
             finish_writer(writer)?.flush().await?;

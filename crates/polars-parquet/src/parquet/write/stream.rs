@@ -93,9 +93,12 @@ impl<W: AsyncWrite + Unpin + Send> FileStreamer<W> {
     /// This is automatically called by [`Self::write`] if not called following [`Self::new`].
     ///
     /// # Errors
-    /// Returns an error if data has been written to the file.
+    /// Returns an error if data has been written to the file, or if the schema cannot be
+    /// written to the footer (e.g. an unrecognized logical type).
     async fn start(&mut self) -> ParquetResult<()> {
         if self.offset == 0 {
+            // fail before writing any data, rather than when writing the footer in `end`
+            self.schema.check_writable()?;
             self.offset = start_file(&mut self.writer).await? as u64;
             self.state = State::Started;
             Ok(())
@@ -151,10 +154,11 @@ impl<W: AsyncWrite + Unpin + Send> FileStreamer<W> {
             for (group, pages) in self.row_groups.iter_mut().zip(self.page_specs.iter()) {
                 for (column, pages) in group.columns.iter_mut().zip(pages.iter()) {
                     let offset = self.offset;
-                    column.column_index_offset = Some(offset as i64);
-                    self.offset += write_column_index_async(&mut self.writer, pages).await?;
-                    let length = self.offset - offset;
-                    column.column_index_length = Some(length as i32);
+                    if let Some(length) = write_column_index_async(&mut self.writer, pages).await? {
+                        self.offset += length;
+                        column.column_index_offset = Some(offset as i64);
+                        column.column_index_length = Some(length as i32);
+                    }
                 }
             }
         };
@@ -171,7 +175,7 @@ impl<W: AsyncWrite + Unpin + Send> FileStreamer<W> {
 
         let metadata = polars_parquet_format::FileMetaData::new(
             self.options.version.into(),
-            self.schema.clone().into_thrift(),
+            self.schema.clone().into_thrift()?,
             num_rows,
             self.row_groups.clone(),
             key_value_metadata,

@@ -37,8 +37,13 @@ with contextlib.suppress(ImportError):  # Module not available when building doc
     # See https://github.com/pola-rs/polars/issues/18088,
     # https://github.com/pola-rs/polars/pull/21829.
     import os
+    import sys
 
-    jemalloc_conf = "dirty_decay_ms:500,muzzy_decay_ms:1000"
+    # MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
+    # See https://github.com/pola-rs/polars/issues/31797.
+    is_x86_mac = sys.platform == "darwin" and os.uname().machine == "x86_64"
+    muzzy_decay_ms = 0 if is_x86_mac else 1000
+    jemalloc_conf = f"dirty_decay_ms:500,muzzy_decay_ms:{muzzy_decay_ms}"
     if os.environ.get("POLARS_THP") == "1":
         jemalloc_conf += ",thp:always,metadata_thp:always"
     if override := os.environ.get("_RJEM_MALLOC_CONF"):
@@ -110,6 +115,7 @@ from polars.datatypes import (
     UInt32,
     UInt64,
     UInt128,
+    Union,
     Unknown,
     Utf8,
 )
@@ -148,6 +154,7 @@ from polars.functions import (
     cum_sum,
     cum_sum_horizontal,
     date,
+    date_diff,
     date_range,
     date_ranges,
     datetime,
@@ -208,6 +215,7 @@ from polars.functions import (
     time_range,
     time_ranges,
     union,
+    union_value,
     var,
     when,
     zeros,
@@ -215,9 +223,12 @@ from polars.functions import (
 from polars.interchange import CompatLevel
 from polars.io import (
     FileProviderArgs,
+    ParquetDecryptionProperties,
+    ParquetEncryptionProperties,
     PartitionBy,
     ScanCastOptions,
     defer,
+    delete_iceberg,
     read_avro,
     read_clipboard,
     read_csv,
@@ -237,6 +248,7 @@ from polars.io import (
     read_parquet_schema,
     scan_arrow_c_stream,
     scan_csv,
+    scan_database,
     scan_delta,
     scan_external_reader,
     scan_iceberg,
@@ -339,6 +351,7 @@ __all__ = [
     "UInt32",
     "UInt64",
     "UInt128",
+    "Union",
     "Unknown",
     "Utf8",
     # datatypes.extension
@@ -348,8 +361,11 @@ __all__ = [
     # polars.io
     "defer",
     "FileProviderArgs",
+    "ParquetDecryptionProperties",
+    "ParquetEncryptionProperties",
     "PartitionBy",
     "ScanCastOptions",
+    "delete_iceberg",
     "read_avro",
     "read_clipboard",
     "read_csv",
@@ -371,6 +387,7 @@ __all__ = [
     "scan_csv",
     "scan_delta",
     "scan_external_reader",
+    "scan_database",
     "scan_iceberg",
     "scan_ipc",
     "scan_lance",
@@ -449,6 +466,7 @@ __all__ = [
     "cum_fold",
     "cum_reduce",
     "date",
+    "date_diff",
     "datetime",
     "duration",
     "exclude",
@@ -482,6 +500,7 @@ __all__ = [
     "select",
     "std",
     "struct",
+    "union_value",
     "tail",
     "time",
     "var",

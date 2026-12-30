@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use polars_arrow::array::{Array, StructArray};
+use polars_arrow::array::StructArray;
 use polars_arrow::datatypes::{ArrowDataType, Field as ArrowField};
 use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_async::primitives::connector;
@@ -94,18 +94,18 @@ impl MorselSerializer {
 
         let height = df.height();
 
-        let (arrays, fields): (Vec<Box<dyn Array>>, Vec<ArrowField>) = df
-            .into_columns()
-            .into_iter()
-            .map(|c| {
-                let name = c.name().clone();
-                let arr = c.rechunk_to_arrow(CompatLevel::newest());
-
-                let field = ArrowField::new(name, arr.dtype().clone(), true);
-
-                (arr, field)
-            })
-            .unzip();
+        let mut arrays = Vec::with_capacity(df.width());
+        let mut fields = Vec::with_capacity(df.width());
+        for c in df.into_columns() {
+            let name = c.name().clone();
+            let mut s = c.take_materialized_series();
+            if s.n_chunks() > 1 {
+                s = s.rechunk();
+            }
+            let arr = s.try_to_arrow(0, CompatLevel::newest())?;
+            fields.push(ArrowField::new(name, arr.dtype().clone(), true));
+            arrays.push(arr);
+        }
 
         let array = StructArray::new(ArrowDataType::Struct(fields), height, arrays, None);
         let serializer = polars_json::json::write::new_serializer(&array, 0, usize::MAX);

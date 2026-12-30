@@ -109,19 +109,17 @@ impl IR {
                     && l_validate_schema == r_validate_schema
             },
             IR::Slice {
-                offset: l_offset,
-                len: l_len,
+                slice: l_slice,
                 input: _,
             } => {
                 let IR::Slice {
-                    offset: r_offset,
-                    len: r_len,
+                    slice: r_slice,
                     input: _,
                 } = other
                 else {
                     return false;
                 };
-                l_len == r_len && l_offset == r_offset
+                l_slice == r_slice
             },
             IR::Filter {
                 input: _,
@@ -428,6 +426,18 @@ impl IR {
                     return false;
                 };
                 l_key == r_key && l_maintain_order == r_maintain_order
+            },
+            IR::Recursive { id: l_id, .. } => {
+                let IR::Recursive { id: r_id, .. } = other else {
+                    return false;
+                };
+                l_id == r_id
+            },
+            IR::WorkingTableScan { id: l_id, .. } => {
+                let IR::WorkingTableScan { id: r_id, .. } = other else {
+                    return false;
+                };
+                l_id == r_id
             },
             IR::UnoptimizedDispatch {
                 inputs: _,

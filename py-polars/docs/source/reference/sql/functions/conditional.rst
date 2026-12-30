@@ -11,6 +11,8 @@ Conditional
      - Evaluate a list of conditions, returning one of several possible result expressions.
    * - :ref:`COALESCE <coalesce>`
      - Returns the first non-null value in the provided values/columns.
+   * - :ref:`ERROR <error>`
+     - Raises an error with the given message for the rows that reach it.
    * - :ref:`GREATEST <greatest>`
      - Returns the greatest value in the list of expressions.
    * - :ref:`IF <if>`
@@ -122,6 +124,37 @@ Returns the first non-null value in the provided values/columns.
     # │ 3    ┆ null ┆ 3   │
     # │ null ┆ 4    ┆ 4   │
     # └──────┴──────┴─────┘
+
+.. _error:
+
+ERROR
+-----
+Raises an error with the given message for the rows that evaluate it; a NULL message
+gives NULL. Its type is that of the other branches. In a ``CASE`` branch, only the rows
+that take the branch evaluate it, except that a message computed with a window function
+or from a lambda's element is computed for all rows. With the in-memory engine, a
+``CASE`` on aggregates in a ``GROUP BY`` may also evaluate it for groups that an
+earlier branch took.
+
+**Example:**
+
+.. code-block:: python
+
+    df = pl.DataFrame({"a": [1, 2, 3]})
+    df.sql("""
+      SELECT a, CASE WHEN a > 5 THEN ERROR('a is too large: ' || a) ELSE a END AS checked
+      FROM self
+    """)
+    # shape: (3, 2)
+    # ┌─────┬─────────┐
+    # │ a   ┆ checked │
+    # │ --- ┆ ---     │
+    # │ i64 ┆ i64     │
+    # ╞═════╪═════════╡
+    # │ 1   ┆ 1       │
+    # │ 2   ┆ 2       │
+    # │ 3   ┆ 3       │
+    # └─────┴─────────┘
 
 .. _greatest:
 

@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 
+#[cfg(feature = "is_in")]
+use polars_core::prelude::Series;
 use polars_core::prelude::{AnyValue, DataType, Scalar};
 use polars_core::schema::Schema;
 use polars_utils::aliases::PlIndexMap;
@@ -18,7 +20,10 @@ use crate::plans::aexpr::builder::IntoAExprBuilder;
 use crate::plans::expr_ir::ExprIR;
 #[cfg(feature = "is_in")]
 use crate::plans::predicates::try_extract_is_in_haystack;
-use crate::plans::{AExprBuilder, aexpr_to_leaf_names_iter, is_scalar_ae, rename_columns};
+use crate::plans::{
+    AExprBuilder, OrderKeeping, ToFieldContext, aexpr_to_leaf_names_iter, is_scalar_ae,
+    is_single_literal_ae, null_unless, order_keeping_column, rename_columns,
+};
 
 /// A resolved reference to a (possibly nested) statistics target: a top-level column,
 /// optionally followed by a struct-field path.
@@ -34,6 +39,8 @@ struct StatTarget {
     /// Field path into a struct column, outermost first. Empty for a whole column.
     #[cfg_attr(not(feature = "dtype-struct"), allow(dead_code))]
     path: Vec<PlSmallStr>,
+    /// An order-keeping expression of `col` to take the statistics of instead, and its dtype.
+    order_keeping: Option<(Node, OrderKeeping, DataType)>,
 }
 
 impl StatTarget {
@@ -53,10 +60,33 @@ impl StatTarget {
     }
 
     fn min(&self, arena: &mut Arena<AExpr>) -> AExprBuilder {
-        self.stat("min", arena)
+        self.min_or_max(true, arena)
     }
     fn max(&self, arena: &mut Arena<AExpr>) -> AExprBuilder {
-        self.stat("max", arena)
+        self.min_or_max(false, arena)
+    }
+    fn min_or_max(&self, min: bool, arena: &mut Arena<AExpr>) -> AExprBuilder {
+        let Some((expr, order_keeping, dtype)) = &self.order_keeping else {
+            return self.stat(if min { "min" } else { "max" }, arena);
+        };
+        let suffix = if min == order_keeping.increasing {
+            "min"
+        } else {
+            "max"
+        };
+        let stat_names = PlIndexMap::from_iter([(
+            self.col.clone(),
+            format_pl_smallstr!("{}_{suffix}", self.col),
+        )]);
+        let bound = rename_columns(*expr, arena, &stat_names);
+        // The expression keeps the order of the values between `min` and `max` only if it overflows
+        // for neither. Otherwise the bound is null, which leaves it unknown.
+        let [col_min, col_max] = ["min", "max"]
+            .map(|suffix| arena.add(AExpr::Column(format_pl_smallstr!("{}_{suffix}", self.col))));
+        let Some(in_range) = order_keeping.in_safe_range(col_min, col_max, arena) else {
+            return AExprBuilder::new_from_node(bound);
+        };
+        AExprBuilder::new_from_node(null_unless(in_range, bound, dtype, arena))
     }
     fn null_count(&self, arena: &mut Arena<AExpr>) -> AExprBuilder {
         self.stat("nc", arena)
@@ -72,13 +102,14 @@ fn struct_field(base: AExprBuilder, name: PlSmallStr, arena: &mut Arena<AExpr>) 
     )
 }
 
-/// Resolve a `col(..)` or chained `col(..).struct.field(..)` expression to a [`StatTarget`].
-/// Returns `None` for anything else (literals, computed expressions, ...).
-fn resolve_stat_target(e: Node, arena: &Arena<AExpr>) -> Option<StatTarget> {
+/// Resolve a `col(..)`, chained `col(..).struct.field(..)` or order-keeping expression of a
+/// column to a [`StatTarget`]. Returns `None` for anything else.
+fn resolve_stat_target(e: Node, arena: &Arena<AExpr>, schema: &Schema) -> Option<StatTarget> {
     match arena.get(e) {
         AExpr::Column(c) => Some(StatTarget {
             col: c.clone(),
             path: Vec::new(),
+            order_keeping: None,
         }),
         #[cfg(feature = "dtype-struct")]
         AExpr::Function {
@@ -86,11 +117,22 @@ fn resolve_stat_target(e: Node, arena: &Arena<AExpr>) -> Option<StatTarget> {
             function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(name)),
             ..
         } if input.len() == 1 => {
-            let mut inner = resolve_stat_target(input[0].node(), arena)?;
+            let mut inner = resolve_stat_target(input[0].node(), arena, schema)?;
             inner.path.push(name.clone());
             Some(inner)
         },
-        _ => None,
+        _ => {
+            let order_keeping = order_keeping_column(e, arena, schema)?;
+            let dtype = arena
+                .get(e)
+                .to_dtype(&ToFieldContext::new(arena, schema))
+                .ok()?;
+            Some(StatTarget {
+                col: order_keeping.column.clone(),
+                path: Vec::new(),
+                order_keeping: Some((e, order_keeping, dtype)),
+            })
+        },
     }
 }
 
@@ -104,10 +146,7 @@ fn target_leaf_dtype<'a>(target: &StatTarget, schema: &'a Schema) -> Option<&'a 
             let DataType::Struct(fields) = dtype else {
                 return None;
             };
-            dtype = fields
-                .iter()
-                .find(|f| f.name() == field)
-                .map(|f| f.dtype())?;
+            dtype = fields.get(field)?;
         }
     }
     Some(dtype)
@@ -119,7 +158,7 @@ fn target_leaf_dtype<'a>(target: &StatTarget, schema: &'a Schema) -> Option<&'a 
 fn struct_leaf_targets(base: &StatTarget, dtype: &DataType, out: &mut Vec<StatTarget>) {
     match dtype {
         DataType::Struct(fields) => {
-            for f in fields {
+            for f in fields.iter_field_refs() {
                 let mut child = base.clone();
                 child.path.push(f.name().clone());
                 struct_leaf_targets(&child, f.dtype(), out);
@@ -139,8 +178,8 @@ fn get_binary_expr_target_and_lv<'a>(
     schema: &Schema,
 ) -> Option<((StatTarget, Node), (Option<Cow<'a, LiteralValue>>, Node))> {
     match (
-        resolve_stat_target(left, arena),
-        resolve_stat_target(right, arena),
+        resolve_stat_target(left, arena, schema),
+        resolve_stat_target(right, arena, schema),
         constant_evaluate(left, arena, schema, 0),
         constant_evaluate(right, arena, schema, 0),
     ) {
@@ -153,7 +192,7 @@ fn get_binary_expr_target_and_lv<'a>(
 /// Return a new boolean expression determines whether a batch can be skipped based on min, max and
 /// null count statistics.
 ///
-/// This is conversative and may return `None` or `false` when an expression is not yet supported.
+/// This is conservative and may return `None` or `false` when an expression is not yet supported.
 ///
 /// To evaluate, the expression it is given all the original column appended with `_min` and
 /// `_max`. The `min` or `max` cannot be null and when they are null it is assumed they are not
@@ -240,6 +279,72 @@ fn is_stat_defined(
     result
 }
 
+/// `AND_i (min > Bi || max < Bi)` over the non-null `needles` Bi, or `None` if there are too
+/// many needles to compare one by one and they cannot be searched instead.
+#[cfg(feature = "is_in")]
+fn no_needle_in_range(
+    needles: Series,
+    dtype: &DataType,
+    min: AExprBuilder,
+    max: AExprBuilder,
+    min_is_defined: AExprBuilder,
+    max_is_defined: AExprBuilder,
+    arena: &mut Arena<AExpr>,
+) -> Option<AExprBuilder> {
+    const LIST_ITEM_LIMIT: usize = 100;
+
+    #[cfg(feature = "search_sorted")]
+    // Float needles are free of NaN, which their statistics leave out.
+    if !needles.is_empty() && (supports_runtime_range(dtype) || dtype.is_float()) {
+        use polars_core::prelude::SortOptions;
+
+        use crate::dsl::SpecialEq;
+        use crate::prelude::SearchSortedSide;
+
+        let needles = needles.sort(SortOptions::default()).ok()?;
+
+        // `below` and `above` skip when only one statistic is known.
+        let last = AExprBuilder::lit_scalar(needles.last(), arena);
+        let first = AExprBuilder::lit_scalar(needles.first(), arena);
+        let below = min_is_defined.and(min.gt(last, arena), arena);
+        let above = max_is_defined.and(max.lt(first, arena), arena);
+
+        // No needle lies in [min, max] iff as many needles are below min as are up to max.
+        let needles = AExprBuilder::lit(LiteralValue::Series(SpecialEq::new(needles)), arena);
+        let mut search = |stat: AExprBuilder, side| {
+            let input = vec![needles.expr_ir_unnamed(), stat.expr_ir_unnamed()];
+            let function = IRFunctionExpr::SearchSorted {
+                side,
+                descending: false,
+                returns_scalar: false,
+            };
+            AExprBuilder::function(input, function, arena)
+        };
+        let below_min = search(min, SearchSortedSide::Left);
+        let up_to_max = search(max, SearchSortedSide::Right);
+        let between = min_is_defined
+            .and(max_is_defined, arena)
+            .and(below_min.eq(up_to_max, arena), arena);
+
+        return Some(below.or(above, arena).or(between, arena));
+    }
+
+    if needles.len() > LIST_ITEM_LIMIT {
+        return None;
+    }
+
+    // Per-element AND. Empty list folds to `true` (AND identity); `is_in([])` is unconditionally
+    // false.
+    let init = AExprBuilder::lit_scalar(Scalar::from(true), arena);
+    Some(needles.iter().fold(init, |acc, av| {
+        let scalar = Scalar::new(dtype.clone(), av.into_static());
+        let bi = AExprBuilder::lit_scalar(scalar, arena);
+        let below = min_is_defined.and(min.gt(bi, arena), arena);
+        let above = max_is_defined.and(max.lt(bi, arena), arena);
+        acc.and(below.or(above, arena), arena)
+    }))
+}
+
 #[recursive::recursive]
 fn aexpr_to_skip_batch_predicate_rec(
     e: Node,
@@ -301,7 +406,9 @@ fn aexpr_to_skip_batch_predicate_rec(
         }
 
         match arena.get(e) {
-            AExpr::Element => None,
+            AExpr::Element | AExpr::EvalColumn(_) => None,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatchInput(_) => None,
             AExpr::Explode { .. } => None,
             AExpr::Column(_) => None,
             #[cfg(feature = "dtype-struct")]
@@ -478,6 +585,7 @@ fn aexpr_to_skip_batch_predicate_rec(
                     | O::RustDivide
                     | O::TrueDivide
                     | O::FloorDivide
+                    | O::TruncDivide
                     | O::Modulus
                     | O::Xor => None,
                 }
@@ -493,27 +601,33 @@ fn aexpr_to_skip_batch_predicate_rec(
             AExpr::Eval { .. } => None,
             #[cfg(feature = "dtype-struct")]
             AExpr::StructEval { .. } => None,
+            #[cfg(feature = "dtype-union")]
+            AExpr::UnionMatch { .. } => None,
             AExpr::Function {
                 input, function, ..
             } => match function {
                 IRFunctionExpr::Boolean(f) => match f {
                     #[cfg(feature = "is_in")]
                     IRBooleanFunction::IsIn { nulls_equal, .. } => {
-                        if !is_scalar_ae(input[1].node(), arena) {
+                        if !is_scalar_ae(input[1].node(), arena)
+                            && !is_single_literal_ae(input[1].node(), arena)
+                        {
                             return None;
                         }
 
                         let nulls_equal = *nulls_equal;
                         let lv_node = input[1].node();
                         match (
-                            resolve_stat_target(input[0].node(), arena),
+                            resolve_stat_target(input[0].node(), arena, schema),
                             constant_evaluate(lv_node, arena, schema, 0),
                         ) {
-                            (Some(target), Some(_)) => {
+                            (Some(target), Some(_)) if target.order_keeping.is_none() => {
                                 use polars_core::prelude::ExplodeOptions;
 
                                 let dtype = target_leaf_dtype(&target, schema)?;
-                                if !can_use_min_max_stats(dtype, None, None) {
+                                // Floats are checked for NaN needles below.
+                                let is_float = dtype.is_float();
+                                if !is_float && !can_use_min_max_stats(dtype, None, None) {
                                     return None;
                                 }
                                 if !function.membership_compares_in_needle_dtype(
@@ -527,25 +641,35 @@ fn aexpr_to_skip_batch_predicate_rec(
                                 //     min(A) == max(A) && null_count(A) == 0 && !min(A).is_in(lv),
                                 //     (!lv.has_nulls() || null_count(A) == 0) &&
                                 //         (null_count(A) == LEN ||
-                                //             AND_i (min(A) > Bi || max(A) < Bi)) , if N <= LIMIT,
+                                //             AND_i (min(A) > Bi || max(A) < Bi)) , if literal*,
                                 //         (null_count(A) == LEN ||
                                 //             min(A) > max(lv) || max(A) < min(lv)) , otherwise,
                                 // }
+                                // * Of searchable dtype, or N <= LIMIT (see `no_needle_in_range`).
                                 // Branch 1 mirrors the generic min==max fallback for const-col rgs.
                                 // `min(A) > X` / `max(A) < X` elide an `is_defined(stat) &&` guard.
                                 // Helper drops haystack nulls; the `(!lv.has_nulls() || null_count(A)
                                 // == 0)` gate is applied only when needed: per-case under
-                                // nulls_equal=true in the unrolled path (when a null was dropped),
+                                // nulls_equal=true in the literal path (when a null was dropped),
                                 // and conditionally in the fallback path.
-                                const LIST_ITEM_LIMIT: usize = 100;
-
                                 let values = try_extract_is_in_haystack(
                                     lv_node,
                                     arena,
                                     schema,
                                     dtype,
-                                    LIST_ITEM_LIMIT,
+                                    usize::MAX,
                                 );
+
+                                // Float statistics leave out NaN, so they cannot rule out a NaN
+                                // needle. Without one, NaN rows never match.
+                                if is_float {
+                                    let nan_free = values.as_ref().is_some_and(|(s, _)| {
+                                        s.is_nan().is_ok_and(|is_nan| !is_nan.any())
+                                    });
+                                    if !nan_free {
+                                        return None;
+                                    }
+                                }
 
                                 let lv_node = lv_node.into_aexpr_builder();
                                 let lv_node_exploded = lv_node.explode(
@@ -571,21 +695,20 @@ fn aexpr_to_skip_batch_predicate_rec(
                                 let all_nulls = col_nc.eq(len, arena);
                                 let col_has_no_nulls = col_nc.eq(idx_zero, arena);
 
-                                let min_max_not_in = if let Some((values, had_nulls)) = values {
-                                    // Per-element AND. Empty list folds to `true` (AND identity);
-                                    // `is_in([])` is unconditionally false. The helper has dropped
-                                    // any haystack nulls; the per-case `null_count(A) == 0` guard
-                                    // below handles the column-has-nulls × haystack-has-null
-                                    // interaction under nulls_equal=true.
-                                    let inner = values.iter().fold(lv!(true), |acc, av| {
-                                        let scalar = Scalar::new(dtype.clone(), av.into_static());
-                                        let bi = AExprBuilder::lit_scalar(scalar, arena);
-                                        let below =
-                                            min_is_defined.and(col_min.gt(bi, arena), arena);
-                                        let above =
-                                            max_is_defined.and(col_max.lt(bi, arena), arena);
-                                        acc.and(below.or(above, arena), arena)
-                                    });
+                                let min_max_not_in = if let Some((values, had_nulls)) = values
+                                    && let Some(inner) = no_needle_in_range(
+                                        values,
+                                        dtype,
+                                        col_min,
+                                        col_max,
+                                        min_is_defined,
+                                        max_is_defined,
+                                        arena,
+                                    ) {
+                                    // The helper has dropped any haystack nulls; the per-case
+                                    // `null_count(A) == 0` guard below handles the
+                                    // column-has-nulls × haystack-has-null interaction under
+                                    // nulls_equal=true.
                                     let expr = all_nulls.or(inner, arena);
                                     if had_nulls && nulls_equal {
                                         expr.and(col_has_no_nulls, arena)
@@ -613,6 +736,13 @@ fn aexpr_to_skip_batch_predicate_rec(
                                 };
 
                                 let min_is_max = col_min.eq(col_max, arena); // Eq so that (None == None) == None
+                                // A writer that lets a leading NaN into the statistics leaves
+                                // min(A) == max(A) == NaN whatever the other values are.
+                                let min_is_max = if is_float {
+                                    min_is_max.and(min_is_defined, arena)
+                                } else {
+                                    min_is_max
+                                };
 
                                 // The above case does always cover the fallback path. Since there
                                 // is code that relies on the `min==max` always filtering normally,
@@ -629,7 +759,7 @@ fn aexpr_to_skip_batch_predicate_rec(
                         }
                     },
                     IRBooleanFunction::Not => {
-                        let target = resolve_stat_target(input[0].node(), arena)?;
+                        let target = resolve_stat_target(input[0].node(), arena, schema)?;
                         let dtype = target_leaf_dtype(&target, schema)?;
                         if !matches!(dtype, DataType::Boolean) {
                             return None;
@@ -649,7 +779,7 @@ fn aexpr_to_skip_batch_predicate_rec(
                         Some(all_null.or(min, arena).node())
                     },
                     IRBooleanFunction::IsNull => {
-                        let target = resolve_stat_target(input[0].node(), arena)?;
+                        let target = resolve_stat_target(input[0].node(), arena, schema)?;
 
                         // col(A).is_null() -> null_count(A) == 0
                         //
@@ -684,7 +814,7 @@ fn aexpr_to_skip_batch_predicate_rec(
                         Some(col_nc.eq(idx_zero, arena).node())
                     },
                     IRBooleanFunction::IsNotNull => {
-                        let target = resolve_stat_target(input[0].node(), arena)?;
+                        let target = resolve_stat_target(input[0].node(), arena, schema)?;
 
                         // A struct row with null *fields* is still a non-null *struct*, and the
                         // struct's row-level null count is unrecoverable from per-field counts, so
@@ -705,7 +835,7 @@ fn aexpr_to_skip_batch_predicate_rec(
                     },
                     #[cfg(feature = "is_between")]
                     IRBooleanFunction::IsBetween { closed } => {
-                        let target = resolve_stat_target(input[0].node(), arena)?;
+                        let target = resolve_stat_target(input[0].node(), arena, schema)?;
                         let dtype = target_leaf_dtype(&target, schema)?;
 
                         // col(A).is_between(X, Y) ->
@@ -761,7 +891,7 @@ fn aexpr_to_skip_batch_predicate_rec(
                     _ => None,
                 },
                 IRFunctionExpr::DynamicPred { pred, .. } => {
-                    let target = resolve_stat_target(input[0].node(), arena)?;
+                    let target = resolve_stat_target(input[0].node(), arena, schema)?;
                     let dtype = target_leaf_dtype(&target, schema)?;
                     if !supports_runtime_range(dtype) {
                         return None;

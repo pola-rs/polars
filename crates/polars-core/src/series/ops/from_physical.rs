@@ -68,7 +68,7 @@ unsafe fn try_from_physical_rec(series: &Series, dtype: &DataType) -> PolarsResu
         },
         #[cfg(feature = "dtype-struct")]
         D::Struct(fields) => {
-            let mut dtypes = fields.iter().map(|field| &field.dtype);
+            let mut dtypes = fields.iter_values();
             // `try_apply_fields` keeps the outer validity.
             let ca = series.struct_().unwrap().try_apply_fields(|field| unsafe {
                 try_from_physical_rec(field, dtypes.next().unwrap())

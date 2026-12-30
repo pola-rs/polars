@@ -9,7 +9,9 @@ use polars_core::prelude::{DataType, InitHashMaps, PlIndexMap, PlIndexSet};
 use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
-use polars_plan::plans::{AExpr, CanonicalExprId, CanonicalExprMap, ToFieldContext, is_splittable};
+use polars_plan::plans::{
+    AExpr, CanonicalExprId, CanonicalExprMap, ToFieldContext, is_fallible_rec, is_splittable,
+};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::idx_vec::UnitVec;
 use polars_utils::pl_str::PlSmallStr;
@@ -45,7 +47,7 @@ fn expected_row_bits(dtype: &DataType) -> u64 {
             #[cfg(feature = "dtype-array")]
             D::Array(inner, width) => (*width as u64).saturating_mul(expected_row_bits(inner)),
             D::Struct(fields) => fields
-                .iter()
+                .iter_field_refs()
                 .map(|f| expected_row_bits(f.dtype()))
                 .fold(0, u64::saturating_add),
             #[cfg(feature = "dtype-map")]
@@ -156,6 +158,13 @@ impl FlowNetwork {
     }
 }
 
+/// Whether `ae` has a fallible arm. Computed in an earlier select, the arm would also see the rows
+/// its condition guards it from.
+pub(super) fn guards_fallible_arm(ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
+    matches!(ae, AExpr::Ternary { truthy, falsy, .. }
+        if is_fallible_rec(*truthy, expr_arena) || is_fallible_rec(*falsy, expr_arena))
+}
+
 /// One distinct sub-expression the split may cut at.
 struct DagNode {
     /// An arena node representing this sub-expression.
@@ -188,7 +197,8 @@ fn collect_dag(
     let weight = expected_row_bits(&ae.to_dtype(&ToFieldContext::new(expr_arena, input_schema))?);
     let mut inputs_rev = UnitVec::new();
     ae.inputs_rev(&mut inputs_rev);
-    let splittable = is_splittable(ae, &inputs_rev, expr_arena);
+    let splittable =
+        is_splittable(ae, &inputs_rev, expr_arena) && !guards_fallible_arm(ae, expr_arena);
 
     let mut inputs = Vec::new();
     if splittable {

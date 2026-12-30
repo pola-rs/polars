@@ -8,7 +8,7 @@ use polars_utils::arena::{Arena, Node};
 use super::cluster::Cluster;
 use crate::plans::schema::det_join_schema;
 use crate::plans::{
-    AExpr, ExprIR, IR, JoinOptionsIR, JoinTypeOptionsIR, ProjectionOptions, SchemaRef,
+    AExpr, ExprIR, IR, JoinOptionsIR, JoinTypeOptionsIR, ProjectionOptions, Schema,
 };
 use crate::utils::check_input_node;
 
@@ -47,6 +47,7 @@ pub(super) fn rebuild(
             allow_parallel: cluster.options.allow_parallel,
             force_parallel: cluster.options.force_parallel,
             runtime_filters: Vec::new(),
+            estimated_rows: None,
         });
 
         let schema = det_join_schema(&acc_schema, &leaf.schema, &options)?;
@@ -132,7 +133,7 @@ fn keys_joining(cluster: &Cluster, is_placed: &[bool], candidate: usize) -> Vec<
 /// Apply every pending residual whose columns the chain now carries, innermost first.
 fn apply_ready_residuals(
     pending: &mut Vec<ExprIR>,
-    schema: &SchemaRef,
+    schema: &Arc<Schema>,
     mut acc_node: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &Arena<AExpr>,

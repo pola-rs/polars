@@ -18,6 +18,8 @@ mod into_scalar;
 #[cfg(feature = "object")]
 mod static_array_collect;
 mod temporal;
+#[cfg(feature = "dtype-union")]
+mod union_fields;
 
 #[cfg(feature = "proptest")]
 pub mod proptest;
@@ -46,6 +48,7 @@ pub use polars_arrow::datatypes::{ArrowDataType, TimeUnit as ArrowTimeUnit};
 use polars_arrow::types::NativeType;
 use polars_compute::arithmetic::HasPrimitiveArithmeticKernel;
 use polars_compute::float_sum::FloatSum;
+use polars_compute::selection::SelectKey;
 #[cfg(feature = "dtype-categorical")]
 pub use polars_dtype::categorical::{
     CatNative, CatSize, CategoricalMapping, CategoricalPhysical, Categories, FrozenCategories,
@@ -63,6 +66,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "serde", feature = "serde-lazy"))]
 use serde::{Deserializer, Serializer};
 pub use temporal::*;
+#[cfg(feature = "dtype-union")]
+pub use union_fields::UnionFields;
 
 pub use crate::chunked_array::logical::*;
 #[cfg(feature = "object")]
@@ -291,7 +296,30 @@ unsafe impl PolarsDataType for StructType {
     where
         Self: Sized,
     {
-        DataType::Struct(vec![])
+        DataType::Struct(Default::default())
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+pub struct UnionType {}
+#[cfg(feature = "dtype-union")]
+unsafe impl PolarsDataType for UnionType {
+    // Like structs, unions have no physical value type.
+    type Physical<'a> = ();
+    type OwnedPhysical = ();
+    type ZeroablePhysical<'a> = ();
+    type Array = LargeUnionArray;
+    type IsNested = TrueT;
+    type HasViews = FalseT;
+    // Keeps unions out of the generic kernels that need a physical value, as for structs.
+    type IsStruct = TrueT;
+    type IsObject = FalseT;
+
+    fn get_static_dtype() -> DataType
+    where
+        Self: Sized,
+    {
+        DataType::Union(UnionFields::placeholder())
     }
 }
 
@@ -391,6 +419,9 @@ impl_phys_dtype!(FixedSizeListType);
 #[cfg(feature = "dtype-struct")]
 impl_phys_dtype!(StructType);
 
+#[cfg(feature = "dtype-union")]
+impl_phys_dtype!(UnionType);
+
 #[cfg(feature = "object")]
 impl<T: PolarsObject> PolarsPhysicalType for ObjectType<T> {
     fn ca_into_series(ca: ChunkedArray<Self>) -> Series {
@@ -401,6 +432,8 @@ impl<T: PolarsObject> PolarsPhysicalType for ObjectType<T> {
 #[cfg(feature = "dtype-array")]
 pub type ArrayChunked = ChunkedArray<FixedSizeListType>;
 pub type ListChunked = ChunkedArray<ListType>;
+#[cfg(feature = "dtype-union")]
+pub type UnionChunked = ChunkedArray<UnionType>;
 pub type BooleanChunked = ChunkedArray<BooleanType>;
 pub type UInt8Chunked = ChunkedArray<UInt8Type>;
 pub type UInt16Chunked = ChunkedArray<UInt16Type>;
@@ -449,6 +482,7 @@ pub trait NumericNative: TotalOrd
     + AsPrimitive<f64>
     + MinMax
     + IsNull
+    + SelectKey
 {
     type PolarsType: PolarsNumericType;
     type TrueDivPolarsType: PolarsNumericType;

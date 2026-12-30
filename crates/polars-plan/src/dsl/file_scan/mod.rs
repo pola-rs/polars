@@ -2,9 +2,9 @@ use std::hash::Hash;
 use std::num::NonZeroU32;
 use std::sync::Mutex;
 
-use deletion::DeletionFilesList;
+use deletion::{DeletionFilesList, IcebergEqualityGroup};
 use polars_buffer::Buffer;
-use polars_core::schema::iceberg::IcebergSchemaRef;
+use polars_core::schema::iceberg::{IcebergColumn, IcebergSchemaRef};
 use polars_core::utils::get_numeric_upcast_supertype_lossless;
 use polars_io::cloud::CloudOptions;
 #[cfg(feature = "csv")]
@@ -17,6 +17,7 @@ use polars_io::parquet::metadata::FileMetadataRef;
 #[cfg(feature = "parquet")]
 use polars_io::parquet::read::ParquetOptions;
 use polars_io::{HiveOptions, RowIndex};
+use polars_utils::format_pl_smallstr;
 use polars_utils::slice_enum::Slice;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,16 @@ use super::*;
 use crate::dsl::default_values::DefaultFieldValues;
 pub mod default_values;
 pub mod deletion;
+mod field_selection;
+pub(crate) use field_selection::insert_merged;
+pub use field_selection::{FieldSelection, ScanFieldSelection};
+mod dataset;
+pub use dataset::Dataset;
+mod table_dataset;
+pub use table_dataset::{
+    OpenTableFn, PruningFilterFn, ScanRequest, ScanResponse, TableDataset, TableFormat,
+    TableFormatFns, TableOpenOptions, TableScanProvider,
+};
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;
 #[cfg(feature = "python")]
@@ -78,6 +89,10 @@ pub enum FileScanDsl {
         dataset_object: Arc<python_dataset::PythonDatasetProvider>,
     },
 
+    TableDataset {
+        table: Arc<TableDataset>,
+    },
+
     #[cfg(feature = "scan_lines")]
     Lines {
         name: PlSmallStr,
@@ -102,6 +117,24 @@ pub enum FileScanDsl {
 const _: () = {
     assert!(std::mem::size_of::<FileScanIR>() <= 80);
 };
+
+/// The largest of `sizes`, the footer read sizes of IPC scans. `None` stands for the default
+/// size, and is returned if the default is the largest.
+#[cfg(feature = "ipc")]
+fn largest_footer_read_size(
+    sizes: impl Iterator<Item = Option<std::num::NonZeroUsize>>,
+) -> Option<std::num::NonZeroUsize> {
+    let default = polars_io::configs::cloud_footer_read_size();
+    let mut largest: Option<std::num::NonZeroUsize> = None;
+    let mut any_default = false;
+    for size in sizes {
+        match size {
+            Some(size) => largest = largest.max(Some(size)),
+            None => any_default = true,
+        }
+    }
+    largest.filter(|size| !any_default || size.get() > default)
+}
 
 /// Footer metadata retained per scan source.
 ///
@@ -245,7 +278,7 @@ impl MetadataPerSource {
                     n_surviving += 1;
                 }
                 // Note: may degrade to Unresolved if the invariant (first source index == 0)
-                // cannot be uphold.
+                // cannot be upheld.
                 Self::new(kept, n_surviving)
             },
             Self::Full(s) => {
@@ -339,11 +372,24 @@ pub enum FileScanIR {
         options: IpcScanOptions,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
         metadata: Option<Arc<polars_arrow::io::ipc::read::FileMetadata>>,
+        /// Size in bytes of the first request for a file's footer, read from the end of the file.
+        /// Applies to every file of the scan.
+        ///
+        /// A footer larger than this takes a second request. If the size covers the whole file,
+        /// that one request also serves the record batches, and no further request is made.
+        /// Values below 10, the size of the footer length plus the magic bytes, are raised to 10.
+        ///
+        /// Has no effect on a source that is already in memory or memory-mapped. `None` uses
+        /// `POLARS_CLOUD_FOOTER_READ_SIZE`, which defaults to 256 KiB.
+        ///
+        /// Scans that are read as one take the largest size of them: a first request that is
+        /// too large costs bytes, one that is too small costs a second request per file.
+        #[cfg_attr(feature = "serde", serde(default))]
+        footer_read_size: Option<std::num::NonZeroUsize>,
     },
 
-    #[cfg(feature = "python")]
-    PythonDataset {
-        dataset_object: Arc<python_dataset::PythonDatasetProvider>,
+    Dataset {
+        dataset: Dataset,
         cached_ir: Arc<Mutex<Option<ExpandedDataset>>>,
     },
 
@@ -368,6 +414,14 @@ pub enum FileScanIR {
 }
 
 impl FileScanIR {
+    /// The kind of scan in a printed plan.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Dataset { dataset, .. } => dataset.scan_name(),
+            scan => scan.into(),
+        }
+    }
+
     pub fn flags(&self) -> ScanFlags {
         match self {
             #[cfg(feature = "csv")]
@@ -404,6 +458,95 @@ impl FileScanIR {
         }
     }
 
+    /// Whether scans of this type can ever be read as one scan with other scans.
+    pub(crate) fn supports_concat_sources(&self) -> bool {
+        match self {
+            #[cfg(feature = "csv")]
+            Self::Csv { .. } => true,
+            #[cfg(feature = "json")]
+            Self::NDJson { .. } => true,
+            #[cfg(feature = "parquet")]
+            Self::Parquet { .. } => true,
+            #[cfg(feature = "ipc")]
+            Self::Ipc { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether scans of `self` and `other` can be read as one scan over the sources of both.
+    pub(crate) fn can_concat_sources(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(feature = "csv")]
+            (Self::Csv { options: l }, Self::Csv { options: r }) => l == r,
+            #[cfg(feature = "json")]
+            (Self::NDJson { options: l }, Self::NDJson { options: r }) => l == r,
+            #[cfg(feature = "parquet")]
+            (Self::Parquet { options: l, .. }, Self::Parquet { options: r, .. }) => l == r,
+            #[cfg(feature = "ipc")]
+            (Self::Ipc { options: l, .. }, Self::Ipc { options: r, .. }) => l == r,
+            _ => false,
+        }
+    }
+
+    /// The scan type for the sources of `parts` read one after another. Each part holds a scan
+    /// type and its number of sources. `parts` must not be empty, and all parts must pass
+    /// [`Self::can_concat_sources`].
+    pub(crate) fn concat_sources(parts: &[(&Self, usize)]) -> Self {
+        let (first, _) = parts[0];
+        match first {
+            #[cfg(feature = "parquet")]
+            Self::Parquet { options, .. } => {
+                let mut entries = Vec::new();
+                let mut bytes = Some(Vec::new());
+                let mut n_sources = 0;
+                for (scan_type, len) in parts {
+                    let Self::Parquet {
+                        metadata_per_source,
+                        bytes_per_source,
+                        ..
+                    } = scan_type
+                    else {
+                        unreachable!()
+                    };
+                    entries.extend(
+                        metadata_per_source
+                            .iter_resolved()
+                            .map(|(i, md)| (n_sources + i, md.clone())),
+                    );
+                    bytes = bytes.zip(bytes_per_source.as_ref()).map(|(mut out, b)| {
+                        out.extend_from_slice(b);
+                        out
+                    });
+                    n_sources += len;
+                }
+                Self::Parquet {
+                    options: options.clone(),
+                    metadata_per_source: MetadataPerSource::new(entries, n_sources),
+                    bytes_per_source: bytes.map(Buffer::from),
+                }
+            },
+            #[cfg(feature = "ipc")]
+            Self::Ipc {
+                options, metadata, ..
+            } => Self::Ipc {
+                options: options.clone(),
+                // `metadata` belongs to source 0.
+                metadata: metadata.clone(),
+                footer_read_size: largest_footer_read_size(parts.iter().map(|(scan_type, _)| {
+                    let Self::Ipc {
+                        footer_read_size, ..
+                    } = scan_type
+                    else {
+                        unreachable!()
+                    };
+                    *footer_read_size
+                })),
+            },
+            // Csv and NDJson have no per-source state.
+            _ => first.clone(),
+        }
+    }
+
     /// Re-index pre-decoded per-source state after a source-list filter.
     ///
     /// `surviving_indices` yields ascending indices into the pre-filter list.
@@ -416,7 +559,7 @@ impl FileScanIR {
     {
         // Parquet: gather per-source state by surviving indices so entry `i`
         // still matches sources[i].
-        // Ipc / PythonDataset: file-0-keyed state cleared when file 0 dropped.
+        // Ipc / Dataset: file-0-keyed state cleared when file 0 dropped.
         match self {
             #[cfg(feature = "parquet")]
             Self::Parquet {
@@ -434,6 +577,7 @@ impl FileScanIR {
             Self::Ipc {
                 options: _,
                 metadata,
+                footer_read_size: _,
             } => {
                 if first_file_dropped {
                     *metadata = None;
@@ -443,9 +587,8 @@ impl FileScanIR {
             Self::Csv { options: _ } => {},
             #[cfg(feature = "json")]
             Self::NDJson { options: _ } => {},
-            #[cfg(feature = "python")]
-            Self::PythonDataset {
-                dataset_object: _,
+            Self::Dataset {
+                dataset: _,
                 cached_ir,
             } => {
                 if first_file_dropped {
@@ -479,7 +622,8 @@ pub enum MissingColumnsPolicy {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct CastColumnsPolicy {
-    /// Allow casting when target dtype is lossless supertype
+    /// Allow casting when target dtype is lossless supertype. This also allows widening
+    /// the precision of decimals with equal scale.
     pub integer_upcast: bool,
 
     /// Allow casting integers to floats.
@@ -515,7 +659,9 @@ pub struct CastColumnsPolicy {
     /// DataType::Categorical to string
     pub categorical_to_string: bool,
 
+    /// Target struct fields that the incoming struct lacks: raise, or insert them as null.
     pub missing_struct_fields: MissingColumnsPolicy,
+    /// Incoming struct fields that the target struct lacks: raise, or drop them.
     pub extra_struct_fields: ExtraColumnsPolicy,
 }
 
@@ -558,14 +704,33 @@ pub enum ExtraColumnsPolicy {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub enum ColumnMapping {
-    Iceberg(IcebergSchemaRef),
+    Iceberg {
+        schema: IcebergSchemaRef,
+        /// Whether the table has a name mapping (`schema.name-mapping.default`), which data
+        /// files without field IDs are read with. Mapped names are only kept for the fields of
+        /// `schema`, so a mapping that only names fields the schema no longer has leaves none.
+        has_name_mapping: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
-pub struct TableStatistics(pub Arc<DataFrame>);
+pub struct TableStatistics(pub Arc<DataFrame>, pub StatisticsBounds);
 
+/// How the per-file bounds of [`TableStatistics`] relate to the values of their file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum StatisticsBounds {
+    /// The values lie within the bounds. Good enough to skip files.
+    Loose,
+    /// Integer, decimal, date, time and boolean bounds are actual values of the file (Iceberg),
+    /// so they answer aggregates.
+    Tight,
+}
+
+// Compares frames by identity. A frame always comes with the same marker.
 impl PartialEq for TableStatistics {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -588,6 +753,146 @@ impl std::ops::Deref for TableStatistics {
     }
 }
 
+/// Partition values with one row per source. These feed the same machinery as hive
+/// partitions parsed from paths, but need not come from paths, e.g. Delta *must* read
+/// them from its log.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct HivePartitions(pub Arc<DataFrame>);
+
+impl PartialEq for HivePartitions {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for HivePartitions {}
+
+impl Hash for HivePartitions {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(Arc::as_ptr(&self.0) as *const () as usize);
+    }
+}
+
+/// Values the caller supplies per source, in the order of the sources.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct SourceMetadata {
+    /// An id per source, output as a column.
+    pub file_ids: Option<FileIds>,
+    /// Iceberg row lineage columns.
+    pub row_lineage: Option<RowLineage>,
+}
+
+/// An output column holding a caller-supplied id per source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct FileIds {
+    pub name: PlSmallStr,
+    pub ids: Buffer<u32>,
+}
+
+/// Iceberg row lineage columns and the inherited values of each source.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct RowLineage {
+    pub row_id: Option<PlSmallStr>,
+    pub last_updated_sequence_number: Option<PlSmallStr>,
+    /// `None`: the file has no first row ID, and both columns are null.
+    pub sources: Buffer<Option<FileLineage>>,
+}
+
+/// Inherited lineage values of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct FileLineage {
+    pub first_row_id: i64,
+    /// Required only to read `_last_updated_sequence_number`.
+    pub data_sequence_number: Option<i64>,
+}
+
+impl FileLineage {
+    pub fn new(first_row_id: Option<i64>, data_sequence_number: Option<i64>) -> Option<Self> {
+        first_row_id.map(|first_row_id| Self {
+            first_row_id,
+            data_sequence_number,
+        })
+    }
+}
+
+impl RowLineage {
+    pub fn column_names(&self) -> impl Iterator<Item = &PlSmallStr> {
+        self.row_id
+            .iter()
+            .chain(self.last_updated_sequence_number.iter())
+    }
+}
+
+impl SourceMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.file_ids.is_none() && self.row_lineage.is_none()
+    }
+
+    /// Output column names, with their types and whether each reads a stored file column.
+    pub fn columns(&self) -> impl Iterator<Item = (&PlSmallStr, DataType, bool)> {
+        let file_ids = (self.file_ids.iter()).map(|f| (&f.name, DataType::UInt32, false));
+        let lineage = (self.row_lineage.iter())
+            .flat_map(|l| l.column_names())
+            .map(|name| (name, DataType::Int64, true));
+        file_ids.chain(lineage)
+    }
+
+    /// Checks for one value per source, at least one lineage name, and distinct output names.
+    pub fn validate(&self, num_sources: usize) -> PolarsResult<()> {
+        if let Some(f) = &self.file_ids {
+            polars_ensure!(f.ids.len() == num_sources, ShapeMismatch:
+                "file ids have {} values, but the scan has {num_sources} sources", f.ids.len());
+        }
+        if let Some(l) = &self.row_lineage {
+            polars_ensure!(l.sources.len() == num_sources, ShapeMismatch:
+                "row lineage has metadata for {} files, but the scan has {num_sources} sources",
+                l.sources.len());
+            polars_ensure!(l.column_names().next().is_some(), InvalidOperation:
+                "row lineage requires at least one output column");
+        }
+        for (i, (name, _, _)) in self.columns().enumerate() {
+            polars_ensure!(!self.columns().take(i).any(|(n, _, _)| n == name), Duplicate:
+                "scan-derived column names must differ, got '{name}' twice");
+        }
+        Ok(())
+    }
+
+    /// Drops the output columns `keep` rejects, with their values.
+    pub fn retain_columns(&mut self, keep: impl Fn(&PlSmallStr) -> bool) {
+        self.file_ids.take_if(|f| !keep(&f.name));
+        if let Some(l) = &mut self.row_lineage {
+            l.row_id.take_if(|name| !keep(name));
+            l.last_updated_sequence_number.take_if(|name| !keep(name));
+        }
+        self.row_lineage
+            .take_if(|l| l.column_names().next().is_none());
+    }
+
+    /// Keeps the values of the sources at `indices`, in that order.
+    pub fn select_sources(&mut self, indices: impl Iterator<Item = usize>) {
+        if self.is_empty() {
+            return;
+        }
+        let indices: Vec<usize> = indices.collect();
+        if let Some(f) = &mut self.file_ids {
+            f.ids = indices.iter().map(|&i| f.ids[i]).collect();
+        }
+        if let Some(l) = &mut self.row_lineage {
+            l.sources = indices.iter().map(|&i| l.sources[i]).collect();
+        }
+    }
+}
+
 /// Scan arguments shared across different scan types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -595,7 +900,7 @@ impl std::ops::Deref for TableStatistics {
 pub struct UnifiedScanArgs {
     /// User-provided schema of the file. Will be inferred during IR conversion
     /// if None.
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub cloud_options: Option<CloudOptions>,
     pub hive_options: HiveOptions,
 
@@ -607,6 +912,9 @@ pub struct UnifiedScanArgs {
     pub hidden_file_prefix: Option<Arc<[PlSmallStr]>>,
 
     pub projection: Option<Arc<[PlSmallStr]>>,
+    /// The struct fields to read of the projected columns not read whole. Set by projection
+    /// pushdown; `output_schema` then holds the pruned dtypes.
+    pub field_selection: Option<Arc<ScanFieldSelection>>,
     pub column_mapping: Option<ColumnMapping>,
     /// Default values for missing columns.
     pub default_values: Option<DefaultFieldValues>,
@@ -618,9 +926,14 @@ pub struct UnifiedScanArgs {
     pub missing_columns_policy: MissingColumnsPolicy,
     pub extra_columns_policy: ExtraColumnsPolicy,
     pub include_file_paths: Option<PlSmallStr>,
+    /// Output name of each row's zero-based position in its file, before deletes and filters.
+    pub file_row_position: Option<PlSmallStr>,
+    pub source_metadata: SourceMetadata,
 
     pub deletion_files: Option<DeletionFilesList>,
     pub table_statistics: Option<TableStatistics>,
+    /// Used instead of parsing hive partitions from the source paths.
+    pub hive_partitions: Option<HivePartitions>,
     /// Stores (physical, deleted) row counts of the table if known upfront (e.g. for Iceberg).
     /// This allows for row-count queries to succeed without scanning all files.
     ///
@@ -643,8 +956,251 @@ pub struct PredicateFileSkip {
 }
 
 impl UnifiedScanArgs {
+    /// Validates Iceberg deletes. Equality deletes drop `row_count`: live rows are known only
+    /// after reading.
+    pub fn normalize_deletes(&mut self, num_sources: usize) -> PolarsResult<()> {
+        let Some(DeletionFilesList::Iceberg(deletes)) = &self.deletion_files else {
+            return Ok(());
+        };
+        deletes.validate(Some(num_sources))?;
+        if !deletes.has_equality_deletes() {
+            return Ok(());
+        }
+        self.row_count = None;
+
+        // Keys take the names of the table's name mapping, for data files without field IDs.
+        if let Some(ColumnMapping::Iceberg { schema, .. }) = &self.column_mapping {
+            let unnamed = |c: &IcebergColumn| {
+                c.mapped_names.is_empty()
+                    && schema
+                        .get(&c.physical_id)
+                        .is_some_and(|s| !s.mapped_names.is_empty())
+            };
+            if deletes
+                .equality_groups
+                .iter()
+                .any(|g| g.key_schema.values().any(unnamed))
+            {
+                let mut deletes = deletes.as_ref().clone();
+                deletes.equality_groups = deletes
+                    .equality_groups
+                    .iter()
+                    .map(|group| {
+                        let mut key_schema = group.key_schema.as_ref().clone();
+                        for column in key_schema.values_mut() {
+                            if unnamed(column) {
+                                column.mapped_names =
+                                    schema[&column.physical_id].mapped_names.clone();
+                            }
+                        }
+                        IcebergEqualityGroup {
+                            key_schema: Arc::new(key_schema),
+                            files: group.files.clone(),
+                        }
+                    })
+                    .collect();
+                self.deletion_files = Some(DeletionFilesList::Iceberg(Arc::new(deletes)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan-derived output columns, computed per file, with their types and whether each reads
+    /// a stored file column.
+    pub fn derived_columns(&self) -> impl Iterator<Item = (&PlSmallStr, DataType, bool)> {
+        let position = (self.file_row_position.iter()).map(|name| (name, IDX_DTYPE, false));
+        position.chain(self.source_metadata.columns())
+    }
+
+    /// Derived column names the scan does not read from the file: no stored value, or a column
+    /// mapping without the field.
+    pub fn unread_derived_columns(&self) -> impl Iterator<Item = &PlSmallStr> {
+        let readable = |name: &PlSmallStr| match &self.column_mapping {
+            None => true,
+            Some(ColumnMapping::Iceberg { schema, .. }) => schema.values().any(|c| c.name == name),
+        };
+        self.derived_columns()
+            .filter(move |(name, _, reads_stored)| !reads_stored || !readable(name))
+            .map(|(name, _, _)| name)
+    }
+
+    /// Checks the source metadata and the derived columns, and drops statistics under their
+    /// names. A direct scan adds the missing ones to `schema`. A provider's schema must hold
+    /// them all.
+    pub fn resolve_derived_columns(
+        &mut self,
+        is_parquet: bool,
+        num_sources: usize,
+        schema: &mut Schema,
+        from_provider: bool,
+        other_names: &[&str],
+    ) -> PolarsResult<()> {
+        self.source_metadata.validate(num_sources)?;
+        let derived: Vec<(PlSmallStr, DataType, bool)> = self
+            .derived_columns()
+            .map(|(name, dtype, reads_stored)| (name.clone(), dtype, reads_stored))
+            .collect();
+        if derived.is_empty() {
+            return Ok(());
+        }
+        polars_ensure!(
+            is_parquet,
+            InvalidOperation: "scan-derived columns are only supported for Parquet scans"
+        );
+        for (i, (name, dtype, reads_stored)) in derived.iter().enumerate() {
+            // With a user schema, the row index is not in the schema yet.
+            let taken = self.row_index.as_ref().is_some_and(|ri| ri.name == name)
+                || self.include_file_paths.as_ref() == Some(name)
+                || other_names.contains(&name.as_str())
+                || derived[..i].iter().any(|(n, _, _)| n == name)
+                || (!from_provider && !reads_stored && schema.contains(name));
+            polars_ensure!(
+                !taken,
+                Duplicate: r#"column name "{}" for a value the scan computes conflicts with an existing column"#,
+                name
+            );
+            // The column mapping binds a stored field by name.
+            if *reads_stored
+                && let Some(ColumnMapping::Iceberg {
+                    schema: mapping, ..
+                }) = &self.column_mapping
+            {
+                let mut fields = mapping.values().filter(|c| c.name == name);
+                if let Some(field) = fields.next() {
+                    polars_ensure!(
+                        fields.next().is_none(),
+                        Duplicate: "the column mapping binds '{}' to more than one field", name
+                    );
+                    let stored = field.type_.to_polars_dtype()?;
+                    polars_ensure!(
+                        &stored == dtype,
+                        SchemaMismatch: "the mapping field '{}' the scan reads must be {}, got {}", name, dtype, stored
+                    );
+                }
+            }
+            if from_provider {
+                polars_ensure!(
+                    schema.get(name) == Some(dtype),
+                    SchemaMismatch: "the dataset schema must hold column '{}' as {}", name, dtype
+                );
+            } else if let Some(stored) = schema.get(name) {
+                polars_ensure!(
+                    stored == dtype,
+                    SchemaMismatch: "the file column '{}' the scan reads must be {}, got {}", name, dtype, stored
+                );
+            } else {
+                schema.insert_at_index(schema.len(), name.clone(), dtype.clone())?;
+            }
+            // Statistics under the name do not describe the computed values.
+            if let Some(stats) = self.table_statistics.as_mut() {
+                let names = ["_min", "_max", "_nc"].map(|s| format_pl_smallstr!("{name}{s}"));
+                stats.0 = Arc::new(stats.0.drop_many(names));
+            }
+        }
+        Ok(())
+    }
+
     pub fn has_row_index_or_slice(&self) -> bool {
         self.row_index.is_some() || self.pre_slice.is_some()
+    }
+
+    /// Whether these arguments hold state that only applies to this scan, so the scan can never
+    /// be read as part of a scan over more sources. A row index and a slice restart for every
+    /// scan, and deletion files, table statistics, hive partitions, default values and source
+    /// metadata are indexed by source.
+    pub(crate) fn has_per_scan_state(&self) -> bool {
+        self.row_index.is_some()
+            || self.pre_slice.is_some()
+            || self.deletion_files.is_some()
+            || self.table_statistics.is_some()
+            || self.hive_partitions.is_some()
+            || self.default_values.is_some()
+            || !self.source_metadata.is_empty()
+    }
+
+    /// Whether scans with `self` and `other` can be read as one scan over the sources of both.
+    pub(crate) fn can_concat_sources(&self, other: &Self) -> bool {
+        !self.has_per_scan_state()
+            && !other.has_per_scan_state()
+            && self.concat_key() == other.concat_key()
+    }
+
+    /// The fields that must be equal for scans to be read as one scan.
+    fn concat_key(&self) -> impl PartialEq + '_ {
+        let Self {
+            schema,
+            cloud_options,
+            hive_options,
+            rechunk: _,
+            cache,
+            glob,
+            expand_paths,
+            hidden_file_prefix,
+            projection,
+            field_selection,
+            column_mapping,
+            default_values: _,
+            row_index: _,
+            pre_slice: _,
+            cast_columns_policy,
+            missing_columns_policy,
+            extra_columns_policy,
+            include_file_paths,
+            file_row_position,
+            source_metadata: _,
+            deletion_files: _,
+            table_statistics: _,
+            hive_partitions: _,
+            row_count: _,
+            source_sizes: _,
+            resolve_heavy_sources,
+        } = self;
+        (
+            (
+                schema,
+                cloud_options,
+                hive_options,
+                cache,
+                glob,
+                expand_paths,
+            ),
+            (
+                hidden_file_prefix,
+                projection,
+                field_selection,
+                column_mapping,
+                cast_columns_policy,
+            ),
+            (
+                missing_columns_policy,
+                extra_columns_policy,
+                include_file_paths,
+                file_row_position,
+                resolve_heavy_sources,
+            ),
+        )
+    }
+
+    /// The arguments for the sources of `parts` read one after another. `parts` must not be
+    /// empty, and all parts must pass [`Self::can_concat_sources`].
+    pub(crate) fn concat_sources(parts: &[&Self]) -> Self {
+        let mut out = parts[0].clone();
+        out.row_count = parts
+            .iter()
+            .map(|args| args.row_count)
+            .try_fold((0, 0), |(physical, deleted), count| {
+                count.map(|(p, d)| (physical + p, deleted + d))
+            });
+        out.source_sizes = parts
+            .iter()
+            .all(|args| args.source_sizes.is_some())
+            .then(|| {
+                parts
+                    .iter()
+                    .flat_map(|args| args.source_sizes.as_deref().unwrap().iter().copied())
+                    .collect()
+            });
+        out
     }
 }
 
@@ -661,6 +1217,7 @@ impl Default for UnifiedScanArgs {
             expand_paths: true,
             hidden_file_prefix: None,
             projection: None,
+            field_selection: None,
             column_mapping: None,
             default_values: None,
             row_index: None,
@@ -669,8 +1226,11 @@ impl Default for UnifiedScanArgs {
             missing_columns_policy: MissingColumnsPolicy::default(),
             extra_columns_policy: ExtraColumnsPolicy::default(),
             include_file_paths: None,
+            file_row_position: None,
+            source_metadata: SourceMetadata::default(),
             deletion_files: None,
             table_statistics: None,
+            hive_partitions: None,
             row_count: None,
             source_sizes: None,
             resolve_heavy_sources: None,
@@ -729,11 +1289,11 @@ mod _file_scan_eq_hash {
         Ipc {
             options: &'a polars_io::prelude::IpcScanOptions,
             metadata: Option<usize>,
+            footer_read_size: Option<std::num::NonZeroUsize>,
         },
 
-        #[cfg(feature = "python")]
-        PythonDataset {
-            dataset_object: usize,
+        Dataset {
+            dataset: usize,
             cached_ir: usize,
         },
 
@@ -783,17 +1343,18 @@ mod _file_scan_eq_hash {
                 },
 
                 #[cfg(feature = "ipc")]
-                FileScanIR::Ipc { options, metadata } => FileScanEqHashWrap::Ipc {
+                FileScanIR::Ipc {
+                    options,
+                    metadata,
+                    footer_read_size,
+                } => FileScanEqHashWrap::Ipc {
                     options,
                     metadata: metadata.as_ref().map(arc_as_ptr),
+                    footer_read_size: *footer_read_size,
                 },
 
-                #[cfg(feature = "python")]
-                FileScanIR::PythonDataset {
-                    dataset_object,
-                    cached_ir,
-                } => FileScanEqHashWrap::PythonDataset {
-                    dataset_object: arc_as_ptr(dataset_object),
+                FileScanIR::Dataset { dataset, cached_ir } => FileScanEqHashWrap::Dataset {
+                    dataset: dataset.as_ptr(),
                     cached_ir: arc_as_ptr(cached_ir),
                 },
 
@@ -863,18 +1424,11 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             };
 
-            let incoming_fields_schema = PlIndexMap::from_iter(
-                incoming_fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, fld)| (fld.name.as_str(), (i, &fld.dtype))),
-            );
-
             let mut should_cast = incoming_fields.len() != target_fields.len();
 
-            for (target_idx, target_field) in target_fields.iter().enumerate() {
-                let Some((incoming_idx, incoming_field_dtype)) =
-                    incoming_fields_schema.get(target_field.name().as_str())
+            for (target_idx, target_field) in target_fields.iter_field_refs().enumerate() {
+                let Some((incoming_idx, _, incoming_field_dtype)) =
+                    incoming_fields.get_full(target_field.name())
                 else {
                     match self.missing_struct_fields {
                         MissingColumnsPolicy::Raise => {
@@ -895,30 +1449,15 @@ impl CastColumnsPolicy {
                 // # Note
                 // We also need to cast if the struct fields are out of order. Currently there is
                 // no API parameter to control this - we always do this by default.
-                should_cast |= *incoming_idx != target_idx;
+                should_cast |= incoming_idx != target_idx;
 
-                should_cast |= self.should_cast_column(
-                    column_name,
-                    &target_field.dtype,
-                    incoming_field_dtype,
-                )?;
+                should_cast |=
+                    self.should_cast_column(column_name, target_field.dtype, incoming_field_dtype)?;
             }
 
             // Casting is also needed if there are extra fields, check them here.
-
-            // Take and re-use hashmap
-            let mut target_fields_schema = incoming_fields_schema;
-            target_fields_schema.clear();
-
-            target_fields_schema.extend(
-                target_fields
-                    .iter()
-                    .enumerate()
-                    .map(|(i, fld)| (fld.name.as_str(), (i, &fld.dtype))),
-            );
-
-            for fld in incoming_fields {
-                if !target_fields_schema.contains_key(fld.name.as_str()) {
+            for fld in incoming_fields.iter_field_refs() {
+                if !target_fields.contains(fld.name) {
                     match self.extra_struct_fields {
                         ExtraColumnsPolicy::Ignore => {
                             should_cast = true;
@@ -978,11 +1517,20 @@ impl CastColumnsPolicy {
                 return mismatch_err("");
             };
 
-            let Ok(cast_key) = incoming_key.matches_schema_type(target_key) else {
+            let Ok(cast_key) = incoming_key.matches_map_key_type(target_key) else {
                 return mismatch_err("Map key types are not castable");
             };
             let cast_value = self.should_cast_column(column_name, target_value, incoming_value)?;
             return Ok(cast_key || cast_value);
+        }
+
+        // A union only widens, which never turns a value null.
+        if target_dtype.is_union() {
+            return if incoming_dtype.widens_to(target_dtype) {
+                Ok(incoming_dtype != target_dtype)
+            } else {
+                mismatch_err("Union variants do not widen to the target's")
+            };
         }
 
         // Eq here should be cheap as we have intercepted all nested types above.
@@ -1029,6 +1577,22 @@ impl CastColumnsPolicy {
             return match get_numeric_upcast_supertype_lossless(incoming_dtype, target_dtype) {
                 Some(ref v) if v == target_dtype => Ok(true),
                 _ => mismatch_err("incoming dtype cannot safely cast to target dtype"),
+            };
+        }
+
+        // Decimal precision widening with equal scale (allowed Iceberg type promotion).
+        #[cfg(feature = "dtype-decimal")]
+        if let (
+            DataType::Decimal(target_precision, target_scale),
+            DataType::Decimal(incoming_precision, incoming_scale),
+        ) = (target_dtype, incoming_dtype)
+        {
+            return if target_scale != incoming_scale || target_precision < incoming_precision {
+                mismatch_err("incoming dtype cannot safely cast to target dtype")
+            } else if self.integer_upcast {
+                Ok(true)
+            } else {
+                mismatch_err("hint: pass cast_options=pl.ScanCastOptions(integer_cast='upcast')")
             };
         }
 
@@ -1134,5 +1698,33 @@ impl CastColumnsPolicy {
         }
 
         mismatch_err("")
+    }
+}
+
+#[cfg(all(test, feature = "ipc"))]
+mod footer_read_size_tests {
+    use std::num::NonZeroUsize;
+
+    use super::largest_footer_read_size;
+
+    #[test]
+    fn largest_footer_read_size_of_scans() {
+        let size = |bytes| Some(NonZeroUsize::new(bytes).unwrap());
+        let default = polars_io::configs::cloud_footer_read_size();
+
+        assert_eq!(
+            largest_footer_read_size([size(4096), size(64), size(8192)].into_iter()),
+            size(8192)
+        );
+        // The default is larger than the set sizes, so it stays in use.
+        assert_eq!(
+            largest_footer_read_size([size(4096), None].into_iter()),
+            None
+        );
+        assert_eq!(
+            largest_footer_read_size([None, size(default + 1)].into_iter()),
+            size(default + 1)
+        );
+        assert_eq!(largest_footer_read_size([None, None].into_iter()), None);
     }
 }

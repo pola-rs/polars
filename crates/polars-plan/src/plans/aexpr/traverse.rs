@@ -15,7 +15,9 @@ impl AExpr {
         use AExpr::*;
 
         match self {
-            Element | Column(_) | Literal(_) | Len => {},
+            Element | EvalColumn(_) | Column(_) | Literal(_) | Len => {},
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => {},
             #[cfg(feature = "dtype-struct")]
             StructField(_) => {},
             BinaryExpr { left, op: _, right } => {
@@ -64,6 +66,7 @@ impl AExpr {
                 partition_by,
                 order_by,
                 mapping: _,
+                may_reorder: _,
             } => {
                 container.extend([*function]);
                 container.extend(partition_by.iter().cloned());
@@ -73,8 +76,12 @@ impl AExpr {
                 expr,
                 evaluation,
                 variant: _,
+                columns,
             } => {
-                container.extend([*expr, *evaluation]);
+                // We don't use the evaluation here because it does not contain inputs.
+                _ = evaluation;
+                container.extend([*expr]);
+                container.extend(columns.iter().map(ExprIR::node));
             },
             #[cfg(feature = "dtype-struct")]
             StructEval {
@@ -82,6 +89,11 @@ impl AExpr {
             } => {
                 container.extend([*expr]);
                 container.extend(evaluation.iter().map(|x| x.node()));
+            },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { expr, inputs, .. } => {
+                container.extend([*expr]);
+                container.extend(inputs.iter().map(|(_, node)| *node));
             },
             Slice {
                 input,
@@ -105,7 +117,9 @@ impl AExpr {
         use AExpr::*;
 
         match self {
-            Element | Column(_) | Literal(_) | Len => {},
+            Element | EvalColumn(_) | Column(_) | Literal(_) | Len => {},
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => {},
             #[cfg(feature = "dtype-struct")]
             StructField(_) => {},
             BinaryExpr { left, op: _, right } => {
@@ -154,6 +168,7 @@ impl AExpr {
                 partition_by,
                 order_by,
                 mapping: _,
+                may_reorder: _,
             } => {
                 if let Some((n, _)) = order_by {
                     container.extend([*n]);
@@ -165,9 +180,11 @@ impl AExpr {
                 expr,
                 evaluation,
                 variant: _,
+                columns,
             } => {
                 // We don't use the evaluation here because it does not contain inputs.
                 _ = evaluation;
+                container.extend(columns.iter().rev().map(ExprIR::node));
                 container.extend([*expr]);
             },
             #[cfg(feature = "dtype-struct")]
@@ -176,6 +193,11 @@ impl AExpr {
             } => {
                 // Evaluation is included. In case this is not allowed, use `inputs_rev_strict()`.
                 container.extend(evaluation.iter().rev().map(ExprIR::node));
+                container.extend([*expr]);
+            },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { expr, inputs, .. } => {
+                container.extend(inputs.iter().rev().map(|(_, node)| *node));
                 container.extend([*expr]);
             },
             Slice {
@@ -212,6 +234,11 @@ impl AExpr {
                 _ = evaluation;
                 container.extend([*expr]);
             },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { expr, inputs, .. } => {
+                container.extend(inputs.iter().rev().map(|(_, node)| *node));
+                container.extend([*expr]);
+            },
             expr => expr.inputs_rev(container),
         }
     }
@@ -219,13 +246,15 @@ impl AExpr {
     /// Push the children of this node to the given container, in reverse order.
     /// This ensures the primary node responsible for the name is pushed last.
     ///
-    /// This is subtly different from `input_rev` as this only all expressions included in the
-    /// expression not only the input expressions,
+    /// This is subtly different from `inputs_rev` as this includes all expressions in the
+    /// expression, not only the input expressions.
     pub fn children_rev<E: Extend<Node>>(&self, container: &mut E) {
         use AExpr::*;
 
         match self {
-            Element | Column(_) | Literal(_) | Len => {},
+            Element | EvalColumn(_) | Column(_) | Literal(_) | Len => {},
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => {},
             #[cfg(feature = "dtype-struct")]
             StructField(_) => {},
             BinaryExpr { left, op: _, right } => {
@@ -274,6 +303,7 @@ impl AExpr {
                 partition_by,
                 order_by,
                 mapping: _,
+                may_reorder: _,
             } => {
                 if let Some((n, _)) = order_by {
                     container.extend([*n]);
@@ -285,12 +315,30 @@ impl AExpr {
                 expr,
                 evaluation,
                 variant: _,
-            } => container.extend([*evaluation, *expr]),
+                columns,
+            } => {
+                container.extend([*evaluation]);
+                container.extend(columns.iter().rev().map(ExprIR::node));
+                container.extend([*expr]);
+            },
             #[cfg(feature = "dtype-struct")]
             StructEval {
                 expr, evaluation, ..
             } => {
                 container.extend(evaluation.iter().rev().map(ExprIR::node));
+                container.extend([*expr]);
+            },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch {
+                expr,
+                arms,
+                default,
+                inputs,
+                ..
+            } => {
+                container.extend(*default);
+                container.extend(arms.iter().rev().copied());
+                container.extend(inputs.iter().rev().map(|(_, node)| *node));
                 container.extend([*expr]);
             },
             Slice {
@@ -306,7 +354,9 @@ impl AExpr {
     pub fn replace_inputs(mut self, inputs: &[Node]) -> Self {
         use AExpr::*;
         let input = match &mut self {
-            Element | Column(_) | Literal(_) | Len => return self,
+            Element | EvalColumn(_) | Column(_) | Literal(_) | Len => return self,
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => return self,
             #[cfg(feature = "dtype-struct")]
             StructField(_) => return self,
             Cast { expr, .. } => expr,
@@ -360,8 +410,13 @@ impl AExpr {
                 expr,
                 evaluation,
                 variant: _,
+                columns,
             } => {
+                assert_eq!(inputs.len(), columns.len() + 1);
                 *expr = inputs[0];
+                for (c, node) in columns.iter_mut().zip(&inputs[1..]) {
+                    c.set_node(*node);
+                }
                 _ = evaluation; // Intentional.
                 return self;
             },
@@ -371,6 +426,19 @@ impl AExpr {
             } => {
                 *expr = inputs[0];
                 _ = evaluation; // Intentional.
+                return self;
+            },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch {
+                expr,
+                inputs: match_inputs,
+                ..
+            } => {
+                assert_eq!(inputs.len(), 1 + match_inputs.len());
+                *expr = inputs[0];
+                for ((_, e), node) in match_inputs.iter_mut().zip(&inputs[1..]) {
+                    *e = *node;
+                }
                 return self;
             },
             Slice {
@@ -418,7 +486,9 @@ impl AExpr {
     pub fn replace_children(mut self, inputs: &[Node]) -> Self {
         use AExpr::*;
         let input = match &mut self {
-            Element | Column(_) | Literal(_) | Len => return self,
+            Element | EvalColumn(_) | Column(_) | Literal(_) | Len => return self,
+            #[cfg(feature = "dtype-union")]
+            UnionMatchInput(_) => return self,
             #[cfg(feature = "dtype-struct")]
             StructField(_) => return self,
             Cast { expr, .. } => expr,
@@ -472,9 +542,14 @@ impl AExpr {
                 expr,
                 evaluation,
                 variant: _,
+                columns,
             } => {
+                assert_eq!(inputs.len(), columns.len() + 2);
                 *expr = inputs[0];
-                *evaluation = inputs[1];
+                for (c, node) in columns.iter_mut().zip(&inputs[1..]) {
+                    c.set_node(*node);
+                }
+                *evaluation = inputs[columns.len() + 1];
                 return self;
             },
             #[cfg(feature = "dtype-struct")]
@@ -485,6 +560,30 @@ impl AExpr {
                 *expr = inputs[0];
                 for (e, node) in evaluation.iter_mut().zip(inputs[1..].iter()) {
                     e.set_node(*node);
+                }
+                return self;
+            },
+            #[cfg(feature = "dtype-union")]
+            UnionMatch {
+                expr,
+                arms,
+                default,
+                inputs: match_inputs,
+                ..
+            } => {
+                let n_inputs = match_inputs.len();
+                let n_arms = arms.len();
+                assert_eq!(
+                    inputs.len(),
+                    1 + n_inputs + n_arms + default.is_some() as usize
+                );
+                *expr = inputs[0];
+                for ((_, e), node) in match_inputs.iter_mut().zip(&inputs[1..]) {
+                    *e = *node;
+                }
+                arms.copy_from_slice(&inputs[1 + n_inputs..1 + n_inputs + n_arms]);
+                if let Some(default) = default {
+                    *default = *inputs.last().unwrap();
                 }
                 return self;
             },

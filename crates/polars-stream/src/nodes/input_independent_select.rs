@@ -38,23 +38,22 @@ impl ComputeNode for InputIndependentSelectNode {
             return Ok(());
         }
 
-        RAYON.install(|| {
-            if let Self::ToSelect { selectors } = self {
-                let empty_df = DataFrame::empty();
-                let state = ExecutionState::new();
-                let selected: Vec<_> = selectors
+        if let Self::ToSelect { selectors } = self {
+            let empty_df = DataFrame::empty();
+            let state = ExecutionState::new();
+            let selected: Vec<_> = RAYON.install(|| {
+                selectors
                     .par_iter()
                     .map(|selector| {
                         let s = selector.evaluate_blocking(&empty_df, &state)?;
                         PolarsResult::Ok(s.into_column())
                     })
-                    .collect::<PolarsResult<_>>()?;
-                let ret = unsafe { DataFrame::new_unchecked_infer_broadcast(selected)? };
-                let src_node = InMemorySourceNode::new(Arc::new(ret), MorselSeq::default());
-                *self = InputIndependentSelectNode::Source(src_node);
-            }
-            PolarsResult::Ok(())
-        })?;
+                    .collect::<PolarsResult<_>>()
+            })?;
+            let ret = unsafe { DataFrame::new_unchecked_infer_broadcast(selected)? };
+            let src_node = InMemorySourceNode::new(Arc::new(ret), MorselSeq::default());
+            *self = InputIndependentSelectNode::Source(src_node);
+        }
 
         match self {
             Self::ToSelect { .. } => unreachable!(),

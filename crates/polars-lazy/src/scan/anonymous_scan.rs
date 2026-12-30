@@ -7,7 +7,7 @@ use crate::prelude::*;
 #[derive(Clone)]
 pub struct ScanArgsAnonymous {
     pub infer_schema_length: Option<usize>,
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub skip_rows: Option<usize>,
     pub n_rows: Option<usize>,
     pub row_index: Option<RowIndex>,
@@ -52,6 +52,7 @@ impl LazyFrame {
                 expand_paths: true,
                 hidden_file_prefix: None,
                 projection: None,
+                field_selection: None,
                 column_mapping: None,
                 default_values: None,
                 row_index: None,
@@ -60,8 +61,11 @@ impl LazyFrame {
                 missing_columns_policy: MissingColumnsPolicy::Raise,
                 extra_columns_policy: ExtraColumnsPolicy::Raise,
                 include_file_paths: None,
+                file_row_position: None,
+                source_metadata: Default::default(),
                 deletion_files: None,
                 table_statistics: None,
+                hive_partitions: None,
                 row_count: None,
                 source_sizes: None,
                 resolve_heavy_sources: None,

@@ -42,6 +42,8 @@ mod strings;
 mod struct_;
 #[cfg(feature = "trigonometry")]
 mod trigonometry;
+#[cfg(feature = "dtype-union")]
+mod union_;
 
 use std::fmt::{Display, Formatter};
 use std::hash::{Hash, Hasher};
@@ -86,7 +88,7 @@ pub use self::range::IRRangeFunction;
 pub use self::rolling::IRRollingFunction;
 #[cfg(feature = "rolling_window_by")]
 pub use self::rolling_by::IRRollingFunctionBy;
-pub use self::row_encode::RowEncodingVariant;
+pub use self::row_encode::{RowEncodingOutputType, RowEncodingVariant};
 #[cfg(feature = "strings")]
 pub use self::strings::IRStringFunction;
 #[cfg(all(feature = "strings", feature = "regex", feature = "timezones"))]
@@ -95,7 +97,22 @@ pub use self::strings::TZ_AWARE_RE;
 pub use self::struct_::IRStructFunction;
 #[cfg(feature = "trigonometry")]
 pub use self::trigonometry::IRTrigonometricFunction;
+#[cfg(feature = "dtype-union")]
+pub use self::union_::IRUnionFunction;
+#[cfg(feature = "dtype-union")]
+pub(crate) use self::union_::{union_match_dtype, value_fits as union_value_fits};
 use super::*;
+
+/// How `min_by` and `max_by` order the `by` values.
+#[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MinMaxByOrder {
+    /// Null values are skipped. Only null values give null.
+    SkipNulls,
+    /// The order `sort` uses: NaN is the largest value, and null is the smallest or the largest
+    /// value.
+    Total { nulls_largest: bool },
+}
 
 #[cfg_attr(feature = "ir_serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, PartialEq, Debug)]
@@ -111,6 +128,8 @@ pub enum IRFunctionExpr {
     ListExpr(IRListFunction),
     #[cfg(feature = "dtype-map")]
     MapExpr(IRMapFunction),
+    #[cfg(feature = "dtype-union")]
+    UnionExpr(IRUnionFunction),
     #[cfg(feature = "strings")]
     StringExpr(IRStringFunction),
     #[cfg(feature = "dtype-struct")]
@@ -137,6 +156,7 @@ pub enum IRFunctionExpr {
     Pow(IRPowFunction),
     #[cfg(feature = "row_hash")]
     Hash(u64),
+    Mm3Hash,
     #[cfg(feature = "arg_where")]
     ArgWhere,
     #[cfg(feature = "index_of")]
@@ -145,6 +165,8 @@ pub enum IRFunctionExpr {
     SearchSorted {
         side: SearchSortedSide,
         descending: bool,
+        /// Whether the search value is a scalar.
+        returns_scalar: bool,
     },
     #[cfg(feature = "range")]
     Range(IRRangeFunction),
@@ -192,8 +214,12 @@ pub enum IRFunctionExpr {
         descending: bool,
         nulls_last: bool,
     },
-    MinBy,
-    MaxBy,
+    MinBy {
+        order: MinMaxByOrder,
+    },
+    MaxBy {
+        order: MinMaxByOrder,
+    },
     Product,
     #[cfg(feature = "rank")]
     Rank {
@@ -253,6 +279,7 @@ pub enum IRFunctionExpr {
     ApproxQuantileSketch {
         method: ApproxQuantileMethod,
         error: f64,
+        failure_probability: f64,
     },
     #[cfg(feature = "approx_quantile")]
     ApproxQuantileEstimate {
@@ -273,7 +300,17 @@ pub enum IRFunctionExpr {
         normalize: bool,
     },
     #[cfg(feature = "log")]
+    XLogY {
+        base: f64,
+    },
+    #[cfg(feature = "log")]
     Log,
+    #[cfg(feature = "log")]
+    Ln,
+    #[cfg(feature = "log")]
+    Log2,
+    #[cfg(feature = "log")]
+    Log10,
     #[cfg(feature = "log")]
     Log1p,
     #[cfg(feature = "log")]
@@ -294,6 +331,7 @@ pub enum IRFunctionExpr {
         scale: usize,
     },
     TruncArith(TruncArithOp),
+    RaiseError,
     #[cfg(feature = "round_series")]
     RoundSF {
         digits: i32,
@@ -354,7 +392,7 @@ pub enum IRFunctionExpr {
         flags: FunctionOptions,
         is_deterministic: bool,
         /// Shared library.
-        lib: PlSmallStr,
+        lib: plugin::PluginLib,
         /// Identifier in the shared lib.
         symbol: PlSmallStr,
         /// Pickle serialized keyword arguments.
@@ -431,9 +469,23 @@ pub enum IRFunctionExpr {
     Reinterpret(DataType),
     ExtendConstant,
 
-    RowEncode(Vec<DataType>, RowEncodingVariant),
+    RowEncode {
+        dtypes: Vec<DataType>,
+        variant: RowEncodingVariant,
+        output: RowEncodingOutputType,
+        /// Per column whether its nulls are encoded, `None` means for all columns.
+        encode_nulls: Option<Vec<bool>>,
+        /// Whether a row is null if any of its values is null.
+        propagate_nulls: bool,
+    },
     #[cfg(feature = "dtype-struct")]
-    RowDecode(Vec<Field>, RowEncodingVariant),
+    RowDecode {
+        fields: Vec<Field>,
+        variant: RowEncodingVariant,
+        output: RowEncodingOutputType,
+        /// Per column whether its nulls are encoded, `None` means for all columns.
+        encode_nulls: Option<Vec<bool>>,
+    },
     DynamicPred {
         pred: DynamicPredWeakRef,
     },
@@ -460,6 +512,8 @@ impl Hash for IRFunctionExpr {
             ListExpr(f) => f.hash(state),
             #[cfg(feature = "dtype-map")]
             MapExpr(f) => f.hash(state),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(f) => f.hash(state),
             #[cfg(feature = "strings")]
             StringExpr(f) => f.hash(state),
             #[cfg(feature = "dtype-struct")]
@@ -477,9 +531,14 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "index_of")]
             IndexOf => {},
             #[cfg(feature = "search_sorted")]
-            SearchSorted { side, descending } => {
+            SearchSorted {
+                side,
+                descending,
+                returns_scalar,
+            } => {
                 side.hash(state);
                 descending.hash(state);
+                returns_scalar.hash(state);
             },
             #[cfg(feature = "random")]
             Random { method, .. } => method.hash(state),
@@ -552,7 +611,8 @@ impl Hash for IRFunctionExpr {
                 ignore_nulls.hash(state)
             },
             MaxHorizontal | MinHorizontal | DropNans | DropNulls | Reverse | ArgUnique | ArgMin
-            | ArgMax | Product | Shift | ShiftAndFill | MinBy | MaxBy => {},
+            | ArgMax | Product | Shift | ShiftAndFill => {},
+            MinBy { order } | MaxBy { order } => order.hash(state),
             ArgSort {
                 descending,
                 nulls_last,
@@ -582,6 +642,7 @@ impl Hash for IRFunctionExpr {
             Sign => {},
             #[cfg(feature = "row_hash")]
             Hash(seed) => seed.hash(state),
+            Mm3Hash => {},
             FillNull => {},
             #[cfg(feature = "rolling_window")]
             RollingExpr { function, options } => {
@@ -643,9 +704,14 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "approx_unique")]
             ApproxNUnique => {},
             #[cfg(feature = "approx_quantile")]
-            ApproxQuantileSketch { method, error } => {
+            ApproxQuantileSketch {
+                method,
+                error,
+                failure_probability,
+            } => {
                 method.hash(state);
                 error.to_bits().hash(state);
+                failure_probability.to_bits().hash(state);
             },
             #[cfg(feature = "approx_quantile")]
             ApproxQuantileEstimate { values_dtype } => values_dtype.hash(state),
@@ -658,7 +724,15 @@ impl Hash for IRFunctionExpr {
                 normalize.hash(state);
             },
             #[cfg(feature = "log")]
+            XLogY { base } => base.to_bits().hash(state),
+            #[cfg(feature = "log")]
             Log => {},
+            #[cfg(feature = "log")]
+            Ln => {},
+            #[cfg(feature = "log")]
+            Log2 => {},
+            #[cfg(feature = "log")]
+            Log10 => {},
             #[cfg(feature = "log")]
             Log1p => {},
             #[cfg(feature = "log")]
@@ -679,6 +753,7 @@ impl Hash for IRFunctionExpr {
                 scale.hash(state);
             },
             TruncArith(op) => op.hash(state),
+            RaiseError => {},
             #[cfg(feature = "round_series")]
             IRFunctionExpr::RoundSF { digits } => digits.hash(state),
             #[cfg(feature = "round_series")]
@@ -766,14 +841,30 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "top_k")]
             TopKBy { descending } => descending.hash(state),
 
-            RowEncode(dts, variants) => {
-                dts.hash(state);
-                variants.hash(state);
+            RowEncode {
+                dtypes,
+                variant,
+                output,
+                encode_nulls,
+                propagate_nulls,
+            } => {
+                dtypes.hash(state);
+                variant.hash(state);
+                output.hash(state);
+                encode_nulls.hash(state);
+                propagate_nulls.hash(state);
             },
             #[cfg(feature = "dtype-struct")]
-            RowDecode(fs, variants) => {
-                fs.hash(state);
-                variants.hash(state);
+            RowDecode {
+                fields,
+                variant,
+                output,
+                encode_nulls,
+            } => {
+                fields.hash(state);
+                variant.hash(state);
+                output.hash(state);
+                encode_nulls.hash(state);
             },
             DynamicPred { pred } => {
                 pred.id().hash(state);
@@ -788,6 +879,20 @@ impl Hash for IRFunctionExpr {
 impl Display for IRFunctionExpr {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         self.fmt_name(f)?;
+        if let Self::MinBy {
+            order: MinMaxByOrder::Total { nulls_largest },
+        }
+        | Self::MaxBy {
+            order: MinMaxByOrder::Total { nulls_largest },
+        } = self
+        {
+            let nulls = if *nulls_largest {
+                "largest"
+            } else {
+                "smallest"
+            };
+            return write!(f, "[total, nulls_{nulls}]");
+        }
         if let Some(dtype) = self.membership_needle_cast() {
             #[cfg(feature = "dtype-map")]
             if matches!(self, Self::MapExpr(_)) {
@@ -814,6 +919,8 @@ impl IRFunctionExpr {
             ListExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "dtype-map")]
             MapExpr(func) => return write!(f, "{func}"),
+            #[cfg(feature = "dtype-union")]
+            UnionExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "strings")]
             StringExpr(func) => return write!(f, "{func}"),
             #[cfg(feature = "dtype-struct")]
@@ -834,6 +941,7 @@ impl IRFunctionExpr {
             Pow(func) => return write!(f, "{func}"),
             #[cfg(feature = "row_hash")]
             Hash(_) => "hash",
+            Mm3Hash => "mm3_hash",
             #[cfg(feature = "arg_where")]
             ArgWhere => "arg_where",
             #[cfg(feature = "index_of")]
@@ -873,8 +981,8 @@ impl IRFunctionExpr {
             ArgMin => "arg_min",
             ArgMax => "arg_max",
             ArgSort { .. } => "arg_sort",
-            MinBy => "min_by",
-            MaxBy => "max_by",
+            MinBy { .. } => "min_by",
+            MaxBy { .. } => "max_by",
             Product => "product",
             Repeat => "repeat",
             #[cfg(feature = "rank")]
@@ -933,7 +1041,15 @@ impl IRFunctionExpr {
             #[cfg(feature = "log")]
             Entropy { .. } => "entropy",
             #[cfg(feature = "log")]
+            XLogY { .. } => "x_log_y",
+            #[cfg(feature = "log")]
             Log => "log",
+            #[cfg(feature = "log")]
+            Ln => "ln",
+            #[cfg(feature = "log")]
+            Log2 => "log2",
+            #[cfg(feature = "log")]
+            Log10 => "log10",
             #[cfg(feature = "log")]
             Log1p => "log1p",
             #[cfg(feature = "log")]
@@ -954,6 +1070,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
+            RaiseError => "raise_error",
             #[cfg(feature = "round_series")]
             RoundSF { .. } => "round_sig_figs",
             #[cfg(feature = "round_series")]
@@ -1027,9 +1144,9 @@ impl IRFunctionExpr {
             Reinterpret(_) => "reinterpret",
             ExtendConstant => "extend_constant",
 
-            RowEncode(..) => "row_encode",
+            RowEncode { .. } => "row_encode",
             #[cfg(feature = "dtype-struct")]
-            RowDecode(..) => "row_decode",
+            RowDecode { .. } => "row_decode",
             DynamicPred { .. } => "dynamic_predicate",
             DynamicSkipBatch { .. } => "dynamic_skip_batch",
         };
@@ -1178,6 +1295,8 @@ impl IRFunctionExpr {
             F::ListExpr(e) => e.function_options(),
             #[cfg(feature = "dtype-map")]
             F::MapExpr(e) => e.function_options(),
+            #[cfg(feature = "dtype-union")]
+            F::UnionExpr(e) => e.function_options(),
             #[cfg(feature = "strings")]
             F::StringExpr(e) => e.function_options(),
             #[cfg(feature = "dtype-struct")]
@@ -1200,6 +1319,7 @@ impl IRFunctionExpr {
             F::NullCount => FunctionOptions::aggregation().flag(FunctionFlags::NON_ORDER_OBSERVING),
             #[cfg(feature = "row_hash")]
             F::Hash(_) => FunctionOptions::elementwise(),
+            F::Mm3Hash => FunctionOptions::elementwise(),
             #[cfg(feature = "arg_where")]
             F::ArgWhere => FunctionOptions::groupwise(),
             #[cfg(feature = "index_of")]
@@ -1207,16 +1327,24 @@ impl IRFunctionExpr {
                 FunctionOptions::aggregation().with_casting_rules(CastingRules::FirstArgLossless)
             },
             #[cfg(feature = "search_sorted")]
-            F::SearchSorted { .. } => FunctionOptions::groupwise().with_supertyping(
-                (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
-            ),
+            F::SearchSorted { returns_scalar, .. } => {
+                let options = if *returns_scalar {
+                    FunctionOptions::aggregation()
+                } else {
+                    FunctionOptions::groupwise()
+                };
+                options.with_supertyping(
+                    (SuperTypeFlags::default() & !SuperTypeFlags::ALLOW_PRIMITIVE_TO_STRING).into(),
+                )
+            },
             #[cfg(feature = "trigonometry")]
             F::Trigonometry(_) => FunctionOptions::elementwise(),
             #[cfg(feature = "trigonometry")]
             F::Atan2 => FunctionOptions::elementwise(),
             #[cfg(feature = "sign")]
             F::Sign => FunctionOptions::elementwise(),
-            F::FillNull => FunctionOptions::elementwise().with_supertyping(Default::default()),
+            F::FillNull => FunctionOptions::elementwise()
+                .with_casting_rules(CastingRules::FirstArgLosslessOrSupertypeWithWarning),
             F::FillNullWithStrategy(strategy) if strategy.is_elementwise() => {
                 FunctionOptions::elementwise()
             },
@@ -1264,7 +1392,7 @@ impl IRFunctionExpr {
             F::ArgUnique => FunctionOptions::groupwise(),
             F::ArgMin | F::ArgMax => FunctionOptions::aggregation(),
             F::ArgSort { .. } => FunctionOptions::length_preserving(),
-            F::MinBy | F::MaxBy => FunctionOptions::aggregation(),
+            F::MinBy { .. } | F::MaxBy { .. } => FunctionOptions::aggregation(),
             // TODO: Only decimal product is order-observing, we should get schema here to indicate `NON_ORDER_OBSERVING` for other dtypes.
             F::Product => FunctionOptions::aggregation(),
             #[cfg(feature = "rank")]
@@ -1333,7 +1461,11 @@ impl IRFunctionExpr {
             #[cfg(feature = "interpolate_by")]
             F::InterpolateBy => FunctionOptions::length_preserving(),
             #[cfg(feature = "log")]
-            F::Log | F::Log1p | F::Exp | F::Erf | F::Erfc => FunctionOptions::elementwise(),
+            F::Log | F::Ln | F::Log2 | F::Log10 | F::Log1p | F::Exp | F::Erf | F::Erfc => {
+                FunctionOptions::elementwise()
+            },
+            #[cfg(feature = "log")]
+            F::XLogY { .. } => FunctionOptions::elementwise().with_supertyping(Default::default()),
             #[cfg(feature = "log")]
             F::Entropy { .. } => {
                 FunctionOptions::aggregation().flag(FunctionFlags::NON_ORDER_OBSERVING)
@@ -1354,6 +1486,7 @@ impl IRFunctionExpr {
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),
+            F::RaiseError => FunctionOptions::elementwise(),
             #[cfg(feature = "fused")]
             F::Fused(_) => FunctionOptions::elementwise(),
             F::ConcatExpr { .. } => FunctionOptions::groupwise()
@@ -1466,10 +1599,56 @@ impl IRFunctionExpr {
             F::Reinterpret(_) => FunctionOptions::elementwise(),
             F::ExtendConstant => FunctionOptions::groupwise(),
 
-            F::RowEncode(..) => FunctionOptions::elementwise(),
+            F::RowEncode { .. } => FunctionOptions::elementwise(),
             #[cfg(feature = "dtype-struct")]
-            F::RowDecode(..) => FunctionOptions::elementwise(),
+            F::RowDecode { .. } => FunctionOptions::elementwise(),
             F::DynamicPred { .. } | F::DynamicSkipBatch { .. } => FunctionOptions::elementwise(),
+        }
+    }
+
+    /// The inputs that must be scalar, with the names of their arguments.
+    pub fn scalar_inputs(&self) -> &'static [(usize, &'static str)] {
+        use IRFunctionExpr as F;
+        match self {
+            #[cfg(all(feature = "dtype-array", feature = "array_count"))]
+            F::ArrayExpr(IRArrayFunction::CountMatches) => &[(1, "element")],
+            #[cfg(feature = "list_count")]
+            F::ListExpr(IRListFunction::CountMatches) => &[(1, "element")],
+            #[cfg(all(feature = "strings", feature = "find_many"))]
+            F::StringExpr(IRStringFunction::ContainsAny { .. }) => &[(1, "patterns")],
+            #[cfg(all(feature = "strings", feature = "find_many"))]
+            F::StringExpr(IRStringFunction::ReplaceMany { .. }) => {
+                &[(1, "patterns"), (2, "replace_with")]
+            },
+            #[cfg(feature = "index_of")]
+            F::IndexOf => &[(1, "element")],
+            #[cfg(feature = "range")]
+            F::Range(function) => function.scalar_inputs(),
+            F::Shift => &[(1, "n")],
+            F::ShiftAndFill => &[(1, "n"), (2, "fill_value")],
+            #[cfg(feature = "diff")]
+            F::Diff(_) => &[(1, "n")],
+            #[cfg(feature = "pct_change")]
+            F::PctChange => &[(1, "n")],
+            F::Quantile { .. } => &[(1, "quantile")],
+            #[cfg(feature = "approx_quantile")]
+            F::ApproxQuantileEstimate { .. } => &[(1, "quantile")],
+            // Flat `old` and `new` are imploded by type coercion, as the kernel takes one list.
+            #[cfg(feature = "replace")]
+            F::Replace | F::ReplaceStrict { .. } => &[(1, "old"), (2, "new")],
+            #[cfg(feature = "top_k")]
+            F::TopK { .. } | F::TopKBy { .. } => &[(1, "k")],
+            #[cfg(feature = "random")]
+            F::Random {
+                method: IRRandomMethod::Sample { is_fraction, .. },
+                ..
+            } => match is_fraction {
+                true => &[(1, "fraction")],
+                false => &[(1, "n")],
+            },
+            F::Repeat => &[(0, "value"), (1, "n")],
+            F::ExtendConstant => &[(1, "value"), (2, "n")],
+            _ => &[],
         }
     }
 }

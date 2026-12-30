@@ -51,8 +51,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn subtract(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = sub,
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -69,7 +69,7 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
             opq = add,
-            rhs.dtype(),
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -82,8 +82,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn multiply(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = mul,
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -96,8 +96,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn divide(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = div,
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -110,8 +110,8 @@ impl<T: PolarsNumericType> NumOpsDispatchInner for T {
     fn remainder(lhs: &ChunkedArray<T>, rhs: &Series) -> PolarsResult<Series> {
         polars_ensure!(
             lhs.dtype() == rhs.dtype(),
-            opq = add,
-            rhs.dtype(),
+            opq = rem,
+            lhs.dtype(),
             rhs.dtype()
         );
 
@@ -207,7 +207,7 @@ pub mod checked {
     impl NumOpsDispatchCheckedInner for Float16Type {
         fn checked_div(lhs: &Float16Chunked, rhs: &Series) -> PolarsResult<Series> {
             // SAFETY:
-            // see check_div for chunkedarray<T>
+            // see checked_div for chunkedarray<T>
             let rhs = unsafe { lhs.unpack_series_matching_physical_type(rhs) };
 
             let ca: Float16Chunked =
@@ -228,7 +228,7 @@ pub mod checked {
     impl NumOpsDispatchCheckedInner for Float32Type {
         fn checked_div(lhs: &Float32Chunked, rhs: &Series) -> PolarsResult<Series> {
             // SAFETY:
-            // see check_div for chunkedarray<T>
+            // see checked_div for chunkedarray<T>
             let rhs = unsafe { lhs.unpack_series_matching_physical_type(rhs) };
 
             let ca: Float32Chunked =
@@ -249,7 +249,7 @@ pub mod checked {
     impl NumOpsDispatchCheckedInner for Float64Type {
         fn checked_div(lhs: &Float64Chunked, rhs: &Series) -> PolarsResult<Series> {
             // SAFETY:
-            // see check_div
+            // see checked_div
             let rhs = unsafe { lhs.unpack_series_matching_physical_type(rhs) };
 
             let ca: Float64Chunked =
@@ -414,11 +414,20 @@ pub(crate) fn decimal_op_operands<'a>(
 }
 
 /// Like [`coerce_lhs_rhs`], but decimal operands keep their own scales, and an integer
-/// combined with a decimal is cast to `Decimal(38, 0)`.
+/// combined with a decimal is cast to `Decimal(38, 0)`. Also disallows mixed
+/// string <=> numeric upcasts.
 pub fn coerce_lhs_rhs_numeric_op<'a>(
     lhs: &'a Series,
     rhs: &'a Series,
 ) -> PolarsResult<(Cow<'a, Series>, Cow<'a, Series>)> {
+    // String is a supertype of the numeric types, but they must not be mixed in arithmetic.
+    let (l, r) = (lhs.dtype(), rhs.dtype());
+    let is_numeric = |dt: &DataType| dt.is_primitive_numeric() || dt.is_decimal();
+    polars_ensure!(
+        !((l.is_string() && is_numeric(r)) || (is_numeric(l) && r.is_string())),
+        InvalidOperation: "arithmetic on dtypes {l} and {r} is not allowed; try an explicit cast first"
+    );
+
     #[cfg(feature = "dtype-decimal")]
     if let Some(out) = decimal_op_operands(lhs, rhs) {
         return out;
@@ -602,7 +611,7 @@ impl Mul for &Series {
         match (self.dtype(), rhs.dtype()) {
             #[cfg(feature = "dtype-struct")]
             (Struct(_), Struct(_)) => _struct_arithmetic(self, rhs, |a, b| a.mul(b)),
-            // temporal lh
+            // temporal lhs
             (Duration(_), _) | (Date, _) | (Datetime(_, _), _) | (Time, _) => self.multiply(rhs),
             // temporal rhs
             (_, Date) | (_, Datetime(_, _)) | (_, Time) => {

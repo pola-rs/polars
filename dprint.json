@@ -9,12 +9,14 @@
   "excludes": [
     ".venv/",
     "**/target/",
+    "zensical.toml",
     "crates/polars-plan/dsl-schema-hashes.json",
     "py-polars/.hypothesis/",
     "py-polars/.mypy_cache/",
     "py-polars/.pytest_cache/",
     "py-polars/.ruff_cache/",
-    "py-polars/tests/unit/io/files/"
+    "py-polars/tests/unit/io/files/",
+    "py-polars/tests/unit/sql/snapshots/"
   ],
   "plugins": [
     "https://plugins.dprint.dev/json-0.19.3.wasm",

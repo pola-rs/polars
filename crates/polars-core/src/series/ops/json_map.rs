@@ -1,7 +1,12 @@
-//! JSON support for `Map`. A Map is a JSON object, so its keys must be strings. Readers decode
-//! a Map as `List(Struct {key: String, value})` in source order and rebuild it with
+//! JSON support for dtypes the JSON deserializer can't build directly. A Map is a JSON object,
+//! so its keys must be strings. Readers decode a Map as `List(Struct {key: String, value})` in
+//! source order, an Array as a List, an Extension as its storage and a Union, written as
+//! `{"<variant>": value}`, as a Struct with one member per variant, and rebuild them with
 //! [`Series::from_json_decoded`].
-#[cfg(feature = "dtype-map")]
+#[cfg(any(
+    feature = "dtype-map",
+    all(feature = "dtype-union", feature = "dtype-struct")
+))]
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 
 use crate::chunked_array::cast::CastOptions;
@@ -28,38 +33,51 @@ impl DataType {
         })
     }
 
+    /// Adds to `err`, raised while reading `column` of this dtype from JSON, how a union is
+    /// written there: readers decode a union as a struct, and their errors name the struct.
+    pub fn json_union_context(&self, err: PolarsError, column: &str) -> PolarsError {
+        if !self.contains_union() {
+            return err;
+        }
+        let what = if column.is_empty() {
+            format!("`{self}`")
+        } else {
+            format!("column '{column}' of type `{self}`")
+        };
+        err.context(
+            format!(
+                "while reading {what} from JSON, where a union is an object whose only key is \
+                 its variant, e.g. {{\"<variant>\": value}}"
+            )
+            .into(),
+        )
+    }
+
     /// The dtype a JSON reader decodes into before [`Series::from_json_decoded`].
     ///
-    /// Maps become `List(Struct {key: String, value})`, Arrays containing a Map become Lists,
-    /// Extensions containing a Map become their storage and Enum/Categorical leaves become
-    /// String.
+    /// Maps become `List(Struct {key: String, value})`, Unions become a Struct with a member per
+    /// variant, Arrays become Lists, Extensions become their storage and Enum/Categorical leaves
+    /// become String.
     pub fn json_decode_dtype(&self) -> DataType {
         use DataType as D;
         match self {
+            #[cfg(all(feature = "dtype-union", feature = "dtype-struct"))]
+            D::Union(fields) => {
+                D::Struct(fields.map_values(|f| f.dtype.json_decode_dtype()).into())
+            },
             #[cfg(feature = "dtype-map")]
             D::Map(_, value) => D::Map(Box::new(D::String), Box::new(value.json_decode_dtype()))
                 .map_storage_dtype()
                 .unwrap(),
             D::List(inner) => D::List(Box::new(inner.json_decode_dtype())),
             #[cfg(feature = "dtype-array")]
-            D::Array(inner, _) if inner.contains_map() => {
-                D::List(Box::new(inner.json_decode_dtype()))
-            },
-            #[cfg(feature = "dtype-array")]
-            D::Array(inner, width) => D::Array(Box::new(inner.json_decode_dtype()), *width),
+            D::Array(inner, _) => D::List(Box::new(inner.json_decode_dtype())),
             #[cfg(feature = "dtype-struct")]
-            D::Struct(fields) => D::Struct(
-                fields
-                    .iter()
-                    .map(|f| Field::new(f.name.clone(), f.dtype.json_decode_dtype()))
-                    .collect(),
-            ),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(_, storage) if storage.contains_map() => storage.json_decode_dtype(),
-            #[cfg(feature = "dtype-extension")]
-            D::Extension(ext, storage) => {
-                D::Extension(ext.clone(), Box::new(storage.json_decode_dtype()))
+            D::Struct(fields) => {
+                D::Struct(fields.map_values(|f| f.dtype.json_decode_dtype()).into())
             },
+            #[cfg(feature = "dtype-extension")]
+            D::Extension(_, storage) => storage.json_decode_dtype(),
             #[cfg(feature = "dtype-categorical")]
             D::Enum(..) | D::Categorical(..) => D::String,
             dt => dt.clone(),
@@ -81,15 +99,11 @@ impl Series {
     /// Build `target` from a series decoded as [`DataType::json_decode_dtype`].
     ///
     /// Map keys are cast to the key dtype and deduplicated with first-position/last-value
-    /// semantics. With `ignore_errors`, rows with an unknown Enum key or a wrong Array width
-    /// become null.
+    /// semantics. With `ignore_errors`, rows with an unknown Enum key, a wrong Array width or
+    /// values for more than one variant of a Union become null.
     pub fn from_json_decoded(self, target: &DataType, ignore_errors: bool) -> PolarsResult<Series> {
-        #[cfg(feature = "dtype-map")]
-        if target.contains_map() {
-            target.ensure_json_map_keys()?;
-            return from_json_decoded_rec(&self, target, ignore_errors);
-        }
-        cast_leaf(self, target, ignore_errors)
+        target.ensure_json_map_keys()?;
+        from_json_decoded_rec(&self, target, ignore_errors)
     }
 }
 
@@ -105,13 +119,16 @@ fn cast_leaf(s: Series, target: &DataType, ignore_errors: bool) -> PolarsResult<
     s.cast_with_options(target, options)
 }
 
-#[cfg(feature = "dtype-map")]
 fn from_json_decoded_rec(
     series: &Series,
     target: &DataType,
     ignore_errors: bool,
 ) -> PolarsResult<Series> {
+    if series.dtype() == target {
+        return Ok(series.clone());
+    }
     match target {
+        #[cfg(feature = "dtype-map")]
         DataType::Map(key_dtype, value_dtype) => {
             let mut ok_keys: Option<Bitmap> = None;
             let storage = try_apply_map_entries(series.list()?, |key, value| {
@@ -141,38 +158,101 @@ fn from_json_decoded_rec(
             };
             Ok(MapChunked::try_from_storage(target.clone(), storage)?.into_series())
         },
-        DataType::List(inner) if inner.contains_map() => {
+        #[cfg(all(feature = "dtype-union", feature = "dtype-struct"))]
+        DataType::Union(fields) => union_from_json_decoded(series, target, fields, ignore_errors),
+        DataType::List(inner) => {
             let ca = series.list()?;
             let values = from_json_decoded_rec(&ca.get_inner(), inner, ignore_errors)?;
             Ok(ca.with_inner_values(&values).into_series())
         },
         #[cfg(feature = "dtype-array")]
-        DataType::Array(inner, width) if inner.contains_map() => {
+        DataType::Array(inner, _) => {
             let ca = series.list()?;
             let values = from_json_decoded_rec(&ca.get_inner(), inner, ignore_errors)?;
-            let mut list = ca.with_inner_values(&values).into_series();
-            if ignore_errors {
-                list = null_rows_where(&list, |_, len| len != *width);
-            }
-            list.cast_with_options(target, CastOptions::Strict)
+            cast_leaf(
+                ca.with_inner_values(&values).into_series(),
+                target,
+                ignore_errors,
+            )
         },
-        DataType::Struct(fields) if target.contains_map() => {
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(fields) => {
             let ca = series.struct_()?;
+            // The decode dtype keeps the target's fields in order.
+            let mut fields = fields.iter_field_refs();
             let out = ca.try_apply_fields(|field| {
-                let f = fields
-                    .iter()
-                    .find(|f| f.name() == field.name())
-                    .expect("the decode dtype keeps the target's struct fields");
+                let f = fields.next().unwrap();
+                debug_assert_eq!(f.name(), field.name());
                 from_json_decoded_rec(field, f.dtype(), ignore_errors)
             })?;
             Ok(out.into_series())
         },
         #[cfg(feature = "dtype-extension")]
-        DataType::Extension(typ, storage) if storage.contains_map() => {
+        DataType::Extension(typ, storage) => {
+            polars_ensure!(
+                !storage.is_extension(),
+                InvalidOperation: "cannot decode JSON into `{target}`: extension types cannot be nested directly"
+            );
             Ok(from_json_decoded_rec(series, storage, ignore_errors)?.into_extension(typ.clone()))
         },
         _ => cast_leaf(series.clone(), target, ignore_errors),
     }
+}
+
+/// Rebuild a Union from the Struct it is decoded as: a row holds the variant of its only non-null
+/// member, and is null if it has none.
+#[cfg(all(feature = "dtype-union", feature = "dtype-struct"))]
+fn union_from_json_decoded(
+    series: &Series,
+    target: &DataType,
+    fields: &UnionFields,
+    ignore_errors: bool,
+) -> PolarsResult<Series> {
+    let ca = series.struct_()?;
+    let decoded = ca.fields_as_series();
+    let members = fields
+        .iter()
+        .map(|f| {
+            let member = decoded
+                .iter()
+                .find(|m| m.name() == f.name())
+                .expect("the decode dtype has a member per variant");
+            from_json_decoded_rec(member, f.dtype(), ignore_errors)
+        })
+        .collect::<PolarsResult<Vec<_>>>()?;
+    let row_valid = series.rechunk_validity();
+    let member_valid: Vec<Option<Bitmap>> = members.iter().map(|m| m.rechunk_validity()).collect();
+    let is_valid = |v: &Option<Bitmap>, i: usize| v.as_ref().is_none_or(|v| v.get_bit(i));
+
+    let n = series.len();
+    let mut tags = Vec::with_capacity(n);
+    let mut validity = BitmapBuilder::with_capacity(n);
+    for i in 0..n {
+        let mut valid = member_valid
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| is_valid(&row_valid, i) && is_valid(v, i));
+        let mut tag = valid.next().map(|(t, _)| t);
+        if let Some((second, _)) = valid.next() {
+            polars_ensure!(
+                ignore_errors,
+                ComputeError:
+                "a JSON value of `{target}` must have one variant as its only key, got `{}` and `{}`",
+                fields.variant(tag.unwrap()).name(), fields.variant(second).name()
+            );
+            tag = None;
+        }
+        tags.push(tag.unwrap_or(0) as i8);
+        validity.push(tag.is_some());
+    }
+    Ok(UnionChunked::from_member_rows(
+        series.name().clone(),
+        target,
+        &members,
+        tags,
+        validity.freeze(),
+    )?
+    .into_series())
 }
 
 /// Null the valid rows of a list series for which `bad(start, len)` holds. `start` indexes

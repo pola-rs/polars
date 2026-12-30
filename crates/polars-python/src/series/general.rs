@@ -24,7 +24,7 @@ impl PySeries {
         let ca = s.struct_().map_err(PyPolarsErr::from)?;
         Ok(ca
             .struct_fields()
-            .iter()
+            .iter_field_refs()
             .map(|s| s.name().to_string())
             .collect())
     }
@@ -402,7 +402,7 @@ impl PySeries {
     }
 
     fn get_chunks(&self) -> PyResult<Vec<Py<PyAny>>> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let wrap_s = py_modules::polars(py).getattr(py, "wrap_s").unwrap();
             flatten_series(&self.series.read())
                 .into_iter()
@@ -452,8 +452,11 @@ impl PySeries {
     #[pyo3(signature = (offset, length))]
     fn slice(&self, offset: i64, length: Option<usize>) -> Self {
         let s = self.series.read();
-        let length = length.unwrap_or(usize::MAX);
-        s.slice(offset, length).into()
+        match Slice::new(offset, length) {
+            Some(slice) => s.slice(slice),
+            None => s.clone(),
+        }
+        .into()
     }
 
     pub fn not_(&self, py: Python) -> PyResult<Self> {

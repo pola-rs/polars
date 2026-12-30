@@ -66,8 +66,7 @@ class LazyGroupBy:
         └─────┘
         """
         pyexprs = parse_into_list_of_expressions(*predicates)
-        self.lgb = self.lgb.having(pyexprs)
-        return self
+        return LazyGroupBy(self.lgb.having(pyexprs))
 
     def agg(
         self,

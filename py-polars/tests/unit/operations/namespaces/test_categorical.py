@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+from datetime import date
 from io import BytesIO
 from typing import TYPE_CHECKING
 
 import pytest
 
 import polars as pl
-from polars.exceptions import ComputeError
+from polars.exceptions import ComputeError, InvalidOperationError
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from polars._typing import EngineType, PolarsDataType
 
 
 def test_categorical_lexical_sort() -> None:
@@ -265,3 +266,35 @@ def test_cat_to_from_physical(cat_kind: str) -> None:
 
     with pytest.raises(ComputeError):
         pl.Series(cats + [4], dtype=phys).cat.to(dtype)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize(
+    "s",
+    [
+        pl.Series("a", [1, 2], dtype=pl.Int64),
+        pl.Series("a", [1, 2], dtype=pl.UInt8),
+        pl.Series("a", [1.5, 2.5], dtype=pl.Float64),
+        pl.Series("a", ["x", "y"], dtype=pl.String),
+        pl.Series("a", [True, False], dtype=pl.Boolean),
+        pl.Series("a", [b"x", b"y"], dtype=pl.Binary),
+        pl.Series("a", [date(2024, 1, 1), date(2024, 1, 2)], dtype=pl.Date),
+        pl.Series("a", [[1], [2]], dtype=pl.List(pl.Int64)),
+        pl.Series("a", [{"x": 1}, {"x": 2}], dtype=pl.Struct({"x": pl.Int64})),
+    ],
+)
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("a").cat.len_bytes(),
+        pl.col("a").cat.len_chars(),
+        pl.col("a").cat.starts_with("x"),
+        pl.col("a").cat.ends_with("x"),
+        pl.col("a").cat.slice(0, 1),
+    ],
+)
+def test_cat_string_ops_non_categorical_raises(
+    s: pl.Series, expr: pl.Expr, engine: EngineType
+) -> None:
+    with pytest.raises(InvalidOperationError, match="not supported for dtype"):
+        s.to_frame().lazy().select(expr).collect(engine=engine)

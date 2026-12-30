@@ -1,11 +1,11 @@
 use polars_arrow::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray, PrimitiveArray,
-    Utf8Array, Utf8ViewArray,
+    StaticArray, Utf8Array, Utf8ViewArray,
 };
+use polars_arrow::bitmap::utils::{BitmapIter, ZipValidity};
 use polars_arrow::datatypes::PhysicalType;
-use polars_arrow::types::Offset;
 use polars_arrow::with_match_primitive_type_full;
-use polars_utils::total_ord::ToTotalOrd;
+use polars_utils::total_ord::TotalHash;
 
 use crate::hyperloglogplus::HyperLogLog;
 
@@ -21,15 +21,15 @@ pub fn estimate_cardinality(array: &dyn Array) -> usize {
         return 1;
     }
 
-    // Estimate the cardinality with HyperLogLog
     use PhysicalType as PT;
+    let any = array.as_any();
     match array.dtype().to_physical_type() {
         PT::Null => 1,
 
         PT::Boolean => {
             let mut cardinality = 0;
 
-            let array = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+            let array = any.downcast_ref::<BooleanArray>().unwrap();
 
             cardinality += usize::from(array.has_nulls());
 
@@ -43,117 +43,48 @@ pub fn estimate_cardinality(array: &dyn Array) -> usize {
         },
 
         PT::Primitive(primitive_type) => with_match_primitive_type_full!(primitive_type, |$T| {
-             let mut hll = HyperLogLog::new();
-
-             let array = array
-                 .as_any()
-                 .downcast_ref::<PrimitiveArray<$T>>()
-                 .unwrap();
-
-             if array.has_nulls() {
-                 for v in array.iter() {
-                     let v = v.copied().unwrap_or_default();
-                     hll.add(&v.to_total_ord());
-                 }
-             } else {
-                 for v in array.values_iter() {
-                     hll.add(&v.to_total_ord());
-                 }
-             }
-
-             hll.count()
+            let array = any.downcast_ref::<PrimitiveArray<$T>>().unwrap();
+            estimate(StaticArray::iter(array))
         }),
-        PT::FixedSizeBinary => {
-            let mut hll = HyperLogLog::new();
-
-            let array = array
-                .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .unwrap();
-
-            if array.has_nulls() {
-                for v in array.iter() {
-                    let v = v.unwrap_or_default();
-                    hll.add(v);
-                }
-            } else {
-                for v in array.values_iter() {
-                    hll.add(v);
-                }
-            }
-
-            hll.count()
-        },
-        PT::Binary => {
-            binary_offset_array_estimate(array.as_any().downcast_ref::<BinaryArray<i32>>().unwrap())
-        },
-        PT::LargeBinary => {
-            binary_offset_array_estimate(array.as_any().downcast_ref::<BinaryArray<i64>>().unwrap())
-        },
-        PT::Utf8 => binary_offset_array_estimate(
-            &array
-                .as_any()
-                .downcast_ref::<Utf8Array<i32>>()
+        PT::FixedSizeBinary => estimate(any.downcast_ref::<FixedSizeBinaryArray>().unwrap().iter()),
+        PT::Binary => estimate(any.downcast_ref::<BinaryArray<i32>>().unwrap().iter()),
+        PT::LargeBinary => estimate(any.downcast_ref::<BinaryArray<i64>>().unwrap().iter()),
+        PT::Utf8 => estimate(
+            any.downcast_ref::<Utf8Array<i32>>()
                 .unwrap()
-                .to_binary(),
+                .to_binary()
+                .iter(),
         ),
-        PT::LargeUtf8 => binary_offset_array_estimate(
-            &array
-                .as_any()
-                .downcast_ref::<Utf8Array<i64>>()
+        PT::LargeUtf8 => estimate(
+            any.downcast_ref::<Utf8Array<i64>>()
                 .unwrap()
-                .to_binary(),
+                .to_binary()
+                .iter(),
         ),
-        PT::BinaryView => {
-            binary_view_array_estimate(array.as_any().downcast_ref::<BinaryViewArray>().unwrap())
-        },
-        PT::Utf8View => binary_view_array_estimate(
-            &array
-                .as_any()
-                .downcast_ref::<Utf8ViewArray>()
+        PT::BinaryView => estimate(any.downcast_ref::<BinaryViewArray>().unwrap().iter()),
+        PT::Utf8View => estimate(
+            any.downcast_ref::<Utf8ViewArray>()
                 .unwrap()
-                .to_binview(),
+                .to_binview()
+                .iter(),
         ),
         PT::List => unimplemented!(),
         PT::FixedSizeList => unimplemented!(),
         PT::LargeList => unimplemented!(),
         PT::Struct => unimplemented!(),
-        PT::Union => unimplemented!(),
+        PT::Union | PT::LargeUnion => unimplemented!(),
         PT::Map => unimplemented!(),
         PT::Dictionary(_) => unimplemented!(),
     }
 }
 
-fn binary_offset_array_estimate<O: Offset>(array: &BinaryArray<O>) -> usize {
+fn estimate<T: TotalHash + Default>(
+    values: ZipValidity<T, impl Iterator<Item = T>, BitmapIter<'_>>,
+) -> usize {
     let mut hll = HyperLogLog::new();
-
-    if array.has_nulls() {
-        for v in array.iter() {
-            let v = v.unwrap_or_default();
-            hll.add(v);
-        }
-    } else {
-        for v in array.values_iter() {
-            hll.add(v);
-        }
+    match values {
+        ZipValidity::Required(values) => hll.extend(values),
+        ZipValidity::Optional(values) => hll.extend(values.map(Option::unwrap_or_default)),
     }
-
-    hll.count()
-}
-
-fn binary_view_array_estimate(array: &BinaryViewArray) -> usize {
-    let mut hll = HyperLogLog::new();
-
-    if array.has_nulls() {
-        for v in array.iter() {
-            let v = v.unwrap_or_default();
-            hll.add(v);
-        }
-    } else {
-        for v in array.values_iter() {
-            hll.add(v);
-        }
-    }
-
     hll.count()
 }

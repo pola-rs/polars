@@ -43,10 +43,10 @@
 		(t.__SV = 1));
 })(document, window.posthog || []);
 
-var POSTHOG_ALLOWED_HOSTS = ["docs.pola.rs"];
+var POSTHOG_ALLOWED_HOSTS = ["docs.pola.rs", "docs.polars.io"];
 if (POSTHOG_ALLOWED_HOSTS.includes(location.hostname)) {
 	posthog.init("phc_uumWzEuHxsPf47UvXwi2N2TzeB3CbLURPTGGZNkyp6ZQ", {
-		api_host: "https://iji.pola.rs",
+		api_host: "https://iji.polars.io",
 		ui_host: "https://eu.posthog.com",
 		defaults: "2026-05-30",
 		cookieless_mode: "always",

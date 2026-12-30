@@ -24,7 +24,7 @@ pub enum PhysicalType {
     LargeBinary,
     /// A variable-length string in Unicode with UTF-8 encoding.
     Utf8,
-    /// A variable-length string in Unicode with UFT-8 encoding and 64-bit offsets.
+    /// A variable-length string in Unicode with UTF-8 encoding and 64-bit offsets.
     LargeUtf8,
     /// A list of some data type with variable length.
     List,
@@ -36,6 +36,8 @@ pub enum PhysicalType {
     Struct,
     /// A nested type that represents slots of differing types.
     Union,
+    /// A dense union with `i64` offsets and a validity (Polars-only).
+    LargeUnion,
     /// A nested type.
     Map,
     /// A dictionary encoded array by `IntegerType`.

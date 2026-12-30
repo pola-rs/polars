@@ -1,13 +1,23 @@
+use std::cell::LazyCell;
+use std::sync::Arc;
+
+use polars_arrow::datatypes::{ArrowSchema, Metadata};
 use polars_buffer::Buffer;
+use polars_parquet_format::SortingColumn;
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
+use polars_utils::pl_str::PlSmallStr;
 
 use super::RowGroupMetadata;
 use super::column_order::{ColumnOrder, ColumnOrderTag};
 use super::compact::{CompactColumnChunk, CompactFileMetaData, CompactRowGroup};
 use super::schema_descriptor::SchemaDescriptor;
+use crate::arrow::ARROW_SCHEMA_META_KEY;
+use crate::arrow::read::schema::read_schema_from_metadata;
+use crate::arrow::write::schema_to_metadata_key;
+use crate::parquet::encryption::decrypt::{FileDecryptor, decrypt_column_metadata};
 use crate::parquet::error::ParquetResult;
 use crate::parquet::metadata::get_sort_order;
-use crate::parquet::schema::types::ParquetType;
+use crate::parquet::schema::types::{ParquetType, PrimitiveLogicalType};
 pub use crate::parquet::thrift_format::KeyValue;
 
 /// Metadata for a Parquet file.
@@ -56,6 +66,10 @@ pub struct FileMetadata {
     /// this buffer; pass `&self.footer_buf` to
     /// [`super::ColumnChunkMetadata::statistics`] to materialise them.
     pub footer_buf: Buffer<u8>,
+    /// Decryptor to use for files encrypted with Parquet modular encryption
+    ///
+    /// Not serialized, so is always `None` after deserializing.
+    pub(crate) decryptor: Option<Arc<FileDecryptor>>,
 }
 
 impl FileMetadata {
@@ -89,7 +103,12 @@ impl FileMetadata {
     /// `predicate_top_level_names` is treated as a subset of
     /// `keep_top_level_names`; pass `&[]` to drop all stats. `created_by` and
     /// `key_value_metadata` are also dropped (not needed by the read hot
-    /// path); `column_orders` is kept for the remaining leaves.
+    /// path), except the `ARROW:schema` type hints of the remaining fields;
+    /// `column_orders` is kept for the remaining leaves. Sorting columns
+    /// are renumbered to the remaining leaves and cut at the first pruned one.
+    ///
+    /// Metadata for encrypted files is returned unpruned, as decrypting column
+    /// chunks relies on each column's position in the full file schema.
     ///
     /// Returns `Err` only when [`RowGroupMetadata::from_compact`] rejects
     /// the rebuilt row group (chunks-vs-leaves desync). Callers can fall
@@ -103,6 +122,10 @@ impl FileMetadata {
         keep_top_level_names: &[polars_utils::pl_str::PlSmallStr],
         predicate_top_level_names: &[polars_utils::pl_str::PlSmallStr],
     ) -> ParquetResult<Self> {
+        if self.decryptor.is_some() {
+            return Ok(self.clone());
+        }
+
         // Column name → keep-stats flag. Names not in the map are pruned
         // entirely. O(1) lookup per chunk keeps this scalable to
         // wide-column workloads (10k+ columns × many row groups).
@@ -140,8 +163,25 @@ impl FileMetadata {
                 .is_none_or(|o| o.len() == pruned_schema.columns().len())
         );
 
-        // 3. Per row group: pick chunks whose top-level field is in `keep`,
-        //    drop stats from non-predicate columns.
+        // Sorting columns index the source leaves: map each to its index among the
+        // kept leaves, or `None` if pruned. Built only if a row group has any.
+        let kept_leaf_idx = LazyCell::new(|| {
+            let mut num_kept = 0;
+            self.schema_descr
+                .columns()
+                .iter()
+                .map(|column| {
+                    keep.contains_key(column.path_in_schema[0].as_str())
+                        .then(|| {
+                            num_kept += 1;
+                            num_kept - 1
+                        })
+                })
+                .collect::<Vec<Option<i32>>>()
+        });
+
+        // 3. Per row group: pick chunks whose top-level field is in `keep`, drop
+        //    stats from non-predicate columns, and renumber the sorting columns.
         let mut max_row_group_height = 0;
         let row_groups: Vec<RowGroupMetadata> = self
             .row_groups
@@ -153,8 +193,8 @@ impl FileMetadata {
                     .filter_map(|c| {
                         let keep_stats = *keep.get(c.descriptor().path_in_schema[0].as_str())?;
                         let mut chunk = c.compact_column_chunk().clone();
-                        if !keep_stats {
-                            chunk.meta_data.statistics = None;
+                        if !keep_stats && let Some(meta_data) = &mut chunk.meta_data {
+                            meta_data.statistics = None;
                         }
                         Some(chunk)
                     })
@@ -164,10 +204,23 @@ impl FileMetadata {
                     columns: kept_chunks,
                     total_byte_size: rg.total_byte_size() as i64,
                     num_rows: rg.num_rows() as i64,
-                    sorting_columns: rg.sorting_columns().map(|sc| sc.to_vec()),
+                    // Later sorting columns only order the ties of earlier ones, so the
+                    // list stops before the first pruned (or out-of-range) one.
+                    sorting_columns: rg.sorting_columns().map(|sorting_columns| {
+                        sorting_columns
+                            .iter()
+                            .map_while(|s| {
+                                let column_idx = (*kept_leaf_idx.get(s.column_idx as usize)?)?;
+                                Some(SortingColumn {
+                                    column_idx,
+                                    ..s.clone()
+                                })
+                            })
+                            .collect()
+                    }),
                 };
 
-                let md = RowGroupMetadata::from_compact(&pruned_schema, compact_rg)?;
+                let md = RowGroupMetadata::from_compact(&pruned_schema, compact_rg, None)?;
                 max_row_group_height = max_row_group_height.max(md.num_rows());
                 Ok(md)
             })
@@ -179,40 +232,83 @@ impl FileMetadata {
             max_row_group_height,
             created_by: None,
             row_groups,
-            key_value_metadata: None,
+            key_value_metadata: self.pruned_arrow_schema_hint(&keep),
             schema_descr: pruned_schema,
             column_orders,
             footer_buf: self.footer_buf.clone(),
+            decryptor: self.decryptor.clone(),
         })
+    }
+
+    /// The `ARROW:schema` entry, cut to the top-level fields in `keep`. Kept whole if it
+    /// does not decode.
+    fn pruned_arrow_schema_hint(&self, keep: &PlHashMap<&str, bool>) -> Option<Vec<KeyValue>> {
+        let entry = (self.key_value_metadata.as_ref()?.iter())
+            .find(|kv| kv.key == ARROW_SCHEMA_META_KEY)?;
+        let mut metadata = Metadata::from([(
+            PlSmallStr::from_static(ARROW_SCHEMA_META_KEY),
+            PlSmallStr::from(entry.value.as_deref()?),
+        )]);
+        let Ok(Some(schema)) = read_schema_from_metadata(&mut metadata) else {
+            return Some(vec![entry.clone()]);
+        };
+        let schema: ArrowSchema = (schema.into_iter())
+            .filter(|(name, _)| keep.contains_key(name.as_str()))
+            .collect();
+        Some(vec![schema_to_metadata_key(&schema)])
     }
 
     /// Build a `FileMetadata` from a [`CompactFileMetaData`], the output of
     /// the hand-written Thrift decoder. Parses the schema, attaches each
     /// row group's chunks to the schema's descriptors, and stores the
     /// footer buffer at the file level for stats resolution.
+    /// If a [`FileDecryptor`] is provided, will also decrypt any encrypted
+    /// column chunks.
     ///
     /// Crate-internal: external callers go through
     /// [`crate::parquet::read::deserialize_metadata`] which combines the
     /// hand-written decoder with this constructor.
-    pub(crate) fn from_compact(compact: CompactFileMetaData) -> ParquetResult<Self> {
+    pub(crate) fn from_compact(
+        compact: CompactFileMetaData,
+        decryptor: Option<Arc<FileDecryptor>>,
+    ) -> ParquetResult<Self> {
         let CompactFileMetaData {
             version,
             schema,
+            unrecognized,
             num_rows,
-            row_groups,
+            mut row_groups,
             key_value_metadata,
             created_by,
             column_orders,
-            footer_buf,
+            // Only needed to create the decryptor.
+            encryption_algorithm: _,
+            footer_signing_key_metadata: _,
+            mut footer_buf,
         } = compact;
 
-        let schema_descr = SchemaDescriptor::try_from_thrift(&schema)?;
+        let schema_descr = SchemaDescriptor::try_from_thrift(&schema, &unrecognized)?;
+
+        if let Some(decryptor) = &decryptor
+            && let Some(buf) =
+                decrypt_column_metadata(&mut row_groups, &footer_buf, &schema_descr, decryptor)?
+        {
+            // Replace footer buffer with one that has had decrypted column metadata appended.
+            // All referenced byte ranges point into this new buffer.
+            footer_buf = buf;
+        }
+
+        if !unrecognized.is_empty() {
+            ignore_unrecognized_bounds(&mut row_groups, &schema_descr);
+        }
 
         let mut max_row_group_height = 0;
         let row_groups = row_groups
             .into_iter()
-            .map(|rg| {
-                let md = RowGroupMetadata::from_compact(&schema_descr, rg)?;
+            .enumerate()
+            .map(|(row_group_idx, rg)| {
+                let decryption = decryptor.as_ref().map(|d| (d, row_group_idx));
+                let md = RowGroupMetadata::from_compact(&schema_descr, rg, decryption)?;
                 max_row_group_height = max_row_group_height.max(md.num_rows());
                 Ok(md)
             })
@@ -230,7 +326,38 @@ impl FileMetadata {
             schema_descr,
             column_orders,
             footer_buf,
+            decryptor,
         })
+    }
+}
+
+/// Drops the min/max statistics of the leaves whose logical type this reader doesn't
+/// recognise, and truncates each row group's sorting columns at the first such leaf: they
+/// need not hold for the values it reads, which are only those of the physical type.
+fn ignore_unrecognized_bounds(row_groups: &mut [CompactRowGroup], schema_descr: &SchemaDescriptor) {
+    let is_unrecognized = |leaf: usize| {
+        schema_descr.columns().get(leaf).is_some_and(|column| {
+            column.descriptor.primitive_type.logical_type
+                == Some(PrimitiveLogicalType::Unrecognized)
+        })
+    };
+    for rg in row_groups {
+        for (leaf, chunk) in rg.columns.iter_mut().enumerate() {
+            if is_unrecognized(leaf)
+                && let Some(stats) = chunk.meta_data.as_mut().and_then(|m| m.statistics.as_mut())
+            {
+                stats.min_value = None;
+                stats.max_value = None;
+            }
+        }
+        // later sorting columns only order the ties of an earlier one
+        if let Some(sorting_columns) = &mut rg.sorting_columns
+            && let Some(end) = sorting_columns
+                .iter()
+                .position(|sorting| is_unrecognized(sorting.column_idx as usize))
+        {
+            sorting_columns.truncate(end);
+        }
     }
 }
 
@@ -317,7 +444,7 @@ mod tests {
 
     fn chunk(statistics: Option<CompactStatistics>) -> CompactColumnChunk {
         CompactColumnChunk {
-            meta_data: CompactColumnMetaData {
+            meta_data: Some(CompactColumnMetaData {
                 codec: Compression::Uncompressed,
                 num_values: 3,
                 total_uncompressed_size: 0,
@@ -328,11 +455,14 @@ mod tests {
                 statistics,
                 bloom_filter_offset: None,
                 bloom_filter_length: None,
-            },
+                dictionary_fallback: None,
+                unencoded_byte_array_data_bytes: None,
+            }),
             offset_index_offset: None,
             offset_index_length: None,
             column_index_offset: None,
             column_index_length: None,
+            crypto: None,
         }
     }
 
@@ -367,7 +497,7 @@ mod tests {
             num_rows: 3,
             sorting_columns: None,
         };
-        let row_groups = vec![RowGroupMetadata::from_compact(&schema_descr, rg).unwrap()];
+        let row_groups = vec![RowGroupMetadata::from_compact(&schema_descr, rg, None).unwrap()];
         FileMetadata {
             version: 2,
             num_rows: 3,
@@ -378,6 +508,7 @@ mod tests {
             column_orders: orders.and_then(|o| parse_column_orders(o, &schema_descr)),
             schema_descr,
             footer_buf,
+            decryptor: None,
         }
     }
 

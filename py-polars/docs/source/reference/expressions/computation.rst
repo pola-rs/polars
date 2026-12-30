@@ -52,6 +52,7 @@ Computation
     Expr.log
     Expr.log10
     Expr.log1p
+    Expr.log2
     Expr.mode
     Expr.n_unique
     Expr.pct_change
@@ -91,3 +92,4 @@ Computation
     Expr.unique
     Expr.unique_counts
     Expr.value_counts
+    Expr.x_log_y

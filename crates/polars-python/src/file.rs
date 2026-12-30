@@ -47,12 +47,12 @@ impl WritableTrait for PyFileLikeObject {
 
 impl Clone for PyFileLikeObject {
     fn clone(&self) -> Self {
-        Python::attach(|py| Self {
-            inner: self.inner.clone_ref(py),
+        Self {
+            inner: polars_utils::python_stack::clone_ref(&self.inner),
             expects_str: self.expects_str,
             has_flush: self.has_flush,
             start_offset: self.start_offset,
-        })
+        }
     }
 }
 
@@ -76,7 +76,7 @@ impl PyFileLikeObject {
     }
 
     pub(crate) fn to_buffer(&self) -> Buffer<u8> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let bytes = self
                 .inner
                 .call_method(py, "read", (), None)
@@ -139,7 +139,7 @@ impl PyFileLikeObject {
 
     pub fn flush(&self) -> std::io::Result<()> {
         if self.has_flush {
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 self.inner
                     .call_method(py, "flush", (), None)
                     .map_err(pyerr_to_io_err)
@@ -152,7 +152,7 @@ impl PyFileLikeObject {
 
 /// Extracts a string repr from, and returns an IO error to send back to rust.
 fn pyerr_to_io_err(e: PyErr) -> io::Error {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let e_as_object: Py<PyAny> = e.into_py_any(py).unwrap();
 
         match e_as_object.call_method(py, "__str__", (), None) {
@@ -167,7 +167,7 @@ fn pyerr_to_io_err(e: PyErr) -> io::Error {
 
 impl Read for PyFileLikeObject {
     fn read(&mut self, mut buf: &mut [u8]) -> Result<usize, io::Error> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let bytes = self
                 .inner
                 .call_method(py, "read", (buf.len(),), None)
@@ -198,11 +198,11 @@ impl Write for PyFileLikeObject {
         // Note on the .extract() method:
         // In case of a PyString object, it returns the number of chars,
         // so we need to take extra steps if the underlying string is not all ASCII.
-        // In case of a ByBytes object, it returns the number of bytes.
+        // In case of a PyBytes object, it returns the number of bytes.
         let expects_str = self.expects_str;
         let expects_str_and_is_ascii = expects_str && buf.is_ascii();
 
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let n_bytes = if expects_str_and_is_ascii {
                 let number_chars_written = unsafe {
                     self.inner.call_method(
@@ -259,7 +259,7 @@ impl Write for PyFileLikeObject {
 
 impl Seek for PyFileLikeObject {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64, io::Error> {
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let (whence, offset) = match pos {
                 SeekFrom::Start(i) => (0, (i + self.start_offset) as i64),
                 SeekFrom::Current(i) => (1, i),
@@ -329,22 +329,23 @@ pub(crate) fn try_get_pyfile(
     };
 
     #[cfg(target_family = "unix")]
-    if let Some(fd) = (py_f.is_exact_instance(&io.getattr("FileIO").unwrap())
-        || (py_f.is_exact_instance(&io.getattr("BufferedReader").unwrap())
-            || py_f.is_exact_instance(&io.getattr("BufferedWriter").unwrap())
-            || py_f.is_exact_instance(&io.getattr("BufferedRandom").unwrap())
-            || py_f.is_exact_instance(&io.getattr("BufferedRWPair").unwrap())
-            || (py_f.is_exact_instance(&io.getattr("TextIOWrapper").unwrap())
-                && is_utf8_encoding(&py_f)?))
-            && if write {
-                // invalidate read buffer
-                py_f.call_method0("flush").is_ok()
-            } else {
-                py_f.call_method0("tell")
-                    .ok()
-                    .is_none_or(|x| x.extract::<u64>().ok() == Some(0))
-                    && py_f.call_method1("seek", (0, 1)).is_ok()
-            })
+    if let Some(fd) = ((py_f.is_exact_instance(&io.getattr("FileIO").unwrap())
+        || py_f.is_exact_instance(&io.getattr("BufferedReader").unwrap())
+        || py_f.is_exact_instance(&io.getattr("BufferedWriter").unwrap())
+        || py_f.is_exact_instance(&io.getattr("BufferedRandom").unwrap())
+        || py_f.is_exact_instance(&io.getattr("BufferedRWPair").unwrap())
+        || (py_f.is_exact_instance(&io.getattr("TextIOWrapper").unwrap())
+            && is_utf8_encoding(&py_f)?))
+        && if write {
+            // invalidate read buffer
+            py_f.call_method0("flush").is_ok()
+        } else {
+            // Only use the fd of a seekable file at position 0; seeking fails on a pipe or socket.
+            py_f.call_method0("tell")
+                .ok()
+                .is_none_or(|x| x.extract::<u64>().ok() == Some(0))
+                && py_f.call_method1("seek", (0, 1)).is_ok()
+        })
     .then(|| {
         py_f.getattr("fileno")
             .and_then(|fileno| fileno.call0())
@@ -422,7 +423,7 @@ pub(crate) fn get_python_scan_source_input(
     py_f: Py<PyAny>,
     write: bool,
 ) -> PyResult<PythonScanSourceInput> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let py_f = py_f.into_bound(py);
 
         // CPython has some internal tricks that means much of the time
@@ -456,7 +457,7 @@ fn get_either_buffer_or_path(
     py_f: Py<PyAny>,
     write: bool,
 ) -> PyResult<(EitherRustPythonFile, Option<PathBuf>)> {
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         let py_f = py_f.into_bound(py);
         if let Ok(s) = py_f.extract::<Cow<str>>() {
             let file_path = resolve_homedir(s.as_ref());
@@ -486,7 +487,7 @@ pub(crate) fn get_file_like(f: Py<PyAny>, truncate: bool) -> PyResult<Box<dyn Fi
     Ok(get_either_file(f, truncate)?.into_dyn())
 }
 
-/// If the give file-like is a BytesIO, read its contents in a memory-efficient
+/// If the given file-like is a BytesIO, read its contents in a memory-efficient
 /// way.
 fn read_if_bytesio(py_f: Bound<PyAny>) -> Bound<PyAny> {
     let bytes_io = py_f.py().import("io").unwrap().getattr("BytesIO").unwrap();

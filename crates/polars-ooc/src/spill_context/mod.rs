@@ -11,7 +11,7 @@ use rand::rngs::ThreadRng;
 use thread_local::ThreadLocal;
 
 use crate::spill_token::DynSpillToken;
-use crate::{SpillToken, Spillable, memory_manager};
+use crate::{SpillMetricAggregator, SpillToken, Spillable, memory_manager};
 
 mod stats;
 
@@ -208,6 +208,7 @@ impl SpillContextInner {
         name: PlSmallStr,
         policy: SpillContextPolicy,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
+        spill_metrics: Option<&SpillMetricAggregator>,
     ) -> Self {
         let ctx_id = new_context_id();
         Self {
@@ -217,7 +218,7 @@ impl SpillContextInner {
                 task_metrics,
                 ..Default::default()
             }),
-            stats: Arc::new(SpillContextStatistics::new(name)),
+            stats: Arc::new(SpillContextStatistics::new(name, spill_metrics)),
             policy: AtomicU8::new(policy as u8),
             refcount: AtomicU64::new(0),
             context_id: AtomicU64::new(ctx_id),
@@ -276,11 +277,12 @@ impl SpillContextInner {
         name: PlSmallStr,
         policy: SpillContextPolicy,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
+        spill_metrics: Option<&SpillMetricAggregator>,
     ) {
         let ctx_id = new_context_id();
         let old_ctx_id = self.context_id.swap(ctx_id, Ordering::Relaxed);
         self.policy.store(policy as u8, Ordering::Relaxed);
-        self.stats.reset(name);
+        self.stats.reset(name, spill_metrics);
 
         let mut shared = self.shared.lock().unwrap();
         self.drain_staging(&mut shared, true);
@@ -406,17 +408,23 @@ impl StrongSpillContext {
         name: PlSmallStr,
         policy: SpillContextPolicy,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
+        spill_metrics: Option<&SpillMetricAggregator>,
     ) -> Self {
         let mut arena = SPILL_CONTEXT_REUSE_ARENA.lock().unwrap();
         let inner = if let Some(inner) = arena.pop() {
-            inner.reset(name, policy, task_metrics);
+            inner.reset(name, policy, task_metrics, spill_metrics);
             inner
         } else {
-            Box::leak(Box::new(SpillContextInner::new(name, policy, task_metrics)))
+            Box::leak(Box::new(SpillContextInner::new(
+                name,
+                policy,
+                task_metrics,
+                spill_metrics,
+            )))
         };
 
         // Important: mark as live (refcnt >= 1) before registering.
-        inner.refcount.store(1, Ordering::Relaxed);
+        inner.refcount.store(1, Ordering::Release);
         let slf = Self(inner);
         memory_manager().register_ctx(slf.downgrade());
         slf
@@ -471,7 +479,23 @@ impl WeakSpillContext {
             return None;
         }
 
-        self.0.refcount.fetch_add(1, Ordering::Relaxed);
+        // A context without strong references is on its way to the reuse arena and may not
+        // come back to life.
+        let mut refcount = self.0.refcount.load(Ordering::Relaxed);
+        loop {
+            if refcount == 0 {
+                return None;
+            }
+            match self.0.refcount.compare_exchange_weak(
+                refcount,
+                refcount + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => refcount = current,
+            }
+        }
         let strong = StrongSpillContext(self.0);
 
         // To avoid race conditions, we must check again.
@@ -482,13 +506,14 @@ impl WeakSpillContext {
         Some(strong)
     }
 
+    /// Whether the context was dropped, even if it was not re-used yet.
     pub(crate) fn is_dead(&self) -> bool {
-        self.0.context_id() != self.1
+        self.0.context_id() != self.1 || self.0.refcount.load(Ordering::Relaxed) == 0
     }
 
     pub(crate) fn task_metrics(&self) -> Option<Arc<TaskMetricAggregator>> {
         let shared = self.0.shared.lock().unwrap();
-        if self.is_dead() {
+        if self.0.context_id() != self.1 {
             return None;
         }
         shared.task_metrics.clone()
@@ -533,12 +558,22 @@ pub trait ParameterFreeSpillContext {
 pub struct MostRecentSpillContext(StrongSpillContext);
 
 impl MostRecentSpillContext {
-    pub fn new(name: PlSmallStr, task_metrics: Option<Arc<TaskMetricAggregator>>) -> Self {
+    pub fn new(
+        name: PlSmallStr,
+        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        spill_metrics: Option<&SpillMetricAggregator>,
+    ) -> Self {
         Self(StrongSpillContext::new(
             name,
             SpillContextPolicy::MostRecent,
             task_metrics,
+            spill_metrics,
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn downgrade(&self) -> WeakSpillContext {
+        self.0.downgrade()
     }
 }
 
@@ -566,11 +601,16 @@ impl Debug for MostRecentSpillContext {
 pub struct LeastRecentSpillContext(StrongSpillContext);
 
 impl LeastRecentSpillContext {
-    pub fn new(name: PlSmallStr, task_metrics: Option<Arc<TaskMetricAggregator>>) -> Self {
+    pub fn new(
+        name: PlSmallStr,
+        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        spill_metrics: Option<&SpillMetricAggregator>,
+    ) -> Self {
         Self(StrongSpillContext::new(
             name,
             SpillContextPolicy::LeastRecent,
             task_metrics,
+            spill_metrics,
         ))
     }
 }
@@ -598,11 +638,16 @@ impl Debug for LeastRecentSpillContext {
 pub struct RandomSpillContext(StrongSpillContext);
 
 impl RandomSpillContext {
-    pub fn new(name: PlSmallStr, task_metrics: Option<Arc<TaskMetricAggregator>>) -> Self {
+    pub fn new(
+        name: PlSmallStr,
+        task_metrics: Option<Arc<TaskMetricAggregator>>,
+        spill_metrics: Option<&SpillMetricAggregator>,
+    ) -> Self {
         Self(StrongSpillContext::new(
             name,
             SpillContextPolicy::Random,
             task_metrics,
+            spill_metrics,
         ))
     }
 }
@@ -622,5 +667,25 @@ impl Debug for RandomSpillContext {
         f.debug_struct("RandomSpillContext")
             .field("name", &self.0.0.stats.name())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_context_stays_dead() {
+        let _guard = crate::test_lock();
+        let ctx = MostRecentSpillContext::new("test".into(), None, None);
+        let weak = ctx.downgrade();
+        drop(ctx);
+        assert!(weak.is_dead());
+        assert!(weak.upgrade().is_none());
+
+        // The context is in the reuse arena once, so two new contexts do not share it.
+        let a = MostRecentSpillContext::new("a".into(), None, None);
+        let b = MostRecentSpillContext::new("b".into(), None, None);
+        assert!(!std::ptr::eq(a.downgrade().0, b.downgrade().0));
     }
 }

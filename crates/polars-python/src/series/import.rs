@@ -50,7 +50,8 @@ pub(crate) fn import_array_pycapsules(
                 .as_ptr() as _,
             ArrowArray::empty(),
         );
-        let array = ffi::import_array_from_c(array_ptr, field.dtype().clone()).unwrap();
+        let array = ffi::import_array_from_c(array_ptr, field.dtype().clone())
+            .map_err(PyPolarsErr::from)?;
 
         Ok((field, array))
     }
@@ -67,7 +68,7 @@ pub(crate) fn import_schema_pycapsule(
             .pointer_checked(Some(c"arrow_schema"))?
             .cast::<ArrowSchema>()
             .as_ref();
-        let field = ffi::import_field_from_c(schema_ptr).unwrap();
+        let field = ffi::import_field_from_c(schema_ptr).map_err(PyPolarsErr::from)?;
 
         Ok(field)
     }
@@ -134,7 +135,7 @@ pub(crate) fn import_stream_pycapsule(
 
         // Series::try_from fails for an empty vec of chunks
         if produced_arrays.is_empty() {
-            let polars_dt = DataType::from_arrow_field(stream.0.field());
+            let polars_dt = DataType::from_arrow_field(stream.0.field())?;
             Ok(Series::new_empty(stream.0.field().name.clone(), &polars_dt))
         } else {
             Series::try_from((stream.0.field(), produced_arrays))

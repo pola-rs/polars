@@ -37,7 +37,7 @@ pub use union::UnionScalar;
 use crate::{match_integer_type, with_match_primitive_type_full};
 
 /// Trait object declaring an optional value with a [`ArrowDataType`].
-/// This strait is often used in APIs that accept multiple scalar types.
+/// This trait is often used in APIs that accept multiple scalar types.
 pub trait Scalar: std::fmt::Debug + Send + Sync + dyn_clone::DynClone + 'static {
     /// convert itself to
     fn as_any(&self) -> &dyn Any;
@@ -180,6 +180,17 @@ pub fn new_scalar(array: &dyn Array, index: usize) -> Box<dyn Scalar> {
                 array.types()[index],
                 array.value(index),
             ))
+        },
+        LargeUnion => {
+            let array = array.as_any().downcast_ref::<LargeUnionArray>().unwrap();
+            let (t, offset) = array.index(index);
+            let child = &array.fields()[t];
+            let value = if array.is_valid(index) {
+                new_scalar(child.as_ref(), offset)
+            } else {
+                new_scalar(new_null_array(child.dtype().clone(), 1).as_ref(), 0)
+            };
+            Box::new(UnionScalar::new(array.dtype().clone(), t as i8, value))
         },
         Map => {
             let array = array.as_any().downcast_ref::<MapArray>().unwrap();

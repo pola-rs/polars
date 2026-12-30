@@ -35,10 +35,18 @@ impl AExpr {
 
             Eval { variant, .. } => variant.is_elementwise(),
 
-            Element | BinaryExpr { .. } | Column(_) | Ternary { .. } | Cast { .. } => true,
+            Element
+            | EvalColumn(_)
+            | BinaryExpr { .. }
+            | Column(_)
+            | Ternary { .. }
+            | Cast { .. } => true,
 
             #[cfg(feature = "dtype-struct")]
             StructEval { .. } | StructField(_) => true,
+
+            #[cfg(feature = "dtype-union")]
+            UnionMatch { .. } | UnionMatchInput(_) => true,
 
             #[cfg(feature = "dynamic_group_by")]
             Rolling { .. } => false,
@@ -137,8 +145,8 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
     }
 
     match ae {
-        // Literals that aren't being projected are allowed to be non-scalar, so we don't add them
-        // for inspection. (e.g. `is_in(<literal>)`).
+        // A single-value right-hand side of `is_in` is broadcast, so it needn't be inspected. A
+        // multi-row literal is zipped row by row.
         #[cfg(feature = "is_in")]
         Function {
             function: IRFunctionExpr::Boolean(IRBooleanFunction::IsIn { .. }),
@@ -149,7 +157,7 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
                 assert_eq!(input.len(), 2); // A.is_in(B)
                 let rhs = rhs.node();
 
-                if matches!(expr_arena.get(rhs), AExpr::Literal { .. }) {
+                if is_single_literal_ae(rhs, expr_arena) {
                     stack.extend([input[0].node()]);
                     return;
                 }
@@ -164,6 +172,13 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
     true
 }
 
+/// Whether any expression in the tree of `node` can fail on the data values.
+pub fn is_fallible_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    expr_arena
+        .iter(node)
+        .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+}
+
 /// Whether `ae` runs a nested evaluation that can fail.
 ///
 /// `inputs_rev` skips these subtrees, so a walk over inputs alone never sees them.
@@ -172,6 +187,8 @@ fn evaluates_fallible(ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
         AExpr::Eval { evaluation, .. } => unitvec![*evaluation],
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { evaluation, .. } => evaluation.iter().map(ExprIR::node).collect(),
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { arms, default, .. } => arms.iter().chain(default).copied().collect(),
         _ => return false,
     };
 
@@ -179,7 +196,7 @@ fn evaluates_fallible(ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
     roots.iter().any(|root| {
         expr_arena
             .iter(*root)
-            .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+            .any(|(_, ae)| ae.is_fallible_top_level_ignoring_overflow(expr_arena))
     })
 }
 
@@ -193,7 +210,9 @@ pub fn is_elementwise(stack: &mut UnitVec<Node>, ae: &AExpr, expr_arena: &Arena<
 /// separate projection. `inputs_rev` must be `ae.inputs_rev()`.
 pub fn is_splittable(ae: &AExpr, inputs_rev: &[Node], expr_arena: &Arena<AExpr>) -> bool {
     match ae {
-        AExpr::Column(_) | AExpr::Element => return false,
+        AExpr::Column(_) | AExpr::Element | AExpr::EvalColumn(_) => return false,
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatchInput(_) => return false,
         #[cfg(feature = "dtype-struct")]
         AExpr::StructEval { .. } => return false,
         _ => {},
@@ -221,18 +240,46 @@ pub fn is_elementwise_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     property_rec(node, expr_arena, is_elementwise)
 }
 
+/// Raises unless the `arms` for the variants `names` and the `default` of a `union.match` are
+/// elementwise.
+#[cfg(feature = "dtype-union")]
+pub fn ensure_union_match_elementwise(
+    names: &[PlSmallStr],
+    arms: &[Node],
+    default: Option<Node>,
+    expr_arena: &Arena<AExpr>,
+) -> PolarsResult<()> {
+    let branches = names
+        .iter()
+        .map(|name| format!("variant `{name}`"))
+        .zip(arms)
+        .chain(default.iter().map(|d| ("`default`".to_string(), d)));
+    // An `implode` of a value that does not depend on the frame is a literal list.
+    let arm_is_elementwise = |node: Node| {
+        property_rec(node, expr_arena, |stack, ae, expr_arena| match ae {
+            AExpr::Agg(IRAggExpr::Implode { input, .. }) => {
+                matches!(expr_arena.get(*input), AExpr::Literal(_))
+                    || is_input_independent_scalar_rec(*input, expr_arena)
+            },
+            ae => is_elementwise(stack, ae, expr_arena),
+        })
+    };
+    for (what, node) in branches {
+        polars_ensure!(
+            arm_is_elementwise(*node),
+            InvalidOperation: "the arm for {what} in `union.match` must be elementwise"
+        );
+    }
+    Ok(())
+}
+
 /// Whether `node` yields one scalar value that does not depend on any input frame: a scalar
 /// literal, or elementwise operations (binary, cast, ternary, elementwise function) over such
 /// values. Columns, the frame length, aggregations, windows, nested evaluations and user
 /// functions are excluded.
 pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     property_rec(node, expr_arena, |stack, ae, _| {
-        let independent = match ae {
-            AExpr::Literal(lv) => lv.is_scalar(),
-            AExpr::BinaryExpr { .. } | AExpr::Cast { .. } | AExpr::Ternary { .. } => true,
-            AExpr::Function { options, .. } => options.is_elementwise(),
-            _ => false,
-        };
+        let independent = is_input_independent_scalar_top_level(ae);
         if independent {
             ae.inputs_rev(stack);
         }
@@ -240,24 +287,109 @@ pub fn is_input_independent_scalar_rec(node: Node, expr_arena: &Arena<AExpr>) ->
     })
 }
 
-/// Checks if the top-level expression node is row-separable. If this is the case, then `stack` will
-/// be extended further with any nested expression nodes.
-pub fn is_row_separable(stack: &mut UnitVec<Node>, ae: &AExpr, expr_arena: &Arena<AExpr>) -> bool {
-    is_prop(stack, ae, expr_arena, |ae| ae.is_row_separable_top_level())
+/// Whether `node` is a filter that cannot raise for any row. It may only compare columns and
+/// scalar literals whose types compare without a fallible cast, check for nulls, and combine the
+/// results with boolean operators.
+pub fn is_infallible_predicate_rec(node: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> bool {
+    let ctx = ToFieldContext::new(expr_arena, schema);
+    let dtype = |node: Node| {
+        expr_arena
+            .get(node)
+            .to_dtype(&ctx)
+            .and_then(|dtype| dtype.materialize_unknown(false))
+            .ok()
+    };
+    let compare = |left: Node, right: Option<DataType>| {
+        dtype(left)
+            .zip(right)
+            .is_some_and(|(left, right)| compares_without_raise(&left, &right))
+    };
+
+    property_rec(node, expr_arena, |stack, ae, expr_arena| {
+        use IRBooleanFunction as B;
+        use Operator as O;
+
+        match ae {
+            AExpr::Column(_) => true,
+            AExpr::Literal(lv) => lv.is_scalar(),
+            AExpr::BinaryExpr { left, op, right } => {
+                stack.extend([*right, *left]);
+                match op {
+                    O::And | O::Or => true,
+                    O::Eq | O::NotEq | O::Lt | O::LtEq | O::Gt | O::GtEq | O::EqValidity => {
+                        compare(*left, dtype(*right))
+                    },
+                    _ => false,
+                }
+            },
+            AExpr::Function {
+                input, function, ..
+            } => {
+                let literal_args = || {
+                    input[1..]
+                        .iter()
+                        .all(|e| is_single_literal_ae(e.node(), expr_arena))
+                };
+                let infallible = match function {
+                    IRFunctionExpr::Boolean(B::Not | B::IsNull | B::IsNotNull)
+                    | IRFunctionExpr::DynamicPred { .. } => input.len() == 1,
+                    // The values are compared with the elements of the list.
+                    #[cfg(feature = "is_in")]
+                    IRFunctionExpr::Boolean(B::IsIn { .. }) => {
+                        input.len() == 2
+                            && literal_args()
+                            && compare(
+                                input[0].node(),
+                                dtype(input[1].node())
+                                    .map(|dt| dt.inner_dtype().cloned().unwrap_or(dt)),
+                            )
+                    },
+                    #[cfg(feature = "is_between")]
+                    IRFunctionExpr::Boolean(B::IsBetween { .. }) => {
+                        input.len() == 3
+                            && literal_args()
+                            && input[1..]
+                                .iter()
+                                .all(|e| compare(input[0].node(), dtype(e.node())))
+                    },
+                    _ => false,
+                };
+                if infallible {
+                    stack.push(input[0].node());
+                }
+                infallible
+            },
+            _ => false,
+        }
+    })
 }
 
-pub fn all_row_separable<'a, N>(nodes: &'a [N], expr_arena: &Arena<AExpr>) -> bool
-where
-    Node: From<&'a N>,
-{
-    nodes
-        .iter()
-        .all(|n| is_row_separable_rec(n.into(), expr_arena))
+/// Whether comparing a value of `left` with a value of `right` never raises. Comparing a 128-bit
+/// integer with a decimal, or a string with a categorical that lacks it, can raise.
+fn compares_without_raise(left: &DataType, right: &DataType) -> bool {
+    let plain =
+        |dt: &DataType| dt.is_primitive() || dt.is_decimal() || dt.is_temporal() || dt.is_null();
+    let numeric = |dt: &DataType| dt.is_primitive_numeric() || dt.is_decimal();
+    let int128 = |dt: &DataType| matches!(dt, DataType::Int128 | DataType::UInt128);
+    plain(left)
+        && plain(right)
+        && (left == right
+            || left.is_null()
+            || right.is_null()
+            || (numeric(left)
+                && numeric(right)
+                && !(int128(left) && right.is_decimal())
+                && !(left.is_decimal() && int128(right))))
 }
 
-/// Recursive variant of `is_row_separable`
-pub fn is_row_separable_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    property_rec(node, expr_arena, is_row_separable)
+/// Whether `ae` yields an input-independent scalar when all its inputs do.
+pub(super) fn is_input_independent_scalar_top_level(ae: &AExpr) -> bool {
+    match ae {
+        AExpr::Literal(lv) => lv.is_scalar(),
+        AExpr::BinaryExpr { .. } | AExpr::Cast { .. } | AExpr::Ternary { .. } => true,
+        AExpr::Function { options, .. } => options.is_elementwise(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -294,7 +426,9 @@ impl ExprPushdownGroup {
         match self {
             ExprPushdownGroup::Pushable | ExprPushdownGroup::Fallible => {
                 // Downgrade to unpushable if fallible
-                if ae.is_fallible_top_level(expr_arena) || evaluates_fallible(ae, expr_arena) {
+                if ae.is_fallible_top_level_ignoring_overflow(expr_arena)
+                    || evaluates_fallible(ae, expr_arena)
+                {
                     *self = ExprPushdownGroup::Fallible;
                 }
 
@@ -370,7 +504,7 @@ pub fn can_pre_agg(agg: Node, expr_arena: &Arena<AExpr>, _input_schema: &Schema)
 
             // check if the aggregation type is partitionable
             // only simple aggregation like col().sum
-            // that can be divided in to the aggregation of their partitions are allowed
+            // that can be divided into the aggregation of their partitions are allowed
             let can_partition = (expr_arena).iter(agg).all(|(_, ae)| {
                 use AExpr::*;
                 match ae {
@@ -519,7 +653,7 @@ pub(crate) fn predicate_non_null_column_outputs(
 
                 match op {
                     Eq | NotEq | Lt | LtEq | Gt | GtEq | Plus | Minus | Multiply | RustDivide
-                    | TrueDivide | FloorDivide | Modulus | Xor => true,
+                    | TrueDivide | FloorDivide | TruncDivide | Modulus | Xor => true,
 
                     // These can turn NULLs into true/false. E.g.:
                     // * (L & False) >= False becomes True

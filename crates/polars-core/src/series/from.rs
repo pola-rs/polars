@@ -21,7 +21,7 @@ impl Series {
             Self::from_chunks_and_dtype_unchecked(
                 name,
                 vec![Box::new(array)],
-                &DataType::from_arrow_dtype(&A::get_dtype()),
+                &DataType::from_arrow_dtype(&A::get_dtype()).unwrap(),
             )
         }
     }
@@ -47,7 +47,7 @@ impl Series {
         dtype.ensure_valid_map_dtypes()?;
 
         let physical = dtype.to_physical();
-        if &physical.to_arrow(CompatLevel::newest()) != chunk.dtype() {
+        if &dtype.to_physical_arrow(CompatLevel::newest()) != chunk.dtype() {
             polars_bail!(
                 InvalidOperation: "cannot create a series of type '{dtype}' of arrow chunk with type '{:?}'",
                 chunk.dtype()
@@ -150,6 +150,9 @@ impl Series {
                 );
                 MapChunked::from_storage_unchecked(dtype.clone(), storage).into_series()
             },
+            #[cfg(feature = "dtype-union")]
+            Union(_) => UnionChunked::from_chunks_and_dtype_unchecked(name, chunks, dtype.clone())
+                .into_series(),
             #[cfg(feature = "dtype-struct")]
             Struct(_) => {
                 let mut ca =
@@ -441,7 +444,7 @@ impl Series {
             },
             #[cfg(feature = "dtype-categorical")]
             ArrowDataType::Dictionary(key_type, _, _) => {
-                let polars_dtype = DataType::from_arrow(chunks[0].dtype(), md);
+                let polars_dtype = DataType::from_arrow(chunks[0].dtype(), md)?;
 
                 let mut series_iter = chunks.into_iter().map(|arr| {
                     import_arrow_dictionary_array(name.clone(), arr, key_type, &polars_dtype)
@@ -509,10 +512,7 @@ impl Series {
             },
 
             #[cfg(feature = "dtype-struct")]
-            ArrowDataType::Struct(fields) => {
-                let names = fields.iter().map(|field| field.name.as_str()).collect_vec();
-                crate::frame::validation::ensure_names_unique(&names)?;
-
+            ArrowDataType::Struct(_) => {
                 let (chunks, dtype) = to_physical_and_dtype(chunks, md)?;
 
                 unsafe {
@@ -527,11 +527,20 @@ impl Series {
                 Ok(BinaryChunked::from_chunks(name, chunks).into_series())
             },
             ArrowDataType::Map(field, _keys_sorted) => {
+                // Renamed before the conversion, as the entry names may collide.
+                #[cfg(feature = "dtype-map")]
+                let is_map = DataType::from_arrow_dtype(dtype)?.is_map();
                 let struct_arrays = chunks
                     .iter()
                     .map(|arr| {
                         let arr = arr.as_any().downcast_ref::<MapArray>().unwrap();
-                        arr.field().clone()
+                        #[allow(unused_mut)]
+                        let mut entries = arr.field().clone();
+                        #[cfg(feature = "dtype-map")]
+                        if is_map {
+                            rename_map_entries(&mut entries);
+                        }
+                        entries
                     })
                     .collect::<Vec<_>>();
 
@@ -542,19 +551,6 @@ impl Series {
                 let map_dtype = entries_dtype.map_from_positional_entries_dtype();
                 #[cfg(not(feature = "dtype-map"))]
                 let map_dtype: Option<DataType> = None;
-
-                #[cfg(feature = "dtype-map")]
-                let phys_struct_arrays: Vec<ArrayRef> = if map_dtype.is_some() {
-                    phys_struct_arrays
-                        .into_iter()
-                        .map(|mut entries| {
-                            rename_map_entries(&mut entries);
-                            entries
-                        })
-                        .collect()
-                } else {
-                    phys_struct_arrays
-                };
 
                 let storage_dtype = match &map_dtype {
                     #[cfg(feature = "dtype-map")]
@@ -612,15 +608,32 @@ impl Series {
                         .map(convert_month_day_nano_to_struct)
                         .collect::<PolarsResult<Vec<_>>>()?;
 
-                    Ok(StructChunked::from_chunks_and_dtype_unchecked(
+                    let mut ca = StructChunked::from_chunks_and_dtype_unchecked(
                         name,
                         chunks,
                         DataType::_month_days_ns_struct_type(),
-                    )
-                    .into_series())
+                    );
+                    StructChunked::propagate_nulls_mut(&mut ca);
+                    Ok(ca.into_series())
                 })
             },
 
+            #[cfg(feature = "dtype-union")]
+            ArrowDataType::Union(_) => {
+                let (chunks, dtype) =
+                    crate::chunked_array::union_::union_from_arrow(chunks, |children, field| {
+                        to_physical_and_dtype(children, field.metadata.as_deref())
+                    })?;
+                Ok(Series::from_chunks_and_dtype_unchecked(
+                    name, chunks, &dtype,
+                ))
+            },
+            // Polars' own physical arrays, e.g. decoded rows.
+            #[cfg(feature = "dtype-union")]
+            // SAFETY: the chunks are `LargeUnion` arrays; their variants and layout are checked.
+            ArrowDataType::LargeUnion(_) => {
+                Ok(UnionChunked::try_from_chunks(name, chunks)?.into_series())
+            },
             dt => polars_bail!(ComputeError: "cannot create series from {:?}", dt),
         }
     }
@@ -801,8 +814,11 @@ unsafe fn to_physical_and_dtype(
                     let mut values = Vec::with_capacity(_fields.len());
                     let mut dtypes = Vec::with_capacity(_fields.len());
                     for (value, field) in arr.values().iter().zip(_fields.iter()) {
-                        let (mut value, dtype) =
-                            to_physical_and_dtype(vec![value.clone()], field.metadata.as_deref())?;
+                        let (mut value, dtype) = to_physical_and_dtype(
+                            vec![value.clone()],
+                            field.metadata.as_deref(),
+                        )
+                        .map_err(|e| e.wrap_msg(|m| format!("field '{}': {m}", field.name)))?;
                         values.push(value.pop().unwrap());
                         dtypes.push(dtype);
                     }
@@ -832,7 +848,7 @@ unsafe fn to_physical_and_dtype(
                     }
                 }
 
-                Ok((out_arrays, DataType::Struct(pl_fields.unwrap())))
+                Ok((out_arrays, DataType::try_new_struct(pl_fields.unwrap())?))
             })
         },
         // Use Series architecture to convert nested logical types to physical.
@@ -841,19 +857,73 @@ unsafe fn to_physical_and_dtype(
         | ArrowDataType::Time64(_)
         | ArrowDataType::Timestamp(_, _)
         | ArrowDataType::Date32
+        | ArrowDataType::Decimal32(_, _)
+        | ArrowDataType::Decimal64(_, _)
         | ArrowDataType::Decimal(_, _)
+        | ArrowDataType::Decimal256(_, _)
         | ArrowDataType::Date64
-        | ArrowDataType::Map(_, _)) => {
+        | ArrowDataType::Union(_)
+        | ArrowDataType::LargeUnion(_)
+        | ArrowDataType::Map(_, _)
+        | ArrowDataType::Interval(_)) => {
             let dt = dt.clone();
             let mut s = Series::_try_from_arrow_unchecked(PlSmallStr::EMPTY, arrays, &dt)?;
             let dtype = s.dtype().clone();
             Ok((std::mem::take(s.chunks_mut()), dtype))
         },
         dt => {
-            let dtype = DataType::from_arrow(dt, md);
+            let dtype = DataType::from_arrow(dt, md)?;
             Ok((arrays, dtype))
         },
     }
+}
+
+/// Negative keys become null and keys that don't fit in `O` become its maximum.
+#[cfg(feature = "dtype-categorical")]
+fn unsigned_dictionary_keys<K: DictionaryKey, O: DictionaryKey>(
+    keys: &PrimitiveArray<K>,
+) -> PrimitiveArray<O> {
+    if let Some(keys) = (keys as &dyn std::any::Any).downcast_ref::<PrimitiveArray<O>>() {
+        return keys.clone();
+    }
+    // SAFETY: MAX_USIZE_VALUE fits in O.
+    let max = unsafe { O::from_usize_unchecked(O::MAX_USIZE_VALUE) };
+    let mut has_negative = false;
+    let values: Vec<O> = keys
+        .values()
+        .iter()
+        .map(|k| {
+            let k: Result<usize, _> = (*k).try_into();
+            has_negative |= k.is_err();
+            k.map_or(O::default(), |k| O::try_from(k).unwrap_or(max))
+        })
+        .collect_trusted();
+    let mut validity = keys.validity().cloned();
+    if has_negative {
+        let is_non_negative: polars_arrow::bitmap::Bitmap = keys
+            .values()
+            .iter()
+            .map(|k| TryInto::<usize>::try_into(*k).is_ok())
+            .collect_trusted();
+        validity = polars_arrow::compute::utils::combine_validities_and(
+            validity.as_ref(),
+            Some(&is_non_negative),
+        );
+    }
+    PrimitiveArray::from_vec(values).with_validity(validity)
+}
+
+#[cfg(feature = "dtype-categorical")]
+fn import_str_dictionary<O: DictionaryKey>(
+    name: PlSmallStr,
+    keys: &PrimitiveArray<O>,
+    values: &dyn Array,
+    dtype: &DataType,
+) -> PolarsResult<Series> {
+    with_match_categorical_physical_type!(dtype.cat_physical().unwrap(), |$C| {
+        let ca = CategoricalChunked::<$C>::from_str_dictionary(name, dtype.clone(), keys, values)?;
+        Ok(ca.into_series())
+    })
 }
 
 #[cfg(feature = "dtype-categorical")]
@@ -872,21 +942,15 @@ unsafe fn import_arrow_dictionary_array(
         macro_rules! unpack_categorical_chunked {
             ($dt:ty) => {{
                 let arr = arr.as_any().downcast_ref::<DictionaryArray<$dt>>().unwrap();
-                let keys = arr.keys();
-                let values = arr.values();
-                let values = cast(&**values, &ArrowDataType::Utf8View)?;
-                let values = values.as_any().downcast_ref::<Utf8ViewArray>().unwrap();
-                with_match_categorical_physical_type!(polars_dtype.cat_physical().unwrap(), |$C| {
-                    let ca = CategoricalChunked::<$C>::from_str_iter(
-                        name,
-                        polars_dtype.clone(),
-                        keys.iter().map(|k| {
-                            let k: usize = (*k?).try_into().ok()?;
-                            values.get(k)
-                        }),
-                    )?;
-                    Ok(ca.into_series())
-                })
+                let values = arr.values().as_ref();
+                // Keys that saturate to u32::MAX must stay out of bounds.
+                if values.len() <= u32::MAX as usize {
+                    let keys = unsigned_dictionary_keys::<$dt, u32>(arr.keys());
+                    import_str_dictionary(name, &keys, values, polars_dtype)
+                } else {
+                    let keys = unsigned_dictionary_keys::<$dt, u64>(arr.keys());
+                    import_str_dictionary(name, &keys, values, polars_dtype)
+                }
             }};
         }
 
@@ -1026,22 +1090,28 @@ impl TryFrom<(PlSmallStr, ArrayRef)> for Series {
     }
 }
 
+/// Whether arrays of Arrow dtype `l` can be read as `r`.
+pub(crate) fn arrow_dtypes_compatible(l: &ArrowDataType, r: &ArrowDataType) -> bool {
+    match (l, r) {
+        // See #26174, we don't care about dictionary ordering.
+        (
+            ArrowDataType::Dictionary(int0, inner0, _ord0),
+            ArrowDataType::Dictionary(int1, inner1, _ord1),
+        ) => (int0, inner0) == (int1, inner1),
+        (l, r) => l == r,
+    }
+}
+
 impl TryFrom<(&ArrowField, Vec<ArrayRef>)> for Series {
     type Error = PolarsError;
 
     fn try_from(field_arr: (&ArrowField, Vec<ArrayRef>)) -> PolarsResult<Self> {
         let (field, chunks) = field_arr;
-        let arrow_dt = field.dtype();
         let dtype = check_types(&chunks)?;
-        let compatible = match (&dtype, arrow_dt) {
-            // See #26174, we don't care about dictionary ordering.
-            (
-                ArrowDataType::Dictionary(int0, inner0, _ord0),
-                ArrowDataType::Dictionary(int1, inner1, _ord1),
-            ) => (int0, inner0) == (int1, inner1),
-            (l, r) => l == r,
-        };
-        polars_ensure!(compatible, ComputeError: "Arrow Field dtype does not match the ArrayRef dtypes");
+        polars_ensure!(
+            arrow_dtypes_compatible(&dtype, field.dtype()),
+            ComputeError: "Arrow Field dtype does not match the ArrayRef dtypes"
+        );
 
         // SAFETY:
         // dtype is checked

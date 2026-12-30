@@ -9,7 +9,6 @@ repository = { workspace = true }
 description = "Private crate for the streaming execution engine for the Polars DataFrame library"
 
 [dependencies]
-async-channel = { workspace = true }
 async-trait = { workspace = true }
 bitflags = { workspace = true }
 bytes = { workspace = true }
@@ -31,7 +30,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 slotmap = { workspace = true }
 strum_macros = { workspace = true }
-tokio = { workspace = true, features = ["sync", "macros"] }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
 uuid = { workspace = true }
 
 polars-arrow = { workspace = true }
@@ -45,6 +44,7 @@ polars-descriptions = { workspace = true }
 polars-error = { workspace = true }
 polars-expr = { workspace = true, features = ["rle", "peaks", "arg_where", "unique_counts", "dtype-struct"] }
 polars-io = { workspace = true, features = ["async", "decompress", "file_cache"] }
+polars-io-ext-ffi = { workspace = true, optional = true, features = ["lazyframe_resolver"] }
 polars-json = { workspace = true, optional = true }
 polars-mem-engine = { workspace = true, features = ["dtype-struct"] }
 polars-observer = { workspace = true }
@@ -52,6 +52,7 @@ polars-ooc = { workspace = true }
 polars-ops = { workspace = true, features = ["rle", "peaks", "unique_counts", "dtype-struct", "search_sorted"] }
 polars-parquet = { workspace = true }
 polars-plan = { workspace = true, features = ["cse", "rle", "peaks", "arg_where", "unique_counts", "dtype-struct"] }
+polars-row = { workspace = true }
 polars-time = { workspace = true }
 polars-utils = { workspace = true, features = ["async-utils"] }
 
@@ -83,14 +84,16 @@ dynamic_group_by = [
   "polars-arrow/timezones",
 ]
 strings = ["polars-expr/strings", "polars-plan/strings"]
+# The IPC sink writes categoricals as dictionaries, so it needs categorical support.
 ipc = [
   "polars-mem-engine/ipc",
   "polars-plan/ipc",
   "polars-io/ipc",
   "dep:serde_json",
+  "dtype-categorical",
 ]
 index_of = ["polars-plan/index_of", "polars-expr/index_of"]
-parquet = ["polars-mem-engine/parquet", "polars-plan/parquet", "cloud"]
+parquet = ["polars-mem-engine/parquet", "polars-plan/parquet", "polars-io/iceberg", "cloud"]
 csv = ["polars-mem-engine/csv", "polars-plan/csv", "polars-io/csv"]
 json = [
   "polars-mem-engine/json",
@@ -104,6 +107,7 @@ scan_lines = [
   "polars-plan/scan_lines",
   "polars-io/scan_lines",
 ]
+io_plugin_ffi = ["polars-plan/io_plugin_ffi", "polars-io/io_plugin_ffi", "dep:polars-io-ext-ffi"]
 cloud = ["polars-mem-engine/cloud", "polars-plan/cloud", "polars-io/cloud"]
 pivot = ["polars-mem-engine/pivot", "polars-plan/pivot", "polars-ops/pivot"]
 diff = ["polars-ops/diff", "polars-expr/diff", "polars-plan/diff", "polars-plan/abs", "polars-expr/abs"]
@@ -115,7 +119,7 @@ dtype-u128 = ["polars-core/dtype-u128", "polars-ops/dtype-u128", "polars-plan/dt
 dtype-i8 = ["polars-core/dtype-i8", "polars-plan/dtype-i8"]
 dtype-i16 = ["polars-core/dtype-i16", "polars-plan/dtype-i16"]
 dtype-i128 = ["polars-core/dtype-i128", "polars-ops/dtype-i128", "polars-plan/dtype-i128"]
-dtype-f16 = ["polars-core/dtype-f16", "polars-plan/dtype-f16"]
+dtype-f16 = ["polars-core/dtype-f16", "polars-ops/dtype-f16", "polars-plan/dtype-f16"]
 dtype-date = ["polars-core/dtype-date", "polars-plan/dtype-date", "polars-time/dtype-date"]
 dtype-time = ["polars-core/dtype-time", "polars-plan/dtype-time", "polars-time/dtype-time"]
 dtype-datetime = [
@@ -139,6 +143,14 @@ dtype-categorical = [
 dtype-decimal = ["dtype-i128", "polars-core/dtype-decimal", "polars-expr/dtype-decimal", "polars-plan/dtype-decimal"]
 dtype-extension = ["polars-core/dtype-extension", "polars-expr/dtype-extension", "polars-plan/dtype-extension"]
 dtype-map = ["polars-core/dtype-map", "polars-expr/dtype-map", "polars-plan/dtype-map"]
+dtype-union = [
+  "polars-core/dtype-union",
+  "polars-io/dtype-union",
+  "polars-ops/dtype-union",
+  "polars-expr/dtype-union",
+  "polars-plan/dtype-union",
+  "dtype-categorical",
+]
 ewma = ["polars-expr/ewma", "polars-plan/ewma"]
 mode = ["polars-expr/mode", "polars-plan/mode"]
 moment = ["polars-expr/moment", "polars-plan/moment"]

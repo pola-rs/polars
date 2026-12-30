@@ -1,9 +1,11 @@
 //! Reads batches from a `dyn Fn`
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use polars_async::executor::{JoinHandle, TaskPriority, spawn};
 use polars_core::frame::DataFrame;
-use polars_core::schema::SchemaRef;
+use polars_core::schema::Schema;
 use polars_error::{PolarsResult, polars_err};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
@@ -158,7 +160,7 @@ mod get_batch_state {
 
 pub struct BatchFnReader {
     pub name: PlSmallStr,
-    pub output_schema: Option<SchemaRef>,
+    pub output_schema: Option<Arc<Schema>>,
     pub get_batch_state: Option<GetBatchState>,
     pub execution_state: Option<StreamingExecutionState>,
     pub verbose: bool,
@@ -179,6 +181,7 @@ impl FileReader for BatchFnReader {
             row_index: None,
             pre_slice: None,
             predicate: None,
+            drop_columns_after_predicate: _,
             cast_columns_policy: _,
             extra_columns_policy: _,
             missing_columns_policy: _,
@@ -186,6 +189,7 @@ impl FileReader for BatchFnReader {
             disable_morsel_split: _,
             maintain_order: _,
             last_morsel_pipelines: _,
+            fetch_strategy: _,
             callbacks:
                 FileReaderCallbacks {
                     mut file_schema_tx,
@@ -298,6 +302,40 @@ impl FileReader for BatchFnReader {
         });
 
         Ok((morsel_rx, handle))
+    }
+
+    /// Reads all batches and buffers them for the following `begin_read`, as the batch function
+    /// can be called through only once (e.g. for resolving a negative slice).
+    async fn n_rows_in_file(&mut self) -> PolarsResult<IdxSize> {
+        let mut get_batch_state = self
+            .get_batch_state
+            .take()
+            .expect("unimplemented: BatchFnReader called more than once");
+
+        let mut batches = std::collections::VecDeque::new();
+        let mut n_rows: usize = 0;
+
+        loop {
+            let opt_df;
+
+            (get_batch_state, opt_df) =
+                GetBatchState::next(get_batch_state, self.execution_state().clone()).await?;
+
+            let Some(df) = opt_df else {
+                break;
+            };
+
+            n_rows = n_rows.saturating_add(df.height());
+            batches.push_back(df);
+        }
+
+        let batches = std::sync::Mutex::new(batches);
+        self.get_batch_state = Some(GetBatchState::from(Box::new(
+            move |_: &StreamingExecutionState| Ok(batches.lock().unwrap().pop_front()),
+        ) as GetBatchFn));
+
+        IdxSize::try_from(n_rows)
+            .map_err(|_| polars_err!(bigidx, ctx = "batch reader", size = n_rows))
     }
 }
 

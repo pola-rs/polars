@@ -1,6 +1,7 @@
 import datetime
 import re
 from datetime import timedelta
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -34,6 +35,58 @@ def test_cast_list_array() -> None:
         ComputeError, match=r"not all elements have the specified width"
     ):
         s.cast(pl.Array(pl.Int64, 2))
+
+
+def test_cast_list_array_wrong_width_non_strict() -> None:
+    dtype = pl.Array(pl.Int64, 2)
+    width_error = r"not all elements have the specified width 2"
+
+    s = pl.Series("a", [[1], None, [2, 3], [], [4, 5, 6]])
+    expected = pl.Series("a", [None, None, [2, 3], None, None], dtype=dtype)
+    assert_series_equal(s.cast(dtype, strict=False), expected)
+    with pytest.raises(ComputeError, match=width_error):
+        s.cast(dtype)
+
+    lf = s.to_frame().lazy()
+    q = lf.select(pl.col("a").cast(dtype, strict=False))
+    assert q.collect_schema() == {"a": dtype}
+    assert_frame_equal(q.collect(), expected.to_frame())
+    with pytest.raises(ComputeError, match=width_error):
+        lf.select(pl.col("a").cast(dtype)).collect()
+
+    sliced = pl.Series([[0], [1, 2], [3]]).slice(1)
+    assert sliced.cast(dtype, strict=False).to_list() == [[1, 2], None]
+
+    nested = pl.Series("a", [[[1], [2, 3]], None, [[4, 5]]])
+    expected_nested = pl.Series(
+        "a", [[None, [2, 3]], None, [[4, 5]]], dtype=pl.List(dtype)
+    )
+    assert_series_equal(nested.cast(pl.List(dtype), strict=False), expected_nested)
+    with pytest.raises(ComputeError, match=width_error):
+        nested.cast(pl.List(dtype))
+
+    struct = pl.Series("a", [{"x": [1]}, {"x": [2, 3]}])
+    struct_dtype = pl.Struct({"x": dtype})
+    expected_struct = pl.Series("a", [{"x": None}, {"x": [2, 3]}], dtype=struct_dtype)
+    assert_series_equal(struct.cast(struct_dtype, strict=False), expected_struct)
+    with pytest.raises(ComputeError, match=width_error):
+        struct.cast(struct_dtype)
+
+    assert_series_equal(
+        pl.Series([[1], [2, 3]], dtype=dtype, strict=False),
+        pl.Series([None, [2, 3]], dtype=dtype),
+    )
+    with pytest.raises(ComputeError, match=width_error):
+        pl.Series([[1], [2, 3]], dtype=dtype)
+
+
+def test_array_from_rows_wrong_width() -> None:
+    dtype = pl.Array(pl.Int64, 2)
+    rows = [{"a": [1]}, {"a": [1, 2, 3]}, {"a": [4, 5]}]
+    expected = pl.Series("a", [None, None, [4, 5]], dtype=dtype)
+    assert_series_equal(
+        pl.from_dicts(rows, schema={"a": dtype}, strict=False)["a"], expected
+    )
 
 
 def test_array_in_group_by() -> None:
@@ -174,6 +227,49 @@ def test_cast_list_to_array(data: Any, inner_type: pl.DataType) -> None:
     s = s.cast(pl.Array(inner_type, 2))
     assert s.dtype == pl.Array(inner_type, shape=2)
     assert s.to_list() == data
+
+
+@pytest.mark.parametrize(
+    ("values", "inner", "new_inner", "expected"),
+    [
+        (
+            [datetime.date(2000, 1, 1), None],
+            pl.Date,
+            pl.Datetime("us"),
+            [datetime.datetime(2000, 1, 1), None],
+        ),
+        (
+            [datetime.datetime(2000, 1, 1), None],
+            pl.Datetime("us"),
+            pl.String,
+            ["2000-01-01 00:00:00.000000", None],
+        ),
+        (
+            [Decimal("1.5"), None],
+            pl.Decimal(10, 1),
+            pl.Decimal(10, 2),
+            [Decimal("1.50"), None],
+        ),
+        (["a", None], pl.String, pl.Categorical, ["a", None]),
+        (["a", None], pl.Enum(["b", "a"]), pl.Enum(["a", "b"]), ["a", None]),
+    ],
+)
+def test_cast_list_array_inner_values(
+    values: list[Any], inner: pl.DataType, new_inner: pl.DataType, expected: list[Any]
+) -> None:
+    for dtype, new_dtype in [
+        (pl.List(inner), pl.Array(new_inner, 2)),
+        (pl.Array(inner, 2), pl.List(new_inner)),
+    ]:
+        s = pl.Series([values, None], dtype=dtype).cast(new_dtype)
+        assert s.dtype == new_dtype
+        assert s.to_list() == [expected, None]
+
+
+def test_cast_array_to_list_invalid_inner() -> None:
+    s = pl.Series([[1]], dtype=pl.Array(pl.Int64, 1))
+    with pytest.raises(InvalidOperationError, match="to Categorical"):
+        s.cast(pl.List(pl.Categorical))
 
 
 @pytest.fixture

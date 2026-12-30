@@ -1,6 +1,6 @@
 use polars_arrow::array::PrimitiveArray;
 use polars_core::chunked_array::ops::row_encode::{
-    encode_rows_unordered, encode_rows_vertical_par_unordered_broadcast_nulls,
+    encode_rows_unordered, encode_rows_vertical_par_unordered_propagate_nulls,
 };
 use polars_core::series::BitRepr;
 use polars_core::utils::split;
@@ -82,6 +82,12 @@ pub trait SeriesJoin: SeriesSealed + Sized {
             },
             #[cfg(feature = "dtype-struct")]
             T::Struct(_) => {
+                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+                lhs.hash_join_left(rhs, validate, nulls_equal)
+            },
+            #[cfg(feature = "dtype-union")]
+            T::Union(_) => {
                 let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
                 let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
                 lhs.hash_join_left(rhs, validate, nulls_equal)
@@ -185,6 +191,12 @@ pub trait SeriesJoin: SeriesSealed + Sized {
             },
             #[cfg(feature = "dtype-struct")]
             T::Struct(_) => {
+                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+                lhs.hash_join_semi_anti(rhs, anti, nulls_equal)?
+            },
+            #[cfg(feature = "dtype-union")]
+            T::Union(_) => {
                 let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
                 let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
                 lhs.hash_join_semi_anti(rhs, anti, nulls_equal)?
@@ -315,6 +327,12 @@ pub trait SeriesJoin: SeriesSealed + Sized {
                 let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
                 lhs.hash_join_inner(rhs, validate, nulls_equal)
             },
+            #[cfg(feature = "dtype-union")]
+            T::Union(_) => {
+                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+                lhs.hash_join_inner(rhs, validate, nulls_equal)
+            },
             x if x.is_float() => {
                 with_match_physical_float_polars_type!(lhs.dtype(), |$T| {
                     let lhs: &ChunkedArray<$T> = lhs.as_ref().as_ref().as_ref();
@@ -410,6 +428,12 @@ pub trait SeriesJoin: SeriesSealed + Sized {
                 let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
                 lhs.hash_join_outer(rhs, validate, nulls_equal)
             },
+            #[cfg(feature = "dtype-union")]
+            T::Union(_) => {
+                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+                lhs.hash_join_outer(rhs, validate, nulls_equal)
+            },
             x if x.is_float() => {
                 with_match_physical_float_polars_type!(lhs.dtype(), |$T| {
                     let lhs: &ChunkedArray<$T> = lhs.as_ref().as_ref().as_ref();
@@ -466,7 +490,7 @@ fn encode_join_nested_key(s: Series, nulls_equal: bool) -> PolarsResult<Series> 
     let encoded = if nulls_equal {
         encode_rows_unordered(&by)?
     } else {
-        encode_rows_vertical_par_unordered_broadcast_nulls(&by)?
+        encode_rows_vertical_par_unordered_propagate_nulls(&by)?
     };
     Ok(encoded.into_series())
 }
@@ -490,7 +514,7 @@ where
         Send + Sync + Copy + Hash + Eq + DirtyHash + IsNull,
 {
     let n_threads = RAYON.current_num_threads();
-    let (a, b, swapped) = det_hash_prone_order!(left, right);
+    let (a, b, swapped) = det_hash_probe_order!(left, right);
     let splitted_a = split(a, n_threads);
     let splitted_b = split(b, n_threads);
     let splitted_a = get_arrays(&splitted_a);
@@ -663,7 +687,7 @@ where
     T::Native: TotalHash + TotalEq + ToTotalOrd,
     <T::Native as ToTotalOrd>::TotalOrdItem: Send + Sync + Copy + Hash + Eq + IsNull,
 {
-    let (a, b, swapped) = det_hash_prone_order!(ca_in, other);
+    let (a, b, swapped) = det_hash_probe_order!(ca_in, other);
 
     let n_partitions = _set_partition_size();
     let splitted_a = split(a, n_partitions);
@@ -712,7 +736,7 @@ where
     for<'b> <T::Array as StaticArray>::ValueT<'b>: AsRef<[u8]>,
 {
     let (a, b, swapped) = if build_shortest_table {
-        det_hash_prone_order!(ca, other)
+        det_hash_probe_order!(ca, other)
     } else {
         (ca, other, false)
     };

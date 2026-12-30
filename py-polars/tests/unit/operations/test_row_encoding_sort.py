@@ -68,9 +68,14 @@ def elem_order_sign(
         return 0
     elif isinstance(lhs, bool) and isinstance(rhs, bool):
         return -1 if (lhs < rhs) ^ descending else 1
-    elif isinstance(lhs, datetime.date) and isinstance(rhs, datetime.date):
-        return -1 if (lhs < rhs) ^ descending else 1
     elif isinstance(lhs, datetime.datetime) and isinstance(rhs, datetime.datetime):
+        return -1 if (lhs < rhs) ^ descending else 1
+    elif (
+        isinstance(lhs, datetime.date)
+        and not isinstance(lhs, datetime.datetime)
+        and isinstance(rhs, datetime.date)
+        and not isinstance(rhs, datetime.datetime)
+    ):
         return -1 if (lhs < rhs) ^ descending else 1
     elif isinstance(lhs, datetime.time) and isinstance(rhs, datetime.time):
         return -1 if (lhs < rhs) ^ descending else 1
@@ -99,7 +104,7 @@ def elem_order_sign(
         return -1 if (lhs < rhs) ^ descending else 1
     elif isinstance(lhs, list) and isinstance(rhs, list):
         for lh, rh in zip(lhs, rhs, strict=False):
-            # Nulls lasts is set to descending for nested values. See #22557.
+            # Nulls last is set to descending for nested values. See #22557.
             o = elem_order_sign(lh, rh, descending=descending, nulls_last=descending)
             if o != 0:
                 return o
@@ -110,7 +115,7 @@ def elem_order_sign(
             return -1 if (len(lhs) < len(rhs)) ^ descending else 1
     elif isinstance(lhs, dict) and isinstance(rhs, dict):
         for lh, rh in zip(lhs.values(), rhs.values(), strict=True):
-            # Nulls lasts is set to descending for nested values. See #22557.
+            # Nulls last is set to descending for nested values. See #22557.
             o = elem_order_sign(lh, rh, descending=descending, nulls_last=descending)
             if o != 0:
                 return o
@@ -135,6 +140,7 @@ def tuple_order(
     return 0
 
 
+@pytest.mark.slow
 @given(
     s=series(
         excluded_dtypes=[
@@ -180,6 +186,7 @@ def test_series_sort_parametric(s: pl.Series) -> None:
             )
 
 
+@pytest.mark.slow
 @given(
     df=dataframes(
         excluded_dtypes=[
@@ -277,6 +284,7 @@ def parametric_order_base(df: pl.DataFrame) -> None:
     assert_series_equal(lhs < rhs, lhs_re > rhs_re, check_names=False)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes([column(dtype=pl.Int32), column(dtype=pl.Int32)], allow_null=False)
 )
@@ -284,6 +292,7 @@ def test_parametric_int_order(df: pl.DataFrame) -> None:
     parametric_order_base(df)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes([column(dtype=pl.UInt32), column(dtype=pl.UInt32)], allow_null=False)
 )
@@ -291,6 +300,7 @@ def test_parametric_uint_order(df: pl.DataFrame) -> None:
     parametric_order_base(df)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes([column(dtype=pl.String), column(dtype=pl.String)], allow_null=False)
 )
@@ -298,6 +308,7 @@ def test_parametric_string_order(df: pl.DataFrame) -> None:
     parametric_order_base(df)
 
 
+@pytest.mark.slow
 @given(
     df=dataframes([column(dtype=pl.Binary), column(dtype=pl.Binary)], allow_null=False)
 )

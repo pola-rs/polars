@@ -1,6 +1,6 @@
 //! Centralized Polars serialization entry.
 //!
-//! Currently provides two serialization scheme's.
+//! Currently provides two serialization schemes.
 //! - Self-describing (and thus more forward compatible) activated with `FC: true`
 //! - Compact activated with `FC: false`
 use std::io::{Read, Write};
@@ -18,8 +18,7 @@ where
     T: serde::ser::Serialize,
 {
     if FC {
-        let mut s = rmp_serde::Serializer::new(&mut *writer).with_struct_map();
-        value.serialize(&mut s).map_err(to_compute_err)
+        serialize_dsl(writer, value)
     } else {
         bincode::serde::encode_into_std_write(value, &mut writer, config())
             .map_err(to_compute_err)
@@ -32,7 +31,7 @@ where
     T: serde::de::DeserializeOwned,
 {
     if FC {
-        rmp_serde::from_read(&mut *reader).map_err(to_compute_err)
+        deserialize_dsl(reader)
     } else {
         bincode::serde::decode_from_std_read(&mut reader, config()).map_err(to_compute_err)
     }
@@ -127,24 +126,23 @@ where
 }
 
 /// Serialize function customized for `DslPlan`, with stack overflow protection.
-pub fn serialize_dsl<W, T>(mut writer: W, value: &T) -> PolarsResult<()>
+///
+/// This is also the `FC = true` format, so that every type is only instantiated for a single
+/// serializer.
+pub fn serialize_dsl<T>(writer: &mut dyn Write, value: &T) -> PolarsResult<()>
 where
-    W: std::io::Write,
     T: serde::ser::Serialize,
 {
-    let writer: &mut dyn std::io::Write = &mut writer;
     let mut s = rmp_serde::Serializer::new(writer).with_struct_map();
     let s = serde_stacker::Serializer::new(&mut s);
     value.serialize(s).map_err(to_compute_err)
 }
 
 /// Deserialize function customized for `DslPlan`, with stack overflow protection.
-pub fn deserialize_dsl<T, R>(mut reader: R) -> PolarsResult<T>
+pub fn deserialize_dsl<T>(reader: &mut dyn Read) -> PolarsResult<T>
 where
     T: serde::de::DeserializeOwned,
-    R: std::io::Read,
 {
-    let reader: &mut dyn std::io::Read = &mut reader;
     let mut de = rmp_serde::Deserializer::new(reader);
     de.set_max_depth(usize::MAX);
     let de = serde_stacker::Deserializer::new(&mut de);
@@ -206,6 +204,26 @@ where
     }
 }
 
+/// An opaque payload owned by a named plugin package, serialized as raw bytes.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PackageBytes {
+    pub package: crate::pl_str::PlSmallStr,
+    #[serde(with = "serde_bytes_vec")]
+    pub bytes: Vec<u8>,
+}
+
+mod serde_bytes_vec {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(v)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        super::deserialize_map_bytes(d, |b| b.into_owned())
+    }
+}
+
 thread_local! {
     pub static USE_CLOUDPICKLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -215,14 +233,13 @@ pub fn python_object_serialize(
     pyobj: &pyo3::Py<pyo3::PyAny>,
     buf: &mut Vec<u8>,
 ) -> PolarsResult<()> {
-    use pyo3::Python;
     use pyo3::pybacked::PyBackedBytes;
     use pyo3::types::{PyAnyMethods, PyModule};
 
     use crate::python_function::PYTHON3_VERSION;
 
     let mut use_cloudpickle = USE_CLOUDPICKLE.get();
-    let dumped = Python::attach(|py| {
+    let dumped = crate::python_stack::attach(|py| {
         // Pickle with whatever pickling method was selected.
         if use_cloudpickle {
             let cloudpickle = PyModule::import(py, "cloudpickle")?.getattr("dumps")?;
@@ -254,7 +271,6 @@ pub fn python_object_serialize(
 #[cfg(feature = "python")]
 pub fn python_object_deserialize(buf: &[u8]) -> PolarsResult<pyo3::Py<pyo3::PyAny>> {
     use polars_error::polars_ensure;
-    use pyo3::Python;
     use pyo3::types::{PyAnyMethods, PyBytes, PyModule};
 
     use crate::python_function::PYTHON3_VERSION;
@@ -274,7 +290,7 @@ pub fn python_object_deserialize(buf: &[u8]) -> PolarsResult<pyo3::Py<pyo3::PyAn
     }
     let buf = &buf[3..];
 
-    Python::attach(|py| {
+    crate::python_stack::attach(|py| {
         let loads = PyModule::import(py, "pickle")?.getattr("loads")?;
         let arg = (PyBytes::new(py, buf),);
         let python_function = loads.call1(arg)?;

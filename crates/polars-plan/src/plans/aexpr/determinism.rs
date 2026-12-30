@@ -25,6 +25,7 @@ pub fn is_inherently_nondeterministic_top_level(ae: &AExpr) -> bool {
         | AExpr::Literal(_)
         | AExpr::Len
         | AExpr::Element
+        | AExpr::EvalColumn(_)
         | AExpr::BinaryExpr { .. }
         | AExpr::Cast { .. }
         | AExpr::Ternary { .. }
@@ -40,6 +41,9 @@ pub fn is_inherently_nondeterministic_top_level(ae: &AExpr) -> bool {
 
         #[cfg(feature = "dtype-struct")]
         AExpr::StructField(_) | AExpr::StructEval { .. } => false,
+
+        #[cfg(feature = "dtype-union")]
+        AExpr::UnionMatch { .. } | AExpr::UnionMatchInput(_) => false,
 
         #[cfg(feature = "dynamic_group_by")]
         AExpr::Rolling { .. } => false,
@@ -97,6 +101,8 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         F::Extension(_) => false,
         #[cfg(feature = "dtype-map")]
         F::MapExpr(_) => false,
+        #[cfg(feature = "dtype-union")]
+        F::UnionExpr(_) => false,
         F::ListExpr(l) => is_inherently_nondeterministic_list_fn(l),
         #[cfg(feature = "strings")]
         F::StringExpr(_) => false,
@@ -119,6 +125,7 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         F::Pow(_) => false,
         #[cfg(feature = "row_hash")]
         F::Hash(..) => false,
+        F::Mm3Hash => false,
         #[cfg(feature = "arg_where")]
         F::ArgWhere => false,
         #[cfg(feature = "index_of")]
@@ -136,9 +143,17 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         F::FillNull => false,
         F::FillNullWithStrategy(_) => false,
         #[cfg(feature = "rolling_window")]
-        F::RollingExpr { function, .. } => is_inherently_nondeterministic_rolling_fn(function),
+        F::RollingExpr { function, options } => {
+            is_inherently_nondeterministic_rolling_fn(function, options.fn_params.as_ref())
+        },
         #[cfg(feature = "rolling_window_by")]
-        F::RollingExprBy { .. } => false,
+        F::RollingExprBy { options, .. } => matches!(
+            options.fn_params,
+            Some(RollingFnParams::Rank {
+                method: RollingRankMethod::Random,
+                ..
+            })
+        ),
         F::ShiftAndFill => false,
         F::Shift => false,
         F::DropNans => false,
@@ -157,7 +172,7 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         F::ArgUnique => false,
         F::ArgMin | F::ArgMax => false,
         F::ArgSort { .. } => false,
-        F::MinBy | F::MaxBy => false,
+        F::MinBy { .. } | F::MaxBy { .. } => false,
         F::Product => false,
         // Only the `Random` tie-breaker is inherently non-deterministic.
         // The other `RankMethod` variants (Average, Min, Max, Dense,
@@ -207,13 +222,22 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         #[cfg(feature = "log")]
         F::Entropy { .. } => false,
         #[cfg(feature = "log")]
-        F::Log | F::Log1p | F::Exp | F::Erf | F::Erfc => false,
+        F::Log
+        | F::Ln
+        | F::Log2
+        | F::Log10
+        | F::Log1p
+        | F::Exp
+        | F::Erf
+        | F::Erfc
+        | F::XLogY { .. } => false,
         F::Unique(_) => false,
         #[cfg(feature = "round_series")]
         F::Round { .. } | F::RoundSF { .. } | F::Truncate { .. } | F::Floor | F::Ceil => false,
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { .. } => false,
         F::TruncArith(_) => false,
+        F::RaiseError => false,
         #[cfg(feature = "fused")]
         F::Fused(_) => false,
         F::ConcatExpr { .. } => false,
@@ -239,9 +263,9 @@ fn is_inherently_nondeterministic_fn(f: &IRFunctionExpr) -> bool {
         #[cfg(feature = "reinterpret")]
         F::Reinterpret(_) => false,
         F::ExtendConstant => false,
-        F::RowEncode(..) => false,
+        F::RowEncode { .. } => false,
         #[cfg(feature = "dtype-struct")]
-        F::RowDecode(..) => false,
+        F::RowDecode { .. } => false,
 
         #[cfg(feature = "random")]
         F::Random { .. } => true,
@@ -301,11 +325,14 @@ fn is_inherently_nondeterministic_binary_fn(f: &IRBinaryFunction) -> bool {
         B::Contains
         | B::StartsWith
         | B::EndsWith
+        | B::Find
         | B::Size
         | B::Slice
         | B::Head
         | B::Tail
         | B::Get(_) => false,
+        #[cfg(feature = "find_many")]
+        B::FindMany { .. } => false,
         #[cfg(feature = "binary_encoding")]
         B::HexDecode(_)
         | B::HexEncode
@@ -360,10 +387,20 @@ fn is_inherently_nondeterministic_list_fn(f: &IRListFunction) -> bool {
 }
 
 #[cfg(feature = "rolling_window")]
-fn is_inherently_nondeterministic_rolling_fn(f: &IRRollingFunction) -> bool {
+fn is_inherently_nondeterministic_rolling_fn(
+    f: &IRRollingFunction,
+    params: Option<&RollingFnParams>,
+) -> bool {
     use IRRollingFunction as R;
     match f {
-        R::Min | R::Max | R::Mean | R::Sum | R::Quantile | R::Var | R::Std | R::Rank => false,
+        R::Min | R::Max | R::Mean | R::Sum | R::Quantile | R::Var | R::Std => false,
+        R::Rank => matches!(
+            params,
+            Some(RollingFnParams::Rank {
+                method: RollingRankMethod::Random,
+                ..
+            })
+        ),
         #[cfg(feature = "moment")]
         R::Skew | R::Kurtosis => false,
         #[cfg(feature = "cov")]

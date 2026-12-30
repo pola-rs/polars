@@ -15,6 +15,7 @@ polars-compute = { workspace = true }
 polars-config = { workspace = true }
 polars-core = { workspace = true }
 polars-error = { workspace = true }
+polars-io-ext-ffi = { workspace = true, optional = true }
 polars-json = { workspace = true, optional = true }
 polars-parquet = { workspace = true, optional = true }
 polars-schema = { workspace = true }
@@ -22,10 +23,14 @@ polars-utils = { workspace = true, features = ['mmap', 'sysinfo'] }
 
 async-trait = { workspace = true, optional = true }
 atoi_simd = { workspace = true, optional = true }
+aws-config = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-runtime = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 bytes = { workspace = true }
 chrono = { workspace = true, optional = true }
 chrono-tz = { workspace = true, optional = true }
+crc32fast = { workspace = true }
 crossbeam-queue = { workspace = true }
 fast-float2 = { workspace = true, optional = true }
 fastrand = { workspace = true, optional = true }
@@ -33,6 +38,8 @@ flate2 = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 glob = { version = "0.3" }
 hashbrown = { workspace = true }
+http = { version = "1", optional = true }
+http-body = { version = "1", optional = true }
 itoa = { workspace = true, optional = true }
 libc = { workspace = true }
 memchr = { workspace = true }
@@ -40,6 +47,7 @@ memmap = { workspace = true }
 num-traits = { workspace = true }
 object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
+parquet-key-management = { workspace = true, optional = true }
 percent-encoding = { workspace = true }
 pyo3 = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
@@ -51,21 +59,20 @@ serde = { workspace = true, features = ["rc"], optional = true }
 serde_json = { version = "1", optional = true }
 simd-json = { workspace = true, optional = true }
 simdutf8 = { workspace = true, optional = true }
-strum = { workspace = true }
+strum = { workspace = true, optional = true }
 strum_macros = { workspace = true }
 tokio = { workspace = true }
 zmij = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-fs4 = { version = "1.1", features = ["sync"], optional = true }
-home = "0.5.4"
+fs4 = { workspace = true, features = ["sync"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 
 [features]
-catalog = ["cloud", "serde", "reqwest", "futures", "chrono"]
+catalog = ["cloud", "serde", "reqwest", "futures", "chrono", "strum"]
 default = ["decompress"]
 # support for arrows json parsing
 json = [
@@ -96,6 +103,8 @@ dsl-schema = [
 ipc = ["polars-arrow/io_ipc", "polars-arrow/io_ipc_compression"]
 # support for arrows streaming ipc file parsing
 ipc_streaming = ["polars-arrow/io_ipc", "polars-arrow/io_ipc_compression"]
+# Puffin files and their deletion vectors
+iceberg = ["dep:serde", "serde_json"]
 # support for arrow avro parsing
 avro = ["polars-arrow/io_avro", "polars-arrow/io_avro_compression"]
 csv = ["atoi_simd", "polars-core/rows", "itoa", "zmij", "fast-float2", "simdutf8"]
@@ -128,10 +137,13 @@ timezones = [
 dtype-time = ["polars-core/dtype-time"]
 dtype-duration = ["polars-core/dtype-duration"]
 dtype-struct = ["polars-core/dtype-struct"]
+dtype-union = ["polars-core/dtype-union", "dtype-struct"]
 dtype-decimal = ["polars-core/dtype-decimal", "polars-json?/dtype-decimal"]
 fmt = ["polars-core/fmt"]
 lazy = []
 parquet = ["polars-parquet", "polars-parquet/compression", "polars-core/partition_by"]
+# Parquet encryption with keys managed by a KMS, using a KMS client implemented in Python
+parquet_kms = ["parquet", "python", "dep:parquet-key-management"]
 async = [
   "async-trait",
   "futures",
@@ -141,8 +153,8 @@ async = [
 ]
 cloud = [
   "object_store",
+  "dep:http-body",
   "async",
-  "polars-error/object_store",
   "serde_json",
   "serde",
   "file_cache",
@@ -153,7 +165,9 @@ cloud = [
   "chrono",
 ]
 file_cache = ["async", "dep:blake3", "dep:fs4", "dep:parking_lot", "serde_json", "cloud"]
-aws = ["object_store/aws", "cloud", "reqwest"]
+aws = ["object_store/aws", "cloud", "reqwest", "dep:http"]
+# AWS profiles with SSO, a role, web identity or `credential_process`, without Python.
+aws-config = ["aws", "dep:aws-config", "dep:aws-credential-types", "dep:aws-runtime"]
 azure = ["object_store/azure", "cloud"]
 gcp = ["object_store/gcp", "cloud"]
 http = ["object_store/http", "cloud"]
@@ -161,7 +175,9 @@ temporal = ["dtype-datetime", "dtype-date", "dtype-time"]
 simd = []
 nightly = []
 python = ["pyo3", "polars-error/python", "polars-utils/python"]
-allow_unused = []
+# Host side of the generic I/O plugin contracts (`file_reader.v1`, `lazyframe_resolver.v1`).
+io_plugin_ffi_common = ["dep:polars-io-ext-ffi"]
+io_plugin_ffi = ["io_plugin_ffi_common", "polars-io-ext-ffi/lazyframe_resolver", "dtype-struct"]
 
 [package.metadata.docs.rs]
 all-features = true

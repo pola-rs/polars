@@ -14,7 +14,8 @@ use super::get_binary_expr_col_and_lv;
 use crate::dsl::Operator;
 use crate::plans::aexpr::evaluate::{constant_evaluate, into_column};
 use crate::plans::{
-    AExpr, IRBooleanFunction, IRFunctionExpr, MintermIter, aexpr_to_leaf_names_iter,
+    AExpr, ExprPushdownGroup, IRBooleanFunction, IRFunctionExpr, MintermIter,
+    aexpr_to_leaf_names_iter,
 };
 
 /// The conjuncts of a row predicate that read one column: the static ones
@@ -23,6 +24,8 @@ use crate::plans::{
 pub struct ColumnPredicate {
     pub predicate: Option<Node>,
     pub specialized: Option<SpecializedColumnPredicate>,
+    /// Whether a static conjunct can raise on some value, e.g. a strict cast.
+    pub fallible: bool,
     pub dynamic: Vec<Node>,
 }
 
@@ -63,12 +66,14 @@ pub fn aexpr_to_column_predicates(
         let entry = predicates.entry(column).or_insert_with(|| ColumnPredicate {
             predicate: None,
             specialized: None,
+            fallible: false,
             dynamic: Vec::new(),
         });
         if is_dynamic(minterm, expr_arena) {
             entry.dynamic.push(minterm);
             continue;
         }
+        entry.fallible |= is_fallible(minterm, expr_arena);
         entry.predicate = Some(match entry.predicate {
             None => {
                 entry.specialized = specialize(minterm, expr_arena, schema, dtype);
@@ -86,6 +91,14 @@ pub fn aexpr_to_column_predicates(
     }
 
     ColumnPredicates { predicates, rest }
+}
+
+/// Whether evaluating `node` can raise on some value, e.g. a strict cast. Overflow is not counted,
+/// as it wraps.
+fn is_fallible(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    let mut group = ExprPushdownGroup::Pushable;
+    group.update_with_expr_rec(expr_arena.get(node), expr_arena, None);
+    !matches!(group, ExprPushdownGroup::Pushable)
 }
 
 fn is_dynamic(node: Node, expr_arena: &Arena<AExpr>) -> bool {
@@ -115,10 +128,9 @@ fn specialize(
             options: _,
         } if matches!(
             str_function,
-            crate::plans::IRStringFunction::Contains {
-                literal: _,
-                strict: true
-            } | crate::plans::IRStringFunction::EndsWith
+            crate::plans::IRStringFunction::Contains { literal: true, .. }
+                | crate::plans::IRStringFunction::Contains { strict: true, .. }
+                | crate::plans::IRStringFunction::EndsWith
                 | crate::plans::IRStringFunction::StartsWith
         ) =>
         {
@@ -138,8 +150,12 @@ fn specialize(
                     let pattern = if *literal {
                         regex::escape(lv)
                     } else {
-                        lv.to_string()
+                        polars_utils::regex_cache::is_match_pattern(lv)
+                            .unwrap_or_else(|| lv.to_string())
                     };
+                    // The column kernel raises or returns nulls if it cannot compile the
+                    // pattern, e.g. due to `POLARS_REGEX_SIZE_LIMIT`.
+                    polars_utils::regex_cache::compile_regex(&pattern).ok()?;
                     let pattern = regex::bytes::Regex::new(&pattern).ok()?;
                     Some(SpecializedColumnPredicate::RegexMatch(pattern.into()))
                 },
@@ -206,6 +222,20 @@ fn specialize(
             options: _,
         } => {
             into_column(input[0].node(), expr_arena)?;
+            if dtype.is_categorical() || dtype.is_enum() {
+                if let Some((values, _)) = super::try_extract_is_in_haystack(
+                    input[1].node(),
+                    expr_arena,
+                    schema,
+                    &DataType::String,
+                    usize::MAX,
+                ) {
+                    let values = values.str().ok()?;
+                    return Some(SpecializedColumnPredicate::CategoricalEqualOneOf(
+                        values.iter().flatten().map(PlSmallStr::from).collect(),
+                    ));
+                }
+            }
             if !function.membership_compares_in_needle_dtype(
                 &dtype,
                 input[1].dtype(schema, expr_arena).ok()?,
@@ -251,6 +281,14 @@ fn specialize(
             let ((_, _), (lv, lv_node)) =
                 get_binary_expr_col_and_lv(*left, *right, expr_arena, schema)?;
             let lv = lv?;
+            if (dtype.is_categorical() || dtype.is_enum())
+                && matches!(op, Operator::Eq | Operator::EqValidity)
+                && let Some(s) = lv.extract_str()
+            {
+                return Some(SpecializedColumnPredicate::CategoricalEqualOneOf(
+                    [PlSmallStr::from(s)].into(),
+                ));
+            }
             if lv.get_datatype() != dtype {
                 return None;
             }
@@ -352,7 +390,7 @@ mod tests {
         let mut arena = Arena::new();
         let schema = Schema::from_iter_check_duplicates([(col_name.into(), col_dtype)])?;
         let mut ctx = ExprToIRContext::new(&mut arena, &schema);
-        let expr_ir = to_expr_ir(expr, &mut ctx)?;
+        let expr_ir = to_expr_ir(&expr, &mut ctx)?;
         let column_predicates = aexpr_to_column_predicates(expr_ir.node(), &mut arena, &schema);
         assert_eq!(column_predicates.predicates.len(), 1);
         let (col_name2, predicate) = column_predicates.predicates.into_iter().next().unwrap();

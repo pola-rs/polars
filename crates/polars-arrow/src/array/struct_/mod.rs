@@ -137,7 +137,7 @@ impl StructArray {
 
     /// Creates a null [`StructArray`] of length `length`.
     pub fn new_null(dtype: ArrowDataType, length: usize) -> Self {
-        if let ArrowDataType::Struct(fields) = &dtype {
+        if let ArrowDataType::Struct(fields) = &dtype.to_storage() {
             let values = fields
                 .iter()
                 .map(|field| new_null_array(field.dtype().clone(), length))

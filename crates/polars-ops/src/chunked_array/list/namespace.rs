@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
-use polars_arrow::array::ValueSize;
 use polars_compute::gather::sublist::list::{index_is_oob, sublist_get};
+#[cfg(feature = "list_sample")]
 use polars_core::chunked_array::builder::get_list_builder;
 #[cfg(feature = "diff")]
 use polars_core::series::ops::NullBehavior;
@@ -13,7 +13,8 @@ use crate::chunked_array::list::sum_mean::sum_with_nulls;
 #[cfg(feature = "diff")]
 use crate::prelude::diff;
 use crate::prelude::list::sum_mean::{mean_list_numerical, sum_list_numerical};
-use crate::series::{ArgAgg, convert_and_bound_index};
+use crate::series::ArgAgg;
+use crate::series::concat_list::concat_list;
 
 pub(super) fn has_inner_nulls(ca: &ListChunked) -> bool {
     for arr in ca.downcast_iter() {
@@ -24,13 +25,7 @@ pub(super) fn has_inner_nulls(ca: &ListChunked) -> bool {
     false
 }
 
-fn cast_rhs(
-    other: &mut [Column],
-    inner_type: &DataType,
-    dtype: &DataType,
-    length: usize,
-    allow_broadcast: bool,
-) -> PolarsResult<()> {
+fn cast_rhs(other: &mut [Column], inner_type: &DataType, dtype: &DataType) -> PolarsResult<()> {
     for s in other.iter_mut() {
         // make sure that inner types match before we coerce into list
         if !matches!(s.dtype(), DataType::List(_)) {
@@ -52,17 +47,6 @@ fn cast_rhs(
                     e
                 )
             })?;
-        }
-
-        if allow_broadcast {
-            // broadcast JIT
-            s.broadcast_in_place_to(length)?;
-        } else {
-            polars_ensure!(
-                s.len() == length || s.len() == 1,
-                ShapeMismatch: "series length {} does not match expected length of {}",
-                s.len(), length
-            );
         }
     }
     Ok(())
@@ -232,6 +216,9 @@ pub trait ListNameSpaceImpl: AsList {
 
     fn lst_arg_min(&self) -> IdxCa {
         let ca = self.as_list();
+        if let Some(out) = min_max::list_arg_min_max_flat(ca, false) {
+            return out;
+        }
         ca.apply_amortized_generic(|opt_s| {
             opt_s.and_then(|s| s.as_ref().arg_min().map(|idx| idx as IdxSize))
         })
@@ -239,6 +226,9 @@ pub trait ListNameSpaceImpl: AsList {
 
     fn lst_arg_max(&self) -> IdxCa {
         let ca = self.as_list();
+        if let Some(out) = min_max::list_arg_min_max_flat(ca, true) {
+            return out;
+        }
         ca.apply_amortized_generic(|opt_s| {
             opt_s.and_then(|s| s.as_ref().arg_max().map(|idx| idx as IdxSize))
         })
@@ -294,12 +284,6 @@ pub trait ListNameSpaceImpl: AsList {
         Ok(self.same_type(out))
     }
 
-    fn lst_slice(&self, offset: i64, length: usize) -> ListChunked {
-        let ca = self.as_list();
-        // SAFETY: `slice` doesn't change the dtype
-        unsafe { ca.apply_amortized_same_type(|s| s.as_ref().slice(offset, length)) }
-    }
-
     fn lst_lengths(&self) -> IdxCa {
         let ca = self.as_list();
 
@@ -330,7 +314,7 @@ pub trait ListNameSpaceImpl: AsList {
     fn lst_get(&self, idx: i64, null_on_oob: bool) -> PolarsResult<Series> {
         let ca = self.as_list();
         if !null_on_oob && ca.downcast_iter().any(|arr| index_is_oob(arr, idx)) {
-            polars_bail!(ComputeError: "get index is out of bounds");
+            polars_bail!(OutOfBounds: "get index is out of bounds");
         }
 
         let chunks = ca
@@ -406,135 +390,22 @@ pub trait ListNameSpaceImpl: AsList {
                     },
                 )?,
             _ => {
-                polars_bail!(ComputeError: "The lengths of `n` and `offset` should be 1 or equal to the length of list.")
+                polars_bail!(
+                    ComputeError: "The lengths of `n` and `offset` should be 1 or equal to the length of list (got `n`: {}, `offset`: {}, list: {}).",
+                    n.len(), offset.len(), list_ca.len()
+                )
             },
         };
         Ok(out.into_series())
     }
 
-    #[cfg(feature = "list_gather")]
-    fn lst_gather(&self, idx: &Series, null_on_oob: bool) -> PolarsResult<Series> {
-        let list_ca = self.as_list();
-        let idx_ca = idx.list()?;
-
-        polars_ensure!(
-            idx_ca.inner_dtype().is_integer(),
-            ComputeError: "cannot use dtype `{}` as an index", idx_ca.inner_dtype()
-        );
-
-        let index_typed_index = |idx: &Series| {
-            let idx = idx.cast(&IDX_DTYPE).unwrap();
-            {
-                list_ca
-                    .amortized_iter()
-                    .map(|s| {
-                        s.map(|s| {
-                            let s = s.as_ref();
-                            take_series(s, idx.clone(), null_on_oob)
-                        })
-                        .transpose()
-                    })
-                    .collect::<PolarsResult<ListChunked>>()
-                    .map(|mut ca| {
-                        ca.rename(list_ca.name().clone());
-                        ca.into_series()
-                    })
-            }
-        };
-
-        match (list_ca.len(), idx_ca.len()) {
-            (1, _) => {
-                let mut out = if list_ca.has_nulls() {
-                    ListChunked::full_null_with_dtype(
-                        PlSmallStr::EMPTY,
-                        idx.len(),
-                        list_ca.inner_dtype(),
-                    )
-                } else {
-                    let s = list_ca.explode(ExplodeOptions {
-                        empty_as_null: true,
-                        keep_nulls: true,
-                    })?;
-                    idx_ca
-                        .series_iter()
-                        .map(|opt_idx| {
-                            opt_idx
-                                .map(|idx| take_series(&s, idx, null_on_oob))
-                                .transpose()
-                        })
-                        .collect::<PolarsResult<ListChunked>>()?
-                };
-                out.rename(list_ca.name().clone());
-                Ok(out.into_series())
-            },
-            (_, 1) => {
-                let idx_ca = idx_ca.explode(ExplodeOptions {
-                    empty_as_null: true,
-                    keep_nulls: true,
-                })?;
-
-                use DataType as D;
-                match idx_ca.dtype() {
-                    D::UInt32 | D::UInt64 => index_typed_index(&idx_ca),
-                    dt if dt.is_signed_integer() => {
-                        if let Some(min) = idx_ca.min::<i64>().unwrap() {
-                            if min >= 0 {
-                                index_typed_index(&idx_ca)
-                            } else {
-                                let mut out = {
-                                    list_ca
-                                        .amortized_iter()
-                                        .map(|opt_s| {
-                                            opt_s
-                                                .map(|s| {
-                                                    take_series(
-                                                        s.as_ref(),
-                                                        idx_ca.clone(),
-                                                        null_on_oob,
-                                                    )
-                                                })
-                                                .transpose()
-                                        })
-                                        .collect::<PolarsResult<ListChunked>>()?
-                                };
-                                out.rename(list_ca.name().clone());
-                                Ok(out.into_series())
-                            }
-                        } else {
-                            polars_bail!(ComputeError: "all indices are null");
-                        }
-                    },
-                    dt => polars_bail!(ComputeError: "cannot use dtype `{dt}` as an index"),
-                }
-            },
-            (a, b) if a == b => {
-                let mut out = {
-                    list_ca
-                        .amortized_iter()
-                        .zip(idx_ca.series_iter())
-                        .map(|(opt_s, opt_idx)| {
-                            {
-                                match (opt_s, opt_idx) {
-                                    (Some(s), Some(idx)) => {
-                                        Some(take_series(s.as_ref(), idx, null_on_oob))
-                                    },
-                                    _ => None,
-                                }
-                            }
-                            .transpose()
-                        })
-                        .collect::<PolarsResult<ListChunked>>()?
-                };
-                out.rename(list_ca.name().clone());
-                Ok(out.into_series())
-            },
-            (a, b) => polars_bail!(length_mismatch = "list.gather", a, b),
-        }
-    }
-
     #[cfg(feature = "list_drop_nulls")]
     fn lst_drop_nulls(&self) -> ListChunked {
         let list_ca = self.as_list();
+
+        if !has_inner_nulls(list_ca) {
+            return list_ca.clone();
+        }
 
         // SAFETY: `drop_nulls` doesn't change the dtype
         unsafe { list_ca.apply_amortized_same_type(|s| s.as_ref().drop_nulls()) }
@@ -543,37 +414,31 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "list_sample")]
     fn lst_sample_n(
         &self,
-        n: &Series,
+        n: &Column,
         with_replacement: bool,
         shuffle: Option<bool>,
         seed: Option<u64>,
     ) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
 
-        let n_s = n.strict_cast(&IDX_DTYPE)?;
+        // A scalar `n` stays one value for all `len` rows.
+        let len = n.len();
+        let n_s = n
+            .as_materialized_series_maintain_scalar()
+            .strict_cast(&IDX_DTYPE)?;
         let n = n_s.idx()?;
 
         polars_ensure!(
-            ca.len() == n.len() || ca.len() == 1 || n.len() == 1,
+            ca.len() == len || ca.len() == 1 || len == 1,
             length_mismatch = "list.sample(n)",
             ca.len(),
-            n.len()
+            len
         );
 
-        let target_len = n.len();
-        if ca.len() == 1 && target_len > 1 {
-            let single_list = ca.get_as_series(0);
-            let out = sample_n_broadcast_list(
-                single_list,
-                n,
-                with_replacement,
-                shuffle,
-                seed,
-                target_len,
-                ca.name().clone(),
-                ca.inner_dtype(),
-            )?;
-            return Ok(self.same_type(out));
+        if ca.len() == 1 && len > 1 {
+            return sample_broadcast_list(ca, n, len, |list, n| {
+                list.sample_n(n as usize, with_replacement, shuffle, seed)
+            });
         }
 
         let out = match n.len() {
@@ -608,14 +473,18 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "list_sample")]
     fn lst_sample_fraction(
         &self,
-        fraction: &Series,
+        fraction: &Column,
         with_replacement: bool,
         shuffle: Option<bool>,
         seed: Option<u64>,
     ) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
 
-        let fraction_s = fraction.cast(&DataType::Float64)?;
+        // A scalar `fraction` stays one value for all `len` rows.
+        let len = fraction.len();
+        let fraction_s = fraction
+            .as_materialized_series_maintain_scalar()
+            .cast(&DataType::Float64)?;
         let fraction = fraction_s.f64()?;
 
         if !with_replacement {
@@ -628,26 +497,16 @@ pub trait ListNameSpaceImpl: AsList {
         }
 
         polars_ensure!(
-            ca.len() == fraction.len() || ca.len() == 1 || fraction.len() == 1,
+            ca.len() == len || ca.len() == 1 || len == 1,
             length_mismatch = "list.sample(fraction)",
             ca.len(),
-            fraction.len()
+            len
         );
 
-        let target_len = fraction.len();
-        if ca.len() == 1 && target_len > 1 {
-            let single_list = ca.get_as_series(0);
-            let out = sample_frac_broadcast_list(
-                single_list,
-                fraction,
-                with_replacement,
-                shuffle,
-                seed,
-                target_len,
-                ca.name().clone(),
-                ca.inner_dtype(),
-            )?;
-            return Ok(self.same_type(out));
+        if ca.len() == 1 && len > 1 {
+            return sample_broadcast_list(ca, fraction, len, |list, fraction| {
+                list.sample_frac(fraction, with_replacement, shuffle, seed)
+            });
         }
 
         let out = match fraction.len() {
@@ -687,8 +546,6 @@ pub trait ListNameSpaceImpl: AsList {
             return Ok(ca.clone());
         }
 
-        let other_len = other.len();
-        let length = ca.len();
         let mut other = other.to_vec();
         let mut inner_super_type = ca.inner_dtype().clone();
 
@@ -703,139 +560,18 @@ pub trait ListNameSpaceImpl: AsList {
             }
         }
 
-        // cast lhs
+        // cast lhs and rhs
         let dtype = &DataType::List(Box::new(inner_super_type.clone()));
         let ca = ca.cast(dtype)?;
-        let ca = ca.list().unwrap();
+        cast_rhs(&mut other, &inner_super_type, dtype)?;
 
-        // broadcasting path in case all unit length
-        // this path will not expand the series, so saves memory
-        let out = if other.iter().all(|s| s.len() == 1) && ca.len() != 1 {
-            cast_rhs(&mut other, &inner_super_type, dtype, length, false)?;
-            let to_append = other
-                .iter()
-                .filter_map(|s| {
-                    let lst = s.list().unwrap();
-                    // SAFETY: previous rhs_cast ensures the type is correct
-                    unsafe {
-                        lst.get_as_series(0)
-                            .map(|s| s.from_physical_unchecked(&inner_super_type).unwrap())
-                    }
-                })
-                .collect::<Vec<_>>();
-
-            // there was a None, so all values will be None
-            if to_append.len() != other_len {
-                return Ok(ListChunked::full_null_with_dtype(
-                    ca.name().clone(),
-                    length,
-                    &inner_super_type,
-                ));
-            }
-
-            let vals_size_other = other
-                .iter()
-                .map(|s| s.list().unwrap().get_values_size())
-                .sum::<usize>();
-
-            let mut builder = get_list_builder(
-                &inner_super_type,
-                ca.get_values_size() + vals_size_other + 1,
-                length,
-                ca.name().clone(),
-            );
-            ca.series_iter().for_each(|opt_s| {
-                let opt_s = opt_s.map(|mut s| {
-                    for append in &to_append {
-                        s.append(append).unwrap();
-                    }
-                    match inner_super_type {
-                        // structs don't have chunks, so we must first rechunk the underlying series
-                        #[cfg(feature = "dtype-struct")]
-                        DataType::Struct(_) => s = s.rechunk(),
-                        // nothing
-                        _ => {},
-                    }
-                    s
-                });
-                builder.append_opt_series(opt_s.as_ref()).unwrap();
-            });
-            builder.finish()
-        } else {
-            // normal path which may contain same length list or unit length lists
-            cast_rhs(&mut other, &inner_super_type, dtype, length, true)?;
-
-            let vals_size_other = other
-                .iter()
-                .map(|s| s.list().unwrap().get_values_size())
-                .sum::<usize>();
-            let mut iters = Vec::with_capacity(other_len + 1);
-
-            for s in other.iter_mut() {
-                iters.push(s.list()?.amortized_iter())
-            }
-            let mut first_iter = ca.series_iter();
-            let mut builder = get_list_builder(
-                &inner_super_type,
-                ca.get_values_size() + vals_size_other + 1,
-                length,
-                ca.name().clone(),
-            );
-
-            for _ in 0..ca.len() {
-                let mut acc = match first_iter.next().unwrap() {
-                    Some(s) => s,
-                    None => {
-                        builder.append_null();
-                        // make sure that the iterators advance before we continue
-                        for it in &mut iters {
-                            it.next().unwrap();
-                        }
-                        continue;
-                    },
-                };
-
-                let mut has_nulls = false;
-                for it in &mut iters {
-                    match it.next().unwrap() {
-                        Some(s) => {
-                            if !has_nulls {
-                                acc.append(s.as_ref())?;
-                            }
-                        },
-                        None => {
-                            has_nulls = true;
-                        },
-                    }
-                }
-                if has_nulls {
-                    builder.append_null();
-                    continue;
-                }
-
-                match inner_super_type {
-                    // structs don't have chunks, so we must first rechunk the underlying series
-                    #[cfg(feature = "dtype-struct")]
-                    DataType::Struct(_) => acc = acc.rechunk(),
-                    // nothing
-                    _ => {},
-                }
-                builder.append_series(&acc).unwrap();
-            }
-            builder.finish()
-        };
-        Ok(out)
+        other.insert(0, ca.into_column());
+        let out = concat_list(&other, dtype)?;
+        Ok(out.list()?.clone())
     }
 }
 
 impl ListNameSpaceImpl for ListChunked {}
-
-#[cfg(feature = "list_gather")]
-fn take_series(s: &Series, idx: Series, null_on_oob: bool) -> PolarsResult<Series> {
-    let len = s.len();
-    let idx = convert_and_bound_index(&idx, len, null_on_oob)?;
-    s.take(&idx)
-}
 
 pub fn slice_broadcast_list(
     single_list: Option<Series>,
@@ -845,22 +581,32 @@ pub fn slice_broadcast_list(
     name: PlSmallStr,
     inner_dtype: &DataType,
 ) -> ListChunked {
-    debug_assert!(target_len == offsets.len().max(lengths.len()));
+    debug_assert!(target_len == 0 || target_len == offsets.len().max(lengths.len()));
 
-    let Some(single_list) = single_list else {
+    let (Some(single_list), true) = (single_list, target_len > 0) else {
         return ListChunked::full_null_with_dtype(name, target_len, inner_dtype);
     };
 
     let iter = (0..target_len).map(|index| {
         let opt_offset = offsets.get(if offsets.len() == 1 { 0 } else { index });
         let opt_length = lengths.get(if lengths.len() == 1 { 0 } else { index });
-        match (opt_offset, opt_length) {
-            (Some(offset), Some(length)) => Some(single_list.slice(offset, length as usize)),
-            _ => None,
-        }
+        let offset = opt_offset?;
+        Some(match Slice::new(offset, opt_length.map(|l| l as usize)) {
+            Some(slice) => single_list.slice(slice),
+            None => single_list.clone(),
+        })
     });
 
     let mut out: ListChunked = iter.collect_trusted();
+    // With only null rows, the inner dtype is not known from the rows.
+    if out.inner_dtype() != inner_dtype {
+        out = out
+            .cast(&DataType::List(Box::new(inner_dtype.clone())))
+            .unwrap()
+            .list()
+            .unwrap()
+            .clone();
+    }
     out.rename(name);
     out
 }
@@ -888,76 +634,38 @@ fn shift_broadcast_list(
     out
 }
 
+/// Samples the one list of `ca` for `len` rows, with one value of `args` for all rows or one
+/// for each.
 #[cfg(feature = "list_sample")]
-#[allow(clippy::too_many_arguments)]
-fn sample_n_broadcast_list(
-    single_list: Option<Series>,
-    n: &IdxCa,
-    with_replacement: bool,
-    shuffle: Option<bool>,
-    seed: Option<u64>,
-    target_len: usize,
-    name: PlSmallStr,
-    inner_dtype: &DataType,
-) -> PolarsResult<ListChunked> {
-    debug_assert!(target_len == n.len());
-
-    let Some(single_list) = single_list else {
+fn sample_broadcast_list<'a, T: PolarsDataType>(
+    ca: &ListChunked,
+    args: &'a ChunkedArray<T>,
+    len: usize,
+    sample: impl Fn(&Series, T::Physical<'a>) -> PolarsResult<Series>,
+) -> PolarsResult<ListChunked>
+where
+    T::Physical<'a>: Copy,
+{
+    debug_assert!(args.len() == 1 || args.len() == len);
+    let Some(single_list) = ca.get_as_series(0) else {
         return Ok(ListChunked::full_null_with_dtype(
-            name,
-            target_len,
-            inner_dtype,
+            ca.name().clone(),
+            len,
+            ca.inner_dtype(),
         ));
     };
 
-    let mut out: ListChunked = (0..target_len)
-        .map(|index| -> PolarsResult<Option<Series>> {
-            match n.get(index) {
-                Some(n_val) => single_list
-                    .sample_n(n_val as usize, with_replacement, shuffle, seed)
-                    .map(Some),
-                None => Ok(None),
-            }
-        })
-        .collect::<PolarsResult<_>>()?;
-
-    out.rename(name);
-    Ok(out)
-}
-
-#[cfg(feature = "list_sample")]
-#[allow(clippy::too_many_arguments)]
-fn sample_frac_broadcast_list(
-    single_list: Option<Series>,
-    fraction: &Float64Chunked,
-    with_replacement: bool,
-    shuffle: Option<bool>,
-    seed: Option<u64>,
-    target_len: usize,
-    name: PlSmallStr,
-    inner_dtype: &DataType,
-) -> PolarsResult<ListChunked> {
-    debug_assert!(target_len == fraction.len());
-
-    let Some(single_list) = single_list else {
-        return Ok(ListChunked::full_null_with_dtype(
-            name,
-            target_len,
-            inner_dtype,
-        ));
-    };
-
-    let mut out: ListChunked = (0..target_len)
-        .map(|index| -> PolarsResult<Option<Series>> {
-            match fraction.get(index) {
-                Some(frac_val) => single_list
-                    .sample_frac(frac_val, with_replacement, shuffle, seed)
-                    .map(Some),
-                None => Ok(None),
-            }
-        })
-        .collect::<PolarsResult<_>>()?;
-
-    out.rename(name);
+    let mut builder = get_list_builder(single_list.dtype(), len, len, ca.name().clone());
+    let constant = (args.len() == 1).then(|| args.get(0));
+    let mut args = args.iter();
+    for _ in 0..len {
+        match constant.unwrap_or_else(|| args.next().unwrap()) {
+            Some(arg) => builder.append_series(&sample(&single_list, arg)?)?,
+            None => builder.append_null(),
+        }
+    }
+    let mut out = builder.finish();
+    // SAFETY: the samples have the physical dtype of the list's inner dtype.
+    unsafe { out.to_logical(ca.inner_dtype().clone()) };
     Ok(out)
 }

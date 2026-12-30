@@ -114,7 +114,7 @@ impl LazyCsvReader {
 
     /// Set the CSV file's schema
     #[must_use]
-    pub fn with_schema(mut self, schema: Option<SchemaRef>) -> Self {
+    pub fn with_schema(mut self, schema: Option<Arc<Schema>>) -> Self {
         self.read_options.schema = schema;
         self
     }
@@ -147,7 +147,7 @@ impl LazyCsvReader {
     /// Overwrite the schema with the dtypes in this given Schema. The given schema may be a subset
     /// of the total schema.
     #[must_use]
-    pub fn with_dtype_overwrite(mut self, schema: Option<SchemaRef>) -> Self {
+    pub fn with_dtype_overwrite(mut self, schema: Option<Arc<Schema>>) -> Self {
         self.read_options.schema_overwrite = schema;
         self
     }
@@ -408,6 +408,7 @@ impl LazyFileListReader for LazyCsvReader {
                 expand_paths: true,
                 hidden_file_prefix: None,
                 projection: None,
+                field_selection: None,
                 column_mapping: None,
                 default_values: None,
                 row_index,
@@ -416,8 +417,11 @@ impl LazyFileListReader for LazyCsvReader {
                 missing_columns_policy,
                 extra_columns_policy,
                 include_file_paths: self.include_file_paths,
+                file_row_position: None,
+                source_metadata: Default::default(),
                 deletion_files: None,
                 table_statistics: None,
+                hive_partitions: None,
                 row_count: None,
                 source_sizes: None,
                 resolve_heavy_sources: None,

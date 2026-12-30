@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use polars_error::{PolarsResult, polars_bail, to_compute_err};
 use polars_utils::pl_path::PlRefPath;
+use polars_utils::pl_str::PlSmallStr;
 
 use crate::cloud::{
     CloudConfig, CloudOptions, Matcher, USER_AGENT, extract_prefix_expansion,
@@ -22,9 +23,35 @@ use crate::utils::{URL_ENCODE_CHARSET, decode_json_response};
 /// ref <https://github.com/pola-rs/polars/issues/25389>
 const HF_PATH_ENCODE_CHARSET: &percent_encoding::AsciiSet = &URL_ENCODE_CHARSET.remove(b'/');
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HFRepoType {
+    Datasets,
+    Spaces,
+    Buckets,
+}
+
+impl HFRepoType {
+    fn from_path_segment(s: &str) -> Option<Self> {
+        match s {
+            "datasets" => Some(Self::Datasets),
+            "spaces" => Some(Self::Spaces),
+            "buckets" => Some(Self::Buckets),
+            _ => None,
+        }
+    }
+
+    fn as_path_segment(self) -> &'static str {
+        match self {
+            Self::Datasets => "datasets",
+            Self::Spaces => "spaces",
+            Self::Buckets => "buckets",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct HFPathParts {
-    bucket: String,
+    repo_type: HFRepoType,
     repository: String,
     revision: String,
     /// Path relative to the repository root.
@@ -37,22 +64,32 @@ struct HFRepoLocation {
 }
 
 impl HFRepoLocation {
-    fn new(bucket: &str, repository: &str, revision: &str) -> Self {
-        // * Don't percent-encode bucket/repository - they are path segments where
+    fn new(repo_type: HFRepoType, repository: &str, revision: &str) -> Self {
+        // * Don't percent-encode repo_type/repository - they are path segments where
         //   slashes are separators. E.g. "HuggingFaceFW/fineweb-2" must stay as-is.
         // * DO encode revision - slashes in revisions like "refs/convert/parquet"
         //   are part of the revision name, not path separators.
         //   See: https://github.com/pola-rs/polars/issues/25389
-        let encoded_revision =
-            percent_encoding::percent_encode(revision.as_bytes(), URL_ENCODE_CHARSET);
-        let api_base_path = format!(
-            "https://huggingface.co/api/{}/{}/tree/{}/",
-            bucket, repository, encoded_revision
-        );
-        let download_base_path = format!(
-            "https://huggingface.co/{}/{}/resolve/{}/",
-            bucket, repository, encoded_revision
-        );
+        // * Buckets have no revisions, and no revision segment in their URLs.
+        let segment = repo_type.as_path_segment();
+        let (api_base_path, download_base_path) = match repo_type {
+            HFRepoType::Buckets => (
+                format!("https://huggingface.co/api/{segment}/{repository}/tree/"),
+                format!("https://huggingface.co/{segment}/{repository}/resolve/"),
+            ),
+            HFRepoType::Datasets | HFRepoType::Spaces => {
+                let encoded_revision =
+                    percent_encoding::percent_encode(revision.as_bytes(), URL_ENCODE_CHARSET);
+                (
+                    format!(
+                        "https://huggingface.co/api/{segment}/{repository}/tree/{encoded_revision}/"
+                    ),
+                    format!(
+                        "https://huggingface.co/{segment}/{repository}/resolve/{encoded_revision}/"
+                    ),
+                )
+            },
+        };
 
         Self {
             api_base_path,
@@ -79,25 +116,29 @@ impl HFRepoLocation {
 
 impl HFPathParts {
     /// Extracts path components from a hugging face path:
-    /// `hf:// [datasets | spaces] / {username} / {reponame} @ {revision} / {path from root}`
+    /// * `hf:// [datasets | spaces] / {username} / {reponame} @ {revision} / {path from root}`
+    /// * `hf:// buckets / {namespace} / {name} / {path from root}` (no `@revision`)
     fn try_from_uri(uri: &str) -> PolarsResult<Self> {
+        // hf:// [datasets | spaces | buckets] / {namespace} / {name} [@ {revision}] / {path}
+        //       ^---------------------------^   !>
+        let Some((repo_type, rest)) = uri.strip_prefix("hf://").and_then(|s| s.split_once('/'))
+        else {
+            polars_bail!(ComputeError: "invalid Hugging Face path: {}", uri);
+        };
+        let Some(repo_type) = HFRepoType::from_path_segment(repo_type) else {
+            polars_bail!(ComputeError: "invalid Hugging Face path: {}: must start with hf://datasets/, hf://spaces/ or hf://buckets/", uri);
+        };
+
         let Some(this) = (|| {
-            // hf:// [datasets | spaces] / {username} / {reponame} @ {revision} / {path from root}
-            //       !>
-            if !uri.starts_with("hf://") {
+            let uri = rest;
+
+            // {namespace} / {name} [@ {revision}] / {path}
+            // ^---------------------------------^   !>
+            let i = memchr::memchr(b'/', uri.as_bytes())?;
+            // The namespace and the name are not empty.
+            if i == 0 || matches!(uri.as_bytes().get(1 + i), Some(b'/' | b'@')) {
                 return None;
             }
-            let uri = &uri[5..];
-
-            // [datasets | spaces] / {username} / {reponame} @ {revision} / {path from root}
-            // ^-----------------^   !>
-            let i = memchr::memchr(b'/', uri.as_bytes())?;
-            let bucket = uri.get(..i)?.to_string();
-            let uri = uri.get(1 + i..)?;
-
-            // {username} / {reponame} @ {revision} / {path from root}
-            // ^----------------------------------^   !>
-            let i = memchr::memchr(b'/', uri.as_bytes())?;
             let i = {
                 // Also handle if they just give the repository, i.e.:
                 // hf:// [datasets | spaces] / {username} / {reponame} @ {revision}
@@ -110,20 +151,22 @@ impl HFPathParts {
             let repository = uri.get(..i)?;
             let uri = uri.get(1 + i..).unwrap_or("");
 
-            let (repository, revision) =
-                if let Some(i) = memchr::memchr(b'@', repository.as_bytes()) {
-                    (repository[..i].to_string(), repository[1 + i..].to_string())
-                } else {
-                    // No @revision in uri, default to `main`
-                    (repository.to_string(), "main".to_string())
-                };
+            let (repository, revision) = if repo_type == HFRepoType::Buckets {
+                // Buckets have no revisions. An `@` stays in `repository`, to raise below.
+                (repository.to_string(), String::new())
+            } else if let Some(i) = memchr::memchr(b'@', repository.as_bytes()) {
+                (repository[..i].to_string(), repository[1 + i..].to_string())
+            } else {
+                // No @revision in uri, default to `main`
+                (repository.to_string(), "main".to_string())
+            };
 
             // {path from root}
             // ^--------------^
             let path = uri.to_string();
 
             Some(HFPathParts {
-                bucket,
+                repo_type,
                 repository,
                 revision,
                 path,
@@ -132,9 +175,8 @@ impl HFPathParts {
             polars_bail!(ComputeError: "invalid Hugging Face path: {}", uri);
         };
 
-        const BUCKETS: [&str; 2] = ["datasets", "spaces"];
-        if !BUCKETS.contains(&this.bucket.as_str()) {
-            polars_bail!(ComputeError: "hugging face uri bucket must be one of {:?}, got {} instead.", BUCKETS, this.bucket);
+        if repo_type == HFRepoType::Buckets && this.repository.contains('@') {
+            polars_bail!(ComputeError: "invalid Hugging Face path: {}: buckets have no @revision", uri);
         }
 
         Ok(this)
@@ -218,8 +260,16 @@ impl GetPages<'_> {
     }
 }
 
+/// The download URL of an `hf://` file path.
+pub(super) fn hf_file_uri(path: &str) -> Option<String> {
+    let parts = HFPathParts::try_from_uri(path).ok()?;
+    let location = HFRepoLocation::new(parts.repo_type, &parts.repository, &parts.revision);
+    Some(location.get_file_uri(&parts.path))
+}
+
 pub(super) async fn expand_paths_hf(
     paths: &[PlRefPath],
+    hidden_file_prefix: &[PlSmallStr],
     check_directory_level: bool,
     cloud_options: &Option<CloudOptions>,
     glob: bool,
@@ -245,6 +295,14 @@ pub(super) async fn expand_paths_hf(
 
     let client = &client.build().unwrap();
 
+    // Matches the repository's own file name, before URL encoding.
+    let is_hidden = |rel_path: &str| {
+        let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        hidden_file_prefix
+            .iter()
+            .any(|p| name.starts_with(p.as_str()))
+    };
+
     let mut out_paths = vec![];
     let mut hive_idx_tracker = HiveIdxTracker {
         idx: usize::MAX,
@@ -255,7 +313,7 @@ pub(super) async fn expand_paths_hf(
     for (path_idx, path) in paths.iter().enumerate() {
         let path_parts = &HFPathParts::try_from_uri(path.as_str())?;
         let repo_location = &HFRepoLocation::new(
-            &path_parts.bucket,
+            path_parts.repo_type,
             &path_parts.repository,
             &path_parts.revision,
         );
@@ -274,7 +332,10 @@ pub(super) async fn expand_paths_hf(
 
         let file_uri = repo_location.get_file_uri(rel_path);
 
-        if !path_parts.path.ends_with("/") && expansion.is_none() {
+        // A path to the root or ending in `/` is a directory.
+        let may_be_file =
+            !path_parts.path.is_empty() && !path_parts.path.ends_with("/") && expansion.is_none();
+        if may_be_file {
             // Confirm that this is a file using a HEAD request.
             if with_concurrency_budget(1, || async {
                 client.head(&file_uri).send().await.map_err(to_compute_err)
@@ -284,12 +345,20 @@ pub(super) async fn expand_paths_hf(
                 == 200
             {
                 hive_idx_tracker.update(0, path_idx)?;
-                out_paths.push(PlRefPath::new(file_uri));
+                if !is_hidden(rel_path) {
+                    out_paths.push(PlRefPath::new(file_uri));
+                }
                 continue;
             }
         }
 
-        hive_idx_tracker.update(file_uri.len(), path_idx)?;
+        // A glob parses hive parts from the whole path, as for other sources.
+        let hive_idx = if expansion.is_some() {
+            0
+        } else {
+            file_uri.len()
+        };
+        hive_idx_tracker.update(hive_idx, path_idx)?;
 
         let uri = format!("{}?recursive=true", repo_location.get_api_uri(&prefix));
         let mut gp = GetPages {
@@ -298,12 +367,24 @@ pub(super) async fn expand_paths_hf(
         };
 
         let sort_start_idx = out_paths.len();
+        // A bucket lists by string prefix: `dir` also lists `dir-other/` and `dir_1.parquet`.
+        let dir_prefix = (expansion.is_none() && !prefix.is_empty())
+            .then(|| format!("{}/", prefix.trim_end_matches('/')));
+        let mut listed_any = false;
 
         while let Some(bytes) = gp.next().await {
             let bytes = bytes?;
             let response: Vec<HFAPIResponse> = decode_json_response(bytes.as_ref())?;
 
             for entry in response {
+                if dir_prefix
+                    .as_deref()
+                    .is_some_and(|dir| !entry.path.starts_with(dir))
+                {
+                    continue;
+                }
+                listed_any = true;
+
                 // Only include files with size > 0
                 if entry.is_file() && entry.size > 0 {
                     // If we have a glob pattern, filter by it; otherwise include all files
@@ -313,11 +394,16 @@ pub(super) async fn expand_paths_hf(
                         true
                     };
 
-                    if matches {
+                    if matches && !is_hidden(&entry.path) {
                         out_paths.push(PlRefPath::new(repo_location.get_file_uri(&entry.path)));
                     }
                 }
             }
+        }
+
+        // A bucket lists a missing path as empty, where a repository returns an error.
+        if dir_prefix.is_some() && !listed_any {
+            polars_bail!(ComputeError: "Hugging Face path not found: {}", path.as_str());
         }
 
         if let Some(mut_slice) = out_paths.get_mut(sort_start_idx..) {
@@ -332,11 +418,11 @@ mod tests {
 
     #[test]
     fn test_hf_path_from_uri() {
-        use super::HFPathParts;
+        use super::{HFPathParts, HFRepoType};
 
         let uri = "hf://datasets/pola-rs/polars/README.md";
         let expect = HFPathParts {
-            bucket: "datasets".into(),
+            repo_type: HFRepoType::Datasets,
             repository: "pola-rs/polars".into(),
             revision: "main".into(),
             path: "README.md".into(),
@@ -346,7 +432,7 @@ mod tests {
 
         let uri = "hf://spaces/pola-rs/polars@~parquet/";
         let expect = HFPathParts {
-            bucket: "spaces".into(),
+            repo_type: HFRepoType::Spaces,
             repository: "pola-rs/polars".into(),
             revision: "~parquet".into(),
             path: "".into(),
@@ -356,7 +442,7 @@ mod tests {
 
         let uri = "hf://spaces/pola-rs/polars@~parquet";
         let expect = HFPathParts {
-            bucket: "spaces".into(),
+            repo_type: HFRepoType::Spaces,
             repository: "pola-rs/polars".into(),
             revision: "~parquet".into(),
             path: "".into(),
@@ -373,7 +459,10 @@ mod tests {
             "hf:////",
             "hf://datasets/a",
             "hf://datasets/a/",
-            "hf://bucket/a/b/c", // Invalid bucket name
+            "hf://bucket/a/b/c", // Invalid repo type
+            "hf://buckets//name/file",
+            "hf://buckets/ns//file",
+            "hf://datasets/ns/@v1/file",
         ] {
             let out = HFPathParts::try_from_uri(uri);
             if out.is_err() {
@@ -381,6 +470,82 @@ mod tests {
             }
             panic!("expected err result for uri {uri} instead of {out:?}");
         }
+    }
+
+    #[test]
+    fn test_hf_bucket_path_from_uri() {
+        use super::{HFPathParts, HFRepoType};
+
+        // Bucket URI with a path.
+        let uri = "hf://buckets/davanstrien/polars-hf-wheels/smoke-test-full/filtered.parquet";
+        let expect = HFPathParts {
+            repo_type: HFRepoType::Buckets,
+            repository: "davanstrien/polars-hf-wheels".into(),
+            revision: "".into(),
+            path: "smoke-test-full/filtered.parquet".into(),
+        };
+        assert_eq!(HFPathParts::try_from_uri(uri).unwrap(), expect);
+
+        // Bucket URI without a path.
+        let uri = "hf://buckets/ns/name";
+        let expect = HFPathParts {
+            repo_type: HFRepoType::Buckets,
+            repository: "ns/name".into(),
+            revision: "".into(),
+            path: "".into(),
+        };
+        assert_eq!(HFPathParts::try_from_uri(uri).unwrap(), expect);
+
+        // Bucket URI with trailing slash and no path.
+        let uri = "hf://buckets/ns/name/";
+        let expect = HFPathParts {
+            repo_type: HFRepoType::Buckets,
+            repository: "ns/name".into(),
+            revision: "".into(),
+            path: "".into(),
+        };
+        assert_eq!(HFPathParts::try_from_uri(uri).unwrap(), expect);
+
+        // `@revision` is not allowed for buckets.
+        for uri in [
+            "hf://buckets/ns/name@v1/file",
+            "hf://buckets/ns/name@main/file",
+            "hf://buckets/ns/name@main",
+            "hf://buckets/ns@v1/name/file",
+        ] {
+            let out = HFPathParts::try_from_uri(uri);
+            assert!(out.is_err(), "expected err for uri {uri}, got {out:?}");
+        }
+    }
+
+    #[test]
+    fn test_hf_bucket_url_formation() {
+        use super::{HFRepoLocation, HFRepoType};
+
+        // Buckets omit the `/{revision}/` segment in both the API and resolve URLs.
+        let loc = HFRepoLocation::new(HFRepoType::Buckets, "ns/name", "");
+        assert_eq!(
+            loc.api_base_path,
+            "https://huggingface.co/api/buckets/ns/name/tree/"
+        );
+        assert_eq!(
+            loc.download_base_path,
+            "https://huggingface.co/buckets/ns/name/resolve/"
+        );
+
+        // File URI: path is appended directly to the resolve base.
+        let file_uri = loc.get_file_uri("smoke-test-full/filtered.parquet");
+        assert_eq!(
+            file_uri,
+            "https://huggingface.co/buckets/ns/name/resolve/smoke-test-full/filtered.parquet"
+        );
+
+        // API URI for a directory prefix.
+        let api_uri = loc.get_api_uri("smoke-test-full");
+        assert_eq!(
+            api_uri,
+            "https://huggingface.co/api/buckets/ns/name/tree/smoke-test-full"
+        );
     }
 
     #[test]
@@ -410,9 +575,9 @@ mod tests {
         // Slashes must remain for correct rate limit classification by HF Hub.
         // Special chars (spaces, colons) must be encoded for file downloads to work.
         // See: https://github.com/pola-rs/polars/issues/25389
-        use super::HFRepoLocation;
+        use super::{HFRepoLocation, HFRepoType};
 
-        let loc = HFRepoLocation::new("datasets", "HuggingFaceFW/fineweb-2", "main");
+        let loc = HFRepoLocation::new(HFRepoType::Datasets, "HuggingFaceFW/fineweb-2", "main");
 
         // Check base paths don't encode slashes
         assert_eq!(
@@ -450,7 +615,7 @@ mod tests {
 
         // Check that revision slashes ARE encoded (they're part of the revision name)
         // e.g. "refs/convert/parquet" -> "refs%2Fconvert%2Fparquet"
-        let loc = HFRepoLocation::new("datasets", "user/repo", "refs/convert/parquet");
+        let loc = HFRepoLocation::new(HFRepoType::Datasets, "user/repo", "refs/convert/parquet");
         assert_eq!(
             loc.api_base_path,
             "https://huggingface.co/api/datasets/user/repo/tree/refs%2Fconvert%2Fparquet/"

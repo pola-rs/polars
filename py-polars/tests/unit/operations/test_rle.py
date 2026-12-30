@@ -1,3 +1,7 @@
+import io
+
+import pytest
+
 import polars as pl
 from polars.testing.asserts.frame import assert_frame_equal
 
@@ -31,6 +35,15 @@ def test_rle_id() -> None:
 
     result_series = lf.collect().to_series().rle_id()
     assert_frame_equal(result_series.to_frame(), expected.collect())
+
+
+@pytest.mark.parametrize("fmt", ["parquet", "ipc"])
+def test_rle_sink(fmt: str) -> None:
+    lf = pl.LazyFrame({"a": [1, 1, 2, 2, 2, 3]}).select(pl.col("a").rle())
+    buf = io.BytesIO()
+    getattr(lf, f"sink_{fmt}")(buf)
+    buf.seek(0)
+    assert_frame_equal(getattr(pl, f"read_{fmt}")(buf), lf.collect())
 
 
 def test_empty_rle_21787() -> None:

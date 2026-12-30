@@ -100,7 +100,7 @@ fn array_get_impl(
             } else {
                 Ok(Series::full_null(
                     ca.name().clone(),
-                    ca.len(),
+                    index.len(),
                     ca.inner_dtype(),
                 ))
             }

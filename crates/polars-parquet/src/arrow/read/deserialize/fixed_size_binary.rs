@@ -8,6 +8,7 @@ use polars_arrow::types::{
     Bytes12Alignment4, Bytes16Alignment16, Bytes32Alignment16,
 };
 use polars_buffer::{Buffer, SharedStorage};
+use polars_error::PolarsResult;
 
 use super::Filter;
 use super::dictionary_encoded::append_validity;
@@ -549,7 +550,7 @@ impl Decoder for BinaryDecoder {
         &self,
         _dict: &Self::Dict,
         _predicate: &PredicateFilter,
-    ) -> ParquetResult<Bitmap> {
+    ) -> PolarsResult<Bitmap> {
         // Dispatch to this codepath disabled from crates/polars-stream/src/nodes/io_sources/parquet/init.rs
         //
         // This would panic attempting to create a polars DataType::Binary Series from a
@@ -646,10 +647,12 @@ impl Decoder for BinaryDecoder {
     ) -> ParquetResult<()> {
         if value.is_null() {
             decoded.extend_nulls(length);
+            return Ok(());
         }
 
         let value = value.as_binary().unwrap();
         assert_eq!(value.len(), decoded.0.size());
+        decoded.1.extend_constant(length, true);
         match &mut decoded.0 {
             FSBVec::Size1(v) => {
                 v.extend_constant(length, <_>::from_unaligned(value.try_into().unwrap()))

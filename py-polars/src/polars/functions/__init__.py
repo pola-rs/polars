@@ -21,6 +21,7 @@ from polars.functions.as_datatype import (
     format,
     list,
     struct,
+    union_value,
 )
 from polars.functions.as_datatype import date_ as date
 from polars.functions.as_datatype import datetime_ as datetime
@@ -45,6 +46,7 @@ from polars.functions.lazy import (
     cum_count,
     cum_fold,
     cum_reduce,
+    date_diff,
     element,
     exclude,
     explain_all,
@@ -148,6 +150,7 @@ __all__ = [
     "cum_fold",
     "cum_reduce",
     "date",  # named date_, see import above
+    "date_diff",
     "datetime",  # named datetime_, see import above
     "duration",
     "exclude",
@@ -182,6 +185,7 @@ __all__ = [
     "set_random_seed",
     "std",
     "struct",
+    "union_value",
     "tail",
     "time",
     "var",

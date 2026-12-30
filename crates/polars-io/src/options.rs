@@ -1,4 +1,6 @@
-use polars_core::schema::SchemaRef;
+use std::sync::Arc;
+
+use polars_core::schema::Schema;
 use polars_error::{PolarsError, PolarsResult};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
@@ -23,7 +25,7 @@ pub struct HiveOptions {
     /// a DSL / IR plan.
     pub enabled: Option<bool>,
     pub hive_start_idx: usize,
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub try_parse_dates: bool,
 }
 

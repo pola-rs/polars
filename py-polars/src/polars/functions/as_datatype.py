@@ -10,7 +10,7 @@ from polars._utils.parse import (
 )
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.wrap import wrap_expr
-from polars.datatypes import Date, Struct, Time
+from polars.datatypes import Date, Struct, Time, parse_into_datatype_expr
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
     import polars._plr as plr
@@ -20,8 +20,15 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from typing import Literal
 
+    import polars as pl
     from polars import Expr, Series
-    from polars._typing import Ambiguous, IntoExpr, SchemaDict, TimeUnit
+    from polars._typing import (
+        Ambiguous,
+        IntoExpr,
+        PolarsDataType,
+        SchemaDict,
+        TimeUnit,
+    )
 
 
 def datetime_(
@@ -250,7 +257,7 @@ def time_(
     Returns
     -------
     Expr
-        Expression of data type :class:`Date`.
+        Expression of data type :class:`Time`.
 
     Examples
     --------
@@ -332,6 +339,11 @@ def duration(
     23 hours or 25 hours depending on Daylight Savings Time.
     For non-fixed durations such as "calendar month" or "calendar day",
     please use :meth:`polars.Expr.dt.offset_by` instead.
+
+    Integer components are combined exactly, and float components with float
+    precision; their sum is then truncated (towards zero) to `time_unit`. Totals that
+    do not fit into `time_unit`, or are not finite, are null (integer inputs that do
+    not fit into Int64 raise an error).
 
     Examples
     --------
@@ -786,6 +798,65 @@ def struct(
         return expr
 
 
+def union_value(
+    name: str,
+    value: IntoExpr,
+    dtype: PolarsDataType | pl.DataTypeExpr | None = None,
+) -> Expr:
+    """
+    Build a union in which every row holds `value` as the variant `name`.
+
+    .. warning::
+        This functionality is considered **unstable**. It may be changed at any
+        point without it being considered a breaking change.
+
+    .. engine-support:: in-memory, streaming
+
+    Parameters
+    ----------
+    name
+        The name of the variant.
+    value
+        The value of the variant. Strings are parsed as literals, not as column
+        names.
+    dtype
+        The :class:`Union` data type of the result, which must have the variant
+        `name`. By default, the result is a union whose only variant is `name`,
+        with the data type of `value`.
+
+    Notes
+    -----
+    With `dtype`, the value must have the variant's data type, or be null or a
+    literal such as `1`, which takes the variant's data type. Cast other values
+    first. Without it, a literal such as `1` takes its default data type, as in
+    :func:`lit`. A null value gives a null row.
+
+    To mix variants, for example with :func:`when`, pass the full `dtype` to each
+    constructor, or cast each one to it before combining them.
+
+    Examples
+    --------
+    >>> pl.select(pl.union_value("i", 1)).to_series().dtype
+    Union({'i': Int32})
+
+    Pass the data type of the result to mix variants:
+
+    >>> dtype = pl.Union({"i": pl.Int64, "s": pl.String})
+    >>> df = pl.DataFrame({"x": [1, None, 3], "y": ["a", "b", "c"]})
+    >>> df.select(
+    ...     pl.when(pl.col("x").is_not_null())
+    ...     .then(pl.union_value("i", pl.col("x"), dtype))
+    ...     .otherwise(pl.union_value("s", pl.col("y"), dtype))
+    ... ).to_series().to_list()
+    [1, 'b', 3]
+    """
+    value_expr = parse_into_expression(value, str_as_lit=True)
+    dtype_expr = (
+        None if dtype is None else parse_into_datatype_expr(dtype)._pydatatype_expr
+    )
+    return wrap_expr(value_expr.union_value(name, dtype_expr))
+
+
 def concat_str(
     exprs: IntoExpr | Iterable[IntoExpr],
     *more_exprs: IntoExpr,
@@ -864,6 +935,18 @@ def format(f_string: str, *args: IntoExpr) -> Expr:
 
         If you wish to use the characters `{}` literally you must escape them
         by doubling, e.g. `'{{"json": 42}}'`.
+
+        A placeholder can end with a colon and a format specification, as in
+        Python's :meth:`str.format`, e.g. `{:.2f}`, `{0:>8}` or `{name:,}`.
+        This supports fill and alignment (`<`, `>`, `^`, `=`), the sign
+        (`+`, `-`, space), `#`, zero padding, the width, a thousands separator
+        (`,` or `_`), the precision and the format codes `s`, `b`, `c`, `d`,
+        `o`, `x`, `X`, `e`, `E`, `f`, `F`, `g`, `G` and `%`. Without a format
+        code, floats are written as when cast to a string. Decimals follow the
+        rules for floats, but are rounded exactly (half to even) for `f`, `F`
+        and `%`, and converted to floats for the other format codes. Other
+        data types, and any value with format code `s`, are cast to a string
+        first.
     args
         Expression(s) that fill the placeholders
 
@@ -907,6 +990,17 @@ def format(f_string: str, *args: IntoExpr) -> Expr:
     │ null │
     │ 3_6  │
     └──────┘
+    >>> df = pl.DataFrame({"name": ["apple", "kiwi"], "price": [1.5, 1234.125]})
+    >>> df.select(pl.format("{:<6}|{:>9,.2f}", "name", "price").alias("fmt"))
+    shape: (2, 1)
+    ┌──────────────────┐
+    │ fmt              │
+    │ ---              │
+    │ str              │
+    ╞══════════════════╡
+    │ apple |     1.50 │
+    │ kiwi  | 1,234.12 │
+    └──────────────────┘
     """
     exprs = [parse_into_expression(arg) for arg in args]
     return wrap_expr(plr.PyExpr.str_format(f_string, exprs))

@@ -154,9 +154,31 @@ pub fn get_supertype_with_options(
     fn inner(l: &DataType, r: &DataType, options: SuperTypeOptions) -> Option<DataType> {
         use DataType::*;
         if l == r {
+            // `l == r` holds for any two dynamic integers, so combine those properly.
+            if let (Unknown(UnknownKind::Int(a)), Unknown(UnknownKind::Int(b))) = (l, r) {
+                // Keep a value that needs the smallest integer type fitting both.
+                // For `x >= 0`, `-x - 1` fits in exactly the same signed types as `x`.
+                let v = match (a.is_negative(), b.is_negative()) {
+                    (false, false) => *a.max(b),
+                    (true, true) => *a.min(b),
+                    (true, false) => (*a).min(-b - 1),
+                    (false, true) => (*b).min(-a - 1),
+                };
+                return Some(Unknown(UnknownKind::Int(v)));
+            }
+
             return Some(l.clone());
         }
         match (l, r) {
+            // A union is only the supertype of `Null` and of the unions that widen to it.
+            #[cfg(feature = "dtype-union")]
+            (Union(_), _) | (_, Union(_)) => match (l.widens_to(r), r.widens_to(l)) {
+                (true, false) => Some(r.clone()),
+                (false, true) => Some(l.clone()),
+                // They only differ in the order of union variants.
+                (true, true) => Some(if cmp_variant_order(l, r).is_le() { l } else { r }.clone()),
+                (false, false) => None,
+            },
             #[cfg(feature = "dtype-i8")]
             (Int8, Boolean) => Some(Int8),
             //(Int8, Int8) => Some(Int8),
@@ -455,8 +477,8 @@ pub fn get_supertype_with_options(
             }
             #[cfg(feature = "dtype-struct")]
             (Struct(inner), right @ Unknown(UnknownKind::Float | UnknownKind::Int(_))) => {
-                match inner.first() {
-                    Some(inner) => get_supertype(&inner.dtype, right),
+                match inner.iter_values().next() {
+                    Some(inner) => get_supertype(inner, right),
                     None => None
                 }
             },
@@ -466,10 +488,9 @@ pub fn get_supertype_with_options(
             }
             #[cfg(feature = "dtype-struct")]
             (Struct(fields_a), rhs) if rhs.is_primitive_numeric() => {
-                let mut new_fields = Vec::with_capacity(fields_a.len());
-                for a in fields_a {
-                    let st = get_supertype(&a.dtype, rhs)?;
-                    new_fields.push(Field::new(a.name.clone(), st))
+                let mut new_fields = fields_a.clone();
+                for dtype in Arc::make_mut(&mut new_fields).iter_values_mut() {
+                    *dtype = get_supertype(dtype, rhs)?;
                 }
                 Some(Struct(new_fields))
             }
@@ -518,6 +539,7 @@ pub fn get_supertype_with_options(
                     },
                     // Materialize float to float
                     UnknownKind::Float | UnknownKind::Int(_) if dt.is_float() => Some(dt.clone()),
+                    UnknownKind::Float if dt.is_bool() => Some(Unknown(UnknownKind::Float)),
                     UnknownKind::Float if dt.is_integer() => {
                         if dt.is_known() {
                             Some(Float64)
@@ -534,28 +556,12 @@ pub fn get_supertype_with_options(
                     dynam if dt.is_null() => Some(Unknown(*dynam)),
                     // Find integers sizes
                     UnknownKind::Int(v) if dt.is_primitive_numeric() => {
-                        // Both dyn int
-                        if let Unknown(UnknownKind::Int(v_other)) = dt {
-                            // Take the maximum value to ensure we bubble up the required minimal size.
-                            Some(Unknown(UnknownKind::Int(std::cmp::max(*v, *v_other))))
-                        }
-                        // dyn int vs number
-                        else {
-                            let smallest_fitting_dtype = if dt.is_unsigned_integer() && !v.is_negative() {
-                                materialize_dyn_int_pos(*v).dtype()
-                            } else {
-                                materialize_smallest_dyn_int(*v).dtype()
-                            };
-                            match dt {
-                                UInt64 if smallest_fitting_dtype.is_signed_integer() => {
-                                    // Ensure we don't cast to float when dealing with dynamic literals
-                                    Some(Int64)
-                                },
-                                _ => {
-                                    get_supertype(dt, &smallest_fitting_dtype)
-                                }
-                            }
-                        }
+                        let smallest_fitting_dtype = if dt.is_unsigned_integer() && !v.is_negative() {
+                            materialize_dyn_int_pos(*v).dtype()
+                        } else {
+                            materialize_smallest_dyn_int(*v).dtype()
+                        };
+                        get_supertype(dt, &smallest_fitting_dtype)
                     }
                     UnknownKind::Int(v) if dt.is_bool() => {
                         let int_dtype = materialize_dyn_int(*v).dtype();
@@ -590,8 +596,38 @@ where
         })
 }
 
+/// Orders two dtypes that widen to each other by the names of their first differently ordered
+/// union variants, so that their supertype doesn't depend on the operand order.
+#[cfg(feature = "dtype-union")]
+fn cmp_variant_order(l: &DataType, r: &DataType) -> std::cmp::Ordering {
+    use DataType as D;
+    let cmp_all = |l: &mut dyn Iterator<Item = &DataType>,
+                   r: &mut dyn Iterator<Item = &DataType>| {
+        l.zip(r)
+            .map(|(l, r)| cmp_variant_order(l, r))
+            .find(|o| o.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    match (l, r) {
+        (D::Union(l), D::Union(r)) => l
+            .iter_names()
+            .cmp(r.iter_names())
+            .then_with(|| cmp_all(&mut l.iter_values(), &mut r.iter_values())),
+        (D::List(l), D::List(r)) => cmp_variant_order(l, r),
+        #[cfg(feature = "dtype-array")]
+        (D::Array(l, _), D::Array(r, _)) => cmp_variant_order(l, r),
+        #[cfg(feature = "dtype-struct")]
+        (D::Struct(l), D::Struct(r)) => cmp_all(&mut l.iter_values(), &mut r.iter_values()),
+        #[cfg(feature = "dtype-map")]
+        (D::Map(lk, lv), D::Map(rk, rv)) => {
+            cmp_variant_order(lk, rk).then_with(|| cmp_variant_order(lv, rv))
+        },
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
 #[cfg(feature = "dtype-struct")]
-fn union_struct_fields(fields_a: &[Field], fields_b: &[Field]) -> Option<DataType> {
+fn union_struct_fields(fields_a: &Schema, fields_b: &Schema) -> Option<DataType> {
     let (longest, shortest) = {
         // if equal length we also take the lhs
         // so that the lhs determines the order of the fields
@@ -601,39 +637,38 @@ fn union_struct_fields(fields_a: &[Field], fields_b: &[Field]) -> Option<DataTyp
             (fields_b, fields_a)
         }
     };
-    let mut longest_map =
-        PlIndexMap::from_iter(longest.iter().map(|fld| (&fld.name, fld.dtype.clone())));
-    for field in shortest {
-        let dtype_longest = longest_map
-            .entry(&field.name)
-            .or_insert_with(|| field.dtype.clone());
-        if &field.dtype != dtype_longest {
-            let st = get_supertype(&field.dtype, dtype_longest)?;
-            *dtype_longest = st
+    let mut new_fields = longest.clone();
+    for (name, dtype) in shortest.iter() {
+        match new_fields.get_mut(name) {
+            Some(dtype_longest) => {
+                if dtype != dtype_longest {
+                    *dtype_longest = get_supertype(dtype, dtype_longest)?;
+                }
+            },
+            None => {
+                new_fields.with_column(name.clone(), dtype.clone());
+            },
         }
     }
-    let new_fields = longest_map
-        .into_iter()
-        .map(|(name, dtype)| Field::new(name.clone(), dtype))
-        .collect::<Vec<_>>();
-    Some(DataType::Struct(new_fields))
+    Some(DataType::Struct(new_fields.into()))
 }
 
 #[cfg(feature = "dtype-struct")]
-fn super_type_structs(fields_a: &[Field], fields_b: &[Field]) -> Option<DataType> {
-    if fields_a.len() != fields_b.len() {
-        union_struct_fields(fields_a, fields_b)
-    } else {
-        let mut new_fields = Vec::with_capacity(fields_a.len());
-        for (a, b) in fields_a.iter().zip(fields_b) {
-            if a.name != b.name {
-                return union_struct_fields(fields_a, fields_b);
-            }
-            let st = get_supertype(&a.dtype, &b.dtype)?;
-            new_fields.push(Field::new(a.name.clone(), st))
-        }
-        Some(DataType::Struct(new_fields))
+fn super_type_structs(fields_a: &Schema, fields_b: &Schema) -> Option<DataType> {
+    if fields_a.len() != fields_b.len()
+        || fields_a
+            .iter_names()
+            .zip(fields_b.iter_names())
+            .any(|(a, b)| a != b)
+    {
+        return union_struct_fields(fields_a, fields_b);
     }
+
+    let mut new_fields = fields_a.clone();
+    for (dtype, b) in new_fields.iter_values_mut().zip(fields_b.iter_values()) {
+        *dtype = get_supertype(dtype, b)?;
+    }
+    Some(DataType::Struct(Arc::new(new_fields)))
 }
 
 pub fn materialize_dyn_int(v: i128) -> AnyValue<'static> {
@@ -672,6 +707,9 @@ fn materialize_dyn_int_pos(v: i128) -> AnyValue<'static> {
         Some(v) => AnyValue::UInt32(v),
         None => match u64::try_from(v).ok() {
             Some(v) => AnyValue::UInt64(v),
+            #[cfg(feature = "dtype-u128")]
+            None => AnyValue::UInt128(v as u128),
+            #[cfg(not(feature = "dtype-u128"))]
             None => AnyValue::Null,
         },
     }
@@ -686,16 +724,7 @@ fn materialize_smallest_dyn_int(v: i128) -> AnyValue<'static> {
     if let Ok(v) = i16::try_from(v) {
         return AnyValue::Int16(v);
     }
-    match i32::try_from(v).ok() {
-        Some(v) => AnyValue::Int32(v),
-        None => match i64::try_from(v).ok() {
-            Some(v) => AnyValue::Int64(v),
-            None => match u64::try_from(v).ok() {
-                Some(v) => AnyValue::UInt64(v),
-                None => AnyValue::Null,
-            },
-        },
-    }
+    materialize_dyn_int(v)
 }
 
 pub fn merge_dtypes_many<I: IntoIterator<Item = D> + Clone, D: AsRef<DataType>>(

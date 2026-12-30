@@ -1,4 +1,6 @@
 //! Traits for miscellaneous operations on ChunkedArray
+#[cfg(feature = "dtype-union")]
+use polars_arrow::array::builder::{ShareStrategy, StaticArrayBuilder};
 use polars_arrow::offset::OffsetsBuffer;
 use polars_compute::rolling::QuantileMethod;
 
@@ -9,7 +11,7 @@ pub(crate) mod any_value;
 pub(crate) mod append;
 mod apply;
 #[cfg(feature = "approx_unique")]
-mod approx_n_unique;
+pub mod approx_n_unique;
 pub mod arity;
 pub mod binning;
 mod bit_repr;
@@ -47,6 +49,7 @@ pub mod zip;
 
 pub use bit_repr::reinterpret;
 pub use chunkops::_set_check_length;
+pub use explode::{explode_with_row_offsets, exploded_row_offsets};
 pub use nesting_utils::ChunkNestingUtils;
 #[cfg(feature = "serde-lazy")]
 use serde::{Deserialize, Serialize};
@@ -280,7 +283,7 @@ pub trait ChunkAgg<T> {
 
 /// Quantile and median aggregation.
 pub trait ChunkQuantile<T> {
-    /// Returns the mean value in the array.
+    /// Returns the median value in the array.
     /// Returns `None` if the array is empty or only contains null values.
     fn median(&self) -> Option<T> {
         None
@@ -406,13 +409,13 @@ pub trait ChunkSort<T: PolarsDataType> {
     #[allow(unused_variables)]
     fn sort_with(&self, options: SortOptions) -> ChunkedArray<T>;
 
-    /// Returned a sorted `ChunkedArray`.
+    /// Return a sorted `ChunkedArray`.
     fn sort(&self, descending: bool) -> ChunkedArray<T>;
 
     /// Retrieve the indexes needed to sort this array.
     fn arg_sort(&self, options: SortOptions) -> IdxCa;
 
-    /// Retrieve the indexes need to sort this and the other arrays.
+    /// Retrieve the indexes needed to sort this and the other arrays.
     #[allow(unused_variables)]
     fn arg_sort_multiple(
         &self,
@@ -453,7 +456,7 @@ impl FillNullStrategy {
 
 /// Replace None values with a value
 pub trait ChunkFillNullValue<T> {
-    /// Replace None values with a give value `T`.
+    /// Replace None values with a given value `T`.
     fn fill_null_with_values(&self, value: T) -> PolarsResult<Self>
     where
         Self: Sized;
@@ -597,6 +600,18 @@ impl ChunkExpandAtIndex<StructType> for StructChunked {
 
         // SAFETY: chunks are from self.
         unsafe { self.copy_with_chunks(vec![chunk]) }
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl ChunkExpandAtIndex<UnionType> for UnionChunked {
+    fn new_from_index(&self, index: usize, length: usize) -> UnionChunked {
+        let (chunk_idx, idx) = self.index_to_chunked_index(index);
+        let chunk = self.downcast_get(chunk_idx).unwrap();
+        let mut builder = LargeUnionArrayBuilder::new(chunk.dtype().clone());
+        builder.subslice_extend_each_repeated(chunk, idx, 1, length, ShareStrategy::Always);
+        // SAFETY: the chunk has the dtype of self.
+        unsafe { self.copy_with_chunks(vec![builder.freeze().boxed()]) }
     }
 }
 

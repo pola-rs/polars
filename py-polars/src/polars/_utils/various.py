@@ -69,9 +69,8 @@ if TYPE_CHECKING:
 
 
 # note: reversed views don't match as instances of MappingView
-if sys.version_info >= (3, 11):
-    _views: list[Reversible[Any]] = [{}.keys(), {}.values(), {}.items()]
-    _reverse_mapping_views = tuple(type(reversed(view)) for view in _views)
+_views: list[Reversible[Any]] = [{}.keys(), {}.values(), {}.items()]
+_reverse_mapping_views = tuple(type(reversed(view)) for view in _views)
 
 
 def _process_null_values(
@@ -85,12 +84,8 @@ def _process_null_values(
 
 def _is_generator(val: object | Iterator[T]) -> TypeIs[Iterator[T]]:
     return (
-        (isinstance(val, (Generator, Iterable)) and not isinstance(val, Sized))
-        or isinstance(val, MappingView)
-        or (
-            sys.version_info >= (3, 11) and isinstance(val, _reverse_mapping_views)  # pyrefly: ignore[unknown-name]
-        )
-    )
+        isinstance(val, (Generator, Iterable)) and not isinstance(val, Sized)
+    ) or isinstance(val, (MappingView, *_reverse_mapping_views))
 
 
 def _is_iterable_of(val: Iterable[object], eltype: type | tuple[type, ...]) -> bool:
@@ -593,16 +588,14 @@ def parse_percentiles(
     """
     Transforms raw percentiles into our preferred format, adding the 50th percentile.
 
-    Raises a ValueError if the percentile sequence is invalid
-    (e.g. outside the range [0, 1])
+    The percentiles get the checks that polars runs on any `quantile` fraction.
     """
-    if isinstance(percentiles, float):
-        percentiles = [percentiles]
-    elif percentiles is None:
+    from polars._utils.parse import parse_quantile_values
+
+    if percentiles is None:
         percentiles = []
-    if not all((0 <= p <= 1) for p in percentiles):
-        msg = "`percentiles` must all be in the range [0, 1]"
-        raise ValueError(msg)
+    else:
+        percentiles = parse_quantile_values(percentiles)
 
     sub_50_percentiles = sorted(p for p in percentiles if p < 0.5)
     at_or_above_50_percentiles = sorted(p for p in percentiles if p >= 0.5)
@@ -623,7 +616,7 @@ def re_escape(s: str) -> str:
     return re.sub(f"([{re_rust_metachars}])", r"\\\1", s)
 
 
-# Don't rename or move. This is used by polars cloud
+# Don't rename or move. This is used by polars nanook
 def display_dot_graph(
     *,
     dot: str,

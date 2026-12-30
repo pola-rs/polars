@@ -10,8 +10,5 @@ include = [
   { path = "config.local.toml", optional = true },
 ]
 
-[unstable]
-min-publish-age = true
-
 [registry]
 global-min-publish-age = "35 days"

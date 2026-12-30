@@ -10,9 +10,9 @@ use polars_error::{PolarsResult, feature_gated, polars_bail};
 use super::serde_expr;
 use crate::dsl::LazySerde;
 
-pub trait AnonymousColumnsUdf: ColumnsUdf {
-    fn as_column_udf(self: Arc<Self>) -> Arc<dyn ColumnsUdf>;
-    fn deep_clone(self: Arc<Self>) -> Arc<dyn AnonymousColumnsUdf>;
+pub trait AnonymousColumnsUdf: Send + Sync {
+    /// Returns the function to call, for an output dtype that `get_field` resolved earlier.
+    fn as_column_udf(self: Arc<Self>, output_dtype: &DataType) -> Arc<dyn ColumnsUdf>;
 
     fn try_serialize(&self, _buf: &mut Vec<u8>) -> PolarsResult<()> {
         polars_bail!(ComputeError: "serialization not supported for this 'opaque' function")
@@ -57,12 +57,6 @@ impl<T> SpecialEq<T> {
 
     pub fn into_inner(self) -> T {
         self.0
-    }
-}
-
-impl SpecialEq<Arc<dyn AnonymousColumnsUdf>> {
-    pub fn deep_clone(self) -> Self {
-        SpecialEq(self.0.deep_clone())
     }
 }
 
@@ -126,11 +120,8 @@ where
     F: Fn(&mut [Column]) -> PolarsResult<Column> + 'static + Send + Sync,
     DT: Fn(&Schema, &[Field]) -> PolarsResult<Field> + 'static + Send + Sync,
 {
-    fn as_column_udf(self: Arc<Self>) -> Arc<dyn ColumnsUdf> {
+    fn as_column_udf(self: Arc<Self>, _output_dtype: &DataType) -> Arc<dyn ColumnsUdf> {
         self as _
-    }
-    fn deep_clone(self: Arc<Self>) -> Arc<dyn AnonymousColumnsUdf> {
-        self
     }
 
     fn get_field(&self, input_schema: &Schema, fields: &[Field]) -> PolarsResult<Field> {

@@ -224,7 +224,7 @@ impl<T: ViewType + ?Sized> MutableBinaryViewArray<T> {
         if len <= View::MAX_INLINE_SIZE {
             self.views.push(v);
         } else {
-            // Do no mix use of push_view and push_value_ignore_validity -
+            // Do not mix use of push_view and push_value_ignore_validity -
             // it causes fragmentation.
             self.finish_in_progress();
 
@@ -297,6 +297,7 @@ impl<T: ViewType + ?Sized> MutableBinaryViewArray<T> {
     }
 
     /// Get a [`View`] for a specific set of bytes.
+    #[inline]
     pub fn push_value_into_buffer(&mut self, bytes: &[u8]) -> View {
         assert!(bytes.len() <= u32::MAX as usize);
 
@@ -353,22 +354,20 @@ impl<T: ViewType + ?Sized> MutableBinaryViewArray<T> {
     }
 
     pub fn extend_constant<V: AsRef<T>>(&mut self, additional: usize, value: Option<V>) {
-        if value.is_none() && self.validity.is_none() {
-            self.init_validity(false);
-        }
+        let Some(bytes) = value else {
+            return self.extend_null(additional);
+        };
 
         if let Some(validity) = &mut self.validity {
-            validity.extend_constant(additional, value.is_some())
+            validity.extend_constant(additional, true)
         }
 
         // Push and pop to get the properly encoded value.
         // For long string this leads to a dictionary encoding,
         // as we push the string only once in the buffers
-        if let Some(bytes) = value {
-            let view = self.push_value_into_buffer(bytes.as_ref().to_bytes());
-            self.views.extend(std::iter::repeat_n(view, additional));
-            self.total_bytes_len += view.length as usize * additional;
-        }
+        let view = self.push_value_into_buffer(bytes.as_ref().to_bytes());
+        self.views.extend(std::iter::repeat_n(view, additional));
+        self.total_bytes_len += view.length as usize * additional;
     }
 
     impl_mutable_array_mut_validity!();

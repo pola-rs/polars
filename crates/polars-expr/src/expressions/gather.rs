@@ -1,9 +1,10 @@
+use polars_arrow::array::builder::{ArrayBuilder, ShareStrategy, make_builder};
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::arity::unary_elementwise_values;
 use polars_core::prelude::*;
+use polars_core::with_match_physical_integer_polars_type;
 use polars_ops::prelude::lst_get;
 use polars_ops::series::convert_and_bound_index;
-use polars_utils::index::ToIdx;
 
 use super::*;
 use crate::expressions::{AggState, AggregationContext, PhysicalExpr, UpdateGroups};
@@ -14,6 +15,70 @@ pub struct GatherExpr {
     pub(crate) expr: Expr,
     pub(crate) returns_scalar: bool,
     pub(crate) null_on_oob: bool,
+}
+
+/// Gathers `idx` from the lists of `ca` in one pass over all groups. Returns `None` if there is at
+/// most one group, there are nulls, an index is out of bounds or the values are nested or Object.
+fn gather_flat(ca: &ListChunked, idx: &ListChunked) -> Option<ListChunked> {
+    let physical = ca.inner_dtype().to_physical();
+    if ca.len() <= 1
+        || physical.is_nested()
+        || physical.is_object()
+        || ca.len() != idx.len()
+        || ca.has_nulls()
+        || idx.has_nulls()
+    {
+        return None;
+    }
+    let ca = ca.rechunk();
+    let idx = idx
+        .trim_lists_to_normalized_offsets()
+        .unwrap_or_else(|| idx.clone())
+        .rechunk()
+        .into_owned();
+    let idx_values = idx.get_inner();
+    let values = ca.get_inner();
+    if idx_values.has_nulls() || values.len() > IdxSize::MAX as usize {
+        return None;
+    }
+    let idx_values = idx_values.idx().unwrap().downcast_as_array().values();
+
+    let mut flat_idx = Vec::with_capacity(idx_values.len());
+    let mut has_empty = false;
+    for ((start, len), (idx_start, idx_len)) in ca
+        .downcast_as_array()
+        .offsets()
+        .offset_and_length_iter()
+        .zip(idx.downcast_as_array().offsets().offset_and_length_iter())
+    {
+        has_empty |= idx_len == 0;
+        let mut in_bounds = true;
+        flat_idx.extend(idx_values[idx_start..idx_start + idx_len].iter().map(|i| {
+            in_bounds &= *i < len as IdxSize;
+            (start as IdxSize).wrapping_add(*i)
+        }));
+        if !in_bounds {
+            return None;
+        }
+    }
+    let values = values.chunks()[0].as_ref();
+    let mut builder = make_builder(values.dtype());
+    builder.reserve(flat_idx.len());
+    // Copy long strings, so that the output doesn't keep all strings of the input in memory.
+    // SAFETY: every index is within its list, and the values keep their dtype.
+    let taken = unsafe {
+        builder.gather_extend(values, &flat_idx, ShareStrategy::Never);
+        Series::from_chunks_and_dtype_unchecked(
+            ca.name().clone(),
+            vec![builder.freeze()],
+            ca.inner_dtype(),
+        )
+    };
+    let mut out = idx.with_inner_values(&taken);
+    if !has_empty {
+        out.set_fast_explode();
+    }
+    Some(out)
 }
 
 impl PhysicalExpr for GatherExpr {
@@ -59,54 +124,74 @@ impl PhysicalExpr for GatherExpr {
         }
 
         // Cast the indices to
-        // - IdxSize, if the idx only contains positive integers.
-        // - Int64,   if the idx contains negative numbers.
-        // This may give false positives if there are masked out elements.
-        // With `null_on_oob`, the indices are not cast, as a cast could wrap a large index
-        // into the bounds.
+        // - IdxSize, if they all fit.
+        // - Int64,   if they all fit, e.g. if some are negative.
+        // Else they keep their type. Masked out elements may give a slower path.
         let idx = idx.aggregated_as_list();
         let idx = if self.null_on_oob {
             idx.into_owned()
         } else {
-            idx.apply_to_inner(&|s| match s.dtype() {
-                dtype if dtype == &IDX_DTYPE => Ok(s),
-                dtype if dtype.is_unsigned_integer() => {
-                    s.cast_with_options(&IDX_DTYPE, CastOptions::Strict)
-                },
-
-                dtype if dtype.is_signed_integer() => {
-                    let has_negative_integers = s.lt(0)?.any();
-                    if has_negative_integers && dtype == &DataType::Int64 {
-                        Ok(s)
-                    } else if has_negative_integers {
-                        s.cast_with_options(&DataType::Int64, CastOptions::Strict)
-                    } else {
-                        s.cast_with_options(&IDX_DTYPE, CastOptions::Overflowing)
-                    }
-                },
-                _ => polars_bail!(
+            idx.apply_to_inner(&|s| {
+                let dtype = s.dtype();
+                polars_ensure!(
+                    dtype.is_integer(),
                     op = "gather/get",
-                    got = s.dtype(),
+                    got = dtype,
                     expected = "integer type"
-                ),
+                );
+                if dtype == &IDX_DTYPE {
+                    return Ok(s);
+                }
+                // The range is checked first, so the casts don't wrap. Only scan for the
+                // bounds that the dtype doesn't already give.
+                let dtype_max = dtype.max()?.value().extract::<u128>().unwrap();
+                let has_negative = match dtype {
+                    #[cfg(feature = "dtype-i8")]
+                    DataType::Int8 => s.i8()?.has_negative(),
+                    #[cfg(feature = "dtype-i16")]
+                    DataType::Int16 => s.i16()?.has_negative(),
+                    DataType::Int32 => s.i32()?.has_negative(),
+                    DataType::Int64 => s.i64()?.has_negative(),
+                    #[cfg(feature = "dtype-i128")]
+                    DataType::Int128 => s.i128()?.has_negative(),
+                    _ => false,
+                };
+                if !has_negative {
+                    let max = if dtype_max <= IdxSize::MAX as u128 {
+                        dtype_max
+                    } else {
+                        s.max::<u128>()?.unwrap_or(0)
+                    };
+                    return if max <= IdxSize::MAX as u128 {
+                        s.cast_with_options(&IDX_DTYPE, CastOptions::Overflowing)
+                    } else if max <= i64::MAX as u128 {
+                        s.cast_with_options(&DataType::Int64, CastOptions::Overflowing)
+                    } else {
+                        Ok(s)
+                    };
+                }
+                let fits_i64 = dtype_max <= i64::MAX as u128
+                    || with_match_physical_integer_polars_type!(dtype, |$T| {
+                        let ca: &ChunkedArray<$T> = s.as_ref().as_ref();
+                        ca.min_max().is_some_and(|(min, max)| {
+                            i64::try_from(min).is_ok() && i64::try_from(max).is_ok()
+                        })
+                    });
+                if fits_i64 {
+                    s.cast_with_options(&DataType::Int64, CastOptions::Overflowing)
+                } else {
+                    Ok(s)
+                }
             })?
         };
 
-        let taken = if self.null_on_oob {
-            ac_list
-                .amortized_iter()
-                .zip(idx.amortized_iter())
-                .map(|(s, idx)| {
-                    let s = s?;
-                    let idx = convert_and_bound_index(idx?.as_ref(), s.as_ref().len(), true);
-                    Some(idx.and_then(|idx| s.as_ref().take(&idx)))
-                })
-                .map(|opt_res| opt_res.transpose())
-                .collect::<PolarsResult<ListChunked>>()?
-                .with_name(ac.get_values().name().clone())
-        } else if idx.inner_dtype() == &IDX_DTYPE {
-            // Fast path: all indices are positive.
-
+        let taken = if !self.null_on_oob
+            && idx.inner_dtype() == &IDX_DTYPE
+            && let Some(taken) = gather_flat(&ac_list, &idx)
+        {
+            taken.with_name(ac.get_values().name().clone())
+        } else if !self.null_on_oob && idx.inner_dtype() == &IDX_DTYPE {
+            // All indices are positive.
             ac_list
                 .amortized_iter()
                 .zip(idx.amortized_iter())
@@ -114,10 +199,8 @@ impl PhysicalExpr for GatherExpr {
                 .map(|opt_res| opt_res.transpose())
                 .collect::<PolarsResult<ListChunked>>()?
                 .with_name(ac.get_values().name().clone())
-        } else {
-            // Slower path: some indices may be negative.
-            assert!(idx.inner_dtype() == &DataType::Int64);
-
+        } else if !self.null_on_oob && idx.inner_dtype() == &DataType::Int64 {
+            // Slower path: some indices are negative.
             ac_list
                 .amortized_iter()
                 .zip(idx.amortized_iter())
@@ -125,9 +208,26 @@ impl PhysicalExpr for GatherExpr {
                     let s = s?;
                     let idx = idx?;
                     let idx = idx.as_ref().i64().unwrap();
-                    let target_len = s.as_ref().len() as u64;
-                    let idx = unary_elementwise_values(idx, |v| v.to_idx(target_len));
+                    let len = s.as_ref().len() as i64;
+                    // An index that is out of bounds becomes `len`, so `take` raises.
+                    let idx = unary_elementwise_values(idx, |v| {
+                        let v = if v < 0 { v + len } else { v };
+                        (if (0..len).contains(&v) { v } else { len }) as IdxSize
+                    });
                     Some(s.as_ref().take(&idx))
+                })
+                .map(|opt_res| opt_res.transpose())
+                .collect::<PolarsResult<ListChunked>>()?
+                .with_name(ac.get_values().name().clone())
+        } else {
+            ac_list
+                .amortized_iter()
+                .zip(idx.amortized_iter())
+                .map(|(s, idx)| {
+                    let s = s?;
+                    let idx =
+                        convert_and_bound_index(idx?.as_ref(), s.as_ref().len(), self.null_on_oob);
+                    Some(idx.and_then(|idx| s.as_ref().take(&idx)))
                 })
                 .map(|opt_res| opt_res.transpose())
                 .collect::<PolarsResult<ListChunked>>()?

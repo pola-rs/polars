@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 #[cfg(feature = "dynamic_group_by")]
 use polars_defs::time::group_by::dynamic_boundary_dtype;
+use polars_utils::slice_enum::Slice;
 
 use super::*;
 
@@ -58,7 +59,7 @@ impl<'a> IRBuilder<'a> {
     pub fn add_expr(&mut self, expr: Expr) -> PolarsResult<ExprIR> {
         let schema = self.lp_arena.get(self.root).schema(self.lp_arena);
         let mut ctx = ExprToIRContext::new(self.expr_arena, &schema);
-        to_expr_ir(expr, &mut ctx)
+        to_expr_ir(&expr, &mut ctx)
     }
 
     pub fn project(self, exprs: Vec<ExprIR>, options: ProjectionOptions) -> Self {
@@ -98,16 +99,10 @@ impl<'a> IRBuilder<'a> {
             Ok(self)
         } else {
             let input_schema = self.schema();
-            let mut count = 0;
-            let schema = names
-                .map(|name| {
-                    let dtype = input_schema.try_get(name)?;
-                    count += 1;
-                    Ok(Field::new(name.clone(), dtype.clone()))
-                })
-                .collect::<PolarsResult<Schema>>()?;
-
-            polars_ensure!(count == schema.len(), Duplicate: "found duplicate columns");
+            let schema = Schema::try_from_iter_check_duplicates(names.map(|name| {
+                let dtype = input_schema.try_get(name)?;
+                Ok(Field::new(name.clone(), dtype.clone()))
+            }))?;
 
             let lp = IR::SimpleProjection {
                 input: self.root,
@@ -130,17 +125,11 @@ impl<'a> IRBuilder<'a> {
             Ok(self)
         } else {
             let input_schema = self.schema();
-            let mut count = 0;
-            let schema = names
-                .map(|name| {
-                    let name: PlSmallStr = name.into();
-                    let dtype = input_schema.try_get(name.as_str())?;
-                    count += 1;
-                    Ok(Field::new(name, dtype.clone()))
-                })
-                .collect::<PolarsResult<Schema>>()?;
-
-            polars_ensure!(count == schema.len(), Duplicate: "found duplicate columns");
+            let schema = Schema::try_from_iter_check_duplicates(names.map(|name| {
+                let name: PlSmallStr = name.into();
+                let dtype = input_schema.try_get(name.as_str())?;
+                Ok(Field::new(name, dtype.clone()))
+            }))?;
 
             let lp = IR::SimpleProjection {
                 input: self.root,
@@ -181,13 +170,13 @@ impl<'a> IRBuilder<'a> {
     pub fn sort(
         self,
         by_column: Vec<ExprIR>,
-        slice: Option<(i64, usize)>,
+        slice: Option<Slice>,
         sort_options: SortMultipleOptions,
     ) -> Self {
         let ir = IR::Sort {
             input: self.root,
             by_column,
-            slice: slice.map(|t| (t.0, t.1, None)),
+            slice: slice.map(|slice| (slice, None)),
             sort_options,
         };
         let node = self.lp_arena.add(ir);
@@ -206,7 +195,7 @@ impl<'a> IRBuilder<'a> {
         }
     }
 
-    pub fn schema(&'a self) -> Cow<'a, SchemaRef> {
+    pub fn schema(&'a self) -> Cow<'a, Arc<Schema>> {
         self.lp_arena.get(self.root).schema(self.lp_arena)
     }
 

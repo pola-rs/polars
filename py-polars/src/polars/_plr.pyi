@@ -1,10 +1,12 @@
 from builtins import list as pylist
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 from typing import Any, Literal, TypeAlias, overload
 
 from numpy.typing import NDArray
 
-from polars._typing import ArrowSchemaExportable
+from polars._typing import ArrowSchemaExportable, RowLineageColumns
+from polars.io.delta._sink import DeltaSinkState
 from polars.io.iceberg._sink import IcebergSinkState
 from polars.io.scan_options._options import ScanOptions
 from polars.lazyframe.resolver._resolver import LazyFrameResolver
@@ -53,7 +55,7 @@ StartBy: TypeAlias = Literal[
     "sunday",
 ]
 ClosedWindow: TypeAlias = Literal["left", "right", "both", "none"]
-RoundMode: TypeAlias = Literal["half_to_even", "half_away_from_zero"]
+RoundMode: TypeAlias = Literal["half_to_even", "half_away_from_zero", "to_zero"]
 CsvEncoding: TypeAlias = Literal["utf8", "utf8-lossy"]
 IpcCompression: TypeAlias = Literal["uncompressed", "lz4", "zstd"]
 JoinType: TypeAlias = Literal["inner", "left", "right", "full", "semi", "anti", "cross"]
@@ -71,6 +73,19 @@ QuantileMethod: TypeAlias = Literal[
 ApproxQuantileMethod: TypeAlias = Literal["auto", "kll", "req_lo", "req_hi", "req_both"]
 RankMethod: TypeAlias = Literal["min", "max", "average", "dense", "ordinal", "random"]
 Roll: TypeAlias = Literal["raise", "forward", "backward"]
+DateDiffUnit: TypeAlias = Literal[
+    "year",
+    "quarter",
+    "month",
+    "week",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
+    "nanosecond",
+]
 TimeUnit: TypeAlias = Literal["ns", "us", "ms"]
 UniqueKeepStrategy: TypeAlias = Literal["first", "last", "any", "none"]
 SearchSortedSide: TypeAlias = Literal["any", "left", "right"]
@@ -209,9 +224,7 @@ class PySeries:
     def mean(self) -> Any: ...
     def median(self) -> Any: ...
     def product(self) -> Any: ...
-    def quantile(
-        self, quantile: float | Sequence[float], interpolation: QuantileMethod
-    ) -> Any: ...
+    def quantile(self, quantile: PySeries, interpolation: QuantileMethod) -> Any: ...
     def std(self, ddof: int) -> Any: ...
     def var(self, ddof: int) -> Any: ...
     def sum(self) -> Any: ...
@@ -509,7 +522,9 @@ class PySeries:
     @staticmethod
     def new_opt_f64(name: str, obj: Any, strict: bool) -> PySeries: ...
     @staticmethod
-    def new_from_any_values(name: str, values: Any, strict: bool) -> PySeries: ...
+    def new_from_any_values(
+        name: str, values: Any, strict: bool, time_unit: TimeUnit | None = None
+    ) -> PySeries: ...
     @staticmethod
     def new_from_any_values_and_dtype(
         name: str, values: Any, dtype: DataType, strict: bool
@@ -569,6 +584,9 @@ class PySeries:
     # interop
     def to_numpy(self, writable: bool, allow_copy: bool) -> Any: ...
     def to_numpy_view(self) -> Any | None: ...
+    def to_numpy_masked(
+        self, writable: bool, allow_copy: bool
+    ) -> tuple[Any, Any | None]: ...
     @staticmethod
     def _import_decimal_from_iceberg_binary_repr(
         *, bytes_list: Sequence[bytes | None], precision: int, scale: int
@@ -595,6 +613,7 @@ class PyDataFrame:
     def sub_df(self, s: PyDataFrame) -> PyDataFrame: ...
     def mul_df(self, s: PyDataFrame) -> PyDataFrame: ...
     def div_df(self, s: PyDataFrame) -> PyDataFrame: ...
+    def floordiv_df(self, s: PyDataFrame) -> PyDataFrame: ...
     def rem_df(self, s: PyDataFrame) -> PyDataFrame: ...
     def sample_n(
         self,
@@ -704,6 +723,7 @@ class PyDataFrame:
     def from_rows(
         data: Sequence[PySeries],
         schema: Any | None,
+        strict: bool,
         infer_schema_length: int | None,
     ) -> PyDataFrame: ...
     @staticmethod
@@ -814,6 +834,12 @@ class PyDataFrame:
         writable: bool,
         allow_copy: bool,
     ) -> Any: ...
+    def to_numpy_masked(
+        self,
+        order: IndexOrder,
+        writable: bool,
+        allow_copy: bool,
+    ) -> tuple[Any, Any | None]: ...
 
 class PyLazyFrame:
     @staticmethod
@@ -832,6 +858,7 @@ class PyLazyFrame:
         include_file_paths: str | None,
         cloud_options: dict[str, Any] | None,
         credential_provider: Any | None,
+        extra_columns: Literal["ignore", "raise"] | None,
     ) -> PyLazyFrame: ...
     @staticmethod
     def new_from_csv(
@@ -879,6 +906,7 @@ class PyLazyFrame:
         parallel: Any,
         low_memory: bool,
         use_statistics: bool,
+        decryption: PyParquetDecryption | None,
     ) -> PyLazyFrame: ...
     @staticmethod
     def new_from_ipc(
@@ -913,6 +941,8 @@ class PyLazyFrame:
         schema: Any,
         scan_options: ScanOptions,
     ) -> PyLazyFrame: ...
+    @staticmethod
+    def _from_io_plugin_resolver(package: str, capsule: Any) -> PyLazyFrame: ...
     @staticmethod
     def scan_from_python_function_arrow_schema(
         schema: Any,
@@ -952,7 +982,9 @@ class PyLazyFrame:
     def describe_optimized_plan(self) -> str: ...
     def describe_plan_tree(self) -> str: ...
     def describe_optimized_plan_tree(self) -> str: ...
-    def _retained_parquet_footers(self) -> pylist[pylist[tuple[int, int]]]: ...
+    def _retained_parquet_footers(
+        self, columns: bool = False
+    ) -> pylist[pylist[tuple[int, int]]]: ...
     def to_dot(self, optimized: bool) -> str: ...
     def to_dot_streaming_phys(self, optimized: bool) -> str: ...
     def sort(
@@ -995,6 +1027,7 @@ class PyLazyFrame:
         data_page_size: int | None,
         metadata: KeyValueMetadata | None,
         arrow_schema: ArrowSchemaExportable | None = None,
+        encryption: PyParquetEncryption | None = None,
     ) -> PyLazyFrame: ...
     def sink_ipc(
         self,
@@ -1035,6 +1068,7 @@ class PyLazyFrame:
         check_extension: bool,
         sink_options: Any,
     ) -> PyLazyFrame: ...
+    def sink_memory(self, maintain_order: bool) -> PyLazyFrame: ...
     def sink_batches(
         self,
         function: Callable[[PyDataFrame], bool],
@@ -1042,6 +1076,7 @@ class PyLazyFrame:
         chunk_size: int | None,
     ) -> PyLazyFrame: ...
     def sink_iceberg(self, sink_state_obj: IcebergSinkState) -> PyLazyFrame: ...
+    def sink_delta(self, sink_state_obj: DeltaSinkState) -> PyLazyFrame: ...
     def filter(self, predicate: PyExpr) -> PyLazyFrame: ...
     def remove(self, predicate: PyExpr) -> PyLazyFrame: ...
     def select(self, exprs: Sequence[PyExpr]) -> PyLazyFrame: ...
@@ -1223,6 +1258,7 @@ class PyExpr:
     def __truediv__(self, rhs: PyExpr) -> PyExpr: ...
     def __mod__(self, rhs: PyExpr) -> PyExpr: ...
     def __floordiv__(self, rhs: PyExpr) -> PyExpr: ...
+    def trunc_div(self, rhs: PyExpr) -> PyExpr: ...
     def __neg__(self) -> PyExpr: ...
     def to_str(self) -> str: ...
     def eq(self, other: PyExpr) -> PyExpr: ...
@@ -1384,7 +1420,7 @@ class PyExpr:
     def approx_n_unique(self) -> PyExpr: ...
     def approx_quantile(
         self,
-        quantile: float | Sequence[float] | PyExpr,
+        quantile: PyExpr,
         method: ApproxQuantileMethod,
         error: float,
         use_formal_bound: bool,
@@ -1474,9 +1510,9 @@ class PyExpr:
         seed: int | None,
     ) -> PyExpr: ...
     def ewm_mean(
-        self, alpha: float, adjust: bool, min_periods: int, ignore_nulls: bool
+        self, alpha: float, adjust: bool, min_samples: int, ignore_nulls: bool
     ) -> PyExpr: ...
-    def ewm_sum(self, alpha: float, min_periods: int, ignore_nulls: bool) -> PyExpr: ...
+    def ewm_sum(self, alpha: float, min_samples: int, ignore_nulls: bool) -> PyExpr: ...
     def ewm_mean_by(self, times: PyExpr, half_life: str) -> PyExpr: ...
     def ewm_sum_by(self, times: PyExpr, half_life: str) -> PyExpr: ...
     def ewm_std(
@@ -1484,7 +1520,7 @@ class PyExpr:
         alpha: float,
         adjust: bool,
         bias: bool,
-        min_periods: int,
+        min_samples: int,
         ignore_nulls: bool,
     ) -> PyExpr: ...
     def ewm_var(
@@ -1492,7 +1528,7 @@ class PyExpr:
         alpha: float,
         adjust: bool,
         bias: bool,
-        min_periods: int,
+        min_samples: int,
         ignore_nulls: bool,
     ) -> PyExpr: ...
     def extend_constant(self, value: PyExpr, n: PyExpr) -> PyExpr: ...
@@ -1501,12 +1537,17 @@ class PyExpr:
     def is_empty(self, ignore_nulls: bool) -> PyExpr: ...
     def has_nulls(self) -> PyExpr: ...
     def log(self, base: PyExpr) -> PyExpr: ...
+    def ln(self) -> PyExpr: ...
+    def log2(self) -> PyExpr: ...
+    def log10(self) -> PyExpr: ...
     def log1p(self) -> PyExpr: ...
+    def x_log_y(self, y: PyExpr, base: float) -> PyExpr: ...
     def exp(self) -> PyExpr: ...
     def erf(self) -> PyExpr: ...
     def erfc(self) -> PyExpr: ...
     def entropy(self, base: float, normalize: bool) -> PyExpr: ...
     def hash(self, seed: int) -> PyExpr: ...
+    def mm3_hash(self) -> PyExpr: ...
     def set_sorted_flag(self, descending: bool, nulls_last: bool | None) -> PyExpr: ...
     def replace(self, old: PyExpr, new: PyExpr) -> PyExpr: ...
     def replace_strict(
@@ -1524,16 +1565,31 @@ class PyExpr:
         include_breakpoint: bool,
     ) -> PyExpr: ...
     def skip_batch_predicate(self, schema: Any) -> PyExpr | None: ...
+    def to_pyarrow_predicate(
+        self, schema: Any, list_limit: int | None
+    ) -> str | None: ...
     @staticmethod
-    def row_encode_unordered(exprs: Sequence[PyExpr]) -> PyExpr: ...
+    def row_encode_unordered(
+        exprs: Sequence[PyExpr],
+        output: str,
+        encode_nulls: Sequence[bool] | None,
+        propagate_nulls: bool,
+    ) -> PyExpr: ...
     @staticmethod
     def row_encode_ordered(
         exprs: Sequence[PyExpr],
         descending: Sequence[bool] | None,
         nulls_last: Sequence[bool] | None,
+        output: str,
+        encode_nulls: Sequence[bool] | None,
+        propagate_nulls: bool,
     ) -> PyExpr: ...
     def row_decode_unordered(
-        self, names: Sequence[str], datatypes: Sequence[PyDataTypeExpr]
+        self,
+        names: Sequence[str],
+        datatypes: Sequence[PyDataTypeExpr],
+        output: str,
+        encode_nulls: Sequence[bool] | None,
     ) -> PyExpr: ...
     def row_decode_ordered(
         self,
@@ -1541,6 +1597,8 @@ class PyExpr:
         datatypes: Sequence[PyDataTypeExpr],
         descending: Sequence[bool] | None,
         nulls_last: Sequence[bool] | None,
+        output: str,
+        encode_nulls: Sequence[bool] | None,
     ) -> PyExpr: ...
     def into_selector(self) -> Any: ...
     @staticmethod
@@ -1576,6 +1634,14 @@ class PyExpr:
 
     # binary
     def bin_contains(self, lit: PyExpr) -> PyExpr: ...
+    def bin_find(self, lit: PyExpr) -> PyExpr: ...
+    def bin_find_many(
+        self,
+        patterns: PyExpr,
+        ascii_case_insensitive: bool,
+        overlapping: bool,
+        leftmost: bool,
+    ) -> PyExpr: ...
     def bin_ends_with(self, sub: PyExpr) -> PyExpr: ...
     def bin_starts_with(self, sub: PyExpr) -> PyExpr: ...
     def bin_hex_decode(self, strict: bool) -> PyExpr: ...
@@ -1730,10 +1796,10 @@ class PyExpr:
     def meta_is_regex_projection(self) -> bool: ...
     def meta_is_column_selection(self, allow_aliasing: bool) -> bool: ...
     def meta_is_literal(self, allow_aliasing: bool) -> bool: ...
-    def meta_is_scalar(self) -> bool: ...
-    def meta_is_row_separable(self) -> bool: ...
-    def meta_is_length_preserving(self) -> bool: ...
-    def meta_is_known_length(self) -> bool: ...
+    def meta_is_scalar(self, schema: Schema | None = None) -> bool: ...
+    def meta_is_row_separable(self, schema: Schema | None = None) -> bool: ...
+    def meta_is_length_preserving(self, schema: Schema | None = None) -> bool: ...
+    def meta_is_known_length(self, schema: Schema | None = None) -> bool: ...
     def compute_tree_format(
         self, display_as_dot: bool, schema: Schema | None
     ) -> str: ...
@@ -1758,63 +1824,63 @@ class PyExpr:
         self,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_sum_by(
         self,
         by: PyExpr,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
     ) -> PyExpr: ...
     def rolling_min(
         self,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_min_by(
         self,
         by: PyExpr,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
     ) -> PyExpr: ...
     def rolling_max(
         self,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_max_by(
         self,
         by: PyExpr,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
     ) -> PyExpr: ...
     def rolling_mean(
         self,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_mean_by(
         self,
         by: PyExpr,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
     ) -> PyExpr: ...
     def rolling_std(
         self,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
         ddof: int = 1,
     ) -> PyExpr: ...
@@ -1822,7 +1888,7 @@ class PyExpr:
         self,
         by: PyExpr,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
         ddof: int = 1,
     ) -> PyExpr: ...
@@ -1830,7 +1896,7 @@ class PyExpr:
         self,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
         ddof: int = 1,
     ) -> PyExpr: ...
@@ -1838,7 +1904,7 @@ class PyExpr:
         self,
         by: PyExpr,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
         ddof: int = 1,
     ) -> PyExpr: ...
@@ -1846,14 +1912,14 @@ class PyExpr:
         self,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_median_by(
         self,
         by: PyExpr,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
     ) -> PyExpr: ...
     def rolling_quantile(
@@ -1862,7 +1928,7 @@ class PyExpr:
         interpolation: QuantileMethod,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_quantile_by(
@@ -1871,7 +1937,7 @@ class PyExpr:
         quantile: float,
         interpolation: QuantileMethod,
         window_size: str,
-        min_periods: int,
+        min_samples: int,
         closed: ClosedWindow,
     ) -> PyExpr: ...
     def rolling_rank(
@@ -1879,7 +1945,7 @@ class PyExpr:
         window_size: int,
         method: RankMethod,
         seed: int | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_rank_by(
@@ -1895,7 +1961,7 @@ class PyExpr:
         self,
         window_size: int,
         bias: bool,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_kurtosis(
@@ -1903,7 +1969,7 @@ class PyExpr:
         window_size: int,
         fisher: bool,
         bias: bool,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
     def rolling_map(
@@ -1911,7 +1977,7 @@ class PyExpr:
         lambda_function: Any,
         window_size: int,
         weights: Sequence[float] | None = None,
-        min_periods: int | None = None,
+        min_samples: int | None = None,
         center: bool = False,
     ) -> PyExpr: ...
 
@@ -1969,6 +2035,8 @@ class PyExpr:
     def str_replace_all(self, pat: PyExpr, val: PyExpr, literal: bool) -> PyExpr: ...
     def str_normalize(self, form: UnicodeForm) -> PyExpr: ...
     def str_reverse(self) -> PyExpr: ...
+    def str_from_code_point(self) -> PyExpr: ...
+    def str_to_code_point(self) -> PyExpr: ...
     def str_pad_start(self, length: PyExpr, fill_char: str) -> PyExpr: ...
     def str_pad_end(self, length: PyExpr, fill_char: str) -> PyExpr: ...
     def str_zfill(self, length: PyExpr) -> PyExpr: ...
@@ -2036,6 +2104,7 @@ class PyExpr:
     # struct
     def struct_field_by_index(self, index: int) -> PyExpr: ...
     def struct_field_by_name(self, name: str) -> PyExpr: ...
+    def struct_field_exact(self, name: str) -> PyExpr: ...
     def struct_multiple_fields(self, names: Sequence[str]) -> PyExpr: ...
     def struct_rename_fields(self, names: Sequence[str]) -> PyExpr: ...
     def struct_drop(self, names: Sequence[str], strict: bool) -> PyExpr: ...
@@ -2050,6 +2119,14 @@ class PyExpr:
     def map_len(self) -> PyExpr: ...
     def map_contains_key(self, key: PyExpr) -> PyExpr: ...
     def map_get(self, key: PyExpr) -> PyExpr: ...
+
+    # union
+    def union_tag(self) -> PyExpr: ...
+    def union_field(self, name: str) -> PyExpr: ...
+    def union_value(self, variant: str, dtype: PyDataTypeExpr | None) -> PyExpr: ...
+    def union_match(
+        self, arms: Sequence[tuple[str, PyExpr]], default: PyExpr | None
+    ) -> PyExpr: ...
 
     # extension
     def ext_to(self, dtype: PyDataTypeExpr) -> PyExpr: ...
@@ -2128,6 +2205,8 @@ class PySelector:
     @staticmethod
     def map() -> PySelector: ...
     @staticmethod
+    def union_dtype() -> PySelector: ...
+    @staticmethod
     def integer() -> PySelector: ...
     @staticmethod
     def signed_integer() -> PySelector: ...
@@ -2152,6 +2231,75 @@ class PySelector:
     @staticmethod
     def all() -> PySelector: ...
     def hash(self) -> int: ...
+
+class PyKmsConnectionConfig:
+    def __init__(
+        self,
+        kms_instance_id: str,
+        kms_instance_url: str,
+        key_access_token: str,
+        custom_kms_conf: pylist[tuple[str, str]],
+    ) -> None: ...
+    @property
+    def kms_instance_id(self) -> str: ...
+    @property
+    def kms_instance_url(self) -> str: ...
+    @property
+    def key_access_token(self) -> str: ...
+    @property
+    def custom_kms_conf(self) -> dict[str, str]: ...
+    def refresh_key_access_token(self, value: str) -> None: ...
+
+class PyCryptoFactory:
+    def __init__(
+        self, kms_client_factory: Callable[[PyKmsConnectionConfig], Any]
+    ) -> None: ...
+
+class PyEncryptionConfiguration:
+    def __init__(
+        self,
+        footer_key: str,
+        column_keys: pylist[tuple[str, pylist[str]]],
+        plaintext_footer: bool,
+        double_wrapping: bool,
+        cache_lifetime: timedelta | None,
+    ) -> None: ...
+
+class PyDecryptionConfiguration:
+    def __init__(
+        self, cache_lifetime: timedelta | None, read_kms_url: bool
+    ) -> None: ...
+
+class PyParquetDecryption:
+    @staticmethod
+    def from_keys(
+        footer_key: bytes,
+        column_keys: pylist[tuple[str, bytes]],
+        aad_prefix: bytes | None,
+        verify_footer_signature: bool,
+    ) -> PyParquetDecryption: ...
+    @staticmethod
+    def from_kms(
+        crypto_factory: PyCryptoFactory,
+        kms_connection_config: PyKmsConnectionConfig,
+        decryption_config: PyDecryptionConfiguration,
+    ) -> PyParquetDecryption: ...
+
+class PyParquetEncryption:
+    @staticmethod
+    def from_keys(
+        footer_key: bytes,
+        column_keys: pylist[tuple[str, bytes]],
+        plaintext_footer: bool,
+        aad_prefix: bytes | None,
+        store_aad_prefix: bool,
+    ) -> PyParquetEncryption: ...
+    @staticmethod
+    def from_kms(
+        crypto_factory: PyCryptoFactory,
+        kms_connection_config: PyKmsConnectionConfig,
+        encryption_config: PyEncryptionConfiguration,
+    ) -> PyParquetEncryption: ...
 
 class PyOptFlags:
     def __init__(self) -> None: ...
@@ -2236,10 +2384,10 @@ class PyOptFlags:
 
 # functions.lazy
 def rolling_corr(
-    x: PyExpr, y: PyExpr, window_size: int, min_periods: int
+    x: PyExpr, y: PyExpr, window_size: int, min_samples: int
 ) -> PyExpr: ...
 def rolling_cov(
-    x: PyExpr, y: PyExpr, window_size: int, min_periods: int, ddof: int
+    x: PyExpr, y: PyExpr, window_size: int, min_samples: int, ddof: int
 ) -> PyExpr: ...
 def arg_sort_by(
     by: Sequence[PyExpr],
@@ -2253,6 +2401,7 @@ def as_struct(exprs: Sequence[PyExpr]) -> PyExpr: ...
 def field(names: Sequence[str]) -> PyExpr: ...
 def coalesce(exprs: Sequence[PyExpr]) -> PyExpr: ...
 def col(name: str) -> PyExpr: ...
+def col_exact(name: str) -> PyExpr: ...
 def element() -> PyExpr: ...
 def collect_all(
     lfs: Sequence[PyLazyFrame], engine: Any, optflags: PyOptFlags
@@ -2288,6 +2437,7 @@ def cum_reduce(
     returns_scalar: bool,
     return_dtype: PyDataTypeExpr | None,
 ) -> PyExpr: ...
+def date_diff(start: PyExpr, end: PyExpr, unit: DateDiffUnit) -> PyExpr: ...
 def datetime(
     year: PyExpr,
     month: PyExpr,
@@ -2348,14 +2498,16 @@ def reduce(
 ) -> PyExpr: ...
 def repeat(value: PyExpr, n: PyExpr, dtype: Any | None = None) -> PyExpr: ...
 def spearman_rank_corr(a: PyExpr, b: PyExpr, propagate_nans: bool) -> PyExpr: ...
-def sql_expr(sql: str) -> PyExpr: ...
+def sql_expr(sql: str, default_credential_provider: str | None) -> PyExpr: ...
 
 # functions.aggregations
 def all_horizontal(exprs: Sequence[PyExpr]) -> PyExpr: ...
+def extract_quantiles(fraction: PySeries, allow_list: bool) -> pylist[float]: ...
 def any_horizontal(exprs: Sequence[PyExpr]) -> PyExpr: ...
 def max_horizontal(exprs: Sequence[PyExpr]) -> PyExpr: ...
 def min_horizontal(exprs: Sequence[PyExpr]) -> PyExpr: ...
 def sum_horizontal(exprs: Sequence[PyExpr], ignore_nulls: bool) -> PyExpr: ...
+def cum_sum_horizontal(exprs: Sequence[PyExpr]) -> PyExpr: ...
 def mean_horizontal(exprs: Sequence[PyExpr], ignore_nulls: bool) -> PyExpr: ...
 
 # functions.business
@@ -2374,15 +2526,110 @@ def concat_df_horizontal(dfs: Any, strict: bool = False) -> PyDataFrame: ...
 
 # functions.io
 def read_ipc_schema(py_f: Any) -> dict[str, Any]: ...
+def _has_writable_scheme(path: str) -> bool: ...
 def read_parquet_metadata(
     py_f: Any, storage_options: Any, credential_provider: Any
 ) -> dict[str, str]: ...
+def _delta_file_stats(
+    buf: bytes, stats_leaves: Sequence[tuple[str, ...]]
+) -> tuple[int, str, pylist[tuple[tuple[str, ...], int | None]]]: ...
 def _bench_parquet_metadata_bincode_size(
     path: str, projection: pylist[str] | None, predicate: pylist[str]
 ) -> int: ...
 def _parquet_metadata_pruned_json(
     path: str, projection: pylist[str], predicate: pylist[str]
 ) -> str: ...
+
+class _DeltaMalformedTableError(ComputeError): ...
+
+def _delta_plugin_plan(
+    *,
+    table_uri: str,
+    version: int | None,
+    timestamp_ms: int | None,
+    storage_options: Any,
+    verbose: bool,
+    credential_provider: Any | None = None,
+) -> tuple[dict[str, Any], dict[str, DataType], PyDataFrame]: ...
+
+# I/O plugin IDs (capsule names) this build can call.
+_IO_PLUGIN_IDS: pylist[str]
+
+def _iceberg_plugin_scan(
+    capsule: Any,
+    *,
+    metadata_location: str,
+    snapshot_id: int | None,
+    from_snapshot_id_exclusive: int | None,
+    to_snapshot_id_inclusive: int | None,
+    projection: pylist[str] | None,
+    filter_columns: pylist[str] | None,
+    row_filter: str | None,
+    limit: int | None,
+    use_metadata_statistics: bool,
+    fast_deletion_count: bool,
+    verbose: bool,
+    testing_fail: str | None,
+    source_url: str,
+    storage_options: Any,
+    credential_provider: Any,
+    cast_options: Any,
+    metadata_cache: PyIcebergMetadataFileCache | None,
+    metadata_cache_scope: str | None,
+    schema_id: int | None = None,
+    row_lineage: RowLineageColumns | None = None,
+) -> PyLazyFrame: ...
+
+# Testing only: the `files` rows of an `iceberg.v2` plan.
+def _iceberg_plugin_files_for_testing(
+    capsule: Any,
+    *,
+    metadata_location: str,
+    snapshot_id: int | None,
+    row_filter: str | None,
+    filter_columns: pylist[str] | None,
+) -> PyDataFrame: ...
+def _iceberg_reused_name(
+    mapping: str, schemas: pylist[str], read_schema: str
+) -> tuple[pylist[int], str] | None: ...
+
+class PyIcebergTable:
+    def __init__(
+        self,
+        capsule: Any,
+        *,
+        metadata_location: str,
+        snapshot_id: int | None,
+        storage_options: Any,
+        credential_provider: Any,
+        metadata_cache: PyIcebergMetadataFileCache | None,
+        metadata_cache_scope: str | None,
+    ) -> None: ...
+    def schema(self) -> dict[str, Any]: ...
+    def current_schema(self) -> str | None: ...
+    def properties(self) -> dict[str, str]: ...
+    def metadata_bytes(self) -> bytes: ...
+    def scan(
+        self,
+        *,
+        limit: int | None,
+        projection: pylist[str] | None,
+        filter_columns: pylist[str] | None,
+        statistics_columns: pylist[str] | None,
+        row_filter: str | None,
+        testing_fail: str | None,
+        storage_options: Any,
+        credential_provider: Any,
+        metadata_cache: PyIcebergMetadataFileCache | None,
+        metadata_cache_scope: str | None,
+    ) -> PyLazyFrame: ...
+
+class PyIcebergMetadataFileCache:
+    def __init__(self, max_bytes: int) -> None: ...
+    @property
+    def total_bytes(self) -> int: ...
+    def __len__(self) -> int: ...
+
 def read_clipboard_string() -> str: ...
 def write_clipboard_string(s: str) -> None: ...
 
@@ -2404,6 +2651,7 @@ def get_trim_decimal_zeros() -> bool | None: ...
 def dtype_str_repr(dtype: Any) -> str: ...
 def register_plugin_function(
     plugin_path: str,
+    plugin_module: str | None,
     function_name: str,
     args: Sequence[PyExpr],
     kwargs: Sequence[int],
@@ -2604,13 +2852,93 @@ class PyCatalogClient:
     ) -> None: ...
 
 # sql
+class PyCatalogRead:
+    @property
+    def catalog(self) -> str: ...
+    @property
+    def identifier(self) -> pylist[str]: ...
+    @property
+    def version(self) -> tuple[str, int | str] | None: ...
+    @property
+    def key(self) -> pylist[str]: ...
+    @property
+    def ref_suffix(self) -> tuple[str, str, pylist[str]] | None: ...
+    @property
+    def ref_spellings_differ(self) -> bool: ...
+
 class PySQLContext:
     @staticmethod
-    def new() -> PySQLContext: ...
-    def execute(self, query: str) -> PyLazyFrame: ...
+    def new(allow_file_reads: bool, allow_file_writes: bool) -> PySQLContext: ...
+    def with_own_catalogs(self) -> PySQLContext: ...
+    def set_single_statement(self) -> None: ...
+    def execute(
+        self,
+        query: str,
+        default_credential_provider: str | None = ...,
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> PyLazyFrame: ...
     def get_tables(self) -> pylist[str]: ...
     def register(self, name: str, lf: PyLazyFrame) -> None: ...
     def unregister(self, name: str) -> None: ...
+    def register_catalog(
+        self, name: str, default_namespace: pylist[str] | None, default: bool
+    ) -> None: ...
+    def current_catalog(self) -> tuple[str, pylist[str] | None] | None: ...
+    def set_current_catalog(
+        self, current: tuple[str, pylist[str] | None] | None
+    ) -> None: ...
+    def unregister_catalog(self, name: str) -> str | None: ...
+    def attached_catalogs(self) -> pylist[tuple[str, int]]: ...
+    def detach_catalog(self, name: str) -> None: ...
+    def catalog_tables(self, query: str) -> pylist[PyCatalogRead]: ...
+    def catalog_statement(self, query: str) -> dict[str, Any] | None: ...
+    def execute_with_catalog_tables(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> PyLazyFrame: ...
+    def resolve(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
+        params: pylist[Any] | dict[str, Any] | None = None,
+    ) -> tuple[str, Any]: ...
+    def catalog_delete_predicate(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
+    ) -> PyExpr: ...
+    def catalog_call_predicate(
+        self, condition: str, lf: PyLazyFrame, default_credential_provider: str | None
+    ) -> PyExpr: ...
+    def catalog_update_plan(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
+    ) -> tuple[PyExpr, pylist[tuple[str, PyExpr]]]: ...
+    def catalog_merge_source(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        default_credential_provider: str | None,
+    ) -> tuple[PyLazyFrame, pylist[tuple[str, PyExpr]]]: ...
+    def catalog_merge_plan(
+        self,
+        query: str,
+        tables: pylist[tuple[pylist[str], PyLazyFrame]],
+        source: PyLazyFrame,
+        default_credential_provider: str | None,
+    ) -> tuple[
+        PyLazyFrame,
+        PyLazyFrame,
+        pylist[tuple[str, int, pylist[tuple[str, PyExpr]]]],
+        pylist[tuple[str, int, pylist[tuple[str, PyExpr]]]],
+    ]: ...
     @staticmethod
     def table_identifiers(
         query: str,
@@ -2619,6 +2947,7 @@ class PySQLContext:
     ) -> pylist[str]: ...
 
 # testing
+def _drop_on_new_stack_for_testing(class_: type) -> int | None: ...
 def assert_series_equal_py(
     left: PySeries,
     right: PySeries,
@@ -2656,6 +2985,9 @@ def _get_dtype_max(dt: DataType) -> PyExpr: ...
 def _get_dtype_min(dt: DataType) -> PyExpr: ...
 def _known_timezones() -> pylist[str]: ...
 
+# allocator
+def _estimate_memory_usage() -> int: ...
+
 # extension
 def _register_extension_type(name: str, cls: Any | None) -> None: ...
 def _unregister_extension_type(name: str) -> None: ...
@@ -2663,7 +2995,7 @@ def _unregister_extension_type(name: str) -> None: ...
 # cloud_client
 def prepare_cloud_plan(
     lf: PyLazyFrame,
-) -> bytes: ...
+) -> tuple[bytes, int]: ...
 
 # cloud_server
 def _execute_ir_plan_with_gpu(ir_plan_ser: Sequence[int]) -> PyDataFrame: ...

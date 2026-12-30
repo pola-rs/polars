@@ -1,7 +1,7 @@
 use polars_arrow::array::FixedSizeListArray;
 use polars_arrow::compute::utils::combine_validities_and;
 use polars_compute::horizontal_flatten::horizontal_flatten_unchecked;
-use polars_core::prelude::{ArrayChunked, Column, CompatLevel, DataType, IntoColumn};
+use polars_core::prelude::{ArrayChunked, Column, DataType, IntoColumn};
 use polars_core::series::Series;
 use polars_error::{PolarsContext, PolarsResult};
 use polars_utils::broadcast::broadcast_len;
@@ -73,9 +73,11 @@ pub fn concat_arr(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
     assert_eq!(calculated_width, width);
 
     if return_all_null || output_height == 0 {
-        let arr =
-            FixedSizeListArray::new_null(dtype.to_arrow(CompatLevel::newest()), output_height);
-        return Ok(ArrayChunked::with_chunk(args[0].name().clone(), arr).into_column());
+        return Ok(Column::full_null(
+            args[0].name().clone(),
+            output_height,
+            dtype,
+        ));
     }
 
     // Combine validities
@@ -96,8 +98,14 @@ pub fn concat_arr(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
             outer_validity,
         );
 
-        let mut out = ArrayChunked::with_chunk(args[0].name().clone(), arr);
-        unsafe { out.to_logical(inner_dtype.clone()) };
+        // SAFETY: the values are the flattened values of the inputs, all of `inner_dtype`.
+        let out = unsafe {
+            ArrayChunked::from_chunks_and_dtype(
+                args[0].name().clone(),
+                vec![arr.boxed()],
+                dtype.clone(),
+            )
+        };
 
         return Ok(out.into_column().new_from_index(0, output_height));
     } else {
@@ -118,8 +126,14 @@ pub fn concat_arr(args: &[Column], dtype: &DataType) -> PolarsResult<Column> {
             outer_validity,
         );
 
-        let mut out = ArrayChunked::with_chunk(args[0].name().clone(), arr);
-        unsafe { out.to_logical(inner_dtype.clone()) };
+        // SAFETY: the values are the flattened values of the inputs, all of `inner_dtype`.
+        let out = unsafe {
+            ArrayChunked::from_chunks_and_dtype(
+                args[0].name().clone(),
+                vec![arr.boxed()],
+                dtype.clone(),
+            )
+        };
 
         out.into_column()
     };

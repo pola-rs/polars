@@ -30,10 +30,28 @@ impl fmt::Display for Expr {
 }
 
 impl fmt::Debug for Expr {
+    #[recursive::recursive]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use Expr::*;
         match self {
             Element => f.write_str("element()"),
+            #[cfg(feature = "dtype-union")]
+            UnionMatch {
+                expr,
+                arms,
+                default,
+            } => {
+                write!(f, "{expr:?}.union.match(")?;
+                for (i, (name, arm)) in arms.iter().enumerate() {
+                    let sep = if i == 0 { "" } else { ", " };
+                    write!(f, "{sep}{name}={arm:?}")?;
+                }
+                if let Some(default) = default {
+                    let sep = if arms.is_empty() { "" } else { ", " };
+                    write!(f, "{sep}default={default:?}")?;
+                }
+                f.write_str(")")
+            },
             #[cfg(feature = "dynamic_group_by")]
             Rolling {
                 function,
@@ -53,6 +71,7 @@ impl fmt::Debug for Expr {
                 partition_by,
                 order_by,
                 mapping: _,
+                may_reorder: _,
             } => {
                 if let Some((order_by, _)) = order_by {
                     write!(
@@ -257,7 +276,7 @@ impl fmt::Debug for Expr {
                 EvalVariant::ArrayAgg => write!(f, "{input:?}.arr.agg({evaluation:?})"),
                 EvalVariant::Cumulative { min_samples } => write!(
                     f,
-                    "{input:?}.Cumulative_eval({evaluation:?}, min_samples={min_samples}"
+                    "{input:?}.cumulative_eval({evaluation:?}, min_samples={min_samples})"
                 ),
             },
             #[cfg(feature = "dtype-struct")]

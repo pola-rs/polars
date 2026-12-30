@@ -122,6 +122,7 @@ def test_merge_sorted_unbalanced(size: int, ra: list[int]) -> None:
     assert_series_equal(df.get_column("a"), reference)
 
 
+@pytest.mark.slow
 @given(
     lhs=series(
         name="a", allowed_dtypes=[pl.Int32], allow_null=False
@@ -158,6 +159,7 @@ def test_merge_sorted_parametric_binary(lhs: pl.Series, rhs: pl.Series) -> None:
     assert_series_equal(merge_sorted, append_sorted)
 
 
+@pytest.mark.slow
 @given(
     lhs=series(
         name="a", allowed_dtypes=[pl.String], allow_null=False
@@ -176,6 +178,7 @@ def test_merge_sorted_parametric_string(lhs: pl.Series, rhs: pl.Series) -> None:
     assert_series_equal(merge_sorted, append_sorted)
 
 
+@pytest.mark.slow
 @given(
     lhs=series(
         name="a",
@@ -202,6 +205,7 @@ def test_merge_sorted_parametric_struct(lhs: pl.Series, rhs: pl.Series) -> None:
     assert_series_equal(merge_sorted, append_sorted)
 
 
+@pytest.mark.slow
 @given(
     s=series(
         name="a",
@@ -238,6 +242,29 @@ def test_merge_sorted_categorical_global_lexical() -> None:
     )
     result = df1.merge_sorted(df2, key="a")
     assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("n_categories", [200, 300])
+@pytest.mark.parametrize("maintain_order", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+def test_merge_sorted_enum_30820(
+    n_categories: int, maintain_order: bool, streaming: bool
+) -> None:
+    # The Enum order is the reverse of the string order. Many categories keep
+    # several keys in each streaming morsel.
+    cats = [f"c{i:03}" for i in reversed(range(n_categories))]
+    dtype = pl.Enum(cats)
+    left = pl.DataFrame({"k": cats}, schema={"k": dtype})
+    right = pl.DataFrame(
+        {"k": [c for c in cats[::2] for _ in range(2)]}, schema={"k": dtype}
+    )
+
+    out = (
+        left.lazy()
+        .merge_sorted(right.lazy(), key="k", maintain_order=maintain_order)
+        .collect(engine="streaming" if streaming else "in-memory")
+    )
+    assert_series_equal(out["k"], pl.concat([left, right]).sort("k")["k"])
 
 
 def test_merge_sorted_categorical_21952() -> None:
@@ -347,6 +374,7 @@ def test_merge_sorted_multiple_associativity(n_dfs: int, lazy: bool) -> None:
         assert_frame_equal(df_chained_from_right, df_full)
 
 
+@pytest.mark.slow
 @given(
     lhs=series(name="key", allowed_dtypes=[pl.Int32], allow_null=False),
     rhs=series(name="key", allowed_dtypes=[pl.Int32], allow_null=False),
@@ -538,6 +566,7 @@ def test_merge_sorted_empty_key_raises() -> None:
         a.merge_sorted(a, key=[])
 
 
+@pytest.mark.slow
 @given(
     left=dataframes(
         [
@@ -580,3 +609,64 @@ def test_merge_sorted_row_index_29052() -> None:
             lf.with_row_index("i").collect(engine="streaming").drop("i"),
             expected,
         )
+
+
+@pytest.mark.parametrize("n_left_nulls", [7, 8])
+def test_merge_sorted_maintain_order_leading_nulls_across_morsels(
+    n_left_nulls: int,
+) -> None:
+    left = pl.DataFrame(
+        {"k": [None] * n_left_nulls + [1] * (1024 - n_left_nulls), "side": "l"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+    right = pl.DataFrame(
+        {"k": [None] * 6 + [1] + [2] * 1017, "side": "r"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+
+    with pl.Config(streaming_chunk_size=4):
+        out = (
+            left.lazy()
+            .merge_sorted(right.lazy(), key="k", maintain_order=True)
+            .collect()
+        )
+
+    expected = pl.concat([left, right]).sort("k", "side", maintain_order=True)
+    assert_frame_equal(out, expected)
+
+
+def test_merge_sorted_maintain_order_trailing_nulls_across_morsels() -> None:
+    # Note that this behavior is *not* actually supported by polars. We just want to
+    # get a heads-up when it breaks.
+    left = pl.DataFrame(
+        {"k": [1] * 4 + [None] * 1020, "side": "l"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+    right = pl.DataFrame(
+        {"k": [2] * 7 + [None] * 1017, "side": "r"},
+        schema={"k": pl.Int64, "side": pl.String},
+    )
+
+    # Only the streaming engine accepts trailing nulls.
+    with pl.Config(streaming_chunk_size=4):
+        out = (
+            left.lazy()
+            .merge_sorted(right.lazy(), key="k", maintain_order=True)
+            .collect(engine="streaming")
+        )
+
+    expected = pl.concat([left, right]).sort(
+        "k", "side", nulls_last=True, maintain_order=True
+    )
+    assert_frame_equal(out, expected)
+
+
+@pytest.mark.parametrize("ms_key", ["a", "enc"])
+def test_merge_sorted_binary_offset(ms_key: str) -> None:
+    row_encode = pl.col("a")._row_encode()
+    left = pl.DataFrame({"a": [1, 3, 5]}).with_columns(enc=row_encode)
+    right = pl.DataFrame({"a": [2, 4, 6]}).with_columns(enc=row_encode)
+
+    out = left.merge_sorted(right, ms_key)
+    expected = pl.DataFrame({"a": [1, 2, 3, 4, 5, 6]}).with_columns(enc=row_encode)
+    assert_frame_equal(out, expected)

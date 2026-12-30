@@ -26,3 +26,8 @@ pub fn get_pl_element_name() -> PlSmallStr {
 pub fn get_pl_structfields_name() -> PlSmallStr {
     PL_STRUCTFIELDS_NAME.clone()
 }
+
+/// The prefix of the name under which an `eval` in an arm of a `union.match` holds a field of
+/// the enclosing struct.
+#[cfg(feature = "dtype-union")]
+pub(crate) const POLARS_UNION_MATCH_FIELD: &str = "__PL_FIELD.";

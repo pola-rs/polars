@@ -9,11 +9,12 @@ mod metadata;
 pub(crate) use convert::*;
 pub use convert::{parquet_to_arrow_schema, parquet_to_arrow_schema_with_options};
 pub use metadata::{read_custom_key_value_metadata, read_schema_from_metadata};
-use polars_error::{PolarsResult, polars_ensure};
-use polars_utils::aliases::{InitHashMaps, PlHashMap, PlHashSet};
+use polars_error::PolarsResult;
+use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_str::PlSmallStr;
 
 use self::metadata::parse_key_value_metadata;
+use crate::arrow::geo::apply_geo_metadata;
 pub use crate::parquet::metadata::{FileMetadata, KeyValue, SchemaDescriptor};
 pub use crate::parquet::schema::types::ParquetType;
 
@@ -27,7 +28,7 @@ pub struct SchemaInferenceOptions {
     ///
     /// This defaults to `TimeUnit::Nanosecond`, but INT96 timestamps outside of the range of years 1678-2262,
     /// will overflow when parsed as `Timestamp(TimeUnit::Nanosecond)`. Setting this to a lower resolution
-    /// (e.g. TimeUnit::Milliseconds) will result in loss of precision, but support a larger range of dates
+    /// (e.g. TimeUnit::Millisecond) will result in loss of precision, but support a larger range of dates
     /// without overflowing when parsing the data.
     pub int96_coerce_to_timeunit: TimeUnit,
 
@@ -61,8 +62,9 @@ impl Default for SchemaInferenceOptions {
 
 /// Infers a [`ArrowSchema`] from parquet's [`FileMetadata`].
 ///
-/// This first looks for the metadata key `"ARROW:schema"`; if it does not exist, it converts the
-/// Parquet types declared in the file's Parquet schema to Arrow's equivalent.
+/// This converts the Parquet types declared in the file's Parquet schema to Arrow's equivalent.
+/// The Arrow schema stored under the metadata key `"ARROW:schema"`, if any, adds what the Parquet
+/// types cannot express, such as time zones and categorical types.
 ///
 /// # Error
 /// - Errors if the key `"ARROW:schema"` exists but is not correctly encoded.
@@ -78,16 +80,12 @@ pub fn infer_schema_with_options(
     options: &SchemaInferenceOptions,
 ) -> PolarsResult<ArrowSchema> {
     let fields = file_metadata.schema().fields();
-    let mut seen = PlHashSet::with_capacity(fields.len());
-    for f in fields {
-        polars_ensure!(seen.insert(f.name()), duplicate = f.name());
-    }
-
+    // Before decoding the Arrow schema hint, so repeated names are reported over a bad hint.
+    ensure_unique_names(fields)?;
     let mut metadata = parse_key_value_metadata(file_metadata.key_value_metadata());
 
-    let schema = read_schema_from_metadata(&mut metadata)?;
-    match schema {
-        Some(schema) => Ok(schema),
-        None => parquet_to_arrow_schema_with_options(fields, options),
-    }
+    let arrow_hints = read_schema_from_metadata(&mut metadata)?;
+    let mut schema = parquet_to_arrow_schema_with_options(fields, options, arrow_hints.as_ref())?;
+    apply_geo_metadata(&metadata, &mut schema);
+    Ok(schema)
 }

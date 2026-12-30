@@ -1,4 +1,4 @@
-use polars_arrow::array::{Array, FixedSizeListArray, ListArray, StructArray};
+use polars_arrow::array::{Array, FixedSizeListArray, LargeUnionArray, ListArray, StructArray};
 use polars_arrow::bitmap::BitmapBuilder;
 use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::types::Offset;
@@ -18,14 +18,22 @@ pub fn propagate_nulls(arr: &dyn Array) -> Option<Box<dyn Array>> {
     if let Some(arr) = arr.downcast_ref::<StructArray>() {
         return propagate_nulls_struct(arr).map(|arr| Box::new(arr) as _);
     }
+    if let Some(arr) = arr.downcast_ref::<LargeUnionArray>() {
+        return propagate_nulls_union(arr).map(|arr| Box::new(arr) as _);
+    }
 
     None
 }
 
 pub fn propagate_nulls_list<O: Offset>(arr: &ListArray<O>) -> Option<ListArray<O>> {
-    let Some(validity) = arr.validity() else {
+    let Some(validity) = arr.validity().filter(|v| v.unset_bits() > 0) else {
         return propagate_nulls(arr.values().as_ref()).map(|values| {
-            ListArray::new(arr.dtype().clone(), arr.offsets().clone(), values, None)
+            ListArray::new(
+                arr.dtype().clone(),
+                arr.offsets().clone(),
+                values,
+                arr.validity().cloned(),
+            )
         });
     };
 
@@ -85,11 +93,9 @@ pub fn propagate_nulls_list<O: Offset>(arr: &ListArray<O>) -> Option<ListArray<O
         new_values = Some(arr.values().with_validity(Some(new_child_validity)));
     }
 
-    let Some(values) = new_values
-        .as_ref()
-        .and_then(|v| propagate_nulls(v.as_ref()))
-        .or(new_values)
-    else {
+    // Recurse even if this level was already propagated: lower levels may not be.
+    let child = new_values.as_deref().unwrap_or(arr.values().as_ref());
+    let Some(values) = propagate_nulls(child).or(new_values) else {
         // Nothing was changed. Return the original array.
         return None;
     };
@@ -103,12 +109,18 @@ pub fn propagate_nulls_list<O: Offset>(arr: &ListArray<O>) -> Option<ListArray<O
 }
 
 pub fn propagate_nulls_fsl(arr: &FixedSizeListArray) -> Option<FixedSizeListArray> {
-    let Some(validity) = arr.validity() else {
-        return propagate_nulls(arr.values().as_ref())
-            .map(|values| FixedSizeListArray::new(arr.dtype().clone(), arr.len(), values, None));
+    let Some(validity) = arr.validity().filter(|v| v.unset_bits() > 0) else {
+        return propagate_nulls(arr.values().as_ref()).map(|values| {
+            FixedSizeListArray::new(
+                arr.dtype().clone(),
+                arr.len(),
+                values,
+                arr.validity().cloned(),
+            )
+        });
     };
 
-    if arr.size() == 0 || validity.unset_bits() == 0 {
+    if arr.size() == 0 {
         return None;
     }
 
@@ -170,11 +182,9 @@ pub fn propagate_nulls_fsl(arr: &FixedSizeListArray) -> Option<FixedSizeListArra
         new_values = Some(arr.values().with_validity(Some(new_child_validity)));
     }
 
-    let Some(values) = new_values
-        .as_ref()
-        .and_then(|v| propagate_nulls(v.as_ref()))
-        .or(new_values)
-    else {
+    // Recurse even if this level was already propagated: lower levels may not be.
+    let child = new_values.as_deref().unwrap_or(arr.values().as_ref());
+    let Some(values) = propagate_nulls(child).or(new_values) else {
         // Nothing was changed. Return the original array.
         return None;
     };
@@ -189,7 +199,7 @@ pub fn propagate_nulls_fsl(arr: &FixedSizeListArray) -> Option<FixedSizeListArra
 }
 
 pub fn propagate_nulls_struct(arr: &StructArray) -> Option<StructArray> {
-    let Some(validity) = arr.validity() else {
+    let Some(validity) = arr.validity().filter(|v| v.unset_bits() > 0) else {
         let mut new_values = Vec::new();
         for (i, field_array) in arr.values().iter().enumerate() {
             if let Some(field_array) = propagate_nulls(field_array.as_ref()) {
@@ -211,11 +221,11 @@ pub fn propagate_nulls_struct(arr: &StructArray) -> Option<StructArray> {
             arr.dtype().clone(),
             arr.len(),
             new_values,
-            None,
+            arr.validity().cloned(),
         ));
     };
 
-    if arr.values().is_empty() || validity.unset_bits() == 0 {
+    if arr.values().is_empty() {
         return None;
     }
 
@@ -248,13 +258,13 @@ pub fn propagate_nulls_struct(arr: &StructArray) -> Option<StructArray> {
     new_values.extend(arr.values()[new_values.len()..].iter().map(|field_array| {
         let new_field_array = match field_array.validity() {
             None => Some(field_array.with_validity(Some(validity.clone()))),
-            Some(v) if v.num_intersections_with(validity) == validity.set_bits() => None,
+            // Already null wherever the struct is null.
+            Some(v) if v.num_intersections_with(validity) == v.set_bits() => None,
             Some(v) => Some(field_array.with_validity(Some(v & validity))),
         };
 
-        new_field_array
-            .as_ref()
-            .and_then(|v| propagate_nulls(v.as_ref()))
+        let field = new_field_array.as_deref().unwrap_or(field_array.as_ref());
+        propagate_nulls(field)
             .or(new_field_array)
             .unwrap_or_else(|| field_array.clone())
     }));
@@ -265,6 +275,39 @@ pub fn propagate_nulls_struct(arr: &StructArray) -> Option<StructArray> {
         new_values,
         Some(validity.clone()),
     ))
+}
+
+/// Propagate nulls inside the children of a union.
+pub fn propagate_nulls_union(arr: &LargeUnionArray) -> Option<LargeUnionArray> {
+    map_union_children(arr, propagate_nulls)
+}
+
+/// Applies `f` to every child of `arr`, or returns `None` if it changed none.
+///
+/// `f` must keep the length and the top-level validity of the child.
+pub(crate) fn map_union_children(
+    arr: &LargeUnionArray,
+    f: impl Fn(&dyn Array) -> Option<Box<dyn Array>>,
+) -> Option<LargeUnionArray> {
+    let changed: Vec<_> = arr.fields().iter().map(|c| f(c.as_ref())).collect();
+    if changed.iter().all(Option::is_none) {
+        return None;
+    }
+    let fields = changed
+        .into_iter()
+        .zip(arr.fields())
+        .map(|(new, old)| new.unwrap_or_else(|| old.clone()))
+        .collect();
+    // SAFETY: each child keeps its length and its own validity.
+    Some(unsafe {
+        LargeUnionArray::new_unchecked(
+            arr.dtype().clone(),
+            arr.types().clone(),
+            arr.offsets().clone(),
+            fields,
+            arr.validity().cloned(),
+        )
+    })
 }
 
 #[cfg(test)]

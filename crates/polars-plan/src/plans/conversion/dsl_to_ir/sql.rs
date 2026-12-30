@@ -3,7 +3,10 @@
 use polars_core::utils::try_get_supertype;
 
 use super::*;
-use crate::plans::AExprBuilder;
+use crate::plans::{AExprBuilder, align_operand_time_zones, align_time_zones};
+#[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+use crate::plans::{common_temporal_dtype, iso_temporal_string, try_parse_temporal_strings};
+use crate::utils::aexpr_to_leaf_names_iter;
 
 pub(super) fn lower_sql_function(
     function: SqlFunction,
@@ -15,7 +18,16 @@ pub(super) fn lower_sql_function(
         #[cfg(feature = "is_in")]
         SqlFunction::IsIn { nulls_equal } => {
             let needle = e[0].dtype(ctx.schema, ctx.arena)?.clone();
-            adapt_decimal_literal(&mut e[1], &needle, ctx)?;
+            if let Some(element) = e[1].dtype(ctx.schema, ctx.arena)?.inner_dtype().cloned() {
+                adapt_decimal_literal(&mut e[0], &element, ctx)?;
+            }
+            adapt_literal_list(&mut e[1], &needle, ctx)?;
+            #[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+            if let Some(list) = read_literal_list(&e[1], &needle, ctx) {
+                e[1] = list;
+            }
+            align_membership(&mut e, 0, 1, ctx)?;
+            compare_as_supertype(&mut e, ctx)?;
             let function = IRFunctionExpr::Boolean(IRBooleanFunction::IsIn {
                 nulls_equal,
                 needle_cast: None,
@@ -39,7 +51,256 @@ pub(super) fn lower_sql_function(
             let function = IRFunctionExpr::Round { decimals, mode };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
+        #[cfg(feature = "is_in")]
+        SqlFunction::ArrayContains => {
+            align_membership(&mut e, 1, 0, ctx)?;
+            let function = IRFunctionExpr::ListExpr(IRListFunction::Contains {
+                nulls_equal: true,
+                needle_cast: None,
+            });
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
+        #[cfg(feature = "dtype-map")]
+        SqlFunction::MapGet => {
+            if let DataType::Map(key, _) = e[0].dtype(ctx.schema, ctx.arena)?.clone() {
+                let dtype =
+                    crate::plans::with_time_zones_of(e[1].dtype(ctx.schema, ctx.arena)?, &key);
+                cast_time_zone_to(&mut e[1], &dtype, ctx)?;
+            }
+            let function = IRFunctionExpr::MapExpr(IRMapFunction::Get { needle_cast: None });
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
+        SqlFunction::NullIf => {
+            read_temporal_strings(&mut e, 1, ctx)?;
+            let value = e[0].node();
+            let predicate = lower_binary(SqlBinaryOp::Eq, e, ctx)?;
+            let null = ctx.arena.add(AExpr::Literal(LiteralValue::untyped_null()));
+            Ok(ctx.arena.add(AExpr::Ternary {
+                predicate,
+                truthy: null,
+                falsy: value,
+            }))
+        },
+        SqlFunction::AlignTimeZone => {
+            align_values(&mut e, 1, ctx)?;
+            Ok(e[0].node())
+        },
+        SqlFunction::Coalesce => {
+            read_temporal_strings(&mut e, 1, ctx)?;
+            align_values(&mut e, 1, ctx)?;
+            Ok(AExprBuilder::function(e, IRFunctionExpr::Coalesce, ctx.arena).node())
+        },
+        SqlFunction::Greatest => {
+            read_temporal_strings(&mut e, 1, ctx)?;
+            align_values(&mut e, 1, ctx)?;
+            Ok(AExprBuilder::function(e, IRFunctionExpr::MaxHorizontal, ctx.arena).node())
+        },
+        SqlFunction::Least => {
+            read_temporal_strings(&mut e, 1, ctx)?;
+            align_values(&mut e, 1, ctx)?;
+            Ok(AExprBuilder::function(e, IRFunctionExpr::MinHorizontal, ctx.arena).node())
+        },
+        SqlFunction::Case => {
+            read_temporal_strings(&mut e, 2, ctx)?;
+            align_values(&mut e, 2, ctx)?;
+            let mut otherwise = e.pop().unwrap().node();
+            for branch in e.chunks_exact(2).rev() {
+                otherwise = ctx.arena.add(AExpr::Ternary {
+                    predicate: branch[1].node(),
+                    truthy: branch[0].node(),
+                    falsy: otherwise,
+                });
+            }
+            Ok(otherwise)
+        },
+        SqlFunction::List => {
+            align_values(&mut e, 1, ctx)?;
+            let function = IRFunctionExpr::ListExpr(IRListFunction::Concat);
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
     }
+}
+
+/// Casts every `step`th expression of `e` to the time zone the values share, see
+/// [`align_time_zones`].
+fn align_values(e: &mut [ExprIR], step: usize, ctx: &mut ExprToIRContext) -> PolarsResult<()> {
+    let dtypes = e
+        .iter()
+        .step_by(step)
+        .map(|e| Ok(e.dtype(ctx.schema, ctx.arena)?.clone()))
+        .collect::<PolarsResult<Vec<_>>>()?;
+    if let Some(aligned) = align_time_zones(&dtypes) {
+        for (e, dtype) in e.iter_mut().step_by(step).zip(&aligned) {
+            cast_time_zone_to(e, dtype, ctx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the ISO string literals among every `step`th expression of `e` as the type that the
+/// others share, see [`common_temporal_dtype`]. If one does not read, all stay as they are.
+#[cfg(all(feature = "strings", feature = "temporal", feature = "timezones"))]
+fn read_temporal_strings(
+    e: &mut [ExprIR],
+    step: usize,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    let mut dtypes = Vec::with_capacity(e.len());
+    let mut strings = Vec::new();
+    for (i, e) in e.iter().enumerate().step_by(step) {
+        match ctx.arena.get(e.node()) {
+            AExpr::Literal(lv) if let Some(text) = lv.extract_str() => {
+                strings.push((i, text.to_string()))
+            },
+            _ => dtypes.push(e.dtype(ctx.schema, ctx.arena)?.clone()),
+        }
+    }
+    if strings.is_empty() {
+        return Ok(());
+    }
+    let Some(dtype) = common_temporal_dtype(&dtypes) else {
+        return Ok(());
+    };
+    let Some(strings) = strings
+        .into_iter()
+        .map(|(i, text)| Some((i, iso_temporal_string(&text, &dtype)?)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    let mut nodes = Vec::with_capacity(strings.len());
+    for (i, text) in strings {
+        let ca = StringChunked::from_slice(PlSmallStr::EMPTY, &[text.as_str()]);
+        let node = if let Some(value) = try_parse_temporal_strings(&ca, &dtype) {
+            let value = Scalar::new(dtype.clone(), value.get(0)?.into_static());
+            ctx.arena.add(AExpr::Literal(value.into()))
+        } else if let DataType::Datetime(_, zone) = &dtype
+            && let dtype = DataType::Datetime(TimeUnit::Milliseconds, zone.clone())
+            && try_parse_temporal_strings(&ca, &dtype).is_some()
+        {
+            // The timestamp is out of the range of the time unit.
+            return Ok(());
+        } else {
+            // A string that does not parse, such as '2020-02-30', fails when the query runs.
+            let parse =
+                lit(text)
+                    .str()
+                    .strptime(dtype.clone(), StrptimeOptions::default(), lit("latest"));
+            to_expr_ir(&parse, ctx)?.node()
+        };
+        nodes.push((i, node));
+    }
+    for (i, node) in nodes {
+        e[i] = ExprIR::new(node, e[i].output_name_inner().clone());
+    }
+    Ok(())
+}
+
+#[cfg(not(all(feature = "strings", feature = "temporal", feature = "timezones")))]
+fn read_temporal_strings(
+    _e: &mut [ExprIR],
+    _step: usize,
+    _ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    Ok(())
+}
+
+/// The literal list `e` with its strings read as values of the type of `needle`, if that is
+/// temporal. `None` if one does not read.
+#[cfg(all(
+    feature = "is_in",
+    feature = "strings",
+    feature = "temporal",
+    feature = "timezones"
+))]
+fn read_literal_list(e: &ExprIR, needle: &DataType, ctx: &mut ExprToIRContext) -> Option<ExprIR> {
+    let AExpr::Literal(LiteralValue::Scalar(scalar)) = ctx.arena.get(e.node()) else {
+        return None;
+    };
+    let AnyValue::List(values) = scalar.value() else {
+        return None;
+    };
+    if !matches!(
+        needle,
+        DataType::Date | DataType::Time | DataType::Datetime(_, _)
+    ) {
+        return None;
+    }
+    let values = try_parse_temporal_strings(values.str().ok()?, needle)?;
+    let list = Scalar::new(
+        DataType::List(Box::new(needle.clone())),
+        AnyValue::List(values),
+    );
+    let node = ctx.arena.add(AExpr::Literal(list.into()));
+    Some(ExprIR::new(node, e.output_name_inner().clone()))
+}
+
+/// The time zones of two operands, see [`align_operand_time_zones`].
+fn align_operands(
+    left: &ExprIR,
+    left_dtype: &DataType,
+    right: &ExprIR,
+    right_dtype: &DataType,
+    ctx: &ExprToIRContext,
+) -> Option<(DataType, DataType)> {
+    let is_constant = |e: &ExprIR| {
+        aexpr_to_leaf_names_iter(e.node(), ctx.arena)
+            .next()
+            .is_none()
+    };
+    if left_dtype == right_dtype {
+        return None;
+    }
+    align_operand_time_zones(
+        left_dtype,
+        right_dtype,
+        is_constant(left),
+        is_constant(right),
+    )
+}
+
+/// Casts the needle and the elements of a membership test to one time zone, given their
+/// positions in `e`. A column that isn't a list, as in `x = ANY(y)`, holds the elements itself.
+#[cfg(feature = "is_in")]
+fn align_membership(
+    e: &mut [ExprIR],
+    needle: usize,
+    container: usize,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    let needle_dtype = e[needle].dtype(ctx.schema, ctx.arena)?.clone();
+    let container_dtype = e[container].dtype(ctx.schema, ctx.arena)?.clone();
+    let element = container_dtype.inner_dtype().unwrap_or(&container_dtype);
+    let Some((needle_dtype, element)) =
+        align_operands(&e[needle], &needle_dtype, &e[container], element, ctx)
+    else {
+        return Ok(());
+    };
+    let container_dtype = match &container_dtype {
+        DataType::List(_) => DataType::List(Box::new(element)),
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(_, width) => DataType::Array(Box::new(element), *width),
+        _ => element,
+    };
+    cast_time_zone_to(&mut e[needle], &needle_dtype, ctx)?;
+    cast_time_zone_to(&mut e[container], &container_dtype, ctx)
+}
+
+/// [`cast_time_zone`](crate::plans::cast_time_zone) of an [`ExprIR`].
+fn cast_time_zone_to(
+    e: &mut ExprIR,
+    dtype: &DataType,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    if e.dtype(ctx.schema, ctx.arena)? != dtype {
+        let node = ctx.arena.add(AExpr::Cast {
+            expr: e.node(),
+            dtype: dtype.clone(),
+            options: CastOptions::NonStrict,
+        });
+        *e = ExprIR::new(node, e.output_name_inner().clone());
+    }
+    Ok(())
 }
 
 fn lower_binary(
@@ -47,10 +308,19 @@ fn lower_binary(
     mut e: Vec<ExprIR>,
     ctx: &mut ExprToIRContext,
 ) -> PolarsResult<Node> {
+    if op.is_comparison() || op == SqlBinaryOp::Minus {
+        read_temporal_strings(&mut e, 1, ctx)?;
+    }
     let left = e[0].dtype(ctx.schema, ctx.arena)?.clone();
     let right = e[1].dtype(ctx.schema, ctx.arena)?.clone();
     adapt_decimal_literal(&mut e[0], &right, ctx)?;
     adapt_decimal_literal(&mut e[1], &left, ctx)?;
+    if (op.is_comparison() || op == SqlBinaryOp::Minus)
+        && let Some((left, right)) = align_operands(&e[0], &left, &e[1], &right, ctx)
+    {
+        cast_time_zone_to(&mut e[0], &left, ctx)?;
+        cast_time_zone_to(&mut e[1], &right, ctx)?;
+    }
 
     let operator = match op {
         SqlBinaryOp::Plus => Operator::Plus,
@@ -113,13 +383,96 @@ fn adapt_decimal_literal(
     let target = match e.dtype(ctx.schema, ctx.arena)? {
         #[cfg(feature = "dtype-decimal")]
         DataType::Decimal(_, _) => other.clone(),
-        DataType::List(inner) if inner.is_decimal() => DataType::List(Box::new(other.clone())),
         _ => return Ok(()),
     };
     if is_literal_valued(e.node(), ctx.arena) {
         cast_to(e, &target, ctx)?;
     }
     Ok(())
+}
+
+/// A literal `IN` list of SQL numbers, such as `(1, 2.5)`, holds integers or decimals. Tested
+/// against a float, it takes the float's type, as each literal would with `=`.
+#[cfg(feature = "is_in")]
+fn adapt_literal_list(
+    e: &mut ExprIR,
+    needle: &DataType,
+    ctx: &mut ExprToIRContext,
+) -> PolarsResult<()> {
+    if !needle.is_float() {
+        return Ok(());
+    }
+    let DataType::List(inner) = e.dtype(ctx.schema, ctx.arena)? else {
+        return Ok(());
+    };
+    if (inner.is_integer() || inner.is_decimal()) && is_literal_valued(e.node(), ctx.arena) {
+        cast_to(e, &DataType::List(Box::new(needle.clone())), ctx)?;
+    }
+    Ok(())
+}
+
+/// `is_in` does not compare a float with an integer or decimal, a date with a datetime, or
+/// nested values with other inner types. For these pairs, cast the needle and the elements to
+/// their supertype, as `=` would. Nested values are only cast when they have the same shape
+/// (see [`same_shape`]); other nested pairs still raise. The casts are strict: the SQL `IN`
+/// null check looks at the values before the cast, so a cast must not add a null.
+#[cfg(feature = "is_in")]
+fn compare_as_supertype(e: &mut [ExprIR], ctx: &mut ExprToIRContext) -> PolarsResult<()> {
+    let needle = e[0].dtype(ctx.schema, ctx.arena)?.clone();
+    let container = e[1].dtype(ctx.schema, ctx.arena)?.clone();
+    let Some(element) = container.inner_dtype() else {
+        return Ok(());
+    };
+    let is_float =
+        |dt: &DataType| dt.is_float() || matches!(dt, DataType::Unknown(UnknownKind::Float));
+    let is_exact = |dt: &DataType| {
+        dt.is_integer() || dt.is_decimal() || matches!(dt, DataType::Unknown(UnknownKind::Int(_)))
+    };
+    let compare = (is_float(&needle) && is_exact(element))
+        || (is_exact(&needle) && is_float(element))
+        || matches!(
+            (&needle, element),
+            (DataType::Date, DataType::Datetime(_, _)) | (DataType::Datetime(_, _), DataType::Date)
+        )
+        || (&needle != element && needle.is_nested() && same_shape(&needle, element));
+    if !compare {
+        return Ok(());
+    }
+    let Ok(dtype) = try_get_supertype(&needle, element) else {
+        return Ok(());
+    };
+    let dtype = dtype.materialize_unknown(true)?;
+    let container_dtype = match &container {
+        DataType::List(_) => DataType::List(Box::new(dtype.clone())),
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(_, width) => DataType::Array(Box::new(dtype.clone()), *width),
+        _ => return Ok(()),
+    };
+    cast_to(&mut e[0], &dtype, ctx)?;
+    cast_to(&mut e[1], &container_dtype, ctx)
+}
+
+/// Whether `a` and `b` nest the same way: a List in a List, an Array in an Array of the same
+/// width and Structs with the same field names in the same order. Other nested types, such as
+/// a Map, never match. Casts between other shapes can change values, e.g. a supertype of
+/// Structs with other names holds the fields of both, filled with nulls.
+#[cfg(feature = "is_in")]
+fn same_shape(a: &DataType, b: &DataType) -> bool {
+    match (a, b) {
+        (DataType::List(a), DataType::List(b)) => same_shape(a, b),
+        #[cfg(feature = "dtype-array")]
+        (DataType::Array(a, a_width), DataType::Array(b, b_width)) => {
+            a_width == b_width && same_shape(a, b)
+        },
+        #[cfg(feature = "dtype-struct")]
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.len() == b.len()
+                && a.iter_field_refs()
+                    .zip(b.iter_field_refs())
+                    .all(|(a, b)| a.name() == b.name() && same_shape(a.dtype(), b.dtype()))
+        },
+        _ => !a.is_nested() && !b.is_nested(),
+    }
 }
 
 fn cast_to(e: &mut ExprIR, dtype: &DataType, ctx: &mut ExprToIRContext) -> PolarsResult<()> {

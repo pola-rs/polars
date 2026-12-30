@@ -1,7 +1,11 @@
 # Installation
 
-Polars is a library and installation is as simple as invoking the package manager of the
-corresponding programming language.
+There are two ways to use Polars: as a library in Python or Rust, or as `polars`, a standalone
+binary that runs SQL on files.
+
+## Library (Python, Rust)
+
+Install it with the package manager of your language. The library has the DataFrame API and SQL.
 
 === ":fontawesome-brands-python: Python"
 
@@ -21,6 +25,31 @@ corresponding programming language.
     [dependencies]
     polars = { version = "x", features = ["lazy", ...]}
     ```
+
+## Standalone binary (SQL only)
+
+`polars` runs SQL on files and needs no Python or Rust. It takes SQL only.
+
+Linux and macOS:
+
+```shell
+curl -LsSf https://install.polars.io/cli/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://install.polars.io/cli/install.ps1 | iex
+```
+
+Any platform, with [uv](https://docs.astral.sh/uv/) (or `pipx install polars-cli`):
+
+```shell
+uv tool install polars-cli
+```
+
+Pin a version with `https://install.polars.io/cli/0.10.0/install.sh`. Downloads:
+[releases page](https://github.com/pola-rs/polars-cli/releases).
 
 ## Big Index
 
@@ -141,6 +170,12 @@ pip install 'polars[numpy,fsspec]'
 | --------- | ------------------------------------ |
 | deltalake | Read from and write to Delta tables. |
 | iceberg   | Read from Apache Iceberg tables.     |
+
+#### Geospatial
+
+| Tag | Description                                                    |
+| --- | -------------------------------------------------------------- |
+| geo | Geospatial data types and operations through the `geo` module. |
 
 #### Other
 

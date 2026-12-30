@@ -177,8 +177,8 @@ macro_rules! impl_cat_series {
                 self.0.physical_mut().shrink_to_fit()
             }
 
-            fn slice(&self, offset: i64, length: usize) -> Series {
-                unsafe { self.apply_on_phys(|cats| cats.slice(offset, length)).into_series() }
+            fn slice(&self, slice: Slice) -> Series {
+                unsafe { self.apply_on_phys(|cats| cats.slice(slice)).into_series() }
             }
 
             fn split_at(&self, offset: i64) -> (Series, Series) {
@@ -290,7 +290,7 @@ macro_rules! impl_cat_series {
 
             #[cfg(feature = "approx_unique")]
             fn approx_n_unique(&self) -> PolarsResult<IdxSize> {
-                Ok(self.0.physical().approx_n_unique())
+                Ok(self.0.approx_n_unique())
             }
 
             #[cfg(feature = "algorithm_group_by")]

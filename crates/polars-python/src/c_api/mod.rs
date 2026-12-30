@@ -31,6 +31,12 @@ use crate::expr::PyExpr;
 use crate::expr::datatype::PyDataTypeExpr;
 use crate::expr::selector::PySelector;
 use crate::io::arrow_c_stream::PyArrowCStreamReader;
+#[cfg(feature = "parquet")]
+use crate::io::parquet_encryption::{PyParquetDecryption, PyParquetEncryption};
+#[cfg(feature = "parquet")]
+use crate::io::parquet_kms::{
+    PyCryptoFactory, PyDecryptionConfiguration, PyEncryptionConfiguration, PyKmsConnectionConfig,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lazyframe::PyInProcessQuery;
 use crate::lazyframe::{PyLazyFrame, PyOptFlags};
@@ -73,6 +79,7 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyExprIR>().unwrap();
     m.add_class::<Alias>().unwrap();
     m.add_class::<Column>().unwrap();
+    m.add_class::<StructField>().unwrap();
     m.add_class::<Literal>().unwrap();
     m.add_class::<BinaryExpr>().unwrap();
     m.add_class::<Cast>().unwrap();
@@ -88,6 +95,7 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<Explode>().unwrap();
     m.add_class::<Window>().unwrap();
     m.add_class::<Rolling>().unwrap();
+    m.add_class::<StructEval>().unwrap();
     m.add_class::<PyOperator>().unwrap();
     m.add_class::<PyStringFunction>().unwrap();
     m.add_class::<PyBooleanFunction>().unwrap();
@@ -98,9 +106,17 @@ fn _expr_nodes(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyRollingFunction>().unwrap();
     m.add_class::<PyRollingFunctionBy>().unwrap();
     m.add_class::<PyEwmFunction>().unwrap();
+    m.add_class::<PyBitwiseFunction>().unwrap();
+    m.add_class::<PyRangeFunction>().unwrap();
+    m.add_class::<PyBinaryFunction>().unwrap();
+    m.add_class::<PyCategoricalFunction>().unwrap();
+    m.add_class::<PyMapFunction>().unwrap();
+    m.add_class::<PyExtensionFunction>().unwrap();
+    m.add_class::<PyBusinessFunction>().unwrap();
     // Options
     m.add_class::<PyWindowMapping>().unwrap();
     m.add_class::<PyRollingGroupOptions>().unwrap();
+    m.add_class::<PyDynamicGroupOptions>().unwrap();
     m.add_class::<PyGroupbyOptions>().unwrap();
     Ok(())
 }
@@ -180,6 +196,8 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     // Functions - aggregation
     m.add_wrapped(wrap_pyfunction!(functions::all_horizontal))
         .unwrap();
+    m.add_wrapped(wrap_pyfunction!(functions::extract_quantiles))
+        .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::any_horizontal))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::max_horizontal))
@@ -187,6 +205,8 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(functions::min_horizontal))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::sum_horizontal))
+        .unwrap();
+    m.add_wrapped(wrap_pyfunction!(functions::cum_sum_horizontal))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::mean_horizontal))
         .unwrap();
@@ -202,6 +222,8 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::field)).unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::col)).unwrap();
+    m.add_wrapped(wrap_pyfunction!(functions::col_exact))
+        .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::collect_all))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::collect_all_lazy))
@@ -229,6 +251,8 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     #[cfg(feature = "trigonometry")]
     m.add_wrapped(wrap_pyfunction!(functions::arctan2)).unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::datetime))
+        .unwrap();
+    m.add_wrapped(wrap_pyfunction!(functions::date_diff))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(functions::concat_expr))
         .unwrap();
@@ -285,12 +309,71 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         .unwrap();
 
     // Functions - I/O
+    m.add_wrapped(wrap_pyfunction!(functions::_has_writable_scheme))
+        .unwrap();
     #[cfg(feature = "ipc")]
     m.add_wrapped(wrap_pyfunction!(functions::read_ipc_schema))
         .unwrap();
     #[cfg(feature = "parquet")]
     m.add_wrapped(wrap_pyfunction!(functions::read_parquet_metadata))
         .unwrap();
+    #[cfg(all(feature = "parquet", feature = "json"))]
+    m.add_wrapped(wrap_pyfunction!(crate::io::delta_stats::_delta_file_stats))
+        .unwrap();
+    #[cfg(feature = "cloud")]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::delta_plugin::_delta_plugin_plan
+    ))
+    .unwrap();
+    #[cfg(feature = "cloud")]
+    m.add(
+        "_DeltaMalformedTableError",
+        m.py()
+            .get_type::<crate::io::delta_plugin::_DeltaMalformedTableError>(),
+    )
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::iceberg_plugin::_iceberg_plugin_scan
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::iceberg_plugin::_iceberg_plugin_files_for_testing
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::iceberg_plugin::_iceberg_reused_name
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_class::<crate::io::iceberg_plugin::PyIcebergMetadataFileCache>()
+        .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_class::<crate::io::iceberg_plugin::PyIcebergTable>()
+        .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add(
+        "_IO_PLUGIN_IDS",
+        polars_iceberg_host::SUPPORTED_IDS
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    #[cfg(feature = "parquet")]
+    m.add_class::<PyParquetDecryption>().unwrap();
+    #[cfg(feature = "parquet")]
+    m.add_class::<PyParquetEncryption>().unwrap();
+    #[cfg(feature = "parquet")]
+    m.add_class::<PyKmsConnectionConfig>().unwrap();
+    #[cfg(feature = "parquet")]
+    m.add_class::<PyCryptoFactory>().unwrap();
+    #[cfg(feature = "parquet")]
+    m.add_class::<PyEncryptionConfiguration>().unwrap();
+    #[cfg(feature = "parquet")]
+    m.add_class::<PyDecryptionConfiguration>().unwrap();
     #[cfg(all(feature = "parquet", feature = "json"))]
     m.add_wrapped(wrap_pyfunction!(
         functions::_bench_parquet_metadata_bincode_size
@@ -368,6 +451,8 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         .unwrap();
 
     // Testing
+    m.add_wrapped(wrap_pyfunction!(testing::_drop_on_new_stack_for_testing))
+        .unwrap();
     m.add_wrapped(wrap_pyfunction!(testing::assert_series_equal_py))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(testing::assert_dataframe_equal_py))

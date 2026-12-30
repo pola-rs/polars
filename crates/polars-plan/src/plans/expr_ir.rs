@@ -11,7 +11,7 @@ use crate::constants::{get_len_name, get_literal_name, get_pl_element_name};
 #[derive(Default, Debug, Clone, Hash, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum OutputName {
-    /// No not yet set.
+    /// Not yet set.
     #[default]
     None,
     /// The most left-hand-side literal will be the output name.
@@ -133,8 +133,20 @@ impl ExprIR {
                     out.output_name = OutputName::ColumnLhs(get_pl_element_name());
                     break;
                 },
-                AExpr::Column(name) => {
+                AExpr::Column(name) | AExpr::EvalColumn(name) => {
                     out.output_name = OutputName::ColumnLhs(name.clone());
+                    break;
+                },
+                #[cfg(feature = "dtype-union")]
+                AExpr::UnionMatchInput(input) => {
+                    out.output_name = match input {
+                        UnionMatchCapture::Column(name) => OutputName::ColumnLhs(name.clone()),
+                        #[cfg(feature = "dtype-struct")]
+                        UnionMatchCapture::Field(name) => OutputName::Field(name.clone()),
+                        #[cfg(not(feature = "dtype-struct"))]
+                        UnionMatchCapture::Field(_) => unreachable!(),
+                        UnionMatchCapture::Element => OutputName::ColumnLhs(get_pl_element_name()),
+                    };
                     break;
                 },
                 #[cfg(feature = "dtype-struct")]
@@ -196,7 +208,7 @@ impl ExprIR {
     /// Create a `ExprIR` structure that implements display
     pub fn display<'a>(&'a self, expr_arena: &'a Arena<AExpr>) -> ExprIRDisplay<'a> {
         ExprIRDisplay {
-            node: self.node(),
+            root: expr_arena.get(self.node()),
             output_name: self.output_name_inner(),
             expr_arena,
         }
@@ -236,7 +248,15 @@ impl ExprIR {
     }
 
     pub fn to_expr(&self, expr_arena: &Arena<AExpr>) -> Expr {
-        let out = node_to_expr(self.node, expr_arena);
+        self.to_expr_with(expr_arena, |n| node_to_expr(n, expr_arena))
+    }
+
+    pub(super) fn to_expr_with(
+        &self,
+        expr_arena: &Arena<AExpr>,
+        convert: impl FnOnce(Node) -> Expr,
+    ) -> Expr {
+        let out = convert(self.node);
 
         match &self.output_name {
             OutputName::Alias(name) if expr_arena.get(self.node).to_name(expr_arena) != name => {
@@ -284,13 +304,20 @@ impl ExprIR {
         is_known_length_ae(self.node, expr_arena)
     }
 
+    pub fn is_order_insensitive(&self, expr_arena: &Arena<AExpr>) -> bool {
+        is_order_insensitive_ae(self.node, expr_arena)
+    }
+
     pub fn dtype(&self, schema: &Schema, expr_arena: &Arena<AExpr>) -> PolarsResult<&DataType> {
         match self.output_dtype.get() {
             Some(dtype) => Ok(dtype),
             None => {
                 let dtype = expr_arena
                     .get(self.node)
-                    .to_dtype(&ToFieldContext::new(expr_arena, schema))?;
+                    .to_dtype(&ToFieldContext::new(expr_arena, schema))
+                    .map_err(|e| {
+                        e.with_expr_context(self.display(expr_arena).to_string().into())
+                    })?;
                 let _ = self.output_dtype.set(dtype);
                 Ok(self.output_dtype.get().unwrap())
             },

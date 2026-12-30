@@ -4,7 +4,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use polars_async::executor::{self, TaskMetricAggregator};
 use polars_async::primitives::connector;
-use polars_error::PolarsResult;
+use polars_core::prelude::ArrowDataType;
+use polars_error::{PolarsResult, polars_err};
 use polars_io::utils::sync_on_close::SyncOnCloseType;
 use polars_utils::index::NonZeroIdxSize;
 use polars_utils::pl_str::PlSmallStr;
@@ -23,6 +24,10 @@ pub trait FileWriterStarter: Send + Sync + 'static {
     /// Hints to the sender how morsels should be sized.
     fn target_sink_morsel_size(&self) -> TargetSinkMorselSize;
 
+    /// The arrow dtype each column of the file schema is converted to, for the sender to cut
+    /// morsels whose arrow MAP arrays would overflow; `None` if the writer converts to none.
+    fn arrow_dtypes(&self) -> Option<Arc<[ArrowDataType]>>;
+
     fn start_file_writer(
         &self,
         morsel_rx: connector::Receiver<SinkMorsel>,
@@ -32,25 +37,52 @@ pub trait FileWriterStarter: Send + Sync + 'static {
     ) -> PolarsResult<executor::JoinHandle<PolarsResult<()>>>;
 }
 
+/// A writer finishes its file only after this; its input also ends when the query fails.
+pub struct FinishSignal(tokio::sync::oneshot::Receiver<()>);
+
+pub struct FinishSender(tokio::sync::oneshot::Sender<()>);
+
+pub fn finish_signal() -> (FinishSender, FinishSignal) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    (FinishSender(tx), FinishSignal(rx))
+}
+
+impl FinishSender {
+    pub fn send(self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl FinishSignal {
+    pub async fn wait(self) -> PolarsResult<()> {
+        self.0
+            .await
+            .map_err(|_| polars_err!(ComputeError: "sink cancelled before its input ended"))
+    }
+}
+
 pub struct FileOpenTaskHandle {
     handle: tokio_handle_ext::AbortOnDropHandle<PolarsResult<WriteTarget>>,
     sync_on_close: SyncOnCloseType,
+    finish: Option<FinishSignal>,
 }
 
 impl FileOpenTaskHandle {
     pub fn new(
         handle: tokio_handle_ext::AbortOnDropHandle<PolarsResult<WriteTarget>>,
         sync_on_close: SyncOnCloseType,
+        finish: FinishSignal,
     ) -> Self {
         Self {
             handle,
             sync_on_close,
+            finish: Some(finish),
         }
     }
 }
 
 impl std::future::Future for FileOpenTaskHandle {
-    type Output = PolarsResult<(WriteTarget, SyncOnCloseType)>;
+    type Output = PolarsResult<(WriteTarget, SyncOnCloseType, FinishSignal)>;
 
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
@@ -61,7 +93,9 @@ impl std::future::Future for FileOpenTaskHandle {
         let file: Result<_, tokio::task::JoinError> = futures::ready!(self.handle.poll_unpin(cx));
         let file: PolarsResult<WriteTarget> = file.unwrap();
 
-        Poll::Ready(file.map(|file| (file, self.sync_on_close)))
+        let finish = self.finish.take().unwrap();
+
+        Poll::Ready(file.map(|file| (file, self.sync_on_close, finish)))
     }
 }
 

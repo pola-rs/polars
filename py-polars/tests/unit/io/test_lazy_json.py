@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import re
 from typing import TYPE_CHECKING
 
@@ -10,6 +11,7 @@ from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import IO
 
     from polars._typing import NdjsonCompression, PolarsDataType
     from tests.conftest import PlMonkeyPatch
@@ -219,6 +221,18 @@ def test_scan_ndjson_slicing(
         )
 
 
+def test_scan_ndjson_slice_counts_skipped_rows() -> None:
+    # Blank lines aren't rows; a last line without a newline is one.
+    sources: list[IO[bytes]] = [
+        io.BytesIO(b'{"a": 0}\n{"a": 1}\n{"a": 2}'),
+        io.BytesIO(b'{"a": 3}\n{"a": 4}\n'),
+    ]
+    assert pl.scan_ndjson(sources).slice(3, 1).collect()["a"].to_list() == [3]
+    lf = pl.scan_ndjson(b'{"a": 0}\n\n{"a": 1}\n{"a": 2}\n\n\n')
+    assert lf.slice(2, 1).collect()["a"].to_list() == [2]
+    assert lf.slice(-2, 1).collect()["a"].to_list() == [1]
+
+
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -389,3 +403,43 @@ def test_scan_ndjson_progressive_infer_schema_length(
     for infer_len in [1, 2, 100, n_rows - 1, n_rows, n_rows + 1, None]:
         out = pl.scan_ndjson(file_path, infer_schema_length=infer_len).collect()
         assert df.schema == out.schema
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["uncompressed", "zstd", "gzip"])
+def test_scan_ndjson_progressive_infer_schema_truncated_row_29950(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, compression: NdjsonCompression
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.ndjson"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The first downloaded (and decompressed) prefix ends inside the second row, which
+    # must not be counted as one of the `infer_schema_length` rows.
+    df = pl.DataFrame({"a": [0, 1, 2], "b": ["x", "x" * 400_000, "x"]})
+    df.lazy().sink_ndjson(file_path, compression=compression, check_extension=False)
+
+    out = pl.scan_ndjson(file_path, infer_schema_length=2).collect()
+    assert_frame_equal(out, df)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["zstd", "gzip"])
+def test_scan_ndjson_progressive_infer_schema_cut_off_compressed_file(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, compression: NdjsonCompression
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.ndjson"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # Cut off halfway, the file decompresses to less than inference first asks for. It
+    # used to keep asking for more data forever.
+    df = pl.DataFrame({"a": [1] * 25_000})
+    df.lazy().sink_ndjson(file_path, compression=compression, check_extension=False)
+    data = file_path.read_bytes()
+    file_path.write_bytes(data[: len(data) // 2])
+
+    with pytest.raises(OSError):
+        pl.scan_ndjson(file_path).collect_schema()

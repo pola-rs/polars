@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 use join::JoinCondition;
 #[cfg(feature = "pivot")]
 use polars_core::frame::PivotColumnNaming;
+use polars_io::cloud::DefaultCredentialProvider;
 use polars_utils::arena::Node;
 #[cfg(feature = "serde")]
 use polars_utils::pl_serialize;
+use polars_utils::slice_enum::Slice;
 use polars_utils::unique_id::UniqueId;
 use recursive::recursive;
 #[cfg(feature = "serde")]
@@ -58,7 +60,7 @@ pub enum DslPlan {
     /// In memory DataFrame
     DataFrameScan {
         df: Arc<DataFrame>,
-        schema: SchemaRef,
+        schema: Arc<Schema>,
     },
     /// Polars' `select` operation, this can mean projection, but also full data access.
     Select {
@@ -74,7 +76,7 @@ pub enum DslPlan {
         aggs: Vec<Expr>,
         maintain_order: bool,
         options: Arc<GroupbyOptions>,
-        apply: Option<(PlanCallback<DataFrame, DataFrame>, SchemaRef)>,
+        apply: Option<(PlanCallback<DataFrame, DataFrame>, Arc<Schema>)>,
     },
     /// Join operation
     Join {
@@ -101,7 +103,7 @@ pub enum DslPlan {
         /// The schema to match to.
         ///
         /// This is also always the output schema.
-        match_schema: SchemaRef,
+        match_schema: Arc<Schema>,
 
         per_column: Arc<[MatchToSchemaPerColumn]>,
 
@@ -109,7 +111,11 @@ pub enum DslPlan {
     },
     PipeWithSchema {
         input: Arc<[DslPlan]>,
-        callback: PlanCallback<(Vec<DslPlan>, Vec<SchemaRef>), DslPlan>,
+        callback: PlanCallback<(Vec<DslPlan>, Vec<Arc<Schema>>), DslPlan>,
+        /// Output of `callback`, so that converting this plan again does not need to convert the
+        /// inputs and call `callback` again.
+        #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
+        cached_output: Arc<Mutex<Option<DslPlan>>>,
     },
     #[cfg(feature = "pivot")]
     Pivot {
@@ -132,14 +138,13 @@ pub enum DslPlan {
     Sort {
         input: Arc<DslPlan>,
         by_column: Vec<Expr>,
-        slice: Option<(i64, usize)>,
+        slice: Option<Slice>,
         sort_options: SortMultipleOptions,
     },
     /// Slice the table
     Slice {
         input: Arc<DslPlan>,
-        offset: i64,
-        len: IdxSize,
+        slice: Slice,
     },
     /// A (User Defined) Function
     MapFunction {
@@ -170,11 +175,31 @@ pub enum DslPlan {
         key: Arc<[PlSmallStr]>,
         maintain_order: bool,
     },
+    /// Recursive query (SQL `WITH RECURSIVE`). The output is the anchor rows followed by the
+    /// rows of each round: a round runs `step` with the `WorkingTable` of `id` holding the rows
+    /// of the round before. It ends when a round has no rows.
+    Recursive {
+        anchor: Arc<DslPlan>,
+        step: Arc<DslPlan>,
+        id: UniqueId,
+        /// The caches in `step` that are computed again in every round.
+        round_local_caches: Arc<[UniqueId]>,
+    },
+    /// The rows of the round before, inside the `step` of the `Recursive` with this `id`.
+    WorkingTable {
+        id: UniqueId,
+        schema: Arc<Schema>,
+    },
     /// A SQL query that is resolved during DSL -> IR conversion.
     SQL {
         query: Arc<String>,
         /// The named relations that the query may reference.
         relations: Vec<(PlSmallStr, DslPlan)>,
+        /// The catalog tables the query reads: the name the query wrote, the table's full name
+        /// (catalog, namespace, table) and its scan.
+        catalog_tables: Vec<crate::dsl::SqlCatalogTable>,
+        /// The credential provider of the paths the query reads or writes.
+        default_credential_provider: Option<DefaultCredentialProvider>,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
         cached_stmt: crate::dsl::CachedSqlStatement,
     },
@@ -189,7 +214,7 @@ pub enum DslPlan {
     },
     Resolver {
         resolver: Arc<DslResolver>,
-        resolver_schema: Arc<Mutex<Option<SchemaRef>>>,
+        resolver_schema: Arc<Mutex<Option<Arc<Schema>>>>,
         #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip, default))]
         resolved_cache: Arc<Mutex<PlIndexMap<ResolveDslArgs, ResolvedDsl>>>,
     },
@@ -215,10 +240,10 @@ impl Clone for DslPlan {
             Self::Gather { input, idxs, null_on_oob } => Self::Gather { input: input.clone(), idxs: idxs.clone(), null_on_oob: *null_on_oob },
             Self::HStack { input, exprs, options } => Self::HStack { input: input.clone(), exprs: exprs.clone(),  options: options.clone() },
             Self::MatchToSchema { input, match_schema, per_column, extra_columns } => Self::MatchToSchema { input: input.clone(), match_schema: match_schema.clone(), per_column: per_column.clone(), extra_columns: *extra_columns },
-            Self::PipeWithSchema { input, callback } => Self::PipeWithSchema { input: input.clone(), callback: callback.clone() },
+            Self::PipeWithSchema { input, callback, cached_output } => Self::PipeWithSchema { input: input.clone(), callback: callback.clone(), cached_output: cached_output.clone() },
             Self::Distinct { input, options } => Self::Distinct { input: input.clone(), options: options.clone() },
             Self::Sort {input,by_column, slice, sort_options } => Self::Sort { input: input.clone(), by_column: by_column.clone(), slice: slice.clone(), sort_options: sort_options.clone() },
-            Self::Slice { input, offset, len } => Self::Slice { input: input.clone(), offset: offset.clone(), len: len.clone() },
+            Self::Slice { input, slice } => Self::Slice { input: input.clone(), slice: *slice },
             Self::MapFunction { input, function } => Self::MapFunction { input: input.clone(), function: function.clone() },
             Self::Union { inputs, args} => Self::Union { inputs: inputs.clone(), args: args.clone() },
             Self::HConcat { inputs, options } => Self::HConcat { inputs: inputs.clone(), options: options.clone() },
@@ -228,7 +253,9 @@ impl Clone for DslPlan {
             Self::Pivot { input, on, on_columns, index, values, agg, separator, maintain_order, column_naming }  => Self::Pivot { input: input.clone(), on: on.clone(), on_columns: on_columns.clone(), index: index.clone(), values: values.clone(), agg: agg.clone(), separator: separator.clone(), maintain_order: *maintain_order, column_naming: *column_naming },
             #[cfg(feature = "merge_sorted")]
             Self::MergeSorted { input_left, input_right, key, maintain_order } => Self::MergeSorted { input_left: input_left.clone(), input_right: input_right.clone(), key: key.clone(), maintain_order: *maintain_order },
-            Self::SQL { query, relations, cached_stmt } => Self::SQL { query: query.clone(), relations: relations.clone(), cached_stmt: cached_stmt.clone() },
+            Self::Recursive { anchor, step, id, round_local_caches } => Self::Recursive { anchor: anchor.clone(), step: step.clone(), id: *id, round_local_caches: round_local_caches.clone() },
+            Self::WorkingTable { id, schema } => Self::WorkingTable { id: *id, schema: schema.clone() },
+            Self::SQL { query, relations, catalog_tables, default_credential_provider, cached_stmt } => Self::SQL { query: query.clone(), relations: relations.clone(), catalog_tables: catalog_tables.clone(), default_credential_provider: *default_credential_provider, cached_stmt: cached_stmt.clone() },
             Self::IR {node, dsl, version, opt_flags} => Self::IR {node: *node, dsl: dsl.clone(), version: *version, opt_flags: *opt_flags},
             Self::Resolver { resolver, resolver_schema, resolved_cache } => Self::Resolver { resolver: resolver.clone(), resolver_schema: resolver_schema.clone(), resolved_cache: resolved_cache.clone() },
         }
@@ -303,6 +330,16 @@ impl DslPlan {
         mut writer: W,
         ctx: PlanSerializationContext,
     ) -> PolarsResult<()> {
+        self.serialize_versioned_dyn(&mut writer, ctx)
+    }
+
+    #[cfg(feature = "serde")]
+    #[inline(never)]
+    fn serialize_versioned_dyn(
+        &self,
+        writer: &mut dyn Write,
+        ctx: PlanSerializationContext,
+    ) -> PolarsResult<()> {
         let le_major = DSL_VERSION.0.to_le_bytes();
         let le_minor = DSL_VERSION.1.to_le_bytes();
 
@@ -322,6 +359,12 @@ impl DslPlan {
 
     #[cfg(feature = "serde")]
     pub fn deserialize_versioned<R: Read>(mut reader: R) -> PolarsResult<Self> {
+        Self::deserialize_versioned_dyn(&mut reader)
+    }
+
+    #[cfg(feature = "serde")]
+    #[inline(never)]
+    fn deserialize_versioned_dyn(reader: &mut dyn Read) -> PolarsResult<Self> {
         const MAGIC_LEN: usize = DSL_MAGIC_BYTES.len();
         let mut version_magic = [0u8; MAGIC_LEN + 4];
         reader
@@ -411,6 +454,7 @@ impl DslPlan {
 
         // Wrapper so we get DslPlan in the $defs.
         #[derive(schemars::JsonSchema)]
+        #[allow(dead_code)]
         struct DslPlanWrapper(DslPlan);
 
         let mut schema = SchemaSettings::default()

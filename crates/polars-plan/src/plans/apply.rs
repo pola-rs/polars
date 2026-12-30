@@ -43,14 +43,14 @@ impl Debug for dyn DataFrameUdfMut {
 }
 
 pub trait UdfSchema: Send + Sync {
-    fn get_schema(&self, input_schema: &Schema) -> PolarsResult<SchemaRef>;
+    fn get_schema(&self, input_schema: &Schema) -> PolarsResult<Arc<Schema>>;
 }
 
 impl<F> UdfSchema for F
 where
-    F: Fn(&Schema) -> PolarsResult<SchemaRef> + Send + Sync,
+    F: Fn(&Schema) -> PolarsResult<Arc<Schema>> + Send + Sync,
 {
-    fn get_schema(&self, input_schema: &Schema) -> PolarsResult<SchemaRef> {
+    fn get_schema(&self, input_schema: &Schema) -> PolarsResult<Arc<Schema>> {
         self(input_schema)
     }
 }

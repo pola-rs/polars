@@ -76,6 +76,7 @@ where
 
 type LargePrimitiveBuilder<T> = MutableListArray<i64, MutablePrimitiveArray<T>>;
 type LargeListBinViewBuilder<T> = MutableListArray<i64, MutableBinaryViewArray<T>>;
+type LargeListBinaryBuilder = MutableListArray<i64, MutableBinaryArray<i64>>;
 type LargeListBooleanBuilder = MutableListArray<i64, MutableBooleanArray>;
 type LargeListNullBuilder = MutableListArray<i64, MutableNullArray>;
 
@@ -103,7 +104,19 @@ pub fn get_list_builder(
             list_capacity,
             Some(inner_type_logical.clone()),
         )),
+        #[cfg(feature = "dtype-union")]
+        DataType::Union(_) => Box::new(AnonymousOwnedListBuilder::new(
+            name,
+            list_capacity,
+            Some(inner_type_logical.clone()),
+        )),
         DataType::Null => Box::new(ListNullChunkedBuilder::new(name, list_capacity)),
+        DataType::BinaryOffset => Box::new(ListBinaryOffsetChunkedBuilder::new(
+            name,
+            list_capacity,
+            value_capacity,
+            inner_type_logical.clone(),
+        )),
         DataType::List(_) => Box::new(AnonymousOwnedListBuilder::new(
             name,
             list_capacity,

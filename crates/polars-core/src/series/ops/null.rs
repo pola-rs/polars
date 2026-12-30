@@ -39,6 +39,10 @@ impl Series {
                         .into_series()
                 })
             },
+            #[cfg(feature = "dtype-union")]
+            DataType::Union(_) => {
+                UnionChunked::full_null_with_dtype(name, size, dtype).into_series()
+            },
             #[cfg(feature = "dtype-date")]
             DataType::Date => Int32Chunked::full_null(name, size)
                 .into_date()
@@ -62,7 +66,7 @@ impl Series {
             #[cfg(feature = "dtype-struct")]
             DataType::Struct(fields) => {
                 let fields = fields
-                    .iter()
+                    .iter_field_refs()
                     .map(|fld| Series::full_null(fld.name().clone(), size, fld.dtype()))
                     .collect::<Vec<_>>();
                 let ca = StructChunked::from_series(name, size, fields.iter()).unwrap();

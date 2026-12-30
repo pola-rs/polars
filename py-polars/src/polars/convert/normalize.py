@@ -2,10 +2,10 @@
 # Some parts are distributed under: https://github.com/pandas-dev/pandas/blob/main/LICENSE
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from polars._dependencies import json
 from polars._utils.unstable import unstable
 from polars.dataframe import DataFrame
 from polars.datatypes.constants import N_INFER_DEFAULT
@@ -158,7 +158,7 @@ def json_normalize(
     Normalize semi-structured deserialized JSON data into a flat table.
 
     Dictionary objects that will not be unnested/normalized are encoded
-    as json string data. Unlike it pandas' counterpart, this function will
+    as json string data. Unlike its pandas' counterpart, this function will
     not encode dictionaries as objects at any level.
 
     .. warning::

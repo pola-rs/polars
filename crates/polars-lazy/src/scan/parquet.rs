@@ -17,7 +17,7 @@ pub struct ScanArgsParquet {
     pub cloud_options: Option<CloudOptions>,
     pub hive_options: HiveOptions,
     pub use_statistics: bool,
-    pub schema: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
     pub low_memory: bool,
     pub rechunk: bool,
     pub cache: bool,
@@ -70,6 +70,7 @@ impl LazyFileListReader for LazyParquetReader {
             parallel: self.args.parallel,
             low_memory: self.args.low_memory,
             use_statistics: self.args.use_statistics,
+            decryption: None,
         };
 
         let unified_scan_args = UnifiedScanArgs {
@@ -82,6 +83,7 @@ impl LazyFileListReader for LazyParquetReader {
             expand_paths: true,
             hidden_file_prefix: None,
             projection: None,
+            field_selection: None,
             column_mapping: None,
             default_values: None,
             // Note: We call `with_row_index()` on the LazyFrame below
@@ -98,8 +100,11 @@ impl LazyFileListReader for LazyParquetReader {
             },
             extra_columns_policy: ExtraColumnsPolicy::Raise,
             include_file_paths: self.args.include_file_paths,
+            file_row_position: None,
+            source_metadata: Default::default(),
             deletion_files: None,
             table_statistics: None,
+            hive_partitions: None,
             row_count: None,
             source_sizes: None,
             resolve_heavy_sources: None,

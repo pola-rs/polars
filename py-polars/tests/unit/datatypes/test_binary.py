@@ -1,3 +1,5 @@
+import pytest
+
 import polars as pl
 from polars.testing import assert_frame_equal
 
@@ -37,3 +39,46 @@ def test_string_to_binary() -> None:
 
     assert s.cast(pl.Binary).to_list() == [b"", None, b"\x01\x02"]
     assert s.cast(pl.Binary).cast(pl.Utf8).to_list() == ["", None, "\x01\x02"]
+
+
+def test_binary_to_string_ignores_bytes_under_nulls() -> None:
+    pa = pytest.importorskip("pyarrow")
+    offsets = pa.array([0, 1, 2], pa.int32()).buffers()[1]
+    validity = pa.py_buffer(bytes([0b01]))
+    arr = pa.Array.from_buffers(
+        pa.binary(), 2, [validity, offsets, pa.py_buffer(b"a\xff")]
+    )
+    df = pl.from_arrow(pa.table({"b": arr}))
+    assert isinstance(df, pl.DataFrame)
+    lf = df.lazy()
+    q = lf.select(pl.col("b").cast(pl.String), f=pl.format("{:s}", "b"))
+    for engine in ("in-memory", "streaming"):
+        assert q.collect(engine=engine).rows() == [("a", "a"), (None, None)]
+
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError, match="conversion from `binary` to `str`"
+    ):
+        pl.Series([b"\xff", None]).cast(pl.String)
+
+
+def test_binary_to_string_non_strict_invalid_utf8() -> None:
+    s = pl.Series("a", [b"\xff", b"a", None, b"b\xfe"])
+    expected = [None, "a", None, None]
+    assert s.cast(pl.String, strict=False).to_list() == expected
+    q = pl.LazyFrame({"a": s}).select(pl.col("a").cast(pl.String, strict=False))
+    for engine in ("in-memory", "streaming"):
+        assert q.collect(engine=engine)["a"].to_list() == expected
+
+    nested = pl.Series([[b"a", b"\xff"]]).cast(pl.List(pl.String), strict=False)
+    assert nested.to_list() == [["a", None]]
+
+    as_struct = s.cast(pl.Struct({"x": pl.String}), strict=False)
+    assert as_struct.struct.field("x").to_list() == expected
+
+
+def test_pivot_binary_on_raises_on_invalid_utf8() -> None:
+    df = pl.DataFrame({"a": [b"ok", b"\xff"], "x": [1, 2]})
+    with pytest.raises(
+        pl.exceptions.InvalidOperationError, match="conversion from `binary` to `str`"
+    ):
+        df.pivot(on="a", values="x", index="x")

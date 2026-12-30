@@ -55,11 +55,17 @@ use crate::shared::{ArrowReader, finish_reader};
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct IpcScanOptions {
-    /// Read StatisticsFlags from the record batch custom metadata.
+    /// Read `StatisticsFlags` from the record batch custom metadata. Skipping record batches by
+    /// the footer statistics does not depend on this.
     #[cfg_attr(feature = "serde", serde(default))]
     pub record_batch_statistics: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub checked: UnsafeBool,
+    /// Skip record batches that the footer statistics of a file rule out for the predicate of
+    /// the scan. Off by default: only writers that are given statistics columns write footer
+    /// statistics.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub use_footer_statistics: bool,
 }
 
 #[expect(clippy::derivable_impls)]
@@ -68,6 +74,7 @@ impl Default for IpcScanOptions {
         Self {
             record_batch_statistics: false,
             checked: Default::default(),
+            use_footer_statistics: false,
         }
     }
 }
@@ -116,7 +123,7 @@ mod memory_mapped_hidden {
 
     impl Key {
         /// # Safety
-        /// The users guarantees that the arrow data in the given path is valid
+        /// The user guarantees that the arrow data in the given path is valid
         /// and remains valid throughout memory mapping.
         pub unsafe fn new(inner: Option<PathBuf>) -> Self {
             Self { inner }
@@ -208,7 +215,7 @@ impl<R: MmapBytesReader> IpcReader<R> {
     /// The file name must be passed to register the memory mapped file.
     ///
     /// # Safety
-    /// The users guarantees that the arrow data in the given path is valid
+    /// The user guarantees that the arrow data in the given path is valid
     /// and remains valid throughout memory mapping.
     pub unsafe fn memory_mapped(mut self, path_buf: Option<PathBuf>) -> Self {
         self.memory_map = unsafe { memory_mapped_hidden::Key::new(path_buf) };
@@ -246,7 +253,7 @@ impl<R: MmapBytesReader> IpcReader<R> {
         }
 
         let schema = if let Some(projection) = &self.projection {
-            Arc::new(apply_projection(&metadata.schema, projection))
+            Arc::new(apply_projection(&metadata.schema, projection)?)
         } else {
             metadata.schema.clone()
         };
@@ -337,7 +344,7 @@ impl<R: MmapBytesReader> SerReader<R> for IpcReader<R> {
             }
 
             let schema = if let Some(projection) = &self.projection {
-                Arc::new(apply_projection(schema.as_ref(), projection))
+                Arc::new(apply_projection(schema.as_ref(), projection)?)
             } else {
                 schema
             };

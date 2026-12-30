@@ -241,11 +241,12 @@ impl Array for FixedSizeBinaryArray {
 
 impl Splitable for FixedSizeBinaryArray {
     fn check_bound(&self, offset: usize) -> bool {
-        offset < self.len()
+        offset <= self.len()
     }
 
     unsafe fn _split_at_unchecked(&self, offset: usize) -> (Self, Self) {
-        let (lhs_values, rhs_values) = unsafe { self.values.split_at_unchecked(offset) };
+        let (lhs_values, rhs_values) =
+            unsafe { self.values.split_at_unchecked(offset * self.size) };
         let (lhs_validity, rhs_validity) = unsafe { self.validity.split_at_unchecked(offset) };
 
         let size = self.size;
@@ -268,7 +269,7 @@ impl Splitable for FixedSizeBinaryArray {
 }
 
 impl FixedSizeBinaryArray {
-    /// Creates a [`FixedSizeBinaryArray`] from an fallible iterator of optional `[u8]`.
+    /// Creates a [`FixedSizeBinaryArray`] from a fallible iterator of optional `[u8]`.
     pub fn try_from_iter<P: AsRef<[u8]>, I: IntoIterator<Item = Option<P>>>(
         iter: I,
         size: usize,

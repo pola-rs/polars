@@ -12,3 +12,8 @@ The Python API reference is built using Sphinx. It's available in
 
 The Rust API reference is built using Cargo. It's available on
 [docs.rs](https://docs.rs/polars/latest/polars/).
+
+## GeoPolars
+
+The GeoPolars Python API reference is available in
+[the GeoPolars docs](https://docs.geo.pola.rs/api/python/dev/index.html).

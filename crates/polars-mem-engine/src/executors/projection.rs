@@ -9,7 +9,7 @@ pub struct ProjectionExec {
     pub(crate) expr: Vec<Arc<dyn PhysicalExpr>>,
     pub(crate) has_windows: bool,
     #[cfg(test)]
-    pub(crate) schema: SchemaRef,
+    pub(crate) schema: Arc<Schema>,
     pub(crate) options: ProjectionOptions,
     // Can run all operations elementwise
     pub(crate) allow_vertical_parallelism: bool,

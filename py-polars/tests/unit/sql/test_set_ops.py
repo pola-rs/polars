@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
 import pytest
 
 import polars as pl
@@ -217,7 +221,7 @@ def test_update_statement_error() -> None:
 
     with pytest.raises(
         SQLInterfaceError,
-        match=r"'UPDATE large SET FQDN = .+ operation is currently unsupported",
+        match=r"UPDATE does not support a WITH clause",
     ):
         ctx.execute("""
             WITH u AS (
@@ -564,3 +568,343 @@ def test_except_all_with_reserved_internal_column_name() -> None:
     )
     assert res.columns == [name]
     assert sorted(res[name].to_list()) == [1, 2]
+
+
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT", "EXCEPT ALL", "INTERSECT ALL"])
+def test_except_intersect_column_supertypes(op: str) -> None:
+    df = pl.DataFrame(
+        {"k": [1, 2, 2], "v": [Decimal("1.50"), Decimal("0"), Decimal("0")]},
+        schema={"k": pl.Int32, "v": pl.Decimal(15, 2)},
+    )
+    assert_sql_matches(
+        frames={"t": df},
+        query=f"SELECT k, SUM(v) AS s FROM t GROUP BY k {op} SELECT k, 0 FROM t",
+        compare_with="duckdb",
+        check_row_order=False,
+        check_dtypes=False,
+        engines=["in-memory", "streaming"],
+    )
+
+
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT", "EXCEPT ALL", "INTERSECT ALL"])
+def test_except_intersect_cast_overflow_raises(op: str) -> None:
+    query = f"""
+        SELECT CAST(99999999999999999999999999999999999999 AS DECIMAL(38,0)) AS x
+        {op}
+        SELECT CAST(NULL AS DECIMAL(38,1))
+    """
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        pl.sql(query, eager=True)
+
+
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
+def test_except_intersect_struct_fields_by_name(op: str) -> None:
+    # Struct fields are matched by name, as in UNION.
+    df = pl.DataFrame(
+        {"ab": [{"a": 1, "b": 2}], "ba": [{"b": 2, "a": 1}], "a": [{"a": 1}]}
+    )
+    res = df.sql(f"SELECT ab AS s FROM self {op} SELECT ba AS s FROM self")
+    assert res["s"].to_list() == ([] if op == "EXCEPT" else [{"a": 1, "b": 2}])
+    res = df.sql(f"SELECT a AS s FROM self {op} SELECT ab AS s FROM self")
+    assert res["s"].to_list() == ([{"a": 1, "b": None}] if op == "EXCEPT" else [])
+
+
+@pytest.mark.parametrize("nesting", ["struct", "list", "map"])
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
+def test_except_intersect_nested_struct_fields_by_name(op: str, nesting: str) -> None:
+    # One side misses a field and has another dtype for the field they share.
+    def nest(dtype: pl.DataType, value: Any) -> tuple[pl.DataType, Any]:
+        if nesting == "list":
+            return pl.List(dtype), [value]
+        if nesting == "map":
+            return pl.Map(pl.String, dtype), {"k": value}
+        return dtype, value
+
+    narrow_dtype, narrow_value = nest(pl.Struct({"x": pl.Int64}), {"x": 1})
+    wide_dtype, wide_value = nest(
+        pl.Struct({"x": pl.Float64, "y": pl.String}), {"x": 1.0, "y": None}
+    )
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"m": [narrow_value]}, schema={"m": narrow_dtype}),
+        b=pl.DataFrame({"m": [wide_value]}, schema={"m": wide_dtype}),
+    )
+    res = ctx.execute(f"SELECT m FROM a {op} SELECT m FROM b", eager=True)
+    assert res.schema == {"m": wide_dtype}
+    assert res["m"].to_list() == ([] if op == "EXCEPT" else [wide_value])
+
+
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
+def test_except_intersect_struct_cast_overflow_raises(op: str) -> None:
+    df = pl.DataFrame(
+        {"l": [{"a": Decimal(10**37)}], "r": [{"a": None, "b": 1}]},
+        schema={
+            "l": pl.Struct({"a": pl.Decimal(38, 0)}),
+            "r": pl.Struct({"a": pl.Decimal(38, 2), "b": pl.Int64}),
+        },
+    )
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        df.sql(f"SELECT l AS s FROM self {op} SELECT r AS s FROM self")
+
+
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
+def test_except_intersect_temporal_cast_overflow_raises(op: str) -> None:
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"s": [date(2500, 1, 1)]}),
+        b=pl.DataFrame({"s": pl.Series([None], dtype=pl.Datetime("ns"))}),
+    )
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        ctx.execute(f"SELECT s FROM a {op} SELECT s FROM b", eager=True)
+
+
+def test_union_all_positional_names_and_duplicates_31726() -> None:
+    sql = """
+        SELECT 1 AS a, 10 AS b
+        UNION ALL SELECT 2 AS b, 20 AS a
+        UNION ALL SELECT 1 AS c, 10 AS d
+        UNION ALL SELECT 3 AS e, 30 AS f
+        ORDER BY a
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result.columns == ["a", "b"]
+    assert result.rows() == [(1, 10), (1, 10), (2, 20), (3, 30)]
+
+
+def test_union_all_early_width_error_31726() -> None:
+    sql = """
+        SELECT 1 AS x
+        UNION ALL SELECT 2 AS x, 3 AS y
+        UNION ALL SELECT * FROM missing_table_31726
+    """
+    with pytest.raises(SQLInterfaceError, match="UNION requires equal number"):
+        pl.SQLContext().execute(sql, eager=False).collect()
+
+
+def test_union_all_distinct_boundary_31726() -> None:
+    sql = """
+        SELECT 1 AS x UNION SELECT 1 AS x
+        UNION ALL SELECT 1 AS x
+        UNION ALL SELECT 1 AS x
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [(1,), (1,), (1,)]
+
+
+def test_union_all_nested_limit_31726() -> None:
+    sql = """
+        (SELECT 3 AS x UNION ALL SELECT 1 AS x ORDER BY x LIMIT 1)
+        UNION ALL SELECT 2 AS x
+        UNION ALL SELECT 4 AS x
+        ORDER BY x DESC LIMIT 2
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [(4,), (2,)]
+
+
+def test_union_all_intermediate_cast_31726() -> None:
+    # A BIGINT above 2**53 can lose precision when cast to DOUBLE before text.
+    # Force a binary reference plan with a parenthesized first pair.
+    pair = (
+        "SELECT CAST(9007199254740993 AS BIGINT) AS x "
+        "UNION ALL SELECT CAST(2 AS DOUBLE) AS x"
+    )
+    tail = " UNION ALL SELECT 'end' AS x ORDER BY x"
+    ctx = pl.SQLContext()
+    expected = ctx.execute(f"({pair}){tail}", eager=True)
+    actual = ctx.execute(pair + tail, eager=True)
+    assert_frame_equal(actual, expected)
+
+
+def test_union_all_by_name_boundary_31726() -> None:
+    sql = """
+        SELECT 1 AS x UNION ALL BY NAME SELECT 2 AS y
+        UNION ALL SELECT 3 AS a, 4 AS b
+        UNION ALL SELECT 5 AS c, 6 AS d
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result.columns == ["x", "y"]
+    assert set(result.rows()) == {(1, None), (None, 2), (3, 4), (5, 6)}
+    assert result.height == 4
+
+
+@pytest.mark.parametrize("op", ["UNION ALL", "UNION", "UNION DISTINCT"])
+def test_union_decimal_integer_string_31726(op: str) -> None:
+    sql = f"""
+        SELECT CAST(1.5 AS DECIMAL(38, 1)) AS x
+        {op} SELECT 2
+        {op} SELECT 'end'
+        ORDER BY x
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result["x"].to_list() == ["1.5", "2.0", "end"]
+
+
+def test_union_implicit_and_explicit_distinct_31726() -> None:
+    sql = """
+        SELECT 2 AS x
+        UNION DISTINCT SELECT 1 AS y
+        UNION SELECT 1 AS z
+        UNION DISTINCT SELECT 2
+        ORDER BY x
+    """
+    result = pl.SQLContext().execute(sql, eager=True)
+    assert result["x"].to_list() == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [("EXCEPT", [4]), ("INTERSECT", [None, 2])],
+)
+def test_distinct_set_chain_31726(op: str, expected: list[int | None]) -> None:
+    ctx = pl.SQLContext(
+        a=pl.DataFrame({"x": [None, None, 1, 2, 3, 4, 4]}),
+        b=pl.DataFrame({"y": [None, 1, 2, 2]}),
+        c=pl.DataFrame({"z": [2, 3, None]}),
+        d=pl.DataFrame({"w": [None, 2]}),
+    )
+    sql = f"""
+        SELECT * FROM a
+        {op} SELECT * FROM b
+        {op} DISTINCT SELECT * FROM c
+        {op} SELECT * FROM d
+        ORDER BY x NULLS FIRST
+    """
+    assert_frame_equal(ctx.execute(sql, eager=True), pl.DataFrame({"x": expected}))
+
+
+@pytest.mark.parametrize("op", ["EXCEPT", "INTERSECT"])
+def test_set_chain_cast_boundary_31726(op: str) -> None:
+    ctx = pl.SQLContext()
+    pair = f"SELECT 1 AS x {op} SELECT 1 AS y"
+    tail = f" {op} SELECT 1.0::DOUBLE AS z {op} SELECT 1.0::DOUBLE AS w"
+    assert_frame_equal(
+        ctx.execute(pair + tail, eager=True),
+        ctx.execute(f"({pair}){tail}", eager=True),
+    )
+
+
+@pytest.mark.parametrize(
+    ("op", "xs"),
+    [
+        ("UNION ALL BY NAME", [1, 1, 2, None]),
+        ("UNION BY NAME", [1, 2, None]),
+        ("UNION DISTINCT BY NAME", [1, 2, None]),
+    ],
+)
+def test_union_chain_by_name_31726(op: str, xs: list[int | None]) -> None:
+    sql = f"""
+        SELECT 1 AS a, 10 AS b
+        {op} SELECT 20 AS b, 2 AS a
+        {op} SELECT 99 AS c
+        {op} SELECT 1 AS a, 10 AS b
+        ORDER BY a NULLS LAST
+    """
+    expected = pl.DataFrame(
+        {
+            "a": xs,
+            "b": [None if x is None else x * 10 for x in xs],
+            "c": [None] * (len(xs) - 1) + [99],
+        },
+        schema={"a": pl.Int32, "b": pl.Int32, "c": pl.Int32},
+    )
+    assert_frame_equal(pl.SQLContext().execute(sql, eager=True), expected)
+
+
+def test_union_by_name_duplicate_boundaries_31726() -> None:
+    sql = """
+        SELECT 1 AS x
+        UNION BY NAME SELECT 1 AS x
+        UNION DISTINCT BY NAME SELECT 1 AS x
+        UNION ALL BY NAME SELECT 1 AS x
+        UNION ALL BY NAME SELECT 1 AS x
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [(1,), (1,), (1,)]
+
+
+@pytest.mark.parametrize("op", ["UNION ALL BY NAME", "UNION BY NAME"])
+def test_union_by_name_intermediate_cast_31726(op: str) -> None:
+    sql = f"""
+        SELECT CAST(1.5 AS DECIMAL(38, 1)) AS x
+        {op} SELECT 1 AS y
+        {op} SELECT 2 AS x
+        {op} SELECT 'end' AS x
+        ORDER BY x NULLS LAST
+    """
+    assert pl.SQLContext().execute(sql, eager=True).rows() == [
+        ("1.5", None),
+        ("2.0", None),
+        ("end", None),
+        (None, 1),
+    ]
+
+
+def test_union_by_name_distinct_before_cast_31726() -> None:
+    sql = """
+        SELECT CAST('-0.0' AS DOUBLE) AS x
+        UNION BY NAME SELECT CAST('0.0' AS DOUBLE) AS x
+        UNION DISTINCT BY NAME SELECT 'end' AS x
+        ORDER BY x
+    """
+    # Either signed zero may survive DISTINCT before the conversion to text.
+    assert pl.SQLContext().execute(sql, eager=True)["x"].to_list() in (
+        ["-0.0", "end"],
+        ["0.0", "end"],
+    )
+
+
+@pytest.fixture
+def set_op_time_zones() -> pl.SQLContext[pl.LazyFrame]:
+    def frame(ms: int, zone: str) -> pl.DataFrame:
+        return pl.DataFrame({"ts": [ms]}, schema={"ts": pl.Datetime("ms", zone)})
+
+    # The first and last inputs represent the same instant in different zones.
+    return pl.SQLContext(
+        a=frame(0, "Asia/Tokyo"),
+        b=frame(1, "Asia/Tokyo"),
+        c=frame(2, "Europe/Paris"),
+        d=frame(0, "America/New_York"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [("UNION", [0, 1, 2]), ("UNION ALL", [0, 0, 1, 2])],
+)
+def test_union_chain_time_zones_31726(
+    set_op_time_zones: pl.SQLContext[pl.LazyFrame], op: str, expected: list[int]
+) -> None:
+    sql = f"""
+        SELECT ts FROM a
+        {op} SELECT ts FROM b
+        {op} SELECT ts AS other FROM c
+        {op} SELECT ts FROM d
+        ORDER BY ts
+    """
+    assert_frame_equal(
+        set_op_time_zones.execute(sql, eager=True),
+        pl.DataFrame({"ts": expected}, schema={"ts": pl.Datetime("ms", "UTC")}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [
+        ("UNION BY NAME", [0, 2, None]),
+        ("UNION DISTINCT BY NAME", [0, 2, None]),
+        ("UNION ALL BY NAME", [0, 0, 2, None]),
+    ],
+)
+def test_union_by_name_chain_time_zones_31726(
+    set_op_time_zones: pl.SQLContext[pl.LazyFrame], op: str, expected: list[int | None]
+) -> None:
+    sql = f"""
+        SELECT ts, 1 AS id FROM a
+        {op} SELECT 1 AS id FROM b
+        {op} SELECT 1 AS id, ts FROM c
+        {op} SELECT ts, 1 AS id FROM d
+        ORDER BY ts NULLS LAST
+    """
+    assert_frame_equal(
+        set_op_time_zones.execute(sql, eager=True),
+        pl.DataFrame(
+            {"ts": expected, "id": [1] * len(expected)},
+            schema={"ts": pl.Datetime("ms", "UTC"), "id": pl.Int32},
+        ),
+    )

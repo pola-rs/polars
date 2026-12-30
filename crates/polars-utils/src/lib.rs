@@ -32,7 +32,6 @@ pub mod cpuid;
 pub mod error;
 pub mod f2_sketch;
 pub mod file;
-pub mod fixedringbuffer;
 pub mod float;
 pub mod float16;
 pub mod floor_divmod;
@@ -77,7 +76,6 @@ pub mod total_ord;
 pub mod unique_id;
 pub mod vec;
 pub mod version;
-pub mod with_drop;
 
 #[cfg(feature = "async-utils")]
 pub mod async_utils;
@@ -91,6 +89,8 @@ pub mod python_convert_registry;
 pub mod python_function;
 #[cfg(feature = "python")]
 pub mod python_interns;
+#[cfg(feature = "python")]
+pub use polars_error::python_stack;
 #[cfg(feature = "python")]
 pub mod python_thread_pool;
 #[cfg(feature = "sysinfo")]

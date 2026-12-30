@@ -11,6 +11,7 @@ use polars_utils::pl_str::PlSmallStr;
 
 use crate::execute::StreamingExecutionState;
 use crate::morsel::Morsel;
+use crate::nodes::io_sinks::components::arrow_map_split::ArrowMapSplit;
 use crate::nodes::io_sinks::components::error_capture::ErrorCapture;
 use crate::nodes::io_sinks::components::file_provider::FileProvider;
 use crate::nodes::io_sinks::components::partition_distributor::PartitionDistributor;
@@ -24,7 +25,7 @@ use crate::nodes::io_sinks::components::sinked_path_info_list::{
 use crate::nodes::io_sinks::components::size::{NonZeroRowCountAndSize, SplitMode};
 use crate::nodes::io_sinks::config::{IOSinkNodeConfig, IOSinkTarget, PartitionedTarget};
 use crate::nodes::io_sinks::writers::create_file_writer_starter;
-use crate::nodes::io_sinks::writers::interface::FileWriterStarter;
+use crate::nodes::io_sinks::writers::interface::{FileWriterStarter, FinishSignal};
 
 pub fn start_partition_sink_pipeline(
     node_name: &PlSmallStr,
@@ -32,6 +33,7 @@ pub fn start_partition_sink_pipeline(
     config: IOSinkNodeConfig,
     execution_state: &StreamingExecutionState,
     io_metrics: Option<Arc<IOMetrics>>,
+    finish: FinishSignal,
 ) -> PolarsResult<executor::AbortOnDropHandle<PolarsResult<()>>> {
     let num_pipelines: NonZeroUsize = execution_state.num_pipelines.try_into().unwrap();
     let task_metrics = execution_state.task_metrics();
@@ -42,6 +44,7 @@ pub fn start_partition_sink_pipeline(
     let upload_chunk_size = config.partitioned_upload_chunk_size();
     let upload_max_concurrency = config.partitioned_upload_concurrency();
     let bytes_bufferer_config = config.bytes_bufferer_config();
+    let max_arrow_map_entries = config.max_arrow_map_entries();
 
     let IOSinkNodeConfig {
         file_format,
@@ -179,6 +182,10 @@ pub fn start_partition_sink_pipeline(
         target_sink_morsel_size,
         file_size_limit: file_size_limit.unwrap_or(NonZeroRowCountAndSize::MAX),
         inflight_morsel_semaphore,
+        arrow_map_split: ArrowMapSplit::new(
+            file_writer_starter.arrow_dtypes(),
+            max_arrow_map_entries,
+        ),
         open_sinks_semaphore: open_sinks_semaphore.clone(),
         partition_sink_starter: partition_sink_starter.clone(),
         hstack_keys: hstack_keys.filter(|_| include_keys_in_file),
@@ -198,6 +205,7 @@ pub fn start_partition_sink_pipeline(
             open_sinks_semaphore,
             partition_sink_starter,
             no_partition_keys,
+            finish,
             verbose,
         }
         .run(),

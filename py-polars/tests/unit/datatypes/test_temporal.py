@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import io
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
@@ -31,6 +31,7 @@ from tests.unit.conftest import DATETIME_DTYPES, TEMPORAL_DTYPES
 if TYPE_CHECKING:
     from polars._typing import (
         Ambiguous,
+        PolarsDataType,
         PolarsTemporalType,
         TimeUnit,
     )
@@ -106,7 +107,9 @@ def test_fill_null_temporal() -> None:
         ldf = ldf.fill_null(temporal_literal)
 
     # validate
-    assert ldf.collect().rows() == [
+    with pytest.deprecated_call():
+        out = ldf.collect()
+    assert out.rows() == [
         (dtm, dtm_ms, dtm, dtm, dt, tm, td, td, td, td),  # first row (no null values)
         (  # second row (was composed entirely of nulls, now filled-in with literals)
             dtm_us_fill,
@@ -1553,6 +1556,30 @@ def test_replace_time_zone_sortedness_expressions(
     assert result["ts"].is_sorted() == expected_sortedness
 
 
+def test_replace_time_zone_non_existent_null_sortedness_30077() -> None:
+    naive = pl.Series(
+        "t", [datetime(2021, 3, 14, 1) + timedelta(minutes=30 * i) for i in range(8)]
+    ).sort()
+    assert naive.flags["SORTED_ASC"]
+
+    # 02:00 and 02:30 don't exist and become null, in the middle of the series.
+    result = naive.dt.replace_time_zone("America/New_York", non_existent="null")
+    assert result.null_count() == 2
+    assert not result.flags["SORTED_ASC"]
+    tz = ZoneInfo("America/New_York")
+    assert result.max() == datetime(2021, 3, 14, 4, 30, tzinfo=tz)
+    assert pl.DataFrame({"t": result}).group_by("t").len().sort("t").rows()[-3:] == [
+        (datetime(2021, 3, 14, 3, 30, tzinfo=tz), 1),
+        (datetime(2021, 3, 14, 4, 0, tzinfo=tz), 1),
+        (datetime(2021, 3, 14, 4, 30, tzinfo=tz), 1),
+    ]
+
+    # No values in the gap, so no nulls are introduced and the flag is kept.
+    result = naive.tail(4).dt.replace_time_zone("America/New_York", non_existent="null")
+    assert result.null_count() == 0
+    assert result.flags["SORTED_ASC"]
+
+
 def test_invalid_ambiguous_value_in_expression() -> None:
     df = pl.DataFrame(
         {"a": [datetime(2020, 10, 25, 1)] * 2, "b": ["earliest", "cabbage"]}
@@ -1593,6 +1620,112 @@ def test_replace_time_zone_ambiguous_null() -> None:
     assert result[1] is None
     assert result[2] is None
     assert result[3] is None
+
+
+@pytest.mark.parametrize(
+    ("value", "time_zone", "ambiguous", "expected"),
+    [
+        (
+            datetime(2020, 1, 1, 12),
+            "Europe/Amsterdam",
+            "raise",
+            datetime(2020, 1, 1, 12, tzinfo=ZoneInfo("Europe/Amsterdam")),
+        ),
+        (
+            datetime(2020, 1, 1, 12, tzinfo=ZoneInfo("Asia/Kathmandu")),
+            None,
+            "raise",
+            datetime(2020, 1, 1, 12),
+        ),
+        (
+            datetime(2020, 10, 25, 1),
+            "Europe/London",
+            "latest",
+            datetime(2020, 10, 25, 1, fold=1, tzinfo=ZoneInfo("Europe/London")),
+        ),
+        (datetime(2020, 10, 25, 1), "Europe/London", "null", None),
+    ],
+)
+def test_replace_time_zone_literal_constant_folding(
+    value: datetime,
+    time_zone: str | None,
+    ambiguous: Ambiguous,
+    expected: datetime | None,
+) -> None:
+    expr = pl.lit(value).dt.replace_time_zone(time_zone, ambiguous=ambiguous)
+    lf = pl.LazyFrame({"a": [expected]}).filter(pl.col("a") == expr)
+    assert "replace_time_zone" not in lf.explain()
+
+    result = pl.select(expr).item()
+    assert result == expected
+    if expected is not None:
+        assert result.tzinfo == expected.tzinfo
+        assert result.fold == expected.fold
+
+
+def test_replace_time_zone_literal_constant_folding_raises() -> None:
+    expr = pl.lit(datetime(2020, 10, 25, 1)).dt.replace_time_zone("Europe/London")
+    with pytest.raises(ComputeError, match="ambiguous"):
+        pl.select(expr)
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected", "dtype"),
+    [
+        (
+            pl.lit(datetime(2020, 1, 1, 12, 0, 0, 123456)).dt.cast_time_unit("ms"),
+            datetime(2020, 1, 1, 12, 0, 0, 123000),
+            pl.Datetime("ms"),
+        ),
+        (
+            pl.lit(datetime(2020, 1, 1, 12)).dt.cast_time_unit("ns"),
+            datetime(2020, 1, 1, 12),
+            pl.Datetime("ns"),
+        ),
+        (
+            pl.lit(timedelta(days=1, microseconds=1)).dt.cast_time_unit("ms"),
+            timedelta(days=1),
+            pl.Duration("ms"),
+        ),
+    ],
+)
+def test_cast_time_unit_literal_constant_folding(
+    expr: pl.Expr, expected: datetime | timedelta, dtype: PolarsDataType
+) -> None:
+    lf = pl.LazyFrame({"a": [expected]}).filter(pl.col("a") == expr)
+    assert "cast_time_unit" not in lf.explain()
+
+    result = pl.select(expr).to_series()
+    assert result.dtype == dtype
+    assert result.item() == expected
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected", "dtype"),
+    [
+        (
+            pl.lit(datetime(2020, 1, 1, 12, tzinfo=UTC)).dt.convert_time_zone(
+                "Europe/Amsterdam"
+            ),
+            datetime(2020, 1, 1, 13, tzinfo=ZoneInfo("Europe/Amsterdam")),
+            pl.Datetime("us", "Europe/Amsterdam"),
+        ),
+        (
+            pl.lit(datetime(2020, 1, 1, 12)).dt.convert_time_zone("Asia/Kathmandu"),
+            datetime(2020, 1, 1, 17, 45, tzinfo=ZoneInfo("Asia/Kathmandu")),
+            pl.Datetime("us", "Asia/Kathmandu"),
+        ),
+    ],
+)
+def test_convert_time_zone_literal_constant_folding(
+    expr: pl.Expr, expected: datetime, dtype: PolarsDataType
+) -> None:
+    lf = pl.LazyFrame({"a": [expected]}).filter(pl.col("a") == expr)
+    assert "convert_time_zone" not in lf.explain()
+
+    result = pl.select(expr).to_series()
+    assert result.dtype == dtype
+    assert result.item() == expected
 
 
 def test_ambiguous_expressions() -> None:
@@ -2404,7 +2537,7 @@ def test_series_is_temporal(dtype: pl.DataType) -> None:
     "time_zone",
     [
         None,
-        timezone.utc,
+        UTC,
         "America/Caracas",
         "America/New_York",
         "Asia/Kathmandu",
@@ -2566,3 +2699,107 @@ def test_string_to_temporal_cast_unsupported() -> None:
         InvalidOperationError, match=r"^casting from string to time is not supported\."
     ):
         pl.Series(["10:30:45"]).cast(pl.Time)
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype", "exception"),
+    [
+        # beyond chrono's range, or at its minimum with a negative offset
+        (2**31 - 1, pl.Date, ValueError),
+        (-(2**31), pl.Date, ValueError),
+        (2**62, pl.Datetime("ms"), ValueError),
+        (-(2**62), pl.Datetime("ms", "UTC"), ValueError),
+        (-8334601228800000, pl.Datetime("ms", "America/New_York"), ValueError),
+        # outside years 1-9999 in UTC
+        (-719163, pl.Date, ValueError),
+        (2932897, pl.Date, ValueError),
+        (253402300800000, pl.Datetime("ms"), ValueError),
+        (253402300800000, pl.Datetime("ms", "Asia/Kolkata"), ValueError),
+        # outside years 1-9999 only after applying the offset
+        (253402297200000, pl.Datetime("ms", "Asia/Kolkata"), ValueError),
+        (-62135596800000, pl.Datetime("ms", "America/New_York"), ValueError),
+        # the minimum i64 is one millisecond below chrono's TimeDelta range
+        (-(2**63), pl.Duration("ms"), OverflowError),
+    ],
+)
+def test_temporal_out_of_range_raises_on_conversion(
+    value: int, dtype: PolarsDataType, exception: type[Exception]
+) -> None:
+    s = pl.Series([None, 0, value]).cast(dtype)
+    with pytest.raises(exception, match="out of range"):
+        s.to_list()
+    with pytest.raises(exception, match="out of range"):
+        s[-1]
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype", "expected"),
+    [
+        (-719162, pl.Date, "0001-01-01"),
+        (2932896, pl.Date, "9999-12-31"),
+        (-62135596800000, pl.Datetime("ms"), "0001-01-01T00:00:00"),
+        (253402300799999, pl.Datetime("ms"), "9999-12-31T23:59:59.999000"),
+        (-62135596800000, pl.Datetime("ms", "UTC"), "0001-01-01T00:00:00+00:00"),
+        # the corresponding UTC years are 0 and 10000
+        (-62135600400000, pl.Datetime("ms", "Etc/GMT-1"), "0001-01-01T00:00:00+01:00"),
+        (253402300800000, pl.Datetime("ms", "Etc/GMT+1"), "9999-12-31T23:00:00-01:00"),
+        (
+            253402280999999,
+            pl.Datetime("ms", "Asia/Kolkata"),
+            "9999-12-31T23:59:59.999000+05:30",
+        ),
+        (
+            -62135578800000,
+            pl.Datetime("ms", "America/New_York"),
+            "0001-01-01T00:03:58-04:56:02",
+        ),
+    ],
+)
+def test_temporal_at_python_range_limits_converts(
+    value: int, dtype: PolarsDataType, expected: str
+) -> None:
+    s = pl.Series([None, value]).cast(dtype)
+    null, result = s.to_list()
+    assert null is None
+    assert result.isoformat() == s[-1].isoformat() == expected
+
+
+@pytest.mark.parametrize(
+    ("time_zone", "valid_iso", "invalid"),
+    [
+        # chrono and python year limits at each fixed offset
+        (
+            "+05:30",
+            "9999-12-31T23:59:59.999+05:30",
+            [2**62, 8210266876799999, 253402297200000],
+        ),
+        (
+            "-05:30",
+            "0001-01-01T00:00-05:30",
+            [-(2**62), -8334601228800000, -62135596800000],
+        ),
+    ],
+)
+def test_fixed_offset_datetime_out_of_range_raises_on_conversion(
+    time_zone: str,
+    valid_iso: str,
+    invalid: list[int],
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    # fixed offsets have no `Etc/GMT` form, so are only accepted from Arrow when set
+    plmonkeypatch.setenv("POLARS_IGNORE_TIMEZONE_PARSE_ERROR", "1")
+    valid = datetime.fromisoformat(valid_iso)
+    valid_ms = (valid - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(milliseconds=1)
+    s = pl.Series(pa.array([valid_ms, *invalid], pa.timestamp("ms", tz=time_zone)))
+    assert s[0] == valid
+    assert s[0].utcoffset() == valid.utcoffset()
+    for idx in range(1, len(s)):
+        with pytest.raises(ValueError, match="out of range"):
+            s[idx]
+    with pytest.raises(ValueError, match="out of range"):
+        s.to_list()
+
+
+def test_date_beyond_chrono_range_repr() -> None:
+    s = pl.Series([-(2**31), 0, 2**31 - 1]).cast(pl.Date)
+    assert "\t-2147483648d\n\t1970-01-01\n\t2147483647d\n" in repr(s)

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import gzip
 import io
+import os
+import re
+import subprocess
+import sys
 import tempfile
 import textwrap
 from collections import OrderedDict
@@ -9,6 +14,7 @@ from typing import IO, TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
+import zstandard
 
 import polars as pl
 from polars.exceptions import (
@@ -18,6 +24,8 @@ from polars.exceptions import (
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from polars._typing import CsvCompression
     from tests.conftest import PlMonkeyPatch
 
@@ -473,6 +481,23 @@ def test_scan_csv_missing_columns_insert() -> None:
     assert_frame_equal(result, expected)
 
 
+def test_scan_csv_new_columns_missing_columns_insert() -> None:
+    # added columns are String, unless another file has them
+    options: dict[str, Any] = {
+        "separator": "|",
+        "new_columns": ["a", "b", "c", "d"],
+        "missing_columns": "insert",
+    }
+    assert_frame_equal(
+        pl.scan_csv(b"a|b\n1|2|x|7\n3|4", **options).collect(),
+        pl.DataFrame({"a": [1, 3], "b": [2, 4], "c": ["x", None], "d": ["7", None]}),
+    )
+    assert_frame_equal(
+        pl.scan_csv([b"a|b\n1|2", b"a|b|c|d\n5|6|7|8"], **options).collect(),
+        pl.DataFrame({"a": [1, 5], "b": [2, 6], "c": [None, 7], "d": [None, 8]}),
+    )
+
+
 @pytest.mark.parametrize("streaming", [True, False])
 def test_file_list_schema_supertype(tmp_path: Path, streaming: bool) -> None:
     tmp_path.mkdir(exist_ok=True)
@@ -653,6 +678,257 @@ def test_scan_csv_progressive_infer_schema_length(
 
 
 @pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("compression", "prefix_len"),
+    [("uncompressed", 64 * 1024), ("zstd", 256 * 1024), ("gzip", 256 * 1024)],
+)
+def test_scan_csv_progressive_infer_schema_truncated_row_29950(
+    plmonkeypatch: PlMonkeyPatch,
+    tmp_path: Path,
+    compression: CsvCompression,
+    prefix_len: int,
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The first downloaded (and decompressed) prefix of `prefix_len` bytes ends right
+    # after the '-' of '-1.5' in the second row. Inferring from that cut-off row gives
+    # String for 'b'.
+    pad = prefix_len - len("a,b\nx,-1.5\n") - len(",-")
+    df = pl.DataFrame({"a": ["x", "x" * pad, "x"], "b": [-1.5, -1.5, -1.5]})
+    assert df.write_csv().encode()[:prefix_len].endswith(b"x,-")
+    df.lazy().sink_csv(file_path, compression=compression, check_extension=False)
+
+    out = pl.scan_csv(file_path, infer_schema_length=2).collect()
+    assert_frame_equal(out, df)
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["zstd", "gzip"])
+def test_scan_csv_progressive_infer_schema_long_compressed_rows(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, compression: CsvCompression
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # Long, poorly compressible rows, so that the downloaded compressed prefix ends
+    # shortly after the rows needed for schema inference.
+    rng = np.random.default_rng(0)
+    for row_len in [20_000, 50_000, 100_000]:
+        df = pl.DataFrame(
+            {"a": [rng.bytes(row_len).hex() for _ in range(6)], "b": [-1.5] * 6}
+        )
+        df.lazy().sink_csv(file_path, compression=compression, check_extension=False)
+
+        out = pl.scan_csv(file_path, infer_schema_length=2).collect()
+        assert_frame_equal(out, df)
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+@pytest.mark.parametrize("infer_schema_length", [0, 1])
+def test_scan_csv_progressive_infer_schema_wide_header(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, infer_schema_length: int
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The header line alone is longer than the first downloaded prefix.
+    df = pl.DataFrame({f"column_{i:05}": [1, 2] for i in range(10_000)})
+    df.write_csv(file_path)
+
+    out = pl.scan_csv(file_path, infer_schema_length=infer_schema_length).collect()
+    assert out.columns == df.columns
+    assert out.height == 2
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["uncompressed", "zstd", "gzip"])
+@pytest.mark.parametrize("infer_schema_length", [0, 1])
+def test_scan_csv_progressive_infer_schema_multiline_header(
+    plmonkeypatch: PlMonkeyPatch,
+    tmp_path: Path,
+    compression: CsvCompression,
+    infer_schema_length: int,
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The first downloaded prefix ends inside the quoted header, after its line break.
+    df = pl.DataFrame({"foo\n" + "x" * 400_000: ["a", "b"], "bar": ["c", "d"]})
+    df.lazy().sink_csv(file_path, compression=compression, check_extension=False)
+
+    q = pl.scan_csv(file_path, infer_schema_length=infer_schema_length)
+    assert q.collect_schema() == df.schema
+    assert_frame_equal(q.collect(), df)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["uncompressed", "zstd", "gzip"])
+@pytest.mark.parametrize("infer_schema_length", [0, 1])
+def test_scan_csv_progressive_infer_schema_bom_comment_multiline_header(
+    plmonkeypatch: PlMonkeyPatch,
+    tmp_path: Path,
+    compression: CsvCompression,
+    infer_schema_length: int,
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # A UTF-8 BOM, then a comment line with an unmatched quote. The first downloaded
+    # prefix ends inside the quoted header, after its line break.
+    name = "foo\n" + "x" * 400_000
+    data = b'\xef\xbb\xbf#"\n"' + name.encode() + b'",bar\na,c\nb,d\n'
+    if compression == "zstd":
+        data = zstandard.compress(data)
+    elif compression == "gzip":
+        data = gzip.compress(data)
+    file_path.write_bytes(data)
+
+    df = pl.DataFrame({name: ["a", "b"], "bar": ["c", "d"]})
+    q = pl.scan_csv(
+        file_path, infer_schema_length=infer_schema_length, comment_prefix="#"
+    )
+    assert q.collect_schema() == df.schema
+    assert_frame_equal(q.collect(), df)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["uncompressed", "zstd", "gzip"])
+def test_scan_csv_progressive_infer_schema_header_only_positional_overrides(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, compression: CsvCompression
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The first downloaded prefix ends inside the header.
+    df = pl.DataFrame({"a": [1, 2], "x" * 400_000: [3, 4]})
+    df.lazy().sink_csv(file_path, compression=compression, check_extension=False)
+
+    q = pl.scan_csv(
+        file_path, infer_schema_length=0, schema_overrides=[pl.Int64, pl.Int64]
+    )
+    assert q.collect_schema() == df.schema
+    assert_frame_equal(q.collect(), df)
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("with_data", [True, False])
+def test_scan_csv_progressive_infer_schema_header_only_row_estimate(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, with_data: bool
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The header fits in the first downloaded prefix, the first data row does not.
+    names = [f"c{i:03}_" + "n" * 95 for i in range(600)]
+    data = "y" * 10_000 + "," * (len(names) - 1) + "\n" if with_data else ""
+    file_path.write_text(",".join(names) + "\n" + data)
+
+    q = pl.scan_csv(file_path, infer_schema_length=0)
+    # Without a data row, the estimate comes from the header length if only the header
+    # was read, and is 0 if the whole file was (it used to be u64::MAX).
+    assert f"ESTIMATED ROWS: {int(with_data)}" in q.explain()
+    assert q.collect().shape == (int(with_data), len(names))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("force_async", ["0", "1"])
+def test_scan_csv_row_estimate_with_header_only_file(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, force_async: str
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", force_async)
+
+    (tmp_path / "a.csv").write_text("a,b\n")
+    (tmp_path / "b.csv").write_text("a,b\n1,2\n3,4\n5,6\n")
+
+    # The header-only file adds 0 rows to the estimate of the other one.
+    q = pl.scan_csv([tmp_path / "a.csv", tmp_path / "b.csv"], infer_schema_files=2)
+    assert "ESTIMATED ROWS: 4" in q.explain()
+    assert q.collect().height == 3
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["zstd", "gzip"])
+def test_scan_csv_progressive_infer_schema_cut_off_compressed_file(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, compression: CsvCompression
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # Cut off halfway, the file decompresses to less than inference first asks for. It
+    # used to keep asking for more data forever.
+    df = pl.DataFrame({"a": [1] * 50_000, "b": [2] * 50_000})
+    df.lazy().sink_csv(file_path, compression=compression, check_extension=False)
+    data = file_path.read_bytes()
+    file_path.write_bytes(data[: len(data) // 2])
+
+    with pytest.raises(OSError):
+        pl.scan_csv(file_path).collect_schema()
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("compression", ["zstd", "gzip"])
+@pytest.mark.parametrize("infer_schema_length", [0, 1, 100])
+def test_scan_csv_progressive_infer_schema_magic_bytes_text(
+    plmonkeypatch: PlMonkeyPatch,
+    tmp_path: Path,
+    compression: CsvCompression,
+    infer_schema_length: int,
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The decompressed text starts with zlib magic bytes ('x^').
+    df = pl.DataFrame({"x^2": [1, 2, 3], "y": [-1.5, 2.5, 3.5]})
+    df.lazy().sink_csv(file_path, compression=compression, check_extension=False)
+
+    out = pl.scan_csv(file_path, infer_schema_length=infer_schema_length).collect()
+    assert_frame_equal(out, df if infer_schema_length else df.cast(pl.String))
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(("skip_rows", "skip_lines"), [(2, 0), (0, 2)])
+def test_scan_csv_progressive_infer_schema_long_skipped_rows(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, skip_rows: int, skip_lines: int
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    file_path = tmp_path / "tt.csv"
+
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "1")
+
+    # The first downloaded prefix holds fewer complete lines than are skipped.
+    junk = ("x" * 50_000 + "\n") * 2
+    file_path.write_text(junk + "a,b\n1,-1.5\n2,-2.5\n")
+
+    out = pl.scan_csv(
+        file_path, infer_schema_length=10, skip_rows=skip_rows, skip_lines=skip_lines
+    ).collect()
+    assert_frame_equal(out, pl.DataFrame({"a": [1, 2], "b": [-1.5, -2.5]}))
+
+
+@pytest.mark.write_disk
 def test_scan_csv_count_rows_async_with_schema(
     plmonkeypatch: PlMonkeyPatch, tmp_path: Path
 ) -> None:
@@ -688,6 +964,26 @@ def test_scan_csv_new_columns_28343() -> None:
         ).collect(),
         pl.DataFrame({"x": [0, 1], "y": [0, 2], "z": [None, 3], "t": [None, 4]}),
     )
+
+
+@pytest.mark.parametrize("lazy", [True, False])
+def test_csv_new_columns_duplicate_names(lazy: bool) -> None:
+    data = b"a,b\n1,2\n"
+
+    def read() -> object:
+        if lazy:
+            return pl.scan_csv(data, new_columns=["x", "x"]).collect_schema()
+        return pl.read_csv(data, new_columns=["x", "x"])
+
+    with pytest.raises(pl.exceptions.DuplicateError, match="'x'"):
+        read()
+
+
+def test_scan_csv_with_column_names_duplicate_names() -> None:
+    with pytest.raises(pl.exceptions.DuplicateError, match="'a'"):
+        pl.scan_csv(
+            b"A,a\n1,2\n", with_column_names=lambda cols: [c.lower() for c in cols]
+        )
 
 
 @pytest.mark.parametrize("lazy", [True, False])
@@ -793,3 +1089,138 @@ A,B
 def test_scan_csv_extra_columns_truncate_ragged_lines() -> None:
     with pytest.raises(ValueError):
         pl.scan_csv(b"", extra_columns="ignore", truncate_ragged_lines=False)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("comment_prefix", [None, "#"])
+def test_scan_csv_wide_rows_30114(comment_prefix: str | None) -> None:
+    n_rows, n_cols = 50, 3000
+    df = pl.DataFrame(
+        {f"c{i}": pl.int_range(n_rows, eager=True) % 10 for i in range(n_cols)}
+    )
+    lf = pl.scan_csv(df.write_csv().encode(), comment_prefix=comment_prefix)
+
+    assert_frame_equal(lf.collect(), df)
+    assert_frame_equal(lf.select("c1", "c2999").collect(), df.select("c1", "c2999"))
+    assert_frame_equal(lf.head(3).collect(), df.head(3))
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_scan_csv_wide_rows_schema_inference_memory_30114(tmp_path: Path) -> None:
+    # Schema inference used to take memory quadratic in the number of reads (~0.8 GB).
+    path = tmp_path / "wide.csv"
+    pl.DataFrame({"a": ["x" * 300_000] * 100}).write_csv(path)
+
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            """\
+import sys
+
+import polars as pl
+
+(_, path) = sys.argv
+
+assert pl.read_csv(path).shape == (100, 1)
+print("OK", end="")
+""",
+            str(path),
+        ],
+        env={**os.environ, "POLARS_OOMKILL_THRESHOLD_MB": "400"},
+    )
+
+    assert out == b"OK"
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize(
+    ("scan_kwargs", "query", "strategy"),
+    [
+        ({}, lambda lf: lf.head(5), "Progressive"),
+        ({}, lambda lf: lf.with_row_index().head(5), "Progressive"),
+        # Applied after the reader, which gets no slice.
+        ({"comment_prefix": "#"}, lambda lf: lf.head(5), "Progressive"),
+        # After the row count, ending before the end of the file.
+        ({}, lambda lf: lf.slice(-150, 5), "Progressive"),
+        # After the row count, reaching the end of the file.
+        ({}, lambda lf: lf.tail(5), "Eager"),
+        ({}, lambda lf: lf.slice(5), "Eager"),
+        ({}, lambda lf: lf, "Eager"),
+    ],
+)
+def test_scan_csv_fetch_strategy(
+    scan_kwargs: dict[str, Any],
+    query: Callable[[pl.LazyFrame], pl.LazyFrame],
+    strategy: str,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "a.csv"
+    df = pl.DataFrame({"a": range(200)})
+    df.write_csv(path)
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    capfd.readouterr()
+    out = query(pl.scan_csv(path, **scan_kwargs)).collect()
+    capture = capfd.readouterr().err
+
+    assert_frame_equal(out, query(df.lazy()).collect())
+    assert re.findall(r"fetch_strategy: (\w+)", capture) == [strategy]
+
+
+@pytest.mark.write_disk
+def test_scan_csv_head_reads_ahead_progressively_30352(
+    plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    chunk_size, prefetch_limit = 64 * 1024, 64
+    read_ahead_window = chunk_size * prefetch_limit
+    path = tmp_path / "a.csv"
+    df = pl.select(a=pl.int_range(150_000), b=pl.lit("x" * 50))
+    df.write_csv(path)
+    assert path.stat().st_size > 2 * read_ahead_window
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_LOG_METRICS", "1")
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(chunk_size))
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_PREFETCH_LIMIT", str(prefetch_limit))
+
+    capfd.readouterr()
+    assert_frame_equal(pl.scan_csv(path).head(5).collect(), df.head(5))
+    capture = capfd.readouterr().err
+
+    [line] = (x for x in capture.splitlines() if x.startswith("multi-scan"))
+    match = re.search(r"total_bytes_requested=(\d+)", line)
+    assert match is not None
+    # Main fetches about the whole window for 5 rows.
+    assert int(match[1]) <= read_ahead_window // 2
+
+
+@pytest.mark.write_disk
+def test_scan_csv_lines_progressive_slices(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+) -> None:
+    # Chunks above the first read size. Size not a multiple of the chunk or of a KiB.
+    plmonkeypatch.setenv("POLARS_FORCE_ASYNC", "0")
+    plmonkeypatch.setenv("POLARS_CSV_CHUNK_SIZE", str(1024 * 1024))
+    plmonkeypatch.setenv("POLARS_NDJSON_CHUNK_SIZE", str(1024 * 1024))
+    n = 150_001
+    df = pl.select(a=pl.int_range(n), b=pl.int_range(n).cast(pl.String) + "_value")
+    paths = [tmp_path / "1.csv", tmp_path / "2.csv"]
+    for path in paths:
+        df.write_csv(path)
+    assert paths[0].stat().st_size > 2 * 1024 * 1024
+
+    both = pl.concat([df, df])
+    lines = paths[0].read_text().splitlines()
+    for offset, length in [(0, 5), (0, 60_000), (100_000, 100_000), (2 * n - 7, 50)]:
+        assert_frame_equal(
+            pl.scan_csv(paths).slice(offset, length).collect(),
+            both.slice(offset, length),
+        )
+        assert (
+            pl.scan_lines(paths[0]).slice(offset, length).collect()["line"].to_list()
+            == lines[offset : offset + length]
+        )

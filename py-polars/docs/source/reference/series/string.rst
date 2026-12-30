@@ -22,6 +22,7 @@ The following methods are available under the `Series.str` attribute.
     Series.str.extract_many
     Series.str.find
     Series.str.find_many
+    Series.str.from_code_point
     Series.str.head
     Series.str.join
     Series.str.json_decode
@@ -47,6 +48,7 @@ The following methods are available under the `Series.str` attribute.
     Series.str.strip_suffix
     Series.str.strptime
     Series.str.tail
+    Series.str.to_code_point
     Series.str.to_date
     Series.str.to_datetime
     Series.str.to_decimal

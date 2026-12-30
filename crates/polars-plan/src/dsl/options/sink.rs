@@ -20,6 +20,7 @@ use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use polars_utils::pl_str::PlSmallStr;
 
 use super::FileWriteFormat;
+use crate::dsl::delta_sink_state::DeltaSinkState;
 use crate::dsl::file_provider::FileProviderType;
 use crate::dsl::iceberg_sink_state::IcebergSinkState;
 use crate::dsl::{AExpr, Expr, SpecialEq};
@@ -228,11 +229,12 @@ impl schemars::JsonSchema for SinkTarget {
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SinkType {
-    Memory,
+    Memory { maintain_order: bool },
     Callback(CallbackSinkType),
     File(FileSinkOptions),
     Partitioned(PartitionedSinkOptions),
     Iceberg(IcebergSinkState),
+    Delta(DeltaSinkState),
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -248,7 +250,7 @@ pub struct CallbackSinkType {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SinkTypeIR {
     /// In-memory DataFrame
-    Memory,
+    Memory { maintain_order: bool },
     /// Callback function (e.g. Python `collect_batches()`).
     Callback(CallbackSinkType),
     /// Single file
@@ -358,7 +360,10 @@ impl PartitionStrategyIR {
 impl SinkTypeIR {
     pub(crate) fn shallow_eq(&self, other: &Self, expr_cmp: &impl ExpressionComparator) -> bool {
         match self {
-            Self::Memory => matches!(other, Self::Memory),
+            Self::Memory {
+                maintain_order: lhs,
+            } => matches!(other, Self::Memory { maintain_order: rhs }
+                if lhs == rhs),
             Self::Callback(lhs) => matches!(other, Self::Callback(rhs)
                 if lhs == rhs),
             Self::File(lhs) => matches!(other, Self::File(rhs)
@@ -372,7 +377,7 @@ impl SinkTypeIR {
     pub(crate) fn shallow_hash<H: Hasher>(&self, state: &mut H, expr_hash: &impl ExpressionHasher) {
         std::mem::discriminant(self).hash(state);
         match self {
-            Self::Memory => {},
+            Self::Memory { maintain_order } => maintain_order.hash(state),
             Self::Callback(f) => f.hash(state),
             Self::File(options) => options.hash(state),
             Self::Partitioned(options) => options.shallow_hash(state, expr_hash),
@@ -381,9 +386,17 @@ impl SinkTypeIR {
 }
 
 impl SinkTypeIR {
+    /// Whether the input of this sink runs on the streaming engine, regardless of the selected engine.
+    pub fn always_streaming(&self) -> bool {
+        match self {
+            SinkTypeIR::Memory { .. } | SinkTypeIR::Callback(_) => false,
+            SinkTypeIR::File(_) | SinkTypeIR::Partitioned(_) => true,
+        }
+    }
+
     pub fn maintain_order(&self) -> bool {
         match self {
-            SinkTypeIR::Memory => true,
+            SinkTypeIR::Memory { maintain_order } => *maintain_order,
             SinkTypeIR::Callback(s) => s.maintain_order,
             SinkTypeIR::File(FileSinkOptions {
                 unified_sink_args, ..
@@ -396,7 +409,7 @@ impl SinkTypeIR {
 
     pub fn set_maintain_order(&mut self, maintain_order: bool) {
         match self {
-            SinkTypeIR::Memory => {},
+            SinkTypeIR::Memory { maintain_order: v } => *v = maintain_order,
             SinkTypeIR::Callback(s) => s.maintain_order = maintain_order,
             SinkTypeIR::File(FileSinkOptions {
                 unified_sink_args, ..
@@ -535,24 +548,84 @@ pub struct FileSinkOptions {
 #[derive(Clone, Debug, Hash, PartialEq)]
 pub enum SinkedPathsCallback {
     IcebergCommit(Box<IcebergSinkState>),
+    DeltaCommit(Box<DeltaSinkState>),
     Callback(PlanCallback<SinkedPathsCallbackArgs, ()>),
 }
 
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SinkedPathsCallbackArgs {
     pub path_info_list: Vec<SinkedPathInfo>,
 }
 
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, Default, Hash, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct SinkedPathInfo {
     pub path: PlRefPath,
     pub num_rows: u64,
     pub num_bytes: u64,
+    /// The serialized Parquet footer metadata of the written file.
+    ///
+    /// None for encrypted files, whose plaintext metadata would expose information
+    /// about encrypted columns.
     pub parquet_metadata: Option<Vec<u8>>,
+    /// The partition keys of the file (a height-1 frame), if partitioned.
+    pub partition_keys: Option<Arc<DataFrame>>,
+}
+
+/// Calls `commit(files)` on a Python sink state, with each file as a tuple of
+/// `(path, num_rows, num_bytes, parquet_metadata, partition_keys)`.
+///
+/// Returns the frame that `commit` returns.
+#[cfg(feature = "python")]
+pub(crate) fn commit_sinked_files(
+    format: &str,
+    py_sink_state: &pyo3::Py<pyo3::PyAny>,
+    args: SinkedPathsCallbackArgs,
+) -> PolarsResult<DataFrame> {
+    polars_utils::python_stack::attach(|py| {
+        use pyo3::intern;
+        use pyo3::types::PyList;
+
+        let py_files = PyList::empty(py);
+
+        let SinkedPathsCallbackArgs { path_info_list } = args;
+
+        let convert_registry = polars_utils::python_convert_registry::get_python_convert_registry();
+
+        for SinkedPathInfo {
+            path,
+            num_rows,
+            num_bytes,
+            parquet_metadata,
+            partition_keys,
+        } in path_info_list
+        {
+            use pyo3::types::{PyBytes, PyListMethods};
+
+            let path: &str = path.as_str();
+            let parquet_metadata = parquet_metadata.ok_or_else(|| {
+                polars_err!(
+                    ComputeError:
+                    "{format} sink did not receive Parquet metadata for '{path}'"
+                )
+            })?;
+
+            let partition_keys = partition_keys
+                .map(|df| convert_registry.to_py.df_to_wrapped_pydf(df.as_ref()))
+                .transpose()?;
+
+            py_files.append((
+                path,
+                num_rows,
+                num_bytes,
+                PyBytes::new(py, &parquet_metadata),
+                partition_keys,
+            ))?;
+        }
+
+        let result = py_sink_state.call_method1(py, intern!(py, "commit"), (py_files,))?;
+
+        crate::plans::python::python_df_to_rust(py, result.into_bound(py))
+    })
 }
 
 impl SinkedPathsCallback {
@@ -561,55 +634,14 @@ impl SinkedPathsCallback {
 
         match self {
             Self::IcebergCommit(sink_state) => {
-                feature_gated!("python", {
-                    use pyo3::Python;
-
-                    Python::attach(|py| {
-                        use pyo3::intern;
-                        use pyo3::types::PyList;
-
-                        let py_files = PyList::empty(py);
-
-                        let SinkedPathsCallbackArgs { path_info_list } = args;
-
-                        for SinkedPathInfo {
-                            path,
-                            num_rows,
-                            num_bytes,
-                            parquet_metadata,
-                        } in path_info_list
-                        {
-                            use pyo3::types::{PyBytes, PyListMethods};
-
-                            let path: &str = path.as_str();
-                            let parquet_metadata = parquet_metadata.ok_or_else(|| {
-                                polars_err!(
-                                    ComputeError:
-                                    "Iceberg sink did not receive Parquet metadata for '{path}'"
-                                )
-                            })?;
-
-                            py_files.append((
-                                path,
-                                num_rows,
-                                num_bytes,
-                                PyBytes::new(py, &parquet_metadata),
-                            ))?;
-                        }
-
-                        sink_state
-                            .as_ref()
-                            .clone()
-                            .into_sink_state_obj()?
-                            .call_method1(py, intern!(py, "commit"), (py_files,))?;
-
-                        PolarsResult::Ok(())
-                    })
-                })
+                feature_gated!("python", sink_state.commit(args).map(drop))
+            },
+            Self::DeltaCommit(sink_state) => {
+                feature_gated!("python", sink_state.commit(args).map(drop))
             },
             Self::Callback(CB::Rust(func)) => (func)(args),
             #[cfg(feature = "python")]
-            Self::Callback(CB::Python(object)) => pyo3::Python::attach(|py| {
+            Self::Callback(CB::Python(object)) => polars_utils::python_stack::attach(|py| {
                 use pyo3::intern;
                 use pyo3::types::{PyAnyMethods, PyDict, PyList};
 
@@ -626,6 +658,7 @@ impl SinkedPathsCallback {
                     num_rows,
                     num_bytes,
                     parquet_metadata: _,
+                    partition_keys: _,
                 } in path_info_list
                 {
                     use pyo3::types::PyListMethods;

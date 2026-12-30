@@ -20,7 +20,10 @@ polars-dtype = { workspace = true }
 polars-error = { workspace = true }
 polars-expr = { workspace = true }
 polars-ffi = { workspace = true }
+polars-iceberg-host = { workspace = true, optional = true }
 polars-io = { workspace = true }
+polars-io-ext-ffi = { workspace = true, optional = true }
+polars-io-ext-host = { workspace = true, optional = true, features = ["delta"] }
 polars-lazy = { workspace = true, features = ["python"] }
 polars-mem-engine = { workspace = true, features = ["python"] }
 polars-observer = { workspace = true, optional = true }
@@ -50,13 +53,15 @@ ndarray = { workspace = true }
 num-traits = { workspace = true }
 numpy = { workspace = true }
 parking_lot = { workspace = true }
-pyo3 = { workspace = true, features = ["abi3-py310", "chrono", "chrono-tz", "multiple-pymethods", "uuid"] }
+parquet-key-management = { workspace = true, optional = true }
+pyo3 = { workspace = true, features = ["abi3-py311", "abi3t-py315", "chrono", "chrono-tz", "multiple-pymethods", "uuid"] }
 rayon = { workspace = true }
 recursive = { workspace = true }
 rmp-serde = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 slotmap = { workspace = true }
+stacker = { workspace = true }
 uuid = { workspace = true }
 
 [dependencies.polars]
@@ -145,7 +150,15 @@ c_api = []
 avro = ["polars/avro"]
 async = ["polars-lazy/async", "polars-io/async"]
 catalog = ["polars-lazy/catalog"]
-parquet = ["polars/parquet", "polars-parquet", "polars-mem-engine/parquet"]
+parquet = [
+  "polars/parquet",
+  "polars-parquet",
+  "polars-mem-engine/parquet",
+  "polars-io/parquet_kms",
+  "dep:parquet-key-management",
+  "polars-iceberg-host?/filter",
+  "polars-iceberg-host?/parquet",
+]
 ipc = ["polars/ipc", "polars-mem-engine/ipc"]
 ipc_streaming = ["polars/ipc_streaming"]
 is_in = ["polars/is_in"]
@@ -159,6 +172,16 @@ json = [
   "polars-parquet?/serde",
 ]
 scan_lines = ["polars/scan_lines", "polars-mem-engine/scan_lines"]
+# Host side of the generic I/O plugin contracts (also used by `scan_database`).
+io_plugin_ffi = [
+  "dep:polars-io-ext-ffi",
+  "polars-io-ext-ffi/lazyframe_resolver",
+  "polars-io/io_plugin_ffi",
+  "polars-plan/io_plugin_ffi",
+  "polars-stream?/io_plugin_ffi",
+]
+# `scan_database`, through the `polars_database` I/O plugin.
+database = ["io_plugin_ffi"]
 trigonometry = ["polars/trigonometry"]
 sign = ["polars/sign"]
 asof_join = ["polars/asof_join"]
@@ -178,7 +201,7 @@ extract_jsonpath = ["polars/extract_jsonpath"]
 pivot = ["polars/pivot"]
 top_k = ["polars/top_k"]
 propagate_nans = ["polars/propagate_nans"]
-sql = ["polars/sql"]
+sql = ["polars/sql", "find_many"]
 performant = ["polars/performant"]
 timezones = ["polars/timezones"]
 cse = ["polars/cse"]
@@ -195,7 +218,18 @@ cutqcut = ["polars/cutqcut"]
 rle = ["polars/rle"]
 extract_groups = ["polars/extract_groups"]
 ffi_plugin = ["polars-lazy/ffi_plugin"]
-cloud = ["polars/cloud", "polars/aws", "polars/gcp", "polars/azure", "polars/http"]
+cloud = [
+  "polars/cloud",
+  "polars/aws",
+  "polars/gcp",
+  "polars/azure",
+  "polars/http",
+  # I/O plugins.
+  "dep:polars-iceberg-host",
+  "dep:polars-io-ext-host",
+  "dep:polars-io-ext-ffi",
+  "polars-io-ext-ffi/iceberg",
+]
 peaks = ["polars/peaks"]
 hist = ["polars/hist"]
 find_many = ["polars/find_many"]
@@ -220,11 +254,13 @@ dtype-u128 = []
 dtype-array = []
 dtype-f16 = []
 dtype-map = []
+dtype-union = []
 object = ["polars/object"]
 
 dtypes = [
   "dtype-array",
   "dtype-map",
+  "dtype-union",
   "dtype-i16",
   "dtype-i8",
   "dtype-u16",
@@ -281,6 +317,7 @@ io = [
   "scan_lines",
   "cloud",
   "clipboard",
+  "database",
 ]
 
 optimizations = [
@@ -295,7 +332,6 @@ polars_cloud_server = ["polars/polars_cloud_server"]
 nightly = ["polars/nightly"]
 
 pymethods = []
-allow_unused = []
 
 numa = ["polars/numa"]
 fast_alloc = ["polars-ooc/fast_alloc"]

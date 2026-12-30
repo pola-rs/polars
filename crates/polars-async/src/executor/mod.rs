@@ -14,6 +14,7 @@ mod task;
 use std::cell::{Cell, UnsafeCell};
 use std::future::Future;
 use std::marker::PhantomData;
+use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, Location};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,7 +30,6 @@ pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot};
 use numa::{NumaRegionId, cpu_idx_to_numa_region, num_numa_regions, pin_thread_to_numa_region};
 use park_group::ParkGroup;
 use parking_lot::Mutex;
-use polars_utils::with_drop::WithDrop;
 use rand::rngs::SmallRng;
 use rand::{Rng, RngExt, SeedableRng};
 use slotmap::SlotMap;
@@ -480,10 +480,13 @@ pub struct TaskScope<'scope, 'env: 'scope> {
 impl<'scope> TaskScope<'scope, '_> {
     // Not Drop because that extends lifetimes.
     fn destroy(&self) {
-        // Make sure all tasks are cancelled.
-        for (_, t) in self.cancel_handles.lock().drain() {
-            t.cancel();
-        }
+        // Make sure all tasks are cancelled. If cancelling one panics the guard cancels
+        // the rest while unwinding, where another panic aborts the process.
+        let mut cancel_handles = self.cancel_handles.lock();
+        let mut remaining = DropGuard::new(cancel_handles.drain(), |remaining| {
+            remaining.for_each(|(_, t)| t.cancel())
+        });
+        remaining.by_ref().for_each(|(_, t)| t.cancel());
     }
 
     fn clear_completed_tasks(&self) {
@@ -622,7 +625,7 @@ pub fn block_in_place<R, F: FnOnce() -> R>(f: F) -> R {
 
     // Try to steal our thread id back afterwards, even if f panics. If we can't
     // steal our thread id back we become a runner without identity.
-    let _restore_identity = WithDrop::new(msg, |msg| {
+    let _restore_identity = DropGuard::new(msg, |msg| {
         let thread_id = msg.swap(usize::MAX, Ordering::AcqRel);
         if thread_id != usize::MAX {
             TLS_THREAD_ID.set(thread_id);
@@ -660,4 +663,70 @@ fn random_permutation<R: Rng>(len: u32, rng: &mut R) -> impl Iterator<Item = u32
             }
             i
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Waker};
+    use std::time::{Duration, Instant};
+
+    use parking_lot::Mutex;
+
+    use super::{TaskPriority, task_scope};
+
+    struct SetOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for SetOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Tearing down a scope cancels its tasks one by one; a task still mid-poll on a worker,
+    /// joining a sibling cancelled before it, must not panic (#192).
+    #[test]
+    fn join_sibling_cancelled_by_scope_teardown() {
+        let sibling_cancelled = AtomicBool::new(false);
+        let outcome = Mutex::new(None);
+        let (started_send, started_recv) = std::sync::mpsc::channel();
+
+        task_scope(None, |scope| {
+            let guard = SetOnDrop(&sibling_cancelled);
+            // Spawned first, so the teardown cancels it first.
+            let sibling = scope.spawn_task(TaskPriority::High, async move {
+                let _guard = guard;
+                std::future::pending::<()>().await
+            });
+
+            let sibling_cancelled = &sibling_cancelled;
+            let outcome = &outcome;
+            scope.spawn_task(TaskPriority::High, async move {
+                let mut sibling = pin!(sibling);
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(sibling.as_mut().poll(&mut cx).is_pending());
+                started_send.send(()).unwrap();
+
+                // Stay mid-poll until the teardown has cancelled the sibling (and released its
+                // lock), then join it once more.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !sibling_cancelled.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sibling.as_mut().poll(&mut cx).is_pending()
+                }));
+                *outcome.lock() = Some(polled.is_ok_and(|pending| pending));
+            });
+
+            // Leave the scope only once the joiner is running.
+            started_recv.recv().unwrap();
+        });
+
+        assert!(sibling_cancelled.load(Ordering::SeqCst));
+        assert_eq!(*outcome.lock(), Some(true));
+    }
 }

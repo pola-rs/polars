@@ -25,15 +25,18 @@ where
     let src = if mask { if_true } else { if_false };
     let other = if mask { if_false } else { if_true };
     let len = broadcast_len([src.len(), other.len()]).context(SHAPE_MISMATCH_STR)?;
-    let ret = src.broadcast_to(len)?.into_owned();
-    Ok(ret.with_name(if_true.name().clone()))
+    let mut ret = src.broadcast_to(len)?.into_owned();
+    if ret.name() != if_true.name() {
+        ret.rename(if_true.name().clone());
+    }
+    Ok(ret)
 }
 
 fn bool_null_to_false(mask: &BooleanArray) -> Bitmap {
     if mask.null_count() == 0 {
         mask.values().clone()
     } else {
-        mask.values() & mask.validity().unwrap()
+        mask.true_and_valid()
     }
 }
 
@@ -524,5 +527,167 @@ impl ChunkZip<StructType> for StructChunked {
             assert_eq!(start_null_count, out.null_count());
         }
         Ok(out)
+    }
+}
+
+#[cfg(feature = "dtype-union")]
+impl ChunkZip<UnionType> for UnionChunked {
+    fn zip_with(&self, mask: &BooleanChunked, other: &UnionChunked) -> PolarsResult<UnionChunked> {
+        polars_ensure!(
+            self.dtype() == other.dtype(),
+            SchemaMismatch: "cannot zip unions of dtypes {} and {}", self.dtype(), other.dtype()
+        );
+        if mask.len() == 1 {
+            return if_then_else_broadcast_mask(mask.get(0).unwrap_or(false), self, other);
+        }
+        broadcast_len([self.len(), mask.len(), other.len()]).context(SHAPE_MISMATCH_STR)?;
+
+        // Multi-chunk alignment requires equal lengths, so leave scalars out.
+        let (mask, left, right) = match (self.len(), other.len()) {
+            (1, 1) => (
+                Cow::Borrowed(mask),
+                Cow::Borrowed(self),
+                Cow::Borrowed(other),
+            ),
+            (1, _) => {
+                let (m, r) = align_chunks_binary(mask, other);
+                (m, Cow::Borrowed(self), r)
+            },
+            (_, 1) => {
+                let (m, l) = align_chunks_binary(mask, self);
+                (m, l, Cow::Borrowed(other))
+            },
+            _ => align_chunks_ternary(mask, self, other),
+        };
+
+        fn side_chunks(ca: &UnionChunked) -> impl Iterator<Item = &LargeUnionArray> {
+            let mut chunks = ca.downcast_iter();
+            if ca.len() == 1 {
+                let scalar = chunks.find(|a| !a.is_empty()).unwrap();
+                either::Either::Left(std::iter::repeat(scalar))
+            } else {
+                either::Either::Right(chunks)
+            }
+        }
+
+        let chunks = mask
+            .downcast_iter()
+            .zip(side_chunks(&left))
+            .zip(side_chunks(&right))
+            .map(|((m, l), r)| {
+                let selected = bool_null_to_false(m);
+                // Copying runs beats bulk gathers once runs average 16 rows or more.
+                if selected.num_edges() * 16 <= selected.len() {
+                    zip_runs(&selected, [l, r])
+                } else {
+                    zip_chunk(&selected, [l, r])
+                }
+                .boxed()
+            })
+            .collect();
+        // SAFETY: the chunks have the physical dtype of `self`.
+        Ok(unsafe { self.copy_with_chunks(chunks) })
+    }
+}
+
+/// Copies one run at a time from `sides[0]` where `selected` is set and `sides[1]` elsewhere.
+#[cfg(feature = "dtype-union")]
+fn zip_runs(selected: &Bitmap, sides: [&LargeUnionArray; 2]) -> LargeUnionArray {
+    use polars_arrow::array::LargeUnionArrayBuilder;
+    use polars_arrow::array::builder::{ShareStrategy, StaticArrayBuilder};
+    use polars_compute::if_then_else::if_then_else_extend;
+
+    let mut builder = LargeUnionArrayBuilder::new(sides[0].dtype().clone());
+    builder.reserve(selected.len());
+    let [extend_true, extend_false] = sides.map(|a| {
+        let broadcast = a.len() != selected.len();
+        move |b: &mut LargeUnionArrayBuilder, start, len| {
+            if broadcast {
+                b.subslice_extend_each_repeated(a, 0, 1, len, ShareStrategy::Always);
+            } else {
+                b.subslice_extend(a, start, len, ShareStrategy::Always);
+            }
+        }
+    });
+    if_then_else_extend(&mut builder, selected, extend_true, extend_false);
+    builder.freeze()
+}
+
+/// For short runs, gathers each side's contribution to each child and interleaves them in row order.
+#[cfg(feature = "dtype-union")]
+fn zip_chunk(selected: &Bitmap, sides: [&LargeUnionArray; 2]) -> LargeUnionArray {
+    use polars_arrow::array::ChildPositions;
+    use polars_compute::gather::gather_child;
+
+    let n = selected.len();
+    let mut variants: Vec<_> = (0..sides[0].fields().len())
+        .map(|t| {
+            let positions = sides.map(|a| ChildPositions::new(a.fields()[t].len()));
+            (positions, BitmapBuilder::new())
+        })
+        .collect();
+    let mut types = Vec::with_capacity(n);
+    let mut offsets = Vec::with_capacity(n);
+    let mut validity = BitmapBuilder::with_capacity(n);
+    for r in 0..n {
+        let s = usize::from(!selected.get_bit(r));
+        let arr = sides[s];
+        let i = if arr.len() == 1 { 0 } else { r };
+        let (t, pos) = if arr.is_valid(i) {
+            // SAFETY: `is_valid` checked the row index.
+            let (t, pos) = unsafe { arr.index_unchecked(i) };
+            (t, Some(pos))
+        } else {
+            // Null rows get a null placeholder in child 0.
+            (0, None)
+        };
+        let (positions, from_second) = &mut variants[t];
+        types.push(t as i8);
+        offsets.push(from_second.len() as i64);
+        positions[s].push(pos);
+        from_second.push(s == 1);
+        validity.push(pos.is_some());
+    }
+
+    let children = variants
+        .into_iter()
+        .enumerate()
+        .map(|(t, ([first, second], from_second))| {
+            let take = |s: usize, positions| {
+                // SAFETY: each queue was sized for this child and holds only its offsets or nulls.
+                unsafe { gather_child(sides[s].fields()[t].as_ref(), positions) }
+            };
+            if second.is_empty() {
+                return take(0, first);
+            }
+            if first.is_empty() {
+                return take(1, second);
+            }
+
+            let a = take(0, first);
+            let b = take(1, second);
+            let both =
+                polars_arrow::compute::concatenate::concatenate(&[a.as_ref(), b.as_ref()]).unwrap();
+            let mut order = ChildPositions::new(both.len());
+            let (mut next_a, mut next_b) = (0, a.len());
+            for second in from_second.freeze().iter() {
+                let next = if second { &mut next_b } else { &mut next_a };
+                order.push(Some(*next));
+                *next += 1;
+            }
+            // SAFETY: every position is below `a.len() + b.len()`.
+            unsafe { gather_child(both.as_ref(), order) }
+        })
+        .collect();
+    // SAFETY: every row's slot points at its value, or a null for a null row, in its variant's
+    // child, and the slots of each child are increasing.
+    unsafe {
+        LargeUnionArray::new_unchecked(
+            sides[0].dtype().clone(),
+            types.into(),
+            offsets.into(),
+            children,
+            validity.into_opt_validity(),
+        )
     }
 }

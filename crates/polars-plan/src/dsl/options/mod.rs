@@ -3,7 +3,9 @@ use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+pub mod delta_sink_state;
 pub mod file_provider;
+pub mod iceberg_properties;
 pub mod iceberg_sink_state;
 pub mod sink;
 pub use polars_config::Engine;
@@ -23,6 +25,7 @@ use polars_io::ndjson::NDJsonWriterOptions;
 use polars_io::parquet::write::ParquetWriteOptions;
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
+use polars_utils::slice_enum::Slice;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 pub use sink::{
@@ -40,7 +43,7 @@ use crate::dsl::Selector;
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct RollingCovOptions {
     pub window_size: IdxSize,
-    pub min_periods: IdxSize,
+    pub min_samples: IdxSize,
     pub ddof: Option<u8>,
 }
 
@@ -83,8 +86,7 @@ impl Default for JoinOptions {
     fn default() -> Self {
         Self {
             allow_parallel: true,
-            force_parallel: false,
-            // Todo!: make default
+            force_parallel: false, // Todo!: make default
             args: JoinArgs::new(JoinType::Left),
         }
     }
@@ -119,8 +121,7 @@ pub struct UnpivotArgsDSL {
 #[derive(Clone, Debug, Copy, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct UnionOptions {
-    pub slice: Option<(i64, usize)>,
-    // known row_output, estimated row output
+    pub slice: Option<Slice>, // known row_output, estimated row output
     pub rows: (Option<usize>, usize),
     pub parallel: bool,
     pub from_partitioned_ds: bool,
@@ -148,8 +149,7 @@ impl Default for UnionOptions {
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct HConcatOptions {
     pub parallel: bool,
-    pub strict: bool,
-    // Treat unit values as scalar.
+    pub strict: bool, // Treat unit values as scalar.
     // E.g. broadcast them instead of fill nulls.
     pub broadcast_unit_length: bool,
 }
@@ -173,7 +173,7 @@ pub struct GroupbyOptions {
     #[cfg(feature = "dynamic_group_by")]
     pub rolling: Option<RollingGroupOptions>,
     /// Take only a slice of the result
-    pub slice: Option<(i64, usize)>,
+    pub slice: Option<Slice>,
 }
 
 impl GroupbyOptions {
@@ -220,8 +220,7 @@ pub struct LogicalPlanUdfOptions {
     ///  allow predicate pushdown optimizations
     pub predicate_pd: bool,
     ///  allow projection pushdown optimizations
-    pub projection_pd: bool,
-    // used for formatting
+    pub projection_pd: bool, // used for formatting
     pub fmt_str: &'static str,
 }
 
@@ -323,6 +322,6 @@ pub struct NDJsonReadOptions {
     pub chunk_size: NonZeroUsize,
     pub low_memory: bool,
     pub ignore_errors: bool,
-    pub schema: Option<SchemaRef>,
-    pub schema_overwrite: Option<SchemaRef>,
+    pub schema: Option<Arc<Schema>>,
+    pub schema_overwrite: Option<Arc<Schema>>,
 }

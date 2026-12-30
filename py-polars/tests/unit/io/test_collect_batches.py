@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import polars as pl
+from polars.exceptions import PanicException
 from polars.testing import assert_frame_equal
 
 if TYPE_CHECKING:
@@ -46,6 +47,34 @@ def test_collect_batches() -> None:
         frames += [f]
 
     assert_frame_equal(pl.concat(frames), df)
+
+
+def _panics_on_last_row(n_rows: int) -> pl.LazyFrame:
+    def f(s: pl.Series) -> pl.Series:
+        if s[-1] == n_rows - 1:
+            # Raising this from Python panics in Rust.
+            msg = "engine panic"
+            raise PanicException(msg)
+        return s
+
+    return pl.LazyFrame({"a": range(n_rows)}).select(
+        pl.col("a").map_batches(f, return_dtype=pl.Int64, is_elementwise=True)
+    )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("lazy", [True, False])
+def test_collect_batches_raises_panic_31818(engine: EngineType, lazy: bool) -> None:
+    lf = _panics_on_last_row(10_000)
+    with pytest.raises(PanicException, match="engine panic"):
+        for _ in lf.collect_batches(engine=engine, chunk_size=100, lazy=lazy):
+            pass
+
+
+def test_collect_batches_arrow_c_stream_raises_panic_31818() -> None:
+    pa = pytest.importorskip("pyarrow")
+    with pytest.raises(OSError, match="engine panic"):
+        pa.table(_panics_on_last_row(10_000).collect_batches(chunk_size=100))
 
 
 def test_chunk_size() -> None:
@@ -153,3 +182,34 @@ print("OK", end="")
     )
 
     assert out == b"OK"
+
+
+@pytest.mark.parametrize("chunk_size", [None, 2, 3])
+def test_sink_batches_null_column_after_typed_batches(chunk_size: int | None) -> None:
+    # A batch whose column was inferred as Null is cast to the type of the first batch.
+    # Keep the typed and null-producing rows in separate sources so they arrive
+    # in distinct morsels regardless of the morsel size or number of threads.
+    lf = pl.concat(
+        [
+            pl.LazyFrame({"a": [0, 1, 2]}),
+            pl.LazyFrame({"a": [3]}),
+            pl.LazyFrame({"a": [4, 5, 6]}),
+        ]
+    )
+
+    def f(df: pl.DataFrame) -> pl.DataFrame:
+        if df.item(0, 0) >= 3:
+            return pl.DataFrame({"a": pl.Series("a", [None] * df.height)})
+        return df
+
+    frames: list[pl.DataFrame] = []
+    lf.map_batches(f, streamable=True, validate_output_schema=False).sink_batches(
+        lambda df: frames.append(df),  # type: ignore[arg-type]
+        chunk_size=chunk_size,
+        engine="streaming",
+    )
+
+    assert all(df.schema == {"a": pl.Int64} for df in frames)
+    assert_frame_equal(
+        pl.concat(frames), pl.DataFrame({"a": [0, 1, 2, None, None, None, None]})
+    )

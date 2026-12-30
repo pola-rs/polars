@@ -1,17 +1,29 @@
 use chrono::NaiveTime;
 use polars_compute::decimal::DecimalFmtBuffer;
-use polars_core::utils::polars_arrow::temporal_conversions::date32_to_date;
 use pyo3::BoundObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyNone};
 
 use super::datetime::{
-    datetime_to_py_object, elapsed_offset_to_timedelta, nanos_since_midnight_to_naivetime,
+    datetime_to_py_object, days_to_naive_date, elapsed_offset_to_timedelta,
+    nanos_since_midnight_to_naivetime,
 };
 use super::struct_dict;
 use crate::interned;
 use crate::prelude::*;
 use crate::py_modules::pl_utils;
+
+struct Fallible<T>(PyResult<T>);
+
+impl<'py, T: IntoPyObject<'py>> IntoPyObject<'py> for Fallible<T> {
+    type Target = T::Target;
+    type Output = T::Output;
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        self.0?.into_pyobject(py).map_err(Into::into)
+    }
+}
 
 impl<'py> IntoPyObject<'py> for &Wrap<&StringChunked> {
     type Target = PyList;
@@ -44,13 +56,16 @@ impl<'py> IntoPyObject<'py> for &Wrap<&StructChunked> {
     type Error = PyErr;
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
         let s = self.0.clone().into_series();
-        let iter = s.iter().map(|av| match av {
-            AnyValue::Struct(_, _, flds) => struct_dict(py, av._iter_struct_av(), flds)
-                .unwrap()
-                .into_any(),
-            AnyValue::Null => PyNone::get(py).into_bound().into_any(),
-            _ => unreachable!(),
-        });
+        let iter = s
+            .iter()
+            .map(|av| match av {
+                AnyValue::Struct(_, _, flds) => {
+                    struct_dict(py, av._iter_struct_av(), flds).map(|d| d.into_any())
+                },
+                AnyValue::Null => Ok(PyNone::get(py).into_bound().into_any()),
+                _ => unreachable!(),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
 
         PyList::new(py, iter)
     }
@@ -67,7 +82,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DurationChunked> {
             .0
             .physical()
             .iter()
-            .map(|opt_v| opt_v.map(|v| elapsed_offset_to_timedelta(v, time_unit)));
+            .map(|opt_v| opt_v.map(|v| Fallible(elapsed_offset_to_timedelta(v, time_unit))));
         PyList::new(py, iter)
     }
 }
@@ -81,7 +96,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DatetimeChunked> {
         let time_zone = self.0.time_zone().as_ref();
         let time_unit = self.0.time_unit();
         let iter = self.0.physical().iter().map(|opt_v| {
-            opt_v.map(|v| datetime_to_py_object(py, v, time_unit, time_zone).unwrap())
+            opt_v.map(|v| Fallible(datetime_to_py_object(py, v, time_unit, time_zone)))
         });
         PyList::new(py, iter)
     }
@@ -116,7 +131,7 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DateChunked> {
             .0
             .physical()
             .iter()
-            .map(|opt_v| opt_v.map(date32_to_date));
+            .map(|opt_v| opt_v.map(|v| Fallible(days_to_naive_date(v))));
         PyList::new(py, iter)
     }
 }
@@ -131,18 +146,23 @@ impl<'py> IntoPyObject<'py> for &Wrap<&DecimalChunked> {
     }
 }
 
-pub(crate) fn decimal_to_pyobject_iter<'py, 'a>(
+pub(crate) fn decimal_to_pyobject_iter<'py>(
     py: Python<'py>,
-    ca: &'a DecimalChunked,
-) -> PyResult<impl ExactSizeIterator<Item = Option<Bound<'py, PyAny>>> + use<'py, 'a>> {
+    ca: &DecimalChunked,
+) -> PyResult<Vec<Option<Bound<'py, PyAny>>>> {
     let utils = pl_utils(py).bind(py);
     let convert = utils.getattr(interned::TO_PY_DECIMAL.get(py))?;
     let py_precision = ca.precision().into_pyobject(py)?;
     let mut buf = DecimalFmtBuffer::new();
-    Ok(ca.physical().iter().map(move |opt_v| {
-        opt_v.map(|v| {
-            let s = buf.format_dec128(v, ca.scale(), false, false);
-            convert.call1((&py_precision, s)).unwrap()
+    ca.physical()
+        .iter()
+        .map(|opt_v| {
+            opt_v
+                .map(|v| {
+                    let s = buf.format_dec128(v, ca.scale(), false, false);
+                    convert.call1((&py_precision, s))
+                })
+                .transpose()
         })
-    }))
+        .collect()
 }

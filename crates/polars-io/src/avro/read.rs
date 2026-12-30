@@ -39,7 +39,7 @@ impl<R: Read + Seek> AvroReader<R> {
     /// Get schema of the Avro File
     pub fn schema(&mut self) -> PolarsResult<Schema> {
         let schema = self.arrow_schema()?;
-        Ok(Schema::from_arrow_schema(&schema))
+        Schema::from_arrow_schema(&schema)
     }
 
     /// Get arrow schema of the avro File, this is faster than a polars schema.
@@ -100,8 +100,7 @@ where
 
     fn finish(mut self) -> PolarsResult<DataFrame> {
         let rechunk = self.rechunk;
-        let metadata =
-            avro::avro_schema::read::read_metadata(&mut self.reader).map_err(to_compute_err)?;
+        let metadata = read::read_metadata(&mut self.reader)?;
         let schema = read::infer_schema(&metadata.record)?;
 
         if let Some(columns) = &self.columns {
@@ -113,7 +112,7 @@ where
             for &index in projection.iter() {
                 prj[index] = true;
             }
-            (Some(prj), apply_projection(&schema, &projection))
+            (Some(prj), apply_projection(&schema, &projection)?)
         } else {
             (None, schema.clone())
         };

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use polars_core::prelude::{PlIndexMap, PlIndexSet};
-use polars_core::schema::{Schema, SchemaRef};
+use polars_core::schema::Schema;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
@@ -18,11 +18,12 @@ use recursive::recursive;
 use crate::plans::aexpr::{ExprPushdownGroup, is_inherently_nondeterministic};
 use crate::plans::optimizer::join_utils::plain_inner_equi_join;
 use crate::plans::schema::join_right_output_names;
+use crate::plans::stats::{SharedKeyColumns, StatsCache, node_stats_with_cache};
 use crate::plans::{
     AExpr, ExprIR, IR, JoinOptionsIR, MintermIter, NodeStats, OutputName, ProjectionOptions,
-    aexpr_to_leaf_names_iter, node_stats,
+    aexpr_to_leaf_names_iter,
 };
-use crate::prelude::JoinArgs;
+use crate::prelude::{JoinArgs, Operator};
 use crate::utils::rename_columns;
 
 /// With two leaves there is only one order, so a cluster needs at least three.
@@ -34,7 +35,7 @@ type Renames = PlIndexMap<PlSmallStr, PlSmallStr>;
 
 pub(super) struct Leaf {
     pub(super) node: Node,
-    pub(super) schema: SchemaRef,
+    pub(super) schema: Arc<Schema>,
     pub(super) stats: NodeStats,
 }
 
@@ -83,7 +84,7 @@ pub(super) struct Cluster {
     pub(super) classes_by_leaf: Vec<Vec<usize>>,
     /// Schema of the cluster root before reordering. The rebuilt plan is projected
     /// back to it.
-    pub(super) output_schema: SchemaRef,
+    pub(super) output_schema: Arc<Schema>,
     /// Reads of [`output_schema`](Self::output_schema)'s columns under the names the
     /// leaves carry, aliased back. Empty unless a leaf was renamed.
     pub(super) restore: Vec<ExprIR>,
@@ -195,6 +196,8 @@ struct RawKey {
     right_key: ExprIR,
     left_origins: PlIndexMap<PlSmallStr, Origin>,
     right_origins: PlIndexMap<PlSmallStr, Origin>,
+    /// Taken from a filter, so its columns may not be keys elsewhere in the plan.
+    from_filter: bool,
 }
 
 /// Extract the cluster rooted at `root`, or `None` if it cannot be reordered.
@@ -202,6 +205,7 @@ pub(super) fn extract(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
+    key_columns: &SharedKeyColumns,
 ) -> Option<Cluster> {
     let IR::Join { options, .. } = ir_arena.get(root_join(root, ir_arena, expr_arena)?) else {
         return None;
@@ -228,6 +232,13 @@ pub(super) fn extract(
         schemas.push(schema);
         leaf_renames.push(raw.renames);
     }
+
+    let filter_key_columns: Vec<PlSmallStr> = raw_keys
+        .iter()
+        .filter(|raw| raw.from_filter)
+        .flat_map(|raw| raw.left_origins.values().chain(raw.right_origins.values()))
+        .map(|(_, name)| name.clone())
+        .collect();
 
     let mut edges = Vec::with_capacity(raw_keys.len());
     for raw in raw_keys {
@@ -339,8 +350,13 @@ pub(super) fn extract(
     // which leaves happened to be measurable. Taken after renaming so that the
     // per-column statistics are keyed on the names the rebuilt joins use.
     let mut leaves = Vec::with_capacity(nodes.len());
+    let mut stats_cache = if filter_key_columns.is_empty() {
+        StatsCache::with_key_columns(key_columns)
+    } else {
+        StatsCache::with_more_key_columns(filter_key_columns, ir_arena, expr_arena)
+    };
     for (node, schema) in nodes.into_iter().zip(schemas) {
-        let stats = node_stats(node, ir_arena, expr_arena)?;
+        let stats = node_stats_with_cache(node, ir_arena, expr_arena, &mut stats_cache)?;
         leaves.push(Leaf {
             node,
             schema,
@@ -393,7 +409,7 @@ fn disambiguated(leaf: usize, name: &PlSmallStr) -> PlSmallStr {
 /// Per leaf, the renames pulling its share of a name held by several leaves apart.
 ///
 /// A leaf holding no shared name gets an empty map, which is a no-op to apply.
-fn collision_renames(schemas: &[SchemaRef]) -> Vec<Renames> {
+fn collision_renames(schemas: &[Arc<Schema>]) -> Vec<Renames> {
     let mut holders: PlIndexMap<&PlSmallStr, usize> = PlIndexMap::default();
     for schema in schemas {
         for name in schema.iter_names() {
@@ -516,6 +532,10 @@ impl<'a> Collector<'a> {
 
             let input_schema = self.ir_arena.get(*input).schema(self.ir_arena);
             for conjunct in conjuncts() {
+                if let Some(key) = self.equality_key(conjunct, &input_schema, &origins) {
+                    self.key_pairs.push(key);
+                    continue;
+                }
                 self.residuals.push(RawResidual {
                     predicate: ExprIR::from_node(conjunct, expr_arena),
                     origins: self.origins_read(conjunct, &input_schema, &origins)?,
@@ -550,6 +570,7 @@ impl<'a> Collector<'a> {
                                     &schema_right,
                                     &right_origins,
                                 )?,
+                                from_filter: false,
                             });
                         }
                     }
@@ -574,6 +595,46 @@ impl<'a> Collector<'a> {
         };
 
         Some(self.project_origins(node, peeled, origins))
+    }
+
+    /// A conjunct `a == b` between plain columns of two leaves, as a join key.
+    ///
+    /// The cluster's joins drop null keys and keep both key columns, so the key
+    /// keeps exactly the rows the predicate keeps.
+    fn equality_key(&self, conjunct: Node, schema: &Schema, origins: &[Origin]) -> Option<RawKey> {
+        let args = &self.root_options.args;
+        if args.nulls_equal || args.should_coalesce() {
+            return None;
+        }
+        let AExpr::BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        } = self.expr_arena.get(conjunct)
+        else {
+            return None;
+        };
+        let (AExpr::Column(left_name), AExpr::Column(right_name)) =
+            (self.expr_arena.get(*left), self.expr_arena.get(*right))
+        else {
+            return None;
+        };
+        if schema.get(left_name)? != schema.get(right_name)? {
+            return None;
+        }
+        let left_origins = self.origins_read(*left, schema, origins)?;
+        let right_origins = self.origins_read(*right, schema, origins)?;
+        let leaf = |origins: &PlIndexMap<PlSmallStr, Origin>| origins.values().next().map(|o| o.0);
+        if leaf(&left_origins)? == leaf(&right_origins)? {
+            return None;
+        }
+        Some(RawKey {
+            left_key: ExprIR::from_node(*left, self.expr_arena),
+            right_key: ExprIR::from_node(*right, self.expr_arena),
+            left_origins,
+            right_origins,
+            from_filter: true,
+        })
     }
 
     /// The origin of every column `expr` reads, resolved against the schema it is
@@ -712,11 +773,11 @@ fn compose_renames(
 /// `None` if it cannot, which leaves the cluster alone.
 fn rename_leaf(
     node: Node,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     renames: &Renames,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
-) -> Option<(Node, SchemaRef)> {
+) -> Option<(Node, Arc<Schema>)> {
     if !schema.iter_names().any(|name| renames.contains_key(name)) {
         return Some((node, schema));
     }
@@ -833,7 +894,10 @@ fn same_settings(a: &JoinOptionsIR, b: &JoinOptionsIR) -> bool {
 /// names are the exception: they are folded into one column rather than suffixed.
 ///
 /// [`collision_renames`] pulls the holders apart so that this holds.
-fn column_names_are_unambiguous(schemas: &[SchemaRef], coalesced: &PlIndexSet<PlSmallStr>) -> bool {
+fn column_names_are_unambiguous(
+    schemas: &[Arc<Schema>],
+    coalesced: &PlIndexSet<PlSmallStr>,
+) -> bool {
     let total: usize = schemas.iter().map(|s| s.len()).sum();
     let mut seen = PlIndexSet::with_capacity_and_hasher(total, Default::default());
     schemas
@@ -851,7 +915,7 @@ fn column_names_are_unambiguous(schemas: &[SchemaRef], coalesced: &PlIndexSet<Pl
 /// Every holder of a name must belong to the same equality class; otherwise
 /// reordering could fold away a column that the original joins kept.
 fn coalesce_keys(
-    schemas: &[SchemaRef],
+    schemas: &[Arc<Schema>],
     edges: &[Edge],
     expr_arena: &Arena<AExpr>,
 ) -> Option<PlIndexSet<PlSmallStr>> {
@@ -881,7 +945,7 @@ fn coalesce_keys(
 /// between its input columns.
 fn key_equivalence_classes(
     edges: &mut Vec<Edge>,
-    schemas: &[SchemaRef],
+    schemas: &[Arc<Schema>],
     expr_arena: &mut Arena<AExpr>,
 ) -> Vec<Vec<ColumnKey>> {
     let mut columns: PlIndexMap<Origin, usize> = PlIndexMap::default();
@@ -935,7 +999,7 @@ fn folds_into_one_column(
     name: &PlSmallStr,
     holders: &[usize],
     edges: &[&Edge],
-    schemas: &[SchemaRef],
+    schemas: &[Arc<Schema>],
 ) -> bool {
     let mut parent: Vec<usize> = (0..schemas.len()).collect();
     for edge in edges {

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         CsvQuoteStyle,
         IpcCompression,
         ParquetCompression,
+        ParquetEncryption,
         ParquetMetadata,
         PostOptCallback,
         StorageOptionsDict,
@@ -79,6 +80,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: Literal[False] = ...,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame: ...
 
@@ -89,6 +91,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: Literal[True],
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> InProcessQuery: ...
 
@@ -99,6 +102,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: bool,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame | InProcessQuery: ...
 
@@ -109,6 +113,7 @@ class Engine(ABC):
         *,
         optimizations: QueryOptFlags,
         background: bool = False,
+        maintain_order: bool = True,
         post_opt_callback: PostOptCallback | None = None,
     ) -> DataFrame | InProcessQuery:
         """
@@ -122,6 +127,8 @@ class Engine(ABC):
             Optimization passes to apply.
         background
             Run in the background and return an `InProcessQuery`.
+        maintain_order
+            Maintain the row order of the result.
         post_opt_callback
             Internal post-optimization callback.
         """
@@ -197,6 +204,7 @@ class Engine(ABC):
         sync_on_close: SyncOnCloseMethod | None,
         metadata: ParquetMetadata | None,
         arrow_schema: ArrowSchemaExportable | None,
+        encryption: ParquetEncryption | None,
         mkdir: bool,
         optimizations: QueryOptFlags,
         sinked_paths_callback: SinkedPathsCallback | None,
@@ -362,6 +370,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: Literal[False] = ...,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame: ...
 
@@ -372,6 +381,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: Literal[True],
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> InProcessQuery: ...
 
@@ -382,6 +392,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: bool,
+        maintain_order: bool = ...,
         post_opt_callback: PostOptCallback | None = ...,
     ) -> DataFrame | InProcessQuery: ...
 
@@ -391,6 +402,7 @@ class _LocalEngine(Engine):
         *,
         optimizations: QueryOptFlags,
         background: bool = False,
+        maintain_order: bool = True,
         post_opt_callback: PostOptCallback | None = None,
     ) -> DataFrame | InProcessQuery:
         callback = self._post_opt_callback(
@@ -399,6 +411,8 @@ class _LocalEngine(Engine):
         optimizations = self._with_monitoring(optimizations)
 
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
+        if not maintain_order:
+            ldf = ldf.sink_memory(maintain_order=False)
         if background:
             issue_unstable_warning("background mode is considered unstable.")
             return InProcessQuery(ldf.collect_concurrently())
@@ -493,6 +507,7 @@ class _LocalEngine(Engine):
         sync_on_close: SyncOnCloseMethod | None,
         metadata: ParquetMetadata | None,
         arrow_schema: ArrowSchemaExportable | None,
+        encryption: ParquetEncryption | None,
         mkdir: bool,
         optimizations: QueryOptFlags,
         sinked_paths_callback: SinkedPathsCallback | None,
@@ -513,6 +528,7 @@ class _LocalEngine(Engine):
                 sync_on_close=sync_on_close,
                 metadata=metadata,
                 arrow_schema=arrow_schema,
+                encryption=encryption,
                 mkdir=mkdir,
                 sinked_paths_callback=sinked_paths_callback,
             ),
@@ -702,7 +718,7 @@ class InMemoryEngine(_LocalEngine):
     monitoring : bool, default None
         Whether to monitor queries run by this engine. ``None`` uses the setting from
         :meth:`Config.enable_monitoring`; ``True`` or ``False`` overrides it. Setting
-        this to ``True`` requires the ``polars-cloud`` package.
+        this to ``True`` requires the ``polars-nanook`` package.
     """
 
     _name = "in-memory"
@@ -717,7 +733,7 @@ class StreamingEngine(_LocalEngine):
     monitoring : bool, default None
         Whether to monitor queries run by this engine. ``None`` uses the setting from
         :meth:`Config.enable_monitoring`; ``True`` or ``False`` overrides it. Setting
-        this to ``True`` requires the ``polars-cloud`` package.
+        this to ``True`` requires the ``polars-nanook`` package.
 
     Examples
     --------

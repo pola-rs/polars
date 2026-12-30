@@ -243,29 +243,132 @@ fn struct_serializer<'a>(
         .map(|arr| new_serializer(arr, offset, take))
         .collect::<Vec<_>>();
 
-    Box::new(BufStreamingIterator::new(
-        ZipValidity::new_with_validity(0..array.len(), array.validity()),
-        move |maybe, buf| {
-            if maybe.is_some() {
-                let names = array.fields().iter().map(|f| f.name.as_str());
-                serialize_item(
-                    buf,
-                    names.zip(
-                        serializers
-                            .iter_mut()
-                            .map(|serializer| serializer.next().unwrap()),
-                    ),
-                    true,
-                );
-            } else {
-                serializers.iter_mut().for_each(|iter| {
-                    let _ = iter.next();
-                });
-                buf.extend(b"null");
+    let f = move |maybe: Option<usize>, buf: &mut Vec<u8>| {
+        if maybe.is_some() {
+            let names = array.fields().iter().map(|f| f.name.as_str());
+            serialize_item(
+                buf,
+                names.zip(
+                    serializers
+                        .iter_mut()
+                        .map(|serializer| serializer.next().unwrap()),
+                ),
+                true,
+            );
+        } else {
+            serializers.iter_mut().for_each(|iter| {
+                let _ = iter.next();
+            });
+            buf.extend(b"null");
+        }
+    };
+
+    // The field serializers skip `offset` rows, so the validity must skip them too.
+    let iter = ZipValidity::new_with_validity(0..array.len(), array.validity());
+    materialize_serializer(f, iter, offset, take)
+}
+
+/// The serialized values of a union variant: from `positions[0]` on if `contiguous`, else at the
+/// sorted, distinct `positions` its rows use.
+struct VariantBytes {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    positions: Vec<usize>,
+    contiguous: bool,
+}
+
+impl VariantBytes {
+    fn value(&self, position: usize) -> &[u8] {
+        let i = if self.contiguous {
+            position - self.positions[0]
+        } else {
+            self.positions.binary_search(&position).unwrap()
+        };
+        &self.bytes[self.ends[i]..self.ends[i + 1]]
+    }
+}
+
+/// Writes each row as `{"<variant>": value}`, as DuckDB does, and a null row as `null`.
+fn union_serializer<'a>(
+    array: &'a UnionArray,
+    offset: usize,
+    take: usize,
+) -> Box<dyn JsonSerializer<Item = [u8]> + 'a + Send + Sync> {
+    // Rows may point at their variant's values in any order and repeat them, so serialize each
+    // referenced value once, in runs of consecutive positions, and copy each row's bytes. Values
+    // no row references are skipped: they may be invalid.
+    let rows = offset.min(array.len())..offset.saturating_add(take).min(array.len());
+    let n_variants = array.fields().len();
+    let mut positions: Vec<Vec<usize>> = vec![vec![]; n_variants];
+    for i in rows.filter(|&i| array.is_slot_valid(i)) {
+        let (t, slot) = array.index(i);
+        positions[t].push(slot);
+    }
+    let children: Vec<VariantBytes> = positions
+        .into_iter()
+        .zip(array.fields())
+        .map(|(mut positions, child)| {
+            if !positions.is_sorted() {
+                positions.sort_unstable();
             }
-        },
-        vec![],
-    ))
+            positions.dedup();
+            // A gap of nulls is serialized with its neighbours if the child writes a null
+            // without formatting what it hides, which the serializers of containers still do.
+            let validity = child.validity();
+            let is_container = matches!(
+                child.dtype().to_storage(),
+                ArrowDataType::List(_)
+                    | ArrowDataType::LargeList(_)
+                    | ArrowDataType::FixedSizeList(..)
+                    | ArrowDataType::Struct(_)
+                    | ArrowDataType::Map(..)
+                    | ArrowDataType::Union(_)
+            );
+            let contiguous = !is_container
+                && positions
+                    .windows(2)
+                    .all(|w| (w[0] + 1..w[1]).all(|j| validity.is_some_and(|v| !v.get_bit(j))));
+            let (mut bytes, mut ends) = (vec![], vec![0]);
+            let mut serialize_run = |start, len| {
+                let mut serializer = new_serializer(child.as_ref(), start, len);
+                while let Some(value) = serializer.next() {
+                    bytes.extend_from_slice(value);
+                    ends.push(bytes.len());
+                }
+            };
+            if contiguous {
+                if let (Some(&first), Some(&last)) = (positions.first(), positions.last()) {
+                    serialize_run(first, last + 1 - first);
+                }
+                positions.truncate(1);
+            } else {
+                for run in positions.chunk_by(|&a, &b| a + 1 == b) {
+                    serialize_run(run[0], run.len());
+                }
+            }
+            VariantBytes {
+                bytes,
+                ends,
+                positions,
+                contiguous,
+            }
+        })
+        .collect();
+
+    let names: Vec<&str> = UnionArray::get_fields(array.dtype())
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    let f = move |i: usize, buf: &mut Vec<u8>| {
+        if !array.is_slot_valid(i) {
+            buf.extend_from_slice(b"null");
+            return;
+        }
+        let (t, slot) = array.index(i);
+        let value = children[t].value(slot);
+        serialize_item(buf, std::iter::once((names[t], value)), true);
+    };
+    materialize_serializer(f, 0..array.len(), offset, take)
 }
 
 fn list_serializer<'a, O: Offset>(
@@ -279,9 +382,11 @@ fn list_serializer<'a, O: Offset>(
     //  [3]
     // ]
     //
+    // Start the child at the first row we yield, so it skips the earlier values cheaply
+    // instead of the closure below formatting them.
     let offsets = array.offsets().as_slice();
-    let start = offsets[0].to_usize();
-    let end = offsets.last().unwrap().to_usize();
+    let start = offsets[offset.min(array.len())].to_usize();
+    let end = offsets[offset.saturating_add(take).min(array.len())].to_usize();
     let mut serializer = new_serializer(array.values().as_ref(), start, end - start);
 
     let mut prev_offset = start;
@@ -330,9 +435,10 @@ fn map_serializer<'a>(
         unreachable!("map entries have two fields")
     };
 
+    // Start the children at the first row we yield, as in `list_serializer`.
     let offsets = array.offsets().as_slice();
-    let start = offsets[0] as usize;
-    let end = *offsets.last().unwrap() as usize;
+    let start = offsets[offset.min(array.len())] as usize;
+    let end = offsets[offset.saturating_add(take).min(array.len())] as usize;
     // The key serializer writes each key as a JSON string.
     let mut key_serializer = new_serializer(keys.as_ref(), start, end - start);
     let mut value_serializer = new_serializer(values.as_ref(), start, end - start);
@@ -378,30 +484,30 @@ fn fixed_size_list_serializer<'a>(
         take.saturating_mul(array.size()),
     );
 
-    Box::new(BufStreamingIterator::new(
-        ZipValidity::new(0..array.len(), array.validity().map(|x| x.iter())),
-        move |ix, buf| {
-            let length = array.size();
-            if ix.is_some() {
-                buf.push(b'[');
-                let mut is_first_row = true;
-                for _ in 0..length {
-                    if !is_first_row {
-                        buf.push(b',');
-                    }
-                    is_first_row = false;
-                    buf.extend(serializer.next().unwrap());
+    let f = move |ix: Option<usize>, buf: &mut Vec<u8>| {
+        let length = array.size();
+        if ix.is_some() {
+            buf.push(b'[');
+            let mut is_first_row = true;
+            for _ in 0..length {
+                if !is_first_row {
+                    buf.push(b',');
                 }
-                buf.push(b']');
-            } else {
-                buf.extend(b"null");
-                for _ in 0..length {
-                    serializer.next();
-                }
+                is_first_row = false;
+                buf.extend(serializer.next().unwrap());
             }
-        },
-        vec![],
-    ))
+            buf.push(b']');
+        } else {
+            buf.extend(b"null");
+            for _ in 0..length {
+                serializer.next();
+            }
+        }
+    };
+
+    // The values serializer skips `offset` rows, so the validity must skip them too.
+    let iter = ZipValidity::new_with_validity(0..array.len(), array.validity());
+    materialize_serializer(f, iter, offset, take)
 }
 
 fn date_serializer<'a, T, F>(
@@ -686,6 +792,9 @@ pub fn new_serializer<'a>(
             )
         },
         ArrowDataType::Null => null_serializer(array.len(), offset, take),
+        ArrowDataType::Union(_) => {
+            union_serializer(array.as_any().downcast_ref().unwrap(), offset, take)
+        },
         other => todo!("Writing {:?} to JSON", other),
     }
 }

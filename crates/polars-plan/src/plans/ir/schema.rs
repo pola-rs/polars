@@ -6,7 +6,7 @@ use super::*;
 impl IR {
     /// Get the schema of the logical plan node but don't take projections into account at the scan
     /// level. This ensures we can apply the predicate
-    pub(crate) fn scan_schema(&self) -> &SchemaRef {
+    pub(crate) fn scan_schema(&self) -> &Arc<Schema> {
         use IR::*;
         match self {
             Scan { file_info, .. } => &file_info.schema,
@@ -19,7 +19,7 @@ impl IR {
     pub fn name(&self) -> &'static str {
         use IR::*;
         match self {
-            Scan { scan_type, .. } => (&**scan_type).into(),
+            Scan { scan_type, .. } => scan_type.name(),
             #[cfg(feature = "python")]
             PythonScan { .. } => "python_scan",
             Slice { .. } => "slice",
@@ -38,7 +38,7 @@ impl IR {
             Union { .. } => "union",
             HConcat { .. } => "hconcat",
             Sink { payload, .. } => match payload {
-                SinkTypeIR::Memory => "sink (memory)",
+                SinkTypeIR::Memory { .. } => "sink (memory)",
                 SinkTypeIR::Callback(..) => "sink (callback)",
                 SinkTypeIR::File { .. } => "sink (file)",
                 SinkTypeIR::Partitioned { .. } => "sink (partition)",
@@ -47,18 +47,20 @@ impl IR {
             SimpleProjection { .. } => "simple_projection",
             #[cfg(feature = "merge_sorted")]
             MergeSorted { .. } => "merge_sorted",
+            Recursive { .. } => "recursive",
+            WorkingTableScan { .. } => "working_table_scan",
             UnoptimizedDispatch { .. } => "unoptimized_dispatch",
             Resolver { .. } => "resolver",
             Invalid => "invalid",
         }
     }
 
-    pub fn input_schema<'a>(&'a self, arena: &'a Arena<IR>) -> Option<Cow<'a, SchemaRef>> {
+    pub fn input_schema<'a>(&'a self, arena: &'a Arena<IR>) -> Option<Cow<'a, Arc<Schema>>> {
         use IR::*;
         let schema = match self {
             #[cfg(feature = "python")]
             PythonScan { options } => &options.schema,
-            DataFrameScan { schema, .. } => schema,
+            DataFrameScan { schema, .. } | WorkingTableScan { schema, .. } => schema,
             Scan { file_info, .. } => &file_info.schema,
             node => {
                 let input = node.get_input()?;
@@ -70,7 +72,7 @@ impl IR {
 
     /// Get the schema of the logical plan node.
     #[recursive]
-    pub fn schema<'a>(&'a self, arena: &'a Arena<IR>) -> Cow<'a, SchemaRef> {
+    pub fn schema<'a>(&'a self, arena: &'a Arena<IR>) -> Cow<'a, Arc<Schema>> {
         use IR::*;
         let schema = match self {
             #[cfg(feature = "python")]
@@ -100,7 +102,7 @@ impl IR {
             Distinct { input, .. }
             | Sink {
                 input,
-                payload: SinkTypeIR::Memory,
+                payload: SinkTypeIR::Memory { .. },
             } => return arena.get(*input).schema(arena),
             Sink { .. } | SinkMultiple { .. } => return Cow::Owned(Arc::new(Schema::default())),
             Slice { input, .. } => return arena.get(*input).schema(arena),
@@ -116,6 +118,8 @@ impl IR {
             },
             #[cfg(feature = "merge_sorted")]
             MergeSorted { input_left, .. } => return arena.get(*input_left).schema(arena),
+            Recursive { anchor, .. } => return arena.get(*anchor).schema(arena),
+            WorkingTableScan { schema, .. } => schema,
             UnoptimizedDispatch {
                 inputs,
                 arg_map,
@@ -130,10 +134,24 @@ impl IR {
             Resolver {
                 resolver_schema,
                 resolved_ir,
+                projection,
+                filter_drop_columns_idx,
                 ..
             } => {
                 if let Some(node) = *resolved_ir {
                     return arena.get(node).schema(arena);
+                }
+
+                // The resolved plan outputs the projected columns in projection order (see
+                // `call_dsl_resolvers`), so nodes above that cache a schema must see that.
+                if let Some(projection) = projection.as_deref() {
+                    let projection = match filter_drop_columns_idx {
+                        Some(i) => &projection[..*i],
+                        None => projection,
+                    };
+                    if let Ok(schema) = resolver_schema.try_project(projection) {
+                        return Cow::Owned(Arc::new(schema));
+                    }
                 }
 
                 resolver_schema
@@ -171,7 +189,7 @@ impl IR {
             | Distinct { input, .. }
             | Sink {
                 input,
-                payload: SinkTypeIR::Memory,
+                payload: SinkTypeIR::Memory { .. },
             }
             | Slice { input, .. }
             | Gather { input, .. } => IR::schema_with_cache(*input, arena, cache),
@@ -200,6 +218,8 @@ impl IR {
             },
             #[cfg(feature = "merge_sorted")]
             MergeSorted { input_left, .. } => IR::schema_with_cache(*input_left, arena, cache),
+            Recursive { anchor, .. } => IR::schema_with_cache(*anchor, arena, cache),
+            WorkingTableScan { schema, .. } => schema.clone(),
             UnoptimizedDispatch {
                 inputs,
                 arg_map,

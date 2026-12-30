@@ -4,8 +4,10 @@ use std::iter::zip;
 use polars_arrow::array::{Array, StructArray};
 use polars_arrow::array::{MutablePlString, Utf8ViewArray};
 use polars_core::prelude::arity::{try_binary_mut_with_options, try_unary_mut_with_options};
+use polars_utils::regex_cache::with_regex_cache;
 use regex::Regex;
 
+use super::namespace::MatchesToEnd;
 use super::*;
 
 #[cfg(feature = "extract_groups")]
@@ -57,7 +59,7 @@ pub(super) fn extract_groups(
         unreachable!() // Implementation error if it isn't a struct.
     };
     let names = fields
-        .iter()
+        .iter_field_refs()
         .map(|fld| fld.name.as_str())
         .collect::<Vec<_>>();
 
@@ -72,13 +74,25 @@ pub(super) fn extract_groups(
 fn extract_group_reg_lit(
     arr: &Utf8ViewArray,
     reg: &Regex,
+    matches_to_end: Option<&MatchesToEnd>,
     group_index: usize,
 ) -> PolarsResult<Utf8ViewArray> {
     let mut builder = MutablePlString::with_capacity(arr.len());
 
     let mut locs = reg.capture_locations();
+    let mut matches_to_end = matches_to_end.map(|m| (m, m.head.capture_locations()));
     for opt_v in arr {
         if let Some(s) = opt_v {
+            if let Some((m, locs)) = &mut matches_to_end {
+                let Some(head) = m.head.captures_read(locs, s) else {
+                    builder.push_null();
+                    continue;
+                };
+                if m.matches_rest(&s[head.end()..]) {
+                    builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
+                    continue;
+                }
+            }
             if reg.captures_read(&mut locs, s).is_some() {
                 builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
                 continue;
@@ -99,19 +113,22 @@ fn extract_group_array_lit(
 ) -> PolarsResult<Utf8ViewArray> {
     let mut builder = MutablePlString::with_capacity(pat.len());
 
-    for opt_pat in pat {
-        if let Some(pat) = opt_pat {
-            let reg = polars_utils::regex_cache::compile_regex(pat)?;
-            let mut locs = reg.capture_locations();
-            if reg.captures_read(&mut locs, s).is_some() {
-                builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
-                continue;
+    with_regex_cache(|cache| {
+        for opt_pat in pat {
+            if let Some(pat) = opt_pat {
+                let reg = cache.compile(pat)?;
+                let mut locs = reg.capture_locations();
+                if reg.captures_read(&mut locs, s).is_some() {
+                    builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
+                    continue;
+                }
             }
-        }
 
-        // Push null if either the pat is null or there was no match.
-        builder.push_null();
-    }
+            // Push null if either the pat is null or there was no match.
+            builder.push_null();
+        }
+        PolarsResult::Ok(())
+    })?;
 
     Ok(builder.into())
 }
@@ -123,21 +140,24 @@ fn extract_group_binary(
 ) -> PolarsResult<Utf8ViewArray> {
     let mut builder = MutablePlString::with_capacity(arr.len());
 
-    for (opt_s, opt_pat) in zip(arr, pat) {
-        match (opt_s, opt_pat) {
-            (Some(s), Some(pat)) => {
-                let reg = polars_utils::regex_cache::compile_regex(pat)?;
-                let mut locs = reg.capture_locations();
-                if reg.captures_read(&mut locs, s).is_some() {
-                    builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
-                    continue;
-                }
-                // Push null if there was no match.
-                builder.push_null()
-            },
-            _ => builder.push_null(),
+    with_regex_cache(|cache| {
+        for (opt_s, opt_pat) in zip(arr, pat) {
+            match (opt_s, opt_pat) {
+                (Some(s), Some(pat)) => {
+                    let reg = cache.compile(pat)?;
+                    let mut locs = reg.capture_locations();
+                    if reg.captures_read(&mut locs, s).is_some() {
+                        builder.push(locs.get(group_index).map(|(start, stop)| &s[start..stop]));
+                        continue;
+                    }
+                    // Push null if there was no match.
+                    builder.push_null()
+                },
+                _ => builder.push_null(),
+            }
         }
-    }
+        PolarsResult::Ok(())
+    })?;
 
     Ok(builder.into())
 }
@@ -151,7 +171,15 @@ pub(super) fn extract_group(
         (_, 1) => {
             if let Some(pat) = pat.get(0) {
                 let reg = polars_utils::regex_cache::compile_regex(pat)?;
-                try_unary_mut_with_options(ca, |arr| extract_group_reg_lit(arr, &reg, group_index))
+                // Group 0 is the whole match.
+                let matches_to_end = if group_index > 0 && pat.ends_with('$') {
+                    MatchesToEnd::cached(pat, &reg)
+                } else {
+                    None
+                };
+                try_unary_mut_with_options(ca, |arr| {
+                    extract_group_reg_lit(arr, &reg, matches_to_end.as_deref(), group_index)
+                })
             } else {
                 Ok(StringChunked::full_null(ca.name().clone(), ca.len()))
             }

@@ -3,7 +3,7 @@
 //! [`Value::Object`] switches to an unordered hash table above 32 members, which loses
 //! entry order and duplicate keys. This conversion emits every object at a `Map` position as
 //! `[{"key": k, "value": v}, ...]` in tape order instead.
-use polars_arrow::datatypes::ArrowDataType;
+use polars_arrow::datatypes::{ArrowDataType, Field};
 use polars_error::*;
 use polars_utils::aliases::PlHashMap;
 use simd_json::borrowed::{Object, Value};
@@ -43,21 +43,26 @@ impl<'a> Guide<'a> {
                     inner => Guide::List(Box::new(inner)),
                 }
             },
-            ArrowDataType::Struct(fields) => {
-                let fields: PlHashMap<_, _> = fields
-                    .iter()
-                    .filter_map(|f| match Guide::new(f.dtype()) {
-                        Guide::Default => None,
-                        guide => Some((f.name.as_str(), guide)),
-                    })
-                    .collect();
-                if fields.is_empty() {
-                    Guide::Default
-                } else {
-                    Guide::Struct(fields)
-                }
-            },
+            ArrowDataType::Struct(fields) => Guide::object(fields),
+            // A union is written as an object whose only key is its variant.
+            ArrowDataType::Union(u) => Guide::object(&u.fields),
             _ => Guide::Default,
+        }
+    }
+
+    /// The guide of an object with these members.
+    fn object(fields: &'a [Field]) -> Self {
+        let fields: PlHashMap<_, _> = fields
+            .iter()
+            .filter_map(|f| match Guide::new(f.dtype()) {
+                Guide::Default => None,
+                guide => Some((f.name.as_str(), guide)),
+            })
+            .collect();
+        if fields.is_empty() {
+            Guide::Default
+        } else {
+            Guide::Struct(fields)
         }
     }
 }

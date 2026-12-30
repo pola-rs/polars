@@ -37,6 +37,8 @@ from polars._utils.parse import (
     parse_into_expression,
     parse_into_list_of_expressions,
     parse_predicates_constraints_into_expression,
+    parse_quantile_into_expression,
+    parse_quantile_values,
 )
 from polars._utils.unstable import issue_unstable_warning, unstable
 from polars._utils.various import (
@@ -72,6 +74,7 @@ from polars.expr.meta import ExprMetaNameSpace
 from polars.expr.name import ExprNameNameSpace
 from polars.expr.string import ExprStringNameSpace
 from polars.expr.struct import ExprStructNameSpace
+from polars.expr.union import ExprUnionNameSpace
 from polars.meta import thread_pool_size
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
@@ -92,6 +95,7 @@ if TYPE_CHECKING:
     from builtins import str as str_
     from collections.abc import Callable, Iterable
     from io import IOBase
+    from typing import Concatenate, ParamSpec
 
     from polars import DataFrame, LazyFrame, Series
     from polars._typing import (
@@ -117,13 +121,6 @@ if TYPE_CHECKING:
     )
     from polars._utils.various import NoDefault
     from polars.datatypes import DataType
-
-    if sys.version_info >= (3, 11):
-        from typing import Concatenate, ParamSpec
-    else:
-        from typing import Concatenate
-
-        from typing_extensions import ParamSpec
 
     T = TypeVar("T")
     P = ParamSpec("P")
@@ -181,6 +178,7 @@ class Expr(metaclass=_Meta):
         "name",
         "str",
         "struct",
+        "union",
     }
 
     @property
@@ -323,6 +321,15 @@ class Expr(metaclass=_Meta):
         See the individual method pages for full details.
         """
         return ExprMapNameSpace(self)
+
+    @property
+    def union(self) -> ExprUnionNameSpace:
+        """
+        Create an object namespace of all union related expressions.
+
+        See the individual method pages for full details.
+        """
+        return ExprUnionNameSpace(self)
 
     @property
     def ext(self) -> ExprExtensionNameSpace:
@@ -559,9 +566,13 @@ class Expr(metaclass=_Meta):
 
         def function(s: Series) -> Series:  # pragma: no cover
             args: list[Any] = []
-            for i, expr in enumerate(exprs):
+            # The struct holds only the expression inputs, so its field index
+            # skips the constants.
+            field_index = 0
+            for expr in exprs:
                 if expr[1] and num_expr > 1:
-                    args.append(s.struct[i])
+                    args.append(s.struct[field_index])
+                    field_index += 1
                 elif expr[1]:
                     args.append(s)
                 else:
@@ -917,6 +928,29 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.cbrt())
 
+    def log2(self) -> Expr:
+        """
+        Compute the base 2 logarithm of the input array, element-wise.
+
+        .. engine-support:: in-memory, streaming, distributed
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"values": [1.0, 2.0, 4.0]})
+        >>> df.select(pl.col("values").log2())
+        shape: (3, 1)
+        ┌────────┐
+        │ values │
+        │ ---    │
+        │ f64    │
+        ╞════════╡
+        │ 0.0    │
+        │ 1.0    │
+        │ 2.0    │
+        └────────┘
+        """
+        return wrap_expr(self._pyexpr.log2())
+
     def log10(self) -> Expr:
         """
         Compute the base 10 logarithm of the input array, element-wise.
@@ -938,7 +972,7 @@ class Expr(metaclass=_Meta):
         │ 0.60206 │
         └─────────┘
         """
-        return self.log(10.0)
+        return wrap_expr(self._pyexpr.log10())
 
     def exp(self) -> Expr:
         """
@@ -1221,7 +1255,7 @@ class Expr(metaclass=_Meta):
         Converts to another expression by calling `function`.
 
         Runs during the plan stage (unlike `pipe_with_schema`),
-        which means that the dytype of this expression is known.
+        which means that the dtype of this expression is known.
         This allows choosing a different expression depending on the dtype of the input,
         including the metadata of extension types. This also means that any
         exceptions raised by `function` will only be emitted during the plan stage.
@@ -2213,7 +2247,7 @@ class Expr(metaclass=_Meta):
 
         Can return multiple Values.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -2449,7 +2483,7 @@ class Expr(metaclass=_Meta):
 
         .. math:: O(n \log{n})
 
-        .. engine-support:: in-memory, partially-streaming, partially-distributed
+        .. engine-support:: in-memory, partially-streaming, distributed
 
         .. versionchanged:: 1.0.0
             The `descending` parameter was renamed to `reverse`.
@@ -2638,7 +2672,7 @@ class Expr(metaclass=_Meta):
 
         .. math:: O(n \log{n})
 
-        .. engine-support:: in-memory, partially-streaming, partially-distributed
+        .. engine-support:: in-memory, partially-streaming, distributed
 
         .. versionchanged:: 1.0.0
             The `descending` parameter was renamed `reverse`.
@@ -2811,11 +2845,15 @@ class Expr(metaclass=_Meta):
         """
         Get an index of a maximal value.
 
+        Null values are ignored, and so are NaN values of a float column. Values of
+        a nested dtype (List, Array, Struct and Map) compare in the order
+        :meth:`sort` puts them in, where NaN is larger than any other number.
+
         When multiple values are equal to the maximum, this function may arbitrarily
         return the index of any of the maximum values. In this case, the returned index
         is not guaranteed to be the same across multiple runs.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Examples
         --------
@@ -2840,11 +2878,15 @@ class Expr(metaclass=_Meta):
         """
         Get an index of a minimal value.
 
+        Null values are ignored, and so are NaN values of a float column. Values of
+        a nested dtype (List, Array, Struct and Map) compare in the order
+        :meth:`sort` puts them in, where NaN is larger than any other number.
+
         When multiple values are equal to the minimum, this function may arbitrarily
         return the index of any of the minimum values. In this case, the returned index
         is not guaranteed to be the same across multiple runs.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Examples
         --------
@@ -2869,7 +2911,7 @@ class Expr(metaclass=_Meta):
         """
         Get the index of the first occurrence of a value, or ``None`` if it's not found.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -2918,7 +2960,7 @@ class Expr(metaclass=_Meta):
 
         .. math:: a[i-1] < v <= a[i]
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Parameters
         ----------
@@ -3114,7 +3156,7 @@ class Expr(metaclass=_Meta):
         """
         Take values by index.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -3244,7 +3286,7 @@ class Expr(metaclass=_Meta):
         """
         Shift values by the given number of indices.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -3330,7 +3372,9 @@ class Expr(metaclass=_Meta):
         To interpolate over null values see interpolate.
         See the examples below to fill nulls with an expression.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, partially-distributed
+            :partially-distributed: The "mean", "min" and "max" strategies run on a
+                single node.
 
         Parameters
         ----------
@@ -3438,7 +3482,7 @@ class Expr(metaclass=_Meta):
         """
         Fill floating point NaN value with a fill value.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -3483,7 +3527,7 @@ class Expr(metaclass=_Meta):
 
         This is an alias of `.fill_null(strategy="forward")`.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -3504,7 +3548,7 @@ class Expr(metaclass=_Meta):
 
         This is an alias of `.fill_null(strategy="backward")`.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -3616,6 +3660,10 @@ class Expr(metaclass=_Meta):
         """
         Get maximum value.
 
+        Null values are ignored, and so are NaN values of a float column. Values of
+        a nested dtype (List, Array, Struct and Map) compare in the order
+        :meth:`sort` puts them in, where NaN is larger than any other number.
+
         .. engine-support:: in-memory, streaming, distributed
 
         Examples
@@ -3638,10 +3686,14 @@ class Expr(metaclass=_Meta):
         """
         Get maximum value, ordered by another expression.
 
+        Null values of `by` are ignored, and so are NaN values of a float `by`. A `by`
+        of a nested dtype (List, Array, Struct and Map) compares in the order
+        :meth:`sort` puts it in, where NaN is larger than any other number.
+
         If the by expression has multiple values equal to the maximum it is not
         defined which value will be chosen.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. warning::
             This functionality is considered **unstable**. It may be changed
@@ -3673,6 +3725,10 @@ class Expr(metaclass=_Meta):
         """
         Get minimum value.
 
+        Null values are ignored, and so are NaN values of a float column. Values of
+        a nested dtype (List, Array, Struct and Map) compare in the order
+        :meth:`sort` puts them in, where NaN is larger than any other number.
+
         .. engine-support:: in-memory, streaming, distributed
 
         Examples
@@ -3695,10 +3751,14 @@ class Expr(metaclass=_Meta):
         """
         Get minimum value, ordered by another expression.
 
+        Null values of `by` are ignored, and so are NaN values of a float `by`. A `by`
+        of a nested dtype (List, Array, Struct and Map) compares in the order
+        :meth:`sort` puts it in, where NaN is larger than any other number.
+
         If the by expression has multiple values equal to the minimum it is not
         defined which value will be chosen.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. warning::
             This functionality is considered **unstable**. It may be changed
@@ -3754,7 +3814,7 @@ class Expr(metaclass=_Meta):
         """
         Get minimum value, but propagate/poison encountered NaN values.
 
-        This differs from numpy's `nanmax` as numpy defaults to propagating NaN values,
+        This differs from numpy's `nanmin` as numpy defaults to propagating NaN values,
         whereas polars defaults to ignoring them.
 
         .. engine-support:: in-memory, streaming, distributed
@@ -3829,10 +3889,7 @@ class Expr(metaclass=_Meta):
         """
         Get median value using linear interpolation.
 
-        .. engine-support:: in-memory, partially-streaming, partially-distributed
-            :partially-distributed: This can map-reduce, but all the data of a single
-                group has to be shuffled to a single partition. Outside a group_by
-                there is only one group, so it runs on a single node.
+        .. engine-support:: in-memory, partially-streaming, distributed
 
         Examples
         --------
@@ -3944,7 +4001,7 @@ class Expr(metaclass=_Meta):
     @unstable()
     def approx_quantile(
         self,
-        quantile: float | list_[float] | Expr,
+        quantile: float | Sequence[float | None] | Expr | None,
         *,
         method: ApproxQuantileMethod = "auto",
         error: float = 0.001,
@@ -3953,14 +4010,14 @@ class Expr(metaclass=_Meta):
         """
         Compute approximate quantile(s) of an expression.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
         quantile
             A single quantile, a list of quantiles, or an expression that
-            resolves to a list of quantiles. The dtype of the expression must
-            be a floating point value.
+            resolves to one quantile or a list of them. The dtype must be numeric.
+            A string is taken as a column name. A null quantile gives a null result.
         method
             Specifies which approximate-quantile algorithm is to be used.
             When set to 'auto', polars will use KLL if the quantiles are all
@@ -3996,8 +4053,8 @@ class Expr(metaclass=_Meta):
 
         Notes
         -----
-        * As long as your data can fit in RAM, it is always more efficient to use the
-          regular :meth:`quantile` function instead.
+        * If the Expr has fewer than 100 million items, it is generally more efficient
+          to use the regular :meth:`quantile` function instead.
 
         * NaN values are regarded as larger than any finite number (and equal to one
           another). As a result, ``NaN`` values are treated as the largest values when
@@ -4056,10 +4113,10 @@ class Expr(metaclass=_Meta):
             msg = f"`error_tightness` must be one of {{'empirical', 'formal'}}, got {error_tightness!r}"
             raise ValueError(msg)
 
-        q = quantile._pyexpr if isinstance(quantile, pl.Expr) else quantile
+        quantile_pyexpr = parse_quantile_into_expression(quantile)
         return wrap_expr(
             self._pyexpr.approx_quantile(
-                q,
+                quantile_pyexpr,
                 method,
                 error,
                 use_formal_bound=error_tightness == "formal",
@@ -4165,8 +4222,8 @@ class Expr(metaclass=_Meta):
         `null` is considered to be a unique value for the purposes of this operation.
 
         .. engine-support:: in-memory, streaming, partially-distributed
-            :partially-distributed: De-duplicates per partition for either value of
-                maintain_order, but the result is gathered onto a single node.
+            :partially-distributed: Distributed when maintain_order=False; otherwise it
+                runs on a single node.
 
         Parameters
         ----------
@@ -4333,7 +4390,9 @@ class Expr(metaclass=_Meta):
         <https://www.postgresql.org/docs/current/tutorial-window.html>`_
         work in PostgreSQL.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, partially-distributed
+            :partially-distributed: Distributed for mapping_strategy="group_to_rows"
+                (the default); "join" and "explode" run on a single node.
 
         Parameters
         ----------
@@ -4594,7 +4653,7 @@ class Expr(metaclass=_Meta):
         not be 24 hours, due to daylight savings). Similarly for "calendar week",
         "calendar month", "calendar quarter", and "calendar year".
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Parameters
         ----------
@@ -4659,7 +4718,7 @@ class Expr(metaclass=_Meta):
         """
         Get mask of unique values.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Examples
         --------
@@ -4742,7 +4801,7 @@ class Expr(metaclass=_Meta):
         """
         Return a boolean mask indicating duplicated values.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Returns
         -------
@@ -4770,7 +4829,7 @@ class Expr(metaclass=_Meta):
         """
         Get a boolean mask of the local maximum peaks.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Examples
         --------
@@ -4795,7 +4854,7 @@ class Expr(metaclass=_Meta):
         """
         Get a boolean mask of the local minimum peaks.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Examples
         --------
@@ -4818,18 +4877,19 @@ class Expr(metaclass=_Meta):
 
     def quantile(
         self,
-        quantile: float | list_[float] | Expr,
+        quantile: float | Sequence[float | None] | Expr | None,
         interpolation: QuantileMethod = "nearest",
     ) -> Expr:
         """
         Get quantile value.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Parameters
         ----------
         quantile
             Quantile(s) between 0.0 and 1.0. Can be a single float or a list of floats.
+            A null quantile gives a null result.
 
             - If a single float, returns a single f64 value per row.
             - If a list of floats, returns a list of f64 values per row (one value per quantile).
@@ -4894,7 +4954,7 @@ class Expr(metaclass=_Meta):
         │ [1.25, 3.75] │
         └──────────────┘
         """  # noqa: W505
-        quantile_pyexpr = parse_into_expression(quantile)
+        quantile_pyexpr = parse_quantile_into_expression(quantile)
         return wrap_expr(self._pyexpr.quantile(quantile_pyexpr, interpolation))
 
     @deprecated("`cut` is deprecated; use `bin_intervals` instead")
@@ -4909,7 +4969,7 @@ class Expr(metaclass=_Meta):
         """
         Bin continuous values into discrete categories.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         .. deprecated:: 2.0.0
             Use :meth:`bin_intervals` instead. It requires `labels` (pass
@@ -5102,7 +5162,11 @@ class Expr(metaclass=_Meta):
             )
         else:
             pyexpr = self._pyexpr.qcut(
-                quantiles, labels, left_closed, allow_duplicates, include_breaks
+                parse_quantile_values(quantiles),
+                labels,
+                left_closed,
+                allow_duplicates,
+                include_breaks,
             )
 
         return wrap_expr(pyexpr)
@@ -5119,7 +5183,7 @@ class Expr(metaclass=_Meta):
         """
         Bin values into discrete intervals delimited by breakpoints.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. warning::
             This functionality is considered **experimental**. It may be removed or
@@ -5208,7 +5272,7 @@ class Expr(metaclass=_Meta):
         """
         Bin values into discrete intervals delimited by quantiles of the data.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. warning::
             This functionality is considered **experimental**. It may be removed or
@@ -5280,7 +5344,10 @@ class Expr(metaclass=_Meta):
             )
         else:
             pyexpr = self._pyexpr.bin_quantiles(
-                list(quantiles), labels_arg, include_intervals, right_closed
+                parse_quantile_values(quantiles),
+                labels_arg,
+                include_intervals,
+                right_closed,
             )
         return wrap_expr(pyexpr)
 
@@ -5411,7 +5478,7 @@ class Expr(metaclass=_Meta):
         The ID starts at 0 and increases by one each time the value of the column
         changes.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Returns
         -------
@@ -6055,7 +6122,7 @@ class Expr(metaclass=_Meta):
         """
         Take every nth value in the Series and return as a new Series.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -6683,6 +6750,7 @@ class Expr(metaclass=_Meta):
         See Also
         --------
         truediv
+        truncdiv
 
         Examples
         --------
@@ -6757,6 +6825,47 @@ class Expr(metaclass=_Meta):
         └──────┴────────┘
         """
         return self.__floordiv__(other)
+
+    def truncdiv(self, other: Any) -> Expr:
+        """
+        Divide, rounding the quotient toward zero.
+
+        Unlike :meth:`floordiv`, which rounds down, this rounds a negative quotient up,
+        as integer division does in C and Rust. The result has the same data type
+        as `floordiv`'s.
+
+        .. engine-support:: in-memory, streaming, distributed
+
+        Parameters
+        ----------
+        other
+            Numeric literal or expression value.
+
+        See Also
+        --------
+        floordiv
+        truediv
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"x": [-5, -4, 4, 5]})
+        >>> df.with_columns(
+        ...     pl.col("x").floordiv(2).alias("x//2"),
+        ...     pl.col("x").truncdiv(2).alias("truncdiv(x, 2)"),
+        ... )
+        shape: (4, 3)
+        ┌─────┬──────┬────────────────┐
+        │ x   ┆ x//2 ┆ truncdiv(x, 2) │
+        │ --- ┆ ---  ┆ ---            │
+        │ i64 ┆ i64  ┆ i64            │
+        ╞═════╪══════╪════════════════╡
+        │ -5  ┆ -3   ┆ -2             │
+        │ -4  ┆ -2   ┆ -2             │
+        │ 4   ┆ 2    ┆ 2              │
+        │ 5   ┆ 2    ┆ 2              │
+        └─────┴──────┴────────────────┘
+        """
+        return wrap_expr(self._pyexpr.trunc_div(parse_into_expression(other)))
 
     def mod(self, other: Any) -> Expr:
         """
@@ -7100,7 +7209,7 @@ class Expr(metaclass=_Meta):
         """
         Repeat the elements in this Series as specified in the given expression.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         The repeated elements are expanded into a `List`.
 
@@ -7332,7 +7441,7 @@ class Expr(metaclass=_Meta):
         under any combination of those settings.
 
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -7436,6 +7545,14 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.hash(seed))
 
+    def _mm3_hash(self) -> Expr:
+        """
+        Compute the 32-bit MurmurHash3 of the values, as specified by Iceberg.
+
+        This is the hash used by the Iceberg `bucket` partition transform.
+        """
+        return wrap_expr(self._pyexpr.mm3_hash())
+
     def reinterpret(
         self,
         *,
@@ -7443,10 +7560,14 @@ class Expr(metaclass=_Meta):
         dtype: PolarsDataType | None = None,
     ) -> Expr:
         """
-        Reinterpret the underlying bits as a signed/unsigned integer or float.
+        Reinterpret the underlying bits as a signed/unsigned integer, float or decimal.
 
-        This operation is only allowed for numeric types of the same size.
-        For lower bits numbers, you can safely use the cast operation.
+        This operation is only allowed between numeric types of the same size. To
+        convert between types of different sizes, use :meth:`cast` instead.
+
+        A `Decimal` can also be reinterpreted to and from `Int128`, its unscaled integer
+        representation: `1.23` as `Decimal(5, 2)` becomes `123`. Reinterpreting an
+        `Int128` raises if the value doesn't fit the precision of the target `Decimal`.
 
         Exactly one of `signed` or `dtype` must be specified.
 
@@ -7491,7 +7612,7 @@ class Expr(metaclass=_Meta):
         """
         Print the value that this expression evaluates to and pass on the value.
 
-        .. engine-support:: in-memory, streaming, distributed
+        .. engine-support:: in-memory, streaming
 
         Examples
         --------
@@ -7520,7 +7641,7 @@ class Expr(metaclass=_Meta):
             print(fmt.format(s))
             return s
 
-        return self.map_batches(inspect, return_dtype=F.dtype_of(self))
+        return self.map_batches(inspect, return_dtype=F.self_dtype())
 
     def interpolate(self, method: InterpolationMethod = "linear") -> Expr:
         """
@@ -7528,7 +7649,7 @@ class Expr(metaclass=_Meta):
 
         Nulls at the beginning and end of the series remain null.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -8851,6 +8972,7 @@ class Expr(metaclass=_Meta):
         """  # noqa: W505
         window_size = _prepare_rolling_by_window_args(window_size)
         by_pyexpr = parse_into_expression(by)
+        quantile = parse_quantile_values(quantile, allow_list=False)[0]
         return wrap_expr(
             self._pyexpr.rolling_quantile_by(
                 by_pyexpr,
@@ -8981,7 +9103,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9093,7 +9215,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9206,7 +9328,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9319,7 +9441,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9433,7 +9555,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9551,7 +9673,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9667,7 +9789,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9781,7 +9903,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
@@ -9897,6 +10019,7 @@ class Expr(metaclass=_Meta):
         │ 6.0 ┆ null             │
         └─────┴──────────────────┘
         """  # noqa: W505
+        quantile = parse_quantile_values(quantile, allow_list=False)[0]
         return wrap_expr(
             self._pyexpr.rolling_quantile(
                 quantile,
@@ -9930,7 +10053,7 @@ class Expr(metaclass=_Meta):
         parameter. The resulting values will be the rank of the value that is
         at the end of the sliding window.
 
-        .. engine-support:: in-memory, partially-streaming
+        .. engine-support:: in-memory, partially-streaming, distributed
             :partially-streaming: Falls back to in-memory for
                 ``method="random"`` with a ``seed``.
 
@@ -10014,7 +10137,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -10056,7 +10179,7 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(
             self._pyexpr.rolling_skew(
-                window_size, bias=bias, min_periods=min_samples, center=center
+                window_size, bias=bias, min_samples=min_samples, center=center
             )
         )
 
@@ -10080,7 +10203,7 @@ class Expr(metaclass=_Meta):
         The window at a given row will include the row itself, and the `window_size - 1`
         elements before it.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -10122,7 +10245,7 @@ class Expr(metaclass=_Meta):
                 window_size,
                 fisher=fisher,
                 bias=bias,
-                min_periods=min_samples,
+                min_samples=min_samples,
                 center=center,
             )
         )
@@ -10148,7 +10271,7 @@ class Expr(metaclass=_Meta):
         .. versionchanged:: 1.21.0
             The `min_periods` parameter was renamed `min_samples`.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -10357,7 +10480,7 @@ class Expr(metaclass=_Meta):
         """
         Calculate the first discrete difference between shifted items.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -10421,7 +10544,7 @@ class Expr(metaclass=_Meta):
 
         Computes the change from the previous row by default.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         Parameters
         ----------
@@ -10469,7 +10592,7 @@ class Expr(metaclass=_Meta):
 
         See scipy.stats for more information.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -10523,7 +10646,7 @@ class Expr(metaclass=_Meta):
 
         See scipy.stats for more information
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -11978,7 +12101,7 @@ class Expr(metaclass=_Meta):
         """
         Count the occurrence of unique values.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -12124,7 +12247,7 @@ class Expr(metaclass=_Meta):
         This method differs from `value_counts` in that it does not return the
         values, only the counts and might be faster
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Examples
         --------
@@ -12178,7 +12301,7 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.unique_counts())
 
-    def log(self, base: float | IntoExpr = math.e) -> Expr:
+    def log(self, base: float | IntoExpr | None = None) -> Expr:
         """
         Compute the logarithm to a given base.
 
@@ -12187,7 +12310,13 @@ class Expr(metaclass=_Meta):
         Parameters
         ----------
         base
-            Given base, defaults to `e`
+            Given base. If `None` (default), compute the natural logarithm (base e).
+            Accepts expression input. Strings are parsed as column names.
+
+        See Also
+        --------
+        log2 : Compute the base 2 logarithm, more accurately than `log(2)`.
+        log10 : Compute the base 10 logarithm, more accurately than `log(10)`.
 
         Examples
         --------
@@ -12203,7 +12332,24 @@ class Expr(metaclass=_Meta):
         │ 1.0      │
         │ 1.584963 │
         └──────────┘
+
+        The base can be an expression.
+
+        >>> df = pl.DataFrame({"a": [8, 9, 16], "base": [2, 3, 4]})
+        >>> df.select(pl.col("a").log(pl.col("base")))
+        shape: (3, 1)
+        ┌─────┐
+        │ a   │
+        │ --- │
+        │ f64 │
+        ╞═════╡
+        │ 3.0 │
+        │ 2.0 │
+        │ 2.0 │
+        └─────┘
         """
+        if base is None:
+            return wrap_expr(self._pyexpr.ln())
         base_pyexpr = parse_into_expression(base)
         return wrap_expr(self._pyexpr.log(base_pyexpr))
 
@@ -12232,13 +12378,51 @@ class Expr(metaclass=_Meta):
         """
         return wrap_expr(self._pyexpr.log1p())
 
+    def x_log_y(self, y: IntoExpr, base: float = math.e) -> Expr:
+        """
+        Compute `x * log(y)` to a given base, where `x` is this expression.
+
+        The result is 0 where `x` is 0, unless `y` is NaN, so `0 * log(0)` is 0.
+
+        .. engine-support:: in-memory, streaming
+
+        Parameters
+        ----------
+        y
+            The expression to take the logarithm of. Accepts expression input;
+            strings are parsed as column names.
+        base
+            Given base, defaults to `e`
+
+        Examples
+        --------
+        >>> df = pl.DataFrame({"x": [0, 1, 2, 3], "y": [0, 2, 4, 8]})
+        >>> df.select(pl.col("x").x_log_y("y", base=2))
+        shape: (4, 1)
+        ┌─────┐
+        │ x   │
+        │ --- │
+        │ f64 │
+        ╞═════╡
+        │ 0.0 │
+        │ 1.0 │
+        │ 4.0 │
+        │ 9.0 │
+        └─────┘
+        """
+        y_pyexpr = parse_into_expression(y)
+        return wrap_expr(self._pyexpr.x_log_y(y_pyexpr, base))
+
     def entropy(self, base: float = math.e, *, normalize: bool = True) -> Expr:
         """
         Computes the entropy.
 
         Uses the formula `-sum(pk * log(pk))` where `pk` are discrete probabilities.
+        `0 * log(0)` is taken as 0 and null values are ignored. Negative values give
+        NaN. With `normalize=True`, input that sums to zero (including empty,
+        all-null and all-zero input) gives NaN; with `normalize=False` it gives 0.
 
-        .. engine-support:: in-memory, streaming
+        .. engine-support:: in-memory, streaming, distributed
 
         Parameters
         ----------
@@ -12328,7 +12512,7 @@ class Expr(metaclass=_Meta):
         """
         Flags the expression as 'sorted'.
 
-        Enables downstream code to user fast paths for sorted arrays. It is
+        Enables downstream code to use fast paths for sorted arrays. It is
         recommended to also set whether `nulls_last` is `True` or `False`, as
         this enables many internal optimizations.
 
@@ -12373,7 +12557,7 @@ class Expr(metaclass=_Meta):
         """
         Bin values into buckets and count their occurrences.
 
-        .. engine-support:: in-memory
+        .. engine-support:: in-memory, distributed
 
         .. warning::
             This functionality is considered **unstable**. It may be changed
@@ -12950,6 +13134,8 @@ class Expr(metaclass=_Meta):
         unordered: bool = False,
         descending: Sequence[bool] | None = None,
         nulls_last: Sequence[bool] | None = None,
+        output: Literal["binary_offset", "binary", "optimal"] = "binary_offset",
+        encode_nulls: Sequence[bool] | None = None,
     ) -> Expr:
         dtypes_pyexprs = [
             parse_into_datatype_expr(dtype)._pydatatype_expr for dtype in dtypes
@@ -12959,10 +13145,12 @@ class Expr(metaclass=_Meta):
             assert descending is None
             assert nulls_last is None
 
-            result = self._pyexpr.row_decode_unordered(names, dtypes_pyexprs)
+            result = self._pyexpr.row_decode_unordered(
+                names, dtypes_pyexprs, output, encode_nulls
+            )
         else:
             result = self._pyexpr.row_decode_ordered(
-                names, dtypes_pyexprs, descending, nulls_last
+                names, dtypes_pyexprs, descending, nulls_last, output, encode_nulls
             )
 
         return wrap_expr(result)

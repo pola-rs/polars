@@ -43,6 +43,7 @@ pub unsafe fn try_from<A: ArrowArrayRef>(array: A) -> PolarsResult<Box<dyn Array
             })
         },
         Union => Box::new(UnionArray::try_from_ffi(array)?),
+        LargeUnion => polars_bail!(ComputeError: "LargeUnion is not an Arrow type"),
         Map => Box::new(MapArray::try_from_ffi(array)?),
         BinaryView => Box::new(BinaryViewArray::try_from_ffi(array)?),
         Utf8View => Box::new(Utf8ViewArray::try_from_ffi(array)?),
@@ -474,7 +475,7 @@ unsafe fn create_dictionary(
     dtype: &ArrowDataType,
     parent: InternalArrowArray,
 ) -> PolarsResult<Option<ArrowArrayChild<'static>>> {
-    if let ArrowDataType::Dictionary(_, values, _) = dtype {
+    if let ArrowDataType::Dictionary(_, values, _) = dtype.to_storage() {
         let dtype = values.as_ref().clone();
         // catch what we can
         if array.dictionary.is_null() {

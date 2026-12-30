@@ -1,3 +1,5 @@
+#[cfg(feature = "dtype-union")]
+use polars_arrow::array::LargeUnionArray;
 use polars_arrow::array::{Array, IntoBoxedArray};
 use polars_compute::find_validity_mismatch::find_validity_mismatch;
 use polars_utils::IdxSize;
@@ -239,7 +241,12 @@ impl ChunkNestingUtils for super::StructChunked {
             return None;
         }
 
-        if self.struct_fields().iter().all(|f| !f.dtype().is_nested()) && !self.has_nulls() {
+        if self
+            .struct_fields()
+            .iter_field_refs()
+            .all(|f| !f.dtype().is_nested())
+            && !self.has_nulls()
+        {
             self.flags
                 .set(flags | StatisticsFlags::HAS_PROPAGATED_NULLS);
             return None;
@@ -282,7 +289,7 @@ impl ChunkNestingUtils for super::StructChunked {
         if flags.has_trimmed_lists_to_normalized_offsets()
             || !self
                 .struct_fields()
-                .iter()
+                .iter_field_refs()
                 .any(|f| f.dtype().contains_list_recursive())
         {
             return None;
@@ -332,6 +339,85 @@ impl ChunkNestingUtils for super::StructChunked {
             offset += l.len() as IdxSize;
         }
     }
+}
+
+#[cfg(feature = "dtype-union")]
+impl ChunkNestingUtils for super::UnionChunked {
+    fn propagate_nulls(&self) -> Option<Self> {
+        use polars_compute::propagate_nulls::propagate_nulls_union;
+
+        let flags = self.get_flags();
+
+        if flags.has_propagated_nulls() {
+            return None;
+        }
+
+        // The kernel only recurses into the variants, so a union of flat variants never changes.
+        let out = if self.union_fields().iter().any(|f| f.dtype().is_nested()) {
+            map_union_chunks(self, propagate_nulls_union)
+        } else {
+            None
+        };
+
+        finish_propagate_nulls(out, self, flags)
+    }
+
+    fn trim_lists_to_normalized_offsets(&self) -> Option<Self> {
+        use polars_compute::trim_lists_to_normalized_offsets::trim_lists_to_normalized_offsets_union;
+
+        let flags = self.get_flags();
+
+        if flags.has_trimmed_lists_to_normalized_offsets()
+            || !self.dtype().contains_list_recursive()
+        {
+            return None;
+        }
+
+        if let Some(mut ca) = map_union_chunks(self, trim_lists_to_normalized_offsets_union) {
+            ca.set_flags(flags | StatisticsFlags::HAS_TRIMMED_LISTS_TO_NORMALIZED_OFFSETS);
+            return Some(ca);
+        }
+
+        self.flags
+            .set(flags | StatisticsFlags::HAS_TRIMMED_LISTS_TO_NORMALIZED_OFFSETS);
+        None
+    }
+
+    fn find_validity_mismatch(&self, other: &Series, idxs: &mut Vec<IdxSize>) {
+        use polars_compute::find_validity_mismatch::find_validity_mismatch_shallow;
+
+        // Only the top level: casts of the variants check their own strictness, and the variant
+        // values of two unions need not line up by position.
+        let (slf, other) = align_chunks_binary_ca_series(self, other);
+        let mut offset: IdxSize = 0;
+        for (l, r) in slf.downcast_iter().zip(other.chunks()) {
+            let start_length = idxs.len();
+            find_validity_mismatch_shallow(l.validity(), r.validity(), idxs);
+            for idx in idxs[start_length..].iter_mut() {
+                *idx += offset;
+            }
+            offset += l.len() as IdxSize;
+        }
+    }
+}
+
+/// Applies `f` to every chunk of `ca`, or returns `None` if it changed none.
+#[cfg(feature = "dtype-union")]
+fn map_union_chunks(
+    ca: &super::UnionChunked,
+    f: impl Fn(&LargeUnionArray) -> Option<LargeUnionArray>,
+) -> Option<super::UnionChunked> {
+    let mapped: Vec<_> = ca.downcast_iter().map(&f).collect();
+    if mapped.iter().all(Option::is_none) {
+        return None;
+    }
+    let chunks = mapped
+        .into_iter()
+        .zip(ca.downcast_iter())
+        .map(|(new, old)| new.map_or_else(|| old.to_boxed(), |a| a.boxed()))
+        .collect();
+    // SAFETY: `f` keeps the length, the validity and the dtype.
+    Some(unsafe { ChunkedArray::new_with_dims(ca.field.clone(), chunks, ca.length, ca.null_count) })
 }
 
 /// Mark `out` or `orig` as having propagated nulls.

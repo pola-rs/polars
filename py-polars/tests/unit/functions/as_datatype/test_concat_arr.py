@@ -2,7 +2,7 @@ import pytest
 
 import polars as pl
 from polars.exceptions import ShapeError
-from polars.testing import assert_series_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 
 
 def test_concat_arr() -> None:
@@ -227,3 +227,17 @@ def test_concat_arr_logical_types_20917() -> None:
             dtype=pl.Array(pl.List(pl.Categorical("test")), 2),
         ),
     )
+
+
+def test_concat_arr_binary_offset() -> None:
+    df = pl.DataFrame({"a": [1, 2]})
+    enc = pl.col("a")._row_encode()
+    bin = enc.cast(pl.Binary)
+
+    out = df.select(pl.concat_arr(enc, enc).cast(pl.Array(pl.Binary, 2)))
+    assert_frame_equal(out, df.select(pl.concat_arr(bin, bin)))
+
+    out = df.select(
+        pl.concat_arr(enc.first(), enc.first()).cast(pl.Array(pl.Binary, 2))
+    )
+    assert_frame_equal(out, df.select(pl.concat_arr(bin.first(), bin.first())))

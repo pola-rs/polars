@@ -8,6 +8,7 @@ use polars_arrow::datatypes::ArrowDataType;
 use crate::NotSimdPrimitive;
 
 mod array;
+mod binary;
 mod boolean;
 mod list;
 mod scalar;
@@ -113,7 +114,8 @@ pub fn if_then_else_validity(
     }
 }
 
-fn if_then_else_extend<B, ET: Fn(&mut B, usize, usize), EF: Fn(&mut B, usize, usize)>(
+/// Extends `builder` in mask order, passing each run's start and length to the matching callback.
+pub fn if_then_else_extend<B, ET: Fn(&mut B, usize, usize), EF: Fn(&mut B, usize, usize)>(
     builder: &mut B,
     mask: &Bitmap,
     extend_true: ET,

@@ -69,9 +69,11 @@ impl ChunkExplode for ListChunked {
         let offsets = listarr.offsets().as_slice();
         let mut values = listarr.values().clone();
 
-        let (mut s, offsets) = if ca._can_fast_explode()
-            && (!options.keep_nulls || !ca.has_nulls())
+        // Without null rows that cover values, the values between the first and last offset are
+        // exactly the exploded values. The fast-explode flag only says that no list is empty.
+        let (mut s, offsets) = if (!options.keep_nulls || !ca.has_nulls())
             && (!options.empty_as_null || !ca.has_empty_lists())
+            && null_rows_are_empty(listarr)
         {
             // ensure that the value array is sliced
             // as a list only slices its offsets on a slice operation
@@ -100,19 +102,11 @@ impl ChunkExplode for ListChunked {
             // during tests
             // test that this code branch is not hit with list arrays that could be fast exploded
             #[cfg(test)]
-            {
-                let mut last = offsets[0];
-                let mut has_empty = false;
-                for &o in &offsets[1..] {
-                    if o == last {
-                        has_empty = true;
-                    }
-                    last = o;
-                }
-                if !has_empty && offsets[0] == 0 {
-                    panic!("could have fast exploded")
-                }
-            }
+            assert!(
+                listarr.null_count() > 0 || (options.empty_as_null && ca.has_empty_lists()),
+                "could have fast exploded"
+            );
+            let values_span = (offsets[offsets.len() - 1] - offsets[0]) as usize;
             let (indices, new_offsets) = if listarr.null_count() == 0 {
                 // SPECIALIZED path.
                 let inner_phys = self.inner_dtype().to_physical();
@@ -121,8 +115,7 @@ impl ChunkExplode for ListChunked {
                     return Ok(self.explode_specialized(values, offsets, offsets_buf, options));
                 }
                 // Use gather
-                let mut indices =
-                    MutablePrimitiveArray::<IdxSize>::with_capacity(*offsets_buf.last() as usize);
+                let mut indices = MutablePrimitiveArray::<IdxSize>::with_capacity(values_span);
                 let mut new_offsets = Vec::with_capacity(listarr.len() + 1);
                 let mut current_offset = 0i64;
                 let mut iter = offsets.iter();
@@ -145,11 +138,12 @@ impl ChunkExplode for ListChunked {
                 }
                 (indices, new_offsets)
             } else {
-                // we have already ensure that validity is not none.
+                // we have already ensured that validity is not none.
                 let validity = listarr.validity().unwrap();
 
-                let mut indices =
-                    MutablePrimitiveArray::<IdxSize>::with_capacity(*offsets_buf.last() as usize);
+                let mut indices = MutablePrimitiveArray::<IdxSize>::with_capacity(
+                    values_span + listarr.null_count(),
+                );
                 let mut new_offsets = Vec::with_capacity(listarr.len() + 1);
                 let mut current_offset = 0i64;
                 let mut iter = offsets.iter();
@@ -200,6 +194,17 @@ impl ChunkExplode for ListChunked {
     }
 }
 
+/// Whether no null row of `arr` covers values.
+fn null_rows_are_empty(arr: &LargeListArray) -> bool {
+    let Some(validity) = arr.validity().filter(|v| v.unset_bits() > 0) else {
+        return true;
+    };
+    let offsets = arr.offsets().as_slice();
+    (!validity)
+        .true_idx_iter()
+        .all(|i| offsets[i] == offsets[i + 1])
+}
+
 #[cfg(feature = "dtype-array")]
 impl ChunkExplode for ArrayChunked {
     fn offsets(&self) -> PolarsResult<OffsetsBuffer<i64>> {
@@ -220,7 +225,7 @@ impl ChunkExplode for ArrayChunked {
 
         let ca = self.rechunk();
         let arr = ca.downcast_iter().next().unwrap();
-        // we have already ensure that validity is not none.
+        // we have already ensured that validity is not none.
         let validity = arr.validity().unwrap();
         let width = arr.size();
 
@@ -290,7 +295,7 @@ impl ChunkExplode for ArrayChunked {
             return Ok((s, offsets));
         }
 
-        // we have already ensure that validity is not none.
+        // we have already ensured that validity is not none.
         let validity = arr.validity().unwrap();
         let values = arr.values();
         let width = arr.size();

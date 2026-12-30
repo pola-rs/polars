@@ -8,7 +8,7 @@ pub(super) fn process_group_by(
     input: Node,
     keys: Vec<ExprIR>,
     aggs: Vec<ExprIR>,
-    schema: SchemaRef,
+    schema: Arc<Schema>,
     maintain_order: bool,
     apply: Option<PlanCallback<DataFrame, DataFrame>>,
     options: Arc<GroupbyOptionsIR>,
@@ -51,7 +51,7 @@ pub(super) fn process_group_by(
         if let AExpr::Column(c) = expr_arena.get(key.node()) {
             let output = key.output_name();
             if let Some(dtype) = input_schema.get(c) {
-                key_schema.insert(output.clone(), dtype.clone());
+                key_schema.with_column(output.clone(), dtype.clone());
                 if c != output {
                     alias_rename_map.insert(output.clone(), c.clone());
                 }
