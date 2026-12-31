@@ -11,6 +11,7 @@ import textwrap
 from collections import OrderedDict
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -204,30 +205,27 @@ def test_scan_csv_schema_new_columns_dtypes(
         ).collect()
 
 
-@pytest.mark.parametrize(
-    ("has_header", "null_names"),
-    [
-        (True, ["a", "b"]),
-        (True, ["A", "B"]),
-        (False, ["column_0", "column_1"]),
-        (False, ["COLUMN_0", "COLUMN_1"]),
-    ],
-)
+@pytest.mark.parametrize("has_header", [True, False])
+@pytest.mark.parametrize("infer_schema", [True, False])
 def test_scan_csv_with_column_names_named_nulls(
-    has_header: bool, null_names: list[str]
+    has_header: bool, infer_schema: bool
 ) -> None:
-    # named null values can refer to either the original or the new column names
+    original_names = ["a", "b"] if has_header else ["column_0", "column_1"]
+    rename = Mock(return_value=["x", "y"])
     data = b"a,b\n1,NA\nNA,2\n" if has_header else b"1,NA\nNA,2\n"
     lf = pl.scan_csv(
         data,
         has_header=has_header,
-        with_column_names=lambda cols: [col.upper() for col in cols],
-        null_values=dict.fromkeys(null_names, "NA"),
+        infer_schema=infer_schema,
+        with_column_names=rename,
+        null_values={original_names[0]: "NA", "y": "NA"},
     )
-    names = ["A", "B"] if has_header else ["COLUMN_0", "COLUMN_1"]
-    expected = pl.DataFrame(dict(zip(names, [[1, None], [None, 2]], strict=True)))
+    expected = pl.DataFrame({"x": [1, None], "y": [None, 2]})
+    if not infer_schema:
+        expected = expected.cast(pl.String)
     assert lf.collect_schema() == expected.schema
     assert_frame_equal(lf.collect(), expected)
+    rename.assert_called_once_with(original_names)
 
 
 def test_scan_csv_with_column_names_named_nulls_prefer_new_names() -> None:
@@ -241,35 +239,8 @@ def test_scan_csv_with_column_names_named_nulls_prefer_new_names() -> None:
     assert_frame_equal(lf.collect(), expected)
 
 
-@pytest.mark.parametrize(
-    "options", [{}, {"infer_schema_length": None}, {"infer_schema": False}]
-)
-def test_scan_csv_with_column_names_callback_once(options: dict[str, Any]) -> None:
-    calls = []
-
-    def rename(columns: list[str]) -> list[str]:
-        calls.append(columns)
-        return ["X"]
-
-    lf = pl.scan_csv(
-        b"a\n1\nNA\n",
-        with_column_names=rename,
-        null_values={"X": "NA"},
-        **options,
-    )
-    assert lf.collect()["X"].to_list() == (
-        [1, None] if options.get("infer_schema", True) else ["1", None]
-    )
-    assert calls == [["a"]]
-
-
 def test_scan_csv_with_column_names_headerless_wide_row() -> None:
-    seen = []
-
-    def rename(names: list[str]) -> list[str]:
-        seen.append(names)
-        return ["x", "y"]
-
+    rename = Mock(return_value=["x", "y"])
     df = pl.scan_csv(
         b"1\nNA,2\n",
         has_header=False,
@@ -277,24 +248,19 @@ def test_scan_csv_with_column_names_headerless_wide_row() -> None:
         with_column_names=rename,
         null_values={"x": "NA"},
     ).collect()
-    assert seen == [["column_0", "column_1"]]
+    rename.assert_called_once_with(["column_0", "column_1"])
     assert df.rows() == [(1, None), (None, 2)]
 
 
 def test_scan_csv_with_column_names_empty_callback_timing() -> None:
-    seen = []
-
-    def rename(names: list[str]) -> list[str]:
-        seen.append(names)
-        return []
-
+    rename = Mock(return_value=[])
     with pytest.raises(NoDataError, match="empty CSV"):
         pl.scan_csv(b"", with_column_names=rename, null_values={"x": "NA"})
-    assert seen == []
+    rename.assert_not_called()
     pl.scan_csv(
         b"", with_column_names=rename, null_values={"x": "NA"}, raise_if_empty=False
     )
-    assert seen == [[]]
+    rename.assert_called_once_with([])
 
 
 @pytest.mark.parametrize("first_name", ["column_1", "foo"])

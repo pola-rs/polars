@@ -751,32 +751,6 @@ null-value,b,bar
 }
 
 #[test]
-fn test_named_null_duplicates() -> PolarsResult<()> {
-    // Schema inference must pick the same entry for "a" as the reader (the last one); taking
-    // the first would infer "a" as Int64 and then fail to parse "NA" while reading.
-    let csv = "a,b\nNA,1\n2,NA\n";
-    let file = Cursor::new(csv);
-    let df = CsvReadOptions::default()
-        .map_parse_options(|parse_options| {
-            parse_options.with_null_values(Some(NullValues::Named(vec![
-                ("a".into(), "NA".into()),
-                ("a".into(), "2".into()),
-                ("b".into(), "NA".into()),
-            ])))
-        })
-        .into_reader_with_file_handle(file)
-        .finish()?;
-
-    use polars_core::df;
-    let expect = df![
-        "a" => [Some("NA"), None],
-        "b" => [Some(1_i64), None],
-    ]?;
-    assert!(df.equals_missing(&expect));
-    Ok(())
-}
-
-#[test]
 #[cfg(feature = "lazy")]
 fn test_with_schema_modify_named_nulls_by_new_name() -> PolarsResult<()> {
     // Null values given by new names need a second inference, which must keep the dtypes
@@ -789,14 +763,11 @@ fn test_with_schema_modify_named_nulls_by_new_name() -> PolarsResult<()> {
             ("C".into(), "NA".into()),
         ])))
         .with_schema_modify(|schema| {
-            Ok(schema
-                .iter()
-                .map(|(name, dtype)| match name.as_str() {
-                    "a" => Field::new("A".into(), DataType::Float64),
-                    "c" => Field::new("C".into(), DataType::String),
-                    _ => Field::new(name.to_uppercase().into(), dtype.clone()),
-                })
-                .collect())
+            Ok(Schema::from_iter([
+                ("A".into(), DataType::Float64),
+                ("B".into(), schema.get("b").unwrap().clone()),
+                ("C".into(), DataType::String),
+            ]))
         })?
         .finish()?
         .collect()?;
@@ -814,12 +785,13 @@ fn test_with_schema_modify_named_nulls_by_new_name() -> PolarsResult<()> {
 
 #[test]
 fn test_column_names_overwrite_named_nulls() -> PolarsResult<()> {
-    // The new names replace the file's; named null values may refer to either.
-    let csv = "a,b\n1,NA\nNA,2\n";
+    // Original and new names both work; the last entry for a repeated name wins.
+    let csv = "a,b\nNA,1\n2,NA\n";
     let df = CsvReadOptions::default()
         .with_column_names_overwrite(polars_buffer::Buffer::from_iter(["x".into(), "y".into()]))
         .map_parse_options(|parse_options| {
             parse_options.with_null_values(Some(NullValues::Named(vec![
+                ("a".into(), "2".into()),
                 ("a".into(), "NA".into()),
                 ("y".into(), "NA".into()),
             ])))
@@ -829,8 +801,8 @@ fn test_column_names_overwrite_named_nulls() -> PolarsResult<()> {
 
     use polars_core::df;
     let expect = df![
-        "x" => [Some(1_i64), None],
-        "y" => [None, Some(2_i64)],
+        "x" => [None, Some(2_i64)],
+        "y" => [Some(1_i64), None],
     ]?;
     assert_eq!(df.schema(), expect.schema());
     assert!(df.equals_missing(&expect));

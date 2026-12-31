@@ -96,38 +96,6 @@ impl CsvReadOptions {
     }
 }
 
-impl<R: MmapBytesReader> CsvReader<R> {
-    fn core_reader(&mut self) -> PolarsResult<CoreReader<'_>> {
-        self.options.apply_column_names_overwrite_to_schema()?;
-        let reader_bytes = get_reader_bytes(&mut self.reader)?;
-
-        let parse_options = self.options.get_parse_options();
-
-        CoreReader::new(
-            reader_bytes,
-            parse_options,
-            self.options.n_rows,
-            self.options.skip_rows,
-            self.options.skip_lines,
-            self.options.projection.clone().map(|x| x.as_ref().clone()),
-            self.options.infer_schema_length,
-            self.options.has_header,
-            self.options.ignore_errors,
-            self.options.schema.clone(),
-            self.options.columns.clone(),
-            self.options.n_threads,
-            self.options.schema_overwrite.clone(),
-            self.options.column_names_overwrite.clone(),
-            self.options.dtype_overwrite.clone(),
-            self.predicate.clone(),
-            self.options.fields_to_cast.clone(),
-            self.options.skip_rows_after_header,
-            self.options.row_index.clone(),
-            self.options.raise_if_empty,
-        )
-    }
-}
-
 impl<R> SerReader<R> for CsvReader<R>
 where
     R: MmapBytesReader,
@@ -148,7 +116,9 @@ where
         let rechunk = self.options.rechunk;
         let low_memory = self.options.low_memory;
 
-        let csv_reader = self.core_reader()?;
+        self.options.apply_column_names_overwrite_to_schema()?;
+        let reader_bytes = get_reader_bytes(&mut self.reader)?;
+        let csv_reader = CoreReader::new(reader_bytes, self.options, self.predicate)?;
         let mut df = csv_reader.finish()?;
 
         // Important that this rechunk is never done in parallel.

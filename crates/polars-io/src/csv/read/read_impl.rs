@@ -133,31 +133,11 @@ impl fmt::Debug for CoreReader<'_> {
 }
 
 impl<'a> CoreReader<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         reader_bytes: ReaderBytes<'a>,
-        parse_options: Arc<CsvParseOptions>,
-        n_rows: Option<usize>,
-        skip_rows: usize,
-        skip_lines: usize,
-        mut projection: Option<Vec<usize>>,
-        max_records: Option<usize>,
-        has_header: bool,
-        ignore_errors: bool,
-        schema: Option<Arc<Schema>>,
-        columns: Option<Arc<[PlSmallStr]>>,
-        n_threads: Option<usize>,
-        schema_overwrite: Option<Arc<Schema>>,
-        column_names_overwrite: Option<Buffer<PlSmallStr>>,
-        dtype_overwrite: Option<Arc<Vec<DataType>>>,
+        options: CsvReadOptions,
         predicate: Option<Arc<dyn PhysicalIoExpr>>,
-        mut to_cast: Vec<Field>,
-        skip_rows_after_header: usize,
-        row_index: Option<RowIndex>,
-        raise_if_empty: bool,
     ) -> PolarsResult<CoreReader<'a>> {
-        let separator = parse_options.separator;
-
         #[cfg(feature = "decompress")]
         let mut reader_bytes = reader_bytes;
 
@@ -172,14 +152,18 @@ impl<'a> CoreReader<'a> {
         // again after decompression.
         #[cfg(feature = "decompress")]
         {
-            let total_n_rows =
-                n_rows.map(|n| skip_rows + (has_header as usize) + skip_rows_after_header + n);
+            let total_n_rows = options.n_rows.map(|n| {
+                options.skip_rows
+                    + (options.has_header as usize)
+                    + options.skip_rows_after_header
+                    + n
+            });
             if let Some(b) = decompress(
                 &reader_bytes,
                 total_n_rows,
-                separator,
-                parse_options.quote_char,
-                parse_options.eol_char,
+                options.parse_options.separator,
+                options.parse_options.quote_char,
+                options.parse_options.eol_char,
             ) {
                 reader_bytes = ReaderBytes::Owned(b.into());
             }
@@ -196,33 +180,11 @@ impl<'a> CoreReader<'a> {
         };
         let mut compressed_reader = CompressedReader::try_new(reader_slice)?;
 
-        let read_options = CsvReadOptions {
-            parse_options: parse_options.clone(),
-            n_rows,
-            skip_rows,
-            skip_lines,
-            projection: projection.clone().map(Arc::new),
-            has_header,
-            ignore_errors,
-            schema: schema.clone(),
-            columns: columns.clone(),
-            n_threads,
-            schema_overwrite,
-            column_names_overwrite,
-            dtype_overwrite: dtype_overwrite.clone(),
-            fields_to_cast: to_cast.clone(),
-            skip_rows_after_header,
-            row_index: row_index.clone(),
-            raise_if_empty,
-            infer_schema_length: max_records,
-            ..Default::default()
-        };
-
         // Since this is also used to skip to the start, always call it.
         let estimated_file_size = Some(compressed_reader.total_len_estimate());
         let (inferred_schema, leftover, rekeyed_null_values) =
             read_until_start_and_infer_schema_with_null_values(
-                &read_options,
+                &options,
                 None,
                 false,
                 false,
@@ -232,11 +194,11 @@ impl<'a> CoreReader<'a> {
                 None,
             )?;
 
-        let mut schema = match schema {
+        let mut schema = match options.schema {
             Some(schema) => schema,
             None => Arc::new(inferred_schema),
         };
-        if let Some(dtypes) = dtype_overwrite {
+        if let Some(dtypes) = options.dtype_overwrite {
             polars_ensure!(
                 dtypes.len() <= schema.len(),
                 InvalidOperation: "The number of schema overrides must be less than or equal to the number of fields (got {} overrides for {} fields)",
@@ -248,22 +210,25 @@ impl<'a> CoreReader<'a> {
             }
         }
 
+        let mut to_cast = options.fields_to_cast;
         prepare_csv_schema(&mut schema, &mut to_cast)?;
 
         // Create a null value for every column
         let null_values = rekeyed_null_values
-            .or_else(|| parse_options.null_values.clone())
+            .or_else(|| options.parse_options.null_values.clone())
             .map(|nv| nv.compile(&schema))
             .transpose()?;
 
-        if let Some(cols) = columns {
+        let projection = if let Some(cols) = options.columns {
             let mut prj = Vec::with_capacity(cols.len());
             for col in cols.as_ref() {
                 let i = schema.try_index_of(col)?;
                 prj.push(i);
             }
-            projection = Some(prj);
-        }
+            Some(prj)
+        } else {
+            options.projection.map(Arc::unwrap_or_clone)
+        };
 
         Ok(CoreReader {
             reader_bytes: Some(ReaderBytesAndDependents {
@@ -271,17 +236,17 @@ impl<'a> CoreReader<'a> {
                 leftover,
                 _reader_bytes: reader_bytes,
             }),
-            parse_options: (*parse_options).clone(),
+            parse_options: Arc::unwrap_or_clone(options.parse_options),
             schema,
             projection,
-            current_line: usize::from(has_header),
-            ignore_errors,
-            n_rows,
-            n_threads,
+            current_line: usize::from(options.has_header),
+            ignore_errors: options.ignore_errors,
+            n_rows: options.n_rows,
+            n_threads: options.n_threads,
             null_values,
             predicate,
             to_cast,
-            row_index,
+            row_index: options.row_index,
         })
     }
 
