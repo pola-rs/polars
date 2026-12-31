@@ -1,7 +1,6 @@
 use std::io::Write;
 use std::sync::Arc;
 
-use polars_parquet_format::thrift::protocol::TCompactOutputProtocol;
 use polars_parquet_format::{ColumnCryptoMetaData, RowGroup};
 
 use super::indexes::{serialize_column_index, serialize_offset_index};
@@ -45,14 +44,12 @@ fn write_footer_trailer<W: Write>(
 
 /// Writes the footer of a Parquet file
 pub(super) fn end_file<W: Write>(
-    mut writer: &mut W,
+    writer: &mut W,
     metadata: &ThriftFileMetadata,
 ) -> ParquetResult<u64> {
-    // Write metadata
-    let mut protocol = TCompactOutputProtocol::new(&mut writer);
-    let metadata_len = metadata.write_to_out_protocol(&mut protocol)?;
-
-    write_footer_trailer(&mut writer, &PARQUET_MAGIC, metadata_len)
+    let footer = metadata.to_thrift_bytes()?;
+    writer.write_all(&footer)?;
+    write_footer_trailer(writer, &PARQUET_MAGIC, footer.len())
 }
 
 /// Writes the footer of an encrypted Parquet file.
@@ -145,23 +142,19 @@ fn write_index<W: Write>(
     row_group_idx: usize,
     column_ordinal: usize,
 ) -> ParquetResult<u64> {
-    match column_encryptor(encryptor, descriptor) {
-        None => {
-            let mut protocol = TCompactOutputProtocol::new(writer);
-            Ok(index.write_thrift(&mut protocol)? as u64)
-        },
-        Some(encryptor) => {
-            let encrypted = encryptor.encrypt_column_module(
-                descriptor,
-                module_type,
-                row_group_idx,
-                column_ordinal,
-                &index.to_thrift_bytes()?,
-            )?;
-            writer.write_all(&encrypted)?;
-            Ok(encrypted.len() as u64)
-        },
-    }
+    let bytes = index.to_thrift_bytes()?;
+    let bytes = match column_encryptor(encryptor, descriptor) {
+        None => bytes,
+        Some(encryptor) => encryptor.encrypt_column_module(
+            descriptor,
+            module_type,
+            row_group_idx,
+            column_ordinal,
+            &bytes,
+        )?,
+    };
+    writer.write_all(&bytes)?;
+    Ok(bytes.len() as u64)
 }
 
 /// Returns the file encryptor to use for a column, or `None` if the column isn't encrypted.

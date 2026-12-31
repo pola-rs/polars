@@ -58,6 +58,7 @@ impl FixedLenStatistics {
             min: None,
             is_max_value_exact: None,
             is_min_value_exact: None,
+            nan_count: None,
         }
     }
 }

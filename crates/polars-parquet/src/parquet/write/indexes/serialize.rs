@@ -43,6 +43,7 @@ pub fn serialize_column_index(pages: &[PageWriteSpec]) -> ParquetResult<Option<C
         null_counts: null_counts.into_iter().collect(),
         repetition_level_histograms: None,
         definition_level_histograms: None,
+        nan_counts: None,
     }))
 }
 
