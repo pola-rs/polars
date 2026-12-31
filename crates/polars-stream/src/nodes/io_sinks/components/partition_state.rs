@@ -4,6 +4,7 @@ use polars_arrow::array::Utf8ViewArray;
 use polars_core::frame::DataFrame;
 use polars_core::frame::column::{Column, DictionaryColumn, SharedDictionary};
 use polars_core::prelude::UInt32Chunked;
+use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::nodes::io_sinks::components::file_sink::FileSinkTaskData;
@@ -15,6 +16,8 @@ pub struct PartitionState {
     pub total_size: RowCountAndSize,
     /// Must always be <= `total_size`.
     pub sinked_size: RowCountAndSize,
+    /// Height of the last frame appended to `buffered_rows`. Some of its rows may already be sent.
+    pub last_received_rows: IdxSize,
     pub num_sink_opens: usize,
     pub keys_df: Arc<DataFrame>,
     pub file_sink_task_data: Option<FileSinkTaskData>,
