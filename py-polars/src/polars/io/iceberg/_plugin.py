@@ -294,14 +294,8 @@ def open_table(
     if not isinstance(source, str):
         _refuse_catalog_table(source)
     storage = table_storage(source, user_storage_options)
-    if isinstance(source, str):
-        location = source
-        table = plr.PyIcebergTable(
-            capsule, metadata_location=location, **pin, **storage
-        )
-    else:
-        location = source.location()
-        table = plr.PyIcebergTable.of_catalog(capsule, source, **pin, **storage)
+    table = plr.PyIcebergTable(capsule, source, **pin, **storage)
+    location = source if isinstance(source, str) else source.location()
 
     # PyIceberg also configures storage from the table's own properties.
     user, own = user_storage_options or {}, table.properties()

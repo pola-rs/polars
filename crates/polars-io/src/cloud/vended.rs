@@ -372,7 +372,16 @@ impl VendedStorage {
         // Not over newer ones of another statement.
         if latest.version == version {
             // After the renewal, which may have taken a while.
-            latest.renewed(renewed, now());
+            let now = now();
+            latest.renewed(renewed, now);
+            if polars_config::config().verbose()
+                && latest.version != version
+                && !latest.is_expired(now)
+            {
+                let table = self.origin.as_ref().map(|origin| origin.table.join("."));
+                let table = table.map(|table| format!(" of table '{table}'"));
+                eprintln!("renewed storage credentials{}", table.unwrap_or_default());
+            }
         }
         latest.get()
     }

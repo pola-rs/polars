@@ -63,6 +63,7 @@ if TYPE_CHECKING:
 
     from pyiceberg.catalog import Catalog
 
+    from tests.conftest import PlMonkeyPatch
     from tests.unit.io.cloud.conftest import CountingS3
     from tests.unit.io.iceberg_rest import RestServer
 
@@ -758,7 +759,11 @@ def test_rest_token_with_one_thread(server: RestServer) -> None:
 
 
 @needs_plugin
-def test_rest_token_and_messages(server: RestServer) -> None:
+def test_rest_token_and_messages(
+    server: RestServer,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
     server.create(["ns", "t"], kv([1]))
     tokens = iter(f"token{i}" for i in range(100))
     use_rest(server, token=lambda: next(tokens))
@@ -774,10 +779,14 @@ def test_rest_token_and_messages(server: RestServer) -> None:
         if not uri.endswith(T):
             return None
         message = f"ask {server.logins[-1]} at {server.uri} or https://h/x?sig={SECRET}"
-        return 403, {}, f'{{"error": {{"message": "{message}", "type": "Forbidden"}}}}'
+        body = f'{{"error": {{"message": "{message}", "type": "Forbidden"}}}}'
+        return status, {}, body
 
+    status = 403
     server.on_request = refuse
+    plmonkeypatch.setenv("POLARS_VERBOSE_SENSITIVE", "1")
     for show_messages in (False, True):
+        status = 403
         use_rest(server, token=lambda: next(tokens), show_messages=show_messages)
         lf = pl.scan_iceberg("ns.t", catalog="sales")
         with pytest.raises(ComputeError, match="denies access to this table") as e:
@@ -790,6 +799,14 @@ def test_rest_token_and_messages(server: RestServer) -> None:
         assert SECRET not in msg
         assert "/catalog" not in msg
         assert "ATTACH" not in msg
+        assert "https://h/x" not in capfd.readouterr().err
+
+        # Not in the error, and only logged if the service allows it.
+        status = 501
+        with pytest.raises(ComputeError, match="cannot answer") as e:
+            pl.scan_iceberg("ns.t", catalog="sales").collect()
+        assert "https://h/x" not in str(e.value)
+        assert ("https://h/x" in capfd.readouterr().err) == show_messages
 
     def fail(*_: str) -> str:
         msg = "log in again"

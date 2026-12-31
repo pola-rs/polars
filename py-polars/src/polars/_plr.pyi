@@ -2607,8 +2607,8 @@ class PyIcebergTable:
     def __init__(
         self,
         capsule: Any,
+        source: str | PyIcebergCatalogTable,
         *,
-        metadata_location: str,
         snapshot_id: int | None,
         schema_id: int | None,
         ref: str | None,
@@ -2618,20 +2618,6 @@ class PyIcebergTable:
         metadata_cache: PyIcebergMetadataFileCache | None,
         metadata_cache_scope: str | None,
     ) -> None: ...
-    @staticmethod
-    def of_catalog(
-        capsule: Any,
-        catalog_table: PyIcebergCatalogTable,
-        *,
-        snapshot_id: int | None,
-        schema_id: int | None,
-        ref: str | None,
-        timestamp: int | None,
-        storage_options: Any,
-        credential_provider: Any,
-        metadata_cache: PyIcebergMetadataFileCache | None,
-        metadata_cache_scope: str | None,
-    ) -> PyIcebergTable: ...
     def schema(self) -> dict[str, Any]: ...
     def current_schema(self) -> str | None: ...
     def snapshot_id(self) -> int | None: ...

@@ -371,7 +371,7 @@ pub unsafe fn register_startup_deps(catch_keyboard_interrupt: bool, warn_functio
         #[cfg(all(feature = "sql", feature = "cloud", feature = "parquet"))]
         crate::io::iceberg_plugin::register_table_open();
         #[cfg(all(feature = "cloud", feature = "parquet"))]
-        crate::io::iceberg_plugin::register_find_address();
+        crate::io::iceberg_plugin::register_renewal();
 
         if catch_keyboard_interrupt {
             register_polars_abort_mechanism();

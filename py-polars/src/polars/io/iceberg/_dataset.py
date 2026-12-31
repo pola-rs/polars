@@ -301,10 +301,6 @@ class IcebergTableWrap:
             )
         return self.catalog_table_
 
-    def plugin_storage(self) -> dict[str, Any]:
-        """Storage arguments for a table that the plugin loaded."""
-        return table_storage(self._plugin_source(), self.iceberg_storage_properties)
-
     def plugin_can_load(self) -> bool:
         """Whether the table is one that the plugin can load. No I/O."""
         descriptor = self.table_descriptor_
@@ -347,7 +343,7 @@ class IcebergTableWrap:
                         user_storage_options=self.iceberg_storage_properties,
                     )
                     if table is not None:
-                        loaded = PluginTable(table)
+                        loaded = PluginTable(table, source)
                         self.plugin_tables_[key] = loaded
                         pinned = (table.snapshot_id(), table.schema_id(), None)
                         self.plugin_tables_.setdefault(pinned, loaded)
@@ -445,14 +441,9 @@ class IcebergTableWrap:
         return schema_to_pyarrow(self.get().schema())
 
     def __getstate__(self) -> dict[str, Any]:
-        descriptor = self.table_descriptor_
-        by_name = isinstance(descriptor, IcebergCatalogTableDescriptor) and isinstance(
-            descriptor.catalog_config, str
-        )
-
         # A catalog name stays a name: the table loaded here is not pinned, so the
         # process that unpickles this loads it through its own resolver.
-        if not by_name and (table := self.table_.get()) is not None:
+        if self.catalog_name() is None and (table := self.table_.get()) is not None:
             self.table_descriptor_ = self.serializer.serialize_table(table)
 
         assert self.table_descriptor_ is not None
@@ -524,6 +515,7 @@ class PluginTable:
     """A table loaded by the plugin. It never changes."""
 
     table: PyIcebergTable
+    source: str | PyIcebergCatalogTable
     # Of this load, also when a plan is sent to another process.
     version_key: str = field(default_factory=lambda: f"plugin:{uuid.uuid4().hex}")
 
@@ -997,7 +989,9 @@ class IcebergScanResolver:
                         fast_deletion_count=self.fast_deletion_count,
                         row_lineage=lineage,
                         testing_fail=os.getenv(_TESTING_FAIL_ENV_VAR) or None,
-                        **self.table.plugin_storage(),
+                        **table_storage(
+                            plugin_table.source, self.table.iceberg_storage_properties
+                        ),
                     )
                     log_steps(load="plugin", plan="plugin", read="native")
                     return _PluginIcebergScanData(

@@ -2,36 +2,39 @@
 
 use std::collections::BTreeMap;
 
-use polars_catalog::rest::{NamedAddress, NamedTable, RestCatalog, set_find_address_fn};
+use polars_catalog::rest::{NamedAddress, NamedTable, RestCatalog, renew_from_origin};
 use polars_catalog::{PinnedTable, TableIdent, TokenFunction};
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_iceberg_host::MetadataFile;
 use polars_io::cloud::CloudOptions;
+use polars_io::cloud::vended::set_renew_fn;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::utils::EnterPolarsExt;
 
 /// Lets this process renew the storage keys of scans that another process planned.
-pub(crate) fn register_find_address() {
-    set_find_address_fn(|name| {
-        polars_utils::python_stack::attach(|py| {
-            let address = py
-                .import("polars.io.iceberg._catalog_resolver")?
-                .call_method1("rest_address", (name,))?;
-            match address.is_none() {
-                true => Ok(None),
-                false => Ok(Some(address.extract::<Address>()?.named(name))),
-            }
-        })
-        .map_err(|e: PyErr| polars_err!(ComputeError: "{}", message(&e)))?
-        .ok_or_else(|| {
-            polars_err!(
-                ComputeError:
-                "this process has no address for the Iceberg catalog '{name}', which gives the storage credentials"
-            )
-        })
-    });
+pub(crate) fn register_renewal() {
+    set_renew_fn(|origin, scope| renew_from_origin(origin, scope, find_address));
+}
+
+fn find_address(name: &str) -> PolarsResult<NamedAddress> {
+    polars_utils::python_stack::attach(|py| {
+        let address = py
+            .import("polars.io.iceberg._catalog_resolver")?
+            .call_method1("rest_address", (name,))?;
+        match address.is_none() {
+            true => Ok(None),
+            false => Ok(Some(address.extract::<Address>()?.named(name))),
+        }
+    })
+    .map_err(|e: PyErr| polars_err!(ComputeError: "{}", message(&e)))?
+    .ok_or_else(|| {
+        polars_err!(
+            ComputeError:
+            "this process has no address for the Iceberg catalog '{name}', which gives the storage credentials"
+        )
+    })
 }
 
 /// The message of an exception. This can run code of the user: not to be done under a lock.
@@ -129,21 +132,21 @@ impl PyIcebergCatalogTable {
     }
 
     fn uuid(&self) -> Option<&str> {
-        self.0.uuid.as_deref()
+        self.0.facts.id.uuid.as_deref()
     }
 
     /// The settings of the catalog for the files, which can hold secrets.
     fn storage_properties(&self) -> BTreeMap<String, String> {
-        self.0.storage.clone()
+        self.0.facts.storage.clone()
     }
 
     /// The directory of the table.
     pub(super) fn location(&self) -> &str {
-        &self.0.location
+        &self.0.facts.id.location
     }
 
     fn metadata_location(&self) -> Option<&str> {
-        self.0.metadata_location.as_deref()
+        self.0.facts.metadata_location.as_deref()
     }
 
     fn metadata_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {

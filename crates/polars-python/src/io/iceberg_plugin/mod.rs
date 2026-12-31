@@ -21,7 +21,7 @@ use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyBytes, PyCapsule, PyCapsuleMethods, PyDict};
 
 pub use self::named_catalog::PyIcebergCatalogTable;
-pub(crate) use self::named_catalog::register_find_address;
+pub(crate) use self::named_catalog::register_renewal;
 use crate::dataframe::PyDataFrame;
 use crate::error::PyPolarsErr;
 use crate::io::cloud_options::OptPyCloudOptions;
@@ -303,46 +303,43 @@ fn scoped_cache(
     })
 }
 
-/// Opens a snapshot read with a schema, or a version.
-fn open(
-    py: Python<'_>,
-    capsule: &Bound<'_, PyAny>,
-    file: MetadataFile,
-    (snapshot_id, schema_id, version): (Option<i64>, Option<i32>, Option<TableVersion>),
-    options: Option<CloudOptions>,
-    cache: Option<ScopedMetadataCache>,
-) -> PyResult<IcebergTable> {
-    let Planner::V2(plugin) = dispatch(capsule_of(capsule)?).map_err(PyPolarsErr::from)? else {
-        return Err(PyValueError::new_err("expected an iceberg.v2 capsule"));
-    };
-    let storage = StorageOptions::Given(options.map(Arc::new));
-    py.enter_polars(move || match version {
-        Some(version) => IcebergTable::open_version(plugin, file, Some(&version), storage, cache),
-        None => IcebergTable::open(plugin, file, snapshot_id, schema_id, storage, cache),
-    })
+/// Where a table comes from.
+#[derive(FromPyObject)]
+enum TableSource<'py> {
+    /// The location of its metadata file.
+    Path(String),
+    Catalog(PyRef<'py, PyIcebergCatalogTable>),
 }
 
-/// An Iceberg table loaded from its metadata file without PyIceberg.
-#[pyclass(frozen)]
-pub struct PyIcebergTable {
-    table: IcebergTable,
-    /// Of its files. A catalog may give no location of the metadata.
-    scheme: Option<CloudScheme>,
-    /// The storage keys of a catalog. They replace the arguments of the methods.
-    cloud_options: Option<CloudOptions>,
+/// The storage of the files of a table.
+enum StorageSource {
+    /// As the arguments of a method say, for files with this scheme.
+    Arguments(Option<CloudScheme>),
+    /// With the keys of a catalog.
+    Catalog(Arc<CloudOptions>),
 }
 
-impl PyIcebergTable {
-    fn cloud_options(
+impl StorageSource {
+    fn options(
         &self,
         storage_options: OptPyCloudOptions,
         credential_provider: Option<Py<PyAny>>,
-    ) -> PyResult<Option<CloudOptions>> {
-        if self.cloud_options.is_some() {
-            return Ok(self.cloud_options.clone());
-        }
-        storage_options.extract_opt_cloud_options(self.scheme, credential_provider)
+    ) -> PyResult<StorageOptions> {
+        let options = match self {
+            Self::Arguments(scheme) => storage_options
+                .extract_opt_cloud_options(*scheme, credential_provider)?
+                .map(Arc::new),
+            Self::Catalog(options) => Some(options.clone()),
+        };
+        Ok(StorageOptions::Given(options))
     }
+}
+
+/// An Iceberg table loaded without PyIceberg.
+#[pyclass(frozen)]
+pub struct PyIcebergTable {
+    table: IcebergTable,
+    storage: StorageSource,
 }
 
 #[pymethods]
@@ -351,14 +348,14 @@ impl PyIcebergTable {
     /// has to load the table.
     #[new]
     #[pyo3(signature = (
-        capsule, *, metadata_location, snapshot_id, schema_id, r#ref, timestamp,
-        storage_options, credential_provider, metadata_cache, metadata_cache_scope
+        capsule, source, *, snapshot_id, schema_id, r#ref, timestamp, storage_options,
+        credential_provider, metadata_cache, metadata_cache_scope
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         capsule: &Bound<'_, PyAny>,
-        metadata_location: String,
+        source: TableSource<'_>,
         snapshot_id: Option<i64>,
         schema_id: Option<i32>,
         r#ref: Option<String>,
@@ -368,56 +365,33 @@ impl PyIcebergTable {
         metadata_cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
         metadata_cache_scope: Option<String>,
     ) -> PyResult<Self> {
-        let scheme = CloudScheme::from_path(&metadata_location);
-        let cloud_options =
-            storage_options.extract_opt_cloud_options(scheme, credential_provider)?;
-        let cache = scoped_cache(metadata_cache, metadata_cache_scope);
-        let file = MetadataFile::new(metadata_location);
-        let version = (r#ref.map(TableVersion::Ref)).or(timestamp.map(TableVersion::Timestamp));
-        let pin = (snapshot_id, schema_id, version);
-        Ok(Self {
-            table: open(py, capsule, file, pin, cloud_options, cache)?,
-            scheme,
-            cloud_options: None,
-        })
-    }
-
-    /// The table as `catalog_table` has it. The storage arguments are for a catalog that gave no
-    /// credentials.
-    #[staticmethod]
-    #[pyo3(signature = (
-        capsule, catalog_table, *, snapshot_id, schema_id, r#ref, timestamp, storage_options,
-        credential_provider, metadata_cache, metadata_cache_scope
-    ))]
-    #[allow(clippy::too_many_arguments)]
-    fn of_catalog(
-        py: Python<'_>,
-        capsule: &Bound<'_, PyAny>,
-        catalog_table: PyRef<'_, PyIcebergCatalogTable>,
-        snapshot_id: Option<i64>,
-        schema_id: Option<i32>,
-        r#ref: Option<String>,
-        timestamp: Option<i64>,
-        storage_options: OptPyCloudOptions,
-        credential_provider: Option<Py<PyAny>>,
-        metadata_cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
-        metadata_cache_scope: Option<String>,
-    ) -> PyResult<Self> {
-        let scheme = CloudScheme::from_path(catalog_table.location());
-        let vended = catalog_table.cloud_options();
-        let cloud_options = match &vended {
-            Some(_) => vended.clone(),
-            None => storage_options.extract_opt_cloud_options(scheme, credential_provider)?,
+        let Planner::V2(plugin) = dispatch(capsule_of(capsule)?).map_err(PyPolarsErr::from)? else {
+            return Err(PyValueError::new_err("expected an iceberg.v2 capsule"));
         };
+        let (file, storage) = match source {
+            TableSource::Path(location) => {
+                let storage = StorageSource::Arguments(CloudScheme::from_path(&location));
+                (MetadataFile::new(location), storage)
+            },
+            TableSource::Catalog(table) => {
+                let storage = match table.cloud_options() {
+                    Some(options) => StorageSource::Catalog(Arc::new(options)),
+                    // The catalog may give no location of the metadata.
+                    None => StorageSource::Arguments(CloudScheme::from_path(table.location())),
+                };
+                (table.metadata_file(), storage)
+            },
+        };
+        let options = storage.options(storage_options, credential_provider)?;
         let cache = scoped_cache(metadata_cache, metadata_cache_scope);
-        let file = catalog_table.metadata_file();
         let version = (r#ref.map(TableVersion::Ref)).or(timestamp.map(TableVersion::Timestamp));
-        let pin = (snapshot_id, schema_id, version);
-        Ok(Self {
-            table: open(py, capsule, file, pin, cloud_options, cache)?,
-            scheme,
-            cloud_options: vended,
-        })
+        let table = py.enter_polars(move || match version {
+            Some(version) => {
+                IcebergTable::open_version(plugin, file, Some(&version), options, cache)
+            },
+            None => IcebergTable::open(plugin, file, snapshot_id, schema_id, options, cache),
+        })?;
+        Ok(Self { table, storage })
     }
 
     fn schema(&self) -> Wrap<Schema> {
@@ -474,8 +448,7 @@ impl PyIcebergTable {
         metadata_cache: Option<PyRef<'_, PyIcebergMetadataFileCache>>,
         metadata_cache_scope: Option<String>,
     ) -> PyResult<PyLazyFrame> {
-        let cloud_options = self.cloud_options(storage_options, credential_provider)?;
-        let storage = StorageOptions::Given(cloud_options.map(Arc::new));
+        let storage = self.storage.options(storage_options, credential_provider)?;
         let cache = scoped_cache(metadata_cache, metadata_cache_scope);
         let request = iceberg_v1::Request {
             from_snapshot_id_exclusive,

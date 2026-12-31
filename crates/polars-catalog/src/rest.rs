@@ -14,7 +14,7 @@ use polars_error::{
 };
 use polars_io::cloud::vended::{
     ORIGIN_HINT, Renewed, VendedCloud, VendedCredential, VendedOrigin, VendedScope, VendedStorage,
-    set_renew_fn, without_secrets,
+    without_secrets,
 };
 use polars_io::cloud::{
     CloudOptions, CloudRetryConfig, DefaultCredentialProvider, HttpTimeouts, USER_AGENT,
@@ -91,15 +91,18 @@ struct TableStorage {
 /// A table of a named catalog.
 pub struct NamedTable {
     pub table: PinnedTable,
-    /// Where another reader finds the metadata, if the catalog tells.
-    pub metadata_location: Option<String>,
-    /// The directory of the table.
-    pub location: String,
-    pub uuid: Option<String>,
-    /// The settings of the catalog for its files, which can hold secrets.
-    pub storage: BTreeMap<String, String>,
+    pub facts: NamedFacts,
     /// Why this client cannot read the table. Another one may.
     pub refusal: Option<PolarsError>,
+}
+
+/// What another reader needs to know of a table of a named catalog.
+pub struct NamedFacts {
+    pub id: TableId,
+    /// Where it finds the metadata, if the catalog tells.
+    pub metadata_location: Option<String>,
+    /// The settings of the catalog for the files, which can hold secrets.
+    pub storage: BTreeMap<String, String>,
 }
 
 /// Where this process finds a named catalog.
@@ -111,19 +114,13 @@ pub struct NamedAddress {
     pub show_messages: bool,
 }
 
-/// Finds a catalog by name. Called on a thread of its own.
-pub type FindAddressFn = fn(&str) -> PolarsResult<NamedAddress>;
-
-static FIND_ADDRESS: OnceLock<FindAddressFn> = OnceLock::new();
-
-/// Lets this process renew the storage keys of tables that another process loaded.
-pub fn set_find_address_fn(find_address: FindAddressFn) {
-    if FIND_ADDRESS.set(find_address).is_ok() {
-        set_renew_fn(renew_from_origin);
-    }
-}
-
-fn renew_from_origin(origin: VendedOrigin, scope: VendedScope) -> Renewed {
+/// New storage keys for a table that another process loaded. `find_address` finds its catalog by
+/// name, on a thread of its own.
+pub fn renew_from_origin(
+    origin: VendedOrigin,
+    scope: VendedScope,
+    find_address: impl FnOnce(&str) -> PolarsResult<NamedAddress> + Send + 'static,
+) -> Renewed {
     Box::pin(async move {
         let VendedOrigin {
             catalog,
@@ -132,7 +129,6 @@ fn renew_from_origin(origin: VendedOrigin, scope: VendedScope) -> Renewed {
             location,
         } = origin;
         let name = catalog.clone();
-        let find_address = FIND_ADDRESS.get().unwrap();
         let address = on_own_thread(move || find_address(&name)).await?;
         let session = Session::named(&catalog, address)?;
         let config = session.load_config().await?;
@@ -155,11 +151,13 @@ async fn on_own_thread<T: Send + 'static>(
     answer.await.map_err(to_compute_err)?
 }
 
-/// Tells a table from another one that has its name later.
-#[derive(Clone, PartialEq, Eq)]
-struct TableId {
-    uuid: Option<String>,
-    location: String,
+/// Tells a table from another one that has its name later. A part of the table metadata.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct TableId {
+    #[serde(rename = "table-uuid")]
+    pub uuid: Option<String>,
+    /// The directory of the table.
+    pub location: String,
 }
 
 /// What a request needs. Renewals of storage keys hold this, not the catalog.
@@ -202,15 +200,19 @@ struct Config {
 
 struct Loaded {
     table: PinnedTable,
-    metadata_location: Option<String>,
-    /// `None` if nothing needs it.
-    id: Option<TableId>,
-    /// `None` if they are not used.
-    keys: Option<TableKeys>,
-    /// Of a named catalog.
-    storage: BTreeMap<String, String>,
-    /// Why the table cannot be read, although the catalog gave it.
-    refusal: Option<PolarsError>,
+    access: Access,
+    /// Only for a named catalog.
+    named: Option<NamedFacts>,
+}
+
+/// How this client reads the files of a table.
+enum Access {
+    /// With the login of the environment.
+    Environment,
+    /// With keys that the catalog gave for this table.
+    Vended(TableId, TableKeys),
+    /// Not at all. Another client may.
+    Refused(PolarsError),
 }
 
 pub(crate) type Properties = BTreeMap<String, Value>;
@@ -237,14 +239,6 @@ struct TableAnswer<'a> {
 pub(crate) struct StorageCredential {
     pub(crate) prefix: Option<String>,
     pub(crate) config: Option<Properties>,
-}
-
-/// The part of the table metadata that the storage keys need.
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct TableFacts {
-    table_uuid: Option<String>,
-    location: String,
 }
 
 #[derive(Deserialize)]
@@ -335,16 +329,16 @@ impl RestCatalog {
     /// The current state of a table of a named catalog. Blocking.
     pub fn load(&self, ident: &TableIdent) -> PolarsResult<NamedTable> {
         let loaded = self.load_table(ident)?;
-        let Some(TableId { uuid, location }) = loaded.id else {
+        let Some(facts) = loaded.named else {
             polars_bail!(ComputeError: "the catalog has no name");
         };
         Ok(NamedTable {
             table: loaded.table,
-            metadata_location: loaded.metadata_location,
-            location,
-            uuid,
-            storage: loaded.storage,
-            refusal: loaded.refusal,
+            facts,
+            refusal: match loaded.access {
+                Access::Refused(e) => Some(e),
+                Access::Environment | Access::Vended(..) => None,
+            },
         })
     }
 
@@ -353,7 +347,7 @@ impl RestCatalog {
         let config = self.config()?;
         ASYNC.block_in_place_on(async {
             let mut loaded = self.session.load_table(&config, ident).await?;
-            if let Some((id, keys)) = loaded.id.clone().zip(loaded.keys.take()) {
+            if let Access::Vended(id, keys) = &loaded.access {
                 let storage = self.storage(&config, ident, id, keys)?;
                 let PinnedTable::Iceberg { cloud_options, .. } = &mut loaded.table;
                 *cloud_options = Some(CloudOptions::vended(storage));
@@ -366,20 +360,19 @@ impl RestCatalog {
         &self,
         config: &Arc<Config>,
         ident: &TableIdent,
-        id: TableId,
-        keys: TableKeys,
+        id: &TableId,
+        keys: &TableKeys,
     ) -> PolarsResult<Arc<VendedStorage>> {
         let known = (self.storages.lock().unwrap().get(ident))
-            .filter(|known| known.table == id && known.storage.scope() == &keys.scope)
+            .filter(|known| known.table == *id && known.storage.scope() == &keys.scope)
             .map(|known| known.storage.clone());
         if let Some(storage) = known {
-            storage.replace(keys.credential);
+            storage.replace(keys.credential.clone());
             return Ok(storage);
         }
-        let scope = keys.scope.clone();
         let renew = {
             let (session, config) = (self.session.clone(), config.clone());
-            let (ident, id, scope) = (ident.clone(), id.clone(), scope.clone());
+            let (ident, id, scope) = (ident.clone(), id.clone(), keys.scope.clone());
             move || {
                 let (session, config) = (session.clone(), config.clone());
                 let (ident, id, scope) = (ident.clone(), id.clone(), scope.clone());
@@ -393,18 +386,18 @@ impl RestCatalog {
             location: id.location.clone(),
         });
         let hint = self.session.vended_hint();
-        let storage = VendedStorage::new(scope, keys.credential, hint, renew)?;
+        let storage = VendedStorage::new(keys.scope.clone(), keys.credential.clone(), hint, renew)?;
         let storage = Arc::new(storage.with_origin(origin));
         let mut storages = self.storages.lock().unwrap();
         // Another statement may have been first.
         if let Some(known) = storages.get(ident)
-            && known.table == id
+            && known.table == *id
             && known.storage.scope() == storage.scope()
         {
             return Ok(known.storage.clone());
         }
         let table = TableStorage {
-            table: id,
+            table: id.clone(),
             storage: storage.clone(),
         };
         storages.insert(ident.clone(), table);
@@ -575,13 +568,8 @@ impl Session {
         let planning = (table.scan_planning.as_ref())
             .or(overrides.scan_planning.as_ref())
             .or(defaults.scan_planning.as_ref());
-        let mut refusal = match planning {
-            None => None,
-            Some(mode) if mode.is_empty() || mode.eq_ignore_ascii_case("client") => None,
-            Some(_) => Some(polars_err!(
-                ComputeError: "the catalog requires that it plans the scans of this table, which Polars does not support"
-            )),
-        };
+        let plans_scans =
+            planning.is_some_and(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("client"));
         // Which files a credential is for is not known here, so each one counts.
         let vended = answer.storage_credentials.as_deref().unwrap_or_default();
         let credentials: Vec<Settings> = (vended.iter())
@@ -596,48 +584,16 @@ impl Session {
             .into_iter()
             .chain(credentials.iter().filter_map(|c| c.remote_signing))
             .any(|is_on| is_on);
-        if refusal.is_none() && (remote_signing || answer.remote_signing_config.is_some()) {
-            refusal = Some(polars_err!(
-                ComputeError: "the catalog requires remote signing for this table, which Polars does not support"
-            ));
-        }
         let offers_credentials = table.has_credentials
             || overrides.has_credentials
             || defaults.has_credentials
             || credentials.iter().any(|c| c.has_credentials);
-        let uses_credentials =
-            refusal.is_none() && offers_credentials && self.use_vended_credentials;
-        let id = match uses_credentials || self.name.is_some() {
-            true => {
-                let facts: TableFacts = self.parse_json(answer.metadata.get().as_bytes())?;
-                Some(TableId {
-                    uuid: facts.table_uuid,
-                    location: facts.location,
-                })
-            },
-            false => None,
+        let id: Option<TableId> = match self.name {
+            Some(_) => Some(self.parse_json(answer.metadata.get().as_bytes())?),
+            None => None,
         };
         // The first one with a value wins.
         let settings = [&table, overrides, defaults].map(|settings| &settings.properties);
-        let storage = match id.as_ref().filter(|_| self.name.is_some()) {
-            Some(id) => vending::merge(&id.location, vended, settings),
-            None => BTreeMap::new(),
-        };
-        let keys = match id.as_ref().filter(|_| uses_credentials) {
-            Some(id) => match TableKeys::select(&id.location, vended, settings) {
-                Ok(Some(mut keys)) => {
-                    self.check_storage(&mut keys.scope.cloud)?;
-                    Some(keys)
-                },
-                Ok(None) => None,
-                Err(e) => {
-                    refusal =
-                        Some(e.wrap_msg(|msg| msg.to_string() + self.attach_hint(OWN_KEYS_HINT)));
-                    None
-                },
-            },
-            None => None,
-        };
         let endpoint = (overrides.s3_endpoint.as_ref())
             .or(table.s3_endpoint.as_ref())
             .or(defaults.s3_endpoint.as_ref());
@@ -645,19 +601,48 @@ impl Session {
             .into_iter()
             .chain(credentials.iter().filter_map(|c| c.s3_endpoint.as_ref()))
             .find(|endpoint| !endpoint.is_empty() && !is_aws(endpoint));
-        // Python checks all settings of a named catalog.
-        if let Some(endpoint) = endpoint
-            && self.name.is_none()
-            && refusal.is_none()
-            && keys.is_none()
-            && !env_sets_s3_endpoint()
-        {
-            let endpoint = Url::parse(endpoint).ok().and_then(|url| origin(&url));
-            refusal = Some(polars_err!(
-                ComputeError: "the catalog keeps its tables at {}. Set AWS_ENDPOINT_URL to the address of that store.",
-                endpoint.as_deref().unwrap_or("another S3 endpoint")
-            ));
-        }
+        let access = 'access: {
+            if plans_scans {
+                break 'access Access::Refused(polars_err!(
+                    ComputeError: "the catalog requires that it plans the scans of this table, which Polars does not support"
+                ));
+            }
+            if remote_signing || answer.remote_signing_config.is_some() {
+                break 'access Access::Refused(polars_err!(
+                    ComputeError: "the catalog requires remote signing for this table, which Polars does not support"
+                ));
+            }
+            if offers_credentials && self.use_vended_credentials {
+                let id = match &id {
+                    Some(id) => id.clone(),
+                    None => self.parse_json(answer.metadata.get().as_bytes())?,
+                };
+                match TableKeys::select(&id.location, vended, settings) {
+                    Ok(Some(mut keys)) => {
+                        self.check_storage(&mut keys.scope.cloud)?;
+                        break 'access Access::Vended(id, keys);
+                    },
+                    Ok(None) => {},
+                    Err(e) => {
+                        break 'access Access::Refused(
+                            e.wrap_msg(|msg| msg.to_string() + self.attach_hint(OWN_KEYS_HINT)),
+                        );
+                    },
+                }
+            }
+            // Python checks all settings of a named catalog.
+            if let Some(endpoint) = endpoint
+                && self.name.is_none()
+                && !env_sets_s3_endpoint()
+            {
+                let endpoint = Url::parse(endpoint).ok().and_then(|url| origin(&url));
+                break 'access Access::Refused(polars_err!(
+                    ComputeError: "the catalog keeps its tables at {}. Set AWS_ENDPOINT_URL to the address of that store.",
+                    endpoint.as_deref().unwrap_or("another S3 endpoint")
+                ));
+            }
+            Access::Environment
+        };
         let metadata = Bytes::copy_from_slice(answer.metadata.get().as_bytes());
         let location = answer.metadata_location.as_deref().map(without_secrets);
         // One without its secrets cannot be opened.
@@ -673,19 +658,21 @@ impl Session {
             from_catalog: true,
             metadata: Arc::new(OnceLock::from(metadata)),
             cloud_options: None,
-            storage_hint: match (&keys, offers_credentials) {
-                (Some(_), _) => Some(self.vended_hint()),
-                (None, true) if !self.use_vended_credentials => Some(CREDENTIALS_HINT),
-                (None, _) => None,
+            storage_hint: match &access {
+                Access::Vended(..) => Some(self.vended_hint()),
+                _ if offers_credentials && !self.use_vended_credentials => Some(CREDENTIALS_HINT),
+                _ => None,
             },
         };
-        Ok(Loaded {
-            table,
+        let named = id.map(|id| NamedFacts {
+            storage: vending::merge(&id.location, vended, settings),
             metadata_location,
             id,
-            keys,
-            storage,
-            refusal,
+        });
+        Ok(Loaded {
+            table,
+            access,
+            named,
         })
     }
 
@@ -697,15 +684,14 @@ impl Session {
         id: &TableId,
         scope: &VendedScope,
     ) -> PolarsResult<VendedCredential> {
-        let loaded = self.load_table(config, ident).await?;
-        if let Some(refusal) = loaded.refusal {
-            return Err(refusal);
-        }
-        match loaded.id.zip(loaded.keys) {
-            Some((new_id, keys)) if new_id == *id && keys.scope == *scope => Ok(keys.credential),
-            _ => polars_bail!(
+        match self.load_table(config, ident).await?.access {
+            Access::Vended(new_id, keys) if new_id == *id && keys.scope == *scope => {
+                Ok(keys.credential)
+            },
+            Access::Vended(..) | Access::Environment => polars_bail!(
                 ComputeError: "the catalog has no more storage credentials for table '{ident}' as the query reads it"
             ),
+            Access::Refused(e) => Err(e),
         }
     }
 
@@ -970,6 +956,9 @@ impl Session {
                 format!(": {}", shorten(&self.without_login(&message, sent)))
             })
             .unwrap_or_default();
+        // `show_messages` decides for a named catalog.
+        let hidden_message = message
+            .filter(|_| shown_message.is_empty() && (self.name.is_none() || self.show_messages));
         // A wrong service or region looks like a wrong login.
         let mut hint = match (&self.login, status.as_u16()) {
             (None, 401 | 403 | 419) if self.name.is_none() => Some(Cow::Borrowed(LOGIN_HINT)),
@@ -1045,8 +1034,7 @@ impl Session {
                 "not found, or it is a view"
             },
             _ => {
-                let is_hidden = message.is_some() && shown_message.is_empty();
-                hint = hint.or(is_hidden.then(|| MESSAGE_HINT.into()));
+                hint = hint.or(hidden_message.map(|_| MESSAGE_HINT.into()));
                 match status.is_client_error() {
                     true => "the catalog refuses the request",
                     false => "the catalog cannot answer",
@@ -1054,7 +1042,7 @@ impl Session {
             },
         };
         if polars_config::config().verbose_sensitive()
-            && let Some(message) = message
+            && let Some(message) = hidden_message
         {
             eprintln!(
                 "iceberg REST catalog at {}: {}",
@@ -1116,9 +1104,9 @@ impl RestCatalog {
 impl Catalog for RestCatalog {
     fn pin_table(&self, ident: &TableIdent) -> PolarsResult<PinnedTable> {
         let loaded = self.load_table(ident)?;
-        match loaded.refusal {
-            Some(refusal) => Err(refusal),
-            None => Ok(loaded.table),
+        match loaded.access {
+            Access::Refused(e) => Err(e),
+            Access::Environment | Access::Vended(..) => Ok(loaded.table),
         }
     }
 
