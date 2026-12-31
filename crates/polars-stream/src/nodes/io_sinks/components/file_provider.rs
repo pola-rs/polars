@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use polars_async::primitives::wait_group::WaitToken;
 use polars_core::runtime::ASYNC;
 use polars_error::{PolarsResult, polars_ensure};
 use polars_io::cloud::CloudOptions;
@@ -27,6 +28,7 @@ impl FileProvider {
         &self,
         args: FileProviderArgs,
         path_info_entry: Option<SinkedPathInfoEntry>,
+        open_token: WaitToken,
     ) -> PolarsResult<crate::nodes::io_sinks::components::writable::WriteTarget> {
         let provided_path: String = 'provided_path: {
             let provided_writable = match &self.provider_type {
@@ -55,6 +57,7 @@ impl FileProvider {
                 crate::nodes::io_sinks::components::writable::WriteTarget::new(
                     provided_writable,
                     None,
+                    open_token,
                 ),
             );
         };
@@ -95,6 +98,12 @@ impl FileProvider {
             self.upload_max_concurrency.get(),
             self.io_metrics.clone(),
         )
-        .map(|x| crate::nodes::io_sinks::components::writable::WriteTarget::new(x, path_info_entry))
+        .map(|x| {
+            crate::nodes::io_sinks::components::writable::WriteTarget::new(
+                x,
+                path_info_entry,
+                open_token,
+            )
+        })
     }
 }

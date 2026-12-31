@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from functools import partial
 from itertools import permutations
 from pathlib import Path
@@ -1032,3 +1033,35 @@ def test_sink_failed_query_does_not_finish_gzip(tmp_path: Path, sink: Any) -> No
         # A file cut off inside the gzip magic raises BadGzipFile.
         with pytest.raises((EOFError, gzip.BadGzipFile)):
             gzip.decompress(data)
+
+
+@pytest.mark.parametrize("sink", [sink for _, sink in SINKS])
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_sink_failed_query_stops_writing_30305(
+    plmonkeypatch: PlMonkeyPatch, sink: Any, partitioned: bool
+) -> None:
+    class SlowFile(io.BytesIO):
+        writes = 0
+
+        def write(self, data: Any) -> int:
+            time.sleep(0.01)
+            self.writes += 1
+            return super().write(data)
+
+    # Small morsels, so that the writer has a queue when the query fails.
+    plmonkeypatch.setenv("POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS", "10000")
+    rows = pl.LazyFrame({"x": pl.int_range(100_000, eager=True)})
+    failing = pl.LazyFrame({"x": ["a"]}).select(pl.col("x").cast(pl.Int64))
+
+    file = SlowFile()
+    target: Any = file
+    if partitioned:
+        target = pl.PartitionBy(
+            "", file_path_provider=lambda _: file, max_rows_per_file=1_000_000
+        )
+    with pytest.raises(InvalidOperationError):
+        sink(pl.concat([rows, failing], parallel=False), target)
+
+    writes = file.writes
+    time.sleep(0.1)
+    assert file.writes == writes

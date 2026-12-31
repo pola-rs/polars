@@ -21,6 +21,7 @@ use polars_parquet::write::{
 use polars_utils::UnitVec;
 
 use crate::nodes::io_sinks::components::sink_morsel::SinkMorsel;
+use crate::nodes::io_sinks::writers::interface::EncodeHandle;
 use crate::nodes::io_sinks::writers::parquet::EncodedRowGroup;
 
 /// Estimate distinct valid codes without compacting them or hashing string values.
@@ -221,8 +222,7 @@ fn dictionary_array(
 
 pub struct RowGroupEncoder {
     pub morsel_rx: connector::Receiver<SinkMorsel>,
-    pub encoded_row_group_tx:
-        tokio::sync::mpsc::Sender<executor::AbortOnDropHandle<PolarsResult<EncodedRowGroup>>>,
+    pub encoded_row_group_tx: tokio::sync::mpsc::Sender<EncodeHandle<EncodedRowGroup>>,
     /// Note: We assume it is checked in IR that this will match the schema of incoming morsels.
     pub arrow_schema: ArrowSchemaRef,
     pub schema_descriptor: Arc<SchemaDescriptor>,
@@ -251,7 +251,7 @@ impl RowGroupEncoder {
             let encodings = Buffer::clone(&encodings);
             let column_task_metrics = task_metrics.clone();
 
-            let row_group_encode_handle = executor::AbortOnDropHandle::new(executor::spawn(
+            let row_group_encode_handle = EncodeHandle::new(executor::spawn(
                 TaskPriority::High,
                 task_metrics.as_deref(),
                 async move {

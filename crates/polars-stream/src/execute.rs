@@ -5,6 +5,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use polars_async::executor::{self, TaskMetricAggregator};
+use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::frame::DataFrame;
 use polars_core::runtime::ASYNC;
 use polars_error::PolarsResult;
@@ -70,6 +71,18 @@ impl StreamingExecutionState {
     /// (or failed), it runs without anything awaiting it.
     pub fn spawn_query_task<F: Future<Output = PolarsResult<()>> + Send + 'static>(&self, fut: F) {
         let _ = self.query_tasks_send.send(ASYNC.spawn(fut));
+    }
+
+    /// Returns a token that the query waits for: it only returns once the token and all its clones
+    /// are dropped, also if it fails.
+    pub fn query_token(&self) -> WaitToken {
+        let wait_group = WaitGroup::default();
+        let token = wait_group.token();
+        self.spawn_query_task(async move {
+            wait_group.wait().await;
+            Ok(())
+        });
+        token
     }
 
     /// Spawns a task which is awaited at the end of the current subphase. That is
