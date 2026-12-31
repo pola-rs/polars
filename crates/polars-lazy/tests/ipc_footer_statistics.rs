@@ -425,8 +425,8 @@ fn ipc_filter_float_statistics_ignored() {
             .is_nan()
     );
 
-    // The skip predicate already refuses `a > 5.0` on floats. `a < 0.5` it would skip by these
-    // statistics, which do not match the rows, so the read shows they are not used.
+    // `a < 0.5` would be skipped by these statistics, which do not match the rows, so the read
+    // shows they are not used.
     let df = df!("a" => [0.0, f64::NAN]).unwrap();
     write_batches(
         std::slice::from_ref(&df),
