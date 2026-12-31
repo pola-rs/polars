@@ -10,6 +10,7 @@ mod iejoin;
 pub mod merge_join;
 #[cfg(feature = "merge_sorted")]
 mod merge_sorted;
+mod projection;
 mod validation;
 
 use std::borrow::Cow;
@@ -121,9 +122,11 @@ pub trait DataFrameJoinOps: IntoDf {
             options,
             true,
             false,
+            None,
         )
     }
 
+    /// If `projection` is given, only those columns of the output are materialized and returned.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     #[allow(unused_mut)]
@@ -136,6 +139,7 @@ pub trait DataFrameJoinOps: IntoDf {
         options: Option<JoinTypeOptions>,
         _check_rechunk: bool,
         _verbose: bool,
+        projection: Option<&[PlSmallStr]>,
     ) -> PolarsResult<DataFrame> {
         let left_df = self.to_df();
 
@@ -156,8 +160,30 @@ pub trait DataFrameJoinOps: IntoDf {
                 None,
                 _check_rechunk,
                 _verbose,
+                None,
             )?;
-            return predicate.apply(joined, true);
+            return match projection {
+                None => predicate.apply(joined, true),
+                Some(names) => {
+                    // The predicate can read columns that are not in the projection.
+                    let mask = predicate.evaluate(&joined)?;
+                    joined.select(names)?.filter(&mask)
+                },
+            };
+        }
+
+        if let Some(names) = projection {
+            return projection::join_with_projection(
+                left_df,
+                other,
+                selected_left,
+                selected_right,
+                args,
+                options,
+                _check_rechunk,
+                _verbose,
+                names,
+            );
         }
 
         #[cfg(feature = "cross_join")]
@@ -239,6 +265,7 @@ pub trait DataFrameJoinOps: IntoDf {
                     options,
                     false,
                     _verbose,
+                    None,
                 );
             }
         }
@@ -257,14 +284,12 @@ pub trait DataFrameJoinOps: IntoDf {
 
         #[cfg(feature = "iejoin")]
         if let Some(JoinTypeOptions::IEJoin(ie_options)) = options {
-            let func = if RAYON.current_num_threads() > 1
-                && !left_df.shape_has_zero()
-                && !other.shape_has_zero()
-            {
-                iejoin::iejoin_par
-            } else {
-                iejoin::iejoin
-            };
+            let func =
+                if RAYON.current_num_threads() > 1 && left_df.height() > 0 && other.height() > 0 {
+                    iejoin::iejoin_par
+                } else {
+                    iejoin::iejoin
+                };
             let emit_unmatched =
                 if args.how.emits_unmatched_left() && args.how.emits_unmatched_right() {
                     iejoin::EmitUnmatched::Both
@@ -469,6 +494,7 @@ pub trait DataFrameJoinOps: IntoDf {
                 options,
                 _check_rechunk,
                 _verbose,
+                None,
             ),
         }
     }

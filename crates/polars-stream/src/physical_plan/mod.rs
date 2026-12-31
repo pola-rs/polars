@@ -628,6 +628,7 @@ pub enum PhysNodeKind {
         args: JoinArgs,
         /// Holds the match condition, including the join keys.
         options: JoinTypeOptionsIR,
+        pre_drop_schema: Option<Arc<Schema>>,
     },
 
     #[cfg(feature = "merge_sorted")]
@@ -1045,6 +1046,9 @@ fn fuse_drop_into_join(node: &mut PhysNode, columns: &PlIndexMap<PlSmallStr, PlS
             pre_drop_schema, ..
         }
         | PhysNodeKind::AsOfJoin {
+            pre_drop_schema, ..
+        }
+        | PhysNodeKind::InMemoryJoin {
             pre_drop_schema, ..
         } => pre_drop_schema,
         #[cfg(feature = "iejoin")]

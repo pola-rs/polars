@@ -11,6 +11,14 @@ mod cse;
 mod dynamic_group_by_placement;
 #[cfg(feature = "parquet")]
 mod io;
+#[cfg(all(
+    feature = "streaming",
+    feature = "semi_anti_join",
+    feature = "cross_join",
+    feature = "cse",
+    feature = "dtype-struct",
+))]
+mod join_projection;
 mod logical;
 #[cfg(feature = "streaming")]
 mod observer;

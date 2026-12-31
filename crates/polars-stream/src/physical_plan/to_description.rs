@@ -770,6 +770,7 @@ pub fn phys_props(
             input_right,
             args,
             options,
+            pre_drop_schema: _,
         } => {
             let (left_on, right_on) = options.key_vecs();
             let generic_join = || PhysicalPropsDescription::InMemoryJoin {

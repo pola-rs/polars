@@ -954,14 +954,16 @@ fn visualize_plan_rec(
             input_right,
             args,
             options,
+            pre_drop_schema,
         } => {
             let (left_on, right_on) = options.key_vecs();
-            let label = fmt_join_label(
+            let mut label = fmt_join_label(
                 "in-memory-join",
                 &fmt_exprs_to_label(&left_on, expr_arena, FormatExprStyle::NoAliases),
                 &fmt_exprs_to_label(&right_on, expr_arena, FormatExprStyle::NoAliases),
                 args,
             );
+            fmt_join_projection(&mut label, pre_drop_schema.as_ref(), &phys_sm[node_key]);
             (label, &[*input_left, *input_right][..])
         },
         PhysNodeKind::EquiJoin {
