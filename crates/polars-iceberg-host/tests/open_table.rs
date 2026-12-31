@@ -25,7 +25,7 @@ fn metadata_file_overwritten_after_open() {
             cloud_options,
             ..Default::default()
         };
-        let provider = open_table(&PLUGIN_V2, &table, None, &options).unwrap();
+        let provider = open_table(&PLUGIN_V2, &table, None, &options, |_| Ok(())).unwrap();
         std::fs::write(&path, metadata.replace("\"k\"", "\"l\"")).unwrap();
 
         assert!(provider.schema().contains("k"));

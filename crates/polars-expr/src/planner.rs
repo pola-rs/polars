@@ -828,7 +828,7 @@ fn inputs_are_row_wise(function: &IRFunctionExpr) -> bool {
         | F::MeanHorizontal { .. }
         | F::TruncArith(_) => true,
         #[cfg(feature = "round_series")]
-        F::Clip { .. } => true,
+        F::Clip { .. } | F::RoundTo { .. } => true,
         #[cfg(feature = "trigonometry")]
         F::Atan2 => true,
         #[cfg(feature = "log")]

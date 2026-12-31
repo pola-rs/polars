@@ -2,9 +2,9 @@ use polars::prelude::{CloudScheme, DataFrame, IdxCa, IdxSize, PlSmallStr, Schema
 use polars_arrow::array::{BooleanArray, ListArray};
 use polars_arrow::bitmap::BitmapBuilder;
 use polars_arrow::datatypes::{ArrowDataType, Field};
-use polars_error::{PolarsResult, polars_ensure, polars_err};
+use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
 use polars_io_ext_ffi::delta_v2::Request;
-use polars_io_ext_host::delta::{DeletionVectorReader, Plan, PlanError, plan};
+use polars_io_ext_host::delta::{DeletionVectorReader, Plan, PlanError, open};
 use polars_utils::aliases::{PlHashMap, PlHashSet};
 use pyo3::exceptions::{PyImportError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
@@ -44,6 +44,9 @@ impl From<PlanError> for PyPolarsErr {
             },
             PlanError::InvalidInput(msg) => Self::Python(PyValueError::new_err(msg)),
             PlanError::Unsupported(msg) => Self::Python(_DeltaUnsupportedError::new_err(msg)),
+            PlanError::SnapshotUnavailable(msg) => {
+                Self::Polars(PolarsError::ComputeError(msg.into()))
+            },
             PlanError::MalformedTable(msg) => Self::Python(_DeltaMalformedTableError::new_err(msg)),
             PlanError::Polars(error) => Self::Polars(error),
         }
@@ -151,7 +154,7 @@ type PlanResult<'py> = (
 
 /// Plan one Delta snapshot and return its header, schema, files, and deletion vector reader.
 #[pyfunction]
-#[pyo3(signature = (*, table_uri, version, timestamp_ms, storage_options, verbose, credential_provider=None))]
+#[pyo3(signature = (*, table_uri, version, timestamp_ms, storage_options, verbose, credential_provider=None, restored_pin=false))]
 pub fn _delta_plugin_plan<'py>(
     py: Python<'py>,
     table_uri: String,
@@ -160,6 +163,7 @@ pub fn _delta_plugin_plan<'py>(
     storage_options: OptPyCloudOptions<'py>,
     verbose: bool,
     credential_provider: Option<Py<PyAny>>,
+    restored_pin: bool,
 ) -> PyResult<PlanResult<'py>> {
     let cloud_options = storage_options
         .extract_opt_cloud_options(CloudScheme::from_path(&table_uri), credential_provider)?;
@@ -179,9 +183,19 @@ pub fn _delta_plugin_plan<'py>(
         },
         reader,
     ) = py.enter_polars(move || {
-        let plan = plan(&request, cloud_options)?;
+        let opened = open(&request, cloud_options).map_err(|error| {
+            match (restored_pin, version, timestamp_ms, error) {
+                // The serialized pin already opened with this URI and version.
+                (true, Some(version), None, PlanError::InvalidInput(message)) => {
+                    polars_err!(ComputeError: "pinned Delta version {version} is unavailable: {message}")
+                        .into()
+                },
+                (_, _, _, error) => PyPolarsErr::from(error),
+            }
+        })?;
+        let plan = opened.plan(None)?;
         let reader = PyDeltaDeletionVectorReader::from_plan(&plan)?;
-        Ok::<_, PlanError>((plan, reader))
+        Ok::<_, PyPolarsErr>((plan, reader))
     })?;
 
     let dict = PyDict::new(py);

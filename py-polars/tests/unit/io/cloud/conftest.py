@@ -30,7 +30,8 @@ class CountingS3:
         app = DomainDispatcherApplication(create_backend_app)
         self.requests: Counter[str] = Counter()
         self.log: list[tuple[str, str, str]] = []
-        # Run before moto; any non-None return value triggers an empty HTTP 500.
+        # Run before moto; returned bytes are the body of an HTTP 403, any other
+        # non-None value triggers an empty HTTP 500.
         self.on_request: Callable[[dict[str, Any]], Any] | None = None
         lock = threading.Lock()
 
@@ -45,8 +46,12 @@ class CountingS3:
             if self.on_request is not None:
                 response = self.on_request(environ)
                 if response is not None:
-                    start_response("500 Internal Server Error", [])
-                    return [b""]
+                    is_refused = isinstance(response, bytes)
+                    status = (
+                        "403 Forbidden" if is_refused else "500 Internal Server Error"
+                    )
+                    start_response(status, [])
+                    return [response if is_refused else b""]
             return app(environ, start_response)
 
         self.server = make_server("127.0.0.1", 0, counting_app, threaded=True)

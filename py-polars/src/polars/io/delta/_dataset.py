@@ -924,6 +924,7 @@ class DeltaDataset:
             storage_options=options,
             credential_provider=builder,
             verbose=verbose(),
+            restored_pin=expected is not None,
         )
         schema = Schema(raw_schema)
         partition_columns = tuple(header["partition_columns"])

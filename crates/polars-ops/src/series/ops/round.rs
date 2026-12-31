@@ -1,9 +1,13 @@
 use num_traits::{AsPrimitive, PrimInt};
+use polars_core::prelude::arity::unary_elementwise;
 use polars_core::prelude::*;
+use polars_core::utils::handle_casting_failures;
 use polars_core::{with_match_physical_float_polars_type, with_match_physical_integer_polars_type};
 use polars_defs::expr::RoundMode;
+use polars_utils::broadcast::broadcast_len;
 use polars_utils::float16::pf16;
 
+use crate::series::clip_max;
 use crate::series::ops::SeriesSealed;
 
 /// The precision of a rounded `Decimal(precision, _)`: rounding away from zero can carry
@@ -36,6 +40,152 @@ fn rounded_decimal(
     Ok(values
         .into_decimal_unchecked(precision, scale)
         .into_series())
+}
+
+/// Rounds `s` so that a cast to `dtype` gives the value of a SQL `CAST`. Decimals round half
+/// away from zero. Floats round half to even into an integer, and half away from zero into a
+/// decimal. Nested values round by element. The precision of a decimal is left for the cast to
+/// check. A float that doesn't fit the decimal type raises if `strict`, else it becomes null.
+pub fn round_for_cast(s: &Series, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
+    let Some(rounded) = s.dtype().round_for_cast_dtype(dtype) else {
+        return Ok(s.clone());
+    };
+    match (&rounded, dtype) {
+        #[cfg(feature = "dtype-decimal")]
+        (DataType::Decimal(precision, scale), _) if s.dtype().is_decimal() => {
+            let ca = s.decimal()?;
+            let excess = ca.scale() - scale;
+            let values = ca.physical().apply_values(|v| {
+                polars_compute::decimal::div_128_pow10_round_half_away(v, excess)
+            });
+            Ok(values
+                .into_decimal_unchecked(*precision, *scale)
+                .into_series())
+        },
+        #[cfg(feature = "dtype-decimal")]
+        (_, DataType::Decimal(precision, scale)) => {
+            let values = s.cast(&DataType::Float64)?;
+            let rounded: Int128Chunked = unary_elementwise(values.f64()?, |v| {
+                polars_compute::decimal::f64_to_dec128_round_half_away(v?, *precision, *scale)
+            });
+            let rounded = rounded
+                .into_decimal_unchecked(*precision, *scale)
+                .into_series();
+            if strict && rounded.null_count() != s.null_count() {
+                handle_casting_failures(s, &rounded)?;
+            }
+            Ok(rounded)
+        },
+        (_, dtype) if dtype.is_integer() => s.round(0, RoundMode::HalfToEven),
+        (_, DataType::List(inner)) => {
+            let s = match s.dtype() {
+                #[cfg(feature = "dtype-array")]
+                DataType::Array(from, _) => s.cast(&DataType::List(from.clone()))?,
+                #[cfg(feature = "dtype-map")]
+                DataType::Map(..) => s.map()?.storage().clone(),
+                _ => s.clone(),
+            };
+            // Only round the values that the lists hold.
+            let s = s.trim_lists_to_normalized_offsets().unwrap_or(s);
+            let s = s.propagate_nulls().unwrap_or(s);
+            Ok(s.list()?
+                .apply_to_inner(&|s| round_for_cast(&s, inner, strict))?
+                .into_series())
+        },
+        #[cfg(feature = "dtype-array")]
+        (_, DataType::Array(inner, _)) => {
+            let s = s.propagate_nulls().unwrap_or_else(|| s.clone());
+            Ok(s.array()?
+                .apply_to_inner(&|s| round_for_cast(&s, inner, strict))?
+                .into_series())
+        },
+        #[cfg(feature = "dtype-struct")]
+        (_, DataType::Struct(fields)) => {
+            let s = s.propagate_nulls().unwrap_or_else(|| s.clone());
+            Ok(s.struct_()?
+                .try_apply_fields(|s| match fields.get(s.name()) {
+                    Some(dtype) => round_for_cast(s, dtype, strict),
+                    None => Ok(s.clone()),
+                })?
+                .into_series())
+        },
+        #[cfg(feature = "dtype-map")]
+        (DataType::Map(..), DataType::Map(..)) => {
+            let to = dtype.map_storage_dtype().unwrap();
+            let storage = round_for_cast(s.map()?.storage(), &to, strict)?;
+            Ok(MapChunked::try_from_storage(rounded, storage)?.into_series())
+        },
+        #[cfg(feature = "dtype-map")]
+        (_, DataType::Map(..)) => round_for_cast(s, &dtype.map_storage_dtype().unwrap(), strict),
+        _ => polars_bail!(opq = round_for_cast, s.dtype()),
+    }
+}
+
+/// No number changes when it is rounded to this many decimals: the smallest `f64` with a 17th
+/// digit is above `1e-341`.
+const MAX_DECIMALS: i64 = 341;
+
+/// Rounds each value to the integer number of decimals at the same row, null for a null number.
+/// Either input can have length 1.
+pub fn round_to(s: &Series, decimals: &Series, mode: RoundMode) -> PolarsResult<Series> {
+    let decimals = match decimals.dtype() {
+        DataType::UInt64 | DataType::UInt128 | DataType::Int128 => {
+            let max = Series::new(PlSmallStr::EMPTY, [MAX_DECIMALS]);
+            clip_max(decimals, &max)?.strict_cast(&DataType::Int64)?
+        },
+        _ => decimals.strict_cast(&DataType::Int64)?,
+    };
+    let decimals = decimals.i64()?;
+    let len = broadcast_len([s.len(), decimals.len()])?;
+    let dtype = match s.dtype() {
+        #[cfg(feature = "dtype-decimal")]
+        DataType::Decimal(precision, scale) => {
+            DataType::Decimal(rounded_decimal_precision(*precision), *scale)
+        },
+        dtype => dtype.clone(),
+    };
+    let round = |s: &Series, decimals: Option<i64>| {
+        let Some(decimals) = decimals else {
+            return Ok(Series::full_null(s.name().clone(), s.len(), &dtype));
+        };
+        polars_ensure!(
+            decimals >= 0,
+            InvalidOperation: "rounding to a negative number of decimals ({}) is not supported", decimals
+        );
+        s.round(u32::try_from(decimals).unwrap_or(u32::MAX), mode)?
+            .cast(&dtype)
+    };
+    if len == 0 {
+        return Ok(Series::new_empty(s.name().clone(), &dtype));
+    }
+    if decimals.len() == 1 {
+        return round(s, decimals.get(0));
+    }
+
+    let mut rows_by_decimals = PlIndexMap::<Option<i64>, Vec<IdxSize>>::default();
+    for (row, decimals) in decimals.iter().enumerate() {
+        rows_by_decimals
+            .entry(decimals.map(|n| n.min(MAX_DECIMALS)))
+            .or_default()
+            .push(row as IdxSize);
+    }
+    let s = if s.len() == 1 {
+        s.new_from_index(0, len)
+    } else {
+        s.clone()
+    };
+    let mut rounded = Series::new_empty(s.name().clone(), &dtype);
+    let mut position = vec![0 as IdxSize; len];
+    for (decimals, rows) in rows_by_decimals {
+        for (i, row) in rows.iter().enumerate() {
+            position[*row as usize] = (rounded.len() + i) as IdxSize;
+        }
+        // SAFETY: the rows are in bounds.
+        let values = unsafe { s.take_slice_unchecked(&rows) };
+        rounded.append(&round(&values, decimals)?)?;
+    }
+    // SAFETY: each row has a position in `rounded`.
+    Ok(unsafe { rounded.take_slice_unchecked(&position) })
 }
 
 /// Rounds an integer half away from zero to `digits` significant digits, returning `None`
@@ -204,7 +354,8 @@ pub trait RoundSeries: SeriesSealed {
                     } else {
                         0
                     };
-                    v - rem + round_offset
+                    // The value of a null can overflow.
+                    (v - rem).wrapping_add(round_offset)
                 }),
                 RoundMode::HalfAwayFromZero => ca.physical().apply_values(|v| {
                     let rem = v % multiplier;
@@ -213,7 +364,8 @@ pub trait RoundSeries: SeriesSealed {
                     } else {
                         0
                     };
-                    v - rem + round_offset
+                    // The value of a null can overflow.
+                    (v - rem).wrapping_add(round_offset)
                 }),
                 RoundMode::ToZero => {
                     let res = ca.physical().apply_values(|v| v - (v % multiplier));

@@ -187,6 +187,19 @@ impl DefaultCredentialProvider {
             None => Ok(None),
         }
     }
+
+    /// The options that find the AWS login for requests other than to S3.
+    #[cfg(feature = "cloud")]
+    pub fn aws_login_options(&self) -> CloudOptions {
+        // Also with `AWS_SKIP_SIGNATURE`, which is about S3.
+        let provider = match self {
+            Self::Disabled => None,
+            Self::Auto => {
+                AutoInitConfig::for_path("s3://signer/").map(PlCredentialProvider::AutoInit)
+            },
+        };
+        CloudOptions::default().with_credential_provider(provider)
+    }
 }
 
 /// Whether the environment has a login or endpoint for `config` that is lost with Python's provider.
@@ -256,6 +269,69 @@ fn is_true(value: &str) -> bool {
         value.to_ascii_lowercase().as_str(),
         "1" | "true" | "on" | "yes" | "y"
     )
+}
+
+/// Whether the HTTP client and the signer of object store can parse `url`.
+#[cfg(feature = "aws")]
+pub(super) fn is_url(url: &str) -> bool {
+    http::Uri::try_from(url).is_ok_and(|uri| uri.scheme().is_some())
+        && reqwest::Url::parse(url).is_ok()
+}
+
+/// Whether a region can be a part of a host name on AWS.
+#[cfg(feature = "aws")]
+pub(super) fn is_aws_region(text: &str) -> bool {
+    !text.is_empty()
+        && (text.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && is_url(&format!("https://s3.{text}.amazonaws.com"))
+}
+
+/// The region of the bucket of `url` on AWS, if S3 tells it. With `needs_answer`, fails if not.
+#[cfg(feature = "aws")]
+pub(super) async fn bucket_region(
+    url: &PlRefPath,
+    needs_answer: bool,
+) -> PolarsResult<Option<String>> {
+    let key = crate::cloud::CloudLocation::new(url.clone(), false)?.bucket;
+    if let Some(region) = BUCKET_REGION.lock().unwrap().get(key.as_str()) {
+        return Ok(Some(region.to_string()));
+    }
+    // As object store reads it, without a user or port.
+    let parsed_url = reqwest::Url::parse(url.as_str()).map_err(to_compute_err)?;
+    let bucket = parsed_url.host_str().unwrap_or("");
+    // The certificate of AWS does not fit a name with a dot in the host.
+    let url = match bucket.contains('.') {
+        true => format!("https://s3.amazonaws.com/{bucket}"),
+        false => format!("https://{bucket}.s3.amazonaws.com"),
+    };
+    let result = with_concurrency_budget(1, || async {
+        // A single HEAD that is not retried.
+        let mut client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(v) = HttpTimeouts::from_env().connect {
+            client = client.connect_timeout(v);
+        }
+        client
+            .build()
+            .unwrap()
+            .head(url)
+            .send()
+            .await
+            .map_err(to_io_err)
+    })
+    .await?;
+    let status = result.status().as_u16();
+    let region = match result.headers().get("x-amz-bucket-region") {
+        Some(region) if !region.is_empty() => region,
+        _ if !needs_answer => return Ok(None),
+        _ => polars_bail!(
+            ComputeError: "S3 cannot tell the region of bucket '{bucket}' (status {status})"
+        ),
+    };
+    let region = std::str::from_utf8(region.as_bytes()).map_err(to_compute_err)?;
+    (BUCKET_REGION.lock().unwrap()).insert(key, region.into());
+    Ok(Some(region.to_string()))
 }
 
 impl CloudOptions {
@@ -601,6 +677,28 @@ impl CloudOptions {
         self
     }
 
+    /// Options for storage that only `storage` gives access to.
+    #[cfg(feature = "cloud")]
+    pub fn vended(storage: Arc<super::vended::VendedStorage>) -> Self {
+        Self {
+            credential_provider: Some(PlCredentialProvider::Vended(storage)),
+            ..Default::default()
+        }
+    }
+
+    /// Fails if these options are not for the storage of the files at `urls`.
+    pub fn check_locations<'a>(
+        &self,
+        urls: impl IntoIterator<Item = &'a PlRefPath>,
+    ) -> PolarsResult<()> {
+        #[cfg(feature = "cloud")]
+        if let Some(PlCredentialProvider::Vended(storage)) = &self.credential_provider {
+            return urls.into_iter().try_for_each(|url| storage.check(url));
+        }
+        let _ = urls;
+        Ok(())
+    }
+
     #[cfg(feature = "cloud")]
     pub fn with_credential_provider(
         mut self,
@@ -630,7 +728,7 @@ impl CloudOptions {
         error_cx: ObjectStoreErrorContext,
         clear_cached_credentials: bool,
         rate_limiter: Option<&RateLimiter>,
-    ) -> PolarsResult<impl object_store::ObjectStore> {
+    ) -> PolarsResult<object_store::aws::AmazonS3> {
         use object_store::client::ReqwestConnector;
 
         use super::credential_provider::IntoCredentialProvider;
@@ -703,6 +801,7 @@ impl CloudOptions {
         let unsigned = option(AmazonS3ConfigKey::SkipSignature).is_some_and(|v| is_true(&v));
         let endpoint_set = option(AmazonS3ConfigKey::Endpoint).is_some()
             || option(AmazonS3ConfigKey::S3Endpoint).is_some();
+        let mut has_credentials = provider_signs;
         if !provider_signs && !unsigned {
             let (key_id, secret_key) = (
                 from_options(AmazonS3ConfigKey::AccessKeyId),
@@ -759,6 +858,7 @@ impl CloudOptions {
             if let Some(provider) = credential {
                 // Replaces partial credentials in the environment, such as a session token.
                 builder = builder.with_credentials(provider);
+                has_credentials = true;
             }
         }
         // A Python provider object may use another profile; its own region and endpoint apply.
@@ -792,23 +892,10 @@ impl CloudOptions {
 
         // Object store panics on an endpoint that its HTTP client or its signer cannot parse: the S3
         // one, else the generic one, else the one it makes from the region.
-        let parses = |url: &str| {
-            http::Uri::try_from(url).is_ok_and(|uri| uri.scheme().is_some())
-                && reqwest::Url::parse(url).is_ok()
-        };
         let endpoint = (builder.get_config_value(&AmazonS3ConfigKey::S3Endpoint))
             .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
-        match (
-            endpoint,
-            builder.get_config_value(&AmazonS3ConfigKey::Region),
-        ) {
-            (Some(endpoint), _) if !parses(&endpoint) => {
-                polars_bail!(ComputeError: "AWS endpoint '{}' is not a URL", endpoint)
-            },
-            (None, Some(region)) if !parses(&format!("https://s3.{region}.amazonaws.com")) => {
-                polars_bail!(ComputeError: "AWS region '{}' is not valid", region)
-            },
-            _ => {},
+        if let Some(endpoint) = &endpoint {
+            polars_ensure!(is_url(endpoint), ComputeError: "AWS endpoint '{}' is not a URL", endpoint);
         }
 
         if polars_core::config::verbose() {
@@ -844,34 +931,33 @@ impl CloudOptions {
                         polars_warn!(
                             "'(default_)region' not set; polars will try to get it from bucket\n\nSet the region manually to silence this warning."
                         );
-                        let result = with_concurrency_budget(1, || async {
-                            // A single HEAD that is not retried.
-                            let mut client = reqwest::Client::builder()
-                                .user_agent(USER_AGENT)
-                                .timeout(std::time::Duration::from_secs(30));
-                            if let Some(v) = HttpTimeouts::from_env().connect {
-                                client = client.connect_timeout(v);
-                            }
-                            client
-                                .build()
-                                .unwrap()
-                                .head(format!("https://{bucket}.s3.amazonaws.com"))
-                                .send()
-                                .await
-                                .map_err(to_io_err)
-                        })
-                        .await?;
-                        if let Some(region) = result.headers().get("x-amz-bucket-region") {
-                            let region =
-                                std::str::from_utf8(region.as_bytes()).map_err(to_compute_err)?;
-                            let mut bucket_region = BUCKET_REGION.lock().unwrap();
-                            bucket_region.insert(bucket, region.into());
+                        // After an error, the store is rebuilt with another lookup.
+                        if let Some(region) = bucket_region(&url, false).await? {
                             builder = builder.with_config(AmazonS3ConfigKey::Region, region)
                         }
                     }
                 },
             };
         };
+
+        // S3 Express and web identity have hosts of their own, also with an endpoint. Other
+        // credentials win over web identity.
+        let get = |key| builder.get_config_value(&key);
+        let is_express = get(AmazonS3ConfigKey::S3Express).is_some_and(|v| is_true(&v));
+        let is_web_identity = !has_credentials
+            && get(AmazonS3ConfigKey::AccessKeyId).is_none()
+            && get(AmazonS3ConfigKey::SecretAccessKey).is_none()
+            && get(AmazonS3ConfigKey::WebIdentityTokenFile).is_some()
+            && get(AmazonS3ConfigKey::RoleArn).is_some()
+            && get(AmazonS3ConfigKey::StsEndpoint).is_none();
+        if let Some(region) = get(AmazonS3ConfigKey::Region)
+            && (endpoint.is_none() || !unsigned && (is_express || is_web_identity))
+        {
+            polars_ensure!(
+                is_aws_region(&region),
+                ComputeError: "AWS region '{}' is not valid", region
+            );
+        }
 
         let builder = builder.with_retry(self.retry_config.into());
 

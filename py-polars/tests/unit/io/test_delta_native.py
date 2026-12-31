@@ -389,6 +389,45 @@ def test_delta_native_serialization_pins_only_opened_scans(
 
 
 @pytest.mark.usefixtures("installed_plugin")
+def test_delta_native_serialization_rejects_missing_pinned_version(table: Path) -> None:
+    write_deltalake(table, pa.table({"a": [3]}), mode="append")
+    opened = pl.scan_delta(table)
+    assert opened.collect_schema() == pl.Schema({"a": pl.Int64})
+    pinned = opened.serialize()
+
+    replacement = table.with_name("replacement")
+    write_deltalake(replacement, pa.table({"a": [4]}))
+    table.rename(table.with_name("original"))
+    replacement.rename(table)
+
+    with (
+        patch.object(DeltaTable, "__init__", side_effect=AssertionError("legacy open")),
+        pytest.raises(ComputeError, match="pinned Delta version 1 is unavailable"),
+    ):
+        pl.LazyFrame.deserialize(io.BytesIO(pinned)).collect()
+
+
+@pytest.mark.usefixtures("installed_plugin")
+def test_delta_native_serialization_rejects_expired_pinned_version(table: Path) -> None:
+    opened = pl.scan_delta(table)
+    assert opened.collect_schema() == pl.Schema({"a": pl.Int64})
+    pinned = opened.serialize()
+
+    write_deltalake(table, pa.table({"a": [3]}), mode="append")
+    DeltaTable(table).create_checkpoint()
+    (table / "_delta_log" / f"{0:020d}.json").unlink()
+
+    with patch.object(
+        DeltaTable, "__init__", side_effect=AssertionError("legacy open")
+    ):
+        assert_frame_equal(
+            pl.scan_delta(table).collect().sort("a"), pl.DataFrame({"a": [1, 2, 3]})
+        )
+        with pytest.raises(ComputeError, match="pinned Delta version 0 is unavailable"):
+            pl.LazyFrame.deserialize(io.BytesIO(pinned)).collect()
+
+
+@pytest.mark.usefixtures("installed_plugin")
 def test_delta_native_pins_file_uri_symlink(tmp_path: Path) -> None:
     original = tmp_path / "original"
     replacement = tmp_path / "replacement"

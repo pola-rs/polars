@@ -13,7 +13,7 @@ use delta_kernel::arrow::buffer::NullBuffer;
 use delta_kernel::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::expressions::Scalar;
+use delta_kernel::expressions::{ColumnName, Scalar};
 use delta_kernel::scan::state::ScanFile;
 use delta_kernel::scan::{PartitionValuesOptions, ScanMetadata, StatsOptions};
 use delta_kernel::schema::{DataType as KernelType, PrimitiveType, StructType};
@@ -46,7 +46,7 @@ fn to_arrow(dt: &KernelType) -> PluginResult<DataType> {
 
 fn missing_child(name: &str) -> FfiError {
     FfiError::new(
-        FfiErrorKind::INVALID_OPERATION,
+        FfiErrorKind::OTHER,
         format!("delta: no {name:?} in Kernel's parsed values"),
     )
 }
@@ -163,7 +163,7 @@ fn partition_values(
     let children: Vec<_> = s.columns().iter().map(null_empty).collect();
     let disagree = |what: String| {
         FfiError::new(
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::INVALID_ARGUMENT,
             format!("delta: the typed partition values do not match the log's ({what})"),
         )
     };
@@ -196,6 +196,22 @@ fn partition_values(
     ))
 }
 
+// The null-count schema contains every eligible leaf, including leaves without bounds.
+fn stats_leaf_columns<'a>(
+    fields: &'a Fields,
+    path: &mut Vec<&'a str>,
+    columns: &mut Vec<ColumnName>,
+) {
+    for field in fields {
+        path.push(field.name());
+        match field.data_type() {
+            DataType::Struct(children) => stats_leaf_columns(children, path, columns),
+            _ => columns.push(ColumnName::new(path.iter().copied())),
+        }
+        path.pop();
+    }
+}
+
 impl OpenedSnapshot {
     pub(super) fn files(
         &self,
@@ -223,7 +239,7 @@ impl OpenedSnapshot {
         let config = self.snapshot.table_configuration();
         if config.column_mapping_mode() != ColumnMappingMode::None {
             return Err(FfiError::new(
-                FfiErrorKind::INVALID_OPERATION,
+                FfiErrorKind::NOT_IMPLEMENTED,
                 "delta: file planning with column mapping is unsupported",
             ));
         }
@@ -240,11 +256,6 @@ impl OpenedSnapshot {
         builder = builder.with_stats(StatsOptions::all_struct());
         let stats_schemas = (builder.stats_output_schemas())
             .map_err(|e| from_kernel("cannot resolve the statistics columns", e))?;
-        let scan = builder
-            .build()
-            .map_err(|e| from_kernel("cannot build the scan", e))?;
-        log(format!("delta: scan built in {:.1} ms", ms(t_all)));
-
         // The output schema comes from Kernel's schemas, so it holds for a table with no files.
         let mut fields = vec![
             Field::new("path", DataType::Utf8View, false),
@@ -311,6 +322,21 @@ impl OpenedSnapshot {
                 .any(|d| matches!(d, DataType::Struct(f) if !f.is_empty()))
         });
         if let Some(t) = &stats_types {
+            if statistics_columns.is_some() {
+                let [DataType::Struct(min), _, DataType::Struct(null_count)] = t.as_slice() else {
+                    unreachable!()
+                };
+                let has_bounds = stats_schemas
+                    .as_ref()
+                    .is_some_and(|s| s.logical.field("minValues").is_some());
+                // Keep the empty bounds structs' validity when the table has bounds
+                // but the selected columns have only null counts.
+                if !min.is_empty() || !has_bounds {
+                    let mut columns = Vec::new();
+                    stats_leaf_columns(null_count, &mut Vec::new(), &mut columns);
+                    builder = builder.with_stats(StatsOptions::struct_columns(columns));
+                }
+            }
             for (name, dt) in ["min", "max", "null_count"].into_iter().zip(t) {
                 fields.push(Field::new(name, dt.clone(), true));
             }
@@ -328,6 +354,13 @@ impl OpenedSnapshot {
             ));
         }
         let schema = Arc::new(Schema::new(fields));
+
+        // An empty resolved selection keeps all_struct: Kernel would omit stats_parsed
+        // entirely and lose row counts from checkpoints that provide only structured stats.
+        let scan = builder
+            .build()
+            .map_err(|e| from_kernel("cannot build the scan", e))?;
+        log(format!("delta: scan built in {:.1} ms", ms(t_all)));
 
         let engine = &self.engine;
         let (mut t_replay, mut t_assemble) = (0.0, 0.0);

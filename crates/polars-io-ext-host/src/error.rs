@@ -87,7 +87,11 @@ pub fn polars_to_ffi_err(e: PolarsError) -> FfiError {
 
 /// Also returns the kind of an IO error.
 fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKind>) {
-    let io_kind = match &e {
+    let mut inner = &e;
+    while let PolarsError::Attached { error, .. } = inner {
+        inner = error;
+    }
+    let io_kind = match inner {
         PolarsError::IO { error, .. } => Some(error.kind()),
         _ => None,
     };

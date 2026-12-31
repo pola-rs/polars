@@ -50,9 +50,18 @@ pub unsafe fn plan_files(
 ) -> PluginResult<FilePlan> {
     let host = unsafe { Host::from_raw(host)? };
     let opened = snapshot::open(host, request)?;
+    files_at(host, opened, statistics_columns, request.verbose)
+}
+
+fn files_at(
+    host: Host<'_>,
+    opened: snapshot::OpenedSnapshot,
+    statistics_columns: Option<&[String]>,
+    verbose: bool,
+) -> PluginResult<FilePlan> {
     let (header, schema) = snapshot_schema(&opened.snapshot)?;
     let (file_schema, batches) = opened.files(&header, statistics_columns, &|message| {
-        if request.verbose {
+        if verbose {
             host.log(&message);
         }
     })?;
@@ -192,7 +201,7 @@ mod tests {
         assert_eq!(resolve(root, Some(1), None).unwrap().0.version, 1);
         assert_eq!(
             resolve(root, None, None).unwrap_err().kind(),
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::NOT_IMPLEMENTED,
         );
     }
 
@@ -458,7 +467,7 @@ mod tests {
         assert_eq!(resolve(None, Some(2_000_000)).unwrap().0.version, 1);
         assert_eq!(
             resolve(None, Some(999_999)).unwrap_err().kind(),
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::NOT_IMPLEMENTED,
         );
         assert_eq!(
             resolve(Some(99), None).unwrap_err().kind(),
@@ -629,11 +638,19 @@ mod tests {
             FfiErrorKind::INVALID_ARGUMENT,
         );
 
+        let future_type = dir.path().join("future-type");
+        let data = metadata(&PART.replace("string", "time(6)"), "");
+        write_commit(&future_type, 0, &format!("{PROTOCOL}\n{data}\n"));
+        assert_eq!(
+            resolve(&future_type, None, None).unwrap_err().kind(),
+            FfiErrorKind::NOT_IMPLEMENTED
+        );
+
         let ict = dir.path().join("ict");
         write_table(&ict, r#""delta.enableInCommitTimestamps":"true""#);
         assert_eq!(
             resolve(&ict, None, Some(2_000_000)).unwrap_err().kind(),
-            FfiErrorKind::INVALID_OPERATION
+            FfiErrorKind::NOT_IMPLEMENTED
         );
     }
 

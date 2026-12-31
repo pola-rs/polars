@@ -163,7 +163,7 @@ def scan_counted_json(paths: list[str], schema: pl.Schema) -> pl.LazyFrame:
 - `explain_properties` adds lines to the output of `LazyFrame.explain()`.
 
 The optional hooks `initialize_serial` and `on_drop` are described in the
-[API reference](https://docs.pola.rs/api/python/stable/reference/plugins.html).
+[API reference](https://docs.polars.io/api/python/stable/reference/plugins.html).
 
 ### Using the reader
 

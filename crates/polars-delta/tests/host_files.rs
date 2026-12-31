@@ -200,16 +200,44 @@ fn open_pins_a_version_across_appends_and_fails_after_cleanup_or_replacement() {
 
     let v0_path = log.join("00000000000000000000.json");
     let v0 = fs::read_to_string(&v0_path).unwrap();
+    fs::write(&v0_path, "{").unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::MalformedTable(_))
+    ));
+
     fs::write(
         &v0_path,
         v0.replace(r#""id":"test""#, r#""id":"replacement""#),
     )
     .unwrap();
-    assert!(opened.plan(None).is_err());
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message)) if message.contains("table ID changed")
+    ));
 
     fs::remove_file(v0_path).unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message))
+            if message.contains("version 1 has no complete history")
+    ));
+
     fs::remove_file(log.join("00000000000000000001.json")).unwrap();
-    assert!(opened.plan(None).is_err());
+    // A malformed latest commit would fail if replay tried to resolve a newer snapshot.
+    fs::write(log.join("00000000000000000002.json"), "{").unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message))
+            if message.contains("version 1 is no longer available")
+    ));
+
+    fs::remove_dir_all(dir.path()).unwrap();
+    assert!(matches!(
+        opened.plan(None),
+        Err(delta::PlanError::SnapshotUnavailable(message))
+            if message.contains("version 1 is no longer available")
+    ));
 }
 
 #[test]

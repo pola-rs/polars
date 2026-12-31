@@ -27,6 +27,33 @@ pub(super) struct OpenedSnapshot {
 }
 
 pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnapshot> {
+    open_snapshot(host, request, false)
+}
+
+pub(super) fn replay(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnapshot> {
+    open_snapshot(host, request, true)
+}
+
+fn open_snapshot(host: Host<'_>, request: &Request, replay: bool) -> PluginResult<OpenedSnapshot> {
+    let history_kind = if replay {
+        FfiErrorKind::SNAPSHOT_UNAVAILABLE
+    } else {
+        FfiErrorKind::INVALID_INPUT
+    };
+    let unavailable = |version| {
+        FfiError::new(
+            FfiErrorKind::SNAPSHOT_UNAVAILABLE,
+            format!("Delta version {version} is no longer available"),
+        )
+    };
+    let missing_history = |version| {
+        FfiError::new(
+            history_kind,
+            format!(
+                "Delta version {version} has no complete history from commit 0 or a checkpoint"
+            ),
+        )
+    };
     if request.version.is_some() && request.timestamp_ms.is_some() {
         return Err(FfiError::new(
             FfiErrorKind::OTHER,
@@ -76,16 +103,40 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnap
     // Keep the original URL for the storage handle's origin checks.
     let log_root =
         if root.scheme() == "file" && (version.is_some() || request.timestamp_ms.is_some()) {
-            try_parse_uri(root.as_str()).map_err(open_error)?
+            try_parse_uri(root.as_str()).map_err(|error| {
+                // Kernel's path check also fails on inaccessible directories. Confirm
+                // absence before reporting that a previously opened snapshot is gone.
+                if replay
+                    && let Some(version) = version
+                    && root.to_file_path().is_ok_and(|path| {
+                        std::fs::metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    })
+                {
+                    return unavailable(version);
+                }
+                open_error(error)
+            })?
         } else {
             root.clone()
         }
         .join("_delta_log/")
         .expect("validated table root");
+    let missing_base = |end| {
+        with_read_refusal(has_replay_base(&engine, &log_root, end), storage.refusal())
+            .map(|found| !found)
+    };
     let pin_error = |version, error, absent, later_checkpoint: Option<u64>| {
         if absent || missing_protocol_or_metadata(&error) {
             // A surviving JSON commit may lack protocol and metadata after log cleanup.
             // Distinguish that case from a malformed table or an interior gap.
+            if replay {
+                return match missing_base(version) {
+                    Ok(true) => missing_history(version),
+                    Ok(false) => open_error(error),
+                    Err(error) => open_error(error),
+                };
+            }
             let earliest = with_read_refusal(
                 get_earliest_commit(&engine, &log_root, None, HistoryCommitType::Recreatable),
                 storage.refusal(),
@@ -119,17 +170,29 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnap
         result.map_err(|error| {
             if !catalog_required_or_read_refused(&error)
                 && let Some(gap) = pinned.pin_gap()
+                && missing_version(&error, gap)
             {
                 // Only diagnose the replay base after detecting a gap. Healthy pins avoid a
                 // second listing of their history.
-                return match with_read_refusal(
-                    has_base_before_gap(&engine, &log_root, gap),
-                    storage.refusal(),
-                ) {
-                    Ok(false) => missing_history(version),
-                    Ok(true) => open_error(error),
+                let Some(end) = gap.checked_sub(1) else {
+                    return missing_history(version);
+                };
+                return match missing_base(end) {
+                    Ok(true) => missing_history(version),
+                    Ok(false) => open_error(error),
                     Err(error) => open_error(error),
                 };
+            }
+            if replay && missing_version(&error, version) {
+                // The exact version may have disappeared between listing and replay.
+                match with_read_refusal(
+                    contains_version(&engine, &log_root, version),
+                    storage.refusal(),
+                ) {
+                    Ok(false) => return unavailable(version),
+                    Ok(true) => {},
+                    Err(error) => return open_error(error),
+                }
             }
             pin_error(version, error, false, None)
         })
@@ -144,6 +207,8 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnap
         .map_err(open_error)?;
         if present {
             open_pin(requested)?
+        } else if replay {
+            return Err(unavailable(requested));
         } else {
             // Resolve the latest snapshot only on a miss. An unsupported protocol upgrade
             // must not affect an otherwise readable historical pin.
@@ -173,7 +238,7 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnap
     if let Some(timestamp) = request.timestamp_ms {
         if snapshot.table_properties().enable_in_commit_timestamps == Some(true) {
             return Err(FfiError::new(
-                FfiErrorKind::INVALID_OPERATION,
+                FfiErrorKind::NOT_IMPLEMENTED,
                 "Delta timestamp travel with in-commit timestamps is unsupported",
             ));
         }
@@ -211,6 +276,14 @@ pub(super) fn open(host: Host<'_>, request: &Request) -> PluginResult<OpenedSnap
     })
 }
 
+fn missing_version(error: &KernelError, version: u64) -> bool {
+    match error {
+        KernelError::Backtraced { source, .. } => missing_version(source, version),
+        KernelError::MissingVersion(missing) => *missing == version,
+        _ => false,
+    }
+}
+
 fn contains_version(engine: &HostEngine, log_root: &Url, version: u64) -> KernelResult<bool> {
     let storage = engine.storage_handler();
     for file in list_delta_log_from_storage(storage.as_ref(), log_root, version, version, None)? {
@@ -222,10 +295,7 @@ fn contains_version(engine: &HostEngine, log_root: &Url, version: u64) -> Kernel
     Ok(false)
 }
 
-fn has_base_before_gap(engine: &HostEngine, log_root: &Url, gap: u64) -> KernelResult<bool> {
-    let Some(end) = gap.checked_sub(1) else {
-        return Ok(false);
-    };
+fn has_replay_base(engine: &HostEngine, log_root: &Url, end: u64) -> KernelResult<bool> {
     let storage = engine.storage_handler();
     let mut files =
         list_delta_log_from_storage(storage.as_ref(), log_root, 0, end, None)?.peekable();
@@ -263,13 +333,6 @@ fn has_base_before_gap(engine: &HostEngine, log_root: &Url, gap: u64) -> KernelR
     Ok(false)
 }
 
-fn missing_history(version: u64) -> FfiError {
-    FfiError::new(
-        FfiErrorKind::INVALID_INPUT,
-        format!("Delta version {version} has no complete history from commit 0 or a checkpoint"),
-    )
-}
-
 pub(super) fn header(snapshot: &Snapshot) -> PluginResult<OutputHeader> {
     let config = snapshot.table_configuration();
     let protocol = config.protocol();
@@ -286,7 +349,7 @@ pub(super) fn header(snapshot: &Snapshot) -> PluginResult<OutputHeader> {
     }
     let version = i64::try_from(snapshot.version()).map_err(|_| {
         FfiError::new(
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::NOT_IMPLEMENTED,
             "Delta version exceeds the supported range",
         )
     })?;

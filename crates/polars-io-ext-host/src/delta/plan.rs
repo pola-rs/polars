@@ -58,7 +58,13 @@ impl Opened {
         let output = request.with_ffi(|request| unsafe { (self.plugin.plan)(&host, request) });
         let output = call_result(&ctx, output)?;
         let header = OutputHeader::from_ffi(&output.header);
-        if !same_snapshot(&self.header, &header) {
+        if self.header.table_id != header.table_id {
+            return Err(PlanError::SnapshotUnavailable(format!(
+                "{PLUGIN_NAME}: Delta version {} is no longer available because the table ID changed",
+                self.header.version
+            )));
+        }
+        if !same_snapshot_metadata(&self.header, &header) {
             return Err(PlanError::MalformedTable(format!(
                 "{PLUGIN_NAME}: Delta snapshot header changed during replay"
             )));
@@ -92,12 +98,11 @@ impl Opened {
     }
 }
 
-fn same_snapshot(pinned: &OutputHeader, replayed: &OutputHeader) -> bool {
+fn same_snapshot_metadata(pinned: &OutputHeader, replayed: &OutputHeader) -> bool {
     fn feature_set(features: &[String]) -> BTreeSet<&String> {
         features.iter().collect()
     }
     pinned.version == replayed.version
-        && pinned.table_id == replayed.table_id
         && pinned.min_reader_version == replayed.min_reader_version
         && pinned.partition_columns == replayed.partition_columns
         && pinned.reader_features.as_deref().map(feature_set)
@@ -110,6 +115,8 @@ pub enum PlanError {
     PluginUnavailable(String),
     InvalidInput(String),
     Unsupported(String),
+    /// The previously opened snapshot cannot be replayed. Fallback is forbidden.
+    SnapshotUnavailable(String),
     /// The snapshot is inconsistent, the table is malformed, or storage refused a read.
     /// Fallback is forbidden.
     MalformedTable(String),
@@ -196,8 +203,11 @@ fn plan_error(error: FfiError, io_kind: Option<std::io::ErrorKind>) -> PlanError
     let kind = error.kind();
     match kind {
         FfiErrorKind::INVALID_INPUT => PlanError::InvalidInput(error.message().to_string()),
-        FfiErrorKind::INVALID_OPERATION => {
+        FfiErrorKind::NOT_IMPLEMENTED => {
             PlanError::Unsupported(format!("{PLUGIN_NAME}: {}", error.message()))
+        },
+        FfiErrorKind::SNAPSHOT_UNAVAILABLE => {
+            PlanError::SnapshotUnavailable(format!("{PLUGIN_NAME}: {}", error.message()))
         },
         FfiErrorKind::INVALID_ARGUMENT => {
             PlanError::MalformedTable(format!("{PLUGIN_NAME}: {}", error.message()))
@@ -389,7 +399,7 @@ mod tests {
             open_with(&PLUGIN, &request, None),
             Err(PlanError::MalformedTable(message)) if message.contains("requested version 3")
         ));
-        assert!(!same_snapshot(
+        assert!(!same_snapshot_metadata(
             &OutputHeader::default(),
             &OutputHeader {
                 reader_features: Some(vec![]),
@@ -513,7 +523,7 @@ mod tests {
             PlanError::MalformedTable(message) if message == "polars_delta: failure"
         ));
         assert!(matches!(
-            error(FfiErrorKind::INVALID_OPERATION, None),
+            error(FfiErrorKind::NOT_IMPLEMENTED, None),
             PlanError::Unsupported(message) if message == "polars_delta: failure"
         ));
     }

@@ -43,12 +43,33 @@ pub(super) fn lower_sql_function(
         },
         #[cfg(feature = "round_series")]
         SqlFunction::Round { decimals } => {
-            let mode = if e[0].dtype(ctx.schema, ctx.arena)?.is_decimal() {
-                RoundMode::HalfAwayFromZero
-            } else {
-                RoundMode::default()
-            };
+            let mode = round_mode(&e[0], ctx)?;
             let function = IRFunctionExpr::Round { decimals, mode };
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
+        #[cfg(feature = "round_series")]
+        SqlFunction::RoundForCast { dtype, strict } => {
+            let Some(source) = known_dtype(&e[0], ctx)? else {
+                return Ok(e[0].node());
+            };
+            let source = source.clone().materialize_unknown(true)?;
+            if source.round_for_cast_dtype(&dtype).is_none() {
+                return Ok(e[0].node());
+            }
+            cast_to(&mut e[0], &source, ctx)?;
+            let function = IRFunctionExpr::RoundForCast { dtype, strict };
+            Ok(AExprBuilder::function(e, function, ctx.arena).node())
+        },
+        #[cfg(feature = "round_series")]
+        SqlFunction::RoundTo => {
+            if let Some(decimals) = known_dtype(&e[1], ctx)? {
+                polars_ensure!(
+                    decimals.is_integer() || decimals.is_null(),
+                    InvalidOperation: "ROUND expects an integer number of decimals, got {}", decimals
+                );
+            }
+            let mode = round_mode(&e[0], ctx)?;
+            let function = IRFunctionExpr::RoundTo { mode };
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
         #[cfg(feature = "is_in")]
@@ -119,6 +140,26 @@ pub(super) fn lower_sql_function(
             Ok(AExprBuilder::function(e, function, ctx.arena).node())
         },
     }
+}
+
+/// The type of `e`, or `None` if there is no schema, as for `Expr.meta`.
+#[cfg(feature = "round_series")]
+fn known_dtype<'a>(e: &'a ExprIR, ctx: &'a ExprToIRContext) -> PolarsResult<Option<&'a DataType>> {
+    match e.dtype(ctx.schema, ctx.arena) {
+        Ok(dtype) => Ok(Some(dtype)),
+        Err(_) if !ctx.check_column_names => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// How SQL `ROUND` breaks ties.
+#[cfg(feature = "round_series")]
+fn round_mode(e: &ExprIR, ctx: &ExprToIRContext) -> PolarsResult<RoundMode> {
+    Ok(if known_dtype(e, ctx)?.is_some_and(DataType::is_decimal) {
+        RoundMode::HalfAwayFromZero
+    } else {
+        RoundMode::default()
+    })
 }
 
 /// Casts every `step`th expression of `e` to the time zone the values share, see

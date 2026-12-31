@@ -103,7 +103,7 @@
 //!
 //! ## Groupby
 //!
-//! This example is from the polars [user guide](https://docs.pola.rs/user-guide/concepts/expressions-and-contexts/#group_by-and-aggregations).
+//! This example is from the polars [user guide](https://docs.polars.io/user-guide/concepts/expressions-and-contexts/#group_by-and-aggregations).
 //!
 //! ```
 //! use polars::prelude::*;
