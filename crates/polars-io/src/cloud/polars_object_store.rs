@@ -252,15 +252,15 @@ mod inner {
             let rebuild = self.inner.builder.rebuild_on_error();
             let vended = self.inner.builder.vended();
             // An error of the storage may quote the credentials.
-            let redact = async |text: String| match vended {
-                Some(storage) => storage.redact(&text).await,
+            let redact = |text: String| match vended {
+                Some(storage) => storage.redact(&text),
                 None => text,
             };
 
             if config::verbose() {
                 eprintln!(
                     "[PolarsObjectStore]: got error: {}, will {}retry",
-                    redact(orig_err.to_string()).await,
+                    redact(orig_err.to_string()),
                     if rebuild { "rebuild store and " } else { "" }
                 );
             }
@@ -274,7 +274,7 @@ mod inner {
                         | object_store::Error::Generic { .. }
                 )
             {
-                storage.renew_next().await;
+                storage.renew_next();
             }
 
             let store = if rebuild {
@@ -283,7 +283,7 @@ mod inner {
                     Err(e) => {
                         // The failing request first, then the rebuild error.
                         let orig_err = self.error_context(path).attach_err_info(orig_err);
-                        let orig_err = redact(orig_err.to_string()).await;
+                        let orig_err = redact(orig_err.to_string());
                         return Err(e.wrap_msg(|e| format!("{orig_err}; {e}")));
                     },
                 }
@@ -311,7 +311,7 @@ mod inner {
                     }
                     source = e.source();
                 }
-                let e = std::io::Error::new(kind, redact(text).await);
+                let e = std::io::Error::new(kind, redact(text));
                 return Err(PolarsError::from(e).with_hint(storage.hint()));
             }
 

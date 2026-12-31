@@ -32,10 +32,15 @@ from pyiceberg.types import StringType
 
 from tests.unit.io.cloud.conftest import s3  # noqa: F401
 from tests.unit.io.iceberg_rest import (
+    FAR,
     SECRET,
     attach_sql,
     error,
+    kv,
+    on_s3,
+    only_rest_server,
     rest_server,
+    vended,
 )
 from tests.unit.io.test_iceberg import (
     run_without_pyiceberg,
@@ -65,10 +70,6 @@ ATTACH_OAUTH2 = (
 T = "namespaces/ns/tables/t"
 
 
-def kv(keys: list[int]) -> pa.Table:
-    return pa.table({"k": pa.array(keys, pa.int64())})
-
-
 def keys(ctx: pl.SQLContext[pl.LazyFrame], sql: str) -> list[int]:
     return sorted(ctx.execute(sql, eager=True)["k"].to_list())
 
@@ -85,39 +86,7 @@ def attached(server: RestServer) -> pl.SQLContext[pl.LazyFrame]:
 
 @pytest.fixture
 def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServer]:
-    # No S3 endpoint from this machine.
-    for name in [
-        "AWS_ENDPOINT_URL",
-        "AWS_ENDPOINT_URL_S3",
-        "AWS_ENDPOINT",
-        "POLARS_ICEBERG_REST_URI",
-        "POLARS_ICEBERG_REST_TOKEN",
-        "POLARS_ICEBERG_REST_WAREHOUSE",
-        "POLARS_ICEBERG_REST_ALLOW_HTTP",
-        "POLARS_ICEBERG_REST_AUTHORIZATION_TYPE",
-        "POLARS_ICEBERG_REST_SIGV4_SERVICE",
-        "POLARS_ICEBERG_REST_SIGV4_REGION",
-        "POLARS_ICEBERG_REST_ACCESS_DELEGATION_MODE",
-        "POLARS_ICEBERG_REST_CLIENT_ID",
-        "POLARS_ICEBERG_REST_CLIENT_SECRET",
-        "POLARS_ICEBERG_REST_OAUTH2_SERVER_URI",
-        "POLARS_ICEBERG_REST_OAUTH2_SCOPE",
-        "AWS_PROFILE",
-        "AWS_DEFAULT_PROFILE",
-        "AWS_ROLE_ARN",
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_SKIP_SIGNATURE",
-        "AWS_ENDPOINT_URL_STS",
-        "AWS_METADATA_ENDPOINT",
-        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
-    ]:
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no_config"))
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no_credentials"))
-    with rest_server(tmp_path / "rest") as server:
+    with only_rest_server(tmp_path, monkeypatch) as server:
         yield server
 
 
@@ -455,46 +424,6 @@ def test_offered_credentials(server: RestServer) -> None:
     with pytest.raises(OSError, match="came from the environment") as info:
         ctx.execute("SELECT k FROM c.ns.gone", eager=True)
     assert SECRET not in str(info.value)
-
-
-def on_s3(server: RestServer, storage: CountingS3) -> list[str]:
-    """Keep new tables on `storage`. Returns the access keys of Polars, as they come."""
-    server.warehouse = f"s3://{uuid.uuid4().hex}"
-    storage.client.create_bucket(Bucket=server.warehouse.removeprefix("s3://"))
-    server.catalog.properties.update(
-        {
-            "s3.endpoint": storage.endpoint,
-            "s3.region": "us-east-1",
-            "s3.access-key-id": "writer",
-            "s3.secret-access-key": "x",
-            # The test server cannot read the uploads of PyArrow.
-            "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO",
-        }
-    )
-    used: list[str] = []
-
-    def on_request(environ: dict[str, Any]) -> Any:
-        key = environ["HTTP_AUTHORIZATION"].split("=")[1].split("/")[0]
-        if key != "writer":
-            used.append(key)
-        is_refused = key == "refused" and environ["PATH_INFO"].endswith(".parquet")
-        return f"<Token>{SECRET * 2}</Token>".encode() if is_refused else None
-
-    storage.on_request = on_request
-    return used
-
-
-def vended(key: str, prefix: str, expiry: str = "") -> dict[str, Any]:
-    config = {
-        "s3.access-key-id": key,
-        "s3.secret-access-key": SECRET,
-        "s3.session-token": SECRET * 2,
-        "s3.session-token-expires-at-ms": expiry,
-    }
-    return {"prefix": prefix, "config": config}
-
-
-FAR = "99999999999999"
 
 
 def test_vended_credentials(

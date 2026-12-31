@@ -173,6 +173,7 @@ def test_rust_load_setting(
         plmonkeypatch.setattr(polars_iceberg, "_polars_io_plugin_ids", ids)
     elif plugin is None:
         plmonkeypatch.setitem(sys.modules, "polars_iceberg", None)
+    plmonkeypatch.setattr("polars.io.iceberg._plugin._logged_settings", None)
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     capfd.readouterr()
 
@@ -187,6 +188,7 @@ def test_rust_load_setting(
     assert [line for line in err.splitlines() if "load: " in line] == [
         f"IcebergScanResolver: to_dataset_scan(): {expect}"
     ]
+    assert err.count("iceberg settings: ") == 1
 
 
 def test_rust_load_scope(

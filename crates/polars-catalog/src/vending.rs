@@ -1,4 +1,6 @@
 //! Storage keys in the answer of a catalog on a table.
+use std::collections::BTreeMap;
+
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_io::cloud::CloudType;
 use polars_io::cloud::vended::{
@@ -43,51 +45,27 @@ impl TableKeys {
         if cloud == CloudType::File && !is_unknown {
             return Ok(None);
         }
-        // OneLake names `https://` for `abfss` files, and the account in the name of the key.
-        let is_account = |prefix: &str| {
-            let Some(prefix) = prefix.strip_prefix("https://") else {
-                return false;
-            };
-            let (host, path) = prefix.split_once('/').unwrap_or((prefix, ""));
-            let is_own = azure_host_of(location).map(account_of) == Some(account_of(host));
-            prefix.is_empty() || is_own && is_below(&azure_path_of(location), path)
-        };
-        let directory = format!("{}/", location.trim_end_matches('/'));
-        let entries = vended;
-        let mut vended: Vec<(&str, &Properties)> = (vended.iter())
-            .filter_map(|entry| {
-                let prefix = entry.prefix.as_deref().unwrap_or_default();
-                let is_match = prefix.is_empty()
-                    || has_prefix(&directory, prefix)
-                    || cloud == CloudType::Azure && is_account(prefix);
-                is_match.then_some((prefix, entry.config.as_ref()?))
-            })
-            .collect();
-        // Without the scheme, such as `s3a`.
-        let length = |prefix: &str| prefix.split_once(':').map_or(0, |(_, path)| path.len());
-        vended.sort_by_key(|(prefix, _)| std::cmp::Reverse(length(prefix)));
-
-        // The settings are for all locations.
-        let n_vended = vended.len();
-        vended.extend(settings.map(|properties| ("", properties)));
-        for (i, (prefix, properties)) in vended.iter().enumerate() {
+        let directory = directory(location);
+        let sources = sources(location, vended, settings);
+        let n_vended = sources.len() - settings.len();
+        for (i, (prefix, properties)) in sources.iter().enumerate() {
             if let Some(credential) = credential(&cloud, location, properties)? {
                 let prefix =
                     (!prefix.is_empty() && has_prefix(&directory, prefix)).then_some(*prefix);
                 // The endpoint of the table wins over the defaults, also for keys of the defaults.
                 let own = (i < n_vended).then_some(*properties);
-                let mut sources = Vec::from_iter(own);
-                sources.extend(vended.iter().map(|(_, properties)| *properties));
+                let mut settings = Vec::from_iter(own);
+                settings.extend(sources.iter().map(|(_, properties)| *properties));
                 polars_ensure!(
-                    !has_other_store(&cloud, prefix, entries, &sources),
+                    !has_other_store(&cloud, prefix, vended, &settings),
                     ComputeError: "the catalog keeps the files of the table in several stores, which Polars does not support"
                 );
-                return Self::new(&cloud, location, prefix, &sources, credential).map(Some);
+                return Self::new(&cloud, location, prefix, &settings, credential).map(Some);
             }
         }
         let location = without_secrets(location);
         polars_bail!(
-            ComputeError: "the catalog gives no storage credentials that Polars can use for the location of the table, {location}. Use your own with the ATTACH option ACCESS_DELEGATION_MODE 'none'."
+            ComputeError: "the catalog gives no storage credentials that Polars can use for the location of the table, {location}."
         )
     }
 
@@ -172,6 +150,59 @@ fn has_other_store(
         .any(|endpoint| store(Some(endpoint)) != own)
 }
 
+/// The settings for `location`, with the prefix of their files. The first one with a value wins.
+fn sources<'a>(
+    location: &str,
+    vended: &'a [StorageCredential],
+    settings: [&'a Properties; 3],
+) -> Vec<(&'a str, &'a Properties)> {
+    let is_azure = CloudScheme::from_path(location)
+        .is_some_and(|scheme| CloudType::from_cloud_scheme(scheme) == CloudType::Azure);
+    // OneLake names `https://` for `abfss` files, and the account in the name of the key.
+    let is_account = |prefix: &str| {
+        let Some(prefix) = prefix.strip_prefix("https://") else {
+            return false;
+        };
+        let (host, path) = prefix.split_once('/').unwrap_or((prefix, ""));
+        let is_own = azure_host_of(location).map(account_of) == Some(account_of(host));
+        prefix.is_empty() || is_own && is_below(&azure_path_of(location), path)
+    };
+    let directory = directory(location);
+    let mut sources: Vec<(&str, &Properties)> = (vended.iter())
+        .filter_map(|entry| {
+            let prefix = entry.prefix.as_deref().unwrap_or_default();
+            let is_match = prefix.is_empty()
+                || has_prefix(&directory, prefix)
+                || is_azure && is_account(prefix);
+            is_match.then_some((prefix, entry.config.as_ref()?))
+        })
+        .collect();
+    // Without the scheme, such as `s3a`.
+    let length = |prefix: &str| prefix.split_once(':').map_or(0, |(_, path)| path.len());
+    sources.sort_by_key(|(prefix, _)| std::cmp::Reverse(length(prefix)));
+
+    // The settings are for all locations.
+    sources.extend(settings.map(|properties| ("", properties)));
+    sources
+}
+
+/// All settings for the files at `location`, without empty ones.
+pub(crate) fn merge(
+    location: &str,
+    vended: &[StorageCredential],
+    settings: [&Properties; 3],
+) -> BTreeMap<String, String> {
+    (sources(location, vended, settings).into_iter().rev())
+        .flat_map(|(_, properties)| {
+            (properties.keys()).filter_map(|key| Some((key.clone(), value(properties, key)?)))
+        })
+        .collect()
+}
+
+fn directory(location: &str) -> String {
+    format!("{}/", location.trim_end_matches('/'))
+}
+
 /// The account in the host of a file on Azure.
 fn account_of(host: &str) -> String {
     let end = host.find(['.', '/']).unwrap_or(host.len());
@@ -224,9 +255,9 @@ fn credential(
                 return Ok(None);
             };
             let keys = VendedKeys::S3 {
-                key_id: &key_id,
-                secret_key: &secret_key,
-                token: token.as_deref(),
+                key_id,
+                secret_key,
+                token,
             };
             (
                 VendedCredential::new(keys)?,
@@ -249,7 +280,7 @@ fn credential(
             };
             let expiry = "adls.sas-token-expires-at-ms";
             (
-                VendedCredential::new(VendedKeys::Azure { sas: &sas })?,
+                VendedCredential::new(VendedKeys::Azure { sas })?,
                 of_account(expiry).or_else(|| value(expiry)),
             )
         },
@@ -258,7 +289,7 @@ fn credential(
                 return Ok(None);
             };
             (
-                VendedCredential::new(VendedKeys::Google { token: &token })?,
+                VendedCredential::new(VendedKeys::Google { token })?,
                 value("gcs.oauth2.token-expires-at"),
             )
         },

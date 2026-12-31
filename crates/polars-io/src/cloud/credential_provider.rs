@@ -156,7 +156,7 @@ impl PlCredentialProvider {
                 .to_vec()),
             #[cfg(feature = "python")]
             Self::Python(v) => v.stable_cache_key(),
-            Self::Vended(v) => Ok((Arc::as_ptr(v) as usize).to_ne_bytes().to_vec()),
+            Self::Vended(v) => Ok(v.id().to_ne_bytes().to_vec()),
             Self::AutoInit(config) => {
                 // Hashed, as the config can contain a token.
                 let json = serde_json::to_vec(config).map_err(to_compute_err)?;
@@ -505,6 +505,7 @@ enum SerializedCredentialProvider {
     #[cfg(not(feature = "python"))]
     Provider(RequiresPython),
     AutoInit(AutoInitConfig),
+    Vended(super::vended::SerializedVendedStorage),
 }
 
 #[cfg(all(feature = "serde", not(feature = "python")))]
@@ -539,6 +540,8 @@ impl<'de> serde::Deserialize<'de> for PlCredentialProvider {
     where
         D: serde::Deserializer<'de>,
     {
+        use serde::de::Error;
+
         Ok(
             match SerializedCredentialProvider::deserialize(deserializer)? {
                 #[cfg(feature = "python")]
@@ -553,6 +556,9 @@ impl<'de> serde::Deserialize<'de> for PlCredentialProvider {
                 SerializedCredentialProvider::Builder(v)
                 | SerializedCredentialProvider::Provider(v) => match v {},
                 SerializedCredentialProvider::AutoInit(v) => Self::AutoInit(v),
+                SerializedCredentialProvider::Vended(v) => {
+                    Self::Vended(Arc::new(v.into_storage().map_err(D::Error::custom)?))
+                },
             },
         )
     }
@@ -567,8 +573,12 @@ impl serde::Serialize for PlCredentialProvider {
         use serde::ser::Error;
 
         let v = match self {
-            Self::Function(_) | Self::Vended(_) => {
+            Self::Function(_) => {
                 return Err(S::Error::custom(format!("cannot serialize {self:?}")));
+            },
+            Self::Vended(v) => match super::vended::SerializedVendedStorage::new(v) {
+                Some(v) => SerializedCredentialProvider::Vended(v),
+                None => return Err(S::Error::custom(format!("cannot serialize {self:?}"))),
             },
             #[cfg(feature = "python")]
             Self::Python(PythonCredentialProvider::Builder(v)) => {
@@ -603,6 +613,7 @@ impl schemars::JsonSchema for PlCredentialProvider {
             Builder(Vec<u8>),
             Provider(Vec<u8>),
             AutoInit(AutoInitConfig),
+            Vended(crate::cloud::vended::SerializedVendedStorage),
         }
 
         CredentialProviderSchema::json_schema(generator)

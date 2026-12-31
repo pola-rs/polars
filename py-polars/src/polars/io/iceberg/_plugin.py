@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from polars._utils.logging import eprint, verbose
 from polars._utils.wrap import wrap_ldf
@@ -48,8 +48,9 @@ if TYPE_CHECKING:
     import pyiceberg.table
 
     from polars import LazyFrame
-    from polars._plr import PyIcebergTable
+    from polars._plr import PyIcebergCatalogTable, PyIcebergTable
     from polars._typing import RowLineageColumns, StorageOptionsDict
+    from polars.io.iceberg._catalog_resolver import IcebergRestAddress
     from polars.io.iceberg._time_travel import TableVersion
 
 # Python distribution name of the plugin, as used with pip.
@@ -129,21 +130,53 @@ def _planner() -> str | None:
     return planner or None
 
 
-def plugin_loads_tables() -> bool:
-    """Whether the plugin loads tables given as the path of a metadata file."""
-    if _planner() in ("pyiceberg", _PYICEBERG_LOAD):
-        return False
+def why_pyiceberg_loads() -> str | None:
+    """Why PyIceberg loads tables, or None if the plugin does."""
+    if (planner := _planner()) in ("pyiceberg", _PYICEBERG_LOAD):
+        return f"{PLANNER_ENV_VAR}={planner} is set"
 
-    import polars._plr as plr
-
-    if not hasattr(plr, "PyIcebergTable"):
-        return False
     try:
-        plugin_id, _ = _shared_plugin_id(plr._IO_PLUGIN_IDS)
-    # Reported by `use_plugin_planner` or `plugin_scan`.
-    except Exception:
-        return False
-    return _id_version(plugin_id) > 1
+        plugin_id, _ = _shared_plugin_id(_plr()._IO_PLUGIN_IDS)
+    except ModuleNotFoundError:
+        state = "not installed"
+    # Also reported by `use_plugin_planner` or `plugin_scan`.
+    except Exception as e:
+        return str(e)
+    else:
+        if _id_version(plugin_id) > 1:
+            return None
+        state = "too old"
+    version = _MIN_PLUGIN_VERSION["polars.io_plugin.iceberg.v2"]
+    return (
+        f"the {PLUGIN_PACKAGE_NAME} plugin, which loads Iceberg tables, is {state}; "
+        f"`pip install --upgrade '{PLUGIN_PACKAGE_NAME}>={version}'`"
+    )
+
+
+_logged_settings: str | None = None
+
+
+def log_settings() -> None:
+    """Log what decides how tables are loaded: once, and again after a change."""
+    global _logged_settings
+
+    from polars.io.iceberg import _catalog_resolver as resolvers
+
+    try:
+        plugin, _ = _shared_plugin_id(_plr()._IO_PLUGIN_IDS)
+    except Exception as e:
+        plugin = type(e).__name__
+    reason = why_pyiceberg_loads()
+    settings = (
+        f"iceberg settings: plugin: {plugin}, "
+        f"{PLANNER_ENV_VAR}: {_planner() or 'unset'}, "
+        f"REST resolver: {resolvers.ICEBERG_REST_RESOLVER is not None}, "
+        f"catalog resolver: {resolvers.ICEBERG_CATALOG_RESOLVER is not None}, "
+        f"tables without PyIceberg: {'yes' if reason is None else f'no, {reason}'}"
+    )
+    if settings != _logged_settings:
+        _logged_settings = settings
+        eprint(settings)
 
 
 def plugin_plans_schema_ids() -> bool:
@@ -173,8 +206,58 @@ class LoadedRefusal(NotImplementedError):
         self.metadata_bytes = metadata_bytes
 
 
+def load_catalog_table(
+    catalog_name: str,
+    address: IcebergRestAddress | None,
+    identifier: str | tuple[str, ...],
+) -> PyIcebergCatalogTable:
+    """Ask the catalog of a REST address for a table."""
+    if address is None:
+        msg = f"the Iceberg catalog {catalog_name!r} has no REST address any more"
+        raise ComputeError(msg)
+    if verbose():
+        eprint(f"load_catalog_table: {identifier!r} of catalog {catalog_name!r}")
+    parts = identifier.split(".") if isinstance(identifier, str) else [*identifier]
+    table: PyIcebergCatalogTable = _plr().PyIcebergCatalogTable(
+        catalog_name, address, parts
+    )
+    return table
+
+
+# Object store options that the storage of a catalog table with credentials has.
+_VENDED_OPTIONS: Final = frozenset(
+    (
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_session_token",
+        "aws_region",
+        "aws_endpoint_url",
+        "azure_storage_sas_key",
+        # The URL of a file names the account.
+        "azure_storage_account_name",
+        "bearer_token",
+    )
+)
+
+
+def _refuse_catalog_table(table: PyIcebergCatalogTable) -> None:
+    """Raise `NotImplementedError` if PyIceberg has to read a table of a catalog."""
+    if (reason := table.refusal()) is not None:
+        raise NotImplementedError(reason)
+    properties = table.storage_properties()
+    file_io = properties.get(_IO_IMPL)
+    if file_io is not None and file_io not in _BUILTIN_FILE_IO_CLASSES:
+        msg = f"iceberg: unsupported: custom PyIceberg FileIO ({file_io})"
+        raise NotImplementedError(msg)
+    options = _catalog_storage_options(properties, table.location())
+    used = _VENDED_OPTIONS if table.has_credentials() else frozenset()
+    if unused := sorted(options.keys() - used):
+        msg = f"iceberg: unsupported: storage settings of the catalog: {unused}"
+        raise NotImplementedError(msg)
+
+
 def open_table(
-    metadata_location: str,
+    source: str | PyIcebergCatalogTable,
     *,
     snapshot_id: int | None,
     schema_id: int | None,
@@ -184,7 +267,8 @@ def open_table(
     """
     Load the table of a metadata file with the plugin. None if the plugin is broken.
 
-    The snapshot is `snapshot_id` read with schema `schema_id`, or the one of a `ref`
+    `source` is the location of the file, or the table as its catalog gave it. The
+    snapshot is `snapshot_id` read with schema `schema_id`, or the one of a `ref`
     or `timestamp` version. Raises `NotImplementedError` if PyIceberg has to load it.
     """
     if snapshot_id is not None and not -(2**63) <= snapshot_id < 2**63:
@@ -201,31 +285,55 @@ def open_table(
     assert kind in (None, "ref", "timestamp")
     timestamp = value if kind == "timestamp" else None
     assert timestamp is None or isinstance(timestamp, int)
-    table = plr.PyIcebergTable(
-        capsule,
-        metadata_location=metadata_location,
-        snapshot_id=snapshot_id,
-        schema_id=schema_id,
-        ref=str(value) if kind == "ref" else None,
-        timestamp=timestamp,
-        **table_storage(metadata_location, user_storage_options),
-    )
+    pin = {
+        "snapshot_id": snapshot_id,
+        "schema_id": schema_id,
+        "ref": str(value) if kind == "ref" else None,
+        "timestamp": timestamp,
+    }
+    if not isinstance(source, str):
+        _refuse_catalog_table(source)
+    storage = table_storage(source, user_storage_options)
+    if isinstance(source, str):
+        location = source
+        table = plr.PyIcebergTable(
+            capsule, metadata_location=location, **pin, **storage
+        )
+    else:
+        location = source.location()
+        table = plr.PyIcebergTable.of_catalog(capsule, source, **pin, **storage)
 
     # PyIceberg also configures storage from the table's own properties.
     user, own = user_storage_options or {}, table.properties()
     if own.get(_IO_IMPL) or (
-        _storage_options(user, metadata_location, user_storage_options)
-        != _storage_options({**user, **own}, metadata_location, user_storage_options)
+        _storage_options(user, location, user_storage_options)
+        != _storage_options({**user, **own}, location, user_storage_options)
     ):
         msg = "iceberg: unsupported: storage settings in the table properties"
+        if not isinstance(source, str):
+            raise NotImplementedError(msg)
         raise LoadedRefusal(msg, table.metadata_bytes())
     return table
 
 
 def table_storage(
-    metadata_location: str, user_storage_options: StorageOptionsDict | None
+    source: str | PyIcebergCatalogTable,
+    user_storage_options: StorageOptionsDict | None,
 ) -> dict[str, Any]:
     """Storage and cache arguments of `PyIcebergTable`, from the current environment."""
+    if isinstance(source, str):
+        metadata_location = source
+    elif source.has_credentials():
+        # The table has its storage. Files read with these credentials are not cached.
+        return {
+            "storage_options": None,
+            "credential_provider": None,
+            "metadata_cache": None,
+            "metadata_cache_scope": None,
+        }
+    else:
+        # The catalog may give no metadata location.
+        metadata_location = source.location()
     storage_options = _storage_options(
         user_storage_options or {}, metadata_location, user_storage_options
     )
