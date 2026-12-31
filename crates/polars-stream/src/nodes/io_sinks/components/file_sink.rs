@@ -1,4 +1,4 @@
-use polars_async::executor::AbortOnDropHandle;
+use polars_async::executor::{AbortOnDropHandle, JoinHandle};
 use polars_async::primitives::connector;
 use polars_error::PolarsResult;
 
@@ -49,12 +49,14 @@ impl FileSinkTaskData {
     }
 
     /// Signals to the writer to close, and returns its task handle.
-    pub fn close(self) -> AbortOnDropHandle<PolarsResult<FileSinkPermit>> {
+    ///
+    /// The writer finishes the file even if the handle is dropped, e.g. because the query fails.
+    pub fn close(self) -> JoinHandle<PolarsResult<FileSinkPermit>> {
         if let Some(path_info_entry) = self.path_info_entry {
             path_info_entry.set_num_rows(self.sent_rows);
         }
 
         self.finish_tx.send();
-        self.task_handle
+        self.task_handle.detach()
     }
 }

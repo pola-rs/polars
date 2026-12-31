@@ -1068,11 +1068,12 @@ def test_sink_failed_query_stops_writing_30305(
     assert file.writes == writes
 
 
-def fail_after(event: threading.Event) -> pl.LazyFrame:
-    """Sink that fails its query after the event is set."""
+def fail_after(event: threading.Event, delay: float = 0) -> pl.LazyFrame:
+    """Sink that fails its query some seconds after the event is set."""
 
     def fail(_: pl.DataFrame) -> pl.DataFrame:
         assert event.wait(timeout=10)
+        time.sleep(delay)
         msg = "expected"
         raise InvalidOperationError(msg)
 
@@ -1101,6 +1102,31 @@ def test_sink_failed_query_waits_for_file_provider(tmp_path: Path) -> None:
     retried.lazy().sink_csv(path)
     assert opened.wait(timeout=10)
     assert_frame_equal(pl.read_csv(path), retried)
+
+
+@pytest.mark.parametrize(("scan", "sink"), SINKS)
+@pytest.mark.write_disk
+def test_sink_failed_query_finishes_closed_file(
+    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, scan: Any, sink: Any
+) -> None:
+    # The first file is closed to open the second one. The query fails while it waits
+    # for that.
+    plmonkeypatch.setenv("POLARS_MAX_OPEN_SINKS", "1")
+    opening = threading.Event()
+
+    def get_path_slowly(args: Any) -> str:
+        opening.set()
+        time.sleep(0.4)
+        return str(args.index_in_partition)
+
+    df = pl.DataFrame({"x": [1, 2]})
+    target = pl.PartitionBy(
+        tmp_path, file_path_provider=get_path_slowly, max_rows_per_file=1
+    )
+    with pytest.raises(InvalidOperationError, match="expected"):
+        pl.collect_all([sink(df.lazy(), target, lazy=True), fail_after(opening, 0.2)])
+
+    assert_frame_equal(scan(tmp_path / "0").collect(), df[:1])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="can't send SIGINT to itself")
