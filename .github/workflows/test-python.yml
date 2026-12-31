@@ -166,6 +166,7 @@ jobs:
       - name: Test the polars_delta wheel
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14' && matrix.ideal_morsel_size == 100000 && !matrix.variant
         run: |
+          python ../.github/scripts/smoke_test_polars_delta.py --without-wheel
           maturin build --locked --manifest-path polars-delta/Cargo.toml --compatibility linux --out "$RUNNER_TEMP/polars-delta-wheel"
           uv pip install --no-deps "$RUNNER_TEMP"/polars-delta-wheel/*.whl
           python ../.github/scripts/smoke_test_polars_delta.py

@@ -175,6 +175,11 @@ jobs:
       - name: Test pyo3-polars and bigidx
         run: cargo check -p pyo3-polars --no-default-features --features pyo3-polars/derive,polars/bigidx
 
+      - name: Check polars-python cloud without database
+        run: >-
+          cargo check --locked -p polars-python --no-default-features
+          --features cloud,streaming,parquet,json,dtypes,operations,pymethods,regex
+
   check-dsl-schema:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
