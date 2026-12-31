@@ -397,7 +397,8 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     ctxt.expr_arena,
                     &input_schema,
                     ctxt.opt_flags,
-                ),
+                )
+                .with_input(input, ctxt.lp_arena),
             )?;
 
             // Gated on `simplify_expr` so the rewrite can be disabled for
@@ -483,7 +484,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
         } => {
             let input = to_alp_impl(owned(input), ctxt).context(failed_here!(select))?;
             let input_schema = ctxt.lp_arena.get(input).schema(ctxt.lp_arena);
-            let (exprs, schema) = prepare_projection(expr, &input_schema, ctxt.opt_flags)
+            let (exprs, mut schema) = prepare_projection(expr, &input_schema, ctxt.opt_flags)
                 .context(failed_here!(select))?;
 
             if exprs.is_empty() {
@@ -504,8 +505,10 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     ctxt.expr_arena,
                     &input_schema,
                     ctxt.opt_flags,
-                ),
+                )
+                .with_input(input, ctxt.lp_arena),
             )?;
+            resolve_dtypes(&mut schema, &eirs, &input_schema, ctxt.expr_arena)?;
             ctxt.conversion_optimizer
                 .fill_scratch(&eirs, ctxt.expr_arena);
 
@@ -1659,7 +1662,8 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                         ctxt.expr_arena,
                         &input_schema,
                         ctxt.opt_flags,
-                    );
+                    )
+                    .with_input(input, ctxt.lp_arena);
 
                     let partition_strategy = match partition_strategy {
                         PartitionStrategy::Keyed {
@@ -1873,7 +1877,8 @@ fn resolve_with_columns(
 
     let eirs = to_expr_irs(
         &exprs,
-        &mut ExprToIRContext::new_with_opt_eager(expr_arena, &input_schema, opt_flags),
+        &mut ExprToIRContext::new_with_opt_eager(expr_arena, &input_schema, opt_flags)
+            .with_input(input, lp_arena),
     )?;
     for eir in eirs.iter() {
         let field = eir.field(&input_schema, expr_arena)?;
@@ -1892,6 +1897,20 @@ fn resolve_with_columns(
     }
 
     Ok((eirs, Arc::new(output_schema)))
+}
+
+/// Sets the dtypes of `exprs` in their output `schema`, which can depend on the plan below.
+fn resolve_dtypes(
+    schema: &mut Schema,
+    exprs: &[ExprIR],
+    input_schema: &Schema,
+    expr_arena: &Arena<AExpr>,
+) -> PolarsResult<()> {
+    for e in exprs {
+        let dtype = e.dtype(input_schema, expr_arena)?.clone();
+        schema.with_column(e.output_name().clone(), dtype.materialize_unknown(true)?);
+    }
+    Ok(())
 }
 
 fn resolve_group_by(
@@ -1946,14 +1965,17 @@ fn resolve_group_by(
     }
     let keys = to_expr_irs(
         &keys,
-        &mut ExprToIRContext::new_with_opt_eager(expr_arena, input_schema, opt_flags),
+        &mut ExprToIRContext::new_with_opt_eager(expr_arena, input_schema, opt_flags)
+            .with_input(input, lp_arena),
     )?;
+    resolve_dtypes(&mut output_schema, &keys, input_schema, expr_arena)?;
 
     // Add aggregation column(s)
     let aggs = rewrite_projections(aggs, &key_names, input_schema, opt_flags)?;
     let mut aggs = to_expr_irs(
         &aggs,
-        &mut ExprToIRContext::new_with_opt_eager(expr_arena, input_schema, opt_flags),
+        &mut ExprToIRContext::new_with_opt_eager(expr_arena, input_schema, opt_flags)
+            .with_input(input, lp_arena),
     )?;
     utils::validate_expressions(&keys, expr_arena, input_schema, "group by")?;
     utils::validate_expressions(&aggs, expr_arena, input_schema, "group by")?;

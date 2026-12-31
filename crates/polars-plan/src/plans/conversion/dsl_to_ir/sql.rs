@@ -586,7 +586,14 @@ fn decimal_arith(
             SqlBinaryOp::Div => DecimalArithOp::Div,
             _ => unreachable!(),
         };
-        let scale = op.sql_scale(left, right);
+        let scale = op.sql_scale(left, right, || reads_quotient(e, ctx));
+        // Without the plan, a column can be a quotient whose products have fewer decimals.
+        polars_ensure!(
+            scale <= max_prec || ctx.input.is_none(),
+            InvalidOperation: "numeric value out of range: multiplication result scale {} exceeds {}",
+            scale, max_prec
+        );
+        let scale = scale.min(max_prec);
         Ok(Some(IRFunctionExpr::DecimalArith { op, scale }))
     }
     #[cfg(not(feature = "dtype-decimal"))]
@@ -594,4 +601,97 @@ fn decimal_arith(
         let _ = (op, e, ctx);
         Ok(None)
     }
+}
+
+/// Whether the value of any of `exprs` is computed from an SQL decimal quotient, also one that an
+/// earlier plan node computes.
+#[cfg(feature = "dtype-decimal")]
+fn reads_quotient(exprs: &[ExprIR], ctx: &ExprToIRContext) -> bool {
+    let plan_node = ctx.input.map(|(node, _)| node);
+    let mut stack: Vec<_> = exprs.iter().map(|e| (e.node(), plan_node)).collect();
+    let mut columns = Vec::new();
+    let mut seen = PlIndexSet::new();
+    let mut inputs = Vec::new();
+    while let Some((node, plan_node)) = stack.pop() {
+        match ctx.arena.get(node) {
+            AExpr::Function {
+                function:
+                    IRFunctionExpr::DecimalArith {
+                        op: DecimalArithOp::Div,
+                        ..
+                    },
+                ..
+            } => return true,
+            AExpr::Column(name) => columns.extend(plan_node.map(|n| (n, name.clone()))),
+            // The other inputs only select or order the values.
+            AExpr::Ternary { truthy, falsy, .. } => inputs.extend([*truthy, *falsy]),
+            AExpr::Filter { input: value, .. }
+            | AExpr::Slice { input: value, .. }
+            | AExpr::Gather { expr: value, .. }
+            | AExpr::SortBy { expr: value, .. }
+            | AExpr::Over {
+                function: value, ..
+            } => inputs.push(*value),
+            ae => ae.children_rev(&mut inputs),
+        }
+        stack.extend(inputs.drain(..).map(|n| (n, plan_node)));
+
+        let Some((_, lp_arena)) = ctx.input else {
+            continue;
+        };
+        while let Some((plan_node, name)) = columns.pop() {
+            if !seen.insert((plan_node, name.clone())) {
+                continue;
+            }
+            let ir = lp_arena.get(plan_node);
+            let computed = match ir {
+                IR::Select { input, expr, .. } => Some((*input, expr.as_slice(), [].as_slice())),
+                IR::HStack { input, exprs, .. } | IR::Window { input, exprs, .. } => {
+                    Some((*input, exprs.as_slice(), [].as_slice()))
+                },
+                IR::GroupBy {
+                    input, keys, aggs, ..
+                } => Some((*input, keys.as_slice(), aggs.as_slice())),
+                _ => None,
+            };
+            if let Some((input, a, b)) = computed
+                && let Some(e) = a.iter().chain(b).find(|e| *e.output_name() == name)
+            {
+                stack.push((e.node(), Some(input)));
+                continue;
+            }
+            let has_column = |node: Node, name: &str| {
+                let schema = lp_arena.get(node).schema(lp_arena);
+                schema.contains(name)
+            };
+            if let IR::Join {
+                input_left,
+                input_right,
+                schema,
+                options,
+            } = ir
+            {
+                let suffix = options.args.suffix();
+                let in_left = has_column(*input_left, &name);
+                if in_left {
+                    columns.push((*input_left, name.clone()));
+                }
+                if has_column(*input_right, &name) {
+                    // Without a suffixed column, `name` holds the values of both sides.
+                    if !in_left || !schema.contains(&format_pl_smallstr!("{name}{suffix}")) {
+                        columns.push((*input_right, name));
+                    }
+                } else if !in_left && let Some(name) = name.strip_suffix(suffix.as_str()) {
+                    columns.push((*input_right, name.into()));
+                }
+                continue;
+            }
+            for input in ir.inputs() {
+                if has_column(input, &name) {
+                    columns.push((input, name.clone()));
+                }
+            }
+        }
+    }
+    false
 }

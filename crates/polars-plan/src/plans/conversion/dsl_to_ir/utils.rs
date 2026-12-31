@@ -30,7 +30,8 @@ pub(super) fn expand_expressions(
     let exprs = rewrite_projections(exprs, &Default::default(), &schema, opt_flags)?;
     to_expr_irs(
         &exprs,
-        &mut ExprToIRContext::new_with_opt_eager(expr_arena, &schema, opt_flags),
+        &mut ExprToIRContext::new_with_opt_eager(expr_arena, &schema, opt_flags)
+            .with_input(input, lp_arena),
     )
 }
 

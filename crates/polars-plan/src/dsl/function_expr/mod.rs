@@ -109,21 +109,28 @@ impl DecimalArithOp {
 
     /// The scale of the SQL result, given the `(precision, scale)` of the operands.
     ///
-    /// A quotient has at least 16 decimals. A product is exact, unless an operand has that
-    /// many decimals and the digits may not fit. It then keeps the larger scale.
-    pub fn sql_scale(self, left: (usize, usize), right: (usize, usize)) -> usize {
+    /// A quotient has at least 16 decimals. A product is exact, unless an operand
+    /// `reads_quotient` with that many decimals and the digits may not fit. It then keeps the
+    /// larger scale.
+    pub fn sql_scale(
+        self,
+        left: (usize, usize),
+        right: (usize, usize),
+        reads_quotient: impl FnOnce() -> bool,
+    ) -> usize {
         const DIV_SCALE: usize = 16;
         let ((p1, s1), (p2, s2)) = (left, right);
+        let max_scale = s1.max(s2);
         match self {
             Self::Div => s1.max(DIV_SCALE),
-            Self::Mul => {
-                let max_scale = s1.max(s2);
-                if max_scale < DIV_SCALE || p1 + p2 <= polars_compute::decimal::DEC128_MAX_PREC {
-                    s1 + s2
-                } else {
-                    max_scale
-                }
+            Self::Mul
+                if max_scale >= DIV_SCALE
+                    && p1 + p2 > polars_compute::decimal::DEC128_MAX_PREC
+                    && reads_quotient() =>
+            {
+                max_scale
             },
+            Self::Mul => s1 + s2,
         }
     }
 }
