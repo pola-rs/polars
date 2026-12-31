@@ -551,6 +551,21 @@ impl NodeStats {
         }
     }
 
+    /// Whether the rows of `self` that match nothing in `right` can be estimated.
+    ///
+    /// Without statistics to size the domain of `key`, [`key_domain`] takes every row
+    /// to have a match.
+    pub(crate) fn can_estimate_unmatched(
+        &self,
+        key: &PlSmallStr,
+        right: &NodeStats,
+        right_key: Option<&PlSmallStr>,
+    ) -> bool {
+        self.int_domain(key).is_some()
+            || (self.distinct_count_key(key).is_some()
+                && right_key.is_some_and(|name| right.distinct_count_key(name).is_some()))
+    }
+
     /// Distinct combinations of `keys`, or `None` unless every one is known.
     ///
     /// The product assumes the keys are independent, which is an upper bound; the
