@@ -9,7 +9,7 @@ from polars._utils.unstable import issue_unstable_warning
 from polars._utils.various import is_path_or_str_sequence, normalize_filepath
 from polars._utils.wrap import wrap_ldf
 from polars.datatypes import N_INFER_DEFAULT
-from polars.io._utils import parse_row_index_args
+from polars.io._utils import parse_row_index_args, parse_schema_definition
 from polars.io.cloud.credential_provider._builder import (
     _init_credential_provider_builder,
 )
@@ -77,16 +77,9 @@ def read_ndjson(
         that have a `read()` method, such as a file handler like the builtin `open`
         function, or a `BytesIO` instance). For file-like objects, the stream position
         may not be updated accordingly after reading.
-    schema : Sequence of str, (str,DataType) pairs, or a {str:DataType,} dict
-        The DataFrame schema may be declared in several ways:
-
-        * As a dict of {name:type} pairs; if type is None, it will be auto-inferred.
-        * As a list of column names; in this case types are automatically inferred.
-        * As a list of (name,type) pairs; this is equivalent to the dictionary form.
-
-        If you supply a list of column names that does not match the names in the
-        underlying data, the names given here will overwrite them. The number
-        of names given in the schema should match the underlying data dimensions.
+    schema : (str,DataType) pairs, or a {str:DataType,} dict
+        The DataFrame schema may be declared either as a dict of {name:type}
+        pairs, or as a list of (name,type) pairs; both forms are equivalent.
         Keys outside this schema are ignored, unless `extra_columns="raise"`.
     schema_overrides : dict, default None
         Support type specification or override of one or more columns; note that
@@ -282,16 +275,9 @@ def scan_ndjson(
     ----------
     source
         Path to a file.
-    schema : Sequence of str, (str,DataType) pairs, or a {str:DataType,} dict
-        The DataFrame schema may be declared in several ways:
-
-        * As a dict of {name:type} pairs; if type is None, it will be auto-inferred.
-        * As a list of column names; in this case types are automatically inferred.
-        * As a list of (name,type) pairs; this is equivalent to the dictionary form.
-
-        If you supply a list of column names that does not match the names in the
-        underlying data, the names given here will overwrite them. The number
-        of names given in the schema should match the underlying data dimensions.
+    schema : (str,DataType) pairs, or a {str:DataType,} dict
+        The DataFrame schema may be declared either as a dict of {name:type}
+        pairs, or as a list of (name,type) pairs; both forms are equivalent.
         Keys outside this schema are ignored, unless `extra_columns="raise"`.
     schema_overrides : dict, default None
         Support type specification or override of one or more columns; note that
@@ -394,8 +380,8 @@ def scan_ndjson(
         source,
         sources,
         infer_schema_length=infer_schema_length,
-        schema=schema,
-        schema_overrides=schema_overrides,
+        schema=parse_schema_definition(schema),
+        schema_overrides=parse_schema_definition(schema_overrides),
         batch_size=batch_size,
         n_rows=n_rows,
         low_memory=low_memory,

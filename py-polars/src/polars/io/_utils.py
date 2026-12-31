@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import glob
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from contextlib import AbstractContextManager as ContextManager
 
-    from polars._typing import PolarsDataType, StorageOptionsDict
+    from polars._typing import PolarsDataType, SchemaDefinition, StorageOptionsDict
 
 
 def null_count_dtype(dtype: PolarsDataType) -> PolarsDataType:
@@ -97,6 +97,35 @@ def parse_row_index_args(
         return None
     else:
         return (row_index_name, row_index_offset)
+
+
+def parse_schema_definition(
+    schema: SchemaDefinition | None,
+) -> Mapping[str, Any] | None:
+    """Normalize a schema definition to a mapping for the Rust readers.
+
+    The documented ``SchemaDefinition`` type also allows a sequence of
+    ``(name, dtype)`` pairs, equivalent to the mapping form, but the Rust
+    readers only accept a mapping. Convert the pairs form here so both
+    spellings behave identically.
+    """
+    if schema is None or isinstance(schema, Mapping):
+        return schema
+
+    normalized: dict[str, Any] = {}
+    for item in schema:
+        if isinstance(item, str) or not isinstance(item, Sequence) or len(item) != 2:
+            msg = (
+                "schema should be a mapping of {name: dtype} pairs or a "
+                f"sequence of (name, dtype) pairs, got {item!r}"
+            )
+            raise TypeError(msg)
+        name, dtype = item
+        if name in normalized:
+            msg = f"schema contains duplicate column name {name!r}"
+            raise ValueError(msg)
+        normalized[name] = dtype
+    return normalized
 
 
 @overload
