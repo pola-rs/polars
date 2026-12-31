@@ -6,6 +6,8 @@ mod boolean_to;
 #[cfg(feature = "dtype-decimal")]
 mod decimal_to;
 mod dictionary_to;
+#[cfg(feature = "dtype-f16")]
+mod f16;
 mod primitive_to;
 mod utf8_to;
 
@@ -22,6 +24,8 @@ pub mod temporal;
 use binview_to::{binview_to_dictionary, utf8view_to_dictionary, view_to_binary};
 pub use binview_to::{binview_to_fixed_size_list_dyn, binview_to_primitive_dyn};
 use dictionary_to::*;
+#[cfg(feature = "dtype-f16")]
+use f16::{cast_f16_to_f32_dyn, cast_f16_to_f64_dyn, cast_f32_to_f16_dyn};
 use polars_arrow::array::*;
 use polars_arrow::datatypes::*;
 use polars_arrow::match_integer_type;
@@ -951,9 +955,9 @@ pub fn cast(
         #[cfg(all(feature = "dtype-f16", feature = "dtype-i128"))]
         (Float16, Int128) => primitive_to_primitive_dyn::<pf16, i128>(array, to_type, options),
         #[cfg(feature = "dtype-f16")]
-        (Float16, Float32) => primitive_to_primitive_dyn::<pf16, f32>(array, to_type, as_options),
+        (Float16, Float32) => cast_f16_to_f32_dyn(array, to_type),
         #[cfg(feature = "dtype-f16")]
-        (Float16, Float64) => primitive_to_primitive_dyn::<pf16, f64>(array, to_type, as_options),
+        (Float16, Float64) => cast_f16_to_f64_dyn(array, to_type),
         #[cfg(all(feature = "dtype-f16", feature = "dtype-decimal"))]
         (Float16, Decimal(p, s)) => float_to_decimal_dyn::<pf16>(array, *p, *s),
 
@@ -970,7 +974,7 @@ pub fn cast(
         #[cfg(feature = "dtype-i128")]
         (Float32, Int128) => primitive_to_primitive_dyn::<f32, i128>(array, to_type, options),
         #[cfg(feature = "dtype-f16")]
-        (Float32, Float16) => primitive_to_primitive_dyn::<f32, pf16>(array, to_type, as_options),
+        (Float32, Float16) => cast_f32_to_f16_dyn(array, to_type),
         (Float32, Float64) => primitive_to_primitive_dyn::<f32, f64>(array, to_type, as_options),
         #[cfg(feature = "dtype-decimal")]
         (Float32, Decimal(p, s)) => float_to_decimal_dyn::<f32>(array, *p, *s),
