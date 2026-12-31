@@ -12327,17 +12327,201 @@ def test_plan_call_nothing_to_compact(
     assert unreferenced_parquet_files(lake, "tpch", table) == set()
 
 
+def expired_table(lake: CountingCatalog) -> str:
+    """A `CALL` that expires the two older of the three snapshots of `lineitem`."""
+    ctx = lake_ctx(lake)
+    ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
+    # Copy-on-write: the file of rows 1 and 2 is replaced.
+    ctx.execute("DELETE FROM lineitem WHERE k = 1")
+    return f"CALL lake.system.expire_snapshots('tpch.lineitem', older_than => {LATER})"
+
+
+@pytest.mark.write_disk
+def test_plan_call_expire_snapshots(
+    lake_by_name: CountingCatalog, tmp_path: Path
+) -> None:
+    lake = lake_by_name
+    call = expired_table(lake)
+    old = snapshot_ids(lake, "tpch", "lineitem")
+    files = table_files(tmp_path, "tpch", "lineitem")
+    before = lake.load_table(("tpch", "lineitem")).metadata
+
+    # the sink writes no files, only its commit does something
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+    assert not state.grouped_commit
+    assert sinked == []
+    assert lake.load_table(("tpch", "lineitem")).metadata == before
+    assert table_files(tmp_path, "tpch", "lineitem") == files
+
+    again = pickle.loads(pickle.dumps(state))
+    state.commit(sinked)
+    assert snapshot_ids(lake, "tpch", "lineitem") == old[-1:]
+    assert len(files - table_files(tmp_path, "tpch", "lineitem")) == 1
+    assert table_rows(lake, "tpch", "lineitem") == [(2, "b"), (3, "c")]
+    # an expiry commits no snapshot
+    assert state.committed_snapshot_id() is None
+    after = lake.load_table(("tpch", "lineitem")).metadata
+
+    # the answer to the first commit was lost, so it is sent again
+    again.commit(sinked)
+    assert lake.load_table(("tpch", "lineitem")).metadata == after
+
+
+@pytest.mark.write_disk
+def test_plan_call_expire_snapshots_sent_again_after_no_file_was_deleted(
+    lake_by_name: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import polars.io.iceberg._maintenance as maintenance
+
+    lake = lake_by_name
+    call = expired_table(lake)
+    files = table_files(tmp_path, "tpch", "lineitem")
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+    again = pickle.loads(pickle.dumps(state))
+
+    def cut_off(*args: Any, **kwargs: Any) -> Any:
+        msg = "cut off"
+        raise RuntimeError(msg)
+
+    # the first commit expires the snapshots, and ends before it deletes their files
+    with monkeypatch.context() as m:
+        m.setattr(maintenance, "_delete_expired_files", cut_off)
+        with pytest.raises(RuntimeError, match="cut off"):
+            state.commit(sinked)
+    expired = lake.load_table(("tpch", "lineitem")).metadata
+    assert len(expired.snapshots) == 1
+
+    # sent again, it has nothing to expire; the files are left as orphans
+    again.commit(sinked)
+    assert lake.load_table(("tpch", "lineitem")).metadata == expired
+    assert table_files(tmp_path, "tpch", "lineitem") == files
+    assert table_rows(lake, "tpch", "lineitem") == [(2, "b"), (3, "c")]
+
+
+@pytest.mark.write_disk
+def test_plan_call_remove_orphan_files(
+    lake_by_name: CountingCatalog, tmp_path: Path
+) -> None:
+    lake = lake_by_name
+    lake_ctx(lake).execute("INSERT INTO lineitem VALUES (3, 'c')")
+    table_dir = tmp_path / "tpch" / "lineitem"
+    kept = set(table_dir.rglob("*"))
+    # A failed run's file.
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    pl.DataFrame({"k": [9]}).write_parquet(stray)
+    aged(stray, *kept)
+    call = "CALL lake.system.remove_orphan_files('tpch.lineitem')"
+
+    # the sink writes no files, only its commit does something
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+    assert not state.grouped_commit
+    assert sinked == []
+    assert stray.exists()
+
+    again = pickle.loads(pickle.dumps(state))
+    state.commit(sinked)
+    assert not stray.exists()
+    assert kept <= set(table_dir.rglob("*"))
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), (3, "c")]
+    assert state.committed_snapshot_id() is None
+
+    # the answer to the first commit was lost, so it is sent again: nothing is left
+    again.commit(sinked)
+    assert kept <= set(table_dir.rglob("*"))
+    assert table_rows(lake, "tpch", "lineitem") == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def refuse_deletes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the storage refuse every delete, as with credentials that cannot delete."""
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+
+    def refuse(self: Any, location: Any) -> None:
+        msg = "AccessDenied"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(PyArrowFileIO, "delete", refuse)
+
+
+@pytest.mark.write_disk
+def test_plan_call_expire_snapshots_fails_if_files_stay(
+    lake_by_name: CountingCatalog, tmp_path: Path
+) -> None:
+    from polars.exceptions import ComputeError
+
+    lake = lake_by_name
+    call = expired_table(lake)
+    files = table_files(tmp_path, "tpch", "lineitem")
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+    again = pickle.loads(pickle.dumps(state))
+
+    # nobody reads the warnings of a commit in another process, nor gets its counts
+    with pytest.MonkeyPatch.context() as m:
+        refuse_deletes(m)
+        with pytest.raises(ComputeError, match="files could not be deleted"):
+            state.commit(sinked)
+    # the snapshots are expired all the same, and their files are orphans now
+    assert len(snapshot_ids(lake, "tpch", "lineitem")) == 1
+    assert table_files(tmp_path, "tpch", "lineitem") == files
+
+    # sent again, there is nothing left to expire
+    again.commit(sinked)
+    assert table_rows(lake, "tpch", "lineitem") == [(2, "b"), (3, "c")]
+
+
+@pytest.mark.write_disk
+def test_plan_call_remove_orphan_files_fails_if_files_stay(
+    lake_by_name: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import polars.io.iceberg._maintenance as maintenance
+    from polars.exceptions import ComputeError
+
+    lake = lake_by_name
+    stray = lineitem_dir(tmp_path, "failed-run", "x.parquet")
+    stray.write_bytes(b"x")
+    aged(stray)
+    call = "CALL lake.system.remove_orphan_files('tpch.lineitem')"
+    [(state, sinked)] = run_apart(call, elsewhere=True)
+    again = pickle.loads(pickle.dumps(state))
+
+    with monkeypatch.context() as m:
+        m.setattr(maintenance, "_delete_listed", lambda *args: False)
+        with pytest.raises(ComputeError, match="1 of them could not be deleted"):
+            state.commit(sinked)
+    assert stray.exists()
+
+    # sent again with storage that deletes, the orphan goes
+    again.commit(sinked)
+    assert not stray.exists()
+
+
 @pytest.mark.write_disk
 def test_plan_call_refused(lake_by_name: CountingCatalog) -> None:
     partitioned_table(lake_by_name)
-    with pytest.raises(NotImplementedError, match="expire_snapshots"):
-        plan_call("CALL lake.system.expire_snapshots('tpch.p')")
+    with pytest.raises(NotImplementedError, match="add_files"):
+        plan_call("CALL lake.system.add_files('tpch.p', 'parquet.`/nowhere`')")
+    # its rows have nowhere to go
+    with pytest.raises(NotImplementedError, match="dry_run"):
+        plan_call("CALL lake.system.remove_orphan_files('tpch.p', dry_run => true)")
     with pytest.raises(SQLInterfaceError, match="expected a CALL"):
         plan_call("DROP TABLE lake.tpch.p")
     # another process could not find this catalog object
     ctx = pl.SQLContext().register_catalog("lake", lake_by_name)
     with pytest.raises(InvalidOperationError, match="not registered by its name"):
         ctx._plan_call("CALL lake.system.rewrite_manifests('tpch.p')")
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("procedure", ["expire_snapshots", "remove_orphan_files"])
+def test_plan_call_refused_without_gc(
+    lake_by_name: CountingCatalog, procedure: str
+) -> None:
+    partitioned_table(lake_by_name)
+    table = lake_by_name.load_table(("tpch", "p"))
+    with table.transaction() as tx:
+        tx.set_properties({"gc.enabled": "false"})
+    # when it is planned, not only when it is committed
+    with pytest.raises(InvalidOperationError, match=r"gc\.enabled is false"):
+        plan_call(f"CALL lake.system.{procedure}('tpch.p')")
 
 
 @pytest.mark.write_disk

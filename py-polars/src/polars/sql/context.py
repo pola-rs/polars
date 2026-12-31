@@ -680,7 +680,9 @@ class SQLContext(Generic[FrameType]):
         )
         from polars.io.iceberg._catalog_resolver import catalog_from
         from polars.io.iceberg._maintenance import (
+            expire_snapshots_sink,
             plan_rewrite_data_files,
+            remove_orphan_files_sink,
             rewrite_manifests_sink,
         )
 
@@ -705,6 +707,20 @@ class SQLContext(Generic[FrameType]):
             return [
                 rewrite_manifests_sink(table, identifier, catalog=name, spec_id=spec_id)
             ]
+        if stmt["procedure"] == "expire_snapshots":
+            args = _expire_snapshots_args(stmt)
+            table = _load_procedure_table(catalog, stmt)
+            return [expire_snapshots_sink(table, identifier, catalog=name, **args)]
+        if stmt["procedure"] == "remove_orphan_files":
+            args = _remove_orphan_files_args(stmt)
+            if stmt["args"].get("dry_run"):
+                msg = (
+                    "CALL remove_orphan_files: `dry_run => true` returns rows, which "
+                    "can't be planned to run elsewhere"
+                )
+                raise NotImplementedError(msg)
+            table = _load_procedure_table(catalog, stmt)
+            return [remove_orphan_files_sink(table, identifier, catalog=name, **args)]
         if stmt["procedure"] != "rewrite_data_files":
             msg = f"CALL {stmt['procedure']} can't be planned to run elsewhere"
             raise NotImplementedError(msg)
@@ -1667,8 +1683,19 @@ def _call_expire_snapshots(
     from polars.datatypes import Int64
     from polars.io.iceberg._maintenance import expire_snapshots
 
-    args = stmt["args"]
     # Checked before loading the table.
+    args = _expire_snapshots_args(stmt)
+    table = _load_procedure_table(catalog, stmt)
+    deleted = expire_snapshots(table, **args, name=stmt["name"])
+    counts = dataclasses.asdict(deleted)
+    return DataFrame(
+        {c: [n] for c, n in counts.items()}, schema=dict.fromkeys(counts, Int64)
+    )
+
+
+def _expire_snapshots_args(stmt: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of `expire_snapshots` for a `CALL` of it, which are checked."""
+    args = stmt["args"]
     retain_last = args.get("retain_last")
     if retain_last is not None and (
         not isinstance(retain_last, int)
@@ -1706,21 +1733,14 @@ def _call_expire_snapshots(
             "yet"
         )
         raise NotImplementedError(msg)
-    table = _load_procedure_table(catalog, stmt)
     # `older_than` arrives as microseconds (UTC); `max_concurrent_deletes` and
     # `stream_results` tune other engines' execution: no effect here.
     older_than_us = args.get("older_than")
-    deleted = expire_snapshots(
-        table,
-        older_than_ms=None if older_than_us is None else older_than_us // 1000,
-        retain_last=retain_last,
-        snapshot_ids=snapshot_ids,
-        name=stmt["name"],
-    )
-    counts = dataclasses.asdict(deleted)
-    return DataFrame(
-        {c: [n] for c, n in counts.items()}, schema=dict.fromkeys(counts, Int64)
-    )
+    return {
+        "older_than_ms": None if older_than_us is None else older_than_us // 1000,
+        "retain_last": retain_last,
+        "snapshot_ids": snapshot_ids,
+    }
 
 
 def _call_remove_orphan_files(
@@ -1729,8 +1749,24 @@ def _call_remove_orphan_files(
     from polars.datatypes import String
     from polars.io.iceberg._maintenance import remove_orphan_files
 
-    args = stmt["args"]
     # Checked before loading the table.
+    args = _remove_orphan_files_args(stmt)
+    table = _load_procedure_table(catalog, stmt)
+    orphans = remove_orphan_files(
+        table, **args, dry_run=stmt["args"].get("dry_run", False), name=stmt["name"]
+    )
+    return DataFrame(
+        {"orphan_file_location": orphans}, schema={"orphan_file_location": String}
+    )
+
+
+def _remove_orphan_files_args(stmt: dict[str, Any]) -> dict[str, Any]:
+    """
+    The arguments of `remove_orphan_files` for a `CALL` of it, which are checked.
+
+    Without `dry_run`, which a call that is planned to run elsewhere refuses.
+    """
+    args = stmt["args"]
     for arg, kind in (
         ("location", str),
         ("dry_run", bool),
@@ -1772,24 +1808,17 @@ def _call_remove_orphan_files(
             f"'IGNORE', found {args['prefix_mismatch_mode']!r}"
         )
         raise SQLInterfaceError(msg)
-    table = _load_procedure_table(catalog, stmt)
     # `older_than` arrives as microseconds (UTC). `max_concurrent_deletes`,
     # `prefix_listing` and `stream_results` tune other engines' execution: no effect
     # here.
     older_than_us = args.get("older_than")
-    orphans = remove_orphan_files(
-        table,
-        older_than_ms=None if older_than_us is None else older_than_us // 1000,
-        location=args.get("location"),
-        dry_run=args.get("dry_run", False),
-        equal_schemes=args.get("equal_schemes", {"s3a,s3n": "s3"}),
-        equal_authorities=args.get("equal_authorities", {}),
-        prefix_mismatch_mode=mode,
-        name=stmt["name"],
-    )
-    return DataFrame(
-        {"orphan_file_location": orphans}, schema={"orphan_file_location": String}
-    )
+    return {
+        "older_than_ms": None if older_than_us is None else older_than_us // 1000,
+        "location": args.get("location"),
+        "equal_schemes": args.get("equal_schemes", {"s3a,s3n": "s3"}),
+        "equal_authorities": args.get("equal_authorities", {}),
+        "prefix_mismatch_mode": mode,
+    }
 
 
 def _rewrite_manifests_spec(stmt: dict[str, Any]) -> int | None:

@@ -907,6 +907,82 @@ def rewrite_manifests_sink(
     return state.attach_sink(LazyFrame())
 
 
+def expire_snapshots_sink(
+    table: pyiceberg.table.Table,
+    identifier: tuple[str, ...],
+    *,
+    catalog: str,
+    older_than_ms: int | None,
+    retain_last: int | None,
+    snapshot_ids: list[int],
+) -> LazyFrame:
+    """
+    A sink that writes nothing, and whose commit is an `expire_snapshots`.
+
+    As `rewrite_manifests_sink`. A table whose snapshots cannot be expired is refused
+    here already, before the engine runs anything.
+    """
+    from polars.io.iceberg._sink import IcebergSinkState, _ExpireSnapshots
+    from polars.lazyframe import LazyFrame
+
+    name = ".".join(identifier)
+    _refuse_without_gc(table.metadata, name)
+    _refuse_refs_loading(table, name)
+    state = IcebergSinkState.new(
+        name,
+        catalog=catalog,
+        replace_files=_ExpireSnapshots(
+            identifier=identifier,
+            older_than_ms=older_than_ms,
+            retain_last=retain_last,
+            snapshot_ids=snapshot_ids,
+        ),
+    )
+    # this process has the table loaded
+    state.table_ = NoPickleOption(table)
+    return state.attach_sink(LazyFrame())
+
+
+def remove_orphan_files_sink(
+    table: pyiceberg.table.Table,
+    identifier: tuple[str, ...],
+    *,
+    catalog: str,
+    older_than_ms: int | None,
+    location: str | None,
+    equal_schemes: dict[str, str],
+    equal_authorities: dict[str, str],
+    prefix_mismatch_mode: str,
+) -> LazyFrame:
+    """
+    A sink that writes nothing, and whose commit is a `remove_orphan_files`.
+
+    As `rewrite_manifests_sink`. A table whose orphan files cannot be removed is
+    refused here already, before the engine runs anything.
+    """
+    from polars.io.iceberg._sink import IcebergSinkState, _RemoveOrphanFiles
+    from polars.lazyframe import LazyFrame
+
+    name = ".".join(identifier)
+    _refuse_without_gc(table.metadata, name, _ORPHANS_REFUSED)
+    _refuse_refs_loading(table, name, _ORPHANS_REFUSED)
+    state = IcebergSinkState.new(
+        name,
+        catalog=catalog,
+        replace_files=_RemoveOrphanFiles(
+            identifier=identifier,
+            older_than_ms=older_than_ms,
+            location=location,
+            equal_schemes=equal_schemes,
+            equal_authorities=equal_authorities,
+            prefix_mismatch_mode=prefix_mismatch_mode,
+        ),
+    )
+    # this process has the table loaded
+    state.table_ = NoPickleOption(table)
+    return state.attach_sink(LazyFrame())
+
+
 def plan_rewrite_data_files(
     table: pyiceberg.table.Table,
     *,
@@ -1334,6 +1410,7 @@ def expire_snapshots(
     retain_last: int | None,
     snapshot_ids: list[int],
     name: str,
+    strict: bool = False,
 ) -> ExpiredFiles:
     """
     Expire snapshots of `table` as Iceberg's `expire_snapshots`, in one commit.
@@ -1342,7 +1419,8 @@ def expire_snapshots(
     `older_than`) or among its newest minimum number (default: `retain_last`). Refs
     older than their maximum ref age go, never `main`. Snapshots no ref reaches are
     kept while newer than `older_than`. `snapshot_ids` are expired too. Then the files
-    only expired snapshots referenced are deleted, and counted.
+    only expired snapshots referenced are deleted, and counted. Files that could not be
+    deleted are a warning, or with `strict` an error: the snapshots stay expired.
     """
     from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
     from pyiceberg.table import TableProperties
@@ -1418,7 +1496,25 @@ def expire_snapshots(
             if attempt == retries or not _expiry_overtaken(current, expiry):
                 raise
             table.refresh()
-    return _delete_expired_files(table, before, expiry.snapshot_ids, name)
+    return _delete_expired_files(
+        table, before, expiry.snapshot_ids, name, strict=strict
+    )
+
+
+def _not_deleted(msg: str, *, strict: bool) -> None:
+    """
+    Report files that a procedure should have deleted, and did not.
+
+    A warning, as the procedure's result says the rest. An error if `strict`: for a
+    caller who gets neither the warning nor the result, such as an engine that runs
+    the procedure as the commit of a sink.
+    """
+    from polars._warnings import issue_warning
+    from polars.exceptions import ComputeError
+
+    if strict:
+        raise ComputeError(msg)
+    issue_warning(msg, UserWarning)
 
 
 def _refuse_without_gc(
@@ -1617,6 +1713,8 @@ def _delete_expired_files(
     before: TableMetadata,
     expired_ids: list[int],
     name: str,
+    *,
+    strict: bool = False,
 ) -> ExpiredFiles:
     """
     Delete the files only snapshots of `expired_ids` referenced, best effort.
@@ -1632,13 +1730,12 @@ def _delete_expired_files(
     from pyiceberg.utils.concurrent import ExecutorFactory
     from pyiceberg.utils.properties import property_as_bool
 
-    from polars._warnings import issue_warning
     from polars.io.iceberg._credentials import renewing_file_io
 
     def keep_files(reason: str) -> ExpiredFiles:
-        issue_warning(
+        _not_deleted(
             f"expired snapshots of table '{name}', but deleted no files: {reason}",
-            UserWarning,
+            strict=strict,
         )
         return ExpiredFiles()
 
@@ -1781,10 +1878,10 @@ def _delete_expired_files(
         deleted_statistics_files_count=delete(sorted(stats.values())),
     )
     if failed:
-        issue_warning(
+        _not_deleted(
             f"expired snapshots of table '{name}', but {failed} of their files could "
             "not be deleted",
-            UserWarning,
+            strict=strict,
         )
     return deleted
 
@@ -1894,15 +1991,16 @@ def remove_orphan_files(
     equal_authorities: dict[str, str],
     prefix_mismatch_mode: str,
     name: str,
+    strict: bool = False,
 ) -> list[str]:
     """
     Delete the files under the table location that the table does not reference.
 
     As Iceberg's `remove_orphan_files`, plus: a directory without referenced files keeps
     its files while one of them is newer than `older_than` (a write still running).
-    Returns the URIs of the orphans, deleted or, with `dry_run`, found.
+    Returns the URIs of the orphans, deleted or, with `dry_run`, found. Orphans that
+    could not be deleted are a warning, or with `strict` an error.
     """
-    from polars._warnings import issue_warning
     from polars.exceptions import InvalidOperationError
     from polars.io.iceberg._credentials import renewing_file_io
 
@@ -1991,10 +2089,10 @@ def remove_orphan_files(
     )
     failed = sum(not done for done in deleted)
     if failed:
-        issue_warning(
+        _not_deleted(
             f"removed orphan files of table '{name}', but {failed} of them could not "
             "be deleted",
-            UserWarning,
+            strict=strict,
         )
     return sorted(f.uri for f in orphans)
 
