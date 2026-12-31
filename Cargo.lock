@@ -3787,9 +3787,18 @@ dependencies = [
  "object_store",
  "polars-io-ext-ffi",
  "polars-io-ext-host",
+ "pyo3",
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "polars-delta-python"
+version = "0.1.0"
+dependencies = [
+ "polars-delta",
+ "pyo3",
 ]
 
 [[package]]

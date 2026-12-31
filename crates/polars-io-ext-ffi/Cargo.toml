@@ -15,7 +15,7 @@ default = []
 # Contracts `polars.io_plugin.iceberg.v1` and `.v2` (`iceberg_v1`, `iceberg_v2`). Features only
 # control what is compiled; they never change a plugin ID or layout.
 iceberg = []
-# Contract `polars.io_plugin.delta.v1` (`delta_v1`).
+# Contract `polars.io_plugin.delta.v2` (`delta_v2`).
 delta = []
 # Contract `polars.io_plugin.file_reader.v1` (`file_reader_v1`).
 file_reader = []
