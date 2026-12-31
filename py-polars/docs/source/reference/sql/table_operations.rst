@@ -166,7 +166,7 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 .. code-block:: sql
 
     ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
-        TYPE iceberg, CATALOG 'default' [, AUTHORIZATION_TYPE 'oauth2']
+        TYPE iceberg, CATALOG '<entry>' [, AUTHORIZATION_TYPE ...] [, ACCESS_DELEGATION_MODE 'none']
     )
     ATTACH [OR REPLACE | IF NOT EXISTS] '<warehouse>' AS <name> (
         TYPE iceberg, URI '<address>'
@@ -176,17 +176,21 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
     )
 
 * ``<warehouse>`` is the name of the warehouse in the catalog, or ``''`` for its default. With
-  ``CATALOG 'default'``, ``''`` takes it from ``POLARS_ICEBERG_REST_WAREHOUSE`` if that is set.
+  ``CATALOG``, ``''`` takes it from the entry, or from ``POLARS_ICEBERG_REST_WAREHOUSE`` for
+  ``'default'``, if set there.
 * ``URI`` is the address of the catalog, before ``/v1/config``.
+* ``CATALOG '<entry>'`` is a catalog of the file ``catalogs.toml`` (see below).
 * ``CATALOG 'default'`` takes the address from ``POLARS_ICEBERG_REST_URI`` and the token, if the catalog
   needs one, from ``POLARS_ICEBERG_REST_TOKEN``. The options ``AUTHORIZATION_TYPE``, ``SIGV4_SERVICE``,
-  ``SIGV4_REGION`` and ``ACCESS_DELEGATION_MODE`` have a variable of this form too.
+  ``SIGV4_REGION`` and ``ACCESS_DELEGATION_MODE`` have a variable of this form too. If
+  ``POLARS_ICEBERG_REST_URI`` is not set, it is the entry ``[default]`` of ``catalogs.toml``, and
+  none of these variables is used.
 * ``TOKEN`` is for development and tests, as other programs may log the SQL text. Polars does not renew it.
 * ``AUTHORIZATION_TYPE 'sigv4'`` signs the requests with the AWS credentials of the environment or your
   profile, for Glue (``SIGV4_SERVICE 'glue'``) and S3 Tables (``'s3tables'``). The catalog
   sees your access key ID and session token, but not the secret key.
-* ``AUTHORIZATION_TYPE 'oauth2'`` gets tokens from a login server and renews them. It needs
-  ``CATALOG 'default'`` and these variables:
+* ``AUTHORIZATION_TYPE 'oauth2'`` gets tokens from a login server and renews them. It needs a
+  ``CATALOG``, with these variables for ``'default'``:
 
   * ``POLARS_ICEBERG_REST_OAUTH2_SERVER_URI``: the address of the login server.
   * ``POLARS_ICEBERG_REST_CLIENT_SECRET``, and ``POLARS_ICEBERG_REST_CLIENT_ID`` if the server needs it.
@@ -195,11 +199,45 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 * Polars reads the tables with the storage credentials that the catalog sends, and renews them. If the
   catalog sends none, or with ``ACCESS_DELEGATION_MODE 'none'``, they come from the environment, as for
   ``read_parquet`` in SQL.
-* Credentials are sent over ``https``, or to this machine. ``POLARS_ICEBERG_REST_ALLOW_HTTP=true`` also
-  allows ``http``. The storage credentials of a catalog on ``http`` may go over ``http`` too.
+* Credentials are sent over ``https``, or to this machine. ``POLARS_ICEBERG_REST_ALLOW_HTTP=true``, or
+  ``allow_http = true`` in the entry of the catalog, also allows ``http`` when set at ``ATTACH``. The
+  storage credentials of a catalog on ``http`` may go over ``http`` too.
 * Attach only catalogs that you trust: a catalog can name any file, also one on this machine.
-* Tables can only be read. Read a snapshot with ``FOR VERSION AS OF <snapshot id>``. Use
-  :meth:`SQLContext.register_catalog` to write.
+* Tables can only be read. Use :meth:`SQLContext.register_catalog` to write.
+* Read another state with ``FOR VERSION AS OF`` a snapshot ID, branch or tag, or
+  ``FOR TIMESTAMP AS OF``, with the rules of ``read_iceberg``.
+* To see a table's history, read ``lake.sales."orders$snapshots"``, or ``$history``, ``$refs`` or
+  ``$metadata_log_entries``. Other metadata tables are not supported yet.
+* :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>` list the catalog.
+
+**catalogs.toml** holds catalogs with their logins, so that no secret is in SQL. Polars reads it at
+``ATTACH`` only: use ``ATTACH OR REPLACE`` after a change.
+It is ``~/.config/polars/catalogs.toml`` on Linux (in ``XDG_CONFIG_HOME``, if set),
+``~/Library/Application Support/polars/catalogs.toml`` on macOS and
+``%LOCALAPPDATA%\polars\catalogs.toml`` on Windows. ``POLARS_CATALOGS_FILE`` names another file, by
+its full path or from ``~``, and turns it off when empty.
+
+.. code-block:: toml
+
+    [prod]
+    uri = "https://catalog.example.com/iceberg"
+    authorization_type = "oauth2"
+    oauth2_server_uri = "https://login.example.com/oauth/tokens"
+    client_id = "my-id"
+    client_secret = { env = "PROD_SECRET" }
+
+    [dev]
+    uri = "http://lakekeeper:8181/catalog"
+    token = "dev-token"
+    allow_http = true
+
+* The keys are the options of ``ATTACH`` in lower case, those shown here, ``oauth2_scope`` and ``warehouse``.
+  Options in SQL win.
+* ``token``, ``client_id`` and ``client_secret`` take a string, or ``{ env = "<variable>" }``.
+* The ``POLARS_ICEBERG_REST_*`` variables are not used for an entry, except ``_ALLOW_HTTP``, which
+  ``allow_http`` replaces.
+* An entry has no storage login. Two entries cannot use two AWS logins.
+* Keep the file private. On Linux and macOS, a file that every user can change is refused.
 
 **Example:**
 
@@ -208,8 +246,11 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
     ATTACH 'demo' AS lake (TYPE iceberg, URI 'http://localhost:8181/catalog')
     SELECT * FROM lake.sales.orders
 
-    ATTACH 'sales' AS prod (TYPE iceberg, CATALOG 'default')
-    SELECT * FROM prod.public.orders
+    ATTACH 'sales' AS main (TYPE iceberg, CATALOG 'default')
+    SELECT * FROM main.public.orders
+
+    ATTACH 'analytics' AS prod (TYPE iceberg, CATALOG 'prod')
+    SELECT * FROM prod.sales.orders
 
     ATTACH '<account number>' AS glue (
         TYPE iceberg, URI 'https://glue.eu-west-1.amazonaws.com/iceberg',
@@ -1113,14 +1154,15 @@ case-insensitive, and so is the pattern.
 
 SHOW SCHEMAS
 ------------
-Lists the schemas (namespaces) of the catalogs attached with
+Lists the schemas (namespaces) of the catalogs attached with :ref:`ATTACH <attach>` or
 :meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
 catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
 unqualified table names resolve to: the ``default_namespace`` of the default catalog, or the
 namespace that :ref:`USE <use>` set.
 
 On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. It is refused
-while a catalog is attached with :ref:`ATTACH <attach>`. Use
+if catalogs are attached both with :ref:`ATTACH <attach>` and with
+:meth:`SQLContext.register_catalog`. Use
 ``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
 nested inside a schema. ``FROM`` works the same as ``IN``.
 

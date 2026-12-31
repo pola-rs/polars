@@ -34,8 +34,9 @@ mod dataset;
 pub use dataset::Dataset;
 mod table_dataset;
 pub use table_dataset::{
-    OpenTableFn, PruningFilterFn, ScanRequest, ScanResponse, TableDataset, TableFormat,
-    TableFormatFns, TableOpenOptions, TableScanProvider, TableVersion,
+    MetadataTableFn, MetadataTableSchemaFn, OpenTableFn, PruningFilterFn, ScanRequest,
+    ScanResponse, TableDataset, TableFormat, TableFormatFns, TableOpenOptions, TableScanProvider,
+    TableVersion,
 };
 #[cfg(feature = "python")]
 pub mod python_delta_dv_provider;

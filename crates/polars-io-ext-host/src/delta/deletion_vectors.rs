@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
+use futures::{StreamExt, stream};
 use object_store::path::Path;
 use polars_arrow::array::Array;
 use polars_arrow::bitmap::Bitmap;
 use polars_core::prelude::{DataFrame, StringChunked};
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err};
+use polars_io::cloud::concurrency::get_inflight_request_budget;
 use polars_io::deletion_vector::{
     DELETION_VECTOR_MAGIC, RoaringPositions, decode_framed_deletion_vector,
     decode_portable_roaring64,
 };
 use polars_utils::aliases::{PlHashMap, PlHashSet};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use super::{DeltaStorage, Plan, PlanError, decode_url_path};
@@ -19,6 +22,7 @@ use crate::storage::{Resolved, TableStorage};
 
 const MAX_MASK_ROWS: usize = 1 << 30;
 const MAX_BATCH_MASK_BYTES: usize = MAX_MASK_ROWS / 8;
+const MAX_BATCH_OBJECT_BYTES: u32 = 128 * 1024 * 1024;
 
 struct MaskSpec {
     output_index: usize,
@@ -254,17 +258,36 @@ impl DeletionVectorReader {
         })
         .await
         .map_err(to_compute_err)??;
-        for StoredGroup { aliases, records } in groups.into_values() {
-            let storage = storage.clone();
-            let bytes = spawn_io_task(local, async move { storage.0.get_checked(&aliases).await })
-                .await
-                .map_err(to_compute_err)??;
+        let concurrency = if local {
+            1
+        } else {
+            get_inflight_request_budget().min(32) as usize
+        };
+        let budget = (!local).then(|| {
+            (
+                Arc::new(Semaphore::new(MAX_BATCH_OBJECT_BYTES as usize)),
+                MAX_BATCH_OBJECT_BYTES,
+            )
+        });
+        let mut reads = stream::iter(groups.into_values())
+            .map(|StoredGroup { aliases, records }| {
+                let storage = storage.clone();
+                let budget = budget.clone();
+                spawn_io_task(local, async move {
+                    let object = storage.0.get_checked(&aliases, budget).await?;
+                    PolarsResult::Ok((records, object))
+                })
+            })
+            .buffer_unordered(concurrency);
+        while let Some(read) = reads.next().await {
+            let (records, object) = read.map_err(to_compute_err)??;
+            let bytes = &object.bytes;
             polars_ensure!(
                 bytes.first() == Some(&1),
                 ComputeError: "Delta deletion vector: missing or invalid file version"
             );
             for (spec, offset) in records {
-                masks[spec.output_index] = Some(stored_mask(&spec, &bytes, offset)?);
+                masks[spec.output_index] = Some(stored_mask(&spec, bytes, offset)?);
             }
         }
         Ok(masks)
@@ -545,9 +568,9 @@ mod tests {
             assert_eq!(groups.len(), 1);
             let group = groups.into_values().next().unwrap();
             assert_eq!(group.aliases.len(), 2);
-            let bytes = storage.0.get_checked(&group.aliases).await.unwrap();
+            let object = storage.0.get_checked(&group.aliases, None).await.unwrap();
             for (spec, offset) in group.records {
-                let mask = stored_mask(&spec, &bytes, offset).unwrap();
+                let mask = stored_mask(&spec, &object.bytes, offset).unwrap();
                 let expected: &[bool] = if offset == 1 {
                     &[true, false, true, true, false, true]
                 } else {
@@ -560,10 +583,46 @@ mod tests {
             symlink("second", dir.join("alias")).unwrap();
             let groups = resolve_groups(&storage.0, records(&second)).await.unwrap();
             let group = groups.into_values().next().unwrap();
-            let error = storage.0.get_checked(&group.aliases).await.unwrap_err();
+            let error = storage
+                .0
+                .get_checked(&group.aliases, None)
+                .await
+                .unwrap_err();
             assert!(error.to_string().contains("alias changed while"), "{error}");
         });
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn budgets_checked_object_buffers_until_the_caller_drops_them() {
+        let dir = std::env::temp_dir().join(format!("polars-dv-budget-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("packed");
+        std::fs::write(&file, [1, 2, 3]).unwrap();
+        let storage = TableStorage::new(dir.to_str().unwrap(), None, "test").unwrap();
+        let budget = Arc::new(Semaphore::new(2));
+        futures::executor::block_on(spawn_io_task(true, async move {
+            let loc = storage
+                .resolve_object(file.to_str().unwrap())
+                .await
+                .unwrap();
+            let aliases = [loc];
+            let read = || storage.get_checked(&aliases, Some((budget.clone(), 2)));
+            let first = read().await.unwrap();
+            assert_eq!(first.bytes.as_ref(), &[1, 2, 3]);
+            assert_eq!(budget.available_permits(), 0);
+
+            let mut second = std::pin::pin!(read());
+            assert!(futures::poll!(&mut second).is_pending());
+            drop(first);
+            let second = second.await.unwrap();
+            assert_eq!(second.bytes.as_ref(), &[1, 2, 3]);
+            assert_eq!(budget.available_permits(), 0);
+            drop(second);
+            assert_eq!(budget.available_permits(), 2);
+        }))
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

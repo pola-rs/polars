@@ -687,3 +687,280 @@ def test_pushed_down_join_keys_a_suffixed_column_by_its_own_name(
     assert all_joins(plan) == ["INNER JOIN:", f"{how.upper()} JOIN:"]
     assert 'LEFT PLAN ON: [col("x")]' in plan
     assert_same_result(lf, on, off)
+
+
+@pytest.mark.parametrize("coalesce_dim", [False, True])
+def test_left_join_is_null_moves_below_inner_join(coalesce_dim: bool) -> None:
+    fact, _, dim = frames()
+    # Misses only the dimension rows 0 and 1.
+    known = pl.LazyFrame({"u": range(2, 50)})
+    inner = fact.join(dim, left_on="f_dim", right_on="d_key", coalesce=coalesce_dim)
+    key = "f_dim" if coalesce_dim else "d_key"
+    implicit = inner.join(
+        known, left_on=key, right_on="u", how="left", coalesce=False
+    ).filter(pl.col("u").is_null())
+    explicit = inner.join(known, left_on=key, right_on="u", how="anti")
+    for lf in (implicit, explicit):
+        assert all_joins(lf.explain(optimizations=ON)) == ["INNER JOIN:", "ANTI JOIN:"]
+        assert_same_result(lf)
+    out = implicit.collect(optimizations=ON)
+    assert out.height == 40
+    assert out["u"].null_count() == 40
+
+
+def test_stacked_left_joins_is_null_all_move() -> None:
+    fact, _, dim = frames()
+    lf = (
+        fact.join(dim, left_on="f_dim", right_on="d_key", coalesce=False)
+        .join(
+            pl.LazyFrame({"u": range(2, 50)}),
+            left_on="d_key",
+            right_on="u",
+            how="left",
+            coalesce=False,
+        )
+        .join(
+            pl.LazyFrame({"v": range(10, 1000)}),
+            left_on="f_id",
+            right_on="v",
+            how="left",
+            coalesce=False,
+        )
+        .filter(pl.col("u").is_null(), pl.col("v").is_null())
+    )
+    plan = lf.explain(optimizations=ON)
+    assert all_joins(plan) == ["INNER JOIN:", "ANTI JOIN:", "ANTI JOIN:"]
+    assert_same_result(lf)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_semi_anti_join_on_a_re_added_null_column(how: JoinStrategy) -> None:
+    a = pl.LazyFrame({"a": [1, 2, 3], "x": [1, 2, 3]})
+    lf = (
+        a.join(pl.LazyFrame({"b": [1, 2]}), how="cross")
+        .join(
+            pl.LazyFrame({"u": [1]}),
+            left_on="a",
+            right_on="u",
+            how="left",
+            coalesce=False,
+        )
+        .filter(pl.col("u").is_null())
+        .join(
+            pl.LazyFrame({"w": [1, None]}),
+            left_on="u",
+            right_on="w",
+            how=how,
+            nulls_equal=True,
+        )
+    )
+    assert_same_result(lf)
+    assert lf.collect(optimizations=ON).height == (4 if how == "semi" else 0)
+
+
+@pytest.mark.parametrize("key", ["l", "r"])
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_semi_anti_join_moves_below_cross_join(how: JoinStrategy, key: str) -> None:
+    left = pl.LazyFrame({"l": range(20), "x": range(20)})
+    right = pl.LazyFrame({"r": range(10), "x": range(10, 20)})
+    wanted = pl.LazyFrame({"w": [1, 3, 5]})
+    lf = left.join(right, how="cross").join(wanted, left_on=key, right_on="w", how=how)
+    assert all_joins(lf.explain(optimizations=OFF)) == [
+        f"{how.upper()} JOIN:",
+        "CROSS JOIN:",
+    ]
+    plan = lf.explain(optimizations=ON)
+    assert all_joins(plan) == ["CROSS JOIN:", f"{how.upper()} JOIN:"]
+    assert_same_result(lf)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_semi_anti_join_on_a_suffixed_column_moves_below_cross_join(
+    how: JoinStrategy,
+) -> None:
+    left = pl.LazyFrame({"x": range(20)})
+    right = pl.LazyFrame({"x": range(10, 20)})
+    wanted = pl.LazyFrame({"w": [1, 11]})
+    lf = left.join(right, how="cross").join(
+        wanted, left_on="x_right", right_on="w", how=how
+    )
+    plan = lf.explain(optimizations=ON)
+    assert all_joins(plan) == ["CROSS JOIN:", f"{how.upper()} JOIN:"]
+    assert 'LEFT PLAN ON: [col("x")]' in plan
+    assert_same_result(lf)
+
+
+def test_semi_join_moves_below_a_cross_join_without_estimates() -> None:
+    # The estimator does not model a python function.
+    left = pl.LazyFrame({"l": range(20)}).map_batches(lambda df: df)
+    right = pl.LazyFrame({"r": range(10)})
+    lf = left.join(right, how="cross").join(
+        pl.LazyFrame({"w": [1, 3]}), left_on="r", right_on="w", how="semi"
+    )
+    assert all_joins(lf.explain(optimizations=ON)) == ["CROSS JOIN:", "SEMI JOIN:"]
+    assert_same_result(lf)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_semi_anti_join_on_both_sides_of_a_cross_join_stays(how: JoinStrategy) -> None:
+    lf = (
+        pl.LazyFrame({"l": range(5)})
+        .join(pl.LazyFrame({"r": range(5)}), how="cross")
+        .join(
+            pl.LazyFrame({"wl": [1, 2], "wr": [3, 3]}),
+            left_on=["l", "r"],
+            right_on=["wl", "wr"],
+            how=how,
+        )
+    )
+    not_rewritten(lf)
+
+
+def test_semi_join_that_keeps_the_order_of_a_cross_join_stays() -> None:
+    lf = (
+        pl.LazyFrame({"l": range(5)})
+        .join(pl.LazyFrame({"r": range(5)}), how="cross", maintain_order="left_right")
+        .join(pl.LazyFrame({"w": [1, 2]}), left_on="r", right_on="w", how="semi")
+    )
+    not_rewritten(lf)
+
+
+def test_sql_left_join_is_null_moves_below_cross_join() -> None:
+    from tests.unit.sql.asserts import assert_sql_matches
+
+    frames_ = {
+        "c": pl.LazyFrame({"ck": range(30)}),
+        "p": pl.LazyFrame({"pk": range(20), "price": range(20)}),
+        "u": pl.LazyFrame({"upk": range(18)}),
+    }
+    query = """
+        SELECT COUNT(*) AS n, SUM(price) AS s
+        FROM c CROSS JOIN p
+        LEFT JOIN u ON pk = upk
+        WHERE upk IS NULL
+    """
+    plan = pl.SQLContext(frames=frames_).execute(query).explain(optimizations=ON)
+    assert all_joins(plan) == ["CROSS JOIN:", "ANTI JOIN:"]
+    assert_sql_matches(frames_, query=query, compare_with="duckdb")
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+def test_anti_join_without_key_stats_stays_above_a_selective_inner_join(
+    implicit: bool,
+) -> None:
+    fact, returns, dim = frames()
+    # The anti join keeps 99% of the fact rows, the inner join 2%.
+    inner = fact.join(dim.head(1), left_on="f_dim", right_on="d_key")
+    if implicit:
+        lf = inner.join(
+            returns.head(10),
+            left_on="f_ret",
+            right_on="r_ret",
+            how="left",
+            coalesce=False,
+        ).filter(pl.col("r_ret").is_null())
+    else:
+        lf = inner.join(returns.head(10), left_on="f_ret", right_on="r_ret", how="anti")
+    assert all_joins(lf.explain(optimizations=ON)) == ["ANTI JOIN:", "INNER JOIN:"]
+    assert_same_result(lf)
+
+
+def anti_join(
+    lf: pl.LazyFrame,
+    right: pl.LazyFrame,
+    left_on: str,
+    right_on: str,
+    *,
+    implicit: bool,
+) -> pl.LazyFrame:
+    """An anti join, or the `LEFT JOIN … IS NULL` that is turned into one."""
+    if not implicit:
+        return lf.join(right, left_on=left_on, right_on=right_on, how="anti")
+    return lf.join(
+        right, left_on=left_on, right_on=right_on, how="left", coalesce=False
+    ).filter(pl.col(right_on).is_null())
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+@pytest.mark.parametrize("cross", [False, True])
+def test_anti_join_does_not_pass_a_fallible_filter(
+    plmonkeypatch: PlMonkeyPatch, cross: bool, implicit: bool
+) -> None:
+    left = pl.LazyFrame({"l": [1, 2], "s": ["1", "bad"]})
+    right = pl.LazyFrame({"r": [1, 2] * 25})
+    if cross:
+        joined = left.join(right, how="cross")
+    else:
+        joined = left.join(right, left_on="l", right_on="r", coalesce=False)
+    # The anti join removes the row whose cast raises.
+    lf = anti_join(
+        joined.filter(pl.col("s").cast(pl.Int64) + pl.col("r") > 0),
+        pl.LazyFrame({"w": [2]}),
+        "l",
+        "w",
+        implicit=implicit,
+    )
+    join = "CROSS JOIN:" if cross else "INNER JOIN:"
+    assert all_joins(lf.explain(optimizations=ON)) == [join, "ANTI JOIN:"]
+
+    plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
+    assert all_joins(lf.explain(optimizations=ON)) == ["ANTI JOIN:", join]
+    for engine in ("in-memory", "streaming"):
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            lf.collect(engine=engine, optimizations=ON)
+
+
+@pytest.mark.parametrize("implicit", [False, True])
+@pytest.mark.parametrize("key_stats", [False, True])
+@pytest.mark.parametrize("other_rows", [2, 50])
+def test_anti_join_above_a_filtered_cross_join(
+    other_rows: int, key_stats: bool, implicit: bool
+) -> None:
+    left = pl.LazyFrame({"l": range(1000), "s": [str(i) for i in range(1000)]})
+    wanted = pl.LazyFrame({"w": [5]})
+    if not key_stats:
+        left = left.with_columns(pl.col("l") + 0)
+        wanted = wanted.with_columns(pl.col("w") + 0)
+    lf = anti_join(
+        left.join(pl.LazyFrame({"r": range(other_rows)}), how="cross").filter(
+            pl.col("s").cast(pl.Int64) + pl.col("r") == 0
+        ),
+        wanted,
+        "l",
+        "w",
+        implicit=implicit,
+    )
+    # The filter is taken to keep a fifth of the pairs: fewer than the left rows with
+    # two rows on the right, more with fifty.
+    order = ["ANTI JOIN:", "CROSS JOIN:"]
+    if other_rows == 50:
+        order.reverse()
+    assert all_joins(lf.explain(optimizations=ON)) == order
+    assert_same_result(lf)
+
+
+@pytest.mark.parametrize("form", ["semi", "anti", "is_null"])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_unselective_semi_anti_join_stays_above_a_filtered_inner_join(
+    form: str, filtered: bool
+) -> None:
+    fact = pl.LazyFrame(
+        {"id": range(1000), "k": [i % 100 for i in range(1000)], "v": range(1000)}
+    )
+    dim = pl.LazyFrame({"d": range(100), "x": range(100)})
+    joined = fact.join(dim, left_on="k", right_on="d")
+    if filtered:
+        # Reads both sides, so it stays on the inner join.
+        joined = joined.filter(pl.col("v") + pl.col("x") == 0)
+    # Every form keeps 98% of the fact rows.
+    if form == "semi":
+        kept = pl.LazyFrame({"w": range(20, 1000)})
+        lf = joined.join(kept, left_on="id", right_on="w", how="semi")
+    else:
+        dropped = pl.LazyFrame({"w": range(20)})
+        lf = anti_join(joined, dropped, "id", "w", implicit=form == "is_null")
+    order = ["SEMI JOIN:" if form == "semi" else "ANTI JOIN:", "INNER JOIN:"]
+    if not filtered:
+        order.reverse()
+    assert all_joins(lf.explain(optimizations=ON)) == order
+    assert_same_result(lf)

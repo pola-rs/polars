@@ -18,6 +18,7 @@ mod attempt_cell;
 mod oauth2;
 #[cfg(feature = "rest")]
 pub mod rest;
+pub mod variables;
 #[cfg(feature = "rest")]
 mod vending;
 
@@ -107,6 +108,8 @@ pub enum CatalogSource {
         login: Option<Login>,
         /// Whether to use the storage keys that the catalog offers.
         use_vended_credentials: bool,
+        /// Whether a login or storage keys may go over plain `http` to another machine.
+        allow_http: bool,
     },
 }
 
@@ -281,6 +284,9 @@ pub enum PinnedTable {
     Iceberg {
         /// Absolute path or URL of the table metadata file, or a name if it has no location.
         metadata_location: PlRefPath,
+        /// Whether `metadata_location` is not just a name.
+        has_location: bool,
+        from_catalog: bool,
         /// The bytes of the metadata file, once read. Every read of the table uses them.
         metadata: Arc<OnceLock<Bytes>>,
         /// For all files of the table, instead of the environment.
@@ -295,6 +301,8 @@ impl PinnedTable {
     pub fn iceberg(metadata_location: PlRefPath) -> Self {
         Self::Iceberg {
             metadata_location,
+            has_location: true,
+            from_catalog: false,
             metadata: Default::default(),
             cloud_options: None,
             storage_hint: None,
@@ -306,6 +314,13 @@ impl PinnedTable {
 pub trait Catalog: Send + Sync {
     /// The current state of a table. Errors do not name the catalog. Blocking.
     fn pin_table(&self, ident: &TableIdent) -> PolarsResult<PinnedTable>;
+
+    /// The namespaces in `parent`, or at the top if it is empty; `None` if `parent` does not exist.
+    /// Errors do not name the catalog. Blocking.
+    fn list_namespaces(&self, parent: &[PlSmallStr]) -> PolarsResult<Option<Vec<Vec<PlSmallStr>>>>;
+
+    /// As [`Self::list_namespaces`], for the tables in `namespace`.
+    fn list_tables(&self, namespace: &[PlSmallStr]) -> PolarsResult<Option<Vec<TableIdent>>>;
 }
 
 /// A table of one statement. All its reads share this, so they see one state of the table.
@@ -350,6 +365,7 @@ mod tests {
             warehouse: None,
             login: Some(Login::bearer(token).unwrap()),
             use_vended_credentials: true,
+            allow_http: false,
         };
         assert_eq!(source("s3cr3t"), source("s3cr3t"));
         assert_ne!(source("s3cr3t"), source("other"));

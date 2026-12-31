@@ -1,6 +1,8 @@
+use std::sync::Mutex;
+
 use polars::prelude::{CloudScheme, DataFrame, IdxCa, IdxSize, PlSmallStr, Schema, Series};
 use polars_arrow::array::{BooleanArray, ListArray};
-use polars_arrow::bitmap::BitmapBuilder;
+use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
 use polars_arrow::datatypes::{ArrowDataType, Field};
 use polars_error::{PolarsError, PolarsResult, polars_ensure, polars_err};
 use polars_io_ext_ffi::delta_v2::Request;
@@ -58,6 +60,7 @@ pub struct PyDeltaDeletionVectorReader {
     reader: DeletionVectorReader,
     descriptors: DataFrame,
     path_index: PlHashMap<String, IdxSize>,
+    masks: Mutex<PlHashMap<IdxSize, Option<Bitmap>>>,
 }
 
 impl PyDeltaDeletionVectorReader {
@@ -88,10 +91,11 @@ impl PyDeltaDeletionVectorReader {
             reader,
             descriptors: files.select(["deletion_vector", "num_records"])?,
             path_index,
+            masks: Mutex::default(),
         }))
     }
 
-    fn selected_rows(&self, requested_paths: &DataFrame) -> PolarsResult<IdxCa> {
+    fn selected_rows(&self, requested_paths: &DataFrame) -> PolarsResult<Vec<IdxSize>> {
         let paths = requested_paths.column("path")?.str()?;
         let mut seen = PlHashSet::default();
         let mut rows = Vec::with_capacity(paths.len());
@@ -102,7 +106,35 @@ impl PyDeltaDeletionVectorReader {
             polars_ensure!(seen.insert(*row), ComputeError: "Delta deletion vector request contains a duplicate path");
             rows.push(*row);
         }
-        Ok(IdxCa::from_vec("".into(), rows))
+        Ok(rows)
+    }
+
+    fn masks_for_rows(&self, rows: &[IdxSize]) -> PolarsResult<Vec<Option<Bitmap>>> {
+        // Preflight bounds the total bitmap payload across all rows of this pinned plan.
+        let mut masks = vec![None; rows.len()];
+        let mut misses = Vec::new();
+        {
+            let cached = self.masks.lock().unwrap();
+            for (index, &row) in rows.iter().enumerate() {
+                if let Some(mask) = cached.get(&row) {
+                    masks[index] = mask.clone();
+                } else {
+                    misses.push(index);
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let miss_rows = misses.iter().map(|&index| rows[index]).collect();
+            let descriptors = self
+                .descriptors
+                .take(&IdxCa::from_vec("".into(), miss_rows))?;
+            let loaded = self.reader.masks_blocking(&descriptors)?;
+            let mut cached = self.masks.lock().unwrap();
+            for (index, mask) in misses.into_iter().zip(loaded) {
+                masks[index] = cached.entry(rows[index]).or_insert(mask).clone();
+            }
+        }
+        Ok(masks)
     }
 }
 
@@ -111,8 +143,7 @@ impl PyDeltaDeletionVectorReader {
     fn masks(&self, py: Python<'_>, requested_paths: PyDataFrame) -> PyResult<PyDataFrame> {
         py.enter_polars_df(|| {
             let rows = self.selected_rows(&requested_paths.df.read())?;
-            let descriptors = self.descriptors.take(&rows)?;
-            let masks = self.reader.masks_blocking(&descriptors)?;
+            let masks = self.masks_for_rows(&rows)?;
 
             let mut values =
                 BitmapBuilder::with_capacity(masks.iter().flatten().map(|mask| mask.len()).sum());

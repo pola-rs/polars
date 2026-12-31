@@ -15,6 +15,8 @@ use polars_error::{PolarsError, PolarsResult, polars_bail};
 use polars_io::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
+#[cfg(feature = "delta")]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::object_path;
 use crate::path::is_local;
@@ -52,6 +54,13 @@ pub(crate) struct Resolved {
     store: Arc<StableStore>,
     pub(crate) path: Path,
     canonicalized_url: Option<PlRefPath>,
+}
+
+#[cfg(feature = "delta")]
+#[derive(Debug)]
+pub(crate) struct BufferedObject {
+    pub(crate) bytes: Bytes,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl TableStorage {
@@ -266,20 +275,55 @@ impl TableStorage {
     }
 
     /// Read a whole object and check that its entity tag agrees with earlier checked reads.
+    /// The returned permit accounts for the buffer until the caller finishes decoding it.
     #[cfg(feature = "delta")]
-    pub(crate) async fn get_checked(&self, aliases: &[Resolved]) -> PolarsResult<Bytes> {
+    pub(crate) async fn get_checked(
+        &self,
+        aliases: &[Resolved],
+        budget: Option<(Arc<Semaphore>, u32)>,
+    ) -> PolarsResult<BufferedObject> {
         let loc = &aliases[0];
         let path = &loc.path;
         exec_once(&loc.store, path, |s| async move {
-            let got = self.get_whole(s, path).await?;
-            self.check_unchanged(
-                path,
-                aliases
-                    .iter()
-                    .filter_map(|alias| alias.canonicalized_url.as_ref()),
-                got.meta.e_tag.as_deref(),
-            )?;
-            got.bytes().await
+            let check_tag = |got: &GetResult| {
+                self.check_unchanged(
+                    path,
+                    aliases
+                        .iter()
+                        .filter_map(|alias| alias.canonicalized_url.as_ref()),
+                    got.meta.e_tag.as_deref(),
+                )
+            };
+            let mut got = self.get_whole(s, path).await?;
+            check_tag(&got)?;
+            let permit = if let Some((budget, capacity)) = budget {
+                let size = got.meta.size;
+                let weight = size.clamp(1, u64::from(capacity)) as u32;
+                Some(match budget.clone().try_acquire_many_owned(weight) {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        // Waiting with an open body could trigger the HTTP stall timeout.
+                        drop(got);
+                        let permit = budget.acquire_many_owned(weight).await.unwrap();
+                        got = self.get_whole(s, path).await?;
+                        check_tag(&got)?;
+                        if got.meta.size != size {
+                            return Err(object_store::Error::Generic {
+                                store: self.error_store_name,
+                                source: format!("{path} changed size while it was being read")
+                                    .into(),
+                            });
+                        }
+                        permit
+                    },
+                })
+            } else {
+                None
+            };
+            Ok(BufferedObject {
+                bytes: got.bytes().await?,
+                _permit: permit,
+            })
         })
         .await
     }

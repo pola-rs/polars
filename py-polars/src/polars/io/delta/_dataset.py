@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -21,7 +21,10 @@ from polars.io.cloud._utils import (
     POLARS_STORAGE_CONFIG_KEYS,
     _get_path_scheme,
 )
-from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
+from polars.io.cloud.credential_provider._builder import (
+    CredentialProviderBuilder,
+    InitializedCredentialProvider,
+)
 from polars.io.cloud.credential_provider._providers import (
     _resolve_credentials_from_provider,
 )
@@ -37,8 +40,10 @@ if TYPE_CHECKING:
 
     from deltalake import DeltaTable
 
+    from polars._plr import _DeltaDeletionVectorReader
     from polars._typing import DeletionFiles, PolarsDataType, StorageOptionsDict
     from polars.io.cloud._utils import NoPickleOption
+    from polars.io.cloud.credential_provider._builder import CredentialProviderBuilderImpl
     from polars.io.cloud.credential_provider._providers import (
         CredentialProviderFunction,
         CredentialProviderFunctionReturn,
@@ -540,7 +545,26 @@ def _timestamp_ms(version: datetime) -> int:
     return (delta.days * 86_400 + delta.seconds) * 1_000 + delta.microseconds // 1_000
 
 
+class _SeededCredentialProviderBuilder(CredentialProviderBuilder):
+    def __init__(
+        self,
+        original: CredentialProviderBuilder,
+        fetch: CredentialProviderFunction,
+    ) -> None:
+        super().__init__(InitializedCredentialProvider(fetch))
+        self._original = original
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[CredentialProviderBuilder], tuple[CredentialProviderBuilderImpl]]:
+        return CredentialProviderBuilder, (self._original.credential_provider_init,)
+
+    def _serialization_auto_init_config_json(self) -> str | None:
+        return self._original._auto_init_config_json()
+
+
 def _seeded_credential_builder(
+    original: CredentialProviderBuilder,
     provider: CredentialProviderFunction,
     credentials: dict[str, str],
     expiry: int | None,
@@ -558,7 +582,7 @@ def _seeded_credential_builder(
                 cached = provider()
             return cached
 
-    return CredentialProviderBuilder.from_initialized_provider(fetch)
+    return _SeededCredentialProviderBuilder(original, fetch)
 
 
 @dataclass(frozen=True)
@@ -578,6 +602,7 @@ class _NativeScan:
     scan_input: _DeltaScanInput
     storage_options: StorageOptionsDict | None
     credential_provider_builder: CredentialProviderBuilder | None
+    reader: _DeltaDeletionVectorReader | None
 
 
 @dataclass(kw_only=True)
@@ -660,8 +685,13 @@ class DeltaDataset:
             best_effort, load_statistics = _statistics_request(
                 filter_columns, statistics_columns
             )
+            scan_input = opened.scan_input
+            if opened.reader is not None:
+                scan_input = replace(
+                    scan_input, deletion_vector_callback=self._native_masks
+                )
             return _scan_delta_files(
-                opened.scan_input,
+                scan_input,
                 storage_options=opened.storage_options,
                 credential_provider_builder=opened.credential_provider_builder,
                 filter_columns=filter_columns,
@@ -762,6 +792,7 @@ class DeltaDataset:
         return table.table_uri
 
     def _open(self) -> DeltaTable | _NativeScan:
+        from polars._utils.logging import verbose
         from polars.io.delta._utils import (
             _get_delta_lake_table,
             _resolve_delta_lake_uri,
@@ -811,9 +842,10 @@ class DeltaDataset:
                 else:
                     location = _resolve_delta_lake_uri(source)
 
+            original_builder = self.credential_provider_builder
             provider = (
-                self.credential_provider_builder.build_credential_provider()
-                if self.credential_provider_builder is not None
+                original_builder.build_credential_provider()
+                if original_builder is not None
                 else None
             )
             resolved_credentials = (
@@ -836,8 +868,12 @@ class DeltaDataset:
                 if hasattr(plr, "_DeltaPluginUnavailableError"):
                     opened = Event()
                     builder = (
-                        _seeded_credential_builder(provider, creds, expiry, opened)
-                        if provider is not None and creds
+                        _seeded_credential_builder(
+                            original_builder, provider, creds, expiry, opened
+                        )
+                        if original_builder is not None
+                        and provider is not None
+                        and creds
                         else None
                     )
                     native_options = (
@@ -845,21 +881,40 @@ class DeltaDataset:
                         if builder is not None
                         else options
                     )
+                    if pin is not None:
+                        native_options = (
+                            {**updates, **(self.storage_options or {})}
+                            if updates
+                            else self.storage_options
+                        )
+                    if provider is None:
+                        # Rust can use the configured AWS profile without boto3.
+                        builder = original_builder
                     try:
                         native = self._open_native(location, native_options, builder)
                     except (
                         plr._DeltaPluginUnavailableError,
                         plr._DeltaUnsupportedError,
-                    ):
+                    ) as error:
                         if strict:
                             raise
+                        if verbose():
+                            reason = (
+                                "native Delta planner plugin unavailable"
+                                if isinstance(error, plr._DeltaPluginUnavailableError)
+                                else "native Delta planner does not support this scan"
+                            )
+                            eprint(f"DeltaDataset: using deltalake: {reason}")
                     else:
                         opened.set()
                         self._native_scan = native
                         return native
-                elif strict:
+                else:
                     msg = "this Polars build does not support the native Delta planner"
-                    raise ImportError(msg)
+                    if strict:
+                        raise ImportError(msg)
+                    if verbose():
+                        eprint(f"DeltaDataset: using deltalake: {msg}")
 
             table = _get_delta_lake_table(
                 table_path=location,
@@ -948,14 +1003,6 @@ class DeltaDataset:
         files = wrap_df(raw_files)
         _check_native_types(schema, partition_columns, files)
 
-        deletion_vector_callback: Callable[[pl.DataFrame], pl.DataFrame] | None = None
-        if reader is not None:
-
-            def masks(requested_paths: pl.DataFrame) -> pl.DataFrame:
-                return wrap_df(reader.masks(requested_paths._df))
-
-            deletion_vector_callback = masks
-
         return _NativeScan(
             pin,
             _DeltaScanInput(
@@ -965,11 +1012,19 @@ class DeltaDataset:
                 version=pin.version,
                 min_reader_version=pin.min_reader_version,
                 reader_features=reader_features,
-                deletion_vector_callback=deletion_vector_callback,
+                deletion_vector_callback=None,
             ),
             options,
             builder,
+            reader,
         )
+
+    def _native_masks(self, requested_paths: pl.DataFrame) -> pl.DataFrame:
+        opened = self._open()
+        if not isinstance(opened, _NativeScan) or opened.reader is None:
+            msg = "the pinned native Delta snapshot has no deletion vector reader"
+            raise ComputeError(msg)
+        return wrap_df(opened.reader.masks(requested_paths._df))
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
@@ -982,6 +1037,8 @@ class DeltaDataset:
         native = state.pop("_native_scan", None)
         if native is not None:
             state["_native_pin"] = native.pin
+            # Keep the planned endpoint and region when credentials change.
+            state["storage_options"] = native.storage_options
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:

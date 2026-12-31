@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from shutil import copytree
-from threading import Barrier, Thread
+from threading import Barrier, BrokenBarrierError, Thread
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 from uuid import uuid4
@@ -18,6 +19,9 @@ from deltalake import DeltaTable, write_deltalake
 import polars as pl
 import polars._plr as plr
 from polars.exceptions import ComputeError
+from polars.io.cloud._utils import NoPickleOption
+from polars.io.cloud.credential_provider._builder import _init_credential_provider_builder
+from polars.io.delta._dataset import DeltaDataset
 from polars.testing import assert_frame_equal
 from tests.unit.io.test_delta_deletion_vector import (
     create_dv_table_multi,
@@ -26,7 +30,10 @@ from tests.unit.io.test_delta_deletion_vector import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Any
+    from typing import Any, Literal
+
+    from polars.io.cloud.credential_provider._providers import CredentialProviderFunction
+    from tests.conftest import PlMonkeyPatch
 
 pytestmark = [
     pytest.mark.write_disk,
@@ -103,6 +110,58 @@ def test_delta_native_unsupported_fallback(
             assert_frame_equal(lf.collect(), pl.DataFrame({"a": [1, 2]}))
         assert native.call_count == int(route != "deltalake")
         assert legacy.call_count == int(route != "native")
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_delta_native_plugin_fallback_diagnostic(
+    table: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    verbose: bool,
+) -> None:
+    monkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
+    monkeypatch.setenv("POLARS_VERBOSE", "1" if verbose else "0")
+    diagnostic = "test-only plugin loader details"
+    with patch.object(
+        plr,
+        "_delta_plugin_plan",
+        side_effect=plr._DeltaPluginUnavailableError(diagnostic),
+    ):
+        assert pl.scan_delta(table).collect_schema() == pl.Schema({"a": pl.Int64})
+
+    stderr = capsys.readouterr().err
+    assert (
+        "DeltaDataset: using deltalake: native Delta planner plugin unavailable"
+        in stderr
+    ) == verbose
+    assert diagnostic not in stderr
+
+
+def test_delta_native_preserves_aws_profile_without_boto3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    monkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
+    monkeypatch.setitem(sys.modules, "boto3", None)
+
+    scan = pl.scan_delta(
+        "s3://example/table", storage_options={"aws_profile": "requested-profile"}
+    )
+    with (
+        patch.object(
+            plr,
+            "_delta_plugin_plan",
+            side_effect=plr._DeltaPluginUnavailableError("test planner"),
+        ) as plan,
+        pytest.raises(ImportError, match="test planner"),
+    ):
+        scan.collect_schema()
+
+    builder = plan.call_args.kwargs["credential_provider"]
+    assert builder is not None
+    assert json.loads(builder._auto_init_config_json())["aws"]["profile_name"] == (
+        "requested-profile"
+    )
 
 
 def test_delta_native_rejects_supplied_table(
@@ -199,6 +258,11 @@ def test_delta_native_prunes_before_reading_deletion_vectors(tmp_path: Path) -> 
         )
         [dv] = path.glob("deletion_vector*")
         dv.unlink()
+
+        # The pinned scan reuses the mask. A fresh plan still needs the object.
+        assert_frame_equal(
+            scan.select(pl.col.a.max()).collect(), pl.DataFrame({"a": [11]})
+        )
 
         # Open after removal so schema and explain also exercise a fresh plan.
         scan = pl.scan_delta(path)
@@ -345,6 +409,247 @@ def test_delta_native_cloud_deletion_vector_credentials(
         assert set(dv_signers) == {
             "planning-key" if planning_expiry is None else "renewed-key"
         }
+    finally:
+        s3.server.shutdown()
+        s3.server.server_close()
+        server.join()
+
+
+def _expanded_delta_scan(
+    uri: str,
+    *,
+    storage_options: dict[str, str] | None = None,
+    credential_provider: CredentialProviderFunction | Literal["auto"] | None = None,
+    filter_columns: list[str] | None = None,
+) -> pl.LazyFrame:
+    dataset = DeltaDataset(
+        table_=NoPickleOption(None),
+        table_uri_=uri,
+        version=None,
+        storage_options=storage_options,
+        credential_provider_builder=_init_credential_provider_builder(
+            credential_provider, uri, storage_options, "scan_delta"
+        ),
+        delta_table_options=None,
+        use_pyarrow=False,
+        pyarrow_options=None,
+    )
+    expanded = dataset.to_dataset_scan(filter_columns=filter_columns)
+    assert expanded is not None
+    return expanded[0]
+
+
+@pytest.mark.usefixtures("installed_plugin")
+def test_delta_native_expanded_scan_serialization_prunes_missing_vector(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "dv"
+    create_dv_table_multi(
+        path,
+        [(pa.table({"a": [1, 2]}), []), (pa.table({"a": [10, 11, 12]}), [2])],
+    )
+    scan = _expanded_delta_scan(str(path), filter_columns=["a"])
+    serialized = scan.serialize()
+
+    restored = pl.LazyFrame.deserialize(io.BytesIO(serialized))
+    assert_frame_equal(restored.collect().sort("a"), pl.DataFrame({"a": [1, 2, 10, 11]}))
+
+    [vector] = path.glob("deletion_vector*")
+    vector.unlink()
+    restored = pl.LazyFrame.deserialize(io.BytesIO(serialized))
+    assert_frame_equal(
+        restored.filter(pl.col.a < 5).collect(), pl.DataFrame({"a": [1, 2]})
+    )
+    with pytest.raises(
+        (ComputeError, FileNotFoundError), match=r"(?i)deletion|not found|no such file"
+    ):
+        restored.collect()
+
+
+@pytest.mark.usefixtures("installed_plugin")
+@pytest.mark.parametrize(
+    "provider_kind", ["auto-to-native", "native-to-auto", "custom"]
+)
+def test_delta_native_expanded_scan_serialization_cloud_credentials(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, provider_kind: str
+) -> None:
+    pytest.importorskip("boto3")
+    pytest.importorskip("moto")
+    from tests.unit.io.cloud.conftest import CountingS3
+
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            plmonkeypatch.delenv(name)
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    plmonkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
+    # Simulate transfer between processes with independent store and provider caches.
+    plmonkeypatch.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
+    plmonkeypatch.setenv("POLARS_OBJECT_STORE_CACHE_SIZE", "0")
+
+    local = tmp_path / "local"
+    create_dv_table_multi(local, [(pa.table({"a": [1, 2, 3]}), [1])])
+    s3 = CountingS3()
+    config = tmp_path / "config"
+    credentials = tmp_path / "credentials"
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+
+    def configure(endpoint: str, key: str) -> None:
+        config.write_text(
+            f"[profile selected]\nregion = us-east-1\nendpoint_url = {endpoint}\n"
+        )
+        credentials.write_text(
+            f"[selected]\naws_access_key_id = {key}\n"
+            "aws_secret_access_key = test-secret\n"
+        )
+
+    configure(s3.endpoint, "client-planning-key")
+    signers: dict[str, set[str]] = {"log": set(), "parquet": set(), "vector": set()}
+
+    def record_request(environ: dict[str, Any]) -> None:
+        path = environ["PATH_INFO"]
+        query = environ["QUERY_STRING"]
+        auth = environ.get("HTTP_AUTHORIZATION", "")
+        key = auth.partition("Credential=")[2].partition("/")[0]
+        if "_delta_log" in path or "_delta_log" in query:
+            signers["log"].add(key)
+        elif path.endswith(".parquet"):
+            signers["parquet"].add(key)
+        elif path.endswith(".bin"):
+            signers["vector"].add(key)
+
+    server = Thread(target=s3.server.serve_forever, daemon=True)
+    server.start()
+    try:
+        bucket = f"delta-profile-{uuid4().hex}"
+        s3.client.create_bucket(Bucket=bucket)
+        for path in local.rglob("*"):
+            if path.is_file():
+                s3.client.put_object(
+                    Bucket=bucket,
+                    Key=f"t/{path.relative_to(local).as_posix()}",
+                    Body=path.read_bytes(),
+                )
+        s3.on_request = record_request
+        uri = f"s3://{bucket}/t"
+        options = {"aws_profile": "selected", "allow_http": "true"}
+        provider: CredentialProviderFunction | Literal["auto"] = "auto"
+        if provider_kind == "custom":
+            options = {
+                "endpoint_url": s3.endpoint,
+                "region": "us-east-1",
+                "allow_http": "true",
+            }
+
+            def custom_provider() -> tuple[dict[str, str], None]:
+                return {
+                    "aws_access_key_id": os.environ["POLARS_TEST_PROVIDER_KEY"],
+                    "aws_secret_access_key": "test-secret",
+                }, None
+
+            provider = custom_provider
+            plmonkeypatch.setenv("POLARS_TEST_PROVIDER_KEY", "client-planning-key")
+
+        with plmonkeypatch.context() as sender:
+            if provider_kind == "native-to-auto":
+                sender.setitem(sys.modules, "boto3", None)
+            scan = _expanded_delta_scan(
+                uri, storage_options=options, credential_provider=provider
+            )
+            serialized = scan.serialize()
+        if provider_kind != "custom":
+            assert b"AutoInit" in serialized
+            assert b"test-secret" not in serialized
+        assert b"client-planning-key" not in serialized
+        assert signers == {
+            "log": {"client-planning-key"},
+            "parquet": set(),
+            "vector": set(),
+        }
+
+        if provider_kind == "auto-to-native":
+            # The planned endpoint wins when the worker has a different profile endpoint.
+            configure("http://127.0.0.1:1", "worker-profile-key")
+            plmonkeypatch.setitem(sys.modules, "boto3", None)
+        elif provider_kind == "native-to-auto":
+            # With no endpoint in the plan, apply the worker's Python profile settings.
+            configure(s3.endpoint, "worker-profile-key")
+        else:
+            plmonkeypatch.setenv("POLARS_TEST_PROVIDER_KEY", "worker-profile-key")
+        signers["log"].clear()
+        restored = pl.LazyFrame.deserialize(io.BytesIO(serialized))
+        assert_frame_equal(restored.collect(), pl.DataFrame({"a": [1, 3]}))
+        assert signers == dict.fromkeys(signers, {"worker-profile-key"})
+    finally:
+        s3.server.shutdown()
+        s3.server.server_close()
+        server.join()
+
+
+@pytest.mark.usefixtures("installed_plugin")
+def test_delta_native_cloud_deletion_vector_overlap_and_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("boto3")
+    pytest.importorskip("moto")
+    from tests.unit.io.cloud.conftest import CountingS3
+
+    monkeypatch.setenv("POLARS_DELTA_PLANNER", "native")
+    monkeypatch.setenv("POLARS_INFLIGHT_REQUEST_BUDGET", "2")
+
+    local = tmp_path / "local"
+    create_dv_table_multi(
+        local, [(pa.table({"a": [1, 2]}), [0]), (pa.table({"a": [3, 4]}), [1])]
+    )
+    s3 = CountingS3()
+    bucket = f"delta-overlap-{uuid4().hex}"
+    dv_keys = {f"{bucket}/t/{path.name}" for path in local.glob("*.bin")}
+    assert len(dv_keys) == 2
+    overlap = Barrier(2, timeout=5)
+
+    def wait_for_both_reads(environ: dict[str, Any]) -> bytes | None:
+        if (
+            environ["REQUEST_METHOD"] == "GET"
+            and environ["PATH_INFO"].lstrip("/") in dv_keys
+        ):
+            try:
+                overlap.wait()
+            except BrokenBarrierError:
+                return b"Distinct deletion vector GETs did not overlap"
+        return None
+
+    server = Thread(target=s3.server.serve_forever, daemon=True)
+    server.start()
+    try:
+        s3.client.create_bucket(Bucket=bucket)
+        for path in local.rglob("*"):
+            if path.is_file():
+                s3.client.put_object(
+                    Bucket=bucket,
+                    Key=f"t/{path.relative_to(local).as_posix()}",
+                    Body=path.read_bytes(),
+                )
+
+        s3.on_request = wait_for_both_reads
+        mark = len(s3.log)
+        scan = pl.scan_delta(
+            f"s3://{bucket}/t",
+            storage_options=s3.storage_options,
+            credential_provider=None,
+        ).sort("a")
+        expected = pl.DataFrame({"a": [2, 3]})
+        assert_frame_equal(scan.collect(), expected)
+        dv_gets = [
+            key
+            for method, key, _ in s3.since(mark)
+            if method == "GET" and key in dv_keys
+        ]
+        assert sorted(dv_gets) == sorted(dv_keys)
+
+        s3.on_request = None
+        mark = len(s3.log)
+        assert_frame_equal(scan.collect(), expected)
+        assert not any(key in dv_keys for _, key, _ in s3.since(mark))
     finally:
         s3.server.shutdown()
         s3.server.server_close()

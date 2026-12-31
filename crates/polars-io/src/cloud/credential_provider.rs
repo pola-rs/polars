@@ -572,7 +572,12 @@ impl serde::Serialize for PlCredentialProvider {
             },
             #[cfg(feature = "python")]
             Self::Python(PythonCredentialProvider::Builder(v)) => {
-                SerializedCredentialProvider::Builder(v.clone())
+                match PythonCredentialProvider::serialization_auto_init_config(v)
+                    .map_err(S::Error::custom)?
+                {
+                    Some(config) => SerializedCredentialProvider::AutoInit(config),
+                    None => SerializedCredentialProvider::Builder(v.clone()),
+                }
             },
             #[cfg(feature = "python")]
             Self::Python(PythonCredentialProvider::Provider(v)) => {
@@ -728,6 +733,24 @@ mod python_impl {
     }
 
     impl PythonCredentialProvider {
+        #[cfg(feature = "serde")]
+        pub(super) fn serialization_auto_init_config(
+            builder: &PythonObject,
+        ) -> PolarsResult<Option<AutoInitConfig>> {
+            let config = polars_utils::python_stack::attach(|py| {
+                let Some(method) = builder
+                    .bind(py)
+                    .getattr_opt(intern!(py, "_serialization_auto_init_config_json"))?
+                else {
+                    return pyo3::PyResult::Ok(None);
+                };
+                method.call0()?.extract::<Option<PyBackedStr>>()
+            })?;
+            config
+                .map(|json| serde_json::from_str(&json).map_err(to_compute_err))
+                .transpose()
+        }
+
         /// Builds the Python credential provider for an auto-init config, using the Python
         /// that executes the query. Returns `None` if it could not be auto-initialized.
         pub(super) fn build_auto_init(
