@@ -462,6 +462,9 @@ fn next_revision() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Tables read by path, by their path and version.
+type TableDatasets = PlHashMap<(PlRefPath, Option<TableVersion>), Arc<TableDataset>>;
+
 /// The SQLContext is the main entry point for executing SQL queries.
 #[derive(Clone)]
 pub struct SQLContext {
@@ -471,7 +474,7 @@ pub struct SQLContext {
     /// The plans of the views the current statement reads, shared by all its contexts.
     pub(crate) view_frames: Arc<Mutex<PlHashMap<String, LazyFrame>>>,
     /// The tables that the current statement reads by path, shared by all its contexts.
-    table_datasets: Arc<Mutex<PlHashMap<PlRefPath, Arc<TableDataset>>>>,
+    table_datasets: Arc<Mutex<TableDatasets>>,
     /// The views being planned, outermost first.
     views_in_progress: Vec<String>,
     pub(crate) function_registry: Arc<dyn FunctionRegistry>,
@@ -1172,9 +1175,9 @@ impl SQLContext {
             let Some((catalog, source)) = self.catalogs.attached(&table.catalog) else {
                 continue;
             };
-            let snapshot_id = match &read.version {
+            let version = match &read.version {
                 None => None,
-                Some(VersionSpec::Snapshot(id)) => Some(*id),
+                Some(VersionSpec::Snapshot(id)) => Some(TableVersion::Snapshot(*id)),
                 Some(_) => polars_bail!(
                     SQLInterface: "catalog '{}' reads tables as of a snapshot ID only; write `FOR VERSION AS OF <snapshot id>`",
                     table.catalog
@@ -1200,7 +1203,7 @@ impl SQLContext {
                 TableFormat::Iceberg,
                 binding,
                 PlRefPath::new(table.full_name().join(".")),
-                snapshot_id,
+                version,
                 self.table_open_options(),
             );
             let scan = DslBuilder::scan_table(Arc::new(dataset)).build();
@@ -2490,12 +2493,30 @@ impl SQLContext {
         }
     }
 
-    /// The Iceberg table with its metadata file at `path`, which a statement opens once.
-    pub(crate) fn iceberg_table(&self, path: PlRefPath) -> Arc<TableDataset> {
+    /// The Iceberg table of the metadata file at `path`, at `version`, opened once per statement.
+    pub(crate) fn iceberg_table(
+        &self,
+        path: PlRefPath,
+        version: Option<TableVersion>,
+    ) -> Arc<TableDataset> {
         let mut datasets = self.table_datasets.lock().unwrap();
+        let current = datasets
+            .entry((path.clone(), None))
+            .or_insert_with(|| {
+                Arc::new(TableDataset::iceberg(
+                    path.clone(),
+                    None,
+                    self.table_open_options(),
+                ))
+            })
+            .clone();
+        let Some(version) = version else {
+            return current;
+        };
+        // Versions are read from the metadata file of the current table.
         datasets
-            .entry(path.clone())
-            .or_insert_with(|| Arc::new(TableDataset::iceberg(path, self.table_open_options())))
+            .entry((path, Some(version.clone())))
+            .or_insert_with(|| Arc::new(TableDataset::at(&current, version)))
             .clone()
     }
 

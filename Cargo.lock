@@ -3929,6 +3929,7 @@ dependencies = [
  "object_store",
  "parking_lot",
  "polars-arrow",
+ "polars-async",
  "polars-buffer",
  "polars-catalog",
  "polars-config",

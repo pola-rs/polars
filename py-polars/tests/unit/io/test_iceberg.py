@@ -12,6 +12,7 @@ import os
 import pickle
 import re
 import struct
+import subprocess
 import sys
 import uuid
 import warnings
@@ -266,6 +267,17 @@ def resolved_table_statistics(
 def _upgrade_to_v3(metadata: dict[str, Any]) -> None:
     """Upgrade v2 table metadata to v3, which PyIceberg cannot write."""
     metadata.update({"format-version": 3, "next-row-id": 0})
+
+
+def run_without_pyiceberg(code: str) -> None:
+    """Run `code` in a new process that has no PyIceberg and PyArrow."""
+    setup = """
+import sys
+
+sys.modules["pyiceberg"] = sys.modules["pyarrow"] = None
+import polars as pl
+"""
+    subprocess.run([sys.executable, "-c", setup + code], check=True, timeout=120)
 
 
 def new_iceberg_table(
@@ -5809,6 +5821,11 @@ def test_scan_iceberg_rejects_snapshot_id_with_incremental_range() -> None:
             snapshot_id=1,
             from_snapshot_id_exclusive=2,
         )
+
+
+def test_scan_iceberg_rejects_ref_of_other_type() -> None:
+    with pytest.raises(TypeError, match="`ref` must be a string, got 'int'"):
+        pl.scan_iceberg("/tmp/metadata.json", ref=42)  # type: ignore[arg-type]
 
 
 @pytest.mark.write_disk
