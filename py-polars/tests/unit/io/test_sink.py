@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from functools import partial
 from itertools import permutations
@@ -1065,6 +1066,41 @@ def test_sink_failed_query_stops_writing_30305(
     writes = file.writes
     time.sleep(0.1)
     assert file.writes == writes
+
+
+def fail_after(event: threading.Event) -> pl.LazyFrame:
+    """Sink that fails its query after the event is set."""
+
+    def fail(_: pl.DataFrame) -> pl.DataFrame:
+        assert event.wait(timeout=10)
+        msg = "expected"
+        raise InvalidOperationError(msg)
+
+    return pl.LazyFrame({"x": [1]}).map_batches(fail).sink_csv(io.BytesIO(), lazy=True)
+
+
+@pytest.mark.write_disk
+def test_sink_failed_query_waits_for_file_provider(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    opening = threading.Event()
+    opened = threading.Event()
+
+    def open_slowly(_: Any) -> Any:
+        opening.set()
+        time.sleep(0.2)
+        path.write_bytes(b"")
+        opened.set()
+        return io.BytesIO()
+
+    target = pl.PartitionBy("", file_path_provider=open_slowly, max_rows_per_file=1)
+    sink = pl.LazyFrame({"x": [1]}).sink_csv(target, lazy=True)
+    with pytest.raises(InvalidOperationError, match="expected"):
+        pl.collect_all([sink, fail_after(opening)])
+
+    retried = pl.DataFrame({"x": [2]})
+    retried.lazy().sink_csv(path)
+    assert opened.wait(timeout=10)
+    assert_frame_equal(pl.read_csv(path), retried)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="can't send SIGINT to itself")

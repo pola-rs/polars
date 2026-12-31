@@ -28,7 +28,7 @@ impl FileProvider {
         &self,
         args: FileProviderArgs,
         path_info_entry: Option<SinkedPathInfoEntry>,
-        open_token: WaitToken,
+        mut open_token: WaitToken,
     ) -> PolarsResult<crate::nodes::io_sinks::components::writable::WriteTarget> {
         let provided_path: String = 'provided_path: {
             let provided_writable = match &self.provider_type {
@@ -37,12 +37,15 @@ impl FileProvider {
                 FileProviderType::Function(f) => {
                     let f = f.clone();
 
-                    let out = ASYNC
-                        .spawn_blocking(move || f.get_path_or_file(args))
+                    // The function can open the file itself, and can't be cancelled. So it holds the
+                    // token while it runs.
+                    let out;
+                    (out, open_token) = ASYNC
+                        .spawn_blocking(move || (f.get_path_or_file(args), open_token))
                         .await
-                        .unwrap()?;
+                        .unwrap();
 
-                    match out {
+                    match out? {
                         FileProviderReturn::Path(p) => break 'provided_path p,
                         FileProviderReturn::Writable(v) => v,
                     }
