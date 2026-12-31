@@ -98,11 +98,15 @@ impl PolarsRound for DateChunked {
                     }
                     let w = Window::new(every, every, offset);
                     self.physical().try_apply_nonnull_values_generic(|t| {
-                        Ok((w.round(
+                        // Floor division: truncating `/` rounds negative
+                        // bucket starts toward zero, i.e. to the day
+                        // after the bucket start.
+                        let rounded = w.round(
                             TimeUnit::Milliseconds,
                             MILLISECONDS_IN_DAY * t as i64,
                             None,
-                        )? / MILLISECONDS_IN_DAY) as i32)
+                        )?;
+                        Ok((rounded.div_euclid(MILLISECONDS_IN_DAY)) as i32)
                     })
                 } else {
                     Ok(Int32Chunked::full_null(self.name().clone(), self.len()))
@@ -130,10 +134,12 @@ impl PolarsRound for DateChunked {
                         }
 
                         let w = Window::new(every, every, offset);
-                        Ok(Some(
-                            (w.round(TimeUnit::Milliseconds, MILLISECONDS_IN_DAY * t as i64, None)?
-                                / MILLISECONDS_IN_DAY) as i32,
-                        ))
+                        let rounded = w.round(
+                            TimeUnit::Milliseconds,
+                            MILLISECONDS_IN_DAY * t as i64,
+                            None,
+                        )?;
+                        Ok(Some((rounded.div_euclid(MILLISECONDS_IN_DAY)) as i32))
                     },
                     _ => Ok(None),
                 })
