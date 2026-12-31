@@ -285,7 +285,6 @@ impl LazyCsvReader {
         F: Fn(Schema) -> PolarsResult<Schema>,
     {
         const ASSUMED_COMPRESSION_RATIO: usize = 4;
-        let n_threads = self.read_options.n_threads;
 
         let infer_schema = |read_options: &CsvReadOptions, source: Buffer<u8>| {
             let source_len = source.len();
@@ -296,7 +295,7 @@ impl LazyCsvReader {
                         .compression()
                         .map_or(1, |_| ASSUMED_COMPRESSION_RATIO),
             );
-            let (inferred_schema, ..) = read_until_start_and_infer_schema(
+            let (inferred_schema, _) = read_until_start_and_infer_schema(
                 read_options,
                 None,
                 self.extra_columns_policy == ExtraColumnsPolicy::Ignore,
@@ -345,13 +344,13 @@ impl LazyCsvReader {
         };
         let file_schema = infer_schema(&self.read_options, first_source.clone())?;
 
-        self.read_options.n_threads = n_threads;
         let mut schema = f(file_schema.clone())?;
 
-        // Named null values may refer to either the file's or the new column names.
-        // Inference matched the file's names, so if any were given by their new name,
-        // infer again, keyed by the names in the file, and apply `f` to that schema instead.
-        if let Some(NullValues::Named(named)) = &self.read_options.parse_options.null_values {
+        // Re-infer when a null marker supplied by its new name changes the inferred dtypes.
+        if self.read_options.schema.is_none()
+            && self.read_options.infer_schema_length != Some(0)
+            && let Some(NullValues::Named(named)) = &self.read_options.parse_options.null_values
+        {
             let by_file_name: Vec<_> = named
                 .iter()
                 .map(|(name, value)| {
@@ -374,6 +373,7 @@ impl LazyCsvReader {
         self.read_options = self
             .read_options
             .with_column_names_overwrite(Buffer::from_iter(schema.iter_names_cloned()));
+        self.read_options.apply_column_names_overwrite_to_schema()?;
 
         // the dtypes set may be for the new names, so update again
         if let Some(overwrite_schema) = &self.read_options.schema_overwrite {

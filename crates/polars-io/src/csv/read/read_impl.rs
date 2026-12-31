@@ -18,7 +18,8 @@ use super::reader::prepare_csv_schema;
 #[cfg(feature = "decompress")]
 use super::utils::decompress;
 use crate::RowIndex;
-use crate::csv::read::{CsvReadOptions, read_until_start_and_infer_schema_from_compressed_reader};
+use crate::csv::read::CsvReadOptions;
+use crate::csv::read::streaming::read_until_start_and_infer_schema_with_null_values;
 use crate::mmap::ReaderBytes;
 use crate::predicates::PhysicalIoExpr;
 use crate::utils::compression::{CompressedReader, SupportedCompression};
@@ -218,14 +219,16 @@ impl<'a> CoreReader<'a> {
         };
 
         // Since this is also used to skip to the start, always call it.
+        let estimated_file_size = Some(compressed_reader.total_len_estimate());
         let (inferred_schema, leftover, rekeyed_null_values) =
-            read_until_start_and_infer_schema_from_compressed_reader(
+            read_until_start_and_infer_schema_with_null_values(
                 &read_options,
                 None,
                 false,
                 false,
                 None,
-                &mut compressed_reader,
+                estimated_file_size,
+                &mut |leftover, read_size| compressed_reader.read_next_slice(leftover, read_size),
             )?;
 
         let mut schema = match schema {

@@ -207,6 +207,9 @@ impl CsvReadOptions {
             && let Some(new_names) = &self.column_names_overwrite
             && let Some(schema) = &mut self.schema
         {
+            if schema.iter_names().eq(new_names.iter()) {
+                return Ok(());
+            }
             let old_names: Vec<_> = schema.iter_names_cloned().collect();
             if let Some(null_values) = (self.parse_options.null_values.as_ref())
                 .and_then(|null_values| null_values.rekeyed(&old_names, new_names))

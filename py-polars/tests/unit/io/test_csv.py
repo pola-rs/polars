@@ -239,6 +239,18 @@ def test_csv_named_nulls_prefer_new_columns() -> None:
     assert df.rows() == [("1", None), ("NA", 2)]
 
 
+def test_csv_named_nulls_lossy_utf8_matches_raw_bytes() -> None:
+    lf = pl.scan_csv(
+        b"a\n1\n\xff\n",
+        encoding="utf8-lossy",
+        new_columns=["x"],
+        null_values={"x": "�"},
+    )
+    assert lf.collect_schema() == {"x": pl.String}
+    df = lf.collect()
+    assert df["x"].to_list() == ["1", "�"]
+
+
 def test_csv_named_nulls_without_header() -> None:
     # without a header, named null values match the generated column names
     df = pl.read_csv(

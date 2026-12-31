@@ -255,7 +255,7 @@ fn infer_types_from_line(
                     .unwrap_or(&headers[i]);
                 named_null_values
                     .get(name)
-                    .is_some_and(|nv| nv.as_str() == s)
+                    .is_some_and(|nv| nv.as_bytes() == slice_escaped)
             },
         };
         if !is_null {

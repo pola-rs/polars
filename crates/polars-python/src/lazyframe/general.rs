@@ -292,26 +292,29 @@ impl PyLazyFrame {
         }
 
         if let Some(lambda) = with_schema_modify {
+            let cached_names = std::cell::OnceCell::<Vec<String>>::new();
             let f = |schema: Schema| {
-                let iter = schema.iter_names().map(|s| s.as_str());
-                polars_utils::python_stack::attach(|py| {
-                    let names = PyList::new(py, iter).unwrap();
-
-                    let out = lambda.call1(py, (names,)).expect("python function failed");
-                    let new_names = out
-                        .extract::<Vec<String>>(py)
-                        .expect("python function should return List[str]");
-                    polars_ensure!(new_names.len() == schema.len(),
-                        ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
-                        new_names.len(), schema.len(),
-                    );
-                    Schema::try_from_iter_check_duplicates(
-                        schema
-                            .iter_values()
-                            .zip(new_names)
-                            .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
-                    )
-                })
+                let new_names = cached_names.get_or_init(|| {
+                    let iter = schema.iter_names().map(|s| s.as_str());
+                    polars_utils::python_stack::attach(|py| {
+                        let names = PyList::new(py, iter).unwrap();
+                        lambda
+                            .call1(py, (names,))
+                            .expect("python function failed")
+                            .extract::<Vec<String>>(py)
+                            .expect("python function should return List[str]")
+                    })
+                });
+                polars_ensure!(new_names.len() == schema.len(),
+                    ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
+                    new_names.len(), schema.len(),
+                );
+                Schema::try_from_iter_check_duplicates(
+                    schema
+                        .iter_values()
+                        .zip(new_names.iter())
+                        .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
+                )
             };
             r = r.with_schema_modify(f).map_err(PyPolarsErr::from)?
         }

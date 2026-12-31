@@ -240,6 +240,38 @@ def test_scan_csv_with_column_names_named_nulls_prefer_new_names() -> None:
     assert_frame_equal(lf.collect(), expected)
 
 
+@pytest.mark.parametrize("infer_schema", [True, False])
+def test_scan_csv_with_column_names_callback_once(infer_schema: bool) -> None:
+    calls = []
+
+    def rename(columns: list[str]) -> list[str]:
+        calls.append(columns)
+        return ["X"]
+
+    lf = pl.scan_csv(
+        b"a\n1\nNA\n",
+        with_column_names=rename,
+        null_values={"X": "NA"},
+        infer_schema=infer_schema,
+    )
+    assert lf.collect()["X"].to_list() == ([1, None] if infer_schema else ["1", None])
+    assert calls == [["a"]]
+
+
+@pytest.mark.parametrize("first_name", ["column_1", "foo"])
+def test_scan_csv_with_column_names_named_nulls_original_schema(
+    first_name: str,
+) -> None:
+    df = pl.scan_csv(
+        b"NA,NA\n",
+        has_header=False,
+        schema={first_name: pl.String, "column_0": pl.String},
+        with_column_names=lambda names: ["x", "y"],
+        null_values={first_name: "NA"},
+    ).collect()
+    assert df.row(0) == (None, "NA")
+
+
 def test_scan_csv_headers_but_no_data_13770() -> None:
     schema = {"name": pl.String, "age": pl.Int32}
     df = (
