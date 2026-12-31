@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
@@ -373,8 +374,11 @@ pub fn execute_graph(
         }
     }
 
-    let result = run_graph(graph, &state, &node_states, metrics, &subphase_tasks_recv);
-    if let Err(e) = result {
+    // An interrupt of the query is a panic.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        run_graph(graph, &state, &node_states, metrics, &subphase_tasks_recv)
+    }));
+    if !matches!(result, Ok(Ok(()))) {
         // The failed query's nodes, and the background tasks they hold, are dropped first: work
         // they hand to the query on drop (a source's cleanup) can then end, and ends before the
         // error is returned.
@@ -384,8 +388,8 @@ pub fn execute_graph(
                 let _ = handle.await;
             }
         });
-        return Err(e);
     }
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
 
     // Finalize query tasks.
     ASYNC.block_in_place_on(async {

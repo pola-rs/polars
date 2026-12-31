@@ -1065,3 +1065,45 @@ def test_sink_failed_query_stops_writing_30305(
     writes = file.writes
     time.sleep(0.1)
     assert file.writes == writes
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="can't send SIGINT to itself")
+def test_sink_interrupted_query_stops_writing() -> None:
+    code = """\
+import io
+import os
+import signal
+import time
+
+# Polars also calls the handler that was there before its own.
+signal.signal(signal.SIGINT, lambda *_: None)
+os.environ["POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS"] = "10000"
+
+import polars as pl
+
+
+class SlowFile(io.BytesIO):
+    writes = 0
+
+    def write(self, data):
+        time.sleep(0.02)
+        self.writes += 1
+        if self.writes == 3:
+            os.kill(os.getpid(), signal.SIGINT)
+        return super().write(data)
+
+
+lf = pl.LazyFrame({"x": pl.int_range(1_000_000, eager=True)})
+for sink in [lf.sink_csv, lf.sink_ndjson, lf.sink_ipc, lf.sink_parquet]:
+    file = SlowFile()
+    try:
+        sink(file)
+    except KeyboardInterrupt:
+        pass
+    else:
+        raise AssertionError(f"{sink.__name__} was not interrupted")
+    writes = file.writes
+    time.sleep(0.2)
+    assert file.writes == writes, sink.__name__
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
