@@ -269,6 +269,7 @@ impl FileReader for CsvFileReader {
                     &mut |leftover, read_size| {
                         reader.read_next_slice(leftover, read_size, decompressed_file_size_hint)
                     },
+                    None,
                 )
                 .map(|(inferred_schema, base_leftover, rekeyed_null_values)| {
                     let mut options = options;

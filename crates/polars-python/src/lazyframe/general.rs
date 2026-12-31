@@ -292,31 +292,18 @@ impl PyLazyFrame {
         }
 
         if let Some(lambda) = with_schema_modify {
-            let cached_names = std::cell::OnceCell::<Vec<String>>::new();
-            let f = |schema: Schema| {
-                let new_names = cached_names.get_or_init(|| {
-                    let iter = schema.iter_names().map(|s| s.as_str());
-                    polars_utils::python_stack::attach(|py| {
-                        let names = PyList::new(py, iter).unwrap();
-                        lambda
-                            .call1(py, (names,))
-                            .expect("python function failed")
-                            .extract::<Vec<String>>(py)
-                            .expect("python function should return List[str]")
-                    })
+            let f = |names: &[PlSmallStr]| {
+                let new_names = polars_utils::python_stack::attach(|py| {
+                    let names = PyList::new(py, names.iter().map(|s| s.as_str())).unwrap();
+                    lambda
+                        .call1(py, (names,))
+                        .expect("python function failed")
+                        .extract::<Vec<String>>(py)
+                        .expect("python function should return List[str]")
                 });
-                polars_ensure!(new_names.len() == schema.len(),
-                    ShapeMismatch: "The length of the new names list ({}) should be equal to the original column length ({})",
-                    new_names.len(), schema.len(),
-                );
-                Schema::try_from_iter_check_duplicates(
-                    schema
-                        .iter_values()
-                        .zip(new_names.iter())
-                        .map(|(dtype, name)| Ok(Field::new(name.into(), dtype.clone()))),
-                )
+                PolarsResult::Ok(Buffer::from_iter(new_names.into_iter().map(Into::into)))
             };
-            r = r.with_schema_modify(f).map_err(PyPolarsErr::from)?
+            r = r.with_column_names_modify(f).map_err(PyPolarsErr::from)?
         }
 
         Ok(r.finish().map_err(PyPolarsErr::from)?.into())

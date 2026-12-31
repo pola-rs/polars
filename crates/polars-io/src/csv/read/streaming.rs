@@ -4,16 +4,17 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use polars_buffer::Buffer;
-use polars_core::prelude::Schema;
+use polars_core::prelude::{PlSmallStr, Schema};
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 
-use crate::csv::read::schema_inference::infer_file_schema_impl;
+use crate::csv::read::schema_inference::{check_dtype_overwrite_len, infer_file_schema_impl};
 use crate::prelude::_csv_read_internal::{SplitLines, is_comment_line};
 use crate::prelude::{CsvParseOptions, CsvReadOptions, NullValues};
 use crate::utils::compression::{ByteSourceReader, CompressedReader};
 use crate::utils::stream_buf_reader::ReaderSource;
 
 pub type InspectContentFn<'a> = Box<dyn FnMut(&[u8]) + 'a>;
+pub type ColumnNamesFn<'a> = &'a dyn Fn(&[PlSmallStr]) -> PolarsResult<Buffer<PlSmallStr>>;
 type ReadNextSlice<'a> = dyn FnMut(&Buffer<u8>, usize) -> std::io::Result<(Buffer<u8>, usize)> + 'a;
 
 /// Reads bytes from `reader` until the CSV starting point is reached depending on the options.
@@ -46,6 +47,7 @@ pub fn read_until_start_and_infer_schema_from_compressed_reader(
         inspect_first_content_row_fn,
         estimated_file_size,
         &mut |leftover, read_size| reader.read_next_slice(leftover, read_size),
+        None,
     )?;
     Ok((schema, leftover))
 }
@@ -82,12 +84,14 @@ pub fn read_until_start_and_infer_schema(
         &mut |leftover, read_size| {
             reader.read_next_slice(leftover, read_size, decompressed_file_size_hint)
         },
+        None,
     )?;
     Ok((schema, leftover))
 }
 
 #[doc(hidden)]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn read_until_start_and_infer_schema_with_null_values(
     options: &CsvReadOptions,
     projected_schema: Option<Arc<Schema>>,
@@ -96,6 +100,7 @@ pub fn read_until_start_and_infer_schema_with_null_values(
     mut inspect_first_content_row_fn: Option<InspectContentFn<'_>>,
     estimated_file_size: Option<usize>,
     read_next_slice: &mut ReadNextSlice<'_>,
+    column_names_fn: Option<ColumnNamesFn<'_>>,
 ) -> PolarsResult<(Schema, Buffer<u8>, Option<NullValues>)> {
     const ESTIMATED_BYTES_PER_ROW: usize = 200;
 
@@ -241,16 +246,14 @@ pub fn read_until_start_and_infer_schema_with_null_values(
         },
     )?;
 
-    let infer_all_as_str = infer_schema_length == Some(0);
-
     let (inferred_schema, rekeyed_null_values) = infer_schema(
         &header_line,
         &content_lines,
-        infer_all_as_str,
         options,
         projected_schema,
         ignore_extra_columns,
         insert_missing_columns,
+        column_names_fn,
     )?;
 
     Ok((inferred_schema, leftover, rekeyed_null_values))
@@ -453,11 +456,11 @@ fn skip_lines_naive(
 fn infer_schema(
     header_line: &Option<Buffer<u8>>,
     content_lines: &[Buffer<u8>],
-    infer_all_as_str: bool,
     options: &CsvReadOptions,
     projected_schema: Option<Arc<Schema>>,
     ignore_extra_columns: bool,
     insert_missing_columns: bool,
+    column_names_fn: Option<ColumnNamesFn<'_>>,
 ) -> PolarsResult<(Schema, Option<NullValues>)> {
     let has_no_inference_data = if options.has_header {
         header_line.is_none()
@@ -470,17 +473,19 @@ fn infer_schema(
     }
 
     let (mut inferred_schema, rekeyed_null_values) = if has_no_inference_data {
+        if let Some(f) = column_names_fn {
+            check_dtype_overwrite_len(options, 0)?;
+            f(&[])?;
+        }
         (Schema::default(), None)
     } else {
         infer_file_schema_impl(
             header_line,
             content_lines,
-            infer_all_as_str,
-            &options.parse_options,
-            options.column_names_overwrite.as_deref(),
-            options.schema_overwrite.as_deref(),
+            options,
             ignore_extra_columns,
             insert_missing_columns,
+            column_names_fn,
         )?
     };
 
@@ -573,13 +578,7 @@ fn infer_schema(
     }
 
     if let Some(dtypes) = options.dtype_overwrite.as_deref() {
-        polars_ensure!(
-            dtypes.len() == inferred_schema.len(),
-            SchemaMismatch:
-            "The number of dtypes in schema override must be equal to the number \
-            of fields in the file ({} != {}).",
-            dtypes.len(), inferred_schema.len()
-        );
+        check_dtype_overwrite_len(options, inferred_schema.len())?;
         for (i, dtype) in dtypes.iter().enumerate() {
             inferred_schema.set_dtype_at_index(i, dtype.clone());
         }

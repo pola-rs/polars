@@ -19,6 +19,7 @@ import zstandard
 import polars as pl
 from polars.exceptions import (
     ComputeError,
+    NoDataError,
     SchemaError,
 )
 from polars.testing import assert_frame_equal
@@ -240,8 +241,10 @@ def test_scan_csv_with_column_names_named_nulls_prefer_new_names() -> None:
     assert_frame_equal(lf.collect(), expected)
 
 
-@pytest.mark.parametrize("infer_schema", [True, False])
-def test_scan_csv_with_column_names_callback_once(infer_schema: bool) -> None:
+@pytest.mark.parametrize(
+    "options", [{}, {"infer_schema_length": None}, {"infer_schema": False}]
+)
+def test_scan_csv_with_column_names_callback_once(options: dict[str, Any]) -> None:
     calls = []
 
     def rename(columns: list[str]) -> list[str]:
@@ -252,10 +255,46 @@ def test_scan_csv_with_column_names_callback_once(infer_schema: bool) -> None:
         b"a\n1\nNA\n",
         with_column_names=rename,
         null_values={"X": "NA"},
-        infer_schema=infer_schema,
+        **options,
     )
-    assert lf.collect()["X"].to_list() == ([1, None] if infer_schema else ["1", None])
+    assert lf.collect()["X"].to_list() == (
+        [1, None] if options.get("infer_schema", True) else ["1", None]
+    )
     assert calls == [["a"]]
+
+
+def test_scan_csv_with_column_names_headerless_wide_row() -> None:
+    seen = []
+
+    def rename(names: list[str]) -> list[str]:
+        seen.append(names)
+        return ["x", "y"]
+
+    df = pl.scan_csv(
+        b"1\nNA,2\n",
+        has_header=False,
+        missing_columns="insert",
+        with_column_names=rename,
+        null_values={"x": "NA"},
+    ).collect()
+    assert seen == [["column_0", "column_1"]]
+    assert df.rows() == [(1, None), (None, 2)]
+
+
+def test_scan_csv_with_column_names_empty_callback_timing() -> None:
+    seen = []
+
+    def rename(names: list[str]) -> list[str]:
+        seen.append(names)
+        return []
+
+    with pytest.raises(NoDataError, match="empty CSV"):
+        pl.scan_csv(b"", with_column_names=rename, null_values={"x": "NA"})
+    assert seen == []
+    pl.scan_csv(
+        b"", with_column_names=rename, null_values={"x": "NA"}, raise_if_empty=False
+    )
+    assert seen == [[]]
 
 
 @pytest.mark.parametrize("first_name", ["column_1", "foo"])

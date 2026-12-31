@@ -229,6 +229,7 @@ impl<'a> CoreReader<'a> {
                 None,
                 estimated_file_size,
                 &mut |leftover, read_size| compressed_reader.read_next_slice(leftover, read_size),
+                None,
             )?;
 
         let mut schema = match schema {
