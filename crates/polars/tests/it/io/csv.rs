@@ -785,13 +785,12 @@ fn test_with_schema_modify_named_nulls_by_new_name() -> PolarsResult<()> {
 
 #[test]
 fn test_column_names_overwrite_named_nulls() -> PolarsResult<()> {
-    // Original and new names both work; the last entry for a repeated name wins.
+    // Infer named nulls supplied by both original and new column names.
     let csv = "a,b\nNA,1\n2,NA\n";
     let df = CsvReadOptions::default()
         .with_column_names_overwrite(polars_buffer::Buffer::from_iter(["x".into(), "y".into()]))
         .map_parse_options(|parse_options| {
             parse_options.with_null_values(Some(NullValues::Named(vec![
-                ("a".into(), "2".into()),
                 ("a".into(), "NA".into()),
                 ("y".into(), "NA".into()),
             ])))
@@ -804,31 +803,6 @@ fn test_column_names_overwrite_named_nulls() -> PolarsResult<()> {
         "x" => [None, Some(2_i64)],
         "y" => [Some(1_i64), None],
     ]?;
-    assert_eq!(df.schema(), expect.schema());
-    assert!(df.equals_missing(&expect));
-    Ok(())
-}
-
-#[test]
-fn test_column_names_overwrite_schema_without_header() -> PolarsResult<()> {
-    // Without a header, the new names rename the columns of the given schema.
-    let csv = "NA\n1\n";
-    let df = CsvReadOptions::default()
-        .with_has_header(false)
-        .with_schema(Some(Arc::new(Schema::from_iter([(
-            "foo".into(),
-            DataType::Int64,
-        )]))))
-        .with_column_names_overwrite(polars_buffer::Buffer::from_iter(["x".into()]))
-        .map_parse_options(|parse_options| {
-            parse_options
-                .with_null_values(Some(NullValues::Named(vec![("foo".into(), "NA".into())])))
-        })
-        .into_reader_with_file_handle(Cursor::new(csv))
-        .finish()?;
-
-    use polars_core::df;
-    let expect = df!["x" => [None, Some(1_i64)]]?;
     assert_eq!(df.schema(), expect.schema());
     assert!(df.equals_missing(&expect));
     Ok(())

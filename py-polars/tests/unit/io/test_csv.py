@@ -207,11 +207,12 @@ def test_csv_null_values() -> None:
 def test_csv_named_nulls_match_new_columns(has_header: bool) -> None:
     original_name = "a" if has_header else "column_0"
     data = b"a,b,c\n1,NA,NA\nNA,2,3\n" if has_header else b"1,NA,NA\nNA,2,3\n"
+    # The last marker for the same column wins, even across a rename.
     df = pl.read_csv(
         data,
         has_header=has_header,
         new_columns=["x", "y", "z"],
-        null_values={original_name: "NA", "y": "NA"},
+        null_values={"x": "1", original_name: "NA", "y": "NA"},
     )
     assert df.schema == {"x": pl.Int64, "y": pl.Int64, "z": pl.String}
     assert df.rows() == [(1, None, "NA"), (None, 2, "3")]
