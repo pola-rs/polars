@@ -28,6 +28,7 @@ pub mod clmul;
 pub mod collection;
 pub mod compression;
 pub mod concat_vec;
+pub mod config_dir;
 pub mod cpuid;
 pub mod error;
 pub mod f2_sketch;

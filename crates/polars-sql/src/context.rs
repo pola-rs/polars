@@ -4858,12 +4858,18 @@ impl SQLContext {
                     self.allow_file_reads,
                     SQLInterface: "`ATTACH` gives access to files, which this context does not allow"
                 );
-                let owner = attached_owner(&attach, &self.default_credential_provider)?;
-                let edit = ContextEdit::Attach {
-                    name: attach.name.clone(),
-                    owner,
-                    or_replace: attach.or_replace,
-                    if_not_exists: attach.if_not_exists,
+                attach.check()?;
+                // Reads neither the variables of the catalog nor a file for a name that is taken.
+                let edit = match attach.if_not_exists
+                    && self.catalogs.catalog_name(&attach.name).is_some()
+                {
+                    true => ContextEdit::Nothing,
+                    false => ContextEdit::Attach {
+                        name: attach.name.clone(),
+                        owner: attached_owner(&attach, &self.default_credential_provider)?,
+                        or_replace: attach.or_replace,
+                        if_not_exists: attach.if_not_exists,
+                    },
                 };
                 (attach.name, edit)
             },
@@ -13825,10 +13831,9 @@ fn attached_owner(
 
 #[cfg(not(feature = "iceberg-rest"))]
 fn attached_owner(
-    attach: &Attach,
+    _attach: &Attach,
     _default_credential_provider: &Option<DefaultCredentialProvider>,
 ) -> PolarsResult<Owner> {
-    attach.source()?;
     polars_bail!(SQLInterface: "`ATTACH` is not supported in this build of Polars")
 }
 

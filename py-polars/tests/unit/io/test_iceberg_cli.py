@@ -859,6 +859,36 @@ def test_cli_shows_no_secrets(args: list[str], monkeypatch: pytest.MonkeyPatch) 
     assert SECRET.encode() not in result.stdout + result.stderr
 
 
+@pytest.fixture(autouse=True)
+def catalogs_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # Not the file and the variables of this user.
+    for name in list(os.environ):
+        if name.startswith("POLARS_ICEBERG_REST_"):
+            monkeypatch.delenv(name)
+    path = tmp_path / "catalogs.toml"
+    monkeypatch.setenv("POLARS_CATALOGS_FILE", str(path))
+    return path
+
+
+def test_cli_attach_of_catalogs_file(
+    tmp_path: Path, catalogs_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with rest_server(tmp_path / "rest") as server:
+        server.create(["ns", "t"], pa.table({"k": [1]}))
+        monkeypatch.setenv("POLARS_TEST_TOKEN", SECRET)
+        entry = (
+            f'[prod]\nuri = "{server.uri}"\ntoken = {{ env = "POLARS_TEST_TOKEN" }}\n'
+        )
+        catalogs_file.write_text(entry)
+        sql = "ATTACH 'w' AS c (TYPE iceberg, CATALOG 'prod'); SELECT * FROM c.ns.t"
+        assert query(sql).item() == 1
+        assert server.logins == [f"Bearer {SECRET}"] * 2
+        catalogs_file.write_text(f'{entry}x = "{SECRET}')
+        result = run_cli(sql)
+        assert b"is not valid TOML (line 4" in result.stderr
+        assert SECRET.encode() not in result.stdout + result.stderr
+
+
 def test_cli_attach_with_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with rest_server(tmp_path / "rest") as server:
         server.create(["ns", "t"], pa.table({"k": [1]}))

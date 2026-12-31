@@ -4450,6 +4450,7 @@ dependencies = [
  "serde",
  "sqlparser",
  "stacker",
+ "toml",
 ]
 
 [[package]]

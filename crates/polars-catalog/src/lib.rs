@@ -18,6 +18,7 @@ mod attempt_cell;
 mod oauth2;
 #[cfg(feature = "rest")]
 pub mod rest;
+pub mod variables;
 #[cfg(feature = "rest")]
 mod vending;
 
@@ -107,6 +108,8 @@ pub enum CatalogSource {
         login: Option<Login>,
         /// Whether to use the storage keys that the catalog offers.
         use_vended_credentials: bool,
+        /// Whether a login or storage keys may go over plain `http` to another machine.
+        allow_http: bool,
     },
 }
 
@@ -362,6 +365,7 @@ mod tests {
             warehouse: None,
             login: Some(Login::bearer(token).unwrap()),
             use_vended_credentials: true,
+            allow_http: false,
         };
         assert_eq!(source("s3cr3t"), source("s3cr3t"));
         assert_ne!(source("s3cr3t"), source("other"));
