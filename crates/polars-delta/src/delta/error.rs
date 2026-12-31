@@ -149,7 +149,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrapped_refusal_is_final() {
+    fn invalid_protocol_and_wrapped_refusal_are_final() {
+        assert_eq!(
+            kind(&KernelError::invalid_protocol(
+                "invalid minimum reader version"
+            )),
+            FfiErrorKind::INVALID_ARGUMENT,
+        );
         for source in [
             KernelError::generic_err(RefusedRead::CrossOrigin),
             KernelError::ObjectStore(object_store::Error::Generic {
