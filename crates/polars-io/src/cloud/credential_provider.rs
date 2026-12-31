@@ -30,6 +30,8 @@ pub enum PlCredentialProvider {
     /// Configuration for `credential_provider="auto"`. This is plain data, the provider is built
     /// from it by name on the side that executes the query.
     AutoInit(AutoInitConfig),
+    /// Credentials of another party, for one location. The environment is not used.
+    Vended(Arc<super::vended::VendedStorage>),
 }
 
 /// Inputs of an auto-initialized credential provider, extracted from `storage_options` and the
@@ -142,6 +144,7 @@ impl PlCredentialProvider {
                 .try_into_initialized(clear_cached_credentials)?
                 .map(Self::Python)),
             Self::AutoInit(config) => config.try_into_initialized(clear_cached_credentials),
+            Self::Vended(_) => Ok(Some(self)),
         }
     }
 
@@ -153,6 +156,7 @@ impl PlCredentialProvider {
                 .to_vec()),
             #[cfg(feature = "python")]
             Self::Python(v) => v.stable_cache_key(),
+            Self::Vended(v) => Ok((Arc::as_ptr(v) as usize).to_ne_bytes().to_vec()),
             Self::AutoInit(config) => {
                 // Hashed, as the config can contain a token.
                 let json = serde_json::to_vec(config).map_err(to_compute_err)?;
@@ -201,6 +205,7 @@ impl AutoInitConfig {
     }
 }
 
+#[derive(Clone)]
 pub enum ObjectStoreCredential {
     #[cfg(feature = "aws")]
     Aws(Arc<object_store::aws::AwsCredential>),
@@ -234,7 +239,7 @@ impl ObjectStoreCredential {
     }
 
     #[cfg(feature = "aws")]
-    fn unwrap_aws(self) -> Arc<object_store::aws::AwsCredential> {
+    pub(super) fn unwrap_aws(self) -> Arc<object_store::aws::AwsCredential> {
         let Self::Aws(v) = self else {
             self.panic_type_mismatch("aws");
             unreachable!()
@@ -243,7 +248,7 @@ impl ObjectStoreCredential {
     }
 
     #[cfg(feature = "azure")]
-    fn unwrap_azure(self) -> Arc<object_store::azure::AzureCredential> {
+    pub(super) fn unwrap_azure(self) -> Arc<object_store::azure::AzureCredential> {
         let Self::Azure(v) = self else {
             self.panic_type_mismatch("azure");
             unreachable!()
@@ -252,7 +257,7 @@ impl ObjectStoreCredential {
     }
 
     #[cfg(feature = "gcp")]
-    fn unwrap_gcp(self) -> Arc<object_store::gcp::GcpCredential> {
+    pub(super) fn unwrap_gcp(self) -> Arc<object_store::gcp::GcpCredential> {
         let Self::Gcp(v) = self else {
             self.panic_type_mismatch("gcp");
             unreachable!()
@@ -290,6 +295,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_aws_provider(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 
@@ -300,6 +306,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_azure_provider(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 
@@ -310,6 +317,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_gcp_provider(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 
@@ -319,6 +327,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.storage_update_options(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 }
@@ -558,7 +567,7 @@ impl serde::Serialize for PlCredentialProvider {
         use serde::ser::Error;
 
         let v = match self {
-            Self::Function(_) => {
+            Self::Function(_) | Self::Vended(_) => {
                 return Err(S::Error::custom(format!("cannot serialize {self:?}")));
             },
             #[cfg(feature = "python")]

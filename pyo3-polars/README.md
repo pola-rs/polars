@@ -5,8 +5,8 @@
   </a>
 
 Documentation for this functionality may also be found in the
-[Polars User Guide](https://docs.pola.rs/user-guide/plugins/). This is new functionality and should
-be preferred over `2.` as this will circumvent the GIL and will be the way we want to support
+[Polars User Guide](https://docs.polars.io/user-guide/plugins/). This is new functionality and
+should be preferred over `2.` as this will circumvent the GIL and will be the way we want to support
 extending polars.
 
 Parallelism and optimizations are managed by the default polars runtime. That runtime will call into
@@ -100,7 +100,7 @@ out = df.with_columns(
 ```
 
 Alternatively, you can
-[register a custom namespace](https://docs.pola.rs/py-polars/html/reference/api/polars.api.register_expr_namespace.html#polars.api.register_expr_namespace),
+[register a custom namespace](https://docs.polars.io/py-polars/html/reference/api/polars.api.register_expr_namespace.html#polars.api.register_expr_namespace),
 which enables you to write:
 
 ```python

@@ -12,7 +12,7 @@ license = { text = "MIT" }
 dynamic = ["version"]
 
 [project.urls]
-Homepage = "https://www.pola.rs/"
+Homepage = "https://polars.io/"
 Polars = "https://pypi.org/project/polars/"
 Repository = "https://github.com/pola-rs/polars"
 

@@ -7,7 +7,7 @@ import re
 import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.exceptions import NoSuchTableError
@@ -48,6 +48,9 @@ class RestServer:
         self.log: list[str] = []
         # The `Authorization` header of each request in `log`.
         self.logins: list[str | None] = []
+        self.headers: list[dict[str, str]] = []
+        # The form of each `POST`.
+        self.forms: list[dict[str, str]] = []
         # Gives a status, headers and a body for a request URI, or `None`.
         self.on_request: (
             Callable[[str], tuple[int, dict[str, str], str] | None] | None
@@ -78,6 +81,16 @@ class RestServer:
         uri = environ["REQUEST_URI"]
         self.log.append(uri)
         self.logins.append(environ.get("HTTP_AUTHORIZATION"))
+        self.headers.append(
+            {
+                key.removeprefix("HTTP_").replace("_", "-").lower(): value
+                for key, value in environ.items()
+                if key.startswith("HTTP_")
+            }
+        )
+        if environ["REQUEST_METHOD"] == "POST":
+            body = environ["wsgi.input"].read(int(environ["CONTENT_LENGTH"]))
+            self.forms.append(dict(parse_qsl(body.decode(), strict_parsing=True)))
         answer = self.on_request(uri) if self.on_request is not None else None
         status, headers, body = answer or self._answer(uri)
         start_response(

@@ -73,7 +73,7 @@ of a given schema. Consider the example expression from the
 We can use `explain` to see how this expression would evaluate against an arbitrary schema:
 
 === ":fontawesome-brands-python: Python"
-[:material-api: `explain`](https://docs.pola.rs/api/python/stable/reference/lazyframe/api/polars.LazyFrame.explain.html)
+[:material-api: `explain`](https://docs.polars.io/api/python/stable/reference/lazyframe/api/polars.LazyFrame.explain.html)
 
 ```python
 --8<-- "python/user-guide/concepts/lazy-vs-eager.py:explain-expression-expansion"

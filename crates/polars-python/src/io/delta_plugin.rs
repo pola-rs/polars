@@ -1,4 +1,4 @@
-use polars::prelude::{CloudScheme, Schema};
+use polars::prelude::{CloudScheme, PolarsError, Schema};
 use polars_io_ext_ffi::delta_v2::Request;
 use polars_io_ext_host::delta::{Plan, PlanError, plan};
 use pyo3::exceptions::{PyImportError, PyNotImplementedError, PyValueError};
@@ -23,6 +23,9 @@ impl From<PlanError> for PyPolarsErr {
         match error {
             PlanError::PluginUnavailable(msg) => Self::Python(PyImportError::new_err(msg)),
             PlanError::InvalidInput(msg) => Self::Python(PyValueError::new_err(msg)),
+            PlanError::SnapshotUnavailable(msg) => {
+                Self::Polars(PolarsError::ComputeError(msg.into()))
+            },
             PlanError::Unsupported(msg) => Self::Python(PyNotImplementedError::new_err(msg)),
             PlanError::MalformedTable(msg) => Self::Python(_DeltaMalformedTableError::new_err(msg)),
             PlanError::Polars(error) => Self::Polars(error),

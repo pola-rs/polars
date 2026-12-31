@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -38,7 +39,7 @@ from tests.unit.io.test_iceberg import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from tests.unit.io.cloud.conftest import CountingS3
     from tests.unit.io.iceberg_rest import RestServer
@@ -54,6 +55,9 @@ pytestmark = [
 ]
 
 CONFIG = "config?warehouse=w"
+ATTACH_OAUTH2 = (
+    "'w' AS c (TYPE iceberg, CATALOG 'default', AUTHORIZATION_TYPE 'oauth2')"
+)
 T = "namespaces/ns/tables/t"
 
 
@@ -86,6 +90,25 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[RestServ
         "POLARS_ICEBERG_REST_TOKEN",
         "POLARS_ICEBERG_REST_WAREHOUSE",
         "POLARS_ICEBERG_REST_ALLOW_HTTP",
+        "POLARS_ICEBERG_REST_AUTHORIZATION_TYPE",
+        "POLARS_ICEBERG_REST_SIGV4_SERVICE",
+        "POLARS_ICEBERG_REST_SIGV4_REGION",
+        "POLARS_ICEBERG_REST_ACCESS_DELEGATION_MODE",
+        "POLARS_ICEBERG_REST_CLIENT_ID",
+        "POLARS_ICEBERG_REST_CLIENT_SECRET",
+        "POLARS_ICEBERG_REST_OAUTH2_SERVER_URI",
+        "POLARS_ICEBERG_REST_OAUTH2_SCOPE",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_ROLE_ARN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SKIP_SIGNATURE",
+        "AWS_ENDPOINT_URL_STS",
+        "AWS_METADATA_ENDPOINT",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
     ]:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "no_config"))
@@ -390,9 +413,14 @@ def test_offered_credentials(server: RestServer) -> None:
         "config": {"s3.access-key-id": SECRET, "s3.secret-access-key": SECRET},
         "storage-credentials": [{"prefix": "s3://", "config": {"x": SECRET}}],
     }
-    ctx = attached(server)
+    ctx = pl.SQLContext()
+    ctx.execute(
+        f"ATTACH 'w' AS c (TYPE iceberg, URI '{server.uri}', "
+        "ACCESS_DELEGATION_MODE 'none')"
+    )
     lf = ctx.execute("SELECT k FROM c.ns.t")
     assert lf.collect().item() == 1
+    assert "x-iceberg-access-delegation" not in server.headers[-1]
     assert "c.ns.t" in lf.explain(optimized=False)
     assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
     with pytest.raises(ComputeError, match=r"'c\.ns\.t' cannot be serialized"):
@@ -401,9 +429,198 @@ def test_offered_credentials(server: RestServer) -> None:
     location = gone.location().removeprefix("file://")
     for path in Path(location, "metadata").glob("*.avro"):
         path.unlink()
-    with pytest.raises(OSError, match="offers its own storage credentials") as info:
+    with pytest.raises(OSError, match="came from the environment") as info:
         ctx.execute("SELECT k FROM c.ns.gone", eager=True)
     assert SECRET not in str(info.value)
+
+
+def on_s3(server: RestServer, storage: CountingS3) -> list[str]:
+    """Keep new tables on `storage`. Returns the access keys of Polars, as they come."""
+    server.warehouse = f"s3://{uuid.uuid4().hex}"
+    storage.client.create_bucket(Bucket=server.warehouse.removeprefix("s3://"))
+    server.catalog.properties.update(
+        {
+            "s3.endpoint": storage.endpoint,
+            "s3.region": "us-east-1",
+            "s3.access-key-id": "writer",
+            "s3.secret-access-key": "x",
+            # The test server cannot read the uploads of PyArrow.
+            "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO",
+        }
+    )
+    used: list[str] = []
+
+    def on_request(environ: dict[str, Any]) -> Any:
+        key = environ["HTTP_AUTHORIZATION"].split("=")[1].split("/")[0]
+        if key != "writer":
+            used.append(key)
+        is_refused = key == "refused" and environ["PATH_INFO"].endswith(".parquet")
+        return f"<Token>{SECRET * 2}</Token>".encode() if is_refused else None
+
+    storage.on_request = on_request
+    return used
+
+
+def vended(key: str, prefix: str, expiry: str = "") -> dict[str, Any]:
+    config = {
+        "s3.access-key-id": key,
+        "s3.secret-access-key": SECRET,
+        "s3.session-token": SECRET * 2,
+        "s3.session-token-expires-at-ms": expiry,
+    }
+    return {"prefix": prefix, "config": config}
+
+
+FAR = "99999999999999"
+
+
+def test_vended_credentials(
+    server: RestServer,
+    s3: CountingS3,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    used = on_s3(server, s3)
+    for name in ["t", "u"]:
+        server.create(["ns", name], kv([1]))
+    # Nothing comes from the environment.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "env")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "env")
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "http://127.0.0.1:1")
+    monkeypatch.setenv("AWS_SKIP_SIGNATURE", "true")
+    server.config["overrides"] = {
+        "s3.endpoint": s3.endpoint,
+        "s3.access-key-id": "all",
+        "s3.secret-access-key": "x",
+    }
+    bucket = server.warehouse
+    server.table = {
+        "config": {"s3.access-key-id": "table", "s3.secret-access-key": "x"},
+        "storage-credentials": [
+            vended("bucket", bucket),
+            vended("t", f"{bucket}/t1", FAR),
+            vended("other", "s3://other"),
+        ],
+    }
+    ctx = attached(server)
+    used.clear()
+    sql = "SELECT k FROM c.ns.t"
+    lf = ctx.execute(sql)
+    assert lf.collect().item() == 1
+    assert set(used) == {"t"}
+    assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+    delegation = [h.get("x-iceberg-access-delegation") for h in server.headers]
+    assert delegation == [None, "vended-credentials"]
+    used.clear()
+    assert keys(ctx, "SELECT k FROM c.ns.u") == [1]
+    assert set(used) == {"bucket"}
+
+    # The next statement has new keys, after some that the storage refuses.
+    server.table["storage-credentials"] = [vended("refused", bucket)]
+    with pytest.raises(OSError, match="ACCESS_DELEGATION_MODE 'none'") as e:
+        ctx.execute(sql, eager=True)
+    assert SECRET not in str(e.value)
+    server.table["storage-credentials"] = []
+    used.clear()
+    assert keys(ctx, sql) == [1]
+    assert set(used) == {"table"}
+
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+    ctx = attached(server)
+    metadata = server.catalog.load_table(("ns", "t")).metadata.model_dump(mode="json")
+    server.table = {
+        "metadata": {**metadata, "location": f"s3://u:{SECRET}@b/t#{SECRET}"},
+        "storage-credentials": [vended("other", "s3://other")],
+    }
+    with pytest.raises(
+        ComputeError, match=r"no storage credentials that Polars can use.* s3://b/t\."
+    ) as info:
+        ctx.execute(sql, eager=True)
+    assert SECRET not in str(info.value)
+
+
+def test_vended_credentials_are_renewed(
+    server: RestServer,
+    s3: CountingS3,  # noqa: F811
+) -> None:
+    used = on_s3(server, s3)
+    server.create(["ns", "t"], kv([1]))
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+
+    loads: list[str] = []
+
+    def on_second_load(action: Callable[[], Any]) -> None:
+        """The first load gives keys that are no longer valid."""
+        server.table = {
+            "storage-credentials": [vended("expired", server.warehouse, "1000")]
+        }
+        loads.clear()
+
+        def on_request(uri: str) -> None:
+            if uri.endswith(T):
+                loads.append(uri)
+                if len(loads) == 2:
+                    action()
+
+        server.on_request = on_request
+
+    new = {"storage-credentials": [vended("new", server.warehouse, FAR)]}
+    on_second_load(lambda: setattr(server, "table", new))
+    ctx = attached(server)
+    used.clear()
+    lf = ctx.execute("SELECT k FROM c.ns.t")
+    lf.collect_schema()
+    ctx.execute("DETACH c")
+    assert lf.collect().item() == 1
+    assert set(used) == {"new"}
+    assert len(loads) == 2
+
+    # Not with the keys of another table that has the name.
+    def replace_table() -> None:
+        server.catalog.drop_table(("ns", "t"))
+        server.create(["ns", "t"], kv([2]))
+
+    on_second_load(replace_table)
+    ctx = attached(server)
+    with pytest.raises(OSError, match="no more storage credentials"):
+        ctx.execute("SELECT k FROM c.ns.t", eager=True)
+
+
+def test_vended_credentials_are_for_one_location(
+    server: RestServer,
+    s3: CountingS3,  # noqa: F811
+) -> None:
+    on_s3(server, s3)
+    server.create(["ns", "t"], kv([1]))
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+    # A prefix that has the metadata of the table and not its data.
+    prefix = f"{server.warehouse}/t1/metadata"
+    metadata = server.catalog.load_table(("ns", "t")).metadata.model_dump(mode="json")
+    server.table = {
+        "metadata": {**metadata, "location": prefix},
+        "storage-credentials": [vended("x", prefix)],
+    }
+    with pytest.raises(ComputeError, match=r"outside the storage(?s:.*)MODE 'none'"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
+    # Other files of the table are in another store.
+    data = vended("y", f"{server.warehouse}/archive")
+    data["config"]["s3.endpoint"] = "http://127.0.0.1:1"
+    server.table = {"storage-credentials": [vended("x", server.warehouse), data]}
+    with pytest.raises(ComputeError, match="in several stores"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
+    data["config"]["s3.endpoint"] = f"{s3.endpoint}/"
+    assert keys(attached(server), "SELECT k FROM c.ns.t") == [1]
+    # A region that cannot be part of the address of S3.
+    server.config["overrides"] = {"s3.region": "xn--"}
+    server.table = {"storage-credentials": [vended("x", server.warehouse)]}
+    with pytest.raises(ComputeError, match="region 'xn--' is not valid"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
+    server.config["overrides"] = {"s3.endpoint": s3.endpoint}
+    # No keys at all: those of the environment.
+    config = {"s3.region": "x", "s3.session-token-expires-at-ms": "1"}
+    entry = {"prefix": server.warehouse, "config": config}
+    server.table = {"storage-credentials": [entry]}
+    with pytest.raises(ComputeError, match="Set AWS_ENDPOINT_URL"):
+        attached(server).execute("SELECT k FROM c.ns.t", eager=True)
 
 
 def test_signed_metadata_location(server: RestServer) -> None:
@@ -425,7 +642,10 @@ def test_signed_metadata_location(server: RestServer) -> None:
         (error(401, "NotAuthorizedException"), "requires a login"),
         # The body is cut off.
         ((401, {"Content-Length": "9"}, ""), "requires a login"),
-        (error(403, "ForbiddenException"), "denies access to this table"),
+        (
+            error(403, "ForbiddenException"),
+            r"denies access to this table(?s:.*)ACCESS_DELEGATION_MODE 'none'",
+        ),
         (
             error(400, f"a/{SECRET}"),
             r"refuses the request \(status 400 of(?s:.*)POLARS_VERBOSE_SENSITIVE=1",
@@ -489,6 +709,9 @@ def test_ownership(server: RestServer, tmp_path: Path) -> None:
     assert ctx._ctxt.current_catalog() is None
 
 
+LOGIN = "(TYPE iceberg, URI 'https://h', AUTHORIZATION_TYPE"
+
+
 @pytest.mark.parametrize(
     ("options", "message"),
     [
@@ -507,8 +730,27 @@ def test_ownership(server: RestServer, tmp_path: Path) -> None:
         ("(TYPE iceberg, URI 'https://h', TOKEN s3cr3t)", "in single quotes"),
         ("(TYPE iceberg, URI 'https://h', TOKEN 'Bearer s3cr3t')", "without `Bearer`"),
         ("(TYPE iceberg, URI 'http://h', TOKEN 's3cr3t')", "_ALLOW_HTTP=true"),
-        ("(TYPE iceberg, CLIENT_SECRET 's3cr3t')", "not support CLIENT_SECRET"),
+        ("(TYPE iceberg, PASSWORD 's3cr3t')", "not support PASSWORD"),
+        (
+            "(TYPE iceberg, CLIENT_SECRET 's3cr3t')",
+            "'oauth2' reads from POLARS_ICEBERG_REST_CLIENT_SECRET",
+        ),
         ("(TYPE iceberg, REGION 's3cr3t')", "unknown ATTACH option 'REGION'"),
+        (f"{LOGIN} 's3cr3t')", "takes 'sigv4', 'oauth2' or 'none'"),
+        (f"{LOGIN} 'oauth2')", "'oauth2' needs CATALOG 'default'"),
+        (f"{LOGIN} 'sigv4')", "needs SIGV4_SERVICE, .*_REST_SIGV4_SERVICE"),
+        (f"{LOGIN} 'sigv4', SIGV4_SERVICE 'glue')", "needs SIGV4_REGION"),
+        (f"{LOGIN} 'sigv4', TOKEN 's3cr3t')", "combined with TOKEN"),
+        ("(TYPE iceberg, URI 'h://h', ACCESS_DELEGATION_MODE 'x')", "must be a URL"),
+        (
+            "(TYPE iceberg, URI 'http://h', ACCESS_DELEGATION_MODE 's3cr3t')",
+            "takes 'vended_credentials'",
+        ),
+        (f"{LOGIN} 'none', SIGV4_REGION 'x')", "need AUTHORIZATION_TYPE 'sigv4'"),
+        (
+            f"{LOGIN} 'sigv4', SIGV4_SERVICE 's3cr3t/', SIGV4_REGION 'x')",
+            "are names such as",
+        ),
         ("(TYPE iceberg, URI = 's3cr3t')", "invalid ATTACH statement"),
         ("(TYPE iceberg, 's3cr3t' TOKEN)", "invalid ATTACH statement"),
     ],
@@ -626,11 +868,18 @@ def test_default_catalog(server: RestServer, monkeypatch: pytest.MonkeyPatch) ->
     assert server.logins == [f"Bearer {SECRET}"] * 4
 
 
+OAUTH2 = {
+    "AUTHORIZATION_TYPE": "oauth2",
+    "CLIENT_SECRET": SECRET,
+    "OAUTH2_SERVER_URI": "https://l/t",
+}
+
+
 @pytest.mark.parametrize(
     ("env", "message"),
     [
         ({"TOKEN": SECRET}, "address of the catalog in POLARS_ICEBERG_REST_URI"),
-        ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no user info"),
+        ({"URI": f"http://h/?{SECRET}"}, "POLARS_ICEBERG_REST_URI: .* no query"),
         pytest.param(
             {"URI": "https://h", "TOKEN": ""},
             "POLARS_ICEBERG_REST_TOKEN is set, but",
@@ -642,13 +891,30 @@ def test_default_catalog(server: RestServer, monkeypatch: pytest.MonkeyPatch) ->
             marks=NO_EMPTY_VARIABLES,
         ),
         ({"URI": "http://h", "TOKEN": SECRET}, "POLARS_ICEBERG_REST_ALLOW_HTTP=true"),
+        ({"URI": "https://h", "CLIENT_SECRET": SECRET}, "needs AUTHORIZATION_TYPE"),
+        (
+            {"URI": "https://h/c", **OAUTH2, "OAUTH2_SERVER_URI": None},
+            "often https://h/c/v1/oauth/tokens",
+        ),
+        ({"URI": "https://h", **OAUTH2, "CLIENT_SECRET": None}, "the client secret in"),
+        ({"URI": "https://h", **OAUTH2, "TOKEN": SECRET}, "cannot be combined with"),
+        (
+            {"URI": "https://h", **OAUTH2, "OAUTH2_SERVER_URI": f"https://{SECRET}@l"},
+            "_OAUTH2_SERVER_URI: .* no user info",
+        ),
+        (
+            {"URI": "https://h", **OAUTH2, "OAUTH2_SERVER_URI": "http://l/t"},
+            "plain http to http://l/t",
+        ),
     ],
 )
 @pytest.mark.usefixtures("server")
 def test_refused_environment(
-    env: dict[str, str], message: str, monkeypatch: pytest.MonkeyPatch
+    env: dict[str, str | None], message: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for name, value in env.items():
+        if value is None:
+            continue
         monkeypatch.setenv(f"POLARS_ICEBERG_REST_{name}", value)
     with pytest.raises(SQLInterfaceError, match=message) as info:
         pl.SQLContext().execute(ATTACH_DEFAULT)
@@ -759,3 +1025,296 @@ def test_aws_profile_through_boto3(
         config_context.set_default_credential_provider(None)
         with pytest.raises(ComputeError, match="`credential_process`"):
             keys(attached(server), sql)
+
+
+def check_signature(url: str, headers: dict[str, str], key: str, secret: str) -> None:
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    scope, signed, signature = re.findall(r"=([^,]+)", headers["authorization"])
+    key_id, _, region, service, _ = scope.split("/")
+    assert (key_id, region, service) == (key, "eu-west-1", "glue")
+    assert "accept" in signed.split(";")
+    delegation = "x-iceberg-access-delegation"
+    assert (delegation in signed) == (delegation in headers) == ("/tables/" in url)
+    request = AWSRequest(
+        "GET", url, headers={name: headers[name] for name in signed.split(";")}
+    )
+    request.context["timestamp"] = headers["x-amz-date"]
+    auth = SigV4Auth(Credentials(key, secret), service, region)
+    text = auth.string_to_sign(request, auth.canonical_request(request))
+    assert auth.signature(text, request) == signature
+
+
+def test_sigv4(server: RestServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    server.create(["a b", "c", "x/%é"], kv([1]))
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", SECRET)
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "token")
+    options = "AUTHORIZATION_TYPE 'SigV4', SIGV4_SERVICE 'glue'"
+    ctx = pl.SQLContext()
+    ctx.execute(
+        f"ATTACH 'arn:x/y z' AS c (TYPE iceberg, URI '{server.uri}', {options}, "
+        "SIGV4_REGION 'eu-west-1')"
+    )
+    # The same, from the environment. An option wins.
+    monkeypatch.setenv("POLARS_ICEBERG_REST_URI", server.uri)
+    monkeypatch.setenv("POLARS_ICEBERG_REST_SIGV4_SERVICE", "other")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_SIGV4_REGION", "eu-west-1")
+    ctx.execute(f"ATTACH 'arn:x/y z' AS d (TYPE iceberg, CATALOG 'default', {options})")
+    sql = 'SELECT k FROM c."a b".c."x/%é" JOIN d."a b".c."x/%é" AS d USING (k)'
+    lf = ctx.execute(sql)
+    assert lf.collect().item() == 1
+    assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+    # One catalog: two requests.
+    assert len(server.log) == 2
+    for uri, headers in zip(server.log, server.headers, strict=True):
+        assert headers["x-amz-security-token"] == "token"
+        check_signature(server.origin + uri, headers, "key", SECRET)
+
+    server.on_request = lambda _: error(403, "key")
+    with pytest.raises(ComputeError, match="denies access to this table") as e:
+        ctx.execute(sql, eager=True)
+    assert "service 'glue' in 'eu-west-1'" in str(e.value)
+    assert "ATTACH OR REPLACE" not in str(e.value)
+    # Another key may be of another account.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "new")
+    with pytest.raises(ComputeError, match="again with ATTACH OR REPLACE"):
+        ctx.execute(sql, eager=True)
+    assert not any("=new/" in (login or "") for login in server.logins)
+    # A type in SQL leaves out the token and the other variables.
+    server.on_request = None
+    monkeypatch.setenv("POLARS_ICEBERG_REST_AUTHORIZATION_TYPE", "sigv4")
+    monkeypatch.setenv("POLARS_ICEBERG_REST_TOKEN", SECRET)
+    ctx.execute(
+        "ATTACH 'w' AS e (TYPE iceberg, CATALOG 'default', AUTHORIZATION_TYPE 'none')"
+    )
+    sql = 'SELECT k FROM e."a b".c."x/%é"'
+    assert ctx.execute(sql, eager=True).item() == 1
+    assert server.logins[-1] is None
+    with pytest.raises(SQLInterfaceError, match="TOKEN or POLARS_ICEBERG_REST_TOKEN"):
+        ctx.execute("ATTACH 'w' AS f (TYPE iceberg, CATALOG 'default')")
+
+
+def test_sigv4_signs_each_try(
+    server: RestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    # The keys of a profile that only boto3 reads.
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps({"Version": 1, "AccessKeyId": "key", "SecretAccessKey": SECRET})
+    )
+    program = f"print(open('{credentials.as_posix()}').read())"
+    config = tmp_path / "config"
+    config.write_text(
+        f'[profile p]\ncredential_process = "{sys.executable}" -c "{program}"\n'
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_PROFILE", "p")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "")  # As if not set.
+    monkeypatch.setenv("AWS_SKIP_SIGNATURE", "true")  # Only for S3.
+    ctx = pl.SQLContext()
+    ctx.execute(
+        f"ATTACH 'w' AS c (TYPE iceberg, URI '{server.uri}', AUTHORIZATION_TYPE "
+        "'sigv4', SIGV4_SERVICE 'glue', SIGV4_REGION 'eu-west-1')"
+    )
+    # Never with another login.
+    for name in ["AWS_PROFILE", "AWS_ACCESS_KEY_ID"]:
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "other")
+            with pytest.raises(ComputeError, match="another AWS login than at ATTACH"):
+                keys(ctx, "SELECT k FROM c.ns.t")
+    assert server.log == []
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+
+    def on_request(uri: str) -> tuple[int, dict[str, str], str] | None:
+        if len(server.log) == 1:
+            return error(503, "X")
+        if "moved" not in uri and "config" in uri:
+            return 307, {"Location": f"{uri}&moved=1"}, ""
+        return None
+
+    server.on_request = on_request
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    assert len(server.log) == 4
+    for uri, headers in zip(server.log, server.headers, strict=True):
+        check_signature(server.origin + uri, headers, "key", SECRET)
+    # A refusal looks for other keys.
+    new = {"Version": 1, "AccessKeyId": "new", "SecretAccessKey": SECRET}
+    credentials.write_text(json.dumps(new))
+    server.on_request = lambda _: (
+        error(419, "X") if "=key/" in (server.logins[-1] or "") else None
+    )
+    assert keys(ctx, "SELECT k FROM c.ns.t") == [1]
+    before, after = server.logins[-2:]
+    assert "=key/" in (before or "")
+    assert "=new/" in (after or "")
+    check_signature(server.origin + server.log[-1], server.headers[-1], "new", SECRET)
+    # It tells when that fails.
+    credentials.unlink()
+    server.on_request = lambda _: error(403, "X")
+    with pytest.raises(ComputeError, match="Loading them again failed"):
+        keys(ctx, "SELECT k FROM c.ns.t")
+
+
+@pytest.mark.parametrize("source", ["c.ns.t", "scanned", "c.ns.u"])
+def test_merge_source_reads_target(
+    server: RestServer, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    from pyiceberg.exceptions import ValidationException
+
+    from polars.io.iceberg._sink import IcebergSinkState
+
+    target = server.create(["ns", "t"], kv([1, 3]))
+    server.create(["ns", "u"], kv([1, 3]))
+    with target.transaction() as tx:
+        tx.set_properties({"write.merge.mode": "merge-on-read"})
+    ctx = attached(server).register_catalog("lake", server.catalog)
+    # opened before the statement
+    scanned = ctx.execute("SELECT k FROM c.ns.t", eager=False)
+    scanned.collect()
+    ctx.register("scanned", scanned)
+
+    commit = IcebergSinkState.commit
+
+    def commit_after_delete(self: IcebergSinkState, files: Any) -> Any:
+        monkeypatch.setattr(IcebergSinkState, "commit", commit)
+        server.catalog.load_table("ns.t").delete()
+        return commit(self, files)
+
+    monkeypatch.setattr(IcebergSinkState, "commit", commit_after_delete)
+    merge = (
+        f"MERGE INTO lake.ns.t AS t USING (SELECT k + 10 AS k FROM {source}) AS s "
+        "ON t.k = s.k WHEN NOT MATCHED THEN INSERT VALUES (s.k)"
+    )
+    if source == "c.ns.u":
+        ctx.execute(merge)
+        assert keys(ctx, "SELECT k FROM lake.ns.t") == [11, 13]
+    else:
+        with pytest.raises(ValidationException, match="source of the MERGE reads"):
+            ctx.execute(merge)
+        assert keys(ctx, "SELECT k FROM lake.ns.t") == []
+
+
+def token(text: str, expires_in: Any) -> tuple[int, dict[str, str], str]:
+    return 200, {}, json.dumps({"access_token": text, "expires_in": expires_in})
+
+
+def test_oauth2(
+    server: RestServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.create(["ns", "t"], kv([1]))
+    secret = f"{SECRET}/+& é"
+    for name, value in {
+        "URI": server.uri,
+        "TOKEN": "unused",
+        "SIGV4_REGION": "unused",
+        "CLIENT_ID": "me",
+        "CLIENT_SECRET": secret,
+        "OAUTH2_SCOPE": "a:b c",
+    }.items():
+        monkeypatch.setenv(f"POLARS_ICEBERG_REST_{name}", value)
+    attach = f"ATTACH OR REPLACE {ATTACH_OAUTH2}"
+    sql = "SELECT k FROM c.ns.t"
+
+    with rest_server(tmp_path / "login") as login:
+        monkeypatch.setenv(
+            "POLARS_ICEBERG_REST_OAUTH2_SERVER_URI", f"{login.uri}/t/?p={SECRET}"
+        )
+
+        def log_in(expires_in: Any = 3600) -> None:
+            login.on_request = lambda _: token(f"t{len(login.forms)}", expires_in)
+
+        def logins() -> list[str | None]:
+            found, server.logins = server.logins, []
+            return found
+
+        log_in()
+        ctx = pl.SQLContext()
+        ctx.execute(attach)
+        assert login.forms == []
+        lf = ctx.execute(sql)
+        assert lf.collect().item() == 1
+        assert SECRET not in lf.explain() + lf.explain(optimized=False) + repr(lf)
+        assert login.log == [f"/catalog/t/?p={SECRET}"]
+        assert login.logins == [None]
+        assert login.forms == [
+            {
+                "grant_type": "client_credentials",
+                "client_id": "me",
+                "client_secret": secret,
+                "scope": "a:b c",
+            }
+        ]
+        assert logins() == ["Bearer t1"] * 2
+
+        # One new token after a refusal.
+        server.on_request = lambda _: (
+            error(401, "t1") if server.logins[-1] == "Bearer t1" else None
+        )
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t1", "Bearer t2"]
+        server.on_request = lambda _: error(401, "t3")
+        with pytest.raises(ComputeError, match="refuses the token of the") as e:
+            ctx.execute(sql, eager=True)
+        assert logins() == ["Bearer t2", "Bearer t3"]
+        assert "t3" not in str(e.value)
+
+        # Also for a token that the same request got.
+        log_in(None)
+        ctx.execute(attach)
+        server.on_request = lambda _: (
+            error(401, "t4") if server.logins[-1] == "Bearer t4" else None
+        )
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t4"] + ["Bearer t5"] * 2
+
+        # A server that sends 0 does not tell the lifetime.
+        server.on_request = None
+        log_in("0")
+        ctx.execute(attach)
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t6"] * 2
+
+        # A token without time left is renewed for the next request.
+        server.on_request = None
+        log_in("0.000001")
+        monkeypatch.delenv("POLARS_ICEBERG_REST_CLIENT_ID")
+        monkeypatch.delenv("POLARS_ICEBERG_REST_OAUTH2_SCOPE")
+        ctx.execute(attach)
+        assert keys(ctx, sql) == [1]
+        assert logins() == ["Bearer t7", "Bearer t8"]
+        assert login.forms[-1].keys() == {"grant_type", "client_secret"}
+
+        # The answer of a login server is not shown, except for the code.
+        body = {"error": "invalid_scope", "error_description": secret}
+        login.on_request = lambda _: (400, {}, json.dumps(body))
+        with pytest.raises(
+            ComputeError, match=r"refuses the login \(status 400 invalid_scope\)"
+        ) as e:
+            ctx.execute(sql, eager=True)
+        assert SECRET not in str(e.value)
+        assert "POLARS_ICEBERG_REST_OAUTH2_SCOPE" in str(e.value)
+        # The body is cut off.
+        login.on_request = lambda _: (400, {"Content-Length": "9"}, "")
+        with pytest.raises(ComputeError, match=r"refuses the login \(status 400\)"):
+            ctx.execute(sql, eager=True)
+        login.on_request = lambda _: (307, {"Location": server.origin}, "")
+        with pytest.raises(ComputeError, match="redirects to another address"):
+            ctx.execute(sql, eager=True)
+        body = {"access_token": "x", "token_type": "mac"}
+        login.on_request = lambda _: (200, {}, json.dumps(body))
+        with pytest.raises(ComputeError, match="sends no token"):
+            ctx.execute(sql, eager=True)
+        login.on_request = lambda _: token(f"{SECRET}\n", 1)
+        with pytest.raises(ComputeError, match="sends no token") as e:
+            ctx.execute(sql, eager=True)
+        assert SECRET not in str(e.value)
+        assert server.forms == []
+
+        # Another type in SQL leaves the variables out.
+        ctx.execute(attach.replace("oauth2", "none"))
+        assert keys(ctx, sql) == [1]
+        assert logins() == [None, None]

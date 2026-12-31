@@ -117,6 +117,9 @@ fn kind(error: &KernelError) -> FfiErrorKind {
         KernelError::MissingProtocol
         | KernelError::MissingMetadata
         | KernelError::MissingMetadataAndProtocol
+        | KernelError::InvalidProtocol(_)
+        | KernelError::InvalidLogSegment(_)
+        | KernelError::InvalidColumnMappingMode(_)
         | KernelError::Arrow(ArrowError::JsonError(_))
         | KernelError::MalformedJson(_) => FfiErrorKind::INVALID_ARGUMENT,
         KernelError::LogHistory(err) => match err.as_ref() {
@@ -124,13 +127,19 @@ fn kind(error: &KernelError) -> FfiErrorKind {
                 source: Some(source),
                 ..
             } => kind(source),
-            _ => FfiErrorKind::INVALID_OPERATION,
+            LogHistoryError::TimestampOutOfRange { .. }
+            | LogHistoryError::NoCommitsFound { .. } => FfiErrorKind::NOT_IMPLEMENTED,
+            _ => FfiErrorKind::OTHER,
         },
-        KernelError::Unsupported(_)
-        | KernelError::InvalidProtocol(_)
-        | KernelError::InvalidLogSegment(_)
-        | KernelError::InvalidColumnMappingMode(_)
-        | KernelError::Schema(_) => FfiErrorKind::INVALID_OPERATION,
+        KernelError::Unsupported(_) => FfiErrorKind::NOT_IMPLEMENTED,
+        // Kernel wraps an unsupported type in the same variant as malformed schemas.
+        KernelError::Schema(message)
+            if message.starts_with("Unsupported Delta table type:")
+                || message.starts_with("Table schema is too deeply nested:") =>
+        {
+            FfiErrorKind::NOT_IMPLEMENTED
+        },
+        KernelError::Schema(_) => FfiErrorKind::INVALID_ARGUMENT,
         _ => FfiErrorKind::OTHER,
     }
 }
@@ -163,7 +172,7 @@ mod tests {
                 KernelError::unsupported("reader feature")
             )
             .kind(),
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::NOT_IMPLEMENTED,
         );
     }
 }

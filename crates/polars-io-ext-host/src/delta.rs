@@ -34,7 +34,7 @@ impl DeltaStorage {
             Some(CloudScheme::Http | CloudScheme::Https)
         ) {
             return Err(FfiError::new(
-                FfiErrorKind::INVALID_OPERATION,
+                FfiErrorKind::NOT_IMPLEMENTED,
                 "Delta tables over HTTP(S) are unsupported: HTTP storage cannot list the transaction log"
                     .to_owned(),
             ));

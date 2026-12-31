@@ -7,8 +7,8 @@ use polars_io_ext_ffi::delta_v2::{
     FfiPlanRequest, FfiRequest, Host, OpenOutput, Output, PlanRequest, Plugin, Request,
 };
 
-use super::host::PluginResult;
-use super::{plan_files, plan_schema};
+use super::host::{Host as PluginHost, PluginResult};
+use super::{files_at, plan_schema, snapshot};
 
 pub static PLUGIN_V2: Plugin = Plugin { open, plan };
 
@@ -37,7 +37,14 @@ unsafe extern "C" fn plan(host: *const Host, request: *const FfiPlanRequest) -> 
             timestamp_ms: None,
             verbose: request.verbose,
         };
-        let plan = unsafe { plan_files(host, &pin, request.statistics_columns.as_deref())? };
+        let host = unsafe { PluginHost::from_raw(host)? };
+        let opened = snapshot::replay(host, &pin)?;
+        let plan = files_at(
+            host,
+            opened,
+            request.statistics_columns.as_deref(),
+            pin.verbose,
+        )?;
         let schema = export_schema(&plan.schema)?;
         let reader = RecordBatchIterator::new(plan.batches.into_iter().map(Ok), plan.file_schema);
         let files = FFI_ArrowArrayStream::new(Box::new(reader));

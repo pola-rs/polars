@@ -42,14 +42,17 @@ const READERS: [&str; 4] = ["read_csv", "read_parquet", "read_ndjson", "read_ipc
 /// The help on `read_iceberg`.
 const HELP_ICEBERG: &str = "
 An Iceberg table is read with read_iceberg, given the path or URL of its
-metadata file. It reads the current snapshot of that file and has no options.
+metadata file. It reads the current snapshot of that file, or one of:
+  snapshot_id => <id>, ref => '<branch or tag>', as_of => TIMESTAMP '<time>'
 The name iceberg_scan is accepted too.
   polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json')\"
+  polars -c \"SELECT * FROM read_iceberg('tbl/metadata/v3.metadata.json', ref => 'audit')\"
 
 ATTACH makes the tables of an Iceberg REST catalog readable as c.<schema>.<table>,
-with the storage credentials of the environment. USE sets the current schema, and
-DETACH removes the catalog. CATALOG 'default' in place of URI takes the address and
-the token of POLARS_ICEBERG_REST_URI and POLARS_ICEBERG_REST_TOKEN.
+with the storage credentials that the catalog sends, or else those of the
+environment. USE sets the current schema, and DETACH removes the catalog.
+CATALOG 'default' in place of URI takes the address and the token of
+POLARS_ICEBERG_REST_URI and POLARS_ICEBERG_REST_TOKEN.
   polars -c \"ATTACH 'demo' AS c (TYPE iceberg, URI 'http://localhost:8181/catalog');
     SELECT * FROM c.sales.orders\"
 ";

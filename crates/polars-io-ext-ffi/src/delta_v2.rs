@@ -13,7 +13,9 @@
 //! The host calls [`Plugin::open`] to resolve a snapshot and read its header and schema.
 //! [`Plugin::plan`] reopens that exact version and returns the file list with the requested
 //! statistics. The host checks the returned header and schema against the open result before
-//! consuming the list. The host decodes deletion vectors as needed.
+//! consuming the list. The plugin returns every live data file. The host owns file pruning,
+//! row filtering, deletion-vector application and limits. Neither entry point takes filter or
+//! limit hints. A limit counts rows after deletes and any preceding filters.
 //!
 //! **Storage objects.** The plugin releases each [`StorageHandle`] it got once, from any thread.
 //! Until then the object and the storage functions of [`Host`] (`storage_*`) stay valid, also
@@ -205,8 +207,8 @@ pub struct Plugin {
     /// Error kinds say what went wrong:
     /// * `INVALID_INPUT`: an invalid user parameter, e.g. a version that does not exist.
     /// * `NOT_FOUND`: no Delta table at the path, or a missing file.
-    /// * `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature or a data
-    ///   type), or may not.
+    /// * `NOT_IMPLEMENTED`: this table or operation is unsupported (e.g. a protocol feature
+    ///   or a data type).
     /// * `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
     ///   a deletion vector without the reader feature), or a read was refused by confinement
     ///   (e.g. a cross-origin log reference). A catalog-managed table requires a catalog-approved
@@ -230,8 +232,11 @@ pub struct Plugin {
         host: *const Host,
         request: *const FfiRequest,
     ) -> FfiResult<OpenOutput>,
-    /// Replay an exact snapshot version with the requested file statistics. The same error
-    /// kinds and fallback rules apply as for [`Plugin::open`].
+    /// Replay an exact snapshot version with the requested file statistics. The error kinds
+    /// from [`Plugin::open`] apply, plus `SNAPSHOT_UNAVAILABLE` if the previously opened version
+    /// is confirmed missing or its log history has expired. The host also treats a different
+    /// table ID as snapshot unavailability. Report this as a terminal `ComputeError` and do
+    /// not retry at the latest version.
     pub plan: unsafe extern "C" fn(
         host: *const Host,
         request: *const FfiPlanRequest,
@@ -256,7 +261,7 @@ pub struct Request {
     pub version: Option<i64>,
     /// Resolve a time in milliseconds since the Unix epoch. Supplying both `timestamp_ms` and
     /// `version` is `OTHER`. A timestamp request on a table using in-commit timestamps may
-    /// return `INVALID_OPERATION` (the host's other route resolves it); a plugin that supports it
+    /// return `NOT_IMPLEMENTED` (the host's other route resolves it); a plugin that supports it
     /// resolves the time by those timestamps, as Kernel does.
     ///
     /// For other tables, use Kernel's `latest_version_as_of` and commit file modification times.
@@ -265,7 +270,7 @@ pub struct Request {
     /// history for the last commit at or before this time after making the times strictly
     /// increasing: a time at or before its predecessor's adjusted time counts as 1 ms after that
     /// predecessor. (deltalake before 1.7 searches the raw times.) If that search finds no such
-    /// commit, return `INVALID_OPERATION`.
+    /// commit, return `NOT_IMPLEMENTED`.
     pub timestamp_ms: Option<i64>,
     pub verbose: bool,
 }

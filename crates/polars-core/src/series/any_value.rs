@@ -149,7 +149,7 @@ impl Series {
 
     /// Construct a new [`Series`] with the given `dtype` from a slice of AnyValues, converting
     /// them as with `strict = false`, but raising where a non-null value would become null.
-    pub(crate) fn from_any_values_and_dtype_checked(
+    pub fn from_any_values_and_dtype_checked(
         values: &[AnyValue],
         dtype: &DataType,
     ) -> PolarsResult<Self> {

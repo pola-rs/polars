@@ -193,6 +193,9 @@ impl Read for PyFileLikeObject {
     }
 }
 
+/// Maximum number of bytes passed to a single Python `write` call.
+const MAX_WRITE_SIZE: usize = 256 * 1024;
+
 impl Write for PyFileLikeObject {
     fn write(&mut self, buf: &[u8]) -> Result<usize, io::Error> {
         // Note on the .extract() method:
@@ -242,6 +245,8 @@ impl Write for PyFileLikeObject {
                     0
                 }
             } else {
+                // Partial writes are retried with the remaining bytes, don't copy all of those.
+                let buf = &buf[..buf.len().min(MAX_WRITE_SIZE)];
                 let number_bytes_written = self
                     .inner
                     .call_method(py, "write", (PyBytes::new(py, buf),), None)
