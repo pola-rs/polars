@@ -43,7 +43,9 @@ if TYPE_CHECKING:
     from polars._plr import _DeltaDeletionVectorReader
     from polars._typing import DeletionFiles, PolarsDataType, StorageOptionsDict
     from polars.io.cloud._utils import NoPickleOption
-    from polars.io.cloud.credential_provider._builder import CredentialProviderBuilderImpl
+    from polars.io.cloud.credential_provider._builder import (
+        CredentialProviderBuilderImpl,
+    )
     from polars.io.cloud.credential_provider._providers import (
         CredentialProviderFunction,
         CredentialProviderFunctionReturn,

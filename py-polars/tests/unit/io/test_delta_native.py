@@ -20,7 +20,9 @@ import polars as pl
 import polars._plr as plr
 from polars.exceptions import ComputeError
 from polars.io.cloud._utils import NoPickleOption
-from polars.io.cloud.credential_provider._builder import _init_credential_provider_builder
+from polars.io.cloud.credential_provider._builder import (
+    _init_credential_provider_builder,
+)
 from polars.io.delta._dataset import DeltaDataset
 from polars.testing import assert_frame_equal
 from tests.unit.io.test_delta_deletion_vector import (
@@ -32,7 +34,9 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any, Literal
 
-    from polars.io.cloud.credential_provider._providers import CredentialProviderFunction
+    from polars.io.cloud.credential_provider._providers import (
+        CredentialProviderFunction,
+    )
     from tests.conftest import PlMonkeyPatch
 
 pytestmark = [
@@ -452,7 +456,9 @@ def test_delta_native_expanded_scan_serialization_prunes_missing_vector(
     serialized = scan.serialize()
 
     restored = pl.LazyFrame.deserialize(io.BytesIO(serialized))
-    assert_frame_equal(restored.collect().sort("a"), pl.DataFrame({"a": [1, 2, 10, 11]}))
+    assert_frame_equal(
+        restored.collect().sort("a"), pl.DataFrame({"a": [1, 2, 10, 11]})
+    )
 
     [vector] = path.glob("deletion_vector*")
     vector.unlink()
@@ -568,7 +574,7 @@ def test_delta_native_expanded_scan_serialization_cloud_credentials(
         }
 
         if provider_kind == "auto-to-native":
-            # The planned endpoint wins when the worker has a different profile endpoint.
+            # The planned endpoint overrides the worker profile endpoint.
             configure("http://127.0.0.1:1", "worker-profile-key")
             plmonkeypatch.setitem(sys.modules, "boto3", None)
         elif provider_kind == "native-to-auto":
@@ -579,7 +585,7 @@ def test_delta_native_expanded_scan_serialization_cloud_credentials(
         signers["log"].clear()
         restored = pl.LazyFrame.deserialize(io.BytesIO(serialized))
         assert_frame_equal(restored.collect(), pl.DataFrame({"a": [1, 3]}))
-        assert signers == dict.fromkeys(signers, {"worker-profile-key"})
+        assert signers == {kind: {"worker-profile-key"} for kind in signers}
     finally:
         s3.server.shutdown()
         s3.server.server_close()
