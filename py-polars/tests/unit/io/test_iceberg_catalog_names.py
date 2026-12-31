@@ -685,6 +685,8 @@ def test_rest_without_credentials(
     server.create(["ns", "t"], kv([1]))
     # The location of the table tells which environment variables count.
     server.table = {"metadata-location": None}
+    # Not the login of an earlier test.
+    monkeypatch.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "env")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "x")
     monkeypatch.setenv("AWS_REGION", "us-east-1")
@@ -729,14 +731,18 @@ def test_rest_token_with_one_thread(server: RestServer) -> None:
         def scan():
             return pl.scan_iceberg("ns.t", catalog="sales")
 
+        # The in-memory engine needs more than one blocking thread for a scan.
+        def collect(lf):
+            return lf.collect(engine="streaming")
+
         set_iceberg_rest_resolver(lambda _: IcebergRestAddress(uri, token))
         assert scan().collect_schema() == {"k": pl.Int64}
-        assert scan().collect().rows() == [(1,)]
-        dfs = pl.collect_all([scan() for _ in range(8)])
+        assert collect(scan()).rows() == [(1,)]
+        dfs = pl.collect_all([scan() for _ in range(8)], engine="streaming")
         assert [df.rows() for df in dfs] == [[(1,)]] * 8
 
         set_iceberg_rest_resolver(lambda _: IcebergRestAddress(uri, fail))
-        for run in (pl.LazyFrame.collect_schema, pl.LazyFrame.collect):
+        for run in (pl.LazyFrame.collect_schema, collect):
             try:
                 run(scan())
             except pl.exceptions.ComputeError as e:
@@ -797,8 +803,9 @@ def test_rest_token_and_messages(server: RestServer) -> None:
         pl.scan_iceberg("ns.t", catalog="sales").collect()
     # The token would go to another machine in plain text.
     set_iceberg_rest_resolver(lambda _: IcebergRestAddress("http://h/private", fail))
-    with pytest.raises(ComputeError, match="plain http to http://h,"):
+    with pytest.raises(ComputeError, match="plain http to http://h,") as error:
         pl.scan_iceberg("ns.t", catalog="sales").collect()
+    assert "catalogs.toml" not in str(error.value)
 
 
 @needs_plugin
