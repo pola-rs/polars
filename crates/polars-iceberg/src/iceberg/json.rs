@@ -42,14 +42,23 @@ pub fn from_slice<T: DeserializeOwned + Send>(bytes: &[u8], what: &str) -> Icebe
     })
 }
 
-/// Add the field to `error`, e.g. `snapshots[0].timestamp-ms`. Parses again, so that valid files do
-/// not pay for tracking the field.
+/// Add the field to `error`, e.g. `snapshots[0].timestamp-ms`, and leave out the value, which can
+/// be a secret. Parses again, so that valid files do not pay for tracking the field.
 fn with_path<T: DeserializeOwned>(bytes: &[u8], error: serde_json::Error) -> String {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     de.disable_recursion_limit();
+    let without_value = |e: &serde_json::Error| {
+        let msg = e.to_string();
+        match msg.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("expected {expected}"),
+            None => msg,
+        }
+    };
     match serde_path_to_error::deserialize::<_, T>(&mut de) {
-        Err(e) if e.path().iter().next().is_some() => e.to_string(),
-        _ => error.to_string(),
+        Err(e) if e.path().iter().next().is_some() => {
+            format!("{}: {}", e.path(), without_value(e.inner()))
+        },
+        _ => without_value(&error),
     }
 }
 

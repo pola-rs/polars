@@ -198,8 +198,12 @@ Attach an Iceberg REST catalog, to read its tables. This functionality is consid
 * Credentials are sent over ``https``, or to this machine. ``POLARS_ICEBERG_REST_ALLOW_HTTP=true`` also
   allows ``http``. The storage credentials of a catalog on ``http`` may go over ``http`` too.
 * Attach only catalogs that you trust: a catalog can name any file, also one on this machine.
-* Tables can only be read. Read a snapshot with ``FOR VERSION AS OF <snapshot id>``. Use
-  :meth:`SQLContext.register_catalog` to write.
+* Tables can only be read. Use :meth:`SQLContext.register_catalog` to write.
+* Read another state with ``FOR VERSION AS OF`` a snapshot ID, branch or tag, or
+  ``FOR TIMESTAMP AS OF``, with the rules of ``read_iceberg``.
+* To see a table's history, read ``lake.sales."orders$snapshots"``, or ``$history``, ``$refs`` or
+  ``$metadata_log_entries``. Other metadata tables are not supported yet.
+* :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>` list the catalog.
 
 **Example:**
 
@@ -1113,14 +1117,15 @@ case-insensitive, and so is the pattern.
 
 SHOW SCHEMAS
 ------------
-Lists the schemas (namespaces) of the catalogs attached with
+Lists the schemas (namespaces) of the catalogs attached with :ref:`ATTACH <attach>` or
 :meth:`SQLContext.register_catalog`. The result has three columns: ``database_name`` (the
 catalog), ``schema_name`` and ``current``. The ``current`` flag marks the schema that
 unqualified table names resolve to: the ``default_namespace`` of the default catalog, or the
 namespace that :ref:`USE <use>` set.
 
 On its own, ``SHOW SCHEMAS`` lists the top-level schemas of every attached catalog. It is refused
-while a catalog is attached with :ref:`ATTACH <attach>`. Use
+if catalogs are attached both with :ref:`ATTACH <attach>` and with
+:meth:`SQLContext.register_catalog`. Use
 ``IN <catalog>`` to list a single catalog, or ``IN <catalog>.<schema>`` to list the schemas
 nested inside a schema. ``FROM`` works the same as ``IN``.
 

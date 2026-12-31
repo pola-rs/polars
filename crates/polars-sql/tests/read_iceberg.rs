@@ -87,6 +87,8 @@ fn read_iceberg() {
                 Ok(Arc::new(Table(name.into())))
             },
             pruning_filter: |_, _, _| None,
+            metadata_table: |_, _| Ok(None),
+            metadata_table_schema: |_| None,
         })
     };
     assert!(register());
