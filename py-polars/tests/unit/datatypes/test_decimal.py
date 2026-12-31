@@ -1184,6 +1184,33 @@ def test_decimal_sum_overflow_in_sorted_groups_and_windows(
 
 
 @pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_decimal_sum_skips_values_under_null_lists(
+    engine: Literal["streaming", "in-memory"],
+) -> None:
+    # The masked first row would overflow.
+    big = D(9 * 10**37)
+    dtype = pl.List(pl.Decimal(38, 0))
+    df = pl.DataFrame(
+        {
+            "a": [[big, big], [D(1), D(1)]],
+            "b": [[[big, big]], [[D(1), D(1)]]],
+            "mask": [False, True],
+        },
+        schema={"a": dtype, "b": pl.List(dtype), "mask": pl.Boolean},
+    ).with_columns(c=pl.col("a").list.to_array(2))
+    total = pl.element().sum()
+    masked = df.select(pl.when("mask").then(pl.col("a", "b", "c")))
+    q = masked.lazy().select(
+        a=pl.col("a").list.agg(total),
+        a_eval=pl.col("a").list.eval(total),
+        b=pl.col("b").list.eval(pl.element().list.agg(total)),
+        c=pl.col("c").arr.agg(total),
+    )
+    out = q.collect(engine=engine)
+    assert out.rows() == [(None,) * 4, (D(2), [D(2)], [D(2)], D(2))]
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
 @pytest.mark.parametrize("is_sorted", [True, False])
 def test_decimal_sum_does_not_depend_on_order(
     engine: Literal["streaming", "in-memory"], is_sorted: bool

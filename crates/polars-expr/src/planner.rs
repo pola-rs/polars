@@ -624,7 +624,11 @@ fn create_physical_expr_inner(
                 && columns
                     .iter()
                     .all(|c| is_elementwise_rec(c.node(), expr_arena));
-            let evaluation_is_fallible = is_fallible_rec(evaluation, expr_arena);
+            // A decimal sum raises on overflow.
+            let evaluation_is_fallible = is_fallible_rec(evaluation, expr_arena)
+                || has_aexpr(evaluation, expr_arena, |ae| {
+                    matches!(ae, AExpr::Agg(IRAggExpr::Sum { .. }))
+                });
             let use_elementwise_path = is_elementwise_rec(evaluation, expr_arena)
                 && !(evaluation_is_scalar && !columns.is_empty());
             // These make groups of their own, in which the columns are read from the rows of the
