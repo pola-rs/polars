@@ -3,6 +3,10 @@ use std::str::FromStr;
 /// Partition when the buffered input exceeds this many bytes. Below it a
 /// single in-memory sort is faster.
 const DEFAULT_PARTITION_THRESHOLD_BYTES: u64 = 32 << 20;
+/// Partition only when the input has at least this many rows per column. With
+/// fewer, filling a builder per column for each bucket costs more than sorting
+/// the key in parallel saves.
+const DEFAULT_PARTITION_MIN_ROWS_PER_COLUMN: usize = 80_000;
 /// Target size of a single bucket.
 const DEFAULT_TARGET_BUCKET_BYTES: u64 = 64 << 20;
 const DEFAULT_MAX_BUCKETS: usize = 1024;
@@ -28,6 +32,7 @@ fn env_var<T: FromStr>(name: &str, default: T) -> T {
 /// construction so that each query sees the current values.
 pub struct SortTuning {
     pub partition_threshold_bytes: u64,
+    pub partition_min_rows_per_column: usize,
     pub target_bucket_bytes: u64,
     /// Always a power of two and at least two.
     pub max_buckets: usize,
@@ -44,6 +49,10 @@ impl SortTuning {
                 "POLARS_SORT_PARTITION_THRESHOLD_BYTES",
                 DEFAULT_PARTITION_THRESHOLD_BYTES,
             ),
+            partition_min_rows_per_column: env_var(
+                "POLARS_SORT_PARTITION_MIN_ROWS_PER_COLUMN",
+                DEFAULT_PARTITION_MIN_ROWS_PER_COLUMN,
+            ),
             target_bucket_bytes: env_var(
                 "POLARS_SORT_TARGET_BUCKET_BYTES",
                 DEFAULT_TARGET_BUCKET_BYTES,
@@ -58,10 +67,19 @@ impl SortTuning {
         }
     }
 
-    /// The buffered size above which the input is partitioned instead of
-    /// sorted in memory.
-    pub fn partition_threshold(&self) -> u64 {
-        self.partition_threshold_bytes.min(budget() / 2)
+    /// Whether the buffered input is partitioned instead of sorted in memory.
+    pub fn should_partition(
+        &self,
+        total_bytes: u64,
+        total_rows: usize,
+        num_columns: usize,
+    ) -> bool {
+        // Only a partitioned sort can spill.
+        if total_bytes > budget() / 2 {
+            return true;
+        }
+        total_bytes > self.partition_threshold_bytes
+            && total_rows / num_columns >= self.partition_min_rows_per_column
     }
 
     /// The number of buckets and the memory that may be sorted or waiting to
