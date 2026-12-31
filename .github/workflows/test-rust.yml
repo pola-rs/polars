@@ -175,6 +175,14 @@ jobs:
       - name: Test pyo3-polars and bigidx
         run: cargo check -p pyo3-polars --no-default-features --features pyo3-polars/derive,polars/bigidx
 
+      - name: Check that the Delta host builds without Python bindings
+        run: |
+          cargo tree --locked -p polars-io-ext-host --no-default-features --features delta -e normal,build --prefix none > "$RUNNER_TEMP/delta-host-tree"
+          if grep '^pyo3' "$RUNNER_TEMP/delta-host-tree"; then
+            echo "::error::The Delta host depends on PyO3"
+            exit 1
+          fi
+
       - name: Check polars-python cloud without database
         run: >-
           cargo check --locked -p polars-python --no-default-features
