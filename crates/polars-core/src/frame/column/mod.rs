@@ -979,9 +979,9 @@ impl Column {
     ///
     /// Does no bounds checks, groups must be correct.
     #[cfg(feature = "algorithm_group_by")]
-    pub unsafe fn agg_sum(&self, groups: &GroupsType) -> Self {
+    pub unsafe fn agg_sum(&self, groups: &GroupsType) -> PolarsResult<Self> {
         // @scalar-opt
-        unsafe { self.as_materialized_series().agg_sum(groups) }.into()
+        unsafe { self.as_materialized_series().agg_sum(groups) }.map(Column::from)
     }
 
     /// # Safety

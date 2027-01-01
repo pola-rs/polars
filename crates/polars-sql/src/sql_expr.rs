@@ -15,7 +15,7 @@ use polars_compute::cast::temporal::{
 };
 use polars_compute::decimal::DEC128_MAX_PREC;
 use polars_core::prelude::*;
-use polars_core::utils::{any_values_to_supertype, try_get_supertype};
+use polars_core::utils::{try_get_supertype, values_dtypes_to_supertype};
 use polars_defs::time::duration::Duration;
 use polars_error::SqlLocationKind;
 use polars_io::cloud::DefaultCredentialProvider;
@@ -411,16 +411,112 @@ pub(crate) struct SQLExprVisitor<'a> {
     active_schema: Option<&'a Schema>,
 }
 
+fn is_number(dtype: &DataType) -> bool {
+    dtype.is_primitive_numeric() || dtype.is_decimal()
+}
+
 /// Cast a literal series to the target dtype; uses dedicated ops for
-/// `string → date/time/datetime` and `strict_cast` for everything else.
-fn cast_literal_series(s: &Series, dtype: &DataType) -> PolarsResult<Series> {
+/// `string → date/time/datetime` and a `strict` cast or not for everything else.
+fn cast_literal_series(s: &Series, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
     match dtype {
         DataType::Date | DataType::Time | DataType::Datetime(_, _)
             if s.dtype() == &DataType::String =>
         {
             parse_temporal_strings(s.str()?, dtype)
         },
-        _ => s.strict_cast(dtype),
+        _ => {
+            let s = polars_ops::series::round_for_cast(s, dtype, strict)?;
+            if strict {
+                s.strict_cast(dtype)
+            } else {
+                s.cast(dtype)
+            }
+        },
+    }
+}
+
+/// The literal `value` cast to `dtype`, as a series of one row.
+fn cast_literal(value: AnyValue, dtype: &DataType, strict: bool) -> PolarsResult<Series> {
+    let s = series_from_literals(PlSmallStr::EMPTY, &[value])?;
+    ensure_nested_cast_source("CAST", dtype, s.dtype())?;
+    match cast_literal_series(&s, dtype, strict) {
+        // Strings that don't parse as a date or time raise.
+        Err(_) if !strict && s.dtype().is_string() && dtype.is_temporal() => {
+            Ok(Series::full_null(PlSmallStr::EMPTY, 1, dtype))
+        },
+        out => out,
+    }
+}
+
+fn is_try_cast(kind: &CastKind) -> bool {
+    matches!(kind, CastKind::TryCast | CastKind::SafeCast)
+}
+
+/// `expr`, rounded as the input of a SQL cast to `dtype`, see [`SqlFunction::RoundForCast`].
+pub(crate) fn round_for_cast(expr: Expr, dtype: &DataType, strict: bool) -> Expr {
+    if let Some(lv) = folded_literal(&expr) {
+        // A value that doesn't fit is left for the cast, which raises.
+        return Expr::Literal(round_literal_for_cast(&lv, dtype, strict).unwrap_or(lv));
+    }
+    if dtype.satisfies_recursive(|dt| dt.is_integer() || dt.is_decimal()) {
+        expr.map_unary(FunctionExpr::Sql(SqlFunction::RoundForCast {
+            dtype: dtype.clone(),
+            strict,
+        }))
+    } else {
+        expr
+    }
+}
+
+/// The value of a literal, or of casts of one to number types that succeed.
+fn folded_literal(expr: &Expr) -> Option<LiteralValue> {
+    match expr {
+        Expr::Literal(lv) => Some(lv.clone()),
+        Expr::Cast {
+            expr,
+            dtype: DataTypeExpr::Literal(dtype),
+            options,
+        } if is_number(dtype) => {
+            let lv = folded_literal(expr)?;
+            let from = lv.get_datatype().materialize_unknown(true).ok()?;
+            let scalar = Scalar::new(from, lv.to_any_value()?.into_static());
+            Some(scalar.cast_with_options(dtype, *options).ok()?.into())
+        },
+        _ => None,
+    }
+}
+
+/// `lv` rounded for a cast to `dtype`, so that planning still folds the cast.
+fn round_literal_for_cast(
+    lv: &LiteralValue,
+    dtype: &DataType,
+    strict: bool,
+) -> Option<LiteralValue> {
+    let from = lv.get_datatype().materialize_unknown(true).ok()?;
+    if from.round_for_cast_dtype(dtype).is_none() {
+        return Some(lv.clone());
+    }
+    if let LiteralValue::Series(s) = lv {
+        let rounded = polars_ops::series::round_for_cast(s, dtype, strict).ok()?;
+        return Some(LiteralValue::Series(SpecialEq::new(rounded)));
+    }
+    let s = Scalar::new(from, lv.to_any_value()?.into_static()).into_series(PlSmallStr::EMPTY);
+    let rounded = polars_ops::series::round_for_cast(&s, dtype, strict).ok()?;
+    let value = rounded.get(0).ok()?.into_static();
+    Some(LiteralValue::Scalar(Scalar::new(
+        rounded.dtype().clone(),
+        value,
+    )))
+}
+
+/// `expr` without the [`round_for_cast`] around it.
+pub(crate) fn strip_round_for_cast(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Function {
+            input,
+            function: FunctionExpr::Sql(SqlFunction::RoundForCast { .. }),
+        } => &input[0],
+        _ => expr,
     }
 }
 
@@ -515,7 +611,7 @@ pub(crate) fn read_year_first(
 
 /// `value` parsed as a literal of `dtype`, or `None` if it does not parse.
 fn parse_string_literal(value: &str, dtype: &DataType) -> Option<Expr> {
-    let s = cast_literal_series(&Series::new(PlSmallStr::EMPTY, [value]), dtype).ok()?;
+    let s = cast_literal_series(&Series::new(PlSmallStr::EMPTY, [value]), dtype, true).ok()?;
     let value = s.get(0).ok()?.into_static();
     (!value.is_null()).then(|| lit(Scalar::new(dtype.clone(), value)))
 }
@@ -808,9 +904,12 @@ impl SQLExprVisitor<'_> {
     /// raise.
     fn array_expr_to_series(&mut self, elements: &[SQLExpr], align: bool) -> PolarsResult<Series> {
         let mut array_elements = Vec::with_capacity(elements.len());
+        // The type of each cast, and whether it is strict.
         let mut element_casts = Vec::with_capacity(elements.len());
+        let mut value_dtypes = Vec::with_capacity(elements.len());
         for e in elements {
             let mut cast = None;
+            let mut value_dtype = None;
             let val = match strip_nested(e) {
                 SQLExpr::Value(ValueWithSpan { value: v, .. }) => self.visit_any_value(v, None),
                 SQLExpr::UnaryOp { op, expr } => match extract_literal_with_op(expr, Some(op)) {
@@ -819,6 +918,7 @@ impl SQLExprVisitor<'_> {
                         (
                             negate,
                             SQLExpr::Cast {
+                                kind,
                                 data_type,
                                 expr: inner,
                                 format: None,
@@ -828,14 +928,15 @@ impl SQLExprVisitor<'_> {
                             // The sign applies to the cast value.
                             Some((v, inner_op)) => {
                                 let dtype = map_sql_dtype_to_polars(data_type)?;
-                                let v = self.visit_any_value(v, inner_op)?.into_static();
-                                let s = series_from_literals(PlSmallStr::EMPTY, &[v])?;
-                                ensure_nested_cast_source("CAST", &dtype, s.dtype())?;
-                                let mut s = cast_literal_series(&s, &dtype)?;
-                                if negate {
+                                let strict = !is_try_cast(kind);
+                                let v = self.visit_any_value(v, inner_op)?;
+                                value_dtype = (!v.is_null()).then(|| dtype.clone());
+                                let mut s = cast_literal(v, &dtype, strict)?;
+                                // `negate` doesn't support all number types.
+                                if negate && !(s.has_nulls() && is_number(s.dtype())) {
                                     s = polars_ops::series::negate(&s)?;
                                 }
-                                cast = Some(dtype);
+                                cast = Some((dtype, strict));
                                 Ok(s.get(0)?.into_static())
                             },
                             _ => Err(
@@ -860,7 +961,7 @@ impl SQLExprVisitor<'_> {
                         },
                     ..
                 }) => {
-                    cast = Some(self.resolve_typed_literal_dtype(data_type, v)?);
+                    cast = Some((self.resolve_typed_literal_dtype(data_type, v)?, true));
                     Ok(AnyValue::StringOwned(v.as_str().into()))
                 },
                 SQLExpr::Cast {
@@ -871,20 +972,8 @@ impl SQLExprVisitor<'_> {
                     ..
                 } => {
                     let dtype = map_sql_dtype_to_polars(data_type)?;
-                    cast = Some(dtype.clone());
+                    cast = Some((dtype, !is_try_cast(kind)));
                     match extract_literal_with_op(expr, None) {
-                        // TRY_CAST of a string that is not year-first gives null
-                        Some((v, op))
-                            if matches!(kind, CastKind::TryCast | CastKind::SafeCast)
-                                && matches!(dtype, DataType::Date | DataType::Datetime(_, _)) =>
-                        {
-                            let v = self.visit_any_value(v, op)?.into_static();
-                            let s =
-                                series_from_literals(PlSmallStr::EMPTY, std::slice::from_ref(&v))?;
-                            let reads = cast_literal_series(&s, &dtype)
-                                .is_ok_and(|c| c.null_count() == s.null_count());
-                            Ok(if reads { v } else { AnyValue::Null })
-                        },
                         Some((v, op)) => self.visit_any_value(v, op),
                         None => {
                             Err(polars_err!(SQLInterface: "array element `{}` is not supported", e))
@@ -894,16 +983,16 @@ impl SQLExprVisitor<'_> {
                 _ => Err(polars_err!(SQLInterface: "array element `{}` is not supported", e)),
             }?
             .into_static();
+            value_dtypes.push(value_dtype.unwrap_or_else(|| val.dtype()));
             array_elements.push(val);
             element_casts.push(cast);
         }
-        let cast_dtypes: Vec<DataType> = element_casts.iter().flatten().cloned().collect();
+        let casts = || element_casts.iter().flatten();
+        let cast_dtypes: Vec<DataType> = casts().map(|(dtype, _)| dtype.clone()).collect();
+        let has_try_cast = casts().any(|(_, strict)| !strict);
         // Casting the whole list keeps each value only when the values share one type, and
         // the values without a cast are strings (or nulls) that take the type of the others.
-        let mut value_dtypes = array_elements
-            .iter()
-            .filter(|v| !v.is_null())
-            .map(|v| v.dtype());
+        let mut value_dtypes = value_dtypes.iter().filter(|dtype| !dtype.is_null());
         let one_value_dtype = value_dtypes
             .next()
             .is_none_or(|first| value_dtypes.all(|dtype| dtype == first));
@@ -926,40 +1015,51 @@ impl SQLExprVisitor<'_> {
                 dtype => dtype.unwrap_or(None),
             };
             let mut aligned_dtypes = aligned_dtypes.into_iter();
-            for (v, cast) in array_elements.iter_mut().zip(&mut element_casts) {
+            let mut dtypes = Vec::with_capacity(array_elements.len());
+            for (v, cast) in array_elements.iter_mut().zip(&element_casts) {
                 let aligned = cast.is_some().then(|| aligned_dtypes.next().unwrap());
-                let target = match v {
-                    AnyValue::StringOwned(_) if cast.is_none() => &strings_dtype,
-                    _ => &*cast,
+                let target = match (cast, &strings_dtype) {
+                    (Some((dtype, strict)), _) => Some((dtype, *strict)),
+                    (None, Some(dtype)) if matches!(v, AnyValue::StringOwned(_)) => {
+                        Some((dtype, true))
+                    },
+                    _ => None,
                 };
-                if let Some(dtype) = target {
-                    let s = series_from_literals(PlSmallStr::EMPTY, std::slice::from_ref(v))?;
-                    ensure_nested_cast_source("CAST", dtype, s.dtype())?;
-                    let mut s = cast_literal_series(&s, dtype)?;
+                if let Some((dtype, strict)) = target {
+                    let mut s = cast_literal(v.clone(), dtype, strict)?;
                     if let Some(aligned) = &aligned {
                         s = s.cast(aligned)?;
                     }
                     *v = s.get(0)?.into_static();
                 }
-                *cast = aligned;
+                // A null keeps the type of its cast.
+                dtypes.push(match aligned {
+                    Some(dtype) if v.is_null() => dtype,
+                    _ => v.dtype(),
+                });
             }
-            let mut s = series_from_literals(PlSmallStr::EMPTY, &array_elements)?;
-            // A null keeps the type of its cast.
-            for (v, cast) in array_elements.iter().zip(&element_casts) {
-                if let (AnyValue::Null, Some(dtype)) = (v, cast) {
-                    let supertype = try_get_supertype(s.dtype(), dtype)?;
-                    if supertype != *s.dtype() {
-                        s = s.cast(&supertype)?;
-                    }
-                }
+            return series_from_typed_literals(PlSmallStr::EMPTY, &array_elements, dtypes);
+        }
+        let dtype = resolve_common_dtype(&cast_dtypes, Some("array literal "))?;
+        if has_try_cast && let Some(dtype) = &dtype {
+            for (v, cast) in array_elements.iter_mut().zip(&element_casts) {
+                let strict = cast.as_ref().is_none_or(|(_, strict)| *strict);
+                *v = cast_literal(v.clone(), dtype, strict)?
+                    .get(0)?
+                    .into_static();
             }
-            return Ok(s);
+            return Series::from_any_values_and_dtype(
+                PlSmallStr::EMPTY,
+                &array_elements,
+                dtype,
+                true,
+            );
         }
         let mut s = series_from_literals(PlSmallStr::EMPTY, &array_elements)?;
-        if let Some(dtype) = resolve_common_dtype(&cast_dtypes, Some("array literal "))? {
+        if let Some(dtype) = dtype {
             // Checked on the assembled series, whose elements share one type.
             ensure_nested_cast_source("CAST", &dtype, s.dtype())?;
-            s = cast_literal_series(&s, &dtype)?;
+            s = cast_literal_series(&s, &dtype, true)?;
         }
         Ok(s)
     }
@@ -2511,7 +2611,7 @@ impl SQLExprVisitor<'_> {
                     DataType::Date | DataType::Time | DataType::Datetime(_, _)
                 )
             {
-                let read = cast_literal_series(&elems, dtype)?;
+                let read = cast_literal_series(&elems, dtype, true)?;
                 return Ok((read.null_count() == elems.null_count()).then_some(read));
             }
         }
@@ -2825,7 +2925,7 @@ impl SQLExprVisitor<'_> {
                 ensure_nested_cast_source(kind, &polars_type, &source)?;
             }
         }
-        let strict = matches!(cast_kind, CastKind::Cast | CastKind::DoubleColon);
+        let strict = !is_try_cast(cast_kind);
 
         if strict
             && let Expr::Literal(lv) = &expr
@@ -2850,6 +2950,7 @@ impl SQLExprVisitor<'_> {
         {
             return Ok(parsed);
         }
+        let expr = round_for_cast(expr, &polars_type, strict);
         Ok(if strict {
             expr.strict_cast(polars_type)
         } else {
@@ -3150,9 +3251,6 @@ impl SQLExprVisitor<'_> {
 
                 // note: SQL is 1-indexed, so we need to adjust the offsets accordingly
                 let result = match (start.clone(), length.clone()) {
-                    (Expr::Literal(lv), _) | (_, Expr::Literal(lv)) if lv.is_null() => {
-                        null_reading(Some(DataType::String), &[e, start, length])
-                    },
                     (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n)))) if n < 0 => {
                         polars_bail!(SQLSyntax: "SUBSTR does not support negative length ({})", n)
                     },
@@ -3162,7 +3260,7 @@ impl SQLExprVisitor<'_> {
                     (Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))), _) => e
                         .str()
                         .slice(lit(0), (length + lit(n - 1)).clip_min(lit(0))),
-                    (Expr::Literal(_), _) => {
+                    (Expr::Literal(v), _) if !v.is_null() => {
                         polars_bail!(SQLSyntax: "invalid 'start' for SUBSTRING")
                     },
                     (_, Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_)))) => {
@@ -3178,19 +3276,18 @@ impl SQLExprVisitor<'_> {
                             .otherwise(e.str().slice(adjusted_start, length))
                     },
                 };
-                Ok(null_on_null_length(result, &raw_length))
+                Ok(null_on_null_args(result, &[&raw_length]))
             },
             // SUBSTRING(expr FROM start)
             (Some(from_expr), None) => {
                 let start = self.visit_expr(from_expr)?;
 
                 Ok(match start {
-                    Expr::Literal(lv) if lv.is_null() => null_reading(Some(DataType::String), &[e]),
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) if n <= 0 => e,
                     Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => {
                         e.str().slice(lit(n - 1), lit(LiteralValue::untyped_null()))
                     },
-                    Expr::Literal(_) => {
+                    Expr::Literal(v) if !v.is_null() => {
                         polars_bail!(SQLSyntax: "invalid 'start' for SUBSTRING")
                     },
                     _ => e.str().slice(
@@ -3716,26 +3813,6 @@ pub(crate) fn sql_position(e: Expr, substring: Expr) -> Expr {
         .otherwise(found.fill_null(typed_lit(0i64)))
 }
 
-/// A NULL of `dtype`, for a call with a NULL argument. An aggregate in `inputs` is still read,
-/// so that the call stays an aggregate; the first one names the result.
-pub(crate) fn null_reading(dtype: Option<DataType>, inputs: &[Expr]) -> Expr {
-    let null = match &dtype {
-        Some(dtype) => Scalar::null(dtype.clone()).lit(),
-        None => lit(LiteralValue::untyped_null()),
-    };
-    let read = |e: Expr| match &dtype {
-        Some(dtype) => e.cast(dtype.clone()),
-        None => e,
-    };
-    inputs
-        .iter()
-        .rev()
-        .filter(|e| has_marked_aggregate(e))
-        .fold(null, |acc, e| {
-            when(lit(false)).then(read(e.clone())).otherwise(acc)
-        })
-}
-
 /// The 0-indexed offset of a 1-indexed SUBSTRING start.
 pub(crate) fn substring_offset(start: Expr) -> Expr {
     start.strict_cast(DataType::Int64) - lit(1)
@@ -3755,15 +3832,19 @@ pub(crate) fn numeric_length(length: Expr) -> Expr {
     length + Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(0)))
 }
 
-/// `result`, or NULL where the SUBSTRING `length` is NULL, which `str.slice` reads as the rest
-/// of the string.
-pub(crate) fn null_on_null_length(result: Expr, length: &Expr) -> Expr {
-    match (&result, length) {
-        (Expr::Literal(lv), _) if lv.is_null() => result,
-        (_, Expr::Literal(_)) => result,
-        _ => when(length.clone().is_not_null())
-            .then(result)
+/// `call`, or NULL where one of `args` is NULL.
+pub(crate) fn null_on_null_args(call: Expr, args: &[&Expr]) -> Expr {
+    let has_args = args
+        .iter()
+        // A constant other than NULL needs no check.
+        .filter(|e| !matches!(e, Expr::Literal(lv) if !lv.is_null()))
+        .map(|e| (*e).clone().is_not_null())
+        .reduce(Expr::and);
+    match has_args {
+        Some(has_args) => when(has_args)
+            .then(call)
             .otherwise(lit(LiteralValue::untyped_null())),
+        None => call,
     }
 }
 
@@ -4071,10 +4152,19 @@ fn parse_numeric_literal(s: &str, negate: bool) -> PolarsResult<AnyValue<'static
 
 /// A Series of the supertype of the literal `values`, raising if a value doesn't fit it.
 pub(crate) fn series_from_literals(name: PlSmallStr, values: &[AnyValue]) -> PolarsResult<Series> {
-    let dtype = match any_values_to_supertype(values.iter()) {
+    let dtypes = values.iter().map(AnyValue::dtype).collect();
+    series_from_typed_literals(name, values, dtypes)
+}
+
+/// [`series_from_literals`] for `values` of the types `dtypes`, where a null can have a type.
+fn series_from_typed_literals(
+    name: PlSmallStr,
+    values: &[AnyValue],
+    dtypes: Vec<DataType>,
+) -> PolarsResult<Series> {
+    let dtype = match values_dtypes_to_supertype(&dtypes.iter().cloned().collect()) {
         Ok(dtype) => dtype,
         Err(e) => {
-            let dtypes: Vec<DataType> = values.iter().map(AnyValue::dtype).collect();
             let Some(aligned) = align_time_zones(&dtypes) else {
                 return Err(e);
             };
@@ -4083,16 +4173,22 @@ pub(crate) fn series_from_literals(name: PlSmallStr, values: &[AnyValue]) -> Pol
                 .zip(dtypes.iter().zip(&aligned))
                 .map(|(value, (from, to))| align_literal(value, from, to))
                 .collect::<PolarsResult<Vec<_>>>()?;
-            return series_from_literals(name, &values);
+            return series_from_typed_literals(name, &values, aligned);
         },
     };
-    let s = Series::from_any_values_and_dtype(name, values, &dtype, false)?;
-    let n_null = values.iter().filter(|v| v.is_null()).count();
-    polars_ensure!(
-        s.null_count() == n_null,
-        SQLInterface: "literal values don't fit their common type {}", dtype
-    );
-    Ok(s)
+    series_of_common_dtype(name, values, &dtype)
+}
+
+/// A Series of `dtype` of the literal `values`, raising if a value doesn't fit it.
+fn series_of_common_dtype(
+    name: PlSmallStr,
+    values: &[AnyValue],
+    dtype: &DataType,
+) -> PolarsResult<Series> {
+    let s = Series::from_any_values_and_dtype_checked(values, dtype).map_err(
+        |_| polars_err!(SQLInterface: "literal values don't fit their common type {}", dtype),
+    )?;
+    Ok(s.with_name(name))
 }
 
 /// The literal `value`, of type `from`, cast to `to` (see [`cast_time_zone`]).
@@ -4166,7 +4262,8 @@ fn literal_value(expr: &Expr) -> Option<(DataType, AnyValue<'static>)> {
 fn is_constant(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(lv) => lv.is_scalar(),
-        Expr::Alias(inner, _) | Expr::Cast { expr: inner, .. } => is_constant(inner),
+        Expr::Alias(inner, _) => is_constant(inner),
+        Expr::Cast { expr: inner, .. } => is_constant(strip_round_for_cast(inner)),
         Expr::BinaryExpr { left, right, .. } => is_constant(left) && is_constant(right),
         Expr::Ternary {
             predicate,
@@ -4188,13 +4285,7 @@ fn series_of_literals(
         try_get_supertype(&acc, dtype)
     })?;
     let values: Vec<AnyValue> = values.into_iter().map(|(_, value)| value).collect();
-    let s = Series::from_any_values_and_dtype(name.into(), &values, &dtype, false)?;
-    let n_null = values.iter().filter(|v| v.is_null()).count();
-    polars_ensure!(
-        s.null_count() == n_null,
-        SQLInterface: "literal values don't fit their common type {}", dtype
-    );
-    Ok(s)
+    series_of_common_dtype(name.into(), &values, &dtype)
 }
 
 /// Refuse map keys that repeat, compared as the map compares them.

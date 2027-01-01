@@ -5,7 +5,7 @@ use super::*;
 /// once the dtypes are known, so every SQL entry point gets the same result.
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub enum SqlFunction {
     /// `lhs <op> rhs`. A decimal literal (or a `CASE` of them) combined with a float
     /// takes the float's type, as a float literal would. Timestamps are compared and
@@ -25,6 +25,14 @@ pub enum SqlFunction {
     /// `ROUND`: decimals round half away from zero, as in Postgres.
     #[cfg(feature = "round_series")]
     Round { decimals: u32 },
+    /// The input of a `CAST` to the given type, rounded as in Postgres: decimals half away
+    /// from zero, and floats half to even into an integer. If `strict`, a value that doesn't
+    /// fit raises.
+    #[cfg(feature = "round_series")]
+    RoundForCast { dtype: DataType, strict: bool },
+    /// `ROUND` to the number of decimals in the second input.
+    #[cfg(feature = "round_series")]
+    RoundTo,
     /// `ARRAY_CONTAINS`, with the timestamps of the array and the value in one time zone.
     #[cfg(feature = "is_in")]
     ArrayContains,
@@ -102,6 +110,10 @@ impl Display for SqlFunction {
             Self::ToFloat => "sql_to_float",
             #[cfg(feature = "round_series")]
             Self::Round { .. } => "sql_round",
+            #[cfg(feature = "round_series")]
+            Self::RoundForCast { .. } => "sql_round_for_cast",
+            #[cfg(feature = "round_series")]
+            Self::RoundTo => "sql_round_to",
             #[cfg(feature = "is_in")]
             Self::ArrayContains => "sql_array_contains",
             #[cfg(feature = "dtype-map")]

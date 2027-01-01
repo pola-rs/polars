@@ -2541,6 +2541,11 @@ def _parquet_metadata_pruned_json(
 ) -> str: ...
 
 class _DeltaMalformedTableError(ComputeError): ...
+class _DeltaPluginUnavailableError(ImportError): ...
+class _DeltaUnsupportedError(NotImplementedError): ...
+
+class _DeltaDeletionVectorReader:
+    def masks(self, requested_paths: PyDataFrame) -> PyDataFrame: ...
 
 def _delta_plugin_plan(
     *,
@@ -2550,7 +2555,10 @@ def _delta_plugin_plan(
     storage_options: Any,
     verbose: bool,
     credential_provider: Any | None = None,
-) -> tuple[dict[str, Any], dict[str, DataType], PyDataFrame]: ...
+    restored_pin: bool = False,
+) -> tuple[
+    dict[str, Any], dict[str, DataType], PyDataFrame, _DeltaDeletionVectorReader | None
+]: ...
 
 # I/O plugin IDs (capsule names) this build can call.
 _IO_PLUGIN_IDS: pylist[str]
@@ -2600,6 +2608,9 @@ class PyIcebergTable:
         *,
         metadata_location: str,
         snapshot_id: int | None,
+        schema_id: int | None,
+        ref: str | None,
+        timestamp: int | None,
         storage_options: Any,
         credential_provider: Any,
         metadata_cache: PyIcebergMetadataFileCache | None,
@@ -2607,16 +2618,24 @@ class PyIcebergTable:
     ) -> None: ...
     def schema(self) -> dict[str, Any]: ...
     def current_schema(self) -> str | None: ...
+    def snapshot_id(self) -> int | None: ...
+    def schema_id(self) -> int | None: ...
     def properties(self) -> dict[str, str]: ...
     def metadata_bytes(self) -> bytes: ...
+    def format_version(self) -> int: ...
     def scan(
         self,
         *,
+        from_snapshot_id_exclusive: int | None,
+        to_snapshot_id_inclusive: int | None,
         limit: int | None,
         projection: pylist[str] | None,
         filter_columns: pylist[str] | None,
         statistics_columns: pylist[str] | None,
         row_filter: str | None,
+        use_metadata_statistics: bool,
+        fast_deletion_count: bool,
+        row_lineage: RowLineageColumns | None,
         testing_fail: str | None,
         storage_options: Any,
         credential_provider: Any,

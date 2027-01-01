@@ -1,14 +1,14 @@
 name: Release polars-cli
 
 # Releases the `polars` CLI for 8 targets: wheels to PyPI, archives and installers to a draft GitHub
-# release.
+# release, and a Linux image to Docker Hub.
 #
 # To publish the draft (without `--latest=false` it becomes the repository's latest release):
 #   gh release edit polars-cli-<version> --draft=false --latest=false
 # This tags the commit. Then copy the release to pola-rs/polars-cli, which serves the installers:
 #   gh workflow run release.yml --repo pola-rs/polars-cli -f tag=polars-cli-<version>
 #
-# A dry run only uploads the wheels to TestPyPI, once per version.
+# A dry run uploads the wheels to TestPyPI, once per version, and only tests the image.
 
 on:
   workflow_dispatch:
@@ -387,10 +387,60 @@ jobs:
           & pwsh -NoProfile -File release\install.ps1
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
-  # Last: a version on PyPI cannot be replaced.
+  build-docker:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          sparse-checkout: ${{ env.CLI_DIR }}
+
+      # Not the archives: only the wheels hold the SBOMs.
+      - name: Download Linux wheels
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-linux-*
+          path: wheels
+
+      - name: Unpack the image files
+        run: |
+          mkdir image
+          unzip -j wheels/wheel-linux-x64/*.whl '*/scripts/polars' '*/sboms/*' '*/licenses/*' -d image/amd64
+          unzip -j wheels/wheel-linux-arm64/*.whl '*/scripts/polars' '*/sboms/*' '*/licenses/*' -d image/arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: image
+          file: ${{ env.CLI_DIR }}/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=image.tar
+          sbom: true
+          provenance: mode=max
+
+      - name: Test the image
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          skopeo copy oci-archive:image.tar docker-daemon:polars-cli:test
+          docker run --rm polars-cli:test --version | grep "^polars $VERSION "
+          mkdir data
+          printf 'a\n42\n' > data/in.csv
+          docker run --rm -v "$PWD/data:/workspace" polars-cli:test \
+            --format csv -c "SELECT * FROM 'in.csv'" | grep -x 42
+
+      - name: Upload the image
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-image
+          path: image.tar
+
+  # After the draft release and the tests: a version on PyPI cannot be replaced.
   publish-to-pypi:
-    needs: [version, build, github-release]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (inputs.dry-run || needs.github-release.result == 'success') }}
+    needs: [version, build, build-docker, github-release]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build-docker.result == 'success' && (inputs.dry-run || needs.github-release.result == 'success') }}
     environment:
       name: release-polars-cli
       url: https://pypi.org/project/polars-cli
@@ -487,4 +537,39 @@ jobs:
             gh release create "$TAG" release/* --draft --target "$SHA" --latest=false \
               --title "polars-cli $VERSION" \
               --notes "Install with \`curl -LsSf https://install.polars.io/cli/$VERSION/install.sh | sh\`, \`irm https://install.polars.io/cli/$VERSION/install.ps1 | iex\`, \`uv tool install polars-cli\` or \`pipx install polars-cli\`, or download the archive for your platform."
+          fi
+
+  publish-docker:
+    needs: [version, publish-to-pypi]
+    if: inputs.dry-run == false
+    environment:
+      name: release-polars-cli
+      url: https://hub.docker.com/r/polarsinc/polars-cli
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the image
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-image
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_POLARS_CLI_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_POLARS_CLI_TOKEN }}
+
+      - name: Push the image
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          push() {
+            skopeo copy --all --preserve-digests oci-archive:image.tar "docker://polarsinc/polars-cli:$1"
+          }
+          push "$VERSION"
+          # A rerun of an old release must not move `latest` back.
+          newest=$({
+            echo "$VERSION"
+            curl -fsS --retry 3 https://pypi.org/pypi/polars-cli/json | jq -r .info.version
+          } | sort -V | tail -1)
+          if [[ "$newest" == "$VERSION" ]]; then
+            push latest
           fi

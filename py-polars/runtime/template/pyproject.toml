@@ -33,8 +33,8 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
-Homepage = "https://www.pola.rs/"
-Documentation = "https://docs.pola.rs/api/python/stable/reference/index.html"
+Homepage = "https://polars.io/"
+Documentation = "https://docs.polars.io/api/python/stable/reference/index.html"
 Repository = "https://github.com/pola-rs/polars"
 Changelog = "https://github.com/pola-rs/polars/releases"
 

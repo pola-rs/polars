@@ -540,6 +540,21 @@ def test_no_statistics_still_correct(
     assert out.get_column("k").sort().to_list() == [220, 240]
 
 
+def test_filter_passes_sorted_hint(
+    fact: pl.LazyFrame, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    q = fact.set_sorted("k").join(dim(220, 240), on="k")
+    plan = q.explain(engine="streaming")
+    assert "hint.sorted" in plan
+    assert "BUILD SIDE: ForceRight" in plan
+    assert plan.count("dynamic_predicate") == 1
+
+    out, groups = row_groups_read(q, plmonkeypatch, capfd)
+    assert groups == "1 / 10 row groups"
+    assert out.height == 2
+    assert_matches_in_memory(q, out)
+
+
 @pytest.mark.parametrize(
     ("make", "reason"),
     [

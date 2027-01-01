@@ -18,6 +18,7 @@ from tests.unit.io.conftest import format_file_uri
 if TYPE_CHECKING:
     from polars._typing import EngineType
     from polars.io.partition import FileProviderArgs
+    from tests.conftest import PlMonkeyPatch
 
 
 class IOType(TypedDict):
@@ -152,6 +153,41 @@ def test_partition_by_max_rows_per_file() -> None:
         pl.scan_parquet(files[i]).select(pl.len()).collect().item()
         for i in range(len(files))
     ] == [10, 10, 10, 10, 10, 10, 10, 10, 10, 10]
+
+
+@pytest.mark.write_disk
+@pytest.mark.parametrize("n_rows", [90, 240, 460, 1000])
+def test_max_rows_per_file_above_morsel_size(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, n_rows: int
+) -> None:
+    # Morsels can be up to 4/3 of the target size, which exceeds the file limit here.
+    plmonkeypatch.setenv("POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS", "100")
+    df = pl.select(x=pl.int_range(0, n_rows))
+
+    df.lazy().sink_parquet(pl.PartitionBy(tmp_path, max_rows_per_file=110))
+
+    heights = [pq.read_metadata(f).num_rows for f in sorted(tmp_path.iterdir())]
+    assert heights == [min(110, n_rows - i) for i in range(0, n_rows, 110)]
+    assert_frame_equal(pl.read_parquet(tmp_path), df)
+
+
+@pytest.mark.write_disk
+def test_partition_default_size_keeps_morsels(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_SINK_MORSEL_SIZE_ROWS", "120")
+    # At this morsel size, the in-memory source sends one morsel per thread.
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100000")
+    n_morsels = pl.thread_pool_size()
+    df = pl.select(x=pl.int_range(0, 100 * n_morsels)).with_columns(k=0)
+
+    df.lazy().sink_parquet(pl.PartitionBy(tmp_path, key="k"))
+
+    (file,) = tmp_path.rglob("*.parquet")
+    md = pq.read_metadata(file)
+    assert [md.row_group(i).num_rows for i in range(md.num_row_groups)] == [
+        100
+    ] * n_morsels
 
 
 @pytest.mark.parametrize("io_type", io_types)

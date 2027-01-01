@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use delta_kernel::arrow::compute::concat_batches;
+use delta_kernel::parquet::arrow::ArrowWriter;
+use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use polars_io_ext_ffi::common::{FfiBuf, FfiFuture, FfiResult, FfiStr, FutureExt};
-use polars_io_ext_ffi::delta_v1::{Request, StorageHandle};
+use polars_io_ext_ffi::delta_v2::{PlanRequest, Request, StorageHandle};
 use polars_io_ext_host::delta::{DeltaStorage, HostCtx};
 
 use super::*;
@@ -46,7 +48,7 @@ fn local_host(request: &Request) -> HostCtx {
 }
 
 fn plan(request: &Request) -> FilePlan {
-    unsafe { plan_files(&local_host(request).host(), request) }.unwrap()
+    unsafe { plan_files(&local_host(request).host(), request, None) }.unwrap()
 }
 
 fn all_files(plan: &FilePlan) -> RecordBatch {
@@ -164,7 +166,7 @@ fn checkpoint_replay_stays_at_the_opened_version_after_append() {
             })
             .collect::<BTreeMap<_, _>>()
     };
-    let (schema, batches) = opened.files(&header, &|_| {}).unwrap();
+    let (schema, batches) = opened.files(&header, None, &|_| {}).unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
     let mut expected: BTreeMap<PathBuf, _> = BTreeMap::from([
         (
@@ -199,8 +201,151 @@ fn checkpoint_replay_stays_at_the_opened_version_after_append() {
         version: Some(0),
         ..request
     };
-    let error = unsafe { plan_files(&vtable, &old) }.unwrap_err();
+    let error = unsafe { plan_files(&vtable, &old, None) }.unwrap_err();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_INPUT);
+}
+
+#[test]
+fn empty_statistics_selection_preserves_checkpoint_row_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("_delta_log");
+    fs::create_dir(&log).unwrap();
+    let checkpoint = include_bytes!(
+        "../../../tests/fixtures/checkpoint/00000000000000000003.checkpoint.parquet"
+    );
+    let batch = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from_static(checkpoint))
+        .unwrap()
+        .build()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let index = batch.schema().index_of("add").unwrap();
+    let add = batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let counts = StructArray::new(
+        vec![Field::new("numRecords", DataType::Int64, true)].into(),
+        vec![Arc::new(Int64Array::from_value(1, add.len()))],
+        None,
+    );
+    // Remove the JSON stats so the count can come only from stats_parsed.
+    let (mut fields, mut columns): (Vec<_>, Vec<ArrayRef>) = add
+        .fields()
+        .iter()
+        .zip(add.columns())
+        .filter(|(field, _)| !matches!(field.name().as_str(), "stats" | "stats_parsed"))
+        .map(|(field, column)| (field.clone(), column.clone()))
+        .unzip();
+    fields.push(Arc::new(Field::new(
+        "stats_parsed",
+        counts.data_type().clone(),
+        true,
+    )));
+    columns.push(Arc::new(counts));
+    let add = StructArray::new(fields.into(), columns, add.nulls().cloned());
+    let mut fields = batch.schema().fields().to_vec();
+    fields[index] = Arc::new(
+        fields[index]
+            .as_ref()
+            .clone()
+            .with_data_type(add.data_type().clone()),
+    );
+    let mut columns = batch.columns().to_vec();
+    columns[index] = Arc::new(add);
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    let path = log.join("00000000000000000003.checkpoint.parquet");
+    let mut writer =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let request = request(dir.path());
+    for selection in [None, Some(&[][..])] {
+        let plan =
+            unsafe { plan_files(&local_host(&request).host(), &request, selection) }.unwrap();
+        assert_eq!(plan.header.version, 3);
+        let batch = all_files(&plan);
+        let counts = batch.column_by_name("num_records").unwrap();
+        assert_eq!(
+            counts.as_any().downcast_ref::<Int64Array>().unwrap(),
+            &Int64Array::from(vec![1; 4])
+        );
+        if selection.is_some() {
+            for name in ["min", "max", "null_count"] {
+                assert!(batch.column_by_name(name).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn statistics_selection_keeps_literal_names_and_only_indexed_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let long = |name| field(name, r#"\"long\""#);
+    let (x, y) = (long("x"), long("y"));
+    let nested = field(
+        "values",
+        &format!(r#"{{\"type\":\"struct\",\"fields\":[{x},{y}]}}"#),
+    );
+    let fields = [
+        nested,
+        long("values.x"),
+        field("blob", r#"\"binary\""#),
+        long("unindexed"),
+    ]
+    .join(",");
+    let meta = metadata(
+        &fields,
+        "",
+        r#""delta.dataSkippingStatsColumns":"values.x,`values.x`,blob""#,
+    );
+    let add = r#"{"add":{"path":"file.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":true,"stats":"{\"numRecords\":2,\"minValues\":{\"values\":{\"x\":3,\"y\":4},\"values.x\":5,\"unindexed\":6},\"maxValues\":{\"values\":{\"x\":3,\"y\":4},\"values.x\":5,\"unindexed\":6},\"nullCount\":{\"values\":{\"x\":0,\"y\":0},\"values.x\":0,\"blob\":1,\"unindexed\":0}}"}}"#;
+    commit(root, 0, &format!("{PROTOCOL}\n{meta}\n{add}"));
+    let request = request(root);
+    let selected = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+        let plan =
+            unsafe { plan_files(&local_host(&request).host(), &request, Some(&names)) }.unwrap();
+        all_files(&plan)
+    };
+    let batch = selected(&["unknown", "unindexed", "values.x", "values.x"]);
+    let min = batch
+        .column_by_name("min")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(min.num_columns(), 1);
+    assert_eq!(child::<Int64Array>(&batch, "min", "values.x").value(0), 5);
+
+    let batch = selected(&["values"]);
+    let min = child::<StructArray>(&batch, "min", "values");
+    assert_eq!(min.num_columns(), 1);
+    let x = min
+        .column_by_name("x")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(x.value(0), 3);
+
+    let batch = selected(&["blob"]);
+    let min = batch
+        .column_by_name("min")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    assert_eq!(min.num_columns(), 0);
+    assert!(min.is_valid(0));
+    assert_eq!(
+        child::<Int64Array>(&batch, "null_count", "blob").value(0),
+        1
+    );
 }
 
 #[test]
@@ -324,13 +469,13 @@ fn deletion_vector_offsets_follow_log_and_feature() {
     let malformed = add("inline", "i", "00000", r#","offset":0"#);
     commit(root, 0, &format!("{DV_PROTOCOL}\n{meta}\n{malformed}"));
     let host = local_host(&request);
-    let error = unsafe { plan_files(&host.host(), &request) }.unwrap_err();
+    let error = unsafe { plan_files(&host.host(), &request, None) }.unwrap_err();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
     assert!(error.message().contains("inline"));
 
     for vector in [p, add("unknown", "x", "unused", "")] {
         commit(root, 0, &format!("{PROTOCOL}\n{meta}\n{vector}"));
-        let error = unsafe { plan_files(&host.host(), &request) }.unwrap_err();
+        let error = unsafe { plan_files(&host.host(), &request, None) }.unwrap_err();
         assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
         assert!(
             error
@@ -362,7 +507,7 @@ fn a_refusal_during_replay_survives_a_successful_read_on_the_same_storage() {
     let meta = metadata(&field("x", r#"\"long\""#), "", "");
     commit(root, 0, &format!("{PROTOCOL}\n{meta}"));
     let host = TestHost::new();
-    let vtable = polars_io_ext_ffi::delta_v1::Host {
+    let vtable = polars_io_ext_ffi::delta_v2::Host {
         storage_get: refuse_once,
         ..host.vtable()
     };
@@ -376,15 +521,29 @@ fn a_refusal_during_replay_survives_a_successful_read_on_the_same_storage() {
     assert!(opened.storage.refusal().is_none());
 
     REFUSE_NEXT.store(true, Ordering::Relaxed);
-    let error = opened.files(&header, &|_| {}).unwrap_err();
+    let error = opened.files(&header, None, &|_| {}).unwrap_err();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
     assert!(error.message().contains("log replay read refused"));
     assert!(!REFUSE_NEXT.load(Ordering::Relaxed));
 
     // The callback has recovered and Kernel can now finish replay. The request's
     // recorded refusal still wins over the successful result.
-    assert!(opened.replay_files(&header, &|_| {}).is_ok());
-    let error = opened.files(&header, &|_| {}).unwrap_err();
+    assert!(opened.replay_files(&header, None, &|_| {}).is_ok());
+    let error = opened.files(&header, None, &|_| {}).unwrap_err();
+    assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+    assert!(error.message().contains("log replay read refused"));
+    REFUSE_NEXT.store(true, Ordering::Relaxed);
+    let pin = PlanRequest {
+        table_uri: request.table_uri,
+        version: header.version,
+        statistics_columns: None,
+        verbose: false,
+    };
+    let error = pin
+        .with_ffi(|request| unsafe { (crate::delta::PLUGIN_V2.plan)(&vtable, request) })
+        .into_result()
+        .err()
+        .unwrap();
     assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
     assert!(error.message().contains("log replay read refused"));
 }

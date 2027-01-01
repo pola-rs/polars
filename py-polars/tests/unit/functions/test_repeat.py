@@ -233,6 +233,22 @@ def test_repeat_by_list() -> None:
     assert_frame_equal(out, expected_df)
 
 
+def test_repeat_by_list_null_rows() -> None:
+    # a null list stays null in every repeat
+    df = pl.DataFrame(
+        {"repeat": [3, 2, 0], "value": [None, [1, None], None]},
+        schema={"repeat": pl.UInt32, "value": pl.List(pl.Int64)},
+    )
+    out = df.select(pl.col("value").repeat_by("repeat"))
+
+    expected_df = pl.DataFrame(
+        {"value": [[None, None, None], [[1, None], [1, None]], []]},
+        schema={"value": pl.List(pl.List(pl.Int64))},
+    )
+
+    assert_frame_equal(out, expected_df)
+
+
 def test_repeat_by_nested_list() -> None:
     df = pl.DataFrame(
         {

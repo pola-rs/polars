@@ -2,9 +2,8 @@
 //!
 //! An `<exact numeric literal>` (digits with an optional `.`, no exponent) is a decimal
 //! with the spelled scale, so `1.0000` is `Decimal(5, 4)`. Arithmetic between literals
-//! containing a decimal point is folded with the same kernels and result scales as
-//! decimal column arithmetic, and raises where that would. Integer-only arithmetic is
-//! left to the engine.
+//! containing a decimal point is folded without rounding, and raises if the result needs
+//! more than 38 digits. Integer-only arithmetic is left to the engine.
 
 use polars_compute::decimal::{
     DEC128_MAX_PREC, dec128_add_scaled, dec128_mul_scaled, dec128_sub_scaled,

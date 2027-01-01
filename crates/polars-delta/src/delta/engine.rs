@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn footer_preserves_host_storage_error_kinds() {
         use polars_io_ext_ffi::common::{FfiError, FfiFuture, FfiResult, FfiStr, FutureExt};
-        use polars_io_ext_ffi::delta_v1::{RangeRead, StorageHandle};
+        use polars_io_ext_ffi::delta_v2::{RangeRead, StorageHandle};
 
         use crate::delta::host::Host;
 
@@ -392,14 +392,14 @@ mod tests {
         };
         assert_eq!(footer_error_kind(host.vtable()), FfiErrorKind::NOT_FOUND);
         assert_eq!(
-            footer_error_kind(polars_io_ext_ffi::delta_v1::Host {
+            footer_error_kind(polars_io_ext_ffi::delta_v2::Host {
                 storage_get_range: fail_range,
                 ..host.vtable()
             }),
             FfiErrorKind::IO,
         );
         assert_eq!(
-            footer_error_kind(polars_io_ext_ffi::delta_v1::Host {
+            footer_error_kind(polars_io_ext_ffi::delta_v2::Host {
                 storage_get_range: refuse_range,
                 ..host.vtable()
             }),

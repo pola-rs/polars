@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 
 use crossbeam_channel::Sender;
@@ -5,6 +6,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use polars_async::executor::{self, TaskMetricAggregator};
+use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::frame::DataFrame;
 use polars_core::runtime::ASYNC;
 use polars_error::PolarsResult;
@@ -70,6 +72,18 @@ impl StreamingExecutionState {
     /// (or failed), it runs without anything awaiting it.
     pub fn spawn_query_task<F: Future<Output = PolarsResult<()>> + Send + 'static>(&self, fut: F) {
         let _ = self.query_tasks_send.send(ASYNC.spawn(fut));
+    }
+
+    /// Returns a token that the query waits for: it only returns once the token and all its clones
+    /// are dropped, also if it fails.
+    pub fn query_token(&self) -> WaitToken {
+        let wait_group = WaitGroup::default();
+        let token = wait_group.token();
+        self.spawn_query_task(async move {
+            wait_group.wait().await;
+            Ok(())
+        });
+        token
     }
 
     /// Spawns a task which is awaited at the end of the current subphase. That is
@@ -360,8 +374,11 @@ pub fn execute_graph(
         }
     }
 
-    let result = run_graph(graph, &state, &node_states, metrics, &subphase_tasks_recv);
-    if let Err(e) = result {
+    // An interrupt of the query is a panic.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        run_graph(graph, &state, &node_states, metrics, &subphase_tasks_recv)
+    }));
+    if !matches!(result, Ok(Ok(()))) {
         // The failed query's nodes, and the background tasks they hold, are dropped first: work
         // they hand to the query on drop (a source's cleanup) can then end, and ends before the
         // error is returned.
@@ -371,8 +388,8 @@ pub fn execute_graph(
                 let _ = handle.await;
             }
         });
-        return Err(e);
     }
+    result.unwrap_or_else(|panic| resume_unwind(panic))?;
 
     // Finalize query tasks.
     ASYNC.block_in_place_on(async {

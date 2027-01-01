@@ -104,6 +104,12 @@ pub fn start_partition_sink_pipeline(
     let mut target_sink_morsel_size = file_writer_starter.target_sink_morsel_size();
 
     if let Some(file_size_limit) = file_size_limit {
+        // A file holds a single morsel at this limit. Approximate splits would leave a small second
+        // morsel in most files.
+        if file_size_limit.num_rows <= target_sink_morsel_size.target_num_rows {
+            target_sink_morsel_size.target_num_rows_mode = SplitMode::Exact;
+        }
+
         target_sink_morsel_size.target_num_rows = NonZeroIdxSize::min(
             target_sink_morsel_size.target_num_rows,
             file_size_limit.num_rows,
@@ -112,7 +118,6 @@ pub fn start_partition_sink_pipeline(
             target_sink_morsel_size.target_num_bytes,
             file_size_limit.num_bytes,
         );
-        target_sink_morsel_size.target_num_rows_mode = SplitMode::Exact;
     }
 
     if verbose {
@@ -175,6 +180,7 @@ pub fn start_partition_sink_pipeline(
         sync_on_close,
         num_pipelines_per_sink,
         sinked_path_info_list: sinked_path_info_list.clone(),
+        open_token: execution_state.query_token(),
         task_metrics: execution_state.task_metrics.clone(),
     };
 

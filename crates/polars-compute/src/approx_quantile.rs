@@ -93,6 +93,114 @@ impl ApproxQuantileMethod {
     }
 }
 
+/// How the values that sketch items are the bits of are ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemOrder {
+    /// The items order like the values.
+    Natural,
+    /// The items are the bits of signed integers.
+    Signed,
+    /// The items are the bits of floats.
+    Float,
+}
+
+/// An item that is encoded to a key before a sketch retains it, such that keys order like values.
+pub trait SketchItem: Copy {
+    fn to_key(self, order: ItemOrder) -> Self;
+    /// The inverse of [`to_key`](Self::to_key), up to the sign and payload of NaNs.
+    fn into_item(self, order: ItemOrder) -> Self;
+}
+
+macro_rules! impl_bits_sketch_item {
+    ($($T:ty => $F:ty),*) => {$(
+        impl SketchItem for $T {
+            #[inline(always)]
+            fn to_key(self, order: ItemOrder) -> Self {
+                const SIGN: $T = 1 << (<$T>::BITS - 1);
+                match order {
+                    ItemOrder::Natural => self,
+                    ItemOrder::Signed => self ^ SIGN,
+                    ItemOrder::Float => {
+                        // A NaN without its sign bit orders above infinity.
+                        let is_nan = self & !SIGN > <$F>::INFINITY.to_bits() as $T;
+                        let bits = if is_nan { self & !SIGN } else { self };
+                        if bits & SIGN != 0 { !bits } else { bits | SIGN }
+                    },
+                }
+            }
+
+            #[inline(always)]
+            fn into_item(self, order: ItemOrder) -> Self {
+                const SIGN: $T = 1 << (<$T>::BITS - 1);
+                match order {
+                    ItemOrder::Natural => self,
+                    ItemOrder::Signed => self ^ SIGN,
+                    ItemOrder::Float => {
+                        if self & SIGN != 0 { self ^ SIGN } else { !self }
+                    },
+                }
+            }
+        }
+    )*};
+}
+
+// There is no 128-bit float, so `ItemOrder::Float` is not used for `u128`.
+impl_bits_sketch_item!(u32 => f32, u64 => f64, u128 => f64);
+
+macro_rules! impl_natural_sketch_item {
+    ($($T:ty),*) => {$(
+        impl SketchItem for $T {
+            #[inline(always)]
+            fn to_key(self, order: ItemOrder) -> Self {
+                debug_assert_eq!(order, ItemOrder::Natural);
+                self
+            }
+
+            #[inline(always)]
+            fn into_item(self, order: ItemOrder) -> Self {
+                debug_assert_eq!(order, ItemOrder::Natural);
+                self
+            }
+        }
+    )*};
+}
+
+impl_natural_sketch_item!(&str, &[u8]);
+
+/// The keys of `items`. Skipped items are not encoded.
+#[derive(Clone)]
+pub struct Keys<I> {
+    items: I,
+    order: ItemOrder,
+}
+
+impl<I> Keys<I> {
+    pub fn new(items: I, order: ItemOrder) -> Self {
+        Self { items, order }
+    }
+}
+
+impl<I: Iterator<Item: SketchItem>> Iterator for Keys<I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        Some(self.items.next()?.to_key(self.order))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<I::Item> {
+        Some(self.items.nth(n)?.to_key(self.order))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
+}
+
+impl<I: ExactSizeIterator<Item: SketchItem>> ExactSizeIterator for Keys<I> {}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FinalizedSketch<T: fmt::Debug + Clone + TotalOrd> {
@@ -1706,6 +1814,49 @@ impl<T: fmt::Debug + Clone + TotalOrd> Sketch<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_order_like_values() {
+        const F32: [u32; 9] = [
+            f32::NEG_INFINITY.to_bits(),
+            f32::MIN.to_bits(),
+            (-1.5f32).to_bits(),
+            (-0.0f32).to_bits(),
+            0.0f32.to_bits(),
+            1.0e-40f32.to_bits(),
+            f32::MAX.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NAN.to_bits(),
+        ];
+        let f64s = F32.map(|bits| (f32::from_bits(bits) as f64).to_bits());
+        let i32s = [i32::MIN, -1, 0, 1, i32::MAX].map(|v| v as u32);
+        let i64s = [i64::MIN, -1, 0, 1, i64::MAX].map(|v| v as u64);
+        let i128s = [i128::MIN, -1, 0, 1, i128::MAX].map(|v| v as u128);
+
+        fn check<T: SketchItem + Copy + Ord + fmt::Debug>(items: &[T], order: ItemOrder) {
+            let keys: Vec<T> = Keys::new(items.iter().copied(), order).collect();
+            assert!(keys.is_sorted_by(|a, b| a < b), "{order:?}: {keys:?}");
+            let decoded: Vec<T> = keys.iter().map(|key| key.into_item(order)).collect();
+            assert_eq!(decoded, items);
+            for n in 0..=items.len() {
+                let nth = Keys::new(items.iter().copied(), order).nth(n);
+                assert_eq!(nth, keys.get(n).copied());
+            }
+        }
+        check(&F32, ItemOrder::Float);
+        check(&f64s, ItemOrder::Float);
+        check(&i32s, ItemOrder::Signed);
+        check(&i64s, ItemOrder::Signed);
+        check(&i128s, ItemOrder::Signed);
+        check(&[0u32, 1, u32::MAX], ItemOrder::Natural);
+
+        // Every NaN is the same key.
+        for nan in [-f64::NAN, f64::from_bits(u64::MAX), f64::NAN] {
+            let key = nan.to_bits().to_key(ItemOrder::Float);
+            assert!(key > f64::INFINITY.to_bits().to_key(ItemOrder::Float));
+            assert!(f64::from_bits(key.into_item(ItemOrder::Float)).is_nan());
+        }
+    }
 
     #[test]
     fn auto_resolves_by_queried_quantiles() {

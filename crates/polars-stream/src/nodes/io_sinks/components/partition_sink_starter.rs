@@ -1,8 +1,9 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use polars_async::executor::{self, TaskMetricAggregator};
+use polars_async::executor::{self, AbortOnDropHandle, TaskMetricAggregator};
 use polars_async::primitives::connector;
+use polars_async::primitives::wait_group::WaitToken;
 use polars_core::runtime::ASYNC;
 use polars_error::PolarsResult;
 use polars_io::utils::sync_on_close::SyncOnCloseType;
@@ -25,6 +26,10 @@ pub struct PartitionSinkStarter {
     pub sync_on_close: SyncOnCloseType,
     pub num_pipelines_per_sink: NonZeroUsize,
     pub sinked_path_info_list: Option<SinkedPathInfoList>,
+    /// Cloned for every file, see [`WriteTarget::new`].
+    ///
+    /// [`WriteTarget::new`]: crate::nodes::io_sinks::components::writable::WriteTarget::new
+    pub open_token: WaitToken,
     pub task_metrics: Option<Arc<TaskMetricAggregator>>,
 }
 
@@ -43,9 +48,10 @@ impl PartitionSinkStarter {
         });
         let file_open_task = tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn({
             let path_info_entry = path_info_entry.clone();
+            let open_token = self.open_token.clone();
             async move {
                 file_provider
-                    .open_file(file_provider_args, path_info_entry)
+                    .open_file(file_provider_args, path_info_entry, open_token)
                     .await
             }
         }));
@@ -69,7 +75,7 @@ impl PartitionSinkStarter {
         Ok(FileSinkTaskData::new(
             morsel_tx,
             start_position,
-            task_handle,
+            AbortOnDropHandle::new(task_handle),
             path_info_entry,
             finish_tx,
         ))

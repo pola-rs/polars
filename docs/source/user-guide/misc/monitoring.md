@@ -1,8 +1,8 @@
 # Query monitoring
 
 Polars can collect metrics while your queries run and send them to
-[Polars Nanook](https://pola.rs/nanook/). Each run shows up as a
-[query profile](https://docs.nanook.pola.rs/run/query-profile/) in the dashboard, which shows you
+[Polars Nanook](https://polars.io/nanook/). Each run shows up as a
+[query profile](https://docs.nanook.polars.io/run/query-profile/) in the dashboard, which shows you
 which part of a query is slow. That page explains what the metrics mean.
 
 Monitoring works for queries that run locally; you do not need to move your data or your compute to
@@ -12,7 +12,8 @@ source paths, and any literals you wrote into the query.
 
 ## Requirements
 
-- A Polars Nanook account. Get started at [Polars Nanook](https://docs.nanook.pola.rs/get-started/).
+- A Polars Nanook account. Get started at
+  [Polars Nanook](https://docs.nanook.polars.io/get-started/).
 - The `polars-nanook` package in the same environment as Polars:
 
 ```bash
@@ -29,7 +30,7 @@ pl.Config.enable_monitoring()
 
 The first call opens a browser window to authenticate your session if you are not already logged in.
 Every query you collect afterward reports its metrics to your
-[Polars Nanook dashboard](https://nanook.pola.rs/portal).
+[Polars Nanook dashboard](https://nanook.polars.io/portal).
 
 Use the streaming engine when monitoring. It is the only engine that reports per-node metrics, so
 enabling monitoring also sets the engine affinity to `"streaming"`.

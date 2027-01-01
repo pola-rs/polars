@@ -1,21 +1,21 @@
-//! Contract `polars.io_plugin.delta.v1`: Delta Lake scan planning.
+//! Contract `polars.io_plugin.delta.v2`: Delta Lake scan planning.
 //!
 //! **Frozen once released**: any change requires a new module and ID (see the crate docs).
 //!
 //! Modelled on `iceberg_v1` (feature `iceberg`), whose conventions apply unless stated here. The
-//! host (Polars) calls [`Plugin::plan`] from a blocking thread
+//! host (Polars) calls both entry points from a blocking thread
 //! with the Python GIL released, since host storage may need Python to obtain credentials. The
 //! plugin reads the table's log and checkpoints through [`Host`], whose futures run on the
 //! host's IO runtime and may be awaited from any executor. `Host` and everything borrowed from
 //! it are valid only until the call returns, except storage objects (below). The plugin keeps no
 //! table state between calls.
 //!
-//! **Resolve once.** A host calls [`Plugin::plan`] once per table, when it first opens it: the
-//! plugin opens the snapshot (at [`Request::version`], or at the latest version as of
-//! [`Request::timestamp_ms`]) and replays the log once, returning every file with the
-//! statistics of the table's indexed columns. The host keeps that file list and plans every
-//! query from it. The plugin returns deletion vector descriptors, which the host decodes as
-//! needed, without another plugin call.
+//! The host calls [`Plugin::open`] to resolve a snapshot and read its header and schema.
+//! [`Plugin::plan`] reopens that exact version and returns the file list with the requested
+//! statistics. The host checks the returned header and schema against the open result before
+//! consuming the list. The plugin returns every live data file. The host owns file pruning,
+//! row filtering, deletion-vector application and limits. Neither entry point takes filter or
+//! limit hints. A limit counts rows after deletes and any preceding filters.
 //!
 //! **Storage objects.** The plugin releases each [`StorageHandle`] it got once, from any thread.
 //! Until then the object and the storage functions of [`Host`] (`storage_*`) stay valid, also
@@ -44,7 +44,7 @@
 //! [`Host::storage_list`]) and the `path` of `files` are not encoded and are never decoded. The
 //! log's `add.path` is encoded, so the plugin decodes it once.
 //!
-//! The request is an [`FfiRequest`], borrowed for the call. The output is an [`Output`]:
+//! [`Plugin::plan`] takes a borrowed [`FfiPlanRequest`] and returns an [`Output`]:
 //! * `header`: [`FfiOutputHeader`].
 //! * `schema`: the logical table schema at `header.version` as an Arrow struct schema.
 //! * `files`: stream of struct arrays, one row per data file in scan order, with the columns
@@ -64,8 +64,9 @@
 //!   file has no value. Absent if the table has no partition columns. A timestamp the log writes
 //!   without an offset is taken as UTC.
 //! * `min`, `max: struct{<col>: <value>}` and `null_count: struct{<col>: <count>}`: per-file
-//!   statistics of the table's indexed columns (`delta.dataSkippingNumIndexedCols`,
-//!   `delta.dataSkippingStatsColumns`) that are not partition columns, null if unknown. They
+//!   statistics of the requested top-level columns indexed by the table
+//!   (`delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`), excluding partition
+//!   columns. Fields are returned in schema order and values are null if unknown. They
 //!   mirror the column schema recursively: a struct column's `<value>` and `<count>` are
 //!   structs of its indexed leaves, each leaf's `<count>` an `i64`. Columns of types without
 //!   bounds (Boolean, binary, arrays, maps and others Kernel gives none) have a null count but
@@ -97,10 +98,11 @@
 use std::ffi::{CStr, c_void};
 
 use crate::common::{
-    ArrowArrayStream, ArrowSchema, FfiBuf, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec,
+    ArrowArrayStream, ArrowSchema, FfiBuf, FfiFuture, FfiOption, FfiResult, FfiSlice, FfiStr,
+    FfiVec,
 };
 
-pub const ID: &CStr = c"polars.io_plugin.delta.v1";
+pub const ID: &CStr = c"polars.io_plugin.delta.v2";
 
 /// Opaque host storage object, released with [`Host::storage_release`].
 #[repr(transparent)]
@@ -176,12 +178,19 @@ pub struct Host {
     ) -> FfiFuture<FfiResult<FfiVec<ListEntry>>>,
     /// Release a storage object. Futures returned for it must have completed or been dropped.
     pub storage_release: unsafe extern "C" fn(storage: StorageHandle),
-    /// Print a verbose log message. Only called when [`FfiRequest::verbose`] is set.
+    /// Print a verbose log message. Only called when the request enables verbose logging.
     pub log: unsafe extern "C" fn(ctx: *const c_void, msg: FfiStr),
 }
 
 unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
+
+/// Header and logical table schema at the resolved version.
+#[repr(C)]
+pub struct OpenOutput {
+    pub header: FfiOutputHeader,
+    pub schema: ArrowSchema,
+}
 
 #[repr(C)]
 pub struct Output {
@@ -198,8 +207,8 @@ pub struct Plugin {
     /// Error kinds say what went wrong:
     /// * `INVALID_INPUT`: an invalid user parameter, e.g. a version that does not exist.
     /// * `NOT_FOUND`: no Delta table at the path, or a missing file.
-    /// * `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature or a data
-    ///   type), or may not.
+    /// * `NOT_IMPLEMENTED`: this table or operation is unsupported (e.g. a protocol feature
+    ///   or a data type).
     /// * `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
     ///   a deletion vector without the reader feature), or a read was refused by confinement
     ///   (e.g. a cross-origin log reference). A catalog-managed table requires a catalog-approved
@@ -209,20 +218,32 @@ pub struct Plugin {
     ///   top-level host or request pointer, or invalid UTF-8 in otherwise valid memory.
     /// * `IO`: the host's storage failed. Any other kind: no more is known.
     ///
-    /// The host may plan the table by another route after any error but `INVALID_ARGUMENT` and
-    /// `INVALID_INPUT`, which it raises (the latter as a Python `ValueError`, message unchanged).
-    /// A host storage confinement refusal also forbids fallback, regardless of the plugin error.
+    /// The host may fall back only while choosing a scan route. Once it commits to the
+    /// native snapshot, any error ends the scan. A storage confinement refusal,
+    /// `INVALID_ARGUMENT` or `INVALID_INPUT` always forbids fallback. Report `INVALID_INPUT`
+    /// as a Python `ValueError` with the original message.
     ///
     /// The plugin applies no protocol gate of its own: the host must check the header's reader
     /// version and features, and refuse a table that needs one it does not implement. It must
     /// always refuse column mapping (reader version 2 or the `columnMapping` feature) and type
     /// widening (`typeWidening`, `typeWidening-preview`): the files' column names or types can
     /// then differ from `schema`, and the output does not say how.
-    pub plan:
-        unsafe extern "C" fn(host: *const Host, request: *const FfiRequest) -> FfiResult<Output>,
+    pub open: unsafe extern "C" fn(
+        host: *const Host,
+        request: *const FfiRequest,
+    ) -> FfiResult<OpenOutput>,
+    /// Replay an exact snapshot version with the requested file statistics. The error kinds
+    /// from [`Plugin::open`] apply, plus `SNAPSHOT_UNAVAILABLE` if the previously opened version
+    /// is confirmed missing or its log history has expired. The host also treats a different
+    /// table ID as snapshot unavailability. Report this as a terminal `ComputeError` and do
+    /// not retry at the latest version.
+    pub plan: unsafe extern "C" fn(
+        host: *const Host,
+        request: *const FfiPlanRequest,
+    ) -> FfiResult<Output>,
 }
 
-/// The request, borrowed for the duration of [`Plugin::plan`]. See [`Request`] for the fields.
+/// The request, borrowed for [`Plugin::open`]. See [`Request`] for the fields.
 #[repr(C)]
 pub struct FfiRequest<'a> {
     pub table_uri: FfiStr<'a>,
@@ -240,7 +261,7 @@ pub struct Request {
     pub version: Option<i64>,
     /// Resolve a time in milliseconds since the Unix epoch. Supplying both `timestamp_ms` and
     /// `version` is `OTHER`. A timestamp request on a table using in-commit timestamps may
-    /// return `INVALID_OPERATION` (the host's other route resolves it); a plugin that supports it
+    /// return `NOT_IMPLEMENTED` (the host's other route resolves it); a plugin that supports it
     /// resolves the time by those timestamps, as Kernel does.
     ///
     /// For other tables, use Kernel's `latest_version_as_of` and commit file modification times.
@@ -249,7 +270,7 @@ pub struct Request {
     /// history for the last commit at or before this time after making the times strictly
     /// increasing: a time at or before its predecessor's adjusted time counts as 1 ms after that
     /// predecessor. (deltalake before 1.7 searches the raw times.) If that search finds no such
-    /// commit, return `INVALID_OPERATION`.
+    /// commit, return `NOT_IMPLEMENTED`.
     pub timestamp_ms: Option<i64>,
     pub verbose: bool,
 }
@@ -272,6 +293,67 @@ impl Request {
             table_uri: string(r.table_uri)?,
             version: r.version.into_option(),
             timestamp_ms: r.timestamp_ms.into_option(),
+            verbose: r.verbose,
+        })
+    }
+}
+
+/// The request, borrowed for [`Plugin::plan`]. See [`PlanRequest`] for the fields.
+#[repr(C)]
+pub struct FfiPlanRequest<'a> {
+    pub table_uri: FfiStr<'a>,
+    pub version: i64,
+    pub statistics_columns: FfiOption<FfiSlice<'a, FfiStr<'a>>>,
+    pub verbose: bool,
+}
+
+/// Owned form of [`FfiPlanRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRequest {
+    /// Absolute location of the table root.
+    pub table_uri: String,
+    /// Exact version resolved by [`Plugin::open`].
+    pub version: i64,
+    /// Top-level names. `None` requests all indexed non-partition columns.
+    /// An empty selection omits all three column statistics structs.
+    pub statistics_columns: Option<Vec<String>>,
+    pub verbose: bool,
+}
+
+impl PlanRequest {
+    /// Call `f` with the borrowed FFI form of this request.
+    pub fn with_ffi<R>(&self, f: impl FnOnce(&FfiPlanRequest<'_>) -> R) -> R {
+        let columns = self.statistics_columns.as_ref().map(|columns| {
+            columns
+                .iter()
+                .map(|column| FfiStr::new(column))
+                .collect::<Vec<_>>()
+        });
+        f(&FfiPlanRequest {
+            table_uri: FfiStr::new(&self.table_uri),
+            version: self.version,
+            statistics_columns: columns.as_deref().map(FfiSlice::new).into(),
+            verbose: self.verbose,
+        })
+    }
+
+    /// Copy a borrowed request. Errors if a string is not UTF-8.
+    pub fn from_ffi(r: &FfiPlanRequest<'_>) -> Result<Self, std::str::Utf8Error> {
+        let statistics_columns = r
+            .statistics_columns
+            .into_option()
+            .map(|columns| {
+                columns
+                    .as_slice()
+                    .iter()
+                    .map(|name| name.as_str().map(str::to_owned))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            table_uri: r.table_uri.as_str()?.to_owned(),
+            version: r.version,
+            statistics_columns,
             verbose: r.verbose,
         })
     }
@@ -343,7 +425,7 @@ const _: () = {
     let ptr = size_of::<*const c_void>();
     assert!(size_of::<StorageHandle>() == ptr);
     assert!(size_of::<Host>() == 8 * ptr);
-    assert!(size_of::<Plugin>() == ptr);
+    assert!(size_of::<Plugin>() == 2 * ptr);
     assert!(size_of::<FfiBuf>() == 4 * ptr);
     assert!(size_of::<ArrowSchema>() == 9 * 8);
     assert!(size_of::<ArrowArrayStream>() == 5 * 8);
@@ -355,6 +437,9 @@ const _: () = {
     assert!(size_of::<FfiOption<FfiStr>>() == 3 * ptr);
     assert!(size_of::<FfiOption<FfiVec<FfiBuf>>>() == 5 * ptr);
     assert!(size_of::<FfiRequest>() == 2 * ptr + 16 + 16 + 8);
+    assert!(size_of::<FfiOption<FfiSlice<FfiStr>>>() == 3 * ptr);
+    assert!(size_of::<FfiPlanRequest>() == 2 * ptr + 8 + 3 * ptr + 8);
+    assert!(size_of::<OpenOutput>() == size_of::<FfiOutputHeader>() + 9 * 8);
     assert!(size_of::<FfiOutputHeader>() == 4 * ptr + 16 + 5 * ptr + 4 * ptr);
     assert!(size_of::<Output>() == size_of::<FfiOutputHeader>() + 9 * 8 + 5 * 8);
 };
@@ -373,6 +458,20 @@ mod tests {
         };
         let back = request.with_ffi(|r| Request::from_ffi(r).unwrap());
         assert_eq!(back, request);
+    }
+
+    #[test]
+    fn plan_requests_round_trip() {
+        for statistics_columns in [None, Some(vec![]), Some(vec!["a".into(), "b".into()])] {
+            let request = PlanRequest {
+                table_uri: "file:///t/".into(),
+                version: 7,
+                statistics_columns,
+                verbose: true,
+            };
+            let back = request.with_ffi(|r| PlanRequest::from_ffi(r).unwrap());
+            assert_eq!(back, request);
+        }
     }
 
     #[test]
