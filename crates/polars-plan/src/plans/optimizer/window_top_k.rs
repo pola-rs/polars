@@ -537,9 +537,9 @@ fn rank_top_k(
     expr_arena: &Arena<AExpr>,
 ) -> Option<WindowTopK> {
     let rank = find_rank(node, expr_arena)?;
-    // The sort of nested keys does not keep the order of ties, which then depends on the other
-    // rows.
-    if rank.is_ordinal && schema.get(rank.column)?.is_nested() {
+    // The sort of these keys does not keep the order of ties, which then depends on the other rows.
+    let dtype = schema.get(rank.column)?.to_storage();
+    if rank.is_ordinal && (dtype.is_nested() || matches!(dtype, DataType::BinaryOffset)) {
         return None;
     }
     Some(WindowTopK {

@@ -1208,18 +1208,28 @@ def test_window_top_k_keeps_order(
             [1, 1, 2, None],
             pl.col("x")
             .rank("min")
-            .fill_null(pl.col("x").rank("min").max().fill_null(0) + 1),
+            .fill_null(pl.col("x").rank("min").max().fill_null(0) + 1)
+            .over("g"),
             2,
         ),
-        ([[i % 2] for i in range(63)], pl.col("x").rank("ordinal"), 2),
-        ([1, 2, 3, 4], pl.int_range(pl.len()) + (2**63 - 3), 2**63 - 2),
+        ([[i % 2] for i in range(63)], pl.col("x").rank("ordinal").over("g"), 2),
+        (
+            pl.select((pl.int_range(63) % 2)._row_encode()).to_series(),
+            pl.col("x").rank("ordinal").over("g"),
+            2,
+        ),
+        ([1, 2, 3, 4], pl.int_range(pl.len()).over("g") + (2**63 - 3), 2**63 - 2),
     ],
 )
 def test_window_top_k_not_exact(
-    values: list[object], expr: pl.Expr, k: int, plmonkeypatch: PlMonkeyPatch
+    values: list[object] | pl.Series,
+    expr: pl.Expr,
+    k: int,
+    plmonkeypatch: PlMonkeyPatch,
 ) -> None:
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "50")
-    ranked = pl.LazyFrame({"g": 1, "x": values}).with_columns(r=expr.over("g"))
+    df = pl.LazyFrame({"g": 1, "x": values}).with_row_index()
+    ranked = df.with_columns(r=expr).select("index", "r")
     query = ranked.filter(pl.col("r") <= k)
     assert "top_k" not in query.explain(engine="streaming")
     expected = ranked.collect().filter(pl.col("r") <= k)
