@@ -1912,6 +1912,75 @@ fn lower_exprs_with_ctx(
                     .push(ExprIR::from_column_name(distinct_name, ctx.expr_arena).node())
             },
 
+            #[cfg(feature = "is_unique")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function:
+                    IRFunctionExpr::Boolean(
+                        ref function @ (IRBooleanFunction::IsDuplicated
+                        | IRBooleanFunction::IsUnique),
+                    ),
+                options: _,
+            } if !inner_exprs[0]
+                .dtype(input.output_schema(ctx.phys_sm), ctx.expr_arena)?
+                .contains_objects() =>
+            {
+                // Transform:
+                //    expr.is_duplicated()
+                //      ->
+                //    .select(key = expr)
+                //    .with_columns(count = pl.len().over(key))
+                //    .select(count > 1)
+                //
+                // For `is_unique` the last step is `count == 1`.
+
+                assert_eq!(inner_exprs.len(), 1);
+
+                let key_name = unique_column_name();
+                let count_name = unique_column_name();
+
+                let stream = build_select_stream_with_ctx(
+                    input,
+                    &[inner_exprs[0].with_alias(key_name.clone())],
+                    ctx,
+                )?;
+
+                let mut window_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
+                window_output_schema.with_column(count_name.clone(), IDX_DTYPE);
+
+                let over = AExpr::Over {
+                    function: ctx.expr_arena.add(AExpr::Len),
+                    partition_by: vec![AExprBuilder::col(key_name.clone(), ctx.expr_arena).node()],
+                    order_by: None,
+                    mapping: WindowMapping::GroupsToRows,
+                    may_reorder: false,
+                };
+                let kind = PhysNodeKind::Window {
+                    input: stream,
+                    partition_by: vec![key_name],
+                    order_by: None,
+                    exprs: vec![
+                        AExprBuilder::new_from_node(ctx.expr_arena.add(over))
+                            .expr_ir(count_name.clone()),
+                    ],
+                    ordered_eval: true,
+                    maintain_order: true,
+                    scalar: true,
+                };
+                let node_key = ctx
+                    .phys_sm
+                    .insert(PhysNode::new(Arc::new(window_output_schema), kind));
+                input_streams.insert(PhysStream::first(node_key));
+
+                let count = AExprBuilder::col(count_name, ctx.expr_arena);
+                let one = AExprBuilder::lit(LiteralValue::new_idxsize(1), ctx.expr_arena);
+                let expr = match function {
+                    IRBooleanFunction::IsDuplicated => count.gt(one, ctx.expr_arena),
+                    _ => count.eq(one, ctx.expr_arena),
+                };
+                transformed_exprs.push(expr.node());
+            },
+
             // Aggregates.
             AExpr::AnonymousAgg {
                 input: _,
