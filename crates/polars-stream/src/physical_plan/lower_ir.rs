@@ -23,6 +23,8 @@ use polars_plan::constants::get_literal_name;
 use polars_plan::dsl::default_values::DefaultFieldValues;
 use polars_plan::dsl::deletion::DeletionFilesList;
 use polars_plan::dsl::{CallbackSinkType, ExtraColumnsPolicy, FileScanIR, SinkTypeIR};
+#[cfg(feature = "asof_join")]
+use polars_plan::plans::asof_join_sorts_inputs;
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::prune::prune_plan;
 use polars_plan::plans::{
@@ -1434,7 +1436,8 @@ fn lower_ir_inner(
             let right_on_names = right_on.iter().map(get_expr_name).collect_vec();
             let mut tmp_left_col_names: Vec<Option<PlSmallStr>> = Vec::new();
             let mut tmp_right_col_names: Vec<Option<PlSmallStr>> = Vec::new();
-            let args = options.args.clone();
+            #[allow(unused_mut)]
+            let mut args = options.args.clone();
             let runtime_filters = options.runtime_filters.clone();
             let estimated_rows = options.estimated_rows;
             let options = options.options.clone();
@@ -1592,6 +1595,27 @@ fn lower_ir_inner(
                     .map(|v| v.iter().map(|s| s.nulls_last.unwrap()).collect_vec());
                 use_streaming_asof_join
             };
+            #[cfg(feature = "asof_join")]
+            let sort_asof_inputs = args.how.is_asof()
+                && !use_streaming_asof_join
+                && asof_join_sorts_inputs(
+                    input_left,
+                    input_right,
+                    &left_on_names[0],
+                    &right_on_names[0],
+                    &args,
+                    false,
+                    ir_arena,
+                    expr_arena,
+                );
+            #[cfg(feature = "asof_join")]
+            if sort_asof_inputs {
+                let n_by = asof_options().left_by.as_ref().unwrap().len();
+                by_descending = Some(vec![false; n_by]);
+                by_nulls_last = Some(vec![false; n_by]);
+            }
+            #[cfg(feature = "asof_join")]
+            let use_streaming_asof_join = use_streaming_asof_join || sort_asof_inputs;
             #[cfg(not(feature = "asof_join"))]
             let use_streaming_asof_join = false;
 
@@ -1687,6 +1711,60 @@ fn lower_ir_inner(
                     tmp_right_col_names.push(tmp_right_key_col);
                 }
 
+                #[cfg(feature = "asof_join")]
+                let mut asof_row_idx = None;
+                #[cfg(feature = "asof_join")]
+                if sort_asof_inputs {
+                    // The slice is on the left rows in input order.
+                    if let Some(slice) = args.slice.take() {
+                        trans_input_left = build_slice_stream(trans_input_left, slice, phys_sm);
+                    }
+                    if args.maintain_order != MaintainOrderJoin::None {
+                        let name = unique_column_name();
+                        trans_input_left =
+                            build_row_idx_stream(trans_input_left, name.clone(), None, phys_sm);
+                        asof_row_idx = Some(name);
+                    }
+                    let JoinType::AsOf(asof_options) = &mut args.how else {
+                        unreachable!()
+                    };
+                    asof_options.check_sortedness = false;
+
+                    let left_key = tmp_left_col_names[0].as_ref().unwrap_or(&left_on_names[0]);
+                    let right_key = tmp_right_col_names[0]
+                        .as_ref()
+                        .unwrap_or(&right_on_names[0]);
+                    let mut sort_input = |input, by: &Option<Vec<_>>, key, maintain_order| {
+                        let columns = by
+                            .iter()
+                            .flatten()
+                            .chain([key])
+                            .map(|name: &PlSmallStr| {
+                                AExprBuilder::col(name.clone(), expr_arena).expr_ir(name.clone())
+                            })
+                            .collect_vec();
+                        let sort_options = SortMultipleOptions::default()
+                            .with_order_descending_multi(vec![false; columns.len()])
+                            .with_nulls_last_multi(vec![false; columns.len()])
+                            .with_maintain_order(maintain_order);
+                        build_sort_stream(
+                            input,
+                            columns,
+                            None,
+                            sort_options,
+                            expr_arena,
+                            phys_sm,
+                            expr_props,
+                            ctx,
+                        )
+                    };
+                    trans_input_left =
+                        sort_input(trans_input_left, &asof_options.left_by, left_key, false)?;
+                    // The order of right rows with equal keys decides which one matches.
+                    trans_input_right =
+                        sort_input(trans_input_right, &asof_options.right_by, right_key, true)?;
+                }
+
                 let node = match () {
                     _ if use_streaming_merge_join => {
                         // A row-encoded key sorts ascending.
@@ -1761,8 +1839,16 @@ fn lower_ir_inner(
                             expr_props,
                             ctx,
                         )?;
+                        let mut join_schema = output_schema.clone();
+                        if let Some(name) = &asof_row_idx {
+                            Arc::make_mut(&mut join_schema).insert_at_index(
+                                0,
+                                name.clone(),
+                                DataType::IDX_DTYPE,
+                            )?;
+                        }
                         phys_sm.insert(PhysNode::new(
-                            output_schema,
+                            join_schema,
                             PhysNodeKind::AsOfJoin {
                                 input_left: trans_input_left,
                                 input_right,
@@ -1827,6 +1913,30 @@ fn lower_ir_inner(
                     _ => unreachable!(),
                 };
                 let mut stream = PhysStream::first(node);
+                #[cfg(feature = "asof_join")]
+                if let Some(name) = asof_row_idx {
+                    let row_idx = AExprBuilder::col(name.clone(), expr_arena).expr_ir(name.clone());
+                    stream = build_sort_stream(
+                        stream,
+                        vec![row_idx],
+                        None,
+                        SortMultipleOptions::default(),
+                        expr_arena,
+                        phys_sm,
+                        expr_props,
+                        ctx,
+                    )?;
+                    let exprs = stream
+                        .output_schema(phys_sm)
+                        .iter_names()
+                        .filter(|output_name| **output_name != name)
+                        .map(|name| {
+                            AExprBuilder::col(name.clone(), expr_arena).expr_ir(name.clone())
+                        })
+                        .collect_vec();
+                    stream =
+                        build_select_stream(stream, &exprs, expr_arena, phys_sm, expr_props, ctx)?;
+                }
                 // Anything the join did not take over is applied as a filter instead.
                 if let Some(fused_predicate) = fused_predicate {
                     // A fused predicate join never carries a slice, and a filter after the

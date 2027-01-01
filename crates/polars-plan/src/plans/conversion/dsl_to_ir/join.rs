@@ -370,8 +370,21 @@ pub fn resolve_join(
     );
 
     #[cfg(feature = "asof_join")]
+    if options.args.how.is_asof() {
+        // An asof join keeps the order of its left input. Ordering optimization clears this if
+        // the order is not observed.
+        options.args.maintain_order = MaintainOrderJoin::Left;
+    }
+
+    #[cfg(feature = "asof_join")]
     if let JoinType::AsOf(options) = &mut options.args.how {
         use polars_core::utils::polars_arrow::temporal_conversions::MILLISECONDS_IN_DAY;
+
+        // The engines only expect groups with at least one column.
+        if options.left_by.as_ref().is_some_and(|by| by.is_empty()) {
+            options.left_by = None;
+            options.right_by = None;
+        }
 
         let key_dtype = || {
             ctxt.expr_arena

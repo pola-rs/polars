@@ -417,7 +417,7 @@ impl SimplifyIRNodeOrder<'_> {
                 schema: _,
                 options,
             } => {
-                use polars_defs::join::JoinType;
+                use polars_defs::join::{JoinType, MaintainOrderJoin as JO};
 
                 let ([in_edge_lhs, in_edge_rhs], [out_edge]) = unpack_edges!(3);
 
@@ -462,11 +462,13 @@ impl SimplifyIRNodeOrder<'_> {
                         *out_edge = Edge::Unordered;
                     }
 
+                    if out_edge.is_unordered() && options.args.maintain_order != JO::None {
+                        Arc::make_mut(options).args.maintain_order = JO::None;
+                    }
+
                     pin_key_orders!();
                     return false;
                 }
-
-                use polars_defs::join::MaintainOrderJoin as JO;
 
                 if (out_edge.is_unordered() && options.args.slice.is_none())
                     || options.args.maintain_order == JO::None
