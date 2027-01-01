@@ -2125,7 +2125,10 @@ impl SQLContext {
             let grouped = inner_renamed
                 .group_by(inner_on.clone())
                 .agg([value.alias(set_name.clone())]);
-            drop_added_keys(left_join_aggregate(lf, grouped, outer_on, inner_on)?, added)
+            drop_added_keys(
+                left_join_aggregate(lf, grouped, outer_on, inner_on, MaintainOrderJoin::None)?,
+                added,
+            )
         } else {
             non_equi_correlated_aggregate(
                 lf,
@@ -4487,9 +4490,10 @@ fn exists_by_extremes(
         .map(|name| comparison.to_expr_with(col(name.clone())))
         .reduce(Expr::or)
         .unwrap();
+    let maintain_order = MaintainOrderJoin::Left;
     let kept = if negated {
         // Neither a NULL nor an empty group satisfies a comparison.
-        left_join_aggregate(outer, grouped, outer_on, inner_on)?
+        left_join_aggregate(outer, grouped, outer_on, inner_on, maintain_order)?
             .filter(found.fill_null(lit(false)).not())
     } else {
         outer
@@ -4499,6 +4503,7 @@ fn exists_by_extremes(
             .right_on(inner_on)
             .how(JoinType::Inner)
             .coalesce(JoinCoalesce::CoalesceColumns)
+            .maintain_order(maintain_order)
             .finish()?
             .filter(found)
     };
@@ -4845,7 +4850,13 @@ fn equality_correlated_aggregate(
         (outer, inner)
     };
     let grouped = inner.group_by(inner_on.clone()).agg(aggregate.aggs.clone());
-    Ok(aggregate.finish(left_join_aggregate(outer, grouped, outer_on, inner_on)?))
+    Ok(aggregate.finish(left_join_aggregate(
+        outer,
+        grouped,
+        outer_on,
+        inner_on,
+        MaintainOrderJoin::None,
+    )?))
 }
 
 // Restrict the inner frame to the rows whose keys occur in the outer frame by a
@@ -4906,6 +4917,7 @@ fn left_join_aggregate(
     grouped: LazyFrame,
     left_on: Vec<Expr>,
     right_on: Vec<Expr>,
+    maintain_order: MaintainOrderJoin,
 ) -> PolarsResult<LazyFrame> {
     outer
         .join_builder()
@@ -4914,6 +4926,7 @@ fn left_join_aggregate(
         .right_on(right_on)
         .how(JoinType::Left)
         .coalesce(JoinCoalesce::CoalesceColumns)
+        .maintain_order(maintain_order)
         .finish()
 }
 

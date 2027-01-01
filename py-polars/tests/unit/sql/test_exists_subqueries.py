@@ -769,6 +769,29 @@ def test_exists_with_one_comparison_reads_group_extremes(
         assert "SEMI JOIN" not in plan, plan
 
 
+@pytest.mark.parametrize("negated", [False, True])
+@pytest.mark.parametrize("n_keys", [50, 20_000])
+def test_exists_with_one_comparison_keeps_outer_order(
+    negated: bool, n_keys: int
+) -> None:
+    n = 20_000
+    i = pl.int_range(n)
+    frames = {
+        "o": pl.select(id=i, k=(i * 7919) % n_keys, v=i % 3),
+        "i": pl.select(k=(i * 31) % n_keys, v=pl.lit(1, pl.Int64)),
+    }
+    exists = "NOT EXISTS" if negated else "EXISTS"
+    query = (
+        f"SELECT id FROM o WHERE {exists} "
+        "(SELECT * FROM i WHERE i.k = o.k AND i.v <> o.v)"
+    )
+    with pl.SQLContext(frames=frames) as ctx:
+        lf = ctx.execute(query)
+    expected = [v for v in range(n) if (v % 3 == 1) == negated]
+    for engine in ("in-memory", "streaming"):
+        assert lf.collect(engine=engine)["id"].to_list() == expected
+
+
 def test_exists_comparing_floats_sees_nan() -> None:
     frames = {
         "o": pl.DataFrame({"id": [1, 2, 3], "k": [1, 1, 2], "v": [1.0, 2.0, 1.0]}),
