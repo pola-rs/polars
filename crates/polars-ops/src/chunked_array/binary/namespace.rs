@@ -108,10 +108,7 @@ pub trait BinaryNameSpaceImpl: AsBinary {
 
     /// Check if binary contains given literal
     fn contains(&self, lit: &[u8]) -> BooleanChunked {
-        let ca = self.as_binary();
-        let finder = memchr::memmem::Finder::new(lit);
-        let f = |s: &[u8]| finder.find(s).is_some();
-        unary_elementwise_values(ca, f)
+        super::contains::contains(self.as_binary(), lit)
     }
 
     fn contains_chunked(&self, lit: &BinaryChunked) -> PolarsResult<BooleanChunked> {

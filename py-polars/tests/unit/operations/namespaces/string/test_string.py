@@ -1290,6 +1290,31 @@ def test_contains() -> None:
         )
 
 
+@pytest.mark.parametrize("literal", ["ab", "b", "aab", "aba", "é", "ab" * 7, ""])
+def test_contains_literal_over_shared_buffer(literal: str) -> None:
+    # Matches that start in one value and end in the next one, or that lie in a value that
+    # was filtered out, do not count.
+    parts = ["ab", "aab", "b" * 13, "a" * 13, "xé" * 8, "ab" * 9, "x" * 20, ""]
+    values = [
+        None if i % 11 == 0 else parts[i % 8] + parts[i // 8 % 8] for i in range(200)
+    ]
+    s = pl.Series(values)
+    rows = pl.Series(range(200))
+    for strings in [
+        s,
+        s.slice(7, 100),
+        s.filter(rows % 3 == 0),
+        s.gather(rows.reverse()),
+        s.gather([5, 5, 5, 17, 17, 4]),
+        pl.concat([s, s.reverse()], rechunk=False),
+    ]:
+        expected = [None if v is None else literal in v for v in strings]
+        assert strings.str.contains(literal, literal=True).to_list() == expected
+        assert strings.str.contains(literal).to_list() == expected
+        binary = strings.cast(pl.Binary)
+        assert binary.bin.contains(literal.encode()).to_list() == expected
+
+
 def test_contains_dotall_literal_chain() -> None:
     s = pl.Series(["", "ab", "a\nb", "ba", "aXbXc", None])
     for pattern in [
