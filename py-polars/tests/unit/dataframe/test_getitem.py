@@ -495,3 +495,22 @@ def test_no_deadlock_19358() -> None:
     s = pl.Series(["text"] * 100 + [1] * 100, dtype=pl.Object)
     result = s.to_frame()[[0, -1]]
     assert result[""].to_list() == ["text", 1]
+
+
+@pytest.mark.parametrize(
+    "rng",
+    [
+        range(4, -1, -1),
+        range(4, -2, -2),
+        range(-2, 0),
+        range(-4, -1),
+        range(-1, -4, -1),
+        range(2, -3, -1),
+        range(0, -1),
+        range(1, 4),
+        range(4, 0, -1),
+    ],
+)
+def test_dataframe_getitem_range_rows_match_positions(rng: range) -> None:
+    df = pl.DataFrame({"pos": [0, 1, 2, 3, 4]})
+    assert_frame_equal(df[rng], df[list(rng)])

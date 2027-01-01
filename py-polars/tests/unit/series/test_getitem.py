@@ -123,3 +123,22 @@ def test_series_getitem_col_invalid_inputs(input: Any, match: str) -> None:
     s = pl.Series([1, 2, 3])
     with pytest.raises(TypeError, match=match):
         s[input]
+
+
+@pytest.mark.parametrize(
+    "rng",
+    [
+        range(4, -1, -1),
+        range(4, -2, -2),
+        range(-2, 0),
+        range(-4, -1),
+        range(-1, -4, -1),
+        range(2, -3, -1),
+        range(0, -1),
+        range(1, 4),
+        range(4, 0, -1),
+    ],
+)
+def test_series_getitem_range_matches_positions(rng: range) -> None:
+    s = pl.Series("pos", [0, 1, 2, 3, 4])
+    assert_series_equal(s[rng], s[list(rng)])
