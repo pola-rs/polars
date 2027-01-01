@@ -3155,7 +3155,7 @@ def test_sorted_group_by() -> None:
     )
 
 
-@pytest.mark.parametrize("group_len", [1, 3, 200, 1100])
+@pytest.mark.parametrize("group_len", [1, 3, 203, 1100])
 @pytest.mark.parametrize("n_chunks", [1, 3])
 @pytest.mark.parametrize("nulls", [False, True])
 @pytest.mark.parametrize(

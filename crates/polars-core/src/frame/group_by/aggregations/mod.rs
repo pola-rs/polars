@@ -19,6 +19,7 @@ use polars_arrow::legacy::kernels::take_agg::*;
 use polars_arrow::legacy::trusted_len::TrustedLenPush;
 use polars_arrow::types::NativeType;
 use polars_compute::float_sum::FloatSum;
+use polars_compute::min_max::MinMaxValues;
 use polars_compute::moment::{VarState, var_values};
 use polars_compute::rolling::no_nulls::{MomentWindow, QuantileWindow, RollingAggWindowNoNulls};
 use polars_compute::rolling::nulls::{RollingAggWindowNulls, VarianceMoment};
@@ -155,17 +156,6 @@ impl<'a, T: NativeType> GroupChunks<'a, PrimitiveArray<T>> {
             .map(|validity| BitMask::from_bitmap(validity).sliced(offset, len))
             .filter(|validity| validity.unset_bits() > 0);
         Some((&arr.values()[offset..offset + len], validity))
-    }
-}
-
-fn reduce_values<T: Copy>(
-    values: &[T],
-    validity: Option<BitMask<'_>>,
-    f: impl Fn(T, T) -> T,
-) -> Option<T> {
-    match validity {
-        None => values.iter().copied().reduce(f),
-        Some(validity) => validity.true_idx_iter().map(|i| values[i]).reduce(f),
     }
 }
 
@@ -787,7 +777,7 @@ where
                             1 => self.get(first as usize),
                             _ => match chunks.values(first, len) {
                                 Some((values, validity)) => {
-                                    reduce_values(values, validity, MinMax::min_ignore_nan)
+                                    T::Native::min_ignore_nan_values(values, validity)
                                 },
                                 None => {
                                     let arr_group = _slice_from_offsets(self, first, len);
@@ -976,7 +966,7 @@ where
                             1 => self.get(first as usize),
                             _ => match chunks.values(first, len) {
                                 Some((values, validity)) => {
-                                    reduce_values(values, validity, MinMax::max_ignore_nan)
+                                    T::Native::max_ignore_nan_values(values, validity)
                                 },
                                 None => {
                                     let arr_group = _slice_from_offsets(self, first, len);

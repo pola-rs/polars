@@ -173,6 +173,9 @@ impl BooleanChunked {
                 groups: groups_slice,
                 ..
             } => _agg_helper_slice_bool(groups_slice, |[first, len]| {
+                if len == 1 {
+                    return arr.get(first as usize);
+                }
                 let (n_valid, n_true) = count_valid_and_true(arr, first, len);
                 (n_valid > 0).then_some(n_true == n_valid)
             }),
@@ -212,6 +215,9 @@ impl BooleanChunked {
                 groups: groups_slice,
                 ..
             } => _agg_helper_slice_bool(groups_slice, |[first, len]| {
+                if len == 1 {
+                    return arr.get(first as usize);
+                }
                 let (n_valid, n_true) = count_valid_and_true(arr, first, len);
                 (n_valid > 0).then_some(n_true > 0)
             }),
