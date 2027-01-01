@@ -16,7 +16,6 @@ use regex_syntax::hir::{Class, Hir, HirKind, Look};
 
 use super::literal_chain::LiteralChain;
 use super::*;
-#[cfg(feature = "binary_encoding")]
 use crate::chunked_array::binary::BinaryNameSpaceImpl;
 use crate::chunked_array::binary::find::find_literal_offsets;
 

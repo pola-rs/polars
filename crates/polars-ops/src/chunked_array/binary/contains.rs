@@ -25,46 +25,54 @@ fn contains_arr(arr: &BinaryViewArray, finder: &Finder<'_>) -> BooleanArray {
         return BooleanArray::new(ArrowDataType::Boolean, values, arr.validity().cloned());
     }
     let mut out = MutableBitmap::from_len_zeroed(views.len());
+    let value_end = |view: &View| view.offset as usize + view.length as usize;
+    // The view of a null may point anywhere.
+    let may_match = |i: usize| {
+        views[i].length as usize >= len && arr.validity().is_none_or(|validity| validity.get_bit(i))
+    };
 
     let mut i = 0;
     while i < views.len() {
-        let first = views[i];
-        if first.is_inline() {
-            if first.length as usize >= len {
-                // SAFETY: the view is inline.
-                let value = unsafe { first.get_inlined_slice_unchecked() };
-                out.set(i, finder.find(value).is_some());
+        // The values in `i..run_end` that are in the buffer, as one slice of it.
+        let mut run: Option<(u32, usize, usize)> = None;
+        let mut run_end = i;
+        while let Some(view) = views.get(run_end) {
+            if may_match(run_end) {
+                if let Some(value) = view.get_inlined_slice() {
+                    out.set(run_end, finder.find(value).is_some());
+                } else {
+                    let offset = view.offset as usize;
+                    run = match run {
+                        None => Some((view.buffer_idx, offset, value_end(view))),
+                        Some((buffer_idx, start, end))
+                            if view.buffer_idx == buffer_idx
+                                && (end..=end + MAX_GAP).contains(&offset) =>
+                        {
+                            Some((buffer_idx, start, value_end(view)))
+                        },
+                        Some(_) => break,
+                    };
+                }
             }
-            i += 1;
-            continue;
-        }
-
-        let buffer = buffers[first.buffer_idx as usize].as_slice();
-        let start = first.offset as usize;
-        let mut end = start + first.length as usize;
-        let mut run_end = i + 1;
-        while let Some(view) = views.get(run_end)
-            && !view.is_inline()
-            && view.buffer_idx == first.buffer_idx
-            && (end..=end + MAX_GAP).contains(&(view.offset as usize))
-        {
-            end = view.offset as usize + view.length as usize;
             run_end += 1;
         }
 
-        let mut pos = start;
-        while let Some(at) = finder.find(&buffer[pos..end]) {
-            let at = pos + at;
-            let value_end = |view: &View| view.offset as usize + view.length as usize;
-            while value_end(&views[i]) <= at {
-                i += 1;
-            }
-            let value = &views[i];
-            if value.offset as usize <= at && at + len <= value_end(value) {
-                out.set(i, true);
-                pos = value_end(value);
-            } else {
-                pos = at + 1;
+        if let Some((buffer_idx, mut pos, end)) = run {
+            let buffer = &buffers[buffer_idx as usize].as_slice()[..end];
+            while let Some(at) = finder.find(&buffer[pos..]) {
+                let at = pos + at;
+                while !may_match(i) || views[i].is_inline() || value_end(&views[i]) <= at {
+                    i += 1;
+                }
+                let value = &views[i];
+                let value_start = value.offset as usize;
+                if at < value_start {
+                    pos = value_start;
+                } else {
+                    // A later match in this value ends past it as well.
+                    out.set(i, at + len <= value_end(value));
+                    pos = value_end(value);
+                }
             }
         }
         i = run_end;

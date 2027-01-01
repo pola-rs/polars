@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import struct
 from datetime import date, datetime, time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
 import pytest
@@ -1313,6 +1313,41 @@ def test_contains_literal_over_shared_buffer(literal: str) -> None:
         assert strings.str.contains(literal).to_list() == expected
         binary = strings.cast(pl.Binary)
         assert binary.bin.contains(literal.encode()).to_list() == expected
+
+
+
+def test_contains_literal_null_views() -> None:
+    # A null may point outside of the buffers.
+    values = [b"a" * 20, b"ab" * 10, b"b" * 20]
+    offsets = [0, 20, 40]
+    views = b"".join(
+        struct.pack("<i4sii", 20, value[:4], 0, offset)
+        for value, offset in zip(values, offsets, strict=True)
+    )
+    for null_view in [
+        struct.pack("<i4sii", 20, b"abab", 7, 0),
+        struct.pack("<i4sii", 1_000, b"abab", 0, 20),
+    ]:
+        arr = pa.Array.from_buffers(
+            pa.string_view(),
+            4,
+            [
+                pa.py_buffer(bytes([0b1101])),
+                pa.py_buffer(views[:16] + null_view + views[16:]),
+                pa.py_buffer(b"".join(values)),
+            ],
+        )
+        s = cast("pl.Series", pl.from_arrow(arr))
+        expected = [False, None, True, False]
+        assert s.str.contains("ba", literal=True).to_list() == expected
+        assert s.cast(pl.Binary).bin.contains(b"ba").to_list() == expected
+
+
+def test_contains_literal_across_values() -> None:
+    n = 100_000
+    s = pl.Series(["a" * n, "a" * n, "b" + "a" * n]).str.slice(0)
+    assert s.str.contains("a" * (n + 1), literal=True).to_list() == [False] * 3
+    assert s.str.contains("a" * n, literal=True).to_list() == [True] * 3
 
 
 def test_contains_dotall_literal_chain() -> None:

@@ -13,7 +13,7 @@ use memchr::memmem::find;
 use polars_arrow::array::{Array, MutablePlBinary};
 use polars_compute::cast::{binview_to_fixed_size_list_dyn, binview_to_primitive_dyn};
 use polars_compute::size::binary_size_bytes;
-use polars_core::prelude::arity::{broadcast_binary_elementwise_values, unary_elementwise_values};
+use polars_core::prelude::arity::broadcast_binary_elementwise_values;
 
 use super::*;
 
