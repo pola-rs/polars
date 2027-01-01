@@ -726,6 +726,15 @@ impl ProbePartitions {
 }
 
 impl ProbeState {
+    /// Frees what only probing the tables needs.
+    pub fn finish_probes(&mut self) {
+        for p in &mut self.partitions.partitions {
+            if let Some(table) = &mut p.table {
+                table.hash_table.finish_probes();
+            }
+        }
+    }
+
     /// Hands the partitions, writers and grant over to the flush.
     pub fn flush_input(&mut self) -> FlushInput<EquiFlushTable> {
         FlushInput {

@@ -1037,6 +1037,8 @@ def test_streaming_merge_join_send_port_done_27547() -> None:
 @pytest.mark.parametrize("threads", ["1", "2", "4"])
 @pytest.mark.parametrize("morsel_size", ["1", "4", "100000"])
 @pytest.mark.parametrize("single_table", [True, False])
+# Integer keys in a small range are found by position, other ones by hash.
+@pytest.mark.parametrize("spread", [1, 10**12])
 @pytest.mark.parametrize(
     ("how", "maintain_order", "swap"),
     [
@@ -1054,6 +1056,7 @@ def test_streaming_join_unmatched_build_order_29362(
     how: JoinStrategy,
     maintain_order: MaintainOrderJoin,
     swap: bool,
+    spread: int,
 ) -> None:
     plmonkeypatch.setenv("POLARS_MAX_THREADS", threads)
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", morsel_size)
@@ -1065,9 +1068,9 @@ def test_streaming_join_unmatched_build_order_29362(
     n = 200
     # Interleaved duplicate keys, nulls, and matches so that unmatched rows
     # from the build side come from many hash-table slots and partitions.
-    keys = [None if i % 7 == 0 else i % 5 for i in range(n)]
+    keys = [None if i % 7 == 0 else i % 5 * spread for i in range(n)]
     build = pl.LazyFrame({"k": keys, "row": range(n)})
-    probe = pl.LazyFrame({"k": [1], "probe_row": [0]})
+    probe = pl.LazyFrame({"k": [spread], "probe_row": [0]})
 
     left, right = (build, probe) if swap else (probe, build)
     q = left.join(right, on="k", how=how, maintain_order=maintain_order)

@@ -828,6 +828,7 @@ impl ComputeNode for EquiJoinNode {
         if let EquiJoinState::Probe(probe_state) = &mut self.state {
             let samples_consumed = probe_state.sampled_probe_morsels.is_empty();
             if skip_probe || (samples_consumed && recv[probe_idx] == PortState::Done) {
+                probe_state.finish_probes();
                 if self.params.preserve_order_build && self.params.emit_unmatched_build() {
                     let unmatched = probe_state.ordered_unmatched(&self.params);
                     let src = InMemorySourceNode::new(

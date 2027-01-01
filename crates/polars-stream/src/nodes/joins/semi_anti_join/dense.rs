@@ -19,7 +19,7 @@ use crate::hash_shuffle::frame_with_keys::{FrameWithKeys, SpillFrameWithKeys};
 use crate::morsel::{SourceToken, get_ideal_morsel_size};
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::BufferedStream;
-use crate::nodes::joins::key_bits::KeyBits;
+use crate::nodes::joins::key_bits::{KeyBits, KeyBounds};
 use crate::nodes::joins::tuning::JoinTuning;
 
 /// A bitmap up to this size is used however few keys there are.
@@ -27,62 +27,6 @@ const MIN_BITMAP_BYTES: u64 = 256 * 1024;
 
 /// A task sends the rows it copied once the frames they are from reach this size.
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
-
-/// Other crates can enable small integers and categoricals without this crate handling them.
-fn is_dense_dtype(dtype: &DataType) -> bool {
-    match dtype {
-        DataType::Int8 => cfg!(feature = "dtype-i8"),
-        DataType::Int16 => cfg!(feature = "dtype-i16"),
-        DataType::UInt8 => cfg!(feature = "dtype-u8"),
-        DataType::UInt16 => cfg!(feature = "dtype-u16"),
-        DataType::Int128 | DataType::UInt128 => false,
-        dtype => dtype.is_integer() || dtype.is_temporal(),
-    }
-}
-
-/// The range of the build keys, as long as they are integers of at most 64 bits.
-#[derive(Clone, Default)]
-pub struct KeyBounds {
-    bounds: Option<(i128, i128)>,
-    unsupported: bool,
-}
-
-impl KeyBounds {
-    pub fn extend(&mut self, keys: &HashKeys) {
-        match keys {
-            HashKeys::Single(single) if is_dense_dtype(single.keys.dtype()) => {
-                let keys = single.keys.to_physical_repr();
-                let bounds = with_match_physical_integer_polars_type!(keys.dtype(), |$T| {
-                    let ca: &ChunkedArray<$T> = keys.as_ref().as_ref().as_ref();
-                    ca.min_max().map(|(min, max)| (min as i128, max as i128))
-                });
-                self.extend_bounds(bounds);
-            },
-            _ => self.unsupported = true,
-        }
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        self.unsupported |= other.unsupported;
-        self.extend_bounds(other.bounds);
-    }
-
-    fn extend_bounds(&mut self, other: Option<(i128, i128)>) {
-        self.bounds = match (self.bounds, other) {
-            (Some((lo, hi)), Some((min, max))) => Some((lo.min(min), hi.max(max))),
-            (bounds, other) => bounds.or(other),
-        };
-    }
-
-    /// The smallest key and the number of integers in the range. `None` without a non-null key.
-    fn range(&self) -> Option<(i128, u64)> {
-        if self.unsupported {
-            return None;
-        }
-        let (min, max) = self.bounds?;
-        Some((min, u64::try_from(max - min + 1).ok()?))
-    }
-}
 
 /// The keys of one side, all in a small range.
 struct KeySet {
