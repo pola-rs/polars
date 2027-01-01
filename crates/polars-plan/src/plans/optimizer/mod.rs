@@ -17,6 +17,7 @@ mod flatten_merge_sorted;
 mod flatten_union;
 #[cfg(feature = "fused")]
 mod fused;
+mod group_by_codes;
 #[cfg(feature = "semi_anti_join")]
 mod group_by_key_restriction;
 mod join_build_side;
@@ -365,6 +366,15 @@ pub fn optimize(
         if opt_flags.streaming() {
             join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena);
         }
+    }
+
+    // After the runtime filters, which need the joins as they are.
+    if opt_flags.contains(OptFlags::ROW_ESTIMATE)
+        && opt_flags.streaming()
+        && get_or_init_members!().has_joins
+        && get_or_init_members!().has_group_by
+    {
+        group_by_codes::group_by_codes(root, ir_arena, expr_arena);
     }
 
     if opt_flags.cluster_with_columns() && get_or_init_members!().with_columns_count > 1 {

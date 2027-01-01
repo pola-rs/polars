@@ -1,0 +1,137 @@
+"""Strings of a small join input are grouped by as an integer code."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+import polars as pl
+from polars.testing import assert_frame_equal
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+CODE = "__POLARS_GROUP_CODE"
+N = 210_000
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path: Path = tmp_path_factory.mktemp("codes")
+    i = pl.int_range(N)
+    pl.select(
+        fk=pl.when(i % 101 != 0).then(i * 7 % 997),
+        sk=i % 12,
+        v=i % 31,
+        name=(i % 3).cast(pl.String),
+    ).write_parquet(path / "fact.parquet")
+    k = pl.int_range(1000)
+    # Keys that share their strings, and nulls among them.
+    pl.select(
+        k=k,
+        name=pl.when(k % 13 != 0).then(pl.format("name {}", k % 37)),
+        brand=pl.when(k % 17 != 0).then(pl.format("Brand {}", k % 5)),
+        size=pl.when(k % 11 != 0).then(k % 4),
+        x=(k % 3).cast(pl.Float64),
+    ).write_parquet(path / "item.parquet")
+    pl.select(
+        s=pl.int_range(12),
+        store=pl.format("store {}", pl.int_range(12) % 5),
+    ).write_parquet(path / "store.parquet")
+    return path
+
+
+def scan(data: Path, name: str) -> pl.LazyFrame:
+    return pl.scan_parquet(data / f"{name}.parquet")
+
+
+def joined(data: Path, **kwargs: Any) -> pl.LazyFrame:
+    fact, item = scan(data, "fact"), scan(data, "item")
+    return fact.join(item, left_on="fk", right_on="k", **kwargs)
+
+
+def n_codes(lf: pl.LazyFrame) -> int:
+    plan = lf.explain(engine="streaming")
+    return plan.count(f"ROW INDEX name: {CODE}")
+
+
+def assert_codes(lf: pl.LazyFrame, codes: int) -> None:
+    assert n_codes(lf) == codes
+    expected = lf.collect(optimizations=pl.QueryOptFlags.none())
+    out = lf.collect(engine="streaming")
+    assert_frame_equal(out, expected, check_row_order=False)
+
+
+def test_group_by_codes(data: Path) -> None:
+    lf = joined(data)
+    total = pl.col("v").sum()
+    assert_codes(lf.group_by("brand").agg(total), 1)
+    assert_codes(lf.group_by("sk", "name_right", "size", "brand").agg(total), 1)
+    assert_codes(lf.group_by("name", "brand").agg(pl.len()), 1)
+    assert_codes(lf.group_by("brand").agg(pl.col("name_right").n_unique()), 1)
+    # The string is also read by an aggregate.
+    assert_codes(lf.group_by("brand").agg(pl.col("brand").max().alias("b")), 1)
+
+
+def test_group_by_codes_computed_keys(data: Path) -> None:
+    lf = joined(data)
+    upper = pl.col("brand").str.to_uppercase().alias("upper")
+    assert_codes(lf.group_by(upper, "sk").agg(pl.len()), 1)
+    lf = lf.with_columns(upper).filter(pl.col("upper") != "BRAND 2")
+    lf = lf.select("v", b="upper", n=pl.col("size") + 1)
+    assert_codes(lf.group_by("b", "n").agg(pl.col("v").max()), 1)
+    # Of both inputs
+    both = pl.concat_str("name", "brand").alias("both")
+    assert_codes(joined(data).group_by(both).agg(pl.len()), 0)
+
+
+def test_group_by_codes_several_inputs(data: Path) -> None:
+    lf = joined(data).join(scan(data, "store"), left_on="sk", right_on="s")
+    keys = ["brand", "store", "size"]
+    assert_codes(lf.group_by(keys).agg(pl.col("v").sum(), pl.len()), 2)
+    lf = lf.filter(pl.col("v") > 3).group_by(keys).agg(pl.col("v").mean())
+    assert_codes(lf.filter(pl.col("v") > 12), 2)
+
+
+def test_group_by_codes_joins(data: Path) -> None:
+    fact, item = scan(data, "fact"), scan(data, "item")
+    # From the left input
+    lf = item.join(fact, left_on="k", right_on="fk")
+    assert_codes(lf.group_by("brand", "sk").agg(pl.len()), 1)
+    assert_codes(
+        joined(data)
+        .join(item, left_on="fk", right_on="k", how="semi")
+        .group_by("brand")
+        .len(),
+        1,
+    )
+    # The nulls of rows without a match are no value of the input.
+    assert_codes(joined(data, how="left").group_by("brand").len(), 0)
+    assert_codes(
+        joined(data, maintain_order="left")
+        .group_by("brand", maintain_order=True)
+        .len(),
+        0,
+    )
+
+
+def test_group_by_codes_renamed_by_the_join(data: Path) -> None:
+    item = scan(data, "item").select("k", "name", "brand")
+    lf = item.join(scan(data, "fact"), left_on="k", right_on="fk")
+    # Without `name` on the left, `name_right` would be called `name`.
+    out = lf.group_by("name").agg(pl.col("name_right").n_unique())
+    assert_codes(out, 0)
+    lf = lf.filter(pl.col("name_right") > pl.col("brand").str.slice(6))
+    assert_codes(lf.group_by("name").agg(pl.len()), 0)
+
+
+def test_group_by_codes_left_alone(data: Path) -> None:
+    lf = joined(data)
+    assert_codes(lf.group_by("size").len(), 0)
+    assert_codes(lf.group_by("name").len(), 0)
+    assert_codes(lf.head(1000).group_by("brand").len().select("len").sum(), 0)
+    assert_codes(scan(data, "item").group_by("brand").len(), 0)
+    # Of the keys of the input, the float stays a key.
+    assert_codes(lf.group_by("brand", "x").len(), 1)
+    assert n_codes(lf.group_by("brand").len().head(0)) <= 1
