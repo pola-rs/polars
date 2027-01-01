@@ -16,8 +16,8 @@ use crate::dsl::Operator;
 use crate::plans::ir::CanonicalIRMap;
 use crate::plans::options::GroupbyOptionsIR;
 use crate::plans::{
-    AExpr, AExprBuilder, ExprIR, IR, IRAggExpr, IRBuilder, JoinTypeOptionsIR, OutputName,
-    into_column, is_elementwise_rec, is_inherently_nondeterministic,
+    AExpr, AExprBuilder, ExprIR, IR, IRAggExpr, IRBuilder, JoinOptionsIR, JoinTypeOptionsIR,
+    OutputName, into_column, is_elementwise_rec, is_inherently_nondeterministic,
 };
 use crate::prelude::JoinType;
 use crate::utils::aexpr_to_leaf_names_iter;
@@ -68,22 +68,26 @@ fn set_projections(root: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) 
         return Vec::new();
     }
 
-    // The nodes whose repeated rows matter to a reader.
-    let mut counted = PlIndexSet::default();
+    // A node is exact if a reader depends on more than which rows it has: on how often or in
+    // which order they occur, or on how often an expression is evaluated.
+    let mut exact = PlIndexSet::default();
     let mut seen = PlIndexSet::default();
+    let mut seen_caches = PlIndexSet::default();
     let mut stack = vec![(root, true)];
-    while let Some((node, is_counted)) = stack.pop() {
-        if !seen.insert((node, is_counted)) {
+    while let Some((node, needs_rows)) = stack.pop() {
+        if !seen.insert((node, needs_rows)) {
             continue;
         }
-        if is_counted {
-            counted.insert(node);
+        if needs_rows {
+            exact.insert(node);
         }
         let ir = ir_arena.get(node);
         match ir {
             // All readers of a cache get the same rows.
             IR::Cache { id, .. } => {
-                stack.extend(caches[id].iter().map(|input| (*input, is_counted)));
+                if seen_caches.insert((*id, needs_rows)) {
+                    stack.extend(caches[id].iter().map(|input| (*input, needs_rows)));
+                }
             },
             IR::Join {
                 input_left,
@@ -91,17 +95,20 @@ fn set_projections(root: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) 
                 options,
                 ..
             } if options.args.how.is_semi_anti() => {
-                let is_counted = is_counted || options.args.slice.is_some();
-                stack.push((*input_left, is_counted));
-                stack.push((*input_right, false));
+                let is_random = !per_row(join_exprs(options), expr_arena);
+                let needs_rows = needs_rows || is_random || options.args.slice.is_some();
+                stack.push((*input_left, needs_rows));
+                stack.push((*input_right, is_random));
             },
             _ => {
-                let is_counted = reads_counts(ir, is_counted, expr_arena);
-                stack.extend(ir.get_inputs().into_iter().map(|input| (input, is_counted)));
+                let needs_rows = reads_rows(ir, needs_rows, expr_arena);
+                stack.extend(ir.get_inputs().into_iter().map(|input| (input, needs_rows)));
             },
         }
     }
-    nodes.retain(|node| !counted.contains(node));
+    nodes.retain(|node| {
+        !exact.contains(node) && !reads_rows(ir_arena.get(*node), false, expr_arena)
+    });
     nodes.into_iter().collect()
 }
 
@@ -112,28 +119,49 @@ fn has_fused_predicate(ir: &IR) -> bool {
     ))
 }
 
-/// Whether repeated rows in the input of `ir` change more than how often rows are in its
-/// output, or `is_counted` and they change that.
-fn reads_counts(ir: &IR, is_counted: bool, expr_arena: &Arena<AExpr>) -> bool {
-    let per_row = |exprs: &[ExprIR]| {
-        exprs.iter().all(|e| {
-            is_elementwise_rec(e.node(), expr_arena)
-                && !is_inherently_nondeterministic(e.node(), expr_arena)
-        })
-    };
+/// Whether the expressions give the same value for a row wherever and however often they are
+/// evaluated.
+fn per_row<'a>(exprs: impl IntoIterator<Item = &'a ExprIR>, expr_arena: &Arena<AExpr>) -> bool {
+    exprs.into_iter().all(|e| {
+        is_elementwise_rec(e.node(), expr_arena)
+            && !is_inherently_nondeterministic(e.node(), expr_arena)
+    })
+}
+
+/// The keys and predicates of a join.
+fn join_exprs(options: &JoinOptionsIR) -> Vec<&ExprIR> {
+    match &options.options {
+        JoinTypeOptionsIR::Equi {
+            on,
+            fused_predicate,
+        } => on
+            .iter()
+            .flat_map(|(left, right)| [left, right])
+            .chain(fused_predicate)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the output of `ir` as a set of rows depends on more than which rows its input has,
+/// or `needs_rows` and its output does.
+fn reads_rows(ir: &IR, needs_rows: bool, expr_arena: &Arena<AExpr>) -> bool {
     match ir {
         IR::Distinct { options, .. } => {
             options.keep_strategy != UniqueKeepStrategy::Any
                 || options.maintain_order
                 || options.slice.is_some()
         },
-        _ if is_counted => true,
+        _ if needs_rows => true,
         IR::SimpleProjection { .. } => false,
         IR::Union { options, .. } => options.slice.is_some(),
-        IR::Filter { predicate, .. } => !per_row(std::slice::from_ref(predicate)),
-        IR::Select { expr, .. } | IR::HStack { exprs: expr, .. } => !per_row(expr),
+        IR::Filter { predicate, .. } => !per_row([predicate], expr_arena),
+        IR::Select { expr, .. } | IR::HStack { exprs: expr, .. } => !per_row(expr, expr_arena),
         IR::Join { options, .. } => {
-            !matches!(options.args.how, JoinType::Inner) || !unconstrained(&options.args)
+            !matches!(options.args.how, JoinType::Inner)
+                || !unconstrained(&options.args)
+                || !matches!(options.options, JoinTypeOptionsIR::Equi { .. })
+                || !per_row(join_exprs(options), expr_arena)
         },
         _ => true,
     }
@@ -249,7 +277,16 @@ fn rewrite(
             (left_key == right_key).then(|| left_key.clone())
         })
         .collect::<Option<PlIndexSet<PlSmallStr>>>()?;
-    if columns.is_empty() || !columns.iter().all(|name| keys.contains(name)) {
+    // Grouping makes one key of 0.0 and -0.0.
+    let schema = ir_arena.get(left).schema(ir_arena);
+    let is_exact = |name: &PlSmallStr| {
+        let dtype = schema.get(name);
+        dtype.is_some_and(|dtype| !dtype.is_float() && !dtype.is_nested())
+    };
+    if columns.is_empty()
+        || !columns.iter().all(|name| keys.contains(name))
+        || !keys.iter().all(is_exact)
+    {
         return None;
     }
 

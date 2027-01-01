@@ -125,6 +125,44 @@ def test_self_join_inequality_dtypes(values: list[Any]) -> None:
     assert query.collect()["k"].unique().to_list() == [1]
 
 
+def test_self_join_inequality_counting_projection() -> None:
+    two = two_values(NARROW)
+    counts = two.select(pl.col("k").count()).unique()
+    flags = pl.QueryOptFlags(projection_pushdown=False)
+    assert "__POLARS_SELF_JOIN_MIN" not in counts.explain(optimizations=flags)
+    expected = counts.collect(optimizations=pl.QueryOptFlags.none())
+    assert_frame_equal(counts.collect(optimizations=flags), expected)
+    numbered = two.select(pl.col("k").cum_count().alias("n"))
+    assert_same(
+        KEYS.join(numbered, left_on="i", right_on="n", how="semi"), grouped=False
+    )
+
+
+def test_self_join_inequality_random_join_key() -> None:
+    two = two_values(NARROW).select("k")
+    drawn = pl.concat_list("k", pl.lit(2)).list.sample(1).list.first()
+    assert not is_grouped(KEYS.join(two, left_on="k", right_on=drawn, how="semi"))
+    nested = KEYS.join(two, on="k").join(KEYS, left_on=drawn, right_on="k")
+    assert not is_grouped(nested.select("i").unique())
+
+
+def test_self_join_inequality_float_keys() -> None:
+    df = pl.LazyFrame({"k": [0.0, -0.0], "a": [1, 2]})
+    assert_same(
+        two_values(df).select(pl.col("k").cast(pl.String)).unique(), grouped=False
+    )
+    df = df.with_columns(pl.concat_list("k"))
+    assert_same(
+        KEYS.join(
+            two_values(df).select("k"),
+            left_on=pl.concat_list(pl.col("i").cast(pl.Float64)),
+            right_on="k",
+            how="semi",
+        ),
+        grouped=False,
+    )
+
+
 def test_self_join_inequality_sql() -> None:
     query = """
         WITH two AS (

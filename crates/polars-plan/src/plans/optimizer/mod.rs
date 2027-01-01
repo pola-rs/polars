@@ -41,6 +41,7 @@ mod predicate_pushdown;
 mod projection_pushdown;
 mod recursive_caches;
 mod repeated_keys;
+#[cfg(feature = "cse")]
 mod self_join_inequality;
 mod simplify_expr;
 pub mod simplify_ordering;
@@ -338,6 +339,7 @@ pub fn optimize(
     }
 
     // Needs the predicates fused into the joins and the pushed-down projections.
+    #[cfg(feature = "cse")]
     if opt_flags.predicate_pushdown() && get_or_init_members!().has_joins {
         self_join_inequality::rewrite_self_joins(root, ir_arena, expr_arena);
     }
