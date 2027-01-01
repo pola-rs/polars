@@ -3,7 +3,8 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -23,57 +24,65 @@ const RETRY_SECONDS: u64 = 10;
 /// The number of earlier credentials that are kept out of errors.
 const MAX_PREVIOUS: usize = 8;
 
+/// For storage with a [`VendedOrigin`].
+pub const ORIGIN_HINT: &str = "The storage credentials came from the catalog.";
+
 /// Credentials, and when they expire in seconds since the epoch.
 #[derive(Clone)]
 pub struct VendedCredential {
     credential: ObjectStoreCredential,
+    keys: VendedKeys,
     expires_at: Option<u64>,
 }
 
-pub enum VendedKeys<'a> {
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub enum VendedKeys {
     S3 {
-        key_id: &'a str,
-        secret_key: &'a str,
-        token: Option<&'a str>,
+        key_id: String,
+        secret_key: String,
+        token: Option<String>,
     },
     Azure {
-        sas: &'a str,
+        sas: String,
     },
     Google {
-        token: &'a str,
+        token: String,
     },
 }
 
 impl VendedCredential {
     /// Errors do not quote the keys.
     pub fn new(keys: VendedKeys) -> PolarsResult<Self> {
-        let parts = match keys {
+        let parts = match &keys {
             VendedKeys::S3 {
                 key_id,
                 secret_key,
                 token,
-            } => [Some(key_id), Some(secret_key), token],
+            } => [Some(key_id), Some(secret_key), token.as_ref()],
             VendedKeys::Azure { sas: text } | VendedKeys::Google { token: text } => {
                 [Some(text), None, None]
             },
         };
         // Object store panics on a character that a header cannot have.
-        let is_valid = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic());
+        let is_valid =
+            |text: &String| !text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic());
         polars_ensure!(
             parts.into_iter().flatten().all(is_valid),
             ComputeError: "the storage credentials are not valid text"
         );
         #[allow(unreachable_patterns)]
-        let credential = match keys {
+        let credential = match &keys {
             #[cfg(feature = "aws")]
             VendedKeys::S3 {
                 key_id,
                 secret_key,
                 token,
             } => ObjectStoreCredential::Aws(Arc::new(object_store::aws::AwsCredential {
-                key_id: key_id.to_string(),
-                secret_key: secret_key.to_string(),
-                token: token.map(str::to_string),
+                key_id: key_id.clone(),
+                secret_key: secret_key.clone(),
+                token: token.clone(),
             })),
             #[cfg(feature = "azure")]
             VendedKeys::Azure { sas } => {
@@ -87,13 +96,14 @@ impl VendedCredential {
             #[cfg(feature = "gcp")]
             VendedKeys::Google { token } => {
                 ObjectStoreCredential::Gcp(Arc::new(object_store::gcp::GcpCredential {
-                    bearer: token.to_string(),
+                    bearer: token.clone(),
                 }))
             },
             _ => polars_bail!(ComputeError: "this build of Polars cannot read this storage"),
         };
         Ok(Self {
             credential,
+            keys,
             expires_at: None,
         })
     }
@@ -109,10 +119,12 @@ impl VendedCredential {
     }
 }
 
-type Renewed = Pin<Box<dyn Future<Output = PolarsResult<VendedCredential>> + Send>>;
+pub type Renewed = Pin<Box<dyn Future<Output = PolarsResult<VendedCredential>> + Send>>;
 
 /// What does not change when the credentials are renewed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct VendedScope {
     /// The files that the credentials are for: a prefix of their URLs.
     pub prefix: Option<String>,
@@ -121,6 +133,8 @@ pub struct VendedScope {
 
 /// The storage that the credentials are for.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub enum VendedCloud {
     S3 {
         /// For storage outside AWS.
@@ -144,14 +158,40 @@ impl VendedCloud {
     }
 }
 
+/// The table that the credentials are for. Other processes find its catalog by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub struct VendedOrigin {
+    pub catalog: String,
+    /// The parts of its namespace, and its name.
+    pub table: Vec<String>,
+    pub uuid: Option<String>,
+    /// The directory of the table.
+    pub location: String,
+}
+
+/// Gets new credentials for the same table and scope.
+pub type RenewFn = fn(VendedOrigin, VendedScope) -> Renewed;
+
+static RENEW: OnceLock<RenewFn> = OnceLock::new();
+
+/// Sets how storage that came from another process renews its credentials. The first call counts.
+pub fn set_renew_fn(renew: RenewFn) {
+    let _ = RENEW.set(renew);
+}
+
 /// Storage credentials of another party. The environment only gives timeouts, proxies and retries.
 pub struct VendedStorage {
     scope: VendedScope,
+    /// Without one, other processes cannot use this.
+    origin: Option<VendedOrigin>,
+    id: u64,
     hint: &'static str,
     renew: Box<dyn Fn() -> Renewed + Send + Sync>,
     renewing: tokio::sync::Mutex<()>,
     /// Never locked during a renewal.
-    latest: tokio::sync::Mutex<Latest>,
+    latest: Mutex<Latest>,
 }
 
 struct Latest {
@@ -199,13 +239,32 @@ impl VendedStorage {
                 ComputeError: "the catalog gives an address for its storage that is not valid"
             );
         }
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             scope,
+            origin: None,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             hint,
             renew: Box::new(renew),
             renewing: Default::default(),
-            latest: tokio::sync::Mutex::new(Latest::new(credential, now())),
+            latest: Mutex::new(Latest::new(credential, now())),
         })
+    }
+
+    /// Lets other processes use this.
+    pub fn with_origin(mut self, origin: Option<VendedOrigin>) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    /// Of this storage only, as two logins can have different access.
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn latest(&self) -> MutexGuard<'_, Latest> {
+        // It is whole, also after a panic.
+        self.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn scope(&self) -> &VendedScope {
@@ -217,12 +276,12 @@ impl VendedStorage {
     }
 
     /// After a refusal, the next request renews credentials that are not new.
-    pub(super) async fn renew_next(&self) {
-        self.latest.lock().await.renew_next(now());
+    pub(super) fn renew_next(&self) {
+        self.latest().renew_next(now());
     }
 
     /// `text` without the credentials.
-    pub(super) async fn redact(&self, text: &str) -> String {
+    pub(super) fn redact(&self, text: &str) -> String {
         fn secrets(credential: &ObjectStoreCredential) -> Vec<String> {
             match credential {
                 #[cfg(feature = "aws")]
@@ -242,7 +301,7 @@ impl VendedStorage {
                 ObjectStoreCredential::None => vec![],
             }
         }
-        let latest = self.latest.lock().await;
+        let latest = self.latest();
         ([&latest.credential.credential]
             .into_iter()
             .chain(&latest.previous))
@@ -259,8 +318,8 @@ impl VendedStorage {
         })
     }
 
-    pub async fn replace(&self, credential: VendedCredential) {
-        self.latest.lock().await.set(credential, now());
+    pub fn replace(&self, credential: VendedCredential) {
+        self.latest().set(credential, now());
     }
 
     /// Fails if the credentials are not for the file at `url`.
@@ -286,7 +345,7 @@ impl VendedStorage {
     /// The credentials, renewed if they expire soon or were refused.
     async fn get(&self, now: impl Fn() -> u64) -> PolarsResult<ObjectStoreCredential> {
         let is_usable = {
-            let latest = self.latest.lock().await;
+            let latest = self.latest();
             if !latest.is_due(now()) {
                 return latest.get();
             }
@@ -296,24 +355,33 @@ impl VendedStorage {
         let _renewing = if is_usable {
             match self.renewing.try_lock() {
                 Ok(guard) => guard,
-                Err(_) => return self.latest.lock().await.get(),
+                Err(_) => return self.latest().get(),
             }
         } else {
             self.renewing.lock().await
         };
         let version = {
-            let latest = self.latest.lock().await;
+            let latest = self.latest();
             if !latest.is_due(now()) {
                 return latest.get();
             }
             latest.version
         };
         let renewed = (self.renew)().await;
-        let mut latest = self.latest.lock().await;
+        let mut latest = self.latest();
         // Not over newer ones of another statement.
         if latest.version == version {
             // After the renewal, which may have taken a while.
-            latest.renewed(renewed, now());
+            let now = now();
+            latest.renewed(renewed, now);
+            if polars_config::config().verbose()
+                && latest.version != version
+                && !latest.is_expired(now)
+            {
+                let table = self.origin.as_ref().map(|origin| origin.table.join("."));
+                let table = table.map(|table| format!(" of table '{table}'"));
+                eprintln!("renewed storage credentials{}", table.unwrap_or_default());
+            }
         }
         latest.get()
     }
@@ -550,10 +618,58 @@ impl_credential_provider!("aws", object_store::aws::AwsCredential, unwrap_aws);
 impl_credential_provider!("azure", object_store::azure::AzureCredential, unwrap_azure);
 impl_credential_provider!("gcp", object_store::gcp::GcpCredential, unwrap_gcp);
 
-/// Equal only to itself, as two logins can have different access.
+/// A [`VendedStorage`] for another process, with its latest credentials.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+pub(super) struct SerializedVendedStorage {
+    scope: VendedScope,
+    origin: VendedOrigin,
+    keys: VendedKeys,
+    expires_at: Option<u64>,
+}
+
+#[cfg(feature = "serde")]
+impl SerializedVendedStorage {
+    /// `None` for storage without an origin.
+    pub(super) fn new(storage: &VendedStorage) -> Option<Self> {
+        let origin = storage.origin.clone()?;
+        let latest = storage.latest();
+        Some(Self {
+            scope: storage.scope.clone(),
+            origin,
+            keys: latest.credential.keys.clone(),
+            expires_at: latest.credential.expires_at,
+        })
+    }
+
+    pub(super) fn into_storage(self) -> PolarsResult<VendedStorage> {
+        let credential = VendedCredential::new(self.keys)?.with_expiry(self.expires_at);
+        let renew = {
+            let (origin, scope) = (self.origin.clone(), self.scope.clone());
+            move || match RENEW.get() {
+                Some(renew) => renew(origin.clone(), scope.clone()),
+                None => {
+                    let catalog = origin.catalog.clone();
+                    Box::pin(async move {
+                        polars_bail!(
+                            ComputeError: "this process cannot renew the storage credentials of catalog '{catalog}'"
+                        )
+                    })
+                },
+            }
+        };
+        let storage = VendedStorage::new(self.scope, credential, ORIGIN_HINT, renew)?;
+        // They may be old: the first refusal renews them.
+        storage.latest().since = 0;
+        Ok(storage.with_origin(Some(self.origin)))
+    }
+}
+
+/// Equal only to itself.
 impl PartialEq for VendedStorage {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
+        self.id() == other.id()
     }
 }
 
@@ -561,7 +677,7 @@ impl Eq for VendedStorage {}
 
 impl Hash for VendedStorage {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (self as *const Self).hash(state)
+        self.id().hash(state)
     }
 }
 
@@ -629,14 +745,12 @@ pub fn azure_host_of(url: &str) -> Option<&str> {
 
 #[cfg(all(test, feature = "aws"))]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
 
     fn credential(key_id: &str, expires_at: u64) -> VendedCredential {
         let keys = VendedKeys::S3 {
-            key_id,
-            secret_key: "a-secret",
+            key_id: key_id.to_string(),
+            secret_key: "a-secret".to_string(),
             token: None,
         };
         (VendedCredential::new(keys).unwrap()).with_expiry(Some(expires_at))
@@ -669,7 +783,7 @@ mod tests {
             renew,
         )
         .unwrap();
-        *storage.latest.lock().await = Latest::new(credential("first", 1000), 0);
+        *storage.latest() = Latest::new(credential("first", 1000), 0);
         for (now, key_id, n_calls) in [
             (939, Some("first"), 0),
             (940, Some("second"), 1),
@@ -684,7 +798,7 @@ mod tests {
             assert_eq!(found.as_ref().map(|c| c.key_id.as_str()), key_id, "{now}");
             assert_eq!(calls.load(Ordering::Relaxed), n_calls, "{now}");
         }
-        assert_eq!(storage.redact("is a-secret").await, "is <credential>");
+        assert_eq!(storage.redact("is a-secret"), "is <credential>");
 
         // A refusal renews them too, unless they are new.
         let mut latest = Latest::new(credential("first", 1000), 100);

@@ -41,6 +41,23 @@ pub struct TableIdent {
     pub name: PlSmallStr,
 }
 
+impl TableIdent {
+    /// From the parts of the namespace, and the name.
+    pub fn new<S: Into<PlSmallStr>>(parts: Vec<S>) -> PolarsResult<Self> {
+        let mut namespace: Vec<PlSmallStr> = parts.into_iter().map(Into::into).collect();
+        match namespace.pop() {
+            Some(name) if !namespace.is_empty() => Ok(Self { namespace, name }),
+            _ => polars_bail!(
+                ComputeError: "a table of a catalog needs a namespace, as in 'namespace.table'"
+            ),
+        }
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = &PlSmallStr> {
+        self.namespace.iter().chain([&self.name])
+    }
+}
+
 impl fmt::Display for TableIdent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for part in &self.namespace {
@@ -136,7 +153,42 @@ pub enum Login {
     },
     /// A token of a login server, for a client ID and secret.
     OAuth2(OAuth2Login),
+    /// Gives the token of each request.
+    Function(TokenFunction),
 }
+
+/// Called before each request to a catalog, on a thread of its own.
+#[derive(Clone)]
+pub struct TokenFunction(Arc<dyn Fn() -> PolarsResult<String> + Send + Sync>);
+
+impl TokenFunction {
+    pub fn new(function: impl Fn() -> PolarsResult<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(function))
+    }
+
+    /// Errors do not quote the token.
+    #[cfg(feature = "rest")]
+    fn call(&self) -> PolarsResult<String> {
+        let token = (self.0)()?;
+        polars_ensure!(
+            is_token(&token),
+            ComputeError: "the token of a catalog must be one word of ASCII characters, without `Bearer`"
+        );
+        Ok(token)
+    }
+
+    fn address(&self) -> usize {
+        Arc::as_ptr(&self.0) as *const () as usize
+    }
+}
+
+impl PartialEq for TokenFunction {
+    fn eq(&self, other: &Self) -> bool {
+        self.address() == other.address()
+    }
+}
+
+impl Eq for TokenFunction {}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuth2Login {
@@ -196,7 +248,7 @@ impl Login {
     fn secret(&self) -> Option<&str> {
         match self {
             Self::Bearer { token } => Some(token),
-            Self::SigV4 { .. } => None,
+            Self::SigV4 { .. } | Self::Function(_) => None,
             Self::OAuth2(login) => Some(&login.client_secret),
         }
     }
@@ -222,6 +274,7 @@ impl fmt::Debug for Login {
                 .field("region", region)
                 .finish(),
             Self::OAuth2(_) => f.debug_struct("OAuth2").finish_non_exhaustive(),
+            Self::Function(_) => f.debug_struct("Function").finish_non_exhaustive(),
         }
     }
 }
@@ -239,6 +292,7 @@ impl Hash for Login {
             Self::OAuth2(login) => {
                 (&login.server_uri, &login.client_id, &login.scope).hash(state);
             },
+            Self::Function(function) => function.address().hash(state),
         }
     }
 }

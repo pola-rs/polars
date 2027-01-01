@@ -267,7 +267,7 @@ def test_iceberg_plugin_not_used_with_reader_override_pyiceberg(
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     lf = pl.scan_iceberg(metadata_path, reader_override="pyiceberg")
     assert_frame_equal(lf.collect(), TEST_DF)
-    assert "polars_iceberg plugin" not in capfd.readouterr().err
+    assert "plan with the polars_iceberg plugin" not in capfd.readouterr().err
 
 
 def test_iceberg_plugin_planner_env_var_invalid(
@@ -485,7 +485,7 @@ def test_iceberg_plugin_not_installed_default_planner_warns(
         ),
     ):
         assert_frame_equal(pl.scan_iceberg(metadata_path).collect(), TEST_DF)
-    assert "polars_iceberg plugin" not in capfd.readouterr().err
+    assert "plan with the polars_iceberg plugin" not in capfd.readouterr().err
 
 
 def test_iceberg_plugin_incompatible_default_planner_warns(

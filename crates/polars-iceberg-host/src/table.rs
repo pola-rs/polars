@@ -86,17 +86,17 @@ impl IcebergTable {
     /// table. Blocking.
     pub fn open(
         plugin: &'static iceberg_v2::Plugin,
-        metadata_location: String,
+        metadata_file: MetadataFile,
         snapshot_id: Option<i64>,
         schema_id: Option<i32>,
         storage: StorageOptions,
         metadata_cache: Option<ScopedMetadataCache>,
     ) -> HostResult<Self> {
-        let metadata_file = Arc::new(MetadataFile::new(metadata_location));
         let pin = Pin {
             snapshot_id,
             schema_id,
         };
+        let metadata_file = Arc::new(metadata_file);
         Self::with_pin(plugin, metadata_file, None, pin, storage, metadata_cache)
     }
 

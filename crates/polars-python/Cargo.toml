@@ -11,6 +11,7 @@ description = "Enable running Polars workloads in Python"
 [dependencies]
 polars-arrow = { workspace = true }
 polars-buffer = { workspace = true }
+polars-catalog = { workspace = true, optional = true, features = ["rest"] }
 polars-compute = { workspace = true }
 polars-config = { workspace = true }
 polars-core = { workspace = true, features = ["python"] }
@@ -225,6 +226,7 @@ cloud = [
   "polars/azure",
   "polars/http",
   # I/O plugins.
+  "dep:polars-catalog",
   "dep:polars-iceberg-host",
   "dep:polars-io-ext-host",
   "dep:polars-io-ext-ffi",

@@ -4329,6 +4329,7 @@ dependencies = [
  "polars",
  "polars-arrow",
  "polars-buffer",
+ "polars-catalog",
  "polars-compute",
  "polars-config",
  "polars-core",

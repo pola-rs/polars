@@ -80,6 +80,7 @@ from polars.io.cloud._utils import NoPickleOption
 from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
 from polars.io.iceberg._dataset import (
     IcebergCatalogConfig,
+    IcebergCatalogTableDescriptor,
     IcebergScanResolver,
     IcebergScanTableSerializer,
     IcebergTableWrap,
@@ -199,7 +200,7 @@ def sqlcatalog_uses_null_pool_connections(
 
 
 def new_iceberg_scan_resolver(
-    source: str | pyiceberg.table.Table,
+    source: str | IcebergCatalogTableDescriptor | pyiceberg.table.Table,
 ) -> IcebergScanResolver:
     return IcebergScanResolver(
         table=IcebergTableWrap(
@@ -6149,7 +6150,6 @@ def test_scan_iceberg_renews_vended_credentials_by_catalog_name(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     from polars.io.iceberg import _catalog_resolver
-    from polars.io.iceberg._dataset import IcebergCatalogTableDescriptor
 
     now = int(datetime.now().timestamp())
     _fixed_clock(plmonkeypatch, now)
