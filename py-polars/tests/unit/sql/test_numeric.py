@@ -519,48 +519,53 @@ def test_decimal_div_scale_and_rounding(
     assert res.item() == expected
 
 
-def test_decimal_mul_is_exact_without_division() -> None:
-    small = D("0.000000001")
+def test_decimal_mul_scale_limit() -> None:
+    # A product is exact if the digits fit or if no operand has 16 or more decimals.
+    # Others are rounded half-even to the larger scale of the operands.
     df = pl.DataFrame(
-        {"a": [D("1e-10")], "x": [small], "y": [small]},
+        {
+            "a": [D("0.0000000001")],
+            "b": [D("0.0000000001")],
+            "q": [D("1.0000000000000005")],
+            "r": [D("0.1")],
+            "s": [D("2")],
+        },
         schema={
-            "a": pl.Decimal(38, 10),
-            "x": pl.Decimal(19, 16),
-            "y": pl.Decimal(38, 16),
+            "a": pl.Decimal(10, 10),
+            "b": pl.Decimal(38, 10),
+            "q": pl.Decimal(38, 16),
+            "r": pl.Decimal(19, 16),
+            "s": pl.Decimal(38, 25),
         },
     )
-    query = "a * a AS aa, x * x AS xx, (x + 0) * x AS x0, y * y AS yy"
+    query = "a * a AS aa, b * b AS bb, r * r AS rr, q * r AS qr, q * s AS qs"
     res = df.sql(f"SELECT {query} FROM self")
     assert res.schema == {
         "aa": pl.Decimal(38, 20),
-        **dict.fromkeys(("xx", "x0", "yy"), pl.Decimal(38, 32)),
+        "bb": pl.Decimal(38, 20),
+        "rr": pl.Decimal(38, 32),
+        "qr": pl.Decimal(38, 16),
+        "qs": pl.Decimal(38, 25),
     }
-    assert res.row(0) == (D("1e-20"), *[D("1e-18")] * 3)
+    assert res.row(0) == (
+        D("1e-20"),
+        D("1e-20"),
+        D("0.01"),
+        D("0.1000000000000000"),
+        D("2.000000000000001"),
+    )
     assert_frame_equal(df.select(*pl.sql_expr(query.split(", "))), res)
-
-    res = df.sql("SELECT s * s AS p FROM (SELECT SUM(x) AS s FROM self) t")
-    assert res.item() == D("1e-18")
-    assert df.sql("SELECT x / ((x + 0) * x) AS q FROM self").item() == D(10**9)
-
-    # The other side of the join has a quotient with the same name.
-    query = "SELECT l.y * l.y AS p FROM self l JOIN (SELECT x, y / 1 AS y FROM self) r ON l.x = r.x"
-    assert df.sql(query).item() == D("1e-18")
+    assert df.sql("SELECT a / (a * a) AS x FROM self").item() == D(10**10)
 
 
 @pytest.mark.parametrize(
     "query",
     [
         "SELECT (a / b) * (a / b) AS p FROM self",
-        "SELECT (1 - a / b) * (1 - a / b) AS p FROM self",
-        "SELECT CASE WHEN b > 0 THEN a / b ELSE 0 END * MAX(a / b) OVER () AS p FROM self",
-        "SELECT SUM(a / b) * SUM(a / b) AS p FROM self",
         "SELECT SUM(a / b) * SUM(a / b) AS p FROM self GROUP BY b",
-        "SELECT q * r AS p FROM (SELECT a / b AS q, a / b AS r FROM self) t",
-        "WITH t AS (SELECT a / b AS q FROM self WHERE b > 0) SELECT q * q AS p FROM t",
+        "SELECT q * q AS p FROM (SELECT a / b AS q FROM self) t",
         "SELECT l.q * r.q AS p FROM (SELECT b, a / b AS q FROM self) l"
         " JOIN (SELECT b, a / b AS q FROM self) r ON l.b = r.b",
-        "SELECT q * q AS p FROM"
-        " (SELECT a / b AS q FROM self UNION SELECT a / b AS q FROM self) t",
         "SELECT q * (SELECT MAX(a / b) FROM self) AS p FROM (SELECT a / b AS q FROM self) t",
     ],
 )
@@ -572,7 +577,32 @@ def test_decimal_mul_of_quotients(query: str) -> None:
     )
     res = df.sql(query)
     assert res.schema == {"p": pl.Decimal(38, 16)}
-    assert res.item() == pytest.approx(D(10**20), rel=D("1e-9"))
+    assert res.item() == D(10**20)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_decimal_mul_scale_depends_only_on_operand_dtypes(engine: EngineType) -> None:
+    # The same value and dtype, as a column, a quotient and a collected quotient.
+    column = pl.DataFrame(
+        {"k": [1], "x": [D("0.5")]}, schema_overrides={"x": pl.Decimal(38, 16)}
+    )
+    quotient = "(SELECT k, k / 2.0 AS x FROM k)"
+    with pl.SQLContext(c=column, k=column.select("k")) as ctx:
+        ctx.register("q", ctx.execute(f"SELECT * FROM {quotient} t").collect())
+        for source in (
+            "c",
+            "q",
+            quotient,
+            f"(SELECT l.* FROM c l SEMI JOIN {quotient} r ON l.k = r.k)",
+            f"(SELECT l.* FROM c l ANTI JOIN {quotient} r ON l.k = r.k + 1)",
+        ):
+            query = f"SELECT x * x AS p, TYPEOF(x * x) AS t FROM {source} s"
+            lf = ctx.execute(query)
+            assert lf.collect_schema() == {"p": pl.Decimal(38, 16), "t": pl.String}
+            assert lf.collect(engine=engine).rows() == [(D("0.25"), "DECIMAL(38,16)")]
+
+            query = f"SELECT s.k FROM {source} s JOIN c ON s.x * s.x = c.x * c.x"
+            assert ctx.execute(query).collect(engine=engine).rows() == [(1,)]
 
 
 def test_decimal_chained_ratios() -> None:
@@ -627,14 +657,11 @@ def test_decimal_sum_and_avg_of_quotients(engine: EngineType) -> None:
 
 def test_decimal_mul_div_out_of_range() -> None:
     df = pl.DataFrame(
-        {"a": [D("1")], "big": [D(10**33)]},
-        schema={"a": pl.Decimal(38, 20), "big": pl.Decimal(38, 0)},
+        {"a": [D("10")], "big": [D(10**33)]},
+        schema={"a": pl.Decimal(38, 36), "big": pl.Decimal(38, 0)},
     )
-    match = "multiplication result scale 40 exceeds 38"
-    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
+    with pytest.raises(pl.exceptions.ComputeError, match="overflow in decimal"):
         df.sql("SELECT a * a FROM self")
-    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
-        df.select(pl.sql_expr("a * a"))
     # 10^33 at scale 16 loses leading digits
     with pytest.raises(pl.exceptions.ComputeError, match="overflow in decimal"):
         df.sql("SELECT big / 1 FROM self")

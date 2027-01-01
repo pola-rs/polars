@@ -41,14 +41,11 @@ fn expand_join_keys(
 
 fn to_join_expr_irs(
     keys: Vec<Expr>,
-    input: Node,
     schema: &Schema,
-    lp_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     opt_flags: &OptFlags,
 ) -> PolarsResult<Vec<ExprIR>> {
-    let mut ctx = ExprToIRContext::new_with_opt_eager(expr_arena, schema, opt_flags)
-        .with_input(input, lp_arena);
+    let mut ctx = ExprToIRContext::new_with_opt_eager(expr_arena, schema, opt_flags);
     keys.iter()
         .map(|e| to_expr_ir_materialized_lit(e, &mut ctx))
         .collect()
@@ -152,22 +149,8 @@ pub fn resolve_join(
         options.args.validation.is_valid_join(&options.args.how)?;
     }
 
-    let mut left_on = to_join_expr_irs(
-        left_on,
-        input_left,
-        &schema_left,
-        ctxt.lp_arena,
-        ctxt.expr_arena,
-        ctxt.opt_flags,
-    )?;
-    let mut right_on = to_join_expr_irs(
-        right_on,
-        input_right,
-        &schema_right,
-        ctxt.lp_arena,
-        ctxt.expr_arena,
-        ctxt.opt_flags,
-    )?;
+    let mut left_on = to_join_expr_irs(left_on, &schema_left, ctxt.expr_arena, ctxt.opt_flags)?;
+    let mut right_on = to_join_expr_irs(right_on, &schema_right, ctxt.expr_arena, ctxt.opt_flags)?;
     #[cfg(feature = "iejoin")]
     let check = !matches!(options.args.how, JoinType::IEJoin);
     #[cfg(not(feature = "iejoin"))]
@@ -572,8 +555,7 @@ fn resolve_join_where(
         let arena = &mut ctxt.expr_arena;
         let predicate = to_expr_ir_materialized_lit(
             &e,
-            &mut ExprToIRContext::new_with_opt_eager(arena, &schema_merged, ctxt.opt_flags)
-                .with_input(last_node, ctxt.lp_arena),
+            &mut ExprToIRContext::new_with_opt_eager(arena, &schema_merged, ctxt.opt_flags),
         )?;
         let node = predicate.node();
 

@@ -472,11 +472,12 @@ Numeric
 | ``/``: Division (returns a decimal for decimals, otherwise a float).
 | ``//``: Integer division.
 
-Dividing decimals keeps at least 16 decimals. Multiplying decimals is exact, and raises if the
-result does not fit in 38 digits. The exception is multiplying the result of a division in the same
-query. If that may need more than 38 digits, the result has as many decimals as the operand with
-the most decimals, and is rounded to fit. To keep more decimals, multiply before dividing:
-``a * b / c`` instead of ``a / c * b``.
+Dividing decimals keeps at least 16 decimals. Multiplying decimals is exact, unless one of the
+operands has 16 or more decimals, such as the result of a division, and the precisions of the
+operands add up to more than 38. The result then has as many decimals as the operand with the most
+decimals, and is rounded. Products of only literals are always exact. A result that does not fit in
+38 digits raises. To keep more decimals, multiply before dividing: ``a * b / c`` instead of
+``a / c * b``, or cast the operands to a smaller precision, such as ``DECIMAL(19, 16)``.
 
 .. versionchanged:: 1.41.0
     The ``/`` operator now performs true division, also between integers.

@@ -144,7 +144,6 @@ pub(super) fn lower_union_match(
             schema,
             arena: ctx.arena,
             allow_unknown: ctx.allow_unknown,
-            input: ctx.input,
             check_column_names: ctx.check_column_names,
             eval_columns: None,
             union_match_inputs: Some(std::mem::take(&mut inputs)),

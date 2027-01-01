@@ -50,8 +50,6 @@ pub struct ExprToIRContext<'a> {
     pub arena: &'a mut Arena<AExpr>,
     pub schema: &'a Schema,
     pub allow_unknown: bool,
-    /// The plan node the columns are read from, if known.
-    pub input: Option<(Node, &'a Arena<IR>)>,
     /// Check whether mentioned column names exist in the schema.
     pub check_column_names: bool,
     /// In the evaluation of an `eval`: the columns it reads, by name, each with the expression
@@ -69,7 +67,6 @@ impl<'a> ExprToIRContext<'a> {
             arena,
             schema,
             allow_unknown: false,
-            input: None,
             check_column_names: true,
             eval_columns: None,
             #[cfg(feature = "dtype-union")]
@@ -96,7 +93,6 @@ impl<'a> ExprToIRContext<'a> {
             arena,
             schema,
             allow_unknown: false,
-            input: None,
             check_column_names: true,
             eval_columns: None,
             #[cfg(feature = "dtype-union")]
@@ -112,12 +108,6 @@ impl<'a> ExprToIRContext<'a> {
         let mut ctx = Self::new(arena, schema);
         ctx.allow_unknown = optflags.contains(OptFlags::EAGER);
         ctx
-    }
-
-    /// Sets the plan node the columns are read from.
-    pub fn with_input(mut self, input: Node, lp_arena: &'a Arena<IR>) -> Self {
-        self.input = Some((input, lp_arena));
-        self
     }
 
     pub fn new_no_verification(arena: &'a mut Arena<AExpr>, schema: &'a Schema) -> Self {
@@ -553,7 +543,6 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                 schema: &evaluation_schema,
                 arena: ctx.arena,
                 allow_unknown: ctx.allow_unknown,
-                input: ctx.input,
                 check_column_names: ctx.check_column_names,
                 eval_columns: Some(PlIndexMap::new()),
                 #[cfg(feature = "dtype-union")]
@@ -641,7 +630,6 @@ fn to_aexpr_impl_inner(expr: &Expr, ctx: &mut ExprToIRContext) -> PolarsResult<(
                     arena: ctx.arena,
                     schema: &eval_schema,
                     allow_unknown: ctx.allow_unknown,
-                    input: ctx.input,
                     check_column_names: ctx.check_column_names,
                     eval_columns: ctx.eval_columns.take(),
                     #[cfg(feature = "dtype-union")]
