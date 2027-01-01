@@ -325,8 +325,21 @@ pub fn phys_props(
             input,
             key,
             aggs,
+            slice: _,
+            clusters: Some(_),
+        } => (
+            PhysicalPropsDescription::ClusteredGroupBy {
+                key: key.to_string(),
+                aggs: fmt_exprs(aggs, expr_arena),
+            },
+            vec![input.node],
+        ),
+        PhysNodeKind::SortedGroupBy {
+            input,
+            key,
+            aggs,
             slice,
-            ..
+            clusters: None,
         } => (
             PhysicalPropsDescription::SortedGroupBy {
                 key: key.to_string(),

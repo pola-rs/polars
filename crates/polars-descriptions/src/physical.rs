@@ -65,6 +65,10 @@ pub enum PhysicalPropsDescription {
         slice: Option<(u64, Option<usize>)>,
         aggs: Vec<String>,
     },
+    ClusteredGroupBy {
+        key: String,
+        aggs: Vec<String>,
+    },
     SortedGroupBy {
         key: String,
         aggs: Vec<String>,
