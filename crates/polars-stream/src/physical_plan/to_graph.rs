@@ -1525,11 +1525,12 @@ fn to_graph_rec<'a>(
                 }),
             });
 
+            // Without a streaming executor, as the join must not come back here.
             let executor = Mutex::new(create_physical_plan(
                 join_node,
                 &mut lp_arena,
                 ctx.expr_arena,
-                Some(crate::dispatch::build_streaming_query_executor),
+                None,
             )?);
 
             ctx.add_node_with_metrics(
@@ -1857,6 +1858,7 @@ fn to_graph_rec<'a>(
             tmp_right_key_col,
             by_descending,
             by_nulls_last,
+            right_nulls_first,
             args,
             pre_drop_schema,
         } => {
@@ -1868,7 +1870,7 @@ fn to_graph_rec<'a>(
 
             #[cfg(feature = "asof_join")]
             {
-                ctx.add_node_with_metrics(
+                ctx.try_add_node_with_metrics(
                     |registry| {
                         nodes::joins::asof_join::AsOfJoinNode::new(
                             left_input_schema,
@@ -1880,6 +1882,7 @@ fn to_graph_rec<'a>(
                             tmp_right_key_col.clone(),
                             by_descending.clone(),
                             by_nulls_last.clone(),
+                            *right_nulls_first,
                             args,
                             &registry,
                         )
@@ -1888,7 +1891,7 @@ fn to_graph_rec<'a>(
                         (left_input_key, input_left.port),
                         (right_input_key, input_right.port),
                     ],
-                )
+                )?
             }
             #[cfg(not(feature = "asof_join"))]
             {

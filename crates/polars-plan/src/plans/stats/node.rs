@@ -309,9 +309,12 @@ pub(crate) fn node_stats_with_cache(
             );
             Some(inner.filter(filtered))
         },
-        IR::SimpleProjection { input, .. } | IR::Cache { input, .. } => {
-            node_stats_with_cache(*input, ir_arena, expr_arena, cache)
-        },
+        IR::SimpleProjection { input, .. }
+        | IR::Cache { input, .. }
+        | IR::MapFunction {
+            input,
+            function: FunctionIR::Hint(_),
+        } => node_stats_with_cache(*input, ir_arena, expr_arena, cache),
         IR::Sort { input, slice, .. } => {
             let inner = node_stats_with_cache(*input, ir_arena, expr_arena, cache)?;
             Some(match slice {
@@ -347,7 +350,27 @@ pub(crate) fn node_stats_with_cache(
             options,
             ..
         } => {
-            // As-of, inequality and range matches are not modelled.
+            // An as-of join emits every left row once.
+            if options.args.how.is_asof() {
+                let stats = node_stats_with_cache(*input_left, ir_arena, expr_arena, cache)?;
+                // The statistics may still describe a dropped column with the name of a right
+                // column.
+                let left_schema = ir_arena.get(*input_left).schema(ir_arena);
+                let columns = stats.columns.as_ref().map(|columns| {
+                    let kept = columns
+                        .iter()
+                        .filter(|(name, _)| left_schema.contains(name))
+                        .map(|(name, stats)| (name.clone(), stats.clone()));
+                    Arc::new(kept.collect())
+                });
+                let stats = NodeStats { columns, ..stats };
+                return Some(match options.args.slice {
+                    None => stats,
+                    Some(slice) => stats.slice(slice),
+                });
+            }
+
+            // Inequality and range matches are not modelled.
             let JoinTypeOptionsIR::Equi {
                 on,
                 fused_predicate,
@@ -564,6 +587,18 @@ impl NodeStats {
         self.int_domain(key).is_some()
             || (self.distinct_count_key(key).is_some()
                 && right_key.is_some_and(|name| right.distinct_count_key(name).is_some()))
+    }
+
+    /// An upper bound on the distinct combinations of `keys`, or `None` if one of them has
+    /// neither a distinct count nor an integer range.
+    #[cfg(feature = "asof_join")]
+    pub(super) fn key_distinct_upper_bound(&self, keys: &[PlSmallStr]) -> Option<f64> {
+        keys.iter()
+            .map(|name| {
+                self.distinct_count_key(name)
+                    .or_else(|| self.int_domain(name))
+            })
+            .try_fold(1.0, |acc, distinct| Some(acc * distinct?))
     }
 
     /// Distinct combinations of `keys`, or `None` unless every one is known.

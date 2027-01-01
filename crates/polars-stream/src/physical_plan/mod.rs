@@ -601,6 +601,8 @@ pub enum PhysNodeKind {
         tmp_right_key_col: Option<PlSmallStr>,
         by_descending: Option<Vec<bool>>,
         by_nulls_last: Option<Vec<bool>>,
+        /// The null keys on the right are known to be at the start of their group.
+        right_nulls_first: bool,
         args: JoinArgs,
         pre_drop_schema: Option<Arc<Schema>>,
     },

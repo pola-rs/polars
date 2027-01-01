@@ -135,6 +135,8 @@ struct AsofJoinNearestState {
     /// If `allow_eq == true`: the last value of the first chunk of equal
     /// values that are strictly greater than the current left value.
     upper_candidate: IdxSize,
+    /// The end of the null values that follow `upper_candidate`.
+    upper_nulls_end: IdxSize,
     /// The last non-null value that is <= the current left value.
     last_non_null_lower: NullableIdxSize,
     allow_eq: bool,
@@ -145,6 +147,7 @@ impl<T: NumericNative> AsofJoinState<T> for AsofJoinNearestState {
         AsofJoinNearestState {
             strictly_smaller: NullableIdxSize::null(),
             upper_candidate: 0,
+            upper_nulls_end: 0,
             last_non_null_lower: NullableIdxSize::null(),
             allow_eq,
         }
@@ -178,11 +181,20 @@ impl<T: NumericNative> AsofJoinState<T> for AsofJoinNearestState {
         }
 
         // It is possible there are later elements equal to our
-        // scan, so keep going on.
-        while self.upper_candidate + 1 < n_right
-            && right(self.upper_candidate + 1) == right(self.upper_candidate)
-        {
-            self.upper_candidate += 1;
+        // scan, so keep going on. There can be nulls in between.
+        if self.upper_candidate < n_right {
+            let upper = right(self.upper_candidate);
+            let mut cursor = self.upper_nulls_end.max(self.upper_candidate + 1);
+            while cursor < n_right {
+                let val = right(cursor);
+                if val == upper {
+                    self.upper_candidate = cursor;
+                } else if val.is_some() {
+                    break;
+                }
+                cursor += 1;
+            }
+            self.upper_nulls_end = cursor;
         }
 
         let mut cursor = self.strictly_smaller.to_opt().unwrap_or(0);

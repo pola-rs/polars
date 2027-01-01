@@ -8,6 +8,7 @@ use polars_core::utils::flatten::flatten_nullable;
 use polars_core::utils::split_and_flatten;
 use polars_core::with_match_physical_float_polars_type;
 use polars_utils::abs_diff::AbsDiff;
+use polars_utils::format_pl_smallstr;
 use polars_utils::hashing::{DirtyHash, hash_to_partition};
 use polars_utils::nulls::IsNull;
 use polars_utils::slice_enum::Slice;
@@ -516,8 +517,24 @@ pub trait AsofJoinBy: IntoDf {
             !(left_by.is_empty() && right_by.is_empty()),
         )?;
 
-        let mut left_by = self_df.select(left_by)?;
-        let mut right_by = other_df.select(right_by)?;
+        // The names are replaced, as a column can be matched with more than one column of the
+        // other side.
+        let select_by = |df: &DataFrame, by: &[PlSmallStr]| {
+            let columns = by
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    Ok(df
+                        .column(name)?
+                        .clone()
+                        .with_name(format_pl_smallstr!("{i}")))
+                })
+                .collect::<PolarsResult<Vec<_>>>()?;
+            DataFrame::new(df.height(), columns)
+        };
+        let mut left_by = select_by(self_df, &left_by)?;
+        let right_by_names = right_by;
+        let mut right_by = select_by(other_df, &right_by_names)?;
 
         for (l, r) in unsafe { left_by.columns_mut() }
             .iter_mut()
@@ -537,7 +554,7 @@ pub trait AsofJoinBy: IntoDf {
             allow_eq,
         )?;
 
-        let mut drop_these = right_by.get_column_names();
+        let mut drop_these: Vec<_> = right_by_names.iter().collect();
         if coalesce && left_asof_name == right_asof_name {
             drop_these.push(right_asof_name);
         }

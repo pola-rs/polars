@@ -1,0 +1,362 @@
+//! Whether an asof join sorts its inputs, from the memory an in-memory join needs.
+
+use polars_core::prelude::{DataType, Schema};
+use polars_core::runtime::RAYON;
+use polars_defs::join::{AsOfOptions, JoinArgs, JoinType};
+#[expect(clippy::disallowed_types)] // We don't iterate over it.
+use polars_utils::aliases::PlHashMap;
+use polars_utils::arena::{Arena, Node};
+use polars_utils::pl_str::PlSmallStr;
+use recursive::recursive;
+
+use super::node::{NodeStats, StatsCache, node_stats_with_cache, sliced};
+use crate::plans::{AExpr, ExprIR, FunctionIR, IR, IRFunctionExpr};
+
+/// Peak memory per byte of input, as a lower bound on the estimate.
+const PEAK_PER_INPUT_BYTE: f64 = 2.0;
+
+/// Bytes per row of either input to partition the rows on a single numeric `by` column.
+const NUMERIC_BY_ROW_BYTES: f64 = 20.0;
+/// Bytes per row of either input to partition the rows on any other `by` columns.
+const BINARY_BY_ROW_BYTES: f64 = 56.0;
+
+/// Bytes per slot of the hash tables with the right rows of every group.
+const GROUP_SLOT_BYTES: f64 = 64.0;
+/// The hash tables get a slot for every right row if there are more groups than this fraction of
+/// the right rows.
+///
+/// A table does so at 1/64 of its rows. This is 10% lower, as the groups are not spread evenly
+/// over the tables and their number can be an estimate.
+const FULL_TABLE_GROUPS_PER_ROW: f64 = 0.9 / 64.0;
+/// Bytes per group for the search state each thread keeps of the groups it has seen.
+const GROUP_STATE_BYTES: f64 = 48.0;
+
+/// Bytes of the view of a string or binary value, or of the offset and length of a list.
+const VIEW_WIDTH: f64 = 16.0;
+/// Values in a list of unknown length.
+const UNKNOWN_LIST_LEN: f64 = 32.0;
+
+/// Bytes a value takes in memory.
+///
+/// The width in the source is only used for a dtype without a fixed width. A source may store
+/// values in far fewer bytes, for instance dictionary encoded.
+fn value_width(
+    name: &PlSmallStr,
+    dtype: &DataType,
+    stats: &NodeStats,
+    frame_columns: &FrameColumns,
+) -> f64 {
+    if let Some(width) = dtype.byte_width() {
+        return width;
+    }
+    if let Some(column) = frame_columns.get(name) {
+        return column.width;
+    }
+    match stats.column(name).and_then(|c| c.avg_byte_width) {
+        Some(source_width) => VIEW_WIDTH + f64::from(source_width),
+        None => unknown_width(dtype),
+    }
+}
+
+/// Bytes a value of `dtype` is assumed to take if nothing is known about the values.
+fn unknown_width(dtype: &DataType) -> f64 {
+    match dtype {
+        DataType::List(inner) => VIEW_WIDTH + UNKNOWN_LIST_LEN * unknown_width(inner),
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(inner, width) => *width as f64 * unknown_width(inner),
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(fields) => fields
+            .iter_field_refs()
+            .map(|field| unknown_width(field.dtype()))
+            .sum(),
+        dtype => dtype.byte_width().unwrap_or(VIEW_WIDTH),
+    }
+}
+
+/// A column with values from a frame in memory.
+#[derive(Clone, Copy)]
+struct FrameColumn {
+    /// Bytes per value.
+    width: f64,
+    /// Whether the column still shares its memory with the frame.
+    is_shared: bool,
+}
+
+// We don't iterate over it.
+#[expect(clippy::disallowed_types)]
+type FrameColumns = PlHashMap<PlSmallStr, FrameColumn>;
+
+/// The output columns of `node` with values from a frame in memory.
+#[recursive]
+fn frame_columns(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) -> FrameColumns {
+    let of_input = |input: &Node| frame_columns(*input, ir_arena, expr_arena);
+    match ir_arena.get(node) {
+        IR::DataFrameScan {
+            df,
+            schema,
+            output_schema,
+        } => output_schema
+            .as_ref()
+            .unwrap_or(schema)
+            .iter()
+            .filter_map(|(name, dtype)| {
+                let width = match dtype.byte_width() {
+                    Some(width) => width,
+                    None => {
+                        df.column(name).ok()?.estimated_size(true) as f64
+                            / df.height().max(1) as f64
+                    },
+                };
+                let is_shared = true;
+                Some((name.clone(), FrameColumn { width, is_shared }))
+            })
+            .collect(),
+        IR::SimpleProjection { input, .. }
+        | IR::Slice { input, .. }
+        | IR::MapFunction {
+            input,
+            function: FunctionIR::Hint(_),
+        } => of_input(input),
+        IR::MapFunction {
+            input,
+            function: FunctionIR::RowIndex { name, .. },
+        } => {
+            let mut columns = of_input(input);
+            columns.remove(name);
+            columns
+        },
+        IR::Select { input, expr, .. } => {
+            let columns = of_input(input);
+            expr.iter()
+                .filter_map(|e| {
+                    let source = passed_through_column(e, expr_arena)?;
+                    Some((e.output_name().clone(), *columns.get(source)?))
+                })
+                .collect()
+        },
+        IR::HStack { input, exprs, .. } => {
+            let columns = of_input(input);
+            let mut out = columns.clone();
+            for e in exprs {
+                let source = passed_through_column(e, expr_arena);
+                match source.and_then(|source| columns.get(source)) {
+                    Some(column) => out.insert(e.output_name().clone(), *column),
+                    None => out.remove(e.output_name()),
+                };
+            }
+            out
+        },
+        // These copy the rows they keep.
+        IR::Filter { input, .. } | IR::Sort { input, .. } => {
+            let mut columns = of_input(input);
+            columns.values_mut().for_each(|c| c.is_shared = false);
+            columns
+        },
+        IR::Union { inputs, .. } => {
+            let Some((first, rest)) = inputs.split_first() else {
+                return FrameColumns::default();
+            };
+            let mut columns = of_input(first);
+            for input in rest {
+                let other = of_input(input);
+                columns.retain(|name, column| {
+                    let Some(other) = other.get(name) else {
+                        return false;
+                    };
+                    column.width = column.width.max(other.width);
+                    column.is_shared &= other.is_shared;
+                    true
+                });
+            }
+            columns
+        },
+        _ => FrameColumns::default(),
+    }
+}
+
+/// The input column that `e` outputs without copying it.
+fn passed_through_column<'a>(e: &ExprIR, expr_arena: &'a Arena<AExpr>) -> Option<&'a PlSmallStr> {
+    let mut node = e.node();
+    loop {
+        match expr_arena.get(node) {
+            AExpr::Column(name) => return Some(name),
+            AExpr::Function {
+                input,
+                function: IRFunctionExpr::SetSortedFlag(_),
+                ..
+            } => node = input[0].node(),
+            _ => return None,
+        }
+    }
+}
+
+/// Estimated bytes of an in-memory asof join.
+struct JoinBytes {
+    inputs: f64,
+    /// The part of the inputs that is a frame in memory already.
+    shared: f64,
+    /// The right columns of the output.
+    gathered: f64,
+    /// The peak memory of the join, including all of the above.
+    peak: f64,
+}
+
+/// Whether an asof join with `by` columns sorts its inputs on those columns, because an in-memory
+/// join is expected to exceed the memory budget.
+///
+/// `collects_output` is whether the output of the join is kept in memory.
+#[allow(clippy::too_many_arguments)]
+pub fn asof_join_sorts_inputs(
+    input_left: Node,
+    input_right: Node,
+    left_on: &PlSmallStr,
+    right_on: &PlSmallStr,
+    args: &JoinArgs,
+    collects_output: bool,
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> bool {
+    let JoinType::AsOf(options) = &args.how else {
+        return false;
+    };
+    let left_schema = ir_arena.get(input_left).schema(ir_arena);
+    let right_schema = ir_arena.get(input_right).schema(ir_arena);
+    if args.validation.needs_checks() || !inputs_are_sortable(options, &left_schema, &right_schema)
+    {
+        return false;
+    }
+    let bytes = in_memory_asof_join_bytes(
+        input_left,
+        input_right,
+        left_on,
+        right_on,
+        args,
+        ir_arena,
+        expr_arena,
+    );
+    if bytes.peak <= polars_config::config().ooc_memory_budget_bytes() as f64 {
+        return false;
+    }
+
+    // A frame in memory stays there, so sorting it only adds a copy. This has to be made up for by
+    // what the sorts and the streaming join do not keep in memory.
+    let added = bytes.shared;
+    let mut saved = bytes.inputs - bytes.shared;
+    if !collects_output {
+        saved += bytes.gathered;
+    }
+    saved > added
+}
+
+/// Whether sorting the inputs on the `by` columns finds the same groups as the in-memory join.
+fn inputs_are_sortable(options: &AsOfOptions, left_schema: &Schema, right_schema: &Schema) -> bool {
+    let (Some(left_by), Some(right_by)) = (&options.left_by, &options.right_by) else {
+        return false;
+    };
+    // The sort may spill, which objects do not support.
+    let has_objects = |schema: &Schema| schema.iter_values().any(DataType::contains_objects);
+    if has_objects(left_schema) || has_objects(right_schema) {
+        return false;
+    }
+    left_by.iter().zip(right_by).all(|(left, right)| {
+        let dtype = left_schema.get(left).unwrap();
+        right_schema.get(right) == Some(dtype)
+            && !dtype.is_nested()
+            && !dtype.is_null()
+            && !dtype.is_extension()
+    })
+}
+
+/// Estimate the memory of an in-memory asof join with `by` columns.
+///
+/// An input of unknown size counts as empty, so the estimate is then too low. If the number of
+/// groups is unknown, every right row counts as a group.
+fn in_memory_asof_join_bytes(
+    input_left: Node,
+    input_right: Node,
+    left_on: &PlSmallStr,
+    right_on: &PlSmallStr,
+    args: &JoinArgs,
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> JoinBytes {
+    let JoinType::AsOf(options) = &args.how else {
+        unreachable!()
+    };
+    let AsOfOptions { right_by, .. } = &**options;
+    let right_by = right_by.as_deref().unwrap_or_default();
+
+    let left_schema = ir_arena.get(input_left).schema(ir_arena);
+    let right_schema = ir_arena.get(input_right).schema(ir_arena);
+    let left = node_stats_with_cache(input_left, ir_arena, expr_arena, &mut StatsCache::default());
+    let mut cache = StatsCache::with_more_key_columns(right_by.to_vec(), ir_arena, expr_arena);
+    let right = node_stats_with_cache(input_right, ir_arena, expr_arena, &mut cache);
+
+    let rows = |stats: &Option<NodeStats>| stats.as_ref().map_or(0.0, |stats| stats.filtered);
+    let (left_rows, right_rows) = (rows(&left), rows(&right));
+
+    let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
+    let left_frame = frame_columns(input_left, ir_arena, expr_arena);
+    let right_frame = frame_columns(input_right, ir_arena, expr_arena);
+
+    let (mut inputs, mut shared) = (0.0, 0.0);
+    for (rows, schema, stats, frame) in [
+        (left_rows, &left_schema, &left, &left_frame),
+        (right_rows, &right_schema, &right, &right_frame),
+    ] {
+        for (name, dtype) in schema.iter() {
+            let bytes = rows * value_width(name, dtype, stats, frame);
+            inputs += bytes;
+            if frame.get(name).is_some_and(|column| column.is_shared) {
+                shared += bytes;
+            }
+        }
+    }
+    // The join only reads the left rows in the slice.
+    let left_rows = args
+        .slice
+        .map_or(left_rows, |slice| sliced(left_rows, slice));
+
+    // Gathering strings and binaries only copies the views.
+    let drops_right_on = args.should_coalesce() && left_on == right_on;
+    let gathered_width: f64 = right_schema
+        .iter()
+        .filter(|(name, _)| !right_by.contains(name) && !(drops_right_on && *name == right_on))
+        .map(|(name, dtype)| match dtype {
+            DataType::String | DataType::Binary => VIEW_WIDTH,
+            dtype => value_width(name, dtype, &right, &right_frame),
+        })
+        .sum();
+    let gathered = left_rows * gathered_width;
+
+    let is_numeric_by = match right_by {
+        [by] => right_schema
+            .get(by)
+            .is_some_and(|dtype| dtype.byte_width().is_some()),
+        _ => false,
+    };
+    let row_bytes = if is_numeric_by {
+        NUMERIC_BY_ROW_BYTES
+    } else {
+        BINARY_BY_ROW_BYTES
+    };
+    let partitioned = (left_rows + right_rows) * row_bytes;
+
+    let groups = right
+        .key_distinct_upper_bound(right_by)
+        .map_or(right_rows, |groups| groups.min(right_rows));
+    let slots = if groups > right_rows * FULL_TABLE_GROUPS_PER_ROW {
+        right_rows
+    } else {
+        groups
+    };
+    let states = left_rows.min(groups * RAYON.current_num_threads() as f64);
+    let grouped = slots * GROUP_SLOT_BYTES + states * GROUP_STATE_BYTES;
+
+    JoinBytes {
+        inputs,
+        shared,
+        gathered,
+        peak: (inputs + gathered + partitioned + grouped).max(inputs * PEAK_PER_INPUT_BYTE),
+    }
+}
