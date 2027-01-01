@@ -11,6 +11,9 @@ const MAX_GAP: usize = 64;
 /// Values that follow each other in a buffer are searched as one slice, so that the cost is per
 /// byte and per match instead of per value.
 pub(super) fn contains(ca: &BinaryChunked, literal: &[u8]) -> BooleanChunked {
+    if ca.null_count() == ca.len() {
+        return BooleanChunked::full_null(ca.name().clone(), ca.len());
+    }
     let finder = Finder::new(literal);
     let chunks = ca.downcast_iter().map(|arr| contains_arr(arr, &finder));
     BooleanChunked::from_chunk_iter(ca.name().clone(), chunks)

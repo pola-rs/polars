@@ -1315,7 +1315,6 @@ def test_contains_literal_over_shared_buffer(literal: str) -> None:
         assert binary.bin.contains(literal.encode()).to_list() == expected
 
 
-
 def test_contains_literal_null_views() -> None:
     # A null may point outside of the buffers.
     values = [b"a" * 20, b"ab" * 10, b"b" * 20]
@@ -1345,9 +1344,9 @@ def test_contains_literal_null_views() -> None:
 
 def test_contains_literal_across_values() -> None:
     n = 100_000
-    s = pl.Series(["a" * n, "a" * n, "b" + "a" * n]).str.slice(0)
-    assert s.str.contains("a" * (n + 1), literal=True).to_list() == [False] * 3
-    assert s.str.contains("a" * n, literal=True).to_list() == [True] * 3
+    values = ["b" + "a" * (n - 1), "a" * 13, "a" * n]
+    s = cast("pl.Series", pl.from_arrow(pa.array(values, type=pa.string())))
+    assert s.str.contains("a" * n, literal=True).to_list() == [False, False, True]
 
 
 def test_contains_dotall_literal_chain() -> None:
