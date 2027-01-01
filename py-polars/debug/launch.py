@@ -48,7 +48,7 @@ def launch_debugging() -> None:
         msg = (
             "Cannot locate pid definition in launch.json for Rust LLDB configuration. "
             "Please follow the instructions in the debugging section of the "
-            "contributing guide (https://docs.pola.rs/development/contributing/ide/#debugging) "
+            "contributing guide (https://docs.polars.io/development/contributing/ide/#debugging) "
             "for creating the launch configuration."
         )
         raise RuntimeError(msg)

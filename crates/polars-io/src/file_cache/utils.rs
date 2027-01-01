@@ -1,6 +1,7 @@
 use std::sync::{Arc, LazyLock};
 use std::time::UNIX_EPOCH;
 
+use futures::future::BoxFuture;
 use polars_error::{PolarsError, PolarsResult};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
@@ -57,7 +58,15 @@ pub async fn init_entries_from_uri_list(
     init_entries_from_uri_list_impl(Box::new(uri_list), cloud_options).await
 }
 
-async fn init_entries_from_uri_list_impl(
+#[inline(never)]
+fn init_entries_from_uri_list_impl<'a>(
+    uri_list: Box<dyn ExactSizeIterator<Item = PlRefPath> + Send + 'static>,
+    cloud_options: Option<&'a CloudOptions>,
+) -> BoxFuture<'a, PolarsResult<Vec<Arc<FileCacheEntry>>>> {
+    Box::pin(init_entries_from_uri_list_async(uri_list, cloud_options))
+}
+
+async fn init_entries_from_uri_list_async(
     uri_list: Box<dyn ExactSizeIterator<Item = PlRefPath> + Send + 'static>,
     cloud_options: Option<&CloudOptions>,
 ) -> PolarsResult<Vec<Arc<FileCacheEntry>>> {

@@ -17,6 +17,8 @@ pub use warning::*;
 
 #[cfg(feature = "python")]
 mod python;
+#[cfg(feature = "python")]
+pub mod python_stack;
 
 enum ErrorStrategy {
     Panic,
@@ -364,6 +366,12 @@ impl PolarsError {
     }
 
     pub fn wrap_msg<F: FnOnce(&str) -> String>(&self, func: F) -> Self {
+        let mut func = Some(func);
+        self.wrap_msg_dyn(&mut |msg| (func.take().unwrap())(msg))
+    }
+
+    /// Calls `func` exactly once.
+    fn wrap_msg_dyn(&self, func: &mut dyn FnMut(&str) -> String) -> Self {
         use PolarsError::*;
         match self {
             AssertionError(msg) => AssertionError(func(msg).into()),
@@ -394,19 +402,19 @@ impl PolarsError {
                 error,
                 msg: context_msg,
             } => Context {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.wrap_msg_dyn(func)),
                 msg: context_msg.clone(),
             },
             ExprContext { error, expr } => ExprContext {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.wrap_msg_dyn(func)),
                 expr: expr.clone(),
             },
             Attached { error, attachment } => Attached {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.wrap_msg_dyn(func)),
                 attachment: attachment.clone(),
             },
             #[cfg(feature = "python")]
-            Python { error } => pyo3::Python::attach(|py| {
+            Python { error } => python_stack::attach(|py| {
                 use pyo3::types::{PyAnyMethods, PyStringMethods};
                 use pyo3::{IntoPyObject, PyErr};
 
@@ -420,7 +428,13 @@ impl PolarsError {
 
                 let cls = value.get_type();
 
-                let out = PyErr::from_type(cls, (msg,));
+                // Some exceptions, such as those of botocore, take no message: these stay as they are.
+                let Ok(out) = cls.call1((msg,)) else {
+                    return Python {
+                        error: error.clone(),
+                    };
+                };
+                let out = PyErr::from_value(out);
 
                 let out = if let Ok(out_with_traceback) = (|| {
                     out.clone_ref(py)

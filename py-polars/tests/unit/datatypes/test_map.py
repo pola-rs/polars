@@ -144,6 +144,33 @@ def test_map_cast_key_dtype_is_rejected() -> None:
         s.cast(pl.Map(pl.Int64, pl.Int64))
 
 
+@pytest.mark.parametrize("zone", ["UTC", "Australia/Sydney"])
+def test_map_cast_key_time_zone(zone: str) -> None:
+    naive, zoned = pl.Datetime("us"), pl.Datetime("us", zone)
+    rows = [{datetime(2020, 1, 1): 1}, {}, None]
+    s = pl.Series("m", rows, dtype=pl.Map(naive, pl.Int64))
+    entries = pl.List(pl.Struct({"key": zoned, "value": pl.Int64}))
+    expected = s.map.entries().cast(entries).list.to_map()
+
+    to = pl.Map(zoned, pl.Int64)
+    assert_series_equal(s.cast(to), expected)
+    assert_series_equal(s.cast(to).cast(s.dtype), s)
+    nested = s.implode().to_frame().to_struct("s")
+    assert_series_equal(
+        nested.cast(pl.Struct({"m": pl.List(to)})),
+        expected.implode().to_frame().to_struct("s"),
+    )
+    key = pl.Struct({"t": pl.List(naive)})
+    s = pl.Series([[{"key": {"t": [datetime(2020, 1, 1)]}, "value": 1}]]).cast(
+        pl.Map(key, pl.Int64)
+    )
+    to = pl.Map(pl.Struct({"t": pl.List(zoned)}), pl.Int64)
+    assert s.cast(to).dtype == to
+
+    with pytest.raises(InvalidOperationError, match="cannot cast Map key"):
+        s.cast(pl.Map(pl.Struct({"t": pl.List(pl.Datetime("ns", zone))}), pl.Int64))
+
+
 def test_map_cast_from_entries_canonicalizes_duplicate_keys() -> None:
     # Duplicates keep the first position and the last value.
     s = pl.Series(

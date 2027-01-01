@@ -229,7 +229,7 @@ impl schemars::JsonSchema for SinkTarget {
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum SinkType {
-    Memory,
+    Memory { maintain_order: bool },
     Callback(CallbackSinkType),
     File(FileSinkOptions),
     Partitioned(PartitionedSinkOptions),
@@ -250,7 +250,7 @@ pub struct CallbackSinkType {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SinkTypeIR {
     /// In-memory DataFrame
-    Memory,
+    Memory { maintain_order: bool },
     /// Callback function (e.g. Python `collect_batches()`).
     Callback(CallbackSinkType),
     /// Single file
@@ -360,7 +360,10 @@ impl PartitionStrategyIR {
 impl SinkTypeIR {
     pub(crate) fn shallow_eq(&self, other: &Self, expr_cmp: &impl ExpressionComparator) -> bool {
         match self {
-            Self::Memory => matches!(other, Self::Memory),
+            Self::Memory {
+                maintain_order: lhs,
+            } => matches!(other, Self::Memory { maintain_order: rhs }
+                if lhs == rhs),
             Self::Callback(lhs) => matches!(other, Self::Callback(rhs)
                 if lhs == rhs),
             Self::File(lhs) => matches!(other, Self::File(rhs)
@@ -374,7 +377,7 @@ impl SinkTypeIR {
     pub(crate) fn shallow_hash<H: Hasher>(&self, state: &mut H, expr_hash: &impl ExpressionHasher) {
         std::mem::discriminant(self).hash(state);
         match self {
-            Self::Memory => {},
+            Self::Memory { maintain_order } => maintain_order.hash(state),
             Self::Callback(f) => f.hash(state),
             Self::File(options) => options.hash(state),
             Self::Partitioned(options) => options.shallow_hash(state, expr_hash),
@@ -383,9 +386,17 @@ impl SinkTypeIR {
 }
 
 impl SinkTypeIR {
+    /// Whether the input of this sink runs on the streaming engine, regardless of the selected engine.
+    pub fn always_streaming(&self) -> bool {
+        match self {
+            SinkTypeIR::Memory { .. } | SinkTypeIR::Callback(_) => false,
+            SinkTypeIR::File(_) | SinkTypeIR::Partitioned(_) => true,
+        }
+    }
+
     pub fn maintain_order(&self) -> bool {
         match self {
-            SinkTypeIR::Memory => true,
+            SinkTypeIR::Memory { maintain_order } => *maintain_order,
             SinkTypeIR::Callback(s) => s.maintain_order,
             SinkTypeIR::File(FileSinkOptions {
                 unified_sink_args, ..
@@ -398,7 +409,7 @@ impl SinkTypeIR {
 
     pub fn set_maintain_order(&mut self, maintain_order: bool) {
         match self {
-            SinkTypeIR::Memory => {},
+            SinkTypeIR::Memory { maintain_order: v } => *v = maintain_order,
             SinkTypeIR::Callback(s) => s.maintain_order = maintain_order,
             SinkTypeIR::File(FileSinkOptions {
                 unified_sink_args, ..
@@ -570,9 +581,7 @@ pub(crate) fn commit_sinked_files(
     py_sink_state: &pyo3::Py<pyo3::PyAny>,
     args: SinkedPathsCallbackArgs,
 ) -> PolarsResult<DataFrame> {
-    use pyo3::Python;
-
-    Python::attach(|py| {
+    polars_utils::python_stack::attach(|py| {
         use pyo3::intern;
         use pyo3::types::PyList;
 
@@ -632,7 +641,7 @@ impl SinkedPathsCallback {
             },
             Self::Callback(CB::Rust(func)) => (func)(args),
             #[cfg(feature = "python")]
-            Self::Callback(CB::Python(object)) => pyo3::Python::attach(|py| {
+            Self::Callback(CB::Python(object)) => polars_utils::python_stack::attach(|py| {
                 use pyo3::intern;
                 use pyo3::types::{PyAnyMethods, PyDict, PyList};
 

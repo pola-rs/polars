@@ -128,6 +128,16 @@ def _query_params(
     return values
 
 
+def _same_catalog(a: Any, b: Any) -> bool:
+    """
+    Whether two catalogs are one.
+
+    A catalog is its registration, or the number of one attached with `ATTACH`.
+    """
+    # Registered again, it can be another catalog, also with the same config object.
+    return a == b if isinstance(a, int) else a is b
+
+
 class SQLContext(Generic[FrameType]):
     """
     Run SQL queries against DataFrame, LazyFrame, and Series data.
@@ -141,7 +151,7 @@ class SQLContext(Generic[FrameType]):
     _ctxt: PySQLContext
     _eager_execution: Final[bool]
     _tables_scope_stack: list[set[str]]
-    # On scope entry: the catalogs, the default catalog and the current namespace.
+    # On scope entry: `_all_catalogs`, the default catalog and the current namespace.
     _catalogs_scope_stack: list[
         tuple[dict[str, Any], tuple[str, list[str] | None] | None]
     ]
@@ -388,9 +398,13 @@ class SQLContext(Generic[FrameType]):
         self._tables_scope_stack.append(set(self.tables()))
         self._catalogs_scope_stack = getattr(self, "_catalogs_scope_stack", [])
         self._catalogs_scope_stack.append(
-            (dict(self._catalogs), self._ctxt.current_catalog())
+            (self._all_catalogs(), self._ctxt.current_catalog())
         )
         return self
+
+    def _all_catalogs(self) -> dict[str, Any]:
+        """Registered catalogs, and those attached with `ATTACH` with their number."""
+        return {**self._catalogs, **dict(self._ctxt.attached_catalogs())}
 
     def __exit__(
         self,
@@ -414,13 +428,14 @@ class SQLContext(Generic[FrameType]):
             names=(set(self.tables()) - self._tables_scope_stack.pop()),
         )
         attached, current = self._catalogs_scope_stack.pop()
-        for name in set(self._catalogs) - set(attached):
-            self._ctxt.unregister_catalog(name)
-            del self._catalogs[name]
-        # Registered again, it can be another catalog, also with the same config object.
-        if (
-            current is not None
-            and self._catalogs.get(current[0]) is not attached[current[0]]
+        for name in set(self._all_catalogs()) - set(attached):
+            if name in self._catalogs:
+                self._ctxt.unregister_catalog(name)
+                del self._catalogs[name]
+            else:
+                self._ctxt.detach_catalog(name)
+        if current is not None and not _same_catalog(
+            self._all_catalogs().get(current[0]), attached[current[0]]
         ):
             current = None
         self._ctxt.set_current_catalog(current)
@@ -607,16 +622,22 @@ class SQLContext(Generic[FrameType]):
         │ The Shawshank Redemption │
         └──────────────────────────┘
         """
+        from polars.io.cloud.credential_provider._builder import (
+            _default_credential_provider,
+        )
+
         values = _query_params(params)
+        provider = _default_credential_provider()
         if self._catalogs:
-            res = wrap_ldf(self._execute_with_catalogs(query, values))
+            res = wrap_ldf(self._execute_with_catalogs(query, provider, values))
         else:
-            res = wrap_ldf(self._ctxt.execute(query, values))
+            res = wrap_ldf(self._ctxt.execute(query, provider, values))
         return res.collect() if eager or self._eager_execution else res
 
     def _execute_with_catalogs(
         self,
         query: str,
+        provider: str | None,
         params: list[Any] | dict[str, Any] | None = None,
         probes: _RefProbes | None = None,
         target: tuple[list[str], pyiceberg.table.Table] | None = None,
@@ -639,10 +660,10 @@ class SQLContext(Generic[FrameType]):
             pinned = copy.copy(self)
             pinned._ctxt = self._ctxt.with_own_catalogs()
             pinned._catalogs = dict(self._catalogs)
-            return pinned._execute_catalog_statement(stmt, query, probes)._ldf
+            return pinned._execute_catalog_statement(stmt, query, probes, provider)._ldf
 
         return self._ctxt.execute_with_catalog_tables(
-            query, self._catalog_scans(query, probes, target), params
+            query, self._catalog_scans(query, probes, target), provider, params
         )
 
     def _catalog_ref(
@@ -803,6 +824,7 @@ class SQLContext(Generic[FrameType]):
         query: str,
         probes: _RefProbes,
         target: tuple[list[str], pyiceberg.table.Table] | None,
+        provider: str | None,
     ) -> LazyFrame:
         """
         The rows that `query`, a catalog `INSERT` or `CREATE TABLE ... AS`, writes.
@@ -810,13 +832,13 @@ class SQLContext(Generic[FrameType]):
         Reads of `target`, the table that the statement writes, scan its load.
         """
         kind, action = self._ctxt.resolve(
-            query, self._catalog_scans(query, probes, target)
+            query, self._catalog_scans(query, probes, target), provider
         )
         assert kind == "catalog"
         return wrap_ldf(action["rows"])
 
     def _execute_catalog_statement(
-        self, stmt: dict[str, Any], query: str, probes: _RefProbes
+        self, stmt: dict[str, Any], query: str, probes: _RefProbes, provider: str | None
     ) -> LazyFrame:
         """Perform the statement of `query` that `catalog_statement` returned."""
         from pyiceberg.exceptions import NoSuchNamespaceError
@@ -847,7 +869,7 @@ class SQLContext(Generic[FrameType]):
                 catalog,
                 stmt,
                 lambda condition, scan: wrap_expr(
-                    self._ctxt.catalog_call_predicate(condition, scan._ldf)
+                    self._ctxt.catalog_call_predicate(condition, scan._ldf, provider)
                 ),
                 storage_options,
             ).lazy()
@@ -860,7 +882,10 @@ class SQLContext(Generic[FrameType]):
                     catalog,
                     stmt,
                     lambda table=None: self._resolved_rows(
-                        query, probes, None if table is None else (full_name, table)
+                        query,
+                        probes,
+                        None if table is None else (full_name, table),
+                        provider,
                     ),
                     storage_options,
                 )
@@ -877,7 +902,7 @@ class SQLContext(Generic[FrameType]):
             response = _insert_catalog_table(
                 catalog,
                 stmt,
-                lambda target: self._resolved_rows(query, probes, target),
+                lambda target: self._resolved_rows(query, probes, target, provider),
                 storage_options,
                 ref,
             )
@@ -888,7 +913,7 @@ class SQLContext(Generic[FrameType]):
 
             def update_plan(scan: LazyFrame) -> tuple[Expr, list[tuple[str, Expr]]]:
                 predicate, values = self._ctxt.catalog_update_plan(
-                    query, [(full_name, scan._ldf)]
+                    query, [(full_name, scan._ldf)], provider
                 )
                 return wrap_expr(predicate), [(c, wrap_expr(e)) for c, e in values]
 
@@ -897,7 +922,7 @@ class SQLContext(Generic[FrameType]):
             )
         elif stmt["kind"] == "merge":
             response = self._merge_catalog_table(
-                catalog, stmt, query, storage_options, probes, ref
+                catalog, stmt, query, storage_options, probes, ref, provider
             )
         elif stmt["kind"] == "delete":
             full_name = [stmt["catalog"], *stmt["identifier"]]
@@ -905,7 +930,9 @@ class SQLContext(Generic[FrameType]):
                 catalog,
                 stmt,
                 lambda scan: wrap_expr(
-                    self._ctxt.catalog_delete_predicate(query, [(full_name, scan._ldf)])
+                    self._ctxt.catalog_delete_predicate(
+                        query, [(full_name, scan._ldf)], provider
+                    )
                 ),
                 storage_options,
                 ref,
@@ -923,6 +950,7 @@ class SQLContext(Generic[FrameType]):
         storage_options: StorageOptionsDict | None,
         probes: _RefProbes,
         ref: _CatalogRef | None,
+        provider: str | None,
     ) -> str:
         """Perform the `MERGE` of `query` on its table, returning the response."""
         full_name = [stmt["catalog"], *stmt["identifier"]]
@@ -932,12 +960,12 @@ class SQLContext(Generic[FrameType]):
         ) -> tuple[LazyFrame, list[tuple[str, Expr]]]:
             target = ([stmt["catalog"], *identifier], table)
             tables = self._catalog_scans(query, probes, target=target)
-            source, keys = self._ctxt.catalog_merge_source(query, tables)
+            source, keys = self._ctxt.catalog_merge_source(query, tables, provider)
             return wrap_ldf(source), [(c, wrap_expr(e)) for c, e in keys]
 
         def plan_of(target: LazyFrame, source: LazyFrame) -> _MergePlan:
             pairs, inserts, matched, not_matched = self._ctxt.catalog_merge_plan(
-                query, [(full_name, target._ldf)], source._ldf
+                query, [(full_name, target._ldf)], source._ldf, provider
             )
 
             def clauses(
@@ -2167,7 +2195,9 @@ def _update_catalog_table(
     """Update the rows of an `UPDATE` in its catalog table, returning the response.
 
     The data files holding a matching row are read in full and replaced, in one commit,
-    by files with the rows updated (copy-on-write).
+    by files with the rows updated (copy-on-write). With
+    `write.update.mode=merge-on-read` they stay: position delete files delete the
+    matching rows, and new data files hold them updated.
     """
     from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.expressions import AlwaysFalse
@@ -2177,8 +2207,10 @@ def _update_catalog_table(
     from polars.functions import len as count
     from polars.io.iceberg._delete import (
         _candidate_tasks,
+        _delete_positions,
         _write_rows,
     )
+    from polars.io.iceberg._row_delta import merge_on_read
     from polars.io.iceberg._sink import _ReplaceFiles
     from polars.io.iceberg.functions import _scan_iceberg_files
 
@@ -2203,6 +2235,7 @@ def _update_catalog_table(
             f"catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
+    by_position = merge_on_read(table, "update")
     # planned against this load: the rows read and the files replaced are its snapshot's
     scan = _scan_base(base, storage_options)
     target = scan.collect_schema()
@@ -2216,7 +2249,21 @@ def _update_catalog_table(
 
     where = f"catalog table '{table_name}' of catalog '{stmt['catalog']}'"
     refused = f"no rows of table '{name}' were updated: {where}"
+    unknown = (
+        f"rows of table '{name}' may have been updated (commit state unknown): {where}"
+    )
     if row_filter == AlwaysFalse():
+        return response
+    if by_position:
+        _delete_positions(
+            base,
+            row_filter,
+            predicate,
+            storage_options,
+            refused,
+            unknown,
+            updated_rows=updated_rows,
+        )
         return response
     tasks = _candidate_tasks(base, row_filter)
     try:
@@ -2245,9 +2292,7 @@ def _update_catalog_table(
     try:
         _write_rows(base, rows, "append", storage_options, replace=replace)
     except CommitStateUnknownException as error:
-        error.add_note(
-            f"rows of table '{name}' may have been updated (commit state unknown): {where}"
-        )
+        error.add_note(unknown)
         raise
     except Exception as error:
         error.add_note(refused)
@@ -2284,17 +2329,20 @@ def _merge_catalog_table(
 
     The source is read once. A first execution finds the data files with a row to update
     or delete and the source rows to insert. A second rewrites those files with the
-    clauses applied (copy-on-write) and adds the inserted rows, in one commit.
+    clauses applied (copy-on-write) and adds the inserted rows, in one commit. With
+    `write.merge.mode=merge-on-read` see `_merge_positions`.
     """
     from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.functions import col, collect_all, concat
     from polars.functions import len as count
+    from polars.io.iceberg._dataset import table_reads
     from polars.io.iceberg._delete import (
         _candidate_tasks,
         _write_rows,
     )
+    from polars.io.iceberg._row_delta import merge_on_read
     from polars.io.iceberg._sink import _ReplaceFiles
 
     name = stmt["name"]
@@ -2309,33 +2357,56 @@ def _merge_catalog_table(
     )
     where = f"catalog table '{table_name}' of catalog '{stmt['catalog']}'"
     refused = f"no rows of table '{name}' were merged: {where}"
+    unknown = (
+        f"rows of table '{name}' may have been merged (commit state unknown): {where}"
+    )
     if table.format_version > 2:
         msg = (
             f"MERGE into an Iceberg v{table.format_version} table is not yet supported: "
             f"catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
+    by_position = merge_on_read(table, "merge")
     try:
         target = _scan_base(base, storage_options).collect_schema()
-        source_plan, keys = source_of(table, identifier)
-        # every clause binds and its values convert, before the source is read
-        empty = LazyFrame(schema=source_plan.collect_schema())
-        _merge_check(
-            plan_of(
-                _merge_target(table, [], storage_options),
-                empty.with_row_index(_MERGE_SOURCE_ROW),
-            ),
-            table,
-            target,
-            name,
-        )
-        # read once, so that every step below sees the same source rows
-        source = source_plan.collect().with_row_index(_MERGE_SOURCE_ROW)
+        with table_reads() as reads:
+            source_plan, keys = source_of(table, identifier)
+            # every clause binds and its values convert, before the source is read
+            empty = LazyFrame(schema=source_plan.collect_schema())
+            _merge_check(
+                plan_of(
+                    _merge_target(table, [], storage_options),
+                    empty.with_row_index(_MERGE_SOURCE_ROW),
+                ),
+                table,
+                target,
+                name,
+            )
+            # read once, so that every step below sees the same source rows
+            source = source_plan.collect().with_row_index(_MERGE_SOURCE_ROW)
         row_filter = _merge_key_filter(source, keys, table, target)
         tasks = (
             [] if row_filter == AlwaysFalse() else _candidate_tasks(base, row_filter)
         )
-
+    except Exception as error:
+        error.add_note(refused)
+        raise
+    if by_position:
+        _merge_positions(
+            base,
+            row_filter,
+            tasks,
+            source,
+            plan_of,
+            target,
+            storage_options,
+            name,
+            reads_table=table.metadata.table_uuid in reads,
+            refused=refused,
+            unknown=unknown,
+        )
+        return response
+    try:
         # execution A: the files to rewrite and the rows to insert
         pairs, inserts, matched, not_matched = plan_of(
             _merge_target(table, tasks, storage_options), source.lazy()
@@ -2349,10 +2420,9 @@ def _merge_catalog_table(
             .select(count())
         )
         files = changed.select(col(_MERGE_FILE).unique())
-        unmatched = inserts.join(
-            pairs.select(_MERGE_SOURCE_ROW).unique(), on=_MERGE_SOURCE_ROW, how="anti"
+        inserted = _merge_inserted_rows(
+            inserts, pairs, not_matched, table, target, name
         )
-        inserted = _merge_inserted_rows(unmatched, not_matched, table, target, name)
         twice_df, files_df, inserted_df = collect_all([twice, files, inserted])
         _check_changed_once(twice_df.item(), name)
         _check_not_null(inserted_df, table, name)
@@ -2388,14 +2458,119 @@ def _merge_catalog_table(
     try:
         _write_rows(base, concat(rows), "append", storage_options, replace=replace)
     except CommitStateUnknownException as error:
-        error.add_note(
-            f"rows of table '{name}' may have been merged (commit state unknown): {where}"
-        )
+        error.add_note(unknown)
         raise
     except Exception as error:
         error.add_note(refused)
         raise
     return response
+
+
+def _merge_positions(
+    base: _WriteBase,
+    row_filter: pyiceberg.expressions.BooleanExpression,
+    tasks: list[FileScanTask],
+    source: DataFrame,
+    plan_of: Callable[[LazyFrame, LazyFrame], _MergePlan],
+    target: Schema,
+    storage_options: StorageOptionsDict | None,
+    name: str,
+    *,
+    reads_table: bool,
+    refused: str,
+    unknown: str,
+) -> None:
+    """Apply a `MERGE` by position delete files and new data files, in one commit.
+
+    A first scan decides on every pair of rows, a second reads the rows to update.
+    """
+    from polars.functions import col, concat
+    from polars.io.iceberg._delete import _replace_none, _write_row_delta
+    from polars.io.iceberg._row_delta import check_specs
+
+    table = base.table
+    replace = _replace_none(base, row_filter, "merge")
+    replace.mor_reads_table = reads_table
+    position = [_MERGE_FILE, _MERGE_POS]
+    pair = [*position, _MERGE_SOURCE_ROW]
+    try:
+        plan, inserts, matched, not_matched = plan_of(
+            _merge_target(table, tasks, storage_options), source.lazy()
+        )
+        # Decided once: the engine can evaluate a shared subplan twice.
+        pairs = plan.select(*pair, _MERGE_ACTION).collect()
+        modifying = [k for k, (kind, _, _) in enumerate(matched) if kind != "nothing"]
+        updating = [k for k, (kind, _, _) in enumerate(matched) if kind == "update"]
+        changed = pairs.filter(col(_MERGE_ACTION).is_in(modifying)).sort(position)
+        updated = changed.filter(col(_MERGE_ACTION).is_in(updating))
+        _check_changed_once(len(changed) - changed.n_unique(position), name)
+        specs = {tasks[i].file.spec_id for i in changed[_MERGE_FILE].unique()}
+        check_specs(table, specs, "merge-on-read MERGE")
+        inserted = _merge_inserted_rows(
+            inserts, pairs.lazy(), not_matched, table, target, name
+        ).collect()
+        _check_not_null(inserted, table, name)
+    except Exception as error:
+        error.add_note(refused)
+        raise
+    if changed.is_empty() and inserted.is_empty():
+        return
+
+    # also files where no row changes
+    replace.mor_referenced_paths = [
+        tasks[i].file.file_path for i in pairs[_MERGE_FILE].unique().sort()
+    ]
+    counts = dict(changed.group_by(_MERGE_FILE).len().iter_rows())
+
+    def new_rows(written: dict[int, int]) -> tuple[LazyFrame, int] | None:
+        if written != counts:
+            msg = "the delete files do not have the positions of the changed rows"
+            raise RuntimeError(msg)
+        rows = [inserted.lazy()]
+        if not updated.is_empty():
+            files = updated[_MERGE_FILE].unique().sort()
+            again = _merge_target(table, [tasks[i] for i in files], storage_options)
+            rows += _merge_decided_rows(
+                again, updated, plan_of, source.lazy(), table, target, name
+            )
+        n = len(updated) + len(inserted)
+        return (concat(rows), n) if n > 0 else None
+
+    _write_row_delta(
+        base,
+        replace,
+        tasks,
+        None if changed.is_empty() else changed.lazy().select(position),
+        new_rows,
+        storage_options,
+        refused=refused,
+        unknown=unknown,
+    )
+
+
+def _merge_decided_rows(
+    files: LazyFrame,
+    updated: DataFrame,
+    plan_of: Callable[[LazyFrame, LazyFrame], _MergePlan],
+    source: LazyFrame,
+    table: pyiceberg.table.Table,
+    target: Schema,
+    name: str,
+) -> list[LazyFrame]:
+    """The new rows of the pairs `updated`, by the actions decided for them.
+
+    `files` scans the files that `updated` has a row of, in the order of their ids.
+    """
+    from polars.functions import col
+
+    position = [_MERGE_FILE, _MERGE_POS]
+    # file ids are per scan
+    number = col(_MERGE_FILE).rank("dense") - 1
+    decided = updated.with_columns(number.cast(updated.schema[_MERGE_FILE])).lazy()
+    rows = files.join(decided, on=position, how="semi", build_side="force_right")
+    pairs, _, matched, _ = plan_of(rows, source)
+    pairs = pairs.drop(_MERGE_ACTION).join(decided, on=[*position, _MERGE_SOURCE_ROW])
+    return _merge_updated_rows(pairs, matched, table, target, name)
 
 
 def _check_changed_once(count: int, name: str) -> None:
@@ -2429,8 +2604,8 @@ def _merge_key_filter(
 ) -> pyiceberg.expressions.BooleanExpression:
     """A filter of `table` covering every row that a source row can match on the keys.
 
-    Only a key compared without loss narrows it: integers of the same signedness, or
-    strings, dates or timestamps of the same type. Another, or one PyIceberg can't
+    Only a key compared without loss narrows it: integers of the same signedness,
+    strings, dates, or timestamps of the same time unit. Another, or one PyIceberg can't
     express, leaves it as is.
     """
     from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And
@@ -2478,7 +2653,10 @@ def _merge_key_prunes(source: PolarsDataType, target: PolarsDataType) -> bool:
 
     if source.is_integer() and target.is_integer():
         return source.is_signed_integer() == target.is_signed_integer()
-    return source == target and isinstance(source, (String, Date, Datetime))
+    if isinstance(source, Datetime) and isinstance(target, Datetime):
+        # timestamps of different time zones compare by instant
+        return source.time_unit == target.time_unit
+    return source == target and isinstance(source, (String, Date))
 
 
 def _is_pattern(name: str) -> bool:
@@ -2546,7 +2724,8 @@ def _merge_values(
 
 
 def _merge_inserted_rows(
-    unmatched: LazyFrame,
+    inserts: LazyFrame,
+    pairs: LazyFrame,
     not_matched: _MergeClauses,
     table: pyiceberg.table.Table,
     target: Schema,
@@ -2555,6 +2734,9 @@ def _merge_inserted_rows(
     """The rows a `MERGE` inserts: per unmatched source row, its clause's values."""
     from polars.functions import col, concat
 
+    unmatched = inserts.join(
+        pairs.select(_MERGE_SOURCE_ROW).unique(), on=_MERGE_SOURCE_ROW, how="anti"
+    )
     parts = []
     for k, (kind, number, columns) in enumerate(not_matched):
         if kind != "insert":
@@ -2622,7 +2804,7 @@ def _merge_check(
     """Check the values of every action of a `MERGE` planned on empty frames."""
     pairs, inserts, matched, not_matched = plan
     _merge_updated_rows(pairs, matched, table, target, name)
-    _merge_inserted_rows(inserts, not_matched, table, target, name)
+    _merge_inserted_rows(inserts, pairs, not_matched, table, target, name)
 
 
 def _check_not_null(rows: DataFrame, table: pyiceberg.table.Table, name: str) -> None:
@@ -3954,9 +4136,11 @@ def _assignable(
         return True
     if isinstance(source, (List, Array)) and isinstance(target, List):
         return _assignable(source.inner, target.inner)
-    # a map's keys keep their type: only its values widen
+    # a map's keys keep their type, except for the time zone
     if isinstance(source, Map) and isinstance(target, Map):
-        return source.key == target.key and _assignable(source.value, target.value)
+        return _equal_but_time_zones(source.key, target.key) and _assignable(
+            source.value, target.value
+        )
     if isinstance(source, Struct) and isinstance(target, Struct):
         return [f.name for f in source.fields] == [
             f.name for f in target.fields
@@ -3965,6 +4149,30 @@ def _assignable(
             for a, b in zip(source.fields, target.fields, strict=True)
         )
     return False
+
+
+def _equal_but_time_zones(source: PolarsDataType, target: PolarsDataType) -> bool:
+    """Whether the types differ at most in the time zones of their timestamps."""
+    from polars.datatypes import Array, Datetime, List, Map, Struct
+
+    if isinstance(source, Datetime) and isinstance(target, Datetime):
+        return source.time_unit == target.time_unit
+    if isinstance(source, List) and isinstance(target, List):
+        return _equal_but_time_zones(source.inner, target.inner)
+    if isinstance(source, Array) and isinstance(target, Array):
+        return source.size == target.size and _equal_but_time_zones(
+            source.inner, target.inner
+        )
+    if isinstance(source, Map) and isinstance(target, Map):
+        return _equal_but_time_zones(source.key, target.key) and _equal_but_time_zones(
+            source.value, target.value
+        )
+    if isinstance(source, Struct) and isinstance(target, Struct):
+        return len(source.fields) == len(target.fields) and all(
+            a.name == b.name and _equal_but_time_zones(a.dtype, b.dtype)
+            for a, b in zip(source.fields, target.fields, strict=True)
+        )
+    return source == target
 
 
 def _drop_if_unchanged(

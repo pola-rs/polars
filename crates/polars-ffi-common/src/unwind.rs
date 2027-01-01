@@ -25,7 +25,7 @@ pub struct FfiUnwind<T: FfiSafe> {
 #[repr(C)]
 struct Panic {
     drop: unsafe extern "C" fn(*mut Panic),
-    len: u64,
+    len: usize,
     flags: u64,
 }
 
@@ -50,7 +50,7 @@ fn alloc_panic(message: &str, new: bool) -> *mut Panic {
         }
         panic.write(Panic {
             drop: drop_panic,
-            len: u64::try_from(message.len()).unwrap(),
+            len: message.len(),
             flags: if new { NEW_PANIC } else { 0 },
         });
         let bytes = panic.add(1).cast::<u8>();
@@ -60,10 +60,7 @@ fn alloc_panic(message: &str, new: bool) -> *mut Panic {
 }
 
 unsafe extern "C" fn drop_panic(panic: *mut Panic) {
-    unsafe {
-        let len = usize::try_from((*panic).len).unwrap();
-        dealloc(panic.cast(), panic_layout(len));
-    }
+    unsafe { dealloc(panic.cast(), panic_layout((*panic).len)) }
 }
 
 // A `Panic` is plain data that may be freed from any thread.
@@ -116,8 +113,8 @@ impl<T: FfiSafe> FfiUnwind<T> {
             Err(None)
         } else {
             unsafe {
-                let len = usize::try_from((*self.panic).len).unwrap();
-                let bytes = std::slice::from_raw_parts(self.panic.add(1).cast::<u8>(), len);
+                let bytes =
+                    std::slice::from_raw_parts(self.panic.add(1).cast::<u8>(), (*self.panic).len);
                 let message = std::str::from_utf8_unchecked(bytes);
                 Err(Some((message, ((*self.panic).flags & NEW_PANIC) != 0)))
             }

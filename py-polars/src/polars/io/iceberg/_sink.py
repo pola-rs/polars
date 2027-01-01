@@ -132,14 +132,18 @@ class _ReplaceFiles:
     snapshot_id: int | None
     schema_id: int
     spec_id: int
-    # The table property that sets the isolation level: of a delete or an update.
-    isolation: Literal["delete", "update"] = "update"
-    # Merge-on-read: position delete files to add, and the data files they apply to,
-    # which stay. Then `data_files` is empty.
-    delete_files: list[DataFile] = dataclasses.field(default_factory=list)
-    referenced_paths: list[str] = dataclasses.field(default_factory=list)
-    # Merge-on-read: a commit request was sent and is not known to be refused.
-    pending: bool = False
+    # The statement whose table property sets the isolation level.
+    isolation: Literal["delete", "update", "merge"] = "update"
+    # Merge-on-read, with no `data_files`. The files to add:
+    mor_delete_files: list[DataFile] = dataclasses.field(default_factory=list)
+    mor_added_files: list[DataFile] = dataclasses.field(default_factory=list)
+    # The data files with a matching row, changed or not.
+    mor_referenced_paths: list[str] = dataclasses.field(default_factory=list)
+    mor_serializable: bool = True
+    # The source of a `MERGE` reads the table itself.
+    mor_reads_table: bool = False
+    # A commit request was sent and is not known to be refused.
+    mor_pending: bool = False
 
 
 class _HandBack:
@@ -154,6 +158,10 @@ class _HandBack:
     def __init__(self, max_rows_per_file: int | None = None) -> None:
         # files sized by rows instead of estimated bytes (compaction)
         self.max_rows_per_file = max_rows_per_file
+        # directories that only this sink writes to, one per resolve
+        self.locations: list[str] = []
+        # directory shared with other writers (object-storage layout)
+        self.shared_location: str | None = None
 
     def __getstate__(self) -> tuple[()]:
         msg = "a sink that hands back its files cannot be serialized"
@@ -170,8 +178,6 @@ class _PositionDeletes(_HandBack):
     def __init__(self, key: str) -> None:
         super().__init__()
         self.key = key
-        # the directory the files are written in, once resolved
-        self.location: str | None = None
 
 
 def _check_delete_location(location: str) -> None:
@@ -779,16 +785,15 @@ def _check_replace_base(
         raise ValidationException(msg)
     # a delete committed meanwhile would not apply to the newer file
     if _added_conflicting_deletes(table, replace, branch):
-        if replace.referenced_paths:
+        if replace.mor_referenced_paths:
             # NOTE: stricter than some other engines, which allow this.
-            msg = "another writer deleted rows of the files this commit deletes from"
+            msg = "another writer deleted rows of the files with matched rows"
         else:
             msg = "another writer deleted rows of the rewritten files"
         raise ValidationException(msg)
     if missing := _missing_referenced_files(table, replace, branch):
         msg = (
-            "another writer removed data files this commit deletes from: "
-            f"{', '.join(missing)}"
+            f"another writer removed data files with matched rows: {', '.join(missing)}"
         )
         raise ValidationException(msg)
 
@@ -800,8 +805,8 @@ def _missing_referenced_files(
     from pyiceberg.manifest import ManifestContent
 
     head = table.metadata.snapshot_by_name(branch)
-    if not replace.referenced_paths or head is None:
-        return sorted(replace.referenced_paths)
+    if not replace.mor_referenced_paths or head is None:
+        return sorted(replace.mor_referenced_paths)
     if head.snapshot_id == replace.snapshot_id:
         return []
     assert replace.snapshot_id is not None
@@ -820,7 +825,7 @@ def _missing_referenced_files(
         }
 
     # Files in a manifest that both snapshots have are still live.
-    missing = live_files(base, head).intersection(replace.referenced_paths)
+    missing = live_files(base, head).intersection(replace.mor_referenced_paths)
     if missing:
         missing -= live_files(head, base)
     return sorted(missing)
@@ -840,7 +845,7 @@ def _added_conflicting_deletes(
     from polars.io.iceberg._dataset import _referenced_data_file
 
     replaced = {data_file.file_path for data_file in replace.data_files}
-    replaced.update(replace.referenced_paths)
+    replaced.update(replace.mor_referenced_paths)
     metadata = table.metadata
     base_snapshot_id = replace.snapshot_id
     for snapshot in ancestors_of(metadata.snapshot_by_name(branch), metadata):
@@ -1009,11 +1014,17 @@ def _file_io_properties(
     }
 
 
-def _remove_files(io: FileIO, paths: list[str]) -> None:
-    """Remove files this sink wrote and will not commit; best effort."""
+def _remove_files(io: FileIO, paths: list[str]) -> list[str]:
+    """Remove files this sink wrote and will not commit; returns those that remain."""
+    remaining = []
     for path in paths:
-        with contextlib.suppress(Exception):
+        try:
             io.delete(path)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            remaining.append(path)
+    return remaining
 
 
 def _set_isolation_operation(producer: Any, operation: Any) -> None:
@@ -1226,15 +1237,15 @@ def _data_file_from_sink_metadata(
         "partition": partition,
         "file_size_in_bytes": num_bytes,
         "sort_order_id": sort_order_id,
-        "spec_id": table_metadata.default_spec_id,
         "equality_ids": None,
         "key_metadata": None,
         **serialized_statistics,
     }
-    factory = getattr(DataFile, "from_args", None)
-    if factory is None:
-        return DataFile(**data_file_args)
-    return factory(**data_file_args)
+    factory = getattr(DataFile, "from_args", DataFile)
+    data_file = factory(**data_file_args)
+    # not a field of the struct
+    data_file.spec_id = table_metadata.default_spec_id
+    return data_file
 
 
 def _data_files_for_commit(
@@ -1850,7 +1861,7 @@ def _create_table_schema(
                 )
                 return None
             return DecimalType(dtype.precision, dtype.scale), dtype
-        if dtype in (pl.String, pl.Categorical, pl.Enum):
+        if dtype.base_type() in (pl.String, pl.Categorical, pl.Enum):
             return StringType(), pl.String()
         if dtype == pl.Binary:
             return BinaryType(), pl.Binary()
@@ -2601,15 +2612,19 @@ class IcebergSinkState:
             ),
         )
 
+        location = self.sink_base_path(
+            object_storage_enabled=object_storage_enabled, write_dir=write_dir
+        )
+        if isinstance(self.replace_files, _HandBack):
+            if object_storage_enabled:
+                self.replace_files.shared_location = location
+            else:
+                self.replace_files.locations.append(location)
+
         # The provider is taken as `scan_parquet` does, untyped.
         return lf.sink_parquet(  # type: ignore[call-overload]
             pl.PartitionBy(
-                _normalize_windows_iceberg_file_uri(
-                    self.sink_base_path(
-                        object_storage_enabled=object_storage_enabled,
-                        write_dir=write_dir,
-                    )
-                ),
+                _normalize_windows_iceberg_file_uri(location),
                 file_path_provider=PlIcebergPathProviderConfig(
                     object_storage_partitioned_paths=object_storage_partitioned_paths
                 ),
@@ -2672,11 +2687,11 @@ class IcebergSinkState:
             msg = f"invalid Parquet compression level '{level}'"
             raise ValueError(msg) from None
         # Check again: the table may have been refreshed since.
-        base = _normalize_windows_iceberg_file_uri(
-            self.sink_base_path(object_storage_enabled=False, write_dir=write_dir)
+        location = self.sink_base_path(
+            object_storage_enabled=False, write_dir=write_dir
         )
+        base = _normalize_windows_iceberg_file_uri(location)
         _check_delete_location(base)
-        self.replace_files.location = base
         self.partition_spec_id = table.spec().spec_id
         self.table_uuid = str(table.metadata.table_uuid)
         self.schema_id = table.metadata.current_schema_id
@@ -2706,6 +2721,8 @@ class IcebergSinkState:
                 self.catalog_name if self.py_catalog_class_module is None else None
             ),
         )
+        # not `base`: the FileIO that removes the files can't read it on Windows
+        self.replace_files.locations.append(location)
         return (
             wrap_ldf(plf)
             .sink_parquet(  # type: ignore[call-overload]
@@ -2754,12 +2771,12 @@ class IcebergSinkState:
         if verbose:
             eprint(f"IcebergSinkState[commit]: mode: '{self.mode}'")
 
-        from polars.io.iceberg._credentials import refresh_file_io
+        from polars.io.iceberg._credentials import renew_file_io
 
         table = self.table()
         # The manifests are written with the table's FileIO, whose vended credentials
         # may have expired while the data was written.
-        refresh_file_io(table)
+        renew_file_io(table)
 
         try:
             self._commit(table, sinked_files, verbose=verbose)
@@ -2839,7 +2856,7 @@ class IcebergSinkState:
         self._check_base(table.metadata)
 
         if isinstance(self.replace_files, _ReplaceFiles) and (
-            self.replace_files.delete_files
+            self.replace_files.mor_delete_files or self.replace_files.mor_added_files
         ):
             from polars.io.iceberg._row_delta import commit_row_delta
 
@@ -3393,16 +3410,15 @@ class IcebergSinkState:
             return location
         return None
 
-    def remove_unless_landed(self, paths: list[str]) -> bool:
-        """Delete files of a commit that did not land, best effort.
+    def remove_unless_landed(self, paths: list[str]) -> list[str] | None:
+        """Delete files of a commit that did not land; returns those that remain.
 
-        Returns False and keeps them when the commit landed or that is not known. A
+        Returns None and keeps them when the commit landed or that is not known. A
         table no longer found by its name may have been renamed after the commit.
         """
         if self.committed or self._may_have_landed(missing_table=True):
-            return False
-        _remove_files(self.storage_file_io(), paths)
-        return True
+            return None
+        return _remove_files(self.storage_file_io(), paths)
 
     def _may_have_landed(self, *, missing_table: bool = False) -> bool:
         """Whether the commit landed, or that is not known.
@@ -3412,14 +3428,14 @@ class IcebergSinkState:
         """
         from pyiceberg.exceptions import NoSuchTableError
 
-        from polars.io.iceberg._credentials import refresh_file_io
+        from polars.io.iceberg._credentials import renew_file_io
 
         table = self.table()
         try:
             current = table.catalog.load_table(table.name())
             if _landed(current, table, self.sink_uuid_str):
                 return True
-            refresh_file_io(table, current)
+            renew_file_io(table, current)
         except NoSuchTableError:
             return missing_table
         except Exception:

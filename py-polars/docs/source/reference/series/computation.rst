@@ -59,6 +59,7 @@ Computation
     Series.log
     Series.log10
     Series.log1p
+    Series.log2
     Series.pct_change
     Series.peak_max
     Series.peak_min

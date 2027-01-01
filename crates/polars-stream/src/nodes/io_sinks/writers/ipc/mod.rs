@@ -20,7 +20,7 @@ use polars_utils::pl_str::PlSmallStr;
 use crate::nodes::io_sinks::components::sink_morsel::{SinkMorsel, SinkMorselPermit};
 use crate::nodes::io_sinks::components::size::{SplitMode, TargetSinkMorselSize};
 use crate::nodes::io_sinks::writers::interface::{
-    FileOpenTaskHandle, FileWriterStarter, ideal_sink_morsel_size_env,
+    EncodeHandle, FileOpenTaskHandle, FileWriterStarter, ideal_sink_morsel_size_env,
 };
 use crate::nodes::io_sinks::writers::ipc::initialization::{
     build_ipc_write_components, ipc_arrow_field,
@@ -140,7 +140,7 @@ impl FileWriterStarter for IpcWriterStarter {
         file: FileOpenTaskHandle,
         num_pipelines: std::num::NonZeroUsize,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
-    ) -> PolarsResult<executor::JoinHandle<PolarsResult<()>>> {
+    ) -> PolarsResult<executor::AbortOnDropHandle<PolarsResult<()>>> {
         let file_schema = Arc::clone(&self.schema);
         let options = Arc::clone(&self.options);
         let compression = self.options.compression.map(|x| x.into());
@@ -157,7 +157,7 @@ impl FileWriterStarter for IpcWriterStarter {
 
         let handle = executor::spawn(TaskPriority::High, task_metrics.as_deref(), async move {
             let (ipc_batch_tx, ipc_batch_rx) = tokio::sync::mpsc::channel::<(
-                executor::AbortOnDropHandle<PolarsResult<IpcBatch>>,
+                EncodeHandle<IpcBatch>,
                 Option<WaitToken>,
             )>(num_pipelines.get());
 
@@ -205,7 +205,7 @@ impl FileWriterStarter for IpcWriterStarter {
             Ok(())
         });
 
-        Ok(handle)
+        Ok(executor::AbortOnDropHandle::new(handle))
     }
 }
 
@@ -258,9 +258,11 @@ mod tests {
     /// Writes `morsels` with `starter` to an IPC file at `path`, one record batch per morsel.
     fn write(starter: &IpcWriterStarter, morsels: Vec<DataFrame>, path: &Path) -> PolarsResult<()> {
         let file = File::create(path).unwrap();
-        let open = tokio_handle_ext::AbortOnDropHandle(
-            ASYNC.spawn(async move { Ok(WriteTarget::new(Writable::Local(file), None)) }),
-        );
+        let open_token = WaitGroup::default().token();
+        let open =
+            tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn(async move {
+                Ok(WriteTarget::new(Writable::Local(file), None, open_token))
+            }));
         let (finish_tx, finish) = finish_signal();
         let file = FileOpenTaskHandle::new(open, SyncOnCloseType::None, finish);
         let (mut morsel_tx, morsel_rx) = connector::connector();

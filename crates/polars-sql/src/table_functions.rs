@@ -1,18 +1,21 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "csv")]
 use polars_core::prelude::PlSmallStr;
 use polars_core::prelude::{DataFrame, PolarsError, PolarsResult, polars_bail, polars_ensure};
+use polars_io::cloud::{CloudOptions, DefaultCredentialProvider};
 use polars_io::path_utils::decode_file_uri_paths;
 #[cfg(feature = "csv")]
 use polars_lazy::prelude::LazyCsvReader;
 use polars_lazy::prelude::{IntoLazy, LazyFrame};
-use polars_plan::dsl::{DslBuilder, TableFormat};
+use polars_plan::dsl::{DslBuilder, TableFormat, TableVersion};
 use polars_plan::utils::expr_to_leaf_column_names_iter;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use sqlparser::ast::{
     Array as SQLArray, Expr as SQLExpr, FunctionArg as SQLFunctionArg,
-    FunctionArgExpr as SQLFunctionArgExpr, Value as SQLValue, ValueWithSpan as SQLValueWithSpan,
+    FunctionArgExpr as SQLFunctionArgExpr, ObjectName, Value as SQLValue,
+    ValueWithSpan as SQLValueWithSpan,
 };
 
 use crate::SQLContext;
@@ -63,10 +66,14 @@ pub(crate) enum PolarsTableFunctions {
     /// ```
     #[cfg(feature = "json")]
     ReadNdjson,
-    /// SQL 'read_iceberg' function (also known as `iceberg_scan`): reads the current snapshot of an
-    /// Iceberg table, given the path of its metadata file.
+    /// SQL 'read_iceberg' function (also known as `iceberg_scan`): reads an Iceberg table, given
+    /// the path of its metadata file. The current snapshot, or one chosen with `snapshot_id`,
+    /// `ref` (a branch or tag) or `as_of` (a time on the main branch).
     /// ```sql
     /// SELECT * FROM read_iceberg('path/to/table/metadata/00002-<uuid>.metadata.json')
+    /// SELECT * FROM read_iceberg('path/to/table/metadata/00002-<uuid>.metadata.json', ref => 'audit')
+    /// SELECT * FROM read_iceberg('path/...', as_of => TIMESTAMP '2026-01-01 00:00:00')
+    /// SELECT * FROM read_iceberg('path/...', snapshot_id => 4348393417211393838)
     /// ```
     /// Available if the process can open Iceberg tables.
     ReadIceberg {
@@ -91,7 +98,7 @@ impl FromStr for PolarsTableFunctions {
 
     #[allow(unreachable_code)]
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if TableFormat::Iceberg.can_open() {
+        if read_iceberg_enabled() {
             let function = |name| Ok(Self::ReadIceberg { name });
             match s.to_lowercase().as_str() {
                 "read_iceberg" => return function("read_iceberg"),
@@ -184,6 +191,27 @@ impl FileFormat {
     }
 }
 
+/// The text of a name that is one part in single quotes.
+pub(crate) fn quoted_path(name: &ObjectName) -> Option<&str> {
+    match name.0.as_slice() {
+        [part] => part
+            .as_ident()
+            .filter(|ident| ident.quote_style == Some('\''))
+            .map(|ident| ident.value.as_str()),
+        _ => None,
+    }
+}
+
+/// The path of a file that a name in single quotes gives.
+pub(crate) fn quoted_file(name: &ObjectName) -> Option<&str> {
+    quoted_path(name).filter(|path| PolarsTableFunctions::reads_path(path))
+}
+
+/// Whether a name in single quotes gives a file or a URL, which no catalog may get to see.
+pub(crate) fn is_quoted_location(name: &ObjectName) -> bool {
+    quoted_file(name).is_some() || quoted_path(name).is_some_and(|path| path.contains("://"))
+}
+
 impl PolarsTableFunctions {
     /// The function that reads `path`, by its extension as written.
     #[allow(unreachable_code)]
@@ -256,15 +284,25 @@ impl PolarsTableFunctions {
         );
         let (name, lf): (String, LazyFrame) = match self {
             #[cfg(feature = "csv")]
-            PolarsTableFunctions::ReadCsv => self.read_csv(args)?,
+            PolarsTableFunctions::ReadCsv => {
+                self.read_csv(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "parquet")]
-            PolarsTableFunctions::ReadParquet => self.read_parquet(args)?,
+            PolarsTableFunctions::ReadParquet => {
+                self.read_parquet(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "ipc")]
-            PolarsTableFunctions::ReadIpc => self.read_ipc(args)?,
+            PolarsTableFunctions::ReadIpc => {
+                self.read_ipc(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "json")]
-            PolarsTableFunctions::ReadJson => self.read_json(args)?,
+            PolarsTableFunctions::ReadJson => {
+                self.read_json(args, &ctx.default_credential_provider)?
+            },
             #[cfg(feature = "json")]
-            PolarsTableFunctions::ReadNdjson => self.read_ndjson(args)?,
+            PolarsTableFunctions::ReadNdjson => {
+                self.read_ndjson(args, &ctx.default_credential_provider)?
+            },
             PolarsTableFunctions::ReadIceberg { name } => read_iceberg(name, args, ctx)?,
             PolarsTableFunctions::GenerateSeries => return self.series(args, ctx, true),
             PolarsTableFunctions::Range => return self.series(args, ctx, false),
@@ -310,7 +348,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "csv")]
-    fn read_csv(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_csv(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::csv::read::{CsvEncoding, NullValues};
@@ -327,7 +369,9 @@ impl PolarsTableFunctions {
 
         let has_header = options.bool("has_header")?.unwrap_or(true);
         let schema = options.schema("schema")?;
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
         let mut reader = LazyCsvReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
             .with_has_header(has_header)
             .with_try_parse_dates(options.bool("try_parse_dates")?.unwrap_or(true))
             // As in Python: an empty file only errors when there is no schema to return.
@@ -448,7 +492,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "parquet")]
-    fn read_parquet(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_parquet(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::HiveOptions;
@@ -501,6 +549,7 @@ impl PolarsTableFunctions {
                 .unwrap_or_default(),
             include_file_paths: options.string("include_file_paths")?.map(Into::into),
             cache: true,
+            cloud_options: scan_cloud_options(default_credential_provider, &paths)?,
             ..Default::default()
         };
         let sources = ScanSources::Paths(paths.into());
@@ -511,7 +560,11 @@ impl PolarsTableFunctions {
     }
 
     #[cfg(feature = "ipc")]
-    fn read_ipc(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_ipc(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_io::HiveOptions;
@@ -537,6 +590,7 @@ impl PolarsTableFunctions {
                 try_parse_dates: options.bool("try_parse_hive_dates")?.unwrap_or(true),
             },
             include_file_paths: options.string("include_file_paths")?.map(Into::into),
+            cloud_options: scan_cloud_options(default_credential_provider, &paths)?,
             ..Default::default()
         };
         let lf = LazyFrame::scan_ipc_sources(
@@ -547,7 +601,11 @@ impl PolarsTableFunctions {
         Ok((name, lf))
     }
     #[cfg(feature = "json")]
-    fn read_json(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_json(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use polars_lazy::frame::LazyFileListReader;
         use polars_lazy::prelude::LazyJsonLineReader;
 
@@ -558,12 +616,19 @@ impl PolarsTableFunctions {
             if args.len() > 1 { " (for options, use `read_ndjson`)" } else { "" }
         );
         let (name, paths) = self.get_file_paths_from_arg("read_json", &args[0])?;
-        let lf = LazyJsonLineReader::new_paths(paths.into()).finish()?;
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
+        let lf = LazyJsonLineReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
+            .finish()?;
         Ok((name, lf))
     }
 
     #[cfg(feature = "json")]
-    fn read_ndjson(&self, args: &[SQLFunctionArg]) -> PolarsResult<(String, LazyFrame)> {
+    fn read_ndjson(
+        &self,
+        args: &[SQLFunctionArg],
+        default_credential_provider: &Option<DefaultCredentialProvider>,
+    ) -> PolarsResult<(String, LazyFrame)> {
         use std::sync::Arc;
 
         use polars_lazy::frame::LazyFileListReader;
@@ -577,7 +642,9 @@ impl PolarsTableFunctions {
         )?;
         let (name, paths) = self.get_file_paths_from_arg("read_ndjson", path_arg)?;
 
+        let cloud_options = scan_cloud_options(default_credential_provider, &paths)?;
         let mut reader = LazyJsonLineReader::new_paths(paths.into())
+            .with_cloud_options(cloud_options)
             .with_schema(options.schema("schema")?.map(Arc::new))
             .with_schema_overwrite(options.schema("schema_overrides")?.map(Arc::new));
         if let Some(n) = options.nullable_positive_usize("infer_schema_length")? {
@@ -627,6 +694,37 @@ impl PolarsTableFunctions {
     }
 }
 
+/// The cloud options of a scan of `paths`.
+#[cfg_attr(
+    not(any(
+        feature = "csv",
+        feature = "parquet",
+        feature = "ipc",
+        feature = "json"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn scan_cloud_options(
+    default_credential_provider: &Option<DefaultCredentialProvider>,
+    paths: &[PlRefPath],
+) -> PolarsResult<Option<CloudOptions>> {
+    match default_credential_provider {
+        Some(provider) => provider.cloud_options_of_all(paths.iter()),
+        None => Ok(None),
+    }
+}
+
+/// The cloud options of `path`: none if the caller set no default provider.
+pub(crate) fn path_cloud_options(
+    default_credential_provider: &Option<DefaultCredentialProvider>,
+    path: &PlRefPath,
+) -> PolarsResult<Option<CloudOptions>> {
+    match default_credential_provider {
+        Some(provider) => provider.cloud_options(path),
+        None => Ok(None),
+    }
+}
+
 /// The path that a string literal gives.
 fn path_literal(expr: &SQLExpr) -> Option<PlRefPath> {
     match strip_nested(expr) {
@@ -638,12 +736,28 @@ fn path_literal(expr: &SQLExpr) -> Option<PlRefPath> {
     }
 }
 
+static READ_ICEBERG: AtomicBool = AtomicBool::new(false);
+
+/// Enable `read_iceberg`, which needs [`TableFormat::set_fns`].
+pub fn enable_read_iceberg() {
+    READ_ICEBERG.store(true, Ordering::Relaxed);
+}
+
+fn read_iceberg_enabled() -> bool {
+    READ_ICEBERG.load(Ordering::Relaxed) && TableFormat::Iceberg.can_open()
+}
+
 fn read_iceberg(
     function: &'static str,
     args: &[SQLFunctionArg],
     ctx: &SQLContext,
 ) -> PolarsResult<(String, LazyFrame)> {
-    let (arg, _) = TableFunctionOptions::parse(function, args, &[], READ_ICEBERG_EXCLUDED_OPTIONS)?;
+    let (arg, options) = TableFunctionOptions::parse(
+        function,
+        args,
+        READ_ICEBERG_OPTIONS,
+        READ_ICEBERG_EXCLUDED_OPTIONS,
+    )?;
     let path = match arg {
         SQLFunctionArg::Unnamed(SQLFunctionArgExpr::Expr(expr)) => path_literal(expr),
         _ => None,
@@ -670,8 +784,30 @@ fn read_iceberg(
         decode_file_uri_paths(&[path], false)[0].clone()
     };
     let path = expand_home_dir(path)?.to_absolute_path()?.into_owned();
-    let scan = DslBuilder::scan_table(ctx.iceberg_table(path)).build();
+    let version = iceberg_version(&options)?;
+    let scan = DslBuilder::scan_table(ctx.iceberg_table(path, version)).build();
     Ok((name, scan.into()))
+}
+
+/// The version that the options of `read_iceberg` select, as `scan_iceberg` in Python.
+fn iceberg_version(options: &TableFunctionOptions) -> PolarsResult<Option<TableVersion>> {
+    let snapshot_id = options.i64("snapshot_id")?;
+    let as_of = options.timestamp("as_of")?;
+    // A time is read on the main branch.
+    let r#ref = (options.string("ref")?).filter(|name| as_of.is_none() || name != "main");
+    Ok(match (snapshot_id, r#ref, as_of) {
+        (None, None, None) => None,
+        (Some(id), None, None) => Some(TableVersion::Snapshot(id)),
+        (None, Some(name), None) => Some(TableVersion::Ref(name)),
+        (None, None, Some(micros)) => Some(TableVersion::Timestamp(micros)),
+        (None, Some(_), Some(_)) => polars_bail!(
+            SQLInterface: "cannot combine `ref` with `as_of`: a time is read on the main branch only"
+        ),
+        (Some(_), r#ref, _) => polars_bail!(
+            SQLInterface: "cannot combine `snapshot_id` with `{}`",
+            if r#ref.is_some() { "ref" } else { "as_of" }
+        ),
+    })
 }
 
 /// The path with a leading `~` replaced by the home directory. The Python API does this before
@@ -855,20 +991,22 @@ const READ_IPC_EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     ("use_pyarrow", ""),
 ];
 
+/// Named options of `read_iceberg`: the version to read, as in Python's `scan_iceberg`.
+const READ_ICEBERG_OPTIONS: &[&str] = &["snapshot_id", "ref", "as_of"];
+
 /// Options of Python's `scan_iceberg` that `read_iceberg` does not accept, with what to do instead.
 const READ_ICEBERG_EXCLUDED_OPTIONS: &[(&str, &str)] = &[
     (
         "storage_options",
         "cloud credentials are read from the environment",
     ),
-    ("snapshot_id", "only the current snapshot can be read"),
     (
         "from_snapshot_id_exclusive",
-        "only the current snapshot can be read",
+        "incremental scans are not supported in SQL",
     ),
     (
         "to_snapshot_id_inclusive",
-        "only the current snapshot can be read",
+        "incremental scans are not supported in SQL",
     ),
     (
         "catalog",
@@ -890,7 +1028,7 @@ impl PolarsTableFunctions {
             PolarsTableFunctions::ReadNdjson => Some(READ_NDJSON_OPTIONS),
             #[cfg(feature = "json")]
             PolarsTableFunctions::ReadJson => None,
-            PolarsTableFunctions::ReadIceberg { .. } => None,
+            PolarsTableFunctions::ReadIceberg { .. } => Some(READ_ICEBERG_OPTIONS),
             PolarsTableFunctions::GenerateSeries | PolarsTableFunctions::Range => None,
         }
     }
@@ -911,7 +1049,7 @@ impl PolarsTableFunctions {
             "generate_series",
             "range",
         ];
-        if TableFormat::Iceberg.can_open() {
+        if read_iceberg_enabled() {
             keywords.extend(["read_iceberg", "iceberg_scan"]);
         }
         keywords

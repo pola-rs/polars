@@ -536,6 +536,73 @@ impl DataType {
         }
     }
 
+    /// The type of values of this type once rounded for a SQL cast to `to`, see `round_for_cast`
+    /// in polars-ops. `None` if they need no rounding.
+    pub fn round_for_cast_dtype(&self, to: &DataType) -> Option<DataType> {
+        match (self, to) {
+            #[cfg(feature = "dtype-decimal")]
+            (DataType::Decimal(_, from_scale), _) => {
+                let scale = match to {
+                    DataType::Decimal(_, scale) => *scale,
+                    to if to.is_integer() => 0,
+                    _ => return None,
+                };
+                let precision = polars_compute::decimal::DEC128_MAX_PREC;
+                (scale < *from_scale).then_some(DataType::Decimal(precision, scale))
+            },
+            (from, to) if from.is_float() && to.is_integer() => Some(from.clone()),
+            (from, to) if from.is_float() && to.is_decimal() => Some(to.clone()),
+            (DataType::List(from), DataType::List(to)) => {
+                Some(DataType::List(Box::new(from.round_for_cast_dtype(to)?)))
+            },
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(from, _), DataType::List(to)) => {
+                Some(DataType::List(Box::new(from.round_for_cast_dtype(to)?)))
+            },
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(from, width), DataType::Array(to, _)) => {
+                let inner = from.round_for_cast_dtype(to)?;
+                Some(DataType::Array(Box::new(inner), *width))
+            },
+            #[cfg(feature = "dtype-struct")]
+            (DataType::Struct(from), DataType::Struct(to)) => {
+                let mut fields = None;
+                for (name, dtype) in from.iter() {
+                    if let Some(rounded) =
+                        to.get(name).and_then(|to| dtype.round_for_cast_dtype(to))
+                    {
+                        fields
+                            .get_or_insert_with(|| Schema::clone(from))
+                            .set_dtype(name, rounded);
+                    }
+                }
+                Some(DataType::Struct(Arc::new(fields?)))
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::Map(from_key, from_value), DataType::Map(to_key, to_value)) => {
+                if from_key.round_for_cast_dtype(to_key).is_some() {
+                    // Rounded keys can be equal. The entries stay a list, so that the cast
+                    // checks all values before it merges those keys.
+                    from_key.matches_map_key_type(to_key).ok()?;
+                    return self
+                        .map_storage_dtype()?
+                        .round_for_cast_dtype(&to.map_storage_dtype()?);
+                }
+                let value = from_value.round_for_cast_dtype(to_value)?;
+                Some(DataType::Map(from_key.clone(), Box::new(value)))
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::Map(..), DataType::List(_)) => {
+                self.map_storage_dtype()?.round_for_cast_dtype(to)
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::List(_), DataType::Map(..)) => {
+                self.round_for_cast_dtype(&to.map_storage_dtype()?)
+            },
+            _ => None,
+        }
+    }
+
     /// Return whether the cast to `to` makes sense.
     ///
     /// If it `None`, we are not sure.
@@ -578,7 +645,9 @@ impl DataType {
             #[cfg(feature = "dtype-map")]
             (D::Map(from_key, from_value), D::Map(to_key, to_value)) => {
                 // Same key rule as `MapChunked::cast_with_options`.
-                from_key.matches_map_key_type(to_key).is_ok() && from_value.can_cast_to(to_value)?
+                (from_key.matches_map_key_type(to_key).is_ok()
+                    || from_key.equals_except_time_zones(to_key))
+                    && from_value.can_cast_to(to_value)?
             },
             #[cfg(feature = "dtype-map")]
             (from @ D::Map(_, _), D::List(to)) => {
@@ -1599,6 +1668,30 @@ impl DataType {
     /// are incompatible.
     pub fn matches_schema_type(&self, schema_type: &DataType) -> PolarsResult<bool> {
         self.matches_schema_type_impl(schema_type, false)
+    }
+
+    /// Whether the types differ at most in the time zones of their Datetimes.
+    pub fn equals_except_time_zones(&self, other: &DataType) -> bool {
+        match (self, other) {
+            (DataType::Datetime(l, _), DataType::Datetime(r, _)) => l == r,
+            (DataType::List(l), DataType::List(r)) => l.equals_except_time_zones(r),
+            #[cfg(feature = "dtype-array")]
+            (DataType::Array(l, l_width), DataType::Array(r, r_width)) => {
+                l_width == r_width && l.equals_except_time_zones(r)
+            },
+            #[cfg(feature = "dtype-struct")]
+            (DataType::Struct(l), DataType::Struct(r)) => {
+                l.len() == r.len()
+                    && l.iter_field_refs().zip(r.iter_field_refs()).all(|(l, r)| {
+                        l.name() == r.name() && l.dtype.equals_except_time_zones(r.dtype)
+                    })
+            },
+            #[cfg(feature = "dtype-map")]
+            (DataType::Map(l_key, l_value), DataType::Map(r_key, r_value)) => {
+                l_key.equals_except_time_zones(r_key) && l_value.equals_except_time_zones(r_value)
+            },
+            (l, r) => l == r,
+        }
     }
 
     /// Like [`DataType::matches_schema_type`] for the key of a Map being cast to the key

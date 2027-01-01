@@ -12,7 +12,6 @@ use polars_buffer::Buffer;
 use polars_core::prelude::{Column, DataType, Field, PlHashSet, Schema};
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
-use polars_io::cloud::CloudOptions;
 use polars_io_ext_ffi::common::ArrowArrayStream;
 use polars_io_ext_ffi::iceberg_v2::{
     ICEBERG_TYPE_KEY, Output, OutputHeader, Plugin, Request, path_to_open,
@@ -32,7 +31,7 @@ use crate::convert::{
 };
 use crate::host::{MetadataFile, call_plugin};
 use crate::metadata_cache::ScopedMetadataCache;
-use crate::{HostError, HostResult, LineageColumns, PLUGIN_NAME, ScanOptions};
+use crate::{HostError, HostResult, LineageColumns, PLUGIN_NAME, ScanOptions, StorageOptions};
 
 /// Reserved Iceberg field IDs of the row lineage metadata columns.
 const ROW_ID_FIELD_ID: &str = "2147483540";
@@ -45,45 +44,46 @@ pub(crate) fn scan(
     options: ScanOptions,
 ) -> HostResult<DslPlan> {
     let ScanOptions {
-        cloud_options,
+        storage,
         metadata_cache,
         cast_columns_policy,
+        metadata_file,
         name_mapping,
         row_lineage,
     } = options;
     let output = call_plugin(
         PLUGIN_NAME,
         request.v1.verbose,
-        cloud_options.clone(),
+        storage.clone(),
         metadata_cache,
-        name_mapping.metadata_file(),
+        metadata_file,
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;
-    let name_mapping = name_mapping.resolve()?;
     let scan = import_output(output, name_mapping.as_ref(), row_lineage)?;
     Ok(build_scan(
         scan,
-        cloud_options,
+        storage,
         cast_columns_policy,
         name_mapping,
     )?)
 }
 
-/// The schema of the table. Reads no manifest, unless its partition spec is unknown.
+/// The schema of the table. Reads only the metadata file.
 pub(crate) fn schema(
     plugin: &Plugin,
     mut request: Request,
-    cloud_options: Option<CloudOptions>,
+    storage: StorageOptions,
     metadata_cache: Option<ScopedMetadataCache>,
     metadata_file: Arc<MetadataFile>,
 ) -> HostResult<Schema> {
-    // No file matches it.
+    // No file matches it, and no column is needed.
     request.v1.row_filter = Some("false".to_owned());
+    request.v1.projection = Some(vec![]);
     let output = call_plugin(
         PLUGIN_NAME,
         request.v1.verbose,
-        cloud_options,
+        storage,
         metadata_cache,
         Some(metadata_file),
         // SAFETY: The host functions and the request are valid for the call.
@@ -97,12 +97,12 @@ pub(crate) fn schema(
 pub fn files_for_testing(
     plugin: &Plugin,
     request: &Request,
-    cloud_options: Option<CloudOptions>,
+    storage: StorageOptions,
 ) -> HostResult<polars_core::frame::DataFrame> {
     let output = call_plugin(
         PLUGIN_NAME,
         request.v1.verbose,
-        cloud_options,
+        storage,
         None,
         None,
         // SAFETY: The host functions and the request are valid for the call.

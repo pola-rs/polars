@@ -34,7 +34,7 @@ impl ToPythonConvertRegistry {
     /// Convert a Rust `DataFrame` to a Python `pl.DataFrame` object.
     pub fn df_to_wrapped_pydf(&self, df: &dyn Any) -> PyResult<Py<PyAny>> {
         static WRAP_DF: LazyLock<Py<PyAny>> = LazyLock::new(|| {
-            Python::attach(|py| {
+            crate::python_stack::attach(|py| {
                 py.import("polars._utils.wrap")
                     .unwrap()
                     .getattr("wrap_df")
@@ -45,7 +45,7 @@ impl ToPythonConvertRegistry {
 
         let pydf = (self.df)(df)?;
 
-        Python::attach(|py| WRAP_DF.call1(py, (pydf,)))
+        crate::python_stack::attach(|py| WRAP_DF.call1(py, (pydf,)))
     }
 }
 

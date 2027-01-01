@@ -127,16 +127,14 @@ use inner::ListNumericOpHelper;
 
 #[cfg(feature = "list_arithmetic")]
 mod inner {
+    use std::borrow::Cow;
+
     use either::Either;
-    use list_utils::with_match_pl_num_arith;
-    use num_traits::Zero;
     use polars_arrow::bitmap::Bitmap;
     use polars_arrow::compute::utils::combine_validities_and;
     use polars_arrow::offset::OffsetsBuffer;
-    use polars_compute::arithmetic::pl_num::PlNumArithmetic;
-    use polars_utils::float::IsFloat;
 
-    use super::super::list_utils::{BinaryOpApplyType, Broadcast, NumericOp};
+    use super::super::list_utils::{BinaryOpApplyType, Broadcast, LeafRange, repeat_row};
     use super::super::*;
 
     /// Utility to perform a binary operation between the primitive values of
@@ -419,27 +417,19 @@ mod inner {
             let output_dtype = self.output_dtype.clone();
             let output_len = self.output_len;
 
-            let prim_lhs = self
-                .data_lhs
-                .2
-                .get_leaf_array()
-                .cast(&self.output_primitive_dtype)?
-                .rechunk();
-            let prim_rhs = self
-                .data_rhs
-                .2
-                .get_leaf_array()
-                .cast(&self.output_primitive_dtype)?
-                .rechunk();
+            let leaf_array = |s: &Series| -> PolarsResult<Box<dyn Array>> {
+                let s = s
+                    .get_leaf_array()
+                    .cast(&self.output_primitive_dtype)?
+                    .rechunk();
+                debug_assert_eq!(s.dtype(), &self.output_primitive_dtype);
+                assert_eq!(s.chunks().len(), 1);
+                Ok(s.chunks()[0].clone())
+            };
+            let arr_lhs = leaf_array(&self.data_lhs.2)?;
+            let arr_rhs = leaf_array(&self.data_rhs.2)?;
 
-            debug_assert_eq!(prim_lhs.dtype(), prim_rhs.dtype());
-            let prim_dtype = prim_lhs.dtype();
-            debug_assert_eq!(prim_dtype, &self.output_primitive_dtype);
-
-            // Safety: Leaf dtypes have been checked to be numeric by `try_new()`
-            let out = with_match_physical_numeric_polars_type!(&prim_dtype, |$T| {
-                self._finish_impl::<$T>(prim_lhs, prim_rhs)
-            })?;
+            let out = self._finish_impl(arr_lhs, arr_rhs)?;
 
             debug_assert_eq!(out.dtype(), &output_dtype);
             assert_eq!(out.len(), output_len);
@@ -448,60 +438,23 @@ mod inner {
         }
 
         /// Internal use only - contains physical impls.
-        fn _finish_impl<T: PolarsNumericType>(
+        fn _finish_impl(
             &mut self,
-            prim_s_lhs: Series,
-            prim_s_rhs: Series,
-        ) -> PolarsResult<ListChunked>
-        where
-            T::Native: PlNumArithmetic,
-            PrimitiveArray<T::Native>:
-                polars_compute::comparisons::TotalEqKernel<Scalar = T::Native>,
-            T::Native: Zero + IsFloat,
-        {
-            #[inline(never)]
-            fn check_mismatch_pos(
-                mismatch_pos: usize,
-                offsets_lhs: &OffsetsBuffer<i64>,
-                offsets_rhs: &OffsetsBuffer<i64>,
-            ) -> PolarsResult<()> {
-                if mismatch_pos < offsets_lhs.len_proxy() {
-                    // RHS could be broadcasted
-                    let len_r = offsets_rhs.length_at(if offsets_rhs.len_proxy() == 1 {
-                        0
-                    } else {
-                        mismatch_pos
-                    });
-                    polars_bail!(
-                        ShapeMismatch:
-                        "list lengths differed at index {}: {} != {}",
-                        mismatch_pos,
-                        offsets_lhs.length_at(mismatch_pos), len_r
-                    )
-                }
-                Ok(())
-            }
-
-            let mut arr_lhs = {
-                let ca: &ChunkedArray<T> = prim_s_lhs.as_ref().as_ref();
-                assert_eq!(ca.chunks().len(), 1);
-                ca.downcast_get(0).unwrap().clone()
-            };
-
-            let mut arr_rhs = {
-                let ca: &ChunkedArray<T> = prim_s_rhs.as_ref().as_ref();
-                assert_eq!(ca.chunks().len(), 1);
-                ca.downcast_get(0).unwrap().clone()
-            };
+            mut arr_lhs: Box<dyn Array>,
+            mut arr_rhs: Box<dyn Array>,
+        ) -> PolarsResult<ListChunked> {
+            // Safety: Leaf dtypes have been checked to be numeric by `try_new()`
+            let prim_dtype = self.output_primitive_dtype.clone();
 
             match (&self.op_apply_type, &self.broadcast) {
                 // We skip for this because it dispatches to `ArithmeticKernel`, which handles the
                 // validities for us.
                 (BinaryOpApplyType::ListToPrimitive, Broadcast::Right) => {},
                 _ if self.list_to_prim_lhs.is_none() => {
-                    self.op.0.prepare_numeric_op_side_validities::<T>(
+                    self.op.0.prepare_numeric_op_side_validities(
                         &mut arr_lhs,
                         &mut arr_rhs,
+                        &prim_dtype,
                         self.swapped,
                     )
                 },
@@ -527,91 +480,38 @@ mod inner {
                     assert_eq!(offsets_lhs.len_proxy(), offsets_rhs.len_proxy());
 
                     // Output primitive (and optional validity) are aligned to the LHS input.
-                    let n_values = arr_lhs.len();
-                    let mut out_vec: Vec<T::Native> = Vec::with_capacity(n_values);
-                    let out_ptr: *mut T::Native = out_vec.as_mut_ptr();
+                    let apply_ranges = |ranges: &mut dyn Iterator<Item = LeafRange>| unsafe {
+                        self.op.0.apply_ranges(
+                            arr_lhs.as_ref(),
+                            arr_rhs.as_ref(),
+                            &prim_dtype,
+                            self.swapped,
+                            ranges,
+                        )
+                    };
 
-                    // Counter that stops being incremented at the first row position with mismatching
-                    // list lengths.
-                    let mut mismatch_pos = 0;
+                    let arr = if all_lengths_equal(offsets_lhs, offsets_rhs) {
+                        apply_ranges(&mut std::iter::once(LeafRange {
+                            lhs: *offsets_lhs.first() as usize,
+                            rhs: *offsets_rhs.first() as usize,
+                            len: offsets_lhs.range() as usize,
+                        }))
+                    } else {
+                        check_lengths(offsets_lhs, offsets_rhs, &self.outer_validity)?;
 
-                    with_match_pl_num_arith!(&self.op.0, self.swapped, |$OP| {
-                        for (i, ((lhs_start, lhs_len), (rhs_start, rhs_len))) in offsets_lhs
-                            .offset_and_length_iter()
-                            .zip(offsets_rhs.offset_and_length_iter())
-                            .enumerate()
-                        {
-                            if
-                                (mismatch_pos == i)
-                                & (
-                                    (lhs_len == rhs_len)
-                                    | unsafe { !self.outer_validity.get_bit_unchecked(i) }
-                                )
-                            {
-                                mismatch_pos += 1;
-                            }
-
-                            // Both sides are lists, we restrict the index to the min length to avoid
-                            // OOB memory access.
-                            let len: usize = lhs_len.min(rhs_len);
-
-                            for i in 0..len {
-                                let l_idx = i + lhs_start;
-                                let r_idx = i + rhs_start;
-
-                                let l = unsafe { arr_lhs.value_unchecked(l_idx) };
-                                let r = unsafe { arr_rhs.value_unchecked(r_idx) };
-                                let v = $OP(l, r);
-
-                                unsafe { out_ptr.add(l_idx).write(v) };
-                            }
-                        }
-                    });
-
-                    check_mismatch_pos(mismatch_pos, offsets_lhs, offsets_rhs)?;
-
-                    unsafe { out_vec.set_len(n_values) };
-
-                    /// Reduce monomorphization
-                    #[inline(never)]
-                    fn combine_validities_list_to_list_no_broadcast(
-                        offsets_lhs: &OffsetsBuffer<i64>,
-                        offsets_rhs: &OffsetsBuffer<i64>,
-                        validity_lhs: Option<&Bitmap>,
-                        validity_rhs: Option<&Bitmap>,
-                        len_lhs: usize,
-                    ) -> Option<Bitmap> {
-                        match (validity_lhs, validity_rhs) {
-                            (Some(l), Some(r)) => Some((l.clone().make_mut(), r)),
-                            (Some(v), None) => return Some(v.clone()),
-                            (None, Some(v)) => {
-                                Some((Bitmap::new_with_value(true, len_lhs).make_mut(), v))
-                            },
-                            (None, None) => None,
-                        }
-                        .map(|(mut validity_out, validity_rhs)| {
-                            for ((lhs_start, lhs_len), (rhs_start, rhs_len)) in offsets_lhs
+                        // Both sides are lists, we restrict the index to the min length to avoid
+                        // OOB memory access.
+                        apply_ranges(
+                            &mut offsets_lhs
                                 .offset_and_length_iter()
                                 .zip(offsets_rhs.offset_and_length_iter())
-                            {
-                                let len: usize = lhs_len.min(rhs_len);
-
-                                for i in 0..len {
-                                    let l_idx = i + lhs_start;
-                                    let r_idx = i + rhs_start;
-
-                                    let l_valid = unsafe { validity_out.get_unchecked(l_idx) };
-                                    let r_valid = unsafe { validity_rhs.get_bit_unchecked(r_idx) };
-                                    let is_valid = l_valid & r_valid;
-
-                                    // Size and alignment of validity vec are based on LHS.
-                                    unsafe { validity_out.set_unchecked(l_idx, is_valid) };
-                                }
-                            }
-
-                            validity_out.freeze()
-                        })
-                    }
+                                .map(|((lhs, lhs_len), (rhs, rhs_len))| LeafRange {
+                                    lhs,
+                                    rhs,
+                                    len: lhs_len.min(rhs_len),
+                                }),
+                        )
+                    };
 
                     let leaf_validity = combine_validities_list_to_list_no_broadcast(
                         offsets_lhs,
@@ -621,95 +521,60 @@ mod inner {
                         arr_lhs.len(),
                     );
 
-                    let arr =
-                        PrimitiveArray::<T::Native>::from_vec(out_vec).with_validity(leaf_validity);
+                    let arr = arr.with_validity(leaf_validity);
 
                     let (offsets, validities, _) = std::mem::take(&mut self.data_lhs);
                     assert_eq!(offsets.len(), 1);
 
-                    self.finish_offsets_and_validities(Box::new(arr), offsets, validities)
+                    self.finish_offsets_and_validities(arr, offsets, validities)
                 },
                 (BinaryOpApplyType::ListToList, Broadcast::Right) => {
                     let offsets_lhs = &self.data_lhs.0[0];
                     let offsets_rhs = &self.data_rhs.0[0];
 
-                    // Output primitive (and optional validity) are aligned to the LHS input.
-                    let n_values = arr_lhs.len();
-                    let mut out_vec: Vec<T::Native> = Vec::with_capacity(n_values);
-                    let out_ptr: *mut T::Native = out_vec.as_mut_ptr();
-
                     assert_eq!(offsets_rhs.len_proxy(), 1);
                     let rhs_start = *offsets_rhs.first() as usize;
                     let width = offsets_rhs.range() as usize;
 
-                    let mut mismatch_pos = 0;
+                    // Output primitive (and optional validity) are aligned to the LHS input.
+                    let apply_ranges =
+                        |arr_rhs: &dyn Array, ranges: &mut dyn Iterator<Item = LeafRange>| unsafe {
+                            self.op.0.apply_ranges(
+                                arr_lhs.as_ref(),
+                                arr_rhs,
+                                &prim_dtype,
+                                self.swapped,
+                                ranges,
+                            )
+                        };
 
-                    with_match_pl_num_arith!(&self.op.0, self.swapped, |$OP| {
-                        for (i, (lhs_start, lhs_len)) in offsets_lhs.offset_and_length_iter().enumerate() {
-                            if ((lhs_len == width) & (mismatch_pos == i))
-                                | unsafe { !self.outer_validity.get_bit_unchecked(i) }
-                            {
-                                mismatch_pos += 1;
-                            }
+                    let arr = if all_lengths_are(offsets_lhs, width) {
+                        let n_rows = offsets_lhs.len_proxy();
+                        let lhs_start = *offsets_lhs.first() as usize;
+                        let (arr_rhs, rhs_start, repeats) =
+                            repeat_row(arr_rhs.as_ref(), rhs_start, width, n_rows);
+                        apply_ranges(
+                            arr_rhs.as_ref(),
+                            &mut (0..n_rows).step_by(repeats).map(|row| LeafRange {
+                                lhs: lhs_start + row * width,
+                                rhs: rhs_start,
+                                len: repeats.min(n_rows - row) * width,
+                            }),
+                        )
+                    } else {
+                        check_lengths(offsets_lhs, offsets_rhs, &self.outer_validity)?;
 
-                            let len: usize = lhs_len.min(width);
-
-                            for i in 0..len {
-                                let l_idx = i + lhs_start;
-                                let r_idx = i + rhs_start;
-
-                                let l = unsafe { arr_lhs.value_unchecked(l_idx) };
-                                let r = unsafe { arr_rhs.value_unchecked(r_idx) };
-                                let v = $OP(l, r);
-
-                                unsafe {
-                                    out_ptr.add(l_idx).write(v);
+                        apply_ranges(
+                            arr_rhs.as_ref(),
+                            &mut offsets_lhs.offset_and_length_iter().map(|(lhs, lhs_len)| {
+                                LeafRange {
+                                    lhs,
+                                    rhs: rhs_start,
+                                    len: lhs_len.min(width),
                                 }
-                            }
-                        }
-                    });
-
-                    check_mismatch_pos(mismatch_pos, offsets_lhs, offsets_rhs)?;
-
-                    unsafe { out_vec.set_len(n_values) };
-
-                    #[inline(never)]
-                    fn combine_validities_list_to_list_broadcast_right(
-                        offsets_lhs: &OffsetsBuffer<i64>,
-                        validity_lhs: Option<&Bitmap>,
-                        validity_rhs: Option<&Bitmap>,
-                        len_lhs: usize,
-                        width: usize,
-                        rhs_start: usize,
-                    ) -> Option<Bitmap> {
-                        match (validity_lhs, validity_rhs) {
-                            (Some(l), Some(r)) => Some((l.clone().make_mut(), r)),
-                            (Some(v), None) => return Some(v.clone()),
-                            (None, Some(v)) => {
-                                Some((Bitmap::new_with_value(true, len_lhs).make_mut(), v))
-                            },
-                            (None, None) => None,
-                        }
-                        .map(|(mut validity_out, validity_rhs)| {
-                            for (lhs_start, lhs_len) in offsets_lhs.offset_and_length_iter() {
-                                let len: usize = lhs_len.min(width);
-
-                                for i in 0..len {
-                                    let l_idx = i + lhs_start;
-                                    let r_idx = i + rhs_start;
-
-                                    let l_valid = unsafe { validity_out.get_unchecked(l_idx) };
-                                    let r_valid = unsafe { validity_rhs.get_bit_unchecked(r_idx) };
-                                    let is_valid = l_valid & r_valid;
-
-                                    // Size and alignment of validity vec are based on LHS.
-                                    unsafe { validity_out.set_unchecked(l_idx, is_valid) };
-                                }
-                            }
-
-                            validity_out.freeze()
-                        })
-                    }
+                            }),
+                        )
+                    };
 
                     let leaf_validity = combine_validities_list_to_list_broadcast_right(
                         offsets_lhs,
@@ -720,13 +585,12 @@ mod inner {
                         rhs_start,
                     );
 
-                    let arr =
-                        PrimitiveArray::<T::Native>::from_vec(out_vec).with_validity(leaf_validity);
+                    let arr = arr.with_validity(leaf_validity);
 
                     let (offsets, validities, _) = std::mem::take(&mut self.data_lhs);
                     assert_eq!(offsets.len(), 1);
 
-                    self.finish_offsets_and_validities(Box::new(arr), offsets, validities)
+                    self.finish_offsets_and_validities(arr, offsets, validities)
                 },
                 (BinaryOpApplyType::ListToPrimitive, Broadcast::NoBroadcast)
                     if self.list_to_prim_lhs.is_none() =>
@@ -737,25 +601,15 @@ mod inner {
                     // * Primitive indexing starts from 0
                     // * Output is aligned to LHS array
 
-                    let n_values = arr_lhs.len();
-                    let mut out_vec = Vec::<T::Native>::with_capacity(n_values);
-                    let out_ptr = out_vec.as_mut_ptr();
-
-                    with_match_pl_num_arith!(&self.op.0, self.swapped, |$OP| {
-                        for (i, l_range) in OffsetsBuffer::<i64>::leaf_ranges_iter(offsets_lhs).enumerate()
-                        {
-                            let r = unsafe { arr_rhs.value_unchecked(i) };
-                            for l_idx in l_range {
-                                unsafe {
-                                    let l = arr_lhs.value_unchecked(l_idx);
-                                    let v = $OP(l, r);
-                                    out_ptr.add(l_idx).write(v);
-                                }
-                            }
-                        }
-                    });
-
-                    unsafe { out_vec.set_len(n_values) }
+                    let arr = unsafe {
+                        self.op.0.apply_row_values(
+                            arr_lhs.as_ref(),
+                            arr_rhs.as_ref(),
+                            &prim_dtype,
+                            self.swapped,
+                            &leaf_offsets(offsets_lhs),
+                        )
+                    };
 
                     let leaf_validity = combine_validities_list_to_primitive_no_broadcast(
                         offsets_lhs,
@@ -764,11 +618,10 @@ mod inner {
                         arr_lhs.len(),
                     );
 
-                    let arr =
-                        PrimitiveArray::<T::Native>::from_vec(out_vec).with_validity(leaf_validity);
+                    let arr = arr.with_validity(leaf_validity);
 
                     let (offsets, validities, _) = std::mem::take(&mut self.data_lhs);
-                    self.finish_offsets_and_validities(Box::new(arr), offsets, validities)
+                    self.finish_offsets_and_validities(arr, offsets, validities)
                 },
                 // If we are dispatched here, it means that the LHS array is a unique allocation created
                 // after a unit-length list column was broadcasted, so this codepath mutably stores the
@@ -776,34 +629,25 @@ mod inner {
                 (BinaryOpApplyType::ListToPrimitive, Broadcast::NoBroadcast) => {
                     let offsets_lhs = self.data_lhs.0.as_slice();
 
-                    let (mut arr, n_values) = Option::take(&mut self.list_to_prim_lhs).unwrap();
-                    let arr = arr
-                        .as_any_mut()
-                        .downcast_mut::<PrimitiveArray<T::Native>>()
-                        .unwrap();
-                    let mut arr_lhs = std::mem::take(arr);
+                    let (mut arr_lhs, n_values) = Option::take(&mut self.list_to_prim_lhs).unwrap();
+                    assert_eq!(arr_lhs.len(), n_values);
 
-                    self.op.0.prepare_numeric_op_side_validities::<T>(
+                    self.op.0.prepare_numeric_op_side_validities(
                         &mut arr_lhs,
                         &mut arr_rhs,
+                        &prim_dtype,
                         self.swapped,
                     );
 
-                    let arr_lhs_mut_slice = arr_lhs.get_mut_values().unwrap();
-                    assert_eq!(arr_lhs_mut_slice.len(), n_values);
-
-                    with_match_pl_num_arith!(&self.op.0, self.swapped, |$OP| {
-                        for (i, l_range) in OffsetsBuffer::<i64>::leaf_ranges_iter(offsets_lhs).enumerate()
-                        {
-                            let r = unsafe { arr_rhs.value_unchecked(i) };
-                            for l_idx in l_range {
-                                unsafe {
-                                    let l = arr_lhs_mut_slice.get_unchecked_mut(l_idx);
-                                    *l = $OP(*l, r);
-                                }
-                            }
-                        }
-                    });
+                    unsafe {
+                        self.op.0.apply_row_values_in_place(
+                            arr_lhs.as_mut(),
+                            arr_rhs.as_ref(),
+                            &prim_dtype,
+                            self.swapped,
+                            &leaf_offsets(offsets_lhs),
+                        )
+                    };
 
                     let leaf_validity = combine_validities_list_to_primitive_no_broadcast(
                         offsets_lhs,
@@ -815,33 +659,25 @@ mod inner {
                     let arr = arr_lhs.with_validity(leaf_validity);
 
                     let (offsets, validities, _) = std::mem::take(&mut self.data_lhs);
-                    self.finish_offsets_and_validities(Box::new(arr), offsets, validities)
+                    self.finish_offsets_and_validities(arr, offsets, validities)
                 },
                 (BinaryOpApplyType::ListToPrimitive, Broadcast::Right) => {
                     assert_eq!(arr_rhs.len(), 1);
 
-                    let Some(r) = (unsafe { arr_rhs.get_unchecked(0) }) else {
+                    let arr = if arr_rhs.is_valid(0) {
+                        self.op.0.apply_array_to_first_value(
+                            arr_lhs,
+                            arr_rhs.as_ref(),
+                            &prim_dtype,
+                            self.swapped,
+                        )
+                    } else {
                         // RHS is single primitive NULL, create the result by setting the leaf validity to all-NULL.
-                        let (offsets, validities, _) = std::mem::take(&mut self.data_lhs);
-                        return Ok(self.finish_offsets_and_validities(
-                            Box::new(
-                                arr_lhs.clone().with_validity(Some(Bitmap::new_with_value(
-                                    false,
-                                    arr_lhs.len(),
-                                ))),
-                            ),
-                            offsets,
-                            validities,
-                        ));
+                        arr_lhs.with_validity(Some(Bitmap::new_with_value(false, arr_lhs.len())))
                     };
-
-                    let arr = self
-                        .op
-                        .0
-                        .apply_array_to_scalar::<T>(arr_lhs, r, self.swapped);
                     let (offsets, validities, _) = std::mem::take(&mut self.data_lhs);
 
-                    self.finish_offsets_and_validities(Box::new(arr), offsets, validities)
+                    self.finish_offsets_and_validities(arr, offsets, validities)
                 },
                 v @ (BinaryOpApplyType::PrimitiveToList, Broadcast::Right)
                 | v @ (BinaryOpApplyType::ListToList, Broadcast::Left)
@@ -928,8 +764,142 @@ mod inner {
         }
     }
 
-    /// Used in 2 places, so it's outside here.
-    #[inline(never)]
+    const OFFSETS_PER_CHECK: usize = 1024;
+
+    /// Whether every row has the same length in both lists.
+    fn all_lengths_equal(lhs: &OffsetsBuffer<i64>, rhs: &OffsetsBuffer<i64>) -> bool {
+        let shift = lhs.first() - rhs.first();
+        lhs.as_slice()
+            .chunks(OFFSETS_PER_CHECK)
+            .zip(rhs.as_slice().chunks(OFFSETS_PER_CHECK))
+            .all(|(lhs, rhs)| {
+                lhs.iter()
+                    .zip(rhs)
+                    .fold(true, |equal, (l, r)| equal & (l - r == shift))
+            })
+    }
+
+    /// Whether every row has `width` values.
+    fn all_lengths_are(offsets: &OffsetsBuffer<i64>, width: usize) -> bool {
+        let (starts, ends) = (offsets.as_slice(), &offsets.as_slice()[1..]);
+        ends.chunks(OFFSETS_PER_CHECK)
+            .zip(starts.chunks(OFFSETS_PER_CHECK))
+            .all(|(ends, starts)| {
+                ends.iter().zip(starts).fold(true, |equal, (end, start)| {
+                    equal & (end - start == width as i64)
+                })
+            })
+    }
+
+    /// Returns an error if the lengths of a valid row differ. `offsets_rhs` may be of a single row
+    /// that is broadcast.
+    fn check_lengths(
+        offsets_lhs: &OffsetsBuffer<i64>,
+        offsets_rhs: &OffsetsBuffer<i64>,
+        outer_validity: &Bitmap,
+    ) -> PolarsResult<()> {
+        let is_broadcast = offsets_rhs.len_proxy() == 1;
+        for (i, is_valid) in outer_validity.iter().enumerate() {
+            let len_lhs = offsets_lhs.length_at(i);
+            let len_rhs = offsets_rhs.length_at(if is_broadcast { 0 } else { i });
+            polars_ensure!(
+                len_lhs == len_rhs || !is_valid,
+                ShapeMismatch:
+                "list lengths differed at index {}: {} != {}",
+                i, len_lhs, len_rhs
+            );
+        }
+        Ok(())
+    }
+
+    /// The offsets of the leaf values of every row.
+    fn leaf_offsets(offsets: &[OffsetsBuffer<i64>]) -> Cow<'_, [i64]> {
+        let [outer, inner @ ..] = offsets else {
+            unreachable!()
+        };
+        if inner.is_empty() {
+            return Cow::Borrowed(outer.as_slice());
+        }
+        let leaf_offset = |offset: &i64| {
+            inner
+                .iter()
+                .fold(*offset, |offset, inner| inner.as_slice()[offset as usize])
+        };
+        Cow::Owned(outer.iter().map(leaf_offset).collect())
+    }
+
+    fn combine_validities_list_to_list_no_broadcast(
+        offsets_lhs: &OffsetsBuffer<i64>,
+        offsets_rhs: &OffsetsBuffer<i64>,
+        validity_lhs: Option<&Bitmap>,
+        validity_rhs: Option<&Bitmap>,
+        len_lhs: usize,
+    ) -> Option<Bitmap> {
+        match (validity_lhs, validity_rhs) {
+            (Some(l), Some(r)) => Some((l.clone().make_mut(), r)),
+            (Some(v), None) => return Some(v.clone()),
+            (None, Some(v)) => Some((Bitmap::new_with_value(true, len_lhs).make_mut(), v)),
+            (None, None) => None,
+        }
+        .map(|(mut validity_out, validity_rhs)| {
+            for ((lhs_start, lhs_len), (rhs_start, rhs_len)) in offsets_lhs
+                .offset_and_length_iter()
+                .zip(offsets_rhs.offset_and_length_iter())
+            {
+                let len: usize = lhs_len.min(rhs_len);
+
+                for i in 0..len {
+                    let l_idx = i + lhs_start;
+                    let r_idx = i + rhs_start;
+
+                    let l_valid = unsafe { validity_out.get_unchecked(l_idx) };
+                    let r_valid = unsafe { validity_rhs.get_bit_unchecked(r_idx) };
+                    let is_valid = l_valid & r_valid;
+
+                    // Size and alignment of validity vec are based on LHS.
+                    unsafe { validity_out.set_unchecked(l_idx, is_valid) };
+                }
+            }
+
+            validity_out.freeze()
+        })
+    }
+
+    fn combine_validities_list_to_list_broadcast_right(
+        offsets_lhs: &OffsetsBuffer<i64>,
+        validity_lhs: Option<&Bitmap>,
+        validity_rhs: Option<&Bitmap>,
+        len_lhs: usize,
+        width: usize,
+        rhs_start: usize,
+    ) -> Option<Bitmap> {
+        match (validity_lhs, validity_rhs) {
+            (Some(l), Some(r)) => Some((l.clone().make_mut(), r)),
+            (Some(v), None) => return Some(v.clone()),
+            (None, Some(v)) => Some((Bitmap::new_with_value(true, len_lhs).make_mut(), v)),
+            (None, None) => None,
+        }
+        .map(|(mut validity_out, validity_rhs)| {
+            for (lhs_start, lhs_len) in offsets_lhs.offset_and_length_iter() {
+                let len: usize = lhs_len.min(width);
+
+                for i in 0..len {
+                    let l_idx = i + lhs_start;
+                    let r_idx = i + rhs_start;
+
+                    let l_valid = unsafe { validity_out.get_unchecked(l_idx) };
+                    let r_valid = unsafe { validity_rhs.get_bit_unchecked(r_idx) };
+                    let is_valid = l_valid & r_valid;
+
+                    // Size and alignment of validity vec are based on LHS.
+                    unsafe { validity_out.set_unchecked(l_idx, is_valid) };
+                }
+            }
+
+            validity_out.freeze()
+        })
+    }
+
     fn combine_validities_list_to_primitive_no_broadcast(
         offsets_lhs: &[OffsetsBuffer<i64>],
         validity_lhs: Option<&Bitmap>,

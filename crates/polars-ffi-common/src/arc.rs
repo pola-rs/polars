@@ -32,8 +32,8 @@ pub struct FfiWeak<T: FfiSafe> {
 ///   ignore. Updating the counts never changes them.
 ///
 /// Whoever brings bits 0 to 61 of `strong` to zero drops the value. `weak` counts the `FfiWeak`s,
-/// plus one that is released after the value is dropped, and `u64::MAX` in `weak` is reserved for
-/// locking out new `FfiWeak`s.
+/// plus one that is released after the value is dropped. To check that an `FfiArc` is the only
+/// reference, `weak` is briefly changed from 1 to `u64::MAX`, and new `FfiWeak`s wait while it is.
 #[repr(C)]
 struct ArcHeader {
     strong: AtomicU64,
@@ -117,6 +117,19 @@ impl<T: FfiSafe> FfiArc<T> {
                 Err(current) => count = current,
             }
         }
+    }
+
+    /// Returns a mutable reference to the value if no other `FfiArc` or `FfiWeak` points to it.
+    pub fn get_mut(this: &mut Self) -> Option<&mut T> {
+        let header = header(&this.ptr);
+        // Locks out new `FfiWeak`s while checking that this is the only `FfiArc`.
+        header
+            .weak
+            .compare_exchange(1, WEAK_LOCKED, Acquire, Relaxed)
+            .ok()?;
+        let unique = (header.strong.load(Acquire) & !FLAGS_MASK) == 1;
+        header.weak.store(1, Release);
+        unique.then(|| unsafe { &mut *this.ptr.as_ptr() })
     }
 }
 

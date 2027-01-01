@@ -106,6 +106,26 @@ impl DecimalArithOp {
             Self::Div => "decimal_div",
         }
     }
+
+    /// The scale of the SQL result, given the `(precision, scale)` of the operands.
+    ///
+    /// A quotient has at least 16 decimals. A product is exact, unless an operand has that
+    /// many decimals and the digits may not fit. It then keeps the larger scale.
+    pub fn sql_scale(self, left: (usize, usize), right: (usize, usize)) -> usize {
+        const DIV_SCALE: usize = 16;
+        let ((p1, s1), (p2, s2)) = (left, right);
+        match self {
+            Self::Div => s1.max(DIV_SCALE),
+            Self::Mul => {
+                let max_scale = s1.max(s2);
+                if max_scale < DIV_SCALE || p1 + p2 <= polars_compute::decimal::DEC128_MAX_PREC {
+                    s1 + s2
+                } else {
+                    max_scale
+                }
+            },
+        }
+    }
 }
 
 #[cfg(feature = "dtype-decimal")]
@@ -323,6 +343,12 @@ pub enum FunctionExpr {
     #[cfg(feature = "log")]
     Log,
     #[cfg(feature = "log")]
+    Ln,
+    #[cfg(feature = "log")]
+    Log2,
+    #[cfg(feature = "log")]
+    Log10,
+    #[cfg(feature = "log")]
     Log1p,
     #[cfg(feature = "log")]
     Exp,
@@ -334,6 +360,11 @@ pub enum FunctionExpr {
     #[cfg(feature = "round_series")]
     Round {
         decimals: u32,
+        mode: RoundMode,
+    },
+    /// Rounds the first input to the number of decimals in the second.
+    #[cfg(feature = "round_series")]
+    RoundTo {
         mode: RoundMode,
     },
     /// Decimal arithmetic producing `Decimal(38, scale)`, with the result rounded half-even.
@@ -723,6 +754,12 @@ impl Hash for FunctionExpr {
             #[cfg(feature = "log")]
             Log => {},
             #[cfg(feature = "log")]
+            Ln => {},
+            #[cfg(feature = "log")]
+            Log2 => {},
+            #[cfg(feature = "log")]
+            Log10 => {},
+            #[cfg(feature = "log")]
             Log1p => {},
             #[cfg(feature = "log")]
             Exp => {},
@@ -736,6 +773,8 @@ impl Hash for FunctionExpr {
                 decimals.hash(state);
                 mode.hash(state);
             },
+            #[cfg(feature = "round_series")]
+            RoundTo { mode } => mode.hash(state),
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, scale } => {
                 op.hash(state);
@@ -1003,6 +1042,12 @@ impl Display for FunctionExpr {
             #[cfg(feature = "log")]
             Log => "log",
             #[cfg(feature = "log")]
+            Ln => "ln",
+            #[cfg(feature = "log")]
+            Log2 => "log2",
+            #[cfg(feature = "log")]
+            Log10 => "log10",
+            #[cfg(feature = "log")]
             Log1p => "log1p",
             #[cfg(feature = "log")]
             Exp => "exp",
@@ -1019,6 +1064,8 @@ impl Display for FunctionExpr {
             },
             #[cfg(feature = "round_series")]
             Round { .. } => "round",
+            #[cfg(feature = "round_series")]
+            RoundTo { .. } => "round_to",
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             Sql(func) => return Display::fmt(func, f),

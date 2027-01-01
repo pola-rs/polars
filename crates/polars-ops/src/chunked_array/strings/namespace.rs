@@ -80,8 +80,8 @@ pub fn regex_replacen_into<R: Replacer>(
 /// `.` would not match, its match runs from the match of the regex before the `.*$` (the head) to
 /// the end of the string. Finding the capture groups of the head is much cheaper than finding them
 /// over the whole match.
-struct MatchesToEnd {
-    head: Regex,
+pub(super) struct MatchesToEnd {
+    pub(super) head: Regex,
     dot_matches_newline: bool,
 }
 
@@ -92,7 +92,7 @@ thread_local! {
 
 impl MatchesToEnd {
     /// Like `parse`, but cached per thread, including patterns that cannot use the fast path.
-    fn cached(pat: &str, reg: &Regex) -> Option<Arc<Self>> {
+    pub(super) fn cached(pat: &str, reg: &Regex) -> Option<Arc<Self>> {
         LOCAL_MATCHES_TO_END_CACHE.with_borrow_mut(|cache| {
             cache
                 .get_or_insert_with(pat, |pat| Self::parse(pat, reg).map(Arc::new))
@@ -149,6 +149,11 @@ impl MatchesToEnd {
             head,
             dot_matches_newline,
         })
+    }
+
+    /// Whether the `.*$` matches `rest`, the string after the match of the head.
+    pub(super) fn matches_rest(&self, rest: &str) -> bool {
+        self.dot_matches_newline || memchr::memchr(b'\n', rest.as_bytes()).is_none()
     }
 
     /// Whether the replacement `val` reads the whole match, as `$0`, which ends at the end of the

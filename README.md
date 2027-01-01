@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://pola.rs">
+  <a href="https://polars.io">
     <img src="https://raw.githubusercontent.com/pola-rs/polars-static/master/banner/polars_github_banner.svg" alt="Polars logo">
   </a>
 </h1>
@@ -24,7 +24,7 @@
 
 <p align="center">
   <b>Documentation</b>:
-  <a href="https://docs.pola.rs/api/python/stable/reference/index.html">Python</a>
+  <a href="https://docs.polars.io/api/python/stable/reference/index.html">Python</a>
   -
   <a href="https://docs.rs/polars/latest/polars/">Rust</a>
   -
@@ -32,14 +32,14 @@
   -
   <a href="https://pola-rs.github.io/r-polars/index.html">R</a>
   -
-  <a href="https://docs.pola.rs/api/python/stable/reference/sql/index.html">SQL</a>
+  <a href="https://docs.polars.io/api/python/stable/reference/sql/index.html">SQL</a>
   |
   <b>Agents</b>:
   <a href="https://github.com/polars-inc/skills/tree/main/polars">Skill</a>
   -
-  <a href="https://docs.pola.rs/user-guide/misc/polars_llms/">MCP</a>
+  <a href="https://docs.polars.io/user-guide/misc/polars_llms/">MCP</a>
   |
-  <a href="https://docs.pola.rs/">User guide</a>
+  <a href="https://docs.polars.io/">User guide</a>
   |
   <a href="https://discord.gg/4UfP5cfBE7">Discord</a>
 </p>
@@ -54,13 +54,13 @@ fast, easy to use and expressive. Key features are:
 - **Spill to disk**: Operations that exceed available RAM can spill to disk
 - **Expressive API**: compose complex queries with powerful expressions
 - **Extensible**: extend Polars natively with custom code through
-  [I/O and Expression plugins](https://docs.pola.rs/user-guide/plugins/)
+  [I/O and Expression plugins](https://docs.polars.io/user-guide/plugins/)
 - **GPU support**: optionally accelerate queries on NVIDIA GPUs
 - **Interoperable**: uses the
   [Apache Arrow Columnar Format](https://arrow.apache.org/docs/format/Columnar.html) for zero-copy
   data sharing
 
-To learn more, read the [user guide](https://docs.pola.rs/) or install this
+To learn more, read the [user guide](https://docs.polars.io/) or install this
 [skill](https://github.com/polars-inc/skills/tree/main/skills/polars) in your coding agent.
 
 ## Polars in action
@@ -120,13 +120,12 @@ df = (
 )
 ```
 
-Read more in the [SQL user guide](https://docs.pola.rs/user-guide/sql/intro/).
+Read more in the [SQL user guide](https://docs.polars.io/user-guide/sql/intro/).
 
 ## Performance
 
 Polars is very fast. In fact, it is one of the best performing query engines available, for both
-DataFrame and SQL workloads. See the [PDS-H benchmarks](https://www.pola.rs/benchmarks.html)
-results.
+DataFrame and SQL workloads. See the [PDS-H benchmarks](https://polars.io/benchmarks/) results.
 
 ## Installation
 
@@ -138,7 +137,7 @@ Install the latest Polars version with:
 pip install polars
 ```
 
-See the [User Guide](https://docs.pola.rs/user-guide/installation/#feature-flags) for more details
+See the [User Guide](https://docs.polars.io/user-guide/installation/#feature-flags) for more details
 on optional dependencies
 
 <details>
@@ -171,13 +170,13 @@ named `polars`, so you can `pip install polars` and `import polars`.
 
 </details>
 
-Check the [Installation guide](https://docs.pola.rs/user-guide/installation/) for more advanced
+Check the [Installation guide](https://docs.polars.io/user-guide/installation/) for more advanced
 installations. For example when you expect more than 2^32 (~4.2 billion) rows, run on an old CPU
 (e.g. dating from before 2011), or on an `x86-64` build of Python on Apple Silicon under Rosetta.
 
 ## Contributing
 
-Want to contribute? Read our [contributing guide](https://docs.pola.rs/development/contributing/)
+Want to contribute? Read our [contributing guide](https://docs.polars.io/development/contributing/)
 and check the issue tracker for accepted issues.
 
 Contributors new to the codebase can look for the `good first issue` label to get familiar with the
@@ -188,7 +187,7 @@ You can [join the Polars Discord server](https://discord.gg/4UfP5cfBE7) for any 
 ## Distributed Polars
 
 Running into hardware limitations executing your queries? Read how you can
-[horizontally scale your Polars query on a cluster](https://docs.nanook.pola.rs/).
+[horizontally scale your Polars query on a cluster](https://docs.nanook.polars.io/).
 
 ## License
 

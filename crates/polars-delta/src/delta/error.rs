@@ -117,6 +117,9 @@ fn kind(error: &KernelError) -> FfiErrorKind {
         KernelError::MissingProtocol
         | KernelError::MissingMetadata
         | KernelError::MissingMetadataAndProtocol
+        | KernelError::InvalidProtocol(_)
+        | KernelError::InvalidLogSegment(_)
+        | KernelError::InvalidColumnMappingMode(_)
         | KernelError::Arrow(ArrowError::JsonError(_))
         | KernelError::MalformedJson(_) => FfiErrorKind::INVALID_ARGUMENT,
         KernelError::LogHistory(err) => match err.as_ref() {
@@ -124,13 +127,19 @@ fn kind(error: &KernelError) -> FfiErrorKind {
                 source: Some(source),
                 ..
             } => kind(source),
-            _ => FfiErrorKind::INVALID_OPERATION,
+            LogHistoryError::TimestampOutOfRange { .. }
+            | LogHistoryError::NoCommitsFound { .. } => FfiErrorKind::NOT_IMPLEMENTED,
+            _ => FfiErrorKind::OTHER,
         },
-        KernelError::Unsupported(_)
-        | KernelError::InvalidProtocol(_)
-        | KernelError::InvalidLogSegment(_)
-        | KernelError::InvalidColumnMappingMode(_)
-        | KernelError::Schema(_) => FfiErrorKind::INVALID_OPERATION,
+        KernelError::Unsupported(_) => FfiErrorKind::NOT_IMPLEMENTED,
+        // Kernel wraps an unsupported type in the same variant as malformed schemas.
+        KernelError::Schema(message)
+            if message.starts_with("Unsupported Delta table type:")
+                || message.starts_with("Table schema is too deeply nested:") =>
+        {
+            FfiErrorKind::NOT_IMPLEMENTED
+        },
+        KernelError::Schema(_) => FfiErrorKind::INVALID_ARGUMENT,
         _ => FfiErrorKind::OTHER,
     }
 }
@@ -140,7 +149,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wrapped_refusal_is_final() {
+    fn invalid_protocol_and_wrapped_refusal_are_final() {
+        assert_eq!(
+            kind(&KernelError::invalid_protocol(
+                "invalid minimum reader version"
+            )),
+            FfiErrorKind::INVALID_ARGUMENT,
+        );
         for source in [
             KernelError::generic_err(RefusedRead::CrossOrigin),
             KernelError::ObjectStore(object_store::Error::Generic {
@@ -163,7 +178,7 @@ mod tests {
                 KernelError::unsupported("reader feature")
             )
             .kind(),
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::NOT_IMPLEMENTED,
         );
     }
 }

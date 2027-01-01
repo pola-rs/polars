@@ -74,7 +74,7 @@ impl IR {
             Join { options, .. } => options.options.exprs(),
 
             Sink { payload, .. } => match payload {
-                SinkTypeIR::Memory => Exprs::Empty,
+                SinkTypeIR::Memory { .. } => Exprs::Empty,
                 SinkTypeIR::Callback(_) => Exprs::Empty,
 
                 SinkTypeIR::File(_) => Exprs::Empty,
@@ -136,7 +136,7 @@ impl IR {
             Join { options, .. } => Arc::make_mut(options).options.exprs_mut(),
 
             Sink { payload, .. } => match payload {
-                SinkTypeIR::Memory => ExprsMut::Empty,
+                SinkTypeIR::Memory { .. } => ExprsMut::Empty,
                 SinkTypeIR::Callback(_) => ExprsMut::Empty,
 
                 SinkTypeIR::File(_) => ExprsMut::Empty,

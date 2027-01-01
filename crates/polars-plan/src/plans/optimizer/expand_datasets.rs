@@ -83,7 +83,7 @@ pub(super) fn expand_datasets(
 
                 match scan_type.as_ref() {
                     FileScanIR::Dataset { .. } => {
-                        let args = DatasetScanArgs::new(storage.get(key), expr_arena);
+                        let args = DatasetScanArgs::new(storage.get(key), expr_arena)?;
                         let ir = storage.take(key);
 
                         expansion_tasks.push(spawn_expansion(key, ir, args, context.clone()));
@@ -136,9 +136,9 @@ pub(super) enum EarlyExpansion {
     /// Expand the dataset scans that resolve to a native scan, so that join ordering
     /// sees their row counts and the statistics of their join keys and filtered columns.
     ///
-    /// Files are not skipped here. That is left to [`expand_datasets`], which runs after
-    /// projection pushdown and the runtime join filters. A scan that falls back to a
-    /// Python scan stays unexpanded, as that scan binds its projection when it is built.
+    /// Files are only skipped by what the provider is sent here; skipping by statistics is left
+    /// to [`expand_datasets`]. A scan that falls back to a Python scan stays unexpanded, as that
+    /// scan binds its projection when it is built.
     ForJoinOrder,
     /// Only give the dataset scans the statistics of their expansion, so that
     /// estimates can be made before the scans are expanded. The scans stay
@@ -290,7 +290,7 @@ fn expand_concurrently(
 
     for (node, columns) in scans {
         let ir = ir_arena.get(node).clone();
-        let mut args = DatasetScanArgs::new(&ir, expr_arena);
+        let mut args = DatasetScanArgs::new(&ir, expr_arena)?;
         args.request.statistics_columns = columns;
         args.derive_stats = true;
 
@@ -353,7 +353,12 @@ struct DatasetScanRequest {
     live_filter_columns: Option<Arc<[PlSmallStr]>>,
     /// Columns to load statistics for, in addition to `live_filter_columns`.
     statistics_columns: Option<Arc<[PlSmallStr]>>,
-    pyarrow_predicate: Option<String>,
+    /// The filter as the provider takes it: PyArrow code for Python, else the text of
+    /// [`TableFormat`](crate::dsl::TableFormat). Equal texts give equal expansions.
+    filter: Option<String>,
+    /// The filter as an Iceberg expression, for `scan_iceberg` with the plugin. If it falls back
+    /// to PyIceberg, that uses `filter`.
+    table_filter: Option<String>,
 }
 
 impl DatasetScanRequest {
@@ -369,7 +374,8 @@ impl DatasetScanRequest {
             && self.limit == other.limit
             && self.projection == other.projection
             && self.live_filter_columns == other.live_filter_columns
-            && self.pyarrow_predicate == other.pyarrow_predicate
+            && self.filter == other.filter
+            && self.table_filter == other.table_filter
     }
 }
 
@@ -381,15 +387,18 @@ struct DatasetScanArgs {
 }
 
 impl DatasetScanArgs {
-    fn new(scan_ir: &IR, expr_arena: &Arena<AExpr>) -> Self {
+    fn new(scan_ir: &IR, expr_arena: &Arena<AExpr>) -> PolarsResult<Self> {
         let IR::Scan {
             unified_scan_args,
-            #[cfg(feature = "python")]
+            scan_type,
             file_info,
             predicate,
             ..
         } = scan_ir
         else {
+            unreachable!()
+        };
+        let FileScanIR::Dataset { dataset, .. } = scan_type.as_ref() else {
             unreachable!()
         };
 
@@ -440,39 +449,54 @@ impl DatasetScanArgs {
             out
         });
 
-        #[cfg(not(feature = "python"))]
-        let pyarrow_predicate = None;
-        #[cfg(feature = "python")]
-        let pyarrow_predicate: Option<String> = if !unified_scan_args.has_row_index_or_slice()
-            && let Some(predicate) = &predicate
-        {
-            use crate::plans::aexpr::MintermIter;
-            use crate::plans::python::pyarrow::predicate_to_pa;
-
-            // Convert minterms independently, can allow conversion to partially succeed if there are unsupported expressions
-            let parts: Vec<String> = MintermIter::new(predicate.node(), expr_arena)
-                .filter_map(|node| predicate_to_pa(node, expr_arena, &file_info.schema))
-                .collect();
-            match parts.len() {
-                0 => None,
-                1 => Some(parts.into_iter().next().unwrap()),
-                _ => Some(format!("({})", parts.join(" & "))),
-            }
-        } else {
-            None
+        let predicate = predicate
+            .as_ref()
+            .filter(|_| !unified_scan_args.has_row_index_or_slice());
+        let table_filter = match (dataset, predicate) {
+            #[cfg(feature = "python")]
+            (Dataset::Python(provider), Some(predicate)) => provider
+                .pruning_filter()?
+                .and_then(|filter| filter(predicate.node(), expr_arena, &file_info.schema)),
+            _ => None,
         };
+        let filter = predicate.and_then(|predicate| match dataset {
+            Dataset::Table(table) => {
+                table
+                    .format()
+                    .pruning_filter(predicate.node(), expr_arena, &file_info.schema)
+            },
+            #[cfg(feature = "python")]
+            Dataset::Python(_) => pyarrow_filter(predicate.node(), expr_arena, &file_info.schema),
+        });
 
-        DatasetScanArgs {
+        Ok(DatasetScanArgs {
             request: DatasetScanRequest {
                 limit,
                 projection,
                 live_filter_columns,
                 statistics_columns: None,
-                pyarrow_predicate,
+                filter,
+                table_filter,
             },
             row_index_in_live_filter,
             derive_stats: false,
-        }
+        })
+    }
+}
+
+/// PyArrow code for the parts of an `AND` that can be converted.
+#[cfg(feature = "python")]
+fn pyarrow_filter(filter: Node, expr_arena: &Arena<AExpr>, schema: &Schema) -> Option<String> {
+    use crate::plans::aexpr::MintermIter;
+    use crate::plans::python::pyarrow::predicate_to_pa;
+
+    let parts: Vec<String> = MintermIter::new(filter, expr_arena)
+        .filter_map(|node| predicate_to_pa(node, expr_arena, schema))
+        .collect();
+    match parts.len() {
+        0 => None,
+        1 => Some(parts.into_iter().next().unwrap()),
+        _ => Some(format!("({})", parts.join(" & "))),
     }
 }
 
@@ -910,6 +934,7 @@ fn to_dataset_scan(
 ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
     match dataset {
         Dataset::Table(table) => {
+            table.open()?.on_scan()?;
             // An open table never changes.
             if existing_resolved_version_key.is_some() {
                 return Ok(None);
@@ -917,6 +942,7 @@ fn to_dataset_scan(
             let request = ScanRequest {
                 limit: request.limit,
                 projection: request.projection.as_deref(),
+                filter: request.filter.as_deref(),
                 filter_columns: request.live_filter_columns.as_deref(),
                 statistics_columns: request.statistics_columns.as_deref(),
             };
@@ -930,7 +956,8 @@ fn to_dataset_scan(
             request.projection.as_deref(),
             request.live_filter_columns.as_deref(),
             request.statistics_columns.as_deref(),
-            request.pyarrow_predicate.as_deref(),
+            request.filter.as_deref(),
+            request.table_filter.as_deref(),
             &context.py_scan_resolve_threadpool,
         ),
     }
@@ -1108,7 +1135,8 @@ impl Debug for ExpandedDataset {
                     projection,
                     live_filter_columns,
                     statistics_columns,
-                    pyarrow_predicate,
+                    filter,
+                    table_filter,
                 },
             expanded_dsl,
 
@@ -1126,7 +1154,7 @@ impl Debug for ExpandedDataset {
                 Ok(v) => v.to_string(),
                 Err(e) => e.to_string(),
             },
-            pyarrow_predicate: if pyarrow_predicate.is_some() {
+            filter: if filter.is_some() || table_filter.is_some() {
                 "Some(<redacted>)"
             } else {
                 "None"
@@ -1158,7 +1186,7 @@ impl Debug for ExpandedDataset {
                 pub projection: &'a Option<Arc<[PlSmallStr]>>,
                 pub live_filter_columns: &'a Option<Arc<[PlSmallStr]>>,
                 pub statistics_columns: &'a Option<Arc<[PlSmallStr]>>,
-                pub pyarrow_predicate: &'static str,
+                pub filter: &'static str,
                 pub expanded_dsl: &'a str,
 
                 #[cfg(feature = "python")]

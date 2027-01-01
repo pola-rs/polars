@@ -784,7 +784,9 @@ class Series(metaclass=_Meta):
             assert f is not None
             return self._from_pyseries(f(td))
 
-        elif self.dtype in [Categorical, Enum] and not isinstance(other, Series):
+        elif isinstance(self.dtype, (Categorical, Enum)) and not is_sequence(
+            other, include_series=True
+        ):
             other = Series([other])
 
         elif isinstance(other, date) and self.dtype == Date:
@@ -1586,7 +1588,7 @@ class Series(metaclass=_Meta):
                 # Generalized ufuncs will operate on the whole array, so
                 # missing data can corrupt the results.
                 if self.has_nulls():
-                    msg = "can't pass a Series with missing data to a generalized ufunc, as it might give unexpected results. See https://docs.pola.rs/user-guide/expressions/missing-data/ for suggestions on how to remove or fill in missing data."
+                    msg = "can't pass a Series with missing data to a generalized ufunc, as it might give unexpected results. See https://docs.polars.io/user-guide/expressions/missing-data/ for suggestions on how to remove or fill in missing data."
                     raise ComputeError(msg)
                 # If the input and output are the same size, e.g. "(n)->(n)" we
                 # can allocate ourselves and save a copy. If they're different,
@@ -1857,9 +1859,19 @@ class Series(metaclass=_Meta):
         """
         return self._s.all(ignore_nulls=ignore_nulls)
 
-    def log(self, base: float | Series = math.e) -> Series:
+    def log(self, base: float | Series | None = None) -> Series:
         """
         Compute the logarithm to a given base.
+
+        Parameters
+        ----------
+        base
+            Given base. If `None` (default), compute the natural logarithm (base e).
+
+        See Also
+        --------
+        log2 : Compute the base 2 logarithm, more accurately than `log(2)`.
+        log10 : Compute the base 10 logarithm, more accurately than `log(10)`.
 
         Examples
         --------
@@ -1915,6 +1927,23 @@ class Series(metaclass=_Meta):
             1.0
             4.0
             9.0
+        ]
+        """
+
+    def log2(self) -> Series:
+        """
+        Compute the base 2 logarithm of the input array, element-wise.
+
+        Examples
+        --------
+        >>> s = pl.Series([1, 2, 4])
+        >>> s.log2()
+        shape: (3,)
+        Series: '' [f64]
+        [
+            0.0
+            1.0
+            2.0
         ]
         """
 

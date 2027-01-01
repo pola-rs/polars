@@ -223,19 +223,7 @@ impl SQLFunctionVisitor<'_> {
                 };
                 (expr, Vec::new(), order_keys)
             },
-            FrameShape::Empty => {
-                // NULL typed as the aggregate over the partition, which every type supports
-                let empty = match aggregate {
-                    Aggregate::Count(_) | Aggregate::CountRows => lit(0i64),
-                    _ => Expr::Literal(LiteralValue::untyped_null()),
-                };
-                let typed = aggregate.whole(false);
-                (
-                    when(lit(false)).then(typed).otherwise(empty),
-                    Vec::new(),
-                    order_keys,
-                )
-            },
+            FrameShape::Empty => (aggregate.over_no_rows(), Vec::new(), order_keys),
             FrameShape::Range { start, end } => {
                 let expr = self.range_aggregate(&aggregate, start, end, &order_keys)?;
                 (expr, Vec::new(), order_keys)
@@ -660,6 +648,21 @@ impl Aggregate {
         }
     }
 
+    /// The aggregate over an empty set of rows.
+    fn over_no_rows(self) -> Expr {
+        let no_rows = |value: Expr| value.head(Some(0));
+        match self {
+            Aggregate::Avg(value) => Aggregate::Avg(no_rows(value)),
+            Aggregate::Count(value) => Aggregate::Count(no_rows(value)),
+            // Named as `len()`.
+            Aggregate::CountRows => Aggregate::Count(no_rows(lit(true).alias("len"))),
+            Aggregate::Max(value) => Aggregate::Max(no_rows(value)),
+            Aggregate::Min(value) => Aggregate::Min(no_rows(value)),
+            Aggregate::Sum(value) => Aggregate::Sum(no_rows(value)),
+        }
+        .whole(false)
+    }
+
     /// The aggregate over the rows up to each row, or from each row if `reverse`.
     fn running(&self, reverse: bool) -> Expr {
         // The running value is NULL where the value is NULL; take it from the row before (or
@@ -964,8 +967,8 @@ fn last_peer_index(keys: &[Expr]) -> Expr {
     let (row_index, n) = window_row_index();
     when(is_last_peer(keys, &row_index, &n))
         .then(row_index)
-        .otherwise(n - lit(1i64))
-        .cum_min(true)
+        .otherwise(Expr::Literal(LiteralValue::untyped_null()))
+        .fill_null_with_strategy(FillNullStrategy::Backward(None))
 }
 
 /// The index of the first peer of each row, in the sorted window.
@@ -973,8 +976,8 @@ fn first_peer_index(keys: &[Expr]) -> Expr {
     let (row_index, _) = window_row_index();
     when(is_first_peer(keys, &row_index))
         .then(row_index)
-        .otherwise(lit(0i64))
-        .cum_max(false)
+        .otherwise(Expr::Literal(LiteralValue::untyped_null()))
+        .fill_null_with_strategy(FillNullStrategy::Forward(None))
 }
 
 /// `expr` at the last peer of each row, in the sorted window.

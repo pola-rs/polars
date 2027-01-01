@@ -36,7 +36,7 @@ impl PySeries {
 
         let return_dtype = return_dtype.map(|dt| dt.0);
 
-        Python::attach(|py| {
+        polars_utils::python_stack::attach(|py| {
             let s = match &return_dtype {
                 #[cfg(feature = "object")]
                 Some(DataType::Object(_)) => {

@@ -984,6 +984,8 @@ struct WaiterQueue {
     /// Lock-free mirror of parked.len(): read by the fast path (anti-barge),
     /// the population coupling, and telemetry.
     depth: AtomicU64,
+    /// Starts the wake tick, which stops while nobody waits.
+    wake: tokio::sync::Notify,
 }
 
 impl WaiterQueue {
@@ -992,6 +994,7 @@ impl WaiterQueue {
         let mut q = self.parked.lock().unwrap();
         q.push_back(tx);
         self.depth.store(q.len() as u64, Relaxed);
+        self.wake.notify_one();
         rx
     }
 
@@ -1044,7 +1047,7 @@ impl Pacer {
             admitted_total,
             denied: AtomicU64::new(0),
         });
-        Self::spawn_wake_tick(Arc::downgrade(&pacer));
+        Self::spawn_wake_tick(Arc::downgrade(&pacer), pacer.queue.clone());
         pacer
     }
 
@@ -1096,11 +1099,14 @@ impl Pacer {
     /// The single timer in the design. Each tick: while waiters exist AND the
     /// bucket yields a token, hand grants to the FIFO head. Weak handle so a
     /// dropped pacer (store rebuild) tears its tick down with it.
-    fn spawn_wake_tick(gate: std::sync::Weak<Self>) {
+    fn spawn_wake_tick(gate: std::sync::Weak<Self>, queue: Arc<WaiterQueue>) {
         ASYNC.spawn(async move {
             let mut tick = tokio::time::interval(HTTP_RATE_LIMIT_WAKE_TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                if queue.depth() == 0 {
+                    queue.wake.notified().await;
+                }
                 tick.tick().await;
                 let Some(g) = gate.upgrade() else { return };
 
@@ -1116,6 +1122,13 @@ impl Pacer {
                 }
             }
         });
+    }
+}
+
+impl Drop for Pacer {
+    fn drop(&mut self) {
+        // Ends the wake tick.
+        self.queue.wake.notify_one();
     }
 }
 

@@ -2575,6 +2575,185 @@ def test_delta_length_byte_array_prefiltering(df: pl.DataFrame) -> None:
     assert_frame_equal(result, df.filter(expr))
 
 
+def _assert_delta_matches_reference(
+    tbl: pa.Table,
+    leaf: str = "x",
+    expected: pl.DataFrame | None = None,
+    *,
+    predicate: pl.Expr | None = None,
+    offset: int = 37,
+    prefix: int = 1_234,
+) -> None:
+    def scan(encoding: str) -> pl.LazyFrame:
+        f = io.BytesIO()
+        pq.write_table(
+            tbl,
+            f,
+            compression="none",
+            use_dictionary=False,
+            column_encoding={"k": "PLAIN", leaf: encoding},
+            store_decimal_as_integer=True,
+            # ensure pages are split within row groups
+            data_page_size=512,
+            row_group_size=700,
+            write_batch_size=64,
+        )
+        return pl.scan_parquet(f.getvalue(), parallel="prefiltered")
+
+    delta = scan("DELTA_BINARY_PACKED")
+    reference = expected.lazy() if expected is not None else scan("PLAIN")
+    queries: list[Callable[[pl.LazyFrame], pl.LazyFrame]] = [
+        lambda lf: lf,
+        lambda lf: lf.head(prefix),
+        lambda lf: lf.slice(offset, 1_000),
+        lambda lf: lf.filter(pl.col("k") % 3 == 0),
+    ]
+    if predicate is not None:
+        queries.append(lambda lf: lf.filter(predicate))
+
+    for query in queries:
+        for engine in ("in-memory", "streaming"):
+            assert_frame_equal(
+                query(delta).collect(engine=engine),
+                query(reference).collect(engine=engine),
+            )
+
+
+@pytest.mark.parametrize(
+    ("dtype", "low", "high"),
+    [
+        (pa.int8(), -(2**7), 2**7 - 1),
+        (pa.int16(), -(2**15), 2**15 - 1),
+        (pa.int32(), -(2**31), 2**31 - 1),
+        (pa.int64(), -(2**63), 2**63 - 1),
+        (pa.uint8(), 0, 2**8 - 1),
+        (pa.uint16(), 0, 2**16 - 1),
+        (pa.uint32(), 0, 2**32 - 1),
+        (pa.uint64(), 0, 2**64 - 1),
+        (pa.date32(), -(10**6), 10**6),
+        (pa.date64(), -(10**11), 10**11),
+        (pa.timestamp("us"), -(2**55), 2**55),
+        (pa.decimal128(9, 2), -(10**7) + 1, 10**7 - 1),
+        (pa.decimal128(18, 3), -(10**15) + 1, 10**15 - 1),
+    ],
+)
+@pytest.mark.parametrize("null_probability", [0.0, 0.2])
+def test_delta_binary_packed_read(
+    dtype: pa.DataType, low: int, high: int, null_probability: float
+) -> None:
+    n = 2_000
+    rng = np.random.default_rng(0)
+
+    # Values over the full range give wrapping deltas and bit widths up to the
+    # full width; the two runs have constant deltas (bit width 0 miniblocks).
+    values = rng.integers(low, high, n, dtype=np.uint64 if high > 2**63 else np.int64)
+    values[500:700] = low + np.arange(200, dtype=values.dtype)
+    values[1000:1200] = high - np.arange(200, dtype=values.dtype)
+
+    x = pa.array(values, mask=rng.random(n) < null_probability)
+    if dtype == pa.date32():
+        x = x.cast(pa.int32())
+    elif pa.types.is_decimal(dtype):
+        # pyarrow only casts integers to decimals that hold every integer.
+        x = x.cast(pa.decimal128(38, dtype.scale))
+
+    # Without nulls the column is required.
+    field = pa.field("x", dtype, nullable=null_probability > 0)
+    tbl = pa.table({"k": np.arange(n), "x": x.cast(dtype)})
+    tbl = tbl.cast(tbl.schema.set(1, field))
+
+    x_sorted = pl.Series(tbl["x"]).sort()
+    median = pl.lit(x_sorted[n // 2], dtype=x_sorted.dtype)
+    _assert_delta_matches_reference(tbl, predicate=pl.col("x") > median)
+
+
+@pytest.mark.parametrize("dtype", [pl.Int32, pl.Int64])
+@pytest.mark.parametrize("step", [0, 1, -7, 2**20])
+@pytest.mark.parametrize("null_probability", [0.0, 0.2])
+def test_delta_binary_packed_constant_deltas(
+    dtype: pl.DataType, step: int, null_probability: float
+) -> None:
+    n = 2_000
+    rng = np.random.default_rng(0)
+    info = np.iinfo(np.int32 if dtype == pl.Int32 else np.int64)
+
+    # Every miniblock has bit width 0, and the values wrap around after 100 steps.
+    start = info.max - 100 * step if step > 0 else info.min - 100 * step
+    valid = rng.random(n) >= null_probability
+    with np.errstate(over="ignore"):
+        values = (start + step * (np.cumsum(valid) - 1)).astype(info.dtype)
+
+    x = pl.Series(values).set(pl.Series(~valid), None)
+    df = pl.DataFrame({"k": np.arange(n), "x": x})
+    _assert_delta_matches_reference(
+        df.to_arrow(),
+        expected=df,
+        offset=150,
+        prefix=77,
+        predicate=pl.col("x") > values[n // 2],
+    )
+
+
+@pytest.mark.parametrize("nested", ["list", "struct"])
+@pytest.mark.parametrize("null_probability", [0.0, 0.2])
+def test_delta_binary_packed_nested(nested: str, null_probability: float) -> None:
+    n = 2_000
+    rng = np.random.default_rng(0)
+    if nested == "list":
+        offsets = np.concatenate([[0], np.cumsum(rng.integers(0, 6, n))])
+        num_items = int(offsets[-1])
+        items = pa.array(
+            rng.integers(-(2**62), 2**62, num_items),
+            mask=rng.random(num_items) < null_probability,
+        )
+        mask = pa.array(rng.random(n) < null_probability)
+        x = pa.ListArray.from_arrays(pa.array(offsets, pa.int32()), items, mask=mask)
+        leaf = "x.list.element"
+    else:
+        a = pa.array(
+            rng.integers(-(2**62), 2**62, n), mask=rng.random(n) < null_probability
+        )
+        mask = pa.array(rng.random(n) < null_probability)
+        x = pa.StructArray.from_arrays([a], names=["a"], mask=mask)
+        leaf = "x.a"
+
+    _assert_delta_matches_reference(pa.table({"k": np.arange(n), "x": x}), leaf)
+
+
+def test_delta_binary_packed_required_leaf_in_nullable_struct() -> None:
+    n = 2_000
+    # Null structs only on the first page: the leaf has no validity on later pages.
+    a = pa.array(np.random.default_rng(0).integers(-(2**62), 2**62, n))
+    mask = pa.array([i < 50 and i % 3 == 0 for i in range(n)])
+    x = pa.StructArray.from_arrays(
+        [a], fields=[pa.field("a", pa.int64(), nullable=False)], mask=mask
+    )
+    _assert_delta_matches_reference(pa.table({"k": np.arange(n), "x": x}), "x.a")
+
+
+def test_delta_binary_packed_short_page_raises() -> None:
+    f = io.BytesIO()
+    pq.write_table(
+        pa.table({"x": pa.array(range(100), pa.int64())}),
+        f,
+        compression="none",
+        use_dictionary=False,
+        column_encoding={"x": "DELTA_BINARY_PACKED"},
+        write_statistics=False,
+    )
+    # The page header says 100 values; make its delta header say 50.
+    data = bytearray(f.getvalue())
+    delta_header = bytes([0x80, 0x02, 0x04, 100])  # 256 values per block, 4 miniblocks
+    assert data.count(delta_header) == 1
+
+    data[data.index(delta_header) + 3] = 50
+    with pytest.raises(
+        pl.exceptions.ComputeError,
+        match="expected at least 100 values in delta-encoded page, found 50",
+    ):
+        pl.read_parquet(bytes(data))
+
+
 def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
     rows = 10
     ts = [None if i == 1 else i for i in range(rows)]
@@ -2590,7 +2769,6 @@ def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
         data_page_size=1,
         write_batch_size=5,
     )
-
     f.seek(0)
     result = (
         pl.scan_parquet(f, parallel="prefiltered")
@@ -2865,6 +3043,29 @@ def test_staged_prefiltering_orders_by_selectivity(
 
     assert 'Predicate passes: [["q"], ["s"], ["a"]]' in capture
     assert_frame_equal(result, df.filter(expr))
+
+
+def test_staged_prefiltering_order_shared_by_files(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Each file has one row group, so the second file uses the order of the first.
+    df = pl.DataFrame({"a": [0, 1] * 8, "q": [0, 1, 2, 3] * 4})
+    f = io.BytesIO()
+    df.write_parquet(f)
+    files = [f.getvalue()] * 2
+
+    expr = (pl.col("a") == 0) & (pl.col("q") == 0)
+    lf = pl.scan_parquet(files, parallel="prefiltered", use_statistics=False)
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_VERBOSE", "1")
+        cx.setenv("POLARS_ROW_GROUP_PREFETCH_SIZE", "1")
+        capfd.readouterr()
+        result = lf.filter(expr).collect(engine="streaming")
+        capture = capfd.readouterr().err
+
+    assert capture.count("Predicate passes:") == 1
+    assert_frame_equal(result, pl.concat([df.filter(expr)] * 2))
 
 
 def test_staged_prefiltering_nested_column() -> None:
@@ -7744,6 +7945,123 @@ def test_is_in_null_needle_page_without_validity(
     assert (
         pl.scan_parquet(path).filter(only_null).collect(engine="streaming").height == 0
     )
+
+
+@pytest.mark.parametrize(
+    "encoding", [None, "PLAIN", "DELTA_BINARY_PACKED", "DELTA_LENGTH_BYTE_ARRAY"]
+)
+@pytest.mark.parametrize("compression", ["none", "snappy"])
+def test_v2_page_header_claims_no_nulls(
+    encoding: str | None,
+    compression: str,
+) -> None:
+    # The definition levels place the values, so they decide which rows are null when
+    # a V2 page header claims there are none.
+    is_string = encoding == "DELTA_LENGTH_BYTE_ARRAY"
+    values = [f"s{i}" for i in range(1000)] if is_string else list(range(1000))
+    absent = "" if is_string else -1
+    x = [None if i % 20 == 0 else v for i, v in enumerate(values)]
+    table = pa.table({"idx": pa.array(range(1000), pa.int32()), "x": x})
+    # `num_values` 1000, `num_nulls` 50, `num_rows` 1000
+    header = b"\x15\xd0\x0f\x15\x64\x15\xd0\x0f"
+    patched = _write_patched_page(
+        table,
+        header,
+        header[:4] + b"\x00" + header[5:],
+        compression=compression,
+        use_dictionary=encoding is None,
+        column_encoding={"x": encoding} if encoding not in (None, "PLAIN") else None,
+    )
+
+    expected = pl.DataFrame(table)
+    assert_frame_equal(pl.read_parquet(patched), expected)
+    scan = pl.scan_parquet(patched)
+    assert_frame_equal(scan.head(5).collect(), expected.head(5))
+    assert_frame_equal(scan.slice(10, 6).collect(), expected.slice(10, 6))
+    mask = pl.col("idx") % 3 == 0
+    assert_frame_equal(
+        pl.scan_parquet(patched, parallel="prefiltered").filter(mask).collect(),
+        expected.filter(mask),
+    )
+    # Predicates skip pages without nulls, which need the levels to show none.
+    for pred in (
+        pl.col("x").is_null(),
+        pl.col("x").is_null() | (pl.col("x") == absent),
+    ):
+        assert_frame_equal(scan.filter(pred).collect(), expected.filter(pred))
+
+
+@pytest.mark.may_fail_lazy_schema
+@pytest.mark.parametrize("data_page_version", ["1.0", "2.0"])
+def test_all_valid_bitpacked_definition_levels(data_page_version: str) -> None:
+    values = [bytes([x]) for x in range(8)]
+    # This keeps the `BinaryOffset` decoder, which panics on any validity bitmap, so a
+    # bitmap left on an all-valid page fails the test.
+    schema = pa.schema(
+        [pa.field("x", pa.large_binary(), metadata={"pl": "maintain_type"})]
+    )
+    patched = _write_patched_page(
+        pa.table({"x": values}, schema=schema),
+        b"\x10\x01",
+        b"\x03\xff",
+        data_page_version=data_page_version,
+    )
+    # The eight valid definition levels can be bit-packed instead of RLE-encoded.
+    assert pl.read_parquet(patched).to_arrow().column("x").to_pylist() == values
+    assert pl.scan_parquet(patched).filter(pl.col("x").is_null()).collect().is_empty()
+
+
+@pytest.mark.parametrize(
+    ("data_page_version", "def_len", "msg"),
+    [
+        ("2.0", 63, "levels of a V2 page are longer than the page"),
+        ("2.0", 0, "fewer definition levels than values"),
+        ("1.0", 0, "fewer definition levels than values"),
+    ],
+)
+def test_page_definition_levels_length_mismatch_raises(
+    data_page_version: str, def_len: int, msg: str
+) -> None:
+    if data_page_version == "2.0":
+        # `num_values` 4, `num_nulls` 0, `num_rows` 4, `encoding` PLAIN, and the
+        # zigzag-encoded length of the 2 bytes of definition levels
+        levels = b"\x15\x08\x15\x00\x15\x08\x15\x00\x15\x04"
+        patched = levels[:-1] + bytes([2 * def_len])
+    else:
+        # the 4-byte length of the definition levels, then their RLE run of 4 ones
+        levels = b"\x02\x00\x00\x00\x08\x01"
+        patched = def_len.to_bytes(4, "little") + levels[4:]
+    data = _write_patched_page(
+        pa.table({"x": [1, 2, 3, 4]}),
+        levels,
+        patched,
+        data_page_version=data_page_version,
+    )
+    scan = pl.scan_parquet(data)
+    for query in (scan, scan.filter(pl.col("x").is_null())):
+        with pytest.raises(pl.exceptions.ComputeError, match=msg):
+            query.collect()
+
+
+def _write_patched_page(
+    table: pa.Table, old: bytes, new: bytes, **options: Any
+) -> bytes:
+    buf = io.BytesIO()
+    pq.write_table(
+        table,
+        buf,
+        **{
+            "data_page_version": "2.0",
+            "compression": "none",
+            "use_dictionary": False,
+            "write_statistics": False,
+            **options,
+        },
+    )
+    data = buf.getvalue()
+    assert len(old) == len(new)
+    assert data.count(old) == 1
+    return data.replace(old, new)
 
 
 def _write_patched_parquet(

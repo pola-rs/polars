@@ -3,7 +3,9 @@
 //! The layout and meaning of a released type never change: a different layout is a new type.
 //! Contracts that use these types rely on this.
 
+mod alloc;
 mod arc;
+mod buffer;
 mod future;
 mod option;
 mod result;
@@ -22,6 +24,7 @@ use std::sync::atomic::{
 };
 
 pub use arc::{FfiArc, FfiWeak};
+pub use buffer::FfiBuffer;
 pub use future::FfiFuture;
 pub use option::FfiOption;
 pub use result::FfiResult;
@@ -48,6 +51,7 @@ unsafe impl FfiSafe for u16 {}
 unsafe impl FfiSafe for u32 {}
 unsafe impl FfiSafe for u64 {}
 unsafe impl FfiSafe for u128 {}
+unsafe impl FfiSafe for usize {}
 unsafe impl FfiSafe for i8 {}
 unsafe impl FfiSafe for i16 {}
 unsafe impl FfiSafe for i32 {}

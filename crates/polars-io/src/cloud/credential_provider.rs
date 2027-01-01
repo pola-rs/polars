@@ -30,6 +30,8 @@ pub enum PlCredentialProvider {
     /// Configuration for `credential_provider="auto"`. This is plain data, the provider is built
     /// from it by name on the side that executes the query.
     AutoInit(AutoInitConfig),
+    /// Credentials of another party, for one location. The environment is not used.
+    Vended(Arc<super::vended::VendedStorage>),
 }
 
 /// Inputs of an auto-initialized credential provider, extracted from `storage_options` and the
@@ -56,6 +58,43 @@ pub enum AutoInitConfig {
     GcpToken {
         token: PlSmallStr,
     },
+}
+
+impl AutoInitConfig {
+    /// The config Python's `credential_provider="auto"` builds for `path`, if AWS, Azure or GCS.
+    pub fn for_path(path: &str) -> Option<Self> {
+        let (scheme, after_scheme) = path.split_once("://")?;
+        match scheme {
+            "s3" | "s3a" => Some(Self::aws(None)),
+            #[cfg(feature = "aws")]
+            "http" | "https" => crate::path_utils::s3_virtual_hosted_parts(after_scheme)
+                .map(|(_, region, _)| Self::aws(Some(region.into()))),
+            "az" | "azure" | "adl" | "abfs" | "abfss" => {
+                // The account of `{container}@{account}.dfs.core.windows.net`.
+                let host = after_scheme.split('/').next().unwrap_or_default();
+                let storage_account = host
+                    .split_once('@')
+                    .and_then(|(_, rest)| rest.split(".dfs.core.windows.net").next())
+                    .filter(|account| !account.is_empty())
+                    .map(PlSmallStr::from);
+                Some(Self::Azure {
+                    tenant_id: None,
+                    storage_account,
+                })
+            },
+            "gs" | "gcs" | "gcp" => Some(Self::Gcp {}),
+            _ => None,
+        }
+    }
+
+    fn aws(region: Option<PlSmallStr>) -> Self {
+        Self::Aws {
+            profile_name: None,
+            region_name: None,
+            auto_init_unhandled_key: None,
+            storage_options: BTreeMap::from([(PlSmallStr::from_static("region"), region)]),
+        }
+    }
 }
 
 impl PlCredentialProvider {
@@ -105,6 +144,7 @@ impl PlCredentialProvider {
                 .try_into_initialized(clear_cached_credentials)?
                 .map(Self::Python)),
             Self::AutoInit(config) => config.try_into_initialized(clear_cached_credentials),
+            Self::Vended(_) => Ok(Some(self)),
         }
     }
 
@@ -116,6 +156,7 @@ impl PlCredentialProvider {
                 .to_vec()),
             #[cfg(feature = "python")]
             Self::Python(v) => v.stable_cache_key(),
+            Self::Vended(v) => Ok((Arc::as_ptr(v) as usize).to_ne_bytes().to_vec()),
             Self::AutoInit(config) => {
                 // Hashed, as the config can contain a token.
                 let json = serde_json::to_vec(config).map_err(to_compute_err)?;
@@ -164,6 +205,7 @@ impl AutoInitConfig {
     }
 }
 
+#[derive(Clone)]
 pub enum ObjectStoreCredential {
     #[cfg(feature = "aws")]
     Aws(Arc<object_store::aws::AwsCredential>),
@@ -197,7 +239,7 @@ impl ObjectStoreCredential {
     }
 
     #[cfg(feature = "aws")]
-    fn unwrap_aws(self) -> Arc<object_store::aws::AwsCredential> {
+    pub(super) fn unwrap_aws(self) -> Arc<object_store::aws::AwsCredential> {
         let Self::Aws(v) = self else {
             self.panic_type_mismatch("aws");
             unreachable!()
@@ -206,7 +248,7 @@ impl ObjectStoreCredential {
     }
 
     #[cfg(feature = "azure")]
-    fn unwrap_azure(self) -> Arc<object_store::azure::AzureCredential> {
+    pub(super) fn unwrap_azure(self) -> Arc<object_store::azure::AzureCredential> {
         let Self::Azure(v) = self else {
             self.panic_type_mismatch("azure");
             unreachable!()
@@ -215,7 +257,7 @@ impl ObjectStoreCredential {
     }
 
     #[cfg(feature = "gcp")]
-    fn unwrap_gcp(self) -> Arc<object_store::gcp::GcpCredential> {
+    pub(super) fn unwrap_gcp(self) -> Arc<object_store::gcp::GcpCredential> {
         let Self::Gcp(v) = self else {
             self.panic_type_mismatch("gcp");
             unreachable!()
@@ -253,6 +295,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_aws_provider(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 
@@ -263,6 +306,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_azure_provider(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 
@@ -273,6 +317,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.into_gcp_provider(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 
@@ -282,6 +327,7 @@ impl IntoCredentialProvider for PlCredentialProvider {
             #[cfg(feature = "python")]
             Self::Python(v) => v.storage_update_options(),
             Self::AutoInit(_) => unreachable!("auto-init credential provider was not initialized"),
+            Self::Vended(_) => unreachable!("vended storage builds its own store"),
         }
     }
 }
@@ -521,12 +567,17 @@ impl serde::Serialize for PlCredentialProvider {
         use serde::ser::Error;
 
         let v = match self {
-            Self::Function(_) => {
+            Self::Function(_) | Self::Vended(_) => {
                 return Err(S::Error::custom(format!("cannot serialize {self:?}")));
             },
             #[cfg(feature = "python")]
             Self::Python(PythonCredentialProvider::Builder(v)) => {
-                SerializedCredentialProvider::Builder(v.clone())
+                match PythonCredentialProvider::serialization_auto_init_config(v)
+                    .map_err(S::Error::custom)?
+                {
+                    Some(config) => SerializedCredentialProvider::AutoInit(config),
+                    None => SerializedCredentialProvider::Builder(v.clone()),
+                }
             },
             #[cfg(feature = "python")]
             Self::Python(PythonCredentialProvider::Provider(v)) => {
@@ -667,9 +718,9 @@ mod python_impl {
     use polars_utils::pl_str::PlSmallStr;
     use polars_utils::python_function::PythonObject;
     use pyo3::exceptions::PyValueError;
+    use pyo3::intern;
     use pyo3::pybacked::PyBackedStr;
     use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods};
-    use pyo3::{Python, intern};
 
     use super::{AutoInitConfig, IntoCredentialProvider};
 
@@ -682,6 +733,24 @@ mod python_impl {
     }
 
     impl PythonCredentialProvider {
+        #[cfg(feature = "serde")]
+        pub(super) fn serialization_auto_init_config(
+            builder: &PythonObject,
+        ) -> PolarsResult<Option<AutoInitConfig>> {
+            let config = polars_utils::python_stack::attach(|py| {
+                let Some(method) = builder
+                    .bind(py)
+                    .getattr_opt(intern!(py, "_serialization_auto_init_config_json"))?
+                else {
+                    return pyo3::PyResult::Ok(None);
+                };
+                method.call0()?.extract::<Option<PyBackedStr>>()
+            })?;
+            config
+                .map(|json| serde_json::from_str(&json).map_err(to_compute_err))
+                .transpose()
+        }
+
         /// Builds the Python credential provider for an auto-init config, using the Python
         /// that executes the query. Returns `None` if it could not be auto-initialized.
         pub(super) fn build_auto_init(
@@ -690,7 +759,7 @@ mod python_impl {
         ) -> PolarsResult<Option<Self>> {
             let config_json = serde_json::to_string(config).map_err(to_compute_err)?;
 
-            let opt_initialized_py_object = Python::attach(|py| {
+            let opt_initialized_py_object = polars_utils::python_stack::attach(|py| {
                 let v = py
                     .import(intern!(py, "polars.io.cloud.credential_provider._builder"))?
                     .call_method1(
@@ -718,7 +787,7 @@ mod python_impl {
         ) -> PolarsResult<Option<Self>> {
             match self {
                 Self::Builder(py_object) => {
-                    let opt_initialized_py_object = Python::attach(|py| {
+                    let opt_initialized_py_object = polars_utils::python_stack::attach(|py| {
                         let build_fn =
                             py_object.getattr(py, intern!(py, "build_credential_provider"))?;
 
@@ -766,10 +835,13 @@ mod python_impl {
                 Self::Builder(obj) | Self::Provider(obj) => obj,
             };
             let err = |e| {
-                polars_err!(ComputeError:
-                "failed to extract stable_cache_key: {e}")
+                // The text comes from Python.
+                polars_utils::python_stack::attach(|_| {
+                    polars_err!(ComputeError:
+                    "failed to extract stable_cache_key: {e}")
+                })
             };
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 obj.call_method0(py, "stable_cache_key")
                     .and_then(|r| r.extract::<Vec<u8>>(py))
             })
@@ -797,7 +869,7 @@ mod python_impl {
                         token: None,
                     };
 
-                    let expiry = Python::attach(|py| {
+                    let expiry = polars_utils::python_stack::attach(|py| {
                         let v = func.0.call0(py)?.into_bound(py);
                         let (storage_options, expiry) =
                             v.extract::<(pyo3::Bound<'_, PyDict>, Option<u64>)>()?;
@@ -874,7 +946,7 @@ mod python_impl {
                     static VALID_KEYS_MSG: &str =
                         "valid configuration keys are: ('account_key', 'bearer_token', 'sas_token')";
 
-                    let expiry = Python::attach(|py| {
+                    let expiry = polars_utils::python_stack::attach(|py| {
                         let v = func.0.call0(py)?.into_bound(py);
                         let (storage_options, expiry) =
                             v.extract::<(pyo3::Bound<'_, PyDict>, Option<u64>)>()?;
@@ -980,7 +1052,7 @@ mod python_impl {
                         bearer: String::new(),
                     };
 
-                    let expiry = Python::attach(|py| {
+                    let expiry = polars_utils::python_stack::attach(|py| {
                         let v = func.0.call0(py)?.into_bound(py);
                         let (storage_options, expiry) =
                             v.extract::<(pyo3::Bound<'_, PyDict>, Option<u64>)>()?;
@@ -1021,7 +1093,7 @@ mod python_impl {
         fn storage_update_options(&self) -> PolarsResult<Vec<(PlSmallStr, PlSmallStr)>> {
             let py_object = self.unwrap_as_provider_ref();
 
-            Python::attach(|py| {
+            polars_utils::python_stack::attach(|py| {
                 py_object
                     .getattr(py, "_storage_update_options")
                     .map_or(Ok(vec![]), |f| {

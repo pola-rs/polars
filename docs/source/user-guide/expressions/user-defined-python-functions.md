@@ -10,9 +10,9 @@ party library or apply your black box function to data in Polars.
 
 In this part of the documentation we'll be using two APIs that allows you to do this:
 
-- [:material-api: `map_elements`](https://docs.pola.rs/py-polars/html/reference/expressions/api/polars.Expr.map_elements.html):
+- [:material-api: `map_elements`](https://docs.polars.io/py-polars/html/reference/expressions/api/polars.Expr.map_elements.html):
   Call a function separately on each value in the `Series`.
-- [:material-api: `map_batches`](https://docs.pola.rs/py-polars/html/reference/expressions/api/polars.Expr.map_batches.html):
+- [:material-api: `map_batches`](https://docs.polars.io/py-polars/html/reference/expressions/api/polars.Expr.map_batches.html):
   Always passes the full `Series` to the function.
 
 ## Processing individual values with `map_elements()`
@@ -122,7 +122,7 @@ clear what exactly should happen with the missing values.
 Therefore, when calling generalized ufuncs such as Numba functions decorated with `@guvectorize`,
 Polars will raise an error if you try to pass in a `Series` with missing data. How do you get rid of
 missing data? Either [fill it in](missing-data.md) or
-[drop it](https://docs.pola.rs/py-polars/html/reference/dataframe/api/polars.DataFrame.drop_nulls.html)
+[drop it](https://docs.polars.io/py-polars/html/reference/dataframe/api/polars.DataFrame.drop_nulls.html)
 before calling your custom function.
 
 ## Combining multiple column values
@@ -141,7 +141,7 @@ columns into a `Struct`, and then the function can extract the columns back out:
 
 Passing the full `Series` to the user-defined function has a cost: it may use a lot of memory, as
 its contents are copied into a NumPy array. You can use the `is_elementwise=True` argument to
-[:material-api: `map_batches`](https://docs.pola.rs/py-polars/html/reference/expressions/api/polars.Expr.map_batches.html)
+[:material-api: `map_batches`](https://docs.polars.io/py-polars/html/reference/expressions/api/polars.Expr.map_batches.html)
 to stream results into the function, which means it might not get all values at once.
 
 !!! note
@@ -176,5 +176,5 @@ Rust types map as follows:
 - `Vec<tp>` -> `List[tp]` (where the inner type is inferred with the same rules)
 
 You can pass a `return_dtype` argument to
-[:material-api: `map_batches`](https://docs.pola.rs/py-polars/html/reference/expressions/api/polars.Expr.map_batches.html)
+[:material-api: `map_batches`](https://docs.polars.io/py-polars/html/reference/expressions/api/polars.Expr.map_batches.html)
 if you want to override the inferred type.

@@ -1,14 +1,13 @@
 use std::borrow::Cow;
 
-use num_traits::{NumCast, Zero};
+use num_traits::{AsPrimitive, Zero};
 use polars_arrow::array::PrimitiveArray;
 #[cfg(feature = "dtype-decimal")]
-use polars_compute::decimal::{DEC128_MAX_PREC, dec128_fits};
+use polars_compute::decimal::Dec128Sum;
 use polars_compute::float_sum::FloatSum;
 use polars_core::error::constants::LENGTH_LIMIT_MSG;
 use polars_core::prelude::sum_output_dtype;
-use polars_core::with_match_physical_numeric_polars_type;
-use polars_utils::float::IsFloat;
+use polars_core::with_match_physical_integer_polars_type;
 use polars_utils::index::{idxsize_to_u64, idxsize_try_from};
 
 use super::*;
@@ -35,8 +34,24 @@ pub fn new_sum_reduction(
 
     Ok(match dtype {
         Boolean => new_reduction(dtype, BoolSumReducer, null_on_empty),
-        _ if dtype.is_primitive_numeric() => {
-            with_match_physical_numeric_polars_type!(dtype.to_physical(), |$T| {
+        #[cfg(feature = "dtype-f16")]
+        Float16 => new_reduction(
+            dtype,
+            FloatSumReducer::<Float16Type>(PhantomData),
+            null_on_empty,
+        ),
+        Float32 => new_reduction(
+            dtype,
+            FloatSumReducer::<Float32Type>(PhantomData),
+            null_on_empty,
+        ),
+        Float64 => new_reduction(
+            dtype,
+            FloatSumReducer::<Float64Type>(PhantomData),
+            null_on_empty,
+        ),
+        _ if dtype.is_integer() => {
+            with_match_physical_integer_polars_type!(dtype.to_physical(), |$T| {
                 new_reduction(dtype, NumSumReducer::<$T>(PhantomData), null_on_empty)
             })
         },
@@ -71,8 +86,7 @@ impl<T> Clone for NumSumReducer<T> {
 impl<T> Reducer for NumSumReducer<T>
 where
     T: PolarsNumericType,
-    <T as PolarsNumericType>::Native: SumCast + FloatSum<f64>,
-    ChunkedArray<T>: ChunkAgg<T::Native>,
+    <T as PolarsNumericType>::Native: SumCast,
 {
     type Dtype = T;
     type Value = <T::Native as SumCast>::Sum;
@@ -98,38 +112,17 @@ where
     }
 
     fn reduce_ca(&self, v: &mut Self::Value, ca: &ChunkedArray<Self::Dtype>, _seq_id: u64) {
-        if T::Native::is_float() {
-            *v += ChunkAgg::sum(ca).map(Into::into).unwrap_or(Zero::zero());
-        } else {
-            for arr in ca.downcast_iter() {
-                if arr.has_nulls() {
-                    for x in arr.iter() {
-                        *v += x.copied().map(Into::into).unwrap_or(Zero::zero());
-                    }
-                } else {
-                    for x in arr.values_iter().copied() {
-                        *v += x.into();
-                    }
+        for arr in ca.downcast_iter() {
+            if arr.has_nulls() {
+                for x in arr.iter() {
+                    *v += x.copied().map(Into::into).unwrap_or(Zero::zero());
+                }
+            } else {
+                for x in arr.values_iter().copied() {
+                    *v += x.into();
                 }
             }
         }
-    }
-
-    #[inline(always)]
-    unsafe fn reduce_range(
-        &self,
-        v: &mut Self::Value,
-        arr: &PrimitiveArray<T::Native>,
-        start: usize,
-        len: usize,
-        seq_id: u64,
-    ) -> bool {
-        if !T::Native::is_f64() {
-            return unsafe { reduce_range_per_row(self, v, arr, start, len, seq_id) };
-        }
-        let (sum, num_valid) = unsafe { float_sum_range(arr, start, len) };
-        *v += <Self::Value as NumCast>::from(sum).unwrap();
-        num_valid > 0
     }
 
     fn finish(
@@ -149,86 +142,56 @@ where
     }
 }
 
-/// Sums Decimal128 values with overflow checking. `i128::MIN` marks a group
-/// whose sum overflowed i128. Whether a sum fits 38 digits is only checked on
-/// `finish()`, which raises a `ComputeError` if it doesn't.
-#[cfg(feature = "dtype-decimal")]
-const DECIMAL_SUM_OVERFLOW: i128 = i128::MIN;
-
-/// Tests the sentinel on the high word only, which no valid decimal has.
-#[cfg(feature = "dtype-decimal")]
-#[inline(always)]
-fn is_sum_overflow(x: i128) -> bool {
-    (x >> 64) as i64 == i64::MIN
+/// Sums float values in f64, rounding to the input type on `finish()`.
+struct FloatSumReducer<T>(PhantomData<T>);
+impl<T> Clone for FloatSumReducer<T> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
 }
 
-#[cfg(feature = "dtype-decimal")]
-#[derive(Clone)]
-struct DecimalSumReducer;
-
-#[cfg(feature = "dtype-decimal")]
-#[inline(always)]
-fn add(a: i128, b: i128) -> i128 {
-    a.checked_add(b).unwrap_or(DECIMAL_SUM_OVERFLOW)
-}
-
-#[cfg(feature = "dtype-decimal")]
-impl Reducer for DecimalSumReducer {
-    type Dtype = Int128Type;
-    type Value = i128;
+impl<T> Reducer for FloatSumReducer<T>
+where
+    T: PolarsNumericType,
+    T::Native: FloatSum<f64> + AsPrimitive<f64>,
+    f64: AsPrimitive<T::Native>,
+    ChunkedArray<T>: ChunkAgg<T::Native>,
+{
+    type Dtype = T;
+    type Value = f64;
     const ORDER_INDEPENDENT: bool = true;
 
     #[inline(always)]
     fn init(&self) -> Self::Value {
-        0
-    }
-
-    fn cast_series<'a>(&self, s: &'a Series) -> Cow<'a, Series> {
-        s.to_physical_repr()
+        0.0
     }
 
     #[inline(always)]
     fn combine(&self, a: &mut Self::Value, b: &Self::Value) {
-        *a = if is_sum_overflow(*a) || is_sum_overflow(*b) {
-            DECIMAL_SUM_OVERFLOW
-        } else {
-            add(*a, *b)
-        };
+        *a += *b;
     }
 
     #[inline(always)]
-    fn reduce_one(&self, a: &mut Self::Value, b: Option<i128>, _seq_id: u64) {
-        if !is_sum_overflow(*a) {
-            *a = add(*a, b.unwrap_or(0));
-        }
+    fn reduce_one(&self, a: &mut Self::Value, b: Option<T::Native>, _seq_id: u64) {
+        *a += b.map_or(0.0, |x| x.as_());
     }
 
     fn reduce_ca(&self, v: &mut Self::Value, ca: &ChunkedArray<Self::Dtype>, _seq_id: u64) {
-        if is_sum_overflow(*v) {
-            return;
-        }
-        for arr in ca.downcast_iter() {
-            let sum = match arr.validity().filter(|_| arr.has_nulls()) {
-                Some(validity) => arr
-                    .values()
-                    .iter()
-                    .zip(validity)
-                    .try_fold(*v, |acc, (&x, valid)| {
-                        acc.checked_add(if valid { x } else { 0 })
-                    }),
-                None => arr
-                    .values()
-                    .iter()
-                    .try_fold(*v, |acc, &x| acc.checked_add(x)),
-            };
-            match sum {
-                Some(sum) => *v = sum,
-                None => {
-                    *v = DECIMAL_SUM_OVERFLOW;
-                    return;
-                },
-            }
-        }
+        *v += ChunkAgg::_sum_as_f64(ca);
+    }
+
+    #[inline(always)]
+    unsafe fn reduce_range(
+        &self,
+        v: &mut Self::Value,
+        arr: &PrimitiveArray<T::Native>,
+        start: usize,
+        len: usize,
+        _seq_id: u64,
+    ) -> bool {
+        let (sum, num_valid) = unsafe { float_sum_range(arr, start, len) };
+        *v += sum;
+        num_valid > 0
     }
 
     fn finish(
@@ -237,10 +200,58 @@ impl Reducer for DecimalSumReducer {
         m: Option<Bitmap>,
         dtype: &DataType,
     ) -> PolarsResult<Series> {
-        polars_ensure!(
-            v.iter().all(|x| dec128_fits(*x, DEC128_MAX_PREC)),
-            ComputeError: "overflow in decimal addition in sum"
-        );
+        let v: Vec<T::Native> = v.into_iter().map(|x| x.as_()).collect();
+        let arr = Box::new(PrimitiveArray::from_vec(v).with_validity(m));
+        Ok(unsafe { Series::from_chunks_and_dtype_unchecked(PlSmallStr::EMPTY, vec![arr], dtype) })
+    }
+}
+
+#[cfg(feature = "dtype-decimal")]
+#[derive(Clone)]
+struct DecimalSumReducer;
+
+#[cfg(feature = "dtype-decimal")]
+impl Reducer for DecimalSumReducer {
+    type Dtype = Int128Type;
+    type Value = Dec128Sum;
+    const ORDER_INDEPENDENT: bool = true;
+
+    #[inline(always)]
+    fn init(&self) -> Self::Value {
+        Dec128Sum::default()
+    }
+
+    fn cast_series<'a>(&self, s: &'a Series) -> Cow<'a, Series> {
+        s.to_physical_repr()
+    }
+
+    #[inline(always)]
+    fn combine(&self, a: &mut Self::Value, b: &Self::Value) {
+        a.combine(*b);
+    }
+
+    #[inline(always)]
+    fn reduce_one(&self, a: &mut Self::Value, b: Option<i128>, _seq_id: u64) {
+        if let Some(x) = b {
+            a.add(x);
+        }
+    }
+
+    fn reduce_ca(&self, v: &mut Self::Value, ca: &ChunkedArray<Self::Dtype>, _seq_id: u64) {
+        reduce_decimal_ca(v, ca)
+    }
+
+    fn finish(
+        &self,
+        v: Vec<Self::Value>,
+        m: Option<Bitmap>,
+        dtype: &DataType,
+    ) -> PolarsResult<Series> {
+        let v: Vec<i128> = v
+            .into_iter()
+            .map(Dec128Sum::sum)
+            .collect::<Option<_>>()
+            .ok_or_else(|| polars_err!(ComputeError: "overflow in decimal addition in sum"))?;
         let arr = Box::new(PrimitiveArray::from_vec(v).with_validity(m));
         Ok(unsafe {
             Series::from_chunks_and_dtype_unchecked(
@@ -378,5 +389,21 @@ impl Reducer for BoolSumReducer {
         assert!(dtype == &DataType::Boolean);
         let arr = PrimitiveArray::from_vec(v).with_validity(m);
         Ok(IdxCa::with_chunk(PlSmallStr::EMPTY, arr).into_series())
+    }
+}
+
+#[cfg(feature = "dtype-decimal")]
+pub(super) fn reduce_decimal_ca(sum: &mut Dec128Sum, ca: &Int128Chunked) {
+    for arr in ca.downcast_iter() {
+        match arr.validity().filter(|_| arr.has_nulls()) {
+            Some(validity) => {
+                for (&x, valid) in arr.values().iter().zip(validity) {
+                    if valid {
+                        sum.add(x);
+                    }
+                }
+            },
+            None => arr.values().iter().for_each(|&x| sum.add(x)),
+        }
     }
 }

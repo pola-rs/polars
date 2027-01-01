@@ -28,6 +28,7 @@ pub mod clmul;
 pub mod collection;
 pub mod compression;
 pub mod concat_vec;
+pub mod config_dir;
 pub mod cpuid;
 pub mod error;
 pub mod f2_sketch;
@@ -89,6 +90,8 @@ pub mod python_convert_registry;
 pub mod python_function;
 #[cfg(feature = "python")]
 pub mod python_interns;
+#[cfg(feature = "python")]
+pub use polars_error::python_stack;
 #[cfg(feature = "python")]
 pub mod python_thread_pool;
 #[cfg(feature = "sysinfo")]

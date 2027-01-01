@@ -22,7 +22,7 @@ macro_rules! impl_ufuncs {
             // None, meaning the ufunc will allocate memory itself. We will then
             // have to convert that NumPy array into a pl.Series.
             fn $name(&self, lambda: &Bound<PyAny>, allocate_out: bool) -> PyResult<PySeries> {
-                Python::attach(|py| {
+                polars_utils::python_stack::attach(|py| {
                     if !allocate_out {
                         let result = lambda.call1((PyNone::get(py),))?;
                         let series_factory = crate::py_modules::pl_series(py).bind(py);

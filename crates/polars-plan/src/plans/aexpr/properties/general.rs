@@ -174,9 +174,29 @@ pub fn is_prop<P: Fn(&AExpr) -> bool>(
 
 /// Whether any expression in the tree of `node` can fail on the data values.
 pub fn is_fallible_rec(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    expr_arena
-        .iter(node)
-        .any(|(_, ae)| ae.is_fallible_top_level(expr_arena))
+    expr_arena.iter(node).any(|(_, ae)| {
+        ae.is_fallible_top_level(expr_arena)
+            || match ae {
+                // A decimal sum raises on overflow.
+                AExpr::Function {
+                    function: IRFunctionExpr::ListExpr(IRListFunction::Sum),
+                    ..
+                } => true,
+                AExpr::Eval { evaluation, .. } => has_sum(*evaluation, expr_arena),
+                _ => false,
+            }
+    })
+}
+
+/// Whether the `evaluation` of an [`AExpr::Eval`] can fail on the data values.
+pub fn is_evaluation_fallible(evaluation: Node, expr_arena: &Arena<AExpr>) -> bool {
+    is_fallible_rec(evaluation, expr_arena) || has_sum(evaluation, expr_arena)
+}
+
+fn has_sum(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    has_aexpr(node, expr_arena, |ae| {
+        matches!(ae, AExpr::Agg(IRAggExpr::Sum { .. }))
+    })
 }
 
 /// Whether `ae` runs a nested evaluation that can fail.

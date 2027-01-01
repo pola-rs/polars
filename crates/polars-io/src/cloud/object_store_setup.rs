@@ -1,34 +1,57 @@
 use std::sync::{Arc, LazyLock};
 
+use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
-use polars_core::config::{self, verbose, verbose_print_sensitive};
+use polars_core::config::{verbose, verbose_print_sensitive};
 use polars_error::{PolarsError, PolarsResult, polars_bail, polars_err, to_compute_err};
 use polars_utils::aliases::PlHashMap;
 use polars_utils::cache::LruCache;
 use polars_utils::pl_path::{ALLOWED_EXT_SCHEMES, CloudScheme, PlPath, PlRefPath};
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::{format_pl_smallstr, pl_serialize};
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::OnceCell;
 
+use super::credential_provider::PlCredentialProvider;
 use super::{CloudLocation, CloudOptions, CloudType, PolarsObjectStore, split_http_url};
 use crate::cloud::http_rate_limit::{
     DirectionalRateLimitConfig, InitPolicy, PacingBudget, RateLimiter,
 };
 use crate::cloud::{CloudConfig, CloudRateLimitConfig, CloudRetryConfig};
 
-/// Object stores must be cached. Every object-store will do DNS lookups and
-/// get rate limited when querying the DNS (can take up to 5s).
-/// Other reasons are connection pools that must be shared between as much as possible.
-#[allow(clippy::type_complexity)]
-static OBJECT_STORE_CACHE: LazyLock<RwLock<PlHashMap<Vec<u8>, PolarsObjectStore>>> =
-    LazyLock::new(Default::default);
+/// Object stores must be cached, as each has its own connections and rate limit.
+static OBJECT_STORE_CACHE: StoreCache = StoreCache::new();
 
 /// Per-origin HTTP stores; separate so that many origins don't evict the cloud stores.
+static HTTP_STORE_CACHE: StoreCache = StoreCache::new();
+
+/// The most recently used stores.
 #[allow(clippy::type_complexity)]
-static HTTP_STORE_CACHE: LazyLock<
-    std::sync::Mutex<Option<LruCache<Vec<u8>, Arc<OnceCell<PolarsObjectStore>>>>>,
-> = LazyLock::new(Default::default);
+struct StoreCache(std::sync::Mutex<Option<LruCache<Vec<u8>, Arc<OnceCell<PolarsObjectStore>>>>>);
+
+impl StoreCache {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// The cell for the store of `key`, which is built outside the lock.
+    fn cell(&self, key: &[u8], capacity: u64) -> Arc<OnceCell<PolarsObjectStore>> {
+        // Clamped: the LRU allocates its capacity up front.
+        let capacity = capacity.min(1 << 16) as usize;
+        let mut cache = self.0.lock().unwrap();
+        if capacity == 0 {
+            // Builds a store that is dropped with its last user.
+            *cache = None;
+            return Default::default();
+        }
+        let cache = match &mut *cache {
+            Some(cache) if cache.max_capacity() == capacity => cache,
+            // First use, or capacity changed at runtime.
+            cache => cache.insert(LruCache::with_capacity(capacity)),
+        };
+        Arc::clone(cache.get_or_insert_with(key, |_| Default::default()))
+    }
+}
 
 /// Trait for external ObjectStore builder (e.g., for HDFS). Unstable.
 pub trait ExtObjectStoreBuilder {
@@ -256,11 +279,16 @@ impl PolarsObjectStoreBuilder {
         self.rate_limiter.as_ref().map(|r| r.read_budget())
     }
 
-    pub(super) async fn build_impl(
+    #[inline(never)]
+    pub(super) fn build_impl(
         &self,
         // On a rebuild, clear cached Python credentials and leave the URL out of build errors.
         rebuild: bool,
-    ) -> PolarsResult<Arc<dyn ObjectStore>> {
+    ) -> BoxFuture<'_, PolarsResult<Arc<dyn ObjectStore>>> {
+        Box::pin(self.build_impl_async(rebuild))
+    }
+
+    async fn build_impl_async(&self, rebuild: bool) -> PolarsResult<Arc<dyn ObjectStore>> {
         let options = self
             .options
             .as_ref()
@@ -297,6 +325,19 @@ impl PolarsObjectStoreBuilder {
                 eprint_rate_config("read", &rate_limiter.config.read);
                 eprint_rate_config("write", &rate_limiter.config.write);
             }
+        }
+
+        if let Some(PlCredentialProvider::Vended(storage)) = &options.credential_provider {
+            let error_cx = super::ObjectStoreErrorContext::for_build(self.path.clone(), rebuild);
+            return storage
+                .clone()
+                .build(
+                    &self.path,
+                    options.retry_config,
+                    error_cx,
+                    self.rate_limiter.as_deref(),
+                )
+                .await;
         }
 
         let store = match self.cloud_type {
@@ -403,7 +444,16 @@ impl PolarsObjectStoreBuilder {
     }
 
     /// Note: Use `build_impl` for a non-caching version.
-    pub(super) async fn build(self) -> PolarsResult<PolarsObjectStore> {
+    #[inline(never)]
+    pub(super) fn build(self) -> BoxFuture<'static, PolarsResult<PolarsObjectStore>> {
+        Box::pin(self.build_async())
+    }
+
+    async fn build_async(self) -> PolarsResult<PolarsObjectStore> {
+        // Before the cache, as the store of another file may fit.
+        if let Some(storage) = self.vended() {
+            storage.check(&self.path)?;
+        }
         if self.cloud_type == CloudType::Http
             && let Some((base_url, _)) = split_http_url(&self.path)
         {
@@ -412,11 +462,14 @@ impl PolarsObjectStoreBuilder {
             return Self { path, ..self }.build_http_cached().await;
         }
 
-        let opt_cache_key = match self.cloud_type {
+        let cache_key = match self.cloud_type {
             CloudType::Aws | CloudType::Gcp | CloudType::Azure => {
-                Some(path_and_creds_to_key(&self.path, self.options.as_ref())?)
+                path_and_creds_to_key(&self.path, self.options.as_ref())?
             },
-            CloudType::File | CloudType::Http | CloudType::Hf => None,
+            CloudType::File | CloudType::Http | CloudType::Hf => {
+                let store = self.build_impl(false).await?;
+                return Ok(PolarsObjectStore::new_from_inner(store, self));
+            },
             CloudType::Ext(scheme) => {
                 let registry = EXT_OBJECT_STORE_BUILDER_REGISTRY.read().unwrap();
                 let builder = registry.get(scheme).ok_or_else(|| {
@@ -429,83 +482,28 @@ impl PolarsObjectStoreBuilder {
                     )
                 })?;
 
-                let key = match builder.stable_cache_key(&self.path, self.options.as_ref()) {
+                match builder.stable_cache_key(&self.path, self.options.as_ref()) {
                     Some(key) => key,
                     None => path_and_creds_to_key(&self.path, self.options.as_ref())?,
-                };
-
-                Some(key)
+                }
             },
         };
-
-        let opt_cache_write_guard = if let Some(cache_key) = opt_cache_key.as_deref() {
-            let cache = OBJECT_STORE_CACHE.read().await;
-
-            if let Some(store) = cache.get(cache_key) {
-                return Ok(store.clone().with_base_url(self.base_url()));
-            }
-
-            drop(cache);
-
-            let cache = OBJECT_STORE_CACHE.write().await;
-
-            if let Some(store) = cache.get(cache_key) {
-                return Ok(store.clone().with_base_url(self.base_url()));
-            }
-
-            Some(cache)
-        } else {
-            None
-        };
-
-        let store = self.build_impl(false).await?;
-        let store = PolarsObjectStore::new_from_inner(store, self);
-
-        if let Some(mut cache) = opt_cache_write_guard {
-            // Clear the cache if we surpass a certain amount of buckets.
-            if cache.len() >= 8 {
-                if config::verbose() {
-                    eprintln!(
-                        "build_object_store: clearing store cache (cache.len(): {})",
-                        cache.len()
-                    );
-                }
-                cache.clear()
-            }
-
-            cache.insert(opt_cache_key.unwrap(), store.clone());
-        }
-
-        Ok(store)
+        let capacity = polars_config::config().object_store_cache_size();
+        let cell = OBJECT_STORE_CACHE.cell(&cache_key, capacity);
+        self.build_in(&cell).await
     }
 
     async fn build_http_cached(self) -> PolarsResult<PolarsObjectStore> {
-        // Clamped: the LRU allocates its capacity up front.
-        let capacity = polars_config::config().http_store_cache_size().min(1 << 16) as usize;
-
-        // An uncached cell builds a store that is dropped with its last user.
-        let cell = if capacity == 0 {
-            Default::default()
-        } else {
-            let cache_key = path_and_creds_to_key(&self.path, self.options.as_ref())?;
-            let mut cache = HTTP_STORE_CACHE.lock().unwrap();
-            let cache = match &mut *cache {
-                Some(cache) if cache.max_capacity() == capacity => cache,
-                // First use, or capacity changed at runtime.
-                cache => cache.insert(LruCache::with_capacity(capacity)),
-            };
-            let was_full = cache.len() == capacity;
-            let cell =
-                Arc::clone(cache.get_or_insert_with(cache_key.as_slice(), |_| Default::default()));
-            if !was_full && cache.len() == capacity && config::verbose() {
-                eprintln!(
-                    "build_object_store: http store cache full ({capacity} hosts), evicting \
-                     least recently used from now on (POLARS_HTTP_STORE_CACHE_SIZE)"
-                );
-            }
-            cell
+        let capacity = polars_config::config().http_store_cache_size();
+        let cache_key = match capacity {
+            0 => vec![],
+            _ => path_and_creds_to_key(&self.path, self.options.as_ref())?,
         };
+        let cell = HTTP_STORE_CACHE.cell(&cache_key, capacity);
+        self.build_in(&cell).await
+    }
 
+    async fn build_in(self, cell: &OnceCell<PolarsObjectStore>) -> PolarsResult<PolarsObjectStore> {
         let base_url = self.base_url();
 
         cell.get_or_try_init(|| async {
@@ -520,9 +518,17 @@ impl PolarsObjectStoreBuilder {
         matches!(&self.cloud_type, CloudType::Azure)
     }
 
-    /// Http has no credentials to refresh; a rebuild would drop the connection pool.
+    pub(crate) fn vended(&self) -> Option<&Arc<super::vended::VendedStorage>> {
+        match &self.options.as_ref()?.credential_provider {
+            Some(PlCredentialProvider::Vended(storage)) => Some(storage),
+            _ => None,
+        }
+    }
+
+    /// Http has no credentials to refresh, and vended ones are renewed apart from the store. A
+    /// rebuild would drop the connection pool.
     pub(crate) fn rebuild_on_error(&self) -> bool {
-        !matches!(&self.cloud_type, CloudType::Http)
+        !matches!(&self.cloud_type, CloudType::Http) && self.vended().is_none()
     }
 }
 

@@ -14,7 +14,7 @@ version = "0.1.2"
 dependencies = ["sqlglot >= 28.6"]
 
 [project.urls]
-Homepage = "https://www.pola.rs/"
+Homepage = "https://polars.io/"
 Polars = "https://pypi.org/project/polars/"
 Repository = "https://github.com/pola-rs/polars"
 

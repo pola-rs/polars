@@ -58,6 +58,11 @@ def frames() -> dict[str, pl.DataFrame]:
         # A column of the subquery's own relation shadows the outer one.
         "SELECT a FROM t WHERE a IN (SELECT q FROM u AS t)",
         "SELECT a FROM t WHERE a IN (SELECT a FROM t AS x WHERE x.a > 1)",
+        # The alias is read by HAVING.
+        "SELECT a FROM t WHERE b IN (SELECT t.b AS v FROM u HAVING v > 1)",
+        # Without FROM, a clause can remove the only row.
+        "SELECT b, (SELECT t.b WHERE FALSE) AS v FROM t",
+        "SELECT b, b IN (SELECT t.b WHERE b IS NULL) AS v FROM t",
     ],
 )
 def test_subquery_outer_select_item(
@@ -94,17 +99,12 @@ def test_subquery_outer_select_item_multiple_rows(
 @pytest.mark.parametrize(
     "query",
     [
-        # The alias is read by HAVING.
-        "SELECT a FROM t WHERE b IN (SELECT t.b AS v FROM u HAVING v > 1)",
         # A grouping set null-extends the item.
         "SELECT a FROM t WHERE 99 IN (SELECT t.b FROM u GROUP BY ROLLUP(1))",
         # The item reads the subquery's columns through a selector.
         "SELECT (SELECT COLUMNS('^p$') + t.b FROM u LIMIT 1) AS v FROM t",
         # The item numbers the rows of the subquery.
         "SELECT b, (SELECT ROW_NUMBER() + t.b FROM u LIMIT 1) AS v FROM t",
-        # Without FROM, a clause can remove the only row.
-        "SELECT b, (SELECT t.b WHERE FALSE) AS v FROM t",
-        "SELECT b, b IN (SELECT t.b WHERE b IS NULL) AS v FROM t",
         # The item depends on the grouping of the subquery.
         "SELECT b, (SELECT GROUPING(t.b) FROM u GROUP BY t.b) AS s FROM t GROUP BY b",
     ],
@@ -114,3 +114,62 @@ def test_subquery_outer_select_item_not_moved(
 ) -> None:
     with pytest.raises(Exception):  # noqa: B017
         pl.SQLContext(frames).execute(query, eager=True)
+
+
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        ("SELECT p + q FROM (SELECT ABS(x) AS p, 3 AS q) AS s", [4, 5, None]),
+        ("SELECT s.p * 2 FROM (SELECT ABS(t.x) AS p) AS s", [2, 4, None]),
+        (
+            "SELECT p + p FROM (SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END AS p)",
+            [2, 0, 0],
+        ),
+        ("SELECT x FROM (SELECT x + 1 AS x) AS s", [2, -1, None]),
+    ],
+)
+def test_one_row_derived_table_needs_no_join_31849(
+    subquery: str, expected: list[int | None]
+) -> None:
+    t = pl.DataFrame({"x": [1, -2, None]})
+    lf = pl.SQLContext(t=t).execute(f"SELECT x, ({subquery}) AS r FROM t")
+    assert "JOIN" not in lf.explain()
+    assert lf.collect().to_dict(as_series=False) == {"x": [1, -2, None], "r": expected}
+
+
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        ("SELECT p FROM (SELECT ABS(x) AS p, 1 AS q) AS s WHERE p > q", [None, 2]),
+        ("SELECT SUM(p) FROM (SELECT ABS(x) AS p) AS s", [1, 2]),
+        ("SELECT p + (SELECT p) FROM (SELECT ABS(x) AS p) AS s", [2, 4]),
+        ("SELECT p + q FROM (SELECT ABS(x) AS p) AS a, (SELECT 3 AS q) AS b", [4, 5]),
+        ("SELECT p FROM (SELECT ABS(x) AS p LIMIT 0) AS s", [None, None]),
+    ],
+)
+def test_one_row_derived_table_other_shapes_31849(
+    subquery: str, expected: list[int | None]
+) -> None:
+    ctx = pl.SQLContext(t=pl.DataFrame({"x": [1, -2]}), eager=True)
+    res = ctx.execute(f"SELECT ({subquery}) AS r FROM t")
+    assert res["r"].to_list() == expected
+
+
+@pytest.mark.parametrize(
+    ("subquery", "expected"),
+    [
+        ("SELECT (p).x FROM (SELECT {'y': x, 'x': y} AS p) AS s", [10, 20]),
+        ("SELECT {'a': p} FROM (SELECT ABS(x) AS p) AS s", [{"a": 1}, {"a": 2}]),
+        ("SELECT MAP {'k': p} FROM (SELECT ABS(x) AS p) AS s", [{"k": 1}, {"k": 2}]),
+        (
+            "SELECT p FROM (SELECT LIST_TRANSFORM([1], lambda i: {'k': i + x}) AS p) s",
+            [[{"k": 2}], [{"k": -1}]],
+        ),
+    ],
+)
+def test_one_row_derived_table_field_names_31849(
+    subquery: str, expected: list[object]
+) -> None:
+    ctx = pl.SQLContext(t=pl.DataFrame({"x": [1, -2], "y": [10, 20]}), eager=True)
+    res = ctx.execute(f"SELECT ({subquery}) AS r FROM t")
+    assert res["r"].to_list() == expected

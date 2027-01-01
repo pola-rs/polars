@@ -253,6 +253,66 @@ impl TargetSinkMorselSize {
         (flush_buffered_as_one_split, part_sizes_iter)
     }
 
+    /// How many rows to send next from the front of a buffer, or `None` to wait for more rows.
+    ///
+    /// # Parameters
+    /// * `buffered_size`: Size of all buffered rows.
+    /// * `last_received_rows`: Height of the frame that was last appended to the buffer. In
+    ///   `Approximate` mode, the rows before it may be sent separately, as a morsel that spans
+    ///   both must be copied to make it contiguous.
+    /// * `flush`: No more rows will arrive, so any remaining rows are sent.
+    pub fn next_rows_to_take(
+        &self,
+        buffered_size: RowCountAndSize,
+        last_received_rows: IdxSize,
+        flush: bool,
+    ) -> Option<IdxSize> {
+        if buffered_size.num_rows == 0 {
+            return None;
+        }
+
+        let flush_rows = flush.then_some(buffered_size.num_rows);
+
+        let older_rows = match self.target_num_rows_mode {
+            SplitMode::Exact => 0,
+            SplitMode::Approximate => {
+                // `calc_next_splits` only waits for a fuller morsel if there is no byte size target.
+                if self.is_underfilled(buffered_size) {
+                    return flush_rows;
+                }
+
+                buffered_size.num_rows.saturating_sub(last_received_rows)
+            },
+        };
+
+        let older_size = RowCountAndSize::default()
+            .calc_delta(older_rows, buffered_size)
+            .unwrap();
+        let last_received_size = buffered_size.checked_sub(older_size).unwrap();
+
+        let (send_older_rows, mut part_sizes_iter) =
+            self.calc_next_splits(older_size, last_received_size);
+
+        if send_older_rows {
+            return Some(older_rows);
+        }
+
+        part_sizes_iter
+            .next()
+            .map(|n_rows| n_rows as IdxSize)
+            .or(flush_rows)
+    }
+
+    /// Whether `size` is below 2/3 of both the row and the byte size target.
+    fn is_underfilled(&self, size: RowCountAndSize) -> bool {
+        let below = |size: u64, target: u64| u128::from(size) * 3 < u128::from(target) * 2;
+
+        below(
+            idxsize_to_u64(size.num_rows),
+            idxsize_to_u64(self.target_num_rows.get()),
+        ) && below(size.num_bytes, self.target_num_bytes.get())
+    }
+
     fn build_part_sizes_iter(&self, size: RowCountAndSize) -> (PartSizesIter, LimitedBy) {
         if size.num_rows == 0 {
             return (PartSizesIter::default(), LimitedBy::default());
@@ -325,7 +385,8 @@ impl TargetSinkMorselSize {
 mod tests {
     use std::num::NonZeroU64;
 
-    use polars_utils::index::NonZeroIdxSize;
+    use polars_utils::IdxSize;
+    use polars_utils::index::{NonZeroIdxSize, idxsize_to_u64};
 
     use crate::nodes::io_sinks::components::size::{
         RowCountAndSize, SplitMode, TargetSinkMorselSize,
@@ -364,5 +425,61 @@ mod tests {
             ),
             (false, vec![])
         )
+    }
+
+    /// Appends frames of the given heights (8 bytes per row) to a buffer, and returns the heights
+    /// of the morsels sent from it.
+    fn send_all(target_size: &TargetSinkMorselSize, frame_heights: &[IdxSize]) -> Vec<IdxSize> {
+        let mut buffered = 0;
+        let mut sent = vec![];
+
+        for (i, height) in frame_heights.iter().copied().enumerate() {
+            buffered += height;
+            let flush = i + 1 == frame_heights.len();
+
+            while let Some(n) = target_size.next_rows_to_take(
+                RowCountAndSize {
+                    num_rows: buffered,
+                    num_bytes: idxsize_to_u64(buffered) * 8,
+                },
+                height,
+                flush,
+            ) {
+                assert!((1..=buffered).contains(&n));
+                buffered -= n;
+                sent.push(n);
+            }
+        }
+
+        assert_eq!(buffered, 0);
+        sent
+    }
+
+    #[test]
+    fn next_rows_to_take_split_modes() {
+        let approximate = TargetSinkMorselSize {
+            target_num_rows: NonZeroIdxSize::new(120).unwrap(),
+            // Never reached, but enables the byte size calculations.
+            target_num_bytes: NonZeroU64::new(1_000_000).unwrap(),
+            target_num_bytes_min_rows: NonZeroIdxSize::new(16).unwrap(),
+            target_num_rows_mode: SplitMode::Approximate,
+        };
+        let exact = TargetSinkMorselSize {
+            target_num_rows_mode: SplitMode::Exact,
+            ..approximate.clone()
+        };
+
+        // Frames near the target size are sent whole.
+        assert_eq!(send_all(&approximate, &[100, 100, 100]), [100, 100, 100]);
+        assert_eq!(send_all(&exact, &[100, 100, 100]), [120, 120, 60]);
+
+        // Small frames are combined.
+        assert_eq!(send_all(&approximate, &[20; 9]), [80, 80, 20]);
+
+        // Buffered rows are sent separately from a larger frame.
+        assert_eq!(send_all(&approximate, &[60, 100]), [60, 100]);
+
+        // Large frames are split.
+        assert_eq!(send_all(&approximate, &[480]), [120; 4]);
     }
 }

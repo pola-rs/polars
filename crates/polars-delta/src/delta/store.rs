@@ -1,4 +1,4 @@
-//! An `object_store::ObjectStore` over the host storage of `delta.v1`, for Kernel's default
+//! An `object_store::ObjectStore` over the host storage of `delta.v2`, for Kernel's default
 //! engine. The only plugin code that does IO: each call goes to the host's storage functions (a
 //! read from an offset or the end takes a `head` first), and the host applies `object_store`'s own
 //! semantics. Everything that writes is not supported.

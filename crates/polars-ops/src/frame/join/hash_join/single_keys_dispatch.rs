@@ -23,116 +23,7 @@ pub trait SeriesJoin: SeriesSealed + Sized {
         validate: JoinValidation,
         nulls_equal: bool,
     ) -> PolarsResult<LeftJoinIds> {
-        let s_self = self.as_series();
-        let (lhs, rhs) = (s_self.to_physical_repr(), other.to_physical_repr());
-        validate_probe(validate, &lhs, &rhs, false, nulls_equal)?;
-
-        let lhs_dtype = lhs.dtype();
-        let rhs_dtype = rhs.dtype();
-
-        use DataType as T;
-        match lhs_dtype {
-            T::String | T::Binary => {
-                let lhs = lhs.cast(&T::Binary).unwrap();
-                let rhs = rhs.cast(&T::Binary).unwrap();
-                let lhs = lhs.binary().unwrap();
-                let rhs = rhs.binary().unwrap();
-                let (lhs, rhs, _, _) = prepare_binary::<BinaryType>(lhs, rhs, false);
-                let lhs = lhs.iter().map(|v| v.as_slice()).collect::<Vec<_>>();
-                let rhs = rhs.iter().map(|v| v.as_slice()).collect::<Vec<_>>();
-                let build_null_count = other.null_count();
-                hash_join_tuples_left(
-                    lhs,
-                    rhs,
-                    None,
-                    None,
-                    validate,
-                    nulls_equal,
-                    build_null_count,
-                )
-            },
-            T::BinaryOffset => {
-                let lhs = lhs.binary_offset().unwrap();
-                let rhs = rhs.binary_offset().unwrap();
-                let (lhs, rhs, _, _) = prepare_binary::<BinaryOffsetType>(lhs, rhs, false);
-                // Take slices so that vecs are not copied
-                let lhs = lhs.iter().map(|k| k.as_slice()).collect::<Vec<_>>();
-                let rhs = rhs.iter().map(|k| k.as_slice()).collect::<Vec<_>>();
-                let build_null_count = other.null_count();
-                hash_join_tuples_left(
-                    lhs,
-                    rhs,
-                    None,
-                    None,
-                    validate,
-                    nulls_equal,
-                    build_null_count,
-                )
-            },
-            T::List(_) => {
-                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
-                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
-                lhs.hash_join_left(rhs, validate, nulls_equal)
-            },
-            #[cfg(feature = "dtype-array")]
-            T::Array(_, _) => {
-                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
-                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
-                lhs.hash_join_left(rhs, validate, nulls_equal)
-            },
-            #[cfg(feature = "dtype-struct")]
-            T::Struct(_) => {
-                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
-                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
-                lhs.hash_join_left(rhs, validate, nulls_equal)
-            },
-            #[cfg(feature = "dtype-union")]
-            T::Union(_) => {
-                let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
-                let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
-                lhs.hash_join_left(rhs, validate, nulls_equal)
-            },
-            x if x.is_float() => {
-                with_match_physical_float_polars_type!(lhs.dtype(), |$T| {
-                    let lhs: &ChunkedArray<$T> = lhs.as_ref().as_ref().as_ref();
-                    let rhs: &ChunkedArray<$T> = rhs.as_ref().as_ref().as_ref();
-                    num_group_join_left(lhs, rhs, validate, nulls_equal)
-                })
-            },
-            _ => {
-                let lhs = s_self.bit_repr();
-                let rhs = other.bit_repr();
-
-                let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
-                    polars_bail!(nyi = "Hash Left Join between {lhs_dtype} and {rhs_dtype}");
-                };
-
-                use BitRepr as B;
-                match (lhs, rhs) {
-                    (B::U8(lhs), B::U8(rhs)) => {
-                        num_group_join_left(&lhs, &rhs, validate, nulls_equal)
-                    },
-                    (B::U16(lhs), B::U16(rhs)) => {
-                        num_group_join_left(&lhs, &rhs, validate, nulls_equal)
-                    },
-                    (B::U32(lhs), B::U32(rhs)) => {
-                        num_group_join_left(&lhs, &rhs, validate, nulls_equal)
-                    },
-                    (B::U64(lhs), B::U64(rhs)) => {
-                        num_group_join_left(&lhs, &rhs, validate, nulls_equal)
-                    },
-                    #[cfg(feature = "dtype-u128")]
-                    (B::U128(lhs), B::U128(rhs)) => {
-                        num_group_join_left(&lhs, &rhs, validate, nulls_equal)
-                    },
-                    _ => {
-                        polars_bail!(
-                            nyi = "Mismatch bit repr Hash Left Join between {lhs_dtype} and {rhs_dtype}",
-                        );
-                    },
-                }
-            },
-        }
+        hash_join_left(self.as_series(), other, validate, nulls_equal)
     }
 
     #[cfg(feature = "semi_anti_join")]
@@ -474,6 +365,122 @@ pub trait SeriesJoin: SeriesSealed + Sized {
 }
 
 impl SeriesJoin for Series {}
+
+fn hash_join_left(
+    s_self: &Series,
+    other: &Series,
+    validate: JoinValidation,
+    nulls_equal: bool,
+) -> PolarsResult<LeftJoinIds> {
+    let (lhs, rhs) = (s_self.to_physical_repr(), other.to_physical_repr());
+    validate_probe(validate, &lhs, &rhs, false, nulls_equal)?;
+
+    let lhs_dtype = lhs.dtype();
+    let rhs_dtype = rhs.dtype();
+
+    use DataType as T;
+    match lhs_dtype {
+        T::String | T::Binary => {
+            let lhs = lhs.cast(&T::Binary).unwrap();
+            let rhs = rhs.cast(&T::Binary).unwrap();
+            let lhs = lhs.binary().unwrap();
+            let rhs = rhs.binary().unwrap();
+            let (lhs, rhs, _, _) = prepare_binary::<BinaryType>(lhs, rhs, false);
+            let lhs = lhs.iter().map(|v| v.as_slice()).collect::<Vec<_>>();
+            let rhs = rhs.iter().map(|v| v.as_slice()).collect::<Vec<_>>();
+            let build_null_count = other.null_count();
+            hash_join_tuples_left(
+                lhs,
+                rhs,
+                None,
+                None,
+                validate,
+                nulls_equal,
+                build_null_count,
+            )
+        },
+        T::BinaryOffset => {
+            let lhs = lhs.binary_offset().unwrap();
+            let rhs = rhs.binary_offset().unwrap();
+            let (lhs, rhs, _, _) = prepare_binary::<BinaryOffsetType>(lhs, rhs, false);
+            // Take slices so that vecs are not copied
+            let lhs = lhs.iter().map(|k| k.as_slice()).collect::<Vec<_>>();
+            let rhs = rhs.iter().map(|k| k.as_slice()).collect::<Vec<_>>();
+            let build_null_count = other.null_count();
+            hash_join_tuples_left(
+                lhs,
+                rhs,
+                None,
+                None,
+                validate,
+                nulls_equal,
+                build_null_count,
+            )
+        },
+        T::List(_) => {
+            let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+            let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+            lhs.hash_join_left(rhs, validate, nulls_equal)
+        },
+        #[cfg(feature = "dtype-array")]
+        T::Array(_, _) => {
+            let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+            let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+            lhs.hash_join_left(rhs, validate, nulls_equal)
+        },
+        #[cfg(feature = "dtype-struct")]
+        T::Struct(_) => {
+            let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+            let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+            lhs.hash_join_left(rhs, validate, nulls_equal)
+        },
+        #[cfg(feature = "dtype-union")]
+        T::Union(_) => {
+            let lhs = &encode_join_nested_key(lhs.into_owned(), nulls_equal)?;
+            let rhs = &encode_join_nested_key(rhs.into_owned(), nulls_equal)?;
+            lhs.hash_join_left(rhs, validate, nulls_equal)
+        },
+        x if x.is_float() => {
+            with_match_physical_float_polars_type!(lhs.dtype(), |$T| {
+                let lhs: &ChunkedArray<$T> = lhs.as_ref().as_ref().as_ref();
+                let rhs: &ChunkedArray<$T> = rhs.as_ref().as_ref().as_ref();
+                num_group_join_left(lhs, rhs, validate, nulls_equal)
+            })
+        },
+        _ => {
+            let lhs = s_self.bit_repr();
+            let rhs = other.bit_repr();
+
+            let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
+                polars_bail!(nyi = "Hash Left Join between {lhs_dtype} and {rhs_dtype}");
+            };
+
+            use BitRepr as B;
+            match (lhs, rhs) {
+                (B::U8(lhs), B::U8(rhs)) => num_group_join_left(&lhs, &rhs, validate, nulls_equal),
+                (B::U16(lhs), B::U16(rhs)) => {
+                    num_group_join_left(&lhs, &rhs, validate, nulls_equal)
+                },
+                (B::U32(lhs), B::U32(rhs)) => {
+                    num_group_join_left(&lhs, &rhs, validate, nulls_equal)
+                },
+                (B::U64(lhs), B::U64(rhs)) => {
+                    num_group_join_left(&lhs, &rhs, validate, nulls_equal)
+                },
+                #[cfg(feature = "dtype-u128")]
+                (B::U128(lhs), B::U128(rhs)) => {
+                    num_group_join_left(&lhs, &rhs, validate, nulls_equal)
+                },
+                _ => {
+                    polars_bail!(
+                        nyi =
+                            "Mismatch bit repr Hash Left Join between {lhs_dtype} and {rhs_dtype}",
+                    );
+                },
+            }
+        },
+    }
+}
 
 fn chunks_as_slices<T>(splitted: &[ChunkedArray<T>]) -> Vec<&[T::Native]>
 where

@@ -10,7 +10,7 @@ license = "MIT"
 dynamic = ["version"]
 
 [project.urls]
-Homepage = "https://www.pola.rs/"
+Homepage = "https://polars.io/"
 Repository = "https://github.com/pola-rs/polars"
 
 [tool.maturin]

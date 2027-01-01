@@ -469,11 +469,18 @@ Numeric
 .. _op_mul_div:
 
 | ``*``: Multiplication.
-| ``/``: Division (always returns a float).
+| ``/``: Division (returns a decimal for decimals, otherwise a float).
 | ``//``: Integer division.
 
+Dividing decimals keeps at least 16 decimals. Multiplying decimals is exact, unless one of the
+operands has 16 or more decimals, such as the result of a division, and the precisions of the
+operands add up to more than 38. The result then has as many decimals as the operand with the most
+decimals, and is rounded. Products of only literals are always exact. A result that does not fit in
+38 digits raises. To keep more decimals, multiply before dividing: ``a * b / c`` instead of
+``a / c * b``, or cast the operands to a smaller precision, such as ``DECIMAL(19, 16)``.
+
 .. versionchanged:: 1.41.0
-    The ``/`` operator now performs true division, always returning a float result.
+    The ``/`` operator now performs true division, also between integers.
     Use ``//`` for integer (floor) division.
 
 **Example:**

@@ -351,8 +351,8 @@ any effort, so for first-time contributors there are some more rules:
 ## Contributing to documentation
 
 The most important components of Polars documentation are the
-[user guide](https://docs.pola.rs/user-guide/), the
-[API references](https://docs.pola.rs/api/python/stable/reference/index.html), and the database of
+[user guide](https://docs.polars.io/user-guide/), the
+[API references](https://docs.polars.io/api/python/stable/reference/index.html), and the database of
 questions on Stack Overflow for
 [Python Polars](https://stackoverflow.com/questions/tagged/python-polars) and
 [Rust Polars](https://stackoverflow.com/questions/tagged/rust-polars).
@@ -372,10 +372,9 @@ Activate the virtual environment and run `zensical serve` to build and serve the
 can view it locally and see updates as you make changes.
 
 The GeoPolars guides live in the [GeoPolars repository](https://github.com/pola-rs/geopolars). To
-include them, run `docs/source/_build/scripts/fetch_geo.sh <version>` and
-`pip install geopolars==<version>`. The docs CI uses the version in `GEOPOLARS_VERSION` in
-`.github/workflows/docs-global.yml`. Without the download, the Geo entry in the nav leads to a
-missing page.
+include them, run `docs/source/_build/scripts/fetch_geo.sh v<version>` and
+`pip install geopolars==<version>`. The docs CI uses the latest GeoPolars release. Without the
+download, the Geo entry in the nav leads to a missing page.
 
 #### Creating a new user guide page
 
@@ -450,8 +449,8 @@ lint the markdown files.
 
 ### API reference
 
-Polars has separate API references for [Rust](https://docs.pola.rs/api/rust/dev/polars/) and
-[Python](https://docs.pola.rs/api/python/dev/reference/index.html). These are generated directly
+Polars has separate API references for [Rust](https://docs.polars.io/api/rust/dev/polars/) and
+[Python](https://docs.polars.io/api/python/dev/reference/index.html). These are generated directly
 from the codebase, so in order to contribute, you will have to follow the steps outlined in
 [this section](#contributing-to-the-codebase) above.
 
