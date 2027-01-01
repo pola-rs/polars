@@ -48,6 +48,7 @@ pub use polars_arrow::datatypes::{ArrowDataType, TimeUnit as ArrowTimeUnit};
 use polars_arrow::types::NativeType;
 use polars_compute::arithmetic::HasPrimitiveArithmeticKernel;
 use polars_compute::float_sum::FloatSum;
+use polars_compute::min_max::MinMaxValues;
 use polars_compute::selection::SelectKey;
 #[cfg(feature = "dtype-categorical")]
 pub use polars_dtype::categorical::{
@@ -481,6 +482,7 @@ pub trait NumericNative: TotalOrd
     + FloatSum<f64>
     + AsPrimitive<f64>
     + MinMax
+    + MinMaxValues
     + IsNull
     + SelectKey
 {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import re
 import typing
 from collections import OrderedDict
@@ -3152,6 +3153,92 @@ def test_sorted_group_by() -> None:
         ],
         check_row_order=False,
     )
+
+
+@pytest.mark.parametrize("group_len", [1, 3, 203, 1100])
+@pytest.mark.parametrize("n_chunks", [1, 3])
+@pytest.mark.parametrize("nulls", [False, True])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pl.Int8,
+        pl.UInt64,
+        pl.Int128,
+        pl.Float16,
+        pl.Float32,
+        pl.Float64,
+        pl.Decimal(20, 2),
+        pl.Boolean,
+        pl.String,
+    ],
+)
+def test_sorted_group_by_matches_select_per_group(
+    dtype: PolarsDataType, nulls: bool, n_chunks: int, group_len: int
+) -> None:
+    # Ten groups in three chunks: some groups span two chunks.
+    n_groups = 10
+    n = n_groups * group_len
+    values: list[Any] = [(i * 7919) % 101 for i in range(n)]
+    if dtype == pl.Boolean:
+        values = [v % 3 == 0 for v in values]
+    elif dtype == pl.String:
+        values = [f"{v} a string that is not inlined" for v in values]
+    elif dtype.is_float():
+        values[0] = float("nan")
+        values[group_len : 2 * group_len] = [float("nan")] * group_len
+        values[2 * group_len] = float("inf")
+    if nulls:
+        values = [None if i % 4 == 1 else v for i, v in enumerate(values)]
+        values[3 * group_len : 4 * group_len] = [None] * group_len
+
+    df = pl.DataFrame(
+        {"g": [i // group_len for i in range(n)], "v": values},
+        schema={"g": pl.Int64, "v": dtype},
+        strict=False,
+    )
+    bounds = [n * i // n_chunks for i in range(n_chunks + 1)]
+    chunks = [df[a:b] for a, b in itertools.pairwise(bounds)]
+    df = pl.concat(chunks, rechunk=False).with_columns(pl.col.g.set_sorted())
+    assert df["v"].n_chunks() == n_chunks
+
+    v = pl.col.v
+    aggs = [v.min().alias("min"), v.max().alias("max")]
+    if dtype != pl.String:
+        aggs += [v.sum().alias("sum"), v.mean().alias("mean")]
+    if dtype.is_numeric():
+        aggs += [
+            f(ddof).alias(f"{name}{ddof}")
+            for name, f in (("var", v.var), ("std", v.std))
+            for ddof in (0, 1)
+        ]
+    expected = pl.concat(
+        df.filter(pl.col.g == g).select(pl.lit(g, pl.Int64).alias("g"), *aggs)
+        for g in range(n_groups)
+    )
+    # Partial sums of a group that spans chunks are rounded to the dtype.
+    rel_tol = 5e-3 if dtype == pl.Float16 else 1e-5
+    for out in (
+        df.group_by("g", maintain_order=True).agg(aggs),
+        df.lazy().group_by("g").agg(aggs).collect(engine="streaming").sort("g"),
+    ):
+        assert_frame_equal(out, expected, rel_tol=rel_tol)
+
+
+def test_sorted_over_float_reductions_keep_chunks() -> None:
+    # A group that spans chunks is reduced per chunk, like a whole column.
+    a = pl.DataFrame({"g": [0, 1, 2], "v": [-0.0, 1e308, 1e308]})
+    b = pl.DataFrame({"g": [2, 2, 3, 4, 4], "v": [1e308, -1e308, -0.0, 1.0, 2.0]})
+    df = pl.concat([a, b], rechunk=False).with_columns(pl.col.g.set_sorted())
+    out = df.select(
+        sum=pl.col.v.sum().over("g"),
+        mean=pl.col.v.mean().over("g"),
+        var=pl.col.v.var().over("g"),
+    )
+    assert out["sum"].to_list() == [0.0, 1e308, *[1e308] * 3, 0.0, 3.0, 3.0]
+    assert out["var"].to_list()[-2:] == [0.5, 0.5]
+    for name in ("sum", "mean"):
+        inverse = (1 / out[name]).to_list()
+        assert inverse[0] == inverse[5] == float("-inf")
 
 
 @pytest.mark.parametrize("maintain_order", [False, True])
