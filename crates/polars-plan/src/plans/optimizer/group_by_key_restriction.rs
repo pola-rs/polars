@@ -8,24 +8,23 @@
 //! anti join of `S` with the groups.
 //!
 //! The semi join is pushed on through the joins in `R`. The estimate of what it keeps may
-//! be wrong, so it is only added when `S` is known to be much smaller than `R`, which
-//! bounds its cost to a probe of a small table.
+//! be wrong, so it is only added when the most rows `S` can have are far fewer than `R` is
+//! estimated to have. It then costs a probe of a small table.
 
 use std::sync::Arc;
 
-use polars_core::prelude::{PlHashMap, PlIndexMap, PlIndexSet};
+use polars_core::prelude::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::unique_id::UniqueId;
 
 use super::join_build_side::LOPSIDED_FACTOR;
-use super::join_pushthrough::pushdown_semi_anti_with;
-use super::predicate_pushdown::utils::map_column_references;
+use super::join_pushthrough::{all_conjuncts_pushable, pushable, pushdown_semi_anti_with};
 use crate::plans::iterator::ArenaExprIter;
 use crate::plans::stats::{StatsCache, node_stats_with_cache};
 use crate::plans::{
-    AExpr, ExprIR, ExprPushdownGroup, IR, JoinOptionsIR, JoinTypeOptionsIR, MintermIter,
-    aexpr_to_leaf_names_iter, is_inherently_nondeterministic,
+    AExpr, AExprBuilder, ExprIR, ExprPushdownGroup, IR, IRAggExpr, JoinOptionsIR,
+    JoinTypeOptionsIR, is_inherently_nondeterministic, is_scalar_ae,
 };
 use crate::prelude::{JoinArgs, JoinType};
 
@@ -33,7 +32,7 @@ use crate::prelude::{JoinArgs, JoinType};
 const MAX_KEPT_FRACTION: f64 = 0.5;
 
 /// How many nodes read each cache.
-type CacheUses = PlHashMap<UniqueId, usize>;
+type CacheUses = PlIndexMap<UniqueId, usize>;
 
 /// Rewrite every join over a group-by throughout the plan, in place.
 pub(super) fn restrict_grouped_join_inputs(
@@ -61,8 +60,14 @@ pub(super) fn restrict_grouped_join_inputs(
             stack.push(input);
         }
     }
+    // Every restriction reads `S` twice, so one inside `S` would double the paths through the
+    // plan again.
+    let mut shared = PlIndexSet::default();
     for join in joins {
-        restrict(
+        if shared.contains(&join) {
+            continue;
+        }
+        let s = restrict(
             join,
             ir_arena,
             expr_arena,
@@ -70,6 +75,12 @@ pub(super) fn restrict_grouped_join_inputs(
             &mut stats,
             maintain_errors,
         );
+        let mut stack = Vec::from_iter(s);
+        while let Some(node) = stack.pop() {
+            if shared.insert(node) {
+                ir_arena.get(node).copy_inputs(&mut stack);
+            }
+        }
     }
 }
 
@@ -81,19 +92,36 @@ fn elementwise(node: Node, expr_arena: &Arena<AExpr>) -> bool {
     !group.blocks_pushdown(false)
 }
 
-/// Elementwise and infallible: an expression that may see fewer rows. A user
-/// function is opaque, so it is taken to be able to raise.
-fn pushable(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    let mut group = ExprPushdownGroup::Pushable;
-    group.update_with_expr_rec(expr_arena.get(node), expr_arena, None);
-    matches!(group, ExprPushdownGroup::Pushable)
-        && !expr_arena
-            .iter(node)
-            .any(|(_, ae)| matches!(ae, AExpr::AnonymousFunction { .. }))
+/// Whether an aggregate gives the same value for any order of the rows of a group.
+fn ignores_order(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    use IRAggExpr as A;
+    is_scalar_ae(node, expr_arena)
+        && expr_arena.iter(node).all(|(_, ae)| match ae {
+            AExpr::Agg(agg) => matches!(
+                agg,
+                A::Min { .. }
+                    | A::Max { .. }
+                    | A::Median(_)
+                    | A::NUnique(_)
+                    | A::Mean(_)
+                    | A::Sum { .. }
+                    | A::Count { .. }
+                    | A::Std(..)
+                    | A::Var(..)
+            ),
+            AExpr::Len | AExpr::Column(_) => true,
+            AExpr::Literal(value) => value.is_scalar(),
+            AExpr::BinaryExpr { .. } | AExpr::Cast { .. } | AExpr::Ternary { .. } => true,
+            AExpr::Function { options, .. } => options.is_elementwise(),
+            _ => false,
+        })
 }
 
-fn all_conjuncts_pushable(predicate: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
-    MintermIter::new(predicate.node(), expr_arena).all(|node| pushable(node, expr_arena))
+fn may_raise(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    expr_arena.iter(node).any(|(_, ae)| {
+        matches!(ae, AExpr::AnonymousFunction { .. })
+            || ae.is_fallible_top_level_ignoring_overflow(expr_arena)
+    })
 }
 
 /// Whether `node` is in the subtree under `root`.
@@ -117,30 +145,17 @@ struct Grouped {
     /// The nodes between the join and the group-by, top down.
     chain: Vec<Node>,
     /// The join keys of this side, as columns of the group-by input.
-    keys: Vec<ExprIR>,
+    keys: Vec<PlSmallStr>,
 }
 
-/// Rewrite `keys` to read the columns that `exprs` name them after. Every key must
-/// be an elementwise expression over columns that `exprs` pass through, renamed or
-/// not.
+/// Replace `keys` by the columns that `sources` has for them. `None` if one is not a plain
+/// column there.
 fn keys_through(
-    keys: &mut [ExprIR],
-    mut sources: PlIndexMap<PlSmallStr, Option<PlSmallStr>>,
-    expr_arena: &mut Arena<AExpr>,
+    keys: &mut [PlSmallStr],
+    sources: &PlIndexMap<PlSmallStr, Option<PlSmallStr>>,
 ) -> Option<()> {
-    let names: PlIndexSet<PlSmallStr> = keys
-        .iter()
-        .flat_map(|key| aexpr_to_leaf_names_iter(key.node(), expr_arena).cloned())
-        .collect();
-    let mut renames = PlIndexMap::default();
-    for name in names {
-        let source = sources.swap_remove(&name)??;
-        if source != name {
-            renames.insert(name, source);
-        }
-    }
     for key in keys {
-        map_column_references(key, expr_arena, &renames);
+        *key = sources.get(key)?.clone()?;
     }
     Some(())
 }
@@ -169,15 +184,15 @@ fn grouped_side(
     side: Node,
     join_keys: &[ExprIR],
     ir_arena: &Arena<IR>,
-    expr_arena: &mut Arena<AExpr>,
+    expr_arena: &Arena<AExpr>,
     cache_uses: &CacheUses,
+    maintain_errors: bool,
 ) -> Option<Grouped> {
-    // The keys move below the filters in `T`, so they must not raise on the rows
-    // those filters drop.
-    if !join_keys.iter().all(|key| pushable(key.node(), expr_arena)) {
-        return None;
-    }
-    let mut keys = join_keys.to_vec();
+    // Any other expression may tell apart values that are equal as grouping keys.
+    let mut keys = join_keys
+        .iter()
+        .map(|key| key.plain_column(expr_arena).cloned())
+        .collect::<Option<Vec<_>>>()?;
     let mut chain = Vec::new();
     let mut below = side;
     let group_by = loop {
@@ -187,7 +202,7 @@ fn grouped_side(
             IR::Cache { id, .. } if cache_uses.get(id) == Some(&1) => {},
             IR::Filter { predicate, .. } if all_conjuncts_pushable(predicate, expr_arena) => {},
             IR::Select { expr, .. } if expr.iter().all(|e| pushable(e.node(), expr_arena)) => {
-                keys_through(&mut keys, column_sources(expr, expr_arena), expr_arena)?;
+                keys_through(&mut keys, &column_sources(expr, expr_arena))?;
             },
             IR::HStack { input, exprs, .. }
                 if exprs.iter().all(|e| pushable(e.node(), expr_arena)) =>
@@ -198,7 +213,7 @@ fn grouped_side(
                         .entry(name.clone())
                         .or_insert_with(|| Some(name.clone()));
                 }
-                keys_through(&mut keys, sources, expr_arena)?;
+                keys_through(&mut keys, &sources)?;
             },
             IR::GroupBy { .. } => break below,
             _ => return None,
@@ -209,6 +224,7 @@ fn grouped_side(
     let IR::GroupBy {
         input,
         keys: group_keys,
+        aggs,
         maintain_order,
         options,
         apply,
@@ -217,9 +233,8 @@ fn grouped_side(
     else {
         unreachable!()
     };
-    // The same cases predicate pushdown leaves alone, an order of groups that a
-    // semi join below would not keep, and grouping keys that change with the rows
-    // it drops.
+    // The same cases predicate pushdown leaves alone, an order of rows that a semi join
+    // below would not keep, and grouping keys that change with the rows it drops.
     if apply.is_some()
         || options.is_rolling()
         || options.is_dynamic()
@@ -229,6 +244,12 @@ fn grouped_side(
         || !group_keys
             .iter()
             .all(|key| elementwise(key.node(), expr_arena))
+        || !aggs.iter().all(|agg| ignores_order(agg.node(), expr_arena))
+        || (maintain_errors
+            && !group_keys
+                .iter()
+                .all(|key| pushable(key.node(), expr_arena)))
+        || (maintain_errors && aggs.iter().any(|agg| may_raise(agg.node(), expr_arena)))
     {
         return None;
     }
@@ -237,7 +258,7 @@ fn grouped_side(
     for source in sources.values_mut() {
         *source = source.take().filter(|column| input_schema.contains(column));
     }
-    keys_through(&mut keys, sources, expr_arena)?;
+    keys_through(&mut keys, &sources)?;
     Some(Grouped {
         group_by,
         chain,
@@ -246,7 +267,7 @@ fn grouped_side(
 }
 
 /// Rewrite the join at `join` if one side is a group-by whose input the other
-/// side is estimated to narrow enough.
+/// side is estimated to narrow enough, and return the other side.
 fn restrict(
     join: Node,
     ir_arena: &mut Arena<IR>,
@@ -254,7 +275,7 @@ fn restrict(
     cache_uses: &CacheUses,
     stats: &mut StatsCache,
     maintain_errors: bool,
-) {
+) -> Option<Node> {
     let IR::Join {
         input_left,
         input_right,
@@ -262,10 +283,10 @@ fn restrict(
         ..
     } = ir_arena.get(join)
     else {
-        return;
+        return None;
     };
     let JoinTypeOptionsIR::Equi { on, .. } = &options.options else {
-        return;
+        return None;
     };
     // Validation must see every group, including those the semi join would drop,
     // and both joins must compute the same keys.
@@ -279,7 +300,7 @@ fn restrict(
                 || is_inherently_nondeterministic(right.node(), expr_arena)
         })
     {
-        return;
+        return None;
     }
     let only_right = !matches!(how, JoinType::Inner);
     let (input_left, input_right, options) = (*input_left, *input_right, options.clone());
@@ -295,8 +316,14 @@ fn restrict(
         if only_right && !grouped_is_right {
             continue;
         }
-        let Some(matched) = grouped_side(grouped, grouped_keys, ir_arena, expr_arena, cache_uses)
-        else {
+        let Some(matched) = grouped_side(
+            grouped,
+            grouped_keys,
+            ir_arena,
+            expr_arena,
+            cache_uses,
+            maintain_errors,
+        ) else {
             continue;
         };
         let IR::GroupBy { input: r, .. } = ir_arena.get(matched.group_by) else {
@@ -313,6 +340,12 @@ fn restrict(
         if restricted || depends_on(s, matched.group_by, ir_arena) {
             continue;
         }
+        let on = matched
+            .keys
+            .iter()
+            .map(|name| AExprBuilder::col(name.clone(), expr_arena).expr_ir(name.clone()))
+            .zip(s_keys.iter().cloned())
+            .collect::<Vec<_>>();
         let semi_ir = |s: Node, ir_arena: &Arena<IR>| IR::Join {
             input_left: r,
             input_right: s,
@@ -326,12 +359,7 @@ fn restrict(
                     ..JoinArgs::default()
                 },
                 options: JoinTypeOptionsIR::Equi {
-                    on: matched
-                        .keys
-                        .iter()
-                        .cloned()
-                        .zip(s_keys.iter().cloned())
-                        .collect(),
+                    on: on.clone(),
                     fused_predicate: None,
                 },
                 runtime_filters: Vec::new(),
@@ -394,6 +422,7 @@ fn restrict(
                 options,
             }
         });
-        return;
+        return Some(shared);
     }
+    None
 }

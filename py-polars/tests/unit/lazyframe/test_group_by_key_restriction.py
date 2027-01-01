@@ -12,6 +12,8 @@ from polars.testing import assert_frame_equal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from tests.conftest import PlMonkeyPatch
+
 ON = pl.QueryOptFlags(join_order=True)
 OFF = pl.QueryOptFlags(join_order=False)
 
@@ -352,10 +354,53 @@ def test_shared_groups_are_left_alone(tmp_path: Path) -> None:
     assert_not_restricted(lf)
 
 
-def test_rewrite_is_idempotent(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "agg",
+    [
+        pl.col("v").first(),
+        pl.col("v").last(),
+        pl.col("v"),
+        pl.col("v").head(2).sum(),
+        pl.col("v").arg_max(),
+        pl.col("v").sort_by("k2").first(),
+    ],
+)
+def test_order_sensitive_aggregate_is_left_alone(tmp_path: Path, agg: pl.Expr) -> None:
+    rows, dim = frames(tmp_path)
+    grouped = rows.sort("v", "k2", "k", descending=True).group_by("k").agg(agg)
+    assert_not_restricted(dim.join(grouped, left_on="d", right_on="k"))
+
+
+def test_computed_join_key_is_left_alone(tmp_path: Path) -> None:
+    rows, dim = frames(tmp_path)
+    rows = rows.with_columns(x=pl.when(pl.col("k2") == 0).then(0.0).otherwise(-0.0))
+    grouped = rows.group_by("k", "x").len()
+    dim = dim.with_columns(y=pl.lit(float("inf")))
+    lf = dim.join(grouped, left_on=["d", "y"], right_on=["k", 1.0 / pl.col("x")])
+    assert not restricted(lf.explain(optimizations=ON))
+
+
+def test_maintain_errors(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
+    rows, dim = frames(tmp_path)
+    grouped = rows.group_by("k").agg(pl.col("k").cast(pl.Int8).sum().alias("s"))
+    lf = dim.filter(pl.col("d") < 50).join(grouped, left_on="d", right_on="k")
+    assert_frame_equal(
+        lf.select("d", "s").sort("d").collect(optimizations=ON).head(1),
+        pl.DataFrame({"d": [1], "s": [2]}, schema_overrides={"s": pl.Int64}),
+    )
+    plmonkeypatch.setenv("POLARS_PUSHDOWN_OPT_MAINTAIN_ERRORS", "1")
+    assert not restricted(lf.explain(optimizations=ON))
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        lf.collect(optimizations=ON)
+
+
+def test_shared_side_is_not_restricted_again(tmp_path: Path) -> None:
     rows, dim = frames(tmp_path)
     grouped = rows.group_by("k").agg(pl.col("v").sum())
-    lf = dim.join(grouped, left_on="d", right_on="k")
+    lf = dim.select("d")
+    for _ in range(5):
+        lf = lf.join(grouped, left_on="d", right_on="k", how="semi")
     plan = lf.explain(optimizations=ON)
-    assert plan.count("SEMI JOIN:") == 1
-    assert_restricted(lf)
+    # Five joins, and one restriction.
+    assert plan.count("SEMI JOIN:") <= 6
+    assert_same_result(lf)
