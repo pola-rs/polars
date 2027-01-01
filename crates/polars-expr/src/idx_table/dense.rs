@@ -57,7 +57,7 @@ pub struct DenseIdxTable {
     slots: Arc<Slots>,
     num_keys: IdxSize,
     /// For each build row the next row with its key, and for the last row of a
-    /// key the first. Empty if all keys are unique.
+    /// key the first. Rows past its end are the only row of their key.
     next: Vec<IdxSize>,
     idx_offset: IdxSize,
     null_keys: Vec<IdxSize>,
@@ -112,8 +112,8 @@ impl DenseIdxTable {
     /// insertion order.
     #[inline(always)]
     fn for_each_row(&self, last: IdxSize, mut f: impl FnMut(IdxSize)) {
-        if !self.next.is_empty() {
-            let mut idx = unsafe { *self.next.get_unchecked(last as usize) };
+        if let Some(first) = self.next.get(last as usize) {
+            let mut idx = *first;
             while idx != last {
                 f(idx);
                 idx = unsafe { *self.next.get_unchecked(idx as usize) };
@@ -160,10 +160,6 @@ impl IdxTable for DenseIdxTable {
         if track_unmatchable {
             self.matched.grow(new_idx_offset);
         }
-        if !self.next.is_empty() {
-            self.next
-                .extend(self.next.len() as IdxSize..new_idx_offset as IdxSize);
-        }
 
         let keys = &hash_keys.keys;
         let validity = keys.chunks()[0].validity();
@@ -181,8 +177,9 @@ impl IdxTable for DenseIdxTable {
                     match slot.load() {
                         0 => self.num_keys += 1,
                         last => {
-                            if self.next.is_empty() {
-                                self.next.extend(0..new_idx_offset as IdxSize);
+                            if self.next.len() < new_idx_offset {
+                                self.next
+                                    .extend(self.next.len() as IdxSize..new_idx_offset as IdxSize);
                             }
                             self.next.swap(last as usize - 1, idx as usize);
                         },
@@ -337,6 +334,20 @@ mod tests {
         let mut unmarked = Vec::new();
         table.unmarked_keys(&mut unmarked, 0, IdxSize::MAX);
         ((build_rows, probe_rows), unmarked, table.num_keys())
+    }
+
+    #[test]
+    fn links_no_frames_after_the_last_duplicate() {
+        let build = [vec![Some(1), Some(1)], vec![None; 500], vec![Some(2)]];
+        let build = build.map(|values| hash_keys(&values, true));
+        let probe = hash_keys(&[Some(1), Some(2), Some(3), None], true);
+        let dense = &mut DenseIdxTable::new(0, 10);
+        let hash = &mut *single_key_idx_table(&DataType::Int32);
+        assert_eq!(
+            run(dense, &build, &probe, true, true),
+            run(hash, &build, &probe, true, true),
+        );
+        assert_eq!(dense.next.len(), 2);
     }
 
     #[test]
