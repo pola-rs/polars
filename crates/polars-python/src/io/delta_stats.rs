@@ -2,9 +2,12 @@
 //!
 //! The Delta sink commits the files that the native Parquet sink wrote. The add
 //! action of each file holds the min, max and null count of its columns as JSON,
-//! which this module derives from the file's footer the way delta-rs writes it.
-//! Decimals are the exception: delta-rs rounds them to a float, and they are exact
-//! here, as Spark writes them.
+//! which this module derives from the file's footer the way delta-rs writes it, with
+//! two exceptions:
+//! - Decimals are exact, as Spark writes them. delta-rs rounds them to a float.
+//! - Floats have no min and max. Parquet leaves NaN out of them, and the footer has no
+//!   NaN count. Spark orders NaN above all other values, so it would skip files with a
+//!   NaN that matches the filter.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -33,14 +36,11 @@ use crate::error::PyPolarsErr;
 pub enum StatValue {
     Bool(bool),
     Int(i128),
-    Float(f64),
     /// A decimal as a JSON number, in plain notation with all digits of its scale,
     /// e.g. `-1.50`.
     Decimal(Box<RawValue>),
     /// Strings, and dates and timestamps formatted as text.
     Str(String),
-    /// JSON has no infinity, so delta-rs writes null for an infinite min or max.
-    Null,
 }
 
 /// The statistics of a leaf column of a file, over all its row groups.
@@ -51,7 +51,7 @@ pub struct LeafStats {
     pub path: Vec<PlSmallStr>,
     /// None if a row group has no null count.
     pub null_count: Option<i64>,
-    /// None if a row group has no usable min, e.g. for binary data or only NaNs.
+    /// None if a row group has no usable min, e.g. for binary or float data.
     pub min: Option<StatValue>,
     /// None if a row group has no usable max.
     pub max: Option<StatValue>,
@@ -91,7 +91,7 @@ pub fn delta_file_stats(buf: &[u8]) -> PolarsResult<FileStats> {
                 },
                 None => {
                     // A row group of only nulls has no min or max, but leaves them as
-                    // they are. Otherwise they are unknown, e.g. for only NaNs.
+                    // they are. Otherwise they are unknown.
                     let num_non_null = chunk
                         .num_values()
                         .ok()
@@ -178,7 +178,6 @@ impl Extreme {
 enum SortKey {
     Bool(bool),
     Int(i128),
-    Float(f64),
     Str(String),
 }
 
@@ -226,8 +225,8 @@ fn bound(stats: &Statistics, is_min: bool) -> Option<(SortKey, StatValue)> {
                 Kind::Date | Kind::String | Kind::Unsupported => None,
             }
         },
-        Statistics::Float(s) => float(f64::from(pick(&s.min_value, &s.max_value, is_min)?)),
-        Statistics::Double(s) => float(pick(&s.min_value, &s.max_value, is_min)?),
+        // The column may hold NaN, see the module docs.
+        Statistics::Float(_) | Statistics::Double(_) => None,
         Statistics::Binary(s) => {
             bytes(pick(&s.min_value, &s.max_value, is_min)?, &s.primitive_type)
         },
@@ -305,18 +304,6 @@ fn int(v: i128) -> Option<(SortKey, StatValue)> {
     Some((SortKey::Int(v), StatValue::Int(v)))
 }
 
-fn float(v: f64) -> Option<(SortKey, StatValue)> {
-    if v.is_nan() {
-        return None;
-    }
-    let value = if v.is_finite() {
-        StatValue::Float(v)
-    } else {
-        StatValue::Null
-    };
-    Some((SortKey::Float(v), value))
-}
-
 /// A date, from the number of days since 1970-01-01, e.g. `2026-01-02`.
 fn date(days: i32) -> Option<(SortKey, StatValue)> {
     let date = NaiveDate::from_ymd_opt(1970, 1, 1)?
@@ -340,7 +327,7 @@ fn timestamp(raw: i64, unit: TimeUnit, utc: bool) -> Option<(SortKey, StatValue)
 
 /// A timestamp in microseconds since the epoch, as delta-rs writes it.
 ///
-/// For example `2026-01-01 00:00:00.123`, or `2026-01-01T00:00:00.123Z` with `utc`.
+/// For example `2026-01-01T00:00:00.123`, or `2026-01-01T00:00:00.123Z` with `utc`.
 /// Like Spark, delta-rs truncates the value to milliseconds, so readers widen the
 /// max by 1 ms. The fraction is left out when it is zero. None for a year outside
 /// 1 to 9999.
@@ -355,11 +342,11 @@ fn format_timestamp(micros: i64, utc: bool) -> Option<String> {
     } else {
         format!(".{:03}", sub_micros / 1000)
     };
-    Some(if utc {
-        format!("{}{fraction}Z", value.format("%Y-%m-%dT%H:%M:%S"))
-    } else {
-        format!("{}{fraction}", value.format("%Y-%m-%d %H:%M:%S"))
-    })
+    let suffix = if utc { "Z" } else { "" };
+    Some(format!(
+        "{}{fraction}{suffix}",
+        value.format("%Y-%m-%dT%H:%M:%S")
+    ))
 }
 
 fn bytes(v: Vec<u8>, primitive_type: &PrimitiveType) -> Option<(SortKey, StatValue)> {
