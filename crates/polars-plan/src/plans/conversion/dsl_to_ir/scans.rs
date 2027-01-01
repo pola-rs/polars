@@ -945,6 +945,9 @@ fn parquet_column_stats(
     // One sampled row group says nothing about how far the others reach.
     let widen_range = sampled && sampled_groups > 1;
 
+    let has_all_ranges = complete && (!sampled || exact_int_ranges.is_some());
+    let mut row_group_starts = row_group_starts(if has_all_ranges { &files } else { &[] });
+
     let mut columns: ScanColumnStatsMap = acc
         .into_iter()
         .map(|(name, a)| {
@@ -984,6 +987,9 @@ fn parquet_column_stats(
                     || partly_missing.contains(&name),
                 sampled_row_groups: a.row_groups.map(Arc::from),
                 row_group_span: row_group_span.filter(|_| !a.nested && complete),
+                row_group_starts: row_group_starts
+                    .remove(&name)
+                    .filter(|_| !partly_missing.contains(&name)),
                 int_range_sampled,
             };
             (name, stats)
@@ -1007,6 +1013,7 @@ fn parquet_column_stats(
                     int_range_partial,
                     sampled_row_groups: None,
                     row_group_span,
+                    row_group_starts: None,
                     int_range_sampled: false,
                 },
             );
@@ -1361,6 +1368,103 @@ fn exact_int_ranges(
         }
     }
     ranges
+}
+
+/// The row groups of each scan column whose values are in clusters, one per row group of
+/// `files`.
+#[cfg(feature = "parquet")]
+#[allow(clippy::disallowed_types)]
+fn row_group_starts(
+    files: &[(
+        usize,
+        &polars_io::parquet::metadata::FileMetadataRef,
+        FileColumns,
+    )],
+) -> PlHashMap<PlSmallStr, Arc<RowGroupStarts>> {
+    let in_order = files.is_sorted_by_key(|(source, _, _)| *source);
+    let n_row_groups: usize = files.iter().map(|(_, m, _)| m.row_groups.len()).sum();
+    let Some((_, _, columns)) = files.first().filter(|_| in_order && n_row_groups > 1) else {
+        return PlHashMap::default();
+    };
+    // Most columns are dropped after a few row groups.
+    let mut columns: PlHashMap<PlSmallStr, RowGroupStartsAcc> = columns
+        .values()
+        .filter(|column| column.dtype.is_integer() || column.dtype.is_date())
+        .map(|column| (column.name.clone(), RowGroupStartsAcc::default()))
+        .collect();
+    for (_, m, file_columns) in files {
+        let Some(first) = m.row_groups.first() else {
+            continue;
+        };
+        if columns.is_empty() {
+            break;
+        }
+        for (leaf, chunk) in first.parquet_columns().iter().enumerate() {
+            let root = chunk.descriptor().path_in_schema.first();
+            if let Some(column) = root.and_then(|root| file_columns.get(root))
+                && column.same_values
+                && !is_nested_chunk(chunk)
+                && let Some(acc) = columns.get_mut(&column.name)
+            {
+                acc.leaf = Some(leaf);
+            }
+        }
+        for rg in m.row_groups.iter().filter(|rg| rg.num_rows() > 0) {
+            columns.retain(|_, acc| {
+                acc.leaf.is_some_and(|leaf| {
+                    let chunk = &rg.parquet_columns()[leaf];
+                    let range = chunk_int_range(chunk, &m.footer_buf)
+                        .filter(|_| chunk.null_count() == Some(0));
+                    range.is_some_and(|range| acc.add(range, rg.num_rows() as u64))
+                })
+            });
+        }
+        for acc in columns.values_mut() {
+            acc.leaf = None;
+        }
+    }
+    columns
+        .into_iter()
+        .filter(|(_, acc)| acc.starts.len() > 1)
+        .map(|(name, acc)| {
+            let starts = RowGroupStarts {
+                starts: acc.starts,
+                end: acc.end,
+                max_rows: acc.max_rows,
+            };
+            (name, Arc::new(starts))
+        })
+        .collect()
+}
+
+#[cfg(feature = "parquet")]
+#[derive(Default)]
+struct RowGroupStartsAcc {
+    /// The position of the column in the current file.
+    leaf: Option<usize>,
+    starts: Vec<i128>,
+    end: i128,
+    /// The rows since the last start.
+    rows: u64,
+    max_rows: u64,
+}
+
+#[cfg(feature = "parquet")]
+impl RowGroupStartsAcc {
+    /// Adds a row group. Returns `false` if it has values below those of an earlier one.
+    fn add(&mut self, (min, max): (i128, i128), rows: u64) -> bool {
+        if (min < self.end && !self.starts.is_empty()) || max < min {
+            return false;
+        }
+        if self.starts.last() != Some(&min) {
+            self.starts.push(min);
+            self.rows = 0;
+        }
+        self.rows += rows;
+        self.max_rows = self.max_rows.max(self.rows);
+        self.end = max;
+        true
+    }
 }
 
 /// Whether the chunk is one of several leaves of its column, or holds lists.

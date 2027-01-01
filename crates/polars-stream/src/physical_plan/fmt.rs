@@ -484,9 +484,14 @@ fn visualize_plan_rec(
             key,
             aggs,
             slice,
+            clusters,
         } => {
             let mut s = String::new();
-            s.push_str("sorted-group-by\\n");
+            s.push_str(if clusters.is_some() {
+                "clustered-group-by\\n"
+            } else {
+                "sorted-group-by\\n"
+            });
             let f = &mut s;
             write!(f, "key: {key}\\n").unwrap();
             if let Some(slice) = slice {

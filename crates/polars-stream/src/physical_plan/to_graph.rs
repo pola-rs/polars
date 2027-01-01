@@ -748,6 +748,7 @@ fn to_graph_rec<'a>(
             key,
             aggs,
             slice,
+            clusters,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let input_key = to_graph_rec(input.node, ctx)?;
@@ -761,10 +762,26 @@ fn to_graph_rec<'a>(
                 })
                 .collect::<PolarsResult<Arc<[_]>>>()?;
 
-            ctx.graph.add_node(
-                nodes::sorted_group_by::SortedGroupBy::new(key.clone(), aggs, *slice, input_schema),
-                [(input_key, input.port)],
-            )
+            if let Some(clusters) = clusters {
+                ctx.graph.add_node(
+                    nodes::clustered_group_by::ClusteredGroupBy::new(
+                        key.clone(),
+                        aggs,
+                        clusters.clone(),
+                    ),
+                    [(input_key, input.port)],
+                )
+            } else {
+                ctx.graph.add_node(
+                    nodes::sorted_group_by::SortedGroupBy::new(
+                        key.clone(),
+                        aggs,
+                        *slice,
+                        input_schema,
+                    ),
+                    [(input_key, input.port)],
+                )
+            }
         },
 
         Sort {

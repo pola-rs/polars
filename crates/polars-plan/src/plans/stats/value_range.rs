@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use polars_defs::join::JoinType;
 use polars_utils::arena::{Arena, Node};
 use recursive::recursive;
 
 use crate::plans::schema::join_right_output_names;
+use crate::plans::stats::RowGroupStarts;
 use crate::plans::{AExpr, FunctionIR, IR, JoinTypeOptionsIR, into_column};
 
 /// An inclusive range that holds every non-null value of column `name` of `node`, on
@@ -135,6 +138,41 @@ pub fn column_value_range(
                 },
                 _ => Some(left),
             }
+        },
+        _ => None,
+    }
+}
+
+/// The row groups that column `name` of `node` is read from, if its values are in clusters,
+/// one per row group, and `node` keeps the order of the rows.
+#[recursive]
+pub fn column_row_group_starts(
+    node: Node,
+    name: &str,
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> Option<Arc<RowGroupStarts>> {
+    let recurse =
+        |node: Node, name: &str| column_row_group_starts(node, name, ir_arena, expr_arena);
+    match ir_arena.get(node) {
+        IR::Scan { file_info, .. } => {
+            column_value_range(node, name, ir_arena, expr_arena)?;
+            let stats = file_info.stats.columns.as_ref()?.get(name)?;
+            stats.row_group_starts.clone()
+        },
+        IR::Filter { input, .. }
+        | IR::SimpleProjection { input, .. }
+        | IR::MapFunction {
+            input,
+            function: FunctionIR::Hint(_),
+        } => recurse(*input, name),
+        IR::Select { input, expr, .. } => {
+            let e = expr.iter().find(|e| e.output_name() == name)?;
+            recurse(*input, into_column(e.node(), expr_arena)?)
+        },
+        IR::HStack { input, exprs, .. } => match exprs.iter().find(|e| e.output_name() == name) {
+            Some(e) => recurse(*input, into_column(e.node(), expr_arena)?),
+            None => recurse(*input, name),
         },
         _ => None,
     }

@@ -1,5 +1,6 @@
 pub mod backward_fill;
 pub mod callback_sink;
+pub mod clustered_group_by;
 pub mod columnar_function;
 #[cfg(feature = "cum_agg")]
 pub mod cum_agg;

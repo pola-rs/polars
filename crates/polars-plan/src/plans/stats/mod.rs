@@ -25,8 +25,8 @@ use polars_core::prelude::Scalar;
 #[allow(clippy::disallowed_types)]
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_str::PlSmallStr;
-pub use value_range::column_value_range;
 pub(crate) use value_range::row_group_span;
+pub use value_range::{column_row_group_starts, column_value_range};
 
 use crate::plans::IR;
 
@@ -159,10 +159,26 @@ pub struct ScanColumnStats {
     #[cfg_attr(feature = "serde", serde(skip))]
     #[cfg_attr(feature = "dsl-schema", schemars(skip))]
     pub row_group_span: Option<u64>,
+    /// Present if the values are in clusters, one per row group.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "dsl-schema", schemars(skip))]
+    pub row_group_starts: Option<Arc<RowGroupStarts>>,
     /// `int_range` was folded over sampled chunks and widened, so it is an estimate.
     /// Missing in older serialized plans, which are read as sampled.
     #[cfg_attr(feature = "serde", serde(default = "default_true"))]
     pub int_range_sampled: bool,
+}
+
+/// The row groups of a scan, for an integer column without nulls whose values never go
+/// below the largest value of an earlier row group.
+#[derive(Debug, PartialEq)]
+pub struct RowGroupStarts {
+    /// The smallest values of the row groups, ascending and without duplicates.
+    pub starts: Vec<i128>,
+    /// The largest value of the last row group.
+    pub end: i128,
+    /// The most rows from one start to the next.
+    pub max_rows: u64,
 }
 
 /// How many bytes one stored value of a parquet column takes.
@@ -345,6 +361,7 @@ impl ScanStats {
         };
         for column in Arc::make_mut(columns).values_mut() {
             column.sampled_row_groups = None;
+            column.row_group_starts = None;
         }
     }
 
@@ -403,6 +420,9 @@ impl ScanStats {
                     // indices still hold, as the concatenated sources start with the first
                     // part's.
                     let mut out = first.clone();
+                    if parts.len() > 1 {
+                        out.row_group_starts = None;
+                    }
                     let mut width_rows = parts[0].rows.value().unwrap_or(0) as f64;
                     for (map, part) in maps.iter().zip(parts).skip(1) {
                         let col = map.get(name)?;

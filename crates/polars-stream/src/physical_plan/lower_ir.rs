@@ -28,8 +28,9 @@ use polars_plan::plans::asof_join_sorts_inputs;
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::prune::prune_plan;
 use polars_plan::plans::{
-    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, column_value_range, into_column,
-    window_exprs_match_keys, write_ir_non_recursive,
+    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, RowGroupStarts,
+    column_row_group_starts, column_value_range, into_column, window_exprs_match_keys,
+    write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
 use polars_utils::aliases::{PlIndexMap, PlIndexSet};
@@ -1379,6 +1380,11 @@ fn lower_ir_inner(
             let maintain_order = *maintain_order;
             let options = options.clone();
             let key_ranges = key_value_ranges(input, &keys, ir_arena, expr_arena);
+            let clusters = key_clusters(input, &keys, &aggs, ir_arena, expr_arena)
+                .filter(|_| !maintain_order && options.slice.is_none());
+            if clusters.is_some() {
+                keep_scan_order(input, ir_arena);
+            }
 
             let phys_input = lower_ir!(input)?;
 
@@ -1402,6 +1408,7 @@ fn lower_ir_inner(
                 ctx,
                 are_keys_sorted,
                 &key_ranges,
+                clusters,
             );
         },
         IR::Join {
@@ -2184,6 +2191,7 @@ fn lower_ir_inner(
                 ctx,
                 are_keys_sorted,
                 &key_value_ranges(input, &keys, ir_arena, expr_arena),
+                None,
             )?;
 
             if options.keep_strategy == UniqueKeepStrategy::None {
@@ -2582,4 +2590,82 @@ fn key_value_ranges(
             column_value_range(input, name, ir_arena, expr_arena)
         })
         .collect()
+}
+
+/// Makes the scan that `node` reads through filters and projections send its rows in order.
+fn keep_scan_order(mut node: Node, ir_arena: &mut Arena<IR>) {
+    loop {
+        match ir_arena.get_mut(node) {
+            IR::Scan { maintain_order, .. } => {
+                *maintain_order = true;
+                return;
+            },
+            ir => node = ir.inputs().next().unwrap(),
+        }
+    }
+}
+
+/// The fewest integers that the keys of a clustered group-by span. With fewer groups a hash
+/// table fits in the cache.
+const MIN_CLUSTERED_KEY_SPAN: i128 = 1 << 20;
+
+/// The rows of the clusters in flight may take the memory budget divided by this.
+const CLUSTERS_BUDGET_DIVISOR: u64 = 8;
+
+/// The bytes one value takes in memory, or a high guess for types without a fixed width.
+fn estimated_value_bytes(dtype: &DataType) -> u64 {
+    match dtype.byte_width() {
+        Some(width) => width.ceil() as u64,
+        None if dtype.is_nested() => 128,
+        None => 48,
+    }
+}
+
+/// The clusters of the only key of a group-by, if aggregating them one by one is likely
+/// faster than a hash table.
+fn key_clusters(
+    input: Node,
+    keys: &[ExprIR],
+    aggs: &[ExprIR],
+    ir_arena: &Arena<IR>,
+    expr_arena: &Arena<AExpr>,
+) -> Option<Arc<RowGroupStarts>> {
+    let [key] = keys else {
+        return None;
+    };
+    let is_cheap = |agg: &ExprIR| {
+        let mut is_cheap = true;
+        for (_, ae) in expr_arena.iter(agg.node()) {
+            is_cheap &= match ae {
+                AExpr::Len => true,
+                AExpr::Agg(agg) => matches!(
+                    agg,
+                    IRAggExpr::Sum { .. }
+                        | IRAggExpr::Mean(_)
+                        | IRAggExpr::Min { .. }
+                        | IRAggExpr::Max { .. }
+                        | IRAggExpr::First(_)
+                        | IRAggExpr::Last(_)
+                        | IRAggExpr::Count { .. }
+                ),
+                ae => ae.is_elementwise_top_level(),
+            };
+        }
+        is_cheap
+    };
+    if !aggs.iter().all(is_cheap) {
+        return None;
+    }
+    let name = into_column(key.node(), expr_arena)?;
+    let clusters = column_row_group_starts(input, name, ir_arena, expr_arena)?;
+    let span = clusters.end - clusters.starts[0] + 1;
+    if span < MIN_CLUSTERED_KEY_SPAN {
+        return None;
+    }
+    // Each pipeline holds a cluster, and another one waits for it.
+    let schema = ir_arena.get(input).schema(ir_arena);
+    let row_bytes: u64 = schema.iter_values().map(estimated_value_bytes).sum();
+    let rows = 2 * polars_config::config().max_threads() as u64 * clusters.max_rows;
+    let max_bytes = polars_config::config().ooc_memory_budget_bytes() / CLUSTERS_BUDGET_DIVISOR;
+    (rows.saturating_mul(row_bytes) <= max_bytes).then_some(clusters)
 }

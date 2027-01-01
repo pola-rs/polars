@@ -23,7 +23,7 @@ impl AExpr {
     }
 
     /// Checks whether this expression is elementwise. This only checks the top level expression.
-    pub(crate) fn is_elementwise_top_level(&self) -> bool {
+    pub fn is_elementwise_top_level(&self) -> bool {
         use AExpr::*;
 
         match self {
