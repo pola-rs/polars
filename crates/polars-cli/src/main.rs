@@ -19,14 +19,15 @@ static ALLOC: polars_ooc::Allocator = polars_ooc::Allocator;
 // any of its options.
 #[cfg(all(target_family = "unix", not(target_os = "emscripten")))]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-static mut MALLOC_CONF: *const std::ffi::c_char =
-    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        // MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
-        // See https://github.com/pola-rs/polars/issues/31797.
-        c"dirty_decay_ms:500,muzzy_decay_ms:0".as_ptr()
-    } else {
-        c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr()
-    };
+static mut MALLOC_CONF: *const std::ffi::c_char = if cfg!(target_os = "linux") {
+    c"dirty_decay_ms:5000,muzzy_decay_ms:5000".as_ptr()
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    // MADV_FREE can discard live pages under Rosetta, a zero muzzy decay avoids it.
+    // See https://github.com/pola-rs/polars/issues/31797.
+    c"dirty_decay_ms:500,muzzy_decay_ms:0".as_ptr()
+} else {
+    c"dirty_decay_ms:500,muzzy_decay_ms:1000".as_ptr()
+};
 
 // `POLARS_THP=1` adds transparent huge pages, which jemalloc supports only on Linux. An
 // `.init_array` entry with a priority runs before jemalloc's own, which has none.
@@ -42,7 +43,7 @@ extern "C" fn with_thp() {
         let thp = libc::getenv(c"POLARS_THP".as_ptr());
         if !thp.is_null() && std::ffi::CStr::from_ptr(thp) == c"1" {
             MALLOC_CONF =
-                c"dirty_decay_ms:500,muzzy_decay_ms:1000,thp:always,metadata_thp:always".as_ptr();
+                c"dirty_decay_ms:5000,muzzy_decay_ms:5000,thp:always,metadata_thp:always".as_ptr();
         }
     }
 }
