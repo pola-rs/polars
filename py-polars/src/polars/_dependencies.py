@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sys
+import threading
 from functools import cache
 from importlib import import_module
 from importlib.util import find_spec
@@ -69,14 +70,33 @@ class _LazyModule(ModuleType):
         self._module_available = module_available
         self._module_name = module_name
         self._globals = globals()
+        self._import_lock = threading.Lock()
+        self._imported_module: ModuleType | None = None
         super().__init__(module_name)
 
     def _import(self) -> ModuleType:
-        # import the referenced module, replacing the proxy in this module's globals
-        module = import_module(self.__name__)
-        self._globals[self._module_name] = module
-        self.__dict__.update(module.__dict__)
-        return module
+        # import the referenced module, replacing the proxy in this module's globals;
+        # the lock serialises first use from several threads, as a normal import does
+        with self._import_lock:
+            if self._imported_module is not None:
+                return self._imported_module
+            module = import_module(self.__name__)
+            self._globals[self._module_name] = module
+            # copy the module's attributes, but never over the proxy's own state:
+            # eg: numpy has a `_globals` submodule, which would replace the
+            # globals dict above and break any later `_import` call
+            proxy_state = {
+                "_globals",
+                "_import_lock",
+                "_imported_module",
+                "_module_available",
+                "_module_name",
+            }
+            self.__dict__.update(
+                {k: v for k, v in module.__dict__.items() if k not in proxy_state}
+            )
+            self._imported_module = module
+            return module
 
     def __getattr__(self, name: str) -> Any:
         # have "hasattr('__wrapped__')" return False without triggering import
