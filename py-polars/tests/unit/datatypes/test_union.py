@@ -2801,6 +2801,16 @@ def test_union_parquet_in_map() -> None:
     ]
 
 
+def test_union_sink_parquet_arrow_schema_serde(tmp_path: Path) -> None:
+    df = pl.DataFrame({"u": pl.Series(INT_STR_VALUES, dtype=INT_STR)})
+    # A plan serializes the Arrow schema of its Parquet sink.
+    lf = df.lazy().sink_parquet(
+        tmp_path / "u.parquet", arrow_schema=df.to_arrow().schema, lazy=True
+    )
+    data = lf.serialize()
+    assert pl.LazyFrame.deserialize(io.BytesIO(data)).serialize() == data
+
+
 @pytest.mark.parametrize(
     ("expr", "op"),
     [
