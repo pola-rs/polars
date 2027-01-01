@@ -50,13 +50,19 @@ impl KeyBits {
         size_of_val(&*self.words)
     }
 
-    /// The number of keys, once no thread inserts anymore.
-    pub fn len(&self) -> u64 {
+    /// The number of keys, once no thread inserts anymore. All keys must lie in the inclusive
+    /// range `min..=max`, as only its part of the bits is read.
+    pub fn count(&self, min: i64, max: i64) -> u64 {
+        let word = |key: i64| ((key as u64).wrapping_sub(self.min) / 64) as usize;
+        let words = &self.words[word(min)..=word(max)];
         let count = |words: &[AtomicU64]| -> u64 {
             let ones = |w: &AtomicU64| w.load(Ordering::Relaxed).count_ones() as u64;
             words.iter().map(ones).sum()
         };
-        RAYON.install(|| self.words.par_chunks(1 << 16).map(count).sum())
+        if words.len() <= 1 << 16 {
+            return count(words);
+        }
+        RAYON.install(|| words.par_chunks(1 << 16).map(count).sum())
     }
 
     #[inline(always)]

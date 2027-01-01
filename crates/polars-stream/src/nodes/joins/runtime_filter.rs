@@ -451,10 +451,10 @@ impl KeyFilter {
             && let Some(bits) = spec.shared.bits.lock().take().flatten()
         {
             let bitset = Some(bits).filter(|bits| {
-                if !range.is_within(known) {
+                let Some((min, max)) = range.int_bounds().filter(|_| range.is_within(known)) else {
                     return false;
-                }
-                let keys = bits.bits.len();
+                };
+                let keys = bits.bits.count(min, max);
                 !is_weak(keys as usize) && range.int_width().is_some_and(|width| keys < width)
             });
             return Self {
@@ -477,7 +477,9 @@ impl KeyFilter {
             .max(BITSET_MIN_BYTES);
             if let Some(bitset) = KeyBitset::new(&spec.dtype, &range, &values, max_bytes) {
                 // The range alone is exact when every value in it is a key.
-                let is_full = range.int_width() == Some(bitset.bits.bits.len());
+                let is_full = range.int_bounds().is_some_and(|(min, max)| {
+                    range.int_width() == Some(bitset.bits.bits.count(min, max))
+                });
                 let bitset = (!is_full).then_some(bitset);
                 return Self {
                     range,
@@ -1154,6 +1156,15 @@ mod tests {
         let spec = known_spec((-100, 5000));
         let filter = KeyFilter::from_builders(&spec, vec![built(&spec, 0..1000)]);
         assert!(filter.bitset.is_none() && filter.bloom.is_none());
+
+        // Keys in a few words in the middle of a wide range.
+        let spec = known_spec((-(1 << 24), 1 << 24));
+        let filter = KeyFilter::from_builders(&spec, vec![built(&spec, 1000..1200)]);
+        assert!(filter.bitset.is_none() && filter.bloom.is_none());
+        let spec = known_spec((-(1 << 24), 1 << 24));
+        let builder = build(&spec, vec![Some(-70), Some(63), Some(130)]);
+        let filter = KeyFilter::from_builders(&spec, vec![builder]);
+        assert_eq!(mask(&filter, &keys(62..65)), [false, true, false]);
 
         // A key out of the known range leaves only the range of the keys.
         let spec = known_spec((0, 100));
