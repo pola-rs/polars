@@ -2312,6 +2312,17 @@ def test_rolling_rank(
     assert_frame_equal(actual.collect(), expected)
 
 
+def test_rolling_rank_ordinal_not_supported() -> None:
+    """Regression test for #31618.
+
+    "ordinal" is in RankMethod type hint but not supported at runtime.
+    Passing method="ordinal" should raise a ValueError.
+    """
+    df = pl.DataFrame({"a": [1, 2, 2]})
+    with pytest.raises(ValueError, match="method"):
+        df.select(pl.col("a").rolling_rank(3, method="ordinal"))
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("center", [False, True])
 @given(
