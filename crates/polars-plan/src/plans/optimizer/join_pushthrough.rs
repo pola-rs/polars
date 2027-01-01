@@ -497,7 +497,7 @@ fn pushdown_semi_anti(
 }
 
 #[cfg(feature = "semi_anti_join")]
-fn pushdown_semi_anti_with(
+pub(super) fn pushdown_semi_anti_with(
     node: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
