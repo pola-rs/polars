@@ -260,12 +260,32 @@ impl BuildState {
             // The positions of the rows.
             row_bytes += table_rows * size_of::<u64>() as u64;
         }
-        if let Some((_, width)) = dense_range {
-            table_bytes = table_bytes.max(row_bytes + DenseIdxTable::slots_bytes(width));
-        }
         let spill_ctx =
             state.spill_context("equi-join-partition".into(), MostRecentSpillContext::new);
-        let plan = BuildPlan::new(table_bytes, table_rows, unordered, spill_ctx, tuning, state);
+        let new_plan = |table_bytes| {
+            let spill_ctx = spill_ctx.clone();
+            BuildPlan::new(table_bytes, table_rows, unordered, spill_ctx, tuning, state)
+        };
+        // A dense table must fit in the grant as a whole. Otherwise hash tables are used, as they
+        // can be stored in partitions.
+        let dense = dense_range.and_then(|(min, width)| {
+            let dense_bytes = row_bytes + DenseIdxTable::slots_bytes(width);
+            let plan = new_plan(dense_bytes);
+            let fits = plan.grant.bytes() >= dense_bytes && !plan.stores_partitions;
+            fits.then_some((min, width, dense_bytes, plan))
+        });
+        // The slots of a dense table are allocated here.
+        let (dense_table, plan, unallocated_bytes) = match dense {
+            Some((min, width, dense_bytes, plan)) => {
+                table_bytes = dense_bytes;
+                let slots_bytes = DenseIdxTable::slots_bytes(width);
+                let reservation = memory_manager().reserve_blocking(slots_bytes);
+                let dense_table = DenseIdxTable::new(min, width);
+                drop(reservation);
+                (Some(dense_table), plan, row_bytes)
+            },
+            None => (None, new_plan(table_bytes), table_bytes),
+        };
         let num_partitions = plan.num_partitions;
         let partitioner = HashPartitioner::new(num_partitions, 0);
         let partition_keys = sketch.estimate() / num_partitions;
@@ -292,15 +312,9 @@ impl BuildState {
         };
         let num_batches = batches.len();
 
-        let dense_range = dense_range.filter(|_| !plan.stores_partitions);
-        let dense_table = dense_range.map(|(min, width)| DenseIdxTable::new(min, width));
-        let mut unallocated_bytes = table_bytes;
-        if let Some((_, width)) = dense_range {
-            table_bytes = row_bytes + DenseIdxTable::slots_bytes(width);
-            plan.grant.shrink_to(table_bytes);
-            // The slots are allocated already.
-            unallocated_bytes = row_bytes;
-        }
+        let reservation = (!plan.stores_partitions).then(|| {
+            memory_manager().reserve_blocking(unallocated_bytes.saturating_sub(stats.bytes))
+        });
         let mut targets = plan.targets(null_frames, |index| {
             let table = match &dense_table {
                 // SAFETY: each key is inserted in and probed from the table of its partition.
@@ -333,9 +347,6 @@ impl BuildState {
             }
             async { Ok(()) }.boxed()
         };
-        let reservation = (!plan.stores_partitions).then(|| {
-            memory_manager().reserve_blocking(unallocated_bytes.saturating_sub(stats.bytes))
-        });
         build_from_batches(batches, &partitioner, &mut targets, nulls, add_batch, state)?;
         drop(reservation);
 
