@@ -2378,3 +2378,68 @@ def test_cse_group_by_scalar_28653() -> None:
     q = lf.group_by("g", maintain_order=True).agg(c=pl.col("j") + lit, d=lit)
     expected = pl.DataFrame({"g": [1, 2], "c": [[2.5, 3.5], [4.5]], "d": [1.5, 1.5]})
     assert_frame_equal(q.collect(), expected)
+
+
+def test_cse_does_not_hoist_fallible_strict_cast_from_when_then_30746() -> None:
+    """CSE must not evaluate guarded strict casts on masked-out rows (#30746)."""
+    df = pl.DataFrame({"ok": [True, False], "s": ["10", "not_an_int"]})
+    strict_num = pl.col("s").cast(pl.Int64, strict=True)
+    lf = df.lazy().select(
+        res=pl.when(pl.col("ok")).then(strict_num + strict_num).otherwise(0)
+    )
+
+    expected = [20, 0]
+    assert (
+        lf.collect(optimizations=pl.QueryOptFlags.none())["res"].to_list() == expected
+    )
+    assert num_cse_occurrences(lf.explain()) == 0
+    assert_frame_equal(lf.collect(), pl.DataFrame({"res": expected}))
+
+
+def test_cse_does_not_hoist_fallible_list_get_from_when_then_30746() -> None:
+    df = pl.DataFrame(
+        {"non_empty": [True, False], "xs": [[7, 8], []]},
+        schema={"non_empty": pl.Boolean, "xs": pl.List(pl.Int64)},
+    )
+    head = pl.col("xs").list.get(0, null_on_oob=False)
+    lf = df.lazy().select(
+        res=pl.when(pl.col("non_empty")).then(head + head).otherwise(-1)
+    )
+
+    expected = [14, -1]
+    assert (
+        lf.collect(optimizations=pl.QueryOptFlags.none())["res"].to_list() == expected
+    )
+    assert num_cse_occurrences(lf.explain()) == 0
+    assert_frame_equal(lf.collect(), pl.DataFrame({"res": expected}))
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_cse_still_hoists_infallible_expr_from_when_then_30746(
+    engine: EngineType,
+) -> None:
+    lf = pl.LazyFrame({"ok": [True, False], "x": [3, 5]})
+    doubled = pl.col("x") + pl.col("x")
+    q = lf.select(res=pl.when(pl.col("ok")).then(doubled + doubled).otherwise(0))
+
+    assert num_cse_occurrences(q.explain()) >= 1
+    assert_frame_equal(
+        q.collect(engine=engine),
+        pl.DataFrame({"res": [12, 0]}),
+    )
+
+
+def test_cse_allows_fallible_when_also_used_unconditionally_30746() -> None:
+    # Valid rows only: the cast already runs unmasked, so CSE into the arm is safe.
+    lf = pl.LazyFrame({"ok": [True, True], "s": ["10", "20"]})
+    strict_num = pl.col("s").cast(pl.Int64, strict=True)
+    q = lf.select(
+        n=strict_num,
+        res=pl.when(pl.col("ok")).then(strict_num + strict_num).otherwise(0),
+    )
+
+    assert num_cse_occurrences(q.explain()) >= 1
+    assert_frame_equal(
+        q.collect(),
+        pl.DataFrame({"n": [10, 20], "res": [20, 40]}),
+    )
