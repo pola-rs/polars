@@ -94,6 +94,10 @@ pub(crate) struct ExprOrderSimplifier<'a> {
     struct_field_ordering: Option<ObservableOrders>,
     /// The ordering of `pl.element()` in an arm of a `union.match`, which is that of the union.
     element_ordering: Option<ObservableOrders>,
+    /// The ordering of the values that the arms and default of a `union.match` read from the
+    /// enclosing scope.
+    #[cfg(feature = "dtype-union")]
+    union_match_input_ordering: Option<ObservableOrders>,
 
     /// Entries for nodes whose subtrees will no longer change when revisited with a de-ordering
     /// recursion state.
@@ -111,6 +115,8 @@ impl<'a> ExprOrderSimplifier<'a> {
         Self {
             struct_field_ordering: None,
             element_ordering: None,
+            #[cfg(feature = "dtype-union")]
+            union_match_input_ordering: None,
 
             revisit_cache,
             internally_observed: ObservableOrders::empty(),
@@ -239,9 +245,8 @@ impl ExprOrderSimplifier<'_> {
             },
             AExpr::Element => self.element_ordering.unwrap_or(O::INDEPENDENT),
             AExpr::EvalColumn(_) => O::INDEPENDENT,
-            // Read row by row from an input of the match, which has its ordering.
             #[cfg(feature = "dtype-union")]
-            AExpr::UnionMatchInput(_) => O::INDEPENDENT,
+            AExpr::UnionMatchInput(_) => self.union_match_input_ordering.unwrap(),
 
             #[cfg(feature = "dtype-union")]
             AExpr::UnionMatch { .. } => {
@@ -262,12 +267,13 @@ impl ExprOrderSimplifier<'_> {
 
                 let union_ordering = self.rec(union, RS::NO_DEORDER);
                 let mut acc = ExprOrderAcc::default();
-                acc.add(union_ordering, union);
-                // The arms and default read the inputs row by row.
                 for node in inputs {
                     acc.add(self.rec(node, RS::NO_DEORDER), node);
                 }
+                let input_ordering = acc.accumulated_orders();
+                acc.add(union_ordering, union);
 
+                let prev_input_ordering = self.union_match_input_ordering.replace(input_ordering);
                 let prev_element_ordering = self.element_ordering.replace(union_ordering);
                 for i in 0..n_arms {
                     let AExpr::UnionMatch { arms, .. } = self.expr_arena.get(current_ae_node)
@@ -281,6 +287,7 @@ impl ExprOrderSimplifier<'_> {
                 if let Some(node) = default {
                     acc.add(self.rec(node, RS::NO_DEORDER), node);
                 }
+                self.union_match_input_ordering = prev_input_ordering;
 
                 let output_observable = acc.accumulated_orders();
                 if acc.saw_mixed_inputs() {

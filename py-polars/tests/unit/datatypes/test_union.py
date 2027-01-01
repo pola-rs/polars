@@ -1883,6 +1883,23 @@ def test_union_match_plan() -> None:
     )
 
 
+def test_union_match_join_key_reads_column() -> None:
+    lf = match_frame().lazy()
+    right = pl.LazyFrame({"b": [6, 7, 10]})
+    key = pl.col("u").union.match(i=pl.element() + pl.col("k"), default=0)
+    out = lf.join(right, left_on=key, right_on="b").collect()
+    assert sorted(out.select("k", "b").rows()) == [(5, 6), (7, 10)]
+
+
+def test_union_match_column_order_observability() -> None:
+    lf = match_frame().lazy().sort("k")
+    match = pl.col("u").union.match(i=pl.element(), default=pl.col("k"))
+    assert "SORT" not in lf.select(match.sum()).explain()
+
+    match = pl.col("u").union.match(i=pl.element(), default=pl.col("k").set_sorted())
+    assert "SORT" in lf.select(match.sum()).explain()
+
+
 def test_union_match_arm_only_sees_its_rows() -> None:
     # The `i` arm fails on the `s` row's text.
     dtype = pl.Union({"i": pl.Int64, "s": pl.String})
