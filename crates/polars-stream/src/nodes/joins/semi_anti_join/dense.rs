@@ -172,7 +172,7 @@ impl DenseJoin {
             return Ok(None);
         }
         let grant = MemoryGrant::take(bitmap_bytes, tuning.max_grant_fraction);
-        if grant.bytes() < bitmap_bytes && params.can_store_partitions() {
+        if grant.bytes() < bitmap_bytes {
             return Ok(None);
         }
 
