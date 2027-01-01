@@ -10374,8 +10374,13 @@ impl SQLContext {
                     aggregation_projection.iter_mut(),
                     &schema_before,
                 )?;
-                let mut aggregated =
-                    grouping.aggregate(lf, &key_schema, &aggregation_projection, &agg_names)?;
+                let mut aggregated = grouping.aggregate(
+                    lf,
+                    &schema_before,
+                    &key_schema,
+                    &aggregation_projection,
+                    &agg_names,
+                )?;
                 if !splitter.subqueries_read_after.is_empty() {
                     aggregated = self.lower_on_grouped_rows(
                         aggregated,

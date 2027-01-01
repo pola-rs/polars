@@ -510,6 +510,104 @@ def test_grouping_sets_optimizations(
         assert_frame_equal(out, expected)
 
 
+# Aggregates that a set can compute from the rows of a larger set.
+SPLIT_AGGS = {
+    "sum": "SUM(i)",
+    "sum_f": "SUM(f)",
+    "sum_d": "SUM(d)",
+    "sum_expr": "SUM(CASE WHEN b THEN i * 2 ELSE 0 END)",
+    "ratio": "SUM(i) * 1.5 / NULLIF(COUNT(i), 0)",
+    "total": "COUNT(*)",
+    "count": "COUNT(s)",
+    "count_if": "COUNT_IF(b)",
+    "min": "MIN(s)",
+    "max": "MAX(d)",
+    "avg": "AVG(i)",
+    "avg_f": "AVG(f)",
+    "avg_d": "AVG(d)",
+    "filtered": "SUM(i) FILTER (WHERE b)",
+    "filtered_avg": "AVG(d) FILTER (WHERE i > 5)",
+    "constant": "SUM(2)",
+}
+
+
+def _mixed_rows(n: int) -> pl.LazyFrame:
+    i = pl.int_range(n)
+    return (
+        pl.select(
+            x=pl.when(i % 7 != 0).then(i % 4),
+            y=(i % 5).cast(pl.String),
+            z=pl.when(i % 11 != 0).then(i % 3),
+            i=pl.when(i % 13 != 0).then(i % 29 - 10),
+            f=pl.when((i % 5 != 0) | (i % 4 != 1)).then((i % 37) / 8),
+            d=pl.when(i % 9 != 0).then(i * 7 % 1001).cast(pl.Decimal(12, 2)) / 100,
+            s=pl.when(i % 3 != 0).then((i * 31 % 97).cast(pl.String)),
+            b=(i % 6 > 2),
+        )
+        .with_columns(pl.col("d").cast(pl.Decimal(12, 2)))
+        .lazy()
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("n", [0, 1, 500])
+@pytest.mark.parametrize(
+    ("group_by", "sets", "reads"),
+    [
+        ("ROLLUP(x, y, z)", ["x, y, z", "x, y", "x", ""], 1),
+        ("CUBE(x, y)", ["x, y", "x", "y", ""], 1),
+        ("GROUPING SETS ((x, y), (y), (z), ())", ["x, y", "y", "z", ""], 2),
+        ("GROUPING SETS ((), (x), (x))", ["", "x", "x"], 1),
+        ("ROLLUP(x % 2, y)", ["x % 2, y", "x % 2", ""], 1),
+    ],
+)
+def test_grouping_sets_from_larger_sets(
+    engine: EngineType, n: int, group_by: str, sets: list[str], reads: int
+) -> None:
+    df = _mixed_rows(n)
+    ctx = pl.SQLContext(df=df)
+    aggs = ", ".join(f"{agg} AS {name}" for name, agg in SPLIT_AGGS.items())
+    keys = {"x % 2": "k", "x": "x", "y": "y", "z": "z"}
+    names = [k for k in keys if any(k in s.split(", ") for s in sets)]
+    cols = ", ".join(f"{k} AS {keys[k]}" for k in names)
+    query = f"SELECT {cols}, {aggs} FROM df GROUP BY {group_by}"
+    out = ctx.execute(query)
+    # The aggregates that read input columns.
+    assert out.explain().count('col("s").min()') == reads
+
+    expected = []
+    for group in sets:
+        parts = group.split(", ") if group else []
+        cols = ", ".join(
+            f"{k} AS {keys[k]}" if k in parts else f"NULL AS {keys[k]}" for k in names
+        )
+        clause = f"GROUP BY {group}" if group else ""
+        expected.append(ctx.execute(f"SELECT {cols}, {aggs} FROM df {clause}"))
+    result = out.collect(engine=engine)
+    assert_frame_equal(
+        result,
+        pl.concat(
+            [e.collect().cast(dict(result.schema)) for e in expected]  # type: ignore[arg-type]
+        ),
+        check_row_order=False,
+        check_exact=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "agg",
+    ["COUNT(DISTINCT i)", "MEDIAN(i)", "SUM(DISTINCT i)", "FIRST(i)", "STDDEV(i)"],
+)
+def test_grouping_sets_from_input(agg: str) -> None:
+    ctx = pl.SQLContext(df=_mixed_rows(100))
+    query = f"SELECT MIN(s) AS a, {agg} AS b, GROUPING(x, y) AS g FROM df"
+    rollup = ctx.execute(f"{query} GROUP BY ROLLUP(x, y)")
+    assert rollup.explain().count('col("s").min()') == 3
+    total = ctx.execute(f"SELECT MIN(s) AS a, {agg} AS b FROM df").collect()
+    out = rollup.filter(pl.col("g") == 3).select("a", "b").collect()
+    assert_frame_equal(out, total)
+
+
 @pytest.mark.parametrize(
     ("query", "match"),
     [
