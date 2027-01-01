@@ -1292,8 +1292,8 @@ def test_contains() -> None:
 
 @pytest.mark.parametrize("literal", ["ab", "b", "aab", "aba", "é", "ab" * 7, ""])
 def test_contains_literal_over_shared_buffer(literal: str) -> None:
-    # Matches that start in one value and end in the next one, or that lie in a value that
-    # was filtered out, do not count.
+    # Matches that start in one value and end in the next one, or that lie in a value
+    # that was filtered out, do not count.
     parts = ["ab", "aab", "b" * 13, "a" * 13, "xé" * 8, "ab" * 9, "x" * 20, ""]
     values = [
         None if i % 11 == 0 else parts[i % 8] + parts[i // 8 % 8] for i in range(200)
