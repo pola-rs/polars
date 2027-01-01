@@ -715,6 +715,25 @@ def test_rest_without_credentials(
 
 
 @needs_plugin
+def test_rest_hugging_face_token_stays(
+    server: RestServer, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("HF_TOKEN", SECRET)
+    tbl = server.create(["ns", "t"], kv([1]))
+    metadata = json.loads(tbl.io.new_input(tbl.metadata_location).open().read())
+    metadata["location"] = "hf://datasets/a/b"
+    for snapshot in metadata["snapshots"]:
+        snapshot["manifest-list"] = f"{server.origin}/list.avro"
+    server.table = {"metadata": metadata}
+    server.on_request = lambda uri: (404, {}, "") if "list.avro" in uri else None
+    use_rest(server)
+    with pytest.raises(FileNotFoundError):
+        pl.scan_iceberg("ns.t", catalog="sales").collect()
+    assert any("list.avro" in uri for uri in server.log)
+    assert set(server.logins) == {None}
+
+
+@needs_plugin
 def test_rest_token_with_one_thread(server: RestServer) -> None:
     server.create(["ns", "t"], kv([1]))
     run_without_pyiceberg(

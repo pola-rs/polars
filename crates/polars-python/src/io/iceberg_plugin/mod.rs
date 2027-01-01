@@ -376,8 +376,12 @@ impl PyIcebergTable {
             TableSource::Catalog(table) => {
                 let storage = match table.cloud_options() {
                     Some(options) => StorageSource::Catalog(Arc::new(options)),
-                    // The catalog may give no location of the metadata.
-                    None => StorageSource::Arguments(CloudScheme::from_path(table.location())),
+                    // The catalog may give no location of the metadata. The files can be anywhere, so
+                    // they do not get the token of `hf://`.
+                    None => StorageSource::Arguments(
+                        CloudScheme::from_path(table.location())
+                            .filter(|scheme| *scheme != CloudScheme::Hf),
+                    ),
                 };
                 (table.metadata_file(), storage)
             },
