@@ -596,7 +596,7 @@ impl NodeStats {
         let column = self.column(name)?;
         match column.distinct {
             Card::Exact(distinct) => Some(distinct as f64),
-            _ if column.int_range_partial => None,
+            _ if column.int_range_partial || column.int_range_sampled => None,
             _ => self.int_domain(name),
         }
     }
@@ -943,6 +943,9 @@ fn sample_distinct(series: &Series) -> Option<(usize, usize, usize)> {
 pub(super) fn distinct_upper_bound(column: &Column) -> Option<f64> {
     if column.as_scalar_column().is_some() {
         return Some(1.0);
+    }
+    if let Some(column) = column.as_dictionary_column() {
+        return Some(column.dict().len() as f64);
     }
     if column.dtype().is_nested() || column.dtype().is_object() {
         return None;

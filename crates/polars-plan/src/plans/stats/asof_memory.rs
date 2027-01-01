@@ -78,14 +78,24 @@ fn unknown_width(dtype: &DataType) -> f64 {
     }
 }
 
+/// Bytes of the string and binary views in a value of `dtype`, without those in lists.
+fn view_width(dtype: &DataType) -> f64 {
+    match dtype {
+        DataType::String | DataType::Binary => VIEW_WIDTH,
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(inner, width) => *width as f64 * view_width(inner),
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(fields) => fields
+            .iter_field_refs()
+            .map(|field| view_width(field.dtype()))
+            .sum(),
+        _ => 0.0,
+    }
+}
+
 /// Average bytes per value of `column`, from evenly spaced slices if it is long.
 fn sampled_width(column: &Column) -> f64 {
     let len = column.len();
-    // The estimated size of strings and binaries does not include their views.
-    let view_width = match column.dtype() {
-        DataType::String | DataType::Binary => VIEW_WIDTH,
-        _ => 0.0,
-    };
     let width = match column {
         Column::Series(s) if len > WIDTH_SAMPLES * WIDTH_SAMPLE_ROWS => {
             let bytes: usize = (0..WIDTH_SAMPLES)
@@ -98,7 +108,8 @@ fn sampled_width(column: &Column) -> f64 {
         },
         column => column.estimated_size(true) as f64 / len.max(1) as f64,
     };
-    view_width + width
+    // The estimated size does not include the views.
+    view_width(column.dtype()) + width
 }
 
 /// Bytes the longest value of `array` takes in the output of a gather, which only copies the views

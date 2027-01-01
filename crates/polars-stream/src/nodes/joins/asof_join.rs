@@ -33,8 +33,8 @@ use crate::nodes::joins::utils::{
 };
 use crate::pipe::{PortReceiver, PortSender, RecvPort, SendPort};
 
-/// Right rows a task joins at once, as a multiple of the largest of the left rows and the ideal
-/// morsel size. It first narrows down a larger number of rows to those that match.
+/// Right rows a task reads from disk at once, as a multiple of the largest of the left rows and the
+/// ideal morsel size. It first narrows down a larger number of rows to those that match.
 const MAX_RIGHT_CHUNKS_IN_MEMORY: usize = 4;
 
 const ROW_ENCODED_COL_NAME: PlSmallStr = PlSmallStr::from_static("__PL_ASOF_JOIN_BY");
@@ -938,7 +938,9 @@ async fn compute_asof_join(
     }
 
     let chunk_size = left_df.height().max(get_ideal_morsel_size());
-    let right_df = if right_dfsb.height() > MAX_RIGHT_CHUNKS_IN_MEMORY * chunk_size {
+    let right_df = if right_dfsb.height() > MAX_RIGHT_CHUNKS_IN_MEMORY * chunk_size
+        && right_dfsb.has_spilled_frames()
+    {
         collect_matches(
             &left_df,
             right_dfsb,

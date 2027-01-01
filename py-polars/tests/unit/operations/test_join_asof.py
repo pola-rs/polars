@@ -2865,6 +2865,9 @@ def test_join_asof_by_budget_short_strings(plmonkeypatch: PlMonkeyPatch) -> None
     )
     strings_lf = strings.lazy().with_columns(pl.col("t", "g") + 0)
     assert "in-memory-join" not in _asof_by_plan(left, strings_lf)
+    nested = strings.select("t", "g", v=pl.struct(pl.col("^s.*$")))
+    nested_lf = nested.lazy().with_columns(pl.col("t", "g") + 0)
+    assert "in-memory-join" not in _asof_by_plan(left, nested_lf)
 
 
 def test_join_asof_by_budget_skewed_groups(plmonkeypatch: PlMonkeyPatch) -> None:

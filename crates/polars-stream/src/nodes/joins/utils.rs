@@ -255,6 +255,13 @@ impl SpillFrameSearchBuffer {
         self.total_rows == 0
     }
 
+    #[cfg(feature = "asof_join")]
+    pub(super) fn has_spilled_frames(&self) -> bool {
+        self.sfs_at_offsets
+            .values()
+            .any(|sf| sf.try_get().is_none())
+    }
+
     /// Find the index of the first item in the buffer that satisfies `predicate`,
     /// assuming it is first always false and then always true.
     pub(super) async fn binary_search<P, R>(
