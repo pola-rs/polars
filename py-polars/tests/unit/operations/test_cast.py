@@ -21,7 +21,7 @@ from tests.unit.conftest import INTEGER_DTYPES, NUMERIC_DTYPES
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import PolarsDataType, PythonDataType
+    from polars._typing import EngineType, PolarsDataType, PythonDataType
 
 
 def test_invalid_string_date() -> None:
@@ -1385,3 +1385,33 @@ def test_float_to_int_cast_multi_chunk_and_slice() -> None:
     assert s.slice(3, 2).cast(pl.UInt8).to_list() == [255, 2]
     with pytest.raises(InvalidOperationError):
         s.cast(pl.UInt8)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_struct_cast_to_primitive_streaming_max_31785(engine: EngineType) -> None:
+    t0 = pl.DataFrame({"c0": [1]})
+    value = pl.struct(1).cast(pl.Int64).alias("c1")
+
+    expected_max = t0.select(value).max()
+    q_max = t0.lazy().select(value).max()
+    assert q_max.collect_schema() == expected_max.schema
+    assert_frame_equal(q_max.collect(engine=engine), expected_max)
+
+    expected_min = t0.select(value).min()
+    q_min = t0.lazy().select(value).min()
+    assert q_min.collect_schema() == expected_min.schema
+    assert_frame_equal(q_min.collect(engine=engine), expected_min)
+
+    # Empty and all-null struct inputs must keep the same cast output schema.
+    empty = pl.DataFrame(schema={"s": pl.Struct({"a": pl.Int32})})
+    q_empty = empty.lazy().select(pl.col("s").cast(pl.Int64)).max()
+    expected_empty = pl.DataFrame(
+        {"s": [None]}, schema={"s": pl.Struct({"a": pl.Int64})}
+    )
+    assert q_empty.collect_schema() == expected_empty.schema
+    assert_frame_equal(q_empty.collect(engine=engine), expected_empty)
+
+    all_null = pl.DataFrame({"s": [None]}, schema={"s": pl.Struct({"a": pl.Int32})})
+    q_null = all_null.lazy().select(pl.col("s").cast(pl.Int64)).max()
+    assert q_null.collect_schema() == expected_empty.schema
+    assert_frame_equal(q_null.collect(engine=engine), expected_empty)

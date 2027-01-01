@@ -90,7 +90,8 @@ impl PhysicalExpr for CastExpr {
 
     fn to_field(&self, input_schema: &Schema) -> PolarsResult<Field> {
         self.input.to_field(input_schema).map(|mut fld| {
-            fld.set_dtype(self.dtype.clone());
+            let dtype = fld.dtype().cast_output_dtype(&self.dtype);
+            fld.set_dtype(dtype);
             fld
         })
     }
