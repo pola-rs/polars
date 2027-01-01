@@ -619,6 +619,16 @@ def test_grouping_sets_precision(
     assert_frame_equal(out, expected, check_row_order=False, check_exact=True)
 
 
+def test_grouping_sets_signed_zero() -> None:
+    ctx = pl.SQLContext(df=pl.DataFrame({"k": [1], "x": [1.0]}))
+    query = """
+        SELECT k, COUNT_IF(x / 0e0 > 0) AS a, COUNT_IF(x / -0e0 > 0) AS b
+        FROM df GROUP BY ROLLUP(k)
+    """
+    expected = pl.DataFrame({"k": [1, None], "a": [1, 1], "b": [0, 0]})
+    assert_frame_equal(ctx.execute(query).collect(), expected, check_row_order=False)
+
+
 def test_grouping_sets_having_on_key() -> None:
     ctx = pl.SQLContext(df=_mixed_rows(100))
     query = "SELECT x, y, MIN(s) AS a FROM df GROUP BY ROLLUP(x, y) HAVING"

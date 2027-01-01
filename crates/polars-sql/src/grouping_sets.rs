@@ -498,7 +498,14 @@ struct AggregateSplitter<'a> {
 impl AggregateSplitter<'_> {
     /// The column of the partial aggregate `expr`, which `merge` merges.
     fn partial(&mut self, expr: Expr, merge: impl Fn(Expr) -> Expr) -> Expr {
-        if let Some((_, name)) = self.partials.iter().find(|(e, _)| *e == expr) {
+        // Literals 0.0 and -0.0 are equal.
+        let has_float = has_expr(
+            &expr,
+            |e| matches!(e, Expr::Literal(lv) if lv.get_datatype().is_float()),
+        );
+        if let Some((_, name)) = self.partials.iter().find(|(e, _)| *e == expr)
+            && !has_float
+        {
             return col(name.clone());
         }
         let name = unique_column_name();
@@ -506,6 +513,11 @@ impl AggregateSplitter<'_> {
             .push(merge(col(name.clone())).alias(name.clone()));
         self.partials.push((expr, name.clone()));
         col(name)
+    }
+
+    /// A count, which is wider until the end so that the sums of counts don't wrap.
+    fn count(&mut self, count: Expr) -> Expr {
+        self.partial(count.cast(DataType::Int64), Expr::sum)
     }
 
     /// Whether `expr` has a value per input row, or per row that a filter keeps.
@@ -527,7 +539,7 @@ impl AggregateSplitter<'_> {
             | AggExpr::Count { input, .. },
         ) = agg
         else {
-            return matches!(agg, Expr::Len).then(|| self.partial(len(), Expr::sum));
+            return matches!(agg, Expr::Len).then(|| self.count(len()).strict_cast(IDX_DTYPE));
         };
         if !self.reads_rows(input) {
             return None;
@@ -548,26 +560,27 @@ impl AggregateSplitter<'_> {
             Expr::Agg(AggExpr::Mean(_)) => {
                 let values = input.as_ref().clone();
                 let values = match values.to_field(self.schema).ok()?.dtype() {
-                    DataType::Int64 | DataType::UInt64 | DataType::Float32 => {
-                        values.cast(DataType::Float64)
-                    },
                     DataType::Float64 => values,
                     DataType::Int8
                     | DataType::Int16
                     | DataType::Int32
+                    | DataType::Int64
                     | DataType::UInt8
                     | DataType::UInt16
-                    | DataType::UInt32 => values.cast(DataType::Int64),
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Float32 => values.cast(DataType::Float64),
                     _ => return None,
                 };
                 let dtype = agg.to_field(self.schema).ok()?.dtype;
-                let count = self.partial(input.as_ref().clone().count(), Expr::sum);
+                let count = self.count(input.as_ref().clone().count());
                 let sum = self.partial(values.sum(), Expr::sum);
-                let mean = sum.cast(DataType::Float64) / count.clone().cast(DataType::Float64);
+                let mean = sum / count.clone().cast(DataType::Float64);
                 when(count.gt(lit(0)))
                     .then(mean.cast(dtype.clone()))
                     .otherwise(Scalar::null(dtype).lit())
             },
+            Expr::Agg(AggExpr::Count { .. }) => self.count(agg.clone()).strict_cast(IDX_DTYPE),
             Expr::Agg(AggExpr::Sum(_)) => match agg.to_field(self.schema).ok()?.dtype {
                 // The sum of every step would round.
                 dtype @ (DataType::Float16 | DataType::Float32) => {
