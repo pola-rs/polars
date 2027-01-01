@@ -643,6 +643,24 @@ def test_arr_slice_on_series(as_array: bool) -> None:
         assert s.arr.head(-3, as_array=as_array).to_list() == [[1], [10]]
 
 
+@pytest.mark.parametrize("as_array", [True, False])
+def test_arr_slice_with_null_row_31675(as_array: bool) -> None:
+    s = pl.Series("a", [[1, 2, 3], None, [4, 5, 6]], dtype=pl.Array(pl.Int64, 3))
+    expected_dtype = pl.Array(pl.Int64, 2) if as_array else pl.List(pl.Int64)
+
+    head = s.arr.head(2, as_array=as_array)
+    assert head.dtype == expected_dtype
+    assert head.to_list() == [[1, 2], None, [4, 5]]
+
+    tail = s.arr.tail(2, as_array=as_array)
+    assert tail.dtype == expected_dtype
+    assert tail.to_list() == [[2, 3], None, [5, 6]]
+
+    sliced = s.arr.slice(1, 2, as_array=as_array)
+    assert sliced.dtype == expected_dtype
+    assert sliced.to_list() == [[2, 3], None, [5, 6]]
+
+
 def test_arr_unique() -> None:
     df = pl.DataFrame(
         {"a": pl.Series("a", [[1, 1], [4, 3]], dtype=pl.Array(pl.Int64, 2))}
