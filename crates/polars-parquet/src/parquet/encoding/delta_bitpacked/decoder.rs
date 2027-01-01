@@ -227,7 +227,18 @@ impl<'a> Decoder<'a> {
         let values_per_block = values_per_block as usize;
         values = values.get(consumed..).ok_or_else(header_err)?;
 
-        assert_eq!(values_per_block % 128, 0);
+        // Blocks hold a positive multiple of 128 values. The bound keeps the size of
+        // a bit-packed miniblock, `bitwidth * values_per_miniblock`, within `usize`.
+        if values_per_block == 0
+            || !values_per_block.is_multiple_of(128)
+            || values_per_block > usize::MAX / MAX_BITWIDTH as usize
+        {
+            return Err(ParquetError::oos(format!(
+                "Invalid delta encoding block size of {values_per_block} values \
+                 (must be a positive multiple of 128, at most {})",
+                usize::MAX / MAX_BITWIDTH as usize,
+            )));
+        }
 
         let (num_miniblocks_per_block, consumed) = uleb128::decode(values);
         let num_miniblocks_per_block = num_miniblocks_per_block as usize;
@@ -240,11 +251,17 @@ impl<'a> Decoder<'a> {
         let (first_value, consumed) = zigzag_leb128::decode(values);
         values = values.get(consumed..).ok_or_else(header_err)?;
 
-        assert_eq!(values_per_block % num_miniblocks_per_block, 0);
-        assert_eq!((values_per_block / num_miniblocks_per_block) % 32, 0);
-
+        // Each miniblock holds a multiple of 32 values.
+        if num_miniblocks_per_block == 0
+            || !values_per_block.is_multiple_of(num_miniblocks_per_block)
+            || !(values_per_block / num_miniblocks_per_block).is_multiple_of(32)
+        {
+            return Err(ParquetError::oos(format!(
+                "Invalid delta encoding with {num_miniblocks_per_block} miniblocks per block of \
+                 {values_per_block} values (each miniblock must hold a multiple of 32 values)",
+            )));
+        }
         let values_per_miniblock = values_per_block / num_miniblocks_per_block;
-        assert_eq!(values_per_miniblock % 8, 0);
 
         // We skip over all the values to determine where the slice stops.
         //

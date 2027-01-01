@@ -2781,6 +2781,62 @@ def test_delta_binary_packed_prefilter_multi_page_28536() -> None:
     )
 
 
+def _patch_delta_header(patch: bytes) -> bytes:
+    """Overwrite the start of a `DELTA_BINARY_PACKED` page of 100 values in place."""
+    f = io.BytesIO()
+    pq.write_table(
+        # varied deltas leave enough page bytes for the longest patch
+        pa.table({"x": pa.array([i * 7919 % 1000 for i in range(100)], pa.int64())}),
+        f,
+        compression="none",
+        use_dictionary=False,
+        column_encoding={"x": "DELTA_BINARY_PACKED"},
+        write_statistics=False,
+    )
+    data = bytearray(f.getvalue())
+    # delta header: <256 values per block> <4 miniblocks> <100 values>
+    header = bytes([0x80, 0x02, 0x04, 100])
+    assert data.count(header) == 1
+
+    # overwrite in place, keeping the page size
+    start = data.index(header)
+    data[start : start + len(patch)] = patch
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("block_layout", "msg"),
+    [
+        # blocks of 0 values
+        (b"\x80\x00\x04", "block size of 0 values"),
+        # blocks of 257 values, not a multiple of 128
+        (b"\x81\x02\x04", "block size of 257 values"),
+        # blocks of 2^58 values, whose 64-bit miniblocks would take 2^64 bits
+        (b"\x80" * 8 + b"\x04\x01", "block size of 288230376151711744 values"),
+        # no miniblocks
+        (b"\x80\x02\x00", "0 miniblocks per block of 256 values"),
+        # 3 miniblocks cannot each hold a multiple of 32 of the 256 values
+        (b"\x80\x02\x03", "3 miniblocks per block of 256 values"),
+        # 8 miniblocks of 16 values, not a multiple of 32
+        (b"\x80\x01\x08", "8 miniblocks per block of 128 values"),
+    ],
+)
+def test_delta_binary_packed_invalid_block_layout_raises(
+    block_layout: bytes, msg: str
+) -> None:
+    data = _patch_delta_header(block_layout + bytes([100]))
+    with pytest.raises(pl.exceptions.ComputeError, match=msg):
+        pl.read_parquet(data)
+
+
+def test_delta_binary_packed_largest_block_size() -> None:
+    # One block of 2^58 - 128 values, the largest multiple of 128 within the size
+    # bound, with a single 0-bit miniblock: 100 values from 5, in steps of 3
+    block_size = b"\x80" + b"\xff" * 7 + b"\x03"
+    data = _patch_delta_header(block_size + bytes([1, 100, 10, 6, 0]))
+    assert pl.read_parquet(data)["x"].to_list() == list(range(5, 305, 3))
+
+
 @pytest.mark.parametrize("keep_per_mille", [1, 300, 500, 900, 999])
 def test_prefilter_dictionary_columns(keep_per_mille: int, tmp_path: Path) -> None:
     # Dictionary pages under sparse and dense masks, with and without nulls.
