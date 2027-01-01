@@ -1146,3 +1146,29 @@ def test_strict_hconcat_zero_column_input_keeps_height_check(
     assert_frame_equal(
         lf.select("x").collect(engine=engine), pl.DataFrame({"x": [1, 2]})
     )
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_projection_pushdown_0_width_select_reads_no_columns(
+    tmp_path: Path, engine: Literal["in-memory", "streaming"]
+) -> None:
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"a": [1, 2, 2], "b": ["x", "y", "z"]}).write_parquet(path)
+    lf = pl.scan_parquet(path)
+
+    # Only the height is needed, and each of these selects keeps it.
+    for q in (
+        lf.select("a").drop("*"),
+        lf.select(pl.col("a") * 2).drop("*"),
+        lf.select("a", pl.col("b").str.len_bytes(), pl.lit(1)).drop("*"),
+    ):
+        assert "PROJECT 0/2 COLUMNS" in q.explain()
+        assert_frame_equal(q.collect(engine=engine), pl.DataFrame(height=3))
+
+    # These change the height, so the select has to stay.
+    for q, height in (
+        (lf.select(pl.col("a").unique()).drop("*"), 2),
+        (lf.select(pl.col("a").sum()).drop("*"), 1),
+        (lf.select(pl.col("a").head(1)).drop("*"), 1),
+    ):
+        assert_frame_equal(q.collect(engine=engine), pl.DataFrame(height=height))

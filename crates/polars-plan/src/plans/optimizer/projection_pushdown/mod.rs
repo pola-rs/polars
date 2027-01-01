@@ -437,8 +437,15 @@ impl ProjectionPushdownVisitor<'_, '_> {
 
                 'len_propagate: {
                     // lf.select(a + 1).select(len()) -> lf.select(len())
+                    // lf.select(a + 1).drop("*") -> lf.drop("*")
 
-                    if out_edge.projection() != Projection::Len {
+                    let height_only = match out_edge.projection() {
+                        Projection::Len => true,
+                        Projection::Names => out_edge.names().is_empty(),
+                        Projection::All => false,
+                    };
+
+                    if !height_only {
                         break 'len_propagate;
                     }
 
