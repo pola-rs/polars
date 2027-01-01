@@ -363,7 +363,7 @@ def _instantiate_nested_dtype(
         raise InvalidArgument(msg)
 
 
-def _union_kind(dtype: DataType) -> object:
+def _union_kind(dtype: PolarsDataType) -> object:
     """The kind of Python values a variant of this dtype takes when building a union."""
     if dtype.is_integer():
         return "int"
@@ -379,8 +379,7 @@ def _union_kind(dtype: DataType) -> object:
 
 
 def _is_union_variant(dtype: DataType) -> bool:
-    # Python values can't pick a Null or nested union variant, and objects and
-    # extensions have no kind.
+    # Generate flat choices of kinds; explicit nested unions are checked by `data`.
     return not (dtype in (Null, Union, Object) or isinstance(dtype, BaseExtension))
 
 

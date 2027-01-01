@@ -192,6 +192,10 @@ impl<T: PolarsDataType> ChunkedArray<T> {
             } else {
                 self.chunks = vec![rechunked];
             }
+            // Concatenating unions can slice a List child at a nonzero offset.
+            self.set_flags(
+                self.get_flags() - StatisticsFlags::HAS_TRIMMED_LISTS_TO_NORMALIZED_OFFSETS,
+            );
         }
     }
 

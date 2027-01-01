@@ -274,6 +274,14 @@ impl StructChunked {
             DataType::String => {
                 let len = self.len();
                 let name = self.name().clone();
+                if self.struct_fields().is_empty() {
+                    let mut out = StringChunked::full(name, "{}", len);
+                    if self.has_nulls() {
+                        out.set_validity(self.rechunk_validity());
+                        out.set_sorted_flag(crate::series::IsSorted::Not);
+                    }
+                    return Ok(out.into_series());
+                }
                 let fields = self.fields_as_series();
                 let mut iters = fields.iter().map(|s| s.iter()).collect::<Vec<_>>();
 

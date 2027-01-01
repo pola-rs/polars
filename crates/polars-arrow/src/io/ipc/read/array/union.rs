@@ -48,22 +48,18 @@ pub fn read_union(
         scratch,
     )?;
 
-    let offsets = if let ArrowDataType::Union(u) = &dtype {
-        if !u.mode.is_sparse() {
-            Some(read_buffer(
-                buffers,
-                length,
-                reader,
-                block_offset,
-                is_little_endian,
-                compression,
-                scratch,
-            )?)
-        } else {
-            None
-        }
+    let offsets = if UnionArray::is_sparse(&dtype) {
+        None
     } else {
-        unreachable!()
+        Some(read_buffer(
+            buffers,
+            length,
+            reader,
+            block_offset,
+            is_little_endian,
+            compression,
+            scratch,
+        )?)
     };
 
     let fields = UnionArray::get_fields(&dtype);

@@ -120,13 +120,16 @@ fn deserialize_timestamp(timestamp: TimestampRef) -> PolarsResult<(ArrowDataType
 
 fn deserialize_union(union_: UnionRef, field: FieldRef) -> PolarsResult<(ArrowDataType, IpcField)> {
     let mode = UnionMode::sparse(union_.mode()? == polars_arrow_format::ipc::UnionMode::Sparse);
-    let ids = union_.type_ids()?.map(|x| x.iter().collect());
+    let ids = union_.type_ids()?.map(|x| x.iter().collect::<Vec<_>>());
 
     let fields = field
         .children()?
         .ok_or_else(|| polars_err!(oos = "IPC: Union must contain children"))?;
     if fields.is_empty() {
         polars_bail!(oos = "IPC: Union must contain at least one child");
+    }
+    if let Some(ids) = &ids {
+        crate::array::UnionArray::id_map(ids, fields.len())?;
     }
 
     let (fields, ipc_fields) = try_unzip_vec(fields.iter().map(|field| {

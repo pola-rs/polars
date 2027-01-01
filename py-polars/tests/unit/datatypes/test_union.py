@@ -208,6 +208,15 @@ def test_union_from_python_values_by_kind(
     assert_values(pl.Series(values, dtype=dtype).union.field(field), expected)
 
 
+@pytest.mark.parametrize("dtype", [pl.Categorical, pl.Enum(["x"])])
+def test_union_from_positional_struct_category(dtype: PolarsDataType) -> None:
+    values = pl.Series(["x"], dtype=dtype)
+    df = pl.DataFrame(
+        [(values,)], schema={"a": pl.Struct({"u": INT_STR})}, orient="row"
+    )
+    assert_values(df["a"].struct.field("u"), ["x"], INT_STR)
+
+
 @pytest.mark.parametrize(
     ("values", "dtype", "match"),
     [
@@ -689,6 +698,20 @@ def test_union_ipc(tmp_path: Path) -> None:
     assert roundtrip.schema == df.schema
 
 
+def test_union_ipc_extension() -> None:
+    dtype = pl.Extension("test.union.ipc", INT_STR)
+    pl.register_extension_type(dtype.ext_name(), pl.Extension)
+    try:
+        s = pl.Series("u", [1, "x", None], dtype=INT_STR).ext.to(dtype)
+        buf = io.BytesIO()
+        s.to_frame().write_ipc(buf)
+        out = pl.read_ipc(buf.getvalue())["u"]
+        assert out.dtype == dtype
+        assert_series_equal(out.ext.storage(), s.ext.storage())
+    finally:
+        pl.unregister_extension_type(dtype.ext_name())
+
+
 def nested_unions() -> list[pl.Series]:
     lists = pa.LargeListArray.from_arrays(pa.array([0, 2, 2, 6]), int_str())
     arrays = pa.FixedSizeListArray.from_arrays(int_str(), 2)
@@ -1016,6 +1039,12 @@ def test_union_implode_and_repeat() -> None:
     assert_values(repeated, [[v, v] for v in expected])
 
 
+def test_union_repeat_by() -> None:
+    s = pl.Series("u", [1, "a", None, 2, "b"], dtype=INT_STR)
+    out = s.repeat_by(pl.Series([2, 1, 2, 0, None]))
+    assert_values(out, [[1, 1], ["a"], [None, None], [], None], pl.List(INT_STR))
+
+
 def py_eq(a: Any, b: Any) -> bool:
     return type(a) is type(b) and a == b
 
@@ -1231,6 +1260,13 @@ def test_union_cast_widens_nulls() -> None:
     lazy = pl.LazyFrame({"x": [None]}).select(pl.col("x").cast(INT_STR))
     assert lazy.collect_schema()["x"] == INT_STR
     assert_values(lazy.collect()["x"], [None])
+
+
+def test_union_cast_preserves_null_field() -> None:
+    src = pl.Union({"st": pl.Struct({"a": pl.Int64, "b": pl.Null})})
+    dst = pl.Union({"st": pl.Struct({"a": pl.Float64, "b": pl.Null})})
+    s = pl.Series("u", [{"a": 1, "b": None}, None], dtype=src)
+    assert_values(s.cast(dst), [{"a": 1.0, "b": None}, None], dst)
 
 
 def test_union_cast_to_string() -> None:
@@ -1881,6 +1917,12 @@ def test_union_match_plan() -> None:
     assert_values(
         lf.collect().to_series().struct.field("m"), [6, 0, 10, None], pl.Int64
     )
+
+
+def test_union_match_overwrites_struct_field() -> None:
+    expr = pl.field("u").union.match(i=pl.element(), default=0)
+    out = match_frame().lazy().select(pl.struct("u").struct.with_fields(expr)).collect()
+    assert_values(out.to_series().struct.field("u"), [1, 0, 3, None], pl.Int64)
 
 
 def test_union_match_arm_only_sees_its_rows() -> None:
@@ -2770,6 +2812,16 @@ def test_union_parquet_scan_widens_to_schema() -> None:
         lf.collect()
 
 
+def test_union_parquet_map_duplicate_keys() -> None:
+    m = pa.array(
+        [[("a", 1), ("b", 2), ("a", 3)], None], type=pa.map_(pa.string(), pa.int64())
+    )
+    df = pl.DataFrame({"m": m}).select(u=pl.union_value("m", pl.col("m")))
+    out = parquet_round_trip(df)["u"].union.field("m")
+    assert out.map.keys().to_list() == [["a", "b"], None]
+    assert out.map.get("a").to_list() == [3, None]
+
+
 def test_union_parquet_in_map() -> None:
     df = pl.DataFrame(
         {
@@ -2883,9 +2935,19 @@ def test_union_parametric_rejects_variants_of_one_kind() -> None:
     for dtype in [
         pl.Union({"a": pl.Int64, "b": pl.Int8}),
         pl.Union({"a": pl.List(pl.Int64), "b": pl.Array(pl.Int8, 2)}),
+        pl.Union({"a": INT_STR, "b": pl.Int8}),
     ]:
         with pytest.raises(InvalidArgument, match="distinct kinds"):
             data(dtype)
+
+
+@given(st.data())
+def test_union_parametric_disjoint_nested_variants(data: st.DataObject) -> None:
+    from polars.testing.parametric.strategies.data import data as values
+
+    dtype = pl.Union({"a": pl.Union({"i": pl.Int64}), "b": pl.Union({"s": pl.String})})
+    value = data.draw(values(dtype))
+    assert pl.Series([value], dtype=dtype).to_list() == [value]
 
 
 @given(st.data())
@@ -2952,6 +3014,17 @@ def test_union_concat_list_and_arr() -> None:
     assert out["to_array"].dtype == pl.Array(INT_STR, 2)
     assert_values(out["to_array"], expected)
     assert_values(out["reversed"], [r[::-1] for r in expected])
+
+
+def test_union_ipc_duplicate_type_ids() -> None:
+    fields = [pa.field("a", pa.int64()), pa.field("b", pa.string())]
+    dtype = pa.dense_union(fields, type_codes=[7, 7])
+    buf = io.BytesIO()
+    with pa.ipc.new_file(buf, pa.schema([("u", dtype)])):
+        pass
+    buf.seek(0)
+    with pytest.raises(ComputeError, match="duplicate union type id"):
+        pl.read_ipc_schema(buf)
 
 
 @pytest.mark.parametrize("types", [[5, 6, 7], [5, -1, 7], [5, 8, 7]])

@@ -77,6 +77,11 @@ fn canonicalize_maps_rec(series: &Series) -> PolarsResult<Option<Series>> {
 
             Ok(Some(out.into_series()))
         },
+        #[cfg(feature = "dtype-union")]
+        DataType::Union(_) => Ok(series
+            .union()?
+            .try_apply_variants(DataType::contains_map, canonicalize_maps_rec)?
+            .map(|ca| ca.into_series())),
         #[cfg(feature = "dtype-extension")]
         DataType::Extension(typ, _) => Ok(canonicalize_maps_rec(series.ext().unwrap().storage())?
             .map(|s| s.into_extension(typ.clone()))),

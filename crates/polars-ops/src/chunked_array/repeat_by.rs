@@ -169,6 +169,8 @@ pub fn repeat_by(s: &Series, by: &IdxCa) -> PolarsResult<ListChunked> {
             })
         },
         D::List(_) => repeat_by_generic(s_phys.list().unwrap(), by),
+        #[cfg(feature = "dtype-union")]
+        D::Union(_) => repeat_by_generic(s_phys.union().unwrap(), by),
         #[cfg(feature = "dtype-struct")]
         D::Struct(_) => repeat_by_generic(s_phys.struct_().unwrap(), by),
         #[cfg(feature = "dtype-array")]

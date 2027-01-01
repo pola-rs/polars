@@ -162,7 +162,7 @@ impl OptimizationRule for TypeCoercionRule {
                         // `Series.cast`.
                         let v = check_is_valid_struct_cast(&cast_from, cast_to, &PlSmallStr::EMPTY)
                             .and_then(|()| {
-                                RELAXED_CAST_POLICY.should_cast_column("", cast_to, &cast_from)
+                                RELAXED_CAST_POLICY.check_cast_for_relaxation(cast_to, &cast_from)
                             });
 
                         match v {

@@ -41,7 +41,7 @@ impl Scalar for UnionScalar {
 
     #[inline]
     fn is_valid(&self) -> bool {
-        true
+        self.value.is_valid()
     }
 
     #[inline]
