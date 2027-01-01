@@ -10380,6 +10380,7 @@ impl SQLContext {
                     &key_schema,
                     &aggregation_projection,
                     &agg_names,
+                    having.as_ref(),
                 )?;
                 if !splitter.subqueries_read_after.is_empty() {
                     aggregated = self.lower_on_grouped_rows(

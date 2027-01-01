@@ -297,7 +297,8 @@ impl GroupingSets {
     /// Run the ordinary aggregation once per grouping set over one shared input and
     /// concatenate the branches onto a common schema of canonical keys (NULL where a
     /// set omits them), aggregate outputs and `GROUPING()` values. A set is aggregated from the
-    /// rows of a larger one if the aggregates can be.
+    /// rows of a larger one if the aggregates can be, unless `having` filters on the keys, as such
+    /// a filter is pushed down to the input of each set.
     pub(crate) fn aggregate(
         &self,
         lf: LazyFrame,
@@ -305,6 +306,7 @@ impl GroupingSets {
         key_schema: &Schema,
         aggs: &[Expr],
         agg_names: &[PlSmallStr],
+        having: Option<&Expr>,
     ) -> PolarsResult<LazyFrame> {
         // Compute non-column keys once, before the input is shared.
         let mut prepared = Vec::new();
@@ -333,7 +335,13 @@ impl GroupingSets {
         let need_count = key_schema.is_empty() && agg_names.is_empty();
 
         let mut cascade = self.cascade();
-        let steps = if cascade.iter().any(|(_, parent)| parent.is_some()) {
+        let filters_keys = having.is_some_and(|having| {
+            has_expr(
+                having,
+                |e| matches!(e, Expr::Column(name) if key_schema.contains(name)),
+            )
+        });
+        let steps = if !filters_keys && cascade.iter().any(|(_, parent)| parent.is_some()) {
             AggregateSteps::new(aggs, agg_names, schema)
         } else {
             None
@@ -539,25 +547,34 @@ impl AggregateSplitter<'_> {
             Expr::Agg(AggExpr::Max { .. }) => self.partial(agg.clone(), Expr::max),
             Expr::Agg(AggExpr::Mean(_)) => {
                 let values = input.as_ref().clone();
-                let (values, unit) = match values.to_field(self.schema).ok()?.dtype() {
-                    DataType::Decimal(_, scale) => (values, Some(10f64.powi(*scale as i32))),
-                    DataType::Float64 => (values, None),
-                    dtype if dtype.is_integer() => (values.cast(DataType::Float64), None),
+                let values = match values.to_field(self.schema).ok()?.dtype() {
+                    DataType::Int64 | DataType::UInt64 | DataType::Float32 => {
+                        values.cast(DataType::Float64)
+                    },
+                    DataType::Float64 => values,
+                    DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32 => values.cast(DataType::Int64),
                     _ => return None,
                 };
+                let dtype = agg.to_field(self.schema).ok()?.dtype;
                 let count = self.partial(input.as_ref().clone().count(), Expr::sum);
                 let sum = self.partial(values.sum(), Expr::sum);
-                let num_values = count.clone().cast(DataType::Float64);
-                let mean = match unit {
-                    // Only the division rounds, as long as the unscaled sum is exact as a float.
-                    Some(unit) => {
-                        sum.to_physical().cast(DataType::Float64) / (num_values * lit(unit))
-                    },
-                    None => sum / num_values,
-                };
+                let mean = sum.cast(DataType::Float64) / count.clone().cast(DataType::Float64);
                 when(count.gt(lit(0)))
-                    .then(mean)
-                    .otherwise(Scalar::null(DataType::Float64).lit())
+                    .then(mean.cast(dtype.clone()))
+                    .otherwise(Scalar::null(dtype).lit())
+            },
+            Expr::Agg(AggExpr::Sum(_)) => match agg.to_field(self.schema).ok()?.dtype {
+                // The sum of every step would round.
+                dtype @ (DataType::Float16 | DataType::Float32) => {
+                    let values = input.as_ref().clone().cast(DataType::Float64);
+                    self.partial(values.sum(), Expr::sum).cast(dtype)
+                },
+                _ => self.partial(agg.clone(), Expr::sum),
             },
             _ => self.partial(agg.clone(), Expr::sum),
         })
