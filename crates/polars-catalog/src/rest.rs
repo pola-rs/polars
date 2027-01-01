@@ -198,7 +198,7 @@ struct Config {
     overrides: Settings,
 }
 
-struct Loaded {
+struct LoadedTable {
     table: PinnedTable,
     access: Access,
     /// Only for a named catalog.
@@ -343,7 +343,7 @@ impl RestCatalog {
     }
 
     /// The keys are in the options of the table.
-    fn load_table(&self, ident: &TableIdent) -> PolarsResult<Loaded> {
+    fn load_table(&self, ident: &TableIdent) -> PolarsResult<LoadedTable> {
         let config = self.config()?;
         ASYNC.block_in_place_on(async {
             let mut loaded = self.session.load_table(&config, ident).await?;
@@ -539,7 +539,7 @@ impl Session {
         }))
     }
 
-    async fn load_table(&self, config: &Config, ident: &TableIdent) -> PolarsResult<Loaded> {
+    async fn load_table(&self, config: &Config, ident: &TableIdent) -> PolarsResult<LoadedTable> {
         let url = self.parse(&format!(
             "{}/{}",
             config.base,
@@ -669,7 +669,7 @@ impl Session {
             metadata_location,
             id,
         });
-        Ok(Loaded {
+        Ok(LoadedTable {
             table,
             access,
             named,
