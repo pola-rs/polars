@@ -72,7 +72,9 @@ impl IRFunctionExpr {
             #[cfg(feature = "trigonometry")]
             Trigonometry(_) => mapper.map_to_float_dtype(),
             #[cfg(feature = "trigonometry")]
-            Atan2 => mapper.map_to_float_dtype(),
+            Atan2 => mapper
+                .ensure_satisfies(|_, dtype| dtype.is_numeric() || dtype.is_bool(), "arctan2")?
+                .map_to_float_dtype(),
             #[cfg(feature = "sign")]
             Sign => mapper
                 .ensure_satisfies(|_, dtype| dtype.is_numeric(), "sign")?

@@ -65,10 +65,11 @@ fn arctan2_on_columns(y: &Column, x: &Column) -> PolarsResult<Column> {
             let y_ca: &ChunkedArray<Float64Type> = y.f64().unwrap();
             arctan2_on_floats(y_ca, x)
         },
-        _ => {
+        dt if dt.is_primitive_numeric() || dt.is_bool() => {
             let y = y.cast(&DataType::Float64)?;
             arctan2_on_columns(&y, x)
         },
+        dt => polars_bail!(op = "arctan2", dt),
     }
 }
 
@@ -80,9 +81,11 @@ where
 {
     let dtype = T::get_static_dtype();
     let x = x.cast(&dtype)?;
-    let x = y
-        .unpack_series_matching_type(x.as_materialized_series())
-        .unwrap();
+    polars_ensure!(
+        x.dtype().is_float(),
+        InvalidOperation: "`arctan2` operation not supported for dtype `{}`", x.dtype()
+    );
+    let x = y.unpack_series_matching_type(x.as_materialized_series())?;
 
     Ok(broadcast_binary_elementwise(y, x, |yv, xv| Some(yv?.atan2(xv?))).into_column())
 }
@@ -248,4 +251,43 @@ where
     ChunkedArray<T>: IntoColumn,
 {
     Ok(ca.apply_values(|v| v.to_radians()).into_column())
+}
+
+#[cfg(test)]
+mod tests {
+    use polars_core::prelude::*;
+
+    use super::*;
+
+    fn struct_column() -> Column {
+        let values = Series::new("a".into(), [1i64]);
+        StructChunked::from_series("s".into(), 1, [values].iter())
+            .unwrap()
+            .into_series()
+            .into()
+    }
+
+    fn numeric_column() -> Column {
+        Column::new("n".into(), [1.0f64])
+    }
+
+    #[test]
+    fn arctan2_struct_as_x_errors() {
+        let mut cols = [numeric_column(), struct_column()];
+        let result = apply_arctan2(&mut cols);
+        assert!(
+            result.is_err(),
+            "expected error for struct `x`, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn arctan2_struct_as_y_errors() {
+        let mut cols = [struct_column(), numeric_column()];
+        let result = apply_arctan2(&mut cols);
+        assert!(
+            result.is_err(),
+            "expected error for struct `y`, got {result:?}"
+        );
+    }
 }
