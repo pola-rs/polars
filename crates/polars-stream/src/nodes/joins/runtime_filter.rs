@@ -109,13 +109,17 @@ impl RuntimeFilters {
         key_selectors: &[StreamExpr],
         state: &ExecutionState,
     ) -> PolarsResult<()> {
-        // One set of builders per thread.
+        // One set of builders per thread. They are made before the parallel work, as a thread that
+        // waits for memory can run other jobs.
         let chunk_len = morsels.len().div_ceil(RAYON.current_num_threads()).max(1);
+        let chunks: Vec<_> = morsels
+            .chunks(chunk_len)
+            .map(|chunk| (chunk, self.new_builders()))
+            .collect();
         let locals = RAYON.install(|| {
-            morsels
-                .par_chunks(chunk_len)
-                .map(|chunk| {
-                    let mut builders = self.new_builders();
+            chunks
+                .into_par_iter()
+                .map(|(chunk, mut builders)| {
                     for morsel in chunk {
                         {
                             let df = morsel.df_blocking();
@@ -291,6 +295,7 @@ impl KeyFilterSpec {
             let bytes = KeyBits::size_for(width);
             let grant = MemoryGrant::take(bytes, KNOWN_BITSET_GRANT_FRACTION);
             (grant.bytes() >= bytes).then(|| {
+                let _reservation = memory_manager().reserve_blocking(bytes);
                 Arc::new(GrantedBits {
                     bits: KeyBits::new(range.0 as i128, width),
                     _grant: Some(grant),
