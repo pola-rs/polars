@@ -871,6 +871,11 @@ fn column_distinct(column: &Column) -> Option<Card> {
     if dtype.is_nested() || dtype.is_object() {
         return None;
     }
+    if let Some(column) = column.as_dictionary_column()
+        && column.codes().len() > NDV_SAMPLE_ROWS
+    {
+        return series_distinct(&Series::from(column.codes().clone()));
+    }
     let series = column.as_materialized_series();
     let key = Arc::as_ptr(&series.0) as *const () as usize;
     // A column can be appended to in place, so the length must match too.

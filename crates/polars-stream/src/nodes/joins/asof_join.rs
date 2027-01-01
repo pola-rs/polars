@@ -7,9 +7,9 @@ use polars_arrow::bitmap::MutableBitmap;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::distributor_channel as dc;
 use polars_async::primitives::wait_group::WaitGroup;
-use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::row_encode::_get_rows_encoded_ca;
 use polars_core::prelude::*;
+use polars_core::series::builder::SeriesBuilder;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_defs::join::{AsOfOptions, AsofStrategy, JoinArgs, JoinType};
 use polars_ooc::{RandomSpillContext, memory_manager};
@@ -872,6 +872,40 @@ fn for_each_group_match(
     Ok(())
 }
 
+/// Gathers rows without keeping the memory of the other rows.
+///
+/// Strings and binaries still share their buffers if a copy of them would be larger.
+///
+/// # Safety
+/// The indices must be in bounds.
+unsafe fn copy_rows(df: &DataFrame, idx: &[IdxSize]) -> DataFrame {
+    let copy_column = |column: &Column| {
+        let series = column.as_materialized_series();
+        if matches!(series.dtype(), DataType::String | DataType::Binary) {
+            let rows = unsafe { series.take_slice_unchecked(idx) };
+            let keeps_shared = if let Some(ca) = rows.try_str() {
+                ca.downcast_iter()
+                    .all(|arr| arr.total_bytes_len() >= arr.total_buffer_len())
+            } else {
+                rows.binary()
+                    .unwrap()
+                    .downcast_iter()
+                    .all(|arr| arr.total_bytes_len() >= arr.total_buffer_len())
+            };
+            if keeps_shared {
+                return rows.into_column();
+            }
+        }
+        let mut builder = SeriesBuilder::new(series.dtype().clone());
+        builder.reserve(idx.len());
+        unsafe { builder.gather_extend(series, idx, ShareStrategy::Never) };
+        builder.freeze(series.name().clone()).into_column()
+    };
+    let columns = df.columns().iter().map(copy_column).collect();
+    // SAFETY: The names are those of `df` and every column has a row per index.
+    unsafe { DataFrame::new_unchecked(idx.len(), columns) }
+}
+
 /// The right rows that match a left row, ignoring the tolerance.
 ///
 /// Only `chunk_size` rows and the matches among the rows before them are in memory at a time.
@@ -884,7 +918,6 @@ async fn collect_matches(
     right_lengths: &mut ScratchVec<IdxSize>,
 ) -> PolarsResult<DataFrame> {
     let mut matches = right_dfsb.empty_clone().into_df().await;
-    let mut builder = DataFrameBuilder::new(matches.schema().clone());
     let mut last_row = None;
     for offset in (0..right_dfsb.height()).step_by(chunk_size) {
         let chunk = right_dfsb.slice(offset, chunk_size);
@@ -915,11 +948,8 @@ async fn collect_matches(
         )?;
         let is_match = is_match.freeze();
         let match_idx: Vec<_> = is_match.true_idx_iter().map(|i| i as IdxSize).collect();
-        builder.reserve(match_idx.len());
-        // Nothing is shared, as that keeps the other rows in memory.
         // SAFETY: The indices are in bounds.
-        unsafe { builder.gather_extend(&matches, &match_idx, ShareStrategy::Never) };
-        matches = builder.freeze_reset();
+        matches = unsafe { copy_rows(&matches, &match_idx) };
         memory_manager().spill().await;
     }
     Ok(matches)

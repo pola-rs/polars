@@ -58,7 +58,7 @@ fn value_width(
         return column.width();
     }
     match stats.column(name).and_then(|c| c.avg_byte_width) {
-        Some(source_width) => VIEW_WIDTH + f64::from(source_width),
+        Some(source_width) => VIEW_WIDTH.max(view_width(dtype)) + f64::from(source_width),
         None => unknown_width(dtype),
     }
 }
