@@ -3,7 +3,12 @@ use std::collections::VecDeque;
 
 use AsofStrategy::*;
 use polars_arrow::array::builder::ShareStrategy;
+use polars_arrow::array::{
+    Array, ArrayRef, BinaryViewArray, FixedSizeListArray, LargeUnionArray, ListArray, StructArray,
+    Utf8ViewArray,
+};
 use polars_arrow::bitmap::MutableBitmap;
+use polars_arrow::datatypes::PhysicalType;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::distributor_channel as dc;
 use polars_async::primitives::wait_group::WaitGroup;
@@ -872,38 +877,57 @@ fn for_each_group_match(
     Ok(())
 }
 
-/// Gathers rows without keeping the memory of the other rows.
-///
-/// Strings and binaries still share their buffers if a copy of them would be larger.
-///
-/// # Safety
-/// The indices must be in bounds.
-unsafe fn copy_rows(df: &DataFrame, idx: &[IdxSize]) -> DataFrame {
-    let copy_column = |column: &Column| {
-        let series = column.as_materialized_series();
-        if matches!(series.dtype(), DataType::String | DataType::Binary) {
-            let rows = unsafe { series.take_slice_unchecked(idx) };
-            let keeps_shared = if let Some(ca) = rows.try_str() {
-                ca.downcast_iter()
-                    .all(|arr| arr.total_bytes_len() >= arr.total_buffer_len())
-            } else {
-                rows.binary()
-                    .unwrap()
-                    .downcast_iter()
-                    .all(|arr| arr.total_bytes_len() >= arr.total_buffer_len())
-            };
-            if keeps_shared {
-                return rows.into_column();
-            }
-        }
-        let mut builder = SeriesBuilder::new(series.dtype().clone());
-        builder.reserve(idx.len());
-        unsafe { builder.gather_extend(series, idx, ShareStrategy::Never) };
-        builder.freeze(series.name().clone()).into_column()
+/// The bytes of the strings and binaries in `array`, and of the buffers that they are in.
+fn string_bytes(array: &dyn Array) -> (usize, usize) {
+    let sum = |values: &[ArrayRef]| {
+        values
+            .iter()
+            .map(|values| string_bytes(values.as_ref()))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     };
-    let columns = df.columns().iter().map(copy_column).collect();
-    // SAFETY: The names are those of `df` and every column has a row per index.
-    unsafe { DataFrame::new_unchecked(idx.len(), columns) }
+    let array_any = array.as_any();
+    match array.dtype().to_physical_type() {
+        PhysicalType::Utf8View => {
+            let array = array_any.downcast_ref::<Utf8ViewArray>().unwrap();
+            (array.total_bytes_len(), array.total_buffer_len())
+        },
+        PhysicalType::BinaryView => {
+            let array = array_any.downcast_ref::<BinaryViewArray>().unwrap();
+            (array.total_bytes_len(), array.total_buffer_len())
+        },
+        PhysicalType::Struct => sum(array_any.downcast_ref::<StructArray>().unwrap().values()),
+        PhysicalType::LargeUnion => sum(array_any
+            .downcast_ref::<LargeUnionArray>()
+            .unwrap()
+            .fields()),
+        PhysicalType::LargeList => {
+            let array = array_any.downcast_ref::<ListArray<i64>>().unwrap();
+            string_bytes(array.values().as_ref())
+        },
+        PhysicalType::FixedSizeList => {
+            let array = array_any.downcast_ref::<FixedSizeListArray>().unwrap();
+            string_bytes(array.values().as_ref())
+        },
+        _ => (0, 0),
+    }
+}
+
+/// Copies the strings and binaries out of buffers that are larger than they are.
+fn compact_strings(series: &Series) -> PolarsResult<Series> {
+    if let Some(ca) = series.try_struct() {
+        return Ok(ca.try_apply_fields(compact_strings)?.into_series());
+    }
+    let is_compact = series.chunks().iter().all(|array| {
+        let (bytes, buffer_bytes) = string_bytes(array.as_ref());
+        bytes >= buffer_bytes
+    });
+    if is_compact {
+        return Ok(series.clone());
+    }
+    let mut builder = SeriesBuilder::new(series.dtype().clone());
+    builder.reserve(series.len());
+    builder.extend(series, ShareStrategy::Never);
+    Ok(builder.freeze(series.name().clone()))
 }
 
 /// The right rows that match a left row, ignoring the tolerance.
@@ -949,7 +973,11 @@ async fn collect_matches(
         let is_match = is_match.freeze();
         let match_idx: Vec<_> = is_match.true_idx_iter().map(|i| i as IdxSize).collect();
         // SAFETY: The indices are in bounds.
-        matches = unsafe { copy_rows(&matches, &match_idx) };
+        matches = unsafe { matches.take_slice_unchecked(&match_idx) };
+        // The other rows are not needed anymore.
+        for column in unsafe { matches.columns_mut_retain_schema() } {
+            *column = compact_strings(column.as_materialized_series())?.into();
+        }
         memory_manager().spill().await;
     }
     Ok(matches)

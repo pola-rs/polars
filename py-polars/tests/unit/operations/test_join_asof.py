@@ -3013,18 +3013,22 @@ def test_join_asof_few_left_rows(
 ) -> None:
     # Every task gets far more right rows than left rows, with runs of equal keys.
     n = 200
-    right = pl.DataFrame(
-        {
-            "t": [i * n_keys // n for i in range(n)],
-            "g": [i % 3 for i in range(n)],
-            "h": [i % 2 for i in range(n)],
-            "b": range(n),
-            "s": [f"a string longer than a view {i}" for i in range(n)],
-        }
-    ).with_columns(
-        shared=pl.lit(pl.Series(["x" * 50, "y" * 60])).gather(pl.col("b") % 2),
-        binary=pl.col("s").cast(pl.Binary),
-        nested=pl.struct("s"),
+    right = (
+        pl.DataFrame(
+            {
+                "t": [i * n_keys // n for i in range(n)],
+                "g": [i % 3 for i in range(n)],
+                "h": [i % 2 for i in range(n)],
+                "b": range(n),
+                "s": [f"a string longer than a view {i}" for i in range(n)],
+            }
+        )
+        .with_columns(
+            shared=pl.lit(pl.Series(["x" * 50, "y" * 60])).gather(pl.col("b") % 2),
+            binary=pl.col("s").cast(pl.Binary),
+            nested=pl.struct("s", l=pl.concat_list("s", "s")),
+        )
+        .with_columns(nested_shared=pl.struct("shared"))
     )
     t = sorted([-1, 0, n_keys // 2, n_keys // 2, n_keys - 1, n_keys])
     left = pl.DataFrame({"t": t, "g": [0, 1, 2, 0, 1, 2], "h": [0, 1, 0, 1, 0, 1]})
