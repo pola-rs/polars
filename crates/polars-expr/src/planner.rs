@@ -2,6 +2,7 @@ use polars_core::prelude::*;
 use polars_plan::constants::{get_literal_name, get_pl_structfields_name};
 use polars_plan::prelude::expr_ir::ExprIR;
 use polars_plan::prelude::*;
+use polars_utils::unitvec;
 use recursive::recursive;
 
 use crate::dispatch::{
@@ -249,6 +250,20 @@ pub fn create_window_expr(
         order_by_is_elementwise,
         all_group_by_are_elementwise,
     })
+}
+
+/// Whether `node` reads an element, column or field of the evaluation that it is in.
+fn reads_evaluation_input(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    let mut stack = unitvec![node];
+    while let Some(node) = stack.pop() {
+        match expr_arena.get(node) {
+            AExpr::Element | AExpr::EvalColumn(_) => return true,
+            #[cfg(feature = "dtype-struct")]
+            AExpr::StructField(_) => return true,
+            ae => ae.inputs_rev(&mut stack),
+        }
+    }
+    false
 }
 
 #[recursive]
@@ -534,6 +549,14 @@ fn create_physical_expr_inner(
             // The condition guards against errors in the rows it doesn't select.
             let always_filter =
                 is_fallible_rec(truthy, expr_arena) || is_fallible_rec(falsy, expr_arena);
+            // An arm that can only fail in a sum stays per group in an evaluation, where not all
+            // values have rows.
+            let flat_on_groups = always_filter
+                && is_elementwise_rec(expression, expr_arena)
+                && (!reads_evaluation_input(expression, expr_arena)
+                    || [truthy, falsy].iter().any(|arm| {
+                        has_aexpr(*arm, expr_arena, |ae| ae.is_fallible_top_level(expr_arena))
+                    }));
 
             // The output dtype is the supertype of the arms, which normally is
             // resolved by the zip. As the ternary may return an arm as-is we
@@ -554,7 +577,7 @@ fn create_physical_expr_inner(
                 truthy_filter_columns,
                 falsy_filter_columns,
                 always_filter,
-                always_filter && is_elementwise_rec(expression, expr_arena),
+                flat_on_groups,
                 arm_height(truthy),
                 arm_height(falsy),
                 output_dtype,
@@ -624,11 +647,7 @@ fn create_physical_expr_inner(
                 && columns
                     .iter()
                     .all(|c| is_elementwise_rec(c.node(), expr_arena));
-            // A decimal sum raises on overflow.
-            let evaluation_is_fallible = is_fallible_rec(evaluation, expr_arena)
-                || has_aexpr(evaluation, expr_arena, |ae| {
-                    matches!(ae, AExpr::Agg(IRAggExpr::Sum { .. }))
-                });
+            let evaluation_is_fallible = is_evaluation_fallible(evaluation, expr_arena);
             let use_elementwise_path = is_elementwise_rec(evaluation, expr_arena)
                 && !(evaluation_is_scalar && !columns.is_empty());
             // These make groups of their own, in which the columns are read from the rows of the

@@ -1211,6 +1211,42 @@ def test_decimal_sum_skips_values_under_null_lists(
 
 
 @pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+@pytest.mark.parametrize("n", [1, 20])
+def test_decimal_sum_skips_values_of_unselected_rows(
+    engine: Literal["streaming", "in-memory"], n: int
+) -> None:
+    # The lists in the unselected rows would overflow.
+    big = D(9 * 10**37)
+    df = pl.DataFrame(
+        {"a": [[big, big], [D(1), D(1)]] * n, "mask": [False, True] * n},
+        schema={"a": pl.List(pl.Decimal(38, 0)), "mask": pl.Boolean},
+    ).with_columns(b=pl.col("a").list.to_array(2))
+    total = pl.element().sum()
+    exprs = {
+        "agg": pl.col("a").list.agg(total),
+        "eval": pl.col("a").list.eval(total).list.first(),
+        "arr": pl.col("b").arr.agg(total),
+        "sum": pl.col("a").list.sum(),
+    }
+    mask = pl.col("mask")
+    for q in (
+        df.lazy().select(**{k: pl.when(mask).then(e) for k, e in exprs.items()}),
+        df.lazy().select(
+            **{k: pl.when(~mask).then(None).otherwise(e) for k, e in exprs.items()}
+        ),
+    ):
+        assert q.collect(engine=engine).rows() == [(None,) * 4, (D(2),) * 4] * n
+
+    grouped = (
+        df.lazy()
+        .group_by("mask", maintain_order=True)
+        .agg(pl.when("mask").then(e).sum().alias(k) for k, e in exprs.items())
+    )
+    expected = [(False, *[D(0)] * 4), (True, *[D(2 * n)] * 4)]
+    assert grouped.collect(engine=engine).rows() == expected
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
 @pytest.mark.parametrize("is_sorted", [True, False])
 def test_decimal_sum_does_not_depend_on_order(
     engine: Literal["streaming", "in-memory"], is_sorted: bool
