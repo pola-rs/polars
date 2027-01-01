@@ -1,3 +1,5 @@
+from decimal import Decimal as D
+
 import pytest
 
 import polars as pl
@@ -516,11 +518,18 @@ _Q16_QUERY = """
 def test_exists_does_not_block_predicate_pushdown() -> None:
     # the outer predicate must be applied below the row index the EXISTS
     # introduces, or it never reaches the scan
+    query = _Q16_QUERY.replace("<> s2.warehouse", "<> s2.warehouse + 0")
     with pl.SQLContext(frames=_q16_frames()) as ctx:
-        plan = ctx.execute(_Q16_QUERY).explain()
+        plan = ctx.execute(query).explain()
 
     assert "ROW INDEX" in plan, plan
     assert plan.index("ROW INDEX") < plan.index('col("state") == "GA"'), plan
+
+    # without a row index, it must be applied before the outer rows are cached
+    with pl.SQLContext(frames=_q16_frames()) as ctx:
+        plan = ctx.execute(_Q16_QUERY).explain()
+    assert "ROW INDEX" not in plan, plan
+    assert plan.index("CACHE") < plan.index('col("state") == "GA"'), plan
 
 
 def test_exists_with_outer_predicates_matches_duckdb() -> None:
@@ -714,3 +723,95 @@ def test_exists_outer_conjunct_keeps_inner_row_number() -> None:
     expected = pl.SQLContext(frames).execute(query.format("1"), eager=True)
     result = pl.SQLContext(frames).execute(query.format("(SELECT 1)"), eager=True)
     assert result.rows() == expected.rows() == [(True,)]
+
+
+@pytest.mark.parametrize("op", ["<>", "<", "<=", ">", ">="])
+@pytest.mark.parametrize("negated", [False, True])
+@pytest.mark.parametrize("dtype", [pl.Int16, pl.Date, pl.Decimal(10, 2)])
+def test_exists_with_one_comparison_reads_group_extremes(
+    op: str, negated: bool, dtype: pl.DataType
+) -> None:
+    # Keys without inner rows, with one inner row, with equal and different values,
+    # with only nulls and with null keys, each compared with lower, equal, higher and
+    # null outer values.
+    values = [None, 1, 2, 3, 4]
+    outer = pl.DataFrame(
+        {
+            "id": range(40),
+            "k": [k for k in [None, *range(7)] for _ in values],
+            "v": values * 8,
+        },
+        schema_overrides={"v": pl.Int16},
+    )
+    inner = pl.DataFrame(
+        {
+            "k": [None, None, 0, 1, 1, 2, 2, 2, 3, 4, 4, 5, 5],
+            "v": [1, 3, 2, 3, 3, 1, 4, 2, None, None, 2, None, None],
+            "w": [1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1],
+        },
+        schema_overrides={"v": pl.Int16},
+    )
+    frames = {
+        "o": outer.with_columns(pl.col("v").cast(dtype)),
+        "i": inner.with_columns(pl.col("v").cast(dtype)),
+    }
+    exists = "NOT EXISTS" if negated else "EXISTS"
+    for comparison in (f"i.v {op} o.v", f"o.v {op} i.v"):
+        query = (
+            f"SELECT id, k, v FROM o WHERE {exists} "
+            f"(SELECT * FROM i WHERE i.k = o.k AND {comparison} AND i.w = 1) ORDER BY id"
+        )
+        assert_sql_matches(frames=frames, query=query, compare_with="duckdb")
+        with pl.SQLContext(frames=frames) as ctx:
+            plan = ctx.execute(query).explain()
+        assert "ROW INDEX" not in plan, plan
+        # The inner frame is smaller than the outer one.
+        assert "SEMI JOIN" not in plan, plan
+
+
+def test_exists_comparing_floats_sees_nan() -> None:
+    frames = {
+        "o": pl.DataFrame({"id": [1, 2, 3], "k": [1, 1, 2], "v": [1.0, 2.0, 1.0]}),
+        "i": pl.DataFrame({"k": [1, 1, 2], "v": [1.0, float("nan"), 1.0]}),
+    }
+    assert_sql_matches(
+        frames=frames,
+        query=(
+            "SELECT id FROM o WHERE EXISTS "
+            "(SELECT * FROM i WHERE i.k = o.k AND i.v > o.v) ORDER BY id"
+        ),
+        compare_with="duckdb",
+        expected={"id": [1, 2]},
+    )
+
+
+@pytest.mark.parametrize(
+    ("outer_keys", "inner_keys"),
+    [
+        # Casting the inner key to the scale of the outer one would overflow.
+        (
+            pl.Series([D("1"), D("2")], dtype=pl.Decimal(38, 4)),
+            pl.Series([D("1"), D(10) ** 36], dtype=pl.Decimal(38, 0)),
+        ),
+        (
+            pl.Series(["a", "b"], dtype=pl.Categorical),
+            pl.Series(["a", "c"], dtype=pl.String),
+        ),
+        (pl.Series([1, 2], dtype=pl.Int64), pl.Series([1, 3], dtype=pl.UInt8)),
+    ],
+)
+def test_exists_with_one_comparison_keys_of_different_types(
+    outer_keys: pl.Series, inner_keys: pl.Series
+) -> None:
+    frames = {
+        "o": pl.DataFrame({"id": [1, 2], "k": outer_keys, "v": [5, 5]}),
+        "i": pl.DataFrame({"k": inner_keys, "v": [6, 6]}),
+    }
+    subquery = "(SELECT * FROM i WHERE i.k = o.k AND i.v <> o.v)"
+    with pl.SQLContext(frames=frames) as ctx:
+        found = ctx.execute(f"SELECT id FROM o WHERE EXISTS {subquery}", eager=True)
+        missing = ctx.execute(
+            f"SELECT id FROM o WHERE NOT EXISTS {subquery}", eager=True
+        )
+    assert found["id"].to_list() == [1]
+    assert missing["id"].to_list() == [2]
