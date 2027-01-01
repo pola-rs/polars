@@ -19,6 +19,8 @@ use chrono::NaiveDateTime;
 #[cfg(any(feature = "dtype-time", feature = "dtype-date"))]
 use chrono::NaiveTime;
 #[cfg(feature = "timezones")]
+use chrono::Offset as _;
+#[cfg(feature = "timezones")]
 use chrono::TimeZone as _;
 #[cfg(feature = "timezones")]
 use chrono_tz::Tz;
@@ -56,7 +58,13 @@ pub fn try_localize_datetime(
 }
 
 #[cfg(feature = "timezones")]
-pub fn unlocalize_datetime(ndt: NaiveDateTime, tz: &Tz) -> NaiveDateTime {
+pub fn try_unlocalize_datetime(ndt: NaiveDateTime, tz: &Tz) -> Option<NaiveDateTime> {
     // e.g. '2021-01-01 03:00CDT' -> '2021-01-01 03:00'
-    tz.from_utc_datetime(&ndt).naive_local()
+    let dt = tz.from_utc_datetime(&ndt);
+    dt.naive_utc().checked_add_offset(dt.offset().fix())
+}
+
+#[cfg(feature = "timezones")]
+pub fn unlocalize_datetime(ndt: NaiveDateTime, tz: &Tz) -> NaiveDateTime {
+    try_unlocalize_datetime(ndt, tz).expect("Local time out of range for `NaiveDateTime`")
 }

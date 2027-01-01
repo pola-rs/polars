@@ -145,17 +145,104 @@ pub(crate) fn datetime_range_i64(
         ClosedWindow::Both | ClosedWindow::Right => {
             while t <= end {
                 ts.push(t);
-                t = (interval * i).add(time_unit, start, time_zone)?;
-                i += 1;
+                let current = t;
+                match (interval * i).add(time_unit, start, time_zone) {
+                    Ok(next) => {
+                        t = next;
+                        i += 1;
+                    },
+                    Err(e) => {
+                        if current < end {
+                            return Err(e);
+                        }
+                        break;
+                    },
+                }
             }
         },
         ClosedWindow::Left | ClosedWindow::None => {
             while t < end {
                 ts.push(t);
-                t = (interval * i).add(time_unit, start, time_zone)?;
+                t = match (interval * i).add(time_unit, start, time_zone) {
+                    Ok(next) => next,
+                    Err(e) => return Err(e),
+                };
                 i += 1;
             }
         },
     }
     Ok(ts)
+}
+
+#[cfg(all(test, feature = "timezones"))]
+mod tests {
+    use chrono::NaiveDate;
+    use chrono_tz::Tz;
+
+    use super::*;
+
+    fn berlin() -> &'static Tz {
+        &chrono_tz::Europe::Berlin
+    }
+
+    fn datetime_ms(dt: NaiveDateTime) -> i64 {
+        TimeUnit::Milliseconds.datetime_to_timestamp(dt)
+    }
+
+    /// Regression test for <https://github.com/pola-rs/polars/issues/31512>.
+    #[test]
+    fn datetime_range_tz_max_date_31512_daily() {
+        let start = NaiveDate::from_ymd_opt(262142, 12, 28)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let end = NaiveDate::from_ymd_opt(262142, 12, 31)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let start = datetime_ms(start);
+        let end = datetime_ms(end);
+        let tz_naive_len = datetime_range_i64(
+            start,
+            end,
+            Duration::parse("1d"),
+            ClosedWindow::Both,
+            TimeUnit::Milliseconds,
+            None,
+        )
+        .unwrap()
+        .len();
+        let tz_berlin_len = datetime_range_i64(
+            start,
+            end,
+            Duration::parse("1d"),
+            ClosedWindow::Both,
+            TimeUnit::Milliseconds,
+            Some(berlin()),
+        )
+        .unwrap()
+        .len();
+        assert_eq!(tz_naive_len, 4);
+        assert_eq!(tz_berlin_len, 4);
+    }
+
+    #[test]
+    fn datetime_range_tz_max_date_31512_single_row() {
+        let start = NaiveDate::from_ymd_opt(262142, 12, 31)
+            .unwrap()
+            .and_hms_opt(23, 30, 0)
+            .unwrap();
+        let start = datetime_ms(start);
+        let len = datetime_range_i64(
+            start,
+            start,
+            Duration::parse("1d"),
+            ClosedWindow::Both,
+            TimeUnit::Milliseconds,
+            Some(berlin()),
+        )
+        .unwrap()
+        .len();
+        assert_eq!(len, 1);
+    }
 }
