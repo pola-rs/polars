@@ -1,6 +1,6 @@
 //! Whether an asof join sorts its inputs, from the memory an in-memory join needs.
 
-use polars_core::prelude::{DataType, Schema};
+use polars_core::prelude::{Column, DataType, Schema};
 use polars_core::runtime::RAYON;
 use polars_defs::join::{AsOfOptions, JoinArgs, JoinType};
 #[expect(clippy::disallowed_types)] // We don't iterate over it.
@@ -35,6 +35,10 @@ const GROUP_STATE_BYTES: f64 = 48.0;
 const VIEW_WIDTH: f64 = 16.0;
 /// Values in a list of unknown length.
 const UNKNOWN_LIST_LEN: f64 = 32.0;
+
+/// Slices of a column to take the width of its values from, and the rows in each.
+const WIDTH_SAMPLES: usize = 32;
+const WIDTH_SAMPLE_ROWS: usize = 256;
 
 /// Bytes a value takes in memory.
 ///
@@ -73,6 +77,23 @@ fn unknown_width(dtype: &DataType) -> f64 {
     }
 }
 
+/// Average bytes per value of `column`, from evenly spaced slices if it is long.
+fn sampled_width(column: &Column) -> f64 {
+    let len = column.len();
+    match column {
+        Column::Series(s) if len > WIDTH_SAMPLES * WIDTH_SAMPLE_ROWS => {
+            let bytes: usize = (0..WIDTH_SAMPLES)
+                .map(|i| {
+                    let offset = i * (len - WIDTH_SAMPLE_ROWS) / (WIDTH_SAMPLES - 1);
+                    s.slice((offset, WIDTH_SAMPLE_ROWS)).estimated_size()
+                })
+                .sum();
+            bytes as f64 / (WIDTH_SAMPLES * WIDTH_SAMPLE_ROWS) as f64
+        },
+        column => column.estimated_size(true) as f64 / len.max(1) as f64,
+    }
+}
+
 /// A column with values from a frame in memory.
 #[derive(Clone, Copy)]
 struct FrameColumn {
@@ -85,6 +106,22 @@ struct FrameColumn {
 // We don't iterate over it.
 #[expect(clippy::disallowed_types)]
 type FrameColumns = PlHashMap<PlSmallStr, FrameColumn>;
+
+/// Whether all output columns of `node` share their memory with a frame.
+fn is_frame_in_memory(mut node: Node, ir_arena: &Arena<IR>) -> bool {
+    loop {
+        match ir_arena.get(node) {
+            IR::DataFrameScan { .. } => return true,
+            IR::SimpleProjection { input, .. }
+            | IR::Slice { input, .. }
+            | IR::MapFunction {
+                input,
+                function: FunctionIR::Hint(_),
+            } => node = *input,
+            _ => return false,
+        }
+    }
+}
 
 /// The output columns of `node` with values from a frame in memory.
 #[recursive]
@@ -102,10 +139,7 @@ fn frame_columns(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) ->
             .filter_map(|(name, dtype)| {
                 let width = match dtype.byte_width() {
                     Some(width) => width,
-                    None => {
-                        df.column(name).ok()?.estimated_size(true) as f64
-                            / df.height().max(1) as f64
-                    },
+                    None => sampled_width(df.column(name).ok()?),
                 };
                 let is_shared = true;
                 Some((name.clone(), FrameColumn { width, is_shared }))
@@ -219,6 +253,13 @@ pub fn asof_join_sorts_inputs(
     let JoinType::AsOf(options) = &args.how else {
         return false;
     };
+    // Sorting then only adds copies.
+    if collects_output
+        && is_frame_in_memory(input_left, ir_arena)
+        && is_frame_in_memory(input_right, ir_arena)
+    {
+        return false;
+    }
     let left_schema = ir_arena.get(input_left).schema(ir_arena);
     let right_schema = ir_arena.get(input_right).schema(ir_arena);
     if args.validation.needs_checks() || !inputs_are_sortable(options, &left_schema, &right_schema)

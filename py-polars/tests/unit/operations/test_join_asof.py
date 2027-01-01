@@ -2818,6 +2818,20 @@ def test_join_asof_by_budget_nested_payload(plmonkeypatch: PlMonkeyPatch) -> Non
         assert "in-memory-join" not in _asof_by_plan(left, rf)
 
 
+def test_join_asof_by_budget_long_values_at_end(plmonkeypatch: PlMonkeyPatch) -> None:
+    n = 20_000
+    left = _scan(pl.select(t=pl.int_range(50_000), g=pl.int_range(50_000) % 2))
+    short = pl.select(t=pl.int_range(n), g=pl.int_range(n) % 2, v=pl.lit([0]))
+    long = pl.select(
+        t=pl.int_range(n),
+        g=pl.int_range(n) % 2,
+        v=pl.int_ranges(0, pl.when(pl.int_range(n) < n // 2).then(1).otherwise(256)),
+    )
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", "40")
+    assert "in-memory-join" in _asof_by_plan(left, short.lazy())
+    assert "in-memory-join" not in _asof_by_plan(left, long.lazy())
+
+
 @pytest.mark.usefixtures("asof_no_memory")
 @pytest.mark.parametrize(
     "f",
