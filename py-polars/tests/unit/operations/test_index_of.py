@@ -567,3 +567,13 @@ def test_decimal_search_for_int() -> None:
     # Decimal's integer range is 3 digits (3 == 4 - 1), so int8 fits:
     assert series.index_of(np.int8(127)) is None  # type: ignore[arg-type]
     assert series.index_of(np.int8(-128)) is None  # type: ignore[arg-type]
+
+
+def test_decimal_index_of_uint128_31509() -> None:
+    df = pl.DataFrame({"a": pl.Series([1], dtype=pl.Decimal(10, 2))})
+    with pytest.raises(InvalidOperationError, match="cannot cast losslessly from u128"):
+        df.select(pl.col("a").index_of(pl.lit(1, dtype=pl.UInt128)))
+
+    series = pl.Series([None], dtype=pl.List(pl.Decimal(10, 2)))
+    with pytest.raises(InvalidOperationError, match="cannot cast losslessly"):
+        series.index_of(pl.lit([1], dtype=pl.List(pl.UInt128)))
