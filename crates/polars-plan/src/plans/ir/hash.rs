@@ -188,12 +188,14 @@ impl IR {
                 schema: _,
                 maintain_order,
                 ordered_eval,
+                top_k,
             } => {
                 partition_by.hash(state);
                 order_by.hash(state);
                 hash_exprs(exprs, state);
                 maintain_order.hash(state);
                 ordered_eval.hash(state);
+                top_k.hash(state);
             },
             IR::Distinct { input: _, options } => {
                 options.hash(state);

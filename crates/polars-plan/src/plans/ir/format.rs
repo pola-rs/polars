@@ -77,15 +77,20 @@ pub(crate) struct WindowHeaderDisplay<'a> {
     pub(crate) order_by: Option<&'a (Vec<PlSmallStr>, SortMultipleOptions)>,
     pub(crate) maintain_order: bool,
     pub(crate) ordered_eval: bool,
+    pub(crate) top_k: Option<&'a WindowTopK>,
 }
 
 impl Display for WindowHeaderDisplay<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "WINDOW[maintain_order: {}, ordered_eval: {}] PARTITION BY [",
+            "WINDOW[maintain_order: {}, ordered_eval: {}",
             self.maintain_order, self.ordered_eval
         )?;
+        if let Some(top_k) = self.top_k {
+            write!(f, ", top_k: {}", top_k.k)?;
+        }
+        f.write_str("] PARTITION BY [")?;
         for (i, name) in self.partition_by.iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
@@ -1240,12 +1245,14 @@ pub fn write_ir_non_recursive(
             schema: _,
             maintain_order,
             ordered_eval,
+            top_k,
         } => {
             let header = WindowHeaderDisplay {
                 partition_by,
                 order_by: order_by.as_ref(),
                 maintain_order: *maintain_order,
                 ordered_eval: *ordered_eval,
+                top_k: top_k.as_ref(),
             };
             let exprs = ExprIRSliceDisplay { exprs, expr_arena };
             write!(f, "{:indent$}{header}:", "")?;

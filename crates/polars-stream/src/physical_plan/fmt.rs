@@ -402,11 +402,15 @@ fn visualize_plan_rec(
             ordered_eval,
             maintain_order,
             scalar,
+            top_k,
         } => {
             let name = if *scalar { "scalar-window" } else { "window" };
-            let mut label = format!(
-                "{name}[maintain_order: {maintain_order}, ordered_eval: {ordered_eval}]\\npartition by: "
-            );
+            let mut label =
+                format!("{name}[maintain_order: {maintain_order}, ordered_eval: {ordered_eval}");
+            if let Some(top_k) = top_k {
+                write!(label, ", top_k: {}", top_k.k).unwrap();
+            }
+            label.push_str("]\\npartition by: ");
             for (i, name) in partition_by.iter().enumerate() {
                 if i > 0 {
                     label.push_str(", ");

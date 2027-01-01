@@ -313,6 +313,7 @@ impl IR {
                 schema: _,
                 maintain_order: l_maintain_order,
                 ordered_eval: l_ordered_eval,
+                top_k: l_top_k,
             } => {
                 let IR::Window {
                     input: _,
@@ -322,6 +323,7 @@ impl IR {
                     schema: _,
                     maintain_order: r_maintain_order,
                     ordered_eval: r_ordered_eval,
+                    top_k: r_top_k,
                 } = other
                 else {
                     return false;
@@ -331,6 +333,7 @@ impl IR {
                     && expr_iter_eq!(l_exprs, r_exprs)
                     && l_maintain_order == r_maintain_order
                     && l_ordered_eval == r_ordered_eval
+                    && l_top_k == r_top_k
             },
             IR::Distinct {
                 input: _,

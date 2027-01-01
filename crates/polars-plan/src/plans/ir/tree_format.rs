@@ -381,6 +381,7 @@ impl<'a> TreeFmtNode<'a> {
                     exprs,
                     maintain_order,
                     ordered_eval,
+                    top_k,
                     ..
                 } => ND(
                     wh(
@@ -390,6 +391,7 @@ impl<'a> TreeFmtNode<'a> {
                             order_by: order_by.as_ref(),
                             maintain_order: *maintain_order,
                             ordered_eval: *ordered_eval,
+                            top_k: top_k.as_ref(),
                         }
                         .to_string(),
                     ),

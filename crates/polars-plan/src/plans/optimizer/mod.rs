@@ -47,7 +47,7 @@ mod slice_pushdown_expr;
 mod slice_pushdown_lp;
 mod sortedness;
 mod stack_opt;
-mod window_top_one;
+mod window_top_k;
 
 use collapse_and_project::SimpleProjectionAndCollapse;
 use delay_rechunk::DelayRechunk;
@@ -421,12 +421,7 @@ pub fn optimize(
     }
 
     if has_windows {
-        window_top_one::rewrite_top_one_windows(
-            root,
-            ir_arena,
-            expr_arena,
-            pushdown_maintain_errors,
-        );
+        window_top_k::apply_window_bounds(root, ir_arena, expr_arena, pushdown_maintain_errors);
     }
 
     expand_datasets::expand_datasets(

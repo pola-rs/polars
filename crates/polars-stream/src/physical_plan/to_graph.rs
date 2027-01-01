@@ -590,6 +590,7 @@ fn to_graph_rec<'a>(
             ordered_eval,
             maintain_order,
             scalar,
+            top_k,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let output_schema = node.output_schema(0).clone();
@@ -644,6 +645,7 @@ fn to_graph_rec<'a>(
                     output_schema,
                     *ordered_eval,
                     *maintain_order,
+                    top_k.clone(),
                 );
                 let input_key = to_graph_rec(input.node, ctx)?;
                 let num_pipelines = ctx.num_pipelines;

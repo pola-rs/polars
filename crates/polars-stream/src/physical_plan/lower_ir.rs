@@ -379,6 +379,7 @@ fn lower_ir_inner(
             schema,
             maintain_order,
             ordered_eval,
+            top_k,
         } if (!is_scalar_window(exprs, order_by.is_some(), expr_arena)
             || is_reducible_windows(
                 exprs,
@@ -401,6 +402,7 @@ fn lower_ir_inner(
             let exprs = exprs.clone();
             let ordered_eval = *ordered_eval;
             let maintain_order = *maintain_order;
+            let top_k = top_k.clone();
             let phys_input = lower_ir!(input)?;
             let scalar =
                 is_reducible_windows(&exprs, phys_input.output_schema(phys_sm), expr_arena);
@@ -412,6 +414,7 @@ fn lower_ir_inner(
                 ordered_eval,
                 maintain_order,
                 scalar,
+                top_k,
             }
         },
 
