@@ -1,5 +1,6 @@
 //! Whether an asof join sorts its inputs, from the memory an in-memory join needs.
 
+use polars_arrow::array::*;
 use polars_core::prelude::{Column, DataType, Schema};
 use polars_core::runtime::RAYON;
 use polars_defs::join::{AsOfOptions, JoinArgs, JoinType};
@@ -9,7 +10,7 @@ use polars_utils::arena::{Arena, Node};
 use polars_utils::pl_str::PlSmallStr;
 use recursive::recursive;
 
-use super::node::{NodeStats, StatsCache, node_stats_with_cache, sliced};
+use super::node::{NodeStats, distinct_upper_bound, node_stats, sliced};
 use crate::plans::{AExpr, ExprIR, FunctionIR, IR, IRFunctionExpr};
 
 /// Peak memory per byte of input, as a lower bound on the estimate.
@@ -54,7 +55,7 @@ fn value_width(
         return width;
     }
     if let Some(column) = frame_columns.get(name) {
-        return column.width;
+        return column.width();
     }
     match stats.column(name).and_then(|c| c.avg_byte_width) {
         Some(source_width) => VIEW_WIDTH + f64::from(source_width),
@@ -80,7 +81,12 @@ fn unknown_width(dtype: &DataType) -> f64 {
 /// Average bytes per value of `column`, from evenly spaced slices if it is long.
 fn sampled_width(column: &Column) -> f64 {
     let len = column.len();
-    match column {
+    // The estimated size of strings and binaries does not include their views.
+    let view_width = match column.dtype() {
+        DataType::String | DataType::Binary => VIEW_WIDTH,
+        _ => 0.0,
+    };
+    let width = match column {
         Column::Series(s) if len > WIDTH_SAMPLES * WIDTH_SAMPLE_ROWS => {
             let bytes: usize = (0..WIDTH_SAMPLES)
                 .map(|i| {
@@ -91,16 +97,80 @@ fn sampled_width(column: &Column) -> f64 {
             bytes as f64 / (WIDTH_SAMPLES * WIDTH_SAMPLE_ROWS) as f64
         },
         column => column.estimated_size(true) as f64 / len.max(1) as f64,
+    };
+    view_width + width
+}
+
+/// Bytes the longest value of `array` takes in the output of a gather, which only copies the views
+/// of strings and binaries.
+fn max_gathered_width(dtype: &DataType, array: &dyn Array) -> f64 {
+    match dtype {
+        DataType::List(inner) => {
+            let array = array.as_any().downcast_ref::<ListArray<i64>>().unwrap();
+            let max_len = array.offsets().lengths().max().unwrap_or(0);
+            VIEW_WIDTH + max_len as f64 * max_gathered_width(inner, array.values().as_ref())
+        },
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(inner, width) => {
+            let array = array.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+            *width as f64 * max_gathered_width(inner, array.values().as_ref())
+        },
+        #[cfg(feature = "dtype-struct")]
+        DataType::Struct(fields) => {
+            let array = array.as_any().downcast_ref::<StructArray>().unwrap();
+            fields
+                .iter()
+                .zip(array.values())
+                .map(|((_, dtype), values)| max_gathered_width(dtype, values.as_ref()))
+                .sum()
+        },
+        dtype => dtype.byte_width().unwrap_or(VIEW_WIDTH),
     }
 }
 
 /// A column with values from a frame in memory.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FrameColumn {
-    /// Bytes per value.
-    width: f64,
+    /// The columns with the values, which can have more rows than this one.
+    sources: Vec<Column>,
     /// Whether the column still shares its memory with the frame.
     is_shared: bool,
+}
+
+impl FrameColumn {
+    /// Average bytes per value.
+    fn width(&self) -> f64 {
+        let rows: usize = self.sources.iter().map(Column::len).sum();
+        let bytes: f64 = self
+            .sources
+            .iter()
+            .map(|source| sampled_width(source) * source.len() as f64)
+            .sum();
+        bytes / rows.max(1) as f64
+    }
+
+    /// Bytes per row of a gather that only takes the longest value.
+    fn max_gathered_width(&self) -> f64 {
+        self.sources
+            .iter()
+            .filter(|source| !source.is_empty())
+            .flat_map(|source| {
+                let values = match source.as_scalar_column() {
+                    Some(scalar) => scalar.as_single_value_series(),
+                    None => source.as_materialized_series().clone(),
+                };
+                let widths = values
+                    .chunks()
+                    .iter()
+                    .map(|array| max_gathered_width(values.dtype(), array.as_ref()));
+                widths.collect::<Vec<_>>()
+            })
+            .fold(0.0, f64::max)
+    }
+
+    fn distinct_upper_bound(&self) -> Option<f64> {
+        self.sources.iter().map(distinct_upper_bound).sum()
+    }
 }
 
 // We don't iterate over it.
@@ -135,14 +205,13 @@ fn frame_columns(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) ->
         } => output_schema
             .as_ref()
             .unwrap_or(schema)
-            .iter()
-            .filter_map(|(name, dtype)| {
-                let width = match dtype.byte_width() {
-                    Some(width) => width,
-                    None => sampled_width(df.column(name).ok()?),
+            .iter_names()
+            .filter_map(|name| {
+                let column = FrameColumn {
+                    sources: vec![df.column(name).ok()?.clone()],
+                    is_shared: true,
                 };
-                let is_shared = true;
-                Some((name.clone(), FrameColumn { width, is_shared }))
+                Some((name.clone(), column))
             })
             .collect(),
         IR::SimpleProjection { input, .. }
@@ -164,7 +233,7 @@ fn frame_columns(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) ->
             expr.iter()
                 .filter_map(|e| {
                     let source = passed_through_column(e, expr_arena)?;
-                    Some((e.output_name().clone(), *columns.get(source)?))
+                    Some((e.output_name().clone(), columns.get(source)?.clone()))
                 })
                 .collect()
         },
@@ -174,7 +243,7 @@ fn frame_columns(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) ->
             for e in exprs {
                 let source = passed_through_column(e, expr_arena);
                 match source.and_then(|source| columns.get(source)) {
-                    Some(column) => out.insert(e.output_name().clone(), *column),
+                    Some(column) => out.insert(e.output_name().clone(), column.clone()),
                     None => out.remove(e.output_name()),
                 };
             }
@@ -192,12 +261,12 @@ fn frame_columns(node: Node, ir_arena: &Arena<IR>, expr_arena: &Arena<AExpr>) ->
             };
             let mut columns = of_input(first);
             for input in rest {
-                let other = of_input(input);
+                let mut other = of_input(input);
                 columns.retain(|name, column| {
-                    let Some(other) = other.get(name) else {
+                    let Some(other) = other.remove(name) else {
                         return false;
                     };
-                    column.width = column.width.max(other.width);
+                    column.sources.extend(other.sources);
                     column.is_shared &= other.is_shared;
                     true
                 });
@@ -329,9 +398,8 @@ fn in_memory_asof_join_bytes(
 
     let left_schema = ir_arena.get(input_left).schema(ir_arena);
     let right_schema = ir_arena.get(input_right).schema(ir_arena);
-    let left = node_stats_with_cache(input_left, ir_arena, expr_arena, &mut StatsCache::default());
-    let mut cache = StatsCache::with_more_key_columns(right_by.to_vec(), ir_arena, expr_arena);
-    let right = node_stats_with_cache(input_right, ir_arena, expr_arena, &mut cache);
+    let left = node_stats(input_left, ir_arena, expr_arena);
+    let right = node_stats(input_right, ir_arena, expr_arena);
 
     let rows = |stats: &Option<NodeStats>| stats.as_ref().map_or(0.0, |stats| stats.filtered);
     let (left_rows, right_rows) = (rows(&left), rows(&right));
@@ -358,13 +426,17 @@ fn in_memory_asof_join_bytes(
         .slice
         .map_or(left_rows, |slice| sliced(left_rows, slice));
 
-    // Gathering strings and binaries only copies the views.
+    // The left rows can all match the same right row.
     let drops_right_on = args.should_coalesce() && left_on == right_on;
     let gathered_width: f64 = right_schema
         .iter()
         .filter(|(name, _)| !right_by.contains(name) && !(drops_right_on && *name == right_on))
         .map(|(name, dtype)| match dtype {
             DataType::String | DataType::Binary => VIEW_WIDTH,
+            dtype if dtype.is_nested() => match right_frame.get(name) {
+                Some(column) => column.max_gathered_width(),
+                None => value_width(name, dtype, &right, &right_frame),
+            },
             dtype => value_width(name, dtype, &right, &right_frame),
         })
         .sum();
@@ -383,9 +455,14 @@ fn in_memory_asof_join_bytes(
     };
     let partitioned = (left_rows + right_rows) * row_bytes;
 
-    let groups = right
-        .key_distinct_upper_bound(right_by)
-        .map_or(right_rows, |groups| groups.min(right_rows));
+    let groups = right_by
+        .iter()
+        .map(|name| match right_frame.get(name) {
+            Some(column) => column.distinct_upper_bound(),
+            None => right.distinct_upper_bound(name),
+        })
+        .try_fold(1.0, |acc, distinct| Some(acc * distinct?))
+        .map_or(right_rows, |groups: f64| groups.min(right_rows));
     let slots = if groups > right_rows * FULL_TABLE_GROUPS_PER_ROW {
         right_rows
     } else {

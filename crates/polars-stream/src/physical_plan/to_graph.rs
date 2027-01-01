@@ -1858,7 +1858,6 @@ fn to_graph_rec<'a>(
             tmp_right_key_col,
             by_descending,
             by_nulls_last,
-            right_nulls_first,
             args,
             pre_drop_schema,
         } => {
@@ -1882,7 +1881,6 @@ fn to_graph_rec<'a>(
                             tmp_right_key_col.clone(),
                             by_descending.clone(),
                             by_nulls_last.clone(),
-                            *right_nulls_first,
                             args,
                             &registry,
                         )

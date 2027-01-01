@@ -2832,6 +2832,62 @@ def test_join_asof_by_budget_long_values_at_end(plmonkeypatch: PlMonkeyPatch) ->
     assert "in-memory-join" not in _asof_by_plan(left, long.lazy())
 
 
+def test_join_asof_by_budget_longest_list(plmonkeypatch: PlMonkeyPatch) -> None:
+    n = 50_000
+    left = _scan(pl.select(t=pl.int_range(n), g=pl.int_range(n) % 2))
+    lists: list[list[int]] = [[]] * 98 + [list(range(256))] * 2
+    right = pl.LazyFrame(
+        {"t": [i // 2 - 49 for i in range(100)], "g": [0, 1] * 50, "v": lists},
+        schema_overrides={"v": pl.List(pl.Int64)},
+    )
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", "5")
+    short = right.collect().with_columns(v=pl.lit([0])).lazy()
+    assert "in-memory-join" in _asof_by_plan(left, short)
+    # Most left rows match one of the two long lists.
+    for rf in (
+        right,
+        right.filter(pl.col("t") >= 0),
+        right.select("t", "g", v=pl.struct("v")),
+    ):
+        assert "in-memory-join" not in _asof_by_plan(left, rf)
+        assert "in-memory-join" not in _asof_by_plan(left, rf.collect().lazy())
+
+
+def test_join_asof_by_budget_short_strings(plmonkeypatch: PlMonkeyPatch) -> None:
+    n = 50_000
+    left = _scan(pl.DataFrame({"t": range(n), "g": [1] * n}))
+    right = pl.LazyFrame({"t": range(n), "g": [1] * n}).with_columns(t="t", g="g")
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", "12")
+    assert "in-memory-join" in _asof_by_plan(left, right)
+    # Every string is at least 16 bytes in memory.
+    strings = right.collect().with_columns(
+        pl.Series(f"s{i}", ["a", "b"] * (n // 2)) for i in range(8)
+    )
+    strings_lf = strings.lazy().with_columns(pl.col("t", "g") + 0)
+    assert "in-memory-join" not in _asof_by_plan(left, strings_lf)
+
+
+def test_join_asof_by_budget_skewed_groups(plmonkeypatch: PlMonkeyPatch) -> None:
+    n = 1 << 20
+    left = _scan(
+        pl.DataFrame(
+            {"t": [1, 2, 3], "g": [1, 2, 3]}, schema=dict.fromkeys("tg", pl.Int32)
+        )
+    )
+    t = pl.int_range(n, dtype=pl.Int32, eager=True).alias("t")
+
+    def plan(g: pl.Expr) -> str:
+        right = pl.DataFrame({"t": t, "v": t}).with_columns(g=g)
+        # The payload is new, and the groups are of the frame in memory.
+        return _asof_by_plan(left, right.lazy().with_columns(pl.col("t", "v") + 1))
+
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", "36")
+    assert "in-memory-join" in plan(pl.col("t") % 1000)
+    is_rare = pl.col("t") % 4 == 0
+    skewed = pl.when(is_rare).then("t").otherwise(pl.col("t") % 1000)
+    assert "in-memory-join" not in plan(skewed)
+
+
 @pytest.mark.usefixtures("asof_no_memory")
 @pytest.mark.parametrize(
     "f",
@@ -2918,10 +2974,140 @@ def test_join_asof_sorted_by_null_keys(
     )
     assert "asof-join" in _physical_plan(q)
     if by is None and check_sortedness and nulls == "anywhere":
-        with pytest.raises(InvalidOperationError, match="not sorted"):
-            _collect_in_memory_join(q)
+        for engine in ("streaming", "in-memory"):
+            with pytest.raises(InvalidOperationError, match="not sorted"):
+                q.collect(engine=engine)
         return
     _assert_asof_engines_equal(q)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("budget", ["0", "1000"])
+def test_join_asof_empty_by(
+    plmonkeypatch: PlMonkeyPatch, engine: EngineType, budget: str
+) -> None:
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", budget)
+    left = _scan(pl.DataFrame({"t": [1, 2]}))
+    right = _scan(pl.DataFrame({"t": [1, 2], "b": [2, 4]}))
+    expected = pl.DataFrame({"t": [1, 2], "b": [2, 4]})
+    assert_frame_equal(
+        left.join_asof(right, on="t", by=[]).collect(engine=engine), expected
+    )
+
+
+@pytest.mark.usefixtures("asof_no_memory")
+@pytest.mark.parametrize("strategy", ["backward", "forward", "nearest"])
+@pytest.mark.parametrize("allow_exact_matches", [True, False])
+@pytest.mark.parametrize("tolerance", [None, 3])
+@pytest.mark.parametrize("by", [None, "g", ["g", "h"]])
+@pytest.mark.parametrize("n_keys", [1, 5, 200])
+def test_join_asof_few_left_rows(
+    strategy: AsofJoinStrategy,
+    allow_exact_matches: bool,
+    tolerance: int | None,
+    by: str | list[str] | None,
+    n_keys: int,
+) -> None:
+    # Every task gets far more right rows than left rows, with runs of equal keys.
+    n = 200
+    right = pl.DataFrame(
+        {
+            "t": [i * n_keys // n for i in range(n)],
+            "g": [i % 3 for i in range(n)],
+            "h": [i % 2 for i in range(n)],
+            "b": range(n),
+            "s": [f"a string longer than a view {i}" for i in range(n)],
+        }
+    )
+    t = sorted([-1, 0, n_keys // 2, n_keys // 2, n_keys - 1, n_keys])
+    left = pl.DataFrame({"t": t, "g": [0, 1, 2, 0, 1, 2], "h": [0, 1, 0, 1, 0, 1]})
+    if by is None:
+        left, right = left.drop("g", "h"), right.drop("g", "h")
+    if by is not None:
+        _assert_asof_sorts_inputs(
+            _scan(left).join_asof(
+                _scan(right),
+                on="t",
+                by=by,
+                strategy=strategy,
+                allow_exact_matches=allow_exact_matches,
+                tolerance=tolerance,
+                check_sortedness=False,
+            )
+        )
+        left, right = (df.sort(by, maintain_order=True) for df in (left, right))
+    for check_sortedness in (True, False):
+        q = left.lazy().join_asof(
+            right.lazy(),
+            on="t",
+            by=by,
+            strategy=strategy,
+            allow_exact_matches=allow_exact_matches,
+            tolerance=tolerance,
+            check_sortedness=check_sortedness,
+        )
+        _assert_asof_engines_equal(q)
+
+
+@pytest.mark.usefixtures("asof_no_memory")
+@pytest.mark.parametrize("strategy", ["backward", "forward", "nearest"])
+@pytest.mark.parametrize("allow_exact_matches", [True, False])
+@pytest.mark.parametrize("tolerance", [None, 1.0, math.inf])
+def test_join_asof_few_left_rows_float_keys(
+    strategy: AsofJoinStrategy, allow_exact_matches: bool, tolerance: float | None
+) -> None:
+    keys = [-math.inf, *map(float, range(60)), math.inf, math.inf, math.nan, math.nan]
+    right = pl.DataFrame({"t": keys, "g": 1, "b": range(len(keys))})
+    left = pl.DataFrame({"t": [-math.inf, 0.0, 1.0, 59.0, math.inf, math.nan], "g": 1})
+    q = _scan(left).join_asof(
+        _scan(right),
+        on="t",
+        by="g",
+        strategy=strategy,
+        allow_exact_matches=allow_exact_matches,
+        tolerance=tolerance,
+        check_sortedness=False,
+    )
+    _assert_asof_sorts_inputs(q)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize("by", [None, "g"])
+def test_join_asof_nearest_nan_after_exact_match(
+    engine: EngineType, by: str | None
+) -> None:
+    left = pl.LazyFrame({"t": [1.0], "g": [1]}).set_sorted("g")
+    right = pl.LazyFrame({"t": [0.0, 1.0, math.nan], "g": [1] * 3, "b": [0, 1, 2]})
+    if by is None:
+        left, right = left.drop("g"), right.drop("g")
+    else:
+        right = right.set_sorted("g")
+    q = left.join_asof(right, on="t", by=by, strategy="nearest")
+    assert q.collect(engine=engine)["b"].to_list() == [1]
+
+
+@pytest.mark.parametrize("morsel_size", ["1", "2"])
+def test_join_asof_unsorted_right_after_empty_buffer_raises(
+    plmonkeypatch: PlMonkeyPatch, morsel_size: str
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", morsel_size)
+    left = pl.LazyFrame({"g": [1, 2, 2], "t": [2, None, 3]}).set_sorted("g")
+    right = pl.LazyFrame({"g": [1, 1, 2], "t": [4, 3, 5]}).set_sorted("g")
+    q = left.join_asof(right, on="t", by="g", strategy="forward")
+    with pytest.raises(InvalidOperationError, match="not sorted"):
+        q.collect(engine="streaming")
+
+
+@pytest.mark.usefixtures("asof_no_memory")
+def test_join_asof_few_left_rows_unsorted_right_raises() -> None:
+    n = 1000
+    left = pl.LazyFrame({"t": [-1, n]})
+    for swapped in (3, 500, n - 2):
+        t = list(range(n))
+        t[swapped], t[swapped + 1] = t[swapped + 1], t[swapped]
+        q = left.join_asof(pl.LazyFrame({"t": t, "b": t}), on="t")
+        with pytest.raises(InvalidOperationError, match="not sorted"):
+            q.collect(engine="streaming")
 
 
 @pytest.mark.parametrize(

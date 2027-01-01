@@ -1858,7 +1858,6 @@ fn lower_ir_inner(
                                 tmp_right_key_col,
                                 by_descending,
                                 by_nulls_last,
-                                right_nulls_first: sort_asof_inputs,
                                 args: args.clone(),
                                 pre_drop_schema: None,
                             },

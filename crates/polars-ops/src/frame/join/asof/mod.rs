@@ -166,7 +166,7 @@ impl<T: NumericNative> AsofJoinState<T> for AsofJoinNearestState {
                 self.upper_candidate += 1;
                 continue;
             };
-            if scan_right_val > *left_val {
+            if scan_right_val.tot_gt(left_val) {
                 break;
             }
             self.last_non_null_lower = self.upper_candidate.into();
@@ -175,19 +175,20 @@ impl<T: NumericNative> AsofJoinState<T> for AsofJoinNearestState {
 
         if self.allow_eq
             && let Some(idx) = self.last_non_null_lower.to_opt()
-            && right(idx) == Some(*left_val)
+            && right(idx).is_some_and(|val| val.tot_eq(left_val))
         {
             return Some(idx);
         }
 
         // It is possible there are later elements equal to our
         // scan, so keep going on. There can be nulls in between.
-        if self.upper_candidate < n_right {
-            let upper = right(self.upper_candidate);
+        if self.upper_candidate < n_right
+            && let Some(upper) = right(self.upper_candidate)
+        {
             let mut cursor = self.upper_nulls_end.max(self.upper_candidate + 1);
             while cursor < n_right {
                 let val = right(cursor);
-                if val == upper {
+                if val.is_some_and(|val| val.tot_eq(&upper)) {
                     self.upper_candidate = cursor;
                 } else if val.is_some() {
                     break;
@@ -203,7 +204,7 @@ impl<T: NumericNative> AsofJoinState<T> for AsofJoinNearestState {
                 cursor += 1;
                 continue;
             };
-            if scan_right_val >= *left_val {
+            if scan_right_val.tot_ge(left_val) {
                 break;
             }
             self.strictly_smaller = cursor.into();
