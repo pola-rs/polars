@@ -37,7 +37,7 @@ Polars to be the best product possible.
 **A breaking change occurs when an existing component of the public API is changed or removed.**
 
 A feature is part of the public API if it is documented in the
-[API reference](https://docs.pola.rs/api/python/stable/reference/index.html).
+[API reference](https://docs.polars.io/api/python/stable/reference/index.html).
 
 Examples of breaking changes:
 

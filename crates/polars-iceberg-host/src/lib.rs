@@ -10,11 +10,13 @@ mod error;
 mod filter;
 mod host;
 pub mod metadata_cache;
+mod metadata_tables;
 mod name_mapping;
 mod reused_name;
 mod table;
 mod v1;
 mod v2;
+mod version;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -30,9 +32,10 @@ pub use self::error::{HostError, HostResult};
 pub use self::filter::pruning_filter;
 pub use self::host::MetadataFile;
 use self::metadata_cache::ScopedMetadataCache;
+pub use self::metadata_tables::{metadata_table, metadata_table_schema};
 pub use self::name_mapping::FieldNames;
 pub use self::reused_name::{ReusedNames, find_reused_names};
-pub use self::table::{IcebergTable, open_table};
+pub use self::table::{IcebergTable, ScanSettings, open_table};
 pub use self::v2::files_for_testing;
 
 /// Iceberg plugin IDs this Polars can call, oldest first. Removing an ID drops support for

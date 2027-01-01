@@ -28,11 +28,10 @@ pub fn concatenate(arrays: &[&dyn Array]) -> PolarsResult<Box<dyn Array>> {
     concatenate_unchecked(arrays)
 }
 
-fn len_null_count<A: AsRef<dyn Array>>(arrays: &[A]) -> (usize, usize) {
+fn len_null_count(arrays: &[&dyn Array]) -> (usize, usize) {
     let mut len = 0;
     let mut null_count = 0;
     for arr in arrays {
-        let arr = arr.as_ref();
         len += arr.len();
         null_count += arr.null_count();
     }
@@ -41,12 +40,17 @@ fn len_null_count<A: AsRef<dyn Array>>(arrays: &[A]) -> (usize, usize) {
 
 /// Concatenate the validities of multiple [Array]s into a single Bitmap.
 pub fn concatenate_validities<A: AsRef<dyn Array>>(arrays: &[A]) -> Option<Bitmap> {
-    let (len, null_count) = len_null_count(arrays);
-    concatenate_validities_with_len_null_count(arrays, len, null_count)
+    let arrays = as_dyn_arrays(arrays);
+    let (len, null_count) = len_null_count(&arrays);
+    concatenate_validities_with_len_null_count(&arrays, len, null_count)
 }
 
-fn concatenate_validities_with_len_null_count<A: AsRef<dyn Array>>(
-    arrays: &[A],
+fn as_dyn_arrays<A: AsRef<dyn Array>>(arrays: &[A]) -> Vec<&dyn Array> {
+    arrays.iter().map(|arr| arr.as_ref()).collect()
+}
+
+fn concatenate_validities_with_len_null_count(
+    arrays: &[&dyn Array],
     len: usize,
     null_count: usize,
 ) -> Option<Bitmap> {
@@ -56,7 +60,6 @@ fn concatenate_validities_with_len_null_count<A: AsRef<dyn Array>>(
 
     let mut bitmap = BitmapBuilder::with_capacity(len);
     for arr in arrays {
-        let arr = arr.as_ref();
         if arr.null_count() == arr.len() {
             bitmap.extend_constant(arr.len(), false);
         } else if arr.null_count() == 0 {
@@ -71,37 +74,41 @@ fn concatenate_validities_with_len_null_count<A: AsRef<dyn Array>>(
 /// Concatenate multiple [`Array`] of the same type into a single [`Array`].
 /// All arrays must be of the same dtype or a panic can occur.
 pub fn concatenate_unchecked<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<Box<dyn Array>> {
+    concatenate_unchecked_dyn(&as_dyn_arrays(arrays))
+}
+
+fn concatenate_unchecked_dyn(arrays: &[&dyn Array]) -> PolarsResult<Box<dyn Array>> {
     if arrays.is_empty() {
         polars_bail!(InvalidOperation: "concat requires input of at least one array")
     }
 
-    let mut non_empty_arrays_iter = arrays.iter().filter(|arr| !arr.as_ref().is_empty());
+    let mut non_empty_arrays_iter = arrays.iter().filter(|arr| !arr.is_empty());
 
     let Some(first_non_empty) = non_empty_arrays_iter.next() else {
-        return Ok(arrays[0].as_ref().to_boxed());
+        return Ok(arrays[0].to_boxed());
     };
 
     if non_empty_arrays_iter.next().is_none() {
-        return Ok(first_non_empty.as_ref().to_boxed());
+        return Ok(first_non_empty.to_boxed());
     }
 
     use PhysicalType::*;
-    match arrays[0].as_ref().dtype().to_physical_type() {
+    match arrays[0].dtype().to_physical_type() {
         Null => Ok(Box::new(concatenate_null(arrays))),
         Boolean => Ok(Box::new(concatenate_bool(arrays))),
         Primitive(ptype) => {
             with_match_primitive_type_full!(ptype, |$T| {
-                Ok(Box::new(concatenate_primitive::<$T, _>(arrays)))
+                Ok(Box::new(concatenate_primitive::<$T>(arrays)))
             })
         },
-        Binary => Ok(Box::new(concatenate_binary::<i32, _>(arrays)?)),
-        LargeBinary => Ok(Box::new(concatenate_binary::<i64, _>(arrays)?)),
-        Utf8 => Ok(Box::new(concatenate_utf8::<i32, _>(arrays)?)),
-        LargeUtf8 => Ok(Box::new(concatenate_utf8::<i64, _>(arrays)?)),
-        BinaryView => Ok(Box::new(concatenate_view::<[u8], _>(arrays))),
-        Utf8View => Ok(Box::new(concatenate_view::<str, _>(arrays))),
-        List => Ok(Box::new(concatenate_list::<i32, _>(arrays)?)),
-        LargeList => Ok(Box::new(concatenate_list::<i64, _>(arrays)?)),
+        Binary => Ok(Box::new(concatenate_binary::<i32>(arrays)?)),
+        LargeBinary => Ok(Box::new(concatenate_binary::<i64>(arrays)?)),
+        Utf8 => Ok(Box::new(concatenate_utf8::<i32>(arrays)?)),
+        LargeUtf8 => Ok(Box::new(concatenate_utf8::<i64>(arrays)?)),
+        BinaryView => Ok(Box::new(concatenate_view::<[u8]>(arrays))),
+        Utf8View => Ok(Box::new(concatenate_view::<str>(arrays))),
+        List => Ok(Box::new(concatenate_list::<i32>(arrays)?)),
+        LargeList => Ok(Box::new(concatenate_list::<i64>(arrays)?)),
         FixedSizeBinary => Ok(Box::new(concatenate_fixed_size_binary(arrays)?)),
         FixedSizeList => Ok(Box::new(concatenate_fixed_size_list(arrays)?)),
         Struct => Ok(Box::new(concatenate_struct(arrays)?)),
@@ -112,49 +119,47 @@ pub fn concatenate_unchecked<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<
     }
 }
 
-fn concatenate_null<A: AsRef<dyn Array>>(arrays: &[A]) -> NullArray {
-    let dtype = arrays[0].as_ref().dtype().clone();
-    let total_len = arrays.iter().map(|arr| arr.as_ref().len()).sum();
+fn concatenate_null(arrays: &[&dyn Array]) -> NullArray {
+    let dtype = arrays[0].dtype().clone();
+    let total_len = arrays.iter().map(|arr| arr.len()).sum();
     NullArray::new(dtype, total_len)
 }
 
-fn concatenate_bool<A: AsRef<dyn Array>>(arrays: &[A]) -> BooleanArray {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_bool(arrays: &[&dyn Array]) -> BooleanArray {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
     let mut bitmap = BitmapBuilder::with_capacity(total_len);
     for arr in arrays {
-        let arr: &BooleanArray = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &BooleanArray = arr.as_any().downcast_ref().unwrap();
         bitmap.extend_from_bitmap(arr.values());
     }
     BooleanArray::new(dtype, bitmap.freeze(), validity)
 }
 
-fn concatenate_primitive<T: NativeType, A: AsRef<dyn Array>>(arrays: &[A]) -> PrimitiveArray<T> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_primitive<T: NativeType>(arrays: &[&dyn Array]) -> PrimitiveArray<T> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
     let mut out = Vec::with_capacity(total_len);
     for arr in arrays {
-        let arr: &PrimitiveArray<T> = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &PrimitiveArray<T> = arr.as_any().downcast_ref().unwrap();
         out.extend_from_slice(arr.values());
     }
     unsafe { PrimitiveArray::new_unchecked(dtype, Buffer::from(out), validity) }
 }
 
-fn concatenate_binary<O: Offset, A: AsRef<dyn Array>>(
-    arrays: &[A],
-) -> PolarsResult<BinaryArray<O>> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_binary<O: Offset>(arrays: &[&dyn Array]) -> PolarsResult<BinaryArray<O>> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
     let total_bytes = arrays
         .iter()
         .map(|arr| {
-            let arr: &BinaryArray<O> = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &BinaryArray<O> = arr.as_any().downcast_ref().unwrap();
             arr.get_values_size()
         })
         .sum();
@@ -163,7 +168,7 @@ fn concatenate_binary<O: Offset, A: AsRef<dyn Array>>(
     let mut offsets = Offsets::<O>::with_capacity(total_len);
 
     for arr in arrays {
-        let arr: &BinaryArray<O> = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &BinaryArray<O> = arr.as_any().downcast_ref().unwrap();
         let first_offset = arr.offsets().first().to_usize();
         let last_offset = arr.offsets().last().to_usize();
         values.extend_from_slice(&arr.values()[first_offset..last_offset]);
@@ -175,15 +180,15 @@ fn concatenate_binary<O: Offset, A: AsRef<dyn Array>>(
     Ok(unsafe { BinaryArray::new(dtype, offsets.into(), values.into(), validity) })
 }
 
-fn concatenate_utf8<O: Offset, A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<Utf8Array<O>> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_utf8<O: Offset>(arrays: &[&dyn Array]) -> PolarsResult<Utf8Array<O>> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
     let total_bytes = arrays
         .iter()
         .map(|arr| {
-            let arr: &Utf8Array<O> = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &Utf8Array<O> = arr.as_any().downcast_ref().unwrap();
             arr.get_values_size()
         })
         .sum();
@@ -192,7 +197,7 @@ fn concatenate_utf8<O: Offset, A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResul
     let mut offsets = Offsets::<O>::with_capacity(total_len);
 
     for arr in arrays {
-        let arr: &Utf8Array<O> = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &Utf8Array<O> = arr.as_any().downcast_ref().unwrap();
         let first_offset = arr.offsets().first().to_usize();
         let last_offset = arr.offsets().last().to_usize();
         bytes.extend_from_slice(&arr.values()[first_offset..last_offset]);
@@ -204,22 +209,20 @@ fn concatenate_utf8<O: Offset, A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResul
     Ok(unsafe { Utf8Array::new_unchecked(dtype, offsets.into(), bytes.into(), validity) })
 }
 
-fn concatenate_view<V: ViewType + ?Sized, A: AsRef<dyn Array>>(
-    arrays: &[A],
-) -> BinaryViewArrayGeneric<V> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_view<V: ViewType + ?Sized>(arrays: &[&dyn Array]) -> BinaryViewArrayGeneric<V> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     if total_len == 0 {
         return BinaryViewArrayGeneric::new_empty(dtype);
     }
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
-    let first_arr: &BinaryViewArrayGeneric<V> = arrays[0].as_ref().as_any().downcast_ref().unwrap();
+    let first_arr: &BinaryViewArrayGeneric<V> = arrays[0].as_any().downcast_ref().unwrap();
     let mut total_nondedup_buffers = first_arr.data_buffers().len();
     let mut max_arr_bufferset_len = 0;
     let mut all_same_bufs = true;
     for arr in arrays {
-        let arr: &BinaryViewArrayGeneric<V> = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &BinaryViewArrayGeneric<V> = arr.as_any().downcast_ref().unwrap();
         max_arr_bufferset_len = max_arr_bufferset_len.max(arr.data_buffers().len());
         total_nondedup_buffers += arr.data_buffers().len();
         // Fat pointer equality, checks both start and length.
@@ -234,7 +237,7 @@ fn concatenate_view<V: ViewType + ?Sized, A: AsRef<dyn Array>>(
         total_buffer_len = first_arr.total_buffer_len();
         let mut bytes_len = 0;
         for arr in arrays {
-            let arr: &BinaryViewArrayGeneric<V> = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &BinaryViewArrayGeneric<V> = arr.as_any().downcast_ref().unwrap();
             views.extend_from_slice(arr.views());
             bytes_len += arr.total_bytes_len();
         }
@@ -252,7 +255,7 @@ fn concatenate_view<V: ViewType + ?Sized, A: AsRef<dyn Array>>(
         local_dedup_buffer_idx.resize(max_arr_bufferset_len, (0, u32::MAX));
 
         for (arr_idx, arr) in arrays.iter().enumerate() {
-            let arr: &BinaryViewArrayGeneric<V> = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &BinaryViewArrayGeneric<V> = arr.as_any().downcast_ref().unwrap();
 
             unsafe {
                 for mut view in arr.views().iter().copied() {
@@ -293,7 +296,7 @@ fn concatenate_view<V: ViewType + ?Sized, A: AsRef<dyn Array>>(
         // Only very few of the total number of buffers is referenced, simply
         // create a new direct buffer.
         for arr in arrays {
-            let arr: &BinaryViewArrayGeneric<V> = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &BinaryViewArrayGeneric<V> = arr.as_any().downcast_ref().unwrap();
             total_buffer_len += arr
                 .len_iter()
                 .map(|l| if l > 12 { l as usize } else { 0 })
@@ -305,7 +308,7 @@ fn concatenate_view<V: ViewType + ?Sized, A: AsRef<dyn Array>>(
             unprocessed_buffer_len.min(u32::MAX as usize),
         )];
         for arr in arrays {
-            let arr: &BinaryViewArrayGeneric<V> = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &BinaryViewArrayGeneric<V> = arr.as_any().downcast_ref().unwrap();
             let buffers = arr.data_buffers();
 
             unsafe {
@@ -347,15 +350,15 @@ fn concatenate_view<V: ViewType + ?Sized, A: AsRef<dyn Array>>(
     }
 }
 
-fn concatenate_list<O: Offset, A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<ListArray<O>> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_list<O: Offset>(arrays: &[&dyn Array]) -> PolarsResult<ListArray<O>> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
     let mut num_sliced = 0;
     let mut offsets = Offsets::<O>::with_capacity(total_len);
     for arr in arrays {
-        let arr: &ListArray<O> = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &ListArray<O> = arr.as_any().downcast_ref().unwrap();
         for len in arr.offsets().lengths() {
             offsets.try_push(len)?;
         }
@@ -368,7 +371,7 @@ fn concatenate_list<O: Offset, A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResul
         let inner_sliced_arrays = arrays
             .iter()
             .map(|arr| {
-                let arr: &ListArray<O> = arr.as_ref().as_any().downcast_ref().unwrap();
+                let arr: &ListArray<O> = arr.as_any().downcast_ref().unwrap();
                 let first_offset = arr.offsets().first().to_usize();
                 let offset_range = arr.offsets().range().to_usize();
                 if first_offset != 0 || offset_range != arr.values().len() {
@@ -383,7 +386,7 @@ fn concatenate_list<O: Offset, A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResul
         let inner_arrays = arrays
             .iter()
             .map(|arr| {
-                let arr: &ListArray<O> = arr.as_ref().as_any().downcast_ref().unwrap();
+                let arr: &ListArray<O> = arr.as_any().downcast_ref().unwrap();
                 &**arr.values()
             })
             .collect_vec();
@@ -393,40 +396,36 @@ fn concatenate_list<O: Offset, A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResul
     Ok(ListArray::new(dtype, offsets.into(), values, validity))
 }
 
-fn concatenate_fixed_size_binary<A: AsRef<dyn Array>>(
-    arrays: &[A],
-) -> PolarsResult<FixedSizeBinaryArray> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_fixed_size_binary(arrays: &[&dyn Array]) -> PolarsResult<FixedSizeBinaryArray> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
     let total_bytes = arrays
         .iter()
         .map(|arr| {
-            let arr: &FixedSizeBinaryArray = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &FixedSizeBinaryArray = arr.as_any().downcast_ref().unwrap();
             arr.values().len()
         })
         .sum();
 
     let mut bytes = Vec::with_capacity(total_bytes);
     for arr in arrays {
-        let arr: &FixedSizeBinaryArray = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &FixedSizeBinaryArray = arr.as_any().downcast_ref().unwrap();
         bytes.extend_from_slice(arr.values());
     }
 
     Ok(FixedSizeBinaryArray::new(dtype, bytes.into(), validity))
 }
 
-fn concatenate_fixed_size_list<A: AsRef<dyn Array>>(
-    arrays: &[A],
-) -> PolarsResult<FixedSizeListArray> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_fixed_size_list(arrays: &[&dyn Array]) -> PolarsResult<FixedSizeListArray> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
 
     let inner_arrays = arrays
         .iter()
         .map(|arr| {
-            let arr: &FixedSizeListArray = arr.as_ref().as_any().downcast_ref().unwrap();
+            let arr: &FixedSizeListArray = arr.as_any().downcast_ref().unwrap();
             &**arr.values()
         })
         .collect_vec();
@@ -437,8 +436,8 @@ fn concatenate_fixed_size_list<A: AsRef<dyn Array>>(
 
 /// Each chunk contributes only the child ranges it references, so slices of one array that share
 /// whole children don't duplicate them.
-fn concatenate_large_union<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<LargeUnionArray> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_large_union(arrays: &[&dyn Array]) -> PolarsResult<LargeUnionArray> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
@@ -449,7 +448,7 @@ fn concatenate_large_union<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<La
     let mut base = vec![0i64; n];
     let mut ranges = vec![(0, -1, 0); n];
     for arr in arrays {
-        let arr: &LargeUnionArray = arr.as_ref().as_any().downcast_ref().unwrap();
+        let arr: &LargeUnionArray = arr.as_any().downcast_ref().unwrap();
         LargeUnionArray::used_child_ranges(arr.types(), arr.offsets(), &mut ranges);
         types.extend_from_slice(arr.types());
         offsets.extend(
@@ -484,12 +483,12 @@ fn concatenate_large_union<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<La
     })
 }
 
-fn concatenate_struct<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<StructArray> {
-    let dtype = arrays[0].as_ref().dtype().clone();
+fn concatenate_struct(arrays: &[&dyn Array]) -> PolarsResult<StructArray> {
+    let dtype = arrays[0].dtype().clone();
     let (total_len, null_count) = len_null_count(arrays);
     let validity = concatenate_validities_with_len_null_count(arrays, total_len, null_count);
 
-    let first_arr: &StructArray = arrays[0].as_ref().as_any().downcast_ref().unwrap();
+    let first_arr: &StructArray = arrays[0].as_any().downcast_ref().unwrap();
     let num_fields = first_arr.values().len();
 
     let mut inner_arrays = Vec::with_capacity(arrays.len());
@@ -497,7 +496,7 @@ fn concatenate_struct<A: AsRef<dyn Array>>(arrays: &[A]) -> PolarsResult<StructA
         .map(|f| {
             inner_arrays.clear();
             for arr in arrays {
-                let arr: &StructArray = arr.as_ref().as_any().downcast_ref().unwrap();
+                let arr: &StructArray = arr.as_any().downcast_ref().unwrap();
                 inner_arrays.push(&arr.values()[f]);
             }
             concatenate_unchecked(&inner_arrays)

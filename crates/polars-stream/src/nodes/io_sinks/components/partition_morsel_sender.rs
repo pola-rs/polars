@@ -82,25 +82,31 @@ impl PartitionMorselSender {
 
             let buffered_size = partition.buffered_size();
 
-            let Some(num_rows_to_take) = self.next_rows_to_take(buffered_size, flush) else {
+            let Some(num_rows_to_take) = self.target_sink_morsel_size.next_rows_to_take(
+                buffered_size,
+                partition.last_received_rows,
+                flush,
+            ) else {
                 return Ok(());
             };
 
-            let file_min_available_rows_for_byte_size = self
-                .target_sink_morsel_size
-                .target_num_rows
-                .get()
-                .saturating_sub(used_row_capacity.num_rows);
+            macro_rules! calc_max_takeable_rows {
+                () => {{
+                    let file_min_available_rows_for_byte_size = self
+                        .target_sink_morsel_size
+                        .target_num_rows
+                        .get()
+                        .saturating_sub(used_row_capacity.num_rows);
 
-            let max_takeable_rows: IdxSize = available_row_capacity
-                .num_rows_takeable_from(buffered_size, file_min_available_rows_for_byte_size);
+                    available_row_capacity.num_rows_takeable_from(
+                        buffered_size,
+                        file_min_available_rows_for_byte_size,
+                    )
+                }};
+            }
 
+            let mut max_takeable_rows: IdxSize = calc_max_takeable_rows!();
             let start_new_sink = max_takeable_rows == 0;
-            let num_rows_to_take = if start_new_sink {
-                num_rows_to_take
-            } else {
-                IdxSize::min(num_rows_to_take, max_takeable_rows)
-            };
 
             if start_new_sink {
                 assert!(used_row_capacity.num_rows > 0);
@@ -134,7 +140,10 @@ impl PartitionMorselSender {
 
             if start_new_sink {
                 calc_used_and_available_capacities!(file_sink_task_data);
+                max_takeable_rows = calc_max_takeable_rows!();
             }
+
+            let num_rows_to_take = IdxSize::min(num_rows_to_take, max_takeable_rows);
 
             let (df, remaining) = partition.buffered_rows.split_at(
                 #[allow(clippy::unnecessary_fallible_conversions)]
@@ -196,18 +205,5 @@ impl PartitionMorselSender {
                 .add_delta(morsel_height, partition.total_size)
                 .unwrap();
         }
-    }
-
-    pub fn next_rows_to_take(
-        &self,
-        buffered_size: RowCountAndSize,
-        flush: bool,
-    ) -> Option<IdxSize> {
-        self.target_sink_morsel_size
-            .calc_next_splits(RowCountAndSize::default(), buffered_size)
-            .1
-            .next()
-            .map(|n_rows| n_rows as IdxSize)
-            .or_else(|| (flush && buffered_size.num_rows != 0).then_some(buffered_size.num_rows))
     }
 }

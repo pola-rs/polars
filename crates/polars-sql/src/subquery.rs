@@ -46,6 +46,7 @@ use crate::join_keys::{sql_join_key_pair, sql_join_where_predicate};
 use crate::lateral::name_items;
 use crate::sql_expr::{
     order_by_sort_options, parse_sql_expr, reduced_subquery, sql_in_membership, sql_is_in,
+    strip_round_for_cast,
 };
 use crate::sql_visitors::{
     contains_random, expr_contains_subquery, expr_has_window_functions, has_column_selector,
@@ -869,9 +870,17 @@ impl SQLContext {
         sql_expr: &SQLExpr,
         outer_schema: &Schema,
     ) -> PolarsResult<Option<Expr>> {
-        let expr = parse_sql_expr(sql_expr, self, Some(outer_schema))?
-            .meta()
-            .undo_aliases();
+        let expr = self.try_parse_aliased_outer_only_expr(sql_expr, outer_schema)?;
+        Ok(expr.map(|expr| expr.meta().undo_aliases()))
+    }
+
+    // As `try_parse_outer_only_expr`, with the aliases, which name the fields of a struct.
+    pub(crate) fn try_parse_aliased_outer_only_expr(
+        &mut self,
+        sql_expr: &SQLExpr,
+        outer_schema: &Schema,
+    ) -> PolarsResult<Option<Expr>> {
+        let expr = parse_sql_expr(sql_expr, self, Some(outer_schema))?;
         if has_expr(&expr, |e| matches!(e, Expr::SubPlan(_, _)))
             || !expr_to_leaf_column_names_iter(&expr)
                 .all(|name| outer_schema.contains(name.as_str()))
@@ -2149,7 +2158,12 @@ impl SQLContext {
             SQLExpr::Function(sql_function(name, vec![FunctionArg::Unnamed(arg)]))
         };
         Ok(match kind {
-            SubqueryKind::Scalar => self.scalar_lateral_join(lf, &subquery),
+            SubqueryKind::Scalar => {
+                match self.read_one_row_derived_table(lf, outer_schema, &subquery)? {
+                    None => self.scalar_lateral_join(lf, &subquery),
+                    value => value,
+                }
+            },
             SubqueryKind::Exists => {
                 let has_rows = SQLExpr::BinaryOp {
                     left: Box::new(call("COUNT", FunctionArgExpr::Wildcard)),
@@ -4943,7 +4957,7 @@ fn is_scalar_over(expr: &Expr, schema: &Schema) -> bool {
 }
 
 // Whether `combine`, over the columns of `agg_schema`, gives one value per row.
-fn is_elementwise_over(combine: &Expr, agg_schema: &Schema) -> bool {
+pub(crate) fn is_elementwise_over(combine: &Expr, agg_schema: &Schema) -> bool {
     let mut arena = Arena::new();
     let mut ctx = ExprToIRContext::new(&mut arena, agg_schema);
     let Ok(combine) = to_expr_ir(combine, &mut ctx) else {
@@ -4988,6 +5002,7 @@ fn widening_integer_casts(expr: &Expr, schema: &Schema) -> bool {
             let Some(to) = dtype.as_literal() else {
                 return false;
             };
+            let inner = strip_round_for_cast(inner);
             inner.to_field(schema).is_ok_and(|from| {
                 from.dtype.is_integer()
                     && to.is_integer()
@@ -5003,7 +5018,7 @@ fn widening_integer_casts(expr: &Expr, schema: &Schema) -> bool {
 fn agg_output_root(expr: &Expr) -> &Expr {
     match expr {
         Expr::Alias(inner, _) => agg_output_root(inner.as_ref()),
-        Expr::Cast { expr: inner, .. } => agg_output_root(inner.as_ref()),
+        Expr::Cast { expr: inner, .. } => agg_output_root(strip_round_for_cast(inner)),
         other => other,
     }
 }

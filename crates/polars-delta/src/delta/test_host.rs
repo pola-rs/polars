@@ -1,4 +1,4 @@
-//! A `delta.v1` host for tests: storage over a local `object_store`, with futures run on the
+//! A `delta.v2` host for tests: storage over a local `object_store`, with futures run on the
 //! test's own runtime, like the real host's IO runtime. Only `file://` URLs.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec, FutureExt,
 };
-use polars_io_ext_ffi::delta_v1::{self, ListEntry, RangeRead, StorageHandle};
+use polars_io_ext_ffi::delta_v2::{self, ListEntry, RangeRead, StorageHandle};
 use url::Url;
 
 use crate::delta::host::Host;
@@ -35,7 +35,7 @@ fn spawn<T: Send + 'static>(
 }
 
 pub struct TestHost {
-    vtable: delta_v1::Host,
+    vtable: delta_v2::Host,
     /// What `ctx` points to.
     state: Arc<State>,
 }
@@ -256,7 +256,7 @@ impl TestHost {
             listings: AtomicUsize::new(0),
             listing_limit,
         });
-        let vtable = delta_v1::Host {
+        let vtable = delta_v2::Host {
             ctx: Arc::as_ptr(&state) as *const c_void,
             get_storage,
             storage_get,
@@ -269,7 +269,7 @@ impl TestHost {
         Box::new(Self { vtable, state })
     }
 
-    pub fn vtable(&self) -> delta_v1::Host {
+    pub fn vtable(&self) -> delta_v2::Host {
         self.vtable
     }
 

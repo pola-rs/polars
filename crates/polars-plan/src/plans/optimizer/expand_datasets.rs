@@ -934,6 +934,7 @@ fn to_dataset_scan(
 ) -> PolarsResult<Option<(DslPlan, PlSmallStr)>> {
     match dataset {
         Dataset::Table(table) => {
+            table.open()?.on_scan()?;
             // An open table never changes.
             if existing_resolved_version_key.is_some() {
                 return Ok(None);

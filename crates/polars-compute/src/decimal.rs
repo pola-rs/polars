@@ -284,6 +284,18 @@ fn div_128_pow10_round(x: i128, e: usize) -> i128 {
     if x < 0 { -ret } else { ret }
 }
 
+/// Returns round(x / 10^e), with e <= DEC128_MAX_PREC, rounding ties away from zero.
+#[inline]
+pub fn div_128_pow10_round_half_away(x: i128, e: usize) -> i128 {
+    if e == 0 {
+        return x;
+    }
+
+    let z = x.unsigned_abs() + ((POW10_I128[e] as u128) / 2); // Can't overflow.
+    let ret = div_128_pow10_impl(z, e).0 as i128;
+    if x < 0 { -ret } else { ret }
+}
+
 /// Returns x / 10^e, with e <= DEC128_MAX_PREC, rounding towards zero.
 #[inline]
 fn div_128_pow10_trunc(x: i128, e: usize) -> i128 {
@@ -564,6 +576,104 @@ pub fn dec128_to_f64(x: i128, s: usize) -> f64 {
     parse_dec128(x, s)
 }
 
+/// The sum and count of Decimal128 values. The sum doesn't overflow, it is
+/// `low + wraps * 2^128`.
+#[derive(Copy, Clone, Default)]
+pub struct Dec128Sum {
+    low: i128,
+    wraps: i64,
+    count: u64,
+}
+
+impl Dec128Sum {
+    #[inline(always)]
+    pub fn add(&mut self, x: i128) {
+        self.add_low(x);
+        self.count += 1;
+    }
+
+    /// Removes a value that was added before.
+    #[inline(always)]
+    pub fn sub(&mut self, x: i128) {
+        let (low, wrapped) = self.low.overflowing_sub(x);
+        self.low = low;
+        if wrapped {
+            self.wraps += if x < 0 { 1 } else { -1 };
+        }
+        self.count -= 1;
+    }
+
+    #[inline(always)]
+    pub fn combine(&mut self, other: Self) {
+        self.add_low(other.low);
+        self.wraps += other.wraps;
+        self.count += other.count;
+    }
+
+    #[inline(always)]
+    fn add_low(&mut self, x: i128) {
+        let (low, wrapped) = self.low.overflowing_add(x);
+        self.low = low;
+        if wrapped {
+            self.wraps += if x < 0 { -1 } else { 1 };
+        }
+    }
+
+    /// The sum, or `None` if it needs more than 38 digits.
+    #[inline]
+    pub fn sum(self) -> Option<i128> {
+        (self.wraps == 0 && dec128_fits(self.low, DEC128_MAX_PREC)).then_some(self.low)
+    }
+
+    /// The f64 nearest to the mean of the values, which have the given scale. `None` without
+    /// values.
+    pub fn mean(self, scale: usize) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+
+        // The magnitude of the sum as (hi, lo).
+        let hi = self.wraps as i128 + (self.low >> 127);
+        let neg = hi < 0;
+        let (hi, lo) = if neg {
+            let (lo, carry) = (!(self.low as u128)).overflowing_add(1);
+            (!hi as u128 + carry as u128, lo)
+        } else {
+            (hi as u128, self.low as u128)
+        };
+
+        // The mean is sum / (count * 5^scale) * 2^-scale.
+        let pow5 = (POW10_I128[scale] as u128) >> scale;
+        let Some(denom) = pow5.checked_mul(self.count as u128) else {
+            // Only for more than 2^39 values, not rounded exactly.
+            let sum = self.wraps as f64 * 2f64.powi(128) + self.low as f64;
+            return Some(sum / self.count as f64 / POW10_F64[scale]);
+        };
+
+        let mean = if hi == 0 && (lo as f64) as u128 == lo && (denom as f64) as u128 == denom {
+            // With an exact numerator and denominator, the one division rounds correctly.
+            lo as f64 / denom as f64 * 2f64.powi(-(scale as i32))
+        } else {
+            // Shift for a quotient of at least 95 bits. The lowest bit then only has to tell
+            // whether the quotient is exact.
+            let bits = if hi == 0 {
+                128 - lo.leading_zeros()
+            } else {
+                256 - hi.leading_zeros()
+            };
+            let shift = (96 + 128 - denom.leading_zeros()).saturating_sub(bits);
+            let (hi, lo) = match shift {
+                0 => (hi, lo),
+                1..128 => ((hi << shift) | (lo >> (128 - shift)), lo << shift),
+                _ => (lo << (shift - 128), 0),
+            };
+            let (quo, rem) = divrem_256_128(lo, hi, denom).unwrap();
+            (quo | (rem != 0) as u128) as f64 * 2f64.powi(-((shift as usize + scale) as i32))
+        };
+        Some(if neg { -mean } else { mean })
+    }
+}
+
 /// Converts a Decimal128 with the given scale to the nearest f32.
 #[inline]
 pub fn dec128_to_f32(x: i128, s: usize) -> f32 {
@@ -594,24 +704,35 @@ where
     std::str::from_utf8(&buf[..len]).unwrap().parse().unwrap()
 }
 
-/// Returns round(n / 2^k) for 1 <= k, rounding to nearest even. `sticky` says
-/// whether there are non-zero bits below the lowest bit of n.
+/// Returns round(n / 2^k) for 1 <= k, rounding ties away from zero or to even. `sticky`
+/// says whether there are non-zero bits below the lowest bit of n.
 #[inline(always)]
-fn shr_round_even(n: u128, k: u32, sticky: bool) -> u128 {
+fn shr_round<const HALF_AWAY: bool>(n: u128, k: u32, sticky: bool) -> u128 {
     if k >= 128 {
-        // n / 2^k < 1, and it is only above 1/2 if k == 128 and n > 2^127.
-        return (k == 128 && (n > 1 << 127 || (n == 1 << 127 && sticky))) as u128;
+        // n / 2^k < 1, and it is only 1/2 or more if k == 128 and n >= 2^127.
+        return (k == 128 && (n > 1 << 127 || (n == 1 << 127 && (HALF_AWAY || sticky)))) as u128;
     }
     let q = n >> k;
     let rem = n & ((1 << k) - 1);
     let half = 1 << (k - 1);
-    q + (rem > half || (rem == half && (sticky || q & 1 == 1))) as u128
+    q + (rem > half || (rem == half && (HALF_AWAY || sticky || q & 1 == 1))) as u128
 }
 
 /// Converts a f64 to a Decimal128 with the given precision and scale, rounding
 /// the exact value of x to nearest even. Returns None if the value doesn't fit.
 #[inline]
 pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
+    f64_to_dec128_impl::<false>(x, p, s)
+}
+
+/// Like [`f64_to_dec128`], but rounds ties away from zero.
+#[inline]
+pub fn f64_to_dec128_round_half_away(x: f64, p: usize, s: usize) -> Option<i128> {
+    f64_to_dec128_impl::<true>(x, p, s)
+}
+
+#[inline(always)]
+fn f64_to_dec128_impl<const HALF_AWAY: bool>(x: f64, p: usize, s: usize) -> Option<i128> {
     // Powers of 10 up to this one are exact as f64.
     const MAX_EXACT_POW10: usize = 22;
     const TWO_POW_52: f64 = (1u64 << 52) as f64;
@@ -650,12 +771,12 @@ pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
         ((m as u128) << e).checked_mul(pow)?
     } else if s <= MAX_EXACT_POW10 {
         // m * 10^s < 2^53 * 2^74.
-        shr_round_even(m as u128 * pow, (-e) as u32, false)
+        shr_round::<HALF_AWAY>(m as u128 * pow, (-e) as u32, false)
     } else {
         let (lo, hi) = widening_mul_128(m as u128, pow);
         let k = (-e) as u32;
         if hi == 0 {
-            shr_round_even(lo, k, false)
+            shr_round::<HALF_AWAY>(lo, k, false)
         } else {
             // Drop the d lowest bits so the rest fits in a u128. If k <= d the
             // result is at least 2^127, which never fits.
@@ -665,7 +786,7 @@ pub fn f64_to_dec128(x: f64, p: usize, s: usize) -> Option<i128> {
             }
             let n = (hi << (128 - d)) | (lo >> d);
             let sticky = lo & ((1 << d) - 1) != 0;
-            shr_round_even(n, k - d, sticky)
+            shr_round::<HALF_AWAY>(n, k - d, sticky)
         }
     };
 
@@ -1586,7 +1707,7 @@ mod test {
         );
     }
 
-    fn f64_to_dec128_oracle(x: f64, p: usize, s: usize) -> Option<i128> {
+    fn f64_to_dec128_oracle(x: f64, p: usize, s: usize, half_away: bool) -> Option<i128> {
         if !x.is_finite() {
             return None;
         }
@@ -1594,6 +1715,10 @@ mod test {
         let n = BigInt::from(m) * pow10_big(s) * sign;
         let r = if e >= 0 {
             n << e
+        } else if half_away {
+            let half = BigInt::from(1u8) << (-e - 1);
+            let r: BigInt = (n.abs() + half) >> -e;
+            r * sign
         } else {
             round_half_even_div(&n, &(BigInt::from(1u8) << -e))
         };
@@ -1611,6 +1736,9 @@ mod test {
         base.extend((0..256).map(|_| f64::from_bits(r.random::<u64>())));
         // Around midpoints, and where the scaled value reaches 2^52.
         for (s, pow) in POW10_F64.iter().enumerate() {
+            // The largest exact midpoint: an odd 53-bit integer over 2^(s + 1).
+            let odd = r.random_range(1u64 << 52..1 << 53) | 1;
+            base.push(odd as f64 / 2f64.powi(s as i32 + 1));
             let digits = r.random_range(1..=17);
             let k = r.random_range(0..10u64.pow(digits));
             let midpoint = format!("{k}5e-{}", s + 1).parse::<f64>().unwrap();
@@ -1628,8 +1756,13 @@ mod test {
                     }
                     assert_eq!(
                         f64_to_dec128(x, p, s),
-                        f64_to_dec128_oracle(x, p, s),
+                        f64_to_dec128_oracle(x, p, s, false),
                         "{x:?} p={p} s={s}"
+                    );
+                    assert_eq!(
+                        f64_to_dec128_round_half_away(x, p, s),
+                        f64_to_dec128_oracle(x, p, s, true),
+                        "half away: {x:?} p={p} s={s}"
                     );
                 }
             }
@@ -1639,13 +1772,15 @@ mod test {
         assert_eq!(f64_to_dec128(300.65625, 18, 4), Some(3006562));
         // 2^-77 * 10^23 is above 1/2 and shifts by exactly 128 bits.
         assert_eq!(f64_to_dec128(2f64.powi(-77), 38, 23), Some(1));
-        assert_eq!(shr_round_even(1 << 127, 128, false), 0);
-        assert_eq!(shr_round_even(1 << 127, 128, true), 1);
-        assert_eq!(shr_round_even((1 << 127) - 1, 128, true), 0);
-        assert_eq!(shr_round_even(u128::MAX, 129, true), 0);
-        assert_eq!(shr_round_even(3 << 126, 127, false), 2);
-        assert_eq!(shr_round_even(1 << 126, 127, false), 0);
-        assert_eq!(shr_round_even(1 << 126, 127, true), 1);
+        assert_eq!(shr_round::<false>(1 << 127, 128, false), 0);
+        assert_eq!(shr_round::<false>(1 << 127, 128, true), 1);
+        assert_eq!(shr_round::<false>((1 << 127) - 1, 128, true), 0);
+        assert_eq!(shr_round::<false>(u128::MAX, 129, true), 0);
+        assert_eq!(shr_round::<false>(3 << 126, 127, false), 2);
+        assert_eq!(shr_round::<false>(1 << 126, 127, false), 0);
+        assert_eq!(shr_round::<false>(1 << 126, 127, true), 1);
+        assert_eq!(shr_round::<true>(1 << 127, 128, false), 1);
+        assert_eq!(shr_round::<true>(1 << 126, 127, false), 1);
     }
 
     #[test]

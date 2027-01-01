@@ -1141,6 +1141,27 @@ def test_when_then_elementwise_udf_gets_no_made_up_nulls_29005(n_true: int) -> N
 
 
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_when_then_list_sum_of_struct_field_in_group_by(engine: EngineType) -> None:
+    df = pl.DataFrame(
+        {
+            "g": [1, 2],
+            "s": [{"keep": True, "xs": [1, 2]}, {"keep": False, "xs": [7]}],
+        }
+    )
+    expr = pl.when(pl.field("keep")).then(pl.field("xs").list.sum()).otherwise(0)
+    s = pl.col("s")
+    q = (
+        df.lazy()
+        .group_by("g", maintain_order=True)
+        .agg(
+            first=s.first().struct.with_fields(a=expr).struct.field("a"),
+            rows=s.struct.with_fields(a=expr).struct.field("a"),
+        )
+    )
+    assert q.collect(engine=engine).rows() == [(1, 3, [3]), (2, 0, [0])]
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
 @pytest.mark.parametrize("n_true", [1, 2, 5])
 def test_when_then_struct_field_and_column_in_with_fields(
     engine: EngineType, n_true: int

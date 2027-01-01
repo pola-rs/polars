@@ -7947,6 +7947,123 @@ def test_is_in_null_needle_page_without_validity(
     )
 
 
+@pytest.mark.parametrize(
+    "encoding", [None, "PLAIN", "DELTA_BINARY_PACKED", "DELTA_LENGTH_BYTE_ARRAY"]
+)
+@pytest.mark.parametrize("compression", ["none", "snappy"])
+def test_v2_page_header_claims_no_nulls(
+    encoding: str | None,
+    compression: str,
+) -> None:
+    # The definition levels place the values, so they decide which rows are null when
+    # a V2 page header claims there are none.
+    is_string = encoding == "DELTA_LENGTH_BYTE_ARRAY"
+    values = [f"s{i}" for i in range(1000)] if is_string else list(range(1000))
+    absent = "" if is_string else -1
+    x = [None if i % 20 == 0 else v for i, v in enumerate(values)]
+    table = pa.table({"idx": pa.array(range(1000), pa.int32()), "x": x})
+    # `num_values` 1000, `num_nulls` 50, `num_rows` 1000
+    header = b"\x15\xd0\x0f\x15\x64\x15\xd0\x0f"
+    patched = _write_patched_page(
+        table,
+        header,
+        header[:4] + b"\x00" + header[5:],
+        compression=compression,
+        use_dictionary=encoding is None,
+        column_encoding={"x": encoding} if encoding not in (None, "PLAIN") else None,
+    )
+
+    expected = pl.DataFrame(table)
+    assert_frame_equal(pl.read_parquet(patched), expected)
+    scan = pl.scan_parquet(patched)
+    assert_frame_equal(scan.head(5).collect(), expected.head(5))
+    assert_frame_equal(scan.slice(10, 6).collect(), expected.slice(10, 6))
+    mask = pl.col("idx") % 3 == 0
+    assert_frame_equal(
+        pl.scan_parquet(patched, parallel="prefiltered").filter(mask).collect(),
+        expected.filter(mask),
+    )
+    # Predicates skip pages without nulls, which need the levels to show none.
+    for pred in (
+        pl.col("x").is_null(),
+        pl.col("x").is_null() | (pl.col("x") == absent),
+    ):
+        assert_frame_equal(scan.filter(pred).collect(), expected.filter(pred))
+
+
+@pytest.mark.may_fail_lazy_schema
+@pytest.mark.parametrize("data_page_version", ["1.0", "2.0"])
+def test_all_valid_bitpacked_definition_levels(data_page_version: str) -> None:
+    values = [bytes([x]) for x in range(8)]
+    # This keeps the `BinaryOffset` decoder, which panics on any validity bitmap, so a
+    # bitmap left on an all-valid page fails the test.
+    schema = pa.schema(
+        [pa.field("x", pa.large_binary(), metadata={"pl": "maintain_type"})]
+    )
+    patched = _write_patched_page(
+        pa.table({"x": values}, schema=schema),
+        b"\x10\x01",
+        b"\x03\xff",
+        data_page_version=data_page_version,
+    )
+    # The eight valid definition levels can be bit-packed instead of RLE-encoded.
+    assert pl.read_parquet(patched).to_arrow().column("x").to_pylist() == values
+    assert pl.scan_parquet(patched).filter(pl.col("x").is_null()).collect().is_empty()
+
+
+@pytest.mark.parametrize(
+    ("data_page_version", "def_len", "msg"),
+    [
+        ("2.0", 63, "levels of a V2 page are longer than the page"),
+        ("2.0", 0, "fewer definition levels than values"),
+        ("1.0", 0, "fewer definition levels than values"),
+    ],
+)
+def test_page_definition_levels_length_mismatch_raises(
+    data_page_version: str, def_len: int, msg: str
+) -> None:
+    if data_page_version == "2.0":
+        # `num_values` 4, `num_nulls` 0, `num_rows` 4, `encoding` PLAIN, and the
+        # zigzag-encoded length of the 2 bytes of definition levels
+        levels = b"\x15\x08\x15\x00\x15\x08\x15\x00\x15\x04"
+        patched = levels[:-1] + bytes([2 * def_len])
+    else:
+        # the 4-byte length of the definition levels, then their RLE run of 4 ones
+        levels = b"\x02\x00\x00\x00\x08\x01"
+        patched = def_len.to_bytes(4, "little") + levels[4:]
+    data = _write_patched_page(
+        pa.table({"x": [1, 2, 3, 4]}),
+        levels,
+        patched,
+        data_page_version=data_page_version,
+    )
+    scan = pl.scan_parquet(data)
+    for query in (scan, scan.filter(pl.col("x").is_null())):
+        with pytest.raises(pl.exceptions.ComputeError, match=msg):
+            query.collect()
+
+
+def _write_patched_page(
+    table: pa.Table, old: bytes, new: bytes, **options: Any
+) -> bytes:
+    buf = io.BytesIO()
+    pq.write_table(
+        table,
+        buf,
+        **{
+            "data_page_version": "2.0",
+            "compression": "none",
+            "use_dictionary": False,
+            "write_statistics": False,
+            **options,
+        },
+    )
+    data = buf.getvalue()
+    assert len(old) == len(new)
+    assert data.count(old) == 1
+    return data.replace(old, new)
+
+
 def _write_patched_parquet(
     tbl: pa.Table, patches: dict[bytes, bytes], **kwargs: Any
 ) -> io.BytesIO:

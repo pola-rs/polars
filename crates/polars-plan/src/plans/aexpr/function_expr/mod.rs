@@ -325,6 +325,17 @@ pub enum IRFunctionExpr {
         decimals: u32,
         mode: RoundMode,
     },
+    /// See `round_for_cast` in polars-ops.
+    #[cfg(feature = "round_series")]
+    RoundForCast {
+        dtype: DataType,
+        strict: bool,
+    },
+    /// Rounds the first input to the number of decimals in the second.
+    #[cfg(feature = "round_series")]
+    RoundTo {
+        mode: RoundMode,
+    },
     #[cfg(feature = "dtype-decimal")]
     DecimalArith {
         op: DecimalArithOp,
@@ -747,6 +758,13 @@ impl Hash for IRFunctionExpr {
                 decimals.hash(state);
                 mode.hash(state);
             },
+            #[cfg(feature = "round_series")]
+            RoundForCast { dtype, strict } => {
+                dtype.hash(state);
+                strict.hash(state);
+            },
+            #[cfg(feature = "round_series")]
+            RoundTo { mode } => mode.hash(state),
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, scale } => {
                 op.hash(state);
@@ -1067,6 +1085,10 @@ impl IRFunctionExpr {
             },
             #[cfg(feature = "round_series")]
             Round { .. } => "round",
+            #[cfg(feature = "round_series")]
+            RoundForCast { .. } => "round_for_cast",
+            #[cfg(feature = "round_series")]
+            RoundTo { .. } => "round_to",
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
@@ -1480,9 +1502,13 @@ impl IRFunctionExpr {
                 }
             }),
             #[cfg(feature = "round_series")]
-            F::Round { .. } | F::RoundSF { .. } | F::Truncate { .. } | F::Floor | F::Ceil => {
-                FunctionOptions::elementwise()
-            },
+            F::Round { .. }
+            | F::RoundForCast { .. }
+            | F::RoundTo { .. }
+            | F::RoundSF { .. }
+            | F::Truncate { .. }
+            | F::Floor
+            | F::Ceil => FunctionOptions::elementwise(),
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),

@@ -60,6 +60,17 @@ def test_group_by_packs_key_ranges(
     assert_engines_equal(out, q)
 
 
+def test_group_by_packs_key_ranges_above_sorted_hint(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    lf = scan(tmp_path, "keys", keys(2000)).set_sorted("v")
+    q = lf.group_by("a", "b").agg(pl.col("v").sum())
+    assert "hint.sorted" in q.explain(engine="streaming")
+    out, layouts = packed_layouts(q, plmonkeypatch, capfd)
+    assert layouts == ["u32 [0..10) range of 1000 [10..16) range of 37"]
+    assert_engines_equal(out, q)
+
+
 def test_group_by_duplicate_keys_pack_key_ranges(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
