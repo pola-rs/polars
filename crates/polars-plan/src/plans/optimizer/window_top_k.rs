@@ -146,7 +146,8 @@ fn upper_bound(predicate: Node, expr_arena: &Arena<AExpr>) -> Option<(PlSmallStr
     Some((name.clone(), bound))
 }
 
-/// The column and the literal of `col(name)` or `col(name) + lit`.
+/// The column and the literal of `col(name)` or `col(name) + lit`, for a small literal that is not
+/// negative.
 fn column_with_offset(node: Node, expr_arena: &Arena<AExpr>) -> Option<(&PlSmallStr, i64)> {
     match expr_arena.get(node) {
         AExpr::Column(name) => Some((name, 0)),
@@ -156,7 +157,12 @@ fn column_with_offset(node: Node, expr_arena: &Arena<AExpr>) -> Option<(&PlSmall
             right,
         } => match (expr_arena.get(*left), expr_arena.get(*right)) {
             (AExpr::Column(name), AExpr::Literal(lv))
-            | (AExpr::Literal(lv), AExpr::Column(name)) => Some((name, int_literal(lv)?)),
+            | (AExpr::Literal(lv), AExpr::Column(name)) => {
+                let offset = int_literal(lv)?;
+                (0..=i64::from(i32::MAX))
+                    .contains(&offset)
+                    .then_some((name, offset))
+            },
             _ => None,
         },
         _ => None,
@@ -486,6 +492,7 @@ fn set_top_k(
         partition_by,
         order_by,
         exprs,
+        schema,
         top_k,
         ..
     } = ir_arena.get_mut(window.node)
@@ -513,7 +520,7 @@ fn set_top_k(
             nulls_last: options.nulls_last,
         })
     } else {
-        rank_top_k(*function, window.bound, expr_arena)
+        rank_top_k(*function, window.bound, schema, expr_arena)
     };
     Some(())
 }
@@ -523,8 +530,18 @@ fn top_k_rows(k: i128) -> Option<IdxSize> {
 }
 
 #[cfg(feature = "rank")]
-fn rank_top_k(node: Node, bound: i128, expr_arena: &Arena<AExpr>) -> Option<WindowTopK> {
+fn rank_top_k(
+    node: Node,
+    bound: i128,
+    schema: &Schema,
+    expr_arena: &Arena<AExpr>,
+) -> Option<WindowTopK> {
     let rank = find_rank(node, expr_arena)?;
+    // The sort of nested keys does not keep the order of ties, which then depends on the other
+    // rows.
+    if rank.is_ordinal && schema.get(rank.column)?.is_nested() {
+        return None;
+    }
     Some(WindowTopK {
         k: top_k_rows(bound)?,
         method: rank.method,
@@ -535,7 +552,12 @@ fn rank_top_k(node: Node, bound: i128, expr_arena: &Arena<AExpr>) -> Option<Wind
 }
 
 #[cfg(not(feature = "rank"))]
-fn rank_top_k(_node: Node, _bound: i128, _expr_arena: &Arena<AExpr>) -> Option<WindowTopK> {
+fn rank_top_k(
+    _node: Node,
+    _bound: i128,
+    _schema: &Schema,
+    _expr_arena: &Arena<AExpr>,
+) -> Option<WindowTopK> {
     None
 }
 
@@ -543,6 +565,7 @@ fn rank_top_k(_node: Node, _bound: i128, _expr_arena: &Arena<AExpr>) -> Option<W
 struct RankOfColumn<'a> {
     column: &'a PlSmallStr,
     method: TopKMethod,
+    is_ordinal: bool,
     descending: bool,
 }
 
@@ -557,6 +580,8 @@ struct RankOfColumn<'a> {
 /// (rank(x) + null_count(x)).fill_null(1)        (rank(x) + (null_count(x) > 0)).fill_null(1)
 /// rank(x).fill_null(count(x) + 1)               rank(x).fill_null(max(rank(x)).fill_null(0) + 1)
 /// ```
+///
+/// The last one is only for a dense rank.
 #[cfg(feature = "rank")]
 fn find_rank(node: Node, expr_arena: &Arena<AExpr>) -> Option<RankOfColumn<'_>> {
     use polars_defs::expr::{RankMethod, RankOptions};
@@ -571,6 +596,7 @@ fn find_rank(node: Node, expr_arena: &Arena<AExpr>) -> Option<RankOfColumn<'_>> 
                 },
             ..
         } => {
+            let is_ordinal = matches!(method, RankMethod::Ordinal);
             let method = match method {
                 RankMethod::Min | RankMethod::Max | RankMethod::Ordinal => TopKMethod::Rank,
                 RankMethod::Dense => TopKMethod::DenseRank,
@@ -582,6 +608,7 @@ fn find_rank(node: Node, expr_arena: &Arena<AExpr>) -> Option<RankOfColumn<'_>> 
             Some(RankOfColumn {
                 column,
                 method,
+                is_ordinal,
                 descending: *descending,
             })
         },
@@ -644,7 +671,7 @@ fn is_null_offset(node: Node, column: &PlSmallStr, expr_arena: &Arena<AExpr>) ->
 }
 
 /// Whether `node` is the rank after all rows that are not null: `count(column) + 1`, or
-/// `max(rank).fill_null(0) + 1`.
+/// `max(rank).fill_null(0) + 1` for a dense rank.
 #[cfg(feature = "rank")]
 fn is_rank_after_all(node: Node, rank: &RankOfColumn<'_>, expr_arena: &Arena<AExpr>) -> bool {
     let literal = |node: Node| match expr_arena.get(node) {
@@ -671,7 +698,7 @@ fn is_rank_after_all(node: Node, rank: &RankOfColumn<'_>, expr_arena: &Arena<AEx
             input,
             function: IRFunctionExpr::FillNull,
             ..
-        } => {
+        } if rank.method == TopKMethod::DenseRank => {
             let [max, zero] = input.as_slice() else {
                 return false;
             };

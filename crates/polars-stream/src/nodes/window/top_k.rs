@@ -152,7 +152,11 @@ impl TopKFilter {
             if distinct && pos > 0 && smallest[pos - 1] == key {
                 continue;
             }
-            smallest.copy_within(pos..k - 1, pos + 1);
+            let last = match bound {
+                NO_KEY => smallest.partition_point(|other| *other != NO_KEY),
+                _ => k - 1,
+            };
+            smallest.copy_within(pos..last, pos + 1);
             smallest[pos] = key;
         }
     }

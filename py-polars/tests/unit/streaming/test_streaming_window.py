@@ -1201,6 +1201,31 @@ def test_window_top_k_keeps_order(
     assert_frame_equal(query.collect(engine="streaming"), expected)
 
 
+@pytest.mark.parametrize(
+    ("values", "expr", "k"),
+    [
+        (
+            [1, 1, 2, None],
+            pl.col("x")
+            .rank("min")
+            .fill_null(pl.col("x").rank("min").max().fill_null(0) + 1),
+            2,
+        ),
+        ([[i % 2] for i in range(63)], pl.col("x").rank("ordinal"), 2),
+        ([1, 2, 3, 4], pl.int_range(pl.len()) + (2**63 - 3), 2**63 - 2),
+    ],
+)
+def test_window_top_k_not_exact(
+    values: list[object], expr: pl.Expr, k: int, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "50")
+    ranked = pl.LazyFrame({"g": 1, "x": values}).with_columns(r=expr.over("g"))
+    query = ranked.filter(pl.col("r") <= k)
+    assert "top_k" not in query.explain(engine="streaming")
+    expected = ranked.collect().filter(pl.col("r") <= k)
+    assert_frame_equal(query.collect(engine="streaming"), expected)
+
+
 def test_window_top_k_many_partitions(plmonkeypatch: PlMonkeyPatch) -> None:
     plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
     df = pl.select(g=pl.int_range(10_000) % 3_000, x=pl.int_range(10_000, 0, -1))
