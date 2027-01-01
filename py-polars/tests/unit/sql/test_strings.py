@@ -136,7 +136,7 @@ def test_replace_null_pattern_aggregate() -> None:
         "SELECT REPLACE(MAX(s), 'a', NULL) AS r FROM (VALUES ('a'), ('b')) t(s)",
         "SELECT REPLACE('a', NULL, MAX(s)) AS r FROM (VALUES ('a'), ('b')) t(s)",
         "SELECT REPLACE('a', MAX(s), NULL) AS r FROM (VALUES ('a'), ('b')) t(s)",
-        "SELECT REPLACE(1, MAX(s), NULL) AS r FROM (VALUES ('a'), ('b')) t(s) WHERE FALSE",
+        "SELECT REPLACE('b', MAX(s), NULL) AS r FROM (VALUES ('a'), ('b')) t(s) WHERE FALSE",
     ]:
         assert pl.sql(query, eager=True).rows() == [(None,)]
 
@@ -146,6 +146,30 @@ def test_replace_empty_pattern() -> None:
     df = pl.DataFrame({"s": ["ab", "cd", None], "p": ["", "c", "a"]})
     res = df.sql("SELECT REPLACE(s, '', 'x') AS a, REPLACE(s, p, 'x') AS b FROM self")
     assert res.rows() == [("ab", "ab"), ("cd", "xd"), (None, None)]
+    res = df.sql("SELECT REPLACE(MAX(s), '', 'x') AS a FROM self")
+    assert res.rows() == [("cd",)]
+    df = pl.DataFrame({"g": [1, 1, 2, 2], "r": ["x", None, "x", ""]})
+    res = df.sql(
+        "SELECT g, ARRAY_AGG(REPLACE('a', '', r)) AS a FROM self GROUP BY g ORDER BY g"
+    )
+    assert res["a"].to_list() == [["a", None], ["a", "a"]]
+    # A NULL replacement still gives NULL.
+    df = pl.DataFrame({"s": ["ab", "cd", None], "r": ["x", None, "x"]})
+    res = df.select(pl.sql_expr("REPLACE(s, '', r)"))
+    assert res.to_dict(as_series=False) == {"s": ["ab", None, None]}
+
+
+@pytest.mark.parametrize("arg", ["i", "MAX(i)", "1"])
+@pytest.mark.parametrize("pattern", ["''", "NULL"])
+@pytest.mark.parametrize("n_rows", [0, 2])
+def test_replace_checks_type(arg: str, pattern: str, n_rows: int) -> None:
+    df = pl.DataFrame({"i": [1, 2]}).head(n_rows)
+    expr = f"REPLACE({arg}, {pattern}, 'x')"
+    with pytest.raises(InvalidOperationError, match="expected String type"):
+        df.sql(f"SELECT {expr} FROM self")
+    # The type is known only once the expression is used on a frame.
+    with pytest.raises(InvalidOperationError, match="expected String type"):
+        df.select(pl.sql_expr(expr))
 
 
 def test_string_chr() -> None:
@@ -463,6 +487,7 @@ def test_string_right_beyond_length() -> None:
         "REPLACE(MIN(s), NULL, 'x')",
         "DATE_DIFF(NULL, MIN(d), MAX(d))",
         "DATE_TRUNC(NULL, MIN(d))",
+        "TRANSLATE(MIN(s), NULL, 'x')",
     ],
 )
 @pytest.mark.parametrize("n_rows", [0, 3])
@@ -471,6 +496,34 @@ def test_null_argument_keeps_aggregate(expr: str, n_rows: int) -> None:
         n_rows
     )
     assert df.sql(f"SELECT {expr} AS x FROM self").rows() == [(None,)]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "REPLACE(s, NULL, 'x')",
+        "REPLACE(s, 'a', NULL)",
+        "REPLACE('a', s, NULL)",
+        "REPLACE('a', NULL, s)",
+        "LEFT(s, NULL)",
+        "RIGHT(s, NULL)",
+        "SUBSTR(s, NULL)",
+        "SUBSTR(s, 1, NULL)",
+        "SUBSTRING(s FROM NULL FOR 2)",
+        "DATE_TRUNC(NULL, s)",
+        "DATE_DIFF(NULL, s, s)",
+        "TRANSLATE(s, NULL, 'x')",
+    ],
+)
+def test_null_argument_keeps_grouping_check(expr: str) -> None:
+    df = pl.DataFrame({"g": [1, 1, 2], "s": ["a", "b", "c"]})
+    for query in [
+        f"SELECT g, {expr} AS x FROM self GROUP BY g",
+        f"SELECT g FROM self GROUP BY g HAVING {expr} IS NULL",
+        f"SELECT {expr} AS x, MIN(s) AS m FROM self",
+    ]:
+        with pytest.raises(SQLSyntaxError, match="'s' should participate"):
+            df.sql(query)
 
 
 def test_replace_null_argument() -> None:
@@ -492,6 +545,12 @@ def test_replace_null_argument() -> None:
         "b": [None, "cd", "yb"],
         "c": [None, None, None],
     }
+    # The result is a string, named as the first argument.
+    for expr in ["REPLACE(s, NULL, i)", "REPLACE(s, r, NULL)"]:
+        res = df.with_columns(i=1).select(pl.sql_expr(expr))
+        assert_frame_equal(
+            res, pl.DataFrame({"s": [None] * 3}, schema={"s": pl.String})
+        )
     res = df.head(0).sql(
         "SELECT REPLACE(MAX(s), 'a', LEFT(MIN(s), NULL)) AS x FROM self"
     )
@@ -504,11 +563,26 @@ def test_null_argument_shortcuts() -> None:
         """
         SELECT
           REPLACE('abc', 'a', LEFT('abc', NULL)) AS a,
-          EXTRACT(HOUR FROM DATE_TRUNC(NULL, MIN(d))) AS b
-        FROM self
+          EXTRACT(HOUR FROM DATE_TRUNC(NULL, MIN(d))) AS b,
+          EXTRACT(HOUR FROM DATE_TRUNC(NULL, d)) AS c
+        FROM self GROUP BY d
         """
     )
-    assert res.rows() == [(None, None)]
+    assert res.rows() == [(None, None, None)]
+
+
+def test_null_argument_name_and_type() -> None:
+    # As with any other constant argument.
+    df = pl.DataFrame({"s": ["abc", "de"], "d": [date(2024, 1, 1)] * 2})
+    for func in ["LEFT(s, {})", "RIGHT(s, {})", "SUBSTR(s, {})", "SUBSTR(s, 1, {})"]:
+        null, other = (df.select(pl.sql_expr(func.format(n))) for n in ("NULL", "1"))
+        assert null.schema == other.schema
+        assert null.rows() == [(None,), (None,)]
+    res = df.sql(
+        "SELECT DATE_TRUNC(NULL, d) AS t, DATE_DIFF(NULL, d, d) AS n FROM self"
+    )
+    assert res.schema == {"t": pl.Datetime("us"), "n": pl.Int64}
+    assert res.rows() == [(None, None), (None, None)]
 
 
 def test_string_left_right_zero_count() -> None:

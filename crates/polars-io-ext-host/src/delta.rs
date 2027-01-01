@@ -1,17 +1,19 @@
-//! Host side of the Delta I/O plugin contract (`delta.v1`).
+//! Host side of the Delta I/O plugin contract (`delta.v2`).
+mod deletion_vectors;
 mod plan;
 
 use std::ffi::c_void;
 use std::future::Future;
 use std::sync::Arc;
 
-pub use plan::{Plan, PlanError, plan};
+pub use deletion_vectors::DeletionVectorReader;
+pub use plan::{Opened, Plan, PlanError, open, plan};
 use polars_error::PolarsResult;
 use polars_io::cloud::{CloudOptions, object_path_from_str};
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiOption, FfiResult, FfiStr, FfiVec, FutureExt,
 };
-use polars_io_ext_ffi::delta_v1::{Host, ListEntry, RangeRead, StorageHandle};
+use polars_io_ext_ffi::delta_v2::{Host, ListEntry, RangeRead, StorageHandle};
 use polars_utils::pl_path::CloudScheme;
 
 use crate::error::storage_refusal;
@@ -32,7 +34,7 @@ impl DeltaStorage {
             Some(CloudScheme::Http | CloudScheme::Https)
         ) {
             return Err(FfiError::new(
-                FfiErrorKind::INVALID_OPERATION,
+                FfiErrorKind::NOT_IMPLEMENTED,
                 "Delta tables over HTTP(S) are unsupported: HTTP storage cannot list the transaction log"
                     .to_owned(),
             ));

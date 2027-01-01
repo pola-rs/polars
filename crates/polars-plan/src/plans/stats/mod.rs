@@ -4,6 +4,8 @@
 //! estimates the same shape for any node of the IR, and [`subplan_cost`] sums that
 //! over a whole subtree.
 
+#[cfg(feature = "asof_join")]
+mod asof_memory;
 mod cost;
 mod dataset;
 mod node;
@@ -11,6 +13,8 @@ mod value_range;
 
 use std::sync::Arc;
 
+#[cfg(feature = "asof_join")]
+pub use asof_memory::asof_join_sorts_inputs;
 pub(crate) use cost::subplan_cost;
 pub(crate) use dataset::{counts, dataset_scan_stats, sum_if_all_known};
 pub use node::{

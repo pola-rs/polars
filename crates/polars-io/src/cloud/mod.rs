@@ -4,6 +4,8 @@
 mod aws_native;
 #[cfg(feature = "aws")]
 mod aws_profile;
+#[cfg(feature = "aws")]
+mod aws_signer;
 #[cfg(feature = "cloud")]
 mod glob;
 #[cfg(feature = "cloud")]
@@ -12,6 +14,8 @@ pub mod options;
 #[cfg(feature = "cloud")]
 mod polars_object_store;
 
+#[cfg(feature = "aws")]
+pub use aws_signer::AwsSigner;
 #[cfg(feature = "cloud")]
 pub use glob::*;
 #[cfg(feature = "cloud")]
@@ -38,3 +42,5 @@ pub mod http_rate_limit;
 mod stall_timer;
 #[cfg(feature = "cloud")]
 pub mod token_bucket;
+#[cfg(feature = "cloud")]
+pub mod vended;

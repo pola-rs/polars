@@ -62,22 +62,32 @@ impl BinaryChunked {
             GroupsType::Slice {
                 groups: groups_slice,
                 ..
-            } => _agg_helper_slice_bin(groups_slice, |[first, len]| {
-                debug_assert!(len <= self.len() as IdxSize);
-                match len {
-                    0 => None,
-                    1 => self.get(first as usize),
-                    _ => {
-                        let arr_group = _slice_from_offsets(self, first, len);
-                        let borrowed = arr_group.min_binary();
+            } => {
+                let chunks = GroupChunks::new(self.downcast_iter());
+                _agg_helper_slice_bin(groups_slice, |[first, len]| {
+                    debug_assert!(len <= self.len() as IdxSize);
+                    match len {
+                        0 => None,
+                        1 => self.get(first as usize),
+                        _ => match chunks.find(first, len) {
+                            Some((arr, offset)) => (offset..offset + len as usize)
+                                .filter_map(|i| arr.get_unchecked(i))
+                                .min(),
+                            None => {
+                                let arr_group = _slice_from_offsets(self, first, len);
+                                let borrowed = arr_group.min_binary();
 
-                        // SAFETY:
-                        // The borrowed has `arr_group`s lifetime, but it actually points to data
-                        // hold by self. Here we tell the compiler that.
-                        unsafe { std::mem::transmute::<Option<&[u8]>, Option<&'a [u8]>>(borrowed) }
-                    },
-                }
-            }),
+                                // SAFETY:
+                                // The borrowed has `arr_group`s lifetime, but it actually points to data
+                                // hold by self. Here we tell the compiler that.
+                                unsafe {
+                                    std::mem::transmute::<Option<&[u8]>, Option<&'a [u8]>>(borrowed)
+                                }
+                            },
+                        },
+                    }
+                })
+            },
         }
     }
 
@@ -124,22 +134,32 @@ impl BinaryChunked {
             GroupsType::Slice {
                 groups: groups_slice,
                 ..
-            } => _agg_helper_slice_bin(groups_slice, |[first, len]| {
-                debug_assert!(len <= self.len() as IdxSize);
-                match len {
-                    0 => None,
-                    1 => self.get(first as usize),
-                    _ => {
-                        let arr_group = _slice_from_offsets(self, first, len);
-                        let borrowed = arr_group.max_binary();
+            } => {
+                let chunks = GroupChunks::new(self.downcast_iter());
+                _agg_helper_slice_bin(groups_slice, |[first, len]| {
+                    debug_assert!(len <= self.len() as IdxSize);
+                    match len {
+                        0 => None,
+                        1 => self.get(first as usize),
+                        _ => match chunks.find(first, len) {
+                            Some((arr, offset)) => (offset..offset + len as usize)
+                                .filter_map(|i| arr.get_unchecked(i))
+                                .max(),
+                            None => {
+                                let arr_group = _slice_from_offsets(self, first, len);
+                                let borrowed = arr_group.max_binary();
 
-                        // SAFETY:
-                        // The borrowed has `arr_group`s lifetime, but it actually points to data
-                        // hold by self. Here we tell the compiler that.
-                        unsafe { std::mem::transmute::<Option<&[u8]>, Option<&'a [u8]>>(borrowed) }
-                    },
-                }
-            }),
+                                // SAFETY:
+                                // The borrowed has `arr_group`s lifetime, but it actually points to data
+                                // hold by self. Here we tell the compiler that.
+                                unsafe {
+                                    std::mem::transmute::<Option<&[u8]>, Option<&'a [u8]>>(borrowed)
+                                }
+                            },
+                        },
+                    }
+                })
+            },
         }
     }
 

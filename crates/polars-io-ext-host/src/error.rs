@@ -30,6 +30,17 @@ pub(crate) fn storage_refusal(message: String) -> PolarsError {
     std::io::Error::other(StorageRefusal(message)).into()
 }
 
+#[cfg(feature = "delta")]
+pub(crate) fn storage_refusal_message(error: &PolarsError) -> Option<&str> {
+    let PolarsError::IO { error, .. } = error else {
+        return None;
+    };
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<StorageRefusal>())
+        .map(|refusal| refusal.0.as_str())
+}
+
 impl IoErrorKinds {
     /// The kind of the storage error a plugin error message was made from: the plugin adds
     /// context around the message.
@@ -55,13 +66,9 @@ impl IoErrorKinds {
 
     pub fn to_ffi_err(&self, e: PolarsError) -> FfiError {
         #[cfg(feature = "delta")]
-        if let PolarsError::IO { error, .. } = &e
-            && let Some(refusal) = error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<StorageRefusal>())
-        {
-            self.0.lock().unwrap().push((refusal.0.clone(), None));
-            return FfiError::new(FfiErrorKind::INVALID_ARGUMENT, refusal.0.clone());
+        if let Some(message) = storage_refusal_message(&e) {
+            self.0.lock().unwrap().push((message.to_owned(), None));
+            return FfiError::new(FfiErrorKind::INVALID_ARGUMENT, message.to_owned());
         }
         let e = polars_to_ffi_err_kind(e);
         if let Some(kind) = e.1 {
@@ -80,7 +87,11 @@ pub fn polars_to_ffi_err(e: PolarsError) -> FfiError {
 
 /// Also returns the kind of an IO error.
 fn polars_to_ffi_err_kind(e: PolarsError) -> (FfiError, Option<std::io::ErrorKind>) {
-    let io_kind = match &e {
+    let mut inner = &e;
+    while let PolarsError::Attached { error, .. } = inner {
+        inner = error;
+    }
+    let io_kind = match inner {
         PolarsError::IO { error, .. } => Some(error.kind()),
         _ => None,
     };

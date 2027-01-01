@@ -76,8 +76,8 @@ macro_rules! impl_dyn_series {
             }
 
             #[cfg(feature = "algorithm_group_by")]
-            unsafe fn agg_sum(&self, groups: &GroupsType) -> Series {
-                self.0.agg_sum(groups)
+            unsafe fn agg_sum(&self, groups: &GroupsType) -> PolarsResult<Series> {
+                Ok(self.0.agg_sum(groups))
             }
 
             #[cfg(feature = "algorithm_group_by")]

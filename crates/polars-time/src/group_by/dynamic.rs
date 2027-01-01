@@ -436,7 +436,7 @@ mod test {
                 )
                 .unwrap();
 
-            let sum = unsafe { a.agg_sum(&groups) };
+            let sum = unsafe { a.agg_sum(&groups) }?;
             let expected = Column::new("".into(), [3, 10, 15, 24, 11, 1]);
             assert_eq!(sum, expected);
         }

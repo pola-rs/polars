@@ -206,6 +206,94 @@ def test_lf_serde_chunked_bytes(
     assert_frame_equal(pl.LazyFrame.deserialize(io.BytesIO(b)).collect(), lf.collect())
 
 
+def test_lf_serde_dataframe_as_byte_string_25707() -> None:
+    # All bytes are 0xFF, these take 2 bytes each if serialized as integers.
+    df = pl.DataFrame({"a": [-1] * 10_000})
+
+    assert len(df.lazy().serialize()) < 1.1 * len(df.serialize())
+
+
+def test_lf_serialize_partial_writes(plmonkeypatch: PlMonkeyPatch) -> None:
+    # Single chunk, the size of the writes must be bounded independently.
+    plmonkeypatch.setenv(
+        "POLARS_SERIALIZE_LAZYFRAME_MAX_BYTE_SLICE_LEN", str(4294967295)
+    )
+
+    class PartialWriter(io.RawIOBase):
+        def __init__(self) -> None:
+            self.data = bytearray()
+            self.requested = 0
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b: bytes) -> int:  # type: ignore[override]
+            self.requested += len(b)
+            accepted = b[: 64 * 1024]
+            self.data += accepted
+            return len(accepted)
+
+    lf = pl.LazyFrame({"a": range(500_000)})
+    f = PartialWriter()
+    lf.serialize(f)
+
+    assert bytes(f.data) == lf.serialize()
+    # Retries must not copy the entire remaining buffer every time.
+    assert f.requested < 5 * len(f.data)
+
+
+def test_lf_deserialize_short_reads() -> None:
+    class ShortReader(io.RawIOBase):
+        def __init__(self, data: bytes) -> None:
+            self.inner = io.BytesIO(data)
+            self.requested = 0
+
+        def readable(self) -> bool:
+            return True
+
+        def read(self, size: int = -1) -> bytes:
+            self.requested += size
+            return self.inner.read(min(size, 64 * 1024))
+
+    lf = pl.LazyFrame({"a": range(500_000)})
+    b = lf.serialize()
+    f = ShortReader(b)
+
+    assert_frame_equal(pl.LazyFrame.deserialize(f).collect(), lf.collect())
+    # Retries must not request the entire remaining frame every time.
+    assert f.requested < 5 * len(b)
+
+
+@pytest.mark.parametrize("rows", [1, 10_000])
+def test_lf_serialize_rejected_write(rows: int) -> None:
+    class RejectingWriter(io.RawIOBase):
+        calls = 0
+
+        def writable(self) -> bool:
+            return True
+
+        def write(self, b: bytes) -> int:  # type: ignore[override]
+            self.calls += 1
+            if self.calls == 1:
+                msg = "disk full"
+                raise OSError(msg)
+            return len(b)
+
+    # Small plans write on the final drain. Large plans write during serialization.
+    lf = pl.LazyFrame({"a": [-1] * rows})
+    size = len(lf.serialize())
+    if rows == 1:
+        assert size < 8 * 1024
+    else:
+        assert size > 8 * 1024
+
+    writer = RejectingWriter()
+    match = "disk full" if rows == 1 else "serialization failed"
+    with pytest.raises(ComputeError, match=match):
+        lf.serialize(writer)
+    assert writer.calls == 1
+
+
 def test_lf_collect_schema_does_not_change_serialize_25719() -> None:
     df = pl.DataFrame({"x": [1, 2, 3]})
 

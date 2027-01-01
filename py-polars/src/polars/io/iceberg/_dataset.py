@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
-import re
 import threading
 import uuid
 from abc import ABC, abstractmethod
@@ -20,15 +20,16 @@ from polars._dependencies import pyarrow as pa
 from polars._utils.logging import eprint, verbose, verbose_print_sensitive
 from polars._utils.various import qualified_type_name
 from polars._utils.wrap import wrap_ldf
-from polars.datatypes import UInt32
+from polars.datatypes import Int64, UInt32
 from polars.exceptions import ComputeError
 from polars.io.iceberg._cache import (
     describe_metadata_file_cache,
     get_metadata_file_cache,
     load_static_table,
 )
-from polars.io.iceberg._catalog_resolver import catalog_from
+from polars.io.iceberg._catalog_resolver import catalog_from, rest_address
 from polars.io.iceberg._planning import (
+    _server_side_planning,
     group_equality_deletes,
     manifest_loader,
     plan_files,
@@ -41,14 +42,19 @@ from polars.io.iceberg._plugin import (
     _TESTING_FAIL_ENV_VAR,
     PLANNER_ENV_VAR,
     PLUGIN_PACKAGE_NAME,
+    LoadedRefusal,
     _data_location,
     _native_storage_options,
+    load_catalog_table,
+    local_without_dot_dot,
+    log_settings,
     open_table,
-    plugin_loads_tables,
     plugin_planner_required,
+    plugin_plans_schema_ids,
     plugin_scan,
     table_storage,
     use_plugin_planner,
+    why_pyiceberg_loads,
 )
 from polars.io.iceberg._utils import (
     IcebergStatisticsLoader,
@@ -81,7 +87,7 @@ if TYPE_CHECKING:
     from pyiceberg.table.snapshots import Snapshot
 
     from polars import Schema
-    from polars._plr import PyIcebergTable
+    from polars._plr import PyIcebergCatalogTable, PyIcebergTable
     from polars._typing import RowLineageColumns, StorageOptionsDict
     from polars.io.cloud._utils import NoPickleOption
     from polars.io.cloud.credential_provider._builder import (
@@ -107,6 +113,12 @@ def table_reads() -> Iterator[set[UUID]]:
 def _record_read(table_uuid: UUID) -> None:
     for reads in list(_TABLE_READS.values()):
         reads.add(table_uuid)
+
+
+def _record_native_read(table_uuid: str) -> None:
+    """As `_record_read`, called from Rust for a table of an attached catalog."""
+    if _TABLE_READS:
+        _record_read(uuid.UUID(table_uuid))
 
 
 # Iceberg v3 row lineage columns, with their reserved field IDs.
@@ -184,7 +196,11 @@ def _load_static_table(
     properties: dict[str, Any],
     metadata_bytes: bytes | None = None,
 ) -> pyiceberg.table.Table:
-    table, stats = load_static_table(metadata_location, properties, metadata_bytes)
+    table, stats = load_static_table(
+        local_without_dot_dot(metadata_location),
+        properties,
+        metadata_bytes,
+    )
 
     if verbose():
         eprint(
@@ -193,6 +209,43 @@ def _load_static_table(
         )
 
     return table
+
+
+_TABLE_CHANGED = (
+    "iceberg: the table changed while the query was planned; run the query again"
+)
+
+
+def _with_state(
+    tbl: pyiceberg.table.Table, first: PyIcebergCatalogTable
+) -> pyiceberg.table.Table:
+    """`tbl`, which was loaded later, in the state that `first` has."""
+    uuid = first.uuid()
+    if uuid is not None and uuid.lower() != str(tbl.metadata.table_uuid):
+        raise ComputeError(_TABLE_CHANGED)
+    location = first.metadata_location()
+    if location is not None and tbl.metadata_location == location:
+        return tbl
+
+    from pyiceberg.table.metadata import TableMetadataUtil
+
+    metadata = None
+    with contextlib.suppress(Exception):
+        metadata = TableMetadataUtil.parse_raw(first.metadata_bytes().decode())
+    # Not from the error of the parser, which quotes the metadata.
+    if metadata is None:
+        msg = "iceberg: PyIceberg cannot read the metadata that the catalog gave"
+        raise ComputeError(msg)
+    snapshot = metadata.current_snapshot_id
+    # Its files may be gone.
+    if snapshot not in (None, -1) and tbl.snapshot_by_id(snapshot) is None:
+        raise ComputeError(_TABLE_CHANGED)
+    # The catalog may use its table elsewhere.
+    tbl = copy.copy(tbl)
+    tbl.metadata = metadata
+    # `None` if the catalog gives none: the plugin then leaves the table to PyIceberg.
+    tbl.metadata_location = location  # type: ignore[assignment]
+    return tbl
 
 
 def _load_catalog_table(
@@ -224,30 +277,81 @@ class IcebergTableWrap:
     _load_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
-    # The table of a metadata file as loaded by the plugin, or why PyIceberg loads it.
-    # Not pickled: the process that runs the query decides.
-    plugin_table_: PluginTable | NotImplementedError | None = field(
+    # Tables the plugin loaded, or why PyIceberg loads them, by version. Not pickled.
+    plugin_tables_: dict[
+        tuple[int | None, int | None, TableVersion | None],
+        PluginTable | NotImplementedError,
+    ] = field(default_factory=dict, init=False, repr=False, compare=False)
+    # The answer of a catalog with a REST address, for all versions. Not pickled.
+    catalog_table_: PyIcebergCatalogTable | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
-    def plugin_table(self, snapshot_id: int | None) -> PluginTable | None:
-        """Load the table with the plugin, once. None if PyIceberg has to load it."""
+    def _plugin_source(self) -> str | PyIcebergCatalogTable:
+        """Where the plugin finds the table. Asks a catalog once."""
+        descriptor = self.table_descriptor_
+        if isinstance(descriptor, str):
+            return descriptor
+        assert isinstance(descriptor, IcebergCatalogTableDescriptor)
+        assert isinstance(descriptor.catalog_config, str)
+        if self.catalog_table_ is None:
+            name = descriptor.catalog_config
+            self.catalog_table_ = load_catalog_table(
+                name, rest_address(name), descriptor.table_identifier
+            )
+        return self.catalog_table_
+
+    def plugin_can_load(self) -> bool:
+        """Whether the table is one that the plugin can load. No I/O."""
+        descriptor = self.table_descriptor_
+        properties = self.iceberg_storage_properties or {}
+        if isinstance(descriptor, str):
+            return descriptor.endswith(".metadata.json") and not properties.get(
+                _IO_IMPL
+            )
+        name = self.catalog_name()
+        # Given options replace some of what the catalog gives: left to PyIceberg.
+        if name is None or properties:
+            return False
+        if self.catalog_table_ is not None:
+            return True
+        return self.table_.get() is None and rest_address(name) is not None
+
+    def plugin_table(
+        self,
+        snapshot_id: int | None,
+        schema_id: int | None,
+        version: TableVersion | None = None,
+    ) -> PluginTable | None:
+        """
+        Load the table with the plugin, once. None if PyIceberg has to load it.
+
+        The snapshot is `snapshot_id` read with schema `schema_id`, or that of a `ref`
+        or `timestamp` version.
+        """
+        key = (snapshot_id, schema_id, version)
         with self._load_lock:
             # A loaded PyIceberg table stays in use.
-            if self.plugin_table_ is None and self.table_.get() is None:
-                assert isinstance(self.table_descriptor_, str)
+            if key not in self.plugin_tables_ and self.table_.get() is None:
+                source = self._plugin_source()
                 try:
                     table = open_table(
-                        self.table_descriptor_,
+                        source,
                         snapshot_id=snapshot_id,
+                        schema_id=schema_id,
+                        version=version,
                         user_storage_options=self.iceberg_storage_properties,
                     )
-                    self.plugin_table_ = PluginTable(table) if table else None
+                    if table is not None:
+                        loaded = PluginTable(table, source)
+                        self.plugin_tables_[key] = loaded
+                        pinned = (table.snapshot_id(), table.schema_id(), None)
+                        self.plugin_tables_.setdefault(pinned, loaded)
                 except NotImplementedError as e:
-                    self.plugin_table_ = e
+                    self.plugin_tables_[key] = e
                     if verbose():
                         eprint(f"IcebergTableWrap: load the table with PyIceberg: {e}")
-            table_ = self.plugin_table_
+            table_ = self.plugin_tables_.get(key)
 
         if not isinstance(table_, NotImplementedError):
             return table_
@@ -264,6 +368,14 @@ class IcebergTableWrap:
         """Fetch the PyIceberg Table object."""
         with self._load_lock:
             return self._get()
+
+    def table_uuid(self) -> UUID:
+        with self._load_lock:
+            if self.catalog_table_ is not None and (
+                table_uuid := self.catalog_table_.uuid()
+            ):
+                return uuid.UUID(table_uuid)
+            return self._get().metadata.table_uuid
 
     def _get(self) -> pyiceberg.table.Table:
         if self.table_.get() is None:
@@ -289,12 +401,19 @@ class IcebergTableWrap:
                 table = _load_catalog_table(
                     self.table_descriptor_.catalog(), self.table_descriptor_
                 )
+                if self.catalog_table_ is not None:
+                    table = _with_state(table, self.catalog_table_)
             else:
                 # The path can have another file by now.
-                metadata_bytes = (
-                    self.plugin_table_.table.metadata_bytes()
-                    if isinstance(self.plugin_table_, PluginTable)
-                    else None
+                metadata_bytes = next(
+                    (
+                        t.table.metadata_bytes()
+                        if isinstance(t, PluginTable)
+                        else t.metadata_bytes
+                        for t in self.plugin_tables_.values()
+                        if isinstance(t, (PluginTable, LoadedRefusal))
+                    ),
+                    None,
                 )
                 table = _load_static_table(
                     self.table_descriptor_,
@@ -322,14 +441,9 @@ class IcebergTableWrap:
         return schema_to_pyarrow(self.get().schema())
 
     def __getstate__(self) -> dict[str, Any]:
-        descriptor = self.table_descriptor_
-        by_name = isinstance(descriptor, IcebergCatalogTableDescriptor) and isinstance(
-            descriptor.catalog_config, str
-        )
-
         # A catalog name stays a name: the table loaded here is not pinned, so the
         # process that unpickles this loads it through its own resolver.
-        if not by_name and (table := self.table_.get()) is not None:
+        if self.catalog_name() is None and (table := self.table_.get()) is not None:
             self.table_descriptor_ = self.serializer.serialize_table(table)
 
         assert self.table_descriptor_ is not None
@@ -337,14 +451,28 @@ class IcebergTableWrap:
         return {
             k: v
             for k, v in self.__dict__.items()
-            if k not in ("_load_lock", "plugin_table_")
+            if k not in ("_load_lock", "plugin_tables_", "catalog_table_")
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self.__dict__ = {**state, "_load_lock": threading.Lock()}
+        self.__dict__ = {
+            **state,
+            "_load_lock": threading.Lock(),
+            "plugin_tables_": {},
+            "catalog_table_": None,
+        }
 
 
-def _require_pyiceberg(reason: NotImplementedError) -> None:
+def _check_row_lineage(format_version: int, names: list[str]) -> None:
+    if format_version < 3:
+        msg = "row_lineage requires an Iceberg v3 or later table"
+        raise ValueError(msg)
+    if ROW_ID in names or LAST_UPDATED_SEQUENCE_NUMBER in names:
+        msg = "Iceberg table column conflicts with a row lineage column"
+        raise ValueError(msg)
+
+
+def _require_pyiceberg(reason: NotImplementedError | str) -> None:
     try:
         import pyiceberg  # noqa: F401
     except ModuleNotFoundError as e:
@@ -360,8 +488,26 @@ _SCHEMA_CHANGED = (
 
 
 def _same_fields(a: str, b: str) -> bool:
-    """Whether two schemas in JSON have the same fields, with the same IDs."""
-    return a == b or json.loads(a)["fields"] == json.loads(b)["fields"]
+    """Whether two schemas in JSON read the same fields, with the same IDs."""
+
+    # Writers differ in the spaces of a type, and a scan does not use the comments and
+    # the defaults of new rows.
+    def normalized(type_: Any) -> Any:
+        if isinstance(type_, str):
+            return type_.replace(" ", "")
+        out = {
+            k: normalized(v) if k in ("type", "element", "key", "value") else v
+            for k, v in type_.items()
+            if k not in ("doc", "write-default")
+        }
+        if "fields" in out:
+            out["fields"] = [normalized(field) for field in out["fields"]]
+        return out
+
+    if a == b:
+        return True
+    fields_a, fields_b = json.loads(a)["fields"], json.loads(b)["fields"]
+    return [normalized(f) for f in fields_a] == [normalized(f) for f in fields_b]
 
 
 @dataclass
@@ -369,6 +515,7 @@ class PluginTable:
     """A table loaded by the plugin. It never changes."""
 
     table: PyIcebergTable
+    source: str | PyIcebergCatalogTable
     # Of this load, also when a plan is sent to another process.
     version_key: str = field(default_factory=lambda: f"plugin:{uuid.uuid4().hex}")
 
@@ -487,7 +634,7 @@ class IcebergScanResolver:
     schema_at_creation: pyiceberg.schema.Schema | None = field(
         default=None, init=False, repr=False
     )
-    # The same if the plugin loaded the table, as JSON.
+    # The same as JSON: if the plugin loaded the table, or in another process.
     plugin_schema: str | None = field(default=None, init=False, repr=False)
     # The files to read, as planned by the caller: each is read in full.
     file_tasks: list[FileScanTask] | None = field(default=None, repr=False)
@@ -496,17 +643,30 @@ class IcebergScanResolver:
     file_positions: tuple[str, str] | None = field(default=None, repr=False)
     # A SQL time travel version, resolved to `snapshot_id` where the table loads.
     version: TableVersion | None = field(default=None, repr=False)
-    # The schema `version` reads with, pinned with `snapshot_id` (None: the snapshot's).
-    read_schema: pyiceberg.schema.Schema | None = field(default=None, repr=False)
+    # The ID of the schema `version` reads with, pinned with `snapshot_id` (None: the
+    # snapshot's).
+    read_schema_id: int | None = field(default=None, repr=False)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        # Another process may read a table of a named catalog without PyIceberg.
+        schema = self.schema_at_creation
+        if schema is not None and self.table.catalog_name() is not None:
+            state["schema_at_creation"] = None
+            state["plugin_schema"] = schema.model_dump_json()
+        return state
 
     def _pin_version(self) -> None:
         """Resolve `version` once, so that the schema and the scan read one snapshot."""
         if self.version is not None and self.snapshot_id is None:
-            from polars.io.iceberg._time_travel import resolve_version, version_schema
+            from polars.io.iceberg._time_travel import (
+                resolve_version,
+                version_schema_id,
+            )
 
             tbl = self.table.get()
             # Set first: a set `snapshot_id` marks the version as pinned.
-            self.read_schema = version_schema(tbl, self.version)
+            self.read_schema_id = version_schema_id(tbl, self.version)
             self.snapshot_id = resolve_version(tbl, self.version)
 
     def _snapshot_schema(
@@ -520,10 +680,9 @@ class IcebergScanResolver:
             msg = f"iceberg snapshot ID not found: {self.snapshot_id}"
             raise ValueError(msg)
 
-        if self.read_schema is not None:
-            return snapshot, self.read_schema
-
-        schema_id = snapshot.schema_id
+        schema_id = (
+            snapshot.schema_id if self.read_schema_id is None else self.read_schema_id
+        )
 
         if schema_id is None:
             msg = (
@@ -533,40 +692,35 @@ class IcebergScanResolver:
             raise ValueError(msg)
         return snapshot, tbl.schemas()[schema_id]
 
-    def _plugin_selection(
-        self, tbl: pyiceberg.table.Table, schema_id: int, *, newer_schema: bool
-    ) -> tuple[int | None, int | None]:
-        """The snapshot ID and, if not the snapshot's, the schema ID to plan."""
-        if not newer_schema:
-            return self.snapshot_id, None
-        if (
-            self.snapshot_id == tbl.metadata.current_snapshot_id
-            and schema_id == tbl.metadata.current_schema_id
-        ):
-            # The table's current state.
-            return None, None
-        # A branch read with the table's schema (`iceberg.v2`).
-        return self.snapshot_id, schema_id
-
     #
     # PythonDatasetProvider interface functions
     #
 
     def _plugin_table(self) -> PluginTable | None:
         """The table as loaded by the plugin, or None if PyIceberg loads it."""
-        reader_override = self.reader_override or os.getenv(
-            "POLARS_ICEBERG_READER_OVERRIDE"
-        )
-        plugin_table = None
-        if (
-            self.takes_iceberg_filter()
-            and reader_override in (None, "", "native")
-            and plugin_loads_tables()
-        ):
-            plugin_table = self.table.plugin_table(self.snapshot_id)
-        if self.snapshot_id is None:
-            self._check_plugin_schema(plugin_table)
-        return plugin_table
+        if verbose():
+            log_settings()
+        version = self.version if self.snapshot_id is None else None
+        reads_current = self.snapshot_id is None and version is None
+        table = None
+        takes_plugin = self.takes_iceberg_filter()
+        if takes_plugin and (reason := why_pyiceberg_loads()) is not None:
+            _require_pyiceberg(reason)
+        elif takes_plugin:
+            if version is not None and version[0] == "snapshot":
+                assert isinstance(version[1], int)
+                table = self.table.plugin_table(version[1], None)
+            else:
+                table = self.table.plugin_table(
+                    self.snapshot_id, self.read_schema_id, version
+                )
+        if table is not None and version is not None:
+            # Pinned, as by `_pin_version`, also if PyIceberg plans.
+            self.read_schema_id = table.table.schema_id()
+            self.snapshot_id = table.table.snapshot_id()
+        if reads_current:
+            self._check_plugin_schema(table)
+        return table
 
     def _check_plugin_schema(self, plugin_table: PluginTable | None) -> None:
         """Check that the schema is still the one the scan was created with."""
@@ -589,32 +743,34 @@ class IcebergScanResolver:
 
         The filter is then also given as an Iceberg expression.
         """
-        location = self.table.table_descriptor_
+        reader_override = self.reader_override or os.getenv(
+            "POLARS_ICEBERG_READER_OVERRIDE"
+        )
         return (
-            isinstance(location, str)
-            and location.endswith(".metadata.json")
-            # Through a symlink, storage clients disagree on the parent.
-            and ".." not in re.split(r"[/\\]", location)
-            and not (self.table.iceberg_storage_properties or {}).get(_IO_IMPL)
-            and self.from_snapshot_id_exclusive is None
-            and self.to_snapshot_id_inclusive is None
-            and self.version is None
-            # Set for a `Table`, which pickles as the path of its metadata file, and
-            # after the plugin refused to load the table.
+            reader_override in (None, "", "native")
+            # A branch or a tag by its kind is resolved by PyIceberg.
             and (
-                self.schema_at_creation is None or self.table.plugin_table_ is not None
+                self.version is None
+                or self.snapshot_id is not None
+                or self.version[0] in ("snapshot", "ref", "timestamp")
             )
+            # Set for a `Table` (pickled as its metadata file) and after a refused load.
+            and (self.schema_at_creation is None or bool(self.table.plugin_tables_))
             and self.file_tasks is None
-            and not self.row_lineage
-            and self.use_metadata_statistics
-            and self.use_pyiceberg_filter
-            and not self.fast_deletion_count
+            # Last, as it may ask the REST resolver.
+            and self.table.plugin_can_load()
         )
 
     def schema(self) -> pa.Schema | Schema:
         """Fetch the schema of the table."""
         if (plugin_table := self._plugin_table()) is not None:
-            return pl.Schema(plugin_table.table.schema())
+            pl_schema = pl.Schema(plugin_table.table.schema())
+            if self.row_lineage:
+                format_version = plugin_table.table.format_version()
+                _check_row_lineage(format_version, pl_schema.names())
+                for name, _ in _ROW_LINEAGE_FIELDS:
+                    pl_schema[name] = Int64()
+            return pl_schema
 
         from pyiceberg.io.pyarrow import schema_to_pyarrow
 
@@ -628,21 +784,50 @@ class IcebergScanResolver:
             schema = self._snapshot_schema(self.table.get())[1]
         arrow_schema = schema_to_pyarrow(schema)
         if self.row_lineage:
-            if self.table.get().metadata.format_version < 3:
-                msg = "row_lineage requires an Iceberg v3 or later table"
-                raise ValueError(msg)
-            if (
-                ROW_ID in arrow_schema.names
-                or LAST_UPDATED_SEQUENCE_NUMBER in arrow_schema.names
-            ):
-                msg = "Iceberg table column conflicts with a row lineage column"
-                raise ValueError(msg)
+            _check_row_lineage(
+                self.table.get().metadata.format_version, arrow_schema.names
+            )
             for name, field_id in _ROW_LINEAGE_FIELDS:
                 metadata = {"PARQUET:field_id": str(field_id)}
                 arrow_schema = arrow_schema.append(
                     pa.field(name, pa.int64(), metadata=metadata)
                 )
         return self._with_file_positions(arrow_schema)
+
+    def _row_lineage_columns(
+        self,
+        projection: list[str] | None,
+        filter_columns: list[str] | None,
+        statistics_columns: list[str] | None,
+    ) -> tuple[
+        RowLineageColumns | None, list[str] | None, list[str] | None, list[str] | None
+    ]:
+        """
+        The lineage columns to read, and the other columns of the request.
+
+        Returns (lineage, projection, filter_columns, statistics_columns).
+        """
+        if not self.row_lineage:
+            return None, projection, filter_columns, statistics_columns
+        # The predicate may read a lineage field absent from the final projection.
+        needed = set(projection or ()) | set(filter_columns or ())
+        requested: RowLineageColumns = {
+            "row_id": projection is None or ROW_ID in needed,
+            "last_updated_sequence_number": (
+                projection is None or LAST_UPDATED_SEQUENCE_NUMBER in needed
+            ),
+        }
+        lineage = (ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER)
+
+        def table_columns(columns: list[str] | None) -> list[str] | None:
+            return None if columns is None else [c for c in columns if c not in lineage]
+
+        return (
+            requested,
+            table_columns(projection),
+            table_columns(filter_columns),
+            table_columns(statistics_columns),
+        )
 
     def _file_position_names(self) -> tuple[str, str] | None:
         """The (file id, position) names, after checking that the scan can read them."""
@@ -688,9 +873,9 @@ class IcebergScanResolver:
         iceberg_filter: str | None = None,
     ) -> tuple[LazyFrame, str] | None:
         """Construct a LazyFrame scan."""
-        # Loads the table with PyIceberg, so only if a statement asks for it.
+        # May load the table with PyIceberg, so only if a statement asks for it.
         if _TABLE_READS:
-            _record_read(self.table.get().metadata.table_uuid)
+            _record_read(self.table.table_uuid())
         names = self._file_position_names() or ()
         # Computed by the scan, not read from the table.
         if names:
@@ -781,18 +966,31 @@ class IcebergScanResolver:
                     eprint(f"IcebergScanResolver: to_dataset_scan(): {step}")
                 if reuse:
                     return None
-                location = self.table.table_descriptor_
-                assert isinstance(location, str)
+                lineage, projection, filter_columns, statistics_columns = (
+                    self._row_lineage_columns(
+                        projection, filter_columns, statistics_columns
+                    )
+                )
                 try:
                     plan = plugin_table.table.scan(
+                        from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
+                        to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
                         limit=limit,
                         projection=projection,
                         filter_columns=filter_columns,
                         statistics_columns=statistics_columns,
-                        row_filter=iceberg_filter,
+                        row_filter=(
+                            iceberg_filter
+                            if self.use_metadata_statistics
+                            and self.use_pyiceberg_filter
+                            else None
+                        ),
+                        use_metadata_statistics=self.use_metadata_statistics,
+                        fast_deletion_count=self.fast_deletion_count,
+                        row_lineage=lineage,
                         testing_fail=os.getenv(_TESTING_FAIL_ENV_VAR) or None,
                         **table_storage(
-                            location, self.table.iceberg_storage_properties
+                            plugin_table.source, self.table.iceberg_storage_properties
                         ),
                     )
                     log_steps(load="plugin", plan="plugin", read="native")
@@ -869,34 +1067,9 @@ class IcebergScanResolver:
             digest = hashlib.sha256(name_mapping.encode()).hexdigest()[:16]
             snapshot_id_key += f":name-mapping:{digest}"
 
-        requested: RowLineageColumns | None = None
-        if self.row_lineage:
-            # The predicate may read a lineage field absent from the final projection.
-            needed = set(projection or ()) | set(filter_columns or ())
-            requested = {
-                "row_id": projection is None or ROW_ID in needed,
-                "last_updated_sequence_number": (
-                    projection is None or LAST_UPDATED_SEQUENCE_NUMBER in needed
-                ),
-            }
-            if projection is not None:
-                projection = [
-                    c
-                    for c in projection
-                    if c not in (ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER)
-                ]
-            if filter_columns is not None:
-                filter_columns = [
-                    c
-                    for c in filter_columns
-                    if c not in (ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER)
-                ]
-            if statistics_columns is not None:
-                statistics_columns = [
-                    c
-                    for c in statistics_columns
-                    if c not in (ROW_ID, LAST_UPDATED_SEQUENCE_NUMBER)
-                ]
+        requested, projection, filter_columns, statistics_columns = (
+            self._row_lineage_columns(projection, filter_columns, statistics_columns)
+        )
 
         iceberg_table_filter = None
         # Workaround for reused column names (#30689): their statistics are not used.
@@ -993,9 +1166,18 @@ class IcebergScanResolver:
                     "plan with the polars_iceberg plugin"
                 )
 
-            plugin_snapshot_id, plugin_schema_id = self._plugin_selection(
-                tbl, schema_id, newer_schema=newer_schema
-            )
+            plugin_snapshot_id = self.snapshot_id
+            # A branch is read with the table's schema (`iceberg.v2`).
+            plugin_schema_id = schema_id if newer_schema else None
+            if (
+                newer_schema
+                and self.snapshot_id == tbl.metadata.current_snapshot_id
+                and schema_id == tbl.metadata.current_schema_id
+                and not plugin_plans_schema_ids()
+            ):
+                # `iceberg.v1` plans a branch at the current snapshot as the current
+                # state. If the file changes after the scan was created, this reads it.
+                plugin_snapshot_id = plugin_schema_id = None
             try:
                 lf = plugin_scan(
                     tbl,
@@ -1147,6 +1329,18 @@ class IcebergScanResolver:
             from_snapshot_id_exclusive=self.from_snapshot_id_exclusive,
             to_snapshot_id_inclusive=self.to_snapshot_id_inclusive,
         )
+        # A server plans its newest state, unless the request names a snapshot.
+        is_empty = False
+        if (
+            self.table.catalog_table_ is not None
+            and snapshot_id is None
+            and not is_incremental
+            and _server_side_planning(snapshot_scan)
+        ):
+            snapshot_id = tbl.metadata.current_snapshot_id
+            is_empty = snapshot_id is None
+            # Still read with the schema of the table.
+            newer_schema = True
         # The guard and the planning share one read of the manifest list.
         load_manifests = manifest_loader(snapshot_scan)
 
@@ -1178,6 +1372,8 @@ class IcebergScanResolver:
             planned = scan
             if self.file_tasks is not None:
                 file_infos = self.file_tasks
+            elif is_empty:
+                file_infos = []
             elif iceberg_table_filter is not None:
                 try:
                     planned = scan.filter(

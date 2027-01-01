@@ -110,11 +110,15 @@ impl PartitionDistributor {
                     num_rows,
                     num_bytes: estimated_size,
                 })?;
+                partition_data.last_received_rows = num_rows;
 
-                let buffered_size = partition_data.buffered_size();
-
-                let num_ready_to_send_rows =
-                    partition_morsel_sender.next_rows_to_take(buffered_size, false);
+                let num_ready_to_send_rows = partition_morsel_sender
+                    .target_sink_morsel_size
+                    .next_rows_to_take(
+                        partition_data.buffered_size(),
+                        partition_data.last_received_rows,
+                        false,
+                    );
 
                 if num_ready_to_send_rows.is_some() {
                     if partition_data.file_sink_task_data.is_none()

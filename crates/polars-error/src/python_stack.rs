@@ -214,8 +214,16 @@ pub fn clone_ref<T>(object: &Py<T>) -> Py<T> {
 }
 
 /// As [`Python::attach`], also if the thread is on a stack of `stacker`.
-#[expect(clippy::disallowed_methods)]
 pub fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
+    let mut f = Some(f);
+    let mut out = None;
+    attach_dyn(&mut |py| out = Some((f.take().unwrap())(py)));
+    out.unwrap()
+}
+
+/// Calls `f` exactly once.
+#[expect(clippy::disallowed_methods)]
+fn attach_dyn(f: &mut dyn FnMut(Python<'_>)) {
     let Some(&functions) = FUNCTIONS.get() else {
         return Python::attach(f);
     };

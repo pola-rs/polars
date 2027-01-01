@@ -1,53 +1,192 @@
 //! Read-only client of an Iceberg REST catalog. Answers can hold secrets: no error quotes one.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use object_store::RetryConfig;
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
 use polars_async::ASYNC;
-use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err};
-use polars_io::cloud::{CloudRetryConfig, HttpTimeouts, USER_AGENT, env_sets_s3_endpoint};
+use polars_error::{
+    PolarsError, PolarsResult, polars_bail, polars_ensure, polars_err, to_compute_err,
+};
+use polars_io::cloud::vended::{
+    ORIGIN_HINT, Renewed, VendedCloud, VendedCredential, VendedOrigin, VendedScope, VendedStorage,
+    without_secrets,
+};
+use polars_io::cloud::{
+    CloudOptions, CloudRetryConfig, DefaultCredentialProvider, HttpTimeouts, USER_AGENT,
+    env_sets_s3_endpoint,
+};
 use polars_io::utils::URL_ENCODE_CHARSET;
+use polars_utils::cache::LruCache;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, LOCATION};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, LOCATION};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use url::{Host, Url};
 
-use crate::{AttemptCell, Catalog, CatalogSource, Login, PinnedTable, TableIdent, rest_uri};
+use crate::oauth2::TokenSource;
+use crate::variables::env_allows_http;
+use crate::vending::{self, TableKeys};
+use crate::{
+    AttemptCell, Catalog, CatalogSource, Login, PinnedTable, TableIdent, TokenFunction, is_name,
+    rest_uri,
+};
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_RETRIES: usize = 5;
-const READ_TIMEOUT_SECONDS: u64 = 60;
+pub(crate) const READ_TIMEOUT_SECONDS: u64 = 60;
 
-/// The variable that allows a token over plain `http`.
-const ALLOW_HTTP: &str = "POLARS_ICEBERG_REST_ALLOW_HTTP";
+const LOGIN_HINT: &str = "Use the option TOKEN, POLARS_ICEBERG_REST_TOKEN, or the key token in \
+    catalogs.toml. AWS needs AUTHORIZATION_TYPE 'sigv4', a client secret 'oauth2'.";
 
-const LOGIN_HINT: &str = "Attach it again with `ATTACH OR REPLACE` and the option TOKEN, or set \
-    POLARS_ICEBERG_REST_TOKEN for CATALOG 'default'.";
+const HTTP_HINT: &str = "To allow http, set POLARS_ICEBERG_REST_ALLOW_HTTP=true, or \
+    allow_http = true in the entry of catalogs.toml.";
 
-const MESSAGE_HINT: &str =
-    "Start with POLARS_VERBOSE_SENSITIVE=1 in the environment to see the message of the server.";
+/// [`HTTP_HINT`] of a named catalog, which is not in catalogs.toml.
+const NAMED_HTTP_HINT: &str = "To allow http, set POLARS_ICEBERG_REST_ALLOW_HTTP=true.";
 
-const CREDENTIALS_HINT: &str = "The catalog offers its own storage credentials, which Polars \
-    does not use yet. Set storage credentials in the environment.";
+pub(crate) const MESSAGE_HINT: &str =
+    "Start with POLARS_VERBOSE_SENSITIVE=1 to see the message of the server.";
+
+pub(crate) const SCOPE_HINT: &str = "Some servers need a scope, in \
+     POLARS_ICEBERG_REST_OAUTH2_SCOPE or the key oauth2_scope of catalogs.toml.";
+
+const CREDENTIALS_HINT: &str = "The storage credentials came from the environment, not from the \
+    catalog, by ACCESS_DELEGATION_MODE 'none'.";
+
+const VENDED_HINT: &str = "The storage credentials came from the catalog. ACCESS_DELEGATION_MODE \
+    'none' uses those of the environment.";
+
+const DELEGATION_HINT: &str = "Polars asked for storage credentials, which some catalogs cannot \
+    give. ACCESS_DELEGATION_MODE 'none' uses those of the environment.";
+const OWN_KEYS_HINT: &str = " Use your own with the ATTACH option ACCESS_DELEGATION_MODE 'none'.";
+
+/// The longest message of a server in an error, in characters.
+const MAX_MESSAGE: usize = 300;
+
+/// The number of tables whose storage is kept.
+const MAX_STORAGES: usize = 64;
 
 /// The tables of an Iceberg REST catalog.
 pub struct RestCatalog {
+    session: Arc<Session>,
+    config: AttemptCell<Arc<Config>>,
+    /// The storage of tables with keys of the catalog, shared by statements.
+    storages: Mutex<LruCache<TableIdent, TableStorage>>,
+}
+
+struct TableStorage {
+    table: TableId,
+    storage: Arc<VendedStorage>,
+}
+
+/// A table of a named catalog.
+pub struct NamedTable {
+    pub table: PinnedTable,
+    pub facts: NamedFacts,
+    /// Why this client cannot read the table. Another one may.
+    pub refusal: Option<PolarsError>,
+}
+
+/// What another reader needs to know of a table of a named catalog.
+pub struct NamedFacts {
+    pub id: TableId,
+    /// Where it finds the metadata, if the catalog tells.
+    pub metadata_location: Option<String>,
+    /// The settings of the catalog for the files, which can hold secrets.
+    pub storage: BTreeMap<String, String>,
+}
+
+/// Where this process finds a named catalog.
+pub struct NamedAddress {
+    pub uri: String,
+    /// Gives the token of each request, if the catalog has a login.
+    pub token: Option<TokenFunction>,
+    /// Whether errors show the messages of the server.
+    pub show_messages: bool,
+}
+
+/// New storage keys for a table that another process loaded. `find_address` finds its catalog by
+/// name, on a thread of its own.
+pub fn renew_from_origin(
+    origin: VendedOrigin,
+    scope: VendedScope,
+    find_address: impl FnOnce(&str) -> PolarsResult<NamedAddress> + Send + 'static,
+) -> Renewed {
+    Box::pin(async move {
+        let VendedOrigin {
+            catalog,
+            table,
+            uuid,
+            location,
+        } = origin;
+        let name = catalog.clone();
+        let address = on_own_thread(move || find_address(&name)).await?;
+        let session = Session::named(&catalog, address)?;
+        let config = session.load_config().await?;
+        let id = TableId { uuid, location };
+        let ident = TableIdent::new(table)?;
+        session.renew(&config, &ident, &id, &scope).await
+    })
+}
+
+/// For functions of the user. The threads of the runtime may all wait for the answer.
+async fn on_own_thread<T: Send + 'static>(
+    function: impl FnOnce() -> PolarsResult<T> + Send + 'static,
+) -> PolarsResult<T> {
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("polars-catalog-login".to_string())
+        .spawn(move || sender.send(function()))
+        .map_err(to_compute_err)?;
+    // The sender is gone after a panic.
+    answer.await.map_err(to_compute_err)?
+}
+
+/// Tells a table from another one that has its name later. A part of the table metadata.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct TableId {
+    #[serde(rename = "table-uuid")]
+    pub uuid: Option<String>,
+    /// The directory of the table.
+    pub location: String,
+}
+
+/// What a request needs. Renewals of storage keys hold this, not the catalog.
+struct Session {
+    /// The name that other processes know the catalog by. `None` for one that SQL attaches.
+    name: Option<PlSmallStr>,
+    show_messages: bool,
     /// As [`rest_uri`] gives it.
     uri: PlSmallStr,
+    /// The address in errors.
+    shown_uri: PlSmallStr,
     warehouse: Option<PlSmallStr>,
     login: Option<Login>,
+    /// For [`Login::SigV4`].
+    #[cfg(feature = "aws")]
+    signer: Option<polars_io::cloud::AwsSigner>,
+    /// For [`Login::OAuth2`].
+    tokens: Option<TokenSource>,
+    use_vended_credentials: bool,
+    allow_http: bool,
     client: reqwest::Client,
     retry: RetryConfig,
-    config: AttemptCell<Arc<Config>>,
+}
+
+#[derive(Default)]
+struct Sent {
+    version: usize,
+    /// Its secrets, which the login may have forgotten when the answer comes.
+    secrets: Vec<String>,
 }
 
 /// What the config call sets for the requests and the tables.
@@ -59,7 +198,24 @@ struct Config {
     overrides: Settings,
 }
 
-type Properties = BTreeMap<String, Value>;
+struct LoadedTable {
+    table: PinnedTable,
+    access: Access,
+    /// Only for a named catalog.
+    named: Option<NamedFacts>,
+}
+
+/// How this client reads the files of a table.
+enum Access {
+    /// With the login of the environment.
+    Environment,
+    /// With keys that the catalog gave for this table.
+    Vended(TableId, TableKeys),
+    /// Not at all. Another client may.
+    Refused(PolarsError),
+}
+
+pub(crate) type Properties = BTreeMap<String, Value>;
 
 #[derive(Deserialize)]
 struct ConfigAnswer {
@@ -80,13 +236,35 @@ struct TableAnswer<'a> {
 }
 
 #[derive(Deserialize)]
-struct StorageCredential {
-    config: Option<Properties>,
+pub(crate) struct StorageCredential {
+    pub(crate) prefix: Option<String>,
+    pub(crate) config: Option<Properties>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct NamespacesAnswer {
+    namespaces: Vec<Vec<String>>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct TablesAnswer {
+    identifiers: Vec<IdentifierAnswer>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IdentifierAnswer {
+    namespace: Vec<String>,
+    name: String,
 }
 
 /// The properties of an answer that decide how a table is read.
 #[derive(Default)]
 struct Settings {
+    properties: Properties,
     scan_planning: Option<String>,
     s3_endpoint: Option<String>,
     remote_signing: Option<bool>,
@@ -96,27 +274,22 @@ struct Settings {
 impl Settings {
     fn new(properties: &Properties) -> Self {
         Self {
+            properties: properties.clone(),
             scan_planning: get(properties, "scan-planning-mode"),
             s3_endpoint: get(properties, "s3.endpoint"),
             remote_signing: get(properties, "s3.remote-signing-enabled")
                 .map(|value| is_true(&value)),
             has_credentials: properties.keys().any(|key| {
-                [
-                    "s3.access-key-id",
-                    "s3.session-token",
-                    "adls.account-key",
-                    "adls.sas-token",
-                    "gcs.oauth2.token",
-                ]
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
+                (vending::KEY_PREFIXES.iter()).any(|prefix| key.starts_with(prefix))
+                    && !key.contains("expires-at")
+                    && get(properties, key).is_some_and(|value| !value.is_empty())
             }),
         }
     }
 }
 
 /// The value of a property, which may be empty.
-fn get(properties: &Properties, key: &str) -> Option<String> {
+pub(crate) fn get(properties: &Properties, key: &str) -> Option<String> {
     match properties.get(key)? {
         Value::Null => None,
         Value::String(value) => Some(value.clone()),
@@ -133,54 +306,207 @@ fn is_true(value: &str) -> bool {
 }
 
 impl RestCatalog {
-    /// Sends nothing yet. Refuses a token that others could read on its way.
-    pub fn new(source: &CatalogSource) -> PolarsResult<Self> {
+    /// Refuses a login that others could read on its way.
+    ///
+    /// `provider` finds the AWS login of [`Login::SigV4`].
+    pub fn new(source: &CatalogSource, provider: DefaultCredentialProvider) -> PolarsResult<Self> {
+        Ok(Self {
+            session: Arc::new(Session::new(source, provider)?),
+            config: AttemptCell::default(),
+            storages: Mutex::new(LruCache::with_capacity(MAX_STORAGES)),
+        })
+    }
+
+    /// The catalog that this process and others know as `name`. No request.
+    pub fn named(name: &str, address: NamedAddress) -> PolarsResult<Self> {
+        Ok(Self {
+            session: Arc::new(Session::named(name, address)?),
+            config: AttemptCell::default(),
+            storages: Mutex::new(LruCache::with_capacity(MAX_STORAGES)),
+        })
+    }
+
+    /// The current state of a table of a named catalog. Blocking.
+    pub fn load(&self, ident: &TableIdent) -> PolarsResult<NamedTable> {
+        let loaded = self.load_table(ident)?;
+        let Some(facts) = loaded.named else {
+            polars_bail!(ComputeError: "the catalog has no name");
+        };
+        Ok(NamedTable {
+            table: loaded.table,
+            facts,
+            refusal: match loaded.access {
+                Access::Refused(e) => Some(e),
+                Access::Environment | Access::Vended(..) => None,
+            },
+        })
+    }
+
+    /// The keys are in the options of the table.
+    fn load_table(&self, ident: &TableIdent) -> PolarsResult<LoadedTable> {
+        let config = self.config()?;
+        ASYNC.block_in_place_on(async {
+            let mut loaded = self.session.load_table(&config, ident).await?;
+            if let Access::Vended(id, keys) = &loaded.access {
+                let storage = self.storage(&config, ident, id, keys)?;
+                let PinnedTable::Iceberg { cloud_options, .. } = &mut loaded.table;
+                *cloud_options = Some(CloudOptions::vended(storage));
+            }
+            Ok(loaded)
+        })
+    }
+
+    fn storage(
+        &self,
+        config: &Arc<Config>,
+        ident: &TableIdent,
+        id: &TableId,
+        keys: &TableKeys,
+    ) -> PolarsResult<Arc<VendedStorage>> {
+        let known = (self.storages.lock().unwrap().get(ident))
+            .filter(|known| known.table == *id && known.storage.scope() == &keys.scope)
+            .map(|known| known.storage.clone());
+        if let Some(storage) = known {
+            storage.replace(keys.credential.clone());
+            return Ok(storage);
+        }
+        let renew = {
+            let (session, config) = (self.session.clone(), config.clone());
+            let (ident, id, scope) = (ident.clone(), id.clone(), keys.scope.clone());
+            move || {
+                let (session, config) = (session.clone(), config.clone());
+                let (ident, id, scope) = (ident.clone(), id.clone(), scope.clone());
+                Box::pin(async move { session.renew(&config, &ident, &id, &scope).await }) as _
+            }
+        };
+        let origin = self.session.name.as_ref().map(|name| VendedOrigin {
+            catalog: name.to_string(),
+            table: ident.parts().map(|part| part.to_string()).collect(),
+            uuid: id.uuid.clone(),
+            location: id.location.clone(),
+        });
+        let hint = self.session.vended_hint();
+        let storage = VendedStorage::new(keys.scope.clone(), keys.credential.clone(), hint, renew)?;
+        let storage = Arc::new(storage.with_origin(origin));
+        let mut storages = self.storages.lock().unwrap();
+        // Another statement may have been first.
+        if let Some(known) = storages.get(ident)
+            && known.table == *id
+            && known.storage.scope() == storage.scope()
+        {
+            return Ok(known.storage.clone());
+        }
+        let table = TableStorage {
+            table: id.clone(),
+            storage: storage.clone(),
+        };
+        storages.insert(ident.clone(), table);
+        Ok(storage)
+    }
+}
+
+impl Session {
+    fn new(source: &CatalogSource, provider: DefaultCredentialProvider) -> PolarsResult<Self> {
+        #[cfg(not(feature = "aws"))]
+        let _ = provider;
         let CatalogSource::Rest {
             uri,
             warehouse,
             login,
+            use_vended_credentials,
+            allow_http,
         } = source;
-        let timeouts = HttpTimeouts::from_env_or_read(READ_TIMEOUT_SECONDS);
-        // Redirects are followed by hand, to check their address.
-        let mut client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none());
-        if login.is_some() && !uri.starts_with("https:") {
-            polars_ensure!(
-                is_this_machine(uri)
-                    || std::env::var(ALLOW_HTTP).is_ok_and(|v| v.eq_ignore_ascii_case("true")),
-                SQLInterface: "the token would go over plain http to {uri}, where others can read it; use https, or set {ALLOW_HTTP}=true"
-            );
-            // A proxy could read the token.
-            client = client.no_proxy();
-        }
-        if let Some(connect) = timeouts.connect {
-            client = client.connect_timeout(connect);
-        }
-        if let Some(read) = timeouts.read {
-            client = client.read_timeout(read);
-        }
-        if let Some(request) = timeouts.request {
-            client = client.timeout(request);
-        }
+        polars_ensure!(
+            cfg!(feature = "aws") || !matches!(login, Some(Login::SigV4 { .. })),
+            SQLInterface: "AUTHORIZATION_TYPE 'sigv4' needs the feature `aws`"
+        );
         let env_sets_retries = std::env::var_os("POLARS_CLOUD_MAX_RETRIES").is_some();
+        let retry = RetryConfig::from(CloudRetryConfig {
+            max_retries: (!env_sets_retries).then_some(MAX_RETRIES),
+            ..Default::default()
+        });
         Ok(Self {
+            name: None,
+            show_messages: false,
             uri: uri.clone(),
+            shown_uri: uri.clone(),
             warehouse: warehouse.clone(),
             login: login.clone(),
-            client: client.build().map_err(to_compute_err)?,
-            retry: RetryConfig::from(CloudRetryConfig {
-                max_retries: (!env_sets_retries).then_some(MAX_RETRIES),
-                ..Default::default()
-            }),
-            config: AttemptCell::default(),
+            #[cfg(feature = "aws")]
+            signer: match login {
+                Some(Login::SigV4 {
+                    service,
+                    region,
+                    identity,
+                }) => {
+                    let identity = *identity;
+                    let check = move || identity.check();
+                    Some(polars_io::cloud::AwsSigner::new(
+                        service,
+                        region,
+                        provider.aws_login_options(),
+                        check,
+                    ))
+                },
+                _ => None,
+            },
+            tokens: match login {
+                Some(Login::OAuth2(login)) => {
+                    let client = new_client(login.shown_uri(), true, *allow_http)?;
+                    Some(TokenSource::new(login.clone(), client, retry.clone()))
+                },
+                _ => None,
+            },
+            use_vended_credentials: *use_vended_credentials,
+            allow_http: *allow_http,
+            client: new_client(uri, login.is_some(), *allow_http)?,
+            retry,
         })
+    }
+
+    fn named(name: &str, address: NamedAddress) -> PolarsResult<Self> {
+        let refuse = |msg: String| polars_err!(ComputeError: "catalog '{name}': {msg}");
+        let uri = rest_uri(&address.uri).map_err(|e| refuse(e.to_string()))?;
+        // The path may be private.
+        let shown_uri = Url::parse(&uri).ok().and_then(|url| origin(&url)).unwrap();
+        let source = CatalogSource::Rest {
+            uri: uri.clone(),
+            warehouse: None,
+            login: address.token.map(Login::Function),
+            use_vended_credentials: true,
+            allow_http: env_allows_http(),
+        };
+        let session = Self::new(&source, DefaultCredentialProvider::Disabled).map_err(|e| {
+            let msg = e.to_string().replace(HTTP_HINT, NAMED_HTTP_HINT);
+            refuse(msg.replace(uri.as_str(), &shown_uri))
+        })?;
+        Ok(Self {
+            name: Some(name.into()),
+            show_messages: address.show_messages,
+            shown_uri: shown_uri.into(),
+            ..session
+        })
+    }
+
+    fn vended_hint(&self) -> &'static str {
+        match self.name {
+            Some(_) => ORIGIN_HINT,
+            None => VENDED_HINT,
+        }
+    }
+
+    /// `hint` on an option of `ATTACH`, which a named catalog does not have.
+    fn attach_hint(&self, hint: &'static str) -> &'static str {
+        match self.name {
+            Some(_) => "",
+            None => hint,
+        }
     }
 
     async fn load_config(&self) -> PolarsResult<Arc<Config>> {
         let mut url = self.parse(&format!("{}/v1/config", self.uri))?;
         if let Some(warehouse) = &self.warehouse {
-            url.query_pairs_mut().append_pair("warehouse", warehouse);
+            add_query(&mut url, "warehouse", warehouse);
         }
         let answer = self.get(url, Call::Config).await?;
         let answer: ConfigAnswer = self.parse_json(&answer)?;
@@ -193,7 +519,7 @@ impl RestCatalog {
             None => self.uri.clone(),
             Some(uri) => {
                 let uri = rest_uri(&uri).map_err(
-                    |_| polars_err!(ComputeError: "the catalog at {} names an address for its tables that is not valid", self.uri),
+                    |_| polars_err!(ComputeError: "the catalog at {} names an address for its tables that is not valid", self.shown_uri),
                 )?;
                 self.check_origin(&self.parse(&uri)?)?;
                 uri
@@ -213,13 +539,13 @@ impl RestCatalog {
         }))
     }
 
-    async fn load_table(&self, config: &Config, ident: &TableIdent) -> PolarsResult<PinnedTable> {
+    async fn load_table(&self, config: &Config, ident: &TableIdent) -> PolarsResult<LoadedTable> {
         let url = self.parse(&format!(
             "{}/{}",
             config.base,
             config.separator.path(ident)?
         ))?;
-        let answer = self.get(url, Call::Table).await?;
+        let answer = self.get(url, Call::Table(ident)).await?;
         let answer: TableAnswer = self.parse_json(&answer)?;
         let has_restrictions = match &answer.read_restrictions {
             None | Some(Value::Null) => false,
@@ -227,10 +553,11 @@ impl RestCatalog {
             Some(Value::Array(restrictions)) => !restrictions.is_empty(),
             Some(_) => true,
         };
-        polars_ensure!(
-            !has_restrictions,
-            ComputeError: "the catalog restricts what may be read of this table, which Polars does not support"
-        );
+        if has_restrictions {
+            polars_bail!(
+                ComputeError: "the catalog restricts what may be read of this table, which Polars does not support"
+            );
+        }
         let table = Settings::new(&answer.config.unwrap_or_default());
         let Config {
             defaults,
@@ -241,15 +568,11 @@ impl RestCatalog {
         let planning = (table.scan_planning.as_ref())
             .or(overrides.scan_planning.as_ref())
             .or(defaults.scan_planning.as_ref());
-        match planning {
-            None => {},
-            Some(mode) if mode.is_empty() || mode.eq_ignore_ascii_case("client") => {},
-            Some(_) => polars_bail!(
-                ComputeError: "the catalog requires that it plans the scans of this table, which Polars does not support"
-            ),
-        }
+        let plans_scans =
+            planning.is_some_and(|mode| !mode.is_empty() && !mode.eq_ignore_ascii_case("client"));
         // Which files a credential is for is not known here, so each one counts.
-        let credentials: Vec<Settings> = (answer.storage_credentials.iter().flatten())
+        let vended = answer.storage_credentials.as_deref().unwrap_or_default();
+        let credentials: Vec<Settings> = (vended.iter())
             .map(|credential| {
                 Settings::new(credential.config.as_ref().unwrap_or(&Default::default()))
             })
@@ -261,10 +584,16 @@ impl RestCatalog {
             .into_iter()
             .chain(credentials.iter().filter_map(|c| c.remote_signing))
             .any(|is_on| is_on);
-        polars_ensure!(
-            !remote_signing && answer.remote_signing_config.is_none(),
-            ComputeError: "the catalog requires remote signing for this table, which Polars does not support"
-        );
+        let offers_credentials = table.has_credentials
+            || overrides.has_credentials
+            || defaults.has_credentials
+            || credentials.iter().any(|c| c.has_credentials);
+        let id: Option<TableId> = match self.name {
+            Some(_) => Some(self.parse_json(answer.metadata.get().as_bytes())?),
+            None => None,
+        };
+        // The first one with a value wins.
+        let settings = [&table, overrides, defaults].map(|settings| &settings.properties);
         let endpoint = (overrides.s3_endpoint.as_ref())
             .or(table.s3_endpoint.as_ref())
             .or(defaults.s3_endpoint.as_ref());
@@ -272,79 +601,277 @@ impl RestCatalog {
             .into_iter()
             .chain(credentials.iter().filter_map(|c| c.s3_endpoint.as_ref()))
             .find(|endpoint| !endpoint.is_empty() && !is_aws(endpoint));
-        if let Some(endpoint) = endpoint
-            && !env_sets_s3_endpoint()
-        {
-            let endpoint = Url::parse(endpoint).ok().and_then(|url| origin(&url));
-            polars_bail!(
-                ComputeError: "the catalog keeps its tables at {}. Set AWS_ENDPOINT_URL to the address of that store.",
-                endpoint.as_deref().unwrap_or("another S3 endpoint")
-            );
-        }
-        let offers_credentials = table.has_credentials
-            || overrides.has_credentials
-            || defaults.has_credentials
-            || !credentials.is_empty();
+        let access = 'access: {
+            if plans_scans {
+                break 'access Access::Refused(polars_err!(
+                    ComputeError: "the catalog requires that it plans the scans of this table, which Polars does not support"
+                ));
+            }
+            if remote_signing || answer.remote_signing_config.is_some() {
+                break 'access Access::Refused(polars_err!(
+                    ComputeError: "the catalog requires remote signing for this table, which Polars does not support"
+                ));
+            }
+            if offers_credentials && self.use_vended_credentials {
+                let id = match &id {
+                    Some(id) => id.clone(),
+                    None => self.parse_json(answer.metadata.get().as_bytes())?,
+                };
+                match TableKeys::select(&id.location, vended, settings) {
+                    Ok(Some(mut keys)) => {
+                        self.check_storage(&mut keys.scope.cloud)?;
+                        break 'access Access::Vended(id, keys);
+                    },
+                    Ok(None) => {},
+                    Err(e) => {
+                        break 'access Access::Refused(
+                            e.wrap_msg(|msg| msg.to_string() + self.attach_hint(OWN_KEYS_HINT)),
+                        );
+                    },
+                }
+            }
+            // Python checks all settings of a named catalog.
+            if let Some(endpoint) = endpoint
+                && self.name.is_none()
+                && !env_sets_s3_endpoint()
+            {
+                let endpoint = Url::parse(endpoint).ok().and_then(|url| origin(&url));
+                break 'access Access::Refused(polars_err!(
+                    ComputeError: "the catalog keeps its tables at {}. Set AWS_ENDPOINT_URL to the address of that store.",
+                    endpoint.as_deref().unwrap_or("another S3 endpoint")
+                ));
+            }
+            Access::Environment
+        };
         let metadata = Bytes::copy_from_slice(answer.metadata.get().as_bytes());
         let location = answer.metadata_location.as_deref().map(without_secrets);
-        Ok(PinnedTable::Iceberg {
-            metadata_location: match location.as_deref() {
-                None | Some("") => PlRefPath::new(format!("{ident}.metadata.json")),
+        // One without its secrets cannot be opened.
+        let metadata_location = (answer.metadata_location)
+            .filter(|full| !full.is_empty() && location.as_ref() == Some(full));
+        let location = location.as_deref().filter(|location| !location.is_empty());
+        let table = PinnedTable::Iceberg {
+            metadata_location: match location {
+                None => PlRefPath::new(format!("{ident}.metadata.json")),
                 Some(location) => PlRefPath::new(location),
             },
+            has_location: location.is_some(),
+            from_catalog: true,
             metadata: Arc::new(OnceLock::from(metadata)),
-            storage_hint: offers_credentials.then_some(CREDENTIALS_HINT),
+            cloud_options: None,
+            storage_hint: match &access {
+                Access::Vended(..) => Some(self.vended_hint()),
+                _ if offers_credentials && !self.use_vended_credentials => Some(CREDENTIALS_HINT),
+                _ => None,
+            },
+        };
+        let named = id.map(|id| NamedFacts {
+            storage: vending::merge(&id.location, vended, settings),
+            metadata_location,
+            id,
+        });
+        Ok(LoadedTable {
+            table,
+            access,
+            named,
         })
     }
 
-    /// The body of a successful answer. Retries as the object stores do.
-    async fn get(&self, url: Url, call: Call) -> PolarsResult<Bytes> {
-        let start = Instant::now();
-        let mut backoff = self.retry.backoff.init_backoff;
-        for retries in 0.. {
-            let answer = self.get_once(url.clone()).await?;
-            let may_retry = retries < self.retry.max_retries
-                && start.elapsed() + backoff < self.retry.retry_timeout;
-            match answer {
-                Ok((status, body)) if status.is_success() => return Ok(body),
-                Ok((status, _)) if may_retry && is_transient(status) => {},
-                Ok((status, body)) => return Err(self.status_error(status, &body, call)),
-                // No connection, such as a wrong address, or no answer in time.
-                Err(e) if may_retry && !e.is_connect() && !e.is_timeout() => {},
-                Err(e) => {
-                    let e = e.without_url();
-                    let mut msg = e.to_string();
-                    let mut source = e.source();
-                    while let Some(e) = source {
-                        msg.push_str(&format!(": {e}"));
-                        source = e.source();
-                    }
-                    polars_bail!(ComputeError: "cannot reach the catalog at {}: {msg}", self.uri)
-                },
-            }
-            tokio::time::sleep(backoff).await;
-            // The environment gives the base, which may be negative or huge.
-            let max = self.retry.backoff.max_backoff;
-            backoff = Duration::try_from_secs_f64(backoff.as_secs_f64() * self.retry.backoff.base)
-                .map_or(max, |backoff| backoff.min(max));
+    /// New storage keys for the table `id`, for all files that those of `scope` are for.
+    async fn renew(
+        &self,
+        config: &Config,
+        ident: &TableIdent,
+        id: &TableId,
+        scope: &VendedScope,
+    ) -> PolarsResult<VendedCredential> {
+        match self.load_table(config, ident).await?.access {
+            Access::Vended(new_id, keys) if new_id == *id && keys.scope == *scope => {
+                Ok(keys.credential)
+            },
+            Access::Vended(..) | Access::Environment => polars_bail!(
+                ComputeError: "the catalog has no more storage credentials for table '{ident}' as the query reads it"
+            ),
+            Access::Refused(e) => Err(e),
         }
-        unreachable!()
     }
 
-    /// One answer, after the redirects within the server.
-    async fn get_once(&self, mut url: Url) -> PolarsResult<reqwest::Result<(StatusCode, Bytes)>> {
+    /// Refuses an invalid address or region, and a way on which others could read the keys.
+    fn check_storage(&self, cloud: &mut VendedCloud) -> PolarsResult<()> {
+        let VendedCloud::S3 { endpoint, region } = cloud else {
+            return Ok(());
+        };
+        polars_ensure!(
+            region.iter().all(|region| is_name(region)),
+            ComputeError: "the catalog gives a region for its storage that is not valid"
+        );
+        let Some(address) = endpoint.as_ref() else {
+            return Ok(());
+        };
+        let url = (rest_uri(address).ok()).ok_or_else(
+            || polars_err!(ComputeError: "the catalog gives an address for its storage that is not valid"),
+        )?;
+        let is_allowed = !url.starts_with("http:")
+            || self.uri.starts_with("http:")
+            || is_this_machine(&url)
+            || self.allow_http;
+        if !is_allowed {
+            let error = polars_err!(
+                ComputeError: "the storage keys of the catalog would go over plain http to {url}, where others can read them"
+            );
+            return Err(error.with_hint(match self.name {
+                Some(_) => NAMED_HTTP_HINT.to_string(),
+                None => format!(
+                    "{HTTP_HINT} Then use ATTACH OR REPLACE. Or use your own keys, with ACCESS_DELEGATION_MODE 'none'."
+                ),
+            }));
+        }
+        // In the spelling that was checked.
+        *endpoint = Some(url.to_string());
+        Ok(())
+    }
+
+    /// All pages of a listing; `None` if its namespace does not exist.
+    async fn list<T, A: serde::de::DeserializeOwned>(
+        &self,
+        url: Url,
+        call: Call<'_>,
+        page: impl Fn(A) -> (Vec<T>, Option<String>),
+    ) -> PolarsResult<Option<Vec<T>>> {
+        let mut items = Vec::new();
+        let mut tokens: Vec<String> = Vec::new();
+        loop {
+            let mut url = url.clone();
+            if let Some(token) = tokens.last() {
+                add_query(&mut url, "pageToken", token);
+            }
+            // On a later page, a 404 is an error.
+            let may_miss = tokens.is_empty() && !matches!(call, Call::Root);
+            let is_missing = |status, body: &[u8]| {
+                may_miss && status == StatusCode::NOT_FOUND && is_missing_namespace(body)
+            };
+            let Some(answer) = self.get_unless(url, call, is_missing).await? else {
+                return Ok(None);
+            };
+            let (page_items, next) = page(self.parse_json(&answer)?);
+            items.extend(page_items);
+            match next.filter(|token| !token.is_empty()) {
+                None => return Ok(Some(items)),
+                Some(token) => {
+                    polars_ensure!(
+                        !tokens.contains(&token),
+                        ComputeError: "the catalog at {} repeats a page of its listing", self.uri
+                    );
+                    tokens.push(token);
+                },
+            }
+        }
+    }
+
+    async fn get(&self, url: Url, call: Call<'_>) -> PolarsResult<Bytes> {
+        let body = self.get_unless(url, call, |_, _| false).await?;
+        Ok(body.unwrap())
+    }
+
+    /// The body of a successful answer; `None` for a refusal that `is_expected`. Retries as the
+    /// object stores do.
+    async fn get_unless(
+        &self,
+        url: Url,
+        call: Call<'_>,
+        is_expected: impl Fn(StatusCode, &[u8]) -> bool,
+    ) -> PolarsResult<Option<Bytes>> {
+        let mut retries = Retries::new(&self.retry);
+        let mut may_refresh = true;
+        loop {
+            let (answer, sent) = self.get_once(url.clone(), call).await?;
+            let may_retry = retries.may_retry();
+            match answer {
+                Ok((status, body)) if status.is_success() => return Ok(Some(body)),
+                Ok((status, _)) if may_retry && is_transient(status) => {},
+                Ok((status, body)) if is_expected(status, &body) => return Ok(None),
+                Ok((status, body)) => {
+                    let refreshed = match may_refresh {
+                        true => self.refresh_login(status, sent.version).await,
+                        false => Ok(false),
+                    };
+                    if let Ok(true) = refreshed {
+                        may_refresh = false;
+                        retries.count += 1;
+                        continue;
+                    }
+                    let error = self.status_error(status, &body, call, refreshed.err(), &sent);
+                    return Err(error);
+                },
+                // No connection, such as a wrong address, or no answer in time.
+                Err(e) if may_retry && !e.is_connect() && !e.is_timeout() => {},
+                Err(e) => polars_bail!(
+                    ComputeError: "cannot reach the catalog at {}: {}", self.shown_uri, transport_error(e)
+                ),
+            }
+            retries.wait().await;
+        }
+    }
+
+    /// Whether there is another login than the one at `version`, which was refused.
+    async fn refresh_login(&self, status: StatusCode, version: usize) -> PolarsResult<bool> {
+        #[cfg(feature = "aws")]
+        if let Some(signer) = &self.signer
+            // AWS answers 400 to an expired one.
+            && matches!(status.as_u16(), 400 | 401 | 403 | 419)
+        {
+            return signer.refresh(version).await;
+        }
+        match &self.tokens {
+            Some(tokens) if matches!(status.as_u16(), 401 | 419) => tokens.refresh(version).await,
+            _ => Ok(false),
+        }
+    }
+
+    /// One answer, after the redirects within the server, and the login it is for.
+    async fn get_once(
+        &self,
+        mut url: Url,
+        call: Call<'_>,
+    ) -> PolarsResult<(reqwest::Result<(StatusCode, Bytes)>, Sent)> {
+        let mut sent = Sent::default();
         for _ in 0..=MAX_REDIRECTS {
             self.check_origin(&url)?;
-            let mut request = self
-                .client
-                .get(url.clone())
-                .header(ACCEPT, "application/json");
-            if let Some(login) = &self.login {
-                request = request.bearer_auth(&login.token);
+            let mut request = self.client.get(url.clone());
+            let mut headers =
+                HeaderMap::from_iter([(ACCEPT, HeaderValue::from_static("application/json"))]);
+            if matches!(call, Call::Table(_)) && self.use_vended_credentials {
+                headers.insert(
+                    "X-Iceberg-Access-Delegation",
+                    HeaderValue::from_static("vended-credentials"),
+                );
             }
-            let response = match request.send().await {
+            match &self.login {
+                None => {},
+                Some(Login::Bearer { token }) => request = request.bearer_auth(token),
+                #[cfg(feature = "aws")]
+                Some(Login::SigV4 { .. }) => {
+                    let signer = self.signer.as_ref().unwrap();
+                    (headers, sent.version, sent.secrets) =
+                        signer.sign_get(url.as_str(), headers).await?;
+                },
+                #[cfg(not(feature = "aws"))]
+                Some(Login::SigV4 { .. }) => unreachable!(),
+                Some(Login::OAuth2(_)) => {
+                    let token;
+                    (token, sent.version) = self.tokens.as_ref().unwrap().token().await?;
+                    request = request.bearer_auth(&token);
+                    sent.secrets = vec![token];
+                },
+                Some(Login::Function(function)) => {
+                    let function = function.clone();
+                    let token = on_own_thread(move || function.call()).await?;
+                    request = request.bearer_auth(&token);
+                    sent.secrets.push(token);
+                },
+            }
+            let response = match request.headers(headers).send().await {
                 Ok(response) => response,
-                Err(e) => return Ok(Err(e)),
+                Err(e) => return Ok((Err(e), sent)),
             };
             let status = response.status();
             let target = (response.headers().get(LOCATION))
@@ -358,16 +885,16 @@ impl RestCatalog {
                         Err(_) if !status.is_success() => Ok(Bytes::new()),
                         body => body,
                     };
-                    return Ok(body.map(|body| (status, body)));
+                    return Ok((body.map(|body| (status, body)), sent));
                 },
             }
         }
-        polars_bail!(ComputeError: "the catalog at {} redirects too many times", self.uri)
+        polars_bail!(ComputeError: "the catalog at {} redirects too many times", self.shown_uri)
     }
 
     fn parse(&self, url: &str) -> PolarsResult<Url> {
         Url::parse(url).map_err(
-            |_| polars_err!(ComputeError: "the catalog at {} gives no valid address for its tables", self.uri),
+            |_| polars_err!(ComputeError: "the catalog at {} gives no valid address for its tables", self.shown_uri),
         )
     }
 
@@ -376,8 +903,10 @@ impl RestCatalog {
         let own = self.parse(&self.uri)?;
         polars_ensure!(
             url.origin() == own.origin(),
-            ComputeError: "the catalog at {} refers to another address, {}. Attach that address directly if you trust it.",
-            self.uri, origin(url).as_deref().unwrap_or("which is not a web address")
+            ComputeError: "the catalog at {} refers to another address, {}.{}",
+            self.shown_uri,
+            origin(url).as_deref().unwrap_or("which is not a web address"),
+            self.attach_hint(" Attach that address directly if you trust it.")
         );
         Ok(())
     }
@@ -391,17 +920,17 @@ impl RestCatalog {
             });
         polars_ensure!(
             is_valid,
-            ComputeError: "the catalog at {} gives a prefix that is not valid", self.uri
+            ComputeError: "the catalog at {} gives a prefix that is not valid", self.shown_uri
         );
         Ok(())
     }
 
-    fn parse_json<'a, T: Deserialize<'a>>(&self, answer: &'a Bytes) -> PolarsResult<T> {
+    fn parse_json<'a, T: Deserialize<'a>>(&self, answer: &'a [u8]) -> PolarsResult<T> {
         // The error of the parser may quote the answer.
         serde_json::from_slice(answer).map_err(|e| {
             polars_err!(
                 ComputeError: "{} does not answer as an Iceberg REST catalog (line {}, column {} of the answer)",
-                self.uri, e.line(), e.column()
+                self.shown_uri, e.line(), e.column()
             )
         })
     }
@@ -410,8 +939,10 @@ impl RestCatalog {
         &self,
         status: StatusCode,
         body: &[u8],
-        call: Call,
-    ) -> polars_error::PolarsError {
+        call: Call<'_>,
+        refresh_error: Option<PolarsError>,
+        sent: &Sent,
+    ) -> PolarsError {
         let warehouse = match &self.warehouse {
             Some(warehouse) => format!("warehouse '{warehouse}'"),
             None => "no warehouse given".to_string(),
@@ -419,24 +950,91 @@ impl RestCatalog {
         let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
         let error = &error["error"];
         let message = error["message"].as_str();
-        let mut hint = None;
+        let shown_message = (message.filter(|_| self.show_messages && status.is_client_error()))
+            .map(|message| {
+                let message = message.replace(self.uri.as_str(), &self.shown_uri);
+                format!(": {}", shorten(&self.without_login(&message, sent)))
+            })
+            .unwrap_or_default();
+        // `show_messages` decides for a named catalog.
+        let hidden_message = message
+            .filter(|_| shown_message.is_empty() && (self.name.is_none() || self.show_messages));
+        // A wrong service or region looks like a wrong login.
+        let mut hint = match (&self.login, status.as_u16()) {
+            (None, 401 | 403 | 419) if self.name.is_none() => Some(Cow::Borrowed(LOGIN_HINT)),
+            (
+                Some(Login::SigV4 {
+                    service,
+                    region,
+                    identity,
+                }),
+                400 | 401 | 403 | 419,
+            ) => {
+                let login = match identity.is_current() {
+                    true => "the AWS login of the environment",
+                    false => "the AWS login at ATTACH, which the environment no longer selects",
+                };
+                let failed = match refresh_error.filter(|_| identity.is_current()) {
+                    Some(e) => {
+                        format!(
+                            " Loading them again failed: {}",
+                            self.without_login(&e.to_string(), sent)
+                        )
+                    },
+                    None if identity.is_current() => String::new(),
+                    None => " Attach the catalog again with ATTACH OR REPLACE.".to_string(),
+                };
+                Some(Cow::Owned(format!(
+                    "Signed for the service '{service}' in '{region}', with {login}.{failed}"
+                )))
+            },
+            (Some(Login::OAuth2(_)), 401 | 403 | 419) => {
+                let tokens = self.tokens.as_ref().unwrap();
+                let mut hint = format!("The token came from {}.", tokens.login().shown_uri());
+                if let Some(e) = refresh_error {
+                    let e = tokens.redact(&e.to_string());
+                    hint.push_str(&format!(" Getting a new one failed: {e}"));
+                } else if tokens.login().scope.is_none() {
+                    hint.push_str(&format!(" {SCOPE_HINT}"));
+                }
+                Some(Cow::Owned(hint))
+            },
+            _ => None,
+        };
         let text = match (status.as_u16(), call) {
             (400, Call::Config) => &format!("the catalog refuses the request, {warehouse}"),
-            (401 | 419, _) if self.login.is_none() => {
-                hint = Some(LOGIN_HINT);
-                "the catalog requires a login"
+            (401 | 419, _) if self.login.is_none() => "the catalog requires a login",
+            (401 | 419, _) if matches!(self.login, Some(Login::SigV4 { .. })) => {
+                "the catalog refuses the AWS credentials"
             },
+            (401 | 419, _) if self.tokens.is_some() => {
+                "the catalog refuses the token of the login server"
+            },
+            (401 | 419, _) if self.name.is_some() => "the catalog refuses the token",
             (401 | 419, _) => {
                 "the catalog refuses the token, which may have expired; use a new one with `ATTACH OR REPLACE`"
             },
             (403, Call::Config) => "the catalog denies access",
-            (403, Call::Table) => "the catalog denies access to this table",
+            (403, Call::Table(_)) => "the catalog denies access to this table",
+            (403, Call::Namespaces | Call::Tables) => "the catalog denies access to this schema",
+            (404, Call::Root | Call::Namespaces | Call::Tables) => "not found",
             (404, Call::Config) => &format!(
                 "not found, {warehouse}, or this is not the address of an Iceberg REST catalog"
             ),
-            (404, Call::Table) => "not found, or it is a view",
+            (404, Call::Table(TableIdent { name, .. })) => {
+                let version = (name.strip_prefix("branch_")).or_else(|| name.strip_prefix("tag_"));
+                if let Some(version) = version
+                    && self.name.is_none()
+                {
+                    hint = Some(Cow::Owned(format!(
+                        "to read a branch or tag, write `<table> FOR VERSION AS OF '{}'`",
+                        version.replace('\'', "''")
+                    )));
+                }
+                "not found, or it is a view"
+            },
             _ => {
-                hint = message.map(|_| MESSAGE_HINT);
+                hint = hint.or(hidden_message.map(|_| MESSAGE_HINT.into()));
                 match status.is_client_error() {
                     true => "the catalog refuses the request",
                     false => "the catalog cannot answer",
@@ -444,50 +1042,250 @@ impl RestCatalog {
             },
         };
         if polars_config::config().verbose_sensitive()
-            && let Some(message) = message
+            && let Some(message) = hidden_message
         {
             eprintln!(
                 "iceberg REST catalog at {}: {}",
-                self.uri,
-                self.without_token(message)
+                self.shown_uri,
+                self.without_login(message, sent)
             );
         }
-        let kind = (error["type"].as_str().map(|kind| self.without_token(kind)))
-            .filter(|kind| kind.len() <= 64 && kind.chars().all(|c| c.is_ascii_alphanumeric()))
-            .map_or(String::new(), |kind| format!(" {kind}"));
-        let error =
-            polars_err!(ComputeError: "{text} (status {}{kind} of {})", status.as_u16(), self.uri);
-        match hint {
+        let kind = code(
+            error["type"]
+                .as_str()
+                .map(|kind| self.without_login(kind, sent))
+                .as_deref(),
+        );
+        let error = polars_err!(
+            ComputeError: "{text} (status {}{kind} of {}){shown_message}",
+            status.as_u16(), self.shown_uri
+        );
+        let error = match hint {
             Some(hint) => error.with_hint(hint),
             None => error,
+        };
+        match (status.as_u16(), call) {
+            (400 | 403 | 422 | 500, Call::Table(_))
+                if self.use_vended_credentials && self.name.is_none() =>
+            {
+                error.with_hint(DELEGATION_HINT)
+            },
+            _ => error,
         }
     }
 
-    /// `text` of the server, which may quote the token.
-    fn without_token(&self, text: &str) -> String {
+    /// `text` without the secrets of the login.
+    fn without_login(&self, text: &str, sent: &Sent) -> String {
+        let mut secrets: Vec<&String> = sent.secrets.iter().filter(|s| !s.is_empty()).collect();
+        // Longest first, as one may contain another.
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        let text = (secrets.into_iter()).fold(text.to_string(), |text, secret| {
+            without_secret(&text, secret, "<token>")
+        });
+        let text = text.as_str();
         match &self.login {
-            Some(login) => text.replace(&login.token, "<token>"),
-            None => text.to_string(),
+            Some(Login::Bearer { token }) => without_secret(text, token, "<token>"),
+            #[cfg(feature = "aws")]
+            Some(Login::SigV4 { .. }) => self.signer.as_ref().unwrap().redact(text),
+            Some(Login::OAuth2(_)) => self.tokens.as_ref().unwrap().redact(text),
+            _ => text.to_string(),
         }
+    }
+}
+
+impl RestCatalog {
+    /// Blocking.
+    fn config(&self) -> PolarsResult<Arc<Config>> {
+        self.config
+            .get_or_try_init(|| ASYNC.block_in_place_on(self.session.load_config()))
     }
 }
 
 impl Catalog for RestCatalog {
     fn pin_table(&self, ident: &TableIdent) -> PolarsResult<PinnedTable> {
-        let config = self
-            .config
-            .get_or_try_init(|| ASYNC.block_in_place_on(self.load_config()))?;
-        ASYNC.block_in_place_on(self.load_table(&config, ident))
+        let loaded = self.load_table(ident)?;
+        match loaded.access {
+            Access::Refused(e) => Err(e),
+            Access::Environment | Access::Vended(..) => Ok(loaded.table),
+        }
+    }
+
+    fn list_namespaces(&self, parent: &[PlSmallStr]) -> PolarsResult<Option<Vec<Vec<PlSmallStr>>>> {
+        let config = self.config()?;
+        let mut url = self.session.parse(&format!("{}/namespaces", config.base))?;
+        let call = match parent {
+            [] => Call::Root,
+            _ => {
+                let parent = config.separator.joined(parent)?;
+                add_query(&mut url, "parent", &parent);
+                Call::Namespaces
+            },
+        };
+        let listing = self.session.list(url, call, |answer: NamespacesAnswer| {
+            let namespaces = (answer.namespaces.into_iter())
+                .map(|parts| parts.into_iter().map(PlSmallStr::from).collect())
+                .collect();
+            (namespaces, answer.next_page_token)
+        });
+        ASYNC.block_in_place_on(listing)
+    }
+
+    fn list_tables(&self, namespace: &[PlSmallStr]) -> PolarsResult<Option<Vec<TableIdent>>> {
+        let config = self.config()?;
+        let path = config.separator.namespace_path(namespace)?;
+        let url = self
+            .session
+            .parse(&format!("{}/{path}/tables", config.base))?;
+        let listing = self
+            .session
+            .list(url, Call::Tables, |answer: TablesAnswer| {
+                let tables = (answer.identifiers.into_iter())
+                    .map(|IdentifierAnswer { namespace, name }| TableIdent {
+                        namespace: namespace.into_iter().map(PlSmallStr::from).collect(),
+                        name: name.into(),
+                    })
+                    .collect();
+                (tables, answer.next_page_token)
+            });
+        ASYNC.block_in_place_on(listing)
     }
 }
 
 #[derive(Clone, Copy)]
-enum Call {
+enum Call<'a> {
     Config,
-    Table,
+    Table(&'a TableIdent),
+    /// Lists the top namespaces.
+    Root,
+    Namespaces,
+    Tables,
 }
 
-fn is_transient(status: StatusCode) -> bool {
+/// Not `+` for a space, which an AWS signature does not allow.
+fn add_query(url: &mut Url, name: &str, value: &str) {
+    let value = utf8_percent_encode(value, URL_ENCODE_CHARSET);
+    let query = match url.query() {
+        None => format!("{name}={value}"),
+        Some(query) => format!("{query}&{name}={value}"),
+    };
+    url.set_query(Some(&query));
+}
+
+/// Whether a 404 is for the namespace. Some servers give no error type.
+fn is_missing_namespace(body: &[u8]) -> bool {
+    let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
+    matches!(
+        error["error"]["type"].as_str(),
+        None | Some("" | "NoSuchNamespaceException")
+    )
+}
+
+/// The start of a message of a server on one line, without the secrets in addresses.
+fn shorten(message: &str) -> String {
+    let words = message.split_whitespace().map(without_secrets);
+    let message = words.collect::<Vec<_>>().join(" ");
+    match message.char_indices().nth(MAX_MESSAGE) {
+        Some((end, _)) => format!("{}...", &message[..end]),
+        None => message,
+    }
+}
+
+/// When to send a request again, as the object stores do.
+pub(crate) struct Retries<'a> {
+    config: &'a RetryConfig,
+    start: Instant,
+    backoff: Duration,
+    count: usize,
+}
+
+impl<'a> Retries<'a> {
+    pub(crate) fn new(config: &'a RetryConfig) -> Self {
+        Self {
+            config,
+            start: Instant::now(),
+            backoff: config.backoff.init_backoff,
+            count: 0,
+        }
+    }
+
+    pub(crate) fn may_retry(&self) -> bool {
+        self.count < self.config.max_retries
+            && self.start.elapsed() + self.backoff < self.config.retry_timeout
+    }
+
+    pub(crate) async fn wait(&mut self) {
+        tokio::time::sleep(self.backoff).await;
+        let config = &self.config.backoff;
+        // The environment gives the base, which may be negative or huge.
+        let max = config.max_backoff;
+        self.backoff = Duration::try_from_secs_f64(self.backoff.as_secs_f64() * config.base)
+            .map_or(max, |backoff| backoff.min(max));
+        self.count += 1;
+    }
+}
+
+/// A client for `uri`. The caller follows redirects, to check their address.
+pub(crate) fn new_client(
+    uri: &str,
+    has_login: bool,
+    allow_http: bool,
+) -> PolarsResult<reqwest::Client> {
+    let timeouts = HttpTimeouts::from_env_or_read(READ_TIMEOUT_SECONDS);
+    let mut client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none());
+    if has_login && !uri.starts_with("https:") {
+        if !(is_this_machine(uri) || allow_http) {
+            let error = polars_err!(
+                SQLInterface: "the login would go over plain http to {uri}, where others can read it; use https"
+            );
+            return Err(error.with_hint(HTTP_HINT));
+        }
+        // A proxy could read the login.
+        client = client.no_proxy();
+    }
+    if let Some(connect) = timeouts.connect {
+        client = client.connect_timeout(connect);
+    }
+    if let Some(read) = timeouts.read {
+        client = client.read_timeout(read);
+    }
+    if let Some(request) = timeouts.request {
+        client = client.timeout(request);
+    }
+    client.build().map_err(to_compute_err)
+}
+
+/// `text` with `mask` for `secret`, also as it is in a URL.
+pub(crate) fn without_secret(text: &str, secret: &str, mask: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    text.replace(secret, mask).replace(&encoded, mask)
+}
+
+/// Why there is no answer, without the address.
+pub(crate) fn transport_error(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut msg = e.to_string();
+    let mut source = e.source();
+    while let Some(e) = source {
+        msg.push_str(&format!(": {e}"));
+        source = e.source();
+    }
+    msg
+}
+
+/// The error code of a server, if it looks like one.
+pub(crate) fn code(text: Option<&str>) -> String {
+    let is_code = |text: &&str| {
+        !text.is_empty()
+            && text.len() <= 64
+            && (text.bytes()).all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    text.filter(is_code)
+        .map_or(String::new(), |text| format!(" {text}"))
+}
+
+pub(crate) fn is_transient(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
 }
 
@@ -507,24 +1305,7 @@ fn origin(url: &Url) -> Option<String> {
         .map(|origin| origin.ascii_serialization())
 }
 
-/// `location` without its user info, query and fragment, which may hold a secret. Errors show the
-/// rest.
-fn without_secrets(location: &str) -> String {
-    let location = location.split(['?', '#']).next().unwrap_or_default();
-    if let Some((scheme, rest)) = location.split_once("://") {
-        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        // On Azure, the part before the `@` is the container.
-        let is_azure = ["az", "abfs", "abfss", "wasb", "wasbs"].contains(&scheme);
-        if let Some((user, host)) = host.rsplit_once('@')
-            && (!is_azure || user.contains(':'))
-        {
-            return format!("{scheme}://{host}{path}");
-        }
-    }
-    location.to_string()
-}
-
-fn is_aws(endpoint: &str) -> bool {
+pub(crate) fn is_aws(endpoint: &str) -> bool {
     Url::parse(endpoint).is_ok_and(|url| {
         url.host_str().is_some_and(|host| {
             ["amazonaws.com", "amazonaws.com.cn", "api.aws"]
@@ -578,35 +1359,104 @@ impl Separator {
 
     /// The part of the address that names `ident`.
     fn path(&self, ident: &TableIdent) -> PolarsResult<String> {
-        for part in ident.namespace.iter().chain([&ident.name]) {
-            polars_ensure!(
-                !matches!(part.as_str(), "" | "." | ".."),
-                ComputeError: "'{part}' cannot be part of the name of a table in this catalog"
-            );
+        let namespace = self.namespace_path(&ident.namespace)?;
+        check_part(&ident.name, "table")?;
+        Ok(format!("{namespace}/tables/{}", encode(&ident.name)))
+    }
+
+    fn namespace_path(&self, namespace: &[PlSmallStr]) -> PolarsResult<String> {
+        self.joined(namespace)?;
+        let namespace: Vec<String> = namespace.iter().map(encode).collect();
+        Ok(format!("namespaces/{}", namespace.join(&self.encoded)))
+    }
+
+    fn joined(&self, namespace: &[PlSmallStr]) -> PolarsResult<String> {
+        for part in namespace {
+            check_part(part, "schema")?;
         }
-        let encode = |part: &PlSmallStr| utf8_percent_encode(part, URL_ENCODE_CHARSET).to_string();
-        let encoded: Vec<String> = ident.namespace.iter().map(encode).collect();
-        let namespace = encoded.join(&self.encoded);
         // The server splits the joined parts, before or after it decodes them, which must not give
         // another namespace.
-        let joined = ident.namespace.join(self.decoded.as_str());
+        let joined = namespace.join(self.decoded.as_str());
+        let encoded: Vec<String> = namespace.iter().map(encode).collect();
         polars_ensure!(
-            joined.split(self.decoded.as_str()).eq(ident.namespace.iter().map(|part| part.as_str()))
-                && namespace.split(&self.encoded).eq(encoded.iter().map(|part| part.as_str()))
-                && !ident.namespace.iter().any(|part| part.contains('\x1F')),
+            joined.split(self.decoded.as_str()).eq(namespace.iter().map(|part| part.as_str()))
+                && encoded.join(&self.encoded).split(&self.encoded).eq(encoded.iter().map(|part| part.as_str()))
+                && !namespace.iter().any(|part| part.contains('\x1F')),
             ComputeError: "the namespace '{}' cannot be named in this catalog, which separates its parts with '{}'",
-            ident.namespace.join(".").escape_debug(), self.decoded.escape_debug()
+            namespace.join(".").escape_debug(), self.decoded.escape_debug()
         );
-        Ok(format!(
-            "namespaces/{namespace}/tables/{}",
-            encode(&ident.name)
-        ))
+        Ok(joined)
     }
+}
+
+fn encode(part: &PlSmallStr) -> String {
+    utf8_percent_encode(part, URL_ENCODE_CHARSET).to_string()
+}
+
+fn check_part(part: &str, what: &str) -> PolarsResult<()> {
+    polars_ensure!(
+        !matches!(part, "" | "." | ".."),
+        ComputeError: "'{part}' cannot be part of the name of a {what} in this catalog"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_hides_the_token_of_its_request() {
+        let login = Login::oauth2("http://127.0.0.1:1", None, "secret".to_string(), None);
+        let session = Session::new(
+            &CatalogSource::Rest {
+                uri: "https://h".into(),
+                warehouse: None,
+                login: Some(login.unwrap()),
+                use_vended_credentials: true,
+                allow_http: false,
+            },
+            DefaultCredentialProvider::Disabled,
+        )
+        .unwrap();
+        // A token that is no longer in the history of the login.
+        let sent = Sent {
+            version: 1,
+            secrets: vec!["tgone".to_string()],
+        };
+        let body = br#"{"error": {"type": "tgone", "code": 403}}"#;
+        let error = session.status_error(StatusCode::FORBIDDEN, body, Call::Tables, None, &sent);
+        assert!(!error.to_string().contains("tgone"));
+    }
+
+    #[test]
+    fn storage_over_http() {
+        let check_with = |uri: &str, endpoint: &str, allow_http| {
+            let session = Session::new(
+                &CatalogSource::Rest {
+                    uri: uri.into(),
+                    warehouse: None,
+                    login: None,
+                    use_vended_credentials: true,
+                    allow_http,
+                },
+                DefaultCredentialProvider::Disabled,
+            );
+            let mut cloud = VendedCloud::S3 {
+                endpoint: Some(endpoint.to_string()),
+                region: None,
+            };
+            session.unwrap().check_storage(&mut cloud)
+        };
+        let check = |uri, endpoint| check_with(uri, endpoint, false);
+        assert!(check("http://h", "http://s:9000").is_ok());
+        assert!(check("https://h", "http://localhost:9000").is_ok());
+        assert!(check("https://h", "https://s").is_ok());
+        assert!(check("https://h", "http://s:9000").is_err());
+        assert!(check("http://h", "s:9000").is_err());
+        // Allowed when attached, whatever the environment says later.
+        assert!(check_with("https://h", "http://s:9000", true).is_ok());
+    }
 
     #[test]
     fn table_path() {

@@ -65,7 +65,7 @@ impl private::PrivateSeries for SeriesWrap<BooleanChunked> {
     }
 
     #[cfg(feature = "algorithm_group_by")]
-    unsafe fn agg_sum(&self, groups: &GroupsType) -> Series {
+    unsafe fn agg_sum(&self, groups: &GroupsType) -> PolarsResult<Series> {
         self.0.agg_sum(groups)
     }
 

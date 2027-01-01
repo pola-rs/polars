@@ -16,7 +16,7 @@ use crate::nodes::io_sinks::components::size::{
     NonZeroRowCountAndSize, SplitMode, TargetSinkMorselSize,
 };
 use crate::nodes::io_sinks::writers::interface::{
-    FileOpenTaskHandle, FileWriterStarter, ideal_sink_morsel_size_env,
+    EncodeHandle, FileOpenTaskHandle, FileWriterStarter, ideal_sink_morsel_size_env,
 };
 use crate::utils::tokio_handle_ext;
 
@@ -107,9 +107,9 @@ impl FileWriterStarter for CsvWriterStarter {
         file: FileOpenTaskHandle,
         num_pipelines: std::num::NonZeroUsize,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
-    ) -> PolarsResult<executor::JoinHandle<PolarsResult<()>>> {
+    ) -> PolarsResult<executor::AbortOnDropHandle<PolarsResult<()>>> {
         let (filled_serializer_tx, filled_serializer_rx) = tokio::sync::mpsc::channel::<(
-            executor::AbortOnDropHandle<PolarsResult<morsel_serializer::MorselSerializer>>,
+            EncodeHandle<morsel_serializer::MorselSerializer>,
             SinkMorselPermit,
         )>(num_pipelines.get());
 
@@ -149,10 +149,14 @@ impl FileWriterStarter for CsvWriterStarter {
         );
 
         let metrics = task_metrics.as_deref();
-        Ok(executor::spawn(TaskPriority::Low, metrics, async move {
-            io_handle.await.unwrap()?;
-            serializer_handle.await;
-            Ok(())
-        }))
+        Ok(executor::AbortOnDropHandle::new(executor::spawn(
+            TaskPriority::Low,
+            metrics,
+            async move {
+                io_handle.await.unwrap()?;
+                serializer_handle.await;
+                Ok(())
+            },
+        )))
     }
 }

@@ -1,20 +1,17 @@
 use std::sync::Arc;
 
-use polars_async::executor;
 use polars_core::schema::Schema;
 use polars_error::PolarsResult;
 use polars_io::prelude::{CsvWriterOptions, ExternalCompression, UTF8_BOM, csv_header};
 
 use crate::nodes::io_sinks::components::sink_morsel::SinkMorselPermit;
 use crate::nodes::io_sinks::writers::csv::morsel_serializer::MorselSerializer;
-use crate::nodes::io_sinks::writers::interface::FileOpenTaskHandle;
+use crate::nodes::io_sinks::writers::interface::{EncodeHandle, FileOpenTaskHandle};
 
 pub struct IOWriter {
     pub file: FileOpenTaskHandle,
-    pub filled_serializer_rx: tokio::sync::mpsc::Receiver<(
-        executor::AbortOnDropHandle<PolarsResult<MorselSerializer>>,
-        SinkMorselPermit,
-    )>,
+    pub filled_serializer_rx:
+        tokio::sync::mpsc::Receiver<(EncodeHandle<MorselSerializer>, SinkMorselPermit)>,
     pub reuse_serializer_tx: tokio::sync::mpsc::Sender<MorselSerializer>,
     pub schema: Arc<Schema>,
     pub options: Arc<CsvWriterOptions>,
@@ -52,7 +49,7 @@ impl IOWriter {
         }
 
         while let Some((handle, permit)) = filled_serializer_rx.recv().await {
-            let mut serializer = handle.await?;
+            let mut serializer = handle.join().await?;
 
             writer
                 .write_all_owned(&mut serializer.serialized_data)

@@ -119,10 +119,14 @@ pub(crate) mod private {
         }
 
         /// If the [`DataType`] is one of `{Int8, UInt8, Int16, UInt16}` the `Series` is
-        /// first cast to `Int64` to prevent overflow issues.
+        /// first cast to `Int64` to prevent overflow issues. Raises if a decimal sum overflows.
         #[cfg(feature = "algorithm_group_by")]
-        unsafe fn agg_sum(&self, groups: &GroupsType) -> Series {
-            Series::full_null(self._field().name().clone(), groups.len(), self._dtype())
+        unsafe fn agg_sum(&self, groups: &GroupsType) -> PolarsResult<Series> {
+            Ok(Series::full_null(
+                self._field().name().clone(),
+                groups.len(),
+                self._dtype(),
+            ))
         }
         /// # Safety
         ///

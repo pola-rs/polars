@@ -1,5 +1,6 @@
 //! Plugin output → `DslPlan::Scan`, for `iceberg.v1` and `iceberg.v2` (see
 //! `polars_io_ext_ffi::iceberg_v1` and `iceberg_v2` for the layouts).
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use polars_arrow::datatypes::{ArrowDataType, ArrowSchema as PolarsArrowSchema};
@@ -12,7 +13,6 @@ use polars_core::scalar::Scalar;
 use polars_core::schema::iceberg::IcebergSchema;
 use polars_error::{PolarsResult, polars_bail, polars_ensure, polars_err};
 use polars_io::HiveOptions;
-use polars_io::cloud::CloudOptions;
 use polars_io::parquet::read::ParquetOptions;
 use polars_io_ext_ffi::common::{ArrowArrayStream, ArrowSchema};
 use polars_io_ext_ffi::iceberg_v1::{Output, OutputHeader};
@@ -30,6 +30,8 @@ use polars_plan::dsl::{
 use polars_utils::aliases::{PlHashMap, PlIndexMap, PlIndexMapHashable};
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
+
+use crate::StorageOptions;
 
 pub(crate) struct ResolvedScan {
     pub row_lineage: Option<RowLineage>,
@@ -436,12 +438,41 @@ pub(crate) fn import_struct_series(stream: ArrowArrayStream) -> PolarsResult<Opt
     Ok(Some(Series::try_from((field, arrays))?))
 }
 
+fn delete_paths(deletes: &DeletionFilesList) -> impl Iterator<Item = &PlRefPath> + Clone {
+    #[allow(irrefutable_let_patterns)]
+    let deletes = if let DeletionFilesList::Iceberg(deletes) = deletes {
+        Some(deletes.as_ref())
+    } else {
+        None
+    };
+    let position = (deletes
+        .into_iter()
+        .flat_map(|deletes| deletes.by_source.values()))
+    .filter_map(|deletes| deletes.position.as_ref())
+    .flat_map(|position| {
+        let (vector, files) = match position {
+            IcebergPositionDeletes::DeletionVector { path, .. } => (Some(path), &[][..]),
+            IcebergPositionDeletes::PositionDeletes { delete_files, .. } => {
+                (None, delete_files.as_slice())
+            },
+        };
+        vector
+            .into_iter()
+            .chain(files.iter().map(|file| &file.path))
+    });
+    let equality = (deletes
+        .into_iter()
+        .flat_map(|deletes| deletes.equality_groups.iter()))
+    .flat_map(|group| group.files.iter().map(|file| &file.path));
+    position.chain(equality)
+}
+
 /// Build the parquet scan for a resolved dataset. Mirrors the `scan_parquet(...)` call of
 /// `_NativeIcebergScanData.to_lazyframe()`, with the schema supplied so no footer is read during
 /// planning.
 pub(crate) fn build_scan(
     scan: ResolvedScan,
-    cloud_options: Option<CloudOptions>,
+    storage: StorageOptions,
     cast_columns_policy: CastColumnsPolicy,
     name_mapping: Option<PlHashMap<u32, Vec<PlSmallStr>>>,
 ) -> PolarsResult<DslPlan> {
@@ -469,6 +500,16 @@ pub(crate) fn build_scan(
     let options = ParquetOptions {
         schema: Some(Arc::new(schema)),
         ..Default::default()
+    };
+    // The delete files are read with the same options.
+    let cloud_options = {
+        let deletes = deletion_files.iter().flat_map(delete_paths);
+        let locations = paths.iter().chain(deletes);
+        let options = storage.for_paths(locations.clone())?;
+        if let Some(options) = &options {
+            options.check_locations(locations)?;
+        }
+        options.map(Cow::into_owned)
     };
 
     let unified_scan_args = UnifiedScanArgs {

@@ -9,5 +9,5 @@ To install it, install Polars with the `database` extra:
 pip install 'polars[database]'
 ```
 
-See the [Polars documentation](https://docs.pola.rs/) and the
+See the [Polars documentation](https://docs.polars.io/) and the
 [Polars repository](https://github.com/pola-rs/polars) for usage and issues.

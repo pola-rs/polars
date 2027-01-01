@@ -1056,6 +1056,8 @@ pub(super) fn convert_functions(
             ));
         },
         F::TruncArith(op) => I::TruncArith(op),
+        #[cfg(feature = "round_series")]
+        F::RoundTo { mode } => I::RoundTo { mode },
         F::RaiseError => I::RaiseError,
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => I::RoundSF { digits },

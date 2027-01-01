@@ -250,27 +250,72 @@ mod inner {
             };
 
             let rebuild = self.inner.builder.rebuild_on_error();
+            let vended = self.inner.builder.vended();
+            // An error of the storage may quote the credentials.
+            let redact = |text: String| match vended {
+                Some(storage) => storage.redact(&text),
+                None => text,
+            };
 
             if config::verbose() {
                 eprintln!(
                     "[PolarsObjectStore]: got error: {}, will {}retry",
-                    orig_err,
+                    redact(orig_err.to_string()),
                     if rebuild { "rebuild store and " } else { "" }
                 );
             }
 
+            // S3 answers 400 to expired credentials, which is a generic error.
+            if let Some(storage) = vended
+                && matches!(
+                    orig_err,
+                    object_store::Error::PermissionDenied { .. }
+                        | object_store::Error::Unauthenticated { .. }
+                        | object_store::Error::Generic { .. }
+                )
+            {
+                storage.renew_next();
+            }
+
             let store = if rebuild {
-                let store = self.rebuild_inner(&store).await.map_err(|e| {
-                    // The failing request first, then the rebuild error.
-                    let orig_err = self.error_context(path).attach_err_info(orig_err);
-                    e.wrap_msg(|e| format!("{orig_err}; {e}"))
-                })?;
-                Cow::Owned(store)
+                match self.rebuild_inner(&store).await {
+                    Ok(store) => Cow::Owned(store),
+                    Err(e) => {
+                        // The failing request first, then the rebuild error.
+                        let orig_err = self.error_context(path).attach_err_info(orig_err);
+                        let orig_err = redact(orig_err.to_string());
+                        return Err(e.wrap_msg(|e| format!("{orig_err}; {e}")));
+                    },
+                }
             } else {
                 store
             };
+            // It may hold the answer of the server.
+            drop(orig_err);
 
-            func(store).await.map_err(|e| {
+            let result = func(store).await;
+            if let Some(storage) = vended {
+                let e = match result {
+                    Ok(v) => return Ok(v),
+                    Err(e) => e,
+                };
+                let kind = crate::cloud::object_store_error_kind(&e);
+                let e = self.error_context(path).attach_err_info(e);
+                // Without `e` as the source, as its text may quote the credentials.
+                let mut text = e.to_string();
+                let mut source = std::error::Error::source(&e);
+                while let Some(e) = source {
+                    let cause = e.to_string();
+                    if !text.contains(&cause) {
+                        text.push_str(&format!(": {cause}"));
+                    }
+                    source = e.source();
+                }
+                let e = std::io::Error::new(kind, redact(text));
+                return Err(PolarsError::from(e).with_hint(storage.hint()));
+            }
+
+            result.map_err(|e| {
                 let e: PolarsError = self.error_context(path).attach_err_info(e).into();
 
                 if self.inner.builder.is_azure()

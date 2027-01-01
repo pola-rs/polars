@@ -20,9 +20,11 @@ import re
 import struct
 import subprocess
 import sys
+import time
 import uuid
 import warnings
 from collections import Counter
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -142,19 +144,27 @@ def test_iceberg_plugin_collect(metadata_path: str, engine: str) -> None:
     assert_frame_equal(lf.collect(engine=engine), TEST_DF)  # type: ignore[call-overload]
 
 
-def test_iceberg_plugin_one_blocking_thread(metadata_path: str) -> None:
+def test_iceberg_plugin_one_blocking_thread(table: Any) -> None:
+    # The commit time, not the clock's: the clock can step back.
+    then = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(
+        milliseconds=table.metadata.last_updated_ms
+    )
+    # The next commit is in a later millisecond.
+    time.sleep(0.002)
+    table.append(TEST_DF.head(1).to_arrow())
     # Planning holds the only blocking thread while the plugin reads.
+    script = (
+        "import sys, datetime, polars as pl; "
+        "lf = pl.scan_iceberg(sys.argv[1]); "
+        "old = pl.scan_iceberg(sys.argv[1], as_of=datetime.datetime.fromisoformat(sys.argv[2])); "
+        "print(lf.collect().height, old.collect().height)"
+    )
     out = subprocess.check_output(
-        [
-            sys.executable,
-            "-c",
-            "import sys, polars as pl; print(pl.scan_iceberg(sys.argv[1]).collect().height)",
-            metadata_path,
-        ],
+        [sys.executable, "-c", script, table.metadata_location, then.isoformat()],
         env={**os.environ, "POLARS_MAX_BLOCKING_THREAD_COUNT": "1"},
         timeout=60,
     )
-    assert out.strip() == b"5"
+    assert out.strip() == b"6 5"
 
 
 def test_iceberg_plugin_collect_schema(metadata_path: str) -> None:
@@ -257,7 +267,7 @@ def test_iceberg_plugin_not_used_with_reader_override_pyiceberg(
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     lf = pl.scan_iceberg(metadata_path, reader_override="pyiceberg")
     assert_frame_equal(lf.collect(), TEST_DF)
-    assert "polars_iceberg plugin" not in capfd.readouterr().err
+    assert "plan with the polars_iceberg plugin" not in capfd.readouterr().err
 
 
 def test_iceberg_plugin_planner_env_var_invalid(
@@ -475,7 +485,7 @@ def test_iceberg_plugin_not_installed_default_planner_warns(
         ),
     ):
         assert_frame_equal(pl.scan_iceberg(metadata_path).collect(), TEST_DF)
-    assert "polars_iceberg plugin" not in capfd.readouterr().err
+    assert "plan with the polars_iceberg plugin" not in capfd.readouterr().err
 
 
 def test_iceberg_plugin_incompatible_default_planner_warns(
@@ -1059,13 +1069,17 @@ def test_iceberg_plugin_metadata_path_with_dot_segments(metadata_path: str) -> N
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks")
 def test_iceberg_plugin_metadata_path_through_symlink_parent(tmp_path: Path) -> None:
+    from pyiceberg.table import StaticTable
+
     # `link/..` is the parent of the symlink's target, not the directory holding
     # `link`.
     (tmp_path / "t").mkdir()
     (tmp_path / "other").mkdir()
     tbl = _new_table(tmp_path / "t")
-    other = _new_table(tmp_path / "other")
-    other.append(TEST_DF.head(1).to_arrow())
+    other, _ = new_iceberg_table(
+        tmp_path / "other", schema=IcebergSchema(NestedField(1, "c", LongType()))
+    )
+    other.append(pl.DataFrame({"c": [1]}).to_arrow())
 
     metadata = Path(tbl.metadata_location.removeprefix("file://"))
     (metadata.parent / "sub").mkdir()
@@ -1079,6 +1093,15 @@ def test_iceberg_plugin_metadata_path_through_symlink_parent(tmp_path: Path) -> 
 
     path = f"{wrong_dir}/link/../{metadata.name}"
     assert_frame_equal(pl.scan_iceberg(path).collect(), TEST_DF)
+    # Loaded by PyIceberg.
+    io_impl = {"py-io-impl": "pyiceberg.io.pyarrow.PyArrowFileIO"}
+    lf = pl.scan_iceberg(path, storage_options=io_impl)
+    assert_frame_equal(lf.collect(), TEST_DF)
+    # A caller's table, through the filesystem.
+    io_impl = {"py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"}
+    lf = pl.scan_iceberg(StaticTable.from_metadata(path, properties=io_impl))
+    assert_frame_equal(lf.collect(), TEST_DF)
+    assert_frame_equal(pickle.loads(pickle.dumps(lf)).collect(), TEST_DF)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks")

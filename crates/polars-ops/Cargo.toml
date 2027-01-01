@@ -93,6 +93,7 @@ approx_quantile = [
   "polars-utils/serde",
   "dep:serde",
   "dtype-struct",
+  "dtype-u128",
 ]
 business = ["dtype-date", "chrono"]
 fused = []

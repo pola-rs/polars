@@ -294,6 +294,16 @@ impl RoaringPositions<'_> {
                 .ok_or_else(|| polars_err!(ComputeError: LENGTH_LIMIT_MSG))?,
         };
 
+        self.to_keep_mask_with_len(len)
+    }
+
+    /// A mask of exactly `len` bits, unset at the positions.
+    pub fn to_keep_mask_with_len(&self, len: usize) -> PolarsResult<Bitmap> {
+        polars_ensure!(
+            self.max().is_none_or(|max| max < len as u64),
+            ComputeError: "deletion vector: position outside a file with {} physical rows", len
+        );
+
         // `MutableBitmap` rounds lengths up to bytes.
         polars_ensure!(len.checked_add(7).is_some(), ComputeError: LENGTH_LIMIT_MSG);
         let mut buffer = Vec::new();
@@ -305,7 +315,7 @@ impl RoaringPositions<'_> {
             mask.extend_constant(start as usize - mask.len(), true);
             mask.extend_constant(n as usize, false);
         });
-        debug_assert_eq!(mask.len(), len);
+        mask.extend_constant(len - mask.len(), true);
 
         Ok(mask.freeze())
     }

@@ -95,8 +95,9 @@ fn binary_output_reads_back() {
 
 #[cfg(unix)]
 #[test]
-fn an_interrupt_stops_the_run() {
+fn a_stop_signal_stops_the_run() {
     use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Command;
     use std::sync::mpsc;
 
@@ -106,44 +107,57 @@ fn an_interrupt_stops_the_run() {
              b AS (SELECT * FROM generate_series(1, 60000) AS t (y)) \
         SELECT SUM(x * y) AS s FROM a CROSS JOIN b; \
         SELECT 2 AS b";
-    let mut child = common::polars()
-        .args(["-c", script])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let mut running = Running(child);
+    for (name, number) in [("INT", 2), ("TERM", 15), ("HUP", 1)] {
+        let mut command = common::polars();
+        // An inherited ignore, as under `nohup`, would stay.
+        // SAFETY: async-signal-safe calls only.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        let mut child = command
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut running = Running(child);
 
-    // Reports once the first result has been printed, then collects what follows it.
-    let (first_result_printed, first_result) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut stdout = BufReader::new(stdout);
-        let mut line = String::new();
-        while !line.contains('└') && stdout.read_line(&mut line).unwrap() != 0 {}
-        first_result_printed.send(()).unwrap();
-        let mut rest = String::new();
-        stdout.read_to_string(&mut rest).unwrap();
-        rest
-    });
-    first_result
-        .recv_timeout(LIMIT)
-        .expect("the first statement did not print its result");
+        // Reports once the first result has been printed, then collects what follows it.
+        let (first_result_printed, first_result) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut stdout = BufReader::new(stdout);
+            let mut line = String::new();
+            while !line.contains('└') && stdout.read_line(&mut line).unwrap() != 0 {}
+            first_result_printed.send(()).unwrap();
+            let mut rest = String::new();
+            stdout.read_to_string(&mut rest).unwrap();
+            rest
+        });
+        first_result
+            .recv_timeout(LIMIT)
+            .expect("the first statement did not print its result");
 
-    let interrupt = Command::new("kill")
-        .args(["-INT", &running.0.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(interrupt.success());
+        let sent = Command::new("kill")
+            .args([&format!("-{name}"), &running.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
 
-    assert_eq!(running.wait().code(), Some(130));
-    assert_eq!(
-        reader.join().unwrap(),
-        "",
-        "no result may follow the interrupt"
-    );
-    let mut errors = String::new();
-    stderr.read_to_string(&mut errors).unwrap();
-    assert_eq!(errors, "interrupted\n");
+        assert_eq!(running.wait().signal(), Some(number), "SIG{name}");
+        assert_eq!(
+            reader.join().unwrap(),
+            "",
+            "SIG{name}: no result may follow it"
+        );
+        let mut errors = String::new();
+        stderr.read_to_string(&mut errors).unwrap();
+        assert_eq!(errors, "interrupted\n", "SIG{name}");
+    }
 }

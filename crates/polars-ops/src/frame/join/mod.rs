@@ -126,351 +126,26 @@ pub trait DataFrameJoinOps: IntoDf {
 
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    #[allow(unused_mut)]
     fn _join_impl(
         &self,
         other: &DataFrame,
-        mut selected_left: Vec<Series>,
-        mut selected_right: Vec<Series>,
-        mut args: JoinArgs,
+        selected_left: Vec<Series>,
+        selected_right: Vec<Series>,
+        args: JoinArgs,
         options: Option<JoinTypeOptions>,
         _check_rechunk: bool,
         _verbose: bool,
     ) -> PolarsResult<DataFrame> {
-        let left_df = self.to_df();
-
-        // This join has no per-candidate match condition, so it filters after the fact.
-        if let Some(JoinTypeOptions::FusedPredicate(fused_options)) = &options {
-            debug_assert!(args.slice.is_none());
-            // Filtering after an outer join would drop its unmatched rows.
-            polars_ensure!(
-                args.how.is_inner(),
-                InvalidOperation: "a fused join predicate is only supported for inner joins on the in-memory engine"
-            );
-            let predicate = fused_options.predicate.clone();
-            let joined = self._join_impl(
-                other,
-                selected_left,
-                selected_right,
-                args,
-                None,
-                _check_rechunk,
-                _verbose,
-            )?;
-            return predicate.apply(joined, true);
-        }
-
-        #[cfg(feature = "cross_join")]
-        if let Some(JoinTypeOptions::Cross(cross_options)) = &options {
-            assert!(args.slice.is_none());
-            return fused_cross_filter(
-                left_df,
-                other,
-                args.suffix.clone(),
-                cross_options,
-                args.maintain_order,
-                &args.how,
-            );
-        }
-        #[cfg(feature = "cross_join")]
-        if let JoinType::Cross = args.how {
-            return left_df.cross_join(other, args.suffix.clone(), args.slice, args.maintain_order);
-        }
-
-        // Clear literals if a frame is empty. Otherwise we could get an oob
-        fn clear(s: &mut [Series]) {
-            for s in s.iter_mut() {
-                if s.len() == 1 {
-                    *s = s.clear()
-                }
-            }
-        }
-        if left_df.height() == 0 {
-            clear(&mut selected_left);
-        }
-        if other.height() == 0 {
-            clear(&mut selected_right);
-        }
-
-        let should_coalesce = args.should_coalesce();
-        assert_eq!(selected_left.len(), selected_right.len());
-
-        #[cfg(feature = "chunked_ids")]
-        {
-            // a left join create chunked-ids
-            // the others not yet.
-            // TODO! change this to other join types once they support chunked-id joins
-            if _check_rechunk
-                && !(matches!(args.how, JoinType::Left)
-                    || std::env::var("POLARS_NO_CHUNKED_JOIN").is_ok())
-            {
-                let mut left = Cow::Borrowed(left_df);
-                let mut right = Cow::Borrowed(other);
-                if left_df.should_rechunk() {
-                    if _verbose {
-                        eprintln!(
-                            "{:?} join triggered a rechunk of the left DataFrame: {} columns are affected",
-                            args.how,
-                            left_df.width()
-                        );
-                    }
-
-                    let mut tmp_left = left_df.clone();
-                    tmp_left.rechunk_mut_par();
-                    left = Cow::Owned(tmp_left);
-                }
-                if other.should_rechunk() {
-                    if _verbose {
-                        eprintln!(
-                            "{:?} join triggered a rechunk of the right DataFrame: {} columns are affected",
-                            args.how,
-                            other.width()
-                        );
-                    }
-                    let mut tmp_right = other.clone();
-                    tmp_right.rechunk_mut_par();
-                    right = Cow::Owned(tmp_right);
-                }
-                return left._join_impl(
-                    &right,
-                    selected_left,
-                    selected_right,
-                    args,
-                    options,
-                    false,
-                    _verbose,
-                );
-            }
-        }
-
-        if let Some((l, r)) = selected_left
-            .iter()
-            .zip(&selected_right)
-            .find(|(l, r)| l.dtype() != r.dtype())
-        {
-            polars_bail!(
-                ComputeError:
-                    "datatypes of join keys don't match - `{}`: {} on left does not match `{}`: {} on right",
-                    l.name(), l.dtype().pretty_format(), r.name(), r.dtype().pretty_format()
-            );
-        };
-
-        #[cfg(feature = "iejoin")]
-        if let Some(JoinTypeOptions::IEJoin(ie_options)) = options {
-            let func = if RAYON.current_num_threads() > 1
-                && !left_df.shape_has_zero()
-                && !other.shape_has_zero()
-            {
-                iejoin::iejoin_par
-            } else {
-                iejoin::iejoin
-            };
-            let emit_unmatched =
-                if args.how.emits_unmatched_left() && args.how.emits_unmatched_right() {
-                    iejoin::EmitUnmatched::Both
-                } else if args.how.emits_unmatched_left() {
-                    iejoin::EmitUnmatched::Left
-                } else if args.how.emits_unmatched_right() {
-                    iejoin::EmitUnmatched::Right
-                } else {
-                    iejoin::EmitUnmatched::None
-                };
-            return func(
-                left_df,
-                other,
-                selected_left,
-                selected_right,
-                &ie_options,
-                args.suffix,
-                args.slice,
-                emit_unmatched,
-            );
-        }
-
-        // Single keys.
-        if selected_left.len() == 1 {
-            let s_left = &selected_left[0];
-            let s_right = &selected_right[0];
-            let drop_names: Option<Vec<PlSmallStr>> =
-                if should_coalesce { None } else { Some(vec![]) };
-            return match args.how {
-                JoinType::Inner => left_df
-                    ._inner_join_from_series(other, s_left, s_right, args, _verbose, drop_names),
-                JoinType::Left => dispatch_left_right::left_join_from_series(
-                    self.to_df().clone(),
-                    other,
-                    s_left,
-                    s_right,
-                    args,
-                    _verbose,
-                    drop_names,
-                ),
-                JoinType::Right => dispatch_left_right::right_join_from_series(
-                    self.to_df(),
-                    other.clone(),
-                    s_left,
-                    s_right,
-                    args,
-                    _verbose,
-                    drop_names,
-                ),
-                JoinType::Full => left_df._full_join_from_series(other, s_left, s_right, args),
-                #[cfg(feature = "semi_anti_join")]
-                JoinType::Anti => left_df._semi_anti_join_from_series(
-                    s_left,
-                    s_right,
-                    args.slice,
-                    true,
-                    args.nulls_equal,
-                ),
-                #[cfg(feature = "semi_anti_join")]
-                JoinType::Semi => left_df._semi_anti_join_from_series(
-                    s_left,
-                    s_right,
-                    args.slice,
-                    false,
-                    args.nulls_equal,
-                ),
-                #[cfg(feature = "asof_join")]
-                JoinType::AsOf(options) => match (options.left_by, options.right_by) {
-                    (Some(left_by), Some(right_by)) => left_df._join_asof_by(
-                        other,
-                        s_left,
-                        s_right,
-                        left_by,
-                        right_by,
-                        options.strategy,
-                        options.tolerance.map(|v| v.into_value()),
-                        args.suffix.clone(),
-                        args.slice,
-                        should_coalesce,
-                        options.allow_eq,
-                        options.check_sortedness,
-                    ),
-                    (None, None) => left_df._join_asof(
-                        other,
-                        s_left,
-                        s_right,
-                        options.strategy,
-                        options.tolerance.map(|v| v.into_value()),
-                        args.suffix,
-                        args.slice,
-                        should_coalesce,
-                        options.allow_eq,
-                        options.check_sortedness,
-                    ),
-                    _ => {
-                        panic!("expected by arguments on both sides")
-                    },
-                },
-                #[cfg(feature = "iejoin")]
-                JoinType::IEJoin | JoinType::Range => {
-                    unreachable!()
-                },
-                JoinType::Cross => {
-                    unreachable!()
-                },
-            };
-        }
-        let (lhs_keys, rhs_keys) = if (left_df.height() == 0 || other.height() == 0)
-            && matches!(&args.how, JoinType::Inner)
-        {
-            // Fast path for empty inner joins.
-            // Return 2 dummies so that we don't row-encode.
-            let a = Series::full_null("".into(), 0, &DataType::Null);
-            (a.clone(), a)
-        } else {
-            // Row encode the keys.
-            prepare_keys_multiple(&selected_left, &selected_right, args.nulls_equal)?
-        };
-
-        let drop_names = if should_coalesce {
-            if args.how == JoinType::Right {
-                selected_left
-                    .iter()
-                    .map(|s| s.name().clone())
-                    .collect::<Vec<_>>()
-            } else {
-                selected_right
-                    .iter()
-                    .map(|s| s.name().clone())
-                    .collect::<Vec<_>>()
-            }
-        } else {
-            vec![]
-        };
-
-        // Multiple keys.
-        match args.how {
-            #[cfg(feature = "asof_join")]
-            JoinType::AsOf(_) => polars_bail!(
-                ComputeError: "asof join not supported for join on multiple keys"
-            ),
-            #[cfg(feature = "iejoin")]
-            JoinType::IEJoin | JoinType::Range => {
-                unreachable!()
-            },
-            JoinType::Cross => {
-                unreachable!()
-            },
-            JoinType::Full => {
-                let names_left = selected_left
-                    .iter()
-                    .map(|s| s.name().clone())
-                    .collect::<Vec<_>>();
-                args.coalesce = JoinCoalesce::KeepColumns;
-                let suffix = args.suffix.clone();
-                let out = left_df._full_join_from_series(other, &lhs_keys, &rhs_keys, args);
-
-                if should_coalesce {
-                    Ok(_coalesce_full_join(
-                        out?,
-                        names_left.as_slice(),
-                        drop_names.as_slice(),
-                        suffix,
-                        left_df,
-                    ))
-                } else {
-                    out
-                }
-            },
-            JoinType::Inner => left_df._inner_join_from_series(
-                other,
-                &lhs_keys,
-                &rhs_keys,
-                args,
-                _verbose,
-                Some(drop_names),
-            ),
-            JoinType::Left => dispatch_left_right::left_join_from_series(
-                left_df.clone(),
-                other,
-                &lhs_keys,
-                &rhs_keys,
-                args,
-                _verbose,
-                Some(drop_names),
-            ),
-            JoinType::Right => dispatch_left_right::right_join_from_series(
-                left_df,
-                other.clone(),
-                &lhs_keys,
-                &rhs_keys,
-                args,
-                _verbose,
-                Some(drop_names),
-            ),
-            #[cfg(feature = "semi_anti_join")]
-            JoinType::Anti | JoinType::Semi => self._join_impl(
-                other,
-                vec![lhs_keys],
-                vec![rhs_keys],
-                args,
-                options,
-                _check_rechunk,
-                _verbose,
-            ),
-        }
+        join_impl(
+            self.to_df(),
+            other,
+            selected_left,
+            selected_right,
+            args,
+            options,
+            _check_rechunk,
+            _verbose,
+        )
     }
 
     /// Perform an inner join on two DataFrames.
@@ -668,6 +343,354 @@ trait DataFrameJoinOpsPrivate: IntoDf {
 }
 
 impl DataFrameJoinOps for DataFrame {}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(unused_mut)]
+fn join_impl(
+    left_df: &DataFrame,
+    other: &DataFrame,
+    mut selected_left: Vec<Series>,
+    mut selected_right: Vec<Series>,
+    mut args: JoinArgs,
+    options: Option<JoinTypeOptions>,
+    _check_rechunk: bool,
+    _verbose: bool,
+) -> PolarsResult<DataFrame> {
+    // This join has no per-candidate match condition, so it filters after the fact.
+    if let Some(JoinTypeOptions::FusedPredicate(fused_options)) = &options {
+        debug_assert!(args.slice.is_none());
+        // Filtering after an outer join would drop its unmatched rows.
+        polars_ensure!(
+            args.how.is_inner(),
+            InvalidOperation: "a fused join predicate is only supported for inner joins on the in-memory engine"
+        );
+        let predicate = fused_options.predicate.clone();
+        let joined = join_impl(
+            left_df,
+            other,
+            selected_left,
+            selected_right,
+            args,
+            None,
+            _check_rechunk,
+            _verbose,
+        )?;
+        return predicate.apply(joined, true);
+    }
+
+    #[cfg(feature = "cross_join")]
+    if let Some(JoinTypeOptions::Cross(cross_options)) = &options {
+        assert!(args.slice.is_none());
+        return fused_cross_filter(
+            left_df,
+            other,
+            args.suffix.clone(),
+            cross_options,
+            args.maintain_order,
+            &args.how,
+        );
+    }
+    #[cfg(feature = "cross_join")]
+    if let JoinType::Cross = args.how {
+        return left_df.cross_join(other, args.suffix.clone(), args.slice, args.maintain_order);
+    }
+
+    // Clear literals if a frame is empty. Otherwise we could get an oob
+    fn clear(s: &mut [Series]) {
+        for s in s.iter_mut() {
+            if s.len() == 1 {
+                *s = s.clear()
+            }
+        }
+    }
+    if left_df.height() == 0 {
+        clear(&mut selected_left);
+    }
+    if other.height() == 0 {
+        clear(&mut selected_right);
+    }
+
+    let should_coalesce = args.should_coalesce();
+    assert_eq!(selected_left.len(), selected_right.len());
+
+    #[cfg(feature = "chunked_ids")]
+    {
+        // a left join create chunked-ids
+        // the others not yet.
+        // TODO! change this to other join types once they support chunked-id joins
+        if _check_rechunk
+            && !(matches!(args.how, JoinType::Left)
+                || std::env::var("POLARS_NO_CHUNKED_JOIN").is_ok())
+        {
+            let mut left = Cow::Borrowed(left_df);
+            let mut right = Cow::Borrowed(other);
+            if left_df.should_rechunk() {
+                if _verbose {
+                    eprintln!(
+                        "{:?} join triggered a rechunk of the left DataFrame: {} columns are affected",
+                        args.how,
+                        left_df.width()
+                    );
+                }
+
+                let mut tmp_left = left_df.clone();
+                tmp_left.rechunk_mut_par();
+                left = Cow::Owned(tmp_left);
+            }
+            if other.should_rechunk() {
+                if _verbose {
+                    eprintln!(
+                        "{:?} join triggered a rechunk of the right DataFrame: {} columns are affected",
+                        args.how,
+                        other.width()
+                    );
+                }
+                let mut tmp_right = other.clone();
+                tmp_right.rechunk_mut_par();
+                right = Cow::Owned(tmp_right);
+            }
+            return join_impl(
+                &left,
+                &right,
+                selected_left,
+                selected_right,
+                args,
+                options,
+                false,
+                _verbose,
+            );
+        }
+    }
+
+    if let Some((l, r)) = selected_left
+        .iter()
+        .zip(&selected_right)
+        .find(|(l, r)| l.dtype() != r.dtype())
+    {
+        polars_bail!(
+            ComputeError:
+                "datatypes of join keys don't match - `{}`: {} on left does not match `{}`: {} on right",
+                l.name(), l.dtype().pretty_format(), r.name(), r.dtype().pretty_format()
+        );
+    };
+
+    #[cfg(feature = "iejoin")]
+    if let Some(JoinTypeOptions::IEJoin(ie_options)) = options {
+        let func = if RAYON.current_num_threads() > 1
+            && !left_df.shape_has_zero()
+            && !other.shape_has_zero()
+        {
+            iejoin::iejoin_par
+        } else {
+            iejoin::iejoin
+        };
+        let emit_unmatched = if args.how.emits_unmatched_left() && args.how.emits_unmatched_right()
+        {
+            iejoin::EmitUnmatched::Both
+        } else if args.how.emits_unmatched_left() {
+            iejoin::EmitUnmatched::Left
+        } else if args.how.emits_unmatched_right() {
+            iejoin::EmitUnmatched::Right
+        } else {
+            iejoin::EmitUnmatched::None
+        };
+        return func(
+            left_df,
+            other,
+            selected_left,
+            selected_right,
+            &ie_options,
+            args.suffix,
+            args.slice,
+            emit_unmatched,
+        );
+    }
+
+    // Single keys.
+    if selected_left.len() == 1 {
+        let s_left = &selected_left[0];
+        let s_right = &selected_right[0];
+        let drop_names: Option<Vec<PlSmallStr>> = if should_coalesce { None } else { Some(vec![]) };
+        return match args.how {
+            JoinType::Inner => {
+                left_df._inner_join_from_series(other, s_left, s_right, args, _verbose, drop_names)
+            },
+            JoinType::Left => dispatch_left_right::left_join_from_series(
+                left_df.clone(),
+                other,
+                s_left,
+                s_right,
+                args,
+                _verbose,
+                drop_names,
+            ),
+            JoinType::Right => dispatch_left_right::right_join_from_series(
+                left_df,
+                other.clone(),
+                s_left,
+                s_right,
+                args,
+                _verbose,
+                drop_names,
+            ),
+            JoinType::Full => left_df._full_join_from_series(other, s_left, s_right, args),
+            #[cfg(feature = "semi_anti_join")]
+            JoinType::Anti => left_df._semi_anti_join_from_series(
+                s_left,
+                s_right,
+                args.slice,
+                true,
+                args.nulls_equal,
+            ),
+            #[cfg(feature = "semi_anti_join")]
+            JoinType::Semi => left_df._semi_anti_join_from_series(
+                s_left,
+                s_right,
+                args.slice,
+                false,
+                args.nulls_equal,
+            ),
+            #[cfg(feature = "asof_join")]
+            JoinType::AsOf(options) => match (options.left_by, options.right_by) {
+                (Some(left_by), Some(right_by)) => left_df._join_asof_by(
+                    other,
+                    s_left,
+                    s_right,
+                    left_by,
+                    right_by,
+                    options.strategy,
+                    options.tolerance.map(|v| v.into_value()),
+                    args.suffix.clone(),
+                    args.slice,
+                    should_coalesce,
+                    options.allow_eq,
+                    options.check_sortedness,
+                ),
+                (None, None) => left_df._join_asof(
+                    other,
+                    s_left,
+                    s_right,
+                    options.strategy,
+                    options.tolerance.map(|v| v.into_value()),
+                    args.suffix,
+                    args.slice,
+                    should_coalesce,
+                    options.allow_eq,
+                    options.check_sortedness,
+                ),
+                _ => {
+                    panic!("expected by arguments on both sides")
+                },
+            },
+            #[cfg(feature = "iejoin")]
+            JoinType::IEJoin | JoinType::Range => {
+                unreachable!()
+            },
+            JoinType::Cross => {
+                unreachable!()
+            },
+        };
+    }
+    let (lhs_keys, rhs_keys) =
+        if (left_df.height() == 0 || other.height() == 0) && matches!(&args.how, JoinType::Inner) {
+            // Fast path for empty inner joins.
+            // Return 2 dummies so that we don't row-encode.
+            let a = Series::full_null("".into(), 0, &DataType::Null);
+            (a.clone(), a)
+        } else {
+            // Row encode the keys.
+            prepare_keys_multiple(&selected_left, &selected_right, args.nulls_equal)?
+        };
+
+    let drop_names = if should_coalesce {
+        if args.how == JoinType::Right {
+            selected_left
+                .iter()
+                .map(|s| s.name().clone())
+                .collect::<Vec<_>>()
+        } else {
+            selected_right
+                .iter()
+                .map(|s| s.name().clone())
+                .collect::<Vec<_>>()
+        }
+    } else {
+        vec![]
+    };
+
+    // Multiple keys.
+    match args.how {
+        #[cfg(feature = "asof_join")]
+        JoinType::AsOf(_) => polars_bail!(
+            ComputeError: "asof join not supported for join on multiple keys"
+        ),
+        #[cfg(feature = "iejoin")]
+        JoinType::IEJoin | JoinType::Range => {
+            unreachable!()
+        },
+        JoinType::Cross => {
+            unreachable!()
+        },
+        JoinType::Full => {
+            let names_left = selected_left
+                .iter()
+                .map(|s| s.name().clone())
+                .collect::<Vec<_>>();
+            args.coalesce = JoinCoalesce::KeepColumns;
+            let suffix = args.suffix.clone();
+            let out = left_df._full_join_from_series(other, &lhs_keys, &rhs_keys, args);
+
+            if should_coalesce {
+                Ok(_coalesce_full_join(
+                    out?,
+                    names_left.as_slice(),
+                    drop_names.as_slice(),
+                    suffix,
+                    left_df,
+                ))
+            } else {
+                out
+            }
+        },
+        JoinType::Inner => left_df._inner_join_from_series(
+            other,
+            &lhs_keys,
+            &rhs_keys,
+            args,
+            _verbose,
+            Some(drop_names),
+        ),
+        JoinType::Left => dispatch_left_right::left_join_from_series(
+            left_df.clone(),
+            other,
+            &lhs_keys,
+            &rhs_keys,
+            args,
+            _verbose,
+            Some(drop_names),
+        ),
+        JoinType::Right => dispatch_left_right::right_join_from_series(
+            left_df,
+            other.clone(),
+            &lhs_keys,
+            &rhs_keys,
+            args,
+            _verbose,
+            Some(drop_names),
+        ),
+        #[cfg(feature = "semi_anti_join")]
+        JoinType::Anti | JoinType::Semi => join_impl(
+            left_df,
+            other,
+            vec![lhs_keys],
+            vec![rhs_keys],
+            args,
+            options,
+            _check_rechunk,
+            _verbose,
+        ),
+    }
+}
 impl DataFrameJoinOpsPrivate for DataFrame {}
 
 /// Row encodes the keys of both sides.

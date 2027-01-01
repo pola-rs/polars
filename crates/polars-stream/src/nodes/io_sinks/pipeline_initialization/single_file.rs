@@ -89,6 +89,7 @@ pub fn start_single_file_sink_pipeline(
     let file_open_task = {
         let io_metrics = io_metrics.clone();
         let sinked_path_info_entry = sinked_path_info_entry.clone();
+        let open_token = execution_state.query_token();
         tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn(async move {
             target
                 .open_into_writable_async(
@@ -103,6 +104,7 @@ pub fn start_single_file_sink_pipeline(
                     crate::nodes::io_sinks::components::writable::WriteTarget::new(
                         x,
                         sinked_path_info_entry,
+                        open_token,
                     )
                 })
         }))

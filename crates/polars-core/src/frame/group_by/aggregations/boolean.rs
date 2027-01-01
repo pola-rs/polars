@@ -124,6 +124,19 @@ impl BooleanChunked {
     }
 }
 
+/// The number of valid and of true values in a slice of `arr`.
+fn count_valid_and_true(arr: &BooleanArray, first: IdxSize, len: IdxSize) -> (usize, usize) {
+    let mask = |bitmap| BitMask::from_bitmap(bitmap).sliced(first as usize, len as usize);
+    let values = mask(arr.values());
+    match arr.validity() {
+        None => (len as usize, values.set_bits()),
+        Some(validity) => {
+            let validity = mask(validity);
+            (validity.set_bits(), values.num_intersections_with(validity))
+        },
+    }
+}
+
 impl BooleanChunked {
     pub(crate) unsafe fn agg_min(&self, groups: &GroupsType) -> Series {
         // faster paths
@@ -160,15 +173,11 @@ impl BooleanChunked {
                 groups: groups_slice,
                 ..
             } => _agg_helper_slice_bool(groups_slice, |[first, len]| {
-                debug_assert!(len <= self.len() as IdxSize);
-                match len {
-                    0 => None,
-                    1 => self.get(first as usize),
-                    _ => {
-                        let arr_group = _slice_from_offsets(self, first, len);
-                        arr_group.min()
-                    },
+                if len == 1 {
+                    return arr.get(first as usize);
                 }
+                let (n_valid, n_true) = count_valid_and_true(arr, first, len);
+                (n_valid > 0).then_some(n_true == n_valid)
             }),
         }
     }
@@ -206,15 +215,11 @@ impl BooleanChunked {
                 groups: groups_slice,
                 ..
             } => _agg_helper_slice_bool(groups_slice, |[first, len]| {
-                debug_assert!(len <= self.len() as IdxSize);
-                match len {
-                    0 => None,
-                    1 => self.get(first as usize),
-                    _ => {
-                        let arr_group = _slice_from_offsets(self, first, len);
-                        arr_group.max()
-                    },
+                if len == 1 {
+                    return arr.get(first as usize);
                 }
+                let (n_valid, n_true) = count_valid_and_true(arr, first, len);
+                (n_valid > 0).then_some(n_true > 0)
             }),
         }
     }
@@ -297,7 +302,7 @@ impl BooleanChunked {
         }
     }
 
-    pub(crate) unsafe fn agg_sum(&self, groups: &GroupsType) -> Series {
+    pub(crate) unsafe fn agg_sum(&self, groups: &GroupsType) -> PolarsResult<Series> {
         self.cast_with_options(&IDX_DTYPE, CastOptions::Overflowing)
             .unwrap()
             .agg_sum(groups)

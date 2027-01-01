@@ -2,14 +2,22 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 use AsofStrategy::*;
+use polars_arrow::array::builder::ShareStrategy;
+use polars_arrow::array::{
+    Array, ArrayRef, BinaryViewArray, FixedSizeListArray, LargeUnionArray, ListArray, StructArray,
+    Utf8ViewArray,
+};
+use polars_arrow::bitmap::MutableBitmap;
+use polars_arrow::datatypes::PhysicalType;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::distributor_channel as dc;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::row_encode::_get_rows_encoded_ca;
 use polars_core::prelude::*;
-use polars_core::utils::{Container, accumulate_dataframes_vertical_unchecked};
+use polars_core::series::builder::SeriesBuilder;
+use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_defs::join::{AsOfOptions, AsofStrategy, JoinArgs, JoinType};
-use polars_ooc::RandomSpillContext;
+use polars_ooc::{RandomSpillContext, memory_manager};
 use polars_ops::frame::is_sorted::DataFrameIsSorted;
 use polars_ops::frame::{
     _asof_key_to_physical, _check_asof_columns, _finish_join, _join_asof_dispatch,
@@ -23,12 +31,16 @@ use crate::DEFAULT_DISTRIBUTOR_BUFFER_SIZE;
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
 use crate::metrics::NodeMetricsRegistry;
-use crate::morsel::{Morsel, MorselSeq, SourceToken};
+use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::nodes::ComputeNode;
 use crate::nodes::joins::utils::{
     JoinPayload, SpillFrameSearchBuffer, stop_and_take_pipe_contents,
 };
 use crate::pipe::{PortReceiver, PortSender, RecvPort, SendPort};
+
+/// Right rows a task reads from disk at once, as a multiple of the largest of the left rows and the
+/// ideal morsel size. It first narrows down a larger number of rows to those that match.
+const MAX_RIGHT_CHUNKS_IN_MEMORY: usize = 4;
 
 const ROW_ENCODED_COL_NAME: PlSmallStr = PlSmallStr::from_static("__PL_ASOF_JOIN_BY");
 
@@ -96,10 +108,10 @@ pub struct AsOfJoinNode {
     /// Buffer of the live range of right AsOf join rows.
     right_buffer: SpillFrameSearchBuffer,
     output_seq: MorselSeq,
-    // Slots to store the last non-null row of the previous morsel.
+    // Slots to store the last row with a key of the previous morsel.
     // Used to check that each side is sorted across morsel boundaries.
     last_non_null_row_left: Option<DataFrame>,
-    last_non_null_row_right: Option<DataFrame>,
+    last_row_right: Option<DataFrame>,
 }
 
 impl AsOfJoinNode {
@@ -116,7 +128,7 @@ impl AsOfJoinNode {
         by_nulls_last: Option<Vec<bool>>,
         args: JoinArgs,
         metrics: &NodeMetricsRegistry,
-    ) -> Self {
+    ) -> PolarsResult<Self> {
         let JoinType::AsOf(ref options) = args.how else {
             unreachable!();
         };
@@ -137,6 +149,14 @@ impl AsOfJoinNode {
         let left_key_dtype = left_input_schema.get(left_key_col).unwrap();
         let right_key_dtype = right_input_schema.get(right_key_col).unwrap();
         assert_eq!(left_key_dtype, right_key_dtype);
+        let empty_key = |dtype| _asof_key_to_physical(&Series::new_empty(PlSmallStr::EMPTY, dtype));
+        _check_asof_columns(
+            &empty_key(left_key_dtype)?,
+            &empty_key(right_key_dtype)?,
+            options.tolerance.is_some(),
+            false, // Sortedness is checked on the data
+            options.left_by.is_some(),
+        )?;
         let payloads = projected_output.map(|output| {
             JoinPayload::for_join(
                 &left_input_schema,
@@ -171,7 +191,7 @@ impl AsOfJoinNode {
             args,
             payloads,
         };
-        AsOfJoinNode {
+        Ok(AsOfJoinNode {
             params,
             state: AsOfJoinState::default(),
             left_buffer: Default::default(),
@@ -181,8 +201,8 @@ impl AsOfJoinNode {
             ),
             output_seq: Default::default(),
             last_non_null_row_left: None,
-            last_non_null_row_right: None,
-        }
+            last_row_right: None,
+        })
     }
 }
 
@@ -279,7 +299,7 @@ impl ComputeNode for AsOfJoinNode {
                 let right_buffer = &mut self.right_buffer;
                 let output_seq = &mut self.output_seq;
                 let last_non_null_row_left = &mut self.last_non_null_row_left;
-                let last_non_null_row_right = &mut self.last_non_null_row_right;
+                let last_row_right = &mut self.last_row_right;
                 join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                     distribute_work_task(
                         recv_left,
@@ -289,7 +309,7 @@ impl ComputeNode for AsOfJoinNode {
                         right_buffer,
                         output_seq,
                         last_non_null_row_left,
-                        last_non_null_row_right,
+                        last_row_right,
                         params,
                     )
                     .await
@@ -317,7 +337,7 @@ async fn distribute_work_task(
     right_buffer: &mut SpillFrameSearchBuffer,
     output_seq: &mut MorselSeq,
     last_non_null_row_left: &mut Option<DataFrame>,
-    last_non_null_row_right: &mut Option<DataFrame>,
+    last_row_right: &mut Option<DataFrame>,
     params: &AsOfJoinParams,
 ) -> PolarsResult<()> {
     let source_token = SourceToken::new();
@@ -372,7 +392,7 @@ async fn distribute_work_task(
             // If we need to check sortedness, we cannot prune the right side
             // yet, because the worker task still needs to check the internal
             // sortedness of this right chunk.
-            prune_right_side(&left_df, right_buffer, 0, last_non_null_row_right, params).await?;
+            prune_right_side(&left_df, right_buffer, 0, last_row_right, params).await?;
         }
         if distributor
             .send((left_df.clone(), right_buffer.clone(), *output_seq, st))
@@ -386,7 +406,7 @@ async fn distribute_work_task(
             &left_df,
             right_buffer,
             left_df.height().saturating_sub(1),
-            last_non_null_row_right,
+            last_row_right,
             params,
         )
         .await?;
@@ -404,19 +424,11 @@ fn check_left_continuity(
     }
 
     let key_col_name = params.left.key_col();
-    let sorted_by_cols = params.left_by().iter().chain([key_col_name]);
-    let sorted_by_descending = params.by_descending.iter().chain([&false]);
-    let sorted_by_nulls_last = params.by_nulls_last.iter().chain([&false]);
-    let project = df.select(sorted_by_cols.clone())?;
+    let sorted_by = SortedBy::new(params.left_by(), Some(key_col_name), params);
+    let project = df.select(sorted_by.columns.iter().cloned())?;
     let first_non_null_at = project.column(key_col_name)?.first_non_null();
     let first_non_null_row = first_non_null_at.map(|at| project.slice((at, 1)));
-    check_continuity(
-        last_non_null_row.clone(),
-        first_non_null_row,
-        sorted_by_cols,
-        sorted_by_descending,
-        sorted_by_nulls_last,
-    )?;
+    check_continuity(last_non_null_row.clone(), first_non_null_row, &sorted_by)?;
 
     // Store the last non-null row of this DataFrame for the next check.
     if let Some(pos) = project.column(key_col_name)?.last_non_null() {
@@ -425,67 +437,76 @@ fn check_left_continuity(
     Ok(())
 }
 
+/// Check that the first row of the buffer is in order with respect to the row before it,
+/// `last_row`, and set that to the last row before `split_at_idx`.
+///
+/// The order within the buffer is checked when it is joined.
 async fn check_right_continuity(
-    last_non_null_row: &mut Option<DataFrame>,
+    last_row: &mut Option<DataFrame>,
     dfsb: &SpillFrameSearchBuffer,
     split_at_idx: usize,
     params: &AsOfJoinParams,
 ) -> PolarsResult<()> {
-    let key_col_name = params.right.key_col();
-    let sorted_by_cols = params.right_by().iter().chain([key_col_name]);
-    let sorted_by_descending = params.by_descending.iter().chain([&false]);
-    let sorted_by_nulls_last = params.by_nulls_last.iter().chain([&false]);
-    let df = dfsb
-        .clone()
-        .into_df()
-        .await
-        .select(sorted_by_cols.clone())?;
-    let before_split = df.slice(Slice::head(split_at_idx));
-    let after_split = df.slice((split_at_idx, df.height() - split_at_idx));
-    let last_non_null = before_split.column(key_col_name)?.last_non_null();
-    let first_non_null = after_split.column(key_col_name)?.first_non_null();
-    let before_split_point_row = last_non_null
-        .map(|pos| before_split.slice((pos, 1)))
-        .or(last_non_null_row.clone());
-    let after_split_point_row = first_non_null.map(|pos| after_split.slice((pos, 1)));
-    check_continuity(
-        before_split_point_row.clone(),
-        after_split_point_row,
-        sorted_by_cols,
-        sorted_by_descending,
-        sorted_by_nulls_last,
-    )?;
-
-    // Store the last non-null row of this DataFrame for the next check.
-    *last_non_null_row = before_split_point_row;
-
+    if dfsb.is_empty() {
+        return Ok(());
+    }
+    let sorted_by = SortedBy::new(params.right_by(), Some(params.right.key_col()), params);
+    let row = async |idx| {
+        let df = dfsb.slice(idx, 1).into_df().await;
+        df.select(sorted_by.columns.iter().cloned())
+    };
+    if last_row.is_some() {
+        check_continuity(last_row.clone(), Some(row(0).await?), &sorted_by)?;
+    }
+    if split_at_idx > 0 {
+        *last_row = Some(row(split_at_idx - 1).await?);
+    }
     Ok(())
 }
 
-fn check_continuity<'a, IS, IB>(
+fn check_continuity(
     before_split_point_row: Option<DataFrame>,
     after_split_point_row: Option<DataFrame>,
-    sorted_by_cols: IS,
-    sorted_by_descending: IB,
-    sorted_by_nulls_last: IB,
-) -> PolarsResult<()>
-where
-    IS: Iterator<Item = &'a PlSmallStr> + Clone,
-    IB: Iterator<Item = &'a bool> + Clone,
-{
+    sorted_by: &SortedBy,
+) -> PolarsResult<()> {
     if let Some(before_split_point) = before_split_point_row
         && let Some(after_split_point) = after_split_point_row
+        && !sorted_by.is_sorted(&before_split_point.vstack(&after_split_point)?)?
     {
-        let across_split_point = before_split_point.vstack(&after_split_point)?;
-        if !across_split_point.is_sorted(
-            &sorted_by_cols.cloned().collect_vec(),
-            &sorted_by_descending.cloned().collect_vec(),
-            &sorted_by_nulls_last.cloned().collect_vec(),
-        )? {
-            return Err(not_sorted_err());
-        }
+        return Err(not_sorted_err());
     }
     Ok(())
+}
+
+/// The columns an input is sorted by, each of them once.
+struct SortedBy {
+    columns: Vec<PlSmallStr>,
+    descending: Vec<bool>,
+    nulls_last: Vec<bool>,
+}
+
+impl SortedBy {
+    fn new(by: &[PlSmallStr], on: Option<&PlSmallStr>, params: &AsOfJoinParams) -> Self {
+        let options = params.by_descending.iter().zip(&params.by_nulls_last);
+        let on = on.map(|on| (on, (&false, &false)));
+        let (mut columns, mut descending, mut nulls_last) = (Vec::new(), Vec::new(), Vec::new());
+        for (column, (column_descending, column_nulls_last)) in by.iter().zip(options).chain(on) {
+            if !columns.contains(column) {
+                columns.push(column.clone());
+                descending.push(*column_descending);
+                nulls_last.push(*column_nulls_last);
+            }
+        }
+        Self {
+            columns,
+            descending,
+            nulls_last,
+        }
+    }
+
+    fn is_sorted(&self, df: &DataFrame) -> PolarsResult<bool> {
+        df.is_sorted(&self.columns, &self.descending, &self.nulls_last)
+    }
 }
 
 /// Do we need more values on the right side before we can compute the AsOf join
@@ -495,100 +516,72 @@ async fn need_more_right_side(
     right: &SpillFrameSearchBuffer,
     params: &AsOfJoinParams,
 ) -> PolarsResult<bool> {
-    if left.height() == 0 {
+    let left_key = left.column(params.left.key_col())?;
+    // A null key never matches, so the rows after this one do not need the right side.
+    let Some(left_row_idx) = left_key.last_non_null() else {
         return Ok(false);
-    } else if right.height() == 0 {
+    };
+    if right.height() == 0 {
         return Ok(true);
     }
 
     let options = params.as_of_options();
 
-    let mut start = 0;
-    let mut end = right.height();
+    // Comparing with the last right row is enough in most cases. A search would unspill frames of
+    // the buffer for every right morsel.
+    let right_row_idx = right.height() - 1;
     let by_iter = Iterator::zip(params.left_by().iter(), params.right_by().iter());
     let reorder_iter = Iterator::zip(params.by_descending.iter(), params.by_nulls_last.iter());
     for ((left_by, right_by), (descending, nulls_last)) in Iterator::zip(by_iter, reorder_iter) {
         let left_by_col = left.column(left_by)?.as_materialized_series();
-        // SAFETY: We checked earlier that the dataframes are not empty
-        let left_last_group = unsafe { left_by_col.get_unchecked(left.height() - 1) };
-        let cmp =
-            move |a: &AnyValue<'_>, b: &AnyValue<'_>| reorder_cmp(a, b, *descending, *nulls_last);
-        start = right
-            .binary_search(|x| cmp(x, &left_last_group).is_ge(), right_by, start..end)
-            .await;
-        end = right
-            .binary_search(|x| cmp(x, &left_last_group).is_gt(), right_by, start..end)
-            .await;
-        if start >= right.height() {
-            return Ok(true);
-        } else if end < right.height() {
-            return Ok(false);
+        // SAFETY: The indices are of rows of `left` and `right`.
+        let left_group = unsafe { left_by_col.get_unchecked(left_row_idx) };
+        let right_group = unsafe { right.get_unchecked(right_by, right_row_idx).await };
+        match reorder_cmp(&right_group, &left_group, *descending, *nulls_last) {
+            Ordering::Less => return Ok(true),
+            Ordering::Equal => {},
+            Ordering::Greater => return Ok(false),
         }
     }
 
-    let left_key = left.column(params.left.key_col())?.as_materialized_series();
-    // SAFETY: We checked earlier that the dataframes are not empty
-    let left_last_val = unsafe { left_key.get_unchecked(left_key.len() - 1) };
-    let right_range_end = match (options.strategy, options.allow_eq) {
-        (Forward, true) | (Backward, false) => {
-            right
-                .binary_search(|x| *x >= left_last_val, params.right.key_col(), start..end)
-                .await
-        },
-        (Forward, false) | (Backward, true) => {
-            right
-                .binary_search(|x| *x > left_last_val, params.right.key_col(), start..end)
-                .await
-        },
-        (Nearest, _) => {
-            let first_greater = right
-                .binary_search(|x| *x > left_last_val, params.right.key_col(), start..end)
-                .await;
-            if first_greater >= right.height() {
-                return Ok(true);
-            }
-            // In the Nearest case, there may be a chunk of consecutive equal
-            // values following the match value on the left side.  In this case,
-            // the AsOf join is greedy and should until the *end* of that chunk.
-
-            // SAFETY: We just checked that first_greater is in bounds
-            let first_greater_val = unsafe {
-                right
-                    .get_unchecked(params.right.key_col(), first_greater)
-                    .await
-            };
-            right
-                .binary_search(
-                    |x| *x > first_greater_val,
-                    params.right.key_col(),
-                    first_greater..end,
-                )
-                .await
-        },
+    // SAFETY: The indices are of rows of `left` and `right`.
+    let left_val = unsafe { left_key.get_unchecked(left_row_idx) };
+    let key_col = params.right.key_col();
+    let right_val = unsafe { right.get_unchecked(key_col, right_row_idx).await };
+    let is_past_left = match (options.strategy, options.allow_eq) {
+        (Forward, true) | (Backward, false) => right_val >= left_val,
+        (Forward, false) | (Backward, true) | (Nearest, _) => right_val > left_val,
     };
-    Ok(right_range_end >= right.height())
-}
-
-/// Prune right-side rows that are no longer needed using a specific left row as the
-/// pruning reference point.
-async fn prune_right_side(
-    left: &DataFrame,
-    right: &mut SpillFrameSearchBuffer,
-    left_row_idx: usize,
-    last_non_null_row: &mut Option<DataFrame>,
-    params: &AsOfJoinParams,
-) -> PolarsResult<()> {
-    if left.height() == 0 || right.height() == 0 {
-        return Ok(());
+    if !is_past_left || options.strategy != Nearest {
+        return Ok(!is_past_left);
     }
 
+    // In the Nearest case, there may be a chunk of consecutive equal values following the match
+    // value on the left side.  In this case, the AsOf join is greedy and should search until the
+    // *end* of that chunk.
+    let (start, end) = find_right_group(left, left_row_idx, right, params).await?;
+    let first_greater = right
+        .binary_search(|x| *x > left_val, key_col, start..end)
+        .await;
+    // SAFETY: The last row of the group is greater.
+    let first_greater_val = unsafe { right.get_unchecked(key_col, first_greater).await };
+    Ok(first_greater_val >= right_val)
+}
+
+/// The range of the right rows in the same group as a left row.
+async fn find_right_group(
+    left: &DataFrame,
+    left_row_idx: usize,
+    right: &SpillFrameSearchBuffer,
+    params: &AsOfJoinParams,
+) -> PolarsResult<(usize, usize)> {
     let mut start = 0;
     let mut end = right.height();
     let by_iter = Iterator::zip(params.left_by().iter(), params.right_by().iter());
     let reorder_iter = Iterator::zip(params.by_descending.iter(), params.by_nulls_last.iter());
     for ((left_by, right_by), (descending, nulls_last)) in Iterator::zip(by_iter, reorder_iter) {
         let left_by_col = left.column(left_by)?.as_materialized_series();
-        // SAFETY: We checked earlier that the dataframes are not empty
+        // SAFETY: The callers pass the index of a row of `left`.
         let group_val = unsafe { left_by_col.get_unchecked(left_row_idx) };
         let cmp =
             move |a: &AnyValue<'_>, b: &AnyValue<'_>| reorder_cmp(a, b, *descending, *nulls_last);
@@ -599,19 +592,44 @@ async fn prune_right_side(
             .binary_search(|x| cmp(x, &group_val).is_gt(), right_by, start..end)
             .await;
     }
+    Ok((start, end))
+}
 
+/// Prune right-side rows that are no longer needed using a specific left row as the
+/// pruning reference point.
+async fn prune_right_side(
+    left: &DataFrame,
+    right: &mut SpillFrameSearchBuffer,
+    left_row_idx: usize,
+    last_row: &mut Option<DataFrame>,
+    params: &AsOfJoinParams,
+) -> PolarsResult<()> {
+    if left.height() == 0 || right.height() == 0 {
+        return Ok(());
+    }
+
+    let (start, end) = find_right_group(left, left_row_idx, right, params).await?;
     let left_key = left.column(params.left.key_col())?.as_materialized_series();
     // SAFETY: We checked earlier that the dataframes are not empty
     let key_val = unsafe { left_key.get_unchecked(left_row_idx) };
-    let mut right_range_start = right
-        .binary_search(|x| *x >= key_val, params.right.key_col(), start..end)
-        .await;
-    if matches!(params.as_of_options().strategy, Backward | Nearest) {
+    let options = params.as_of_options();
+    let looks_back = matches!(options.strategy, Backward | Nearest);
+    // Of the rows before this one, only the last can still match.
+    let mut right_range_start = if looks_back == options.allow_eq {
+        right
+            .binary_search(|x| *x > key_val, params.right.key_col(), start..end)
+            .await
+    } else {
+        right
+            .binary_search(|x| *x >= key_val, params.right.key_col(), start..end)
+            .await
+    };
+    if looks_back {
         right_range_start = right_range_start.saturating_sub(1).max(start);
     }
 
     if params.as_of_options().check_sortedness {
-        check_right_continuity(last_non_null_row, right, right_range_start, params).await?;
+        check_right_continuity(last_row, right, right_range_start, params).await?;
     }
     right.split_at(right_range_start);
     Ok(())
@@ -760,15 +778,11 @@ fn select_payloads(
         right_df.drop_in_place(col)?;
     }
 
-    // Only return one set of group columns in the result.
-    for col in params.right_by() {
-        right_df.drop_in_place(col)?;
-    }
-
-    // Coalesce the key column.
-    if params.args.should_coalesce() && params.left.on == params.right.on {
-        right_df.drop_in_place(&params.right.on)?;
-    }
+    // Only return one set of group columns in the result, and coalesce the key column. The key can
+    // be a group column too.
+    let coalesces_key = params.args.should_coalesce() && params.left.on == params.right.on;
+    let key = coalesces_key.then_some(&params.right.on);
+    *right_df = right_df.drop_many(params.right_by().iter().chain(key).cloned());
     Ok(())
 }
 
@@ -785,71 +799,37 @@ fn finish_join(
     }
 }
 
-/// Calls `_join_asof` on a left/right pair and cleans up the output via
-/// [`finalize_output`].
-fn join_asof_ungrouped(
-    mut left_df: DataFrame,
-    mut right_df: DataFrame,
-    left_key: &Series,
-    right_key: &Series,
-    options: &AsOfOptions,
-    params: &AsOfJoinParams,
-) -> PolarsResult<DataFrame> {
-    _check_asof_columns(
-        left_key,
-        right_key,
-        options.tolerance.is_some(),
-        false, // Sortedness is already checked
-        false,
-    )?;
-
-    let take_idx = _join_asof_dispatch(
-        left_key,
-        right_key,
-        options.strategy,
-        options.tolerance.clone().map(Scalar::into_value),
-        options.allow_eq,
-    )?;
-    select_payloads(&mut left_df, &mut right_df, params)?;
-    // SAFETY: _join_asof_dispatch only returns in-bounds indices.
-    let right_df = unsafe { right_df.take_unchecked(&take_idx) };
-    finish_join(left_df, right_df, params)
+fn key_to_physical(df: &DataFrame, side: &AsOfJoinSideParams) -> PolarsResult<Column> {
+    let key = df.column(side.key_col())?.as_materialized_series();
+    Ok(Column::from(_asof_key_to_physical(key)?))
 }
 
-async fn compute_asof_join(
-    mut left_df: DataFrame,
-    right_dfsb: SpillFrameSearchBuffer,
+/// Calls `f` for every run of left rows in the same group, in order, with the offset and length of
+/// the right rows in that group, and the right row in that range that each left row matches.
+fn for_each_group_match(
+    left_df: &DataFrame,
+    right_df: &DataFrame,
+    tolerance: Option<&Scalar>,
     params: &AsOfJoinParams,
     left_lengths: &mut ScratchVec<IdxSize>,
     right_lengths: &mut ScratchVec<IdxSize>,
-) -> PolarsResult<DataFrame> {
-    let mut right_df = right_dfsb.into_df().await;
+    mut f: impl FnMut(usize, usize, IdxCa) -> PolarsResult<()>,
+) -> PolarsResult<()> {
     let options = params.as_of_options();
-    let left_key = Column::from(_asof_key_to_physical(
-        left_df
-            .column(params.left.key_col())?
-            .as_materialized_series(),
-    )?);
-    let right_key = Column::from(_asof_key_to_physical(
-        right_df
-            .column(params.right.key_col())?
-            .as_materialized_series(),
-    )?);
-
-    if params.as_of_options().check_sortedness {
-        check_df_sorted(&left_df, params.left_by(), params.left.key_col(), params)?;
-        check_df_sorted(&right_df, params.right_by(), params.right.key_col(), params)?;
-    }
-
-    if params.left_by().is_empty() {
-        return join_asof_ungrouped(
-            left_df,
-            right_df,
+    let left_key = key_to_physical(left_df, &params.left)?;
+    let right_key = key_to_physical(right_df, &params.right)?;
+    // Dispatch also validates the matching strategy and tolerance.
+    let dispatch = |left_key: &Column, right_key: &Column| {
+        _join_asof_dispatch(
             left_key.as_materialized_series(),
             right_key.as_materialized_series(),
-            options,
-            params,
-        );
+            options.strategy,
+            tolerance.cloned().map(Scalar::into_value),
+            options.allow_eq,
+        )
+    };
+    if params.left_by().is_empty() {
+        return f(0, right_df.height(), dispatch(&left_key, &right_key)?);
     }
 
     // `_join_asof_dispatch` ignores tolerance on string/binary keys.
@@ -861,23 +841,15 @@ async fn compute_asof_join(
         true,
     )?;
 
-    let left_groups = ByGroups::find_groups(&left_df, params.left_by(), left_lengths, params)?;
-    let right_groups = ByGroups::find_groups(&right_df, params.right_by(), right_lengths, params)?;
+    let left_groups = ByGroups::find_groups(left_df, params.left_by(), left_lengths, params)?;
+    let right_groups = ByGroups::find_groups(right_df, params.right_by(), right_lengths, params)?;
     let cmp_at = |left_idx, right_idx| unsafe {
         ByGroups::cmp_at(&left_groups, left_idx, &right_groups, right_idx, params)
     };
-    let left_groups_iter = left_groups.iter_groups();
     let mut right_groups_iter = right_groups.iter_groups();
     let mut right_group = right_groups_iter.next();
 
-    select_payloads(&mut left_df, &mut right_df, params)?;
-
-    let gather_right = right_df.width() > 0;
-    let mut out_right = Vec::new();
-    if gather_right {
-        out_right.reserve_exact(left_groups.run_lengths.len());
-    }
-    for (left_start, left_group_len) in left_groups_iter {
+    for (left_start, left_group_len) in left_groups.iter_groups() {
         let right_chunk_len =
             // SAFETY: the iterator results will be in-bounds.
             if unsafe { left_groups.is_null_at(left_start) }  {
@@ -905,34 +877,185 @@ async fn compute_asof_join(
             };
 
         let right_start = right_group.map_or(0, |(start, _len)| start);
-        let group_left_key = left_key.slice((left_start, left_group_len));
-        let group_right_key = right_key.slice((right_start, right_chunk_len));
-
-        // Dispatch also validates the matching strategy and tolerance.
-        let take_idx = _join_asof_dispatch(
-            group_left_key.as_materialized_series(),
-            group_right_key.as_materialized_series(),
-            options.strategy,
-            options.tolerance.clone().map(Scalar::into_value),
-            options.allow_eq,
+        let take_idx = dispatch(
+            &left_key.slice((left_start, left_group_len)),
+            &right_key.slice((right_start, right_chunk_len)),
         )?;
+        f(right_start, right_chunk_len, take_idx)?;
+    }
+    Ok(())
+}
 
-        if gather_right {
-            out_right.push(
-                right_df
-                    .slice((right_start, right_chunk_len))
-                    .take(&take_idx)?,
-            );
+/// The bytes of the strings and binaries in `array`, and of the buffers that they are in.
+fn string_bytes(array: &dyn Array) -> (usize, usize) {
+    let sum = |values: &[ArrayRef]| {
+        values
+            .iter()
+            .map(|values| string_bytes(values.as_ref()))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    };
+    let array_any = array.as_any();
+    match array.dtype().to_physical_type() {
+        PhysicalType::Utf8View => {
+            let array = array_any.downcast_ref::<Utf8ViewArray>().unwrap();
+            (array.total_bytes_len(), array.total_buffer_len())
+        },
+        PhysicalType::BinaryView => {
+            let array = array_any.downcast_ref::<BinaryViewArray>().unwrap();
+            (array.total_bytes_len(), array.total_buffer_len())
+        },
+        PhysicalType::Struct => sum(array_any.downcast_ref::<StructArray>().unwrap().values()),
+        PhysicalType::LargeUnion => sum(array_any
+            .downcast_ref::<LargeUnionArray>()
+            .unwrap()
+            .fields()),
+        PhysicalType::LargeList => {
+            let array = array_any.downcast_ref::<ListArray<i64>>().unwrap();
+            string_bytes(array.values().as_ref())
+        },
+        PhysicalType::FixedSizeList => {
+            let array = array_any.downcast_ref::<FixedSizeListArray>().unwrap();
+            string_bytes(array.values().as_ref())
+        },
+        _ => (0, 0),
+    }
+}
+
+/// Copies the strings and binaries out of buffers that are larger than they are.
+fn compact_strings(series: &Series) -> PolarsResult<Series> {
+    if let Some(ca) = series.try_struct() {
+        return Ok(ca.try_apply_fields(compact_strings)?.into_series());
+    }
+    let is_compact = series.chunks().iter().all(|array| {
+        let (bytes, buffer_bytes) = string_bytes(array.as_ref());
+        bytes >= buffer_bytes
+    });
+    if is_compact {
+        return Ok(series.clone());
+    }
+    let mut builder = SeriesBuilder::new(series.dtype().clone());
+    builder.reserve(series.len());
+    builder.extend(series, ShareStrategy::Never);
+    Ok(builder.freeze(series.name().clone()))
+}
+
+/// The right rows that match a left row, ignoring the tolerance.
+///
+/// Only `chunk_size` rows and the matches among the rows before them are in memory at a time.
+async fn collect_matches(
+    left_df: &DataFrame,
+    right_dfsb: SpillFrameSearchBuffer,
+    chunk_size: usize,
+    params: &AsOfJoinParams,
+    left_lengths: &mut ScratchVec<IdxSize>,
+    right_lengths: &mut ScratchVec<IdxSize>,
+) -> PolarsResult<DataFrame> {
+    let mut matches = right_dfsb.empty_clone().into_df().await;
+    let mut last_row = None;
+    for offset in (0..right_dfsb.height()).step_by(chunk_size) {
+        let chunk = right_dfsb.slice(offset, chunk_size);
+        if params.as_of_options().check_sortedness {
+            check_right_continuity(&mut last_row, &chunk, chunk.height(), params).await?;
         }
+        let chunk = chunk.into_df().await;
+        if params.as_of_options().check_sortedness {
+            check_df_sorted(&chunk, params.right_by(), params.right.key_col(), params)?;
+        }
+
+        matches.vstack_mut_owned(chunk)?;
+        matches.rechunk_mut();
+        let mut is_match = MutableBitmap::from_len_zeroed(matches.height());
+        for_each_group_match(
+            left_df,
+            &matches,
+            None,
+            params,
+            left_lengths,
+            right_lengths,
+            |right_start, _, take_idx| {
+                for idx in take_idx.iter().flatten() {
+                    is_match.set(right_start + idx as usize, true);
+                }
+                Ok(())
+            },
+        )?;
+        let is_match = is_match.freeze();
+        let match_idx: Vec<_> = is_match.true_idx_iter().map(|i| i as IdxSize).collect();
+        // SAFETY: The indices are in bounds.
+        matches = unsafe { matches.take_slice_unchecked(&match_idx) };
+        // The other rows are not needed anymore.
+        for column in unsafe { matches.columns_mut_retain_schema() } {
+            *column = compact_strings(column.as_materialized_series())?.into();
+        }
+        memory_manager().spill().await;
+    }
+    Ok(matches)
+}
+
+async fn compute_asof_join(
+    mut left_df: DataFrame,
+    right_dfsb: SpillFrameSearchBuffer,
+    params: &AsOfJoinParams,
+    left_lengths: &mut ScratchVec<IdxSize>,
+    right_lengths: &mut ScratchVec<IdxSize>,
+) -> PolarsResult<DataFrame> {
+    let check_sortedness = params.as_of_options().check_sortedness;
+    if check_sortedness {
+        check_df_sorted(&left_df, params.left_by(), params.left.key_col(), params)?;
     }
 
-    if !gather_right {
-        let out_right = DataFrame::empty_with_height(left_df.height());
-        return finish_join(left_df, out_right, params);
-    }
-    let initial = DataFrame::empty_with_arc_schema(right_df.schema().clone());
-    let out_right =
-        accumulate_dataframes_vertical_unchecked([initial].into_iter().chain(out_right));
+    let chunk_size = left_df.height().max(get_ideal_morsel_size());
+    let right_df = if right_dfsb.height() > MAX_RIGHT_CHUNKS_IN_MEMORY * chunk_size
+        && right_dfsb.has_spilled_frames()
+    {
+        collect_matches(
+            &left_df,
+            right_dfsb,
+            chunk_size,
+            params,
+            left_lengths,
+            right_lengths,
+        )
+        .await?
+    } else {
+        let right_df = right_dfsb.into_df().await;
+        if check_sortedness {
+            check_df_sorted(&right_df, params.right_by(), params.right.key_col(), params)?;
+        }
+        right_df
+    };
+
+    let mut left_payload = left_df.clone();
+    let mut right_payload = right_df.clone();
+    select_payloads(&mut left_payload, &mut right_payload, params)?;
+
+    let gather_right = right_payload.width() > 0;
+    let mut out_right = vec![DataFrame::empty_with_arc_schema(
+        right_payload.schema().clone(),
+    )];
+    for_each_group_match(
+        &left_df,
+        &right_df,
+        params.as_of_options().tolerance.as_ref(),
+        params,
+        left_lengths,
+        right_lengths,
+        |right_start, right_len, take_idx| {
+            if gather_right {
+                let group = right_payload.slice((right_start, right_len));
+                // SAFETY: The matches are in bounds of the group.
+                out_right.push(unsafe { group.take_unchecked(&take_idx) });
+            }
+            Ok(())
+        },
+    )?;
+    left_df = left_payload;
+
+    let out_right = if gather_right {
+        accumulate_dataframes_vertical_unchecked(out_right)
+    } else {
+        DataFrame::empty_with_height(left_df.height())
+    };
     finish_join(left_df, out_right, params)
 }
 
@@ -942,14 +1065,17 @@ fn check_df_sorted(
     on: &PlSmallStr,
     params: &AsOfJoinParams,
 ) -> PolarsResult<()> {
-    let sorted_by_cols = by.iter().chain([on]);
-    let sorted_by_descending = params.by_descending.iter().chain([&false]);
-    let sorted_by_nulls_last = params.by_nulls_last.iter().chain([&false]);
-    if !dataframe.is_sorted(
-        &sorted_by_cols.cloned().collect_vec(),
-        &sorted_by_descending.cloned().collect_vec(),
-        &sorted_by_nulls_last.cloned().collect_vec(),
-    )? {
+    let sorted_by = SortedBy::new(by, Some(on), params);
+    let key = dataframe.column(on)?;
+    let is_sorted = if key.null_count() == 0 || by.is_empty() {
+        sorted_by.is_sorted(dataframe)?
+    } else {
+        // A null key can be anywhere in its group.
+        let project = dataframe.select(sorted_by.columns.iter().cloned())?;
+        SortedBy::new(by, None, params).is_sorted(&project)?
+            && sorted_by.is_sorted(&project.filter(&key.is_not_null())?)?
+    };
+    if !is_sorted {
         return Err(not_sorted_err());
     }
     Ok(())

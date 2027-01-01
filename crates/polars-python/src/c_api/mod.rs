@@ -332,6 +332,23 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
             .get_type::<crate::io::delta_plugin::_DeltaMalformedTableError>(),
     )
     .unwrap();
+    #[cfg(feature = "cloud")]
+    {
+        use crate::io::delta_plugin::{
+            _DeltaPluginUnavailableError, _DeltaUnsupportedError, PyDeltaDeletionVectorReader,
+        };
+        m.add_class::<PyDeltaDeletionVectorReader>().unwrap();
+        m.add(
+            "_DeltaPluginUnavailableError",
+            m.py().get_type::<_DeltaPluginUnavailableError>(),
+        )
+        .unwrap();
+        m.add(
+            "_DeltaUnsupportedError",
+            m.py().get_type::<_DeltaUnsupportedError>(),
+        )
+        .unwrap();
+    }
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_wrapped(wrap_pyfunction!(
         crate::io::iceberg_plugin::_iceberg_plugin_scan
@@ -349,6 +366,9 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_class::<crate::io::iceberg_plugin::PyIcebergMetadataFileCache>()
+        .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_class::<crate::io::iceberg_plugin::PyIcebergCatalogTable>()
         .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_class::<crate::io::iceberg_plugin::PyIcebergTable>()

@@ -27,7 +27,7 @@ where
 
 /// Determine the supertype of the data types of a collection of values, using the
 /// finest time unit(s) so that mixed-unit values can be represented without loss.
-pub(crate) fn values_dtypes_to_supertype(dtypes: &PlIndexSet<DataType>) -> PolarsResult<DataType> {
+pub fn values_dtypes_to_supertype(dtypes: &PlIndexSet<DataType>) -> PolarsResult<DataType> {
     let mut supertype = dtypes_to_supertype(dtypes)?;
     supertype.merge_finest_time_units_from(dtypes);
     Ok(supertype)

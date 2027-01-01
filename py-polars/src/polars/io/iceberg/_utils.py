@@ -102,6 +102,14 @@ def _new_pyiceberg_scan(
 
     scan: Any
 
+    # PyIceberg bug: it reads the current snapshot for snapshot ID 0.
+    if snapshot_id == 0:
+        msg = (
+            "iceberg: snapshot ID 0 cannot be read with PyIceberg, which reads the "
+            "current snapshot for it"
+        )
+        raise ValueError(msg)
+
     if from_snapshot_id_exclusive is None and to_snapshot_id_inclusive is None:
         scan = tbl.scan(
             snapshot_id=snapshot_id,

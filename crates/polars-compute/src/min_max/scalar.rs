@@ -1,10 +1,11 @@
 use polars_arrow::array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, PrimitiveArray, Utf8Array, Utf8ViewArray,
 };
+use polars_arrow::bitmap::bitmask::BitMask;
 use polars_arrow::types::{NativeType, Offset};
 use polars_utils::min_max::MinMax;
 
-use super::MinMaxKernel;
+use super::{MinMaxKernel, MinMaxValues};
 
 fn min_max_ignore_nan<T: NativeType>((cur_min, cur_max): (T, T), (min, max): (T, T)) -> (T, T) {
     (
@@ -41,6 +42,31 @@ where
         v.values_iter().copied().map(|v| (v, v)).reduce(f)
     } else {
         v.non_null_values_iter().map(|v| (v, v)).reduce(f)
+    }
+}
+
+/// Reduces the values that are set in `validity`.
+#[inline]
+pub(super) fn reduce_valid<T: Copy>(
+    values: &[T],
+    validity: Option<BitMask<'_>>,
+    f: impl Fn(T, T) -> T,
+) -> Option<T> {
+    match validity {
+        None => values.iter().copied().reduce(f),
+        Some(validity) => validity.true_idx_iter().map(|i| values[i]).reduce(f),
+    }
+}
+
+impl<T: NativeType + MinMax + super::NotSimdPrimitive> MinMaxValues for T {
+    #[inline]
+    fn min_ignore_nan_values(values: &[Self], validity: Option<BitMask<'_>>) -> Option<Self> {
+        reduce_valid(values, validity, MinMax::min_ignore_nan)
+    }
+
+    #[inline]
+    fn max_ignore_nan_values(values: &[Self], validity: Option<BitMask<'_>>) -> Option<Self> {
+        reduce_valid(values, validity, MinMax::max_ignore_nan)
     }
 }
 

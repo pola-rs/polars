@@ -4,9 +4,10 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use polars_arrow::trusted_len::TrustMyLength;
-use polars_compute::approx_quantile::{ApproxQuantileMethod, FinalizedSketch, Sketch};
-use polars_core::with_match_physical_numeric_polars_type;
-use polars_ops::series::{sketch_dtype, sketch_repr, sketches_to_series};
+use polars_compute::approx_quantile::{
+    ApproxQuantileMethod, FinalizedSketch, ItemOrder, Keys, Sketch, SketchItem,
+};
+use polars_ops::series::{sketch_dtype, sketch_order, sketch_repr, sketches_to_series};
 use polars_utils::pl_serialize;
 use polars_utils::total_ord::TotalOrd;
 
@@ -18,9 +19,19 @@ macro_rules! with_match_sketch_item {
     ($dtype:expr, | $T:ident, $B:ident | $body:expr) => {{
         let dtype: &DataType = $dtype;
         match sketch_dtype(dtype) {
-            DataType::Boolean => {
-                type $T = BooleanType;
-                type $B = bool;
+            DataType::UInt32 => {
+                type $T = UInt32Type;
+                type $B = u32;
+                $body
+            },
+            DataType::UInt64 => {
+                type $T = UInt64Type;
+                type $B = u64;
+                $body
+            },
+            DataType::UInt128 => {
+                type $T = UInt128Type;
+                type $B = u128;
                 $body
             },
             DataType::String => {
@@ -37,13 +48,6 @@ macro_rules! with_match_sketch_item {
                 type $T = BinaryOffsetType;
                 type $B = [u8];
                 $body
-            },
-            physical if physical.is_primitive_numeric() => {
-                with_match_physical_numeric_polars_type!(physical, |$P| {
-                    type $T = $P;
-                    type $B = <$P as PolarsNumericType>::Native;
-                    $body
-                })
             },
             _ => {
                 polars_bail!(InvalidOperation: "`approx_quantile` operation not supported for dtype `{dtype}`")
@@ -102,6 +106,7 @@ fn new_sketch_reduction(
             failure_probability,
             finalize,
             is_single_group,
+            sketch_order(&dtype),
         );
         Box::new(VecGroupedReduction::new(dtype.clone(), reducer))
     }))
@@ -125,6 +130,7 @@ where
     template: Sketch<B::Owned>,
     /// Output finalized sketches rather than ingesting states.
     finalize: bool,
+    order: ItemOrder,
     dtype: PhantomData<T>,
 }
 
@@ -138,6 +144,7 @@ where
         failure_probability: f64,
         finalize: bool,
         is_single_group: bool,
+        order: ItemOrder,
     ) -> Self {
         let mut template = Sketch::new(&method, error, failure_probability);
         if is_single_group {
@@ -146,6 +153,7 @@ where
         Self {
             template,
             finalize,
+            order,
             dtype: PhantomData,
         }
     }
@@ -159,6 +167,7 @@ where
         Self {
             template: self.template.clone(),
             finalize: self.finalize,
+            order: self.order,
             dtype: PhantomData,
         }
     }
@@ -169,7 +178,7 @@ where
     T: PolarsPhysicalType,
     B: ToOwned + ?Sized + 'static,
     B::Owned: fmt::Debug + Clone + TotalOrd + Send + Sync + serde::Serialize + 'static,
-    for<'a> T::Physical<'a>: Borrow<B>,
+    for<'a> T::Physical<'a>: Borrow<B> + SketchItem,
     for<'a> <T::Array as StaticArray>::ValueIterT<'a>: ExactSizeIterator + Clone,
 {
     type Dtype = T;
@@ -191,7 +200,7 @@ where
     #[inline(always)]
     fn reduce_one(&self, a: &mut Self::Value, b: Option<T::Physical<'_>>, _seq_id: u64) {
         if let Some(b) = b {
-            a.update::<B>(std::iter::once(b));
+            a.update::<B>(std::iter::once(b.to_key(self.order)));
         }
     }
 
@@ -200,9 +209,10 @@ where
             if arr.has_nulls() {
                 let num_values = arr.len() - arr.null_count();
                 // SAFETY: `flatten` yields exactly the non-null values.
-                v.update::<B>(unsafe { TrustMyLength::new(arr.iter().flatten(), num_values) });
+                let values = unsafe { TrustMyLength::new(arr.iter().flatten(), num_values) };
+                v.update::<B>(Keys::new(values, self.order));
             } else {
-                v.update::<B>(arr.values_iter());
+                v.update::<B>(Keys::new(arr.values_iter(), self.order));
             }
         }
     }
