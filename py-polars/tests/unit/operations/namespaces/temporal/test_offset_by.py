@@ -230,3 +230,25 @@ def test_offset_by_non_existent_intermediate_21604(
     result = s.dt.offset_by(by)
     expected_s = pl.Series([expected]).dt.replace_time_zone("Europe/Vienna")
     assert_series_equal(result, expected_s)
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    ("edge", "by"),
+    [
+        (datetime(2262, 4, 11), "1d"),
+        (datetime(1677, 9, 22), "-1d"),
+    ],
+)
+def test_offset_by_overflow_sortedness_30111(
+    edge: datetime, by: str, descending: bool
+) -> None:
+    s = pl.Series([datetime(2000, 1, 1), edge], dtype=pl.Datetime("ns"))
+    out = s.sort(descending=descending).dt.offset_by(by)
+
+    expected = pl.Series(out.to_list(), dtype=out.dtype)
+
+    assert not out.flags["SORTED_ASC"]
+    assert not out.flags["SORTED_DESC"]
+    assert out.max() == expected.max()
+    assert out.min() == expected.min()

@@ -8,6 +8,7 @@ fn apply_offsets_to_datetime(
     datetime: &Logical<DatetimeType, Int64Type>,
     offsets: &StringChunked,
     time_zone: Option<&Tz>,
+    preserve_sortedness: &mut bool,
 ) -> PolarsResult<Int64Chunked> {
     match offsets.len() {
         1 => match offsets.get(0) {
@@ -18,6 +19,15 @@ fn apply_offsets_to_datetime(
                     let mut duration = offset.duration(datetime.time_unit());
                     if offset.negative() {
                         duration = -duration;
+                    }
+                    if *preserve_sortedness && duration != 0 {
+                        let bound = if duration > 0 {
+                            datetime.phys.max()
+                        } else {
+                            datetime.phys.min()
+                        };
+                        *preserve_sortedness =
+                            bound.is_none_or(|v| v.checked_add(duration).is_some());
                     }
                     Ok(datetime.phys.clone().wrapping_add_scalar(duration))
                 } else {
@@ -55,17 +65,17 @@ pub fn impl_offset_by(ts: &Series, offsets: &Series) -> PolarsResult<Series> {
 
     // Sortedness may not be preserved for non-constant durations,
     // see https://github.com/pola-rs/polars/issues/19608 for a counterexample.
-    // Constant durations (e.g. 2 hours) always preserve sortedness.
+    // Constant durations preserve sortedness unless the addition overflows.
     let tz = match dtype {
         DataType::Date => None,
         DataType::Datetime(_, tz) => tz.clone(),
         _ => polars_bail!(InvalidOperation: "expected Date or Datetime, got {dtype}"),
     };
-    let preserve_sortedness = match offsets.len() {
+    let mut preserve_sortedness = match offsets.len() {
         1 => match offsets.get(0) {
             Some(offset) => {
                 let offset = Duration::try_parse(offset)?;
-                offset.is_constant_duration(tz.as_ref())
+                ts.is_sorted_flag() != IsSorted::Not && offset.is_constant_duration(tz.as_ref())
             },
             None => false,
         },
@@ -78,7 +88,7 @@ pub fn impl_offset_by(ts: &Series, offsets: &Series) -> PolarsResult<Series> {
                 .cast(&DataType::Datetime(TimeUnit::Microseconds, None))
                 .unwrap();
             let datetime = ts.datetime().unwrap();
-            let out = apply_offsets_to_datetime(datetime, offsets, None)?;
+            let out = apply_offsets_to_datetime(datetime, offsets, None, &mut preserve_sortedness)?;
             out.cast(&DataType::Datetime(TimeUnit::Microseconds, None))
                 .unwrap()
                 .cast(&DataType::Date)
@@ -88,10 +98,13 @@ pub fn impl_offset_by(ts: &Series, offsets: &Series) -> PolarsResult<Series> {
 
             let out = match tz {
                 #[cfg(feature = "timezones")]
-                Some(tz) => {
-                    apply_offsets_to_datetime(datetime, offsets, tz.parse::<Tz>().ok().as_ref())?
-                },
-                _ => apply_offsets_to_datetime(datetime, offsets, None)?,
+                Some(tz) => apply_offsets_to_datetime(
+                    datetime,
+                    offsets,
+                    tz.parse::<Tz>().ok().as_ref(),
+                    &mut preserve_sortedness,
+                )?,
+                _ => apply_offsets_to_datetime(datetime, offsets, None, &mut preserve_sortedness)?,
             };
             out.cast(&DataType::Datetime(*tu, tz.clone()))
         },
