@@ -598,11 +598,9 @@ fn trunc_arith(
     })))
 }
 
-/// SQL `*` and `/` of exact numerics (decimal or integer, at least one decimal), instead of
-/// the `max(s1, s2)` scale of the expression API. `*` keeps scale `s1 + s2` as the SQL standard
-/// requires. `/` uses Snowflake's scale `max(s1, min(s1 + 6, 12))`, which depends only on the
-/// scales, since Polars widens most decimal results to precision 38. `None` for ordinary
-/// arithmetic.
+/// SQL `*` and `/` of exact numerics (decimal or integer, at least one decimal), with the
+/// scale of [`DecimalArithOp::sql_scale`] instead of the `max(s1, s2)` of the expression API.
+/// `None` for ordinary arithmetic.
 fn decimal_arith(
     op: SqlBinaryOp,
     e: &[ExprIR],
@@ -610,35 +608,26 @@ fn decimal_arith(
 ) -> PolarsResult<Option<IRFunctionExpr>> {
     #[cfg(feature = "dtype-decimal")]
     {
-        let exact_scale = |dt: &DataType| match dt {
-            DataType::Decimal(_, s) => Some((*s, true)),
-            dt if dt.is_integer() || matches!(dt, DataType::Unknown(UnknownKind::Int(_))) => {
-                Some((0, false))
-            },
+        let max_prec = polars_compute::decimal::DEC128_MAX_PREC;
+        let prec_scale = |dt: &DataType| match dt {
+            DataType::Decimal(p, s) => Some((*p, *s)),
+            dt if dt.is_integer() => Some((max_prec, 0)),
             _ => None,
         };
-        let left = exact_scale(e[0].dtype(ctx.schema, ctx.arena)?);
-        let right = exact_scale(e[1].dtype(ctx.schema, ctx.arena)?);
-        let (Some((s1, dec1)), Some((s2, dec2))) = (left, right) else {
-            return Ok(None);
-        };
-        if !(dec1 || dec2) {
+        let left = e[0].dtype(ctx.schema, ctx.arena)?;
+        let right = e[1].dtype(ctx.schema, ctx.arena)?;
+        if !(left.is_decimal() || right.is_decimal()) {
             return Ok(None);
         }
-        let max_prec = polars_compute::decimal::DEC128_MAX_PREC;
-        let (op, scale) = match op {
-            SqlBinaryOp::Mul => {
-                let scale = s1 + s2;
-                polars_ensure!(
-                    scale <= max_prec,
-                    InvalidOperation: "numeric value out of range: multiplication result scale {} exceeds {}",
-                    scale, max_prec
-                );
-                (DecimalArithOp::Mul, scale)
-            },
-            SqlBinaryOp::Div => (DecimalArithOp::Div, s1.max((s1 + 6).min(12))),
+        let (Some(left), Some(right)) = (prec_scale(left), prec_scale(right)) else {
+            return Ok(None);
+        };
+        let op = match op {
+            SqlBinaryOp::Mul => DecimalArithOp::Mul,
+            SqlBinaryOp::Div => DecimalArithOp::Div,
             _ => unreachable!(),
         };
+        let scale = op.sql_scale(left, right);
         Ok(Some(IRFunctionExpr::DecimalArith { op, scale }))
     }
     #[cfg(not(feature = "dtype-decimal"))]

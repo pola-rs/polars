@@ -455,7 +455,7 @@ def test_literal_arithmetic_folds_exactly(expr: str) -> None:
     ],
 )
 def test_literal_arithmetic_folding_overflow(expr: str) -> None:
-    # folding raises where the same decimal arithmetic on columns would
+    # folding does not round, unlike decimal arithmetic on columns
     with pytest.raises(SQLInterfaceError, match="numeric value out of range"):
         pl.sql(f"SELECT {expr} AS x", eager=True)
 
@@ -468,9 +468,9 @@ def test_literal_arithmetic_folding_overflow(expr: str) -> None:
         # eligible children fold even when the parent cannot
         ("0.1 + 0.2 + a", D("1.3"), pl.Decimal(38, 1)),
         ("0.1 + 0.2 = 0.3", True, pl.Boolean),
-        # division is left to the engine, at scale max(s1, min(s1 + 6, 12))
-        ("0.5 / 0.25", D("2.0000000"), pl.Decimal(38, 7)),
-        ("1.5 + 0.5 / 2", D("1.7500000"), pl.Decimal(38, 7)),
+        # division is left to the engine, at scale max(s1, 16)
+        ("0.5 / 0.25", D("2.0000000000000000"), pl.Decimal(38, 16)),
+        ("1.5 + 0.5 / 2", D("1.7500000000000000"), pl.Decimal(38, 16)),
         # an exact literal combined with a float is approximate
         ("1.5 + CAST(1 AS FLOAT)", 2.5, pl.Float64),
         ("0.0 - 0.0", D("0.0"), pl.Decimal(1, 1)),
@@ -538,10 +538,10 @@ def test_decimal_mul_div_result_scale() -> None:
             "mul_big_small": pl.Decimal(38, 4),
             "mul_int": pl.Decimal(38, 2),
             "mul_lit": pl.Decimal(38, 2),
-            "div_big": pl.Decimal(38, 8),
-            "div": pl.Decimal(38, 8),
-            "div_int": pl.Decimal(38, 8),
-            "int_div": pl.Decimal(38, 6),
+            "div_big": pl.Decimal(38, 16),
+            "div": pl.Decimal(38, 16),
+            "div_int": pl.Decimal(38, 16),
+            "int_div": pl.Decimal(38, 16),
         }
     )
     assert res.row(0) == (
@@ -550,45 +550,46 @@ def test_decimal_mul_div_result_scale() -> None:
         D(10**33),
         D("0.10"),
         D("0.15"),
-        D("1.00000000"),
-        D("1.00000000"),
-        D("0.02500000"),
-        D("40.000000"),
+        D("1.0000000000000000"),
+        D("1.0000000000000000"),
+        D("0.0250000000000000"),
+        D("40.0000000000000000"),
     )
 
 
 @pytest.mark.parametrize(
     ("expr", "expected", "dtype"),
     [
-        # scale max(s1, min(s1 + 6, 12)); Postgres gives 2.5000000000000000, since
-        # its division scale is value-dependent
-        ("CAST(5.0 AS DECIMAL(2,1)) / 2", D("2.5000000"), pl.Decimal(38, 7)),
-        ("CAST(2.0 AS DECIMAL(2,1)) / 3", D("0.6666667"), pl.Decimal(38, 7)),
-        ("CAST(-2.0 AS DECIMAL(2,1)) / 3", D("-0.6666667"), pl.Decimal(38, 7)),
-        ("CAST(2 AS DECIMAL(5,0)) / 3", D("0.666667"), pl.Decimal(38, 6)),
-        # capped at 12
-        ("CAST(2 AS DECIMAL(10,7)) / 3", D("0.666666666667"), pl.Decimal(38, 12)),
-        # a dividend scale above 12 is kept
+        # scale max(s1, 16)
+        ("CAST(5.0 AS DECIMAL(2,1)) / 2", D("2.5000000000000000"), pl.Decimal(38, 16)),
+        ("CAST(2.0 AS DECIMAL(2,1)) / 3", D("0.6666666666666667"), pl.Decimal(38, 16)),
         (
-            "CAST(2 AS DECIMAL(20,14)) / 3",
-            D("0.66666666666667"),
-            pl.Decimal(38, 14),
+            "CAST(-2.0 AS DECIMAL(2,1)) / 3",
+            D("-0.6666666666666667"),
+            pl.Decimal(38, 16),
         ),
-        # half-even: half-up would give ±0.000000000003
+        ("CAST(2 AS DECIMAL(5,0)) / 3", D("0.6666666666666667"), pl.Decimal(38, 16)),
+        # a dividend scale above 16 is kept
         (
-            "CAST(0.000000000005 AS DECIMAL(38,12)) / 2",
-            D("0.000000000002"),
-            pl.Decimal(38, 12),
+            "CAST(2 AS DECIMAL(20,18)) / 3",
+            D("0.666666666666666667"),
+            pl.Decimal(38, 18),
         ),
+        # half-even: half-up would give ±0.0000000000000003
         (
-            "CAST(-0.000000000005 AS DECIMAL(38,12)) / 2",
-            D("-0.000000000002"),
-            pl.Decimal(38, 12),
+            "CAST(0.0000000000000005 AS DECIMAL(38,16)) / 2",
+            D("0.0000000000000002"),
+            pl.Decimal(38, 16),
         ),
         (
-            "CAST(0.000000000015 AS DECIMAL(38,12)) / 2",
-            D("0.000000000008"),
-            pl.Decimal(38, 12),
+            "CAST(-0.0000000000000005 AS DECIMAL(38,16)) / 2",
+            D("-0.0000000000000002"),
+            pl.Decimal(38, 16),
+        ),
+        (
+            "CAST(0.0000000000000015 AS DECIMAL(38,16)) / 2",
+            D("0.0000000000000008"),
+            pl.Decimal(38, 16),
         ),
     ],
 )
@@ -600,17 +601,150 @@ def test_decimal_div_scale_and_rounding(
     assert res.item() == expected
 
 
+def test_decimal_mul_scale_limit() -> None:
+    # A product is exact if the digits fit or if no operand has 16 or more decimals.
+    # Others are rounded half-even to the larger scale of the operands.
+    df = pl.DataFrame(
+        {
+            "a": [D("0.0000000001")],
+            "b": [D("0.0000000001")],
+            "q": [D("1.0000000000000005")],
+            "r": [D("0.1")],
+            "s": [D("2")],
+        },
+        schema={
+            "a": pl.Decimal(10, 10),
+            "b": pl.Decimal(38, 10),
+            "q": pl.Decimal(38, 16),
+            "r": pl.Decimal(19, 16),
+            "s": pl.Decimal(38, 25),
+        },
+    )
+    query = "a * a AS aa, b * b AS bb, r * r AS rr, q * r AS qr, q * s AS qs"
+    res = df.sql(f"SELECT {query} FROM self")
+    assert res.schema == {
+        "aa": pl.Decimal(38, 20),
+        "bb": pl.Decimal(38, 20),
+        "rr": pl.Decimal(38, 32),
+        "qr": pl.Decimal(38, 16),
+        "qs": pl.Decimal(38, 25),
+    }
+    assert res.row(0) == (
+        D("1e-20"),
+        D("1e-20"),
+        D("0.01"),
+        D("0.1000000000000000"),
+        D("2.000000000000001"),
+    )
+    assert_frame_equal(df.select(*pl.sql_expr(query.split(", "))), res)
+    assert df.sql("SELECT a / (a * a) AS x FROM self").item() == D(10**10)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT (a / b) * (a / b) AS p FROM self",
+        "SELECT SUM(a / b) * SUM(a / b) AS p FROM self GROUP BY b",
+        "SELECT q * q AS p FROM (SELECT a / b AS q FROM self) t",
+        "SELECT l.q * r.q AS p FROM (SELECT b, a / b AS q FROM self) l"
+        " JOIN (SELECT b, a / b AS q FROM self) r ON l.b = r.b",
+        "SELECT q * (SELECT MAX(a / b) FROM self) AS p FROM (SELECT a / b AS q FROM self) t",
+    ],
+)
+def test_decimal_mul_of_quotients(query: str) -> None:
+    # The exact product of two quotients of 10^10 needs more than 38 digits.
+    df = pl.DataFrame(
+        {"a": [D(10**10)], "b": [D(1)]},
+        schema=dict.fromkeys("ab", pl.Decimal(15, 2)),
+    )
+    res = df.sql(query)
+    assert res.schema == {"p": pl.Decimal(38, 16)}
+    assert res.item() == D(10**20)
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_decimal_mul_scale_depends_only_on_operand_dtypes(engine: EngineType) -> None:
+    # The same value and dtype, as a column, a quotient and a collected quotient.
+    column = pl.DataFrame(
+        {"k": [1], "x": [D("0.5")]}, schema_overrides={"x": pl.Decimal(38, 16)}
+    )
+    quotient = "(SELECT k, k / 2.0 AS x FROM k)"
+    with pl.SQLContext(c=column, k=column.select("k")) as ctx:
+        ctx.register("q", ctx.execute(f"SELECT * FROM {quotient} t").collect())
+        for source in (
+            "c",
+            "q",
+            quotient,
+            f"(SELECT l.* FROM c l SEMI JOIN {quotient} r ON l.k = r.k)",
+            f"(SELECT l.* FROM c l ANTI JOIN {quotient} r ON l.k = r.k + 1)",
+        ):
+            query = f"SELECT x * x AS p, TYPEOF(x * x) AS t FROM {source} s"
+            lf = ctx.execute(query)
+            assert lf.collect_schema() == {"p": pl.Decimal(38, 16), "t": pl.String}
+            assert lf.collect(engine=engine).rows() == [(D("0.25"), "DECIMAL(38,16)")]
+
+            query = f"SELECT s.k FROM {source} s JOIN c ON s.x * s.x = c.x * c.x"
+            assert ctx.execute(query).collect(engine=engine).rows() == [(1,)]
+
+
+def test_decimal_chained_ratios() -> None:
+    df = pl.DataFrame(
+        {"price": [D("12345.67"), D("9876543.21")], "rate": [D("100.50"), D("7.25")]},
+        schema=dict.fromkeys(("price", "rate"), pl.Decimal(15, 2)),
+    )
+    res = df.sql(
+        """
+        SELECT
+          (price / rate) * (price / rate) * (rate / price) AS ratios,
+          price * (1 - rate / 100.0) * (1 + rate / 100.0) AS net
+        FROM self
+        """
+    )
+    assert res.schema == dict.fromkeys(("ratios", "net"), pl.Decimal(38, 16))
+    with localcontext() as ctx:
+        ctx.prec = 80
+        for (ratio, net), (price, rate) in zip(res.rows(), df.rows(), strict=True):
+            assert abs(ratio / (price / rate) - 1) < D("1e-9")
+            assert net == price * (1 - (rate / 100) ** 2)
+
+
+def test_decimal_ratio_with_large_integer() -> None:
+    n = 2**63 - 1
+    df = pl.DataFrame({"x": [1], "n": [n]})
+    res = df.sql(
+        """
+        SELECT
+          (n / 1.0) * 1.0000 AS product,
+          CASE WHEN x = 1 THEN x / 1.0 * 1.0000 ELSE n END AS branch
+        FROM self
+        """
+    )
+    assert res.rows() == [(D(n), D(1))]
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_decimal_sum_and_avg_of_quotients(engine: EngineType) -> None:
+    df = pl.DataFrame({"g": [1, 1, 1], "x": [9_500_000_000] * 3}).set_sorted("g")
+    lf = df.lazy().sql("SELECT SUM((x / 1.0) * (x / 1.0)) AS x FROM self GROUP BY g")
+    assert lf.collect(engine=engine).item() == D(270750000000000000000)
+
+    lf = pl.LazyFrame({"g": [1, 1], "x": [8999999999999998, -8999999999999997]})
+    for query in (
+        "SELECT AVG(x / 1000000.0) FROM self",
+        "SELECT AVG(x / 1000000.0) FROM self GROUP BY g",
+        "SELECT DISTINCT AVG(x / 1000000.0) OVER (PARTITION BY g) FROM self",
+    ):
+        assert lf.sql(query).collect(engine=engine).item() == 5e-7
+
+
 def test_decimal_mul_div_out_of_range() -> None:
     df = pl.DataFrame(
-        {"a": [D("1")], "big": [D(10**33)]},
-        schema={"a": pl.Decimal(38, 20), "big": pl.Decimal(38, 0)},
+        {"a": [D("10")], "big": [D(10**33)]},
+        schema={"a": pl.Decimal(38, 36), "big": pl.Decimal(38, 0)},
     )
-    match = "multiplication result scale 40 exceeds 38"
-    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
+    with pytest.raises(pl.exceptions.ComputeError, match="overflow in decimal"):
         df.sql("SELECT a * a FROM self")
-    with pytest.raises(pl.exceptions.InvalidOperationError, match=match):
-        df.select(pl.sql_expr("a * a"))
-    # 10^33 at scale 6 loses leading digits
+    # 10^33 at scale 16 loses leading digits
     with pytest.raises(pl.exceptions.ComputeError, match="overflow in decimal"):
         df.sql("SELECT big / 1 FROM self")
 
@@ -654,8 +788,11 @@ def test_decimal_div_scale_ignores_dividend_precision() -> None:
         {"a": pl.Decimal(7, 2), "a_mul": pl.Decimal(38, 2), "a_add": pl.Decimal(38, 2)}
     )
     res = df.sql("SELECT a / b AS x, (a * 1) / b AS y, (a + 0) / b AS z FROM self")
-    assert res.schema == pl.Schema(dict.fromkeys("xyz", pl.Decimal(38, 8)))
-    assert res.rows() == [(D("0.33222591"),) * 3, (D("1.66666667"),) * 3]
+    assert res.schema == pl.Schema(dict.fromkeys("xyz", pl.Decimal(38, 16)))
+    assert res.rows() == [
+        (D("0.3322259136212625"),) * 3,
+        (D("1.6666666666666667"),) * 3,
+    ]
 
 
 def test_decimal_ratio_comparison_uses_division_scale() -> None:
@@ -686,15 +823,15 @@ def test_decimal_ratio_comparison_uses_division_scale() -> None:
     assert res.schema == pl.Schema(
         {
             "g": pl.Int64(),
-            "xy": pl.Decimal(38, 8),
-            "zw": pl.Decimal(38, 8),
+            "xy": pl.Decimal(38, 16),
+            "zw": pl.Decimal(38, 16),
             "gt": pl.Boolean(),
         }
     )
     assert res.to_dict(as_series=False) == {
         "g": [1, 2],
-        "xy": [D("0.33333333"), D("0.50000000")],
-        "zw": [D("0.33557047"), D("0.50000000")],
+        "xy": [D("0.3333333333333333"), D("0.5000000000000000")],
+        "zw": [D("0.3355704697986577"), D("0.5000000000000000")],
         "gt": [True, False],
     }
 
@@ -805,9 +942,9 @@ def test_exact_literal_with_columns() -> None:
     assert res.schema == pl.Schema(
         {
             "i_half": pl.Decimal(38, 1),
-            "i_div": pl.Decimal(38, 6),
+            "i_div": pl.Decimal(38, 16),
             "a_one": pl.Decimal(38, 6),
-            "ratio": pl.Decimal(38, 12),
+            "ratio": pl.Decimal(38, 16),
             # a literal combined with a float is approximate at the float's width;
             # a decimal column with a Float32 column is Float64, as in Postgres
             "f32_mul": pl.Float32(),
@@ -818,9 +955,30 @@ def test_exact_literal_with_columns() -> None:
         }
     )
     assert res.select("i_half", "i_div", "a_one", "ratio", "i_gt", "a_gt").rows() == [
-        (D("0.5"), D("0.500000"), D("1.000000"), D("0.332225913621"), False, True),
-        (D("1.0"), D("1.000000"), D("0.050000"), D("0.050000000000"), True, False),
-        (D("1.5"), D("1.500000"), D("3.010000"), D("1.000000000000"), True, True),
+        (
+            D("0.5"),
+            D("0.5000000000000000"),
+            D("1.000000"),
+            D("0.3322259136212625"),
+            False,
+            True,
+        ),
+        (
+            D("1.0"),
+            D("1.0000000000000000"),
+            D("0.050000"),
+            D("0.0500000000000000"),
+            True,
+            False,
+        ),
+        (
+            D("1.5"),
+            D("1.5000000000000000"),
+            D("3.010000"),
+            D("1.0000000000000000"),
+            True,
+            True,
+        ),
     ]
     assert res["f32_mul"].to_list() == [1.5, 3.0, 4.5]
 
@@ -1423,3 +1581,14 @@ def test_log_exact_powers_31358() -> None:
         {"log": [3.0, 15.0], "log10": [3.0, 15.0], "log2": [3.0, 29.0]}
     )
     assert_frame_equal(result, expected, check_exact=True)
+
+
+def test_decimal_div_preserves_precision_for_day_count() -> None:
+    res = pl.sql(
+        "SELECT 152 / 365.0 AS a, pow(1.1, 152 / 365.0) AS b",
+        eager=True,
+    )
+    assert res.schema == pl.Schema({"a": pl.Decimal(38, 16), "b": pl.Float64()})
+    a, b = res.row(0)
+    assert a == D("0.4164383561643836")
+    assert b == pytest.approx(1.040489020443774, rel=1e-14)

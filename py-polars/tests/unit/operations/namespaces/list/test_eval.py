@@ -982,6 +982,27 @@ def test_list_eval_columns_io_plugin_predicate() -> None:
     assert out.to_dicts() == [{"l": [2], "y": 2}]
 
 
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_list_eval_columns_sum_in_when(engine: EngineType) -> None:
+    df = pl.DataFrame({"a": [[1, 2], [3], None], "keep": [True, False, True]})
+    column = pl.col("a")
+    for arm in (column.list.sum(), column.list.agg(pl.element().sum())):
+        expr = pl.when("keep").then(arm).otherwise(0)
+        q = df.lazy().select(
+            agg=column.list.agg(expr),
+            eval=column.list.eval(expr),
+            window=column.list.eval(expr.over(pl.element())),
+            rolling=column.list.eval(
+                expr.rolling(pl.element(), period="1i", closed="left")
+            ),
+        )
+        assert q.collect(engine=engine).rows() == [
+            (3, [3], [3, 3], [0, 3]),
+            (0, [0], [0], [0]),
+            (None, None, None, None),
+        ]
+
+
 def test_list_eval_columns_length_mismatch() -> None:
     df = pl.DataFrame({"l": [[1], [2]], "x": [10, 20]})
     with pytest.raises(pl.exceptions.ShapeError):
