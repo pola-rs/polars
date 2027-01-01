@@ -422,6 +422,11 @@ pub struct RuntimeFilter {
     pub bloom_keys: Option<usize>,
     /// The probe side's distinct keys, when the plan can estimate them.
     pub probe_distinct: Option<usize>,
+    /// The inclusive range of an integer build key, when the plan knows it.
+    pub key_range: Option<(i64, i64)>,
+    /// The mean number of integers a row group of the probed scans spans, see
+    /// `ScanColumnStats::row_group_span`.
+    pub probe_span: Option<u64>,
 }
 
 impl JoinOptionsIR {

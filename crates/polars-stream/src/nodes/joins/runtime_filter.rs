@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use num_traits::ToPrimitive;
 use parking_lot::Mutex;
-use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
+use polars_arrow::bitmap::BitmapBuilder;
 use polars_core::prelude::*;
 use polars_core::runtime::{ASYNC, RAYON};
 use polars_core::{config, with_match_physical_integer_polars_type};
 use polars_expr::hash_keys::{HashKeys, KeyEncoder};
 use polars_io::predicates::{RuntimeRange, cast_bound};
-use polars_ooc::memory_manager;
+use polars_ooc::{MemoryGrant, memory_manager};
 use polars_plan::plans::options::{MAX_BUILD_PROBE_DISTINCT_RATIO, RuntimeFilter};
 use polars_plan::plans::{PredicateExpr, TrivialPredicateExpr};
 use polars_utils::bloom_filter::{AtomicSplitBlockBloom, SplitBlockBloom};
@@ -22,6 +22,7 @@ use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::relaxed_cell::RelaxedCell;
 use rayon::prelude::*;
 
+use super::key_bits::{KeyBits, is_dense_dtype};
 use super::select_key_columns;
 use crate::expression::StreamExpr;
 use crate::morsel::Morsel;
@@ -37,6 +38,10 @@ const BLOOM_MIN_BYTES: usize = 64 << 10;
 const BLOOM_MAX_BYTES: usize = 32 << 20;
 /// Largest key range a bitset is built for.
 const BITSET_MAX_BITS: u64 = 64 << 20;
+/// Largest bitset that is built for a key range the plan knows.
+const KNOWN_BITSET_MAX_BYTES: u64 = 128 << 20;
+/// The share of the free memory grant pool such a bitset may take.
+const KNOWN_BITSET_GRANT_FRACTION: f64 = 0.25;
 /// A bitset up to this size is taken even when a bloom filter would be smaller,
 /// as it needs no hashing.
 const BITSET_MIN_BYTES: usize = 1 << 20;
@@ -150,6 +155,13 @@ impl RuntimeFilters {
         }
     }
 
+    /// Free the keys of the filters, once their scans are read or the join stops.
+    pub(super) fn release(&mut self) {
+        for (filter, _) in self.filters.drain(..) {
+            filter.pred.set(Arc::new(TrivialPredicateExpr));
+        }
+    }
+
     /// Set every filter not published yet to one that skips nothing.
     pub(super) fn publish_nothing(&self) {
         for (filter, _) in &self.filters {
@@ -173,7 +185,17 @@ struct KeyFilterSpec {
     key_encoder: KeyEncoder,
     /// Integer keys, which can get a bitset.
     int_keys: bool,
+    /// The range of the keys, when the plan knows it and probing a bitset of it
+    /// reads no more memory at a time than a bloom filter. All builders then share
+    /// that bitset.
+    bitset_range: Option<(i64, i64)>,
     shared: Arc<SharedBloom>,
+}
+
+/// A bitset of keys with the memory granted for it, unless it is small.
+struct GrantedBits {
+    bits: KeyBits,
+    _grant: Option<MemoryGrant>,
 }
 
 /// What all builders of one filter share.
@@ -184,6 +206,9 @@ struct SharedBloom {
     /// The bloom filter of the planned size, made by the first builder past
     /// `BUFFERED_ROWS_BUDGET` and filled by all of them. Taken when publishing.
     planned: Mutex<Option<Arc<AtomicSplitBlockBloom>>>,
+    /// The bitset of the range the plan knows, made with the first builder, or
+    /// `Some(None)` if its memory wasn't granted. Taken when publishing.
+    bits: Mutex<Option<Option<Arc<GrantedBits>>>>,
 }
 
 fn key_encoder(name: PlSmallStr, dtype: DataType) -> KeyEncoder {
@@ -194,15 +219,39 @@ impl KeyFilterSpec {
     fn new(filter: &RuntimeFilter, key_schema: &Schema) -> Self {
         let (name, dtype) = key_schema.get_at_index(filter.key_idx).unwrap();
         let dtype = dtype.clone();
+        let int_keys = dtype.is_integer() && is_dense_dtype(&dtype);
+        let bitset_range = filter
+            .key_range
+            .zip(filter.bloom_keys)
+            .filter(|(range, bloom_keys)| {
+                int_keys && Self::prefers_bitset(*range, *bloom_keys, filter.probe_span)
+            })
+            .map(|(range, _)| range);
         Self {
             key_encoder: key_encoder(name.clone(), dtype.clone()),
-            int_keys: dtype.is_integer(),
+            int_keys,
+            bitset_range,
             dtype,
             bloom_keys: filter.bloom_keys,
             probe_distinct: filter.probe_distinct,
             random_state: PlRandomState::default(),
             shared: Arc::default(),
         }
+    }
+
+    /// Whether a bitset of the keys in `range` beats a bloom filter for `bloom_keys`
+    /// distinct keys: when it isn't too large, and the part that the rows of one row
+    /// group read, whose keys span `probe_span` integers, is no larger than the bloom
+    /// filter.
+    fn prefers_bitset(range: (i64, i64), bloom_keys: usize, probe_span: Option<u64>) -> bool {
+        let Some(width) = range_width(range) else {
+            return false;
+        };
+        let bloom_bytes =
+            SplitBlockBloom::size_for(Self::bloom_capacity(bloom_keys), BLOOM_BITS_PER_KEY);
+        let touched = probe_span.map_or(width, |span| span.min(width));
+        KeyBits::size_for(width) <= KNOWN_BITSET_MAX_BYTES
+            && KeyBits::size_for(touched) <= bloom_bytes.max(BITSET_MIN_BYTES) as u64
     }
 
     /// The keys a bloom filter for `keys` distinct keys is sized for.
@@ -233,6 +282,24 @@ impl KeyFilterSpec {
         planned.clone()
     }
 
+    /// The bitset all builders share, for the key range the plan knows. `None` if
+    /// its memory isn't granted, for all builders alike.
+    fn shared_bits(&self) -> Option<Arc<GrantedBits>> {
+        let range = self.bitset_range?;
+        let make = || {
+            let width = range_width(range).unwrap();
+            let bytes = KeyBits::size_for(width);
+            let grant = MemoryGrant::take(bytes, KNOWN_BITSET_GRANT_FRACTION);
+            (grant.bytes() >= bytes).then(|| {
+                Arc::new(GrantedBits {
+                    bits: KeyBits::new(range.0 as i128, width),
+                    _grant: Some(grant),
+                })
+            })
+        };
+        self.shared.bits.lock().get_or_insert_with(make).clone()
+    }
+
     fn hash_keys(&self, column: &Column) -> HashKeys {
         let df = column.clone().into_frame();
         self.key_encoder
@@ -243,6 +310,8 @@ impl KeyFilterSpec {
 /// Collects the keys one builder sees for a `KeyFilter`.
 pub(super) struct KeyFilterBuilder {
     range: KeyRange,
+    /// The shared bitset, which takes the place of the bloom filter.
+    bits: Option<Arc<GrantedBits>>,
     bloom: Option<BloomBuilder>,
 }
 
@@ -284,9 +353,12 @@ impl BloomBuilder {
 
 impl KeyFilterBuilder {
     fn new(spec: &KeyFilterSpec) -> Self {
+        let bits = spec.shared_bits();
+        let bloom_keys = spec.bloom_keys.filter(|_| bits.is_none());
         Self {
             range: KeyRange::default(),
-            bloom: spec.bloom_keys.map(|_| BloomBuilder {
+            bits,
+            bloom: bloom_keys.map(|_| BloomBuilder {
                 spec: spec.clone(),
                 keys: BloomKeys::Buffered,
                 hashes: Vec::new(),
@@ -299,7 +371,9 @@ impl KeyFilterBuilder {
     /// Add the non-null values of `column`.
     fn extend(&mut self, column: &Column) -> PolarsResult<()> {
         self.range.extend(column)?;
-        if let Some(b) = &mut self.bloom {
+        if let Some(bits) = &self.bits {
+            insert_column(&bits.bits, column);
+        } else if let Some(b) = &mut self.bloom {
             let rows_seen = b.spec.shared.rows_seen.fetch_add(column.len()) + column.len();
             if rows_seen > BUFFERED_ROWS_BUDGET {
                 b.switch_to_planned();
@@ -368,10 +442,33 @@ impl KeyFilter {
             return Self::range_only(range);
         }
 
+        let is_weak = |distinct: usize| {
+            spec.probe_distinct.is_some_and(|probe| {
+                distinct as f64 > probe as f64 * MAX_BUILD_PROBE_DISTINCT_RATIO
+            })
+        };
+        if let Some(known) = spec.bitset_range
+            && let Some(bits) = spec.shared.bits.lock().take().flatten()
+        {
+            let bitset = Some(bits).filter(|bits| {
+                if !range.is_within(known) {
+                    return false;
+                }
+                let keys = bits.bits.len();
+                !is_weak(keys as usize) && range.int_width().is_some_and(|width| keys < width)
+            });
+            return Self {
+                range,
+                bloom: None,
+                bitset: bitset.map(|bits| KeyBitset {
+                    dtype: spec.dtype.clone(),
+                    bits,
+                }),
+            };
+        }
+
         let distinct = sketch.estimate();
-        let weak = spec
-            .probe_distinct
-            .is_some_and(|probe| distinct as f64 > probe as f64 * MAX_BUILD_PROBE_DISTINCT_RATIO);
+        let weak = is_weak(distinct);
         if let Some(values) = values.filter(|_| !weak && !planned) {
             let max_bytes = SplitBlockBloom::size_for(
                 KeyFilterSpec::bloom_capacity(distinct),
@@ -380,7 +477,8 @@ impl KeyFilter {
             .max(BITSET_MIN_BYTES);
             if let Some(bitset) = KeyBitset::new(&spec.dtype, &range, &values, max_bytes) {
                 // The range alone is exact when every value in it is a key.
-                let bitset = (!bitset.is_full()).then_some(bitset);
+                let is_full = range.int_width() == Some(bitset.bits.bits.len());
+                let bitset = (!is_full).then_some(bitset);
                 return Self {
                     range,
                     bloom: None,
@@ -500,18 +598,16 @@ impl PredicateExpr for KeyFilter {
     }
 }
 
-/// The integer keys in `min..min + width`, one bit each.
+/// The exact set of integer keys of `dtype`.
 #[derive(Clone)]
 struct KeyBitset {
     dtype: DataType,
-    min: i64,
-    width: u64,
-    words: Vec<u64>,
+    bits: Arc<GrantedBits>,
 }
 
 impl std::fmt::Debug for KeyBitset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "bitset of {} bytes", self.words.len() * size_of::<u64>())
+        write!(f, "bitset of {} bytes", self.bits.bits.size_bytes())
     }
 }
 
@@ -526,72 +622,17 @@ impl KeyBitset {
     ) -> Option<Self> {
         let (min, _) = range.int_bounds()?;
         let width = range.int_width()?;
-        if width > BITSET_MAX_BITS || width.div_ceil(8) > max_bytes as u64 {
+        if width > BITSET_MAX_BITS || KeyBits::size_for(width) > max_bytes as u64 {
             return None;
         }
-        let mut bitset = Self {
+        let bits = KeyBits::new(min as i128, width);
+        for values in values {
+            bits.insert_values(values, None);
+        }
+        Some(Self {
             dtype: dtype.clone(),
-            min,
-            width,
-            words: vec![0; width.div_ceil(64) as usize],
-        };
-        for v in values.iter().flatten() {
-            let offset = v.wrapping_sub(min) as u64;
-            bitset.words[(offset / 64) as usize] |= 1 << (offset % 64);
-        }
-        Some(bitset)
-    }
-
-    fn is_full(&self) -> bool {
-        let ones: u64 = self.words.iter().map(|w| w.count_ones() as u64).sum();
-        ones == self.width
-    }
-
-    #[inline(always)]
-    fn contains(&self, v: Option<i64>) -> bool {
-        let Some(v) = v else {
-            return false;
-        };
-        let offset = v.wrapping_sub(self.min) as u64;
-        // SAFETY: an offset below `width` is within `words`.
-        offset < self.width
-            && unsafe { self.words.get_unchecked((offset / 64) as usize) } >> (offset % 64) & 1 != 0
-    }
-
-    /// Appends which of `values` are keys to `mask`. A null is never a key.
-    fn extend_mask<N: ToPrimitive>(
-        &self,
-        mask: &mut BitmapBuilder,
-        values: &[N],
-        validity: Option<&Bitmap>,
-    ) {
-        let word = |chunk: &[N]| {
-            chunk.iter().enumerate().fold(0u64, |word, (i, v)| {
-                word | ((self.contains(v.to_i64()) as u64) << i)
-            })
-        };
-        mask.reserve(values.len());
-        let chunks = values.chunks_exact(64);
-        let rest = chunks.remainder();
-        // SAFETY: `values.len()` bits were reserved, and a word holds no bits past
-        // its length.
-        unsafe {
-            match validity {
-                None => {
-                    for chunk in chunks {
-                        mask.push_word_with_len_unchecked(word(chunk), 64);
-                    }
-                    mask.push_word_with_len_unchecked(word(rest), rest.len());
-                },
-                Some(validity) => {
-                    let mut valid = validity.chunks::<u64>();
-                    for (chunk, valid) in chunks.zip(&mut valid) {
-                        mask.push_word_with_len_unchecked(word(chunk) & valid, 64);
-                    }
-                    mask.push_word_with_len_unchecked(word(rest) & valid.remainder(), rest.len());
-                },
-            }
-        }
+            bits: Arc::new(GrantedBits { bits, _grant: None }),
+        })
     }
 
     /// Whether each value is a key. Nulls never are. A column of another dtype
@@ -605,11 +646,27 @@ impl KeyBitset {
         with_match_physical_integer_polars_type!(s.dtype(), |$T| {
             let ca: &ChunkedArray<$T> = s.as_ref().as_ref().as_ref();
             for arr in ca.downcast_iter() {
-                self.extend_mask(&mut mask, arr.values().as_slice(), arr.validity());
+                self.bits.bits.extend_mask(&mut mask, arr.values().as_slice(), arr.validity());
             }
         });
         Some(BooleanChunked::from_bitmap(column.name().clone(), mask.freeze()).into_column())
     }
+}
+
+/// Inserts the non-null values of the integer `column`.
+fn insert_column(bits: &KeyBits, column: &Column) {
+    let s = column.as_materialized_series().to_physical_repr();
+    with_match_physical_integer_polars_type!(s.dtype(), |$T| {
+        let ca: &ChunkedArray<$T> = s.as_ref().as_ref().as_ref();
+        for arr in ca.downcast_iter() {
+            bits.insert_values(arr.values().as_slice(), arr.validity());
+        }
+    });
+}
+
+/// Number of integers in an inclusive range.
+fn range_width((min, max): (i64, i64)) -> Option<u64> {
+    u64::try_from(max as i128 - min as i128 + 1).ok()
 }
 
 /// Appends the non-null values of the integer `column`, or returns `false` when
@@ -638,8 +695,13 @@ impl KeyRange {
 
     /// Number of integers in the range, if its bounds fit in an `i64`.
     fn int_width(&self) -> Option<u64> {
-        let (min, max) = self.int_bounds()?;
-        u64::try_from(max as i128 - min as i128 + 1).ok()
+        range_width(self.int_bounds()?)
+    }
+
+    /// Whether every key lies in the inclusive range `known`.
+    fn is_within(&self, known: (i64, i64)) -> bool {
+        self.int_bounds()
+            .is_some_and(|(min, max)| known.0 <= min && max <= known.1)
     }
 
     /// Widen the range to cover the non-null values of `column`.
@@ -761,9 +823,11 @@ mod tests {
             probe_distinct: None,
             random_state,
             int_keys: false,
+            bitset_range: None,
             shared: Arc::new(SharedBloom {
                 rows_seen: RelaxedCell::from(BUFFERED_ROWS_BUDGET - rows_left),
                 planned: Mutex::default(),
+                bits: Mutex::default(),
             }),
         }
     }
@@ -1039,6 +1103,69 @@ mod tests {
         let filter = KeyFilter::from_builders(&spec, vec![buffered, planned]);
         assert!(filter.bloom.is_some() && filter.bitset.is_none());
         assert!(mask(&filter, &keys(0..1200)).iter().all(|m| *m));
+    }
+
+    #[test]
+    fn known_ranges_get_a_bitset_when_probes_stay_close() {
+        let takes = |range, span| KeyFilterSpec::prefers_bitset(range, 5_000_000, span);
+        // No larger than the bloom filter, whatever the order of the probe keys.
+        assert!(takes((-1000, 1000), None));
+        // Larger, which pays only for probe keys that are clustered.
+        let wide = (0, 600_000_000);
+        assert!(!takes(wide, None));
+        assert!(!takes(wide, Some(600_000_000)));
+        assert!(takes(wide, Some(4_000_000)));
+        // Too large.
+        assert!(!takes((0, 1 << 40), Some(1000)));
+        assert!(!takes((i64::MIN, i64::MAX), Some(1000)));
+    }
+
+    /// A spec for keys the plan knows the range of.
+    fn known_spec(range: (i64, i64)) -> KeyFilterSpec {
+        KeyFilterSpec {
+            bitset_range: Some(range),
+            ..int_spec(DataType::Int64, BUFFERED_ROWS_BUDGET)
+        }
+    }
+
+    #[test]
+    fn builders_share_the_bitset_of_a_known_range() {
+        let build = |spec: &KeyFilterSpec, values: Vec<Option<i64>>| {
+            let mut builder = KeyFilterBuilder::new(spec);
+            builder.extend(&Column::new("k".into(), values)).unwrap();
+            builder
+        };
+        let spec = known_spec((-100, 5000));
+        let builders = vec![
+            build(&spec, (0..500).map(|v| Some(v * 3)).collect()),
+            build(&spec, vec![None, Some(-100), None]),
+        ];
+        assert!(builders.iter().all(|b| b.bloom.is_none()));
+        let filter = KeyFilter::from_builders(&spec, builders);
+        assert!(filter.bitset.is_some());
+        let probe: Vec<Option<i64>> = (-200..6000).map(Some).chain([None]).collect();
+        let expected: Vec<bool> = probe
+            .iter()
+            .map(|v| v.is_some_and(|v| v == -100 || (v % 3 == 0 && (0..1500).contains(&v))))
+            .collect();
+        assert_eq!(mask(&filter, &Column::new("k".into(), probe)), expected);
+
+        // Every value of the range the keys span is a key.
+        let spec = known_spec((-100, 5000));
+        let filter = KeyFilter::from_builders(&spec, vec![built(&spec, 0..1000)]);
+        assert!(filter.bitset.is_none() && filter.bloom.is_none());
+
+        // A key out of the known range leaves only the range of the keys.
+        let spec = known_spec((0, 100));
+        let builder = build(&spec, vec![Some(1), Some(900)]);
+        let filter = KeyFilter::from_builders(&spec, vec![builder]);
+        assert!(filter.bitset.is_none() && filter.bloom.is_none());
+        assert_eq!(mask(&filter, &keys(899..902)), [true, true, false]);
+
+        // No keys at all match nothing.
+        let spec = known_spec((0, 100));
+        let filter = KeyFilter::from_builders(&spec, vec![build(&spec, vec![None])]);
+        assert!(filter.bitset.is_none() && matches!(filter.runtime_range(), RuntimeRange::Empty));
     }
 
     #[test]

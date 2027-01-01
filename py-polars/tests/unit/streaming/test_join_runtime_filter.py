@@ -1685,6 +1685,41 @@ def test_dense_integer_keys_filter_by_their_range(
     assert "Dynamic predicate started filtering rows" in err
 
 
+@pytest.mark.parametrize(
+    "layouts", [["clustered"], ["shuffled"], ["clustered", "shuffled"]]
+)
+def test_known_key_range_gets_a_bitset_for_clustered_probes(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    layouts: list[str],
+) -> None:
+    # The keys span far too many integers for a bitset chosen from the build keys
+    # alone, but the statistics of the build scan bound them. The bitset is larger
+    # than the bloom filter, so it is only taken if the keys of a row group are close
+    # in every scan.
+    n = 200_000
+    spread = 1024
+    keys = pl.Series("k", range(0, n * spread, spread))
+    for layout in layouts:
+        probe_keys = keys if layout == "clustered" else keys.shuffle(seed=5)
+        pl.DataFrame({"k": probe_keys}).write_parquet(
+            tmp_path / f"{layout}.parquet", row_group_size=n // 100, statistics="full"
+        )
+    build = tmp_path / "build.parquet"
+    pl.DataFrame({"k": keys[::20]}).with_row_index("a").write_parquet(
+        build, statistics="full"
+    )
+    probe = pl.concat(
+        pl.scan_parquet(tmp_path / f"{layout}.parquet") for layout in layouts
+    )
+    q = probe.join(pl.scan_parquet(build).filter(pl.col("a") > 0), on="k")
+    expected = [k for k in keys[20::20] for _ in layouts]
+    err = bloom_run(q, plmonkeypatch, capfd, expected)
+    assert ("bitset: Some" in err) == (layouts == ["clustered"])
+    assert ("bloom: Some" in err) != (layouts == ["clustered"])
+
+
 def test_bloom_is_sized_from_the_build_keys_seen(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:

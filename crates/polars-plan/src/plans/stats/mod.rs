@@ -26,6 +26,7 @@ use polars_core::prelude::Scalar;
 use polars_utils::aliases::PlHashMap;
 use polars_utils::pl_str::PlSmallStr;
 pub use value_range::column_value_range;
+pub(crate) use value_range::row_group_span;
 
 use crate::plans::IR;
 
@@ -152,6 +153,12 @@ pub struct ScanColumnStats {
     /// One entry per sampled row group, ordered by source file, and by row group within a
     /// file.
     pub sampled_row_groups: Option<Arc<[RowGroupStats]>>,
+    /// The mean number of integers from the smallest to the largest value of a row
+    /// group. It is far below the size of `int_range` when the values are clustered.
+    /// Only known if the statistics cover every source.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    #[cfg_attr(feature = "dsl-schema", schemars(skip))]
+    pub row_group_span: Option<u64>,
     /// `int_range` was folded over sampled chunks and widened, so it is an estimate.
     /// Missing in older serialized plans, which are read as sampled.
     #[cfg_attr(feature = "serde", serde(default = "default_true"))]
@@ -361,6 +368,7 @@ impl ScanStats {
                     column.distinct = from_footer.distinct;
                     column.avg_byte_width = from_footer.avg_byte_width;
                     column.sampled_row_groups = from_footer.sampled_row_groups;
+                    column.row_group_span = from_footer.row_group_span;
                 },
                 None => {
                     columns.insert(name, from_footer);
@@ -414,6 +422,10 @@ impl ScanStats {
                         out.int_range = out.int_range.zip(col.int_range).map(
                             |((l_min, l_max), (r_min, r_max))| (l_min.min(r_min), l_max.max(r_max)),
                         );
+                        out.row_group_span = out
+                            .row_group_span
+                            .zip(col.row_group_span)
+                            .map(|(l, r)| l.max(r));
                         out.int_range_partial |= col.int_range_partial;
                         out.int_range_sampled |= col.int_range_sampled;
                         width_rows += part_rows;
