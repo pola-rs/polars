@@ -2351,7 +2351,7 @@ def test_read_parquet_struct_chunk_shorter_than_row_group_raises(
     _assert_reads_raise(path, r"column 's(\.a)?' has 999 rows where 1000 were expected")
 
 
-@pytest.mark.parametrize("version", ["1.0", "2.6"])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
 @pytest.mark.parametrize(
     ("corrupt", "match"),
     [
