@@ -128,17 +128,27 @@ impl CancelHandle {
 }
 
 pub struct AbortOnDropHandle<T> {
+    /// Declared first, so that the task is cancelled before its join handle is dropped.
+    cancel_on_drop: CancelOnDrop,
     join_handle: JoinHandle<T>,
-    cancel_handle: CancelHandle,
 }
+
+/// Cancels the task on drop, unless this is `None`.
+struct CancelOnDrop(Option<CancelHandle>);
 
 impl<T> AbortOnDropHandle<T> {
     pub fn new(join_handle: JoinHandle<T>) -> Self {
-        let cancel_handle = join_handle.cancel_handle();
+        let cancel_on_drop = CancelOnDrop(Some(join_handle.cancel_handle()));
         Self {
+            cancel_on_drop,
             join_handle,
-            cancel_handle,
         }
+    }
+
+    /// Returns a handle that lets the task run on when it is dropped.
+    pub fn detach(mut self) -> JoinHandle<T> {
+        self.cancel_on_drop.0 = None;
+        self.join_handle
     }
 }
 
@@ -150,9 +160,11 @@ impl<T> Future for AbortOnDropHandle<T> {
     }
 }
 
-impl<T> Drop for AbortOnDropHandle<T> {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.cancel_handle.cancel();
+        if let Some(cancel_handle) = &self.0 {
+            cancel_handle.cancel();
+        }
     }
 }
 

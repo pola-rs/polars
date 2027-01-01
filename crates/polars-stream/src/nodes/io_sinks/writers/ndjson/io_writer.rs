@@ -1,18 +1,15 @@
-use polars_async::executor;
 use polars_error::PolarsResult;
 use polars_io::ExternalCompression;
 use polars_io::ndjson::NDJsonWriterOptions;
 
 use crate::nodes::io_sinks::components::sink_morsel::SinkMorselPermit;
-use crate::nodes::io_sinks::writers::interface::FileOpenTaskHandle;
+use crate::nodes::io_sinks::writers::interface::{EncodeHandle, FileOpenTaskHandle};
 use crate::nodes::io_sinks::writers::ndjson::morsel_serializer::MorselSerializer;
 
 pub struct IOWriter {
     pub file: FileOpenTaskHandle,
-    pub filled_serializer_rx: tokio::sync::mpsc::Receiver<(
-        executor::AbortOnDropHandle<PolarsResult<MorselSerializer>>,
-        SinkMorselPermit,
-    )>,
+    pub filled_serializer_rx:
+        tokio::sync::mpsc::Receiver<(EncodeHandle<MorselSerializer>, SinkMorselPermit)>,
     pub reuse_serializer_tx: tokio::sync::mpsc::Sender<MorselSerializer>,
     pub options: NDJsonWriterOptions,
 }
@@ -37,7 +34,7 @@ impl IOWriter {
             };
 
         while let Some((handle, permit)) = filled_serializer_rx.recv().await {
-            let serializer = handle.await?;
+            let serializer = handle.join().await?;
 
             writer.write_all(&serializer.serialized_data).await?;
 

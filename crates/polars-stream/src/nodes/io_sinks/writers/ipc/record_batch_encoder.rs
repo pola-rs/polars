@@ -21,15 +21,12 @@ use polars_io::utils::bytes_bufferer::{BytesBufferer, BytesBuffererConfig};
 use polars_utils::IdxSize;
 
 use crate::nodes::io_sinks::components::sink_morsel::SinkMorsel;
-use crate::nodes::io_sinks::writers::interface::IPC_RW_RECORD_BATCH_FLAGS_KEY;
+use crate::nodes::io_sinks::writers::interface::{EncodeHandle, IPC_RW_RECORD_BATCH_FLAGS_KEY};
 use crate::nodes::io_sinks::writers::ipc::{IpcBatch, IpcBatchType};
 
 pub struct RecordBatchEncoder {
     pub morsel_rx: connector::Receiver<SinkMorsel>,
-    pub ipc_batch_tx: tokio::sync::mpsc::Sender<(
-        executor::AbortOnDropHandle<PolarsResult<IpcBatch>>,
-        Option<WaitToken>,
-    )>,
+    pub ipc_batch_tx: tokio::sync::mpsc::Sender<(EncodeHandle<IpcBatch>, Option<WaitToken>)>,
     pub arrow_converters: Vec<(ToArrowConverter, ArrowField)>,
     pub compat_level: CompatLevel,
     pub dictionary_id_offsets: Arc<[usize]>,
@@ -115,7 +112,7 @@ impl RecordBatchEncoder {
 
             let bytes_bufferer_config = bytes_bufferer_config.clone();
 
-            let serialize_handle = executor::AbortOnDropHandle::new(executor::spawn(
+            let serialize_handle = EncodeHandle::new(executor::spawn(
                 TaskPriority::High,
                 task_metrics.as_deref(),
                 async move {
@@ -223,7 +220,7 @@ impl RecordBatchEncoder {
                     })
             })
         {
-            let encode_handle = executor::AbortOnDropHandle::new(executor::spawn(
+            let encode_handle = EncodeHandle::new(executor::spawn(
                 TaskPriority::High,
                 task_metrics.as_deref(),
                 encode_fut,

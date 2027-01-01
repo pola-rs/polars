@@ -8,13 +8,12 @@ use polars_io::prelude::CsvSerializer;
 
 use crate::nodes::io_sinks::components::par_utils::rechunk_par;
 use crate::nodes::io_sinks::components::sink_morsel::{SinkMorsel, SinkMorselPermit};
+use crate::nodes::io_sinks::writers::interface::EncodeHandle;
 
 pub struct MorselSerializerPipeline {
     pub morsel_rx: connector::Receiver<SinkMorsel>,
-    pub filled_serializer_tx: tokio::sync::mpsc::Sender<(
-        executor::AbortOnDropHandle<PolarsResult<MorselSerializer>>,
-        SinkMorselPermit,
-    )>,
+    pub filled_serializer_tx:
+        tokio::sync::mpsc::Sender<(EncodeHandle<MorselSerializer>, SinkMorselPermit)>,
     pub reuse_serializer_rx: tokio::sync::mpsc::Receiver<MorselSerializer>,
     pub base_csv_serializer: CsvSerializer,
     pub base_allocation_size: usize,
@@ -56,7 +55,7 @@ impl MorselSerializerPipeline {
 
             let (df, morsel_permit) = morsel.into_inner();
 
-            let handle = executor::AbortOnDropHandle::new(executor::spawn(
+            let handle = EncodeHandle::new(executor::spawn(
                 TaskPriority::High,
                 task_metrics.as_deref(),
                 morsel_serializer.serialize_morsel(df),

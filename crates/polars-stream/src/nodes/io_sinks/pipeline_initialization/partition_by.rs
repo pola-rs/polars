@@ -180,6 +180,7 @@ pub fn start_partition_sink_pipeline(
         sync_on_close,
         num_pipelines_per_sink,
         sinked_path_info_list: sinked_path_info_list.clone(),
+        open_token: execution_state.query_token(),
         task_metrics: execution_state.task_metrics.clone(),
     };
 
