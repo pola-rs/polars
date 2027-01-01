@@ -137,6 +137,12 @@ impl JoinTuning {
         }
     }
 
+    /// Whether the number of partitions is set, so that hash tables must be used.
+    #[cfg(feature = "semi_anti_join")]
+    pub fn forces_partitions(&self) -> bool {
+        self.num_partitions.is_some()
+    }
+
     /// The size of the build frames loaded together: an eighth of the memory budget.
     pub fn batch_bytes(&self) -> usize {
         self.batch_bytes
