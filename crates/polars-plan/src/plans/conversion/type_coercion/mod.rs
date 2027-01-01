@@ -51,6 +51,7 @@ const RELAXED_CAST_POLICY: CastColumnsPolicy = CastColumnsPolicy {
     // Increasing the time unit precision can overflow.
     datetime_milliseconds_upcast: false,
     datetime_microseconds_upcast: false,
+    datetime_date_upcast: false,
     datetime_convert_timezone: true,
     null_upcast: true,
     categorical_to_string: true,
