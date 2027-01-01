@@ -45,7 +45,7 @@ impl UnoptimizedOperation {
                 output_name,
             } => {
                 let input_fields: Vec<_> = arg_map.arg_fields(inputs).collect();
-                let output_field = function.get_field(&input_fields).unwrap();
+                let output_field = function.get_field(&input_fields, None).unwrap();
                 Arc::new(Schema::from_iter([
                     output_field.with_name(output_name.clone())
                 ]))

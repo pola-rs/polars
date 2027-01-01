@@ -624,6 +624,50 @@ def test_coalesce_length_mismatch(engine: EngineType) -> None:
             lf.select(pl.coalesce(*exprs)).collect(engine=engine)
 
 
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        ("e", pl.lit("b"), pl.Enum(["a", "b"])),
+        (pl.lit("b"), "e", pl.Enum(["a", "b"])),
+        ("e", "s", pl.String),
+        ("c", pl.lit("zzz"), pl.Categorical),
+        (pl.lit("zzz"), "c", pl.Categorical),
+        ("c", "s", pl.String),
+        ("l8", pl.lit([5]), pl.List(pl.Int8)),
+        (pl.lit([5]), "l8", pl.List(pl.Int8)),
+    ],
+)
+def test_coalesce_literal_schema_31309(
+    left: str | pl.Expr, right: str | pl.Expr, expected: pl.DataType
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "e": pl.Series(["a", None], dtype=pl.Enum(["a", "b"])),
+            "c": pl.Series(["a", None], dtype=pl.Categorical),
+            "s": ["x", "y"],
+            "l8": pl.Series([[1], None], dtype=pl.List(pl.Int8)),
+        }
+    )
+    left_expr = pl.col(left) if isinstance(left, str) else left
+    right_expr = pl.col(right) if isinstance(right, str) else right
+    for expr in [
+        pl.coalesce(left, right),
+        pl.concat([left_expr, right_expr]),
+        pl.when(left_expr.is_not_null()).then(left_expr).otherwise(right_expr),
+    ]:
+        q = lf.select(expr.alias("out"))
+        assert q.collect_schema()["out"] == expected
+        assert q.collect()["out"].dtype == expected
+
+
+def test_coalesce_three_inputs_categorical_schema_31309() -> None:
+    # With more than two inputs, type coercion doesn't narrow to the column's dtype.
+    lf = pl.LazyFrame({"c": pl.Series(["a", None], dtype=pl.Categorical)})
+    q = lf.select(pl.coalesce("c", pl.lit("zzz"), pl.lit("a")).alias("out"))
+    assert q.collect_schema()["out"] == pl.String
+    assert q.collect()["out"].dtype == pl.String
+
+
 def test_overflow_diff() -> None:
     df = pl.DataFrame({"a": [20, 10, 30]})
     assert df.select(pl.col("a").cast(pl.UInt64).diff()).to_dict(as_series=False) == {
