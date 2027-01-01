@@ -622,11 +622,36 @@ def test_grouping_sets_precision(
 def test_grouping_sets_signed_zero() -> None:
     ctx = pl.SQLContext(df=pl.DataFrame({"k": [1], "x": [1.0]}))
     query = """
-        SELECT k, COUNT_IF(x / 0e0 > 0) AS a, COUNT_IF(x / -0e0 > 0) AS b
+        SELECT
+          k,
+          COUNT_IF(x / 0e0 > 0) AS a,
+          COUNT_IF(x / -0e0 > 0) AS b,
+          COUNT_IF(x / ARRAY[0e0][1] > 0) AS c,
+          COUNT_IF(x / ARRAY[-0e0][1] > 0) AS d,
+          1e0 / SUM(-0e0) > 0 AS e
         FROM df GROUP BY ROLLUP(k)
     """
-    expected = pl.DataFrame({"k": [1, None], "a": [1, 1], "b": [0, 0]})
-    assert_frame_equal(ctx.execute(query).collect(), expected, check_row_order=False)
+    expected = pl.DataFrame({"k": [1, None], "a": 1, "b": 0, "c": 1, "d": 0, "e": True})
+    out = ctx.execute(query).collect()
+    assert_frame_equal(out, expected, check_row_order=False, check_dtypes=False)
+
+
+@pytest.mark.parametrize(
+    ("agg", "casts"),
+    [("SUM(x)", 0), ("COUNT(x)", 1), ("COUNT_IF(x > 1)", 1), ("AVG(x)", 0)],
+)
+def test_grouping_sets_wide_counts(agg: str, casts: int) -> None:
+    ctx = pl.SQLContext(df=pl.DataFrame({"k": [1, 1, 2], "x": [1, None, 3]}))
+    query = ctx.execute(f"SELECT k, {agg} AS a FROM df GROUP BY ROLLUP(k)")
+    # The counts are only narrowed where they are the result.
+    plan = query.explain()
+    assert "cast(Int64)" in plan
+    index_cast = f"strict_cast({pl.get_index_type()})"
+    assert plan.count(index_cast) == casts * 2
+    groups = ctx.execute(f"SELECT k, {agg} AS a FROM df GROUP BY k").collect()
+    total = ctx.execute(f"SELECT CAST(NULL AS BIGINT) AS k, {agg} AS a FROM df")
+    expected = pl.concat([groups, total.collect()])
+    assert_frame_equal(query.collect(), expected, check_row_order=False)
 
 
 def test_grouping_sets_having_on_key() -> None:

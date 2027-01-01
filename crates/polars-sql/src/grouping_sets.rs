@@ -1,6 +1,7 @@
 //! `GROUP BY GROUPING SETS / ROLLUP / CUBE` lowered to a `UNION ALL` of ordinary
 //! aggregations over one shared input, plus the `GROUPING()` metadata that goes with it.
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 use polars_core::prelude::*;
 use polars_lazy::prelude::*;
@@ -499,10 +500,12 @@ impl AggregateSplitter<'_> {
     /// The column of the partial aggregate `expr`, which `merge` merges.
     fn partial(&mut self, expr: Expr, merge: impl Fn(Expr) -> Expr) -> Expr {
         // Literals 0.0 and -0.0 are equal.
-        let has_float = has_expr(
-            &expr,
-            |e| matches!(e, Expr::Literal(lv) if lv.get_datatype().is_float()),
-        );
+        let has_float = has_expr(&expr, |e| {
+            matches!(e, Expr::Literal(lv) if {
+                let dtype = lv.get_datatype();
+                dtype.is_float() || dtype.is_nested()
+            })
+        });
         if let Some((_, name)) = self.partials.iter().find(|(e, _)| *e == expr)
             && !has_float
         {
@@ -518,6 +521,24 @@ impl AggregateSplitter<'_> {
     /// A count, which is wider until the end so that the sums of counts don't wrap.
     fn count(&mut self, count: Expr) -> Expr {
         self.partial(count.cast(DataType::Int64), Expr::sum)
+    }
+
+    /// Whether `expr` compares the number of rows or values with a literal.
+    fn is_count_comparison(&self, expr: &Expr) -> bool {
+        let Expr::BinaryExpr { left, op, right } = expr else {
+            return false;
+        };
+        let is_count = match left.as_ref() {
+            Expr::Len => true,
+            Expr::Agg(AggExpr::Count { input, .. }) => self.reads_column(input),
+            _ => false,
+        };
+        is_count && op.is_comparison() && matches!(right.as_ref(), Expr::Literal(_))
+    }
+
+    /// Whether `expr` has a value per input row that depends on the row.
+    fn reads_column(&self, expr: &Expr) -> bool {
+        self.reads_rows(expr) && has_expr(expr, |e| matches!(e, Expr::Column(_)))
     }
 
     /// Whether `expr` has a value per input row, or per row that a filter keeps.
@@ -544,11 +565,15 @@ impl AggregateSplitter<'_> {
         if !self.reads_rows(input) {
             return None;
         }
-        if !has_expr(input, |e| matches!(e, Expr::Column(_))) {
+        if !self.reads_column(input) {
             // A constant is aggregated as one value, whatever the rows of the group.
             return match agg {
                 Expr::Agg(AggExpr::Sum(_) | AggExpr::Min { .. } | AggExpr::Max { .. }) => {
                     let dtype = agg.to_field(self.schema).ok()?.dtype;
+                    // The sum of -0.0 is 0.0.
+                    if matches!(agg, Expr::Agg(AggExpr::Sum(_))) && dtype.is_float() {
+                        return None;
+                    }
                     Some(input.as_ref().clone().cast(dtype))
                 },
                 _ => None,
@@ -582,6 +607,9 @@ impl AggregateSplitter<'_> {
             },
             Expr::Agg(AggExpr::Count { .. }) => self.count(agg.clone()).strict_cast(IDX_DTYPE),
             Expr::Agg(AggExpr::Sum(_)) => match agg.to_field(self.schema).ok()?.dtype {
+                _ if input.to_field(self.schema).ok()?.dtype.is_bool() => {
+                    self.count(agg.clone()).strict_cast(IDX_DTYPE)
+                },
                 // The sum of every step would round.
                 dtype @ (DataType::Float16 | DataType::Float32) => {
                     let values = input.as_ref().clone().cast(DataType::Float64);
@@ -601,11 +629,16 @@ impl RewritingVisitor for AggregateSplitter<'_> {
     fn pre_visit(&mut self, node: &Expr, _: &mut ()) -> PolarsResult<RewriteRecursion> {
         Ok(match node {
             Expr::Agg(_) | Expr::Len => RewriteRecursion::MutateAndStop,
+            node if self.is_count_comparison(node) => RewriteRecursion::MutateAndStop,
             _ => RewriteRecursion::NoMutateAndContinue,
         })
     }
 
     fn mutate(&mut self, node: Expr, _: &mut ()) -> PolarsResult<Expr> {
+        if let Expr::BinaryExpr { left, op, right } = node {
+            let count = self.count(Arc::unwrap_or_clone(left));
+            return Ok(binary_expr(count, op, Arc::unwrap_or_clone(right)));
+        }
         self.split(&node)
             .ok_or_else(|| polars_err!(ComputeError: "the aggregate can't be split"))
     }
