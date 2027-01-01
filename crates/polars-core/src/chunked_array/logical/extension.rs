@@ -69,6 +69,20 @@ impl ExtensionChunked {
         dtype: &DataType,
         _options: CastOptions,
     ) -> PolarsResult<Series> {
+        if let DataType::Extension(typ, _) = dtype
+            && self.is_canonical_dtype(dtype)
+        {
+            return Ok(self.storage.clone().into_extension(typ.clone()));
+        }
         polars_bail!(ComputeError: "cannot cast extension types to {dtype:?}")
+    }
+
+    pub(crate) fn is_canonical_dtype(&self, dtype: &DataType) -> bool {
+        matches!(
+            dtype,
+            DataType::Extension(typ, storage)
+                if **storage == *self.storage.dtype()
+                    && *typ == self.extension_type().canonicalize()
+        )
     }
 }

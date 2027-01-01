@@ -21,6 +21,22 @@ struct PyExtensionTypeImpl {
     name: String,
     display: String,
     metadata: Option<String>,
+    canonical_display: String,
+    canonical_metadata: Option<String>,
+}
+
+fn display_and_metadata(typ_obj: &Bound<PyAny>) -> (String, Option<String>) {
+    let display = typ_obj
+        .call_method0("_string_repr")
+        .unwrap()
+        .extract()
+        .unwrap();
+    let metadata = typ_obj
+        .call_method0("ext_metadata")
+        .unwrap()
+        .extract()
+        .unwrap();
+    (display, metadata)
 }
 
 impl ExtensionTypeFactory for PyExtensionTypeFactory {
@@ -37,21 +53,20 @@ impl ExtensionTypeFactory for PyExtensionTypeFactory {
                 .call_method1("ext_from_params", (name, &Wrap(storage.clone()), metadata))
                 .unwrap();
 
-            let display = typ_obj
-                .call_method0("_string_repr")
-                .unwrap()
-                .extract()
-                .unwrap();
-            let metadata = typ_obj
-                .call_method0("ext_metadata")
-                .unwrap()
-                .extract()
-                .unwrap();
+            let (display, metadata) = display_and_metadata(&typ_obj);
+            let canonical_obj = typ_obj.call_method0("ext_canonicalize").unwrap();
+            let (canonical_display, canonical_metadata) = if canonical_obj.is(&typ_obj) {
+                (display.clone(), metadata.clone())
+            } else {
+                display_and_metadata(&canonical_obj)
+            };
 
             Box::new(PyExtensionTypeImpl {
                 name: name.to_string(),
                 display,
                 metadata,
+                canonical_display,
+                canonical_metadata,
             })
         })
     }
@@ -76,6 +91,17 @@ impl ExtensionTypeImpl for PyExtensionTypeImpl {
         };
 
         self.name == other.name && self.metadata == other.metadata
+    }
+
+    fn dyn_canonicalize(&self) -> Box<dyn ExtensionTypeImpl> {
+        // The result is its own canonical form.
+        Box::new(Self {
+            name: self.name.clone(),
+            display: self.canonical_display.clone(),
+            metadata: self.canonical_metadata.clone(),
+            canonical_display: self.canonical_display.clone(),
+            canonical_metadata: self.canonical_metadata.clone(),
+        })
     }
 
     fn dyn_hash(&self) -> u64 {
