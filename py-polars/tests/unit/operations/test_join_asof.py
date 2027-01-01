@@ -2853,6 +2853,35 @@ def test_join_asof_by_budget_longest_list(plmonkeypatch: PlMonkeyPatch) -> None:
         assert "in-memory-join" not in _asof_by_plan(left, rf.collect().lazy())
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pl.Map(pl.Int64, pl.Int64),
+        pl.List(pl.Map(pl.Int64, pl.Int64)),
+        pl.Struct({"m": pl.Map(pl.Int64, pl.Int64)}),
+        pl.Union({"m": pl.Map(pl.Int64, pl.Int64), "i": pl.Int64}),
+    ],
+)
+def test_join_asof_by_budget_longest_map(
+    plmonkeypatch: PlMonkeyPatch, dtype: PolarsDataType
+) -> None:
+    n = 25_000
+    left = _scan(pl.select(t=pl.int_range(n), g=pl.int_range(n) % 2))
+
+    def right(n_entries: int) -> pl.LazyFrame:
+        value: Any = dict.fromkeys(range(n_entries), 1)
+        if isinstance(dtype, pl.List):
+            value = [value]
+        elif isinstance(dtype, pl.Struct):
+            value = {"m": value}
+        v = pl.Series([value, value], dtype=dtype)
+        return pl.LazyFrame({"t": [0, 0], "g": [0, 1], "v": v})
+
+    plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", "8")
+    assert "in-memory-join" in _asof_by_plan(left, right(1))
+    assert "in-memory-join" not in _asof_by_plan(left, right(256))
+
+
 def test_join_asof_by_budget_short_strings(plmonkeypatch: PlMonkeyPatch) -> None:
     n = 50_000
     left = _scan(pl.DataFrame({"t": range(n), "g": [1] * n}))

@@ -74,6 +74,10 @@ fn unknown_width(dtype: &DataType) -> f64 {
             .iter_field_refs()
             .map(|field| unknown_width(field.dtype()))
             .sum(),
+        #[cfg(feature = "dtype-map")]
+        DataType::Map(key, value) => {
+            VIEW_WIDTH + UNKNOWN_LIST_LEN * (unknown_width(key) + unknown_width(value))
+        },
         dtype => dtype.byte_width().unwrap_or(VIEW_WIDTH),
     }
 }
@@ -135,6 +139,29 @@ fn max_gathered_width(dtype: &DataType, array: &dyn Array) -> f64 {
                 .map(|((_, dtype), values)| max_gathered_width(dtype, values.as_ref()))
                 .sum()
         },
+        #[cfg(feature = "dtype-map")]
+        DataType::Map(key, value) => {
+            let array = array.as_any().downcast_ref::<ListArray<i64>>().unwrap();
+            let max_len = array.offsets().lengths().max().unwrap_or(0);
+            let entries = array.values().as_any().downcast_ref::<StructArray>();
+            let [keys, values] = entries.unwrap().values() else {
+                unreachable!()
+            };
+            let entry_width =
+                max_gathered_width(key, keys.as_ref()) + max_gathered_width(value, values.as_ref());
+            VIEW_WIDTH + max_len as f64 * entry_width
+        },
+        #[cfg(feature = "dtype-union")]
+        DataType::Union(fields) => {
+            let array = array.as_any().downcast_ref::<LargeUnionArray>().unwrap();
+            let widths = fields
+                .iter_field_refs()
+                .zip(array.fields())
+                .map(|(field, values)| max_gathered_width(field.dtype(), values.as_ref()));
+            VIEW_WIDTH + widths.fold(0.0, f64::max)
+        },
+        #[cfg(feature = "dtype-extension")]
+        DataType::Extension(_, storage) => max_gathered_width(storage, array),
         dtype => dtype.byte_width().unwrap_or(VIEW_WIDTH),
     }
 }
