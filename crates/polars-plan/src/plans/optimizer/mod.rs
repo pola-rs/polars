@@ -41,6 +41,7 @@ mod predicate_pushdown;
 mod projection_pushdown;
 mod recursive_caches;
 mod repeated_keys;
+mod self_join_inequality;
 mod simplify_expr;
 pub mod simplify_ordering;
 mod slice_pushdown_expr;
@@ -334,6 +335,11 @@ pub fn optimize(
     // Runs after the pushdowns, and before CSE pulls the aggregates out of their select.
     if !opt_flags.eager() && opt_flags.projection_pushdown() {
         aggregate_from_statistics::aggregate_from_statistics(root, ir_arena, expr_arena)?;
+    }
+
+    // Needs the predicates fused into the joins and the pushed-down projections.
+    if opt_flags.predicate_pushdown() && get_or_init_members!().has_joins {
+        self_join_inequality::rewrite_self_joins(root, ir_arena, expr_arena);
     }
 
     // Needs the final join order and the pushed-down projections.
