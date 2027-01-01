@@ -286,10 +286,8 @@ impl GroupingSets {
         (0..order.len())
             .map(|at| {
                 let set = &self.sets[order[at]];
-                let parents = order[..at].iter().copied();
-                let parent = parents
-                    .filter(|p| set.iter().all(|key| self.sets[*p].contains(key)))
-                    .min_by_key(|p| self.sets[*p].len());
+                let mut larger = order[..at].iter().rev().copied();
+                let parent = larger.find(|p| set.iter().all(|key| self.sets[*p].contains(key)));
                 (order[at], parent)
             })
             .collect()
@@ -342,7 +340,12 @@ impl GroupingSets {
                 |e| matches!(e, Expr::Column(name) if key_schema.contains(name)),
             )
         });
-        let steps = if !filters_keys && cascade.iter().any(|(_, parent)| parent.is_some()) {
+        // Groups on several keys may have 0.0 where groups on fewer have -0.0.
+        let has_float_keys = key_schema.iter_values().any(may_hold_floats);
+        let steps = if !filters_keys
+            && !has_float_keys
+            && cascade.iter().any(|(_, parent)| parent.is_some())
+        {
             AggregateSteps::new(aggs, agg_names, schema)
         } else {
             None
@@ -431,6 +434,10 @@ impl GroupingSets {
     }
 }
 
+fn may_hold_floats(dtype: &DataType) -> bool {
+    dtype.is_float() || dtype.is_nested()
+}
+
 /// Aggregates split into steps, so that the groups of fewer keys can be computed from the groups
 /// of more keys.
 struct AggregateSteps {
@@ -500,12 +507,10 @@ impl AggregateSplitter<'_> {
     /// The column of the partial aggregate `expr`, which `merge` merges.
     fn partial(&mut self, expr: Expr, merge: impl Fn(Expr) -> Expr) -> Expr {
         // Literals 0.0 and -0.0 are equal.
-        let has_float = has_expr(&expr, |e| {
-            matches!(e, Expr::Literal(lv) if {
-                let dtype = lv.get_datatype();
-                dtype.is_float() || dtype.is_nested()
-            })
-        });
+        let has_float = has_expr(
+            &expr,
+            |e| matches!(e, Expr::Literal(lv) if may_hold_floats(&lv.get_datatype())),
+        );
         if let Some((_, name)) = self.partials.iter().find(|(e, _)| *e == expr)
             && !has_float
         {
@@ -567,17 +572,7 @@ impl AggregateSplitter<'_> {
         }
         if !self.reads_column(input) {
             // A constant is aggregated as one value, whatever the rows of the group.
-            return match agg {
-                Expr::Agg(AggExpr::Sum(_) | AggExpr::Min { .. } | AggExpr::Max { .. }) => {
-                    let dtype = agg.to_field(self.schema).ok()?.dtype;
-                    // The sum of -0.0 is 0.0.
-                    if matches!(agg, Expr::Agg(AggExpr::Sum(_))) && dtype.is_float() {
-                        return None;
-                    }
-                    Some(input.as_ref().clone().cast(dtype))
-                },
-                _ => None,
-            };
+            return None;
         }
         Some(match agg {
             Expr::Agg(AggExpr::Min { .. }) => self.partial(agg.clone(), Expr::min),

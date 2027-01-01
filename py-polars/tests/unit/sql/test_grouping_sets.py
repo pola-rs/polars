@@ -526,7 +526,6 @@ SPLIT_AGGS = {
     "avg_f": "AVG(f)",
     "filtered": "SUM(i) FILTER (WHERE b)",
     "filtered_avg": "AVG(f) FILTER (WHERE i > 5)",
-    "constant": "SUM(2)",
 }
 
 
@@ -627,13 +626,39 @@ def test_grouping_sets_signed_zero() -> None:
           COUNT_IF(x / 0e0 > 0) AS a,
           COUNT_IF(x / -0e0 > 0) AS b,
           COUNT_IF(x / ARRAY[0e0][1] > 0) AS c,
-          COUNT_IF(x / ARRAY[-0e0][1] > 0) AS d,
-          1e0 / SUM(-0e0) > 0 AS e
+          COUNT_IF(x / ARRAY[-0e0][1] > 0) AS d
         FROM df GROUP BY ROLLUP(k)
     """
-    expected = pl.DataFrame({"k": [1, None], "a": 1, "b": 0, "c": 1, "d": 0, "e": True})
-    out = ctx.execute(query).collect()
-    assert_frame_equal(out, expected, check_row_order=False, check_dtypes=False)
+    expected = pl.DataFrame({"k": [1, None], "a": 1, "b": 0, "c": 1, "d": 0})
+    out = ctx.execute(query)
+    assert out.explain().count('col("x")') == 4
+    assert_frame_equal(
+        out.collect(), expected, check_row_order=False, check_dtypes=False
+    )
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_grouping_sets_signed_zero_key(engine: EngineType) -> None:
+    ctx = pl.SQLContext(df=pl.DataFrame({"k": [-0.0, -0.0], "v": [1, 2]}))
+    query = "SELECT k, v, 1e0 / k > 0 AS a FROM df GROUP BY ROLLUP(k, v)"
+    out = ctx.execute(query).collect(engine=engine)
+    out = out.filter(pl.col("k").is_not_null() & pl.col("v").is_null())
+    assert out["a"].to_list() == [False]
+
+
+@pytest.mark.parametrize(
+    ("agg", "expected"),
+    [
+        ("1e0 / SUM(-0e0) > 0", True),
+        ("COUNT_IF(ARRAY_REVERSE(ARRAY[TRUE, NULL])[1])", 0),
+        ("TOTAL(ARRAY_REVERSE(ARRAY[1, NULL])[1])", 0),
+        ("MAX(3)", 3),
+    ],
+)
+def test_grouping_sets_constant(agg: str, expected: int) -> None:
+    ctx = pl.SQLContext(df=pl.DataFrame({"k": [1, 1, 2]}))
+    out = ctx.execute(f"SELECT k, {agg} AS a FROM df GROUP BY ROLLUP(k)").collect()
+    assert out["a"].to_list() == [expected] * 3
 
 
 @pytest.mark.parametrize(
@@ -672,6 +697,7 @@ def test_grouping_sets_having_on_key() -> None:
         "FIRST(i)",
         "STDDEV(i)",
         "AVG(d)",
+        "SUM(2)",
     ],
 )
 def test_grouping_sets_from_input(agg: str) -> None:
