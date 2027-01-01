@@ -98,6 +98,16 @@ pub trait DslResolverTrait {
     fn cse_eq(&self, other: &Self) -> PolarsResult<bool>;
 }
 
+#[cfg(test)]
+impl DslResolver {
+    /// A resolver for plans built by hand in tests. Calling it panics.
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            variant: DslResolverVariant::Rust(()),
+        }
+    }
+}
+
 impl DslResolverTrait for DslResolver {
     fn name(&self) -> PolarsResult<PlSmallStr> {
         match &self.variant {
