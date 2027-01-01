@@ -3,6 +3,7 @@ from __future__ import annotations
 import abc
 import ast
 import contextlib
+import dataclasses
 import math
 import re
 from _ast import GtE, Lt, LtE
@@ -32,7 +33,7 @@ from polars._dependencies import uuid
 from polars._utils.convert import to_py_date, to_py_datetime
 from polars._utils.logging import eprint
 from polars._utils.wrap import wrap_expr, wrap_s
-from polars.datatypes import Boolean, Decimal
+from polars.datatypes import Boolean, Decimal, Struct
 from polars.exceptions import ComputeError, InvalidOperationError, SchemaError
 from polars.io._utils import null_count_dtype
 
@@ -1249,10 +1250,19 @@ class IcebergColumnStatisticsLoader:
     null_count: list[int | None]
     min_values: list[bytes | None]
     max_values: list[bytes | None]
+    # The per-field counts of a struct are unknown from its own count.
+    use_null_count: bool = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.use_null_count = not isinstance(self.column_dtype, Struct)
 
     def push_file_statistics(self, file: DataFile) -> None:
         # The metric maps are optional.
-        null_count = (file.null_value_counts or {}).get(self.field_id)
+        null_count = (
+            (file.null_value_counts or {}).get(self.field_id)
+            if self.use_null_count
+            else None
+        )
         # Negative counts (unknown) and counts that do not fit are null.
         self.null_count.append(
             null_count if null_count is not None and 0 <= null_count < 2**32 else None
