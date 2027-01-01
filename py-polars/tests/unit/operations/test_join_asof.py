@@ -2371,3 +2371,49 @@ def test_join_asof_categorical_key_lexical_order_30540(by: str | None) -> None:
     result = left.join_asof(right, on="k", by=by, check_sortedness=by is None)
     expected = left.with_columns(v=pl.Series([1, 2, 2]))
     assert_frame_equal(result, expected)
+
+
+def test_join_asof_by_mismatched_logical_dtypes_31829() -> None:
+    # Two Enums with different category order share physical dtype UInt8.
+    left_enum = pl.DataFrame(
+        {"t": [1, 1], "g": ["x", "y"]},
+        schema_overrides={"g": pl.Enum(["x", "y"])},
+    )
+    right_enum = pl.DataFrame(
+        {"t": [1, 1], "g": ["x", "y"], "v": ["for x", "for y"]},
+        schema_overrides={"g": pl.Enum(["y", "x"])},
+    )
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="mismatching dtypes in 'by' parameter"
+    ):
+        left_enum.join_asof(right_enum, on="t", by="g")
+
+    # Two Datetime time units share physical dtype Int64.
+    left_dt = pl.DataFrame(
+        {"t": [1], "g": [datetime(2024, 1, 1)]},
+        schema_overrides={"g": pl.Datetime("us")},
+    )
+    right_dt = pl.DataFrame(
+        {"t": [1], "g": [datetime(2024, 1, 1)], "v": [5]},
+        schema_overrides={"g": pl.Datetime("ms")},
+    )
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="mismatching dtypes in 'by' parameter"
+    ):
+        left_dt.join_asof(right_dt, on="t", by="g")
+
+    # Int32 and Date share physical dtype Int32.
+    left_i32 = pl.DataFrame({"t": [1], "g": pl.Series([0], dtype=pl.Int32)})
+    right_date = pl.DataFrame({"t": [1], "g": [date(1970, 1, 1)], "v": [5]})
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="mismatching dtypes in 'by' parameter"
+    ):
+        left_i32.join_asof(right_date, on="t", by="g")
+
+    # Matching Enums still succeed.
+    same_enum = pl.DataFrame(
+        {"t": [1, 1], "g": ["x", "y"], "v": ["for x", "for y"]},
+        schema_overrides={"g": pl.Enum(["x", "y"])},
+    )
+    result = left_enum.join_asof(same_enum, on="t", by="g")
+    assert_frame_equal(result, same_enum)

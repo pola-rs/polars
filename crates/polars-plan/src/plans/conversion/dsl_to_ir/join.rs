@@ -126,6 +126,14 @@ pub fn resolve_join(
                     );
                     validate_columns_in_input(l, &schema_left, "asof_join")?;
                     validate_columns_in_input(r, &schema_right, "asof_join")?;
+                    for (l_name, r_name) in l.iter().zip(r.iter()) {
+                        let l_dtype = schema_left.try_get(l_name)?;
+                        let r_dtype = schema_right.try_get(r_name)?;
+                        polars_ensure!(
+                            l_dtype == r_dtype,
+                            ComputeError: "mismatching dtypes in 'by' parameter of asof-join: `{l_dtype}` and `{r_dtype}`",
+                        );
+                    }
                 },
                 _ => {
                     polars_bail!(InvalidOperation: "expected both 'by_left' and 'by_right' to be set in 'asof_join'")

@@ -523,6 +523,12 @@ pub trait AsofJoinBy: IntoDf {
             .iter_mut()
             .zip(unsafe { right_by.columns_mut() }.iter_mut())
         {
+            polars_ensure!(
+                l.dtype() == r.dtype(),
+                ComputeError: "mismatching dtypes in 'by' parameter of asof-join: `{}` and `{}`",
+                l.dtype(),
+                r.dtype(),
+            );
             *l = l.to_physical_repr();
             *r = r.to_physical_repr();
         }
