@@ -28,13 +28,14 @@ pub trait FileWriterStarter: Send + Sync + 'static {
     /// morsels whose arrow MAP arrays would overflow; `None` if the writer converts to none.
     fn arrow_dtypes(&self) -> Option<Arc<[ArrowDataType]>>;
 
+    /// Dropping the returned handle stops the writer, and leaves the file unfinished.
     fn start_file_writer(
         &self,
         morsel_rx: connector::Receiver<SinkMorsel>,
         file: FileOpenTaskHandle,
         num_pipelines: NonZeroUsize,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
-    ) -> PolarsResult<executor::JoinHandle<PolarsResult<()>>>;
+    ) -> PolarsResult<executor::AbortOnDropHandle<PolarsResult<()>>>;
 }
 
 /// A writer finishes its file only after this; its input also ends when the query fails.
@@ -58,6 +59,26 @@ impl FinishSignal {
         self.0
             .await
             .map_err(|_| polars_err!(ComputeError: "sink cancelled before its input ended"))
+    }
+}
+
+/// A batch that is being encoded for a file writer.
+///
+/// Dropping this does not cancel the encoding. A cancel would block until the running step of it is
+/// done, and with that keep the file of a cancelled writer open.
+pub struct EncodeHandle<T>(executor::JoinHandle<PolarsResult<T>>);
+
+impl<T> EncodeHandle<T> {
+    pub fn new(handle: executor::JoinHandle<PolarsResult<T>>) -> Self {
+        Self(handle)
+    }
+
+    /// Waits until the batch is encoded. A cancelled writer stops here, so it does not write a
+    /// batch after it was cancelled.
+    pub async fn join(self) -> PolarsResult<T> {
+        let batch = self.0.await?;
+        tokio::task::yield_now().await;
+        Ok(batch)
     }
 }
 

@@ -1202,6 +1202,8 @@ def test_window_last_value_frame_ends_at_current_row(
     [
         ("STDDEV(x) OVER (ORDER BY id)", "STDDEV with ORDER BY in OVER"),
         ("VARIANCE(x) OVER w", "VARIANCE with ORDER BY in OVER"),
+        ("STDDEV_POP(x) OVER (ORDER BY id)", "STDDEV_POP with ORDER BY in OVER"),
+        ("VAR_POP(x) OVER w", "VAR_POP with ORDER BY in OVER"),
         ("MEDIAN(x) OVER (w)", "MEDIAN with ORDER BY in OVER"),
         ("STRING_AGG(x, ',') OVER (ORDER BY id)", "STRING_AGG with ORDER BY in OVER"),
         ("LAST(x) OVER (ORDER BY id)", "LAST with ORDER BY in OVER"),
@@ -1773,3 +1775,40 @@ def test_window_frame_ending_before_the_row(
         """
     )
     assert res.rows() == expected
+
+
+EMPTY_FRAME_ROWS = "ROWS BETWEEN 1 PRECEDING AND 2 PRECEDING"
+
+
+@pytest.mark.parametrize("where", ["", "WHERE FALSE"])
+def test_window_empty_frame_of_aggregate(where: str) -> None:
+    # One row, as the inner aggregate gives.
+    df = pl.DataFrame({"i": [1, 2, 3]})
+    over = f"OVER (ORDER BY 1 {EMPTY_FRAME_ROWS})"
+    for func, value in [("SUM", None), ("COUNT", 0)]:
+        res = df.sql(f"SELECT {func}(SUM(i)) {over} AS x FROM self {where}")
+        expected = pl.DataFrame({"x": [value]}, schema={"x": pl.Int64})
+        assert_frame_equal(res, expected)
+
+
+def test_window_empty_frame_keeps_grouping_check() -> None:
+    df = pl.DataFrame({"g": [1, 1, 2], "i": [1, 2, 3]})
+    over = f"OVER (ORDER BY g {EMPTY_FRAME_ROWS})"
+    with pytest.raises(SQLSyntaxError, match="'i' should participate"):
+        df.sql(f"SELECT g, SUM(i) {over} FROM self GROUP BY g")
+
+
+def test_window_empty_frame_type() -> None:
+    df = pl.DataFrame({"g": [1, 2], "f": [1.5, 2.5]})
+    over = f"OVER (ORDER BY g {EMPTY_FRAME_ROWS})"
+    res = df.sql(f"SELECT MAX(f) {over} AS m, SUM((SELECT 42)) {over} AS s FROM self")
+    assert res["m"].dtype == pl.Float64
+    assert res["s"].dtype.is_integer()
+    assert res.rows() == [(None, None)] * 2
+
+    # COUNT(*) has its usual name.
+    assert df.sql(f"SELECT COUNT(*) {over} FROM self").columns == ["len"]
+
+    # Without a schema, the type is known only once the expression is used on a frame.
+    res = df.select(pl.sql_expr(f"MAX(f) {over}"))
+    assert_frame_equal(res, pl.DataFrame({"f": [None, None]}, schema={"f": pl.Float64}))

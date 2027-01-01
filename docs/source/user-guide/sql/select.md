@@ -116,7 +116,7 @@ Values are SQL literals:
 Unlike `scan_csv`, `read_csv` tries to parse dates by default (`try_parse_dates => true`).
 
 Some options are unstable: those marked as such in the
-[`scan_csv`](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_csv.html) API
+[`scan_csv`](https://docs.polars.io/api/python/stable/reference/api/polars.scan_csv.html) API
 reference are unstable in `read_csv` too, and may be changed at any point without it being
 considered a breaking change.
 
@@ -154,7 +154,7 @@ and `include_file_paths`.
 - When reading several files, the first one defines the columns, unless `schema` is given. Use
   `missing_columns => 'insert'` and `extra_columns => 'ignore'` for files that differ from it.
 - As for `read_csv`, options marked unstable in the
-  [`scan_parquet`](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_parquet.html)
+  [`scan_parquet`](https://docs.polars.io/api/python/stable/reference/api/polars.scan_parquet.html)
   API reference are unstable in `read_parquet` too.
 
 `read_ipc` accepts the options of `scan_ipc` in the same way: `hive_partitioning`, `hive_schema`,
@@ -169,5 +169,5 @@ and `include_file_paths`.
 - Hive partitions are read as for `read_parquet`: by default for one path, and for a list only when
   it is a single directory.
 - As for `read_parquet`, options marked unstable in the
-  [`scan_ipc`](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_ipc.html) API
+  [`scan_ipc`](https://docs.polars.io/api/python/stable/reference/api/polars.scan_ipc.html) API
   reference are unstable in `read_ipc` too.

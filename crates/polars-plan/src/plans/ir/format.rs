@@ -1040,7 +1040,7 @@ pub fn write_ir_non_recursive(
 
             write_scan(
                 f,
-                (&**scan_type).into(),
+                scan_type.name(),
                 Some(&**scan_type),
                 sources,
                 indent,
@@ -1278,7 +1278,7 @@ pub fn write_ir_non_recursive(
         } => write!(f, "{:indent$}HCONCAT", ""),
         IR::Sink { input: _, payload } => {
             let name = match payload {
-                SinkTypeIR::Memory => "SINK (memory)",
+                SinkTypeIR::Memory { .. } => "SINK (memory)",
                 SinkTypeIR::Callback { .. } => "SINK (callback)",
                 SinkTypeIR::File { .. } => "SINK (file)",
                 SinkTypeIR::Partitioned { .. } => "SINK (partition)",

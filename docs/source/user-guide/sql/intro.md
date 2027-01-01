@@ -158,6 +158,23 @@ ctx.execute("SET partition_overwrite = 'dynamic'")
 ctx.execute("INSERT OVERWRITE lake.sales.orders SELECT * FROM orders_of_today")
 ```
 
+To replace the rows of given values of identity partition columns, name them in `PARTITION`. The
+query gives the other columns:
+
+```python
+ctx.execute("SET partition_overwrite = 'static'")
+ctx.execute(
+    "INSERT OVERWRITE lake.sales.orders PARTITION (day = DATE '2026-01-01') "
+    "SELECT * EXCLUDE (day) FROM staged_orders"
+)
+```
+
+`DELETE`, `UPDATE` and `MERGE` rewrite the data files that hold matching rows (copy-on-write). An
+Iceberg v2 table can ask for merge-on-read instead, with the properties `write.delete.mode`,
+`write.update.mode` and `write.merge.mode`. The data files then stay: a position delete file marks
+the changed rows of each data file, and new rows go to new data files. Tables partitioned on a
+double column do not support this yet.
+
 See `SQLContext.register_catalog` for the details.
 
 !!! warning "Serialized plans"

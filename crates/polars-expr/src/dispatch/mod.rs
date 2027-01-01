@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use polars_compute::rolling::QuantileMethod;
+use polars_core::datatypes::DataType;
 use polars_core::error::PolarsResult;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, ExplodeOptions, GroupPositions};
@@ -400,6 +401,12 @@ pub fn function_expr_to_udf(
         #[cfg(feature = "log")]
         F::Log => map_as_slice!(misc::log),
         #[cfg(feature = "log")]
+        F::Ln => map!(misc::ln),
+        #[cfg(feature = "log")]
+        F::Log2 => map!(misc::log2),
+        #[cfg(feature = "log")]
+        F::Log10 => map!(misc::log10),
+        #[cfg(feature = "log")]
         F::Log1p => map!(misc::log1p),
         #[cfg(feature = "log")]
         F::Exp => map!(misc::exp),
@@ -410,9 +417,13 @@ pub fn function_expr_to_udf(
         F::Unique(stable) => map!(misc::unique, stable),
         #[cfg(feature = "round_series")]
         F::Round { decimals, mode } => map!(round::round, decimals, mode),
+        #[cfg(feature = "round_series")]
+        F::RoundForCast { dtype, strict } => map!(round::round_for_cast, &dtype, strict),
         #[cfg(feature = "dtype-decimal")]
         F::DecimalArith { op, scale } => map_as_slice!(misc::decimal_arith, op, scale),
         F::TruncArith(op) => map_as_slice!(misc::trunc_arith, op),
+        #[cfg(feature = "round_series")]
+        F::RoundTo { mode } => map_as_slice!(round::round_to, mode),
         F::RaiseError => map!(misc::raise_error),
         #[cfg(feature = "round_series")]
         F::RoundSF { digits } => map!(round::round_sig_figs, digits),
@@ -647,6 +658,24 @@ pub fn explode_groups_udf(options: ExplodeOptions) -> SpecialEq<Arc<dyn GroupsUd
     }
 
     SpecialEq::new(Arc::new(Explode(options)) as Arc<dyn GroupsUdf>)
+}
+
+/// Shift of values that are not nested by a literal number of rows, with output `dtype`.
+pub fn shift_groups_udf(dtype: DataType) -> SpecialEq<Arc<dyn GroupsUdf>> {
+    struct Shift(DataType);
+    impl GroupsUdf for Shift {
+        fn evaluate_on_groups<'a>(
+            &self,
+            inputs: &[Arc<dyn PhysicalExpr>],
+            df: &DataFrame,
+            groups: &'a GroupPositions,
+            state: &ExecutionState,
+        ) -> PolarsResult<AggregationContext<'a>> {
+            groups_dispatch::shift(inputs, df, groups, state, &self.0)
+        }
+    }
+
+    SpecialEq::new(Arc::new(Shift(dtype)) as Arc<dyn GroupsUdf>)
 }
 
 pub fn function_expr_to_groups_udf(func: &IRFunctionExpr) -> Option<SpecialEq<Arc<dyn GroupsUdf>>> {

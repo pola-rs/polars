@@ -117,7 +117,7 @@ html_show_sourcelink = False
 # key site root paths
 static_assets_root = "https://raw.githubusercontent.com/pola-rs/polars-static/master"
 github_root = "https://github.com/pola-rs/polars"
-web_root = "https://docs.pola.rs"
+web_root = "https://docs.polars.io"
 
 
 # Specify version for version switcher dropdown menu
@@ -144,10 +144,6 @@ if switcher_version == STABLE_MAJOR:
 
 html_js_files = [
     "js/announcement-dismiss.js",
-    (
-        "https://plausible.io/js/script.js",
-        {"data-domain": "docs.pola.rs,combined.pola.rs", "defer": "defer"},
-    ),
     "js/posthog-init.js",
 ]
 
@@ -159,7 +155,7 @@ html_theme_options = {
         },
         {
             "name": "Polars Nanook API reference",
-            "url": "https://docs.nanook.pola.rs/api/python/stable/reference/index.html",
+            "url": "https://docs.nanook.polars.io/api/python/stable/reference/index.html",
         },
     ],
     "icon_links": [
@@ -189,10 +185,10 @@ html_theme_options = {
         "image_dark": f"{static_assets_root}/logos/polars-logo-dimmed-medium.png",
     },
     "switcher": {
-        "json_url": f"{web_root}/api/python/dev/_static/version_switcher.json",
+        "json_url": "/api/python/dev/_static/version_switcher.json",
         "version_match": switcher_version,
     },
-    "announcement": "Try distributed Polars on Kubernetes or AWS for free. <a href='https://pola.rs/nanook/' target='_blank' rel='noopener noreferrer'>Get started now</a>",
+    "announcement": "Try distributed Polars on Kubernetes or AWS for free. <a href='https://polars.io/nanook/' target='_blank' rel='noopener noreferrer'>Get started now</a>",
     "show_version_warning_banner": False,
     "navbar_end": ["theme-switcher", "version-switcher", "navbar-icon-links"],
     "check_switcher": False,

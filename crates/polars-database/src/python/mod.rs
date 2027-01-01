@@ -549,6 +549,10 @@ fn _at_exit(py: Python<'_>) -> bool {
 fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Plans may be deserialized and run in a process that never called `scan_resolver`.
     register();
+    bridge::IS_TSTATE_THREAD_LOCAL.store(
+        m.py().version_info() >= (3, 12),
+        std::sync::atomic::Ordering::Release,
+    );
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // The commit the release workflow built from, to compare with the sources Polars is
     // released from. Empty outside of a release build.

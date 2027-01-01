@@ -19,7 +19,7 @@ use polars_utils::index::NonZeroIdxSize;
 use crate::nodes::io_sinks::components::sink_morsel::{SinkMorsel, SinkMorselPermit};
 use crate::nodes::io_sinks::components::size::{SplitMode, TargetSinkMorselSize};
 use crate::nodes::io_sinks::writers::interface::{
-    FileOpenTaskHandle, FileWriterStarter, ideal_sink_morsel_size_env,
+    EncodeHandle, FileOpenTaskHandle, FileWriterStarter, ideal_sink_morsel_size_env,
 };
 use crate::utils::tokio_handle_ext;
 
@@ -140,7 +140,7 @@ impl FileWriterStarter for ParquetWriterStarter {
         file: FileOpenTaskHandle,
         num_pipelines: std::num::NonZeroUsize,
         task_metrics: Option<Arc<TaskMetricAggregator>>,
-    ) -> PolarsResult<executor::JoinHandle<PolarsResult<()>>> {
+    ) -> PolarsResult<executor::AbortOnDropHandle<PolarsResult<()>>> {
         let InitializedState {
             encodings,
             schema_descriptor,
@@ -154,9 +154,8 @@ impl FileWriterStarter for ParquetWriterStarter {
             initialized_state.clone().unwrap()
         };
 
-        let (encoded_row_group_tx, encoded_row_group_rx) = tokio::sync::mpsc::channel::<
-            executor::AbortOnDropHandle<PolarsResult<EncodedRowGroup>>,
-        >(num_pipelines.get());
+        let (encoded_row_group_tx, encoded_row_group_rx) =
+            tokio::sync::mpsc::channel::<EncodeHandle<EncodedRowGroup>>(num_pipelines.get());
 
         let key_value_metadata = self.options.key_value_metadata.clone();
         let write_options = WriteOptions {
@@ -204,10 +203,14 @@ impl FileWriterStarter for ParquetWriterStarter {
         ));
 
         let metrics = task_metrics.as_deref();
-        Ok(executor::spawn(TaskPriority::Low, metrics, async move {
-            compute_handle.await?;
-            io_handle.await.unwrap()?;
-            Ok(())
-        }))
+        Ok(executor::AbortOnDropHandle::new(executor::spawn(
+            TaskPriority::Low,
+            metrics,
+            async move {
+                compute_handle.await?;
+                io_handle.await.unwrap()?;
+                Ok(())
+            },
+        )))
     }
 }

@@ -804,7 +804,7 @@ def _stats_data() -> pl.DataFrame:
             "ntz": pl.Series(
                 [
                     datetime(2026, 1, 1, 0, 0, 0, 123456),
-                    datetime(2026, 1, 2),
+                    datetime(2026, 1, 2, 0, 0, 0, 123456),
                     datetime(2026, 1, 1, 0, 0, 0, 100000),
                 ],
                 dtype=pl.Datetime("us"),
@@ -834,6 +834,20 @@ def _stats(path: Path, version: int) -> dict[str, Any]:
     return stats
 
 
+def _reference_stats(path: Path, version: int) -> dict[str, Any]:
+    """The stats that deltalake wrote, without those that the sink leaves out."""
+    stats = _stats(path, version)
+    for bounds in (stats["minValues"], stats["maxValues"]):
+        for name in ("f", "f_nan", "f_inf", "f32_inf", "f32"):
+            bounds.pop(name, None)
+        if "st" in bounds:
+            bounds["st"].pop("z", None)
+        # deltalake < 1.8 writes a space between the date and the time.
+        if "ntz" in bounds:
+            bounds["ntz"] = bounds["ntz"].replace(" ", "T")
+    return stats
+
+
 def test_delta_sink_stats_parity(tmp_path: Path) -> None:
     df = _stats_data()
     reference = tmp_path / "reference"
@@ -842,12 +856,39 @@ def test_delta_sink_stats_parity(tmp_path: Path) -> None:
     target = tmp_path / "target"
     _sink(df.lazy(), target, "error")
 
-    expected = _stats(reference, 0)
     actual = _stats(target, 0)
-    assert actual == expected
+    assert actual == _reference_stats(reference, 0)
     assert "bin" not in actual["nullCount"]
     assert "l" not in actual["nullCount"]
-    assert "f_nan" not in actual["minValues"]
+
+    # The max of `ntz` is truncated to milliseconds, and the file is not skipped.
+    assert actual["maxValues"]["ntz"] == "2026-01-02T00:00:00.123"
+    for value in df["ntz"]:
+        out = pl.scan_delta(str(target)).filter(pl.col("ntz") == value).collect()
+        assert out.height == 1
+
+
+def test_delta_sink_stats_float(tmp_path: Path) -> None:
+    df = pl.DataFrame(
+        {
+            "i": [1, 2],
+            "nan": [998.0, float("nan")],
+            "f32": pl.Series([0.5, None], dtype=pl.Float32),
+            "st": [{"x": 1, "f": 1.0}, {"x": 2, "f": float("inf")}],
+        }
+    )
+    _sink(df.lazy(), tmp_path, "error")
+
+    # Parquet has no NaN count here, and Spark skips a file with a NaN by its max.
+    assert _stats(tmp_path, 0) == {
+        "numRecords": 2,
+        "minValues": {"i": 1, "st": {"x": 1}},
+        "maxValues": {"i": 2, "st": {"x": 2}},
+        "nullCount": {"i": 0, "nan": 0, "f32": 1, "st": {"x": 0, "f": 0}},
+    }
+
+    out = pl.scan_delta(str(tmp_path)).filter(pl.col("nan") > 998.0).collect()
+    assert out["i"].to_list() == [2]
 
 
 def test_delta_sink_stats_decimal_fixed_len(tmp_path: Path) -> None:
@@ -918,7 +959,6 @@ def test_delta_sink_stats_row_groups(tmp_path: Path) -> None:
                 datetime(2026, 1, 1),
                 datetime(2025, 1, 1),
             ],
-            "f": [1.0, float("nan"), 2.0, 3.0],
             "n": pl.Series([1, None, None, None], dtype=pl.Int64),
         }
     )
@@ -937,10 +977,8 @@ def test_delta_sink_stats_row_groups(tmp_path: Path) -> None:
     assert stats["minValues"]["i"] == 1
     assert stats["maxValues"]["i"] == 9
     assert stats["nullCount"]["i"] == 1
-    assert stats["minValues"]["ntz"] == "2025-01-01 00:00:00"
-    assert stats["maxValues"]["ntz"] == "2026-01-01 00:00:00.100"
-    # A row group of only NaN has no min and max.
-    assert "f" not in stats["minValues"]
+    assert stats["minValues"]["ntz"] == "2025-01-01T00:00:00"
+    assert stats["maxValues"]["ntz"] == "2026-01-01T00:00:00.100"
     assert stats["minValues"]["n"] == stats["maxValues"]["n"] == 1
     assert stats["nullCount"]["n"] == 3
 
@@ -966,7 +1004,7 @@ def test_delta_sink_stats_columns_parity(
     write_deltalake(str(target), df.clear().to_arrow(), configuration=configuration)
     _sink(df.lazy(), target, "append")
 
-    assert _stats(target, 1) == _stats(reference, 0)
+    assert _stats(target, 1) == _reference_stats(reference, 0)
 
 
 @pytest.mark.parametrize(

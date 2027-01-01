@@ -1,25 +1,21 @@
-//! Contract `polars.io_plugin.delta.v1`: Delta Lake scan planning.
+//! Contract `polars.io_plugin.delta.v2`: Delta Lake scan planning.
 //!
 //! **Frozen once released**: any change requires a new module and ID (see the crate docs).
 //!
 //! Modelled on `iceberg_v1` (feature `iceberg`), whose conventions apply unless stated here. The
-//! host (Polars) calls both [`Plugin::plan`] and [`Plugin::dv_masks`] from a blocking thread
+//! host (Polars) calls both entry points from a blocking thread
 //! with the Python GIL released, since host storage may need Python to obtain credentials. The
 //! plugin reads the table's log and checkpoints through [`Host`], whose futures run on the
 //! host's IO runtime and may be awaited from any executor. `Host` and everything borrowed from
 //! it are valid only until the call returns, except storage objects (below). The plugin keeps no
 //! table state between calls.
 //!
-//! **Resolve once.** A host calls [`Plugin::plan`] once per table, when it first opens it: the
-//! plugin opens the snapshot (at [`Request::version`], or at the latest version as of
-//! [`Request::timestamp_ms`]) and replays the log once, returning every file with the
-//! statistics of the table's indexed columns. The host keeps that file list and plans every
-//! query from it: no later call reads the log. The only later call is [`Plugin::dv_masks`], which
-//! decodes deletion vectors from descriptors the host got from `plan`.
-//!
-//! **Stateless.** [`Plugin::dv_masks`] takes the table's URI and asks the host for storage again
-//! ([`Host::get_storage`]). The host may keep the storage it made for `plan` and return it, so that
-//! its connections are reused. Calls may run concurrently, for one table too.
+//! The host calls [`Plugin::open`] to resolve a snapshot and read its header and schema.
+//! [`Plugin::plan`] reopens that exact version and returns the file list with the requested
+//! statistics. The host checks the returned header and schema against the open result before
+//! consuming the list. The plugin returns every live data file. The host owns file pruning,
+//! row filtering, deletion-vector application and limits. Neither entry point takes filter or
+//! limit hints. A limit counts rows after deletes and any preceding filters.
 //!
 //! **Storage objects.** The plugin releases each [`StorageHandle`] it got once, from any thread.
 //! Until then the object and the storage functions of [`Host`] (`storage_*`) stay valid, also
@@ -29,11 +25,18 @@
 //! call. Bytes and listings returned by a storage function own their memory and may outlive the
 //! storage object.
 //!
+//! **Cancellation.** Dropping an unpolled `get_storage` future releases its state without
+//! handing out a handle. Dropping a pending storage operation requests cancellation. The task
+//! owns the state it needs until it stops, so releasing the handle and ending the plugin call
+//! after dropping the future does not require waiting for task cleanup. IO already submitted
+//! may still complete.
+//!
 //! **Object versions.** All range reads ([`Host::storage_get_range`]) of one object through one
-//! storage object see one version of it: if the object changed since the first, the read fails with
-//! `IO`. The host checks this, by the ETag for instance, as far as the store identifies versions;
-//! the plugin need not. A whole read ([`Host::storage_get`]) sees one version by itself, but a
-//! later one may see a newer version, as `_last_checkpoint` is overwritten in place.
+//! storage object see one version of it, without the plugin passing a version. If the object has
+//! changed since the first range read, the read fails with `IO`. The host checks this where
+//! the store identifies versions, for example by ETag. A whole read ([`Host::storage_get`])
+//! sees one version by itself, but a later whole read may see a newer version. For example,
+//! `_last_checkpoint` is overwritten in place.
 //!
 //! **Object names.** An object's key is exact: `a b` and `a%20b` name two objects. A URL in
 //! [`Request::table_uri`] or passed to a function of [`Host`] has a percent-encoded path, which
@@ -41,7 +44,7 @@
 //! [`Host::storage_list`]) and the `path` of `files` are not encoded and are never decoded. The
 //! log's `add.path` is encoded, so the plugin decodes it once.
 //!
-//! The request is an [`FfiRequest`], borrowed for the call. The output is an [`Output`]:
+//! [`Plugin::plan`] takes a borrowed [`FfiPlanRequest`] and returns an [`Output`]:
 //! * `header`: [`FfiOutputHeader`].
 //! * `schema`: the logical table schema at `header.version` as an Arrow struct schema.
 //! * `files`: stream of struct arrays, one row per data file in scan order, with the columns
@@ -61,8 +64,9 @@
 //!   file has no value. Absent if the table has no partition columns. A timestamp the log writes
 //!   without an offset is taken as UTC.
 //! * `min`, `max: struct{<col>: <value>}` and `null_count: struct{<col>: <count>}`: per-file
-//!   statistics of the table's indexed columns (`delta.dataSkippingNumIndexedCols`,
-//!   `delta.dataSkippingStatsColumns`) that are not partition columns, null if unknown. They
+//!   statistics of the requested top-level columns indexed by the table
+//!   (`delta.dataSkippingNumIndexedCols`, `delta.dataSkippingStatsColumns`), excluding partition
+//!   columns. Fields are returned in schema order and values are null if unknown. They
 //!   mirror the column schema recursively: a struct column's `<value>` and `<count>` are
 //!   structs of its indexed leaves, each leaf's `<count>` an `i64`. Columns of types without
 //!   bounds (Boolean, binary, arrays, maps and others Kernel gives none) have a null count but
@@ -83,15 +87,14 @@
 //!   size_in_bytes: i32, cardinality: i64}`: present only if the table has the `deletionVectors`
 //!   reader feature (`header.reader_features`), else the column is omitted, and
 //!   a file with a deletion vector is an error (`INVALID_ARGUMENT`). Null if the file has no
-//!   deletion vector. For a stored vector (`u`), `offset` is the byte offset in the vector file.
-//!   An absent log offset is returned as 1 (after the version byte). Explicit offsets, including
-//!   zero, are preserved. For an inline vector (`i`), `offset` is null and an explicit log offset
-//!   is an error (`INVALID_ARGUMENT`). Only
-//!   descriptors [`Plugin::dv_masks`] reads are returned, each with the file's `num_records`
-//!   known and at most [`MAX_DV_MASK_ROWS`], and a `u` prefix that stays inside the table root; a
-//!   table with any other errors with `INVALID_OPERATION` (the host's other route reads it). Which
-//!   `storage_type`s are read is up to the plugin: the host passes descriptors back without
-//!   interpreting them. Nothing is decoded by `plan`.
+//!   deletion vector. For a stored vector (`u` or `p`), `offset` is the byte offset in the vector
+//!   file. An absent log offset is returned as 1 (after the version byte). Explicit offsets,
+//!   including zero, are preserved. For an inline vector (`i`), `offset` is null and an explicit
+//!   log offset is an error (`INVALID_ARGUMENT`). `path_or_inline_dv` preserves the log
+//!   spelling. `plan` does not decode vectors. For `p` it is an absolute URI with a percent-encoded path. The host decodes the
+//!   path once when reading stored vectors, using the same confinement as other reads. When
+//!   decoding a vector, bound the mask size before allocation. A null `num_records` means the
+//!   file's row count is unknown. The vector's cardinality counts deleted rows only.
 use std::ffi::{CStr, c_void};
 
 use crate::common::{
@@ -99,7 +102,7 @@ use crate::common::{
     FfiVec,
 };
 
-pub const ID: &CStr = c"polars.io_plugin.delta.v1";
+pub const ID: &CStr = c"polars.io_plugin.delta.v2";
 
 /// Opaque host storage object, released with [`Host::storage_release`].
 #[repr(transparent)]
@@ -131,12 +134,15 @@ pub struct ListEntry {
 /// Functions the host provides for the duration of one call of a [`Plugin`] function. URL and slice
 /// arguments are borrowed only for the call; the host copies them before returning the future.
 /// `storage_get`, `storage_get_range` and `storage_head` behave as the `ObjectStore` methods of
-/// the same name; a missing object errors with kind `NOT_FOUND`. URLs are absolute.
+/// the same name; a missing object errors with kind `NOT_FOUND`. URLs are absolute. Reads must
+/// address objects strictly below the table root. A storage request refused by confinement is
+/// terminal. The plugin must propagate the refusal as `INVALID_ARGUMENT`. The host must not
+/// fall back after a confinement refusal even if the plugin returns a different error kind.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Host {
     pub ctx: *const c_void,
-    /// Storage for URLs with the scheme of `url`, using the cloud options and credentials the
+    /// Storage for URLs within the table root, using the cloud options and credentials the
     /// host has for the table, as in `iceberg.v1`. The plugin never sees them. The host may return
     /// one object several times: each handle returned is released once.
     pub get_storage: unsafe extern "C" fn(
@@ -172,12 +178,19 @@ pub struct Host {
     ) -> FfiFuture<FfiResult<FfiVec<ListEntry>>>,
     /// Release a storage object. Futures returned for it must have completed or been dropped.
     pub storage_release: unsafe extern "C" fn(storage: StorageHandle),
-    /// Print a verbose log message. Only called when [`FfiRequest::verbose`] is set.
+    /// Print a verbose log message. Only called when the request enables verbose logging.
     pub log: unsafe extern "C" fn(ctx: *const c_void, msg: FfiStr),
 }
 
 unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
+
+/// Header and logical table schema at the resolved version.
+#[repr(C)]
+pub struct OpenOutput {
+    pub header: FfiOutputHeader,
+    pub schema: ArrowSchema,
+}
 
 #[repr(C)]
 pub struct Output {
@@ -194,106 +207,43 @@ pub struct Plugin {
     /// Error kinds say what went wrong:
     /// * `INVALID_INPUT`: an invalid user parameter, e.g. a version that does not exist.
     /// * `NOT_FOUND`: no Delta table at the path, or a missing file.
-    /// * `INVALID_OPERATION`: Kernel does not support this table (e.g. a protocol feature or a data
-    ///   type), or may not.
+    /// * `NOT_IMPLEMENTED`: this table or operation is unsupported (e.g. a protocol feature
+    ///   or a data type).
     /// * `INVALID_ARGUMENT`: the table is malformed (e.g. no `protocol` or `metaData` in the log, or
-    ///   a deletion vector without the reader feature).
+    ///   a deletion vector without the reader feature), or a read was refused by confinement
+    ///   (e.g. a cross-origin log reference). A catalog-managed table requires a catalog-approved
+    ///   snapshot version even for explicit time travel. If Kernel reports missing catalog
+    ///   approval, the plugin returns `INVALID_ARGUMENT` and the host must not fall back.
     /// * `OTHER`: an unclassified failure or a detectable contract violation, such as a null
     ///   top-level host or request pointer, or invalid UTF-8 in otherwise valid memory.
     /// * `IO`: the host's storage failed. Any other kind: no more is known.
     ///
-    /// The host may plan the table by another route after any error but `INVALID_ARGUMENT` and
-    /// `INVALID_INPUT`, which it raises (the latter as a Python `ValueError`, message unchanged).
+    /// The host may fall back only while choosing a scan route. Once it commits to the
+    /// native snapshot, any error ends the scan. A storage confinement refusal,
+    /// `INVALID_ARGUMENT` or `INVALID_INPUT` always forbids fallback. Report `INVALID_INPUT`
+    /// as a Python `ValueError` with the original message.
     ///
     /// The plugin applies no protocol gate of its own: the host must check the header's reader
     /// version and features, and refuse a table that needs one it does not implement. It must
     /// always refuse column mapping (reader version 2 or the `columnMapping` feature) and type
     /// widening (`typeWidening`, `typeWidening-preview`): the files' column names or types can
     /// then differ from `schema`, and the output does not say how.
-    pub plan:
-        unsafe extern "C" fn(host: *const Host, request: *const FfiRequest) -> FfiResult<Output>,
-    /// Decode deletion vectors: the keep masks of `descriptors` (taken from `plan`'s `files`) of
-    /// the table at `table_uri` (the [`Request::table_uri`] of that `plan`). The log is not read.
-    /// The output is a stream of struct arrays with one
-    /// column, `selection_vector: large_list<bool>`, one row per descriptor in the order given,
-    /// each a keep mask over the file's physical rows (`true` keeps the row) as long as
-    /// the descriptor's `num_records`. `host` is valid for the call. Error kinds
-    /// are `plan`'s (an unreadable deletion vector file is `IO` or `NOT_FOUND`), and the host raises
-    /// all of them: the scan has started, so there is no other route. A descriptor that
-    /// does not fit its file (`num_records` negative or above [`MAX_DV_MASK_ROWS`], a deleted row
-    /// at or past `num_records`, a number of deleted rows other than `cardinality`) is
-    /// `INVALID_ARGUMENT`.
-    pub dv_masks: unsafe extern "C" fn(
+    pub open: unsafe extern "C" fn(
         host: *const Host,
-        table_uri: FfiStr,
-        descriptors: FfiSlice<FfiDvDescriptor>,
-    ) -> FfiResult<ArrowArrayStream>,
+        request: *const FfiRequest,
+    ) -> FfiResult<OpenOutput>,
+    /// Replay an exact snapshot version with the requested file statistics. The error kinds
+    /// from [`Plugin::open`] apply, plus `SNAPSHOT_UNAVAILABLE` if the previously opened version
+    /// is confirmed missing or its log history has expired. The host also treats a different
+    /// table ID as snapshot unavailability. Report this as a terminal `ComputeError` and do
+    /// not retry at the latest version.
+    pub plan: unsafe extern "C" fn(
+        host: *const Host,
+        request: *const FfiPlanRequest,
+    ) -> FfiResult<Output>,
 }
 
-/// The largest `num_records` of a file with a deletion vector, which is the length of its mask:
-/// 2^30 rows, a 128 MiB bit mask. A Delta data file is a Parquet file of a few hundred MB to a
-/// few GB, far from a billion rows; a log claiming more is refused, as the mask is sized from it
-/// (a hostile `numRecords` would otherwise be an allocation that aborts the process).
-pub const MAX_DV_MASK_ROWS: i64 = 1 << 30;
-
-/// A file's deletion vector descriptor, as `plan` returned it, and its row count, borrowed.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct FfiDvDescriptor<'a> {
-    pub storage_type: FfiStr<'a>,
-    pub path_or_inline_dv: FfiStr<'a>,
-    pub offset: FfiOption<i32>,
-    pub size_in_bytes: i32,
-    pub cardinality: i64,
-    /// `files.num_records` of the file: the length of its mask, at most [`MAX_DV_MASK_ROWS`].
-    pub num_records: i64,
-}
-
-/// Owned form of [`FfiDvDescriptor`].
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct DvDescriptor {
-    pub storage_type: String,
-    pub path_or_inline_dv: String,
-    pub offset: Option<i32>,
-    pub size_in_bytes: i32,
-    pub cardinality: i64,
-    pub num_records: i64,
-}
-
-impl DvDescriptor {
-    /// Call `f` with the borrowed FFI form of `descriptors`.
-    pub fn with_ffi<R>(
-        descriptors: &[Self],
-        f: impl FnOnce(FfiSlice<'_, FfiDvDescriptor<'_>>) -> R,
-    ) -> R {
-        let ffi: Vec<_> = descriptors
-            .iter()
-            .map(|d| FfiDvDescriptor {
-                storage_type: FfiStr::new(&d.storage_type),
-                path_or_inline_dv: FfiStr::new(&d.path_or_inline_dv),
-                offset: d.offset.into(),
-                size_in_bytes: d.size_in_bytes,
-                cardinality: d.cardinality,
-                num_records: d.num_records,
-            })
-            .collect();
-        f(FfiSlice::new(&ffi))
-    }
-
-    /// Copy borrowed descriptors. Errors if a string is not UTF-8.
-    pub fn from_ffi(d: &FfiDvDescriptor<'_>) -> Result<Self, std::str::Utf8Error> {
-        Ok(Self {
-            storage_type: d.storage_type.as_str()?.to_owned(),
-            path_or_inline_dv: d.path_or_inline_dv.as_str()?.to_owned(),
-            offset: d.offset.into_option(),
-            size_in_bytes: d.size_in_bytes,
-            cardinality: d.cardinality,
-            num_records: d.num_records,
-        })
-    }
-}
-
-/// The request, borrowed for the duration of [`Plugin::plan`]. See [`Request`] for the fields.
+/// The request, borrowed for [`Plugin::open`]. See [`Request`] for the fields.
 #[repr(C)]
 pub struct FfiRequest<'a> {
     pub table_uri: FfiStr<'a>,
@@ -311,7 +261,7 @@ pub struct Request {
     pub version: Option<i64>,
     /// Resolve a time in milliseconds since the Unix epoch. Supplying both `timestamp_ms` and
     /// `version` is `OTHER`. A timestamp request on a table using in-commit timestamps may
-    /// return `INVALID_OPERATION` (the host's other route resolves it); a plugin that supports it
+    /// return `NOT_IMPLEMENTED` (the host's other route resolves it); a plugin that supports it
     /// resolves the time by those timestamps, as Kernel does.
     ///
     /// For other tables, use Kernel's `latest_version_as_of` and commit file modification times.
@@ -320,7 +270,7 @@ pub struct Request {
     /// history for the last commit at or before this time after making the times strictly
     /// increasing: a time at or before its predecessor's adjusted time counts as 1 ms after that
     /// predecessor. (deltalake before 1.7 searches the raw times.) If that search finds no such
-    /// commit, return `INVALID_OPERATION`.
+    /// commit, return `NOT_IMPLEMENTED`.
     pub timestamp_ms: Option<i64>,
     pub verbose: bool,
 }
@@ -343,6 +293,67 @@ impl Request {
             table_uri: string(r.table_uri)?,
             version: r.version.into_option(),
             timestamp_ms: r.timestamp_ms.into_option(),
+            verbose: r.verbose,
+        })
+    }
+}
+
+/// The request, borrowed for [`Plugin::plan`]. See [`PlanRequest`] for the fields.
+#[repr(C)]
+pub struct FfiPlanRequest<'a> {
+    pub table_uri: FfiStr<'a>,
+    pub version: i64,
+    pub statistics_columns: FfiOption<FfiSlice<'a, FfiStr<'a>>>,
+    pub verbose: bool,
+}
+
+/// Owned form of [`FfiPlanRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRequest {
+    /// Absolute location of the table root.
+    pub table_uri: String,
+    /// Exact version resolved by [`Plugin::open`].
+    pub version: i64,
+    /// Top-level names. `None` requests all indexed non-partition columns.
+    /// An empty selection omits all three column statistics structs.
+    pub statistics_columns: Option<Vec<String>>,
+    pub verbose: bool,
+}
+
+impl PlanRequest {
+    /// Call `f` with the borrowed FFI form of this request.
+    pub fn with_ffi<R>(&self, f: impl FnOnce(&FfiPlanRequest<'_>) -> R) -> R {
+        let columns = self.statistics_columns.as_ref().map(|columns| {
+            columns
+                .iter()
+                .map(|column| FfiStr::new(column))
+                .collect::<Vec<_>>()
+        });
+        f(&FfiPlanRequest {
+            table_uri: FfiStr::new(&self.table_uri),
+            version: self.version,
+            statistics_columns: columns.as_deref().map(FfiSlice::new).into(),
+            verbose: self.verbose,
+        })
+    }
+
+    /// Copy a borrowed request. Errors if a string is not UTF-8.
+    pub fn from_ffi(r: &FfiPlanRequest<'_>) -> Result<Self, std::str::Utf8Error> {
+        let statistics_columns = r
+            .statistics_columns
+            .into_option()
+            .map(|columns| {
+                columns
+                    .as_slice()
+                    .iter()
+                    .map(|name| name.as_str().map(str::to_owned))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            table_uri: r.table_uri.as_str()?.to_owned(),
+            version: r.version,
+            statistics_columns,
             verbose: r.verbose,
         })
     }
@@ -419,16 +430,16 @@ const _: () = {
     assert!(size_of::<ArrowSchema>() == 9 * 8);
     assert!(size_of::<ArrowArrayStream>() == 5 * 8);
     assert!(size_of::<FfiStr>() == 2 * ptr);
-    assert!(size_of::<FfiSlice<FfiStr>>() == 2 * ptr);
     assert!(size_of::<FfiVec<FfiBuf>>() == 4 * ptr);
     assert!(size_of::<ListEntry>() == 4 * ptr + 16);
     assert!(size_of::<RangeRead>() == 4 * ptr + 8);
     assert!(size_of::<FfiOption<i64>>() == 16);
     assert!(size_of::<FfiOption<FfiStr>>() == 3 * ptr);
     assert!(size_of::<FfiOption<FfiVec<FfiBuf>>>() == 5 * ptr);
-    assert!(size_of::<FfiOption<i32>>() == 8);
-    assert!(size_of::<FfiDvDescriptor>() == 4 * ptr + 32);
     assert!(size_of::<FfiRequest>() == 2 * ptr + 16 + 16 + 8);
+    assert!(size_of::<FfiOption<FfiSlice<FfiStr>>>() == 3 * ptr);
+    assert!(size_of::<FfiPlanRequest>() == 2 * ptr + 8 + 3 * ptr + 8);
+    assert!(size_of::<OpenOutput>() == size_of::<FfiOutputHeader>() + 9 * 8);
     assert!(size_of::<FfiOutputHeader>() == 4 * ptr + 16 + 5 * ptr + 4 * ptr);
     assert!(size_of::<Output>() == size_of::<FfiOutputHeader>() + 9 * 8 + 5 * 8);
 };
@@ -438,7 +449,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requests_and_descriptors_round_trip() {
+    fn requests_round_trip() {
         let request = Request {
             table_uri: "file:///t/".into(),
             version: None,
@@ -447,28 +458,20 @@ mod tests {
         };
         let back = request.with_ffi(|r| Request::from_ffi(r).unwrap());
         assert_eq!(back, request);
+    }
 
-        let descriptors = vec![
-            DvDescriptor {
-                storage_type: "u".into(),
-                path_or_inline_dv: "ab".into(),
-                offset: Some(1),
-                size_in_bytes: 2,
-                cardinality: 3,
-                num_records: 4,
-            },
-            DvDescriptor {
-                storage_type: "i".into(),
-                ..Default::default()
-            },
-        ];
-        let back = DvDescriptor::with_ffi(&descriptors, |s| {
-            s.as_slice()
-                .iter()
-                .map(|d| DvDescriptor::from_ffi(d).unwrap())
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(back, descriptors);
+    #[test]
+    fn plan_requests_round_trip() {
+        for statistics_columns in [None, Some(vec![]), Some(vec!["a".into(), "b".into()])] {
+            let request = PlanRequest {
+                table_uri: "file:///t/".into(),
+                version: 7,
+                statistics_columns,
+                verbose: true,
+            };
+            let back = request.with_ffi(|r| PlanRequest::from_ffi(r).unwrap());
+            assert_eq!(back, request);
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ use polars_arrow::array::*;
 use polars_arrow::bitmap::utils::set_bit_unchecked;
 use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_arrow::legacy::array::SlicedArray;
-use polars_arrow::offset::OffsetsBuffer;
+use polars_arrow::offset::{Offsets, OffsetsBuffer};
 
 use crate::prelude::*;
 use crate::series::implementations::null::NullChunked;
@@ -243,46 +243,53 @@ fn exploded_len(start: i64, end: i64, is_valid: bool, options: ExplodeOptions) -
     }
 }
 
-/// Explode a List or Array `Series`, also returning where each input row starts in the output.
+/// Return where each row of a List or Array `Series` starts in the output of `explode`, followed
+/// by the length of that output. Unlike [`explode_with_row_offsets`], do not explode `s`.
+pub fn exploded_row_offsets(
+    s: &Series,
+    options: ExplodeOptions,
+) -> PolarsResult<OffsetsBuffer<i64>> {
+    // A null row may cover values, but explodes to at most a single null.
+    let row_len = |len: usize, is_valid: bool| {
+        exploded_len(0, if is_valid { len as i64 } else { 0 }, is_valid, options)
+    };
+    let mut offsets = Offsets::<i64>::with_capacity(s.len());
+    match s.dtype() {
+        DataType::List(_) => {
+            for arr in s.list()?.downcast_iter() {
+                offsets.try_extend_from_lengths(
+                    arr.offsets()
+                        .lengths()
+                        .enumerate()
+                        .map(|(i, len)| row_len(len, arr.is_valid(i))),
+                )?;
+            }
+        },
+        #[cfg(feature = "dtype-array")]
+        DataType::Array(_, width) => {
+            for arr in s.array()?.downcast_iter() {
+                offsets.try_extend_from_lengths(
+                    (0..arr.len()).map(|i| row_len(*width, arr.is_valid(i))),
+                )?;
+            }
+        },
+        dt => polars_bail!(opq = explode, dt),
+    }
+    Ok(offsets.into())
+}
+
+/// Explode a List or Array `Series`, also returning its [`exploded_row_offsets`].
 pub fn explode_with_row_offsets(
     s: &Series,
     options: ExplodeOptions,
 ) -> PolarsResult<(Series, OffsetsBuffer<i64>)> {
-    let s = s.rechunk();
-    let (out, offsets) = match s.dtype() {
-        DataType::List(_) => s.list()?.explode_and_offsets(options)?,
-        #[cfg(feature = "dtype-array")]
-        DataType::Array(_, width) => {
-            let (out, offsets) = s.array()?.explode_and_offsets(options)?;
-            // Width 0 doesn't return per-row offsets.
-            let offsets = if *width == 0 {
-                polars_arrow::offset::Offsets::new_zeroed(s.len()).into()
-            } else {
-                offsets
-            };
-            (out, offsets)
-        },
-        dt => polars_bail!(opq = explode_with_row_offsets, dt),
-    };
-
-    let validity = s.rechunk_validity();
-    let mut row_offsets = Vec::with_capacity(offsets.len());
-    let mut length_so_far = 0i64;
-    row_offsets.push(length_so_far);
-    for (i, w) in offsets.as_slice().windows(2).enumerate() {
-        let is_valid = validity.as_ref().is_none_or(|v| v.get_bit(i));
-        length_so_far += exploded_len(w[0], w[1], is_valid, options) as i64;
-        row_offsets.push(length_so_far);
-    }
+    let row_offsets = exploded_row_offsets(s, options)?;
+    let out = s.explode(options)?;
     polars_ensure!(
-        length_so_far as usize == out.len(),
-        ComputeError: "explode produced {} rows, expected {}", out.len(), length_so_far
+        *row_offsets.last() as usize == out.len(),
+        ComputeError: "explode produced {} rows, expected {}", out.len(), row_offsets.last()
     );
-
-    // SAFETY: monotonically increasing.
-    Ok((out, unsafe {
-        OffsetsBuffer::new_unchecked(row_offsets.into())
-    }))
+    Ok((out, row_offsets))
 }
 
 /// Convert Arrow array offsets to indexes of the original list

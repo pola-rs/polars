@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -362,6 +363,40 @@ def test_categorical(convert_to_literal: bool) -> None:
     ]:
         for value in expected_values:
             assert_index_of(s, value, convert_to_literal=convert_to_literal)
+
+
+@pytest.mark.parametrize(
+    "cats",
+    [
+        None,
+        pl.Categories(),
+        pl.Categories("foo"),
+        pl.Categories("foo", physical=pl.UInt16),
+        pl.Categories("boo"),
+        pl.Categories("foo", "bar"),
+        pl.Categories("foo", "baz"),
+        pl.Categories("foo", "bar", physical=pl.UInt8),
+        pl.Categories.random(),
+    ],
+)
+def test_index_of_absent_string(cats: pl.Categories | None) -> None:
+    dtype = pl.Enum(["a", "b", "c"]) if cats is None else pl.Categorical(cats)
+    absent = str(uuid.uuid4())
+    s = pl.Series("s", ["c", "b", None, "a"], dtype=dtype)[1:]
+    lf = s.to_frame().lazy().with_columns(needle=pl.lit(absent))
+    index_of = pl.col("s").index_of
+    result = lf.select(
+        missing=index_of(pl.col("needle").first()),
+        missing_literal=index_of(absent),
+        known_but_absent=index_of("c"),
+        present=index_of("a"),
+        null=index_of(pl.lit(None, dtype=pl.String)),
+    ).collect()
+    assert result.row(0) == (None, None, None, 2, 1)
+    assert s.index_of(absent) is None
+    if cats is not None:
+        assert "c" in cats
+        assert absent not in cats
 
 
 @pytest.mark.parametrize("value", [0, 0.1])

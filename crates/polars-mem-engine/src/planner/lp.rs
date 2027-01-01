@@ -209,7 +209,7 @@ pub fn python_scan_predicate(
                 let mut convertible_nodes: Vec<Node> = vec![];
 
                 // Try converting all the nodes arena style
-                let pyarrow_predicate: Option<PythonObject> = Python::attach(
+                let pyarrow_predicate: Option<PythonObject> = polars_utils::python_stack::attach(
                     |py| -> PolarsResult<Option<PythonObject>> {
                         let pc = py.import("pyarrow.compute").map_err(
                             |e| polars_err!(ComputeError: "could not import pyarrow.compute: {}", e),
@@ -278,7 +278,7 @@ pub fn python_scan_predicate(
 
             verbose_print_sensitive(|| {
                 let predicate_pa_verbose_msg = match &options.predicate {
-                    PythonPredicate::PyArrow(p) => Python::attach(|py| {
+                    PythonPredicate::PyArrow(p) => polars_utils::python_stack::attach(|py| {
                         p.pyarrow_predicate
                             .bind(py)
                             .repr()
@@ -412,7 +412,7 @@ fn create_physical_plan_impl(
             }))
         },
         Sink { input, payload } => match payload {
-            SinkTypeIR::Memory => Ok(Box::new(SinkExecutor {
+            SinkTypeIR::Memory { .. } => Ok(Box::new(SinkExecutor {
                 input: recurse!(input, state)?,
                 name: PlSmallStr::from_static("mem"),
                 f: Box::new(move |df, _state| Ok(Some(df))),
@@ -956,11 +956,15 @@ mod tests {
 
         let left_sink = ir.add(IR::Sink {
             input: cache,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         });
         let right_sink = ir.add(IR::Sink {
             input: cache,
-            payload: SinkTypeIR::Memory,
+            payload: SinkTypeIR::Memory {
+                maintain_order: true,
+            },
         });
 
         let _multiplan = create_multiple_physical_plans(

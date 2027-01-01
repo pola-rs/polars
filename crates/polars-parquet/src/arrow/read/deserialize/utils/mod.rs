@@ -17,7 +17,9 @@ use super::dictionary_encoded::append_validity;
 use super::{BasicDecompressor, InitNested, NestedState, PredicateFilter};
 use crate::parquet::encoding::hybrid_rle::{self, HybridRleChunk, HybridRleDecoder};
 use crate::parquet::error::{ParquetError, ParquetResult};
-use crate::parquet::page::{DataPage, DictPage, split_buffer};
+use crate::parquet::page::{
+    CompressedDataPage, DataPage, DataPageHeader, DictPage, split_buffer, split_buffer_v2,
+};
 use crate::parquet::schema::Repetition;
 use crate::read::expr::{ParquetScalar, SpecializedParquetColumnExpr};
 
@@ -48,10 +50,10 @@ impl<'a, D: Decoder> State<'a, D> {
 
         let mut page_validity = None;
 
-        // Make the page_validity None if there are no nulls in the page
-        if is_optional && page.null_count().is_none_or(|nc| nc != 0) {
-            let pv = page_validity_decoder(page)?;
-            page_validity = decode_page_validity(pv, None)?;
+        // The definition levels place the values, so a V2 header's null count can't stand in
+        // for them. All-valid levels give no page_validity.
+        if is_optional {
+            page_validity = decode_page_validity(split_buffer(page)?.def, page.num_values())?;
         }
 
         let translation = D::Translation::new(decoder, page, dict, page_validity.as_ref())?;
@@ -137,12 +139,23 @@ pub(super) fn check_mask_rows(
     Ok(())
 }
 
-pub(crate) type PageValidity<'a> = HybridRleDecoder<'a>;
-
-pub(crate) fn page_validity_decoder(page: &DataPage) -> ParquetResult<PageValidity<'_>> {
-    let validity = split_buffer(page)?.def;
-    let decoder = hybrid_rle::HybridRleDecoder::new(validity, 1, page.num_values());
-    Ok(decoder)
+/// Whether a page is known to have no nulls without decompressing it. Required pages have none.
+/// Of optional pages, only V2 headers count nulls, and their uncompressed definition levels must
+/// show none too, as the levels place the values.
+fn has_no_nulls(page: &CompressedDataPage) -> ParquetResult<bool> {
+    if page.descriptor.primitive_type.field_info.repetition != Repetition::Optional {
+        return Ok(true);
+    }
+    let DataPageHeader::V2(header) = page.header() else {
+        return Ok(false);
+    };
+    if header.num_nulls != 0 {
+        return Ok(false);
+    }
+    let rep_len = header.repetition_levels_byte_length.try_into()?;
+    let def_len = header.definition_levels_byte_length.try_into()?;
+    let def = split_buffer_v2(&page.buffer, rep_len, def_len)?.def;
+    Ok(decode_page_validity(def, page.num_values())?.is_none())
 }
 
 pub(crate) fn unspecialized_decode<T: Default>(
@@ -633,22 +646,16 @@ impl<D: Decoder> PageDecoder<D> {
             let num_values_remaining = total_num_values.saturating_sub(num_values_seen);
             num_values_seen += page.num_values();
 
-            let mut can_skip_page = false;
-
             // Skip a dictionary encoded page if none of the dictionary values match the predicate.
             // This is essentially a slower version of statistics skipping.
-            can_skip_page |= dict_mask.is_some_and(|dm| dm.set_bits() == 0)
-                && page.page().header().is_dictionary_encoded()
-                && (!pred_tracks_nulls
-                    || page.page().null_count() == Some(0)
-                    || page.page().descriptor.primitive_type.field_info.repetition
-                        != Repetition::Optional);
+            let no_dict_match = dict_mask.is_some_and(|dm| dm.set_bits() == 0)
+                && page.page().header().is_dictionary_encoded();
 
-            // If we are looking for nulls, but this page does not contain any nulls.
-            can_skip_page |= pred_is_eq_null
-                && (page.page().descriptor.primitive_type.field_info.repetition
-                    == Repetition::Required
-                    || page.page().null_count() == Some(0));
+            // Pages without nulls can be skipped when only nulls can match. Checking for nulls reads
+            // the definition levels, so do so at most once.
+            let can_skip_page = (no_dict_match && !pred_tracks_nulls)
+                || ((no_dict_match || pred_is_eq_null)
+                    && has_no_nulls(page.page()).map_err(|e| self.iter.in_column(e))?);
 
             if can_skip_page {
                 pred_true_mask.extend_constant(page.num_values(), false);
@@ -673,16 +680,14 @@ impl<D: Decoder> PageDecoder<D> {
                 metrics.num_decompressed_pages += 1;
             }
 
-            let state = State::new(&self.decoder, &page, self.dict.as_ref())?;
+            let state = State::new(&self.decoder, &page, self.dict.as_ref())
+                .map_err(|e| self.iter.in_column(e))?;
 
             let mask_len = pred_true_mask.len();
             let (result, time) = option_time(self.metrics.is_some(), || {
                 // Handle the case where column is held equal to Null. This can be the same for all
                 // non-nested columns.
-                if matches!(
-                    p.predicate.as_specialized(),
-                    Some(SpecializedParquetColumnExpr::Equal(ParquetScalar::Null)),
-                ) {
+                if pred_is_eq_null {
                     if state.is_optional
                         && let Some(v) = &state.page_validity
                     {
@@ -892,7 +897,8 @@ impl<D: Decoder> PageDecoder<D> {
                 metrics.num_decompressed_pages += 1;
             }
 
-            let state = State::new(&self.decoder, &page, self.dict.as_ref())?;
+            let state = State::new(&self.decoder, &page, self.dict.as_ref())
+                .map_err(|e| self.iter.in_column(e))?;
 
             let start_length = target.len();
             let (result, time) = option_time(self.metrics.is_some(), || {
@@ -1019,18 +1025,11 @@ pub(crate) fn decode_hybrid_rle_into_bitmap(
     Ok(())
 }
 
-pub(crate) fn decode_page_validity(
-    mut page_validity: HybridRleDecoder<'_>,
-    limit: Option<usize>,
-) -> ParquetResult<Option<Bitmap>> {
-    assert!(page_validity.num_bits() <= 1);
-
+fn decode_page_validity(def: &[u8], num_values: usize) -> ParquetResult<Option<Bitmap>> {
+    let mut page_validity = HybridRleDecoder::new(def, 1, num_values);
     let mut num_ones = 0;
 
     let mut bm = BitmapBuilder::new();
-    let limit = limit.unwrap_or(page_validity.len());
-    page_validity.limit_to(limit);
-    let num_values = page_validity.len();
 
     // If all values are valid anyway, we will return a None so don't allocate until we disprove
     // that that is the case.
@@ -1058,10 +1057,16 @@ pub(crate) fn decode_page_validity(
     }
 
     decode_hybrid_rle_into_bitmap(&mut page_validity, None, &mut bm)?;
+    // Levels that end early leave the bitmap short of the page's values.
+    if bm.len() != num_values {
+        return Err(ParquetError::oos(
+            "a page has fewer definition levels than values",
+        ));
+    }
     if page_validity.len() != 0 {
         return Err(ParquetError::oos(
             "decoded definition levels do not match num_values in the page header",
         ));
     }
-    Ok(Some(bm.freeze()))
+    Ok(freeze_validity(bm))
 }

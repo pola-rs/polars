@@ -17,7 +17,7 @@ pub mod external_reader;
 pub mod file_cache;
 #[cfg(feature = "iceberg")]
 pub mod iceberg;
-#[cfg(feature = "io_plugin_ffi")]
+#[cfg(feature = "io_plugin_ffi_common")]
 pub mod io_plugin_ffi;
 #[cfg(any(feature = "ipc", feature = "ipc_streaming"))]
 pub mod ipc;

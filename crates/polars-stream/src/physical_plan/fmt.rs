@@ -576,6 +576,19 @@ fn visualize_plan_rec(
                 &[*input][..],
             )
         },
+        PhysNodeKind::Explode {
+            input,
+            columns,
+            options,
+        } => (
+            format!(
+                "explode\\n{}\\nempty_as_null: {}, keep_nulls: {}",
+                columns.join(", "),
+                options.empty_as_null,
+                options.keep_nulls
+            ),
+            &[*input][..],
+        ),
         PhysNodeKind::GatherEvery { input, n, offset } => (
             format!("gather_every\\nn: {n}, offset: {offset}"),
             &[*input][..],

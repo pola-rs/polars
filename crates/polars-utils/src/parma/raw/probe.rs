@@ -81,7 +81,9 @@ impl TagGroup {
     pub fn matches(&mut self, other: &mut TagGroup) -> TagMatches {
         let self_tags = *self.0.get_mut();
         let other_tags = *other.0.get_mut();
-        TagMatches(((self_tags ^ other_tags).wrapping_sub(repeat(1))) & !self_tags & repeat(0x80))
+        // Masking out the top bits prevents borrows between tags, which would give false matches.
+        let diff = (self_tags ^ other_tags) & repeat(0x7f);
+        TagMatches((repeat(0x80) - diff) & !self_tags & repeat(0x80))
     }
 }
 

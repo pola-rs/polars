@@ -1134,6 +1134,12 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         #[cfg(feature = "log")]
         IF::Log => F::Log,
         #[cfg(feature = "log")]
+        IF::Ln => F::Ln,
+        #[cfg(feature = "log")]
+        IF::Log2 => F::Log2,
+        #[cfg(feature = "log")]
+        IF::Log10 => F::Log10,
+        #[cfg(feature = "log")]
         IF::Log1p => F::Log1p,
         #[cfg(feature = "log")]
         IF::Exp => F::Exp,
@@ -1146,7 +1152,11 @@ pub fn ir_function_to_dsl(input: Vec<Expr>, function: IRFunctionExpr) -> Expr {
         IF::Round { decimals, mode } => F::Round { decimals, mode },
         #[cfg(feature = "dtype-decimal")]
         IF::DecimalArith { op, scale } => F::DecimalArith { op, scale },
+        #[cfg(feature = "round_series")]
+        IF::RoundForCast { dtype, strict } => F::Sql(SqlFunction::RoundForCast { dtype, strict }),
         IF::TruncArith(op) => F::TruncArith(op),
+        #[cfg(feature = "round_series")]
+        IF::RoundTo { mode } => F::RoundTo { mode },
         IF::RaiseError => F::RaiseError,
         #[cfg(feature = "round_series")]
         IF::RoundSF { digits } => F::RoundSF { digits },

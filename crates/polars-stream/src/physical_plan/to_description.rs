@@ -401,6 +401,18 @@ pub fn phys_props(
             },
             vec![start.node, end.node],
         ),
+        PhysNodeKind::Explode {
+            input,
+            columns,
+            options,
+        } => (
+            PhysicalPropsDescription::Explode {
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                empty_as_null: options.empty_as_null,
+                keep_nulls: options.keep_nulls,
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::GatherEvery {
             input, n, offset, ..
         } => (

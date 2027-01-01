@@ -9,7 +9,6 @@ use polars_arrow::io::ipc::write2::footer::serialize_ipc_footer_and_magic_bytes;
 use polars_arrow::io::ipc::write2::message::finish_ipc_message_bytes;
 use polars_arrow::io::ipc::write2::schema::serialize_ipc_schema_message_bytes;
 use polars_arrow::io::ipc::{ARROW_MAGIC_V2_PADDED, IpcField};
-use polars_async::executor;
 use polars_async::primitives::wait_group::WaitToken;
 use polars_buffer::Buffer;
 use polars_core::schema::Schema;
@@ -23,15 +22,12 @@ use polars_io::schema_to_arrow_checked;
 use polars_io::utils::bytes_bufferer::{BytesBufferer, BytesBuffererConfig};
 
 use crate::nodes::io_sinks::components::writable::Writable;
-use crate::nodes::io_sinks::writers::interface::FileOpenTaskHandle;
+use crate::nodes::io_sinks::writers::interface::{EncodeHandle, FileOpenTaskHandle};
 use crate::nodes::io_sinks::writers::ipc::{IpcBatch, IpcBatchType};
 
 pub struct IOWriter {
     pub file: FileOpenTaskHandle,
-    pub ipc_batch_rx: tokio::sync::mpsc::Receiver<(
-        executor::AbortOnDropHandle<PolarsResult<IpcBatch>>,
-        Option<WaitToken>,
-    )>,
+    pub ipc_batch_rx: tokio::sync::mpsc::Receiver<(EncodeHandle<IpcBatch>, Option<WaitToken>)>,
     pub options: Arc<IpcWriterOptions>,
     pub schema: Arc<Schema>,
     pub ipc_fields: Vec<IpcField>,
@@ -105,7 +101,7 @@ impl IOWriter {
                 arrow_data_bytes,
                 arrow_data_num_bytes,
                 morsel_permit,
-            } = batch.await?;
+            } = batch.join().await?;
 
             let metadata_num_bytes = continuation_bytes.len() + message_num_bytes;
 

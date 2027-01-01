@@ -5,12 +5,12 @@
 All cloud-enabled scan functions, and their `read_` counterparts transparently support scanning from
 Hugging Face:
 
-| Scan                                                                                          | Read                                                                                          |
-| --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| [scan_parquet](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_parquet.html) | [read_parquet](https://docs.pola.rs/api/python/stable/reference/api/polars.read_parquet.html) |
-| [scan_csv](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_csv.html)         | [read_csv](https://docs.pola.rs/api/python/stable/reference/api/polars.read_csv.html)         |
-| [scan_ndjson](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_ndjson.html)   | [read_ndjson](https://docs.pola.rs/api/python/stable/reference/api/polars.read_ndjson.html)   |
-| [scan_ipc](https://docs.pola.rs/api/python/stable/reference/api/polars.scan_ipc.html)         | [read_ipc](https://docs.pola.rs/api/python/stable/reference/api/polars.read_ipc.html)         |
+| Scan                                                                                            | Read                                                                                            |
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| [scan_parquet](https://docs.polars.io/api/python/stable/reference/api/polars.scan_parquet.html) | [read_parquet](https://docs.polars.io/api/python/stable/reference/api/polars.read_parquet.html) |
+| [scan_csv](https://docs.polars.io/api/python/stable/reference/api/polars.scan_csv.html)         | [read_csv](https://docs.polars.io/api/python/stable/reference/api/polars.read_csv.html)         |
+| [scan_ndjson](https://docs.polars.io/api/python/stable/reference/api/polars.scan_ndjson.html)   | [read_ndjson](https://docs.polars.io/api/python/stable/reference/api/polars.read_ndjson.html)   |
+| [scan_ipc](https://docs.polars.io/api/python/stable/reference/api/polars.scan_ipc.html)         | [read_ipc](https://docs.polars.io/api/python/stable/reference/api/polars.read_ipc.html)         |
 
 ### Path format
 

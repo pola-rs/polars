@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time as time_module
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal
 
@@ -1225,6 +1226,16 @@ def test_date_trunc_date_and_null() -> None:
         "hour": [datetime(2024, 5, 17, 1), None],
         "null_part": [None, None],
     }
+    out = df.sql(
+        """
+        SELECT
+          DATE_TRUNC('month', (SELECT MAX(d) FROM self)) AS month,
+          DATE_TRUNC(NULL, (SELECT MAX(d) FROM self)) AS null_part
+        FROM self LIMIT 1
+        """
+    )
+    assert out.rows() == [(datetime(2024, 5, 1), None)]
+    assert out.dtypes == [pl.Datetime("us"), pl.Datetime("us")]
 
 
 def test_date_trunc_input_type_in_clauses() -> None:
@@ -1279,8 +1290,6 @@ def test_date_trunc_errors() -> None:
         df.sql("SELECT DATE_TRUNC(part, dtm) FROM self")
     with pytest.raises(SQLInterfaceError, match="DATE_TRUNC cannot determine the type"):
         pl.sql_expr("DATE_TRUNC('day', dtm)")
-    with pytest.raises(SQLInterfaceError, match="DATE_TRUNC cannot determine the type"):
-        df.sql("SELECT DATE_TRUNC('hour', (SELECT DATE '2024-05-17')) FROM self")
 
 
 def test_date_diff() -> None:
@@ -1596,7 +1605,7 @@ def test_at_time_zone_string_forms(zone: str) -> None:
 
 
 def test_current_date_and_time() -> None:
-    before = datetime.now()
+    before = datetime.now(UTC)
     res = pl.sql(
         """
         SELECT
@@ -1607,35 +1616,39 @@ def test_current_date_and_time() -> None:
           LOCALTIME AS lt,
           LOCALTIMESTAMP AS lts,
           CURRENT_TIMESTAMP = (SELECT NOW()) AS same_in_subquery,
+          LOCALTIMESTAMP = NOW() AS same_instant,
           CURRENT_DATE = CAST(CURRENT_TIMESTAMP AS DATE) AS same_date,
           CURRENT_TIME = CAST(CURRENT_TIMESTAMP AS TIME) AS same_time
         """,
         eager=True,
     )
-    after = datetime.now()
+    after = datetime.now(UTC)
     assert res.schema == {
         "d": pl.Date,
         "t": pl.Time,
-        "ts": pl.Datetime("us"),
-        "now": pl.Datetime("us"),
+        "ts": pl.Datetime("us", "UTC"),
+        "now": pl.Datetime("us", "UTC"),
         "lt": pl.Time,
         "lts": pl.Datetime("us"),
         "same_in_subquery": pl.Boolean,
+        "same_instant": pl.Boolean,
         "same_date": pl.Boolean,
         "same_time": pl.Boolean,
     }
     row = res.row(0, named=True)
     assert before <= row["ts"] <= after
-    assert row["now"] == row["lts"] == row["ts"]
+    assert row["now"] == row["ts"]
+    assert row["lts"] == row["ts"].replace(tzinfo=None)
     assert row["d"] == row["ts"].date()
     assert row["t"] == row["lt"] == row["ts"].time()
     assert row["same_in_subquery"]
+    assert row["same_instant"]
     assert row["same_date"]
     assert row["same_time"]
 
 
 def test_current_date_arithmetic() -> None:
-    today = date.today()
+    today = datetime.now(UTC).date()
     df = pl.DataFrame({"d": [today - timedelta(days=400), today, None]})
     res = df.sql(
         """
@@ -1650,6 +1663,69 @@ def test_current_date_arithmetic() -> None:
     assert res["recent"].to_list() == [False, True, None]
     assert res["age"].to_list() == [timedelta(days=400), timedelta(0), None]
     assert res["year"].to_list() == [today.year] * 3
+
+
+@pytest.mark.skipif(not hasattr(time_module, "tzset"), reason="needs time.tzset")
+def test_current_timestamp_ignores_local_time_zone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Australia/Brisbane")
+    time_module.tzset()
+    try:
+        before = datetime.now(UTC)
+        df = pl.DataFrame({"ts": [before.replace(tzinfo=None), None]})
+        res = df.sql(
+            """
+            SELECT
+              NOW() AS now,
+              CURRENT_DATE = CAST(NOW() AS DATE) AS same_date,
+              COALESCE(ts, NOW()) AT TIME ZONE 'Australia/Brisbane' AS brisbane,
+            FROM self
+            WHERE ts IS NULL OR ts > NOW() - INTERVAL '1 hour'
+            """
+        )
+        after = datetime.now(UTC)
+    finally:
+        monkeypatch.undo()
+        time_module.tzset()
+    assert res["same_date"].to_list() == [True, True]
+    assert before <= res["now"][0] <= after
+    # `AT TIME ZONE` of a timestamp with a time zone gives the local time there.
+    brisbane = res["brisbane"].dt.replace_time_zone("Australia/Brisbane")
+    assert brisbane[0] == before
+    assert before <= brisbane[1] <= after
+
+
+def test_date_compared_with_now_stays_a_date_filter() -> None:
+    lf = pl.LazyFrame({"d": [date(2020, 1, 1), date(2999, 1, 1)]})
+    res = pl.SQLContext(t=lf).execute("SELECT d FROM t WHERE d >= NOW()")
+    assert "cast" not in res.explain()
+    assert res.collect()["d"].to_list() == [date(2999, 1, 1)]
+
+
+def test_write_now_to_tables() -> None:
+    with pl.SQLContext() as ctx:
+        ctx.execute("CREATE TABLE t (id INT, ts TIMESTAMP, tz TIMESTAMPTZ, d DATE)")
+        ctx.execute(
+            "INSERT INTO t VALUES (1, NOW(), NOW(), NOW()), (2, NULL, NULL, NULL)"
+        )
+        ctx.execute(
+            "INSERT INTO t SELECT 3, COALESCE(ts, NOW()), COALESCE(tz, NOW()), d FROM t WHERE id = 2"
+        )
+        ctx.execute("UPDATE t SET ts = NOW(), tz = LOCALTIMESTAMP WHERE id = 2")
+        query = "SELECT ts, tz, ts = tz AS same FROM t WHERE ts <= NOW() ORDER BY id"
+        res = ctx.execute(query, eager=True)
+        assert res.schema == {
+            "ts": pl.Datetime("us"),
+            "tz": pl.Datetime("us", "UTC"),
+            "same": pl.Boolean,
+        }
+        assert res["same"].to_list() == [True, True, True]
+
+        ctx.execute("CREATE TABLE c AS SELECT NOW() AS ts")
+        assert ctx.execute("SELECT * FROM c").collect_schema() == {
+            "ts": pl.Datetime("us", "UTC")
+        }
 
 
 def test_current_timestamp_precision_unsupported() -> None:

@@ -23,6 +23,7 @@ polars-ffi = { workspace = true }
 polars-iceberg-host = { workspace = true, optional = true }
 polars-io = { workspace = true }
 polars-io-ext-ffi = { workspace = true, optional = true }
+polars-io-ext-host = { workspace = true, optional = true, features = ["delta"] }
 polars-lazy = { workspace = true, features = ["python"] }
 polars-mem-engine = { workspace = true, features = ["python"] }
 polars-observer = { workspace = true, optional = true }
@@ -60,6 +61,7 @@ rmp-serde = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 slotmap = { workspace = true }
+stacker = { workspace = true }
 uuid = { workspace = true }
 
 [dependencies.polars]
@@ -154,6 +156,7 @@ parquet = [
   "polars-mem-engine/parquet",
   "polars-io/parquet_kms",
   "dep:parquet-key-management",
+  "polars-iceberg-host?/filter",
   "polars-iceberg-host?/parquet",
 ]
 ipc = ["polars/ipc", "polars-mem-engine/ipc"]
@@ -198,7 +201,7 @@ extract_jsonpath = ["polars/extract_jsonpath"]
 pivot = ["polars/pivot"]
 top_k = ["polars/top_k"]
 propagate_nans = ["polars/propagate_nans"]
-sql = ["polars/sql"]
+sql = ["polars/sql", "find_many"]
 performant = ["polars/performant"]
 timezones = ["polars/timezones"]
 cse = ["polars/cse"]
@@ -221,8 +224,9 @@ cloud = [
   "polars/gcp",
   "polars/azure",
   "polars/http",
-  # I/O plugins (`io::iceberg_plugin`).
+  # I/O plugins.
   "dep:polars-iceberg-host",
+  "dep:polars-io-ext-host",
   "dep:polars-io-ext-ffi",
   "polars-io-ext-ffi/iceberg",
 ]

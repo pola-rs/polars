@@ -12,27 +12,27 @@ pub(crate) fn scan(
     options: ScanOptions,
 ) -> HostResult<DslPlan> {
     let ScanOptions {
-        cloud_options,
+        storage,
         metadata_cache,
         cast_columns_policy,
+        metadata_file,
         name_mapping,
         // Refused by `Planner::check_supported`.
         row_lineage: _,
     } = options;
-    let (output, name_mapping) = call_plugin(
+    let output = call_plugin(
         PLUGIN_NAME,
-        &request.metadata_location,
         request.verbose,
-        cloud_options.clone(),
+        storage.clone(),
         metadata_cache,
-        name_mapping,
+        metadata_file,
         // SAFETY: The host functions and the request are valid for the call.
         |host| request.with_ffi(|request| unsafe { (plugin.plan)(host, request) }),
     )?;
     let scan = convert::import_output(output)?;
     Ok(convert::build_scan(
         scan,
-        cloud_options,
+        storage,
         cast_columns_policy,
         name_mapping,
     )?)

@@ -6,16 +6,23 @@
 //! without Python.
 use std::ffi::CStr;
 
+#[cfg(feature = "io_plugin_ffi")]
 use polars_io_ext_ffi::lazyframe_resolver_v1::{self, ResolverHandle};
 use polars_io_ext_ffi::registry;
+#[cfg(feature = "io_plugin_ffi")]
 use polars_plan::dsl::DslBuilder;
+#[cfg(feature = "io_plugin_ffi")]
 use polars_plan::dsl::dsl_resolver::DslResolver;
+#[cfg(feature = "io_plugin_ffi")]
 use polars_utils::pl_str::PlSmallStr;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
+#[cfg(feature = "io_plugin_ffi")]
 use crate::error::PyPolarsErr;
+#[cfg(feature = "io_plugin_ffi")]
 use crate::lazyframe::PyLazyFrame;
+#[cfg(feature = "io_plugin_ffi")]
 use crate::prelude::*;
 
 /// Plugin packages whose install command isn't `pip install <package with '-'>`.
@@ -72,10 +79,11 @@ static CAPSULES: std::sync::Mutex<Vec<Py<PyCapsule>>> = std::sync::Mutex::new(Ve
 /// Lets the engine find I/O plugins through their Python packages. Idempotent.
 pub fn install_locator() {
     registry::set_locator(Box::new(|package, id| {
-        Python::attach(|py| locate(py, package, id))
+        polars_utils::python_stack::attach(|py| locate(py, package, id))
     }));
 }
 
+#[cfg(feature = "io_plugin_ffi")]
 #[pymethods]
 impl PyLazyFrame {
     /// A LazyFrame of the resolver that the I/O plugin `package` handed over in `capsule`

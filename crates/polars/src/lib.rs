@@ -145,7 +145,7 @@
 //! (Note that within an expression there may be more parallelization going on).
 //!
 //! Understanding Polars expressions is most important when starting with the Polars library. Read more
-//! about them in the [user guide](https://docs.pola.rs/user-guide/expressions).
+//! about them in the [user guide](https://docs.polars.io/user-guide/expressions/).
 //!
 //! ### Eager
 //! Read more in the pages of the following data structures /traits.
@@ -409,7 +409,7 @@
 //!
 //! ## User guide
 //!
-//! If you want to read more, check the [user guide](https://docs.pola.rs/).
+//! If you want to read more, check the [user guide](https://docs.polars.io/).
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(ambiguous_glob_reexports)]
 pub mod docs;

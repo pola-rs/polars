@@ -228,8 +228,8 @@ impl Schema {
         }
     }
 
-    /// Check field IDs, types and defaults.
-    pub fn validate(&self, format_version: i64) -> IcebergResult<()> {
+    /// Check field IDs, types, defaults and identifier fields.
+    pub fn validate(&self, format_version: i64, identifier_field_ids: &[i32]) -> IcebergResult<()> {
         let invalid = |msg: String| {
             let id = self.schema_id;
             err_invalid_data(format!("invalid table metadata JSON: schema {id}: {msg}"))
@@ -247,6 +247,12 @@ impl Schema {
                     field.id,
                 )));
             }
+            if field.required && matches!(ty, Type::Primitive(PrimitiveType::Unknown)) {
+                return Err(invalid(format!(
+                    "field '{name}' (ID {}): type unknown must be optional",
+                    field.id,
+                )));
+            }
             if let Type::Unsupported(name) = ty {
                 unsupported = Some(name);
             }
@@ -260,10 +266,18 @@ impl Schema {
                 )));
             }
         }
-        match unsupported {
-            Some(name) => Err(err_not_implemented(format!("type '{name}'"))),
-            None => Ok(()),
+        if let Some(name) = unsupported {
+            return Err(err_not_implemented(format!("type '{name}'")));
         }
+        for id in identifier_field_ids {
+            if !can_be_identifier(&self.fields, *id) {
+                return Err(invalid(format!(
+                    "identifier field ID {id} is not a required primitive field, or is a float or \
+                     double, or is in a list, map or optional struct"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub fn field_by_id(&self, id: i32) -> Option<&NestedField> {
@@ -282,6 +296,19 @@ impl Schema {
             .filter(|f| names.iter().any(|n| n == &f.name))
             .collect()
     }
+}
+
+fn can_be_identifier(fields: &[NestedField], id: i32) -> bool {
+    use PrimitiveType as P;
+    fields.iter().any(|f| {
+        f.required
+            && match &f.field_type {
+                Type::Primitive(P::Float | P::Double) => false,
+                Type::Primitive(_) => f.id == id,
+                Type::Struct(fields) => can_be_identifier(fields, id),
+                _ => false,
+            }
+    })
 }
 
 #[derive(Deserialize)]

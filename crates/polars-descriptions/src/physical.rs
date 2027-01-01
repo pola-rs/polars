@@ -30,6 +30,11 @@ pub enum PhysicalPropsDescription {
     Filter {
         predicate: String,
     },
+    Explode {
+        columns: Vec<String>,
+        empty_as_null: bool,
+        keep_nulls: bool,
+    },
     GatherEvery {
         n: usize,
         offset: usize,

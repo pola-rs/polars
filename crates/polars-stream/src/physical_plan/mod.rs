@@ -9,7 +9,9 @@ use polars_core::frame::DataFrame;
     feature = "dtype-time"
 ))]
 use polars_core::prelude::DataType;
-use polars_core::prelude::{IdxSize, InitHashMaps, PlHashMap, PlIndexMap, SortMultipleOptions};
+use polars_core::prelude::{
+    ExplodeOptions, IdxSize, InitHashMaps, PlHashMap, PlIndexMap, SortMultipleOptions,
+};
 use polars_core::schema::Schema;
 use polars_defs::join::JoinArgs;
 use polars_error::PolarsResult;
@@ -380,6 +382,12 @@ pub enum PhysNodeKind {
         kind: crate::nodes::cum_agg::CumAggKind,
     },
 
+    Explode {
+        input: PhysStream,
+        columns: Arc<[PlSmallStr]>,
+        options: ExplodeOptions,
+    },
+
     // Parameter is the input stream
     GatherEvery {
         input: PhysStream,
@@ -734,6 +742,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::RollingFixedWindowFunction { input, .. }
             | PhysNodeKind::Sort { input, .. }
             | PhysNodeKind::Multiplexer { input }
+            | PhysNodeKind::Explode { input, .. }
             | PhysNodeKind::GatherEvery { input, .. }
             | PhysNodeKind::ForwardFill { input, .. }
             | PhysNodeKind::BackwardFill { input, .. }

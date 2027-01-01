@@ -65,10 +65,12 @@ jobs:
         run: >
           cargo test --lib --tests --bins --all-features --no-run
           -p polars-arrow
+          -p polars-catalog
           -p polars-cli
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-delta
           -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi
@@ -88,10 +90,12 @@ jobs:
         run: >
           cargo test --lib --tests --bins --all-features
           -p polars-arrow
+          -p polars-catalog
           -p polars-cli
           -p polars-compute
           -p polars-core
           -p polars-defs
+          -p polars-delta
           -p polars-iceberg-host
           -p polars-io
           -p polars-io-ext-ffi

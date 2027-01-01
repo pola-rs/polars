@@ -306,6 +306,12 @@ pub enum IRFunctionExpr {
     #[cfg(feature = "log")]
     Log,
     #[cfg(feature = "log")]
+    Ln,
+    #[cfg(feature = "log")]
+    Log2,
+    #[cfg(feature = "log")]
+    Log10,
+    #[cfg(feature = "log")]
     Log1p,
     #[cfg(feature = "log")]
     Exp,
@@ -317,6 +323,17 @@ pub enum IRFunctionExpr {
     #[cfg(feature = "round_series")]
     Round {
         decimals: u32,
+        mode: RoundMode,
+    },
+    /// See `round_for_cast` in polars-ops.
+    #[cfg(feature = "round_series")]
+    RoundForCast {
+        dtype: DataType,
+        strict: bool,
+    },
+    /// Rounds the first input to the number of decimals in the second.
+    #[cfg(feature = "round_series")]
+    RoundTo {
         mode: RoundMode,
     },
     #[cfg(feature = "dtype-decimal")]
@@ -722,6 +739,12 @@ impl Hash for IRFunctionExpr {
             #[cfg(feature = "log")]
             Log => {},
             #[cfg(feature = "log")]
+            Ln => {},
+            #[cfg(feature = "log")]
+            Log2 => {},
+            #[cfg(feature = "log")]
+            Log10 => {},
+            #[cfg(feature = "log")]
             Log1p => {},
             #[cfg(feature = "log")]
             Exp => {},
@@ -735,6 +758,13 @@ impl Hash for IRFunctionExpr {
                 decimals.hash(state);
                 mode.hash(state);
             },
+            #[cfg(feature = "round_series")]
+            RoundForCast { dtype, strict } => {
+                dtype.hash(state);
+                strict.hash(state);
+            },
+            #[cfg(feature = "round_series")]
+            RoundTo { mode } => mode.hash(state),
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, scale } => {
                 op.hash(state);
@@ -1033,6 +1063,12 @@ impl IRFunctionExpr {
             #[cfg(feature = "log")]
             Log => "log",
             #[cfg(feature = "log")]
+            Ln => "ln",
+            #[cfg(feature = "log")]
+            Log2 => "log2",
+            #[cfg(feature = "log")]
+            Log10 => "log10",
+            #[cfg(feature = "log")]
             Log1p => "log1p",
             #[cfg(feature = "log")]
             Exp => "exp",
@@ -1049,6 +1085,10 @@ impl IRFunctionExpr {
             },
             #[cfg(feature = "round_series")]
             Round { .. } => "round",
+            #[cfg(feature = "round_series")]
+            RoundForCast { .. } => "round_for_cast",
+            #[cfg(feature = "round_series")]
+            RoundTo { .. } => "round_to",
             #[cfg(feature = "dtype-decimal")]
             DecimalArith { op, .. } => return Display::fmt(op, f),
             TruncArith(op) => op.name(),
@@ -1443,7 +1483,9 @@ impl IRFunctionExpr {
             #[cfg(feature = "interpolate_by")]
             F::InterpolateBy => FunctionOptions::length_preserving(),
             #[cfg(feature = "log")]
-            F::Log | F::Log1p | F::Exp | F::Erf | F::Erfc => FunctionOptions::elementwise(),
+            F::Log | F::Ln | F::Log2 | F::Log10 | F::Log1p | F::Exp | F::Erf | F::Erfc => {
+                FunctionOptions::elementwise()
+            },
             #[cfg(feature = "log")]
             F::XLogY { .. } => FunctionOptions::elementwise().with_supertyping(Default::default()),
             #[cfg(feature = "log")]
@@ -1460,9 +1502,13 @@ impl IRFunctionExpr {
                 }
             }),
             #[cfg(feature = "round_series")]
-            F::Round { .. } | F::RoundSF { .. } | F::Truncate { .. } | F::Floor | F::Ceil => {
-                FunctionOptions::elementwise()
-            },
+            F::Round { .. }
+            | F::RoundForCast { .. }
+            | F::RoundTo { .. }
+            | F::RoundSF { .. }
+            | F::Truncate { .. }
+            | F::Floor
+            | F::Ceil => FunctionOptions::elementwise(),
             #[cfg(feature = "dtype-decimal")]
             F::DecimalArith { .. } => FunctionOptions::elementwise(),
             F::TruncArith(_) => FunctionOptions::elementwise(),

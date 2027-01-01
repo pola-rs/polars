@@ -421,9 +421,7 @@ impl DeletionFilesProvider {
                                                             io_metrics,
                                                         )
                                                         .await?;
-                                                    let len = byte_source.get_size().await?;
-
-                                                    byte_source.get_range(0..len).await
+                                                    byte_source.get_all().await
                                                 }
                                             }));
 
@@ -634,6 +632,7 @@ fn delete_reader_builder(
         }),
         pipeline_budget: std::sync::OnceLock::new(),
         shared_prefetch_wait_group_slot: Default::default(),
+        scan_passes: Default::default(),
         file_read_context: std::sync::OnceLock::new(),
         io_metrics: io_metrics.map(OnceLock::from).unwrap_or_default(),
         task_metrics: std::sync::OnceLock::new(),

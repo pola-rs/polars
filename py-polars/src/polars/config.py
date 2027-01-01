@@ -1659,7 +1659,7 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
         Query metrics are collected and sent to Polars Nanook, letting you inspect
         the performance of your queries from the dashboard. This requires:
 
-        - A Polars Nanook account. Sign up at https://pola.rs/nanook/ (calling this
+        - A Polars Nanook account. Sign up at https://polars.io/nanook/ (calling this
           method triggers a browser-based login if you are not already
           authenticated).
         - The ``polars-nanook`` package installed in this environment
@@ -1750,6 +1750,9 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
 
             Can also be set to None, which globally disables auto-initialization
             of credential providers, or "auto" (the default behavior).
+
+            SQL does not use a function set here for the files and URLs that it
+            reads or writes. For those, it works as with None.
 
         Examples
         --------

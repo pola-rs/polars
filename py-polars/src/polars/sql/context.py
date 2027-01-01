@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import importlib.util
 import re
@@ -8,6 +9,7 @@ from collections.abc import Mapping
 from typing import (
     TYPE_CHECKING,
     Generic,
+    NoReturn,
     overload,
 )
 
@@ -126,6 +128,16 @@ def _query_params(
     return values
 
 
+def _same_catalog(a: Any, b: Any) -> bool:
+    """
+    Whether two catalogs are one.
+
+    A catalog is its registration, or the number of one attached with `ATTACH`.
+    """
+    # Registered again, it can be another catalog, also with the same config object.
+    return a == b if isinstance(a, int) else a is b
+
+
 class SQLContext(Generic[FrameType]):
     """
     Run SQL queries against DataFrame, LazyFrame, and Series data.
@@ -139,8 +151,10 @@ class SQLContext(Generic[FrameType]):
     _ctxt: PySQLContext
     _eager_execution: Final[bool]
     _tables_scope_stack: list[set[str]]
-    # Attached catalogs and the default catalog on scope entry.
-    _catalogs_scope_stack: list[tuple[set[str], str | None]]
+    # On scope entry: `_all_catalogs`, the default catalog and the current namespace.
+    _catalogs_scope_stack: list[
+        tuple[dict[str, Any], tuple[str, list[str] | None] | None]
+    ]
     # Attached catalogs by name: config (or the catalog name to resolve), instance
     # (if known) and storage options.
     _catalogs: dict[
@@ -384,9 +398,13 @@ class SQLContext(Generic[FrameType]):
         self._tables_scope_stack.append(set(self.tables()))
         self._catalogs_scope_stack = getattr(self, "_catalogs_scope_stack", [])
         self._catalogs_scope_stack.append(
-            (set(self._catalogs), self._ctxt.default_catalog())
+            (self._all_catalogs(), self._ctxt.current_catalog())
         )
         return self
+
+    def _all_catalogs(self) -> dict[str, Any]:
+        """Registered catalogs, and those attached with `ATTACH` with their number."""
+        return {**self._catalogs, **dict(self._ctxt.attached_catalogs())}
 
     def __exit__(
         self,
@@ -397,7 +415,9 @@ class SQLContext(Generic[FrameType]):
         """
         Unregister any tables and catalogs created within the given scope on exit.
 
-        If that detaches the default catalog, the default on scope entry is restored.
+        The default catalog and the current namespace on scope entry are restored. If
+        that catalog was unregistered or registered again within the scope, there is no
+        default catalog.
 
         See Also
         --------
@@ -407,14 +427,18 @@ class SQLContext(Generic[FrameType]):
         self.unregister(
             names=(set(self.tables()) - self._tables_scope_stack.pop()),
         )
-        attached, entry_default = self._catalogs_scope_stack.pop()
-        detached = set(self._catalogs) - attached
-        detaches_default = self._ctxt.default_catalog() in detached
-        for name in detached:
-            self._ctxt.unregister_catalog(name)
-            del self._catalogs[name]
-        if detaches_default and entry_default in self._catalogs:
-            self._ctxt.set_default_catalog(entry_default)
+        attached, current = self._catalogs_scope_stack.pop()
+        for name in set(self._all_catalogs()) - set(attached):
+            if name in self._catalogs:
+                self._ctxt.unregister_catalog(name)
+                del self._catalogs[name]
+            else:
+                self._ctxt.detach_catalog(name)
+        if current is not None and not _same_catalog(
+            self._all_catalogs().get(current[0]), attached[current[0]]
+        ):
+            current = None
+        self._ctxt.set_current_catalog(current)
 
     def __repr__(self) -> str:
         n_tables = len(self.tables())
@@ -598,16 +622,22 @@ class SQLContext(Generic[FrameType]):
         │ The Shawshank Redemption │
         └──────────────────────────┘
         """
+        from polars.io.cloud.credential_provider._builder import (
+            _default_credential_provider,
+        )
+
         values = _query_params(params)
+        provider = _default_credential_provider()
         if self._catalogs:
-            res = wrap_ldf(self._execute_with_catalogs(query, values))
+            res = wrap_ldf(self._execute_with_catalogs(query, provider, values))
         else:
-            res = wrap_ldf(self._ctxt.execute(query, values))
+            res = wrap_ldf(self._ctxt.execute(query, provider, values))
         return res.collect() if eager or self._eager_execution else res
 
     def _execute_with_catalogs(
         self,
         query: str,
+        provider: str | None,
         params: list[Any] | dict[str, Any] | None = None,
         probes: _RefProbes | None = None,
         target: tuple[list[str], pyiceberg.table.Table] | None = None,
@@ -626,10 +656,14 @@ class SQLContext(Generic[FrameType]):
             if params is not None:
                 msg = "query parameters are not supported in a statement that changes a catalog table"
                 raise SQLInterfaceError(msg)
-            return self._execute_catalog_statement(stmt, query, probes)._ldf
+            # A `USE` in the code of a catalog applies from the next statement.
+            pinned = copy.copy(self)
+            pinned._ctxt = self._ctxt.with_own_catalogs()
+            pinned._catalogs = dict(self._catalogs)
+            return pinned._execute_catalog_statement(stmt, query, probes, provider)._ldf
 
         return self._ctxt.execute_with_catalog_tables(
-            query, self._catalog_scans(query, probes, target), params
+            query, self._catalog_scans(query, probes, target), provider, params
         )
 
     def _catalog_ref(
@@ -790,6 +824,7 @@ class SQLContext(Generic[FrameType]):
         query: str,
         probes: _RefProbes,
         target: tuple[list[str], pyiceberg.table.Table] | None,
+        provider: str | None,
     ) -> LazyFrame:
         """
         The rows that `query`, a catalog `INSERT` or `CREATE TABLE ... AS`, writes.
@@ -797,13 +832,13 @@ class SQLContext(Generic[FrameType]):
         Reads of `target`, the table that the statement writes, scan its load.
         """
         kind, action = self._ctxt.resolve(
-            query, self._catalog_scans(query, probes, target)
+            query, self._catalog_scans(query, probes, target), provider
         )
         assert kind == "catalog"
         return wrap_ldf(action["rows"])
 
     def _execute_catalog_statement(
-        self, stmt: dict[str, Any], query: str, probes: _RefProbes
+        self, stmt: dict[str, Any], query: str, probes: _RefProbes, provider: str | None
     ) -> LazyFrame:
         """Perform the statement of `query` that `catalog_statement` returned."""
         from pyiceberg.exceptions import NoSuchNamespaceError
@@ -834,7 +869,7 @@ class SQLContext(Generic[FrameType]):
                 catalog,
                 stmt,
                 lambda condition, scan: wrap_expr(
-                    self._ctxt.catalog_call_predicate(condition, scan._ldf)
+                    self._ctxt.catalog_call_predicate(condition, scan._ldf, provider)
                 ),
                 storage_options,
             ).lazy()
@@ -847,7 +882,10 @@ class SQLContext(Generic[FrameType]):
                     catalog,
                     stmt,
                     lambda table=None: self._resolved_rows(
-                        query, probes, None if table is None else (full_name, table)
+                        query,
+                        probes,
+                        None if table is None else (full_name, table),
+                        provider,
                     ),
                     storage_options,
                 )
@@ -864,7 +902,7 @@ class SQLContext(Generic[FrameType]):
             response = _insert_catalog_table(
                 catalog,
                 stmt,
-                lambda target: self._resolved_rows(query, probes, target),
+                lambda target: self._resolved_rows(query, probes, target, provider),
                 storage_options,
                 ref,
             )
@@ -875,7 +913,7 @@ class SQLContext(Generic[FrameType]):
 
             def update_plan(scan: LazyFrame) -> tuple[Expr, list[tuple[str, Expr]]]:
                 predicate, values = self._ctxt.catalog_update_plan(
-                    query, [(full_name, scan._ldf)]
+                    query, [(full_name, scan._ldf)], provider
                 )
                 return wrap_expr(predicate), [(c, wrap_expr(e)) for c, e in values]
 
@@ -884,7 +922,7 @@ class SQLContext(Generic[FrameType]):
             )
         elif stmt["kind"] == "merge":
             response = self._merge_catalog_table(
-                catalog, stmt, query, storage_options, probes, ref
+                catalog, stmt, query, storage_options, probes, ref, provider
             )
         elif stmt["kind"] == "delete":
             full_name = [stmt["catalog"], *stmt["identifier"]]
@@ -892,7 +930,9 @@ class SQLContext(Generic[FrameType]):
                 catalog,
                 stmt,
                 lambda scan: wrap_expr(
-                    self._ctxt.catalog_delete_predicate(query, [(full_name, scan._ldf)])
+                    self._ctxt.catalog_delete_predicate(
+                        query, [(full_name, scan._ldf)], provider
+                    )
                 ),
                 storage_options,
                 ref,
@@ -910,6 +950,7 @@ class SQLContext(Generic[FrameType]):
         storage_options: StorageOptionsDict | None,
         probes: _RefProbes,
         ref: _CatalogRef | None,
+        provider: str | None,
     ) -> str:
         """Perform the `MERGE` of `query` on its table, returning the response."""
         full_name = [stmt["catalog"], *stmt["identifier"]]
@@ -919,12 +960,12 @@ class SQLContext(Generic[FrameType]):
         ) -> tuple[LazyFrame, list[tuple[str, Expr]]]:
             target = ([stmt["catalog"], *identifier], table)
             tables = self._catalog_scans(query, probes, target=target)
-            source, keys = self._ctxt.catalog_merge_source(query, tables)
+            source, keys = self._ctxt.catalog_merge_source(query, tables, provider)
             return wrap_ldf(source), [(c, wrap_expr(e)) for c, e in keys]
 
         def plan_of(target: LazyFrame, source: LazyFrame) -> _MergePlan:
             pairs, inserts, matched, not_matched = self._ctxt.catalog_merge_plan(
-                query, [(full_name, target._ldf)], source._ldf
+                query, [(full_name, target._ldf)], source._ldf, provider
             )
 
             def clauses(
@@ -993,7 +1034,8 @@ class SQLContext(Generic[FrameType]):
             catalog refer to it. At most one catalog is the default; a later default
             replaces it. `False` never removes the default: re-registering the
             default catalog keeps it the default, and re-registering another
-            catalog leaves it. Only `unregister_catalog` leaves no default.
+            catalog leaves it. Becoming or staying the default makes
+            `default_namespace` the current namespace, also after a `USE`.
         storage_options
             Options for the storage of the catalog's tables, as for
             :func:`scan_iceberg`; `CREATE TABLE ... AS` also writes the rows with
@@ -1058,15 +1100,19 @@ class SQLContext(Generic[FrameType]):
         :ref:`SHOW TABLES <show_tables>` and :ref:`SHOW SCHEMAS <show_schemas>`.
 
         Catalogs attached inside a `with SQLContext()` block are detached on exit,
-        like the tables registered there. If that detaches the default catalog, the
-        default catalog on entry is restored.
+        like the tables registered there. The default catalog and the current namespace
+        on entry are restored. If that catalog was unregistered or registered again
+        within the block, there is no default catalog.
+
+        `USE <catalog>.<namespace>` sets the default catalog and the current namespace.
+        See :ref:`USE <use>`.
 
         A serialized query plan over catalog tables can contain the catalog's
         properties and the storage options, which may include credentials: treat
         serialized plans as secret.
 
-        `SQLContext` is not thread-safe: do not register catalogs or tables while
-        another thread executes a query on the same context.
+        `SQLContext` is not thread-safe: do not register catalogs or tables, or run
+        `USE`, while another thread executes a query on the same context.
 
         Examples
         --------
@@ -1932,8 +1978,8 @@ def _probe_ref_suffix(
         error.add_note(
             f"to use {kind} '{name}' of table "
             f"'{_display_name([catalog_name, *parent])}', name it relative to the "
-            f"default namespace ({base}.{kind}_{name}, with the catalog registered "
-            f"with default_namespace '{_display_name(namespace)}'), or read it with "
+            f"current namespace ({base}.{kind}_{name}, after "
+            f"`USE {_sql_name([catalog_name, *namespace])}`), or read it with "
             f"FOR VERSION AS OF '{name}'"
         )
         raise
@@ -2088,11 +2134,13 @@ def _delete_catalog_table(
 
     Data files whose rows all match are dropped. If a file matches only partly, the
     candidate files are read and those with a match replaced, in one commit, by files
-    with the other rows (copy-on-write, as `UPDATE`).
+    with the other rows (copy-on-write, as `UPDATE`), or given position delete files
+    (`write.delete.mode=merge-on-read`).
     """
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.io.iceberg._delete import _delete_rows
+    from polars.io.iceberg._row_delta import merge_on_read
 
     name = stmt["name"]
     full_name = _display_name([stmt["catalog"], *stmt["identifier"]])
@@ -2112,6 +2160,7 @@ def _delete_catalog_table(
             f"yet: catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
+    by_position = merge_on_read(table, "delete")
     response = (
         f"DELETE FROM {_display_name([stmt['catalog'], *identifier])}{_on_branch(base)}"
     )
@@ -2131,6 +2180,7 @@ def _delete_catalog_table(
             storage_options,
             refused=refused,
             unknown=unknown,
+            merge_on_read=by_position,
         )
     return response
 
@@ -2145,7 +2195,9 @@ def _update_catalog_table(
     """Update the rows of an `UPDATE` in its catalog table, returning the response.
 
     The data files holding a matching row are read in full and replaced, in one commit,
-    by files with the rows updated (copy-on-write).
+    by files with the rows updated (copy-on-write). With
+    `write.update.mode=merge-on-read` they stay: position delete files delete the
+    matching rows, and new data files hold them updated.
     """
     from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.expressions import AlwaysFalse
@@ -2155,8 +2207,10 @@ def _update_catalog_table(
     from polars.functions import len as count
     from polars.io.iceberg._delete import (
         _candidate_tasks,
+        _delete_positions,
         _write_rows,
     )
+    from polars.io.iceberg._row_delta import merge_on_read
     from polars.io.iceberg._sink import _ReplaceFiles
     from polars.io.iceberg.functions import _scan_iceberg_files
 
@@ -2181,6 +2235,7 @@ def _update_catalog_table(
             f"catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
+    by_position = merge_on_read(table, "update")
     # planned against this load: the rows read and the files replaced are its snapshot's
     scan = _scan_base(base, storage_options)
     target = scan.collect_schema()
@@ -2194,7 +2249,21 @@ def _update_catalog_table(
 
     where = f"catalog table '{table_name}' of catalog '{stmt['catalog']}'"
     refused = f"no rows of table '{name}' were updated: {where}"
+    unknown = (
+        f"rows of table '{name}' may have been updated (commit state unknown): {where}"
+    )
     if row_filter == AlwaysFalse():
+        return response
+    if by_position:
+        _delete_positions(
+            base,
+            row_filter,
+            predicate,
+            storage_options,
+            refused,
+            unknown,
+            updated_rows=updated_rows,
+        )
         return response
     tasks = _candidate_tasks(base, row_filter)
     try:
@@ -2223,9 +2292,7 @@ def _update_catalog_table(
     try:
         _write_rows(base, rows, "append", storage_options, replace=replace)
     except CommitStateUnknownException as error:
-        error.add_note(
-            f"rows of table '{name}' may have been updated (commit state unknown): {where}"
-        )
+        error.add_note(unknown)
         raise
     except Exception as error:
         error.add_note(refused)
@@ -2262,17 +2329,20 @@ def _merge_catalog_table(
 
     The source is read once. A first execution finds the data files with a row to update
     or delete and the source rows to insert. A second rewrites those files with the
-    clauses applied (copy-on-write) and adds the inserted rows, in one commit.
+    clauses applied (copy-on-write) and adds the inserted rows, in one commit. With
+    `write.merge.mode=merge-on-read` see `_merge_positions`.
     """
     from pyiceberg.exceptions import CommitStateUnknownException
     from pyiceberg.expressions import AlwaysFalse
 
     from polars.functions import col, collect_all, concat
     from polars.functions import len as count
+    from polars.io.iceberg._dataset import table_reads
     from polars.io.iceberg._delete import (
         _candidate_tasks,
         _write_rows,
     )
+    from polars.io.iceberg._row_delta import merge_on_read
     from polars.io.iceberg._sink import _ReplaceFiles
 
     name = stmt["name"]
@@ -2287,33 +2357,56 @@ def _merge_catalog_table(
     )
     where = f"catalog table '{table_name}' of catalog '{stmt['catalog']}'"
     refused = f"no rows of table '{name}' were merged: {where}"
+    unknown = (
+        f"rows of table '{name}' may have been merged (commit state unknown): {where}"
+    )
     if table.format_version > 2:
         msg = (
             f"MERGE into an Iceberg v{table.format_version} table is not yet supported: "
             f"catalog table '{table_name}'"
         )
         raise NotImplementedError(msg)
+    by_position = merge_on_read(table, "merge")
     try:
         target = _scan_base(base, storage_options).collect_schema()
-        source_plan, keys = source_of(table, identifier)
-        # every clause binds and its values convert, before the source is read
-        empty = LazyFrame(schema=source_plan.collect_schema())
-        _merge_check(
-            plan_of(
-                _merge_target(table, [], storage_options),
-                empty.with_row_index(_MERGE_SOURCE_ROW),
-            ),
-            table,
-            target,
-            name,
-        )
-        # read once, so that every step below sees the same source rows
-        source = source_plan.collect().with_row_index(_MERGE_SOURCE_ROW)
+        with table_reads() as reads:
+            source_plan, keys = source_of(table, identifier)
+            # every clause binds and its values convert, before the source is read
+            empty = LazyFrame(schema=source_plan.collect_schema())
+            _merge_check(
+                plan_of(
+                    _merge_target(table, [], storage_options),
+                    empty.with_row_index(_MERGE_SOURCE_ROW),
+                ),
+                table,
+                target,
+                name,
+            )
+            # read once, so that every step below sees the same source rows
+            source = source_plan.collect().with_row_index(_MERGE_SOURCE_ROW)
         row_filter = _merge_key_filter(source, keys, table, target)
         tasks = (
             [] if row_filter == AlwaysFalse() else _candidate_tasks(base, row_filter)
         )
-
+    except Exception as error:
+        error.add_note(refused)
+        raise
+    if by_position:
+        _merge_positions(
+            base,
+            row_filter,
+            tasks,
+            source,
+            plan_of,
+            target,
+            storage_options,
+            name,
+            reads_table=table.metadata.table_uuid in reads,
+            refused=refused,
+            unknown=unknown,
+        )
+        return response
+    try:
         # execution A: the files to rewrite and the rows to insert
         pairs, inserts, matched, not_matched = plan_of(
             _merge_target(table, tasks, storage_options), source.lazy()
@@ -2327,10 +2420,9 @@ def _merge_catalog_table(
             .select(count())
         )
         files = changed.select(col(_MERGE_FILE).unique())
-        unmatched = inserts.join(
-            pairs.select(_MERGE_SOURCE_ROW).unique(), on=_MERGE_SOURCE_ROW, how="anti"
+        inserted = _merge_inserted_rows(
+            inserts, pairs, not_matched, table, target, name
         )
-        inserted = _merge_inserted_rows(unmatched, not_matched, table, target, name)
         twice_df, files_df, inserted_df = collect_all([twice, files, inserted])
         _check_changed_once(twice_df.item(), name)
         _check_not_null(inserted_df, table, name)
@@ -2366,14 +2458,119 @@ def _merge_catalog_table(
     try:
         _write_rows(base, concat(rows), "append", storage_options, replace=replace)
     except CommitStateUnknownException as error:
-        error.add_note(
-            f"rows of table '{name}' may have been merged (commit state unknown): {where}"
-        )
+        error.add_note(unknown)
         raise
     except Exception as error:
         error.add_note(refused)
         raise
     return response
+
+
+def _merge_positions(
+    base: _WriteBase,
+    row_filter: pyiceberg.expressions.BooleanExpression,
+    tasks: list[FileScanTask],
+    source: DataFrame,
+    plan_of: Callable[[LazyFrame, LazyFrame], _MergePlan],
+    target: Schema,
+    storage_options: StorageOptionsDict | None,
+    name: str,
+    *,
+    reads_table: bool,
+    refused: str,
+    unknown: str,
+) -> None:
+    """Apply a `MERGE` by position delete files and new data files, in one commit.
+
+    A first scan decides on every pair of rows, a second reads the rows to update.
+    """
+    from polars.functions import col, concat
+    from polars.io.iceberg._delete import _replace_none, _write_row_delta
+    from polars.io.iceberg._row_delta import check_specs
+
+    table = base.table
+    replace = _replace_none(base, row_filter, "merge")
+    replace.mor_reads_table = reads_table
+    position = [_MERGE_FILE, _MERGE_POS]
+    pair = [*position, _MERGE_SOURCE_ROW]
+    try:
+        plan, inserts, matched, not_matched = plan_of(
+            _merge_target(table, tasks, storage_options), source.lazy()
+        )
+        # Decided once: the engine can evaluate a shared subplan twice.
+        pairs = plan.select(*pair, _MERGE_ACTION).collect()
+        modifying = [k for k, (kind, _, _) in enumerate(matched) if kind != "nothing"]
+        updating = [k for k, (kind, _, _) in enumerate(matched) if kind == "update"]
+        changed = pairs.filter(col(_MERGE_ACTION).is_in(modifying)).sort(position)
+        updated = changed.filter(col(_MERGE_ACTION).is_in(updating))
+        _check_changed_once(len(changed) - changed.n_unique(position), name)
+        specs = {tasks[i].file.spec_id for i in changed[_MERGE_FILE].unique()}
+        check_specs(table, specs, "merge-on-read MERGE")
+        inserted = _merge_inserted_rows(
+            inserts, pairs.lazy(), not_matched, table, target, name
+        ).collect()
+        _check_not_null(inserted, table, name)
+    except Exception as error:
+        error.add_note(refused)
+        raise
+    if changed.is_empty() and inserted.is_empty():
+        return
+
+    # also files where no row changes
+    replace.mor_referenced_paths = [
+        tasks[i].file.file_path for i in pairs[_MERGE_FILE].unique().sort()
+    ]
+    counts = dict(changed.group_by(_MERGE_FILE).len().iter_rows())
+
+    def new_rows(written: dict[int, int]) -> tuple[LazyFrame, int] | None:
+        if written != counts:
+            msg = "the delete files do not have the positions of the changed rows"
+            raise RuntimeError(msg)
+        rows = [inserted.lazy()]
+        if not updated.is_empty():
+            files = updated[_MERGE_FILE].unique().sort()
+            again = _merge_target(table, [tasks[i] for i in files], storage_options)
+            rows += _merge_decided_rows(
+                again, updated, plan_of, source.lazy(), table, target, name
+            )
+        n = len(updated) + len(inserted)
+        return (concat(rows), n) if n > 0 else None
+
+    _write_row_delta(
+        base,
+        replace,
+        tasks,
+        None if changed.is_empty() else changed.lazy().select(position),
+        new_rows,
+        storage_options,
+        refused=refused,
+        unknown=unknown,
+    )
+
+
+def _merge_decided_rows(
+    files: LazyFrame,
+    updated: DataFrame,
+    plan_of: Callable[[LazyFrame, LazyFrame], _MergePlan],
+    source: LazyFrame,
+    table: pyiceberg.table.Table,
+    target: Schema,
+    name: str,
+) -> list[LazyFrame]:
+    """The new rows of the pairs `updated`, by the actions decided for them.
+
+    `files` scans the files that `updated` has a row of, in the order of their ids.
+    """
+    from polars.functions import col
+
+    position = [_MERGE_FILE, _MERGE_POS]
+    # file ids are per scan
+    number = col(_MERGE_FILE).rank("dense") - 1
+    decided = updated.with_columns(number.cast(updated.schema[_MERGE_FILE])).lazy()
+    rows = files.join(decided, on=position, how="semi", build_side="force_right")
+    pairs, _, matched, _ = plan_of(rows, source)
+    pairs = pairs.drop(_MERGE_ACTION).join(decided, on=[*position, _MERGE_SOURCE_ROW])
+    return _merge_updated_rows(pairs, matched, table, target, name)
 
 
 def _check_changed_once(count: int, name: str) -> None:
@@ -2407,8 +2604,8 @@ def _merge_key_filter(
 ) -> pyiceberg.expressions.BooleanExpression:
     """A filter of `table` covering every row that a source row can match on the keys.
 
-    Only a key compared without loss narrows it: integers of the same signedness, or
-    strings, dates or timestamps of the same type. Another, or one PyIceberg can't
+    Only a key compared without loss narrows it: integers of the same signedness,
+    strings, dates, or timestamps of the same time unit. Another, or one PyIceberg can't
     express, leaves it as is.
     """
     from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And
@@ -2456,7 +2653,10 @@ def _merge_key_prunes(source: PolarsDataType, target: PolarsDataType) -> bool:
 
     if source.is_integer() and target.is_integer():
         return source.is_signed_integer() == target.is_signed_integer()
-    return source == target and isinstance(source, (String, Date, Datetime))
+    if isinstance(source, Datetime) and isinstance(target, Datetime):
+        # timestamps of different time zones compare by instant
+        return source.time_unit == target.time_unit
+    return source == target and isinstance(source, (String, Date))
 
 
 def _is_pattern(name: str) -> bool:
@@ -2524,7 +2724,8 @@ def _merge_values(
 
 
 def _merge_inserted_rows(
-    unmatched: LazyFrame,
+    inserts: LazyFrame,
+    pairs: LazyFrame,
     not_matched: _MergeClauses,
     table: pyiceberg.table.Table,
     target: Schema,
@@ -2533,6 +2734,9 @@ def _merge_inserted_rows(
     """The rows a `MERGE` inserts: per unmatched source row, its clause's values."""
     from polars.functions import col, concat
 
+    unmatched = inserts.join(
+        pairs.select(_MERGE_SOURCE_ROW).unique(), on=_MERGE_SOURCE_ROW, how="anti"
+    )
     parts = []
     for k, (kind, number, columns) in enumerate(not_matched):
         if kind != "insert":
@@ -2600,7 +2804,7 @@ def _merge_check(
     """Check the values of every action of a `MERGE` planned on empty frames."""
     pairs, inserts, matched, not_matched = plan
     _merge_updated_rows(pairs, matched, table, target, name)
-    _merge_inserted_rows(inserts, not_matched, table, target, name)
+    _merge_inserted_rows(inserts, pairs, not_matched, table, target, name)
 
 
 def _check_not_null(rows: DataFrame, table: pyiceberg.table.Table, name: str) -> None:
@@ -3562,7 +3766,15 @@ def _insert_catalog_table(
     source = lf.collect_schema()
     target = scan_iceberg(table).collect_schema()
     required = {f.name for f in table.schema().fields if f.required}
-    columns = stmt["columns"] or list(target)
+    static = _partition_values(table, target, stmt["partition"], name)
+    columns = stmt["columns"] or [c for c in target if c not in static]
+    if static and not columns:
+        # A query without columns has no rows in Polars, so its rows are unknown.
+        msg = (
+            f"every column of table '{name}' has a `PARTITION` value, so the query "
+            "gives no columns; write the rows with DELETE and INSERT INTO instead"
+        )
+        raise InvalidOperationError(msg)
     for i, column in enumerate(columns):
         if column not in target:
             msg = f"column '{column}' not found in table '{name}'; column names are case-sensitive"
@@ -3576,7 +3788,9 @@ def _insert_catalog_table(
             f"query gives {len(source)}"
         )
         raise SQLInterfaceError(msg)
-    if omitted := [c for c in target if c in required and c not in columns]:
+    if omitted := [
+        c for c in target if c in required and c not in columns and c not in static
+    ]:
         msg = f"column '{omitted[0]}' of table '{name}' is NOT NULL and has no value"
         raise InvalidOperationError(msg)
     if stmt["overwrite"] == "dynamic" and stmt["columns"]:
@@ -3602,6 +3816,9 @@ def _insert_catalog_table(
     }
     rounded, exprs = [], []
     for column, dtype in target.items():
+        if column in static:
+            exprs.append(lit(static[column], dtype=dtype).alias(column))
+            continue
         if column not in values:
             exprs.append(lit(None, dtype=dtype).alias(column))
             continue
@@ -3619,12 +3836,25 @@ def _insert_catalog_table(
         exprs.append(nth(len(rounded) - 1).cast(dtype, strict=True))
     # cast in a step of its own, so that a value that does not fit is reported by column
     rows = lf.select(rounded)
+    overwrite_filter = None
+    if static and stmt["overwrite"] == "static":
+        from pyiceberg.expressions import And, EqualTo, IsNull, Reference
+
+        # Exact values, as a catalog filter: it also covers decimal columns.
+        terms: list[pyiceberg.expressions.BooleanExpression] = [
+            IsNull(Reference(c))  # type: ignore[call-arg]
+            if v is None
+            else EqualTo(Reference(c), v)  # type: ignore[call-arg]
+            for c, v in static.items()
+        ]
+        overwrite_filter = terms[0] if len(terms) == 1 else And(*terms)
     try:
         _write_rows(
             base,
             rows.select(exprs),
             "overwrite" if stmt["overwrite"] else "append",
             storage_options,
+            overwrite_filter=overwrite_filter,
             partition_overwrite=("dynamic" if stmt["overwrite"] == "dynamic" else None),
         )
     except CommitStateUnknownException as error:
@@ -3641,6 +3871,208 @@ def _insert_catalog_table(
         )
         raise
     return response
+
+
+_ISO_TIMESTAMP = re.compile(
+    r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?"
+    r"(Z|[+-]\d{2}(?::?\d{2})?)?)?"
+)
+_ISO_TIME = re.compile(r"(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?")
+_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _partition_values(
+    table: pyiceberg.table.Table,
+    target: Schema,
+    entries: list[tuple[str, str | None, str | None]],
+    name: str,
+) -> dict[str, Any]:
+    """The values of the entries of `PARTITION (...)` that have one, by column.
+
+    A column must be the source of an identity field of the table's partition spec. A
+    value must be exactly a value of the column's type: nothing is rounded or truncated.
+    """
+    from pyiceberg.transforms import IdentityTransform
+
+    from polars.datatypes import Datetime, Float32, Float64
+    from polars.exceptions import ColumnNotFoundError, InvalidOperationError
+
+    schema = table.schema()
+    sources = {
+        f.source_id
+        for f in table.spec().fields
+        if isinstance(f.transform, IdentityTransform)
+    }
+    identity = {f.name for f in schema.fields if f.field_id in sources}
+    required = {f.name for f in schema.fields if f.required}
+    values: dict[str, Any] = {}
+    for column, kind, text in entries:
+        if column not in target:
+            msg = f"column '{column}' not found in table '{name}'; column names are case-sensitive"
+            if same := [c for c in target if c.lower() == column.lower()]:
+                msg += f" (did you mean '{same[0]}'?)"
+            raise ColumnNotFoundError(msg)
+        dtype = target[column]
+        if column not in identity:
+            msg = (
+                f"column '{column}' of table '{name}' is not the column of an "
+                "identity partition field; `PARTITION` takes only those"
+            )
+            raise InvalidOperationError(msg)
+        if dtype in (Float32, Float64) or (
+            isinstance(dtype, Datetime) and dtype.time_unit == "ns"
+        ):
+            msg = f"`PARTITION` does not support column '{column}' of type {dtype}"
+            raise InvalidOperationError(msg)
+        if kind is None:
+            continue
+        if kind == "null":
+            if column in required:
+                msg = f"column '{column}' of table '{name}' is NOT NULL"
+                raise InvalidOperationError(msg)
+            values[column] = None
+            continue
+        assert text is not None
+        values[column] = _partition_value(kind, text, dtype, column)
+    return values
+
+
+def _partition_value(kind: str, text: str, dtype: PolarsDataType, column: str) -> Any:
+    """The value of `column` that a `PARTITION` literal gives, exactly, or an error."""
+    from datetime import UTC, datetime, time, timedelta, timezone
+    from decimal import Context, InvalidOperation
+    from decimal import Decimal as PyDecimal
+
+    from polars.datatypes import (
+        Boolean,
+        Date,
+        Datetime,
+        Decimal,
+        Int32,
+        Int64,
+        String,
+        Time,
+    )
+    from polars.exceptions import InvalidOperationError
+
+    def refuse(reason: str) -> NoReturn:
+        if kind == "number":
+            literal = text
+        elif kind == "string":
+            literal = f"'{text}'"
+        elif kind == "boolean":
+            literal = text.upper()
+        else:
+            literal = f"{kind.upper()} '{text}'"
+        msg = f"`PARTITION ({column} = {literal})`: {reason}"
+        raise InvalidOperationError(msg)
+
+    if dtype in (Int32, Int64) or isinstance(dtype, Decimal):
+        if kind not in ("number", "string") or not _NUMBER.fullmatch(text):
+            refuse(f"not a number of type {dtype}")
+        # A context of its own: the caller's traps and precision do not apply.
+        context = Context(prec=80, traps=[InvalidOperation])
+        try:
+            number = PyDecimal(text, context=context)
+        except InvalidOperation:
+            refuse(f"out of the range of {dtype}")
+        if dtype in (Int32, Int64):
+            bits = 32 if dtype == Int32 else 64
+            if number != number.to_integral_value(context=context):
+                refuse(f"not an integer, and {dtype} takes integers")
+            if not -(2 ** (bits - 1)) <= number < 2 ** (bits - 1):
+                refuse(f"out of the range of {dtype}")
+            return int(number)
+        assert isinstance(dtype, Decimal)
+        scale = dtype.scale
+        try:
+            unit = PyDecimal(1).scaleb(-scale, context=context)
+            exact = number.quantize(unit, context=context)
+        except InvalidOperation:
+            refuse(f"out of the range of {dtype}")
+        if exact != number:
+            refuse(f"has more than {scale} decimals, which {dtype} would round")
+        if len(exact.as_tuple().digits) > (dtype.precision or 38):
+            refuse(f"out of the range of {dtype}")
+        return exact
+    if dtype == String:
+        if kind != "string":
+            refuse("not a string; write it in quotes")
+        return text
+    if dtype == Boolean:
+        if kind != "boolean":
+            refuse("not a boolean; write TRUE or FALSE")
+        return text == "true"
+    if dtype == Time:
+        if kind not in ("string", "time"):
+            refuse(f"not a value of type {dtype}")
+        if not (match := _ISO_TIME.fullmatch(text)):
+            refuse("not an ISO time of day")
+        hour, minute, second, fraction = match.groups()
+        fraction = fraction or ""
+        if fraction[6:].strip("0"):
+            refuse("finer than microseconds, which the column would round")
+        try:
+            return time(
+                int(hour),
+                int(minute),
+                int(second or 0),
+                int(fraction[:6].ljust(6, "0")),
+            )
+        except ValueError:
+            refuse("not a valid time of day")
+    if dtype != Date and not (isinstance(dtype, Datetime) and dtype.time_unit != "ns"):
+        refuse(f"`PARTITION` does not support a column of type {dtype}")
+    if kind not in ("string", "date", "timestamp", "timestamptz"):
+        refuse(f"not a value of type {dtype}")
+    if not (match := _ISO_TIMESTAMP.fullmatch(text)):
+        refuse("not an ISO date or timestamp, with a UTC offset such as +02:00 if any")
+    day, hour, minute, second, fraction, offset = match.groups()
+    if kind == "date" and hour is not None:
+        refuse("a date has no time of day")
+    fraction = fraction or ""
+    if fraction[6:].strip("0"):
+        refuse("finer than microseconds, which the column would round")
+    try:
+        value = datetime.fromisoformat(
+            f"{day} {hour or '00'}:{minute or '00'}:{second or '00'}"
+            f".{fraction[:6].ljust(6, '0')}"
+        )
+    except ValueError:
+        refuse("not a valid date or timestamp")
+    if offset is not None and kind == "timestamp":
+        refuse(f"a UTC offset needs TIMESTAMPTZ '{text}'")
+    if dtype == Date:
+        if kind == "timestamptz" or offset is not None:
+            refuse("a timestamp with a time zone is not a date")
+        if value.time() != datetime.min.time():
+            refuse("a timestamp is a date only at midnight")
+        return value.date()
+    assert isinstance(dtype, Datetime)
+    if dtype.time_zone is None:
+        if offset is not None or kind == "timestamptz":
+            refuse(
+                f"column '{column}' has no time zone; write TIMESTAMP '<timestamp>' "
+                "without a UTC offset"
+            )
+        return value
+    if offset is None:
+        refuse(
+            f"column '{column}' has a time zone; give the UTC offset, as in "
+            f"TIMESTAMPTZ '{text}{'' if hour else ' 00:00:00'}+00:00'"
+        )
+    delta = timedelta()
+    if offset != "Z":
+        digits = offset[1:].replace(":", "")
+        hours, minutes = int(digits[:2]), int(digits[2:] or 0)
+        if hours > 23 or minutes > 59:
+            refuse("not a valid UTC offset")
+        delta = timedelta(hours=hours, minutes=minutes)
+        delta = -delta if offset[0] == "-" else delta
+    try:
+        return value.replace(tzinfo=timezone(delta)).astimezone(UTC)
+    except OverflowError:
+        refuse("out of the range of timestamps")
 
 
 def _rounded(expr: Expr, source: PolarsDataType, target: PolarsDataType) -> Expr | None:
@@ -3704,9 +4136,11 @@ def _assignable(
         return True
     if isinstance(source, (List, Array)) and isinstance(target, List):
         return _assignable(source.inner, target.inner)
-    # a map's keys keep their type: only its values widen
+    # a map's keys keep their type, except for the time zone
     if isinstance(source, Map) and isinstance(target, Map):
-        return source.key == target.key and _assignable(source.value, target.value)
+        return _equal_but_time_zones(source.key, target.key) and _assignable(
+            source.value, target.value
+        )
     if isinstance(source, Struct) and isinstance(target, Struct):
         return [f.name for f in source.fields] == [
             f.name for f in target.fields
@@ -3715,6 +4149,30 @@ def _assignable(
             for a, b in zip(source.fields, target.fields, strict=True)
         )
     return False
+
+
+def _equal_but_time_zones(source: PolarsDataType, target: PolarsDataType) -> bool:
+    """Whether the types differ at most in the time zones of their timestamps."""
+    from polars.datatypes import Array, Datetime, List, Map, Struct
+
+    if isinstance(source, Datetime) and isinstance(target, Datetime):
+        return source.time_unit == target.time_unit
+    if isinstance(source, List) and isinstance(target, List):
+        return _equal_but_time_zones(source.inner, target.inner)
+    if isinstance(source, Array) and isinstance(target, Array):
+        return source.size == target.size and _equal_but_time_zones(
+            source.inner, target.inner
+        )
+    if isinstance(source, Map) and isinstance(target, Map):
+        return _equal_but_time_zones(source.key, target.key) and _equal_but_time_zones(
+            source.value, target.value
+        )
+    if isinstance(source, Struct) and isinstance(target, Struct):
+        return len(source.fields) == len(target.fields) and all(
+            a.name == b.name and _equal_but_time_zones(a.dtype, b.dtype)
+            for a, b in zip(source.fields, target.fields, strict=True)
+        )
+    return source == target
 
 
 def _drop_if_unchanged(

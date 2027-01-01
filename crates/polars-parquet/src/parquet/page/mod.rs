@@ -111,6 +111,7 @@ impl CompressedDataPage {
         self.num_nulls
     }
 
+    /// See [`DataPageHeader::null_count`].
     pub fn null_count(&self) -> Option<usize> {
         self.header().null_count()
     }
@@ -160,6 +161,8 @@ impl DataPageHeader {
         }
     }
 
+    /// The null count a V2 header claims. Writers can get it wrong, so
+    /// the definition levels, not this, decide which values are null.
     #[inline]
     pub fn null_count(&self) -> Option<usize> {
         match &self {
@@ -298,6 +301,7 @@ impl DataPage {
         self.header.num_values()
     }
 
+    /// See [`DataPageHeader::null_count`].
     #[inline]
     pub fn null_count(&self) -> Option<usize> {
         self.header.null_count()
@@ -533,8 +537,13 @@ pub fn split_buffer_v2(
     rep_level_buffer_length: usize,
     def_level_buffer_length: usize,
 ) -> ParquetResult<EncodedSplitBuffer<'_>> {
-    let (rep, buffer) = buffer.split_at(rep_level_buffer_length);
-    let (def, values) = buffer.split_at(def_level_buffer_length);
+    let err = || ParquetError::oos("The levels of a V2 page are longer than the page");
+    let (rep, buffer) = buffer
+        .split_at_checked(rep_level_buffer_length)
+        .ok_or_else(err)?;
+    let (def, values) = buffer
+        .split_at_checked(def_level_buffer_length)
+        .ok_or_else(err)?;
 
     Ok(EncodedSplitBuffer { rep, def, values })
 }

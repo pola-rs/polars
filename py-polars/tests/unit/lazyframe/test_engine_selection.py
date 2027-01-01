@@ -56,7 +56,7 @@ def test_engine_import_error_raises(df: pl.LazyFrame, engine: EngineType) -> Non
     assert "GPU engine requested" in error
     assert "'cudf_polars' could not be imported" in error
     assert "cuDF Polars distribution matching your CUDA version" in error
-    assert "https://docs.pola.rs/user-guide/gpu-support/" in error
+    assert "https://docs.polars.io/user-guide/gpu-support/" in error
     assert "CUDA 12 is required" not in error
 
 

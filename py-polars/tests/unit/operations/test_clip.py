@@ -293,3 +293,11 @@ def test_clip_bound_nan() -> None:
         pl.Series([1.0, 2.0]).clip(None, float("nan")),
         pl.Series([1.0, 2.0]),
     )
+
+
+def test_clip_null_dtype_31762() -> None:
+    s = pl.Series([None, None], dtype=pl.Null)
+    assert_series_equal(s.clip(0, 1), s)
+    assert_series_equal(s.clip(lower_bound=0), s)
+    assert_series_equal(s.clip(upper_bound=pl.Series([1, 2])), s)
+    assert_series_equal(s.head(1).clip(pl.Series([1, 2]), 3), s)

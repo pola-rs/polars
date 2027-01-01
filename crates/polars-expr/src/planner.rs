@@ -2,9 +2,12 @@ use polars_core::prelude::*;
 use polars_plan::constants::{get_literal_name, get_pl_structfields_name};
 use polars_plan::prelude::expr_ir::ExprIR;
 use polars_plan::prelude::*;
+use polars_utils::unitvec;
 use recursive::recursive;
 
-use crate::dispatch::{explode_groups_udf, function_expr_to_groups_udf, function_expr_to_udf};
+use crate::dispatch::{
+    explode_groups_udf, function_expr_to_groups_udf, function_expr_to_udf, shift_groups_udf,
+};
 use crate::expressions as phys_expr;
 use crate::expressions::*;
 use crate::reduce::GroupedReduction;
@@ -247,6 +250,20 @@ pub fn create_window_expr(
         order_by_is_elementwise,
         all_group_by_are_elementwise,
     })
+}
+
+/// Whether `node` reads an element, column or field of the evaluation that it is in.
+fn reads_evaluation_input(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    let mut stack = unitvec![node];
+    while let Some(node) = stack.pop() {
+        match expr_arena.get(node) {
+            AExpr::Element | AExpr::EvalColumn(_) => return true,
+            #[cfg(feature = "dtype-struct")]
+            AExpr::StructField(_) => return true,
+            ae => ae.inputs_rev(&mut stack),
+        }
+    }
+    false
 }
 
 #[recursive]
@@ -532,6 +549,14 @@ fn create_physical_expr_inner(
             // The condition guards against errors in the rows it doesn't select.
             let always_filter =
                 is_fallible_rec(truthy, expr_arena) || is_fallible_rec(falsy, expr_arena);
+            // An arm that can only fail in a sum stays per group in an evaluation, where not all
+            // values have rows.
+            let flat_on_groups = always_filter
+                && is_elementwise_rec(expression, expr_arena)
+                && (!reads_evaluation_input(expression, expr_arena)
+                    || [truthy, falsy].iter().any(|arm| {
+                        has_aexpr(*arm, expr_arena, |ae| ae.is_fallible_top_level(expr_arena))
+                    }));
 
             // The output dtype is the supertype of the arms, which normally is
             // resolved by the zip. As the ternary may return an arm as-is we
@@ -552,7 +577,7 @@ fn create_physical_expr_inner(
                 truthy_filter_columns,
                 falsy_filter_columns,
                 always_filter,
-                always_filter && is_elementwise_rec(expression, expr_arena),
+                flat_on_groups,
                 arm_height(truthy),
                 arm_height(falsy),
                 output_dtype,
@@ -622,7 +647,7 @@ fn create_physical_expr_inner(
                 && columns
                     .iter()
                     .all(|c| is_elementwise_rec(c.node(), expr_arena));
-            let evaluation_is_fallible = is_fallible_rec(evaluation, expr_arena);
+            let evaluation_is_fallible = is_evaluation_fallible(evaluation, expr_arena);
             let use_elementwise_path = is_elementwise_rec(evaluation, expr_arena)
                 && !(evaluation_is_scalar && !columns.is_empty());
             // These make groups of their own, in which the columns are read from the rows of the
@@ -729,6 +754,22 @@ fn create_physical_expr_inner(
                 .get(expression)
                 .to_field(&ToFieldContext::new(expr_arena, schema))?;
 
+            let groups_function = match &function {
+                IRFunctionExpr::Shift
+                    if !is_scalar
+                        && !output_field.dtype.is_nested()
+                        && !output_field.dtype.contains_objects()
+                        && matches!(expr_arena.get(input[1].node()), AExpr::Literal(_))
+                        // A Series literal is repeated for every group.
+                        && !has_aexpr(input[0].node(), expr_arena, |e| {
+                            matches!(e, AExpr::Literal(lv) if !lv.is_scalar())
+                        }) =>
+                {
+                    let dtype = output_field.dtype.clone().materialize_unknown(true)?;
+                    Some(shift_groups_udf(dtype))
+                },
+                function => function_expr_to_groups_udf(function),
+            };
             let udf = function_expr_to_udf(function.clone(), &input, expr_arena);
             let input = create_physical_expressions_from_irs(&input, expr_arena, schema, state)?;
             let is_fallible = expr_arena.get(expression).is_fallible_top_level(expr_arena);
@@ -736,7 +777,7 @@ fn create_physical_expr_inner(
             Ok(Arc::new(ApplyExpr::new(
                 input,
                 ApplyFunction::Columns(udf.into_inner()),
-                function_expr_to_groups_udf(&function),
+                groups_function,
                 node_to_expr(expression, expr_arena),
                 options,
                 state.allow_threading,
@@ -810,7 +851,7 @@ fn inputs_are_row_wise(function: &IRFunctionExpr) -> bool {
         | F::MeanHorizontal { .. }
         | F::TruncArith(_) => true,
         #[cfg(feature = "round_series")]
-        F::Clip { .. } => true,
+        F::Clip { .. } | F::RoundTo { .. } => true,
         #[cfg(feature = "trigonometry")]
         F::Atan2 => true,
         #[cfg(feature = "log")]

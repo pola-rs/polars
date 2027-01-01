@@ -1732,6 +1732,31 @@ def test_join_on_subquery_keeps_columns(
     assert res.columns == ["id", "v", "id:b", "v:b"]
 
 
+@pytest.mark.parametrize("join", ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "a.id = b.id OR (a.id IS NULL AND EXISTS (SELECT 1 FROM b WHERE v IS NULL))",
+        "a.id = b.id OR (a.id IS NULL AND EXISTS (SELECT 1 FROM b WHERE v > 99))",
+        "a.id = b.id OR NOT EXISTS (SELECT 1 FROM b WHERE v > 99)",
+        "a.id = b.id OR EXISTS (SELECT 1 FROM b WHERE v IS NULL) = (b.v IS NULL)",
+        "(a.id = b.id OR EXISTS (SELECT 1 FROM b)) AND b.v > (SELECT MIN(id) FROM b)",
+    ],
+)
+def test_join_on_exists_under_or_31413(join: str, condition: str) -> None:
+    frames = {
+        "a": pl.DataFrame({"id": [1, None, 3]}),
+        "b": pl.DataFrame({"id": [1, 2], "v": [20, None]}),
+    }
+    assert_sql_matches(
+        frames,
+        query=f"SELECT a.id, b.id AS bid FROM a {join} b ON {condition}",
+        compare_with="duckdb",
+        check_row_order=False,
+        engines=["in-memory", "streaming"],
+    )
+
+
 def test_join_on_subquery_reading_struct_field() -> None:
     frames = {
         "k": pl.DataFrame({"k": [10, 20]}),
@@ -1747,8 +1772,8 @@ def test_join_on_subquery_reading_struct_field() -> None:
 @pytest.mark.parametrize(
     ("condition", "err"),
     [
-        # an unqualified column of the joined tables
-        ("b.v IN (SELECT x FROM c WHERE x = id)", 'unable to find column "id"'),
+        # an unqualified column of both joined tables
+        ("b.v IN (SELECT x FROM c WHERE x = id)", 'ambiguous reference to column "id"'),
         # reads both tables
         ("v IN (SELECT x FROM c)", "not currently supported in the JOIN"),
         # more than one row
@@ -4067,7 +4092,7 @@ def test_lateral_derived_table_ambiguous_outer_column() -> None:
     a = pl.DataFrame({"k": [1]})
     b = pl.DataFrame({"v": [3]})
     c = pl.DataFrame({"k": [9]})
-    with pytest.raises(ColumnNotFoundError):
+    with pytest.raises(SQLInterfaceError, match='ambiguous reference to column "k"'):
         pl.SQLContext(a=a, b=b, c=c).execute(
             "SELECT a.k FROM a CROSS JOIN c CROSS JOIN (SELECT k + b.v AS z FROM b) d",
             eager=True,

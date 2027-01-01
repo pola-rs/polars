@@ -2259,6 +2259,9 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 },
                 IRFunctionExpr::XLogY { base } => ("x_log_y", base).tuple_into_py(py),
                 IRFunctionExpr::Log => ("log",).tuple_into_py(py),
+                IRFunctionExpr::Ln => ("ln",).tuple_into_py(py),
+                IRFunctionExpr::Log2 => ("log2",).tuple_into_py(py),
+                IRFunctionExpr::Log10 => ("log10",).tuple_into_py(py),
                 IRFunctionExpr::Log1p => ("log1p",).tuple_into_py(py),
                 IRFunctionExpr::Exp => ("exp",).tuple_into_py(py),
                 IRFunctionExpr::Erf => ("erf",).tuple_into_py(py),
@@ -2269,8 +2272,14 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                 IRFunctionExpr::Round { decimals, mode } => {
                     ("round", decimals, Into::<&str>::into(mode)).tuple_into_py(py)
                 },
+                IRFunctionExpr::RoundForCast { dtype, strict } => {
+                    ("round_for_cast", &Wrap(dtype.clone()), strict).tuple_into_py(py)
+                },
                 IRFunctionExpr::DecimalArith { op, scale } => (op.name(), scale).tuple_into_py(py),
                 IRFunctionExpr::TruncArith(op) => (op.name(),).tuple_into_py(py),
+                IRFunctionExpr::RoundTo { mode } => {
+                    ("round_to", Into::<&str>::into(mode)).tuple_into_py(py)
+                },
                 IRFunctionExpr::RaiseError => ("raise_error",).tuple_into_py(py),
                 IRFunctionExpr::RoundSF { digits } => ("round_sig_figs", digits).tuple_into_py(py),
                 IRFunctionExpr::Truncate { decimals } => ("truncate", decimals).tuple_into_py(py),

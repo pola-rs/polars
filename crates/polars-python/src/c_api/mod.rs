@@ -320,6 +320,35 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     #[cfg(all(feature = "parquet", feature = "json"))]
     m.add_wrapped(wrap_pyfunction!(crate::io::delta_stats::_delta_file_stats))
         .unwrap();
+    #[cfg(feature = "cloud")]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::delta_plugin::_delta_plugin_plan
+    ))
+    .unwrap();
+    #[cfg(feature = "cloud")]
+    m.add(
+        "_DeltaMalformedTableError",
+        m.py()
+            .get_type::<crate::io::delta_plugin::_DeltaMalformedTableError>(),
+    )
+    .unwrap();
+    #[cfg(feature = "cloud")]
+    {
+        use crate::io::delta_plugin::{
+            _DeltaPluginUnavailableError, _DeltaUnsupportedError, PyDeltaDeletionVectorReader,
+        };
+        m.add_class::<PyDeltaDeletionVectorReader>().unwrap();
+        m.add(
+            "_DeltaPluginUnavailableError",
+            m.py().get_type::<_DeltaPluginUnavailableError>(),
+        )
+        .unwrap();
+        m.add(
+            "_DeltaUnsupportedError",
+            m.py().get_type::<_DeltaUnsupportedError>(),
+        )
+        .unwrap();
+    }
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_wrapped(wrap_pyfunction!(
         crate::io::iceberg_plugin::_iceberg_plugin_scan
@@ -331,7 +360,15 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     ))
     .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_wrapped(wrap_pyfunction!(
+        crate::io::iceberg_plugin::_iceberg_reused_name
+    ))
+    .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add_class::<crate::io::iceberg_plugin::PyIcebergMetadataFileCache>()
+        .unwrap();
+    #[cfg(all(feature = "cloud", feature = "parquet"))]
+    m.add_class::<crate::io::iceberg_plugin::PyIcebergTable>()
         .unwrap();
     #[cfg(all(feature = "cloud", feature = "parquet"))]
     m.add(
@@ -431,6 +468,8 @@ pub fn _polars_runtime(py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         .unwrap();
 
     // Testing
+    m.add_wrapped(wrap_pyfunction!(testing::_drop_on_new_stack_for_testing))
+        .unwrap();
     m.add_wrapped(wrap_pyfunction!(testing::assert_series_equal_py))
         .unwrap();
     m.add_wrapped(wrap_pyfunction!(testing::assert_dataframe_equal_py))
