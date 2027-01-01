@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import SchemaDict
+    from polars._typing import EngineType, SchemaDict
     from polars.lazyframe.resolver._resolver import FilterExpr
     from tests.conftest import PlMonkeyPatch
 
@@ -597,3 +597,72 @@ def test_lazyframe_resolver_row_index_then_projection(engine: Any) -> None:
     ]
     for q in queries:
         assert_frame_equal(q(lf).collect(engine=engine), q(df.lazy()).collect())
+
+
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param(lambda lf, _: lf, id="plain"),
+        pytest.param(lambda lf, _: lf.filter(pl.col("v") > 15), id="filter"),
+        pytest.param(lambda lf, _: lf.slice(1, 2), id="slice"),
+        pytest.param(lambda lf, _: lf.slice(-3, 2), id="negative-slice"),
+        pytest.param(
+            lambda lf, _: lf.slice(1, 3).filter(pl.col("v") > 25), id="slice-filter"
+        ),
+        pytest.param(
+            lambda lf, _: lf.filter(pl.col("v") > 15).select("s", "id"),
+            id="filter-project",
+        ),
+        pytest.param(
+            lambda lf, other: lf.join(other, on="id", maintain_order="left"),
+            id="join",
+        ),
+        pytest.param(lambda lf, other: pl.concat([lf, other]), id="concat"),
+        pytest.param(
+            lambda lf, _: lf.with_columns(x=pl.col("v").sum().over("id")), id="over"
+        ),
+    ],
+)
+@pytest.mark.parametrize("apply_filters", [True, False])
+def test_lazyframe_resolver_column_order(
+    engine: EngineType,
+    query: Callable[[pl.LazyFrame, pl.LazyFrame], pl.LazyFrame],
+    apply_filters: bool,
+) -> None:
+    # `id` and `v` have the same dtype, so swapping them is not caught by the dtypes.
+    df = pl.DataFrame(
+        {"id": [1, 2, 3, 4], "v": [10, 20, 30, 40], "s": ["a", "b", "c", "d"]}
+    )
+
+    class ReorderedResolver(LazyFrameResolver):
+        """Returns the columns in another order than its schema."""
+
+        def schema(self) -> SchemaDict:
+            return df.schema
+
+        def resolve_lazyframe(
+            self, *, filters: list[FilterExpr], **kwargs: Any
+        ) -> tuple[pl.LazyFrame, ResolvedLazyFrameProps]:
+            lf = df.lazy().select("s", "v", "id")
+            applied_filters = set()
+
+            if apply_filters and filters:
+                lf = lf.filter(*(x.expr for x in filters))
+                applied_filters = set(range(len(filters)))
+
+            return lf, ResolvedLazyFrameProps(applied_filters=applied_filters)
+
+    lf = ReorderedResolver().lazy()
+
+    assert_frame_equal(
+        query(lf, ReorderedResolver().lazy()).collect(engine=engine),
+        query(df.lazy(), df.lazy()).collect(engine=engine),
+    )
+
+
+def test_lazyframe_resolver_column_order_no_extra_projection() -> None:
+    df = pl.DataFrame({"a": [1], "b": [2]})
+    in_order = InMemoryLazyFrameResolver(df.lazy()).lazy()
+
+    assert "simple π" not in in_order.explain()
