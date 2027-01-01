@@ -1,5 +1,6 @@
 use std::sync::{Arc, LazyLock};
 
+use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use object_store::local::LocalFileSystem;
 use polars_core::config::{verbose, verbose_print_sensitive};
@@ -278,11 +279,16 @@ impl PolarsObjectStoreBuilder {
         self.rate_limiter.as_ref().map(|r| r.read_budget())
     }
 
-    pub(super) async fn build_impl(
+    #[inline(never)]
+    pub(super) fn build_impl(
         &self,
         // On a rebuild, clear cached Python credentials and leave the URL out of build errors.
         rebuild: bool,
-    ) -> PolarsResult<Arc<dyn ObjectStore>> {
+    ) -> BoxFuture<'_, PolarsResult<Arc<dyn ObjectStore>>> {
+        Box::pin(self.build_impl_async(rebuild))
+    }
+
+    async fn build_impl_async(&self, rebuild: bool) -> PolarsResult<Arc<dyn ObjectStore>> {
         let options = self
             .options
             .as_ref()
@@ -438,7 +444,12 @@ impl PolarsObjectStoreBuilder {
     }
 
     /// Note: Use `build_impl` for a non-caching version.
-    pub(super) async fn build(self) -> PolarsResult<PolarsObjectStore> {
+    #[inline(never)]
+    pub(super) fn build(self) -> BoxFuture<'static, PolarsResult<PolarsObjectStore>> {
+        Box::pin(self.build_async())
+    }
+
+    async fn build_async(self) -> PolarsResult<PolarsObjectStore> {
         // Before the cache, as the store of another file may fit.
         if let Some(storage) = self.vended() {
             storage.check(&self.path)?;

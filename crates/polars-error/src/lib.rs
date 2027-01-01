@@ -366,6 +366,12 @@ impl PolarsError {
     }
 
     pub fn wrap_msg<F: FnOnce(&str) -> String>(&self, func: F) -> Self {
+        let mut func = Some(func);
+        self.wrap_msg_dyn(&mut |msg| (func.take().unwrap())(msg))
+    }
+
+    /// Calls `func` exactly once.
+    fn wrap_msg_dyn(&self, func: &mut dyn FnMut(&str) -> String) -> Self {
         use PolarsError::*;
         match self {
             AssertionError(msg) => AssertionError(func(msg).into()),
@@ -396,15 +402,15 @@ impl PolarsError {
                 error,
                 msg: context_msg,
             } => Context {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.wrap_msg_dyn(func)),
                 msg: context_msg.clone(),
             },
             ExprContext { error, expr } => ExprContext {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.wrap_msg_dyn(func)),
                 expr: expr.clone(),
             },
             Attached { error, attachment } => Attached {
-                error: Box::new(error.wrap_msg(func)),
+                error: Box::new(error.wrap_msg_dyn(func)),
                 attachment: attachment.clone(),
             },
             #[cfg(feature = "python")]
