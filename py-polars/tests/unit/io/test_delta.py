@@ -1083,6 +1083,11 @@ def test_scan_delta_filter_delta_log_statistics_23780(
     df.write_delta(root, delta_write_options={"partition_by": "p"})
 
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    uses_boolean_bounds = expr.meta.root_names() == ["bool"] and not expr.meta.eq(
+        pl.col.bool.is_null()
+    )
+    if uses_boolean_bounds:
+        plmonkeypatch.delenv("POLARS_DELTA_PLANNER", raising=False)
     capfd.readouterr()
 
     assert_frame_equal(
@@ -1091,6 +1096,16 @@ def test_scan_delta_filter_delta_log_statistics_23780(
         check_column_order=False,
         check_row_order=False,
     )
+    if uses_boolean_bounds:
+        # Delta Kernel omits Boolean min/max statistics.
+        plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
+        capfd.readouterr()
+        assert_frame_equal(
+            pl.scan_delta(root).filter(expr).collect(),
+            df.filter(expr),
+            check_column_order=False,
+            check_row_order=False,
+        )
     assert "skipping 2 / 3 files" in capfd.readouterr().err
 
 
@@ -2063,7 +2078,8 @@ def test_scan_delta_partition_values_from_log(tmp_path: Path) -> None:
 def test_scan_delta_aggregates_do_not_load_statistics(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    # Delta statistics are loose: aggregates neither use nor load them.
+    # Delta statistics are loose: the deltalake route does not need to load them.
+    plmonkeypatch.setenv("POLARS_DELTA_PLANNER", "deltalake")
     pl.DataFrame({"a": [1, 2]}).write_delta(tmp_path / "t")
     pl.DataFrame({"a": [3]}).write_delta(tmp_path / "t", mode="append")
     DeltaTable.create(tmp_path / "empty", pa.schema([("a", pa.int64())]))

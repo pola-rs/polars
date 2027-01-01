@@ -1,4 +1,4 @@
-use polars_async::executor;
+use polars_async::executor::{AbortOnDropHandle, JoinHandle};
 use polars_async::primitives::connector;
 use polars_error::PolarsResult;
 
@@ -12,7 +12,8 @@ pub type FileSinkPermit = tokio::sync::OwnedSemaphorePermit;
 pub struct FileSinkTaskData {
     morsel_tx: connector::Sender<SinkMorsel>,
     start_position: RowCountAndSize,
-    task_handle: executor::JoinHandle<PolarsResult<FileSinkPermit>>,
+    /// Dropping this without [`Self::close`] stops the writer, and leaves the file unfinished.
+    task_handle: AbortOnDropHandle<PolarsResult<FileSinkPermit>>,
     path_info_entry: Option<SinkedPathInfoEntry>,
     sent_rows: u64,
     finish_tx: FinishSender,
@@ -22,7 +23,7 @@ impl FileSinkTaskData {
     pub fn new(
         morsel_tx: connector::Sender<SinkMorsel>,
         start_position: RowCountAndSize,
-        task_handle: executor::JoinHandle<PolarsResult<FileSinkPermit>>,
+        task_handle: AbortOnDropHandle<PolarsResult<FileSinkPermit>>,
         path_info_entry: Option<SinkedPathInfoEntry>,
         finish_tx: FinishSender,
     ) -> Self {
@@ -48,12 +49,14 @@ impl FileSinkTaskData {
     }
 
     /// Signals to the writer to close, and returns its task handle.
-    pub fn close(self) -> executor::JoinHandle<PolarsResult<FileSinkPermit>> {
+    ///
+    /// The writer finishes the file even if the handle is dropped, e.g. because the query fails.
+    pub fn close(self) -> JoinHandle<PolarsResult<FileSinkPermit>> {
         if let Some(path_info_entry) = self.path_info_entry {
             path_info_entry.set_num_rows(self.sent_rows);
         }
 
         self.finish_tx.send();
-        self.task_handle
+        self.task_handle.detach()
     }
 }

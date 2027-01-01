@@ -6,8 +6,9 @@ import operator
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN
 from decimal import Decimal as D
+from fractions import Fraction
 from math import ceil, floor
-from random import choice, randrange, seed
+from random import Random, choice, randrange, seed
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import pyarrow as pa
@@ -1158,9 +1159,165 @@ def test_decimal_group_by_mean_sum_past_i128(
     out = lf.select(pl.col("d").mean()).collect(engine=engine)
     assert out.item() == pytest.approx(3e38 / 5)
 
-    if engine == "streaming":
+    with pytest.raises(ComputeError, match="overflow in decimal addition in sum"):
+        lf.group_by("g").agg(pl.col("d").sum()).collect(engine=engine)
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+@pytest.mark.parametrize("n", [2, 3])
+def test_decimal_sum_overflow_in_sorted_groups_and_windows(
+    engine: Literal["streaming", "in-memory"], n: int
+) -> None:
+    # Two values need more than 38 digits, three also overflow an i128.
+    lf = pl.LazyFrame(
+        {"g": [1] * n, "i": range(n), "d": [D(10**38 - 1)] * n},
+        schema={"g": pl.Int64, "i": pl.Int64, "d": pl.Decimal(38, 0)},
+    ).set_sorted("g")
+    total = pl.col("d").sum()
+    for q in (
+        lf.group_by("g").agg(total),
+        lf.select(total.over("g")),
+        lf.rolling("i", period=f"{n}i").agg(total),
+    ):
         with pytest.raises(ComputeError, match="overflow in decimal addition in sum"):
-            lf.group_by("g").agg(pl.col("d").sum()).collect(engine=engine)
+            q.collect(engine=engine)
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_decimal_sum_skips_values_under_null_lists(
+    engine: Literal["streaming", "in-memory"],
+) -> None:
+    # The masked first row would overflow.
+    big = D(9 * 10**37)
+    dtype = pl.List(pl.Decimal(38, 0))
+    df = pl.DataFrame(
+        {
+            "a": [[big, big], [D(1), D(1)]],
+            "b": [[[big, big]], [[D(1), D(1)]]],
+            "mask": [False, True],
+        },
+        schema={"a": dtype, "b": pl.List(dtype), "mask": pl.Boolean},
+    ).with_columns(c=pl.col("a").list.to_array(2))
+    total = pl.element().sum()
+    masked = df.select(pl.when("mask").then(pl.col("a", "b", "c")))
+    q = masked.lazy().select(
+        a=pl.col("a").list.agg(total),
+        a_eval=pl.col("a").list.eval(total),
+        b=pl.col("b").list.eval(pl.element().list.agg(total)),
+        c=pl.col("c").arr.agg(total),
+    )
+    out = q.collect(engine=engine)
+    assert out.rows() == [(None,) * 4, (D(2), [D(2)], [D(2)], D(2))]
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+@pytest.mark.parametrize("n", [1, 20])
+def test_decimal_sum_skips_values_of_unselected_rows(
+    engine: Literal["streaming", "in-memory"], n: int
+) -> None:
+    # The lists in the unselected rows would overflow.
+    big = D(9 * 10**37)
+    df = pl.DataFrame(
+        {"a": [[big, big], [D(1), D(1)]] * n, "mask": [False, True] * n},
+        schema={"a": pl.List(pl.Decimal(38, 0)), "mask": pl.Boolean},
+    ).with_columns(b=pl.col("a").list.to_array(2))
+    total = pl.element().sum()
+    exprs = {
+        "agg": pl.col("a").list.agg(total),
+        "eval": pl.col("a").list.eval(total).list.first(),
+        "arr": pl.col("b").arr.agg(total),
+        "sum": pl.col("a").list.sum(),
+    }
+    mask = pl.col("mask")
+    for q in (
+        df.lazy().select(**{k: pl.when(mask).then(e) for k, e in exprs.items()}),
+        df.lazy().select(
+            **{k: pl.when(~mask).then(None).otherwise(e) for k, e in exprs.items()}
+        ),
+    ):
+        assert q.collect(engine=engine).rows() == [(None,) * 4, (D(2),) * 4] * n
+
+    grouped = (
+        df.lazy()
+        .group_by("mask", maintain_order=True)
+        .agg(pl.when("mask").then(e).sum().alias(k) for k, e in exprs.items())
+    )
+    expected = [(False, *[D(0)] * 4), (True, *[D(2 * n)] * 4)]
+    assert grouped.collect(engine=engine).rows() == expected
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+@pytest.mark.parametrize("is_sorted", [True, False])
+def test_decimal_sum_does_not_depend_on_order(
+    engine: Literal["streaming", "in-memory"], is_sorted: bool
+) -> None:
+    # The first values overflow an i128, the total fits.
+    big = D(9 * 10**37)
+    df = pl.DataFrame(
+        {"g": [1] * 6, "d": [big, big, None, D(1), -big, -big]},
+        schema={"g": pl.Int64, "d": pl.Decimal(38, 0)},
+    )
+    if is_sorted:
+        df = df.set_sorted("g")
+    chunks = pl.concat([df[:1], df[1:4], df[4:]], rechunk=False)
+    total = pl.col("d").sum()
+    for lf in (df.lazy(), chunks.lazy()):
+        for q in (
+            lf.select(total),
+            lf.group_by("g").agg(total).select("d"),
+            lf.select(total.over("g")).unique(),
+            lf.group_by("g")
+            .agg(pl.col("d").filter(pl.col("d") != 1).sum() + 1)
+            .select("d"),
+        ):
+            assert q.collect(engine=engine).item() == 1
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+@pytest.mark.parametrize("scale", [0, 1, 7, 16, 30, 38])
+def test_decimal_mean_is_nearest_float(
+    engine: Literal["streaming", "in-memory"], scale: int
+) -> None:
+    rng = Random(0)
+    groups = [
+        [10**37 // 3] * 3,
+        [9 * 10**37] * 3,
+        [19_000_000_000_000_001 + i for i in (0, 1)],
+    ]
+    groups += [
+        [rng.randrange(-(10**d), 10**d) for _ in range(rng.randint(1, 6))]
+        for d in range(1, 39)
+    ]
+    rows = [
+        (g, D((v < 0, D(abs(v)).as_tuple().digits, -scale)))
+        for g, vs in enumerate(groups)
+        for v in vs
+    ]
+    df = pl.DataFrame(
+        rows, schema={"g": pl.Int64, "d": pl.Decimal(38, scale)}, orient="row"
+    )
+    expected = [float(Fraction(sum(vs), len(vs) * 10**scale)) for vs in groups]
+    mean = pl.col("d").mean()
+    for lf in (df.lazy(), df.set_sorted("g").lazy()):
+        out = lf.group_by("g").agg(mean).sort("g").collect(engine=engine)
+        assert out["d"].to_list() == expected
+    for g, x in enumerate(expected):
+        q = df.lazy().filter(pl.col("g") == g).select(mean)
+        assert q.collect(engine=engine).item() == x
+
+
+@pytest.mark.parametrize("engine", ["streaming", "in-memory"])
+def test_decimal_rolling_sum_mean(engine: Literal["streaming", "in-memory"]) -> None:
+    big = D(9 * 10**37)
+    values = [big, big, None, -big, -big, None, None, D(1), D(2)]
+    lf = pl.LazyFrame(
+        {"i": range(9), "d": values}, schema={"i": pl.Int64, "d": pl.Decimal(38, 0)}
+    )
+    q = lf.rolling("i", period="4i").agg(mean=pl.col("d").mean())
+    expected = [9e37, 9e37, 9e37, 3e37, -3e37, -9e37, -9e37, -4.5e37, 1.5]
+    assert q.collect(engine=engine)["mean"].to_list() == pytest.approx(expected)
+    q = lf.tail(4).rolling("i", period="3i").agg(sum=pl.col("d").sum())
+    assert q.collect(engine=engine)["sum"].to_list() == [0, 0, 1, 3]
 
 
 @pytest.mark.parametrize("engine", ["streaming", "in-memory"])
@@ -1248,10 +1405,10 @@ def test_decimal_mixed_scale_ops_no_lossy_cast() -> None:
         "SELECT a + b AS add, a - b AS sub, a * b AS mul, a / b AS div, "
         "a > b AS gt, a = b AS eq FROM self"
     )
-    # SQL `*` keeps the scale sum, `/` adds 6 digits to the dividend scale.
+    # SQL `*` keeps the scale sum, `/` has at least 16 decimals.
     sql_expected = expected.with_columns(
         mul=pl.lit(D("33299.99667"), pl.Decimal(38, 5)),
-        div=pl.lit(D("300300.27027027"), pl.Decimal(38, 8)),
+        div=pl.lit(D("300300.2702702702702703"), pl.Decimal(38, 16)),
     )
     assert_frame_equal(sql, sql_expected)
 

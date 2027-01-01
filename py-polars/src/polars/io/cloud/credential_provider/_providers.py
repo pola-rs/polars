@@ -299,6 +299,9 @@ class CredentialProviderAWS(CachingCredentialProvider):
 
     # Called from Rust
     def _can_use_as_provider(self) -> bool:
+        return self._try_retrieve_credentials() is not None
+
+    def _try_retrieve_credentials(self) -> CredentialProviderFunctionReturn | None:
         if self._auto_init_unhandled_key:
             if verbose():
                 eprint(
@@ -306,10 +309,10 @@ class CredentialProviderAWS(CachingCredentialProvider):
                     f"unhandled key in storage_options: '{self._auto_init_unhandled_key}'"
                 )
 
-            return False
+            return None
 
         try:
-            self()
+            return self()
 
         except ImportError as e:
             if self.profile_name:
@@ -319,7 +322,7 @@ class CredentialProviderAWS(CachingCredentialProvider):
                 )
                 raise polars.exceptions.ComputeError(msg) from e
 
-            return False
+            return None
 
         except self.EmptyCredentialError as e:
             # A named profile must not fall back to other credentials.
@@ -330,9 +333,7 @@ class CredentialProviderAWS(CachingCredentialProvider):
             if verbose():
                 eprint("[CredentialProviderAWS]: Did not find any credentials")
 
-            return False
-
-        return True
+            return None
 
     def _session(self) -> boto3.Session:
         # Note: boto3 automatically sources the AWS_PROFILE env var
@@ -643,13 +644,25 @@ class UserProvidedGCPToken(CredentialProvider):
 def _get_credentials_from_provider_expiry_aware(
     credential_provider: CredentialProviderFunction,
 ) -> dict[str, str] | None:
-    if (
-        isinstance(credential_provider, CredentialProviderAWS)
-        and not credential_provider._can_use_as_provider()
-    ):
+    credentials = _resolve_credentials_from_provider(credential_provider)
+    if credentials is None:
         return None
 
-    creds, opt_expiry = credential_provider()
+    creds, _, storage_updates = credentials
+    return {**creds, **storage_updates}
+
+
+def _resolve_credentials_from_provider(
+    credential_provider: CredentialProviderFunction,
+) -> tuple[dict[str, str], int | None, dict[str, str]] | None:
+    """Resolve the credentials, expiry and separate storage configuration."""
+    if isinstance(credential_provider, CredentialProviderAWS):
+        initial = credential_provider._try_retrieve_credentials()
+        if initial is None:
+            return None
+        creds, opt_expiry = initial
+    else:
+        creds, opt_expiry = credential_provider()
 
     if (
         opt_expiry is not None
@@ -660,13 +673,12 @@ def _get_credentials_from_provider_expiry_aware(
         if verbose():
             eprint(f"waiting for {expires_in} seconds for refreshed credentials")
 
-        sleep(1 + expires_in)
-        creds, _ = credential_provider()
+        sleep(max(0, 1 + expires_in))
+        creds, opt_expiry = credential_provider()
 
-    # Loads the endpoint_url
-    if isinstance(credential_provider, CredentialProviderAWS) and (
-        v := credential_provider._storage_update_options()
-    ):
-        creds = {**creds, **v}
-
-    return creds
+    storage_updates = (
+        credential_provider._storage_update_options()
+        if isinstance(credential_provider, CredentialProviderAWS)
+        else {}
+    )
+    return creds, opt_expiry, storage_updates

@@ -1,6 +1,6 @@
 //! Moving inner joins below the preserved side of a left/semi/anti join, pushing a
-//! semi/anti join down to the side of an inner join that holds its keys (or to the
-//! preserved side of a left join), and turning the
+//! semi/anti join down to the side of an inner or cross join that holds its keys (or to
+//! the preserved side of a left join), and turning the
 //! `LEFT JOIN … WHERE right_key IS NULL` idiom into an anti join.
 //!
 //! `(A ⟕ B) ⋈ C` equals `(A ⋈ C) ⟕ B` when every key of the inner join comes from
@@ -10,7 +10,7 @@
 //! `(A ⋈ B) ⋉ S` equals `(A ⋉ S) ⋈ B` when every key of the semi join comes from
 //! `A`: a semi/anti join keeps a subset of its left rows by their own values, which
 //! the inner join neither changes nor depends on. The two rewrites are inverses;
-//! whichever join narrows `A` more goes first.
+//! whichever join narrows `A` more goes first. The same holds for `A × B`.
 //!
 //! The last rewrite is an identity: the filter keeps only the unmatched rows, on
 //! which every column from `B` is null.
@@ -45,6 +45,7 @@ pub(super) fn push_through_outer_joins(
     root: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
+    #[cfg_attr(not(feature = "semi_anti_join"), expect(unused_variables))] maintain_errors: bool,
 ) -> Node {
     // The anti rewrite must not run first, or the inner join above sees an `HStack`
     // where it looks for the filter.
@@ -54,10 +55,12 @@ pub(super) fn push_through_outer_joins(
     });
     #[cfg(feature = "semi_anti_join")]
     let root = run_pass(root, ir_arena, expr_arena, &|node, ir_arena, expr_arena| {
-        pushdown_semi_anti(node, ir_arena, expr_arena, &key_columns)
+        pushdown_semi_anti(node, ir_arena, expr_arena, &key_columns, maintain_errors)
     });
     #[cfg(feature = "semi_anti_join")]
-    let root = run_pass(root, ir_arena, expr_arena, &filter_to_anti);
+    let root = run_pass(root, ir_arena, expr_arena, &|node, ir_arena, expr_arena| {
+        filter_to_anti(node, ir_arena, expr_arena, &key_columns, maintain_errors)
+    });
     root
 }
 
@@ -154,9 +157,13 @@ fn all_conjuncts_pushable(predicate: &ExprIR, expr_arena: &Arena<AExpr>) -> bool
     MintermIter::new(predicate.node(), expr_arena).all(|node| pushable(node, expr_arena))
 }
 
-/// Elementwise, fallible or not: a filter another predicate may pass below.
+/// A filter that a semi/anti join may pass below: elementwise, and with
+/// `maintain_errors` also infallible, as it sees fewer rows afterwards.
 #[cfg(feature = "semi_anti_join")]
-fn no_conjunct_barrier(predicate: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
+fn may_pass_filter(predicate: &ExprIR, expr_arena: &Arena<AExpr>, maintain_errors: bool) -> bool {
+    if maintain_errors {
+        return all_conjuncts_pushable(predicate, expr_arena);
+    }
     MintermIter::new(predicate.node(), expr_arena).all(|node| {
         let mut group = ExprPushdownGroup::Pushable;
         group.update_with_expr_rec(expr_arena.get(node), expr_arena, None);
@@ -472,20 +479,21 @@ fn try_push(
 }
 
 /// `Semi(T(Inner(A, B)), S)` becomes `T(Inner(Semi(A, S), B))` (or the mirror into
-/// `B`), where `T` is a chain of simple projections and elementwise filters. The pushed
-/// join is pushed on through whatever inner joins it lands on.
+/// `B`), where `T` is a chain of simple projections, elementwise filters and added
+/// constant columns. The pushed join is pushed on through whatever joins it lands on.
 ///
-/// The inverse of [`push_inner_through`]. Both price the same two subplans, and only
-/// this one insists on a strict win, so they never undo each other.
+/// The inverse of [`push_inner_through`]. Both price the same two subplans, so for a
+/// semi/anti join they undo each other only on a tie.
 #[cfg(feature = "semi_anti_join")]
 fn pushdown_semi_anti(
     node: Node,
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     key_columns: &SharedKeyColumns,
+    maintain_errors: bool,
 ) -> Node {
     let mut stats = StatsCache::with_key_columns(key_columns);
-    pushdown_semi_anti_with(node, ir_arena, expr_arena, &mut stats)
+    pushdown_semi_anti_with(node, ir_arena, expr_arena, &mut stats, maintain_errors)
 }
 
 #[cfg(feature = "semi_anti_join")]
@@ -494,11 +502,12 @@ fn pushdown_semi_anti_with(
     ir_arena: &mut Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
     stats: &mut StatsCache,
+    maintain_errors: bool,
 ) -> Node {
     // The driver hands a filter over a join in as one node.
     if let IR::Filter { input, predicate } = ir_arena.get(node) {
         let (input, predicate) = (*input, predicate.clone());
-        let pushed = pushdown_semi_anti_with(input, ir_arena, expr_arena, stats);
+        let pushed = pushdown_semi_anti_with(input, ir_arena, expr_arena, stats, maintain_errors);
         if pushed == input {
             return node;
         }
@@ -507,7 +516,7 @@ fn pushdown_semi_anti_with(
             predicate,
         });
     }
-    let Some(candidate) = pushdown_candidate(node, ir_arena, expr_arena) else {
+    let Some(candidate) = pushdown_candidate(node, ir_arena, expr_arena, maintain_errors) else {
         return node;
     };
     let pushed = ir_arena.add(candidate.pushed_join(ir_arena));
@@ -518,7 +527,7 @@ fn pushdown_semi_anti_with(
         stats.remove(&pushed);
         return node;
     }
-    let pushed = pushdown_semi_anti_with(pushed, ir_arena, expr_arena, stats);
+    let pushed = pushdown_semi_anti_with(pushed, ir_arena, expr_arena, stats, maintain_errors);
     candidate.rebuild(pushed, ir_arena)
 }
 
@@ -531,8 +540,27 @@ fn plain_left_equi_join(options: &JoinOptionsIR) -> bool {
         && matches!(&options.options, JoinTypeOptionsIR::Equi { on, .. } if !on.is_empty())
 }
 
-/// The parts of a `Semi(T(Inner(A, B)), S)` (or `Left` in place of `Inner`) that passed
-/// every check but cost.
+/// A cross join without a predicate.
+#[cfg(feature = "semi_anti_join")]
+fn plain_cross_join(options: &JoinOptionsIR) -> bool {
+    matches!(options.args.how, JoinType::Cross)
+        && unconstrained(&options.args)
+        && matches!(&options.options, JoinTypeOptionsIR::Equi { on, fused_predicate: None } if on.is_empty())
+}
+
+/// A literal under any number of casts that cannot raise.
+#[cfg(feature = "semi_anti_join")]
+fn is_constant(expr: &ExprIR, expr_arena: &Arena<AExpr>) -> bool {
+    let mut node = expr.node();
+    while let AExpr::Cast { expr, .. } = expr_arena.get(node) {
+        node = *expr;
+    }
+    matches!(expr_arena.get(node), AExpr::Literal(lv) if lv.is_scalar())
+        && pushable(expr.node(), expr_arena)
+}
+
+/// The parts of a `Semi(T(Inner(A, B)), S)` (or `Left` or `Cross` in place of `Inner`)
+/// that passed every check but cost.
 #[cfg(feature = "semi_anti_join")]
 struct PushdownCandidate {
     /// The side of the inner join holding the semi join's keys, and the other.
@@ -556,6 +584,7 @@ fn pushdown_candidate(
     node: Node,
     ir_arena: &Arena<IR>,
     expr_arena: &mut Arena<AExpr>,
+    maintain_errors: bool,
 ) -> Option<PushdownCandidate> {
     let IR::Join {
         input_left,
@@ -591,14 +620,28 @@ fn pushdown_candidate(
                 chain.push(below);
                 below = *input;
             },
-            IR::Filter { input, predicate } if no_conjunct_barrier(predicate, expr_arena) => {
+            IR::Filter { input, predicate }
+                if may_pass_filter(predicate, expr_arena, maintain_errors) =>
+            {
+                chain.push(below);
+                below = *input;
+            },
+            // Constant columns, such as those `filter_to_anti` re-adds.
+            IR::HStack { input, exprs, .. }
+                if exprs
+                    .iter()
+                    .all(|e| is_constant(e, expr_arena) && !keys.contains(e.output_name())) =>
+            {
                 chain.push(below);
                 below = *input;
             },
             IR::Join {
                 options: inner_options,
                 ..
-            } if plain_inner_equi_join(inner_options) || plain_left_equi_join(inner_options) => {
+            } if plain_inner_equi_join(inner_options)
+                || plain_left_equi_join(inner_options)
+                || plain_cross_join(inner_options) =>
+            {
                 break below;
             },
             _ => return None,
@@ -712,13 +755,17 @@ impl PushdownCandidate {
     }
 }
 
-/// Whether the semi join narrows its side to fewer rows than the inner join emits.
+/// Whether the semi join narrows its side to fewer rows than reach it now, after any
+/// filters in between.
 ///
-/// A semi join that probes no more rows pushed than it does now costs nothing extra
-/// whatever its right side keeps. Otherwise it is priced at the bound on its right
+/// A join that probes no more rows pushed than it does now costs nothing extra whatever
+/// its right side keeps. Otherwise a semi join is priced at the bound on its right
 /// side's rows, and stays put without one: an estimate of that side that is too low
-/// would push down a join that keeps most rows. An anti join's estimate errs the
-/// other way.
+/// would push down a join that keeps most rows. An anti join stays put when nothing is
+/// known about its keys, as it may keep every row.
+///
+/// A cross join repeats every row of the side, so unless a filter drops some of them
+/// again, the semi join never probes more rows pushed than it does now.
 #[cfg(feature = "semi_anti_join")]
 fn pushdown_pays(
     candidate: &PushdownCandidate,
@@ -727,39 +774,64 @@ fn pushdown_pays(
     expr_arena: &Arena<AExpr>,
     stats: &mut StatsCache,
 ) -> bool {
-    let before = node_stats_with_cache(candidate.inner, ir_arena, expr_arena, stats);
+    let is_cross = matches!(
+        ir_arena.get(candidate.inner),
+        IR::Join { options, .. } if options.args.how.is_cross()
+    );
+    let is_filtered = candidate
+        .chain
+        .iter()
+        .any(|&step| matches!(ir_arena.get(step), IR::Filter { .. }));
+    if is_cross && !is_filtered {
+        return true;
+    }
+
+    let probed = candidate.chain.first().copied().unwrap_or(candidate.inner);
+    let before = node_stats_with_cache(probed, ir_arena, expr_arena, stats);
     let after = node_stats_with_cache(pushed, ir_arena, expr_arena, stats);
+    let side = node_stats_with_cache(candidate.side, ir_arena, expr_arena, stats);
     let right = node_stats_with_cache(candidate.s, ir_arena, expr_arena, stats);
-    let (Some(before), Some(after), Some(right)) = (before, after, right) else {
+    let (Some(before), Some(after), Some(side), Some(right)) = (before, after, side, right) else {
         return false;
     };
+    if side.filtered <= before.filtered {
+        return true;
+    }
     let mut after = after.filtered;
     if matches!(candidate.side_options.args.how, JoinType::Semi) {
-        let side = node_stats_with_cache(candidate.side, ir_arena, expr_arena, stats);
-        let semi_input = match candidate.chain.first() {
-            Some(&top) => node_stats_with_cache(top, ir_arena, expr_arena, stats),
-            None => Some(before.clone()),
-        };
-        if let (Some(side), Some(semi_input)) = (&side, semi_input)
-            && side.filtered <= semi_input.filtered
-        {
-            return true;
-        }
         let Some(bound) = right.max_rows() else {
             return false;
         };
         if bound > right.filtered {
-            let side_rows = side.map_or(f64::INFINITY, |side| side.filtered);
-            after = (after * bound / right.filtered).min(side_rows);
+            after = (after * bound / right.filtered).min(side.filtered);
+        }
+    } else {
+        let JoinTypeOptionsIR::Equi { on, .. } = &candidate.side_options.options else {
+            unreachable!()
+        };
+        let can_estimate = on.iter().all(|(left_key, right_key)| {
+            left_key.plain_column(expr_arena).is_some_and(|name| {
+                side.can_estimate_unmatched(name, &right, right_key.plain_column(expr_arena))
+            })
+        });
+        if !can_estimate {
+            return false;
         }
     }
     after < before.filtered
 }
 
 /// `Filter(is_null(rk) ∧ …)(Left(A, B))` becomes `Anti(A, B)` with `B`'s columns
-/// re-added as nulls. Projection pushdown drops those that nothing reads.
+/// re-added as nulls. Projection pushdown drops those that nothing reads. The anti join
+/// is then pushed down like any other.
 #[cfg(feature = "semi_anti_join")]
-fn filter_to_anti(node: Node, ir_arena: &mut Arena<IR>, expr_arena: &mut Arena<AExpr>) -> Node {
+fn filter_to_anti(
+    node: Node,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &mut Arena<AExpr>,
+    key_columns: &SharedKeyColumns,
+    maintain_errors: bool,
+) -> Node {
     let IR::Filter { input, predicate } = ir_arena.get(node) else {
         return node;
     };
@@ -836,6 +908,7 @@ fn filter_to_anti(node: Node, ir_arena: &mut Arena<IR>, expr_arena: &mut Arena<A
         schema: a_schema.clone(),
         options: Arc::new(anti_options),
     });
+    let anti = pushdown_semi_anti(anti, ir_arena, expr_arena, key_columns, maintain_errors);
     let exprs: Vec<ExprIR> = schema
         .iter()
         .skip(a_schema.len())

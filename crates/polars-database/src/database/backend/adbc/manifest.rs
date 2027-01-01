@@ -150,24 +150,11 @@ pub fn manifest_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn home_dir() -> Option<PathBuf> {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var)
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
 fn user_dir() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        Some(home_dir()?.join("Library/Application Support/ADBC/Drivers"))
-    } else if cfg!(windows) {
-        let local = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty())?;
-        Some(PathBuf::from(local).join("ADBC").join("Drivers"))
+    let config = polars_utils::config_dir::config_dir()?;
+    if cfg!(target_os = "macos") || cfg!(windows) {
+        Some(config.join("ADBC").join("Drivers"))
     } else {
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| Some(home_dir()?.join(".config")))?;
         Some(config.join("adbc").join("drivers"))
     }
 }

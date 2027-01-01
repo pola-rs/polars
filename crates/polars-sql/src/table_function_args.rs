@@ -21,6 +21,7 @@ use sqlparser::tokenizer::Span;
 
 use crate::location::locate;
 use crate::subquery::strip_nested;
+use crate::time_travel::{signed_number, timestamp_micros};
 use crate::types::map_sql_dtype_to_polars;
 
 /// The options of one table function call, validated against the options it accepts.
@@ -240,6 +241,28 @@ impl<'a> TableFunctionOptions<'a> {
                             .collect();
                         self.type_error(name, &expected.join(" or "), expr)
                     })
+            })
+            .transpose()
+    }
+
+    /// A 64-bit integer.
+    pub(crate) fn i64(&self, name: &str) -> PolarsResult<Option<i64>> {
+        self.get(name)
+            .map(|expr| {
+                signed_number(expr)
+                    .and_then(|n| n.parse().ok())
+                    .ok_or_else(|| self.type_error(name, "a 64-bit integer", expr))
+            })
+            .transpose()
+    }
+
+    /// An instant in microseconds since the epoch, as `TIMESTAMP AS OF` reads it.
+    pub(crate) fn timestamp(&self, name: &str) -> PolarsResult<Option<i64>> {
+        self.get(name)
+            .map(|expr| {
+                timestamp_micros(expr).map_err(|_| {
+                    self.type_error(name, "a timestamp, a date or an ISO timestamp string", expr)
+                })
             })
             .transpose()
     }

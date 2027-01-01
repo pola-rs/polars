@@ -2,6 +2,8 @@ mod agg_list;
 mod boolean;
 #[cfg(feature = "dtype-categorical")]
 mod categorical;
+#[cfg(feature = "dtype-decimal")]
+mod decimal;
 mod dispatch;
 mod string;
 

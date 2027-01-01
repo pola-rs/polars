@@ -1,17 +1,18 @@
-//! Delta Lake snapshot planning over host storage, for `polars.io_plugin.delta.v1`.
+//! Delta Lake snapshot planning over host storage, for `polars.io_plugin.delta.v2`.
 use delta_kernel::arrow::datatypes::Schema;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow;
-use polars_io_ext_ffi::delta_v1::{self, OutputHeader, Request};
+use polars_io_ext_ffi::delta_v2::{self, OutputHeader, Request};
 
 use self::error::from_kernel;
+pub use self::export::PLUGIN_V2;
+pub use self::files::FilePlan;
 use self::host::{Host, PluginResult};
 
 mod engine;
 mod error;
+mod export;
 mod files;
 mod host;
-
-pub use self::files::FilePlan;
 mod snapshot;
 mod store;
 #[cfg(test)]
@@ -23,9 +24,9 @@ mod test_host;
 /// # Safety
 /// The host callbacks and their context must be valid for this call. Storage operations and
 /// release must continue to work for any storage handle still retained by a background task
-/// after this call returns, as required by `delta.v1`.
+/// after this call returns, as required by `delta.v2`.
 pub unsafe fn plan_schema(
-    host: &delta_v1::Host,
+    host: &delta_v2::Host,
     request: &Request,
 ) -> PluginResult<(OutputHeader, Schema)> {
     let host = unsafe { Host::from_raw(host)? };
@@ -42,12 +43,25 @@ fn schema_at(host: Host<'_>, request: &Request) -> PluginResult<(OutputHeader, S
 /// # Safety
 /// The host callbacks, context and storage handles must satisfy the requirements of
 /// [`plan_schema`].
-pub unsafe fn plan_files(host: &delta_v1::Host, request: &Request) -> PluginResult<FilePlan> {
+pub unsafe fn plan_files(
+    host: &delta_v2::Host,
+    request: &Request,
+    statistics_columns: Option<&[String]>,
+) -> PluginResult<FilePlan> {
     let host = unsafe { Host::from_raw(host)? };
     let opened = snapshot::open(host, request)?;
+    files_at(host, opened, statistics_columns, request.verbose)
+}
+
+fn files_at(
+    host: Host<'_>,
+    opened: snapshot::OpenedSnapshot,
+    statistics_columns: Option<&[String]>,
+    verbose: bool,
+) -> PluginResult<FilePlan> {
     let (header, schema) = snapshot_schema(&opened.snapshot)?;
-    let (file_schema, batches) = opened.files(&header, &|message| {
-        if request.verbose {
+    let (file_schema, batches) = opened.files(&header, statistics_columns, &|message| {
+        if verbose {
             host.log(&message);
         }
     })?;
@@ -77,6 +91,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use polars_io_ext_ffi::common::FfiErrorKind;
+    use polars_io_ext_ffi::delta_v2::PlanRequest;
     use polars_io_ext_host::delta::{DeltaStorage, HostCtx};
     use url::Url;
 
@@ -186,7 +201,7 @@ mod tests {
         assert_eq!(resolve(root, Some(1), None).unwrap().0.version, 1);
         assert_eq!(
             resolve(root, None, None).unwrap_err().kind(),
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::NOT_IMPLEMENTED,
         );
     }
 
@@ -452,7 +467,7 @@ mod tests {
         assert_eq!(resolve(None, Some(2_000_000)).unwrap().0.version, 1);
         assert_eq!(
             resolve(None, Some(999_999)).unwrap_err().kind(),
-            FfiErrorKind::INVALID_OPERATION,
+            FfiErrorKind::NOT_IMPLEMENTED,
         );
         assert_eq!(
             resolve(Some(99), None).unwrap_err().kind(),
@@ -471,7 +486,7 @@ mod tests {
         use polars_io_ext_ffi::common::{
             FfiBuf, FfiError, FfiFuture, FfiResult, FfiStr, FutureExt,
         };
-        use polars_io_ext_ffi::delta_v1::StorageHandle;
+        use polars_io_ext_ffi::delta_v2::StorageHandle;
 
         use crate::delta::test_host::storage_get;
 
@@ -518,17 +533,20 @@ mod tests {
             ..Default::default()
         };
         let resolve = |storage_get| {
-            let vtable = delta_v1::Host {
+            let vtable = delta_v2::Host {
                 storage_get,
                 ..host.vtable()
             };
             let before = CHECKSUM_READS.load(Ordering::Relaxed);
-            let result = unsafe { plan_schema(&vtable, &request) };
+            let result = request
+                .with_ffi(|request| unsafe { (PLUGIN_V2.open)(&vtable, request) })
+                .into_result()
+                .map(|output| OutputHeader::from_ffi(&output.header));
             assert!(CHECKSUM_READS.load(Ordering::Relaxed) > before);
             result
         };
 
-        assert_eq!(resolve(io_error).unwrap().0.version, 0);
+        assert_eq!(resolve(io_error).unwrap().version, 0);
         let error = resolve(refuse).unwrap_err();
         assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
         assert!(error.message().contains("checksum read failed"));
@@ -574,10 +592,27 @@ mod tests {
                 timestamp_ms,
                 ..Default::default()
             };
-            let error = unsafe { plan_schema(&vtable, &request) }.unwrap_err();
+            let error = request
+                .with_ffi(|request| unsafe { (PLUGIN_V2.open)(&vtable, request) })
+                .into_result()
+                .err()
+                .unwrap();
             assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
             assert!(error.message().contains("Max catalog version is required"));
         }
+        let request = PlanRequest {
+            table_uri: root.into(),
+            version: 0,
+            statistics_columns: None,
+            verbose: false,
+        };
+        let error = request
+            .with_ffi(|request| unsafe { (PLUGIN_V2.plan)(&vtable, request) })
+            .into_result()
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), FfiErrorKind::INVALID_ARGUMENT);
+        assert!(error.message().contains("Max catalog version is required"));
     }
 
     #[test]
@@ -603,11 +638,19 @@ mod tests {
             FfiErrorKind::INVALID_ARGUMENT,
         );
 
+        let future_type = dir.path().join("future-type");
+        let data = metadata(&PART.replace("string", "time(6)"), "");
+        write_commit(&future_type, 0, &format!("{PROTOCOL}\n{data}\n"));
+        assert_eq!(
+            resolve(&future_type, None, None).unwrap_err().kind(),
+            FfiErrorKind::NOT_IMPLEMENTED
+        );
+
         let ict = dir.path().join("ict");
         write_table(&ict, r#""delta.enableInCommitTimestamps":"true""#);
         assert_eq!(
             resolve(&ict, None, Some(2_000_000)).unwrap_err().kind(),
-            FfiErrorKind::INVALID_OPERATION
+            FfiErrorKind::NOT_IMPLEMENTED
         );
     }
 

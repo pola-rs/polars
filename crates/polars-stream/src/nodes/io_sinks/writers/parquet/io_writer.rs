@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use polars_arrow::datatypes::ArrowSchemaRef;
-use polars_async::executor::{self};
 use polars_buffer::Buffer;
 use polars_error::PolarsResult;
 use polars_io::parquet::encryption::ParquetEncryption;
@@ -11,13 +10,12 @@ use polars_parquet::write::{
     Encoding, FileWriter, SchemaDescriptor, WriteOptions, write_metadata_sidecar,
 };
 
-use crate::nodes::io_sinks::writers::interface::FileOpenTaskHandle;
+use crate::nodes::io_sinks::writers::interface::{EncodeHandle, FileOpenTaskHandle};
 use crate::nodes::io_sinks::writers::parquet::EncodedRowGroup;
 
 pub struct IOWriter {
     pub file: FileOpenTaskHandle,
-    pub encoded_row_group_rx:
-        tokio::sync::mpsc::Receiver<executor::AbortOnDropHandle<PolarsResult<EncodedRowGroup>>>,
+    pub encoded_row_group_rx: tokio::sync::mpsc::Receiver<EncodeHandle<EncodedRowGroup>>,
     pub arrow_schema: ArrowSchemaRef,
     pub schema_descriptor: Arc<SchemaDescriptor>,
     pub write_options: WriteOptions,
@@ -67,7 +65,7 @@ impl IOWriter {
                 num_rows,
                 data,
                 morsel_permit,
-            } = handle.await?;
+            } = handle.join().await?;
             assert_eq!(data.len(), num_leaf_columns);
             parquet_writer.write_row_group(num_rows as u64, &data)?;
             drop(data);

@@ -576,6 +576,104 @@ pub fn dec128_to_f64(x: i128, s: usize) -> f64 {
     parse_dec128(x, s)
 }
 
+/// The sum and count of Decimal128 values. The sum doesn't overflow, it is
+/// `low + wraps * 2^128`.
+#[derive(Copy, Clone, Default)]
+pub struct Dec128Sum {
+    low: i128,
+    wraps: i64,
+    count: u64,
+}
+
+impl Dec128Sum {
+    #[inline(always)]
+    pub fn add(&mut self, x: i128) {
+        self.add_low(x);
+        self.count += 1;
+    }
+
+    /// Removes a value that was added before.
+    #[inline(always)]
+    pub fn sub(&mut self, x: i128) {
+        let (low, wrapped) = self.low.overflowing_sub(x);
+        self.low = low;
+        if wrapped {
+            self.wraps += if x < 0 { 1 } else { -1 };
+        }
+        self.count -= 1;
+    }
+
+    #[inline(always)]
+    pub fn combine(&mut self, other: Self) {
+        self.add_low(other.low);
+        self.wraps += other.wraps;
+        self.count += other.count;
+    }
+
+    #[inline(always)]
+    fn add_low(&mut self, x: i128) {
+        let (low, wrapped) = self.low.overflowing_add(x);
+        self.low = low;
+        if wrapped {
+            self.wraps += if x < 0 { -1 } else { 1 };
+        }
+    }
+
+    /// The sum, or `None` if it needs more than 38 digits.
+    #[inline]
+    pub fn sum(self) -> Option<i128> {
+        (self.wraps == 0 && dec128_fits(self.low, DEC128_MAX_PREC)).then_some(self.low)
+    }
+
+    /// The f64 nearest to the mean of the values, which have the given scale. `None` without
+    /// values.
+    pub fn mean(self, scale: usize) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+
+        // The magnitude of the sum as (hi, lo).
+        let hi = self.wraps as i128 + (self.low >> 127);
+        let neg = hi < 0;
+        let (hi, lo) = if neg {
+            let (lo, carry) = (!(self.low as u128)).overflowing_add(1);
+            (!hi as u128 + carry as u128, lo)
+        } else {
+            (hi as u128, self.low as u128)
+        };
+
+        // The mean is sum / (count * 5^scale) * 2^-scale.
+        let pow5 = (POW10_I128[scale] as u128) >> scale;
+        let Some(denom) = pow5.checked_mul(self.count as u128) else {
+            // Only for more than 2^39 values, not rounded exactly.
+            let sum = self.wraps as f64 * 2f64.powi(128) + self.low as f64;
+            return Some(sum / self.count as f64 / POW10_F64[scale]);
+        };
+
+        let mean = if hi == 0 && (lo as f64) as u128 == lo && (denom as f64) as u128 == denom {
+            // With an exact numerator and denominator, the one division rounds correctly.
+            lo as f64 / denom as f64 * 2f64.powi(-(scale as i32))
+        } else {
+            // Shift for a quotient of at least 95 bits. The lowest bit then only has to tell
+            // whether the quotient is exact.
+            let bits = if hi == 0 {
+                128 - lo.leading_zeros()
+            } else {
+                256 - hi.leading_zeros()
+            };
+            let shift = (96 + 128 - denom.leading_zeros()).saturating_sub(bits);
+            let (hi, lo) = match shift {
+                0 => (hi, lo),
+                1..128 => ((hi << shift) | (lo >> (128 - shift)), lo << shift),
+                _ => (lo << (shift - 128), 0),
+            };
+            let (quo, rem) = divrem_256_128(lo, hi, denom).unwrap();
+            (quo | (rem != 0) as u128) as f64 * 2f64.powi(-((shift as usize + scale) as i32))
+        };
+        Some(if neg { -mean } else { mean })
+    }
+}
+
 /// Converts a Decimal128 with the given scale to the nearest f32.
 #[inline]
 pub fn dec128_to_f32(x: i128, s: usize) -> f32 {

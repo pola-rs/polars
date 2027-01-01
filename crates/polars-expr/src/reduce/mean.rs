@@ -2,6 +2,8 @@ use std::marker::PhantomData;
 
 use num_traits::{AsPrimitive, Zero};
 use polars_arrow::temporal_conversions::MICROSECONDS_IN_DAY;
+#[cfg(feature = "dtype-decimal")]
+use polars_compute::decimal::Dec128Sum;
 use polars_compute::float_sum::FloatSum;
 use polars_core::with_match_physical_numeric_polars_type;
 
@@ -140,33 +142,19 @@ where
     }
 }
 
-/// Accumulates Decimal128 values in i128, spilling into an f64 when a group's
-/// sum would overflow. A sum past i128 can still have a mean that f64 holds.
 #[cfg(feature = "dtype-decimal")]
 #[derive(Clone)]
 struct DecimalMeanReducer;
 
 #[cfg(feature = "dtype-decimal")]
-#[inline(always)]
-fn add_to_sum(a: &mut (i128, f64, usize), x: i128) {
-    match a.0.checked_add(x) {
-        Some(v) => a.0 = v,
-        None => {
-            a.1 += a.0 as f64;
-            a.0 = x;
-        },
-    }
-}
-
-#[cfg(feature = "dtype-decimal")]
 impl Reducer for DecimalMeanReducer {
     type Dtype = Int128Type;
-    type Value = (i128, f64, usize);
+    type Value = Dec128Sum;
     const ORDER_INDEPENDENT: bool = true;
 
     #[inline(always)]
     fn init(&self) -> Self::Value {
-        (0, 0.0, 0)
+        Dec128Sum::default()
     }
 
     fn cast_series<'a>(&self, s: &'a Series) -> Cow<'a, Series> {
@@ -175,33 +163,18 @@ impl Reducer for DecimalMeanReducer {
 
     #[inline(always)]
     fn combine(&self, a: &mut Self::Value, b: &Self::Value) {
-        add_to_sum(a, b.0);
-        a.1 += b.1;
-        a.2 += b.2;
+        a.combine(*b);
     }
 
     #[inline(always)]
     fn reduce_one(&self, a: &mut Self::Value, b: Option<i128>, _seq_id: u64) {
-        add_to_sum(a, b.unwrap_or(0));
-        a.2 += b.is_some() as usize;
+        if let Some(x) = b {
+            a.add(x);
+        }
     }
 
     fn reduce_ca(&self, v: &mut Self::Value, ca: &ChunkedArray<Self::Dtype>, _seq_id: u64) {
-        for arr in ca.downcast_iter() {
-            match arr.validity().filter(|_| arr.has_nulls()) {
-                Some(validity) => {
-                    for (&x, valid) in arr.values().iter().zip(validity) {
-                        add_to_sum(v, if valid { x } else { 0 });
-                    }
-                },
-                None => {
-                    for &x in arr.values().iter() {
-                        add_to_sum(v, x);
-                    }
-                },
-            }
-            v.2 += arr.len() - arr.null_count();
-        }
+        super::sum::reduce_decimal_ca(v, ca)
     }
 
     fn finish(
@@ -214,12 +187,9 @@ impl Reducer for DecimalMeanReducer {
         let DataType::Decimal(_, scale) = dtype else {
             unreachable!()
         };
-        let scale_factor = 10u128.pow(*scale as u32) as f64;
         let ca: Float64Chunked = v
             .into_iter()
-            .map(|(acc, spilled, c)| {
-                (c != 0).then_some((spilled + acc as f64) / c as f64 / scale_factor)
-            })
+            .map(|sum| sum.mean(*scale))
             .collect_ca(PlSmallStr::EMPTY);
         Ok(ca.into_series())
     }

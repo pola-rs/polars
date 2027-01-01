@@ -217,32 +217,40 @@ impl ChunkZip<StructType> for StructChunked {
         mask: &BooleanChunked,
         other: &ChunkedArray<StructType>,
     ) -> PolarsResult<ChunkedArray<StructType>> {
-        let min_length = self.length.min(mask.length).min(other.length);
-        let max_length = self.length.max(mask.length).max(other.length);
-
-        let length = if min_length == 0 { 0 } else { max_length };
-
-        debug_assert!(self.length == 1 || self.length == length);
-        debug_assert!(mask.length == 1 || mask.length == length);
-        debug_assert!(other.length == 1 || other.length == length);
+        if mask.length == 1 {
+            return if_then_else_broadcast_mask(mask.get(0).unwrap_or(false), self, other);
+        }
+        let length =
+            broadcast_len([self.length, mask.length, other.length]).context(SHAPE_MISMATCH_STR)?;
 
         let mut if_true: Cow<ChunkedArray<StructType>> = Cow::Borrowed(self);
         let mut if_false: Cow<ChunkedArray<StructType>> = Cow::Borrowed(other);
 
-        // Special case. In this case, we know what to do.
-        // @TODO: Optimization. If all mask values are the same, select one of the two.
-        if mask.length == 1 {
-            // pl.when(None) <=> pl.when(False)
-            let is_true = mask.get(0).unwrap_or(false);
-            return Ok(if is_true {
-                self.broadcast_to(length)?.into_owned()
-            } else {
-                other
-                    .broadcast_to(length)?
-                    .into_owned()
-                    .with_name(self.name().clone())
-            });
-        }
+        // Aligning chunks with a fragmented mask would expand the scalar to the full length.
+        // When both sides are single chunks, rechunking the mask instead lets the field zips
+        // broadcast the scalar. This covers a non-null scalar whose sole field is a numeric list;
+        // other scalars keep the existing path for now. A singleton list also keeps it, as the
+        // one-value fast path in `ListChunked::full` repeats it faster when most rows take it.
+        let scalar = if self.len() == 1 { self } else { other };
+        let mask = if mask.chunks().len() > 1
+            && self.chunks().len() == 1
+            && other.chunks().len() == 1
+            && self.len() != other.len()
+            && scalar.null_count() == 0
+            && matches!(
+                scalar.struct_fields().get_at_index(0),
+                Some((_, DataType::List(inner))) if inner.is_primitive_numeric()
+            )
+            && let [field] = scalar.downcast_as_array().values()
+            && let Some(list) = field.as_any().downcast_ref::<ListArray<i64>>()
+            && list.is_valid(0)
+            && list.offsets().length_at(0) != 1
+        {
+            mask.rechunk()
+        } else {
+            Cow::Borrowed(mask)
+        };
+        let mask = mask.as_ref();
 
         // align_chunks_ternary can only align chunks if:
         // - Each chunkedarray only has 1 chunk
